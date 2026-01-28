@@ -1051,6 +1051,14 @@ void databasesCron(void) {
     if (server.active_expire_enabled) {
         if (iAmMaster()) {
             activeExpireCycle(ACTIVE_EXPIRE_CYCLE_SLOW);
+            /* If this node was previously a writable replica
+             * and slaveKeysWithExpire is not empty,
+             * it needs to be cleaned up;
+             * otherwise, it may lead to memory leaks. */
+            size_t replica_key_count = getSlaveKeyWithExpireCount();
+            if (replica_key_count > 0) {
+                flushSlaveKeysWithExpireList();
+            }
         } else {
             expireSlaveKeys();
         }

@@ -2639,6 +2639,15 @@ static void fullSyncWithPrimary(connection *conn) {
             serverLog(LL_WARNING, "Sending command to primary in dual channel replication handshake: %s", err);
             return;
         }
+
+        if (server.replica_announce_ip) {
+            err = sendCommand(conn, "REPLCONF", "ip-address", server.replica_announce_ip, NULL);
+            if (err) {
+                serverLog(LL_WARNING, "Sending command to primary in dual channel replication handshake: %s", err);
+                goto error;
+            }
+        }
+
         server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_RECEIVE_AUTH_REPLY;
 
         if (connSetReadHandler(conn, fullSyncWithPrimary) == C_ERR) {
@@ -2680,6 +2689,22 @@ static void fullSyncWithPrimary(connection *conn) {
                       "Server does not support sync with offset, dual channel sync approach cannot be used: %s", err);
             goto error;
         }
+
+        /* If replica-announce-ip is configured, we sent an additional REPLCONF ip-address command
+         * and need to read its response as well. */
+        if (server.replica_announce_ip) {
+            sdsfree(err);
+            err = receiveSynchronousResponse(conn);
+            if (err == NULL) {
+                serverLog(LL_WARNING, "Primary did not respond to REPLCONF ip-address command during SYNC handshake");
+                goto error;
+            }
+            if (err[0] == '-') {
+                serverLog(LL_WARNING, "Primary rejected REPLCONF ip-address: %s", err);
+                goto error;
+            }
+        }
+
         if (connSyncWrite(conn, "SYNC\r\n", 6, server.repl_syncio_timeout * 1000) == -1) {
             serverLog(LL_WARNING, "I/O error writing to Primary: %s", connGetLastError(conn));
             goto error;

@@ -15,6 +15,22 @@ start_server {tags {"modules"}} {
         } {OK}
     }
 
+    test {StringSet replaces a key created through another write handle} {
+        r del string-set-twice
+        assert_equal OK [r test.string.set.twice string-set-twice first second]
+        assert_equal second [r get string-set-twice]
+    }
+
+    test {StringTruncate resizes a key created through another write handle} {
+        foreach {len expected} [list 8 "abcde\x00\x00\x00" 3 abc 0 ""] {
+            r del string-truncate-after-set
+            assert_equal OK [r test.string.truncate.after.set string-truncate-after-set abcde $len]
+            assert_equal 1 [r exists string-truncate-after-set]
+            assert_equal $len [r strlen string-truncate-after-set]
+            assert_equal $expected [r get string-truncate-after-set]
+        }
+    }
+
     test {test rm_call auto mode} {
         r hello 2
         set reply [r test.rmcallautomode]

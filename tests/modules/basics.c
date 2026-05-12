@@ -714,6 +714,36 @@ int TestNestedCallReplyArrayElement(ValkeyModuleCtx *ctx, ValkeyModuleString **a
     return VALKEYMODULE_OK;
 }
 
+static int TestStringSetTwice(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 4) return ValkeyModule_WrongArity(ctx);
+
+    ValkeyModule_AutoMemory(ctx);
+    ValkeyModuleKey *first = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE);
+    ValkeyModuleKey *second = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE);
+    if (!first || !second) return failTest(ctx, "Could not open key");
+    if (ValkeyModule_StringSet(first, argv[2]) != VALKEYMODULE_OK) return failTest(ctx, "Could not set first value");
+    ValkeyModule_CloseKey(first);
+    if (ValkeyModule_StringSet(second, argv[3]) != VALKEYMODULE_OK) return failTest(ctx, "Could not set second value");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+static int TestStringTruncateAfterSet(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 4) return ValkeyModule_WrongArity(ctx);
+
+    long long len;
+    if (ValkeyModule_StringToLongLong(argv[3], &len) != VALKEYMODULE_OK || len < 0 || (unsigned long long)len > SIZE_MAX)
+        return failTest(ctx, "Invalid string length");
+
+    ValkeyModule_AutoMemory(ctx);
+    ValkeyModuleKey *first = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE);
+    ValkeyModuleKey *second = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE);
+    if (!first || !second) return failTest(ctx, "Could not open key");
+    if (ValkeyModule_StringSet(first, argv[2]) != VALKEYMODULE_OK) return failTest(ctx, "Could not set string value");
+    ValkeyModule_CloseKey(first);
+    if (ValkeyModule_StringTruncate(second, (size_t)len) != VALKEYMODULE_OK) return failTest(ctx, "Could not resize string value");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 /* TEST.STRING.TRUNCATE -- Test truncating an existing string object. */
 int TestStringTruncate(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     ValkeyModule_AutoMemory(ctx);
@@ -1237,6 +1267,14 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx,"test.string.append.am",
         TestStringAppendAM,"write deny-oom",1,1,1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "test.string.set.twice", TestStringSetTwice,
+                                  "write deny-oom", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "test.string.truncate.after.set", TestStringTruncateAfterSet,
+                                  "write deny-oom", 1, 1, 1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx,"test.string.truncate",

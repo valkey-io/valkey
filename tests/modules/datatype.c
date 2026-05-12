@@ -115,6 +115,30 @@ static int datatype_set(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     return VALKEYMODULE_OK;
 }
 
+static int datatype_set_twice(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 4) return ValkeyModule_WrongArity(ctx);
+
+    ValkeyModule_AutoMemory(ctx);
+    ValkeyModuleKey *keys[] = {
+        ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE),
+        ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE),
+    };
+    if (!keys[0] || !keys[1]) return ValkeyModule_ReplyWithError(ctx, "ERR could not open key");
+
+    for (int i = 0; i < 2; i++) {
+        DataType *dt = ValkeyModule_Alloc(sizeof(*dt));
+        dt->intval = i + 1;
+        dt->strval = argv[i + 2];
+        ValkeyModule_RetainString(NULL, dt->strval);
+        if (ValkeyModule_ModuleTypeSetValue(keys[i], datatype, dt) != VALKEYMODULE_OK) {
+            datatype_free(dt);
+            return ValkeyModule_ReplyWithError(ctx, "ERR could not set module value");
+        }
+        ValkeyModule_CloseKey(keys[i]);
+    }
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 static int datatype_restore(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     if (argc != 4) {
         ValkeyModule_WrongArity(ctx);
@@ -286,6 +310,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx,"datatype.set", datatype_set,
                                   "write deny-oom", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "datatype.set.twice", datatype_set_twice, "write deny-oom", 1, 1, 1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx,"datatype.get", datatype_get,"",1,1,1) == VALKEYMODULE_ERR)

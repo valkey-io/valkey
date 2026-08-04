@@ -501,6 +501,8 @@ void debugCommand(client *c) {
 "    In case RESET is provided the peak reset time will be restored to the default value",
 "REPLYBUFFER RESIZING <0|1>",
 "    Enable or disable the reply buffer resize cron job",
+"PAUSE-BEFORE-PSYNC <0|1>",
+"    Stop the server's main process before sending PSYNC.",
 "CLUSTERLINK KILL <to|from|all> <node-id>",
 "    Kills the link based on the direction to/from (both) with the provided node." ,
 "CLIENT-ENFORCE-REPLY-LIST <0|1>",
@@ -1046,6 +1048,9 @@ NULL
             addReplySubcommandSyntaxError(c);
             return;
         }
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(c->argv[1]->ptr, "pause-before-psync") && c->argc == 3) {
+        server.debug_pause_before_psync = atoi(c->argv[2]->ptr);
         addReply(c, shared.ok);
     } else if(!strcasecmp(c->argv[1]->ptr,"CLUSTERLINK") &&
         !strcasecmp(c->argv[2]->ptr,"KILL") &&

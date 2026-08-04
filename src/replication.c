@@ -2599,8 +2599,14 @@ int slaveTryPartialResynchronization(connection *conn, int read_reply) {
      * Return PSYNC_NOT_SUPPORTED on errors we don't understand, otherwise
      * return PSYNC_TRY_LATER if we believe this is a transient error. */
 
+    /* The master replied with a transient error: it cannot serve a PSYNC
+     * right now, but will be able to in the future. Retry PSYNC later instead
+     * of falling back to the legacy SYNC command, because a SYNC full resync
+     * does not carry the +FULLRESYNC offset baseline, which would leave the
+     * replica in pre_psync mode (no ACKs, breaking WAIT / psync / failover). */
     if (!strncmp(reply,"-NOMASTERLINK",13) ||
-        !strncmp(reply,"-LOADING",8))
+        !strncmp(reply,"-LOADING",8) ||
+        !strncmp(reply,"-BUSY",5))
     {
         serverLog(LL_NOTICE,
             "Master is currently unable to PSYNC "
@@ -2818,6 +2824,16 @@ void syncWithMaster(connection *conn) {
      * and the global offset, to try a partial resync at the next
      * reconnection attempt. */
     if (server.repl_state == REPL_STATE_SEND_PSYNC) {
+        /* Debug hook: pause the replica right before it sends PSYNC to its
+         * master, so a test can put the master into a transient (e.g. BUSY)
+         * state and deterministically reproduce the PSYNC -> SYNC downgrade race. */
+        if (server.debug_pause_before_psync) {
+            server.debug_pause_before_psync = 0;
+            serverLog(LL_NOTICE,"Process is about to stop.");
+            raise(SIGSTOP);
+            serverLog(LL_NOTICE,"Process has been continued.");
+        }
+
         if (slaveTryPartialResynchronization(conn,0) == PSYNC_WRITE_ERROR) {
             err = sdsnew("Write error sending the PSYNC command.");
             abortFailover("Write error to failover target");

@@ -367,9 +367,10 @@ static ssize_t rioConnReadSome(rio *r, void *buf, size_t len) {
 
 /* Returns 1 or 0 for success/failure. */
 static size_t rioConnRead(rio *r, void *buf, size_t len) {
-    if (r->io.conn.read_limit != 0 &&
-        (r->io.conn.read_so_far > r->io.conn.read_limit ||
-         len > r->io.conn.read_limit - r->io.conn.read_so_far)) {
+    if (len > UINT64_MAX - r->io.conn.read_so_far ||
+        (r->io.conn.read_limit != 0 &&
+         (r->io.conn.read_so_far > r->io.conn.read_limit ||
+          len > r->io.conn.read_limit - r->io.conn.read_so_far))) {
         errno = EOVERFLOW;
         return 0;
     }
@@ -410,7 +411,7 @@ static const rio rioConnIO = {
 
 /* Create an RIO that implements a buffered read from an fd
  * read_limit argument stops buffering when the reaching the limit. */
-void rioInitWithConn(rio *r, connection *conn, size_t read_limit) {
+void rioInitWithConn(rio *r, connection *conn, uint64_t read_limit) {
     *r = rioConnIO;
     r->io.conn.conn = conn;
     r->io.conn.pos = 0;

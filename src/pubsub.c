@@ -269,7 +269,7 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
         retval = 1;
         /* Add the client to the channel -> list of clients hash table */
         if (server.cluster_enabled && type.shard) {
-            slot = getKeySlot(channel->ptr);
+            slot = getCachedKeySlot(channel->ptr);
         }
 
         de = kvstoreDictAddRaw(*type.serverPubSubChannels, slot, channel, &existing);
@@ -307,8 +307,8 @@ int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype ty
         retval = 1;
         /* Remove the client from the channel -> clients list hash table */
         if (server.cluster_enabled && type.shard) {
-            /* Using keyHashSlot directly because we can't rely on the current_client's slot via getKeySlot() here,
-             * as it might differ from the channel's slot. */
+            /* Using keyHashSlot directly because we can't rely on the current_client's slot via getCachedKeySlot()
+             * here, as it might differ from the channel's slot. */
             slot = keyHashSlot(channel->ptr, (int)sdslen(channel->ptr));
         }
         de = kvstoreDictFind(*type.serverPubSubChannels, slot, channel);

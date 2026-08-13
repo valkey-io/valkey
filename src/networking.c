@@ -2307,7 +2307,7 @@ void unlinkClient(client *c) {
     }
 
     /* Clear the tracking status. */
-    if (c->flag.tracking) disableTracking(c);
+    if (c->flag.tracking) disableTracking(c, 0);
 
     /* Client must not be in blocked or unblocked state at this point.
      * Guaranteed by freeClient ordering: unblockClient -> freeClientBlockingState -> unlinkClient. */
@@ -2332,7 +2332,9 @@ void clearClientConnectionState(client *c) {
 
     serverAssert(!(c->flag.replica || c->flag.primary || c->slot_migration_job));
 
-    if (c->flag.tracking) disableTracking(c);
+    /* This is a client-initiated reset, not a disconnect: the connection stays
+     * alive. Pass voluntary=1 so we don't notify the redirect target. */
+    if (c->flag.tracking) disableTracking(c, 1);
     selectDb(c, 0);
 #ifdef LOG_REQ_RES
     c->resp = server.client_default_resp;
@@ -2683,6 +2685,12 @@ int freeClientsInAsyncFreeQueue(void) {
         }
 
         if (c->flag.protected || clientHasPendingIO(c)) continue;
+
+        /* A client that is still executing a command is referenced by its frame
+         * further up the call stack, which will use it again once the command
+         * returns, so it has to stay queued. evictClients() applies the same
+         * guard to the clients it walks. */
+        if (c->flag.processing_command && c != server.current_client) continue;
 
         c->flag.close_asap = 0;
         freeClient(c);
@@ -6244,7 +6252,7 @@ void clientTrackingCommand(client *c) {
 
         enableTracking(c, redir, options, prefix, numprefix);
     } else if (!strcasecmp(objectGetVal(c->argv[2]), "off")) {
-        disableTracking(c);
+        disableTracking(c, 1);
     } else {
         zfree(prefix);
         addReplyErrorObject(c, shared.syntaxerr);
@@ -7241,8 +7249,11 @@ void evictClients(void) {
     size_t client_eviction_limit = getClientEvictionLimit();
     if (client_eviction_limit == 0) return;
 
-    /* Variable to track memory of clients marked for close but not yet freed */
+    /* Memory of clients scheduled for close but not freed yet. Their memory
+     * does not drop from the stats below until the free happens, so it is
+     * counted here to let the loop make progress. */
     size_t pending_freed = 0;
+    int scheduled = 0;
 
     while (server.stat_clients_type_memory[CLIENT_TYPE_NORMAL] +
                server.stat_clients_type_memory[CLIENT_TYPE_PUBSUB] >
@@ -7266,14 +7277,16 @@ void evictClients(void) {
             sdsfree(ci);
             server.stat_evictedclients++;
 
-            if (freeClient(c) == 0) {
-                /* Client was only scheduled for asynchronous free (e.g. protected
-                 * or has pending IO) - its memory won't drop from the stats above
-                 * until that completes. Count it as freed here so we don't keep
-                 * evicting further clients while waiting for it. */
-                pending_freed += c->last_memory_usage;
-                continue;
-            }
+            /* Only schedule the close here: freeing the client would run its
+             * whole teardown in the middle of walking this bucket list, and
+             * that teardown can drop other clients from the same list (a
+             * tracking redirect target has its memory accounting refreshed,
+             * which can move it to another bucket list) or re-queue the client
+             * being freed. Either way the iterator would be left pointing at
+             * freed nodes. The frees happen right after the loop. */
+            pending_freed += c->last_memory_usage;
+            freeClientAsync(c);
+            scheduled = 1;
         } else {
             curr_bucket--;
             if (curr_bucket < 0) {
@@ -7283,6 +7296,12 @@ void evictClients(void) {
             listRewind(server.client_mem_usage_buckets[curr_bucket].clients, &bucket_iter);
         }
     }
+
+    /* The bucket lists are not walked anymore, so the clients can be torn down
+     * safely now. Freeing them here instead of waiting for beforeSleep() keeps
+     * the eviction synchronous for the callers: the memory is reclaimed and the
+     * clients are gone from CLIENT LIST before evictClients() returns. */
+    if (scheduled) freeClientsInAsyncFreeQueue();
 }
 
 /* IO threads functions */

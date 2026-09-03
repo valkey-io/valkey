@@ -367,7 +367,7 @@ static ssize_t rioConnReadSome(rio *r, void *buf, size_t len) {
 
 /* Returns 1 or 0 for success/failure. */
 static size_t rioConnRead(rio *r, void *buf, size_t len) {
-    if (len > UINT64_MAX - r->io.conn.read_so_far ||
+    if (r->io.conn.read_so_far > INT64_MAX || len > (uint64_t)INT64_MAX - r->io.conn.read_so_far ||
         (r->io.conn.read_limit != 0 &&
          (r->io.conn.read_so_far > r->io.conn.read_limit ||
           len > r->io.conn.read_limit - r->io.conn.read_so_far))) {

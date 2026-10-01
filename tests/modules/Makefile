@@ -57,7 +57,8 @@ TEST_MODULES = \
     postnotifications.so \
     moduleauthtwo.so \
     rdbloadsave.so \
-    cluster.so
+    cluster.so \
+    pausetest.so
 
 .PHONY: all
 

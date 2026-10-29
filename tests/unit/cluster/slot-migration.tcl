@@ -419,6 +419,14 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
         catch {R 0 CLUSTER SETSLOT 609 TIMEOUT 100 MIGRATING $R1_id} e
         assert_equal $e "ERR Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP"
     }
+
+    test "CLUSTER SETSLOT inside MULTI does not block on replicas" {
+        R 0 MULTI
+        R 0 CLUSTER SETSLOT 609 MIGRATING $R1_id
+        assert_equal {OK} [R 0 EXEC]
+        wait_for_slot_state 3 "\[609->-$R1_id\]"
+        R 0 CLUSTER SETSLOT 609 STABLE
+    }
 }
 
 start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {

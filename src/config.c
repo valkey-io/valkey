@@ -1463,8 +1463,9 @@ void rewriteConfigReplicaOfOption(standardConfig *config, const char *name, stru
         rewriteConfigMarkAsProcessed(state, name);
         return;
     }
-    line = sdscatprintf(sdsempty(),"%s %s %d", name,
-        server.masterhost, server.masterport);
+    line = sdscatfmt(sdsempty(), "%s ", name);
+    line = sdscatrepr(line, server.masterhost, strlen(server.masterhost));
+    line = sdscatfmt(line, " %i", server.masterport);
     rewriteConfigRewriteLine(state,name,line,1);
 }
 

@@ -2806,12 +2806,23 @@ void sentinelPublishReplyCallback(valkeyAsyncContext *c, void *reply, void *priv
     if (r->type != VALKEY_REPLY_ERROR) ri->last_pub_time = mstime();
 }
 
-/* Process a hello message received via Pub/Sub in primary or replica instance,
- * or sent directly to this sentinel via the (fake) PUBLISH command of Sentinel.
+/* Any client of a monitored instance that may PUBLISH to the hello channel can
+ * forge a hello there, so such a hello may only keep the current primary address,
+ * or move a primary that no longer looks sane to a replica we monitor that already
+ * reports itself as a primary. Returns that replica, or NULL. */
+static sentinelValkeyInstance *sentinelPubSubHelloNewPrimary(sentinelValkeyInstance *primary, char *hostname, int port) {
+    if (sentinelPrimaryLooksSane(primary)) return NULL;
+    sentinelValkeyInstance *replica = sentinelValkeyInstanceLookupReplica(primary, hostname, port);
+    return replica && replica->role_reported == SRI_PRIMARY ? replica : NULL;
+}
+
+/* Process a hello message received via Pub/Sub in primary or replica instance
+ * ('via_pubsub' is true), or sent directly to this sentinel via the (fake)
+ * PUBLISH command of Sentinel.
  *
  * If the primary name specified in the message is not known, the message is
  * discarded. */
-void sentinelProcessHelloMessage(char *hello, int hello_len) {
+void sentinelProcessHelloMessage(char *hello, int hello_len, bool via_pubsub) {
     /* Format is composed of 8 tokens:
      * 0=ip,1=port,2=runid,3=current_epoch,4=primary_name,
      * 5=primary_ip,6=primary_port,7=primary_config_epoch. */
@@ -2894,18 +2905,28 @@ void sentinelProcessHelloMessage(char *hello, int hello_len) {
             sentinelEvent(LL_WARNING, "+new-epoch", primary, "%llu", (unsigned long long)sentinel.current_epoch);
         }
 
-        /* Update primary info if received configuration is newer. */
-        if (si && primary->config_epoch < primary_config_epoch) {
+        /* Update primary info if received configuration is newer. The address in
+         * the hello is resolved only once, since another lookup of the same
+         * hostname may return a different address. */
+        bool same_addr = false;
+        sentinelValkeyInstance *new_primary = NULL;
+        if (si && primary->config_epoch < primary_config_epoch &&
+            ((same_addr = primary_port == primary->addr->port && sentinelAddrEqualsHostname(primary->addr, token[5])) ||
+             !via_pubsub || (new_primary = sentinelPubSubHelloNewPrimary(primary, token[5], primary_port)))) {
             primary->config_epoch = primary_config_epoch;
-            if (primary_port != primary->addr->port || !sentinelAddrEqualsHostname(primary->addr, token[5])) {
+            if (!same_addr) {
+                /* After a Pub/Sub hello switch to the replica's own address, since
+                 * the hostname in the hello can resolve elsewhere later. */
+                char *hostname = new_primary ? new_primary->addr->hostname : token[5];
                 sentinelAddr *old_addr;
 
                 sentinelEvent(LL_WARNING, "+config-update-from", si, "%@");
                 sentinelEvent(LL_WARNING, "+switch-master", primary, "%s %s %d %s %d", primary->name,
-                              announceSentinelAddr(primary->addr), primary->addr->port, token[5], primary_port);
+                              announceSentinelAddr(primary->addr), primary->addr->port,
+                              new_primary ? announceSentinelAddr(new_primary->addr) : token[5], primary_port);
 
                 old_addr = dupSentinelAddr(primary->addr);
-                sentinelResetPrimaryAndChangeAddress(primary, token[5], primary_port);
+                sentinelResetPrimaryAndChangeAddress(primary, hostname, primary_port);
                 sentinelCallClientReconfScript(primary, SENTINEL_OBSERVER, "start", old_addr, primary->addr);
                 releaseSentinelAddr(old_addr);
             }
@@ -2947,7 +2968,7 @@ void sentinelReceiveHelloMessages(valkeyAsyncContext *c, void *reply, void *priv
     /* We are not interested in meeting ourselves */
     if (strstr(r->element[2]->str, sentinel.myid) != NULL) return;
 
-    sentinelProcessHelloMessage(r->element[2]->str, r->element[2]->len);
+    sentinelProcessHelloMessage(r->element[2]->str, r->element[2]->len, true);
 }
 
 /* Send a "Hello" message via Pub/Sub to the specified 'ri' server
@@ -4482,7 +4503,7 @@ void sentinelPublishCommand(client *c) {
         addReplyError(c, "Only HELLO messages are accepted by Sentinel instances.");
         return;
     }
-    sentinelProcessHelloMessage(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])));
+    sentinelProcessHelloMessage(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])), false);
     addReplyLongLong(c, 1);
 }
 

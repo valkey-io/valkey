@@ -430,6 +430,23 @@ void setcpuaffinity(const char *cpulist);
 #define HAVE_ARM_NEON 0
 #endif
 
+/* Check if we can compile ARM64 PMULL (carry-less multiply) code; the fold
+ * assumes little-endian lanes. */
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && defined(__linux__) &&                  \
+    ((defined(__GNUC__) && __GNUC__ >= 7) || (defined(__clang__) && __clang_major__ >= 7)) && \
+    defined(__has_attribute) && __has_attribute(target)
+#define HAVE_PMULL 1
+/* GCC and clang spell the PMULL target feature differently. */
+#ifdef __clang__
+#define ATTRIBUTE_TARGET_PMULL __attribute__((target("aes")))
+#else
+#define ATTRIBUTE_TARGET_PMULL __attribute__((target("+crypto")))
+#endif
+#else
+#define HAVE_PMULL 0
+#define ATTRIBUTE_TARGET_PMULL
+#endif
+
 #if defined(__linux__) && defined(__GLIBC__) && (defined(__GNUC__) && (__GNUC__ > 4) || defined(__clang__) && (__clang_major__) > 5)
 #define HAVE_IFUNC 1
 #else

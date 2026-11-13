@@ -148,6 +148,8 @@ again:
         }
 
         crc64_init();
+        /* Benchmark the table variants below, not the PMULL fold. */
+        crc64_clmul_enable(0);
         /* warm up the cache */
         set_crc64_cutoffs(crc64_test_size + 1, crc64_test_size + 1);
         uint64_t expect = crc64(0, data, crc64_test_size);

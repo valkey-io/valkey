@@ -563,6 +563,33 @@ try_again:
         serverAssertWithInfo(c, NULL, rioWriteBulkLongLong(&cmd, dbid));
     }
 
+    /* The target runs pipelined commands even after an earlier one fails, so
+     * RESTORE is sent only once AUTH and SELECT have succeeded. */
+    if (password || select) {
+        char buf0[1024]; /* Auth reply. */
+        char buf1[1024]; /* Select reply. */
+        sds buf = cmd.io.buffer.ptr;
+
+        errno = 0;
+        if (connSyncWrite(cs->conn, buf, sdslen(buf), timeout) != (ssize_t)sdslen(buf)) {
+            write_error = 1;
+            goto socket_err;
+        }
+        if (password && connSyncReadLine(cs->conn, buf0, sizeof(buf0), timeout) <= 0) goto socket_err;
+        if (select && connSyncReadLine(cs->conn, buf1, sizeof(buf1), timeout) <= 0) goto socket_err;
+        if ((password && buf0[0] == '-') || (select && buf1[0] == '-')) {
+            cs->last_dbid = -1;
+            char *errbuf = (password && buf0[0] == '-') ? buf0 : buf1;
+            addReplyErrorFormat(c, "Target instance replied with error: %s", errbuf + 1);
+            sdsfree(buf);
+            zfree(ov);
+            zfree(kv);
+            return;
+        }
+        sdsfree(buf);
+        rioInitWithBuffer(&cmd, sdsempty());
+    }
+
     int non_expired = 0; /* Number of keys that we'll find non expired.
                             Note that serializing large keys may take some time
                             so certain keys that were found non expired by the
@@ -629,15 +656,7 @@ try_again:
         }
     }
 
-    char buf0[1024]; /* Auth reply. */
-    char buf1[1024]; /* Select reply. */
     char buf2[1024]; /* Restore reply. */
-
-    /* Read the AUTH reply if needed. */
-    if (password && connSyncReadLine(cs->conn, buf0, sizeof(buf0), timeout) <= 0) goto socket_err;
-
-    /* Read the SELECT reply if needed. */
-    if (select && connSyncReadLine(cs->conn, buf1, sizeof(buf1), timeout) <= 0) goto socket_err;
 
     /* Read the RESTORE replies. */
     int error_from_target = 0;
@@ -655,20 +674,12 @@ try_again:
             socket_error = 1;
             break;
         }
-        if ((password && buf0[0] == '-') || (select && buf1[0] == '-') || buf2[0] == '-') {
+        if (buf2[0] == '-') {
             /* On error assume that last_dbid is no longer valid. */
             if (!error_from_target) {
                 cs->last_dbid = -1;
-                char *errbuf;
-                if (password && buf0[0] == '-')
-                    errbuf = buf0;
-                else if (select && buf1[0] == '-')
-                    errbuf = buf1;
-                else
-                    errbuf = buf2;
-
                 error_from_target = 1;
-                addReplyErrorFormat(c, "Target instance replied with error: %s", errbuf + 1);
+                addReplyErrorFormat(c, "Target instance replied with error: %s", buf2 + 1);
             }
         } else {
             if (!copy) {

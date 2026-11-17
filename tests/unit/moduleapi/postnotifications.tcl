@@ -217,3 +217,70 @@ tags "modules" {
         }
     }
 }
+
+tags "modules" {
+    start_server [list overrides [list loadmodule "$testmodule with_nowrite_jobs" appendonly yes]] {
+        proc nowrite_stats {{level 0}} {
+            return [dict create {*}[r $level postnotification.nowrite_stats]]
+        }
+
+        test {Test no-writes post job runs once after a transaction} {
+            set before [nowrite_stats]
+            r multi
+            r set nowrite_a 1
+            r set nowrite_b 2
+            r exec
+            set after [nowrite_stats]
+            assert_equal [expr {[dict get $before added] + 1}] [dict get $after added]
+            assert_equal [expr {[dict get $before run] + 1}] [dict get $after run]
+            assert_equal 0 [dict get $after mid_unit]
+            # The job's own write is refused.
+            assert_equal [expr {[dict get $before refused] + 1}] [dict get $after refused]
+            assert_equal 0 [r exists nowrite_job_write]
+        }
+
+        test {Test no-writes post job runs once after a script} {
+            set before [nowrite_stats]
+            r eval {redis.call('set', KEYS[1], '1'); redis.call('set', KEYS[2], '2')} 2 nowrite_c nowrite_d
+            set after [nowrite_stats]
+            assert_equal [expr {[dict get $before run] + 1}] [dict get $after run]
+            assert_equal 0 [dict get $after mid_unit]
+        }
+
+        set primary [srv 0 client]
+        set primary_host [srv 0 host]
+        set primary_port [srv 0 port]
+        start_server {} {
+            r module load $testmodule with_nowrite_jobs
+            set replica [srv 0 client]
+            $replica replicaof $primary_host $primary_port
+            wait_replica_online $primary
+
+            test {Test no-writes post job on a replica applying a transaction} {
+                set before [nowrite_stats]
+                r -1 multi
+                r -1 set nowrite_r1 1
+                r -1 set nowrite_r2 2
+                r -1 exec
+                wait_for_ofs_sync $primary $replica
+                set after [nowrite_stats]
+                assert_equal 0 [dict get $after failed]
+                assert_equal [expr {[dict get $before run] + 1}] [dict get $after run]
+                assert_equal 0 [dict get $after mid_unit]
+            }
+        }
+
+        test {Test no-writes post job while loading the AOF} {
+            r multi
+            r set nowrite_aof_a 1
+            r set nowrite_aof_b 2
+            r exec
+            restart_server 0 true false
+            set stats [nowrite_stats]
+            assert_equal 0 [dict get $stats failed]
+            assert_lessthan 0 [dict get $stats run]
+            assert_equal [dict get $stats added] [dict get $stats run]
+            assert_equal 0 [dict get $stats mid_unit]
+        }
+    }
+}

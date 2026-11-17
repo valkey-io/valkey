@@ -1691,7 +1691,14 @@ loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc,
          * anyway.*/
         queueMultiCommand(fakeClient, cmd->flags);
     } else {
+        /* Run the command as one execution unit, as call() does, so work
+         * deferred to the end of the unit (module post notification jobs)
+         * runs after the whole command, e.g. after EXEC rather than after each
+         * of its queued commands. */
+        enterExecutionUnit(1, 0);
         cmd->proc(fakeClient);
+        exitExecutionUnit();
+        postExecutionUnitOperations();
     }
 
     /* The fake client should not have a reply */

@@ -205,6 +205,7 @@ typedef struct ValkeyModuleCtx ValkeyModuleCtx;
 #define VALKEYMODULE_CTX_COMMAND (1 << 9)                /* Context created to serve a command from call() or AOF (which calls cmd->proc directly) */
 #define VALKEYMODULE_CTX_KEYSPACE_NOTIFICATION (1 << 10) /* Context created a keyspace notification event */
 #define VALKEYMODULE_CTX_SCRIPT_EXECUTION (1 << 11)      /* Context created to serve a scripting engine execution */
+#define VALKEYMODULE_CTX_NO_WRITES (1 << 12)             /* No-writes post job: writes are refused */
 
 /* This represents a key opened with VM_OpenKey(). */
 struct ValkeyModuleKey {
@@ -358,6 +359,7 @@ typedef struct ValkeyModulePostExecUnitJob {
     void *pd;
     void (*free_pd)(void *);
     int dbid;
+    int flags; /* VALKEYMODULE_POST_NOTIFICATION_JOB_* flags */
 } ValkeyModulePostExecUnitJob;
 
 /* The module keyspace notification subscribers list */
@@ -3826,6 +3828,7 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
 
     /* Reject replication when the server is paused for replica traffic. */
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return VALKEYMODULE_ERR;
+    if (ctx->flags & VALKEYMODULE_CTX_NO_WRITES) return VALKEYMODULE_ERR;
 
     bool skip_validation = ctx->module &&
                            (ctx->module->options & VALKEYMODULE_OPTIONS_SKIP_COMMAND_VALIDATION);
@@ -3886,6 +3889,7 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
 int VM_ReplicateVerbatim(ValkeyModuleCtx *ctx) {
     /* Reject replication when the server is paused for replica traffic. */
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return VALKEYMODULE_ERR;
+    if (ctx->flags & VALKEYMODULE_CTX_NO_WRITES) return VALKEYMODULE_ERR;
 
     alsoPropagate(ctx->client->db->id, ctx->client->argv, ctx->client->argc, PROPAGATE_AOF | PROPAGATE_REPL, ctx->client->slot);
     server.dirty++;
@@ -4404,6 +4408,7 @@ ValkeyModuleKey *VM_OpenKey(ValkeyModuleCtx *ctx, robj *keyname, int mode) {
     flags |= (mode & VALKEYMODULE_OPEN_KEY_NOEFFECTS ? LOOKUP_NOEFFECTS : 0);
 
     if (mode & VALKEYMODULE_WRITE) {
+        if (ctx->flags & VALKEYMODULE_CTX_NO_WRITES) return NULL;
         value = lookupKeyWriteWithFlags(ctx->client->db, keyname, flags);
         if (value && bgIteration_isEntryInuse(value)) return NULL;
     } else {
@@ -6783,6 +6788,8 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     uint64_t cmd_flags;
     errno = 0;
 
+    /* A no-writes post notification job may not write through VM_Call. */
+    if (ctx->flags & VALKEYMODULE_CTX_NO_WRITES) flags |= VALKEYMODULE_CALL_ARGV_NO_WRITES;
     replicate = flags & VALKEYMODULE_CALL_ARGV_REPLICATE;
     error_as_call_replies = flags & VALKEYMODULE_CALL_ARGV_ERRORS_AS_REPLIES;
 
@@ -9714,6 +9721,12 @@ void firePostExecutionUnitJobs(void) {
 
         ValkeyModuleCtx ctx;
         moduleCreateContext(&ctx, job->module, VALKEYMODULE_CTX_TEMP_CLIENT);
+        if (job->flags & VALKEYMODULE_POST_NOTIFICATION_JOB_NO_WRITES) {
+            ctx.flags |= VALKEYMODULE_CTX_NO_WRITES;
+            /* The job only reads, so let it read the keys of this replica's
+             * primary in cluster mode, as a READONLY client would. */
+            ctx.client->flag.readonly = 1;
+        }
         selectDb(ctx.client, job->dbid);
 
         job->callback(&ctx, job->pd);
@@ -9723,6 +9736,44 @@ void firePostExecutionUnitJobs(void) {
         zfree(job);
     }
     exitExecutionUnit();
+}
+
+/* Like `VM_AddPostNotificationJob`, with flags:
+ *
+ * * VALKEYMODULE_POST_NOTIFICATION_JOB_NO_WRITES: the job does not modify the keyspace, so it can also be
+ *   registered on a readonly replica and while loading. In the job, `VM_Call` refuses write commands
+ *   (ENOSPC, as with the "W" flag), `VM_OpenKey` with VALKEYMODULE_WRITE returns NULL, and `VM_Replicate`
+ *   and `VM_ReplicateVerbatim` return VALKEYMODULE_ERR. A script without a shebang is not checked and must
+ *   not write. A job registered while an AOF is replaying runs between the replayed commands, so it sees
+ *   a partially loaded keyspace. A job registered while an RDB is loading runs only when the next
+ *   execution unit ends, which may be after loading, so a module should not register one per loaded key.
+ *
+ * Return VALKEYMODULE_OK on success. Return VALKEYMODULE_ERR if `flags` has an unknown bit, if the context
+ * has no client (an rdb_load, rdb_save, aux_load or aux_save callback), or, without
+ * VALKEYMODULE_POST_NOTIFICATION_JOB_NO_WRITES, under the same conditions as `VM_AddPostNotificationJob`. */
+int VM_AddPostNotificationJobWithFlags(ValkeyModuleCtx *ctx,
+                                       ValkeyModulePostNotificationJobFunc callback,
+                                       void *privdata,
+                                       void (*free_privdata)(void *),
+                                       int flags) {
+    if (flags & ~VALKEYMODULE_POST_NOTIFICATION_JOB_NO_WRITES) return VALKEYMODULE_ERR;
+    /* A context without a client (an rdb_load, rdb_save, aux_load or aux_save
+     * callback) has no selected db to run the job against. */
+    if (ctx->client == NULL) return VALKEYMODULE_ERR;
+    if (!(flags & VALKEYMODULE_POST_NOTIFICATION_JOB_NO_WRITES) &&
+        (server.loading || (server.primary_host && server.repl_replica_ro))) {
+        return VALKEYMODULE_ERR;
+    }
+    ValkeyModulePostExecUnitJob *job = zmalloc(sizeof(*job));
+    job->module = ctx->module;
+    job->callback = callback;
+    job->pd = privdata;
+    job->free_pd = free_privdata;
+    job->dbid = ctx->client->db->id;
+    job->flags = flags;
+
+    listAddNodeTail(modulePostExecUnitJobs, job);
+    return VALKEYMODULE_OK;
 }
 
 /* When running inside a key space notification callback, it is dangerous and highly discouraged to perform any write
@@ -9740,24 +9791,15 @@ void firePostExecutionUnitJobs(void) {
  *
  * 'free_pd' can be NULL and in such case will not be used.
  *
- * Return VALKEYMODULE_OK on success and VALKEYMODULE_ERR if was called while loading data from disk (AOF or RDB) or
- * if the instance is a readonly replica. */
+ * Return VALKEYMODULE_OK on success and VALKEYMODULE_ERR if the context has no client (an rdb_load, rdb_save,
+ * aux_load or aux_save callback), if called while loading data from disk (AOF or RDB), or if the instance is a
+ * readonly replica. See `VM_AddPostNotificationJobWithFlags` for a job that does not write and is also allowed
+ * while loading and on a readonly replica. */
 int VM_AddPostNotificationJob(ValkeyModuleCtx *ctx,
                               ValkeyModulePostNotificationJobFunc callback,
                               void *privdata,
                               void (*free_privdata)(void *)) {
-    if (server.loading || (server.primary_host && server.repl_replica_ro)) {
-        return VALKEYMODULE_ERR;
-    }
-    ValkeyModulePostExecUnitJob *job = zmalloc(sizeof(*job));
-    job->module = ctx->module;
-    job->callback = callback;
-    job->pd = privdata;
-    job->free_pd = free_privdata;
-    job->dbid = ctx->client->db->id;
-
-    listAddNodeTail(modulePostExecUnitJobs, job);
-    return VALKEYMODULE_OK;
+    return VM_AddPostNotificationJobWithFlags(ctx, callback, privdata, free_privdata, 0);
 }
 
 /* Get the configured bitmap of notify-keyspace-events (Could be used
@@ -15980,6 +16022,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(GetNotifyKeyspaceEvents);
     REGISTER_API(SubscribeToKeyspaceEvents);
     REGISTER_API(AddPostNotificationJob);
+    REGISTER_API(AddPostNotificationJobWithFlags);
     REGISTER_API(RegisterClusterMessageReceiver);
     REGISTER_API(SendClusterMessage);
     REGISTER_API(GetClusterNodeInfo);

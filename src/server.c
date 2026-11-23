@@ -2480,6 +2480,10 @@ void initServerConfig(void) {
     server.aof_repl_offsets_suspended = false;
     server.aof_repl_diverged_during_rewrite = false;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
+    server.aof_fd_gen = 0;
+    atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
+    server.aof_rewrite_base_fd_gen = 0;
     server.bio_aof_offload_enabled = 0;
     server.aof_offload_soft_timeout = 2000;
     server.aof_offload_hard_timeout = 15000;
@@ -6886,7 +6890,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         } else if (server.stat_current_save_keys_total) {
             save_perc = ((double)server.stat_current_save_keys_processed / server.stat_current_save_keys_total) * 100;
         }
-        int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
+        int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
 
         /* Determine current bgsave type */
         const char *current_bgsave_type;

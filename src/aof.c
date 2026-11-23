@@ -904,6 +904,7 @@ void aofOpenIfNeededOnServerStart(void) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", aof_name, strerror(errno));
         exit(1);
     }
+    server.aof_fd_gen++;
 
     /* Persist our changes. */
     int ret = persistAofManifest(server.aof_manifest);
@@ -994,6 +995,8 @@ int openNewIncrAofForAppend(void) {
         server.aof_last_fsync = server.mstime;
     }
     server.aof_fd = newfd;
+    server.aof_fd_gen++;
+    server.aof_rewrite_base_fd_gen = server.aof_fd_gen;
 
     /* The new file uses the integrity setting at the time it's opened. As in the
      * loader, its chain restarts after a file without integrity. */
@@ -1179,11 +1182,15 @@ int startAppendOnly(void) {
         }
     }
     server.aof_last_fsync = server.mstime;
-    /* If AOF fsync error in bio job, we just ignore it and log the event. */
-    int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
+    /* Drain prior AOF BIO jobs unconditionally before checking/clearing any fsync error. */
+    bioDrainWorker(BIO_AOF_FSYNC);
+    bioDrainWorker(BIO_CLOSE_AOF);
+    int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
     if (aof_bio_fsync_status == C_ERR) {
         serverLog(LL_WARNING, "AOF reopen, just ignore the AOF fsync error in bio job");
-        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_release);
     }
 
     /* If AOF was in error state, we just ignore it and log the event. */
@@ -1279,14 +1286,17 @@ int restartAOFWithSyncRdb(void) {
     /* Drain pending fsync jobs from the previous AOF before publishing the new
      * fsynced offset to avoid races on fsynced_reploff_pending. */
     bioDrainWorker(BIO_AOF_FSYNC);
+    bioDrainWorker(BIO_CLOSE_AOF);
     atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
     server.fsynced_reploff =
         atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
 
-    int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
+    int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
     if (aof_bio_fsync_status == C_ERR) {
         serverLog(LL_WARNING, "AOF reopen, just ignore the AOF fsync error in bio job");
-        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_release);
     }
 
     if (server.aof_last_write_status == C_ERR) {
@@ -1304,6 +1314,7 @@ int restartAOFWithSyncRdb(void) {
     server.aof_current_size = server.aof_rewrite_base_size;
 
     server.aof_fd = newfd;
+    server.aof_fd_gen++;
     /* The new INCR file starts a new chain after the new base. */
     server.aof_running_checksum = 0;
     server.aof_integrity_active = server.aof_integrity_check;
@@ -1480,10 +1491,20 @@ void flushAppendOnlyFile(int force) {
              * This is needed to avoid a WAITAOF hang in case a module used RM_Call with the NO_AOF flag,
              * in which case primary_repl_offset will increase but fsynced_reploff_pending won't be updated
              * (because there's no reason, from the AOF POV, to call fsync) and then WAITAOF may wait on
-             * the higher offset (which contains data that was only propagated to replicas, and not to AOF) */
-            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO)
+             * the higher offset (which contains data that was only propagated to replicas, and not to AOF).
+             *
+             * Only advance when all incremental AOF bytes have been requested for sync, no background
+             * AOF fsync (including rotation close-and-fsync) is pending, and the last write and
+             * background fsync both succeeded. */
+            if (server.aof_fsync != AOF_FSYNC_NO &&
+                server.aof_last_incr_fsync_offset == server.aof_last_incr_size &&
+                server.aof_last_write_status == C_OK &&
+                !aofFsyncInProgress() &&
+                bioPendingJobsOfType(BIO_CLOSE_AOF) == 0 &&
+                atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire) == C_OK) {
                 atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
                                       memory_order_relaxed);
+            }
             return;
         }
     }
@@ -1712,7 +1733,10 @@ try_fsync:
 
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
-        atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
+        if (bioPendingJobsOfType(BIO_CLOSE_AOF) == 0 &&
+            atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire) == C_OK) {
+            atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
+        }
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
             aof_background_fsync(server.aof_fd);
@@ -3482,6 +3506,7 @@ int rewriteAppendOnlyFileBackground(void) {
          * sync scenario where we don't wanna risk the ACKed replication offset
          * jumping backwards or forward when switching to a different primary. */
         bioDrainWorker(BIO_AOF_FSYNC);
+        bioDrainWorker(BIO_CLOSE_AOF);
 
         /* Set the initial repl_offset, which will be applied to fsynced_reploff
          * when AOFRW finishes (after possibly being updated by a bio thread) */
@@ -3754,6 +3779,23 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
+
+        /* Drain AOF BIO jobs unconditionally so an in-flight old-generation
+         * BIO_CLOSE_AOF failure cannot latch C_ERR after this rewrite commits,
+         * then clear any latched error covered by the replacement base. */
+        if (server.aof_state != AOF_OFF) {
+            bioDrainWorker(BIO_AOF_FSYNC);
+            bioDrainWorker(BIO_CLOSE_AOF);
+            if (atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire) == C_ERR &&
+                atomic_load_explicit(&server.aof_bio_fsync_error_gen, memory_order_relaxed) <
+                    server.aof_rewrite_base_fd_gen) {
+                server.aof_last_incr_fsync_offset = 0;
+                atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
+                atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
+                atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_release);
+                serverLog(LL_NOTICE, "Background AOF rewrite succeeded; cleared previous AOF fsync error state");
+            }
+        }
 
         serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
         /* Change state from WAIT_REWRITE to ON if needed */

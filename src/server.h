@@ -2240,6 +2240,8 @@ struct valkeyServer {
     _Atomic(uint64_t) aof_bio_fsync_error_gen;
     /* aof_fd_gen after rotation; rewrite base covers gens < this. */
     uint64_t aof_rewrite_base_fd_gen;
+    /* Highest committed rewrite base generation; errors with gen < this are covered. */
+    uint64_t aof_committed_base_fd_gen;
     _Atomic(int) aof_bio_flush_state;          /* AOF always-fsync BIO-thread flush state. */
     _Atomic(int) aof_bio_flush_errno;          /* Errno of AOF always-fsync BIO-thread flush. */
     _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */
@@ -3619,6 +3621,7 @@ int bg_unlink(const char *filename);
 
 /* AOF persistence */
 int aofFsync(int fd);
+void aofClearCoveredFsyncError(void);
 void flushAppendOnlyFile(int force);
 void feedAppendOnlyFile(int dictid, robj **argv, int argc);
 sds catAppendOnlyGenericCommand(sds dst, int argc, robj **argv);

@@ -272,7 +272,7 @@ static void freeServerConfig(serverConfig *cfg);
 static int fetchClusterSlotsConfiguration(client c);
 static void updateClusterSlotsConfiguration(void);
 static long long showThroughput(struct aeEventLoop *eventLoop, long long id, void *clientData);
-int runFuzzerClients(const char *host, int port, int max_commands, int parallel_clients, int cluster_mode, long long num_keys, cliSSLconfig *ssl_config, const char *log_level, int fuzz_flags);
+int runFuzzerClients(const char *host, int port, int max_commands, int duration, int parallel_clients, int cluster_mode, long long num_keys, cliSSLconfig *ssl_config, const char *log_level, int fuzz_flags);
 static int parseCommandTemplate(int argc, char **argv);
 
 /* Dict callbacks */
@@ -2707,6 +2707,7 @@ int main(int argc, char **argv) {
             config.conn_info.hostip,
             config.conn_info.hostport,
             config.requests,
+            config.duration,
             config.numclients,
             config.cluster_mode,
             config.keyspacelen,

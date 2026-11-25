@@ -1701,7 +1701,6 @@ tags {"external:skip"} {
             }
         }
     }
-
     test "AOF manifest is not renamed if pre-rename directory fsync fails" {
         if {$::tcl_platform(os) eq "AIX"} {
             skip "fsyncFileDir is a no-op on AIX"

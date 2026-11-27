@@ -435,6 +435,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
  * -------------------------------------------------------------------------- */
 
 static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx, const char *error));
+static void clusterRaftProposeNodeFail(clusterNode *node);
 static void clusterRaftDeferPendingProposals(void);
 static void clusterRaftCompletePendingProposal(int type, sds data, RaftProposalResult result, uint64_t index);
 static void clusterRaftCompleteUnchangedProposals(void);
@@ -744,6 +745,14 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
 
     serverLog(LL_DEBUG, "Received HELLO from %.40s.", sender_name);
 
+    /* We connected to ourselves, at an address another node had, e.g. one
+     * that we replaced. Don't treat our own link as a peer's. */
+    if (memcmp(sender_name, myself->name, CLUSTER_NAMELEN) == 0) {
+        serverLog(LL_VERBOSE, "Received HELLO from myself, dropping the link.");
+        freeClusterLink(link);
+        return 0;
+    }
+
     clusterNode *sender = clusterLookupNode(sender_name, CLUSTER_NAMELEN);
     if (!sender) {
         sender = createClusterNode(sender_name, CLUSTER_NODE_JOINING | CLUSTER_NODE_PRIMARY);
@@ -802,6 +811,23 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
             clusterDelNode(handshake);
         }
         serverLog(LL_NOTICE, "Handshake with node %.40s completed.", sender_name);
+    } else if (link->node && memcmp(link->node->name, sender_name, CLUSTER_NAMELEN) != 0) {
+        /* Another node answers at this node's address, e.g. a replacement
+         * that reuses its IP without its nodes.conf. Its messages must not
+         * count as the old node's, such as its ACKs and votes. We reconnect
+         * and get here again, like for any unreachable node, so log it at
+         * verbose level. The leader fails the old node right away. */
+        clusterNode *node = link->node;
+        serverLog(LL_VERBOSE, "Node %.40s answered on the link to %.40s, dropping the link.", sender_name,
+                  node->name);
+        if (RAFT_STATE()->role == RAFT_ROLE_LEADER && !(node->flags & CLUSTER_NODE_JOINING) && !nodeFailed(node) &&
+            !RAFT_NODE(node)->pending_fail_change) {
+            serverLog(LL_NOTICE, "Node %.40s answers at the address of %.40s, proposing NODE_FAIL.", sender_name,
+                      node->name);
+            clusterRaftProposeNodeFail(node);
+        }
+        freeClusterLink(link);
+        return 0;
     }
 
     clusterRaftState *rs = RAFT_STATE();
@@ -3105,6 +3131,48 @@ static void clusterRaftInitLast(void) {
     }
 }
 
+/* Leader: propose NODE_FAIL for a node. If it's a primary with replicas,
+ * first send REPL_OFFSETS to each replica with all sibling offsets so they
+ * can rank themselves for automatic failover. */
+static void clusterRaftProposeNodeFail(clusterNode *node) {
+    if (!nodeIsReplica(node) && clusterNodeNumReplicas(node) > 0) {
+        int num_replicas = clusterNodeNumReplicas(node);
+        sds hint = wireNewMsg("REPL_OFFSETS");
+        for (int r = 0; r < num_replicas; r++) {
+            clusterNode *replica = clusterNodeGetReplica(node, r);
+            long long roff = (replica == myself) ? clusterRaftMyReplicationOffset() : replica->repl_offset;
+            hint = sdscatlen(hint, " ", 1);
+            hint = sdscatlen(hint, replica->name, CLUSTER_NAMELEN);
+            hint = sdscatfmt(hint, " %I", roff);
+        }
+        hint = wireFinishMsg(hint);
+
+        /* Build a send block and send to remote replicas. */
+        size_t hint_len = sdslen(hint);
+        clusterMsgSendBlock *block = clusterAllocMsgSendBlock(hint_len);
+        memcpy(block->data, hint, hint_len);
+        sdsfree(hint);
+        for (int r = 0; r < num_replicas; r++) {
+            clusterNode *replica = clusterNodeGetReplica(node, r);
+            if (replica == myself) continue;
+            clusterLink *link = replica->link;
+            if (link) {
+                clusterLinkSendBlock(link, block);
+            } else {
+                serverLog(LL_WARNING, "No outbound link to replica %.40s for REPL_OFFSETS.",
+                          replica->name);
+            }
+        }
+        clusterMsgSendBlockDecrRefCount(block);
+    }
+
+    sds entry = sdsnew("NODE_FAIL ");
+    entry = sdscatlen(entry, node->name, CLUSTER_NAMELEN);
+    clusterRaftPropose(entry, NULL, NULL);
+    sdsfree(entry);
+    RAFT_NODE(node)->pending_fail_change = 1;
+}
+
 /* Leader: detect node failures and propose NODE_FAIL. */
 static void clusterRaftDetectFailures(mstime_t now) {
     mstime_t node_timeout = server.cluster_node_timeout;
@@ -3136,45 +3204,7 @@ static void clusterRaftDetectFailures(mstime_t now) {
             now - rd->last_ack_time > node_timeout) {
             serverLog(LL_NOTICE, "Node %.40s not responding, proposing NODE_FAIL.", node->name);
 
-            /* If the failed node is a primary with replicas, send
-             * REPL_OFFSETS to each replica with all sibling offsets
-             * so they can rank themselves for automatic failover. */
-            if (!nodeIsReplica(node) && clusterNodeNumReplicas(node) > 0) {
-                int num_replicas = clusterNodeNumReplicas(node);
-                sds hint = wireNewMsg("REPL_OFFSETS");
-                for (int r = 0; r < num_replicas; r++) {
-                    clusterNode *replica = clusterNodeGetReplica(node, r);
-                    long long roff = (replica == myself) ? clusterRaftMyReplicationOffset() : replica->repl_offset;
-                    hint = sdscatlen(hint, " ", 1);
-                    hint = sdscatlen(hint, replica->name, CLUSTER_NAMELEN);
-                    hint = sdscatfmt(hint, " %I", roff);
-                }
-                hint = wireFinishMsg(hint);
-
-                /* Build a send block and send to remote replicas. */
-                size_t hint_len = sdslen(hint);
-                clusterMsgSendBlock *block = clusterAllocMsgSendBlock(hint_len);
-                memcpy(block->data, hint, hint_len);
-                sdsfree(hint);
-                for (int r = 0; r < num_replicas; r++) {
-                    clusterNode *replica = clusterNodeGetReplica(node, r);
-                    if (replica == myself) continue;
-                    clusterLink *link = replica->link;
-                    if (link) {
-                        clusterLinkSendBlock(link, block);
-                    } else {
-                        serverLog(LL_WARNING, "No outbound link to replica %.40s for REPL_OFFSETS.",
-                                  replica->name);
-                    }
-                }
-                clusterMsgSendBlockDecrRefCount(block);
-            }
-
-            sds entry = sdsnew("NODE_FAIL ");
-            entry = sdscatlen(entry, node->name, CLUSTER_NAMELEN);
-            clusterRaftPropose(entry, NULL, NULL);
-            sdsfree(entry);
-            rd->pending_fail_change = 1;
+            clusterRaftProposeNodeFail(node);
         }
     }
     dictReleaseIterator(di);

@@ -25,13 +25,6 @@
 static_assert(FBTREE_ITEM_BUF_SIZE >= FBTREE_ITEM_MAX_RECORD && FBTREE_ITEM_BUF_SIZE >= FBTREE_ITEM_ESC_RECORD,
               "pop buffer must hold the largest record");
 
-/* Item handle inside this file. */
-typedef const char *rec_t;
-/* A key to compare against: bytes and length. */
-typedef struct {
-    const char *p;
-    size_t len;
-} fbKey;
 /* A key about to be inserted. esc != NULL iff the key is long (escaped): then
  * k.p == esc and the record takes ownership of esc. */
 typedef struct {
@@ -41,31 +34,9 @@ typedef struct {
     char rec[FBTREE_ITEM_MAX_RECORD]; /* the record to store */
 } newKey;
 
-#define ITEM(r) ((fbtreeItem)(const void *)(r))
-#define REC(i) ((rec_t)(const void *)(i))
-
-/* Key of a record. */
-static inline fbKey recKey(rec_t r) {
-    fbKey k;
-    k.p = fbtreeItemKey(r, &k.len);
-    return k;
-}
 static inline fbKey sdsKey(const_sds s) {
     fbKey k = {s, sdslen(s)};
     return k;
-}
-static inline int keyCmp(fbKey a, fbKey b) {
-    size_t m = a.len < b.len ? a.len : b.len;
-    int c = m ? memcmp(a.p, b.p, m) : 0;
-    if (c) return c;
-    return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
-}
-/* Compare a record with a key. */
-static inline int recCmpKey(rec_t a, fbKey b) {
-    return keyCmp(recKey(a), b);
-}
-static inline int recCmpRec(rec_t a, rec_t b) {
-    return keyCmp(recKey(a), recKey(b));
 }
 
 typedef enum {
@@ -120,148 +91,11 @@ static inline iter *iteratorFromOpaque(fbtreeIterator *iterator) {
 }
 
 
-/* ---- Inner node capacity classes and accessors ----
- * IC(cap, stride, bytes): block layout for a class with `cap` child slots and
- * feature rows of `stride` bytes, in an allocation of `bytes`. The inline prefix
- * buffer gets the space the arrays leave over, rounded down to 16 so the feature rows (16 B SIMD loads) start 16-byte aligned and the arrays
- * stay aligned. */
-#define IC_EMBED(cap_, stride_, bytes_) \
-    ((((bytes_) - INNER_HDR - FEATURE_SIZE * (stride_) - (cap_) * (2 * sizeof(void *) + sizeof(size_t)) - (cap_)) / 16) * 16)
-#define IC_FEAT(cap_, stride_, bytes_) (INNER_HDR + IC_EMBED(cap_, stride_, bytes_))
-#define IC_ANCH(cap_, stride_, bytes_) (IC_FEAT(cap_, stride_, bytes_) + FEATURE_SIZE * (stride_))
-#define IC_CHILD(cap_, stride_, bytes_) (IC_ANCH(cap_, stride_, bytes_) + (cap_) * sizeof(void *))
-#define IC_SIZES(cap_, stride_, bytes_) (IC_CHILD(cap_, stride_, bytes_) + (cap_) * sizeof(void *))
-#define IC_CNI(cap_, stride_, bytes_) (IC_SIZES(cap_, stride_, bytes_) + (cap_) * sizeof(size_t))
-#define IC(cap_, stride_, bytes_)                                                               \
-    {.cap = (cap_), .stride = (stride_), .embed = IC_EMBED(cap_, stride_, bytes_),              \
-     .off_feat = IC_FEAT(cap_, stride_, bytes_), .off_anch = IC_ANCH(cap_, stride_, bytes_),    \
-     .off_child = IC_CHILD(cap_, stride_, bytes_), .off_sizes = IC_SIZES(cap_, stride_, bytes_), \
-     .off_cni = IC_CNI(cap_, stride_, bytes_), .bytes = (bytes_)}
-
-static const innerClass inner_classes[INNER_NUM_CLASSES] = {
-    IC(8, 16, INNER_CLASS_0_BYTES),
-    IC(16, 16, INNER_CLASS_1_BYTES),
-    IC(32, 32, INNER_CLASS_2_BYTES),
-    IC(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES),
-};
-#define INNER_TOP_CLASS (INNER_NUM_CLASSES - 1)
-
-static_assert(IC_EMBED(8, 16, INNER_CLASS_0_BYTES) >= sizeof(char *), "class 0 prefix buffer must hold a pointer");
-static_assert(IC_EMBED(16, 16, INNER_CLASS_1_BYTES) >= sizeof(char *), "class 1 prefix buffer must hold a pointer");
-static_assert(IC_EMBED(32, 32, INNER_CLASS_2_BYTES) >= sizeof(char *), "class 2 prefix buffer must hold a pointer");
-static_assert(IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) >= sizeof(char *), "top class prefix buffer must hold a pointer");
-static_assert(IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) <= EMBED_PREFIX_LEN,
-              "EMBED_PREFIX_LEN is the top class inline prefix size");
-static_assert(IC_CNI(8, 16, INNER_CLASS_0_BYTES) + 8 <= INNER_CLASS_0_BYTES, "class 0 overflows");
-static_assert(IC_CNI(16, 16, INNER_CLASS_1_BYTES) + 16 <= INNER_CLASS_1_BYTES, "class 1 overflows");
-static_assert(IC_CNI(32, 32, INNER_CLASS_2_BYTES) + 32 <= INNER_CLASS_2_BYTES, "class 2 overflows");
-static_assert(IC_CNI(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) + NODE_SIZE <= INNER_CLASS_3_BYTES, "top class overflows");
-static_assert(IC_FEAT(8, 16, INNER_CLASS_0_BYTES) % 16 == 0 && IC_FEAT(16, 16, INNER_CLASS_1_BYTES) % 16 == 0 &&
-                  IC_FEAT(32, 32, INNER_CLASS_2_BYTES) % 16 == 0 &&
-                  IC_FEAT(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) % 16 == 0,
-              "feature rows must start 16-byte aligned in every class");
-static_assert(NODE_SIZE <= 64 && 8 <= 16 && 16 <= 16 && 32 <= 32, "feature row stride must cover capacity");
-
-static inline const innerClass *innerClassOf(const innerNode *inner) {
-    return &inner_classes[inner->header.cls];
-}
-static inline char *innerBytes(const innerNode *inner, size_t off) {
-    return (char *)inner + off;
-}
-
-/* Hot path: most inner nodes of a large tree are in the top class. Testing the
- * class with a branch and using compile-time offsets for it (instead of loading
- * the offsets from inner_classes[cls]) lets the CPU speculate past the class
- * byte: the loads of the feature row, anchors, children and sizes can start at
- * once, while a table lookup would make them wait for the class byte and then
- * the table, one more serial step per tree level. The other classes (small
- * roots) take the table. */
-#define INNER_IS_TOP(inner) __builtin_expect((inner)->header.cls == INNER_TOP_CLASS, 1)
-#define TOP_OFF_FEAT IC_FEAT(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
-#define TOP_OFF_ANCH IC_ANCH(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
-#define TOP_OFF_CHILD IC_CHILD(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
-#define TOP_OFF_SIZES IC_SIZES(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
-#define TOP_OFF_CNI IC_CNI(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
-#define TOP_EMBED IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
-
-static inline rec_t *innerAnchors(const innerNode *inner) {
-    if (INNER_IS_TOP(inner)) return (rec_t *)(void *)innerBytes(inner, TOP_OFF_ANCH);
-    return (rec_t *)(void *)innerBytes(inner, innerClassOf(inner)->off_anch);
-}
-static inline node **innerChildren(const innerNode *inner) {
-    if (INNER_IS_TOP(inner)) return (node **)(void *)innerBytes(inner, TOP_OFF_CHILD);
-    return (node **)(void *)innerBytes(inner, innerClassOf(inner)->off_child);
-}
-static inline size_t *innerSizes(const innerNode *inner) {
-    if (INNER_IS_TOP(inner)) return (size_t *)(void *)innerBytes(inner, TOP_OFF_SIZES);
-    return (size_t *)(void *)innerBytes(inner, innerClassOf(inner)->off_sizes);
-}
-static inline uint8_t *innerCni(const innerNode *inner) {
-    if (INNER_IS_TOP(inner)) return (uint8_t *)innerBytes(inner, TOP_OFF_CNI);
-    return (uint8_t *)innerBytes(inner, innerClassOf(inner)->off_cni);
-}
-/* Feature row j: `stride` bytes, one byte per child slot. */
-static inline char *innerFeatRow(const innerNode *inner, int j) {
-    if (INNER_IS_TOP(inner)) return innerBytes(inner, TOP_OFF_FEAT) + (size_t)j * FEATURE_ROW_SIZE;
-    const innerClass *c = innerClassOf(inner);
-    return innerBytes(inner, c->off_feat) + (size_t)j * c->stride;
-}
-/* Bytes of the inline prefix buffer. */
-static inline size_t innerEmbed(const innerNode *inner) {
-    if (INNER_IS_TOP(inner)) return TOP_EMBED;
-    return innerClassOf(inner)->embed;
-}
-static inline char *innerPrefixBuf(const innerNode *inner) {
-    return innerBytes(inner, INNER_HDR);
-}
-static inline int innerCap(const innerNode *inner) {
-    return innerClassOf(inner)->cap;
-}
-
-/* Get low_key (minimum) from leaf node - leaves are always kept sorted */
-static rec_t leafNodeLowKey(leafNode *leaf) {
-    return (leaf->header.num_items == 0) ? NULL : leafItemAt(leaf, 0);
-}
-
-/* Get high_key pointer from leaf node */
-static rec_t leafNodeHighKey(leafNode *leaf) {
-    return (leaf->header.num_items == 0) ? NULL : leafItemAt(leaf, leaf->header.num_items - 1);
-}
-
-/* Get high_key (maximum anchor) from any node type */
-static rec_t nodeHighKey(node *n) {
-    if (n->is_leaf) {
-        return leafNodeHighKey((leafNode *)n);
-    }
-    innerNode *inner = (innerNode *)n;
-    return (inner->header.num_items == 0) ? NULL : innerAnchors(inner)[inner->header.num_items - 1];
-}
-
-/* Get feature byte j from key k, biased for SIMD signed comparison.
- * Returns 0 ^ FEATURE_BIAS if the key is shorter than prefix_len + j. */
-static char getFeatureByte(fbKey k, size_t prefix_len, int j) {
-    size_t idx = prefix_len + j;
-    unsigned char raw = (idx < k.len) ? (unsigned char)k.p[idx] : 0;
-    return (char)(raw ^ FEATURE_BIAS);
-}
-
 node **fbtreeInnerChildren(innerNode *inner) {
     return innerChildren(inner);
 }
 size_t *fbtreeInnerSizes(innerNode *inner) {
     return innerSizes(inner);
-}
-
-static inline bool innerNodeHasLongPrefix(innerNode *inner) {
-    return inner->prefix_len > innerEmbed(inner);
-}
-
-static inline const char *innerNodeGetPrefix(innerNode *inner) {
-    if (innerNodeHasLongPrefix(inner)) {
-        char **ptr = (char **)(void *)&innerPrefixBuf(inner)[LONG_PREFIX_PTR_OFFSET];
-        return *ptr;
-    }
-    return innerPrefixBuf(inner);
 }
 
 static void innerNodeFreePrefix(innerNode *inner) {
@@ -297,21 +131,13 @@ static innerNode *innerNodeCreate(int cls) {
  * fbtreeSetCompactionAllowed). */
 static bool compaction_allowed = true;
 
-/* Record moves by reason (INFO stats fbtree_moves_*), process wide. */
 long long fbtree_moves[FBTREE_MOVE_REASONS];
-static int move_reason = FBTREE_MOVE_OTHER;
-#define WITH_REASON(r, ...)           \
-    do {                              \
-        int saved_reason_ = move_reason; \
-        move_reason = (r);            \
-        __VA_ARGS__;                  \
-        move_reason = saved_reason_;  \
-    } while (0)
+int fbtree_move_reason = FBTREE_MOVE_OTHER;
 
 /* Report the moves of all records of a rebuilt leaf (old block still
  * allocated), one per-record hook call each. */
-static void notifyMovedBatch(fbtreeIndex *fbt, rec_t *olds, rec_t *news, int n) {
-    fbtree_moves[move_reason] += n;
+void fbtNotifyMovedBatch(fbtreeIndex *fbt, rec_t *olds, rec_t *news, int n) {
+    fbtree_moves[fbtree_move_reason] += n;
     if (fbt->tracked) {
         for (int i = 0; i < n; i++) {
             if (olds[i] == fbt->tracked) {
@@ -325,15 +151,6 @@ static void notifyMovedBatch(fbtreeIndex *fbt, rec_t *olds, rec_t *news, int n) 
     }
 }
 
-#define LEAF_MAX_CLASS (LEAF_NUM_CLASSES - 1)
-
-/* Smallest leaf class of at least `bytes`, or -1 if none. */
-static int leafClassFor(size_t bytes) {
-    for (int c = 0; c < LEAF_NUM_CLASSES; c++) {
-        if (leaf_class_bytes[c] >= bytes) return c;
-    }
-    return -1;
-}
 
 /* Leaves are plain blocks of a natural size class (zmalloc of exactly the
  * class size), no alignment needed: the tree never derives a leaf from a
@@ -354,15 +171,6 @@ static leafNode *leafNodeCreate(fbtreeIndex *fbt, int cls) {
     return leaf;
 }
 
-static inline size_t leafUsed(const leafNode *l) {
-    return 2u * l->header.num_items + l->live;
-}
-static inline size_t leafFreeTotal(const leafNode *l) {
-    return leafCap(l) - LEAF_HDR - leafUsed(l);
-}
-static inline size_t leafFreeContig(const leafNode *l) {
-    return (size_t)l->top - (LEAF_HDR + 2u * l->header.num_items);
-}
 static inline size_t newKeyRecSize(const newKey *nk) {
     return nk->recsz;
 }
@@ -372,15 +180,6 @@ static inline size_t slotCost(size_t rec) {
 }
 static inline bool leafCanFit(const leafNode *l, size_t rec) {
     return l->header.num_items < LEAF_MAX_ITEMS && leafFreeTotal(l) >= slotCost(rec);
-}
-
-static inline uint16_t get16(const char *p) {
-    uint16_t v;
-    memcpy(&v, p, 2);
-    return v;
-}
-static inline void put16(char *p, uint16_t v) {
-    memcpy(p, &v, 2);
 }
 
 /* A freed record at heap offset `start` (header included) of `sz` bytes. */
@@ -461,7 +260,7 @@ static bool leafCompactHeap(fbtreeIndex *fbt, leafNode *leaf) {
     leaf->top = (uint16_t)dst;
     leaf->holes = 0;
     /* One batch in move order: a later old address is never an earlier new one. */
-    if (nm) WITH_REASON(FBTREE_MOVE_HEAP, notifyMovedBatch(fbt, olds, news, nm));
+    if (nm) WITH_REASON(FBTREE_MOVE_HEAP, fbtNotifyMovedBatch(fbt, olds, news, nm));
     return moved;
 }
 
@@ -570,7 +369,7 @@ static void freeNode(fbtreeIndex *fbt, node *n) {
  * readable, relink the chain neighbours and the leaf caches, and free the old
  * block. The caller repoints the parent slot (or fbt->root) to the returned
  * leaf and re-publishes its high key (all handles changed). */
-static leafNode *leafRebuild(fbtreeIndex *fbt, leafNode *leaf, int cls) {
+leafNode *fbtLeafRebuild(fbtreeIndex *fbt, leafNode *leaf, int cls) {
     int n = leaf->header.num_items;
     leafNode *nl = leafNodeCreate(fbt, cls);
     assert(LEAF_HDR + leafUsed(leaf) <= leafCap(nl));
@@ -609,7 +408,7 @@ static leafNode *leafRebuild(fbtreeIndex *fbt, leafNode *leaf, int cls) {
     nl->top = (uint16_t)dst;
     nl->live = (uint16_t)(leafCap(nl) - dst);
     assert(nl->live == leaf->live);
-    notifyMovedBatch(fbt, olds, news, n);
+    fbtNotifyMovedBatch(fbt, olds, news, n);
     freeNode(fbt, (node *)leaf);
     return nl;
 }
@@ -718,18 +517,6 @@ static bool updateCommonPrefix(innerNode *inner) {
     return false;
 }
 
-static size_t getSubtreeSize(node *n) {
-    if (n->is_leaf) {
-        return n->num_items;
-    } else {
-        innerNode *inner = (innerNode *)n;
-        size_t total = 0;
-        for (int i = 0; i < inner->header.num_items; i++) {
-            total += innerSizes(inner)[i];
-        }
-        return total;
-    }
-}
 
 /* Insert a child into an inner node in sorted order. Returns true if parent's anchor/feature needs to be updated */
 static bool innerNodeInsert(innerNode *parent, const node *child, rec_t child_anchor, size_t insert_index) {
@@ -984,14 +771,14 @@ static insertResult leafNodeSplit(fbtreeIndex *fbt, leafNode *left_leaf, const n
             news[i - m] = d + hdr;
         }
         assert(!moved);
-        WITH_REASON(FBTREE_MOVE_SPLIT, notifyMovedBatch(fbt, olds, news, n - m));
+        WITH_REASON(FBTREE_MOVE_SPLIT, fbtNotifyMovedBatch(fbt, olds, news, n - m));
     }
     leafDropRange(left_leaf, m, n, false);
     linkLeafRight(left_leaf, right_leaf);
     leafNode *new_left = left_leaf;
     int lcls = leafClassFor(LEAF_HDR + leafUsed(left_leaf) + (to_left ? rec : 0));
     assert(lcls >= 0);
-    if (lcls < left_leaf->header.cls) WITH_REASON(FBTREE_MOVE_SPLIT, new_left = leafRebuild(fbt, left_leaf, lcls));
+    if (lcls < left_leaf->header.cls) WITH_REASON(FBTREE_MOVE_SPLIT, new_left = fbtLeafRebuild(fbt, left_leaf, lcls));
 
     insertResult leaf_result = to_left ? leafNodeInsert(fbt, new_left, nk) : leafNodeInsert(fbt, right_leaf, nk);
 
@@ -1114,7 +901,7 @@ static insertResult subtreeInsert(fbtreeIndex *fbt, node *n, const newKey *nk, T
             if (cls < 0) return leafNodeSplit(fbt, leaf, nk, hint);
             /* Grow: rebuild into the next fitting class (all handles move). */
             leafNode *nl;
-            WITH_REASON(FBTREE_MOVE_GROW, nl = leafRebuild(fbt, leaf, cls));
+            WITH_REASON(FBTREE_MOVE_GROW, nl = fbtLeafRebuild(fbt, leaf, cls));
             insertResult r = leafNodeInsert(fbt, nl, nk);
             r.replaced = (node *)nl;
             r.updated_anchor = leafNodeHighKey(nl);
@@ -1278,7 +1065,7 @@ static deleteResult leafNodeDelete(fbtreeIndex *fbt, leafNode *leaf, rec_t item)
         int c = leafClassFor(LEAF_HDR + leafUsed(leaf));
         if (c >= 0 && leafShrinkFits(leaf, c)) {
             leafNode *nl;
-            WITH_REASON(FBTREE_MOVE_SHRINK, nl = leafRebuild(fbt, leaf, c));
+            WITH_REASON(FBTREE_MOVE_SHRINK, nl = fbtLeafRebuild(fbt, leaf, c));
             r.replaced = (node *)nl;
             r.updated_anchor = leafNodeHighKey(nl);
         }
@@ -1410,7 +1197,7 @@ static void compactBottomInnerLeaves(fbtreeIndex *fbt, innerNode *p, size_t need
             leafInsertOff(leaf, (int)(x - start), d + hdr);
             news[x - start] = d + hdr;
         }
-        notifyMovedBatch(fbt, &tmp[start], news, (int)(ends[j] - start));
+        fbtNotifyMovedBatch(fbt, &tmp[start], news, (int)(ends[j] - start));
         leaf->prev = prevl;
         if (prevl) prevl->next = leaf;
         prevl = leaf;
@@ -2976,583 +2763,6 @@ unsigned long fbtreeCountRangeByValue(fbtreeIndex *fbt,
     unsigned long start_rank = rankFromBoundaryPath(&bp, false, bp.start_idx);
     unsigned long end_rank = rankFromBoundaryPath(&bp, true, bp.end_idx + 1);
     return end_rank > start_rank ? end_rank - start_rank : 0;
-}
-
-/* ========== Debug Functions ========== */
-
-typedef struct {
-    bool valid;
-    size_t size;
-    size_t leaves; /* leaf nodes reachable from the root */
-    leafNode *leftmost_leaf;
-    leafNode *rightmost_leaf;
-} validateResult;
-
-static void printBinaryString(rec_t r) {
-    fbKey k = recKey(r);
-    for (size_t i = 0; i < k.len; i++) {
-        char c = k.p[i];
-        if (c >= 32 && c < 127) {
-            printf("%c", c);
-        } else {
-            printf("\033[2m%02x\033[0m", (unsigned char)c);
-        }
-    }
-}
-
-static void printIndent(int depth) {
-    for (int j = 0; j < depth; j++) printf("│  ");
-}
-
-/* First-failure error reporting for validation: validateFail() writes a
- * detailed message into ctx (if provided) for the first failed check only,
- * preserving the deepest/earliest failure as later checks fail in cascade. */
-typedef struct {
-    char *errmsg;
-    size_t errmsg_len;
-} validateErrCtx;
-
-static void validateFail(validateErrCtx *err, const char *fmt, ...) {
-    if (!err || !err->errmsg || err->errmsg[0] != '\0') return;
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(err->errmsg, err->errmsg_len, fmt, ap);
-    va_end(ap);
-}
-
-static validateResult validateNode(node *n, int depth, bool verbose, validateErrCtx *err);
-
-static validateResult validateLeaf(leafNode *leaf, int depth, bool verbose, validateErrCtx *err) {
-    size_t count = leaf->header.num_items;
-    bool valid = (count <= LEAF_MAX_ITEMS);
-    if (!valid) validateFail(err, "leaf at depth %d: num_items %zu exceeds LEAF_MAX_ITEMS %d", depth, count, LEAF_MAX_ITEMS);
-    if (leaf->header.cls >= LEAF_NUM_CLASSES) {
-        valid = false;
-        validateFail(err, "leaf at depth %d: class %u out of range", depth, (unsigned)leaf->header.cls);
-    }
-#if defined(USE_JEMALLOC)
-    if (valid && zmalloc_usable_size(leaf) != leafCap(leaf)) {
-        valid = false;
-        validateFail(err, "leaf at depth %d: block %zu B is not its class %zu B", depth, (size_t)zmalloc_usable_size(leaf), leafCap(leaf));
-    }
-#endif
-    /* Records: every handle decodes inside this leaf's heap, maps back to this
-     * leaf by alignment, records do not overlap, the live byte count matches,
-     * keys are in order. */
-    if (valid) {
-        size_t live = 0;
-        uint8_t seen[LEAF_MAX_BYTES / 8];
-        size_t cap = valid ? leafCap(leaf) : LEAF_MAX_BYTES;
-        memset(seen, 0, sizeof(seen));
-        if (leaf->top < LEAF_HDR + 2 * count || leaf->top > cap) {
-            valid = false;
-            validateFail(err, "leaf at depth %d: heap top %u overlaps the offset array (%zu items)", depth, (unsigned)leaf->top, count);
-        }
-        for (size_t i = 0; valid && i < count; i++) {
-            uint16_t off = leaf->offs[i];
-            if (off < (size_t)leaf->top + 1 || off >= cap) {
-                valid = false;
-                validateFail(err, "leaf at depth %d item %zu: offset %u outside heap [%u, %zu)", depth, i, (unsigned)off, (unsigned)leaf->top, cap);
-                break;
-            }
-            rec_t h = leafItemAt(leaf, (int)i);
-            size_t hdr = fbtreeItemHdr(h);
-            size_t sz = fbtreeItemRecordSize(h);
-            size_t start = off - hdr;
-            if (start < leaf->top || start + sz > cap) {
-                valid = false;
-                validateFail(err, "leaf at depth %d item %zu: record [%zu, %zu) outside heap", depth, i, start, start + sz);
-                break;
-            }
-            if (!leafHoldsItem(leaf, h)) {
-                valid = false;
-                validateFail(err, "leaf at depth %d item %zu: handle is outside its leaf block", depth, i);
-                break;
-            }
-            if (fbtreeItemIsEscape(h)) {
-                size_t kl;
-                fbtreeItemKey(h, &kl);
-                if (kl <= FBTREE_EMBED_MAX_KEY) {
-                    valid = false;
-                    validateFail(err, "leaf at depth %d item %zu: escaped key of %zu bytes fits inline", depth, i, kl);
-                    break;
-                }
-            }
-            for (size_t b = start; b < start + sz; b++) {
-                if (seen[b / 8] & (1u << (b % 8))) {
-                    valid = false;
-                    validateFail(err, "leaf at depth %d item %zu: record overlaps another record", depth, i);
-                    break;
-                }
-                seen[b / 8] |= (uint8_t)(1u << (b % 8));
-            }
-            live += sz;
-            if (valid && i > 0 && recCmpRec(leafItemAt(leaf, (int)i - 1), h) > 0) {
-                valid = false;
-                validateFail(err, "leaf at depth %d item %zu: keys out of order", depth, i);
-            }
-        }
-        if (valid && live != leaf->live) {
-            valid = false;
-            validateFail(err, "leaf at depth %d: live bytes %u != sum of records %zu", depth, (unsigned)leaf->live, live);
-        }
-        /* Holes: inside the heap, not overlapping records or each other, and
-         * live + holes <= cap - top (equal unless records under 4 B were freed). */
-        size_t hole_bytes = 0;
-        int guard = 0;
-        for (uint16_t cur = leaf->holes; valid && cur; guard++) {
-            if (guard > LEAF_MAX_BYTES / 4 || cur < leaf->top || (size_t)cur + 4 > cap) {
-                valid = false;
-                validateFail(err, "leaf at depth %d: bad hole list entry %u", depth, (unsigned)cur);
-                break;
-            }
-            uint16_t hs = get16((const char *)leaf + cur), hn = get16((const char *)leaf + cur + 2);
-            if (hs < 4 || (size_t)cur + hs > cap) {
-                valid = false;
-                validateFail(err, "leaf at depth %d: hole at %u has bad size %u", depth, (unsigned)cur, (unsigned)hs);
-                break;
-            }
-            for (size_t b = cur; b < (size_t)cur + hs; b++) {
-                if (seen[b / 8] & (1u << (b % 8))) {
-                    valid = false;
-                    validateFail(err, "leaf at depth %d: hole at %u overlaps a record or a hole", depth, (unsigned)cur);
-                    break;
-                }
-                seen[b / 8] |= (uint8_t)(1u << (b % 8));
-            }
-            hole_bytes += hs;
-            cur = hn;
-        }
-        if (valid && leaf->live + hole_bytes > cap - leaf->top) {
-            valid = false;
-            validateFail(err, "leaf at depth %d: live %u + holes %zu != heap %zu", depth, (unsigned)leaf->live, hole_bytes, cap - leaf->top);
-        }
-    }
-
-    if (verbose) {
-        printf(" Leaf (%zu items, %u live bytes)\n", count, (unsigned)leaf->live);
-        if (!valid) printf(" \033[31m[invalid leaf]\033[0m");
-        printf("\n");
-
-        for (uint32_t i = 0; valid && i < count; i++) {
-            if (i % 8 == 0) {
-                printIndent(depth);
-                printf("├─");
-            }
-            printBinaryString(leafItemAt(leaf, (int)i));
-            printf(" ");
-            if (i % 8 == 7) printf("\n");
-        }
-        if (count > 0 && count % 8 != 0) printf("\n");
-    }
-    return (validateResult){.valid = valid, .size = count, .leaves = 1, .leftmost_leaf = leaf, .rightmost_leaf = leaf};
-}
-
-static validateResult validateInner(innerNode *inner, int depth, bool verbose, validateErrCtx *err) {
-    bool valid = true;
-    size_t total_size = 0;
-    size_t total_leaves = 0;
-    leafNode *leftmost = NULL;
-    leafNode *rightmost = NULL;
-
-    if (inner->header.cls >= INNER_NUM_CLASSES || inner->header.num_items > innerCap(inner)) {
-        validateFail(err, "inner at depth %d: capacity class %u cannot hold %u children", depth,
-                     (unsigned)inner->header.cls, (unsigned)inner->header.num_items);
-        return (validateResult){.valid = false};
-    }
-
-    if (verbose) {
-        printf(" Inner (prefix=%zu, keys=%d, class=%u cap=%d)\n", inner->prefix_len, inner->header.num_items,
-               (unsigned)inner->header.cls, innerCap(inner));
-    }
-
-    for (int i = 0; i < inner->header.num_items; i++) {
-        rec_t anchor = innerAnchors(inner)[i];
-        node *child = innerChildren(inner)[i];
-
-        /* Validate anchor matches child's high key BY HANDLE: an anchor that
-         * still names a record's old address after a move fails here. */
-        rec_t expected = nodeHighKey(child);
-        bool anchor_ok = (expected == anchor);
-        if (!anchor_ok) anchor = expected; /* do not decode a stale handle below */
-
-        /* Validate anchor starts with prefix */
-        const char *prefix = innerNodeGetPrefix(inner);
-        fbKey ak = anchor ? recKey(anchor) : (fbKey){"", 0};
-        bool prefix_ok = ak.len >= inner->prefix_len &&
-                         memcmp(ak.p, prefix, inner->prefix_len) == 0;
-
-        /* Validate feature matches anchor */
-        bool feature_ok = true;
-        for (int j = 0; j < FEATURE_SIZE && feature_ok; j++)
-            feature_ok = (innerFeatRow(inner, j)[i] == getFeatureByte(ak, inner->prefix_len, j));
-
-        /* Recursively validate child and get its size */
-        if (verbose) {
-            printIndent(depth);
-            printf("\u251c\u2500[%02d] size=%zu anchor=", i, innerSizes(inner)[i]);
-            if (anchor) printBinaryString(anchor);
-        }
-
-        validateResult child_result = validateNode(child, depth + 1, verbose, err);
-
-        /* Validate the leaf chain link that crosses from the previous child's
-         * subtree into this one: the two boundary leaves must be each other's
-         * next/prev. Every pair of in-order adjacent leaves meets at exactly
-         * one inner node (their lowest common ancestor), so checking the link
-         * here pins the whole chain to the structural leaf order by identity.
-         * Key comparisons alone cannot: leaves holding equal keys may be
-         * permuted in the chain without any key going backwards. */
-        bool link_ok = true;
-        if (i > 0 && rightmost && child_result.leftmost_leaf) {
-            link_ok = (rightmost->next == child_result.leftmost_leaf &&
-                       child_result.leftmost_leaf->prev == rightmost);
-        }
-
-        /* Track leftmost/rightmost leaves and the structural leaf count */
-        if (i == 0) leftmost = child_result.leftmost_leaf;
-        rightmost = child_result.rightmost_leaf;
-        total_leaves += child_result.leaves;
-
-        /* Validate stored size matches actual size */
-        bool size_ok = (innerSizes(inner)[i] == child_result.size);
-
-        /* Validate child_num_items matches child's actual num_items */
-        bool num_items_ok = (innerCni(inner)[i] == innerChildren(inner)[i]->num_items);
-
-        if (!prefix_ok) validateFail(err, "inner at depth %d child %d: anchor missing node prefix (prefix_len %zu)", depth, i, inner->prefix_len);
-        if (!anchor_ok) validateFail(err, "inner at depth %d child %d: anchor does not match child high key", depth, i);
-        if (!feature_ok) validateFail(err, "inner at depth %d child %d: feature bytes do not match anchor", depth, i);
-        if (!size_ok) validateFail(err, "inner at depth %d child %d: stored subtree size %zu != actual %zu", depth, i, innerSizes(inner)[i], child_result.size);
-        if (!num_items_ok) validateFail(err, "inner at depth %d child %d: stored child num_items %u != actual %u", depth, i, (unsigned)innerCni(inner)[i], (unsigned)innerChildren(inner)[i]->num_items);
-        if (!link_ok) validateFail(err, "inner at depth %d child %d: leaf chain does not link the previous child's rightmost leaf to this child's leftmost leaf", depth, i);
-
-        valid = valid && prefix_ok && anchor_ok && feature_ok && size_ok && num_items_ok && link_ok && child_result.valid;
-        total_size += child_result.size;
-
-        if (verbose && (!prefix_ok || !anchor_ok || !feature_ok || !size_ok || !num_items_ok || !link_ok)) {
-            printIndent(depth);
-            printf("   \033[31m");
-            if (!prefix_ok) printf("prefix ");
-            if (!anchor_ok) printf("anchor ");
-            if (!feature_ok) printf("feature ");
-            if (!size_ok) printf("size(%zu!=%zu) ", innerSizes(inner)[i], child_result.size);
-            if (!num_items_ok) printf("num_items(%u!=%u) ", innerCni(inner)[i], innerChildren(inner)[i]->num_items);
-            if (!link_ok) printf("leaf-link ");
-            printf("FAIL\033[0m\n");
-        }
-    }
-    return (validateResult){.valid = valid, .size = total_size, .leaves = total_leaves, .leftmost_leaf = leftmost, .rightmost_leaf = rightmost};
-}
-
-static validateResult validateNode(node *n, int depth, bool verbose, validateErrCtx *err) {
-    if (!n) return (validateResult){.valid = true, .size = 0};
-
-    if (n->is_leaf) {
-        return validateLeaf((leafNode *)n, depth, verbose, err);
-    } else {
-        return validateInner((innerNode *)n, depth, verbose, err);
-    }
-}
-
-bool fbtreeDebugValidate(fbtreeIndex *fbt, bool verbose, char *errmsg, size_t errmsg_len) {
-    if (errmsg && errmsg_len > 0) errmsg[0] = '\0';
-    validateErrCtx err_ctx = {errmsg, errmsg_len};
-    validateErrCtx *err = (errmsg && errmsg_len > 0) ? &err_ctx : NULL;
-
-    unsigned long length = fbt->root ? getSubtreeSize(fbt->root) : 0;
-    if (verbose) printf("FBTree (length=%lu)\n", length);
-    if (!fbt->root) {
-        /* Empty tree: caches must be NULL and the leaf counter zero */
-        if (fbt->leftmost_leaf || fbt->rightmost_leaf) {
-            if (verbose) printf("\033[31mERROR: empty tree has non-NULL leaf cache\033[0m\n");
-            validateFail(err, "empty tree has non-NULL leaf cache");
-            return false;
-        }
-        if (fbt->num_leaves != 0) {
-            if (verbose) printf("\033[31mERROR: empty tree has num_leaves %zu\033[0m\n", fbt->num_leaves);
-            validateFail(err, "empty tree has num_leaves %zu", fbt->num_leaves);
-            return false;
-        }
-        return true;
-    }
-
-    validateResult result = validateNode(fbt->root, 0, verbose, err);
-
-    /* Also verify total size matches computed length */
-    bool length_ok = (result.size == length);
-    if (!length_ok) {
-        if (verbose) printf("\033[31mERROR: tree size %zu != computed length %lu\033[0m\n", result.size, length);
-        validateFail(err, "recounted tree size %zu != root subtree size %lu", result.size, length);
-    }
-
-    /* Verify leaf caches point to actual leftmost/rightmost leaves */
-    leafNode *actual_leftmost = result.leftmost_leaf;
-    leafNode *actual_rightmost = result.rightmost_leaf;
-    bool caches_ok = (fbt->leftmost_leaf == actual_leftmost && fbt->rightmost_leaf == actual_rightmost);
-    if (!caches_ok) {
-        if (verbose) printf("\033[31mERROR: leaf cache mismatch (leftmost: %p vs %p, rightmost: %p vs %p)\033[0m\n",
-                            (void *)fbt->leftmost_leaf, (void *)actual_leftmost,
-                            (void *)fbt->rightmost_leaf, (void *)actual_rightmost);
-        validateFail(err, "leaf cache mismatch (leftmost %p vs actual %p, rightmost %p vs actual %p)",
-                     (void *)fbt->leftmost_leaf, (void *)actual_leftmost,
-                     (void *)fbt->rightmost_leaf, (void *)actual_rightmost);
-    }
-
-    /* Verify the cached leaf counter against the leaves reachable from the root. */
-    bool leaves_ok = (fbt->num_leaves == result.leaves);
-    {
-        size_t lb = 0;
-        for (leafNode *l = actual_leftmost; l; l = l->next) lb += leafCap(l);
-        if (lb != fbt->leaf_bytes) {
-            leaves_ok = false;
-            validateFail(err, "leaf_bytes %zu != %zu summed over the leaf chain", fbt->leaf_bytes, lb);
-        }
-    }
-    if (!leaves_ok) {
-        if (verbose) printf("\033[31mERROR: num_leaves %zu != %zu leaves reachable from root\033[0m\n", fbt->num_leaves, result.leaves);
-        validateFail(err, "num_leaves %zu != %zu leaves reachable from root", fbt->num_leaves, result.leaves);
-    }
-
-    /* Verify the doubly-linked leaf chain: starts at the leftmost leaf with no
-     * predecessor, every next/prev pair is mutually consistent, keys never go
-     * backwards across a link, and it ends at the rightmost leaf after visiting
-     * exactly the leaves the tree owns. Any leaf reachable from the root but
-     * absent from the chain (or vice versa) shows up as a count mismatch. The
-     * chain's order is pinned to the structural leaf order by identity in
-     * validateInner, at the inner node where each adjacent leaf pair meets. */
-    bool chain_ok = true;
-    if (actual_leftmost && actual_leftmost->prev != NULL) {
-        chain_ok = false;
-        validateFail(err, "leaf chain: leftmost leaf has non-NULL prev");
-    }
-    size_t chain_leaves = 0;
-    leafNode *leaf = actual_leftmost;
-    while (leaf && chain_ok) {
-        chain_leaves++;
-        if (chain_leaves > result.leaves) {
-            chain_ok = false;
-            validateFail(err, "leaf chain: more than %zu leaves reachable via next (cycle or stray leaf)", result.leaves);
-            break;
-        }
-        leafNode *next = leaf->next;
-        if (next) {
-            if (next->prev != leaf) {
-                chain_ok = false;
-                validateFail(err, "leaf chain: leaf %zu next->prev does not point back", chain_leaves - 1);
-            } else if (leaf->header.num_items > 0 && next->header.num_items > 0 &&
-                       recCmpRec(leafNodeHighKey(leaf), leafNodeLowKey(next)) > 0) {
-                /* Equal keys across a link are legal: duplicates may span leaves. */
-                chain_ok = false;
-                validateFail(err, "leaf chain: keys decrease across link after leaf %zu", chain_leaves - 1);
-            }
-        } else if (leaf != actual_rightmost) {
-            chain_ok = false;
-            validateFail(err, "leaf chain: ends at leaf %zu, which is not the rightmost leaf", chain_leaves - 1);
-        }
-        leaf = next;
-    }
-    if (chain_ok && chain_leaves != result.leaves) {
-        chain_ok = false;
-        validateFail(err, "leaf chain: visits %zu leaves, tree has %zu", chain_leaves, result.leaves);
-    }
-    if (!chain_ok && verbose) printf("\033[31mERROR: leaf chain inconsistent\033[0m\n");
-
-    return result.valid && length_ok && caches_ok && leaves_ok && chain_ok;
-}
-
-/* ========== Defrag / Dismiss ========== */
-
-unsigned long fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor, void (*item_callback)(const char *old_item, const char *new_item, void *ctx), void *ctx, void *(*defragfn)(void *)) {
-    if (!fbt || !fbt->root || fbtreeLength(fbt) == 0) return 0;
-    if (cursor >= fbtreeLength(fbt)) return 0;
-
-    /* Descend to the leaf holding rank 'cursor', recording the path so a
-     * relocated leaf can be repointed from its parent and its relocated high
-     * key re-published to the ancestor anchors that alias it. */
-    node *current = fbt->root;
-    unsigned long remaining = cursor;
-    innerNode *path[MAX_TREE_DEPTH];
-    int path_idx[MAX_TREE_DEPTH];
-    int depth = 0;
-
-    while (!current->is_leaf) {
-        innerNode *inner = (innerNode *)current;
-        int i = 0;
-        while (i < inner->header.num_items && remaining >= innerSizes(inner)[i]) {
-            remaining -= innerSizes(inner)[i];
-            i++;
-        }
-        if (i >= inner->header.num_items) return 0;
-        path[depth] = inner;
-        path_idx[depth] = i;
-        depth++;
-        current = innerChildren(inner)[i];
-    }
-
-    leafNode *leaf = (leafNode *)current;
-
-    /* Relocate the inner nodes whose leftmost descendant leaf is this one
-     * (bottom-up), as in the base design. */
-    for (int d = depth - 1; d >= 0 && path_idx[d] == 0; d--) {
-        innerNode *inner = path[d];
-        if (innerNodeHasLongPrefix(inner)) {
-            char **pptr = (char **)&innerPrefixBuf(inner)[LONG_PREFIX_PTR_OFFSET];
-            void *newprefix = defragfn(*pptr);
-            if (newprefix) *pptr = (char *)newprefix;
-        }
-        void *newnode = defragfn(inner);
-        if (!newnode) continue;
-        path[d] = (innerNode *)newnode;
-        if (d > 0)
-            innerChildren(path[d - 1])[path_idx[d - 1]] = (node *)newnode;
-        else
-            fbt->root = (node *)newnode;
-    }
-
-    /* Escaped long keys live in their own allocations: relocate them first;
-     * the handle (inside the leaf) does not change. */
-    for (int i = 0; i < leaf->header.num_items; i++) {
-        rec_t h = leafItemAt(leaf, i);
-        if (!fbtreeItemIsEscape(h)) continue;
-        sds s = fbtreeItemEscapeSds(h);
-        void *ptr = sdsAllocPtr(s);
-        void *newptr = defragfn(ptr);
-        if (newptr) {
-            sds ns = (char *)newptr + (s - (char *)ptr);
-            fbtreeItemSetEscapeSds((char *)h, ns);
-        }
-    }
-
-    /* Relocate the leaf block. Every record moves with it, at the same
-     * offset; the old block is already freed, so the callback only gets the
-     * old address as a value. The parent link, the chain neighbors, the
-     * caches and the anchors along the path are patched. The new block has
-     * the same size class. */
-    void *old_leaf = leaf;
-    void *new_leaf = defragfn(old_leaf);
-    if (new_leaf) {
-        leaf = (leafNode *)new_leaf;
-        if (leaf->prev) leaf->prev->next = leaf;
-        if (leaf->next) leaf->next->prev = leaf;
-        if (depth > 0)
-            innerChildren(path[depth - 1])[path_idx[depth - 1]] = (node *)leaf;
-        else
-            fbt->root = (node *)leaf;
-        if (fbt->leftmost_leaf == (leafNode *)old_leaf) fbt->leftmost_leaf = leaf;
-        if (fbt->rightmost_leaf == (leafNode *)old_leaf) fbt->rightmost_leaf = leaf;
-        int n = leaf->header.num_items;
-        if (n > 0 && depth > 0) {
-            rec_t new_high = leafItemAt(leaf, n - 1);
-            innerAnchors(path[depth - 1])[path_idx[depth - 1]] = new_high;
-            for (int d = depth - 2; d >= 0; d--) {
-                if (path_idx[d + 1] != path[d + 1]->header.num_items - 1) break;
-                innerAnchors(path[d])[path_idx[d]] = new_high;
-            }
-        }
-        if (item_callback) {
-            for (int i = 0; i < n; i++) {
-                uint16_t off = leaf->offs[i];
-                item_callback((const char *)old_leaf + off, (const char *)leaf + off, ctx);
-            }
-        } else if (n > 0) {
-            /* No item callback: report through the tree's moved hooks, the whole
-             * leaf in one batch (the old block is already freed). */
-            rec_t olds[LEAF_MAX_ITEMS], news[LEAF_MAX_ITEMS];
-            for (int i = 0; i < n; i++) {
-                uint16_t off = leaf->offs[i];
-                olds[i] = (const char *)old_leaf + off;
-                news[i] = (const char *)leaf + off;
-            }
-            WITH_REASON(FBTREE_MOVE_DEFRAG, notifyMovedBatch(fbt, olds, news, n));
-        }
-    }
-
-    unsigned long processed = (unsigned long)(leaf->header.num_items - (int)remaining);
-    unsigned long next_rank = cursor + processed;
-    return (next_rank >= fbtreeLength(fbt)) ? 0 : next_rank;
-}
-
-/* Rebuild every leaf whose content fits a smaller class. Returns the new high
- * key handle of the node in *slot if it changed. */
-static rec_t shrinkToFitNode(fbtreeIndex *fbt, node **slot) {
-    node *n = *slot;
-    if (n->is_leaf) {
-        leafNode *leaf = (leafNode *)n;
-        if (leaf->header.num_items == 0) return NULL;
-        int c = leafClassFor(LEAF_HDR + leafUsed(leaf));
-        if (c < 0 || c >= leaf->header.cls) return NULL;
-        leafNode *nl;
-        WITH_REASON(FBTREE_MOVE_FIT, nl = leafRebuild(fbt, leaf, c));
-        *slot = (node *)nl;
-        return leafNodeHighKey(nl);
-    }
-    innerNode *inner = (innerNode *)n;
-    int k = inner->header.num_items;
-    bool last_changed = false;
-    for (int i = 0; i < k; i++) {
-        rec_t h = shrinkToFitNode(fbt, &innerChildren(inner)[i]);
-        if (!h) continue;
-        /* Same key bytes, new handle: prefix and features stay. */
-        innerAnchors(inner)[i] = h;
-        if (i == k - 1) last_changed = true;
-    }
-    return last_changed ? innerAnchors(inner)[k - 1] : NULL;
-}
-
-void fbtreeShrinkToFit(fbtreeIndex *fbt) {
-    if (!fbt->root) return;
-    shrinkToFitNode(fbt, &fbt->root);
-}
-
-/* Walk the inner nodes above the leaf level, dismissing each node struct and
- * any spilled long-prefix block. */
-static void dismissInnerNodes(node *n) {
-    if (n->is_leaf) return;
-    innerNode *inner = (innerNode *)n;
-    if (innerNodeHasLongPrefix(inner)) {
-        char **pptr = (char **)&innerPrefixBuf(inner)[LONG_PREFIX_PTR_OFFSET];
-        zmadvise_dontneed(*pptr, inner->prefix_len);
-    }
-    for (int i = 0; i < inner->header.num_items; i++) {
-        dismissInnerNodes(innerChildren(inner)[i]);
-    }
-    zmadvise_dontneed(inner, 0);
-}
-
-void fbtreeDismissMemory(fbtreeIndex *fbt) {
-    if (!fbt) return;
-    if (fbt->root) dismissInnerNodes(fbt->root);
-    leafNode *leaf = fbt->leftmost_leaf;
-    while (leaf) {
-        leafNode *next = leaf->next;
-        for (int i = 0; i < leaf->header.num_items; i++) {
-            rec_t h = leafItemAt(leaf, i);
-            if (fbtreeItemIsEscape(h)) {
-                sds v = fbtreeItemEscapeSds(h);
-                zmadvise_dontneed(sdsAllocPtr(v), sdsAllocSize(v));
-            }
-        }
-        zmadvise_dontneed(leaf, leafCap(leaf));
-        leaf = next;
-    }
-}
-
-size_t fbtreeEstimateStructureMemory(fbtreeIndex *fbt) {
-    size_t size = sizeof(fbtreeIndex);
-    if (fbt->num_leaves == 0) return size;
-
-    /* Leaves hold the records: num_leaves is exact. Escaped long keys are not
-     * included (callers sample them, see fbtreeItemExtraAllocSize). */
-    size += fbt->leaf_bytes;
-    if (fbt->num_leaves == 1) return size;
-    if (fbt->num_leaves <= NODE_SIZE) {
-        int cls = 0;
-        while (inner_classes[cls].cap < fbt->num_leaves) cls++;
-        return size + inner_classes[cls].bytes;
-    }
-    size += (fbt->num_leaves / (NODE_SIZE - 1) + 1) * INNER_CLASS_3_BYTES;
-    return size;
 }
 
 /* ========== Item API ========== */

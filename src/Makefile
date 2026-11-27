@@ -558,6 +558,7 @@ ENGINE_SERVER_OBJ = \
     expire.o \
     fbtree.o \
     fbtree_search.o \
+    fbtree_debug.o \
     fifo.o \
 	forkless.o \
     functions.o \

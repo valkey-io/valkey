@@ -1101,6 +1101,27 @@ static void dropUndurableTailOnDemotion(void) {
     }
 }
 
+/* Drop the clients whose replies wait for writes that will not become durable
+ * soon (the AOF write is stuck): those on clients_waiting_ack, and those whose
+ * reply is parked in the deferred buffer. They never got an answer, so they
+ * can retry. */
+void replyBlockingDropHeldClients(void) {
+    if (!isPrimaryReplyBlockingEnabled()) return;
+    long long durable = getDurablyCommittedOffset();
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li))) {
+        client *c = listNodeValue(ln);
+        if (c->reply_blocking_state.deferred_block_offset > durable) {
+            c->reply_blocking_state.deferred_block_offset = -1;
+            server.reply_blocking.clients_disconnected_before_unblocking++;
+            freeClientAsync(c);
+        }
+    }
+    freeClientsWaitingAck(&server.reply_blocking);
+}
+
 void replyBlockingClearPrimaryState(bool was_primary) {
     if (!isReplyBlockingEnabled()) return;
     if (was_primary) dropUndurableTailOnDemotion();

@@ -1746,6 +1746,9 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      * call this function when needed. */
     updateDictResizePolicy();
 
+    /* A stuck offloaded AOF write: log it, then give up on it. */
+    aofOffloadFlushCheckStuck();
+
     /* AOF postponed flush: Try at every cron cycle if the slow fsync
      * completed. */
     if ((server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) && server.aof_flush_postponed_start) {
@@ -5439,7 +5442,7 @@ error:
  * DISK_ERROR_TYPE_AOF:     Don't accept writes: AOF errors.
  * DISK_ERROR_TYPE_RDB:     Don't accept writes: RDB errors.
  * DISK_ERROR_TYPE_AOF_STUCK: Don't accept writes: an offloaded AOF write has
- *                          been in flight past aof-offload-flush-timeout.
+ *                          been in flight past aof-offload-failover-timeout.
  */
 int writeCommandsDeniedByDiskError(void) {
     if (server.stop_writes_on_bgsave_err && server.saveparamslen > 0 && server.lastbgsave_status == C_ERR) {
@@ -5466,9 +5469,9 @@ sds writeCommandsGetDiskErrorMessage(int error_code) {
         ret = sdsdup(objectGetVal(shared.bgsaveerr));
     } else if (error_code == DISK_ERROR_TYPE_AOF_STUCK) {
         ret = sdscatfmt(sdsempty(),
-                        "-MISCONF The AOF write has been in flight for %I ms, longer than aof-offload-flush-timeout "
+                        "-MISCONF The AOF write has been in flight for %I ms, longer than aof-offload-failover-timeout "
                         "(%I ms). Writes are rejected until it completes.\r\n",
-                        aofOffloadFlushInFlightMs(), server.aof_offload_flush_timeout);
+                        aofOffloadFlushInFlightMs(), server.aof_offload_failover_timeout);
     } else {
         ret = sdscatfmt(sdsempty(), "-MISCONF Errors writing to the AOF file: %s\r\n",
                         strerror(server.aof_last_write_errno));

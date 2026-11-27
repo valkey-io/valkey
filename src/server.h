@@ -2212,7 +2212,10 @@ struct valkeyServer {
                                                   default no. (for testings). */
     int bio_aof_offload_enabled;               /* Hidden feature flag to enable/disable BIO AOF offload
                                                 * and dirty key tracking. */
-    long long aof_offload_flush_timeout;       /* ms an offloaded AOF write may take before writes are
+    long long aof_offload_failover_timeout;    /* ms an offloaded AOF write may take before held
+                                                * clients are dropped and writes rejected; 0 = never. */
+    int aof_bio_flush_stuck;                   /* Gave up on the in-flight offloaded write. */
+    long long aof_offload_flush_timeout;       /* ms an offloaded AOF write may take before it is logged
                                                 * rejected; 0 = never. */
     mstime_t aof_bio_flush_start;              /* When the in-flight offloaded AOF write was submitted. */
     int aof_bio_flush_timed_out;               /* The in-flight offloaded write passed the timeout. */
@@ -3595,6 +3598,7 @@ int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *k
 int aofIOFlushInProgress(void);
 long long aofOffloadFlushInFlightMs(void);
 int aofOffloadFlushIsStuck(void);
+void aofOffloadFlushCheckStuck(void);
 void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);
 

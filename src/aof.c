@@ -1181,31 +1181,47 @@ long long aofOffloadFlushInFlightMs(void) {
 }
 
 /* Without the offload a hung disk blocks the main thread, so the node stops
- * answering and fails over. With it the node keeps answering and holds every
- * reply. Once an offloaded write has been in flight past
- * aof-offload-flush-timeout, reject new writes instead, as for an AOF write
- * error, so clients see the failure and stop piling up writes. */
-int aofOffloadFlushIsStuck(void) {
-    if (server.aof_offload_flush_timeout <= 0 || !isPrimaryReplyBlockingEnabled()) return 0;
+ * answering and fails over. With it the node keeps answering and holds the
+ * replies of writes that are not durable. Called from serverCron():
+ * - past aof-offload-flush-timeout, log it once (and count it);
+ * - past aof-offload-failover-timeout, give up on the writes in flight: drop
+ *   the clients whose replies are held (they never got an answer, so they can
+ *   retry), and reject writes until the write completes. Reads of keys that
+ *   are not durable stay held. */
+void aofOffloadFlushCheckStuck(void) {
+    if (!isPrimaryReplyBlockingEnabled()) return;
     long long ms = aofOffloadFlushInFlightMs();
-    if (ms <= server.aof_offload_flush_timeout) return 0;
-    if (!server.aof_bio_flush_timed_out) {
+    if (ms == 0) return;
+    if (!server.aof_bio_flush_timed_out && server.aof_offload_flush_timeout > 0 &&
+        ms > server.aof_offload_flush_timeout) {
         server.aof_bio_flush_timed_out = 1;
         server.stat_aof_offload_flush_timeouts++;
-        serverLog(LL_WARNING,
-                  "Offloaded AOF write has been in flight for %lld ms (aof-offload-flush-timeout is %lld ms): "
-                  "rejecting writes until it completes (disk is busy?).",
-                  ms, server.aof_offload_flush_timeout);
+        serverLog(LL_WARNING, "Offloaded AOF write has been in flight for %lld ms (disk is busy?).", ms);
     }
-    return 1;
+    if (!server.aof_bio_flush_stuck && server.aof_offload_failover_timeout > 0 &&
+        ms > server.aof_offload_failover_timeout) {
+        server.aof_bio_flush_stuck = 1;
+        serverLog(LL_WARNING,
+                  "Offloaded AOF write has been in flight for %lld ms (aof-offload-failover-timeout is %lld ms): "
+                  "dropping clients waiting for it and rejecting writes until it completes.",
+                  ms, server.aof_offload_failover_timeout);
+        replyBlockingDropHeldClients();
+    }
+}
+
+/* Writes are rejected while aofOffloadFlushCheckStuck() gave up. */
+int aofOffloadFlushIsStuck(void) {
+    return server.aof_bio_flush_stuck && aofIOFlushInProgress();
 }
 
 static void processAofBioFlushResult(void) {
     int state = atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire);
     if ((state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) && server.aof_bio_flush_timed_out) {
-        serverLog(LL_WARNING, "Offloaded AOF write completed after %lld ms, accepting writes again.",
-                  (long long)(mstime() - server.aof_bio_flush_start));
+        serverLog(LL_WARNING, "Offloaded AOF write completed after %lld ms%s.",
+                  (long long)(mstime() - server.aof_bio_flush_start),
+                  server.aof_bio_flush_stuck ? ", accepting writes again" : "");
         server.aof_bio_flush_timed_out = 0;
+        server.aof_bio_flush_stuck = 0;
     }
     switch (state) {
     case AOF_BIO_FLUSH_IDLE:
@@ -1279,6 +1295,7 @@ static int tryOffloadAofFlushToBio(void) {
     atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, memory_order_release);
     server.aof_bio_flush_start = mstime();
     server.aof_bio_flush_timed_out = 0;
+    server.aof_bio_flush_stuck = 0;
 
     bioCreateAofFsyncNotifyJob(server.aof_fd, server.aof_buf, server.primary_repl_offset);
     server.aof_buf = sdsempty();

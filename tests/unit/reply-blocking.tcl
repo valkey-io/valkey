@@ -3187,32 +3187,47 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
-    test "Writes are rejected while an offloaded AOF write is stuck past aof-offload-flush-timeout" {
-        r config set aof-offload-flush-timeout 200
+    test "A stuck offloaded AOF write drops held clients and rejects writes after aof-offload-failover-timeout" {
+        r set hang:clean v
+        r config set aof-offload-flush-timeout 100
+        r config set aof-offload-failover-timeout 1000
         # The next offloaded write takes 3s, like a hung disk.
         r debug aof-flush-sleep 3000000
-        set w [valkey_deferring_client]
-        $w set hang:k v
-        after 500
-        catch {r set hang:other v} e
-        assert_match {MISCONF*} $e
-        # Reads are still served.
-        assert_equal {} [r get hang:none]
-        assert_morethan [getInfoProperty [r info persistence] aof_offload_flush_in_flight_ms] 200
+        set w1 [valkey_deferring_client]
+        $w1 set hang:k1 v
+        after 300
+        # Before the failover timeout, writes are accepted and held.
+        set w2 [valkey_deferring_client]
+        $w2 set hang:k2 v
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 2
+        } else {
+            fail "writes were not held"
+        }
+        assert_morethan [getInfoProperty [r info persistence] aof_offload_flush_in_flight_ms] 100
+        # After it, the held clients are dropped and new writes are rejected.
+        # (A SET sent earlier would itself be held, and then dropped.)
+        wait_for_log_messages 0 {"*dropping clients waiting for it and rejecting writes until it completes*"} 0 100 20
+        assert_error {MISCONF*aof-offload-failover-timeout*} {r set hang:k3 v}
+        assert_error {*I/O error*} {$w1 read}
+        assert_error {*I/O error*} {$w2 read}
+        # Reads of keys that are durable are still served.
+        assert_equal v [r get hang:clean]
         r debug aof-flush-sleep 0
-        # Once the write completes, the held reply goes out and writes are accepted.
-        assert_equal OK [$w read]
-        wait_for_condition 100 50 {
-            [catch {r set hang:other v}] == 0
+        # Once the write completes, writes are accepted again.
+        wait_for_condition 200 50 {
+            [catch {r set hang:k4 v}] == 0
         } else {
             fail "writes were not accepted again"
         }
         assert_equal 0 [getInfoProperty [r info persistence] aof_offload_flush_in_flight_ms]
         assert_morethan [getInfoProperty [r info persistence] aof_offload_flush_timeouts] 0
-        verify_log_message 0 "*Offloaded AOF write has been in flight for*" 0
-        verify_log_message 0 "*Offloaded AOF write completed*accepting writes again*" 0
-        $w close
-        r config set aof-offload-flush-timeout 0
+        verify_log_message 0 "*Offloaded AOF write has been in flight for * ms (disk is busy?)*" 0
+        verify_log_message 0 "*Offloaded AOF write completed after * ms, accepting writes again*" 0
+        $w1 close
+        $w2 close
+        r config set aof-offload-flush-timeout 2000
+        r config set aof-offload-failover-timeout 10000
     }
 }
 

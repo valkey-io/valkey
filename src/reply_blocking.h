@@ -225,6 +225,7 @@ void replyBlockingBeforeTimeoutReply(struct client *c);
 void replyBlockingAfterTimeoutReply(struct client *c);
 void replyBlockingStampPlaceholderResponses(long long offset);
 void replyBlockingOnPromotion(void);
+void replyBlockingDropHeldClients(void);
 void replyBlockingStampExecutionUnit(void);
 bool replyBlockingIsSlotImportRunning(void);
 bool isClientReplyBufferLimited(struct client *c);

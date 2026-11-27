@@ -155,6 +155,11 @@ static inline bool leafHoldsItem(const leafNode *leaf, const char *item) {
  * block is stored at the start of the (8-byte aligned) prefix buffer. */
 #define LONG_PREFIX_PTR_OFFSET 0
 
+/* fbtree_search.c: the range [out_left, out_right) of the num_keys children
+ * whose 4 feature bytes (rows of `stride` bytes at `features`) equal target,
+ * the children before it being smaller and the ones after it larger. */
+void fbtFeatureSearch(const char *features, int stride, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right);
+
 /* Array accessors for tests (inner nodes have class-dependent layouts). */
 node **fbtreeInnerChildren(innerNode *inner);
 size_t *fbtreeInnerSizes(innerNode *inner);

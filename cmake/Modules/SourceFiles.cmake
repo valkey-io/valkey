@@ -36,6 +36,7 @@ set(VALKEY_SERVER_SRCS
     ${CMAKE_SOURCE_DIR}/src/t_set.c
     ${CMAKE_SOURCE_DIR}/src/t_zset.c
     ${CMAKE_SOURCE_DIR}/src/fbtree.c
+    ${CMAKE_SOURCE_DIR}/src/fbtree_search.c
     ${CMAKE_SOURCE_DIR}/src/ordered_index.c
     ${CMAKE_SOURCE_DIR}/src/t_hash.c
     ${CMAKE_SOURCE_DIR}/src/t_path_hash.c

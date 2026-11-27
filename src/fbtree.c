@@ -46,6 +46,8 @@ typedef struct {
     node *new_node;      /* Pointer to new child node to insert (node split happened) */
     sds new_node_anchor; /* Pointer to new node's anchor string (node split happened) */
     sds inserted_item;   /* Pointer to the newly inserted item in the leaf */
+    node *replaced;      /* Non-NULL when this inner node moved to a bigger capacity class: the
+                          * caller must store it in the parent's children[] slot (or fbt->root) */
 } insertResult;
 
 /* Hint for optimized tree traversal - allows skipping inner node searches */
@@ -65,6 +67,104 @@ static inline iter *iteratorFromOpaque(fbtreeIterator *iterator) {
     return (iter *)(void *)iterator;
 }
 
+/* ---- Inner node capacity classes and accessors ----
+ * IC(cap, stride, bytes): block layout for a class with `cap` child slots and
+ * feature rows of `stride` bytes, in an allocation of `bytes`. The inline prefix
+ * buffer gets the space the arrays leave over, rounded down to 16 so the feature rows (16 B SIMD loads) start 16-byte aligned and the arrays
+ * stay aligned. */
+#define IC_EMBED(cap_, stride_, bytes_) \
+    ((((bytes_) - INNER_HDR - FEATURE_SIZE * (stride_) - (cap_) * (2 * sizeof(void *) + sizeof(size_t)) - (cap_)) / 16) * 16)
+#define IC_FEAT(cap_, stride_, bytes_) (INNER_HDR + IC_EMBED(cap_, stride_, bytes_))
+#define IC_ANCH(cap_, stride_, bytes_) (IC_FEAT(cap_, stride_, bytes_) + FEATURE_SIZE * (stride_))
+#define IC_CHILD(cap_, stride_, bytes_) (IC_ANCH(cap_, stride_, bytes_) + (cap_) * sizeof(void *))
+#define IC_SIZES(cap_, stride_, bytes_) (IC_CHILD(cap_, stride_, bytes_) + (cap_) * sizeof(void *))
+#define IC_CNI(cap_, stride_, bytes_) (IC_SIZES(cap_, stride_, bytes_) + (cap_) * sizeof(size_t))
+#define IC(cap_, stride_, bytes_)                                                               \
+    {.cap = (cap_), .stride = (stride_), .embed = IC_EMBED(cap_, stride_, bytes_),              \
+     .off_feat = IC_FEAT(cap_, stride_, bytes_), .off_anch = IC_ANCH(cap_, stride_, bytes_),    \
+     .off_child = IC_CHILD(cap_, stride_, bytes_), .off_sizes = IC_SIZES(cap_, stride_, bytes_), \
+     .off_cni = IC_CNI(cap_, stride_, bytes_), .bytes = (bytes_)}
+
+static const innerClass inner_classes[INNER_NUM_CLASSES] = {
+    IC(8, 16, INNER_CLASS_0_BYTES),
+    IC(16, 16, INNER_CLASS_1_BYTES),
+    IC(32, 32, INNER_CLASS_2_BYTES),
+    IC(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES),
+};
+#define INNER_TOP_CLASS (INNER_NUM_CLASSES - 1)
+
+static_assert(IC_EMBED(8, 16, INNER_CLASS_0_BYTES) >= sizeof(char *), "class 0 prefix buffer must hold a pointer");
+static_assert(IC_EMBED(16, 16, INNER_CLASS_1_BYTES) >= sizeof(char *), "class 1 prefix buffer must hold a pointer");
+static_assert(IC_EMBED(32, 32, INNER_CLASS_2_BYTES) >= sizeof(char *), "class 2 prefix buffer must hold a pointer");
+static_assert(IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) >= sizeof(char *), "top class prefix buffer must hold a pointer");
+static_assert(IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) <= EMBED_PREFIX_LEN,
+              "EMBED_PREFIX_LEN is the top class inline prefix size");
+static_assert(IC_CNI(8, 16, INNER_CLASS_0_BYTES) + 8 <= INNER_CLASS_0_BYTES, "class 0 overflows");
+static_assert(IC_CNI(16, 16, INNER_CLASS_1_BYTES) + 16 <= INNER_CLASS_1_BYTES, "class 1 overflows");
+static_assert(IC_CNI(32, 32, INNER_CLASS_2_BYTES) + 32 <= INNER_CLASS_2_BYTES, "class 2 overflows");
+static_assert(IC_CNI(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) + NODE_SIZE <= INNER_CLASS_3_BYTES, "top class overflows");
+static_assert(IC_FEAT(8, 16, INNER_CLASS_0_BYTES) % 16 == 0 && IC_FEAT(16, 16, INNER_CLASS_1_BYTES) % 16 == 0 &&
+                  IC_FEAT(32, 32, INNER_CLASS_2_BYTES) % 16 == 0 &&
+                  IC_FEAT(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) % 16 == 0,
+              "feature rows must start 16-byte aligned in every class");
+static_assert(NODE_SIZE <= 64 && 8 <= 16 && 16 <= 16 && 32 <= 32, "feature row stride must cover capacity");
+
+static inline const innerClass *innerClassOf(const innerNode *inner) {
+    return &inner_classes[inner->header.cls];
+}
+static inline char *innerBytes(const innerNode *inner, size_t off) {
+    return (char *)inner + off;
+}
+
+/* Hot path: most inner nodes of a large tree are in the top class. Testing the
+ * class with a branch and using compile-time offsets for it (instead of loading
+ * the offsets from inner_classes[cls]) lets the CPU speculate past the class
+ * byte: the loads of the feature row, anchors, children and sizes can start at
+ * once, while a table lookup would make them wait for the class byte and then
+ * the table, one more serial step per tree level. The other classes (small
+ * roots) take the table. */
+#define INNER_IS_TOP(inner) __builtin_expect((inner)->header.cls == INNER_TOP_CLASS, 1)
+#define TOP_OFF_FEAT IC_FEAT(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
+#define TOP_OFF_ANCH IC_ANCH(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
+#define TOP_OFF_CHILD IC_CHILD(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
+#define TOP_OFF_SIZES IC_SIZES(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
+#define TOP_OFF_CNI IC_CNI(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
+#define TOP_EMBED IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
+
+static inline sds *innerAnchors(const innerNode *inner) {
+    if (INNER_IS_TOP(inner)) return (sds *)(void *)innerBytes(inner, TOP_OFF_ANCH);
+    return (sds *)(void *)innerBytes(inner, innerClassOf(inner)->off_anch);
+}
+static inline node **innerChildren(const innerNode *inner) {
+    if (INNER_IS_TOP(inner)) return (node **)(void *)innerBytes(inner, TOP_OFF_CHILD);
+    return (node **)(void *)innerBytes(inner, innerClassOf(inner)->off_child);
+}
+static inline size_t *innerSizes(const innerNode *inner) {
+    if (INNER_IS_TOP(inner)) return (size_t *)(void *)innerBytes(inner, TOP_OFF_SIZES);
+    return (size_t *)(void *)innerBytes(inner, innerClassOf(inner)->off_sizes);
+}
+static inline uint8_t *innerCni(const innerNode *inner) {
+    if (INNER_IS_TOP(inner)) return (uint8_t *)innerBytes(inner, TOP_OFF_CNI);
+    return (uint8_t *)innerBytes(inner, innerClassOf(inner)->off_cni);
+}
+/* Feature row j: `stride` bytes, one byte per child slot. */
+static inline char *innerFeatRow(const innerNode *inner, int j) {
+    if (INNER_IS_TOP(inner)) return innerBytes(inner, TOP_OFF_FEAT) + (size_t)j * FEATURE_ROW_SIZE;
+    const innerClass *c = innerClassOf(inner);
+    return innerBytes(inner, c->off_feat) + (size_t)j * c->stride;
+}
+/* Bytes of the inline prefix buffer. */
+static inline size_t innerEmbed(const innerNode *inner) {
+    if (INNER_IS_TOP(inner)) return TOP_EMBED;
+    return innerClassOf(inner)->embed;
+}
+static inline char *innerPrefixBuf(const innerNode *inner) {
+    return innerBytes(inner, INNER_HDR);
+}
+static inline int innerCap(const innerNode *inner) {
+    return innerClassOf(inner)->cap;
+}
+
 /* Get low_key (minimum) from leaf node - leaves are always kept sorted */
 static sds leafNodeLowKey(leafNode *leaf) {
     return (leaf->header.num_items == 0) ? NULL : leaf->values[0];
@@ -81,7 +181,7 @@ static sds nodeHighKey(node *n) {
         return leafNodeHighKey((leafNode *)n);
     }
     innerNode *inner = (innerNode *)n;
-    return (inner->header.num_items == 0) ? NULL : inner->anchors[inner->header.num_items - 1];
+    return (inner->header.num_items == 0) ? NULL : innerAnchors(inner)[inner->header.num_items - 1];
 }
 
 /* Get feature byte j from string s, biased for SIMD signed comparison.
@@ -93,21 +193,28 @@ static char getFeatureByte(const_sds s, size_t prefix_len, int j) {
 }
 
 
+node **fbtreeInnerChildren(innerNode *inner) {
+    return innerChildren(inner);
+}
+size_t *fbtreeInnerSizes(innerNode *inner) {
+    return innerSizes(inner);
+}
+
 static inline bool innerNodeHasLongPrefix(innerNode *inner) {
-    return inner->prefix_len > EMBED_PREFIX_LEN;
+    return inner->prefix_len > innerEmbed(inner);
 }
 
 static inline const char *innerNodeGetPrefix(innerNode *inner) {
     if (innerNodeHasLongPrefix(inner)) {
-        char **ptr = (char **)&inner->embedded_prefix[LONG_PREFIX_PTR_OFFSET];
+        char **ptr = (char **)(void *)&innerPrefixBuf(inner)[LONG_PREFIX_PTR_OFFSET];
         return *ptr;
     }
-    return inner->embedded_prefix;
+    return innerPrefixBuf(inner);
 }
 
 static void innerNodeFreePrefix(innerNode *inner) {
     if (innerNodeHasLongPrefix(inner)) {
-        char **ptr = (char **)&inner->embedded_prefix[LONG_PREFIX_PTR_OFFSET];
+        char **ptr = (char **)(void *)&innerPrefixBuf(inner)[LONG_PREFIX_PTR_OFFSET];
         zfree(*ptr);
     }
 }
@@ -115,18 +222,21 @@ static void innerNodeFreePrefix(innerNode *inner) {
 static void innerNodeSetPrefix(innerNode *inner, const char *data, size_t len) {
     innerNodeFreePrefix(inner);
     inner->prefix_len = len;
-    if (len > EMBED_PREFIX_LEN) {
-        char **ptr = (char **)&inner->embedded_prefix[LONG_PREFIX_PTR_OFFSET];
+    if (len > innerEmbed(inner)) {
+        char **ptr = (char **)(void *)&innerPrefixBuf(inner)[LONG_PREFIX_PTR_OFFSET];
         *ptr = zmalloc(len);
         memcpy(*ptr, data, len);
     } else if (len > 0) {
-        memcpy(inner->embedded_prefix, data, len);
+        memcpy(innerPrefixBuf(inner), data, len);
     }
 }
 
-static innerNode *innerNodeCreate(void) {
-    /* zcalloc zeroes all fields — is_leaf defaults to false (0). */
-    return zcalloc(sizeof(innerNode));
+static innerNode *innerNodeCreate(int cls) {
+    assert(cls >= 0 && cls < INNER_NUM_CLASSES);
+    /* zcalloc zeroes all fields: is_leaf defaults to false (0), prefix_len 0. */
+    innerNode *inner = zcalloc(inner_classes[cls].bytes);
+    inner->header.cls = (uint8_t)cls;
+    return inner;
 }
 
 static leafNode *leafNodeCreate(fbtreeIndex *fbt) {
@@ -176,8 +286,8 @@ static void freeNodeRecursive(fbtreeIndex *fbt, node *n, fbtreeItemCallback call
         innerNode *inner = (innerNode *)n;
         innerNodeFreePrefix(inner);
         for (int i = 0; i < inner->header.num_items; i++) {
-            if (inner->children[i] != NULL) {
-                freeNodeRecursive(fbt, inner->children[i], callback, ctx);
+            if (innerChildren(inner)[i] != NULL) {
+                freeNodeRecursive(fbt, innerChildren(inner)[i], callback, ctx);
             }
         }
         freeNode(fbt, n);
@@ -205,9 +315,9 @@ void fbtreeFree(fbtreeIndex *fbt) {
 
 static void recomputeFeatures(innerNode *inner) {
     for (int i = 0; i < inner->header.num_items; i++) {
-        assert(sdslen(inner->anchors[i]) >= inner->prefix_len);
+        assert(sdslen(innerAnchors(inner)[i]) >= inner->prefix_len);
         for (int j = 0; j < FEATURE_SIZE; j++)
-            inner->features[j][i] = getFeatureByte(inner->anchors[i], inner->prefix_len, j);
+            innerFeatRow(inner, j)[i] = getFeatureByte(innerAnchors(inner)[i], inner->prefix_len, j);
     }
 }
 
@@ -216,22 +326,22 @@ static void recomputeFeatures(innerNode *inner) {
  * Regions must not overlap — use innerNodeMoveChildren for overlapping shifts. */
 static inline void innerNodeCopyChildren(innerNode *dst, int dst_idx, innerNode *src, int src_idx, int count) {
     for (int j = 0; j < FEATURE_SIZE; j++)
-        memcpy(&dst->features[j][dst_idx], &src->features[j][src_idx], count);
-    memcpy(&dst->anchors[dst_idx], &src->anchors[src_idx], count * sizeof(dst->anchors[0]));
-    memcpy(&dst->children[dst_idx], &src->children[src_idx], count * sizeof(dst->children[0]));
-    memcpy(&dst->child_sizes[dst_idx], &src->child_sizes[src_idx], count * sizeof(dst->child_sizes[0]));
-    memcpy(&dst->child_num_items[dst_idx], &src->child_num_items[src_idx], count * sizeof(dst->child_num_items[0]));
+        memcpy(&innerFeatRow(dst, j)[dst_idx], &innerFeatRow(src, j)[src_idx], count);
+    memcpy(&innerAnchors(dst)[dst_idx], &innerAnchors(src)[src_idx], count * sizeof(innerAnchors(dst)[0]));
+    memcpy(&innerChildren(dst)[dst_idx], &innerChildren(src)[src_idx], count * sizeof(innerChildren(dst)[0]));
+    memcpy(&innerSizes(dst)[dst_idx], &innerSizes(src)[src_idx], count * sizeof(innerSizes(dst)[0]));
+    memcpy(&innerCni(dst)[dst_idx], &innerCni(src)[src_idx], count * sizeof(innerCni(dst)[0]));
 }
 
 /* Move count children within the same node from src_idx to dst_idx.
  * Handles overlapping regions (for insert/remove shifts). */
 static inline void innerNodeMoveChildren(innerNode *node, int dst_idx, int src_idx, int count) {
     for (int j = 0; j < FEATURE_SIZE; j++)
-        memmove(&node->features[j][dst_idx], &node->features[j][src_idx], count);
-    memmove(&node->anchors[dst_idx], &node->anchors[src_idx], count * sizeof(node->anchors[0]));
-    memmove(&node->children[dst_idx], &node->children[src_idx], count * sizeof(node->children[0]));
-    memmove(&node->child_sizes[dst_idx], &node->child_sizes[src_idx], count * sizeof(node->child_sizes[0]));
-    memmove(&node->child_num_items[dst_idx], &node->child_num_items[src_idx], count * sizeof(node->child_num_items[0]));
+        memmove(&innerFeatRow(node, j)[dst_idx], &innerFeatRow(node, j)[src_idx], count);
+    memmove(&innerAnchors(node)[dst_idx], &innerAnchors(node)[src_idx], count * sizeof(innerAnchors(node)[0]));
+    memmove(&innerChildren(node)[dst_idx], &innerChildren(node)[src_idx], count * sizeof(innerChildren(node)[0]));
+    memmove(&innerSizes(node)[dst_idx], &innerSizes(node)[src_idx], count * sizeof(innerSizes(node)[0]));
+    memmove(&innerCni(node)[dst_idx], &innerCni(node)[src_idx], count * sizeof(innerCni(node)[0]));
 }
 
 static bool updateCommonPrefix(innerNode *inner) {
@@ -264,8 +374,8 @@ static bool updateCommonPrefix(innerNode *inner) {
      *
      * This is handled correctly by findChildIndex: when a lookup key is
      * less than the prefix, it returns child index 0 (leftmost).  */
-    const_sds first_anchor = inner->anchors[0];
-    const_sds last_anchor = inner->anchors[inner->header.num_items - 1];
+    const_sds first_anchor = innerAnchors(inner)[0];
+    const_sds last_anchor = innerAnchors(inner)[inner->header.num_items - 1];
     size_t first_len = sdslen(first_anchor);
     size_t last_len = sdslen(last_anchor);
     size_t max_len = first_len < last_len ? first_len : last_len;
@@ -289,7 +399,7 @@ static size_t getSubtreeSize(node *n) {
         innerNode *inner = (innerNode *)n;
         size_t total = 0;
         for (int i = 0; i < inner->header.num_items; i++) {
-            total += inner->child_sizes[i];
+            total += innerSizes(inner)[i];
         }
         return total;
     }
@@ -297,7 +407,7 @@ static size_t getSubtreeSize(node *n) {
 
 /* Insert a child into an inner node in sorted order. Returns true if parent's anchor/feature needs to be updated */
 static bool innerNodeInsert(innerNode *parent, const node *child, sds child_anchor, size_t insert_index) {
-    assert(parent->header.num_items < NODE_SIZE);
+    assert(parent->header.num_items < innerCap(parent)); /* caller grows a full node first */
 
     /* shift higher elements to make space */
     size_t num_to_move = parent->header.num_items - insert_index;
@@ -307,11 +417,11 @@ static bool innerNodeInsert(innerNode *parent, const node *child, sds child_anch
 
     /* insert child - features stored pre-biased for SIMD comparison */
     for (int j = 0; j < FEATURE_SIZE; j++)
-        parent->features[j][insert_index] = getFeatureByte(child_anchor, parent->prefix_len, j);
-    parent->anchors[insert_index] = child_anchor;
-    parent->children[insert_index] = (node *)child;
-    parent->child_sizes[insert_index] = getSubtreeSize((node *)child);
-    parent->child_num_items[insert_index] = ((node *)child)->num_items;
+        innerFeatRow(parent, j)[insert_index] = getFeatureByte(child_anchor, parent->prefix_len, j);
+    innerAnchors(parent)[insert_index] = child_anchor;
+    innerChildren(parent)[insert_index] = (node *)child;
+    innerSizes(parent)[insert_index] = getSubtreeSize((node *)child);
+    innerCni(parent)[insert_index] = ((node *)child)->num_items;
     parent->header.num_items++;
 
     /* update prefix - might need to initialize, or common length could become shorter */
@@ -353,12 +463,31 @@ static void innerNodeRemoveChildrenRange(innerNode *parent, int start_idx, int e
  * features, child_num_items. Call after the child's contents changed (e.g.,
  * after truncation). Does NOT update common prefix. */
 static void innerNodeRefreshChildMeta(innerNode *parent, int index) {
-    parent->child_sizes[index] = getSubtreeSize(parent->children[index]);
-    parent->child_num_items[index] = parent->children[index]->num_items;
-    sds anchor = nodeHighKey(parent->children[index]);
-    parent->anchors[index] = anchor;
+    innerSizes(parent)[index] = getSubtreeSize(innerChildren(parent)[index]);
+    innerCni(parent)[index] = innerChildren(parent)[index]->num_items;
+    sds anchor = nodeHighKey(innerChildren(parent)[index]);
+    innerAnchors(parent)[index] = anchor;
     for (int j = 0; j < FEATURE_SIZE; j++)
-        parent->features[j][index] = getFeatureByte(anchor, parent->prefix_len, j);
+        innerFeatRow(parent, j)[index] = getFeatureByte(anchor, parent->prefix_len, j);
+}
+
+/* Move `old` into a node of capacity class `cls` (allocate, copy, free old).
+ * Returns the NEW node: the old pointer is dead, so the caller must store the
+ * result in the parent's children[] slot (or fbt->root). Used to grow a full
+ * node into the next class. The prefix is re-installed through
+ * innerNodeSetPrefix because inline capacity differs per class (a prefix that
+ * was spilled may now fit inline and vice versa). */
+static innerNode *innerNodeResize(innerNode *old, int cls) {
+    int n = old->header.num_items;
+    assert(cls >= 0 && cls < INNER_NUM_CLASSES);
+    assert(n <= inner_classes[cls].cap);
+    innerNode *nn = innerNodeCreate(cls);
+    nn->header.num_items = n;
+    innerNodeCopyChildren(nn, 0, old, 0, n);
+    if (old->prefix_len > 0) innerNodeSetPrefix(nn, innerNodeGetPrefix(old), old->prefix_len);
+    innerNodeFreePrefix(old);
+    zfree(old);
+    return nn;
 }
 
 /* TODO: Support asymmetric inner node splits for append/prepend (hint-gated),
@@ -366,7 +495,7 @@ static void innerNodeRefreshChildMeta(innerNode *parent, int index) {
  * node load factor instead of ~50%. Requires passing TraversalHint through. */
 static innerNode *innerNodeSplit(innerNode *left_node) {
     assert(left_node->header.num_items == NODE_SIZE);
-    innerNode *right_node = innerNodeCreate();
+    innerNode *right_node = innerNodeCreate(INNER_TOP_CLASS);
 
     /* move higher half of elements to right node */
     const size_t num_left_keys = NODE_SIZE / 2;
@@ -506,7 +635,7 @@ static insertResult leafNodeSplit(fbtreeIndex *fbt, leafNode *left_leaf, sds str
 }
 
 /* Scalar implementation - always available for testing */
-static void featureSearchSIMD_scalar(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
+static void featureSearchSIMD_scalar(const char *features, int stride,
                                      int num_keys,
                                      const unsigned char target[FEATURE_SIZE],
                                      int *out_left,
@@ -517,7 +646,7 @@ static void featureSearchSIMD_scalar(char features[FEATURE_SIZE][FEATURE_ROW_SIZ
         int cmp = 0;
         for (int row = 0; row < FEATURE_SIZE && cmp == 0; row++) {
             signed char target_biased = (signed char)(target[row] ^ FEATURE_BIAS);
-            cmp = target_biased - (signed char)features[row][i];
+            cmp = target_biased - (signed char)features[row * stride + i];
         }
         if (cmp <= 0) {
             left = i;
@@ -531,7 +660,7 @@ static void featureSearchSIMD_scalar(char features[FEATURE_SIZE][FEATURE_ROW_SIZ
         int cmp = 0;
         for (int row = 0; row < FEATURE_SIZE && cmp == 0; row++) {
             signed char target_biased = (signed char)(target[row] ^ FEATURE_BIAS);
-            cmp = target_biased - (signed char)features[row][i];
+            cmp = target_biased - (signed char)features[row * stride + i];
         }
         if (cmp < 0) break;
         right = i + 1;
@@ -544,10 +673,16 @@ static void featureSearchSIMD_scalar(char features[FEATURE_SIZE][FEATURE_ROW_SIZ
 /* SIMD feature search: finds range [out_left, out_right) of keys matching target.
  * Features are stored pre-biased (XOR'd with 0x80), so we only bias the target.
  * Bitmasks track candidates (ge_mask: target >= key, le_mask: target <= key). */
+#define FS_INLINE static inline __attribute__((always_inline))
+#define FS_ARGS const char *features, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right
+#define FS_CALL features, num_keys, target, out_left, out_right
+
 #if HAVE_X86_SIMD
 
+/* The stride is a compile-time constant in every caller (the node class is
+ * dispatched once in featureSearchSIMD), so the chunk loops unroll fully. */
 ATTRIBUTE_TARGET_AVX2
-static void featureSearchSIMD_avx2(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
+FS_INLINE void featureSearchSIMD_avx2(const char *features, int stride,
                                    int num_keys,
                                    const unsigned char target[FEATURE_SIZE],
                                    int *out_left,
@@ -561,9 +696,10 @@ static void featureSearchSIMD_avx2(char features[FEATURE_SIZE][FEATURE_ROW_SIZE]
         __m256i target_biased = _mm256_set1_epi8((char)(target[row] ^ FEATURE_BIAS));
         uint64_t gt_this = 0, lt_this = 0;
 
-        /* Process 64 feature bytes in 2x32-byte chunks */
-        for (int chunk = 0; chunk < 2; chunk++) {
-            __m256i feat = _mm256_loadu_si256((const __m256i *)&features[row][chunk * 32]);
+        /* Process one feature row (stride is 32 or 64) in 32-byte chunks.
+         * Never reads past the row: stride is the row size of this node's class. */
+        for (int chunk = 0; chunk < stride / 32; chunk++) {
+            __m256i feat = _mm256_loadu_si256((const __m256i *)&features[row * stride + chunk * 32]);
             __m256i gt = _mm256_cmpgt_epi8(target_biased, feat);
             __m256i lt = _mm256_cmpgt_epi8(feat, target_biased);
             gt_this |= (uint64_t)(uint32_t)_mm256_movemask_epi8(gt) << (chunk * 32);
@@ -581,7 +717,7 @@ static void featureSearchSIMD_avx2(char features[FEATURE_SIZE][FEATURE_ROW_SIZE]
 }
 
 ATTRIBUTE_TARGET_SSE2
-static void featureSearchSIMD_sse2(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
+FS_INLINE void featureSearchSIMD_sse2(const char *features, int stride,
                                    int num_keys,
                                    const unsigned char target[FEATURE_SIZE],
                                    int *out_left,
@@ -595,9 +731,9 @@ static void featureSearchSIMD_sse2(char features[FEATURE_SIZE][FEATURE_ROW_SIZE]
         __m128i target_biased = _mm_set1_epi8((char)(target[row] ^ FEATURE_BIAS));
         uint64_t gt_this = 0, lt_this = 0;
 
-        /* Process 64 feature bytes in 4x16-byte chunks */
-        for (int chunk = 0; chunk < 4; chunk++) {
-            __m128i feat = _mm_loadu_si128((const __m128i *)&features[row][chunk * 16]);
+        /* Process one feature row (stride is a multiple of 16) in 16-byte chunks */
+        for (int chunk = 0; chunk < stride / 16; chunk++) {
+            __m128i feat = _mm_loadu_si128((const __m128i *)&features[row * stride + chunk * 16]);
             __m128i gt = _mm_cmpgt_epi8(target_biased, feat);
             __m128i lt = _mm_cmplt_epi8(target_biased, feat);
             gt_this |= (uint64_t)(uint16_t)_mm_movemask_epi8(gt) << (chunk * 16);
@@ -613,41 +749,64 @@ static void featureSearchSIMD_sse2(char features[FEATURE_SIZE][FEATURE_ROW_SIZE]
     *out_right = (le_mask & ~ge_mask) ? __builtin_ctzll(le_mask & ~ge_mask) : num_keys;
 }
 
-static void featureSearchSIMD(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
+ATTRIBUTE_TARGET_AVX2
+static void featureSearchSIMD_avx2_s64(FS_ARGS) { featureSearchSIMD_avx2(features, 64, num_keys, target, out_left, out_right); }
+ATTRIBUTE_TARGET_AVX2
+static void featureSearchSIMD_avx2_s32(FS_ARGS) { featureSearchSIMD_avx2(features, 32, num_keys, target, out_left, out_right); }
+ATTRIBUTE_TARGET_SSE2
+static void featureSearchSIMD_sse2_s64(FS_ARGS) { featureSearchSIMD_sse2(features, 64, num_keys, target, out_left, out_right); }
+ATTRIBUTE_TARGET_SSE2
+static void featureSearchSIMD_sse2_s32(FS_ARGS) { featureSearchSIMD_sse2(features, 32, num_keys, target, out_left, out_right); }
+ATTRIBUTE_TARGET_SSE2
+static void featureSearchSIMD_sse2_s16(FS_ARGS) { featureSearchSIMD_sse2(features, 16, num_keys, target, out_left, out_right); }
+
+/* stride is the feature row size of the node class: 16, 32 or 64. */
+static void featureSearchSIMD(const char *features, int stride,
                               int num_keys,
                               const unsigned char target[FEATURE_SIZE],
                               int *out_left,
                               int *out_right) {
-    if (__builtin_cpu_supports("avx2")) {
-        featureSearchSIMD_avx2(features, num_keys, target, out_left, out_right);
+    if (stride == 64) {
+        if (__builtin_cpu_supports("avx2"))
+            featureSearchSIMD_avx2_s64(FS_CALL);
+        else
+            featureSearchSIMD_sse2_s64(FS_CALL);
+    } else if (stride == 32) {
+        if (__builtin_cpu_supports("avx2"))
+            featureSearchSIMD_avx2_s32(FS_CALL);
+        else
+            featureSearchSIMD_sse2_s32(FS_CALL);
     } else {
-        featureSearchSIMD_sse2(features, num_keys, target, out_left, out_right);
+        featureSearchSIMD_sse2_s16(FS_CALL);
     }
 }
 
 #elif HAVE_ARM_NEON
 
-/* Convert 16-byte NEON comparison result to 16-bit mask (one bit per byte). */
-static uint16_t neon_movemask_16(uint8x16_t v) {
-    /* Position bits: byte i contributes to bit i of result */
-    static const uint8x16_t shift_amt = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
-    uint8x16_t masked = vshrq_n_u8(v, 7); /* isolate high bit: 0x01 or 0x00 */
-    uint8x16_t shifted = vshlq_u8(masked, vreinterpretq_s8_u8(shift_amt));
-    /* Sum each half to get one byte with 8 bits packed */
-    uint8_t lo = vaddv_u8(vget_low_u8(shifted));
-    uint8_t hi = vaddv_u8(vget_high_u8(shifted));
-    return (uint16_t)lo | ((uint16_t)hi << 8);
+/* Pack the 0x00/0xFF lanes of `n` (1, 2 or 4) NEON vectors into one bitmask,
+ * one bit per lane (lane i of vector k is bit 16*k+i). Three rounds of
+ * pairwise adds sum the per-lane bit values 1,2,4..128 of each 8-lane group
+ * into one byte; no horizontal reductions. `n` is a constant after inlining. */
+static inline __attribute__((always_inline)) uint64_t neonMask(const uint8x16_t *v, int n) {
+    static const uint8x16_t bits = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t s;
+    if (n == 4) {
+        uint8x16_t s0 = vpaddq_u8(vandq_u8(v[0], bits), vandq_u8(v[1], bits));
+        uint8x16_t s1 = vpaddq_u8(vandq_u8(v[2], bits), vandq_u8(v[3], bits));
+        s = vpaddq_u8(s0, s1);
+    } else if (n == 2) {
+        s = vpaddq_u8(vandq_u8(v[0], bits), vandq_u8(v[1], bits));
+        s = vpaddq_u8(s, s);
+    } else {
+        uint8x16_t t = vandq_u8(v[0], bits);
+        s = vpaddq_u8(t, t);
+        s = vpaddq_u8(s, s);
+    }
+    s = vpaddq_u8(s, s);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
 }
 
-/* Convert 4x16-byte NEON vectors to 64-bit mask (one bit per byte). */
-static uint64_t neon_movemask_64(uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3) {
-    return (uint64_t)neon_movemask_16(v0) |
-           ((uint64_t)neon_movemask_16(v1) << 16) |
-           ((uint64_t)neon_movemask_16(v2) << 32) |
-           ((uint64_t)neon_movemask_16(v3) << 48);
-}
-
-static void featureSearchSIMD(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
+static inline __attribute__((always_inline)) void featureSearchNeon(const char *features, const int stride,
                               int num_keys,
                               const unsigned char target[FEATURE_SIZE],
                               int *out_left,
@@ -659,10 +818,13 @@ static void featureSearchSIMD(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
      * le[chunk] tracks positions where target <= feature (not yet proven greater)
      * Initialize both with validity mask (0xFF = valid, 0x00 = invalid) */
     uint8x16_t ge[4], le[4];
+    const int nchunks = stride / 16; /* constant after inlining: the loops below unroll and ge/le stay in registers */
     int full_chunks = num_keys / 16;
-    for (int chunk = 0; chunk < full_chunks; chunk++)
+    for (int chunk = nchunks; chunk < 4; chunk++)
+        ge[chunk] = le[chunk] = vdupq_n_u8(0x00);
+    for (int chunk = 0; chunk < nchunks && chunk < full_chunks; chunk++)
         ge[chunk] = le[chunk] = vdupq_n_u8(0xFF);
-    for (int chunk = full_chunks; chunk < 4; chunk++) {
+    for (int chunk = full_chunks; chunk < nchunks; chunk++) {
         int remaining = num_keys - chunk * 16;
         if (remaining <= 0)
             ge[chunk] = le[chunk] = vdupq_n_u8(0x00);
@@ -673,8 +835,8 @@ static void featureSearchSIMD(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
     for (int row = 0; row < FEATURE_SIZE; row++) {
         int8x16_t target_biased = vdupq_n_s8((int8_t)(target[row] ^ FEATURE_BIAS));
 
-        for (int chunk = 0; chunk < 4; chunk++) {
-            int8x16_t feat = vld1q_s8((const int8_t *)&features[row][chunk * 16]);
+        for (int chunk = 0; chunk < nchunks; chunk++) {
+            int8x16_t feat = vld1q_s8((const int8_t *)&features[row * stride + chunk * 16]);
             uint8x16_t gt = vcgtq_s8(target_biased, feat); /* target > feature */
             uint8x16_t lt = vcltq_s8(target_biased, feat); /* target < feature */
 
@@ -689,22 +851,43 @@ static void featureSearchSIMD(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
         }
     }
 
-    /* Extract final bitmasks */
-    uint64_t le_mask = neon_movemask_64(le[0], le[1], le[2], le[3]);
-    uint64_t ge_mask = neon_movemask_64(ge[0], ge[1], ge[2], ge[3]);
+    /* Extract final bitmasks: le = target <= feature possible, lt_only = le and not ge */
+    uint8x16_t lo[4];
+    for (int chunk = 0; chunk < nchunks; chunk++)
+        lo[chunk] = vbicq_u8(le[chunk], ge[chunk]);
+    uint64_t le_mask = neonMask(le, nchunks);
+    uint64_t lo_mask = neonMask(lo, nchunks);
 
     *out_left = le_mask ? __builtin_ctzll(le_mask) : num_keys;
-    *out_right = (le_mask & ~ge_mask) ? __builtin_ctzll(le_mask & ~ge_mask) : num_keys;
+    *out_right = lo_mask ? __builtin_ctzll(lo_mask) : num_keys;
 }
 
-#else
+static void featureSearchNeon64(FS_ARGS) { featureSearchNeon(features, 64, num_keys, target, out_left, out_right); }
+static void featureSearchNeon32(FS_ARGS) { featureSearchNeon(features, 32, num_keys, target, out_left, out_right); }
+static void featureSearchNeon16(FS_ARGS) { featureSearchNeon(features, 16, num_keys, target, out_left, out_right); }
 
-static void featureSearchSIMD(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
+/* stride is the feature row size of the node class: 16, 32 or 64. */
+static void featureSearchSIMD(const char *features, int stride,
                               int num_keys,
                               const unsigned char target[FEATURE_SIZE],
                               int *out_left,
                               int *out_right) {
-    featureSearchSIMD_scalar(features, num_keys, target, out_left, out_right);
+    if (stride == 64)
+        featureSearchNeon64(FS_CALL);
+    else if (stride == 32)
+        featureSearchNeon32(FS_CALL);
+    else
+        featureSearchNeon16(FS_CALL);
+}
+
+#else
+
+static void featureSearchSIMD(const char *features, int stride,
+                              int num_keys,
+                              const unsigned char target[FEATURE_SIZE],
+                              int *out_left,
+                              int *out_right) {
+    featureSearchSIMD_scalar(features, stride, num_keys, target, out_left, out_right);
 }
 #endif /* HAVE_X86_SIMD */
 
@@ -714,7 +897,7 @@ void featureSearchSIMD_test_wrapper(char features[FEATURE_SIZE][FEATURE_ROW_SIZE
                                     const unsigned char target[FEATURE_SIZE],
                                     int *out_left,
                                     int *out_right) {
-    featureSearchSIMD(features, num_keys, target, out_left, out_right);
+    featureSearchSIMD(&features[0][0], FEATURE_ROW_SIZE, num_keys, target, out_left, out_right);
 }
 
 #if HAVE_X86_SIMD
@@ -723,7 +906,7 @@ void featureSearchSIMD_avx2_test_wrapper(char features[FEATURE_SIZE][FEATURE_ROW
                                          const unsigned char target[FEATURE_SIZE],
                                          int *out_left,
                                          int *out_right) {
-    featureSearchSIMD_avx2(features, num_keys, target, out_left, out_right);
+    featureSearchSIMD_avx2_s64(&features[0][0], num_keys, target, out_left, out_right);
 }
 
 void featureSearchSIMD_sse2_test_wrapper(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
@@ -731,16 +914,40 @@ void featureSearchSIMD_sse2_test_wrapper(char features[FEATURE_SIZE][FEATURE_ROW
                                          const unsigned char target[FEATURE_SIZE],
                                          int *out_left,
                                          int *out_right) {
-    featureSearchSIMD_sse2(features, num_keys, target, out_left, out_right);
+    featureSearchSIMD_sse2_s64(&features[0][0], num_keys, target, out_left, out_right);
 }
 #endif
+
+/* Same as the wrappers above but for a node class: rows of `stride` bytes (16, 32 or 64).
+ * Runs the dispatching search (use_scalar == 0) or the scalar reference (use_scalar != 0). */
+void featureSearchSIMD_stride_test_wrapper(const char *features, int stride, int use_scalar,
+                                           int num_keys,
+                                           const unsigned char target[FEATURE_SIZE],
+                                           int *out_left,
+                                           int *out_right) {
+    if (use_scalar)
+        featureSearchSIMD_scalar(features, stride, num_keys, target, out_left, out_right);
+    else
+        featureSearchSIMD(features, stride, num_keys, target, out_left, out_right);
+}
 
 void featureSearchSIMD_scalar_test_wrapper(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
                                            int num_keys,
                                            const unsigned char target[FEATURE_SIZE],
                                            int *out_left,
                                            int *out_right) {
-    featureSearchSIMD_scalar(features, num_keys, target, out_left, out_right);
+    featureSearchSIMD_scalar(&features[0][0], FEATURE_ROW_SIZE, num_keys, target, out_left, out_right);
+}
+
+/* Feature search in an inner node. Top class: constant stride and offset. */
+static inline void innerFeatureSearch(const innerNode *inner, const unsigned char target[FEATURE_SIZE],
+                                      int *out_left, int *out_right) {
+    if (INNER_IS_TOP(inner)) {
+        featureSearchSIMD(innerBytes(inner, TOP_OFF_FEAT), FEATURE_ROW_SIZE, inner->header.num_items, target, out_left, out_right);
+    } else {
+        const innerClass *c = innerClassOf(inner);
+        featureSearchSIMD(innerBytes(inner, c->off_feat), c->stride, inner->header.num_items, target, out_left, out_right);
+    }
 }
 
 /* Find child index for insertion using feature vectors and anchors.
@@ -772,12 +979,12 @@ static int findChildIndex(innerNode *inner, const_sds string) {
 
     /* Pass 1: SIMD feature search to narrow range */
     int left, right;
-    featureSearchSIMD(inner->features, inner->header.num_items, target, &left, &right);
+    innerFeatureSearch(inner, target, &left, &right);
 
     /* Pass 2: Binary search on anchors within narrowed range (handles collisions) */
     while (left < right) {
         int mid = (left + right) / 2;
-        int cmp = sdscmp(string, inner->anchors[mid]);
+        int cmp = sdscmp(string, innerAnchors(inner)[mid]);
         if (cmp <= 0) {
             right = mid;
         } else {
@@ -801,15 +1008,23 @@ static insertResult innerNodeHandleChildSplit(innerNode *parent, node *new_child
 
         innerNodeInsert(insert_node, new_child, new_child_anchor, new_child_idx);
         insertResult result = {
-            .updated_anchor = parent->anchors[parent->header.num_items - 1],
+            .updated_anchor = innerAnchors(parent)[parent->header.num_items - 1],
             .new_node = (node *)new_right_parent,
-            .new_node_anchor = new_right_parent->anchors[new_right_parent->header.num_items - 1]};
+            .new_node_anchor = innerAnchors(new_right_parent)[new_right_parent->header.num_items - 1]};
         return result;
     } else {
-        /* We're not full - just insert new child */
+        /* We're not full - just insert new child. If this class has no free
+         * slot, move to the next class first; `parent` is dead after that and
+         * the caller learns the new address through result.replaced. */
+        node *replaced = NULL;
+        if (parent->header.num_items == innerCap(parent)) {
+            parent = innerNodeResize(parent, parent->header.cls + 1);
+            replaced = (node *)parent;
+        }
         bool anchor_changed = innerNodeInsert(parent, new_child, new_child_anchor, new_child_idx);
         insertResult result = {
             .updated_anchor = anchor_changed ? new_child_anchor : NULL,
+            .replaced = replaced,
         };
         return result;
     }
@@ -840,34 +1055,36 @@ static insertResult subtreeInsert(fbtreeIndex *fbt, node *n, sds string, Travers
             if (child_idx == parent->header.num_items) child_idx--;
         }
 
-        insertResult child_insert_result = subtreeInsert(fbt, parent->children[child_idx], string, hint);
+        insertResult child_insert_result = subtreeInsert(fbt, innerChildren(parent)[child_idx], string, hint);
+        /* The child inner node moved to a bigger class: repoint before anything reads the slot. */
+        if (child_insert_result.replaced) innerChildren(parent)[child_idx] = child_insert_result.replaced;
 
         if (child_insert_result.updated_anchor) {
-            parent->anchors[child_idx] = child_insert_result.updated_anchor;
+            innerAnchors(parent)[child_idx] = child_insert_result.updated_anchor;
             /* Anchor changed - prefix may need to shrink if this is first or last child */
             if (child_idx == 0 || child_idx == parent->header.num_items - 1) {
                 updateCommonPrefix(parent);
             }
             for (int j = 0; j < FEATURE_SIZE; j++)
-                parent->features[j][child_idx] = getFeatureByte(child_insert_result.updated_anchor, parent->prefix_len, j);
+                innerFeatRow(parent, j)[child_idx] = getFeatureByte(child_insert_result.updated_anchor, parent->prefix_len, j);
         }
 
         if (child_insert_result.new_node) {
             /* Our child split - recalculate original child's size since it lost elements */
-            parent->child_sizes[child_idx] = getSubtreeSize(parent->children[child_idx]);
-            parent->child_num_items[child_idx] = parent->children[child_idx]->num_items;
+            innerSizes(parent)[child_idx] = getSubtreeSize(innerChildren(parent)[child_idx]);
+            innerCni(parent)[child_idx] = innerChildren(parent)[child_idx]->num_items;
             /* Our child split, and we need to insert the new child just after the existing one */
             insertResult result = innerNodeHandleChildSplit(parent, child_insert_result.new_node, child_insert_result.new_node_anchor, child_idx + 1);
             result.inserted_item = child_insert_result.inserted_item;
             return result;
         } else {
             /* No split - just increment size for the inserted element */
-            parent->child_sizes[child_idx]++;
-            parent->child_num_items[child_idx] = parent->children[child_idx]->num_items;
+            innerSizes(parent)[child_idx]++;
+            innerCni(parent)[child_idx] = innerChildren(parent)[child_idx]->num_items;
             /* subtree root did not split, so no new child node to deal with */
             bool parent_anchor_changed = (child_idx == parent->header.num_items - 1);
             insertResult result = {
-                .updated_anchor = parent_anchor_changed ? parent->anchors[child_idx] : NULL,
+                .updated_anchor = parent_anchor_changed ? innerAnchors(parent)[child_idx] : NULL,
                 .inserted_item = child_insert_result.inserted_item,
             };
             return result;
@@ -897,9 +1114,10 @@ sds fbtreeInsert(fbtreeIndex *fbt, sds string) {
 
     /* Insert with hint - skips inner node searches for append/prepend */
     insertResult result = subtreeInsert(fbt, fbt->root, string, hint);
+    if (result.replaced) fbt->root = result.replaced;
 
     if (result.new_node) {
-        innerNode *new_root = innerNodeCreate();
+        innerNode *new_root = innerNodeCreate(0); /* 2 children; grows on demand */
         sds left_anchor = result.updated_anchor;
         if (!left_anchor) {
             left_anchor = nodeHighKey(fbt->root);
@@ -1058,23 +1276,23 @@ static void compactBottomInnerLeaves(fbtreeIndex *fbt, innerNode *p, size_t tota
     sds *buf = zmalloc(total * sizeof(sds));
     size_t t = 0;
     for (int i = 0; i < k; i++) {
-        leafNode *leaf = (leafNode *)p->children[i];
+        leafNode *leaf = (leafNode *)innerChildren(p)[i];
         memcpy(buf + t, leaf->values, leaf->header.num_items * sizeof(sds));
         t += leaf->header.num_items;
     }
     assert(t == total);
 
     /* Capture the leaf-chain boundary before freeing surplus leaves. */
-    leafNode *last_survivor = (leafNode *)p->children[needed - 1];
-    leafNode *after = ((leafNode *)p->children[k - 1])->next;
-    bool last_was_rightmost = (fbt->rightmost_leaf == (leafNode *)p->children[k - 1]);
+    leafNode *last_survivor = (leafNode *)innerChildren(p)[needed - 1];
+    leafNode *after = ((leafNode *)innerChildren(p)[k - 1])->next;
+    bool last_was_rightmost = (fbt->rightmost_leaf == (leafNode *)innerChildren(p)[k - 1]);
 
     /* Scatter back into the first `needed` leaves with even fill. */
     size_t base = total / needed;
     size_t extra = total % needed;
     size_t pos = 0;
     for (size_t j = 0; j < needed; j++) {
-        leafNode *leaf = (leafNode *)p->children[j];
+        leafNode *leaf = (leafNode *)innerChildren(p)[j];
         size_t cnt = base + (j < extra ? 1 : 0);
         memcpy(leaf->values, buf + pos, cnt * sizeof(sds));
         leaf->header.num_items = (uint8_t)cnt;
@@ -1086,7 +1304,7 @@ static void compactBottomInnerLeaves(fbtreeIndex *fbt, innerNode *p, size_t tota
     /* Free the surplus leaf NODES (their items were relocated, not freed),
      * then splice the leaf chain around them in one step. */
     for (int j = (int)needed; j < k; j++) {
-        freeNode(fbt, p->children[j]);
+        freeNode(fbt, innerChildren(p)[j]);
     }
     last_survivor->next = after;
     if (after) after->prev = last_survivor;
@@ -1110,7 +1328,7 @@ static void compactBottomInnerLeaves(fbtreeIndex *fbt, innerNode *p, size_t tota
 static void maybeCompactLeaves(fbtreeIndex *fbt, innerNode *inner) {
     if (!compaction_allowed) return;
     int k = inner->header.num_items;
-    if (k < 2 || !inner->children[0]->is_leaf) return;
+    if (k < 2 || !innerChildren(inner)[0]->is_leaf) return;
     size_t total = getSubtreeSize((node *)inner);
     if (total * 100 >= (size_t)k * NODE_SIZE * COMPACT_TRIGGER_PCT) return;
     compactBottomInnerLeaves(fbt, inner, total);
@@ -1124,38 +1342,38 @@ static deleteResult subtreeDeleteItem(fbtreeIndex *fbt, node *n, const_sds item)
     int index = findChildIndex(inner, item);
     if (index == inner->header.num_items) return (deleteResult){0};
 
-    deleteResult child_result = subtreeDeleteItem(fbt, inner->children[index], item);
+    deleteResult child_result = subtreeDeleteItem(fbt, innerChildren(inner)[index], item);
     /* Items are matched by pointer identity inside the leaf, but duplicate
      * values may span sibling children after splits. While this child's high
      * key still equals the item value, the pointed-to instance may live in a
      * later sibling: keep descending rightward. */
     while (!child_result.delete_executed) {
-        if (sdscmp(inner->anchors[index], (sds)item) != 0) return child_result;
+        if (sdscmp(innerAnchors(inner)[index], (sds)item) != 0) return child_result;
         index++;
         if (index == inner->header.num_items) return (deleteResult){0};
-        child_result = subtreeDeleteItem(fbt, inner->children[index], item);
+        child_result = subtreeDeleteItem(fbt, innerChildren(inner)[index], item);
     }
 
     /* Update child size after delete */
-    inner->child_sizes[index]--;
+    innerSizes(inner)[index]--;
 
     if (child_result.updated_anchor) {
-        inner->anchors[index] = child_result.updated_anchor;
+        innerAnchors(inner)[index] = child_result.updated_anchor;
         /* If the first or last anchor changed, the common prefix may need shortening */
         if (index == 0 || index == inner->header.num_items - 1) {
             updateCommonPrefix(inner);
         }
         for (int j = 0; j < FEATURE_SIZE; j++)
-            inner->features[j][index] = getFeatureByte(child_result.updated_anchor, inner->prefix_len, j);
+            innerFeatRow(inner, j)[index] = getFeatureByte(child_result.updated_anchor, inner->prefix_len, j);
     }
 
     /* Remove empty child */
-    if (inner->child_sizes[index] == 0) {
-        freeEmptyNode(fbt, inner->children[index]);
+    if (innerSizes(inner)[index] == 0) {
+        freeEmptyNode(fbt, innerChildren(inner)[index]);
         innerNodeRemoveChild(inner, index);
         /* Anchor update: if we removed last child, new last child's anchor bubbles up */
         sds new_anchor = (inner->header.num_items > 0 && index == inner->header.num_items)
-                             ? inner->anchors[inner->header.num_items - 1]
+                             ? innerAnchors(inner)[inner->header.num_items - 1]
                              : NULL;
         /* Compaction conserves items and the high-key anchor, so new_anchor,
          * captured above, stays valid across it. */
@@ -1165,11 +1383,11 @@ static deleteResult subtreeDeleteItem(fbtreeIndex *fbt, node *n, const_sds item)
             .delete_executed = true};
     }
 
-    inner->child_num_items[index] = inner->children[index]->num_items;
+    innerCni(inner)[index] = innerChildren(inner)[index]->num_items;
 
     sds updated_anchor = NULL;
     if (child_result.updated_anchor || index >= inner->header.num_items) {
-        updated_anchor = inner->anchors[inner->header.num_items - 1];
+        updated_anchor = innerAnchors(inner)[inner->header.num_items - 1];
     }
     maybeCompactLeaves(fbt, inner);
 
@@ -1189,7 +1407,7 @@ static void fbtreePostDeleteCleanup(fbtreeIndex *fbt) {
         fbt->rightmost_leaf = NULL;
     } else if (!fbt->root->is_leaf && fbt->root->num_items == 1) {
         node *old_root = fbt->root;
-        fbt->root = ((innerNode *)old_root)->children[0];
+        fbt->root = innerChildren(((innerNode *)old_root))[0];
         freeEmptyNodeAlreadyUnlinked(fbt, old_root);
     }
 }
@@ -1219,27 +1437,27 @@ static deleteResult subtreePop(fbtreeIndex *fbt, node *n, TraversalHint hint, bo
     innerNode *inner = (innerNode *)n;
     int index = (hint == HINT_LEFTMOST) ? 0 : inner->header.num_items - 1;
 
-    deleteResult child_result = subtreePop(fbt, inner->children[index], hint, free_item);
+    deleteResult child_result = subtreePop(fbt, innerChildren(inner)[index], hint, free_item);
     if (!child_result.delete_executed) return child_result;
 
-    inner->child_sizes[index]--;
+    innerSizes(inner)[index]--;
 
     if (child_result.updated_anchor) {
-        inner->anchors[index] = child_result.updated_anchor;
+        innerAnchors(inner)[index] = child_result.updated_anchor;
         /* If the first or last anchor changed, the common prefix may need shortening */
         if (index == 0 || index == inner->header.num_items - 1) {
             updateCommonPrefix(inner);
         }
         for (int j = 0; j < FEATURE_SIZE; j++)
-            inner->features[j][index] = getFeatureByte(child_result.updated_anchor, inner->prefix_len, j);
+            innerFeatRow(inner, j)[index] = getFeatureByte(child_result.updated_anchor, inner->prefix_len, j);
     }
 
     /* Remove empty child */
-    if (inner->child_sizes[index] == 0) {
-        freeEmptyNode(fbt, inner->children[index]);
+    if (innerSizes(inner)[index] == 0) {
+        freeEmptyNode(fbt, innerChildren(inner)[index]);
         innerNodeRemoveChild(inner, index);
         sds new_anchor = (inner->header.num_items > 0 && index == inner->header.num_items)
-                             ? inner->anchors[inner->header.num_items - 1]
+                             ? innerAnchors(inner)[inner->header.num_items - 1]
                              : NULL;
         maybeCompactLeaves(fbt, inner);
         return (deleteResult){
@@ -1247,11 +1465,11 @@ static deleteResult subtreePop(fbtreeIndex *fbt, node *n, TraversalHint hint, bo
             .delete_executed = true};
     }
 
-    inner->child_num_items[index] = inner->children[index]->num_items;
+    innerCni(inner)[index] = innerChildren(inner)[index]->num_items;
 
     sds updated_anchor = NULL;
     if (child_result.updated_anchor || index >= inner->header.num_items) {
-        updated_anchor = inner->anchors[inner->header.num_items - 1];
+        updated_anchor = innerAnchors(inner)[inner->header.num_items - 1];
     }
     maybeCompactLeaves(fbt, inner);
 
@@ -1314,12 +1532,12 @@ const_sds fbtreeGetAtRank(fbtreeIndex *fbt, unsigned long rank) {
     while (!current->is_leaf) {
         innerNode *inner = (innerNode *)current;
         int i = 0;
-        while (i < inner->header.num_items && remaining >= inner->child_sizes[i]) {
-            remaining -= inner->child_sizes[i];
+        while (i < inner->header.num_items && remaining >= innerSizes(inner)[i]) {
+            remaining -= innerSizes(inner)[i];
             i++;
         }
         if (i >= inner->header.num_items) return NULL;
-        current = inner->children[i];
+        current = innerChildren(inner)[i];
     }
 
     leafNode *leaf = (leafNode *)current;
@@ -1342,16 +1560,16 @@ static long subtreeGetIndexOfItem(node *n, const_sds item) {
     if (index == inner->header.num_items) return -1;
 
     long rank_base = 0;
-    for (int i = 0; i < index; i++) rank_base += inner->child_sizes[i];
+    for (int i = 0; i < index; i++) rank_base += innerSizes(inner)[i];
 
     /* Items are matched by pointer identity inside the leaf, but duplicate
      * values may span sibling children after splits: while this child's high
      * key still equals the item value, keep searching rightward. */
     while (index < inner->header.num_items) {
-        long sub = subtreeGetIndexOfItem(inner->children[index], item);
+        long sub = subtreeGetIndexOfItem(innerChildren(inner)[index], item);
         if (sub >= 0) return rank_base + sub;
-        if (sdscmp(inner->anchors[index], (sds)item) != 0) return -1;
-        rank_base += inner->child_sizes[index];
+        if (sdscmp(innerAnchors(inner)[index], (sds)item) != 0) return -1;
+        rank_base += innerSizes(inner)[index];
         index++;
     }
     return -1;
@@ -1377,7 +1595,7 @@ unsigned long fbtreeHeight(const fbtreeIndex *fbt) {
     unsigned long height = 1;
     const node *n = fbt->root;
     while (!n->is_leaf) {
-        n = ((const innerNode *)n)->children[0];
+        n = innerChildren(((const innerNode *)n))[0];
         height++;
     }
     return height;
@@ -1508,8 +1726,8 @@ void fbtreeSeekToRank(fbtreeIterator *iterator, unsigned long rank) {
     while (!current->is_leaf) {
         innerNode *inner = (innerNode *)current;
         int i = 0;
-        while (i < inner->header.num_items && remaining >= inner->child_sizes[i]) {
-            remaining -= inner->child_sizes[i];
+        while (i < inner->header.num_items && remaining >= innerSizes(inner)[i]) {
+            remaining -= innerSizes(inner)[i];
             i++;
         }
         if (i >= inner->header.num_items) {
@@ -1518,7 +1736,7 @@ void fbtreeSeekToRank(fbtreeIterator *iterator, unsigned long rank) {
             it->state = ITER_PAST_END;
             return;
         }
-        current = inner->children[i];
+        current = innerChildren(inner)[i];
     }
 
     leafNode *leaf = (leafNode *)current;
@@ -1561,12 +1779,12 @@ static int findChildIndexByScore(innerNode *inner, const char *score) {
     }
 
     int left, right;
-    featureSearchSIMD(inner->features, inner->header.num_items, target, &left, &right);
+    innerFeatureSearch(inner, target, &left, &right);
 
     /* Binary search with fixed 8-byte comparison */
     while (left < right) {
         int mid = (left + right) / 2;
-        if (memcmp(inner->anchors[mid], score, SCORE_SIZE) < 0)
+        if (memcmp(innerAnchors(inner)[mid], score, SCORE_SIZE) < 0)
             left = mid + 1;
         else
             right = mid;
@@ -1614,8 +1832,8 @@ long fbtreeSeekToScore(const char *score, fbtreeIterator *iterator) {
         if (child_idx >= inner->header.num_items)
             child_idx = inner->header.num_items - 1;
         for (int i = 0; i < child_idx; i++)
-            rank += inner->child_sizes[i];
-        current = inner->children[child_idx];
+            rank += innerSizes(inner)[i];
+        current = innerChildren(inner)[child_idx];
     }
 
     leafNode *leaf = (leafNode *)current;
@@ -1664,8 +1882,8 @@ long fbtreeSeekToValue(const_sds value, fbtreeIterator *iterator) {
         int child_idx = findChildIndex(inner, value);
         if (child_idx >= inner->header.num_items) child_idx = inner->header.num_items - 1;
         for (int i = 0; i < child_idx; i++)
-            rank += inner->child_sizes[i];
-        current = inner->children[child_idx];
+            rank += innerSizes(inner)[i];
+        current = innerChildren(inner)[child_idx];
     }
 
     leafNode *leaf = (leafNode *)current;
@@ -1745,7 +1963,7 @@ static leafNode *descendSubPath(node *start,
         if (ci >= inner->header.num_items) ci = inner->header.num_items - 1;
         path_idx[*path_depth] = ci;
         (*path_depth)++;
-        current = inner->children[ci];
+        current = innerChildren(inner)[ci];
     }
     return (leafNode *)current;
 }
@@ -1891,18 +2109,18 @@ static bool buildBoundaryPaths(fbtreeIndex *fbt,
         depth++;
 
         if (li == ri) {
-            current = inner->children[li];
+            current = innerChildren(inner)[li];
         } else {
             bp->shared_depth = depth;
 
             /* Descend left sub-path */
             bp->start_leaf = descendSubPath(
-                inner->children[li], findChild, min_key,
+                innerChildren(inner)[li], findChild, min_key,
                 bp->left_sub_path, bp->left_sub_idx, &bp->left_sub_depth);
 
             /* Descend right sub-path */
             bp->end_leaf = descendSubPath(
-                inner->children[ri], findChild, max_key,
+                innerChildren(inner)[ri], findChild, max_key,
                 bp->right_sub_path, bp->right_sub_idx, &bp->right_sub_depth);
 
             return false; /* split */
@@ -1928,7 +2146,7 @@ static unsigned long rankFromBoundaryPath(const BoundaryPaths *bp, bool use_righ
     for (int d = 0; d < bp->shared_depth; d++) {
         const innerNode *inner = (const innerNode *)bp->shared_path[d];
         int ci = use_right ? bp->shared_right_idx[d] : bp->shared_left_idx[d];
-        for (int i = 0; i < ci; i++) rank += inner->child_sizes[i];
+        for (int i = 0; i < ci; i++) rank += innerSizes(inner)[i];
     }
 
     int sub_depth = use_right ? bp->right_sub_depth : bp->left_sub_depth;
@@ -1936,7 +2154,7 @@ static unsigned long rankFromBoundaryPath(const BoundaryPaths *bp, bool use_righ
         const innerNode *inner = use_right ? (const innerNode *)bp->right_sub_path[d]
                                            : (const innerNode *)bp->left_sub_path[d];
         int ci = use_right ? bp->right_sub_idx[d] : bp->left_sub_idx[d];
-        for (int i = 0; i < ci; i++) rank += inner->child_sizes[i];
+        for (int i = 0; i < ci; i++) rank += innerSizes(inner)[i];
     }
 
     return rank + (unsigned long)leaf_idx;
@@ -1978,10 +2196,10 @@ static unsigned long deleteRangeSameLeaf(fbtreeIndex *fbt,
     for (int d = bp->shared_depth - 1; d >= 0; d--) {
         innerNode *inner = (innerNode *)bp->shared_path[d];
         int ci = bp->shared_left_idx[d];
-        inner->child_sizes[ci] -= deleted;
+        innerSizes(inner)[ci] -= deleted;
 
-        if (inner->child_sizes[ci] == 0) {
-            freeEmptyNode(fbt, inner->children[ci]);
+        if (innerSizes(inner)[ci] == 0) {
+            freeEmptyNode(fbt, innerChildren(inner)[ci]);
             innerNodeRemoveChild(inner, ci);
         } else {
             innerNodeRefreshChildMeta(inner, ci);
@@ -2116,14 +2334,14 @@ static unsigned long deleteRangeCore(fbtreeIndex *fbt, BoundaryPaths *bp, fbtree
         int ci = bp->left_sub_idx[d];
 
         for (int i = ci + 1; i < inner->header.num_items; i++) {
-            deleted += getSubtreeSize(inner->children[i]);
-            freeNodeRecursive(fbt, inner->children[i], callback, callback_ctx);
+            deleted += getSubtreeSize(innerChildren(inner)[i]);
+            freeNodeRecursive(fbt, innerChildren(inner)[i], callback, callback_ctx);
         }
         inner->header.num_items = ci + 1;
 
         /* Update or remove the boundary child */
-        if (getSubtreeSize(inner->children[ci]) == 0) {
-            freeEmptyNodeAlreadyUnlinked(fbt, inner->children[ci]);
+        if (getSubtreeSize(innerChildren(inner)[ci]) == 0) {
+            freeEmptyNodeAlreadyUnlinked(fbt, innerChildren(inner)[ci]);
             inner->header.num_items = ci;
         } else {
             innerNodeRefreshChildMeta(inner, ci);
@@ -2140,8 +2358,8 @@ static unsigned long deleteRangeCore(fbtreeIndex *fbt, BoundaryPaths *bp, fbtree
         int ci = bp->right_sub_idx[d];
 
         for (int i = 0; i < ci; i++) {
-            deleted += getSubtreeSize(inner->children[i]);
-            freeNodeRecursive(fbt, inner->children[i], callback, callback_ctx);
+            deleted += getSubtreeSize(innerChildren(inner)[i]);
+            freeNodeRecursive(fbt, innerChildren(inner)[i], callback, callback_ctx);
         }
         if (ci > 0) {
             innerNodeRemoveChildrenRange(inner, 0, ci - 1);
@@ -2151,8 +2369,8 @@ static unsigned long deleteRangeCore(fbtreeIndex *fbt, BoundaryPaths *bp, fbtree
          * Update the recorded index after removal. */
         bp->right_sub_idx[d] = 0;
         int new_ci = 0;
-        if (getSubtreeSize(inner->children[new_ci]) == 0) {
-            freeEmptyNodeAlreadyUnlinked(fbt, inner->children[new_ci]);
+        if (getSubtreeSize(innerChildren(inner)[new_ci]) == 0) {
+            freeEmptyNodeAlreadyUnlinked(fbt, innerChildren(inner)[new_ci]);
             innerNodeRemoveChildrenRange(inner, 0, 0);
         } else {
             innerNodeRefreshChildMeta(inner, new_ci);
@@ -2165,23 +2383,23 @@ static unsigned long deleteRangeCore(fbtreeIndex *fbt, BoundaryPaths *bp, fbtree
     {
         /* Free middle children subtrees (fully inside the range) */
         for (int i = li + 1; i < ri; i++) {
-            deleted += getSubtreeSize(split_node->children[i]);
-            freeNodeRecursive(fbt, split_node->children[i], callback, callback_ctx);
+            deleted += getSubtreeSize(innerChildren(split_node)[i]);
+            freeNodeRecursive(fbt, innerChildren(split_node)[i], callback, callback_ctx);
         }
 
         /* Check if boundary subtrees are now empty */
-        size_t left_size = getSubtreeSize(split_node->children[li]);
-        size_t right_size = getSubtreeSize(split_node->children[ri]);
+        size_t left_size = getSubtreeSize(innerChildren(split_node)[li]);
+        size_t right_size = getSubtreeSize(innerChildren(split_node)[ri]);
 
         int remove_start = li + 1;
         int remove_end = ri - 1;
 
         if (left_size == 0) {
-            freeNodeRecursive(fbt, split_node->children[li], callback, callback_ctx);
+            freeNodeRecursive(fbt, innerChildren(split_node)[li], callback, callback_ctx);
             remove_start = li;
         }
         if (right_size == 0) {
-            freeNodeRecursive(fbt, split_node->children[ri], callback, callback_ctx);
+            freeNodeRecursive(fbt, innerChildren(split_node)[ri], callback, callback_ctx);
             remove_end = ri;
         }
 
@@ -2206,8 +2424,8 @@ static unsigned long deleteRangeCore(fbtreeIndex *fbt, BoundaryPaths *bp, fbtree
         innerNode *inner = (innerNode *)bp->shared_path[d];
         int ci = bp->shared_left_idx[d];
 
-        if (getSubtreeSize(inner->children[ci]) == 0) {
-            freeEmptyNodeAlreadyUnlinked(fbt, inner->children[ci]);
+        if (getSubtreeSize(innerChildren(inner)[ci]) == 0) {
+            freeEmptyNodeAlreadyUnlinked(fbt, innerChildren(inner)[ci]);
             innerNodeRemoveChild(inner, ci);
         } else {
             innerNodeRefreshChildMeta(inner, ci);
@@ -2255,8 +2473,8 @@ unsigned long fbtreeDeleteRangeByRank(fbtreeIndex *fbt,
 
         int li = 0;
         unsigned long left_acc = 0;
-        while (li < inner->header.num_items && left_acc + inner->child_sizes[li] <= left_remaining) {
-            left_acc += inner->child_sizes[li];
+        while (li < inner->header.num_items && left_acc + innerSizes(inner)[li] <= left_remaining) {
+            left_acc += innerSizes(inner)[li];
             li++;
         }
         bp.shared_left_idx[depth] = li;
@@ -2264,8 +2482,8 @@ unsigned long fbtreeDeleteRangeByRank(fbtreeIndex *fbt,
 
         int ri = 0;
         unsigned long right_acc = 0;
-        while (ri < inner->header.num_items && right_acc + inner->child_sizes[ri] <= right_remaining) {
-            right_acc += inner->child_sizes[ri];
+        while (ri < inner->header.num_items && right_acc + innerSizes(inner)[ri] <= right_remaining) {
+            right_acc += innerSizes(inner)[ri];
             ri++;
         }
         bp.shared_right_idx[depth] = ri;
@@ -2274,44 +2492,44 @@ unsigned long fbtreeDeleteRangeByRank(fbtreeIndex *fbt,
         depth++;
 
         if (li == ri) {
-            current = inner->children[li];
+            current = innerChildren(inner)[li];
         } else {
             bp.shared_depth = depth;
 
             /* Descend left sub-path */
-            node *left_current = inner->children[li];
+            node *left_current = innerChildren(inner)[li];
             while (!left_current->is_leaf) {
                 innerNode *left_inner = (innerNode *)left_current;
                 bp.left_sub_path[bp.left_sub_depth] = left_current;
                 int ci = 0;
                 unsigned long acc = 0;
-                while (ci < left_inner->header.num_items && acc + left_inner->child_sizes[ci] <= left_remaining) {
-                    acc += left_inner->child_sizes[ci];
+                while (ci < left_inner->header.num_items && acc + innerSizes(left_inner)[ci] <= left_remaining) {
+                    acc += innerSizes(left_inner)[ci];
                     ci++;
                 }
                 bp.left_sub_idx[bp.left_sub_depth] = ci;
                 left_remaining -= acc;
                 bp.left_sub_depth++;
-                left_current = left_inner->children[ci];
+                left_current = innerChildren(left_inner)[ci];
             }
             bp.start_leaf = (leafNode *)left_current;
             bp.start_idx = (int)left_remaining;
 
             /* Descend right sub-path */
-            node *right_current = inner->children[ri];
+            node *right_current = innerChildren(inner)[ri];
             while (!right_current->is_leaf) {
                 innerNode *right_inner = (innerNode *)right_current;
                 bp.right_sub_path[bp.right_sub_depth] = right_current;
                 int ci = 0;
                 unsigned long acc = 0;
-                while (ci < right_inner->header.num_items && acc + right_inner->child_sizes[ci] <= right_remaining) {
-                    acc += right_inner->child_sizes[ci];
+                while (ci < right_inner->header.num_items && acc + innerSizes(right_inner)[ci] <= right_remaining) {
+                    acc += innerSizes(right_inner)[ci];
                     ci++;
                 }
                 bp.right_sub_idx[bp.right_sub_depth] = ci;
                 right_remaining -= acc;
                 bp.right_sub_depth++;
-                right_current = right_inner->children[ci];
+                right_current = innerChildren(right_inner)[ci];
             }
             bp.end_leaf = (leafNode *)right_current;
             bp.end_idx = (int)right_remaining;
@@ -2710,13 +2928,20 @@ static validateResult validateInner(innerNode *inner, int depth, bool verbose, v
     leafNode *leftmost = NULL;
     leafNode *rightmost = NULL;
 
+    if (inner->header.cls >= INNER_NUM_CLASSES || inner->header.num_items > innerCap(inner)) {
+        validateFail(err, "inner at depth %d: capacity class %u cannot hold %u children", depth,
+                     (unsigned)inner->header.cls, (unsigned)inner->header.num_items);
+        return (validateResult){.valid = false};
+    }
+
     if (verbose) {
-        printf(" Inner (prefix=%zu, keys=%d)\n", inner->prefix_len, inner->header.num_items);
+        printf(" Inner (prefix=%zu, keys=%d, class=%u cap=%d)\n", inner->prefix_len, inner->header.num_items,
+               (unsigned)inner->header.cls, innerCap(inner));
     }
 
     for (int i = 0; i < inner->header.num_items; i++) {
-        const_sds anchor = inner->anchors[i];
-        node *child = inner->children[i];
+        const_sds anchor = innerAnchors(inner)[i];
+        node *child = innerChildren(inner)[i];
 
         /* Validate anchor starts with prefix */
         const char *prefix = innerNodeGetPrefix(inner);
@@ -2730,12 +2955,12 @@ static validateResult validateInner(innerNode *inner, int depth, bool verbose, v
         /* Validate feature matches anchor */
         bool feature_ok = true;
         for (int j = 0; j < FEATURE_SIZE && feature_ok; j++)
-            feature_ok = (inner->features[j][i] == getFeatureByte(anchor, inner->prefix_len, j));
+            feature_ok = (innerFeatRow(inner, j)[i] == getFeatureByte(anchor, inner->prefix_len, j));
 
         /* Recursively validate child and get its size */
         if (verbose) {
             printIndent(depth);
-            printf("\u251c\u2500[%02d] size=%zu anchor=", i, inner->child_sizes[i]);
+            printf("\u251c\u2500[%02d] size=%zu anchor=", i, innerSizes(inner)[i]);
             printBinaryString(anchor);
         }
 
@@ -2760,16 +2985,16 @@ static validateResult validateInner(innerNode *inner, int depth, bool verbose, v
         total_leaves += child_result.leaves;
 
         /* Validate stored size matches actual size */
-        bool size_ok = (inner->child_sizes[i] == child_result.size);
+        bool size_ok = (innerSizes(inner)[i] == child_result.size);
 
         /* Validate child_num_items matches child's actual num_items */
-        bool num_items_ok = (inner->child_num_items[i] == inner->children[i]->num_items);
+        bool num_items_ok = (innerCni(inner)[i] == innerChildren(inner)[i]->num_items);
 
         if (!prefix_ok) validateFail(err, "inner at depth %d child %d: anchor missing node prefix (prefix_len %zu)", depth, i, inner->prefix_len);
         if (!anchor_ok) validateFail(err, "inner at depth %d child %d: anchor does not match child high key", depth, i);
         if (!feature_ok) validateFail(err, "inner at depth %d child %d: feature bytes do not match anchor", depth, i);
-        if (!size_ok) validateFail(err, "inner at depth %d child %d: stored subtree size %zu != actual %zu", depth, i, inner->child_sizes[i], child_result.size);
-        if (!num_items_ok) validateFail(err, "inner at depth %d child %d: stored child num_items %u != actual %u", depth, i, (unsigned)inner->child_num_items[i], (unsigned)inner->children[i]->num_items);
+        if (!size_ok) validateFail(err, "inner at depth %d child %d: stored subtree size %zu != actual %zu", depth, i, innerSizes(inner)[i], child_result.size);
+        if (!num_items_ok) validateFail(err, "inner at depth %d child %d: stored child num_items %u != actual %u", depth, i, (unsigned)innerCni(inner)[i], (unsigned)innerChildren(inner)[i]->num_items);
         if (!link_ok) validateFail(err, "inner at depth %d child %d: leaf chain does not link the previous child's rightmost leaf to this child's leftmost leaf", depth, i);
 
         valid = valid && prefix_ok && anchor_ok && feature_ok && size_ok && num_items_ok && link_ok && child_result.valid;
@@ -2781,8 +3006,8 @@ static validateResult validateInner(innerNode *inner, int depth, bool verbose, v
             if (!prefix_ok) printf("prefix ");
             if (!anchor_ok) printf("anchor ");
             if (!feature_ok) printf("feature ");
-            if (!size_ok) printf("size(%zu!=%zu) ", inner->child_sizes[i], child_result.size);
-            if (!num_items_ok) printf("num_items(%u!=%u) ", inner->child_num_items[i], inner->children[i]->num_items);
+            if (!size_ok) printf("size(%zu!=%zu) ", innerSizes(inner)[i], child_result.size);
+            if (!num_items_ok) printf("num_items(%u!=%u) ", innerCni(inner)[i], innerChildren(inner)[i]->num_items);
             if (!link_ok) printf("leaf-link ");
             printf("FAIL\033[0m\n");
         }
@@ -2919,15 +3144,15 @@ unsigned long fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor, void (*it
     while (!current->is_leaf) {
         innerNode *inner = (innerNode *)current;
         int i = 0;
-        while (i < inner->header.num_items && remaining >= inner->child_sizes[i]) {
-            remaining -= inner->child_sizes[i];
+        while (i < inner->header.num_items && remaining >= innerSizes(inner)[i]) {
+            remaining -= innerSizes(inner)[i];
             i++;
         }
         if (i >= inner->header.num_items) return 0;
         path[depth] = inner;
         path_idx[depth] = i;
         depth++;
-        current = inner->children[i];
+        current = innerChildren(inner)[i];
     }
 
     leafNode *leaf = (leafNode *)current;
@@ -2945,7 +3170,7 @@ unsigned long fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor, void (*it
          * before the node so the node's verbatim copy carries the updated
          * pointer. */
         if (innerNodeHasLongPrefix(inner)) {
-            char **pptr = (char **)&inner->embedded_prefix[LONG_PREFIX_PTR_OFFSET];
+            char **pptr = (char **)&innerPrefixBuf(inner)[LONG_PREFIX_PTR_OFFSET];
             void *newprefix = defragfn(*pptr);
             if (newprefix) *pptr = (char *)newprefix;
         }
@@ -2953,7 +3178,7 @@ unsigned long fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor, void (*it
         if (!newnode) continue;
         path[d] = (innerNode *)newnode;
         if (d > 0)
-            path[d - 1]->children[path_idx[d - 1]] = (node *)newnode;
+            innerChildren(path[d - 1])[path_idx[d - 1]] = (node *)newnode;
         else
             fbt->root = (node *)newnode;
     }
@@ -2970,7 +3195,7 @@ unsigned long fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor, void (*it
         if (leaf->prev) leaf->prev->next = leaf;
         if (leaf->next) leaf->next->prev = leaf;
         if (depth > 0)
-            path[depth - 1]->children[path_idx[depth - 1]] = (node *)leaf;
+            innerChildren(path[depth - 1])[path_idx[depth - 1]] = (node *)leaf;
         else
             fbt->root = (node *)leaf;
         if (fbt->leftmost_leaf == (leafNode *)old_leaf) fbt->leftmost_leaf = leaf;
@@ -2996,10 +3221,10 @@ unsigned long fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor, void (*it
              * level below was its parent's last), since then it is that
              * ancestor's high key too. */
             if (i == last && depth > 0) {
-                path[depth - 1]->anchors[path_idx[depth - 1]] = new_item;
+                innerAnchors(path[depth - 1])[path_idx[depth - 1]] = new_item;
                 for (int d = depth - 2; d >= 0; d--) {
                     if (path_idx[d + 1] != path[d + 1]->header.num_items - 1) break;
-                    path[d]->anchors[path_idx[d]] = new_item;
+                    innerAnchors(path[d])[path_idx[d]] = new_item;
                 }
             }
             item_callback(old_item, new_item, ctx);
@@ -3020,11 +3245,11 @@ static void dismissInnerNodes(node *n) {
     if (n->is_leaf) return;
     innerNode *inner = (innerNode *)n;
     if (innerNodeHasLongPrefix(inner)) {
-        char **pptr = (char **)&inner->embedded_prefix[LONG_PREFIX_PTR_OFFSET];
+        char **pptr = (char **)&innerPrefixBuf(inner)[LONG_PREFIX_PTR_OFFSET];
         zmadvise_dontneed(*pptr, inner->prefix_len);
     }
     for (int i = 0; i < inner->header.num_items; i++) {
-        dismissInnerNodes(inner->children[i]);
+        dismissInnerNodes(innerChildren(inner)[i]);
     }
     zmadvise_dontneed(inner, 0);
 }
@@ -3054,7 +3279,14 @@ size_t fbtreeEstimateStructureMemory(fbtreeIndex *fbt) {
     /* num_leaves is maintained exactly at every leaf birth and death, so the
      * leaf level is counted directly rather than extrapolated from a sample. */
     size += fbt->num_leaves * sizeof(leafNode);
-    /* Inner levels shrink geometrically by the fanout. */
-    size += (fbt->num_leaves / (NODE_SIZE - 1) + 1) * sizeof(innerNode);
+    if (fbt->num_leaves == 1) return size; /* the root is the leaf */
+    if (fbt->num_leaves <= NODE_SIZE) {
+        /* One inner node (the root): it sits in the smallest class that holds the leaves. */
+        int cls = 0;
+        while (inner_classes[cls].cap < fbt->num_leaves) cls++;
+        return size + inner_classes[cls].bytes;
+    }
+    /* Inner levels shrink geometrically by the fanout; nodes of a large tree are full-size. */
+    size += (fbt->num_leaves / (NODE_SIZE - 1) + 1) * INNER_CLASS_3_BYTES;
     return size;
 }

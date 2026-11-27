@@ -8,7 +8,6 @@
 #include <inttypes.h>
 #include <sys/types.h>
 #include <stdbool.h>
-#include "expire.h"
 #include "monotonic.h"
 #include "sds.h"
 #include "uncommitted_keys.h"
@@ -143,7 +142,7 @@ typedef struct blockedResponse {
     monotime blocked_command_timer;
 } blockedResponse;
 
-/* Describes a pre-execution COB offset for a client */
+/* Describes a pre-execution COB offset for a struct client */
 typedef struct preExecutionOffsetPosition {
     /* True if the pre execution offset/reply block are initialized */
     bool recorded;
@@ -175,7 +174,7 @@ typedef struct clientReplyBlockingState {
      * committed into the COB. -1 when not deferred. */
     long long deferred_block_offset;
 
-    /* The list of async notification tasks that reference this client */
+    /* The list of async notification tasks that reference this struct client */
     struct list *pending_notify_tasks;
 
     /* This client's node in clients_waiting_ack while it waits for a write to
@@ -195,23 +194,23 @@ void replyBlockingClearPrimaryState(bool was_primary);
 void replyBlockingClearDatasetState(void);
 
 /* Command processing hooks for offset and COB tracking */
-void recordReplOffsetBaseline(client *c);
-void computeCommandBlockingOffset(client *c);
+void recordReplOffsetBaseline(struct client *c);
+void computeCommandBlockingOffset(struct client *c);
 void replyBlockingTrackKeyRead(struct serverDb *db, struct serverObject *key);
-void beginCommandReplyBlocking(client *c);
-void finalizeCommandReplyBlocking(client *c);
+void beginCommandReplyBlocking(struct client *c);
+void finalizeCommandReplyBlocking(struct client *c);
 void notifyReplyBlockingProgress(void);
 void replyBlockingPublishDurableOffset(void);
 long long replyBlockingDurableOffsetForThreads(void);
 
 /* Response blocking */
-void blockClientOnReplOffset(client *c, long long blockingReplOffset);
+void blockClientOnReplOffset(struct client *c, long long blockingReplOffset);
 void unblockResponsesWithAckOffset(const reply_blocking_t *rb_state, long long consensus_ack_offset);
 
 /* Deferred-reply (module client-blocking) durability hooks, called from
  * commitDeferredReplyBuffer around the move of a parked reply into the COB. */
-void replyBlockingSnapshotBeforeDeferredReplyCommit(client *c);
-void replyBlockingApplyDeferredReplyBoundary(client *c);
+void replyBlockingSnapshotBeforeDeferredReplyCommit(struct client *c);
+void replyBlockingApplyDeferredReplyBoundary(struct client *c);
 
 /* Utils */
 int isPrimaryReplyBlockingEnabled(void);
@@ -222,15 +221,15 @@ long long getAofDurableOffset(void);
 void pauseAofReplyBlocking(void);
 void resumeAofReplyBlocking(void);
 int ackPausedAofReplyBlocking(long long offset);
-void replyBlockingBeforeTimeoutReply(client *c);
-void replyBlockingAfterTimeoutReply(client *c);
+void replyBlockingBeforeTimeoutReply(struct client *c);
+void replyBlockingAfterTimeoutReply(struct client *c);
 void replyBlockingStampPlaceholderResponses(long long offset);
 void replyBlockingOnPromotion(void);
 void replyBlockingStampExecutionUnit(void);
 bool replyBlockingIsSlotImportRunning(void);
-bool isClientReplyBufferLimited(client *c);
-bool isMonitorOutputHeld(const client *c);
-void replyBlockingBeforeWrittenOutputFreed(client *c, struct listNode *reply_block);
+bool isClientReplyBufferLimited(struct client *c);
+bool isMonitorOutputHeld(const struct client *c);
+void replyBlockingBeforeWrittenOutputFreed(struct client *c, struct listNode *reply_block);
 sds genReplyBlockingInfoString(sds info);
 
 /* Function store dirty tracking (reply-blocking for function store writes) */

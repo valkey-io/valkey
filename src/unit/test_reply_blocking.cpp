@@ -759,7 +759,10 @@ TEST_F(FullReplyBlockingTest, BeforeCommandTrackReplOffset) {
     client *c = (client *)zcalloc(sizeof(client));
     replyBlockingClientInit(c);
 
-    struct serverCommand readonly_cmd = {.declared_name = "get", .flags = CMD_READONLY};
+    struct serverCommand readonly_cmd;
+    memset(&readonly_cmd, 0, sizeof(readonly_cmd));
+    readonly_cmd.declared_name = "get";
+    readonly_cmd.flags = CMD_READONLY;
     c->cmd = &readonly_cmd;
 
     server.primary_repl_offset = 500;
@@ -774,7 +777,10 @@ TEST_F(FullReplyBlockingTest, BeforeCommandTrackReplOffset) {
 
 /* Migrated from test_beginCommandReplyBlocking — Case 1: reply-blocking disabled */
 TEST_F(SyncReplicationTest, PreCommandExecReplyBlockingDisabled) {
-    struct serverCommand readonly_cmd = {.declared_name = "get", .flags = CMD_READONLY};
+    struct serverCommand readonly_cmd;
+    memset(&readonly_cmd, 0, sizeof(readonly_cmd));
+    readonly_cmd.declared_name = "get";
+    readonly_cmd.flags = CMD_READONLY;
 
     /* beginCommandReplyBlocking always accesses server.monitors via isCommandReplicatedToMonitors() */
     list *old_monitors = server.monitors;
@@ -800,7 +806,10 @@ TEST_F(SyncReplicationTest, PreCommandExecReplyBlockingDisabled) {
 
 /* Migrated from test_beginCommandReplyBlocking — Case 2: reply-blocking enabled on primary */
 TEST_F(FullReplyBlockingTest, PreCommandExecReplyBlockingEnabledOnPrimary) {
-    struct serverCommand readonly_cmd = {.declared_name = "get", .flags = CMD_READONLY};
+    struct serverCommand readonly_cmd;
+    memset(&readonly_cmd, 0, sizeof(readonly_cmd));
+    readonly_cmd.declared_name = "get";
+    readonly_cmd.flags = CMD_READONLY;
 
     client *c = (client *)zcalloc(sizeof(client));
     replyBlockingClientInit(c);

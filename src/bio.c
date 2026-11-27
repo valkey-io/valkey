@@ -296,6 +296,11 @@ static void bioProcessAofFlushOffload(bio_job *job) {
     }
 
     if (err) {
+        /* On a short write, tell the main thread how much reached the file,
+         * so it can truncate the partial command (0 when nothing did, or
+         * when the write was complete and the fsync failed). */
+        off_t partial = (nwritten > 0 && nwritten != (ssize_t)len) ? (off_t)nwritten : 0;
+        atomic_store_explicit(&server.aof_bio_flush_size, partial, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_errno, err, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_ERR, memory_order_release);
     } else {

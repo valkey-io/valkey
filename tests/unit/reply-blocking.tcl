@@ -3215,3 +3215,78 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         r config set aof-offload-flush-timeout 0
     }
 }
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    test "A FLUSHALL that fails does not hold reads in other databases" {
+        r select 10
+        r set fa:clean v
+        r select 9
+        r DEBUG reply-blocking-pause aof
+        # A write in db 9 that is not durable yet.
+        set w [valkey_deferring_client]
+        $w set fa:dirty v
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+        } else {
+            fail "write was not held"
+        }
+        set f [valkey_deferring_client]
+        $f flushall bad-arg
+        assert_error {*syntax*} {$f read}
+        # A read of a clean key in db 10 is not held.
+        set rd [valkey_deferring_client]
+        $rd select 10
+        assert_equal OK [$rd read]
+        $rd get fa:clean
+        set fd [$rd channel]
+        fconfigure $fd -blocking 0
+        set got ""
+        set start [clock milliseconds]
+        while {[clock milliseconds] - $start < 300 && $got eq ""} { append got [read $fd]; after 5 }
+        fconfigure $fd -blocking 1
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal "\$1\r\nv\r\n" $got
+        foreach c [list $w $f $rd] { $c close }
+    }
+}
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    test "A write with CLIENT REPLY OFF is not counted as a held reply" {
+        r DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client]
+        $w client reply off
+        $w set ro:k v
+        after 100
+        assert_equal 0 [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack]
+        r DEBUG reply-blocking-resume aof
+        $w client reply on
+        assert_equal OK [$w read]
+        $w close
+    }
+}
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    test "KEYS is held after a FLUSHDB that is not durable, with no reply waiting" {
+        r set kf:k v
+        r DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client]
+        $w client reply off
+        $w flushdb
+        set off0 [s master_repl_offset]
+        wait_for_condition 50 20 {[getInfoProperty [r info keyspace] db9] eq {}} else {fail "flush not applied"}
+        assert_equal 0 [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack]
+        set rd [valkey_deferring_client]
+        $rd keys *
+        set fd [$rd channel]
+        fconfigure $fd -blocking 0
+        after 300
+        set got [read $fd]
+        fconfigure $fd -blocking 1
+        r DEBUG reply-blocking-resume aof
+        assert_equal "" $got
+        assert_equal {} [$rd read]
+        $w close
+        $rd close
+    }
+}

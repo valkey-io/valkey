@@ -1232,8 +1232,21 @@ static void processAofBioFlushResult(void) {
 
     case AOF_BIO_FLUSH_ERR: {
         int err = atomic_load_explicit(&server.aof_bio_flush_errno, memory_order_relaxed);
+        off_t partial = atomic_load_explicit(&server.aof_bio_flush_size, memory_order_relaxed);
         server.aof_last_write_errno = err;
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
+
+        /* Like the synchronous path: remove a partial command left by a short
+         * write, so the AOF still loads with aof-load-truncated no. */
+        if (partial > 0) {
+            serverLog(LL_WARNING, "Short write while writing to the AOF file: (nwritten=%lld)", (long long)partial);
+            if (ftruncate(server.aof_fd, server.aof_last_incr_size) == -1) {
+                serverLog(LL_WARNING,
+                          "Could not remove short write from the append-only file. The server may refuse "
+                          "to load the AOF the next time it starts.  ftruncate: %s",
+                          strerror(errno));
+            }
+        }
 
         serverLog(LL_WARNING, "Can't persist AOF for fsync policy 'always': %s. Exiting...", strerror(err));
         exit(1);

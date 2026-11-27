@@ -351,7 +351,8 @@ static inline void initCmdMetrics(const client *c, struct blockedResponse *br) {
 
 
 // Block the last response if it exists in the client output buffer.
-static void blockLastResponseIfExist(const client *c, const preExecutionOffsetPosition *pos, const long long blocked_offset) {
+/* Returns true if a response was added after *pos and is now held. */
+static bool blockLastResponseIfExist(const client *c, const preExecutionOffsetPosition *pos, const long long blocked_offset) {
     serverAssert(pos->recorded);
 
     bool has_new_response = false;
@@ -385,6 +386,7 @@ static void blockLastResponseIfExist(const client *c, const preExecutionOffsetPo
         initCmdMetrics(c, new_block);
         listAddNodeTail(c->reply_blocking_state.blocked_responses, new_block);
     }
+    return has_new_response;
 }
 
 
@@ -445,7 +447,8 @@ static void blockClientAtPosition(client *c, const preExecutionOffsetPosition *p
     /* A MONITOR client held on another client's write has no command. */
     serverLog(LL_DEBUG, "client should be blocked at offset %lld, cmd=%s, is_write=%d", blockingReplOffset,
               c->cmd ? c->cmd->declared_name : "(none)", (c->cmd && (c->cmd->flags & CMD_WRITE)) ? 1 : 0);
-    blockLastResponseIfExist(c, pos, blockingReplOffset);
+    /* No new reply (CLIENT REPLY OFF/SKIP): nothing to hold. */
+    if (!blockLastResponseIfExist(c, pos, blockingReplOffset)) return;
     if (c->reply_blocking_state.waiting_ack_node == NULL) {
         listAddNodeTail(server.reply_blocking.clients_waiting_ack, c);
         c->reply_blocking_state.waiting_ack_node = listLast(server.reply_blocking.clients_waiting_ack);
@@ -794,7 +797,8 @@ static long long getSingleCommandBlockingOffsetForConsistentWrites(struct client
     // any uncommitted write anywhere. Block them on the newest offset whenever
     // any data is dirty.
     if (IS_KEYSPACE_GLOBAL(c->cmd) &&
-        (listLength(server.reply_blocking.clients_waiting_ack) > 0 || hasUncommittedKeys() || isUncommittedFunctionStore())) {
+        (listLength(server.reply_blocking.clients_waiting_ack) > 0 || hasUncommittedKeys() ||
+         isUncommittedFunctionStore() || c->db->dirty_repl_offset > server.reply_blocking.previous_acked_offset)) {
         blocking_repl_offset = server.primary_repl_offset;
     } else if ((server.primary_repl_offset > server.reply_blocking.pre_call_replication_offset) || (server.also_propagate.numops > server.reply_blocking.pre_call_num_ops_pending_propagation)) {
         blocking_repl_offset = getSingleCommandBlockingOffsetForReplicatingCommand(c);
@@ -855,7 +859,12 @@ void computeCommandBlockingOffset(client *c) {
         tracking_client->reply_blocking_state.current_command_repl_offset = current_cmd_blocking_offset;
     }
 
-    handleDatabaseModification(c);
+    /* Only a command that propagated changed a database: FLUSHALL with a
+     * syntax error must not hold reads in every database. */
+    if (server.primary_repl_offset > server.reply_blocking.pre_call_replication_offset ||
+        server.also_propagate.numops > server.reply_blocking.pre_call_num_ops_pending_propagation) {
+        handleDatabaseModification(c);
+    }
 }
 
 // Perform pre-processing before command execution for a given client.

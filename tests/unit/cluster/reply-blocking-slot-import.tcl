@@ -55,3 +55,47 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network durability
         $rd close
     }
 }
+
+start_cluster 1 0 {tags {logreqres:skip external:skip cluster durability} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes auto-aof-rewrite-percentage 0}} {
+    test "CLUSTER GETKEYSINSLOT is held while a write to the slot is not durable" {
+        set slot [R 0 cluster keyslot gk:k]
+        R 0 DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client 0]
+        $w set gk:k v
+        set rd [valkey_deferring_client 0]
+        $rd cluster getkeysinslot $slot 10
+        after 300
+        set fd [$rd channel]
+        fconfigure $fd -blocking 0
+        set got [read $fd]
+        fconfigure $fd -blocking 1
+        R 0 DEBUG reply-blocking-resume aof
+        assert_equal "" $got
+        assert_equal OK [$w read]
+        assert_equal {gk:k} [$rd read]
+        $w close
+        $rd close
+    }
+    test "CLUSTER GETKEYSINSLOT is held after a FLUSHALL that is not durable, with no reply waiting" {
+        R 0 set gk:k v
+        set slot [R 0 cluster keyslot gk:k]
+        R 0 DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client 0]
+        $w client reply off
+        $w flushall
+        wait_for_condition 50 20 {[getInfoProperty [R 0 info keyspace] db0] eq {}} else {fail "flush not applied"}
+        assert_equal 0 [getInfoProperty [R 0 info debug] reply_blocking_clients_waiting_ack]
+        set rd [valkey_deferring_client 0]
+        $rd cluster getkeysinslot $slot 10
+        after 300
+        set fd [$rd channel]
+        fconfigure $fd -blocking 0
+        set got [read $fd]
+        fconfigure $fd -blocking 1
+        R 0 DEBUG reply-blocking-resume aof
+        assert_equal "" $got
+        assert_equal {} [$rd read]
+        $w close
+        $rd close
+    }
+}

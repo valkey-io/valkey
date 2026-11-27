@@ -136,7 +136,11 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
             /* Defer only the client (pub/sub) notification until the write is acknowledged.
              * The deferred task re-enters this function while
              * in_post_commit_task_execution is set, so modules are not notified again. */
-            if (server.notify_keyspace_events & type) {
+            /* Like the checks below: nothing to publish when the class is
+             * off, neither K nor E is on, or nobody is subscribed. */
+            if ((server.notify_keyspace_events & type) &&
+                (server.notify_keyspace_events & (NOTIFY_KEYSPACE | NOTIFY_KEYEVENT)) &&
+                serverPubsubSubscriptionCount() > 0) {
                 replyBlockingRegisterPostCommitTask(
                     POST_COMMIT_KEYSPACE_NOTIFY_TASK,
                     (void *)(long)type,

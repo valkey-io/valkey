@@ -531,6 +531,11 @@ void trackingDeliverFlushInvalidation(const uint64_t *ids, size_t count) {
  * flush. A tiny accessor over server.tracking_pending_keys rather than
  * having callers reach into the list themselves, so this file stays the
  * sole owner of how pending invalidations are tracked. */
+/* Whether any client tracks keys in BCAST mode (has a prefix registered). */
+bool trackingHasBroadcastPrefixes(void) {
+    return PrefixTable != NULL && raxSize(PrefixTable) > 0;
+}
+
 bool trackingHasPendingKeyInvalidations(void) {
     return listLength(server.tracking_pending_keys) > 0;
 }

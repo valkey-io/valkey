@@ -765,6 +765,9 @@ static long long getSingleCommandBlockingOffsetForNonReplicatingCommand(client *
         return -1;
     } else if (c->cmd->flags & (CMD_READONLY | CMD_WRITE)) {
         blocking_repl_offset = c->db->dirty_repl_offset;
+        /* Not only a safety net: some commands depend on a key without
+         * lookupKey() (DEL and UNLINK delete directly, MEMORY USAGE uses
+         * dbFind()), so replyBlockingTrackKeyRead() never sees them. */
         getKeysResult result;
         initGetKeysResult(&result);
         int numkeys = getKeysUsingKeySpecs(c->cmd, c->argv, c->argc, GET_KEYSPEC_DEFAULT, &result);

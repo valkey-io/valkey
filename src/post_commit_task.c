@@ -290,6 +290,9 @@ bool replyBlockingSignalModifiedKey(struct client *c, struct serverDb *db, struc
      * reply-blocking providers acknowledge the write. */
     size_t count;
     uint64_t *ids = trackingDetachKeyClients(key, &count);
+    /* Nothing to deliver: no client tracked the key and none is in BCAST mode.
+     * Skip the task, which would allocate and pin the key for a no-op. */
+    if (ids == NULL && !trackingHasBroadcastPrefixes()) return true;
     if (!replyBlockingRegisterPostCommitTask(POST_COMMIT_KEY_INVALIDATION_TASK, (void *)c, (void *)key, (void *)ids,
                                              (void *)(uintptr_t)count)) {
         zfree(ids);

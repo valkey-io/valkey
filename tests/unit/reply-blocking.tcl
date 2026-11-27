@@ -3290,3 +3290,25 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         $rd close
     }
 }
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    test "MEMORY USAGE of a key that is not durable is held" {
+        r select 9
+        r DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client]
+        $w set mu:k v
+        set rd [valkey_deferring_client]
+        $rd memory usage mu:k
+        set fd [$rd channel]
+        fconfigure $fd -blocking 0
+        after 300
+        set got [read $fd]
+        fconfigure $fd -blocking 1
+        r DEBUG reply-blocking-resume aof
+        assert_equal "" $got
+        assert_equal OK [$w read]
+        assert_morethan [$rd read] 0
+        $w close
+        $rd close
+    }
+}

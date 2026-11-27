@@ -3333,6 +3333,7 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast);
 void trackingScheduleKeyInvalidation(uint64_t client_id, robj *keyobj);
 void trackingHandlePendingKeyInvalidations(void);
 bool trackingHasPendingKeyInvalidations(void);
+bool trackingHasBroadcastPrefixes(void);
 void trackingInvalidateKeysOnFlush(int async);
 uint64_t *trackingDetachKeyClients(robj *keyobj, size_t *count);
 void trackingDeliverKeyInvalidation(client *c, robj *keyobj, const uint64_t *ids, size_t count);

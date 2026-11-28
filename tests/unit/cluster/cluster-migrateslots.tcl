@@ -3217,8 +3217,8 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {repl-d
         wait_for_migration_field 3 $job_name state occurring-on-primary
         wait_for_migration_field 0 $job_name state waiting-for-paused
 
-        # The full sync fails the replica's tracking job, while the primary's
-        # import is still waiting for the source to pause.
+        # The replica keeps tracking the import across the full sync, while the
+        # primary's import is still waiting for the source to pause.
         set syncs [status [Rn 0] sync_full]
         R 0 debug change-repl-id
         R 0 client kill type replica
@@ -3227,7 +3227,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {repl-d
         } else {
             fail "Replica did not full sync"
         }
-        wait_for_migration_field 3 $job_name state failed
+        assert_equal occurring-on-primary [dict get [get_migration_by_name 3 $job_name] state]
 
         # Verify writes made after the full sync survive FINISH reconciliation.
         assert_equal OK [R 2 SET $key value]

@@ -323,6 +323,206 @@ start_server {tags {"acl external:skip"}} {
         $rd close
     } {0}
 
+    foreach resp {2 3} {
+        foreach {subscribe keep drop} {
+            SUBSCRIBE reauth:keep reauth:drop
+            PSUBSCRIBE reauth:keep* reauth:drop*
+            SSUBSCRIBE reauth:keep reauth:drop
+        } {
+            test "AUTH and $subscribe subscriptions (RESP$resp)" {
+                r AUTH default ""
+                r ACL SETUSER reauth_a reset on >reauth_a_pass ~* resetchannels \
+                    &reauth:keep* &reauth:drop* +@all
+                r ACL SETUSER reauth_b reset on >reauth_b_pass ~* resetchannels \
+                    &reauth:keep* +@all
+
+                set rd [valkey_deferring_client]
+                $rd HELLO $resp
+                $rd read
+                $rd AUTH reauth_a reauth_a_pass
+                assert_equal OK [$rd read]
+                $rd $subscribe $keep $drop
+                $rd read
+                $rd read
+                if {$resp == 2} {
+                    assert_error {*only (P|S)SUBSCRIBE*} {
+                        $rd AUTH reauth_b reauth_b_pass
+                        $rd read
+                    }
+                } else {
+                    $rd AUTH reauth_b reauth_b_pass
+                    assert_equal OK [$rd read]
+                    $rd ACL WHOAMI
+                    assert_equal reauth_b [$rd read]
+
+                    if {$subscribe eq "PSUBSCRIBE"} {
+                        assert_equal 0 [r PUBLISH reauth:drop:x removed]
+                        assert_equal 1 [r PUBLISH reauth:keep:x retained]
+                        assert_equal {pmessage reauth:keep* reauth:keep:x retained} [$rd read]
+                    } elseif {$subscribe eq "SSUBSCRIBE"} {
+                        assert_equal [list $drop 0] [r PUBSUB SHARDNUMSUB $drop]
+                        assert_equal [list $keep 1] [r PUBSUB SHARDNUMSUB $keep]
+                        assert_equal 1 [r SPUBLISH $keep retained]
+                        assert_equal [list smessage $keep retained] [$rd read]
+                    } else {
+                        assert_equal [list $drop 0] [r PUBSUB NUMSUB $drop]
+                        assert_equal [list $keep 1] [r PUBSUB NUMSUB $keep]
+                        assert_equal 1 [r PUBLISH $keep retained]
+                        assert_equal [list message $keep retained] [$rd read]
+                    }
+
+                    r ACL SETUSER reauth_a resetchannels
+                    $rd PING
+                    assert_equal PONG [$rd read]
+                    if {$subscribe eq "PSUBSCRIBE"} {
+                        assert_equal 1 [r PUBLISH reauth:keep:x after-revocation]
+                        assert_equal {pmessage reauth:keep* reauth:keep:x after-revocation} [$rd read]
+                    } elseif {$subscribe eq "SSUBSCRIBE"} {
+                        assert_equal 1 [r SPUBLISH $keep after-revocation]
+                        assert_equal [list smessage $keep after-revocation] [$rd read]
+                    } else {
+                        assert_equal 1 [r PUBLISH $keep after-revocation]
+                        assert_equal [list message $keep after-revocation] [$rd read]
+                    }
+                }
+                $rd close
+                r ACL DELUSER reauth_a reauth_b
+            }
+        }
+    }
+
+    test {Failed AUTH keeps RESP3 subscriptions with the original user} {
+        r AUTH default ""
+        r ACL SETUSER reauth_fail_a reset on >reauth_fail_a_pass ~* resetchannels &reauth:fail +@all
+        r ACL SETUSER reauth_fail_b reset on >reauth_fail_b_pass ~* resetchannels +@all
+
+        set rd [valkey_deferring_client]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH reauth_fail_a reauth_fail_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE reauth:fail
+        assert_equal {subscribe reauth:fail 1} [$rd read]
+
+        $rd AUTH reauth_fail_b wrong_password
+        assert_error {*WRONGPASS*} {$rd read}
+        $rd ACL WHOAMI
+        assert_equal reauth_fail_a [$rd read]
+        assert_equal {reauth:fail 1} [r PUBSUB NUMSUB reauth:fail]
+        assert_equal 1 [r PUBLISH reauth:fail retained]
+        assert_equal {message reauth:fail retained} [$rd read]
+
+        $rd close
+        r ACL DELUSER reauth_fail_a reauth_fail_b
+    }
+
+    test {A subscription cannot receive after its creator's channels are revoked following AUTH B} {
+        r AUTH default ""
+        r ACL SETUSER origin_a reset on >origin_a_pass ~* resetchannels &origin:sealed +@all
+        r ACL SETUSER origin_b reset on >origin_b_pass ~* resetchannels +@all
+
+        set fresh_b [valkey_deferring_client]
+        $fresh_b HELLO 3
+        $fresh_b read
+        $fresh_b AUTH origin_b origin_b_pass
+        assert_equal OK [$fresh_b read]
+        $fresh_b SUBSCRIBE origin:sealed
+        assert_error {*NOPERM*} {$fresh_b read}
+        $fresh_b close
+
+        set switched [valkey_deferring_client]
+        $switched HELLO 3
+        $switched read
+        $switched AUTH origin_a origin_a_pass
+        assert_equal OK [$switched read]
+        $switched SUBSCRIBE origin:sealed
+        assert_equal {subscribe origin:sealed 1} [$switched read]
+
+        set ordinary [valkey_deferring_client]
+        $ordinary HELLO 3
+        $ordinary read
+        $ordinary AUTH origin_a origin_a_pass
+        assert_equal OK [$ordinary read]
+        $ordinary SUBSCRIBE origin:sealed
+        assert_equal {subscribe origin:sealed 1} [$ordinary read]
+
+        set observer [valkey_deferring_client]
+        $observer HELLO 3
+        $observer read
+        $observer SUBSCRIBE origin:sealed
+        assert_equal {subscribe origin:sealed 1} [$observer read]
+
+        assert_equal 3 [r PUBLISH origin:sealed before-revocation]
+        assert_equal {message origin:sealed before-revocation} [$switched read]
+        assert_equal {message origin:sealed before-revocation} [$ordinary read]
+        assert_equal {message origin:sealed before-revocation} [$observer read]
+
+        $switched AUTH origin_b origin_b_pass
+        assert_equal OK [$switched read]
+        $switched ACL WHOAMI
+        assert_equal origin_b [$switched read]
+        r ACL SETUSER origin_a resetchannels
+
+        assert_equal 1 [r PUBLISH origin:sealed post-revocation]
+        assert_equal {origin:sealed 1} [r PUBSUB NUMSUB origin:sealed]
+        assert_equal {message origin:sealed post-revocation} [$observer read]
+        $switched PING
+        assert_equal PONG [$switched read]
+
+        $switched close
+        $ordinary close
+        $observer close
+        r ACL DELUSER origin_a origin_b
+    }
+
+    test {Same-user AUTH retains an authorized RESP3 subscription} {
+        r AUTH default ""
+        r ACL SETUSER same_user reset on >same_user_pass ~* resetchannels &same:channel +@all
+
+        set rd [valkey_deferring_client]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH same_user same_user_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE same:channel
+        assert_equal {subscribe same:channel 1} [$rd read]
+        $rd AUTH same_user same_user_pass
+        assert_equal OK [$rd read]
+        assert_equal {same:channel 1} [r PUBSUB NUMSUB same:channel]
+        assert_equal 1 [r PUBLISH same:channel retained]
+        assert_equal {message same:channel retained} [$rd read]
+
+        $rd close
+        r ACL DELUSER same_user
+    }
+
+    test {HELLO 3 AUTH filters an existing RESP3 subscription} {
+        r AUTH default ""
+        r ACL SETUSER reauth_hello_a reset on >reauth_hello_a_pass ~* resetchannels \
+            &reauth:hello:* +@all
+        r ACL SETUSER reauth_hello_b reset on >reauth_hello_b_pass ~* resetchannels \
+            &reauth:hello:keep +@all
+
+        set rd [valkey_deferring_client]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH reauth_hello_a reauth_hello_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE reauth:hello:keep reauth:hello:drop
+        $rd read
+        $rd read
+
+        $rd HELLO 3 AUTH reauth_hello_b reauth_hello_b_pass
+        $rd read
+        $rd ACL WHOAMI
+        assert_equal reauth_hello_b [$rd read]
+        assert_equal {reauth:hello:drop 0} [r PUBSUB NUMSUB reauth:hello:drop]
+        assert_equal {reauth:hello:keep 1} [r PUBSUB NUMSUB reauth:hello:keep]
+
+        $rd close
+        r ACL DELUSER reauth_hello_a reauth_hello_b
+    }
+
     test {blocked command gets rejected when reprocessed after permission change} {
         r auth default ""
         r config resetstat

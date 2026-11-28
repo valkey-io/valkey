@@ -7,6 +7,9 @@
  * propagateNow().
  *
  * Commands:
+ *   PAUSETEST.CALL_NOW key value      - synchronously calls VM_Call("SET")
+ *   PAUSETEST.REPLICATE_NOW key value - synchronously calls VM_Replicate
+ *   PAUSETEST.VERBATIM_NOW key value  - mutates key and replicates verbatim
  *   PAUSETEST.TIMER_CALL       - schedules a timer that does VM_Call("SET")
  *   PAUSETEST.TIMER_REPLICATE  - schedules a timer that does VM_Replicate
  *   PAUSETEST.TIMER_VERBATIM   - schedules a timer that does VM_ReplicateVerbatim
@@ -22,6 +25,49 @@
  * "ERROR" = error reply / VM_Replicate* returned an error.
  * Only one timer runs at a time, so a single variable is enough. */
 static const char *last_result = "NONE";
+
+static int setStringKey(ValkeyModuleCtx *ctx, ValkeyModuleString *key_name, ValkeyModuleString *value) {
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, key_name, VALKEYMODULE_WRITE);
+    if (key == NULL) return VALKEYMODULE_ERR;
+
+    int result = ValkeyModule_StringSet(key, value);
+    ValkeyModule_CloseKey(key);
+    return result;
+}
+
+/* PAUSETEST.CALL_NOW key value - Execute and replicate SET through VM_Call. */
+int PauseTestCallNow_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "SET", "ss!E", argv[1], argv[2]);
+    if (reply == NULL || ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_ERROR) {
+        if (reply != NULL) ValkeyModule_FreeCallReply(reply);
+        return ValkeyModule_ReplyWithError(ctx, "ERR VM_Call failed");
+    }
+
+    ValkeyModule_FreeCallReply(reply);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* PAUSETEST.REPLICATE_NOW key value - Mutate locally, then replicate SET. */
+int PauseTestReplicateNow_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    if (setStringKey(ctx, argv[1], argv[2]) == VALKEYMODULE_ERR)
+        return ValkeyModule_ReplyWithError(ctx, "ERR local mutation failed");
+    if (ValkeyModule_Replicate(ctx, "SET", "ss", argv[1], argv[2]) == VALKEYMODULE_ERR)
+        return ValkeyModule_ReplyWithError(ctx, "ERR VM_Replicate failed");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* PAUSETEST.VERBATIM_NOW key value - Mutate locally, then replay this command. */
+int PauseTestVerbatimNow_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    if (setStringKey(ctx, argv[1], argv[2]) == VALKEYMODULE_ERR)
+        return ValkeyModule_ReplyWithError(ctx, "ERR local mutation failed");
+    if (ValkeyModule_ReplicateVerbatim(ctx) == VALKEYMODULE_ERR)
+        return ValkeyModule_ReplyWithError(ctx, "ERR VM_ReplicateVerbatim failed");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
 
 /* Timer callback: VM_Call with replication. */
 void timerCallHandler(ValkeyModuleCtx *ctx, void *data) {
@@ -107,6 +153,18 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     UNUSED(argc);
 
     if (ValkeyModule_Init(ctx, "pausetest", 1, VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.CALL_NOW", PauseTestCallNow_Command, "write", 1, 1, 1) ==
+        VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.REPLICATE_NOW", PauseTestReplicateNow_Command, "write", 1, 1, 1) ==
+        VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.VERBATIM_NOW", PauseTestVerbatimNow_Command, "write", 1, 1, 1) ==
+        VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.TIMER_CALL", PauseTestTimerCall_Command, "", 0, 0, 0) ==
         VALKEYMODULE_ERR)

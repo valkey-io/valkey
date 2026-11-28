@@ -375,8 +375,10 @@ void execCommand(client *c) {
         c->argv_len = c->mstate->commands[j].argv_len;
         c->cmd = c->realcmd = c->mstate->commands[j].cmd;
         /* A script overwrites the caller's slot with the slot of the last
-         * command it called, so each command starts from the transaction's slot. */
-        c->slot = orig_slot;
+         * command it called, so each command starts from the transaction's slot.
+         * Clients we must obey have no transaction slot and keep the one their
+         * commands backfill, the same as after the loop. */
+        if (!mustObeyClient(c)) c->slot = orig_slot;
 
         /* ACL permissions are also checked at the time of execution in case
          * they were changed after the commands were queued. */

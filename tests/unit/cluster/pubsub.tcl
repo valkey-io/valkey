@@ -20,7 +20,7 @@ proc all_nodes_received_publish {instance instances initial_received_var} {
 proc test_cluster_publish {instance instances} {
     # Ensure the publishing instance has established connections to all other cluster nodes.
     wait_for_condition 50 100 {
-        [llength [lsearch -all -inline [split [R $instance cluster nodes] "\n"] "*connected*"]] >= $instances
+        [llength [get_cluster_nodes $instance connected]] >= $instances
     } else {
         fail "Node $instance did not connect to all cluster nodes"
     }

@@ -47,6 +47,8 @@ static void exitScriptTimedOutMode(scriptRunCtx *run_ctx) {
     serverAssert(run_ctx == curr_run_ctx);
     serverAssert(scriptIsTimedOut());
     run_ctx->flags &= ~SCRIPT_TIMEDOUT;
+    /* A module yield that started earlier in the same command is still active. */
+    if (!server.busy_module_yield_flags) server.yielding_client = NULL;
     blockingOperationEnds();
     /* if we are a replica and we have an active primary, set it for continue processing */
     if (server.primary_host && server.primary) queueClientForReprocessing(server.primary);
@@ -57,6 +59,7 @@ static void enterScriptTimedOutMode(scriptRunCtx *run_ctx) {
     serverAssert(!scriptIsTimedOut());
     /* Mark script as timed out */
     run_ctx->flags |= SCRIPT_TIMEDOUT;
+    if (!server.yielding_client) server.yielding_client = server.current_client;
     blockingOperationStarts();
 }
 

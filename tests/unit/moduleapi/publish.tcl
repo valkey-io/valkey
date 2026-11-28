@@ -31,4 +31,31 @@ start_server {tags {"modules"}} {
         set _ ""
     } {} {resp3}
 
+    test {Module publish to self from an allow-busy command during a busy script} {
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        set rd_script [valkey_deferring_client]
+        test_defer {$rd_script close}
+        $rd hello 3
+        $rd read
+        $rd subscribe foo
+        $rd read
+        test_config_set r busy-reply-threshold 10
+
+        $rd_script eval {while true do end} 0
+        test_defer {catch {r script kill}}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+
+        $rd publish.busy foo hello
+        assert_equal {message foo hello} [$rd read]
+        assert_equal 1 [$rd read]
+        r script kill
+        assert_error {*killed*} {$rd_script read}
+        $rd_script ping
+        assert_equal {PONG} [$rd_script read]
+    }
 }

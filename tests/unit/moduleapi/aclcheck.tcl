@@ -56,8 +56,10 @@ start_server {tags {"modules acl"}} {
         assert_equal [$rd read] OK
         $rd select 5
         catch {$rd read} reply
-        assert_equal OK $reply
+        $rd aclcheck.module.user.rejected.db.list.free
+        assert_equal OK [$rd read]
         $rd close
+        assert_equal OK $reply
     }
 
     test {test module check acl for channel perm} {

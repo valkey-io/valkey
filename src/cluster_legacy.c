@@ -2469,6 +2469,17 @@ void clusterAddNode(clusterNode *node) {
     serverAssert(retval == DICT_OK);
 }
 
+/* Mark `slot` in a lazily allocated CLUSTER_SLOTS-sized set of slots this node
+ * stops serving, so the caller can finish its slot loop and then purge them all
+ * with a single hotkeysPurgeSlots(). Nothing is allocated unless a slot is
+ * actually lost, and nothing happens at all when hot-key detection is off, so
+ * the common path pays nothing. */
+static void hotkeysMarkLostSlot(unsigned char **lost, int slot) {
+    if (!hotkeysEnabled()) return;
+    if (*lost == NULL) *lost = zcalloc(CLUSTER_SLOTS);
+    (*lost)[slot] = 1;
+}
+
 /* Remove a node from the cluster. The function performs the high level
  * cleanup, calling freeClusterNode() for the low level cleanup.
  * Here we do the following:
@@ -2488,12 +2499,26 @@ void clusterDelNode(clusterNode *delnode) {
     int j;
     dictIterator *di;
     dictEntry *de;
+    unsigned char *hk_lost_slots = NULL;
 
     /* 1) Mark slots as unassigned. */
     for (j = 0; j < CLUSTER_SLOTS; j++) {
-        if (getImportingSlotSource(j) == delnode) setImportingSlotSource(j, NULL);
+        if (getImportingSlotSource(j) == delnode) {
+            /* We were importing this slot from the node being forgotten, so
+             * ASKING reads may have left hot-key entries for keys we stop
+             * serving here. clusterDelSlot() below no longer purges, so collect
+             * the slot and purge once after the loop rather than scanning the
+             * summary 16384 times. */
+            hotkeysMarkLostSlot(&hk_lost_slots, j);
+            setImportingSlotSource(j, NULL);
+        }
         if (getMigratingSlotDest(j) == delnode) setMigratingSlotDest(j, NULL);
         if (server.cluster->slots[j] == delnode) clusterDelSlot(j);
+    }
+
+    if (hk_lost_slots) {
+        hotkeysPurgeSlots(hk_lost_slots);
+        zfree(hk_lost_slots);
     }
 
     /* 2) Remove failure reports. */
@@ -3413,10 +3438,14 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                  * keys on this node, and a lookup miss records a key that never
                  * existed at all — so the dirty-slot path above cannot be the
                  * one that drops them. Collected here and purged in a single
-                 * pass below, never once per slot. */
-                if (hotkeysEnabled() && server.cluster->slots[j] == cur_primary && sender != cur_primary) {
-                    if (hk_lost_slots == NULL) hk_lost_slots = zcalloc(CLUSTER_SLOTS);
-                    hk_lost_slots[j] = 1;
+                 * pass below, never once per slot.
+                 *
+                 * A same-shard sender is excluded: that is a failover inside
+                 * our own shard, where we psync from the promoted node and go
+                 * on serving the same keys, so there is nothing to drop. If
+                 * that resync turns out to be a full one, emptyData() purges. */
+                if (!are_in_same_shard && server.cluster->slots[j] == cur_primary && sender != cur_primary) {
+                    hotkeysMarkLostSlot(&hk_lost_slots, j);
                 }
 
                 if (clusterIsSlotExporting(j)) exporting_slots_count++;
@@ -3462,6 +3491,11 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                         serverLog(LL_NOTICE, "Slot %d is no longer being imported from node %.40s (%s) in shard %.40s.",
                                   j, in->name, humanNodename(in), in->shard_id);
                         setImportingSlotSource(j, NULL);
+                        /* The import is cancelled, so we stop serving this slot.
+                         * Any entry recorded by an ASKING read against it is
+                         * collected here, since the slot was owned by the source
+                         * node rather than by us and so is not caught above. */
+                        hotkeysMarkLostSlot(&hk_lost_slots, j);
                     }
                 }
 

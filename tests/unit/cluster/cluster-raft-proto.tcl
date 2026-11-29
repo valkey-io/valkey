@@ -2211,6 +2211,58 @@ test "Raft proto: a reset node still ignores its old leader after a restart" {
         } else {
             fail "the node didn't follow the AE after the MEET"
         }
+    }
+}
+
+test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # L leads a cluster of L and us (voters) and P (learner, its own shard)
+        # L commits two entries:
+        #   - First, slot 100 moves to us
+        #   - Second, we become a replica of P
+        # This is allowed under the leader's pre-validation checks
+        # Then, we become a replica that owns a slot, and we crash on an assertion
+        # in clusterSetPrimary that our number of slots is 0
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_shard [string repeat a 40]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$self_shard"
+
+        set l_id [string repeat "1" 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        
+        set p_id [string repeat "2" 40]
+        set p_shard [string repeat c 40]
+        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
+        
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+
+        # L commits the cluster, slot 100 to us, then us as P's replica
+        set entries [list \
+            "1 NODE_JOIN $l_id $l_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter" \
+            "1 NODE_JOIN $p_id $p_addr learner" \
+            "1 SLOT_CHANGE - 0 $self_id 0 100" \
+            "1 SET_REPLICA_OF $self_id $self_shard 0 $p_id $p_shard 0"]
+        set n [llength $entries]
+        raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
+
+        # Probe with an AE we know is rejected, read in a later pass, as an end marker
+        raft_send $fd "AE $l_id 1 1000 1 0 0 0"
+        raft_recv_until $fd "AE_ACK 1 0 *"
+
+        # We're still a primary that owns slot 100
+        set me [get_myself 0]
+        assert_equal - [dict get $me slaveof]
+        assert_equal {100} [dict get $me slots]
+
         close $fd
     }
 }

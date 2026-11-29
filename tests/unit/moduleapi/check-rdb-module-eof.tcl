@@ -41,7 +41,7 @@ tags "modules external:skip" {
 
     test {valkey-check-rdb reports an RDB truncated inside a module value} {
         set exited [run_with_deadline 10 $server_path/check.out \
-            $::VALKEY_CHECK_RDB_BIN $server_path/truncated.rdb]
+            src/valkey-check-rdb $server_path/truncated.rdb]
         set output [exec cat $server_path/check.out]
         assert_equal $exited 1 "valkey-check-rdb still running after 10s; output: $output"
         assert_match {*RDB ERROR DETECTED*} $output
@@ -50,7 +50,7 @@ tags "modules external:skip" {
     test {Startup load of an RDB truncated inside a module value exits} {
         set port [find_available_port $::baseport $::portcount]
         set exited [run_with_deadline 10 $server_path/startup.out \
-            $::VALKEY_SERVER_BIN --port $port --dir $server_path --dbfilename truncated.rdb \
+            src/valkey-server --port $port --dir $server_path --dbfilename truncated.rdb \
             --save "" --loadmodule $testmodule --logfile $server_path/startup.log]
         set output [exec cat $server_path/startup.out]
         assert_equal $exited 1 "valkey-server still running after 10s; checker output: $output"
@@ -60,7 +60,7 @@ tags "modules external:skip" {
 
     test {valkey-check-rdb reports an unknown opcode inside a module value} {
         set exited [run_with_deadline 10 $server_path/badopcode.out \
-            $::VALKEY_CHECK_RDB_BIN $server_path/badopcode.rdb]
+            src/valkey-check-rdb $server_path/badopcode.rdb]
         set output [exec cat $server_path/badopcode.out]
         assert_equal $exited 1 "valkey-check-rdb still running after 10s; output: $output"
         assert_match {*Unknown opcode 9 in module test___dt value*} $output

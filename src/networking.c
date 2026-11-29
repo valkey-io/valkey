@@ -5512,8 +5512,6 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
                 filter->ip = NULL;
             }
             filter->ip = sdsnew(objectGetVal(c->argv[index + 1]));
-            /* An empty value would match every client whose address starts
-             * with ':', such as ::1 (the address must be followed by ':'). */
             if (sdslen(filter->ip) == 0) {
                 addReplyError(c, "IP filter cannot be empty");
                 return C_ERR;
@@ -5525,8 +5523,6 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
                 filter->not_ip = NULL;
             }
             filter->not_ip = sdsnew(objectGetVal(c->argv[index + 1]));
-            /* An empty value would match every client whose address starts
-             * with ':', such as ::1 (the address must be followed by ':'). */
             if (sdslen(filter->not_ip) == 0) {
                 addReplyError(c, "NOT-IP filter cannot be empty");
                 return C_ERR;
@@ -5639,12 +5635,18 @@ static int clientMatchesIpFilter(client *c, sds ip) {
     const char *peerid = getClientPeerId(c);
     if (!peerid) return 0;
 
-    if (peerid[0] == '[') peerid++; /* IPv6 wrapped in square brackets */
+    int bracketed = peerid[0] == '['; /* IPv6 wrapped in square brackets */
+    if (bracketed) peerid++;
     size_t len = sdslen(ip);
     if (strncmp(peerid, ip, len) != 0) return 0;
 
     peerid += len;
-    if (peerid[0] == ']') peerid++; /* Skip trailing ] for IPv6 */
+    /* The whole bracketed address must match, not a part of it ending
+     * at one of its colons. */
+    if (bracketed) {
+        if (peerid[0] != ']') return 0;
+        peerid++;
+    }
 
     if (peerid[0] != ':') return 0; /* IP:port colon check */
     peerid++;

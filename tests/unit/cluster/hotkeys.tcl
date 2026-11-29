@@ -123,11 +123,11 @@ start_cluster 1 0 {tags {external:skip cluster}} {
 # clusterUpdateSlotsConfigWith(), which is where the purge has to happen.
 start_cluster 2 0 {tags {external:skip cluster}} {
     test "Losing a slot through gossip clears its hot-key entries" {
-        # A long window matters here: with a 1 second window an entry ages out
-        # within two seconds on its own, which would pass whether or not the
-        # purge happened. At 10 seconds the frozen window still has about ten
-        # seconds to live when the slot changes hands, so an entry that
-        # disappears in that span disappeared because it was purged.
+        # The window length matters here: at one second an entry ages out within
+        # two seconds on its own, so the test would pass whether or not the
+        # purge happened. Ten seconds is long enough to sample under, and the
+        # window is stretched below before the slot changes hands so the frozen
+        # snapshot cannot rotate during the wait.
         foreach idx {0 1} {
             R $idx config set hotkeys-top-k 16
             R $idx config set hotkeys-sampling-percentage 100
@@ -177,14 +177,21 @@ start_cluster 2 0 {tags {external:skip cluster}} {
         assert {[lsearch $names $key_lost] >= 0}
         assert {[lsearch $names $key_kept] >= 0}
 
+        # The frozen snapshot now exists, so stretch the window past the wait
+        # below: wait_for_cluster_propagation allows 60 seconds, and a rotation
+        # in that span would drop $key_lost for the wrong reason — making the
+        # purge assertion pass on an entry that merely aged out — and drop
+        # $key_kept, failing the test with correct behaviour. Changing the
+        # config resets only the live window and keeps the frozen one.
+        R 0 config set hotkeys-window-seconds 300
+
         # Hand the slot to node 1 by telling node 1, so node 0 finds out through
         # gossip rather than through its own SETSLOT, where slot_was_mine would
         # already be false.
         R 1 cluster setslot $slot_lost node $target
         wait_for_cluster_propagation
 
-        # Read once, immediately: the frozen window has not rotated yet, so this
-        # distinguishes a purge from an entry ageing out.
+        # The frozen window cannot have rotated, so a missing entry was purged.
         set names [hk_names_of [R 0 hotkeys get]]
         assert {[lsearch $names $key_lost] < 0}
         assert {[lsearch $names $key_kept] >= 0}

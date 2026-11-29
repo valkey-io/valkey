@@ -388,6 +388,18 @@ reset has forgotten all nodes.
 - The cluster ID is saved as `clusterId` in the vars line, and is shown as
   `cluster_raft_cluster_id` in CLUSTER INFO.
 
+A message with another cluster ID is dropped, except for the join handshake
+(HELLO, HI, MEET, ADD_ME, WELCOME, MEET_REJECTED), which is how nodes of
+different clusters meet. This keeps a node that left a cluster with CLUSTER
+RESET from following the old leader, which may still send it AE, votes and
+proposals until it forgets the node: before the node MEETs anyone, while its
+MEET is unanswered, and after it has stepped down to join another cluster.
+
+A joiner that times out or restarts has a new cluster ID, so it also ignores
+the cluster it tried to join. If that cluster commits its NODE_JOIN anyway, it
+keeps a member that doesn't respond until it is forgotten, or until it MEETs
+the node again, which gives the node that cluster's ID.
+
 ### Two singletons meeting
 
 ```

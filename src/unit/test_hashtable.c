@@ -1,3 +1,4 @@
+#include "../fmacros.h"
 #include "../hashtable.h"
 #include "test_help.h"
 #include "../mt19937-64.h"
@@ -177,18 +178,20 @@ static int add_find_delete_test_helper(int flags) {
 int test_add_find_delete(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
+    size_t used_memory_before = zmalloc_used_memory();
     TEST_ASSERT(add_find_delete_test_helper(flags) == 0);
-    TEST_ASSERT(zmalloc_used_memory() == 0);
+    TEST_ASSERT(zmalloc_used_memory() == used_memory_before);
     return 0;
 }
 
 int test_add_find_delete_avoid_resize(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
+    size_t used_memory_before = zmalloc_used_memory();
     hashtableSetResizePolicy(HASHTABLE_RESIZE_AVOID);
     TEST_ASSERT(add_find_delete_test_helper(flags) == 0);
     hashtableSetResizePolicy(HASHTABLE_RESIZE_ALLOW);
-    TEST_ASSERT(zmalloc_used_memory() == 0);
+    TEST_ASSERT(zmalloc_used_memory() == used_memory_before);
     return 0;
 }
 
@@ -220,6 +223,124 @@ int test_instant_rehashing(int argc, char **argv, int flags) {
     return 0;
 }
 
+int test_empty_buckets_rehashing(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    hashtableType type = {0};
+    hashtable *ht = hashtableCreate(&type);
+    hashtableSetCanAbortShrink(false);
+    long j;
+    long keep = 0;
+    size_t keep_bucket = 0;
+
+    /* Populate and make sure there is no rehashing ongoing. */
+    for (j = 0; j < 1000; j++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)j));
+    }
+    while (hashtableIsRehashing(ht)) {
+        TEST_ASSERT(!hashtableAdd(ht, (void *)0));
+    }
+
+    /* Keep the entry from the highest bucket index so shrink rehashing doesn't
+     * complete too early with randomized hash seeds and start a second resize. */
+    size_t mask = hashtableBuckets(ht) - 1;
+    for (j = 0; j < 1000; j++) {
+        const void *key = (void *)j;
+        uint64_t hash = hashtableGenHashFunction((const char *)&key, sizeof(key));
+        size_t bucket_idx = hash & mask;
+        if (bucket_idx > keep_bucket) {
+            keep_bucket = bucket_idx;
+            keep = j;
+        }
+    }
+
+    /* Delete all elements except one so there are a lot of empty buckets. */
+    hashtablePauseAutoShrink(ht);
+    for (j = 0; j < 1000; j++) {
+        if (j == keep) continue;
+        TEST_ASSERT(hashtableDelete(ht, (void *)j));
+    }
+    hashtableResumeAutoShrink(ht);
+    TEST_ASSERT(hashtableSize(ht) == 1);
+    TEST_ASSERT(hashtableGetRehashingIndex(ht) == 0);
+
+    /* Add elements to trigger rehashing, a rehash step will rehash a maximum of 10 buckets. */
+    for (j = 0; j < 10; j++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)(1000 + j)));
+    }
+    TEST_ASSERT(hashtableSize(ht) == 11);
+    /* Check that at least 90 buckets are rehashed or that rehashing is completed. */
+    TEST_ASSERT(hashtableGetRehashingIndex(ht) >= 90 || hashtableGetRehashingIndex(ht) == -1);
+
+    hashtableRelease(ht);
+    return 0;
+}
+
+int test_shrink_rehashing_abort(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    hashtableType type = {0};
+    hashtable *ht = hashtableCreate(&type);
+    hashtableSetCanAbortShrink(true);
+    long j;
+    long keep = 0;
+    size_t keep_bucket = 0;
+
+    /* Populate and make sure there is no rehashing ongoing. */
+    for (j = 0; j < 20000; j++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)j));
+    }
+    while (hashtableIsRehashing(ht)) {
+        TEST_ASSERT(!hashtableAdd(ht, (void *)0));
+    }
+
+    /* Keep the entry from the highest bucket index so shrink rehashing doesn't
+     * complete too early with randomized hash seeds and start a second resize. */
+    size_t mask = hashtableBuckets(ht) - 1;
+    for (j = 0; j < 20000; j++) {
+        const void *key = (void *)j;
+        uint64_t hash = hashtableGenHashFunction((const char *)&key, sizeof(key));
+        size_t bucket_idx = hash & mask;
+        if (bucket_idx > keep_bucket) {
+            keep_bucket = bucket_idx;
+            keep = j;
+        }
+    }
+
+    /* Delete all elements except one so there are a lot of empty buckets. */
+    hashtablePauseAutoShrink(ht);
+    for (j = 0; j < 20000; j++) {
+        if (j == keep) continue;
+        TEST_ASSERT(hashtableDelete(ht, (void *)j));
+    }
+    hashtableResumeAutoShrink(ht);
+    TEST_ASSERT(hashtableSize(ht) == 1);
+    TEST_ASSERT(hashtableGetRehashingIndex(ht) == 0);
+
+    /* Add elements to reach MAX_FILL_PERCENT_HARD will trigger the shrink rehashing to abort. */
+    long add = hashtableEntriesPerBucket() * 5;
+    for (j = 0; j < add; j++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)(20000 + j)));
+    }
+
+    /* Check that we restart the rehashing. */
+    TEST_ASSERT(hashtableSize(ht) == (size_t)(add + 1));
+    TEST_ASSERT(hashtableGetRehashingIndex(ht) == 0);
+
+    /* Fuzzy test around normal add and delete to make sure we are ok. */
+    for (j = 0; j < 20000; j++) {
+        hashtableAdd(ht, (void *)j);
+        TEST_ASSERT(hashtableDelete(ht, (void *)j));
+    }
+
+    hashtableRelease(ht);
+    return 0;
+}
+
 int test_bucket_chain_length(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
@@ -234,8 +355,10 @@ int test_bucket_chain_length(int argc, char **argv, int flags) {
     for (j = 0; j < count; j++) {
         TEST_ASSERT(hashtableAdd(ht, (void *)j));
     }
-    /* If it's rehashing, add a few more until rehashing is complete. */
+    /* If it's rehashing, add a few more until rehashing is complete.
+     * We also make sure that we won't resize during the rehashing. */
     while (hashtableIsRehashing(ht)) {
+        TEST_ASSERT(!hashtableExpand(ht, count * 2));
         j++;
         TEST_ASSERT(hashtableAdd(ht, (void *)j));
     }
@@ -271,8 +394,8 @@ int test_two_phase_insert_and_pop(int argc, char **argv, int flags) {
         snprintf(key, sizeof(key), "%d", j);
         snprintf(val, sizeof(val), "%d", count - j + 42);
         hashtablePosition position;
-        int ret = hashtableFindPositionForInsert(ht, key, &position, NULL);
-        TEST_ASSERT(ret == 1);
+        bool ret = hashtableFindPositionForInsert(ht, key, &position, NULL);
+        TEST_ASSERT(ret);
         keyval *e = create_keyval(key, val);
         hashtableInsertAtPosition(ht, e, &position);
     }
@@ -318,6 +441,7 @@ int test_replace_reallocated_entry(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
     UNUSED(flags);
+    size_t used_memory_before = zmalloc_used_memory();
 
     int count = 100, j;
     hashtable *ht = hashtableCreate(&keyval_type);
@@ -364,7 +488,7 @@ int test_replace_reallocated_entry(int argc, char **argv, int flags) {
     }
 
     hashtableRelease(ht);
-    TEST_ASSERT(zmalloc_used_memory() == 0);
+    TEST_ASSERT(zmalloc_used_memory() == used_memory_before);
     return 0;
 }
 
@@ -416,7 +540,7 @@ int test_incremental_find(int argc, char **argv, int flags) {
             do {
                 num_left = batch_size;
                 for (size_t i = 0; i < batch_size; i++) {
-                    if (hashtableIncrementalFindStep(&states[i]) == 0) {
+                    if (!hashtableIncrementalFindStep(&states[i])) {
                         num_left--;
                     }
                 }
@@ -558,7 +682,7 @@ int test_iterator(int argc, char **argv, int flags) {
         /* increment entry at this position as a counter */
         (*entry)++;
     }
-    hashtableResetIterator(&iter);
+    hashtableCleanupIterator(&iter);
 
     /* Check that all entries were returned exactly once. */
     TEST_ASSERT(num_returned == count);
@@ -611,7 +735,7 @@ int test_safe_iterator(int argc, char **argv, int flags) {
             TEST_ASSERT(hashtableAdd(ht, entry + count));
         }
     }
-    hashtableResetIterator(&iter);
+    hashtableCleanupIterator(&iter);
 
     /* Check that all entries present during the whole iteration were returned
      * exactly once. (Some are deleted after being returned.) */
@@ -639,6 +763,7 @@ int test_compact_bucket_chain(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
     UNUSED(flags);
+    size_t used_memory_before = zmalloc_used_memory();
 
     /* Create a table with only one bucket chain. */
     hashtableSetResizePolicy(HASHTABLE_RESIZE_AVOID);
@@ -676,7 +801,7 @@ int test_compact_bucket_chain(int argc, char **argv, int flags) {
             hashtableHistogram(ht);
         }
     }
-    hashtableResetIterator(&iter);
+    hashtableCleanupIterator(&iter);
 
     /* Verify that the bucket chain has been compacted by filling the holes and
      * freeing empty child buckets. */
@@ -686,7 +811,7 @@ int test_compact_bucket_chain(int argc, char **argv, int flags) {
 
     hashtableRelease(ht);
     hashtableSetResizePolicy(HASHTABLE_RESIZE_ALLOW);
-    TEST_ASSERT(zmalloc_used_memory() == 0);
+    TEST_ASSERT(zmalloc_used_memory() == used_memory_before);
     return 0;
 }
 
@@ -940,10 +1065,315 @@ int test_random_entry_sparse_table(int argc, char **argv, int flags) {
     return 0;
 }
 
-int test_all_memory_freed(int argc, char **argv, int flags) {
+int test_safe_iterator_invalidation(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
     UNUSED(flags);
-    TEST_ASSERT(zmalloc_used_memory() == 0);
+
+    hashtableType type = {0};
+    hashtable *ht = hashtableCreate(&type);
+
+    /* Add some entries */
+    for (int i = 0; i < 10; i++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)(long)i));
+    }
+
+    /* Create safe and non-safe iterators */
+    hashtableIterator safe_iter1, safe_iter2, unsafe_iter, *dyn_safe_iter;
+    hashtableInitIterator(&safe_iter1, ht, HASHTABLE_ITER_SAFE);
+    hashtableInitIterator(&safe_iter2, ht, HASHTABLE_ITER_SAFE);
+    hashtableInitIterator(&unsafe_iter, ht, 0);
+    dyn_safe_iter = hashtableCreateIterator(ht, HASHTABLE_ITER_SAFE);
+
+    /* Verify iterators work before invalidation */
+    void *entry;
+    TEST_ASSERT(hashtableNext(&safe_iter1, &entry));
+    TEST_ASSERT(hashtableNext(&safe_iter2, &entry));
+
+    /* Reset iterators to test state */
+    hashtableCleanupIterator(&safe_iter1);
+    hashtableCleanupIterator(&safe_iter2);
+    hashtableReleaseIterator(dyn_safe_iter);
+    hashtableInitIterator(&safe_iter1, ht, HASHTABLE_ITER_SAFE);
+    hashtableInitIterator(&safe_iter2, ht, HASHTABLE_ITER_SAFE);
+
+    /* Release hashtable - should invalidate safe iterators */
+    hashtableRelease(ht);
+
+    /* Test that safe iterators are now invalid */
+    TEST_ASSERT(!hashtableNext(&safe_iter1, &entry));
+    TEST_ASSERT(!hashtableNext(&safe_iter2, &entry));
+
+    /* Reset invalidated iterators (should handle gracefully) */
+    hashtableCleanupIterator(&safe_iter1);
+    hashtableCleanupIterator(&safe_iter2);
+    hashtableCleanupIterator(&unsafe_iter);
+
+    return 0;
+}
+
+int test_safe_iterator_empty_no_invalidation(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    hashtableType type = {0};
+    hashtable *ht = hashtableCreate(&type);
+
+    /* Add some entries */
+    for (int i = 0; i < 5; i++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)(long)i));
+    }
+
+    /* Create safe iterator */
+    hashtableIterator safe_iter;
+    hashtableInitIterator(&safe_iter, ht, HASHTABLE_ITER_SAFE);
+
+    /* Empty hashtable - should NOT invalidate safe iterators */
+    hashtableEmpty(ht, NULL);
+
+    /* Iterator should still be valid but return false since table is empty */
+    void *entry;
+    TEST_ASSERT(!hashtableNext(&safe_iter, &entry));
+
+    hashtableCleanupIterator(&safe_iter);
+    hashtableRelease(ht);
+
+    return 0;
+}
+
+int test_safe_iterator_reset_invalidation(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    hashtableType type = {0};
+    hashtable *ht = hashtableCreate(&type);
+
+    /* Add some entries */
+    for (int i = 0; i < 10; i++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)(long)i));
+    }
+
+    /* Create safe iterators */
+    hashtableIterator safe_iter1, safe_iter2;
+    hashtableInitIterator(&safe_iter1, ht, HASHTABLE_ITER_SAFE);
+    hashtableInitIterator(&safe_iter2, ht, HASHTABLE_ITER_SAFE);
+
+    /* Verify iterators work before reset */
+    void *entry;
+    TEST_ASSERT(hashtableNext(&safe_iter1, &entry));
+    TEST_ASSERT(hashtableNext(&safe_iter2, &entry));
+
+    /* Reset iterators to test state */
+    hashtableCleanupIterator(&safe_iter1);
+    hashtableCleanupIterator(&safe_iter2);
+    hashtableInitIterator(&safe_iter1, ht, HASHTABLE_ITER_SAFE);
+    hashtableInitIterator(&safe_iter2, ht, HASHTABLE_ITER_SAFE);
+
+    /* Reset one iterator before release - should untrack it */
+    hashtableCleanupIterator(&safe_iter1);
+    /* Repeated calls are ok */
+    hashtableCleanupIterator(&safe_iter1);
+
+    /* Release hashtable - should invalidate remaining safe iterator */
+    hashtableRelease(ht);
+
+    /* Test that safe iterators are prevented from invalid access */
+    TEST_ASSERT(!hashtableNext(&safe_iter1, &entry));
+    TEST_ASSERT(!hashtableNext(&safe_iter2, &entry));
+
+    /* Reset invalidated iterators (should handle gracefully) */
+    hashtableCleanupIterator(&safe_iter1);
+    hashtableCleanupIterator(&safe_iter2);
+
+    return 0;
+}
+
+int test_safe_iterator_reset_untracking(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    hashtableType type = {0};
+    hashtable *ht = hashtableCreate(&type);
+
+    /* Add some entries */
+    for (int i = 0; i < 5; i++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)(long)i));
+    }
+
+    /* Create safe iterator */
+    hashtableIterator safe_iter;
+    hashtableInitIterator(&safe_iter, ht, HASHTABLE_ITER_SAFE);
+
+    /* Reset iterator - should remove from tracking */
+    hashtableCleanupIterator(&safe_iter);
+
+    /* Release hashtable - iterator should not be invalidated since it was reset */
+    hashtableRelease(ht);
+
+    /* Create new hashtable and reinit iterator */
+    ht = hashtableCreate(&type);
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)(long)i));
+    }
+    hashtableInitIterator(&safe_iter, ht, HASHTABLE_ITER_SAFE);
+
+    /* Should work since it's tracking the new hashtable */
+    void *entry;
+    TEST_ASSERT(hashtableNext(&safe_iter, &entry));
+
+    hashtableCleanupIterator(&safe_iter);
+    hashtableRelease(ht);
+
+    return 0;
+}
+int test_safe_iterator_pause_resume_tracking(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    hashtableType type = {0};
+    hashtable *ht = hashtableCreate(&type);
+
+    /* Add entries to trigger rehashing */
+    for (int i = 0; i < 100; i++) {
+        TEST_ASSERT(hashtableAdd(ht, (void *)(long)i));
+    }
+
+    /* Create multiple safe iterators */
+    hashtableIterator iter1, iter2, iter3;
+    hashtableInitIterator(&iter1, ht, HASHTABLE_ITER_SAFE);
+    hashtableInitIterator(&iter2, ht, HASHTABLE_ITER_SAFE);
+    hashtableInitIterator(&iter3, ht, HASHTABLE_ITER_SAFE);
+
+    /* Start iterating with first iterator - should pause rehashing and track iterator */
+    void *entry;
+    TEST_ASSERT(hashtableNext(&iter1, &entry));
+
+    /* Start iterating with second iterator - should also be tracked */
+    TEST_ASSERT(hashtableNext(&iter2, &entry));
+
+    /* Verify rehashing is paused (safe iterators should pause it) */
+    TEST_ASSERT(hashtableIsRehashingPaused(ht));
+
+    /* Reset first iterator - should untrack it but rehashing still paused due to iter2 */
+    hashtableCleanupIterator(&iter1);
+
+    /* Start third iterator */
+    TEST_ASSERT(hashtableNext(&iter3, &entry));
+
+    /* Reset second iterator - rehashing should still be paused due to iter3 */
+    hashtableCleanupIterator(&iter2);
+    TEST_ASSERT(hashtableIsRehashingPaused(ht));
+
+    /* Reset third iterator - now rehashing should be resumed */
+    hashtableCleanupIterator(&iter3);
+
+    /* Verify all iterators are properly untracked by releasing hashtable */
+    hashtableRelease(ht);
+
+    return 0;
+}
+
+int test_null_hashtable_iterator(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    /* Test safe iterator with NULL hashtable */
+    hashtableIterator safe_iter;
+    hashtableInitIterator(&safe_iter, NULL, HASHTABLE_ITER_SAFE);
+
+    /* hashtableNext should return false for NULL hashtable */
+    void *entry;
+    TEST_ASSERT(!hashtableNext(&safe_iter, &entry));
+
+    /* Reset should handle NULL hashtable gracefully */
+    hashtableCleanupIterator(&safe_iter);
+
+    /* Test non-safe iterator with NULL hashtable */
+    hashtableIterator unsafe_iter;
+    hashtableInitIterator(&unsafe_iter, NULL, 0);
+
+    /* hashtableNext should return false for NULL hashtable */
+    TEST_ASSERT(!hashtableNext(&unsafe_iter, &entry));
+
+    /* Reset should handle NULL hashtable gracefully */
+    hashtableCleanupIterator(&unsafe_iter);
+
+    /* Test reinitializing NULL iterator with valid hashtable */
+    hashtableType type = {0};
+    hashtable *ht = hashtableCreate(&type);
+    TEST_ASSERT(hashtableAdd(ht, (void *)1));
+
+    hashtableRetargetIterator(&safe_iter, ht);
+    TEST_ASSERT(hashtableNext(&safe_iter, &entry));
+    TEST_ASSERT(entry == (void *)1);
+
+    hashtableCleanupIterator(&safe_iter);
+    hashtableRelease(ht);
+
+    return 0;
+}
+
+int test_hashtable_retarget_iterator(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    hashtableType type = {0};
+    hashtable *ht1 = hashtableCreate(&type);
+    hashtable *ht2 = hashtableCreate(&type);
+
+    /* Add different entries to each hashtable */
+    for (int i = 0; i < 5; i++) {
+        TEST_ASSERT(hashtableAdd(ht1, (void *)(long)(i + 10)));
+        TEST_ASSERT(hashtableAdd(ht2, (void *)(long)(i + 20)));
+    }
+
+    /* Create iterator on first hashtable */
+    hashtableIterator iter;
+    hashtableInitIterator(&iter, ht1, HASHTABLE_ITER_SAFE);
+
+    /* Iterate partially through first hashtable */
+    void *entry;
+    int count1 = 0;
+    while (hashtableNext(&iter, &entry) && count1 < 3) {
+        long val = (long)entry;
+        TEST_ASSERT(val >= 10 && val < 15);
+        count1++;
+    }
+
+    /* Retarget to second hashtable */
+    hashtableRetargetIterator(&iter, ht2);
+
+    /* Iterate partially through second hashtable */
+    int count2 = 0;
+    while (hashtableNext(&iter, &entry) && count2 < 2) {
+        long val = (long)entry;
+        TEST_ASSERT(val >= 20 && val < 25);
+        count2++;
+    }
+
+    /* Retarget back to first hashtable */
+    hashtableRetargetIterator(&iter, ht1);
+
+    /* Iterate partially through first hashtable again */
+    int count3 = 0;
+    while (hashtableNext(&iter, &entry) && count3 < 4) {
+        long val = (long)entry;
+        TEST_ASSERT(val >= 10 && val < 15);
+        count3++;
+    }
+
+    hashtableRelease(ht1);
+    hashtableRelease(ht2);
+
+    TEST_ASSERT(!hashtableNext(&iter, &entry));
+
+    hashtableCleanupIterator(&iter);
+
     return 0;
 }

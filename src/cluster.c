@@ -1954,7 +1954,8 @@ void clusterCommand(client *c) {
             (!strcasecmp(sub, "setslot") && c->argc >= 4 && !strcasecmp(objectGetVal(c->argv[3]), "node")) ||
             !strcasecmp(sub, "replicate") ||
             !strcasecmp(sub, "failover") || !strcasecmp(sub, "forget") ||
-            !strcasecmp(sub, "reset")) {
+            !strcasecmp(sub, "reset") ||
+            !strcasecmp(sub, "addvoter") || !strcasecmp(sub, "delvoter")) {
             addReplyError(c, "This cluster command is not allowed inside MULTI");
             return;
         }

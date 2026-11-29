@@ -380,6 +380,39 @@ test "Raft proto: a leader that applies DEL_VOTER for itself steps down" {
     }
 }
 
+test "Raft proto: ADDVOTER and DELVOTER are rejected inside MULTI" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat 1 40]"
+        set leader_id [string repeat "2" 40]
+        set leader_addr "127.0.0.1:9997@19997,,tls-port=0,shard-id=[string repeat 3 40]"
+        set learner_id [string repeat "4" 40]
+        set learner_addr "127.0.0.1:9996@19996,,tls-port=0,shard-id=[string repeat 5 40]"
+
+        # The leader runs a cluster of itself, us and a learner.
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr]
+        set ae "AE $leader_id 1 0 0 3 0 3\n"
+        append ae "1 NODE_JOIN $leader_id $leader_addr voter\n"
+        append ae "1 NODE_JOIN $self_id $self_addr voter\n"
+        append ae "1 NODE_JOIN $learner_id $learner_addr learner"
+        raft_send $fd $ae
+        assert_match "AE_ACK 1 1 3 *" [raft_recv_until $fd "AE_ACK *"]
+
+        # Voter changes block the client until they commit, so they can't run
+        # inside MULTI, which must not leave us blocked.
+        foreach cmd [list [list cluster addvoter $learner_id] \
+                          [list cluster delvoter $leader_id]] {
+            r multi
+            r {*}$cmd
+            assert_error "*not allowed inside MULTI*" {r exec}
+            assert_equal PONG [r ping]
+        }
+
+        close $fd
+    }
+}
+
 test "Raft proto: PRE_VOTE denied while leader lease is active" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set cport [expr {[srv 0 port] + 10000}]

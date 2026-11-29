@@ -18,6 +18,7 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
         } else {
             fail "Cluster size: [get_cluster_info_field $r0 cluster_size] [get_cluster_info_field $r1 cluster_size]"
         }
+        raft_assert_same_cluster_id {0 -1}
     }
 }
 
@@ -39,6 +40,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
         } else {
             fail "Sizes: [get_cluster_info_field $r0 cluster_size] [get_cluster_info_field [srv -1 client] cluster_size] [get_cluster_info_field [srv -4 client] cluster_size]"
         }
+        raft_assert_same_cluster_id {0 -1 -2 -3 -4}
     }
 }
 
@@ -60,6 +62,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
         } else {
             fail "Sizes: [get_cluster_info_field [srv 0 client] cluster_size] [get_cluster_info_field [srv -1 client] cluster_size] [get_cluster_info_field [srv -4 client] cluster_size]"
         }
+        raft_assert_same_cluster_id {0 -1 -2 -3 -4}
     }
 }
 
@@ -81,6 +84,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
         } else {
             fail "Sizes: [get_cluster_info_field $r0 cluster_size] [get_cluster_info_field [srv -1 client] cluster_size] [get_cluster_info_field [srv -4 client] cluster_size]"
         }
+        raft_assert_same_cluster_id {0 -1 -2 -3 -4}
     }
 }
 
@@ -150,6 +154,12 @@ start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}}
         # Attempting to merge them should fail.
         catch {[srv 0 client] CLUSTER MEET [srv -2 host] [srv -2 port]} err
         assert_match "ERR Cannot merge*" $err
+
+        # Each cluster keeps its own cluster ID.
+        raft_assert_same_cluster_id {0 -1}
+        raft_assert_same_cluster_id {-2 -3}
+        assert {[get_cluster_info_field [srv 0 client] cluster_raft_cluster_id] ne
+                [get_cluster_info_field [srv -2 client] cluster_raft_cluster_id]}
     }
 }
 

@@ -1469,7 +1469,7 @@ static void clusterRaftResolvePendingRead(raftPendingRead *r) {
     }
 }
 
-static int raftCompareRoundDesc(const void *a, const void *b) {
+static int compareU64Desc(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return (x < y) - (x > y);
 }
@@ -1489,7 +1489,7 @@ static uint64_t clusterRaftConfirmedRound(void) {
         if (nodeIsVoter(node)) rounds[count++] = node == myself ? UINT64_MAX : RAFT_NODE(node)->acked_round;
     }
     dictResetIterator(&di);
-    qsort(rounds, count, sizeof(*rounds), raftCompareRoundDesc);
+    qsort(rounds, count, sizeof(*rounds), compareU64Desc);
     uint64_t confirmed = count >= (size_t)quorum ? rounds[quorum - 1] : 0;
     zfree(rounds);
     return confirmed;
@@ -2404,11 +2404,6 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
     return 1;
 }
 
-static int raftCompareIndexDesc(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x < y) - (x > y);
-}
-
 /* Commit the highest index that a quorum of voters has, if it's from the
  * current term (Raft paper §5.4.2). Terms never decrease along the log, so if
  * it isn't, no lower index is either. */
@@ -2433,7 +2428,7 @@ static void clusterRaftAdvanceCommitIndex(void) {
     dictReleaseIterator(di);
 
     if (count >= quorum) {
-        qsort(match, count, sizeof(uint64_t), raftCompareIndexDesc);
+        qsort(match, count, sizeof(uint64_t), compareU64Desc);
         uint64_t candidate = match[quorum - 1];
         if (candidate > rs->commit_index && raftLogTermAt(candidate) == rs->current_term)
             rs->commit_index = candidate;

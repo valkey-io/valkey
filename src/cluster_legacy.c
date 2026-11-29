@@ -4904,6 +4904,15 @@ int clusterProcessPacket(clusterLink *link) {
                       sender->name, humanNodename(sender));
             return 1;
         }
+        /* While a busy script or module command is running, its writes are not
+         * yet propagated, so the offset we'd report would exclude them and the
+         * replica could promote without them. Ignore the request and let the
+         * replica's manual failover time out, so it can be retried. */
+        if (isInsideYieldingLongCommand()) {
+            serverLog(LL_NOTICE, "Ignoring MFSTART message from node %.40s (%s) while a long command is running.",
+                      sender->name, humanNodename(sender));
+            return 1;
+        }
         /* Manual failover requested from replicas. Initialize the state
          * accordingly. */
         resetManualFailover();

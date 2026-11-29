@@ -779,3 +779,48 @@ start_cluster 3 2 {tags {external:skip cluster}} {
     }
 }
 }
+
+start_cluster 1 1 {tags {external:skip cluster}} {
+    test "Manual failover is ignored while a busy script is running on the primary" {
+        wait_for_cluster_state ok
+        assert_equal master [s 0 role]
+        assert_equal slave [s -1 role]
+        R 0 config set busy-reply-threshold 100
+
+        set rd [valkey_deferring_client 0]
+        $rd eval {
+            redis.call('set', 'busykey', '1')
+            local t = os.clock()
+            while os.clock() - t < 3 do end
+            return 'done'
+        } 0
+        wait_for_condition 100 50 {
+            [catch {R 0 ping} e] == 1 && [string match {BUSY*} $e]
+        } else {
+            fail "Script did not become busy"
+        }
+
+        # The primary must ignore MFSTART instead of pausing and reporting an
+        # offset that excludes the script's writes.
+        assert_equal OK [R 1 cluster failover]
+
+        assert_equal done [$rd read]
+        $rd close
+
+        # The replica's manual failover times out and nothing is lost.
+        wait_for_condition 100 100 {
+            [CI 1 cluster_current_epoch] == [CI 0 cluster_current_epoch] &&
+            [s 0 role] eq {master} && [s -1 role] eq {slave} &&
+            [s -1 master_link_status] eq {up}
+        } else {
+            fail "Roles changed or replica did not stay in sync"
+        }
+        assert_equal 1 [R 0 get busykey]
+        R 1 readonly
+        wait_for_condition 100 50 {
+            [R 1 get busykey] eq {1}
+        } else {
+            fail "Replica is missing the key written by the script"
+        }
+    }
+}

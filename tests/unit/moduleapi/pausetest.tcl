@@ -56,6 +56,41 @@ start_server {tags {"modules needs:repl"}} {
                 }
             }
         }
+
+        # A keyspace notification handler fired by a write inside the pausing
+        # EXEC runs in the executing client's context, so its replicated
+        # writes are allowed and reach the replica, like the write itself.
+        foreach {apiname prefix counter} {
+            Call pausetest_ksn: pausetest_ksn_counter
+            Replicate pausetest_ksnrep: pausetest_ksnrep_counter
+        } {
+            foreach pause_mode {WRITE ALL} {
+                test "Keyspace notification VM_$apiname succeeds after CLIENT PAUSE $pause_mode inside EXEC" {
+                    set key "$prefix[string tolower $pause_mode]"
+                    $primary DEL $counter
+                    set pause_ms [expr {$pause_mode eq "ALL" ? 500 : 10000}]
+
+                    $primary MULTI
+                    $primary CLIENT PAUSE $pause_ms $pause_mode
+                    $primary SET $key value
+                    set exec_failed [catch {$primary EXEC} exec_reply]
+                    if {$pause_mode eq "WRITE"} {
+                        $primary CLIENT UNPAUSE
+                    }
+
+                    if {$exec_failed} {
+                        fail "EXEC failed: $exec_reply"
+                    }
+                    assert_equal {OK OK} $exec_reply
+                    assert_equal 1 [$primary GET $counter]
+                    wait_for_condition 50 20 {
+                        [$replica GET $key] eq "value" && [$replica GET $counter] eq "1"
+                    } else {
+                        fail "Keyspace notification VM_$apiname did not replicate during transaction-local pause"
+                    }
+                }
+            }
+        }
     }
 }
 

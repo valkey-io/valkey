@@ -3782,8 +3782,10 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
  * transaction, and native commands in the transaction still propagate (see
  * server.client_pause_in_transaction in propagateNow()). Apply the same
  * exception to the synchronous module context owned by the client currently
- * executing the transaction. Timer callbacks and thread-safe contexts are
- * still rejected. */
+ * executing the transaction. This includes module commands run by the
+ * transaction and keyspace notification handlers fired by its writes.
+ * Timer callbacks, thread-safe contexts and post-notification jobs (which run
+ * after EXEC) are still rejected. */
 static int moduleCanReplicateDuringTransactionPause(ValkeyModuleCtx *ctx) {
     return server.in_exec && server.client_pause_in_transaction &&
            !(ctx->flags & VALKEYMODULE_CTX_THREAD_SAFE) && ctx->client == server.executing_client;
@@ -3836,7 +3838,8 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
     va_list ap;
     int slot = -1;
 
-    /* Reject replication when the server is paused for replica traffic. */
+    /* Reject replication when the server is paused for replica traffic,
+     * unless it comes from the transaction that issued the pause. */
     if (isPausedActions(PAUSE_ACTION_REPLICA) && !moduleCanReplicateDuringTransactionPause(ctx)) {
         return VALKEYMODULE_ERR;
     }
@@ -3900,7 +3903,8 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
  * the command runs inside the MULTI/EXEC transaction that issued the
  * CLIENT PAUSE. */
 int VM_ReplicateVerbatim(ValkeyModuleCtx *ctx) {
-    /* Reject replication when the server is paused for replica traffic. */
+    /* Reject replication when the server is paused for replica traffic,
+     * unless it comes from the transaction that issued the pause. */
     if (isPausedActions(PAUSE_ACTION_REPLICA) && !moduleCanReplicateDuringTransactionPause(ctx)) {
         return VALKEYMODULE_ERR;
     }

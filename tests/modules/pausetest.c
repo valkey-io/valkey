@@ -6,17 +6,30 @@
  * bypass the pause check in processCommand() and hit the assertion in
  * propagateNow().
  *
+ * It also verifies that module writes from the MULTI/EXEC transaction that
+ * issued CLIENT PAUSE are still allowed, like native writes in that
+ * transaction. The *_NOW commands and the keyspace notification handler
+ * cover this case.
+ *
  * Commands:
- *   PAUSETEST.CALL_NOW key value      - synchronously calls VM_Call("SET")
- *   PAUSETEST.REPLICATE_NOW key value - synchronously calls VM_Replicate
- *   PAUSETEST.VERBATIM_NOW key value  - mutates key and replicates verbatim
+ *   PAUSETEST.CALL_NOW         - synchronously calls VM_Call("SET")
+ *   PAUSETEST.REPLICATE_NOW    - sets the key, then calls VM_Replicate
+ *   PAUSETEST.VERBATIM_NOW     - sets the key, then calls VM_ReplicateVerbatim
  *   PAUSETEST.TIMER_CALL       - schedules a timer that does VM_Call("SET")
  *   PAUSETEST.TIMER_REPLICATE  - schedules a timer that does VM_Replicate
  *   PAUSETEST.TIMER_VERBATIM   - schedules a timer that does VM_ReplicateVerbatim
  *   PAUSETEST.GET_RESULT       - returns the result of the last timer operation
+ *
+ * A keyspace notification handler also counts writes to string keys on the
+ * primary:
+ *   pausetest_ksn:*    - VM_Call("INCR", "!") on pausetest_ksn_counter
+ *   pausetest_ksnrep:* - VM_Call("INCR") on pausetest_ksnrep_counter, then
+ *                        VM_Replicate("INCR")
  */
 
 #include "valkeymodule.h"
+
+#include <string.h>
 
 #define UNUSED(V) ((void)V)
 
@@ -67,6 +80,41 @@ int PauseTestVerbatimNow_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv
     if (ValkeyModule_ReplicateVerbatim(ctx) == VALKEYMODULE_ERR)
         return ValkeyModule_ReplyWithError(ctx, "ERR VM_ReplicateVerbatim failed");
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+#define KSN_CALL_PREFIX "pausetest_ksn:"
+#define KSN_CALL_COUNTER "pausetest_ksn_counter"
+#define KSN_REPLICATE_PREFIX "pausetest_ksnrep:"
+#define KSN_REPLICATE_COUNTER "pausetest_ksnrep_counter"
+
+static int hasPrefix(const char *name, size_t len, const char *prefix) {
+    size_t prefix_len = strlen(prefix);
+    return len >= prefix_len && memcmp(name, prefix, prefix_len) == 0;
+}
+
+/* Keyspace notification handler: count writes to keys with a KSN_*_PREFIX by
+ * incrementing the matching counter, either through VM_Call with replication
+ * or through a local VM_Call followed by VM_Replicate. The counter keys do not
+ * match either prefix, so the handler does not trigger itself. On a replica
+ * the INCR arrives through replication, so the handler skips it. */
+static int ksnStringHandler(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
+    UNUSED(type);
+    UNUSED(event);
+    if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_PRIMARY)) return VALKEYMODULE_OK;
+
+    size_t len;
+    const char *name = ValkeyModule_StringPtrLen(key, &len);
+    ValkeyModuleCallReply *reply = NULL;
+    if (hasPrefix(name, len, KSN_CALL_PREFIX)) {
+        reply = ValkeyModule_Call(ctx, "INCR", "c!", KSN_CALL_COUNTER);
+    } else if (hasPrefix(name, len, KSN_REPLICATE_PREFIX)) {
+        reply = ValkeyModule_Call(ctx, "INCR", "c", KSN_REPLICATE_COUNTER);
+        if (reply != NULL && ValkeyModule_CallReplyType(reply) != VALKEYMODULE_REPLY_ERROR) {
+            ValkeyModule_Replicate(ctx, "INCR", "c", KSN_REPLICATE_COUNTER);
+        }
+    }
+    if (reply != NULL) ValkeyModule_FreeCallReply(reply);
+    return VALKEYMODULE_OK;
 }
 
 /* Timer callback: VM_Call with replication. */
@@ -164,6 +212,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.VERBATIM_NOW", PauseTestVerbatimNow_Command, "write", 1, 1, 1) ==
         VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, ksnStringHandler) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.TIMER_CALL", PauseTestTimerCall_Command, "", 0, 0, 0) ==

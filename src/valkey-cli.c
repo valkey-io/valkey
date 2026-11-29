@@ -3307,8 +3307,8 @@ static int isSensitiveCommand(int argc, char **argv) {
     } else if (argc > 2 && !strcasecmp(argv[0], "hello")) {
         /* any AUTH with an argument after it carries credentials, same as
          * the redaction helloCommand() does before validating */
-        for (int j = 1; j < argc; j++) {
-            if (!strcasecmp(argv[j], "AUTH") && argc - 1 - j >= 1) return 1;
+        for (int j = 1; j < argc - 1; j++) {
+            if (!strcasecmp(argv[j], "AUTH")) return 1;
         }
         return 0;
         /* MIGRATE host port key|"" destination-db timeout [COPY] [REPLACE]

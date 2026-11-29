@@ -3326,6 +3326,10 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
     uint16_t dirty_slots[CLUSTER_SLOTS];
     int dirty_slots_count = 0;
     int delete_dirty_slots = 0;
+    /* Slots this node stops serving in this update, for one hot-key purge at
+     * the end. Allocated only if we actually lose one, so an ordinary gossip
+     * message that changes nothing for us pays nothing. */
+    unsigned char *hk_lost_slots = NULL;
 
     /* Handle importing/exporting slots which have topology updates. */
     int exporting_slots_count = 0;
@@ -3401,6 +3405,18 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                 if (server.cluster->slots[j] == myself && countKeysInSlot(j) && sender != myself) {
                     dirty_slots[dirty_slots_count] = j;
                     dirty_slots_count++;
+                }
+
+                /* Separately, note every slot we stop serving, with or without
+                 * keys left in it. Hot-key entries survive their keys — a
+                 * resharded slot is empty by now because MIGRATE deleted the
+                 * keys on this node, and a lookup miss records a key that never
+                 * existed at all — so the dirty-slot path above cannot be the
+                 * one that drops them. Collected here and purged in a single
+                 * pass below, never once per slot. */
+                if (hotkeysEnabled() && server.cluster->slots[j] == cur_primary && sender != cur_primary) {
+                    if (hk_lost_slots == NULL) hk_lost_slots = zcalloc(CLUSTER_SLOTS);
+                    hk_lost_slots[j] = 1;
                 }
 
                 if (clusterIsSlotExporting(j)) exporting_slots_count++;
@@ -3537,7 +3553,13 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
     /* After updating the slots configuration, don't do any actual change
      * in the state of the server if a module disabled Cluster
      * keys redirections. */
-    if (server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION) return;
+    if (server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION) {
+        /* Hot-key state is server state, so leave it alone here too: with
+         * redirection disabled every primary may hold keys for any slot, so
+         * losing a slot says nothing about which keys we still serve. */
+        zfree(hk_lost_slots);
+        return;
+    }
 
     /* Handle a special case where new_primary is not set but both sender
      * and myself own no slots and in the same shard. Set the sender as
@@ -3626,6 +3648,11 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                       myself->name, humanNodename(myself), myself->shard_id);
             delKeysInSlot(dirty_slots[j], server.lazyfree_lazy_server_del, true, false);
         }
+    }
+
+    if (hk_lost_slots) {
+        hotkeysPurgeSlots(hk_lost_slots);
+        zfree(hk_lost_slots);
     }
 }
 
@@ -7374,14 +7401,6 @@ int clusterDelSlot(int slot) {
     /* Make owner_not_claiming_slot flag consistent with slot ownership information. */
     bitmapClearBit(server.cluster->owner_not_claiming_slot, slot);
     clusterSlotStatReset(slot);
-    /* Deliberately no hot-key purge here. This function maintains the global
-     * slot -> node map and runs for slots owned by any node, including inside
-     * loops that reassign a slot straight back to myself (failover promotion,
-     * slot-import failover, SETSLOT). A purge is O(hotkeys-top-k) with a hash
-     * per entry, so doing it per slot cost O(slots * top-k) and threw away
-     * state for keys that never moved. Hot-key state is purged where the keys
-     * themselves leave this node instead: delKeysInSlot(), emptyData() and
-     * clusterReset(). */
     return C_OK;
 }
 
@@ -8076,10 +8095,11 @@ int checkSlotAssignmentsOrReply(client *c, unsigned char *slots, int del, int st
 void clusterUpdateSlots(client *c, unsigned char *slots, int del) {
     int j;
     /* DELSLOTS unassigns slots without removing the keys in them, so the
-     * key-removal paths that normally purge hot-key state never run. Drop it
-     * all here: the operator has told us we no longer serve these slots, and
-     * one bulk purge is cheaper than a scan per slot. */
-    if (del) hotkeysPurgeAll();
+     * key-removal paths that normally purge hot-key state never run. Purge
+     * exactly the slots being unassigned — DELSLOTS also accepts a slot owned
+     * by another node, and slots we keep serving must retain their entries —
+     * in one pass over the summary rather than a scan per slot. */
+    if (del) hotkeysPurgeSlots(slots);
     for (j = 0; j < CLUSTER_SLOTS; j++) {
         if (slots[j]) {
             int retval;
@@ -8916,6 +8936,11 @@ int clusterCommandSpecial(client *c) {
             return 1;
         }
         clusterDelNodeSlots(myself);
+        /* The DB is empty by the check above, so every remaining hot-key entry
+         * describes a key that does not exist — recorded from lookup misses —
+         * and this node now owns no slots. Nothing on the key-removal path can
+         * clear them, so drop the lot in one pass. */
+        hotkeysPurgeAll();
         clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG);
         addReply(c, shared.ok);
     } else if ((!strcasecmp(objectGetVal(c->argv[1]), "addslots") || !strcasecmp(objectGetVal(c->argv[1]), "delslots")) && c->argc >= 3) {

@@ -28,9 +28,10 @@ void hotkeysInit(void);
 /* Periodic maintenance (call from serverCron): freeze elapsed windows on time. */
 void hotkeysCron(void);
 
-/* Drop tracked keys: all, or scoped to a cluster slot / database. */
+/* Drop tracked keys: all, or scoped to a cluster slot / set of slots / database. */
 void hotkeysPurgeAll(void);
 void hotkeysPurgeSlot(int slot);
+void hotkeysPurgeSlots(const unsigned char *selected);
 void hotkeysPurgeDb(int dbid);
 
 /* Charge a sampled access of `key` in database `dbid` to hot-key detection.

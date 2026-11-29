@@ -71,9 +71,25 @@ static int hotkeysItemInDb(sds key, int dbid, void *arg) {
  * del-then-add pairs that hand the slot straight back to us. This scan is
  * O(hotkeys-top-k) with a hash per entry, so a per-slot call inside those
  * loops costs O(slots * top-k) and discards state for keys that never moved.
- * Prefer hotkeysPurgeAll() when a whole range of slots goes away at once. */
+ * Use hotkeysPurgeSlots() when several slots go away at once, and
+ * hotkeysPurgeAll() when the node stops serving everything. */
 void hotkeysPurgeSlot(int slot) {
     if (server.hotkeys_manager) spaceSavingManagerRemoveIf(server.hotkeys_manager, hotkeysItemInSlot, &slot);
+}
+
+static int hotkeysItemInSlotSet(sds key, int dbid, void *arg) {
+    UNUSED(dbid);
+    const unsigned char *selected = arg;
+    return selected[keyHashSlot(key, (int)sdslen(key))] != 0;
+}
+
+/* Drop every entry whose slot is selected in `selected`, a CLUSTER_SLOTS-sized
+ * array where a non-zero byte marks a slot. One pass over both windows with a
+ * single hash per entry, so a caller losing many slots at once pays the scan
+ * cost once instead of once per slot. */
+void hotkeysPurgeSlots(const unsigned char *selected) {
+    if (!server.hotkeys_manager || !selected) return;
+    spaceSavingManagerRemoveIf(server.hotkeys_manager, hotkeysItemInSlotSet, (void *)selected);
 }
 
 /* Drop every entry in database `dbid` from both windows. */

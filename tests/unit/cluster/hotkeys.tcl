@@ -60,20 +60,133 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         assert {[lsearch [hk_names] "hk_gone"] < 0}
     }
 
-    test "Hot-key state is purged when a slot is unassigned with DELSLOTS" {
+    test "DELSLOTS clears only the slots it unassigns" {
         hk_enable
         R 0 flushall sync
-        set slot [R 0 cluster keyslot "hk_delslots"]
+
+        # Two keys in different slots. DELSLOTS on one must not disturb the other.
+        set slot_gone [R 0 cluster keyslot "hk_delslots"]
+        set slot_kept [R 0 cluster keyslot "hk_other"]
+        assert {$slot_gone != $slot_kept}
 
         R 0 set "hk_delslots" "v"
+        R 0 set "hk_other" "v"
         R 0 hotkeys reset
-        for {set i 0} {$i < 50} {incr i} { R 0 get "hk_delslots" }
-        assert {[lsearch [hk_names] "hk_delslots"] >= 0}
+        for {set i 0} {$i < 50} {incr i} {
+            R 0 get "hk_delslots"
+            R 0 get "hk_other"
+        }
+        set names [hk_names]
+        assert {[lsearch $names "hk_delslots"] >= 0}
+        assert {[lsearch $names "hk_other"] >= 0}
 
         # DELSLOTS unassigns without removing the keys, so nothing on the
         # key-removal path would otherwise drop the tracked entries.
-        R 0 cluster delslots $slot
-        assert {[lsearch [hk_names] "hk_delslots"] < 0}
-        R 0 cluster addslots $slot
+        R 0 hotkeys reset
+        for {set i 0} {$i < 50} {incr i} {
+            R 0 get "hk_delslots"
+            R 0 get "hk_other"
+        }
+        R 0 cluster delslots $slot_gone
+        set names [hk_names]
+        assert {[lsearch $names "hk_delslots"] < 0}
+        assert {[lsearch $names "hk_other"] >= 0}
+
+        R 0 cluster addslots $slot_gone
+    }
+
+    test "FLUSHSLOTS clears hot-key entries left by lookup misses" {
+        hk_enable
+        R 0 flushall sync
+
+        # FLUSHSLOTS requires an empty DB, so the only entries that can be
+        # present come from misses: keys that were asked for but never written.
+        R 0 hotkeys reset
+        for {set i 0} {$i < 50} {incr i} { R 0 get "hk_never_written" }
+        assert {[lsearch [hk_names] "hk_never_written"] >= 0}
+
+        # Unassigns every local slot without any key removal to piggyback on.
+        R 0 hotkeys reset
+        for {set i 0} {$i < 50} {incr i} { R 0 get "hk_never_written" }
+        R 0 cluster flushslots
+        assert {[lsearch [hk_names] "hk_never_written"] < 0}
+
+        R 0 cluster addslotsrange 0 16383
+    }
+}
+
+# The resharding flow does not go through either path above. MIGRATE deletes the
+# keys on the source itself, so by the time the source learns the new owner the
+# slot is empty and the dirty-slot path (gated on countKeysInSlot) never runs.
+# A later SETSLOT on the source is also too late, because the slot is no longer
+# ours by then. The ownership change arrives through
+# clusterUpdateSlotsConfigWith(), which is where the purge has to happen.
+start_cluster 2 0 {tags {external:skip cluster}} {
+    test "Losing a slot through gossip clears its hot-key entries" {
+        # A long window matters here: with a 1 second window an entry ages out
+        # within two seconds on its own, which would pass whether or not the
+        # purge happened. At 10 seconds the frozen window still has about ten
+        # seconds to live when the slot changes hands, so an entry that
+        # disappears in that span disappeared because it was purged.
+        foreach idx {0 1} {
+            R $idx config set hotkeys-top-k 16
+            R $idx config set hotkeys-sampling-percentage 100
+            R $idx config set hotkeys-window-seconds 10
+        }
+
+        # Two keys node 0 owns, in different slots, so a targeted purge can be
+        # told apart from a wholesale one. A write succeeds only on the owner.
+        set target [R 1 cluster myid]
+        set mine {}
+        foreach cand {a b c d e f g h i j k l m n o p q r s t} {
+            if {[catch {R 0 set $cand v}] == 0} {
+                lappend mine [list $cand [R 0 cluster keyslot $cand]]
+            }
+        }
+        assert {[llength $mine] >= 2}
+        set key_lost [lindex $mine 0 0]
+        set slot_lost [lindex $mine 0 1]
+        set key_kept ""
+        foreach pair [lrange $mine 1 end] {
+            if {[lindex $pair 1] != $slot_lost} { set key_kept [lindex $pair 0]; break }
+        }
+        assert {$key_kept ne ""}
+
+        # Emulate MIGRATE having already emptied the slot on the source: the
+        # delete is charged to the key, and it leaves no keys behind for the
+        # dirty-slot path to notice.
+        R 0 hotkeys reset
+        for {set i 0} {$i < 50} {incr i} {
+            R 0 get $key_lost
+            R 0 get $key_kept
+        }
+        R 0 del $key_lost
+
+        # Wait for the 10 second window to freeze so both keys are reported.
+        wait_for_condition 150 200 {
+            [llength [R 0 hotkeys get]] > 0
+        } else {
+            fail "no hot keys reported on node 0 within the timeout"
+        }
+        proc hk_names_of {hk} {
+            set names {}
+            foreach e $hk { lappend names [dict get $e key] }
+            return $names
+        }
+        set names [hk_names_of [R 0 hotkeys get]]
+        assert {[lsearch $names $key_lost] >= 0}
+        assert {[lsearch $names $key_kept] >= 0}
+
+        # Hand the slot to node 1 by telling node 1, so node 0 finds out through
+        # gossip rather than through its own SETSLOT, where slot_was_mine would
+        # already be false.
+        R 1 cluster setslot $slot_lost node $target
+        wait_for_cluster_propagation
+
+        # Read once, immediately: the frozen window has not rotated yet, so this
+        # distinguishes a purge from an entry ageing out.
+        set names [hk_names_of [R 0 hotkeys get]]
+        assert {[lsearch $names $key_lost] < 0}
+        assert {[lsearch $names $key_kept] >= 0}
     }
 }

@@ -121,42 +121,6 @@ start_cluster 1 0 {tags {external:skip cluster}} {
 # A later SETSLOT on the source is also too late, because the slot is no longer
 # ours by then. The ownership change arrives through
 # clusterUpdateSlotsConfigWith(), which is where the purge has to happen.
-start_cluster 1 1 {tags {external:skip cluster}} {
-    test "A failover inside our own shard keeps hot-key state" {
-        R 0 config set hotkeys-top-k 16
-        R 0 config set hotkeys-sampling-percentage 100
-        R 0 config set hotkeys-window-seconds 10
-
-        R 0 set hk_shard v
-        R 0 hotkeys reset
-        for {set i 0} {$i < 50} {incr i} { R 0 get hk_shard }
-        wait_for_condition 150 200 {
-            [llength [R 0 hotkeys get]] > 0
-        } else {
-            fail "no hot keys reported on the primary within the timeout"
-        }
-        set names {}
-        foreach e [R 0 hotkeys get] { lappend names [dict get $e key] }
-        assert {[lsearch $names hk_shard] >= 0}
-
-        # A coordinated handover: the replica is promoted and gossips its claim
-        # for every slot of the shard. The demoted primary psyncs from it and
-        # goes on serving the same keys, so its hot-key state is still accurate
-        # and must survive. This is the case the whole change exists to protect.
-        R 1 cluster failover
-        wait_for_condition 100 100 {
-            [lindex [R 1 role] 0] eq "master" && [lindex [R 0 role] 0] eq "slave"
-        } else {
-            fail "failover did not complete"
-        }
-        wait_for_cluster_propagation
-
-        set names {}
-        foreach e [R 0 hotkeys get] { lappend names [dict get $e key] }
-        assert {[lsearch $names hk_shard] >= 0}
-    }
-}
-
 start_cluster 2 0 {tags {external:skip cluster}} {
     test "Losing a slot through gossip clears its hot-key entries" {
         # A long window matters here: with a 1 second window an entry ages out
@@ -224,5 +188,53 @@ start_cluster 2 0 {tags {external:skip cluster}} {
         set names [hk_names_of [R 0 hotkeys get]]
         assert {[lsearch $names $key_lost] < 0}
         assert {[lsearch $names $key_kept] >= 0}
+    }
+}
+
+# A failover inside our own shard is the case the whole change exists to
+# protect: the promoted node gossips a claim for every slot of the shard, but
+# no keys move and the other nodes go on serving them, so their hot-key state
+# is still accurate and must survive.
+start_cluster 1 1 {tags {external:skip cluster}} {
+    test "A failover inside our own shard keeps hot-key state" {
+        R 0 config set hotkeys-top-k 16
+        R 0 config set hotkeys-sampling-percentage 100
+        R 0 config set hotkeys-window-seconds 10
+
+        R 0 set hk_shard v
+        R 0 hotkeys reset
+        for {set i 0} {$i < 50} {incr i} { R 0 get hk_shard }
+        wait_for_condition 150 200 {
+            [llength [R 0 hotkeys get]] > 0
+        } else {
+            fail "no hot keys reported on the primary within the timeout"
+        }
+        set names {}
+        foreach e [R 0 hotkeys get] { lappend names [dict get $e key] }
+        assert {[lsearch $names hk_shard] >= 0}
+
+        # The frozen snapshot now exists, so stretch the window well past the
+        # failover and propagation budget below: wait_for_cluster_propagation
+        # alone allows 60 seconds, so a 10 second window could rotate mid-test
+        # and fail it even though the state was correctly retained. Changing the
+        # config resets only the live window and keeps the frozen one, so this
+        # does not disturb what was just sampled.
+        R 0 config set hotkeys-window-seconds 300
+
+        # A coordinated handover: the replica is promoted and gossips its claim
+        # for every slot of the shard. The demoted primary psyncs from it and
+        # goes on serving the same keys, so its hot-key state is still accurate
+        # and must survive. This is the case the whole change exists to protect.
+        R 1 cluster failover
+        wait_for_condition 100 100 {
+            [lindex [R 1 role] 0] eq "master" && [lindex [R 0 role] 0] eq "slave"
+        } else {
+            fail "failover did not complete"
+        }
+        wait_for_cluster_propagation
+
+        set names {}
+        foreach e [R 0 hotkeys get] { lappend names [dict get $e key] }
+        assert {[lsearch $names hk_shard] >= 0}
     }
 }

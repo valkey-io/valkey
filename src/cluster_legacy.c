@@ -3494,8 +3494,11 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                         /* The import is cancelled, so we stop serving this slot.
                          * Any entry recorded by an ASKING read against it is
                          * collected here, since the slot was owned by the source
-                         * node rather than by us and so is not caught above. */
-                        hotkeysMarkLostSlot(&hk_lost_slots, j);
+                         * node rather than by us and so is not caught above.
+                         * Same-shard senders are excluded for the same reason as
+                         * above: the slot then lands in our own shard, which
+                         * goes on serving those keys. */
+                        if (!are_in_same_shard) hotkeysMarkLostSlot(&hk_lost_slots, j);
                     }
                 }
 

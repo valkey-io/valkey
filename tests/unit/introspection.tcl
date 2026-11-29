@@ -384,6 +384,27 @@ start_server {tags {"introspection"}} {
         assert_error "*I/O error*" {$c1 ping}
     } {}
 
+    test {CLIENT LIST and CLIENT KILL reject an empty IP filter} {
+        assert_error "*IP filter cannot be empty*" {r client list ip ""}
+        assert_error "*NOT-IP filter cannot be empty*" {r client list not-ip ""}
+        assert_error "*IP filter cannot be empty*" {r client kill ip ""}
+        assert_error "*NOT-IP filter cannot be empty*" {r client kill not-ip ""}
+    }
+
+    start_server {tags {"ipv6"} overrides {bind {127.0.0.1 ::1}}} {
+        test {CLIENT KILL with an empty IP filter does not kill IPv6 clients} {
+            set c [valkey ::1 [srv 0 port] 0 $::tls]
+            $c client setname "client-ipv6-empty-filter"
+
+            # An empty value used to match every address starting with ':'
+            catch {r client kill ip ""}
+            catch {$c ping} reply
+            assert_equal PONG $reply
+
+            $c close
+        }
+    }
+
     start_server {tags {"ipv6"} overrides {bind {127.0.0.1 ::1}}} {
         test {CLIENT KILL with IPv6 filter} {
             set c [valkey ::1 [srv 0 port] 0 $::tls]

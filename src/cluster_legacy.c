@@ -6383,6 +6383,13 @@ void clusterFailoverReplaceYourPrimary(void) {
 
     int remaining = old_primary->numslots;
     /* 2) Claim all the slots assigned to our primary. */
+    /* A failover moves no keys: each slot below is handed straight back to us
+     * and this node goes on serving the same keys. Suppress the per-slot
+     * hot-key purge in clusterDelSlot() for this loop. That purge walks the
+     * whole top-k summary and hashes every key name in it, so running it once
+     * per slot costs O(numslots * hotkeys-top-k) on the main thread right in
+     * the middle of a failover, and it discards state that is still correct. */
+    server.failover_claiming_slots = 1;
     for (unsigned long byte = 0; byte < sizeof(old_primary->slots) && remaining > 0; ++byte) {
         unsigned char bits = old_primary->slots[byte];
         while (bits) {
@@ -6394,6 +6401,7 @@ void clusterFailoverReplaceYourPrimary(void) {
             remaining--;
         }
     }
+    server.failover_claiming_slots = 0;
 
     /* 3) Update state, note that we do not use CLUSTER_TODO_UPDATE_STATE since we want the node
      * to update the cluster state ASAP after failover. */
@@ -7372,7 +7380,9 @@ int clusterDelSlot(int slot) {
     /* Make owner_not_claiming_slot flag consistent with slot ownership information. */
     bitmapClearBit(server.cluster->owner_not_claiming_slot, slot);
     clusterSlotStatReset(slot);
-    hotkeysPurgeSlot(slot);
+    /* Not while a failover claim is handing our old primary's slots straight
+     * back to us: see clusterFailoverReplaceYourPrimary(). */
+    if (!server.failover_claiming_slots) hotkeysPurgeSlot(slot);
     return C_OK;
 }
 

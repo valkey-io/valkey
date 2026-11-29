@@ -1832,6 +1832,7 @@ start_server {tags {"scripting external:skip tls:skip"}} {
 start_server {tags {"scripting external:skip tls:skip"}} {
     test {SCRIPT DEBUG on one client does not debug scripts of other clients} {
         set rd [valkey_deferring_client]
+        test_defer [list $rd close]
         $rd script debug yes
         assert_equal OK [$rd read]
 
@@ -1840,12 +1841,28 @@ start_server {tags {"scripting external:skip tls:skip"}} {
         # The debugging client got no debugger output from that script.
         $rd ping
         assert_equal PONG [$rd read]
-        $rd close
+    }
+
+    test {server.breakpoint() returns false in a script of a client that is not debugging} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+
+        assert_equal false [r eval {return tostring(server.breakpoint())} 0]
+
+        # The debugging client got no debugger output from that script.
+        $rd ping
+        assert_equal PONG [$rd read]
     }
 
     test {A debugging session talks to the client that runs the script} {
         set rd1 [valkey_deferring_client]
+        # rd1 is closed in the body to end its session, so the deferred close
+        # only runs if the test fails before that.
+        test_defer [list catch [list $rd1 close]]
         set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
         $rd1 script debug yes
         assert_equal OK [$rd1 read]
         $rd2 script debug yes
@@ -1867,7 +1884,48 @@ start_server {tags {"scripting external:skip tls:skip"}} {
 
         $rd2 ping
         assert_equal PONG [$rd2 read]
-        $rd2 close
+    }
+
+    test {A second debugging client gets a working session after the first session ends} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list catch [list $rd1 close]]
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # The first client runs a session and ends it.
+        $rd1 eval {return 'hello'} 0
+        set ch [$rd1 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The first client's session did not stop"
+        }
+        $rd1 close
+
+        # The second client's session must still stop and accept commands.
+        $rd2 eval {return 'hello2'} 0
+        set ch [$rd2 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The second client's session did not stop: [string map {"\r\n" " "} $buf]"
+        }
+        $rd2 continue
+        wait_for_condition 50 100 {
+            [string match {*<endsession>*} [append buf [read $ch]]]
+        } else {
+            fail "The second client's session did not finish: [string map {"\r\n" " "} $buf]"
+        }
+        fconfigure $ch -blocking 1
+        assert_no_match {*Unknown debugger command*} $buf
     }
 }
 

@@ -546,7 +546,6 @@ int scriptingEngineDebuggerEnable(client *c, scriptingEngine *engine, sds *err) 
     ds.engine = engine;
     c->flag.lua_debug = 1;
     debugScriptFlushLog(ds.logs);
-    ds.conn = c->conn;
     sdsfree(ds.cbuf);
     ds.cbuf = sdsempty();
     ds.maxlen = DS_MAX_LEN_DEFAULT;
@@ -640,7 +639,12 @@ void scriptingEngineDebuggerFlushLogs(void) {
  * The caller should call scriptingEngineDebuggerEndSession() only if
  * scriptDebugStartSession() returned 1. */
 int scriptingEngineDebuggerStartSession(client *c) {
+    /* The session talks to the client running this script, not to the last
+     * client that ran SCRIPT DEBUG. Another client's session, or SCRIPT DEBUG NO
+     * from another client, may have reset the engine's debugger since this
+     * client enabled it, so enable it again. */
     ds.conn = c->conn;
+    scriptingEngineCallDebuggerEnable(ds.engine, VMSE_EVAL, &ds.commands, &ds.commands_len);
     ds.forked = !c->flag.lua_debug_sync;
     if (ds.forked) {
         pid_t cp = serverFork(CHILD_TYPE_LDB);

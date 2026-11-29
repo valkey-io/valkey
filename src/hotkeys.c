@@ -62,7 +62,16 @@ static int hotkeysItemInDb(sds key, int dbid, void *arg) {
 }
 
 /* Drop every entry on `slot` from both windows, so a removed slot's keys
- * disappear from reports immediately and do not resurface on rotation. */
+ * disappear from reports immediately and do not resurface on rotation.
+ *
+ * Call this where the keys themselves stop being served by this node — key
+ * removal (delKeysInSlot) or an ownership handover that leaves the keys behind
+ * (CLUSTER SETSLOT). Do NOT call it from clusterDelSlot(): that maintains the
+ * global slot -> node map, runs for slots owned by other nodes, and is used in
+ * del-then-add pairs that hand the slot straight back to us. This scan is
+ * O(hotkeys-top-k) with a hash per entry, so a per-slot call inside those
+ * loops costs O(slots * top-k) and discards state for keys that never moved.
+ * Prefer hotkeysPurgeAll() when a whole range of slots goes away at once. */
 void hotkeysPurgeSlot(int slot) {
     if (server.hotkeys_manager) spaceSavingManagerRemoveIf(server.hotkeys_manager, hotkeysItemInSlot, &slot);
 }

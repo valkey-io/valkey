@@ -1829,8 +1829,10 @@ void clusterReset(int hard) {
     clusterCloseAllSlots();
     resetManualFailover();
 
-    /* Unassign all the slots. */
-    hotkeysPurgeAll(); /* Bulk purge before individual clusterDelSlot calls */
+    /* Unassign all the slots. This node ends up owning nothing, so drop all
+     * hot-key state: a primary keeps its keys across a reset, and entries for
+     * them would otherwise be reported against slots we no longer serve. */
+    hotkeysPurgeAll();
     for (j = 0; j < CLUSTER_SLOTS; j++) clusterDelSlot(j);
 
     /* Recreate shards dict */
@@ -7372,7 +7374,14 @@ int clusterDelSlot(int slot) {
     /* Make owner_not_claiming_slot flag consistent with slot ownership information. */
     bitmapClearBit(server.cluster->owner_not_claiming_slot, slot);
     clusterSlotStatReset(slot);
-    hotkeysPurgeSlot(slot);
+    /* Deliberately no hot-key purge here. This function maintains the global
+     * slot -> node map and runs for slots owned by any node, including inside
+     * loops that reassign a slot straight back to myself (failover promotion,
+     * slot-import failover, SETSLOT). A purge is O(hotkeys-top-k) with a hash
+     * per entry, so doing it per slot cost O(slots * top-k) and threw away
+     * state for keys that never moved. Hot-key state is purged where the keys
+     * themselves leave this node instead: delKeysInSlot(), emptyData() and
+     * clusterReset(). */
     return C_OK;
 }
 
@@ -8066,6 +8075,11 @@ int checkSlotAssignmentsOrReply(client *c, unsigned char *slots, int del, int st
 
 void clusterUpdateSlots(client *c, unsigned char *slots, int del) {
     int j;
+    /* DELSLOTS unassigns slots without removing the keys in them, so the
+     * key-removal paths that normally purge hot-key state never run. Drop it
+     * all here: the operator has told us we no longer serve these slots, and
+     * one bulk purge is cheaper than a scan per slot. */
+    if (del) hotkeysPurgeAll();
     for (j = 0; j < CLUSTER_SLOTS; j++) {
         if (slots[j]) {
             int retval;
@@ -8786,6 +8800,12 @@ void clusterCommandSetSlot(client *c) {
         clusterDelSlot(slot);
         clusterAddSlot(n, slot);
         int shard_is_empty = my_primary->numslots == 0;
+
+        /* Assigning the slot elsewhere does not delete the keys in it, so the
+         * key-removal paths that normally purge hot-key state do not run here.
+         * Purge only when the slot really left this shard: reassigning it back
+         * to ourselves must keep the state, since the keys never moved. */
+        if (slot_was_mine && n != my_primary) hotkeysPurgeSlot(slot);
 
         /* If replica migration is allowed, check if the primary of this shard
          * loses its last slot and the shard becomes empty. In this case, we

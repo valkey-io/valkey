@@ -1542,6 +1542,15 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_morethan [CI 0 cluster_my_epoch] [CI 1 cluster_my_epoch]
 
             # Use debug command to prevent failover
+            test_defer_fail { set_debug_prevent_failover 0 }
+            test_defer_fail {
+                for {set i 1} {$i < [llength $::servers]} {incr i} {
+                    R $i DEBUG DROP-CLUSTER-PACKET-FILTER -1
+                    R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0
+                }
+            }
+            test_defer_fail { R 2 CLUSTER CANCELSLOTMIGRATIONS }
+            test_defer_fail { R 0 CLUSTER CANCELSLOTMIGRATIONS }
             set_debug_prevent_failover 1
             assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $node2_id]
             set jobname [get_job_name 0 0]
@@ -1561,10 +1570,36 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_match "1" [R 0 CLUSTER COUNTKEYSINSLOT 0]
             assert_match "failover-granted" [dict get [get_migration_by_name 0 $jobname] state]
 
-            # Complete the job
+            # Give the source a higher epoch that only the source knows about.
+            # The target will bump its epoch once when it takes over the slot.
+            # The other nodes must not learn the source's new epoch while they
+            # still see it as the owner of the slot, or they would answer the
+            # target's claim with an UPDATE that hands the slot back.
+            wait_for_migration_field 2 $jobname state failover-granted
+            for {set i 1} {$i < [llength $::servers]} {incr i} {
+                assert_match "OK" [R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]
+                assert_match "OK" [R $i DEBUG DROP-CLUSTER-PACKET-FILTER -2]
+            }
+            set target_epoch [CI 2 cluster_current_epoch]
+            R 1 CLUSTER BUMPEPOCH
+            wait_for_condition 100 100 {
+                [CI 0 cluster_current_epoch] > $target_epoch
+            } else {
+                fail "Node 0 did not learn the higher epoch"
+            }
+            R 0 CLUSTER BUMPEPOCH
+            assert_morethan [CI 0 cluster_my_epoch] [expr {$target_epoch + 1}]
+
+            # The source must accept the target's claim despite its lower epoch.
             set_debug_prevent_failover 0
             wait_for_migration_field 0 $jobname state success
             wait_for_migration_field 2 $jobname state success
+            assert_equal [expr {$target_epoch + 1}] [CI 2 cluster_my_epoch]
+            assert_morethan [CI 0 cluster_my_epoch] [CI 2 cluster_my_epoch]
+            for {set i 1} {$i < [llength $::servers]} {incr i} {
+                assert_match "OK" [R $i DEBUG DROP-CLUSTER-PACKET-FILTER -1]
+                assert_match "OK" [R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0]
+            }
             wait_for_migration 2 0
             assert_match "1" [R 2 CLUSTER COUNTKEYSINSLOT 0]
 

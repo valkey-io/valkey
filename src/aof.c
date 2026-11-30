@@ -32,6 +32,7 @@
 #include "listpack.h"
 #include "sds.h"
 #include "server.h"
+#include "forkless.h"
 #include "ordered_index.h"
 #include "bio.h"
 #include "rio.h"
@@ -976,6 +977,12 @@ int startAppendOnly(void) {
     serverAssert(server.aof_state == AOF_OFF);
 
     server.aof_state = AOF_WAIT_REWRITE;
+    /* Under reply blocking nothing becomes durable until the initial rewrite
+     * runs, and a forkless replica sync waits for its writes to be durable
+     * before it ends, while the rewrite cannot start until it ends. Cancel
+     * the sync: the replicas retry once the rewrite has started (see
+     * replicationWaitsForAofRewrite()). */
+    if (isReplyBlockingEnabled() && isForklessSaveInProgress()) forklessSaveCancelReplicaSync();
     if (hasActiveSaveOrChild() && server.child_type != CHILD_TYPE_AOF) {
         server.aof_rewrite_scheduled = 1;
         serverLog(LL_NOTICE, "AOF was enabled but there is already another background operation. An AOF background was "

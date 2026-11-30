@@ -3327,3 +3327,43 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         $rd close
     }
 }
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly no appendfsync always bio-aof-offload-enabled yes forkless-infrastructure-enabled yes forkless-policy prefer-forkless repl-diskless-sync yes repl-diskless-sync-delay 0 save ""}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+    start_server {} {
+        set replica [srv 0 client]
+        test "Enabling appendonly during a forkless sync does not hold writes until the sync gives up" {
+            $primary debug populate 200
+            # Slow the scan down so the sync is still iterating.
+            $primary config set rdb-key-save-delay 20000
+            $replica replicaof $primary_host $primary_port
+            wait_for_log_messages -1 {"*method: forkless*"} 0 100 50
+            # Reply blocking turns on with the AOF; its initial rewrite has to
+            # wait for the forkless save.
+            $primary config set appendonly yes
+            $primary config set rdb-key-save-delay 0
+            set w [valkey_deferring_client -1]
+            $w set ao:k v
+            # The write is acknowledged once the rewrite ran, not when the
+            # replica gives up on the sync.
+            wait_for_condition 200 50 {
+                [getInfoProperty [$primary info persistence] aof_rewrite_in_progress] == 0 &&
+                [getInfoProperty [$primary info persistence] aof_last_bgrewrite_status] eq {ok} &&
+                [getInfoProperty [$primary info persistence] aof_rewrites] >= 1
+            } else {
+                fail "the initial AOF rewrite did not run"
+            }
+            assert_equal OK [$w read]
+            wait_for_condition 200 50 {
+                [string match {*master_link_status:up*} [$replica info replication]]
+            } else {
+                fail "the replica did not sync"
+            }
+            wait_for_ofs_sync $primary $replica
+            assert_equal v [$replica get ao:k]
+            $w close
+        }
+    }
+}

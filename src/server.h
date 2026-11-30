@@ -3494,6 +3494,7 @@ int prepareReplicasToWrite(void);
 int getReplicationSendLimit(listNode **last_node, size_t *last_pos);
 int replicaCursorBeforeSendLimit(client *c, listNode *limit_node, size_t limit_pos);
 void wakeReplicasForDurableProgress(void);
+int replicationWaitsForAofRewrite(void);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen);

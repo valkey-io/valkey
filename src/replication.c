@@ -1783,7 +1783,7 @@ void syncCommand(client *c) {
         } else {
             /* We don't have a BGSAVE in progress, let's start one. Diskless
              * or disk-based mode is determined by replica's capacity. */
-            if (!hasActiveChildProcess()) {
+            if (!hasActiveChildProcess() && !replicationWaitsForAofRewrite()) {
                 startBgsaveForReplication(c->repl_data->replica_capa,
                                           c->repl_data->replica_req,
                                           replicaRdbVersion(c));
@@ -6245,6 +6245,14 @@ void replicationCron(void) {
     replication_cron_loops++; /* Incremented with frequency 1 HZ. */
 }
 
+/* A replica sync must not start while reply blocking waits for the initial
+ * AOF rewrite to be scheduled: the sync would wait for writes to become
+ * durable, which they cannot until the rewrite runs, and the rewrite cannot
+ * start while the sync runs. serverCron() starts the rewrite first. */
+int replicationWaitsForAofRewrite(void) {
+    return isReplyBlockingEnabled() && server.aof_state == AOF_WAIT_REWRITE && server.aof_rewrite_scheduled;
+}
+
 int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out) {
     /* We should start a BGSAVE good for replication if we have replicas in
      * WAIT_BGSAVE_START state.
@@ -6252,7 +6260,7 @@ int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out)
      * In case of diskless replication, we make sure to wait the specified
      * number of seconds (according to configuration) so that other replicas
      * have the time to arrive before we start streaming. */
-    if (!hasActiveSaveOrChild()) {
+    if (!hasActiveSaveOrChild() && !replicationWaitsForAofRewrite()) {
         time_t idle, max_idle = 0;
         int replicas_waiting = 0;
         int mincapa = 0;

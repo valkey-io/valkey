@@ -390,7 +390,7 @@ int rdbEncodeInteger(long long value, unsigned char *enc) {
 /* Loads an integer-encoded object with the specified encoding type "enctype".
  * The returned value changes according to the flags, see
  * rdbGenericLoadStringObject() for more info. */
-static void *rdbLoadIntegerObject(rio *rdb, int enctype, int flags, size_t *lenptr, bool *allocation_error) {
+void *rdbLoadIntegerObject(rio *rdb, int enctype, int flags, size_t *lenptr) {
     int plain = flags & RDB_LOAD_PLAIN;
     int sds = flags & RDB_LOAD_SDS;
     int encode = flags & RDB_LOAD_ENC;
@@ -418,15 +418,7 @@ static void *rdbLoadIntegerObject(rio *rdb, int enctype, int flags, size_t *lenp
         char buf[LONG_STR_SIZE], *p;
         int len = ll2string(buf, sizeof(buf), val);
         if (lenptr) *lenptr = len;
-        if (allocation_error) {
-            p = plain ? ztrymalloc(len) : sdstrynewlen(SDS_NOINIT, len);
-            if (!p) {
-                *allocation_error = true;
-                return NULL;
-            }
-        } else {
-            p = plain ? zmalloc(len) : sdsnewlen(SDS_NOINIT, len);
-        }
+        p = plain ? zmalloc(len) : sdsnewlen(SDS_NOINIT, len);
         memcpy(p, buf, len);
         return p;
     } else if (encode) {
@@ -493,21 +485,16 @@ ssize_t rdbSaveLzfStringObject(rio *rdb, unsigned char *s, size_t len) {
 /* Load an LZF compressed string in RDB format. The returned value
  * changes according to 'flags'. For more info check the
  * rdbGenericLoadStringObject() function. */
-void *rdbLoadLzfStringObject(rio *rdb,
-                             int flags,
-                             size_t *lenptr,
-                             bool *allocation_error) {
+void *rdbLoadLzfStringObject(rio *rdb, int flags, size_t *lenptr) {
     int plain = flags & RDB_LOAD_PLAIN;
     int sds = flags & RDB_LOAD_SDS;
     uint64_t len, clen;
     unsigned char *c = NULL;
     char *val = NULL;
 
-    if (allocation_error) *allocation_error = false;
     if ((clen = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return NULL;
     if ((len = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return NULL;
     if ((c = ztrymalloc(clen)) == NULL) {
-        if (allocation_error) *allocation_error = true;
         serverLog(isRestoreContext() ? LL_VERBOSE : LL_WARNING, "rdbLoadLzfStringObject failed allocating %llu bytes",
                   (unsigned long long)clen);
         goto err;
@@ -520,7 +507,6 @@ void *rdbLoadLzfStringObject(rio *rdb,
         val = sdstrynewlen(SDS_NOINIT, len);
     }
     if (!val) {
-        if (allocation_error) *allocation_error = true;
         serverLog(isRestoreContext() ? LL_VERBOSE : LL_WARNING, "rdbLoadLzfStringObject failed allocating %llu bytes",
                   (unsigned long long)len);
         goto err;
@@ -631,16 +617,12 @@ ssize_t rdbSaveStringObject(rio *rdb, robj *obj) {
  *
  * On I/O error NULL is returned.
  */
-static void *rdbGenericLoadStringObjectWithError(rio *rdb,
-                                                 int flags,
-                                                 size_t *lenptr,
-                                                 bool *allocation_error) {
+void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr) {
     int plain = flags & RDB_LOAD_PLAIN;
     int sds = flags & RDB_LOAD_SDS;
     int isencoded;
     unsigned long long len;
 
-    if (allocation_error) *allocation_error = false;
     len = rdbLoadLen(rdb, &isencoded);
     if (len == RDB_LENERR) return NULL;
 
@@ -648,8 +630,8 @@ static void *rdbGenericLoadStringObjectWithError(rio *rdb,
         switch (len) {
         case RDB_ENC_INT8:
         case RDB_ENC_INT16:
-        case RDB_ENC_INT32: return rdbLoadIntegerObject(rdb, len, flags, lenptr, allocation_error);
-        case RDB_ENC_LZF: return rdbLoadLzfStringObject(rdb, flags, lenptr, allocation_error);
+        case RDB_ENC_INT32: return rdbLoadIntegerObject(rdb, len, flags, lenptr);
+        case RDB_ENC_LZF: return rdbLoadLzfStringObject(rdb, flags, lenptr);
         default: rdbReportCorruptRDB("Unknown RDB string encoding type %llu", len); return NULL;
         }
     }
@@ -657,7 +639,6 @@ static void *rdbGenericLoadStringObjectWithError(rio *rdb,
     if (plain || sds) {
         void *buf = plain ? ztrymalloc(len) : sdstrynewlen(SDS_NOINIT, len);
         if (!buf) {
-            if (allocation_error) *allocation_error = true;
             serverLog(isRestoreContext() ? LL_VERBOSE : LL_WARNING,
                       "rdbGenericLoadStringObject failed allocating %llu bytes", len);
             return NULL;
@@ -674,7 +655,6 @@ static void *rdbGenericLoadStringObjectWithError(rio *rdb,
     } else {
         robj *o = tryCreateStringObject(SDS_NOINIT, len);
         if (!o) {
-            if (allocation_error) *allocation_error = true;
             serverLog(isRestoreContext() ? LL_VERBOSE : LL_WARNING,
                       "rdbGenericLoadStringObject failed allocating %llu bytes", len);
             return NULL;
@@ -685,10 +665,6 @@ static void *rdbGenericLoadStringObjectWithError(rio *rdb,
         }
         return o;
     }
-}
-
-void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr) {
-    return rdbGenericLoadStringObjectWithError(rdb, flags, lenptr, NULL);
 }
 
 robj *rdbLoadStringObject(rio *rdb) {
@@ -1984,7 +1960,10 @@ void rdbRemoveTempFile(pid_t childpid, int from_signal) {
 /* Read an unencoded integer, including the full uint64_t range used by stream IDs. */
 static int rdbLoadRedisStreamIdmpLen(rio *rdb, uint64_t *value) {
     int encoded;
-    if (rdbLoadLenByRef(rdb, &encoded, value) == -1 || encoded) return C_ERR;
+    if (rdbLoadLenByRef(rdb, &encoded, value) == -1 || encoded) {
+        rdbReportReadError("Redis stream IDMP metadata loading failed");
+        return C_ERR;
+    }
     return C_OK;
 }
 
@@ -2025,40 +2004,42 @@ void rdbLogDiscardedRedisStreamNackZone(sds key, unsigned long long entries) {
     }
 }
 
-static int rdbLoadRedisStreamIdmpString(rio *rdb, bool *allocation_error) {
-    sds value = rdbGenericLoadStringObjectWithError(rdb, RDB_LOAD_SDS, NULL, allocation_error);
-    if (value == NULL) return C_ERR;
+/* Load and discard one IDMP string (a producer ID or an IID). A NULL result is
+ * reported as a read error, exactly like every other string load in the stream
+ * branch; this also covers an allocation failure, which must not reach the
+ * corruption path (that path exits the process during a socket load). */
+static int rdbLoadRedisStreamIdmpString(rio *rdb) {
+    sds value = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+    if (value == NULL) {
+        rdbReportReadError("Redis stream IDMP metadata loading failed");
+        return C_ERR;
+    }
     sdsfree(value);
     return C_OK;
 }
 
-static int rdbLoadRedisStreamIdmp(rio *rdb, bool *discarded, bool *allocation_error) {
+static int rdbLoadRedisStreamIdmp(rio *rdb, bool *discarded) {
     uint64_t duration, max_entries, producers, added, duplicates;
     *discarded = false;
-    *allocation_error = false;
     if (rdbLoadRedisStreamIdmpLen(rdb, &duration) != C_OK ||
         rdbLoadRedisStreamIdmpLen(rdb, &max_entries) != C_OK ||
         rdbLoadRedisStreamIdmpLen(rdb, &producers) != C_OK)
         return C_ERR;
-    /* Redis 8.6's wire-format limits for IDMP duration and maximum entries. */
-    if (duration < 1 || duration > 86400 || max_entries < 1 || max_entries > 10000)
+    /* Redis 8.6's wire-format limits for IDMP duration and maximum entries. An
+     * out-of-range value is corruption, not a short read. */
+    if (duration < 1 || duration > 86400 || max_entries < 1 || max_entries > 10000) {
+        rdbReportCorruptRDB("Invalid Redis stream IDMP metadata");
         return C_ERR;
+    }
 
     bool has_discarded_state = producers != 0 || duration != 100 || max_entries != 100;
     while (producers--) {
-        bool string_allocation_error;
-        if (rdbLoadRedisStreamIdmpString(rdb, &string_allocation_error) != C_OK) {
-            *allocation_error = string_allocation_error;
-            return C_ERR;
-        }
+        if (rdbLoadRedisStreamIdmpString(rdb) != C_OK) return C_ERR;
 
         uint64_t entries;
         if (rdbLoadRedisStreamIdmpLen(rdb, &entries) != C_OK) return C_ERR;
         while (entries--) {
-            if (rdbLoadRedisStreamIdmpString(rdb, &string_allocation_error) != C_OK) {
-                *allocation_error = string_allocation_error;
-                return C_ERR;
-            }
+            if (rdbLoadRedisStreamIdmpString(rdb) != C_OK) return C_ERR;
 
             uint64_t ms, seq;
             if (rdbLoadRedisStreamIdmpLen(rdb, &ms) != C_OK ||
@@ -3489,13 +3470,10 @@ robj *rdbLoadObject(int rdbtype,
             raxStop(&ri_cg_pel);
         }
         if (redis_foreign_stream) {
-            bool discarded, allocation_error;
-            if (rdbLoadRedisStreamIdmp(rdb, &discarded, &allocation_error) != C_OK) {
-                if (allocation_error || rioGetReadError(rdb) || rioGetAsyncCloseError(rdb)) {
-                    rdbReportReadError("Redis stream IDMP metadata loading failed");
-                } else {
-                    rdbReportCorruptRDB("Invalid Redis stream IDMP metadata");
-                }
+            bool discarded;
+            /* The parser reports a read error or corruption at the point of
+             * failure, matching the rest of the stream loader. */
+            if (rdbLoadRedisStreamIdmp(rdb, &discarded) != C_OK) {
                 decrRefCount(o);
                 return NULL;
             }

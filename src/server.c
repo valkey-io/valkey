@@ -7761,7 +7761,10 @@ void loadDataFromDisk(void) {
          * that a replica which reloaded its dataset from AOF can still attempt
          * a partial resynchronization with its primary instead of always
          * falling back to a full sync (see rsi handling in the RDB branch
-         * below for the primary-side equivalent). */
+         * below for the primary-side equivalent). Unlike that branch, this
+         * one never creates a replication backlog, so it has no matching
+         * freeReplicationBacklog() on invalid rsi; add one if primary-side
+         * restoration is ever added here. */
         if (!iAmPrimary() && rsi.repl_id_is_set && rsi.repl_offset != -1 && rsi.repl_stream_db != -1) {
             memcpy(server.replid, rsi.repl_id, sizeof(server.replid));
             server.primary_repl_offset = rsi.repl_offset;

@@ -1928,6 +1928,47 @@ start_server {tags {"scripting external:skip tls:skip"}} {
         fconfigure $ch -blocking 1
         assert_no_match {*Unknown debugger command*} $buf
     }
+
+    test {A debugging session starts at the default maxlen even after another client lowered it} {
+        set longval [string repeat x 120]
+
+        # Victim client: arm the debugger first, before the other client lowers
+        # maxlen, so it does not reset maxlen again at its own SCRIPT DEBUG.
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Another client runs a SYNC session, which shares the in-process
+        # debugger state, and lowers maxlen to 60.
+        set rd1 [valkey_client]
+        test_defer_fail [list catch [list $rd1 close]]
+        $rd1 script debug sync
+        assert_match {*Stopped at 1*} [$rd1 eval {return 1} 0]
+        assert_match {*truncated at 60*} [$rd1 maxlen 60]
+        $rd1 close
+
+        # The victim's session must start at the default maxlen, so its ARGV
+        # dump is printed in full rather than inheriting the maxlen of 60.
+        $rd2 eval {return 1} 1 k $longval
+        set ch [$rd2 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "the victim session did not stop: [string map {"\r\n" " "} $buf]"
+        }
+        $rd2 print ARGV
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match "*$longval*" [append buf [read $ch]]]
+        } else {
+            fail "the victim's ARGV was trimmed; maxlen carried over from another client's session"
+        }
+        $rd2 continue
+        fconfigure $ch -blocking 1
+    }
 }
 
 start_server {tags {"scripting needs:debug external:skip"}} {

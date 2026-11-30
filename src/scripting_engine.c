@@ -548,8 +548,6 @@ int scriptingEngineDebuggerEnable(client *c, scriptingEngine *engine, sds *err) 
     debugScriptFlushLog(ds.logs);
     sdsfree(ds.cbuf);
     ds.cbuf = sdsempty();
-    ds.maxlen = DS_MAX_LEN_DEFAULT;
-    ds.maxlen_hint_sent = 0;
     return C_OK;
 }
 
@@ -654,6 +652,8 @@ int scriptingEngineDebuggerStartSession(client *c) {
         return 0;
     }
     ds.conn = c->conn;
+    ds.maxlen = DS_MAX_LEN_DEFAULT;
+    ds.maxlen_hint_sent = 0;
     ds.forked = !c->flag.lua_debug_sync;
     if (ds.forked) {
         pid_t cp = serverFork(CHILD_TYPE_LDB);

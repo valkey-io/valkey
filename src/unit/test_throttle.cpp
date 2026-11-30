@@ -11,6 +11,7 @@
 #include "fake_connection.hpp"
 
 extern "C" {
+#include "io_threads.h"
 #include "script.h"
 #include "throttle.h"
 static monotime fakeGetMonotonicUs(void);
@@ -636,30 +637,6 @@ TEST_F(ThrottleTest, removeClient) {
     freeFakeClient(c2);
 }
 
-/* The IO-thread read path can call processPendingCommandAndInputBuffer() again on a client
- * whose command was just throttled. throttle_checked is still set, so processCommand() would
- * skip the throttle check and execute the command, and the throttler would execute it again on
- * release. */
-TEST_F(ThrottleTest, throttledClientIsNotReprocessed) {
-    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
-    throttle_setRate(t, 0.0);
-
-    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _)).WillOnce(Return(1));
-    client *c = createFakeClient(1, true);
-    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
-    EXPECT_TRUE(clientIsThrottled(c));
-
-    EXPECT_CALL(mock, processCommand(_)).Times(0);
-    EXPECT_EQ(processPendingCommandAndInputBuffer(c), C_OK);
-    EXPECT_TRUE(clientIsThrottled(c));
-    EXPECT_EQ(c->flag.pending_command, 1ULL);
-
-    EXPECT_CALL(mock, aeDeleteTimeEvent(_, _)).WillOnce(Return(AE_OK));
-    throttle_removeClient(c);
-    throttle_deregister(t);
-    freeFakeClient(c);
-}
-
 /* Prepares a script run for caller, marks it as timed out (SCRIPT_TIMEDOUT plus
  * server.blocking_op_nesting = 1 to match blockingOperationStarts()), and ends it with
  * scriptResetRun(), which calls exitScriptTimedOutMode(). */
@@ -714,6 +691,7 @@ static void releaseThrottledRdmaClient(MockValkey &mock, client *c, int (*proces
     rdma_like.sync_handlers_in_update_state = 1;
     fakeConnection *fc = connCreateFake();
     fc->conn.type = &rdma_like;
+    fc->conn.state = CONN_STATE_CONNECTED;
     fc->conn.read_handler = (ConnectionCallbackFunc)1;
 
     zfree(c->conn);
@@ -727,8 +705,20 @@ static void releaseThrottledRdmaClient(MockValkey &mock, client *c, int (*proces
     raxInsert(server.clients_index, (unsigned char *)&id, sizeof(id), c, NULL);
 
     EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
-    connSetPostponeUpdateState(c->conn, clientConnPostponeMask(c));
+    /* Finish an RDMA read with no new input while the throttler owns the pending command. */
+    server.el = aeCreateEventLoop(16);
+    testOnlyInitIOThreadQueues();
+    c->nread = -1;
+    c->io_read_state = CLIENT_COMPLETED_IO;
+    server.stat_io_reads_pending = 1;
+    sendToMainThread(c, JOB_RES_READ_CLIENT);
+    EXPECT_CALL(mock, processPendingCommandAndInputBuffer(c)).Times(0);
+    EXPECT_CALL(mock, beforeNextClient(c)).Times(1);
+    EXPECT_EQ(processIOThreadsResponses(), 1);
+    EXPECT_EQ(c->flag.pending_command, 1ULL);
     EXPECT_EQ(fc->postpone_state, CONN_POSTPONE_READ);
+    int updates_before_release = fc->update_calls;
+    testOnlyFreeIOThreadQueues();
 
     throttle_setRate(t, THROTTLE_UNLIMITED_RATE);
     fakeMonotimeUs += 1000000;
@@ -738,8 +728,10 @@ static void releaseThrottledRdmaClient(MockValkey &mock, client *c, int (*proces
     EXPECT_CALL(mock, beforeNextClient(c)).Times(1);
     processUnblockedClients();
     EXPECT_EQ(fc->postpone_state, expected_postpone);
-    EXPECT_EQ(fc->update_calls, expected_updates);
+    EXPECT_EQ(fc->update_calls - updates_before_release, expected_updates);
 
+    aeDeleteEventLoop(server.el);
+    server.el = NULL;
     raxFree(server.clients_index);
     server.clients_index = NULL;
     listRelease(server.unblocked_clients);

@@ -5050,8 +5050,10 @@ int processCommand(client *c) {
         c->cmd->proc != cpsubscribeCommand && c->cmd->proc != punsubscribeCommand && c->cmd->proc != cpunsubscribeCommand &&
         c->cmd->proc != quitCommand && c->cmd->proc != resetCommand) {
         sds pubsub_err = sdscatprintf(sdsempty(),
-                                      "Can't execute '%s': only (P|C|S)SUBSCRIBE / "
-                                      "(P|C|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+                                      "Can't execute '%s': only "
+                                      "SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE/CSUBSCRIBE/CPSUBSCRIBE/CSSUBSCRIBE / "
+                                      "UNSUBSCRIBE/PUNSUBSCRIBE/SUNSUBSCRIBE/CUNSUBSCRIBE/CPUNSUBSCRIBE/CSUNSUBSCRIBE / "
+                                      "PING / QUIT / RESET are allowed in this context",
                                       c->cmd->fullname);
         sdsmapchars(pubsub_err, "\r\n", "  ", 2);
         rejectCommandSds(c, pubsub_err, 1);

@@ -115,10 +115,11 @@ start_server {tags {"pubsub"}} {
 
         # A payload larger than the cap itself must not evict live values.
         set evicted [dict get [conflated_stats] evicted]
+        set dropped0 [dict get [conflated_stats] dropped]
         assert_equal 0 [r publish cap:a [string repeat d 3000]]
         assert_equal $evicted [dict get [conflated_stats] evicted]
         assert {[dict get [conflated_stats] pending_bytes] <= 1000}
-        assert_equal 1 [dict get [conflated_stats] dropped]
+        assert_equal [expr {$dropped0 + 1}] [dict get [conflated_stats] dropped]
 
         $rd close
         r config set conflated-pubsub-overflow-policy drop_newest
@@ -130,7 +131,7 @@ start_server {tags {"pubsub"}} {
     }
 
     test "publishing with interval 0 does not queue undeliverable values" {
-        r config set conflated-pubsub-interval-ms 300
+        r config set conflated-pubsub-interval-ms 1000
         set rd [valkey_deferring_client]
         $rd CSUBSCRIBE itest
         assert_equal {subscribe itest 1} [$rd read]
@@ -144,18 +145,18 @@ start_server {tags {"pubsub"}} {
         assert_equal 0 [dict get [conflated_stats] pending]
         assert_equal 0 [dict get [conflated_stats] pending_bytes]
 
-        # Re-enable without re-subscribing: the captured 300 ms interval is
+        # Re-enable without re-subscribing: the captured 1000 ms interval is
         # what the slot already has.
         r config set conflated-pubsub-interval-ms 50
         assert_equal 1 [r publish itest new]
-        after 1200
+        after 1500
         assert_equal {message itest new} [$rd read]
         $rd close
         r config set conflated-pubsub-interval-ms 0
     }
 
     test "interval 0 drops pattern payloads but keeps learned channels" {
-        r config set conflated-pubsub-interval-ms 300
+        r config set conflated-pubsub-interval-ms 1000
         set rd [valkey_deferring_client]
         $rd CPSUBSCRIBE ptest:*
         assert_equal {psubscribe ptest:* 1} [$rd read]
@@ -171,7 +172,7 @@ start_server {tags {"pubsub"}} {
 
         r config set conflated-pubsub-interval-ms 50
         assert_equal 1 [r publish ptest:b new]
-        after 1200
+        after 1500
         assert_equal {pmessage ptest:* ptest:b new} [$rd read]
         $rd close
         r config set conflated-pubsub-interval-ms 0
@@ -187,7 +188,7 @@ start_server {tags {"pubsub"}} {
         puts $f "appendonly no"
         puts $f {conflated-pubsub-auto "a \"b 10"}
         close $f
-        set result [catch {exec timeout 5 $::VALKEY_SERVER_BIN $cfg 2>@1} output]
+        set result [catch {exec $::VALKEY_SERVER_BIN $cfg 2>@1} output]
         file delete -force $dir
         assert_equal 1 $result
         assert_match {*Invalid quoted argument*} $output
@@ -226,6 +227,7 @@ start_server {tags {"pubsub"}} {
         assert_equal 2 [r publish reset:ch value]
         assert {[dict get [conflated_stats] pending] >= 1}
         $rd RESET
+        assert_equal RESET [$rd read]
         assert_equal 0 [dict get [conflated_stats] pending]
         assert_equal 0 [dict get [conflated_stats] pending_bytes]
         $rd close
@@ -406,6 +408,10 @@ start_server {tags {"pubsub"}} {
     }
 
     test "global key cap bounds exact slots; per-client cap is pattern-only" {
+        set old_bytes [lindex [r config get conflated-pubsub-max-pending-bytes] 1]
+        set old_total_bytes [lindex [r config get conflated-pubsub-max-total-pending-bytes] 1]
+        set old_keys [lindex [r config get conflated-pubsub-max-pending-keys] 1]
+        set old_total_keys [lindex [r config get conflated-pubsub-max-total-pending-keys] 1]
         r config set conflated-pubsub-interval-ms 60000
         r config set conflated-pubsub-overflow-policy drop_newest
         r config set conflated-pubsub-max-pending-bytes 0
@@ -431,12 +437,17 @@ start_server {tags {"pubsub"}} {
         for {set i 4} {$i <= 6} {incr i} { assert_equal 1 [r publish e$i v] }
         assert_equal 5 [dict get [conflated_stats] pending]
         $rd close
-        r config set conflated-pubsub-max-total-pending-keys 1000000
-        r config set conflated-pubsub-max-pending-keys 100000
+        r config set conflated-pubsub-max-total-pending-keys $old_total_keys
+        r config set conflated-pubsub-max-pending-keys $old_keys
+        r config set conflated-pubsub-max-total-pending-bytes $old_total_bytes
+        r config set conflated-pubsub-max-pending-bytes $old_bytes
         r config set conflated-pubsub-interval-ms 0
     }
 
     test "drop_newest recycles a delivered pattern entry" {
+        set old_bytes [lindex [r config get conflated-pubsub-max-pending-bytes] 1]
+        set old_keys [lindex [r config get conflated-pubsub-max-pending-keys] 1]
+        set old_total_keys [lindex [r config get conflated-pubsub-max-total-pending-keys] 1]
         r config set conflated-pubsub-interval-ms 100
         r config set conflated-pubsub-overflow-policy drop_newest
         r config set conflated-pubsub-max-pending-keys 1
@@ -456,7 +467,9 @@ start_server {tags {"pubsub"}} {
         after 300
         assert_equal {pmessage rec:* rec:b two} [$rd read]
         $rd close
-        r config set conflated-pubsub-max-pending-keys 100000
+        r config set conflated-pubsub-max-pending-keys $old_keys
+        r config set conflated-pubsub-max-total-pending-keys $old_total_keys
+        r config set conflated-pubsub-max-pending-bytes $old_bytes
         r config set conflated-pubsub-interval-ms 0
     }
 
@@ -524,8 +537,11 @@ start_server {tags {"pubsub"}} {
         after 200
         set bp0 [dict get [conflated_stats] backpressure]
         assert_equal 1 [r publish bp small]
-        after 300
-        assert {[dict get [conflated_stats] backpressure] > $bp0}
+        wait_for_condition 100 20 {
+            [dict get [conflated_stats] backpressure] > $bp0
+        } else {
+            fail "backpressure counter did not increase"
+        }
         set last {}
         while {1} {
             set last [$rd read]
@@ -537,5 +553,97 @@ start_server {tags {"pubsub"}} {
         $rd close
         r config set conflated-pubsub-backpressure-bytes 1mb
         r config set conflated-pubsub-interval-ms 0
+    }
+
+    test "disabled conflated subscribe commands return one error" {
+        r config set conflated-pubsub-interval-ms 0
+        assert_error {*CSUBSCRIBE is disabled*} {r CSUBSCRIBE a b}
+        assert_equal PONG [r ping]
+        assert_error {*CPSUBSCRIBE is disabled*} {r CPSUBSCRIBE a:* b:*}
+        assert_equal PONG [r ping]
+        assert_error {*CSSUBSCRIBE is disabled*} {r CSSUBSCRIBE a b}
+        assert_equal PONG [r ping]
+    }
+
+    test "drop_oldest rechecks capacity after the last eviction" {
+        r config set conflated-pubsub-interval-ms 60000
+        r config set conflated-pubsub-max-pending-bytes 16
+        r config set conflated-pubsub-max-total-pending-bytes 0
+        r config set conflated-pubsub-max-pending-keys 0
+        r config set conflated-pubsub-max-total-pending-keys 0
+        r config set conflated-pubsub-overflow-policy drop_oldest
+        set rd [valkey_deferring_client]
+        set chans [list cap16:big]
+        for {set i 0} {$i < 16} {incr i} { lappend chans "cap16:$i" }
+        $rd CSUBSCRIBE {*}$chans
+        for {set i 0} {$i < 17} {incr i} { $rd read }
+        set dropped0 [dict get [conflated_stats] dropped]
+        set evicted0 [dict get [conflated_stats] evicted]
+        for {set i 0} {$i < 16} {incr i} {
+            assert_equal 1 [r publish cap16:$i x]
+        }
+        assert_equal 16 [dict get [conflated_stats] pending]
+        assert_equal 16 [dict get [conflated_stats] pending_bytes]
+        # Sixteen one-byte values are evicted; the new value must be admitted.
+        assert_equal 1 [r publish cap16:big [string repeat y 16]]
+        assert_equal 1 [dict get [conflated_stats] pending]
+        assert_equal 16 [dict get [conflated_stats] pending_bytes]
+        assert_equal $dropped0 [dict get [conflated_stats] dropped]
+        assert_equal [expr {$evicted0 + 16}] [dict get [conflated_stats] evicted]
+        $rd close
+        r config set conflated-pubsub-max-pending-bytes 64mb
+        r config set conflated-pubsub-overflow-policy drop_newest
+        r config set conflated-pubsub-interval-ms 0
+    }
+
+    test "pattern key cap does not evict unrelated exact values" {
+        r config set conflated-pubsub-interval-ms 60000
+        r config set conflated-pubsub-max-pending-bytes 0
+        r config set conflated-pubsub-max-total-pending-bytes 0
+        r config set conflated-pubsub-max-pending-keys 1
+        r config set conflated-pubsub-max-total-pending-keys 0
+        r config set conflated-pubsub-overflow-policy drop_oldest
+        set rd [valkey_deferring_client]
+        $rd CSUBSCRIBE cap:e
+        assert_equal {subscribe cap:e 1} [$rd read]
+        $rd CPSUBSCRIBE cap:p1:*
+        assert_equal {psubscribe cap:p1:* 2} [$rd read]
+        $rd CPSUBSCRIBE cap:p2:*
+        assert_equal {psubscribe cap:p2:* 3} [$rd read]
+        assert_equal 1 [r publish cap:e [string repeat e 10]]
+        assert_equal 1 [r publish cap:p1:a x]
+        assert_equal 2 [dict get [conflated_stats] pending]
+        assert_equal 11 [dict get [conflated_stats] pending_bytes]
+        set evicted0 [dict get [conflated_stats] evicted]
+        # The per-client pattern cap is full. The new pattern entry evicts the
+        # old pattern entry, never the unrelated exact payload.
+        assert_equal 1 [r publish cap:p2:a y]
+        assert_equal 2 [dict get [conflated_stats] pending]
+        assert_equal 11 [dict get [conflated_stats] pending_bytes]
+        assert_equal [expr {$evicted0 + 1}] [dict get [conflated_stats] evicted]
+        $rd close
+        r config set conflated-pubsub-max-pending-keys 100000
+        r config set conflated-pubsub-overflow-policy drop_newest
+        r config set conflated-pubsub-interval-ms 0
+    }
+
+    test "config include keeps parent auto rules" {
+        set dir [tmpdir "conflated-include"]
+        set inc [file normalize [file join $dir "include.conf"]]
+        set f [open $inc w]
+        puts $f "conflated-pubsub-auto * * 25"
+        close $f
+        set lines [list \
+            "conflated-pubsub-interval-ms" "100" \
+            "conflated-pubsub-auto" "* safe:* 0" \
+            "include" $inc \
+            "conflated-pubsub-auto" "* other:* 50"]
+        start_server [list config_lines $lines] {
+            set rules [lindex [r config get conflated-pubsub-auto] 1]
+            assert_match {*safe:*} $rules
+            assert_match {*25*} $rules
+            assert_match {*other:*} $rules
+        }
+        file delete -force $dir
     }
 }

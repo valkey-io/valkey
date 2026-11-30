@@ -1313,8 +1313,11 @@ typedef struct ClientPubSubData {
     unsigned long long conflated_pending_slots; /* pending payload slots */
     unsigned long long conflated_pattern_entries; /* nested pattern->channel entries */
     size_t conflated_overhead_mem;         /* structs, names and nested tables of conflated subs */
-    struct conflatedSub *conflated_pending_head; /* oldest pending value owned by this client */
-    struct conflatedSub *conflated_pending_tail;
+    struct conflatedInterval *conflated_intervals; /* per-client due-ordered buckets by interval */
+    struct conflatedInterval *conflated_last_interval; /* cache for the common single-interval case */
+    struct conflatedInterval **conflated_interval_index; /* stable index for sub->local_bucket */
+    uint16_t conflated_interval_count;
+    uint16_t conflated_interval_cap;
     struct conflatedSub *conflated_null_head; /* delivered pattern entries ready to recycle */
     struct conflatedSub *conflated_null_tail;
     size_t pubsub_object_mem;        /* Memory used by channel/pattern name robj objects. */

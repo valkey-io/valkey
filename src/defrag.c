@@ -245,6 +245,10 @@ robj *activeDefragStringOb(robj *ob) {
  * object, so every reference sees the relocation. */
 void defragStringObjectSds(robj *ob) {
     if (ob == NULL || ob->type != OBJ_STRING || ob->encoding != OBJ_ENCODING_RAW) return;
+    /* Copy-avoidance replies cache the SDS pointer in bulkStrRef. A shared
+     * object may have such a reply queued, so only relocate an exclusively
+     * owned SDS; otherwise the queued reply would keep the freed pointer. */
+    if (ob->refcount != 1) return;
     sds newsds = activeDefragSds((sds)objectGetVal(ob));
     if (newsds) objectSetVal(ob, newsds);
 }
@@ -1006,10 +1010,22 @@ static doneStatus defragStageConflatedShardKvstore(monotime endtime, void *targe
     return defragStageKvstoreHelper(endtime, (kvstore *)target, defragConflatedShardScanCallback, NULL, privdata);
 }
 
+/* The conflated defrag walk is not resumable yet. Bound it to a small fixture;
+ * above this cap, skip the stage so a million-slot client cannot monopolize the
+ * event loop. A resumable cursor is tracked as follow-up work. */
+#define CONFLATED_DEFRAG_MAX_ENTRIES 10000
+
+/* Defrag the conflated exact/shard client tables and nested pattern channel
+ * tables. Shared name/payload SDS buffers are skipped by
+ * defragStringObjectSds when a queued reply may still reference them. */
 static doneStatus defragStageConflatedPubsub(monotime endtime, void *target, void *privdata) {
     UNUSED(target);
     UNUSED(privdata);
     if (endtime == 0) return DEFRAG_NOT_DONE; /* required initialization */
+    unsigned long long entries = server.pubsub_conflated_subscriptions +
+                                 server.pubsub_conflated_shard_subscriptions +
+                                 server.pubsub_conflated_pattern_entries;
+    if (entries > CONFLATED_DEFRAG_MAX_ENTRIES) return DEFRAG_DONE;
 
     pubsubDefragConflatedServer();
     listIter li;

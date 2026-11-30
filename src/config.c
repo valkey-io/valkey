@@ -594,7 +594,13 @@ void loadServerConfigFromString(sds config) {
 
         /* Execute config directives */
         if (!strcasecmp(argv[0], "include") && argc == 2) {
+            /* The nested load must keep file-loading semantics after it
+             * returns, otherwise the remaining parent-file directives are
+             * treated as runtime replacements. */
+            int prev_reading_config_file = reading_config_file;
+            reading_config_file = 1;
             loadServerConfig(argv[1], 0, NULL);
+            reading_config_file = prev_reading_config_file;
         } else if (!strcasecmp(argv[0], "rename-command") && argc == 3) {
             struct serverCommand *cmd = lookupCommandBySds(argv[1]);
 

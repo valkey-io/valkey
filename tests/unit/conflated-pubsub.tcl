@@ -2,33 +2,38 @@
 
 start_server {tags {"pubsub"}} {
     test "CSUBSCRIBE delivers only the latest value per interval" {
-        r config set conflated-pubsub-interval-ms 100
+        r config set conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd CSUBSCRIBE cfoo
         assert_equal {subscribe cfoo 1} [$rd read]
         # PUBLISH counts the subscriber that accepted the value, even though
-        # delivery is deferred to the interval tick.
+        # delivery is deferred to the interval tick. The long interval keeps
+        # the timer from delivering between the two publishes.
         assert_equal 1 [r publish cfoo 1]
         assert_equal 1 [r publish cfoo 2]
-        after 300
+        r config set conflated-pubsub-interval-ms 50
+        after 200
         assert_equal {message cfoo 2} [$rd read]
         $rd close
+        r config set conflated-pubsub-interval-ms 0
     }
 
     test "CPSUBSCRIBE keeps one latest value per matching channel" {
-        r config set conflated-pubsub-interval-ms 100
+        r config set conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd CPSUBSCRIBE cbar:*
         assert_equal {psubscribe cbar:* 1} [$rd read]
         assert_equal 1 [r publish cbar:a 1]
         assert_equal 1 [r publish cbar:a 2]
         assert_equal 1 [r publish cbar:b 3]
-        after 300
+        r config set conflated-pubsub-interval-ms 50
+        after 200
         set first [$rd read]
         set second [$rd read]
         assert_equal {pmessage cbar:* cbar:a 2} $first
         assert_equal {pmessage cbar:* cbar:b 3} $second
         $rd close
+        r config set conflated-pubsub-interval-ms 0
     }
 
     test "conflated-pubsub-auto rules route and set the interval" {
@@ -64,7 +69,7 @@ start_server {tags {"pubsub"}} {
     }
 
     test "conflated pending memory caps drop and recycle entries" {
-        r config set conflated-pubsub-interval-ms 200
+        r config set conflated-pubsub-interval-ms 60000
         r config set conflated-pubsub-max-pending-keys 2
         r config set conflated-pubsub-max-pending-bytes 1024
         set rd [valkey_deferring_client]
@@ -74,7 +79,6 @@ start_server {tags {"pubsub"}} {
         for {set i 0} {$i < 5} {incr i} {
             r publish ccap:$i $payload
         }
-        after 300
         set stats [dict create {*}[r pubsub conflated]]
         assert {[dict get $stats dropped] > 0}
         assert {[dict get $stats pattern_entries] <= 2}
@@ -99,6 +103,13 @@ start_server {tags {"pubsub"}} {
         assert_match {*cpsub=1*} $info
         assert_match {*cssub=1*} $info
         $rd close
+        wait_for_condition 100 10 {
+            ![string match {*csub=1*} [r client list]] &&
+            ![string match {*cpsub=1*} [r client list]] &&
+            ![string match {*cssub=1*} [r client list]]
+        } else {
+            fail "closed subscriber is still present in CLIENT LIST"
+        }
         set info [r client list]
         assert {![string match {*csub=1*} $info]}
         r config set conflated-pubsub-interval-ms 0
@@ -242,8 +253,13 @@ start_server {tags {"pubsub"}} {
         $rd CSUBSCRIBE slow:interval
         assert_equal {subscribe slow:interval 1} [$rd read]
         r publish slow:interval value
+        set delivered0 [dict get [dict create {*}[r pubsub conflated]] delivered]
         r config set conflated-pubsub-interval-ms 50
-        after 600
+        wait_for_condition 100 20 {
+            [dict get [dict create {*}[r pubsub conflated]] delivered] > $delivered0
+        } else {
+            fail "rescheduled value was not delivered"
+        }
         assert_equal {message slow:interval value} [$rd read]
         $rd close
         r config set conflated-pubsub-interval-ms 0

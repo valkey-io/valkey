@@ -37,7 +37,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/uio.h>
-#include <sys/socket.h>
 
 #include "ae.h"
 #include "sds.h"
@@ -206,13 +205,6 @@ struct connListener {
     void *priv; /* used by connection type specified data */
 };
 
-/* anet-style wrappers to conns */
-int connBlock(connection *conn);
-int connNonBlock(connection *conn);
-int connKeepAlive(connection *conn, int interval);
-int connSendTimeout(connection *conn, long long ms);
-int connRecvTimeout(connection *conn, long long ms);
-
 /* The connection module does not deal with listening and accepting sockets,
  * so we assume we have a socket when an incoming connection is created.
  *
@@ -321,16 +313,7 @@ static inline int connSetWriteHandlerWithBarrier(connection *conn, ConnectionCal
     return conn->type->set_write_handler(conn, func, barrier);
 }
 
-static inline void connShutdown(connection *conn, int force) {
-    if (force) {
-        /*
-         * When the 'force' flag is set, we perform a forceful shutdown of the
-         * connection, regardless of whether it is currently blocked or not.
-         * This is useful in situations where we need to terminate the connection
-         * immediately, without waiting for any pending operations to complete.
-         */
-        connNonBlock(conn);
-    }
+static inline void connShutdown(connection *conn) {
     conn->type->shutdown(conn);
 }
 
@@ -467,6 +450,13 @@ static inline const char *connGetInfo(connection *conn, char *buf, size_t buf_le
     return buf;
 }
 
+/* anet-style wrappers to conns */
+int connBlock(connection *conn);
+int connNonBlock(connection *conn);
+int connKeepAlive(connection *conn, int interval);
+int connSendTimeout(connection *conn, long long ms);
+int connRecvTimeout(connection *conn, long long ms);
+
 /* Get cert for the secure connection */
 static inline sds connGetPeerCert(connection *conn) {
     if (conn->type->get_peer_cert) {
@@ -502,6 +492,15 @@ ConnectionType *connectionTypeTls(void);
 
 /* Fast path to get Unix connection type */
 ConnectionType *connectionTypeUnix(void);
+
+/* Shut down only the underlying socket, skipping any connection-type
+ * teardown such as the TLS close_notify handshake. Use this when a fork
+ * child may still be writing to the connection: a TLS shutdown would write
+ * on a socket the child has put in blocking mode (see connBlock() in
+ * rdbSaveToReplicasSockets), hanging the main process. */
+static inline void connShutdownTransport(connection *conn) {
+    connectionTypeTcp()->shutdown(conn);
+}
 
 /* Create a connection of specified type */
 static inline connection *connCreate(ConnectionType *ct) {

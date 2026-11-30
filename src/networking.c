@@ -2273,9 +2273,9 @@ void unlinkClient(client *c) {
         }
         /* Only use shutdown when the fork is active and we are the parent. */
         if (server.child_type && !c->flag.repl_rdb_channel) {
-            connShutdown(c->conn, 0);
+            connShutdown(c->conn);
         } else if (c->flag.repl_rdb_channel) {
-            connShutdown(c->conn, 1);
+            connShutdownTransport(c->conn);
         }
         connClose(c->conn);
         c->conn = NULL;

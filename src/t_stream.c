@@ -3891,8 +3891,7 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
                     void *result;
                     if (raxFind(cg->pel, buf, sizeof(buf), &result)) {
                         resps[j] = 2;
-                    } else if (exists[j] &&
-                               streamCompareID(id, &cg->last_id) > 0) {
+                    } else if (streamCompareID(id, &cg->last_id) > 0) {
                         resps[j] = 2;
                     }
                 }
@@ -3915,8 +3914,8 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
         }
         raxStop(&ri_cgroups);
 
-        /* ACKED without a target group: entries that don't exist and that no
-         * group references return "not found".  When a target group exists
+        /* ACKED without a target group: entries that don't exist always
+         * return "not found".  When a target group exists
          * Phase 1 already marked non-pending entries as -1. */
         if (mode == PELMODE_ACKED && !group) {
             for (size_t j = 0; j < id_count; j++) {

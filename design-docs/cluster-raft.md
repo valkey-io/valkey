@@ -424,6 +424,13 @@ the cluster it tried to join. If that cluster commits its NODE_JOIN anyway, it
 keeps a member that doesn't respond until it is forgotten, or until it MEETs
 the node again, which gives the node that cluster's ID.
 
+A node removed from its cluster with NODE_FORGET is a learner without peers,
+and still has that cluster's ID and log. It can't join a cluster until
+CLUSTER RESET, also the one it was removed from: CLUSTER MEET fails, and a
+MEET from another node is answered with `MEET_REJECTED forgotten`, which
+makes that node's CLUSTER MEET fail with a hint to use CLUSTER RESET.
+A CLUSTER MEET still pending when the node is removed fails the same way.
+
 ### Two singletons meeting
 
 ```

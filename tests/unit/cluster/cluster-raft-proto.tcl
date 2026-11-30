@@ -2462,4 +2462,76 @@ test "Raft proto: a joiner takes the cluster ID of a WELCOME only from the node 
     }
 }
 
+test "Raft proto: a node removed from its cluster can't MEET before CLUSTER RESET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set l_id [string repeat "d" 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        set m_id [string repeat "e" 40]
+        set m_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat c 40]"
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        set log "1 NODE_JOIN $l_id $l_addr voter\n1 NODE_JOIN $node_id $node_addr learner"
+        raft_send $fd "AE $l_id 1 0 0 2 0 2\n$log"
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_role] eq "learner" && [CI 0 cluster_known_nodes] == 2
+        } else {
+            fail "the node didn't join"
+        }
+
+        # A MEET that is still pending when we are removed fails.
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 9992 19992
+        wait_for_blocked_client
+        raft_send $fd "AE $l_id 1 2 1 3 0 1\n1 NODE_FORGET $node_id 0"
+        wait_for_condition 50 100 {
+            [CI 0 cluster_known_nodes] == 1
+        } else {
+            fail "the node wasn't removed"
+        }
+        assert_error "*removed from its cluster*CLUSTER RESET*" {$rd read}
+        $rd close
+        close $fd
+
+        # Also after a restart, both ways: our MEET, and a MEET from another
+        # cluster.
+        restart_server 0 true false
+        assert_equal learner [CI 0 cluster_raft_role]
+        assert_error "*CLUSTER RESET*" {R 0 CLUSTER MEET 127.0.0.1 9992 19992}
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr]
+        raft_send $fd "MEET cluster" 00000000000000ee
+        assert_equal "MEET_REJECTED forgotten" [raft_recv_until $fd "MEET_REJECTED*"]
+        close $fd
+
+        R 0 CLUSTER RESET
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr]
+        raft_send $fd "MEET cluster" 00000000000000ee
+        assert_equal ADD_ME [raft_recv_until $fd "ADD_ME"]
+        assert_equal 00000000000000ee [CI 0 cluster_raft_cluster_id]
+        close $fd
+    }
+}
+
+test "Raft proto: CLUSTER MEET of a node removed from its cluster fails" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set listen_p [raft_listen p_cport]
+        set p_port [expr {$p_cport - 10000}]
+        set p_id [string repeat "e" 40]
+        set p_addr "127.0.0.1:$p_port@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 $p_port $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+        raft_send $fd_p "HI $p_id $p_addr" 00000000000000ee
+        raft_send $fd_p "MEET_REJECTED forgotten" 00000000000000ee
+        assert_error "*removed from its cluster*CLUSTER RESET*" {$rd read}
+        assert_equal leader [CI 0 cluster_raft_role]
+        $rd close
+        close $fd_p
+    }
+}
+
 } ;# tags

@@ -789,6 +789,7 @@ start_server {overrides {save "" rdbcompression lz4 repl-diskless-load swapdb}} 
         "non-numeric size" "x" \
         "trailing garbage" "12x" \
         "negative size"    "-1" \
+        "embedded NUL"     "12<NUL>x" \
         "overflowing size" "99999999999999999999" \
     ] {
         test "Replica rejects bulk header with $name" {

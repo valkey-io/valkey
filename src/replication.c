@@ -2789,8 +2789,15 @@ int tryReadBulkPayloadMetadata(connection *conn, char *buf, char *eofmark, char 
          * valid non-negative integer, so garbage or overflowing values sent
          * by the primary are rejected instead of being trusted. */
         *usemark = false;
+        size_t len = strlen(buf + 1);
         long long size;
-        if (!string2ll(buf + 1, strlen(buf + 1), &size) || size < 0) {
+        /* syncReadLine() stores every byte before the line terminator,
+         * including NUL bytes, but strlen() stops at the first one. Require
+         * the byte count it reported to cover the field plus the terminator
+         * ("\r\n" or a bare "\n"), so a header like "$12\0x" is rejected
+         * instead of being silently parsed as 12. */
+        if (((size_t)nread != len + 2 && (size_t)nread != len + 1) ||
+            !string2ll(buf + 1, len, &size) || size < 0) {
             serverLog(LL_WARNING,
                       "Bad protocol from PRIMARY, invalid RDB transfer size "
                       "(we received '%s')",

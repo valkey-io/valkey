@@ -507,6 +507,18 @@ static ConnectionType CT_Socket = {
     .is_closing = connTcpSocketIsClosing,
 };
 
+/* RDB transfers use blocking stream IO. A completion-channel fd requires
+ * transport-level waits instead of socket timeouts. Zero restores async IO. */
+int connSetTransferTimeout(connection *conn, long long timeout, bool writing) {
+    if (conn->type->set_transfer_timeout) {
+        conn->type->set_transfer_timeout(conn, timeout);
+        return C_OK;
+    }
+    if ((timeout ? connBlock(conn) : connNonBlock(conn)) == C_ERR) return C_ERR;
+    if (writing && timeout && connSendTimeout(conn, timeout) == C_ERR) return C_ERR;
+    return (!writing || timeout) ? connRecvTimeout(conn, timeout) : C_OK;
+}
+
 int connBlock(connection *conn) {
     if (conn->fd == -1) return C_ERR;
     return anetBlock(NULL, conn->fd);

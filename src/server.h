@@ -1545,7 +1545,7 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
     int mask = 0;
     if (c->io_read_state != CLIENT_IDLE) mask |= CONN_POSTPONE_READ;
     if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
-    if (c->flag.forkless_managed) mask |= CONN_POSTPONE_WRITE;
+    if (c->flag.forkless_managed) mask |= CONN_POSTPONE_WRITE | CONN_POSTPONE_TRANSPORT;
     return mask;
 }
 
@@ -2342,6 +2342,7 @@ struct valkeyServer {
     int repl_replica_ignore_maxmemory;    /* If true replicas do not evict. */
     time_t repl_down_since;               /* Unix time at which link with primary went down */
     int repl_disable_tcp_nodelay;         /* Disable TCP_NODELAY after SYNC? */
+    int rdma_replication;                 /* Use RDMA for the outgoing standalone replication link. */
     int repl_mptcp;                       /* Use Multipath TCP for replica on client side */
     int replica_priority;                 /* Reported in INFO and used by Sentinel. */
     int replica_announced;                /* If true, replica is announced by Sentinel */

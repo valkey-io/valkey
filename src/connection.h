@@ -79,6 +79,7 @@ typedef enum {
 
 #define CONN_POSTPONE_READ (1 << 0)
 #define CONN_POSTPONE_WRITE (1 << 1)
+#define CONN_POSTPONE_TRANSPORT (1 << 2) /* The RDB transfer owns transport-level IO as well. */
 
 typedef enum {
     CONN_TYPE_INVALID = -1,
@@ -149,6 +150,8 @@ typedef struct ConnectionType {
     ssize_t (*sync_write)(struct connection *conn, char *ptr, ssize_t size, long long timeout);
     ssize_t (*sync_read)(struct connection *conn, char *ptr, ssize_t size, long long timeout);
     ssize_t (*sync_readline)(struct connection *conn, char *ptr, ssize_t size, long long timeout);
+
+    void (*set_transfer_timeout)(connection *conn, long long timeout);
 
     /* pending data */
     int (*has_pending_data)(void);
@@ -451,6 +454,7 @@ static inline const char *connGetInfo(connection *conn, char *buf, size_t buf_le
 }
 
 /* anet-style wrappers to conns */
+int connSetTransferTimeout(connection *conn, long long timeout, bool writing);
 int connBlock(connection *conn);
 int connNonBlock(connection *conn);
 int connKeepAlive(connection *conn, int interval);

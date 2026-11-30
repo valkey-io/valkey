@@ -1863,7 +1863,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_EOF;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "psync2"))
                 c->repl_data->replica_capa |= REPLICA_CAPA_PSYNC2;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "dual-channel") && server.dual_channel_replication) {
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "dual-channel") && server.dual_channel_replication &&
+                     connGetType(c->conn) != CONN_TYPE_RDMA) {
                 /* If dual-channel is disable on this primary, treat this command as unrecognized
                  * replconf option. */
                 if (server.repl_diskless_sync) {
@@ -1968,6 +1969,10 @@ void replconfCommand(client *c) {
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "rdb-channel")) {
             long start_with_offset = 0;
             if (getRangeLongFromObjectOrReply(c, c->argv[j + 1], 0, 1, &start_with_offset, NULL) != C_OK) {
+                return;
+            }
+            if (start_with_offset && connGetType(c->conn) == CONN_TYPE_RDMA) {
+                addReplyError(c, "RDMA replication supports single-channel sync only");
                 return;
             }
             if (start_with_offset == 1) {
@@ -2947,8 +2952,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
 
     /* Put the socket in blocking mode to simplify RDB transfer.
      * We'll restore it when the RDB is received. */
-    connBlock(conn);
-    connRecvTimeout(conn, server.repl_timeout * 1000);
+    connSetTransferTimeout(conn, server.repl_timeout * 1000LL, false);
 
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
     startLoading(server.repl_transfer_size, RDBFLAGS_REPLICATION, asyncLoading);
@@ -3030,8 +3034,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     /* Cleanup and restore the socket to the original state to continue
      * with the normal replication. */
     rioFreeConn(&rdb, NULL);
-    connNonBlock(conn);
-    connRecvTimeout(conn, 0);
+    connSetTransferTimeout(conn, 0, false);
     return C_OK;
 }
 
@@ -3255,12 +3258,11 @@ void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, c
 
     /* Put the socket in blocking mode to simplify RDB transfer.
      * We'll restore it when the RDB is received. */
-    connBlock(conn);
     /* Bound this read with the short repl_syncio_timeout (as the other sync
      * replication reads do), not the large repl-timeout: the abort flag is only
      * checked between reads, so on a silent primary this stalls the main thread
      * in cancelReplicationHandshake() for at most repl_syncio_timeout. */
-    connRecvTimeout(conn, server.repl_syncio_timeout * 1000);
+    connSetTransferTimeout(conn, server.repl_syncio_timeout * 1000LL, false);
 
     atomic_store_explicit(&server.replica_bio_disk_save_state, REPL_BIO_DISK_SAVE_STATE_IN_PROGRESS, memory_order_release);
     /* Loop until we can read the sync metadata or fail */
@@ -3373,8 +3375,7 @@ done:
     rdbTranscoderFree(&transcoder);
     /* Restore the socket to the original state to continue
      * with normal replication. */
-    connNonBlock(conn);
-    connRecvTimeout(conn, 0);
+    connSetTransferTimeout(conn, 0, false);
 
     /* We will not use the primary's connection any more, it is now safe to restore the main thread's access to it */
     if (is_dual_channel) {
@@ -3517,6 +3518,8 @@ void receiveRDBinBioThread(bool is_dual_channel) {
         server.repl_transfer_s = NULL;
     }
     connSetReadHandler(conn, NULL);
+    /* RDMA also has a completion queue normally serviced by the event loop. */
+    if (connGetType(conn) == CONN_TYPE_RDMA) connSetPostponeUpdateState(conn, CONN_POSTPONE_TRANSPORT);
     /* Resolve the on-disk target codec now, on the main thread, so a runtime
      * CONFIG SET rdbcompression cannot retarget an already-started transfer. */
     bioCreateSaveRDBToDiskJob(conn, is_dual_channel, rdbStreamCompressionAlgorithm());
@@ -4509,7 +4512,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         lens[argc] = strlen(REPLICA_CAPA_INBAND_REPL_STR);
         argc++;
     }
-    if (server.dual_channel_replication) {
+    if (server.dual_channel_replication && connGetType(conn) != CONN_TYPE_RDMA) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
         argc++;
@@ -4998,7 +5001,7 @@ void syncWithPrimary(connection *conn) {
 
 int connectWithPrimary(void) {
     server.repl_compression_advertised = REPL_COMPRESSION_CAPA_UNKNOWN;
-    server.repl_transfer_s = connCreate(connTypeOfReplication());
+    server.repl_transfer_s = connCreate(server.rdma_replication ? connectionByType(CONN_TYPE_RDMA) : connTypeOfReplication());
     /* Tag main replication connection as high-priority before connecting so handshake,
      * heartbeat pings, and PSYNC streaming are processed with QoS priority. */
     connSetPriority(server.repl_transfer_s, true);
@@ -5938,6 +5941,7 @@ void handleBioThreadFinishedRDBDownload(void) {
     /* If the connection was cleared then the bio_save_state should've also been cleared, so we shouldn't have
      * gotten here in the first place */
     debugServerAssert(conn);
+    if (connGetType(conn) == CONN_TYPE_RDMA) connSetPostponeUpdateState(conn, 0);
 
     replicaBeforeLoadPrimaryRDB(conn, 0);
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {

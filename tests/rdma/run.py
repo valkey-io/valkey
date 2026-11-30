@@ -161,11 +161,11 @@ def stop_server(svr_state):
     logfile.close()
 
 
-def run_cmd(name, cmd, timeout):
+def run_cmd(name, cmd, timeout, env=None):
     start = time.time()
     try:
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=timeout, text=True)
+                                timeout=timeout, text=True, env=env)
     except subprocess.TimeoutExpired as e:
         print("Valkey Over RDMA " + name + " timed out after " + str(timeout) + "s [FAILED]")
         if e.stdout:
@@ -230,7 +230,10 @@ def test_rdma(ipaddr):
         if retval:
             print_server_log(svr_log, "valkey-benchmark")
             return retval
-        return 0
+        stop_server(svr)
+        svr = None
+        return run_cmd("replication", [valkeydir + "/runtest", "--single", "rdma/replication", "--clients", "1"],
+                       180, env={**os.environ, "VALKEY_TEST_RDMA_IP": ipaddr})
     finally:
         stop_server(svr)
         subprocess.Popen("rm -rf " + tmpdir, shell=True).wait()

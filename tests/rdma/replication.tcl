@@ -1,0 +1,134 @@
+# Run via runtest-rdma on an RXE device or an RDMA NIC.
+set ip $::env(VALKEY_TEST_RDMA_IP)
+set rdma_port [find_available_port $::baseport $::portcount]
+set options [list rdma-bind $ip rdma-port $rdma_port rdma-rx-size 65536 \
+                 forkless-infrastructure-enabled yes repl-diskless-sync-delay 0 \
+                 rdbcompression no save {}]
+
+start_server [list overrides $options] {
+    set primary [srv 0 client]
+    $primary select 0
+    set tcp_port [srv 0 port]
+    # Keep the existing control connection but close the TCP listener.
+    $primary config set port 0 dual-channel-replication-enabled yes
+    $primary debug populate 2000 item 256
+    $primary set large [string repeat abc 25000]
+    $primary set counter 0
+
+    set replica_opts [list rdma-replication yes rdma-rx-size 65536 \
+                           dual-channel-replication-enabled yes save {}]
+    foreach {policy diskless load method} {
+        require-fork yes disabled fork
+        prefer-forkless yes on-empty-db forkless
+        prefer-forkless yes disabled forkless
+        prefer-forkless yes swapdb fork
+        prefer-forkless no disabled forkless
+    } {
+        $primary config set forkless-policy $policy repl-diskless-sync $diskless rdb-key-save-delay 200
+        start_server [list overrides [concat $replica_opts [list repl-diskless-load $load]]] {
+            set replica [srv 0 client]
+            $replica select 0
+            test "RDMA replication: $policy, diskless=$diskless, load=$load uses $method and catches up" {
+                set start [$primary get counter]
+                $replica replicaof $ip $rdma_port
+                wait_for_condition 200 25 {
+                    [status $primary rdb_current_bgsave_type] eq $method
+                } else {fail "Expected $method save"}
+                $primary set ephemeral abc
+                $primary del ephemeral
+                $primary incr counter
+                wait_for_sync $replica 200 50
+                $primary incr counter
+                $primary set large-incremental [string repeat "$policy-$load" 16000]
+                wait_for_ofs_sync $primary $replica
+                assert_equal [expr {$start + 2}] [$replica get counter]
+                assert_equal [$primary debug digest] [$replica debug digest]
+            }
+            test "RDMA replication: $policy, diskless=$diskless, load=$load partially resynchronizes" {
+                set full [status $primary sync_full]
+                set partial [status $primary sync_partial_ok]
+                assert_equal 1 [$primary client kill type replica]
+                $primary incr counter
+                wait_for_condition 200 50 {
+                    [status $primary sync_partial_ok] > $partial
+                } else {fail "Expected a partial resync"}
+                wait_for_sync $replica
+                wait_for_ofs_sync $primary $replica
+                assert_equal $full [status $primary sync_full]
+                assert_equal [$primary debug digest] [$replica debug digest]
+            }
+        }
+    }
+    $primary config set forkless-policy prefer-forkless repl-diskless-sync yes rdb-key-save-delay 300
+    start_server [list overrides [concat $replica_opts [list bind-source-addr $ip]]] {
+        set replica [srv 0 client]
+        test "RDMA replication rejects a conflicting transport and recovers from a refused connection" {
+            assert_error {*immutable*} {$replica config set rdma-replication no}
+            assert_error {*mutually exclusive*} {$replica config set tls-replication yes}
+            set loglines [count_log_lines 0]
+            $replica replicaof $ip $tcp_port
+            wait_for_log_messages 0 {"*Error condition on socket for SYNC*" "*Unable to connect to PRIMARY*"} $loglines 100 50
+            assert_equal down [status $replica master_link_status]
+            $replica replicaof no one
+        }
+        test "RDMA replication retries after disconnect during forkless full sync" {
+            set full [status $primary sync_full]
+            $replica replicaof $ip $rdma_port
+            wait_for_condition 200 25 {
+                [status $primary rdb_current_bgsave_type] eq "forkless"
+            } else {fail "Forkless save did not start"}
+            assert_equal 1 [$primary client kill type replica]
+            $primary incr counter
+            wait_for_sync $replica 300 50
+            wait_for_ofs_sync $primary $replica
+            assert {[status $primary sync_full] >= $full + 2}
+            assert_equal [$primary debug digest] [$replica debug digest]
+        }
+    }
+
+    $primary config set repl-timeout 2
+    start_server [list overrides $replica_opts] {
+        set replica [srv 0 client]
+        test "Stalled RDMA replica times out and can synchronize again" {
+            $replica replicaof $ip $rdma_port
+            wait_for_condition 200 25 {
+                [status $primary rdb_current_bgsave_type] eq "forkless"
+            } else {fail "Forkless save did not start"}
+            pause_process [srv 0 pid]
+            assert_equal PONG [$primary ping]
+            $primary incr counter
+            wait_for_condition 150 50 {
+                [status $primary connected_slaves] == 0
+            } else {fail "Stalled replica was not dropped"}
+            resume_process [srv 0 pid]
+            wait_for_sync $replica 300 50
+            wait_for_ofs_sync $primary $replica
+            assert_equal [$primary debug digest] [$replica debug digest]
+        }
+    }
+
+    $primary config set port $tcp_port repl-timeout 60 repl-diskless-sync-delay 5 repl-diskless-sync-max-replicas 2
+    start_server [list overrides $replica_opts] {
+        set rdma_replica [srv 0 client]
+        start_server {} {
+            set tcp_replica [srv 0 client]
+            test "TCP and RDMA replicas share a forkless full sync and receive subsequent writes" {
+                set saves [count_log_message -2 "forkless-save: beginning save to replicas"]
+                $rdma_replica replicaof $ip $rdma_port
+                $tcp_replica replicaof [srv -2 host] $tcp_port
+                wait_for_condition 200 25 {
+                    [status $primary rdb_current_bgsave_type] eq "forkless"
+                } else {fail "Forkless save did not start"}
+                $primary incr counter
+                wait_for_sync $rdma_replica 300 50
+                wait_for_sync $tcp_replica 300 50
+                $primary incr counter
+                assert_equal 2 [$primary wait 2 5000]
+                assert_equal [expr {$saves + 1}] [count_log_message -2 "forkless-save: beginning save to replicas"]
+                foreach replica [list $tcp_replica $rdma_replica] {
+                    assert_equal [$primary debug digest] [$replica debug digest]
+                }
+            }
+        }
+    }
+}

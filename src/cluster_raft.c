@@ -3808,13 +3808,7 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
     }
 
     RAFT_STATE()->processing_link = link;
-    if (wireMsgClusterId(link) != RAFT_STATE()->cluster_id &&
-        strcasecmp(argv[0], "HELLO") && strcasecmp(argv[0], "HI") && strcasecmp(argv[0], "MEET") &&
-        strcasecmp(argv[0], "ADD_ME") && strcasecmp(argv[0], "WELCOME") && strcasecmp(argv[0], "MEET_REJECTED")) {
-        /* From another cluster, such as one we left with CLUSTER RESET. Only
-         * the join handshake is accepted. */
-        ret = 1;
-    } else if (!strcasecmp(argv[0], "HELLO")) {
+    if (!strcasecmp(argv[0], "HELLO")) {
         ret = clusterRaftProcessHello(link, argc, argv);
     } else if (!strcasecmp(argv[0], "HI")) {
         ret = clusterRaftProcessHi(link, argc, argv);
@@ -3826,6 +3820,10 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
         ret = clusterRaftProcessWelcome(link, argc, argv);
     } else if (!strcasecmp(argv[0], "MEET_REJECTED")) {
         ret = clusterRaftProcessMeetRejected(link, argc, argv);
+    } else if (wireMsgClusterId(link) != RAFT_STATE()->cluster_id) {
+        /* From another cluster, such as one we left with CLUSTER RESET. Only
+         * the join handshake above is accepted. */
+        serverLog(LL_DEBUG, "Ignoring %s from another cluster.", argv[0]);
     } else if (!strcasecmp(argv[0], "PROPOSE")) {
         ret = clusterRaftProcessPropose(link, argc, argv);
     } else if (!strcasecmp(argv[0], "REJECT")) {

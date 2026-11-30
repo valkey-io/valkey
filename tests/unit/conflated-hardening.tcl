@@ -578,6 +578,11 @@ start_server {tags {"pubsub"}} {
     }
 
     test "drop_oldest rechecks capacity after the last eviction" {
+        set old_bytes [lindex [r config get conflated-pubsub-max-pending-bytes] 1]
+        set old_total_bytes [lindex [r config get conflated-pubsub-max-total-pending-bytes] 1]
+        set old_keys [lindex [r config get conflated-pubsub-max-pending-keys] 1]
+        set old_total_keys [lindex [r config get conflated-pubsub-max-total-pending-keys] 1]
+        set old_policy [lindex [r config get conflated-pubsub-overflow-policy] 1]
         r config set conflated-pubsub-interval-ms 60000
         r config set conflated-pubsub-max-pending-bytes 16
         r config set conflated-pubsub-max-total-pending-bytes 0
@@ -603,12 +608,50 @@ start_server {tags {"pubsub"}} {
         assert_equal $dropped0 [dict get [conflated_stats] dropped]
         assert_equal [expr {$evicted0 + 16}] [dict get [conflated_stats] evicted]
         $rd close
-        r config set conflated-pubsub-max-pending-bytes 64mb
-        r config set conflated-pubsub-overflow-policy drop_newest
+        r config set conflated-pubsub-max-pending-bytes $old_bytes
+        r config set conflated-pubsub-max-total-pending-bytes $old_total_bytes
+        r config set conflated-pubsub-max-pending-keys $old_keys
+        r config set conflated-pubsub-max-total-pending-keys $old_total_keys
+        r config set conflated-pubsub-overflow-policy $old_policy
+        r config set conflated-pubsub-interval-ms 0
+    }
+
+    test "drop_oldest does not evict the slot being updated for itself" {
+        set old_bytes [lindex [r config get conflated-pubsub-max-pending-bytes] 1]
+        set old_total_bytes [lindex [r config get conflated-pubsub-max-total-pending-bytes] 1]
+        set old_policy [lindex [r config get conflated-pubsub-overflow-policy] 1]
+        r config set conflated-pubsub-interval-ms 60000
+        r config set conflated-pubsub-max-pending-bytes 10
+        r config set conflated-pubsub-max-total-pending-bytes 0
+        r config set conflated-pubsub-max-pending-keys 0
+        r config set conflated-pubsub-max-total-pending-keys 0
+        r config set conflated-pubsub-overflow-policy drop_oldest
+        set rd [valkey_deferring_client]
+        $rd CSUBSCRIBE self:a self:b
+        assert_equal {subscribe self:a 1} [$rd read]
+        assert_equal {subscribe self:b 2} [$rd read]
+        assert_equal 1 [r publish self:a [string repeat a 5]]
+        assert_equal 1 [r publish self:b [string repeat b 4]]
+        assert_equal 9 [dict get [conflated_stats] pending_bytes]
+        set evicted0 [dict get [conflated_stats] evicted]
+        # self:a is the oldest slot; it must not be selected as its own victim.
+        assert_equal 1 [r publish self:a [string repeat c 9]]
+        assert_equal 1 [expr {[dict get [conflated_stats] evicted] - $evicted0}]
+        assert_equal 1 [dict get [conflated_stats] pending]
+        assert_equal 9 [dict get [conflated_stats] pending_bytes]
+        $rd close
+        r config set conflated-pubsub-max-pending-bytes $old_bytes
+        r config set conflated-pubsub-max-total-pending-bytes $old_total_bytes
+        r config set conflated-pubsub-overflow-policy $old_policy
         r config set conflated-pubsub-interval-ms 0
     }
 
     test "pattern key cap does not evict unrelated exact values" {
+        set old_bytes [lindex [r config get conflated-pubsub-max-pending-bytes] 1]
+        set old_total_bytes [lindex [r config get conflated-pubsub-max-total-pending-bytes] 1]
+        set old_keys [lindex [r config get conflated-pubsub-max-pending-keys] 1]
+        set old_total_keys [lindex [r config get conflated-pubsub-max-total-pending-keys] 1]
+        set old_policy [lindex [r config get conflated-pubsub-overflow-policy] 1]
         r config set conflated-pubsub-interval-ms 60000
         r config set conflated-pubsub-max-pending-bytes 0
         r config set conflated-pubsub-max-total-pending-bytes 0
@@ -634,8 +677,11 @@ start_server {tags {"pubsub"}} {
         assert_equal 11 [dict get [conflated_stats] pending_bytes]
         assert_equal [expr {$evicted0 + 1}] [dict get [conflated_stats] evicted]
         $rd close
-        r config set conflated-pubsub-max-pending-keys 100000
-        r config set conflated-pubsub-overflow-policy drop_newest
+        r config set conflated-pubsub-max-pending-bytes $old_bytes
+        r config set conflated-pubsub-max-total-pending-bytes $old_total_bytes
+        r config set conflated-pubsub-max-pending-keys $old_keys
+        r config set conflated-pubsub-max-total-pending-keys $old_total_keys
+        r config set conflated-pubsub-overflow-policy $old_policy
         r config set conflated-pubsub-interval-ms 0
     }
 

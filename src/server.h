@@ -1314,7 +1314,8 @@ typedef struct ClientPubSubData {
     unsigned long long conflated_pattern_entries; /* nested pattern->channel entries */
     size_t conflated_overhead_mem;         /* structs, names and nested tables of conflated subs */
     struct conflatedInterval *conflated_intervals; /* per-client due-ordered buckets by interval */
-    struct conflatedInterval *conflated_last_interval; /* cache for the common single-interval case */
+    struct conflatedInterval *conflated_last_interval; /* cache for the common exact/shard case */
+    struct conflatedInterval *conflated_last_pattern_interval; /* cache for the pattern queue */
     struct conflatedInterval **conflated_interval_index; /* stable index for sub->local_bucket */
     uint16_t conflated_interval_count;
     uint16_t conflated_interval_cap;

@@ -131,7 +131,8 @@ typedef struct conflatedSub conflatedSub;
 
 typedef struct conflatedInterval {
     int32_t interval_ms;
-    uint16_t index;        /* slot in the owning client's interval index */
+    uint16_t index;        /* slot in the owning client's interval index; UINT16_MAX = unindexed */
+    unsigned char pattern_only; /* 1 for the pattern-entry queue */
     conflatedSub *head, *tail;
     struct conflatedInterval *prev, *next;
 } conflatedInterval;
@@ -336,8 +337,10 @@ static void conflatedAccountPatternEntry(client *c, int add) {
  * common case and O(K) in the worst case, where K is the number of distinct
  * intervals used by that client, instead of O(number of pending values). */
 /* Allocate a stable slot for a bucket. Slots are reused after an empty bucket
- * is freed; no subscription can reference a freed bucket, so reuse is safe. */
-static uint16_t conflatedLocalIndexAlloc(client *c, conflatedInterval *bi) {
+ * is freed; no subscription can reference a freed bucket, so reuse is safe.
+ * Returns -1 when the 16-bit index is exhausted; the bucket can still live in
+ * the linked list and be found by interval, so the server never aborts. */
+static int conflatedLocalIndexAlloc(client *c, conflatedInterval *bi) {
     ClientPubSubData *pd = c->pubsub_data;
     for (uint16_t i = 0; i < pd->conflated_interval_count; i++) {
         if (pd->conflated_interval_index[i] == NULL) {
@@ -345,7 +348,7 @@ static uint16_t conflatedLocalIndexAlloc(client *c, conflatedInterval *bi) {
             return i;
         }
     }
-    serverAssert(pd->conflated_interval_count < UINT16_MAX);
+    if (pd->conflated_interval_count >= UINT16_MAX) return -1;
     if (pd->conflated_interval_count == pd->conflated_interval_cap) {
         uint16_t newcap = pd->conflated_interval_cap ? (uint16_t)(pd->conflated_interval_cap * 2) : 4;
         if (newcap < pd->conflated_interval_cap || newcap == 0) newcap = UINT16_MAX;
@@ -366,27 +369,39 @@ static uint16_t conflatedLocalIndexAlloc(client *c, conflatedInterval *bi) {
     return slot;
 }
 
-static conflatedInterval *conflatedLocalIntervalFind(client *c, int32_t interval, int create) {
+static conflatedInterval *conflatedLocalIntervalFind(client *c, int32_t interval, int pattern_only, int create) {
     ClientPubSubData *pd = c->pubsub_data;
-    conflatedInterval *bi = pd->conflated_last_interval;
-    if (bi == NULL || bi->interval_ms != interval) {
+    conflatedInterval *cache = pattern_only ? pd->conflated_last_pattern_interval
+                                            : pd->conflated_last_interval;
+    conflatedInterval *bi = cache;
+    if (bi == NULL || bi->interval_ms != interval || bi->pattern_only != pattern_only) {
         bi = pd->conflated_intervals;
-        while (bi && bi->interval_ms != interval) bi = bi->next;
+        while (bi && (bi->interval_ms != interval || bi->pattern_only != pattern_only)) bi = bi->next;
     }
     if (bi || !create) {
-        if (bi) pd->conflated_last_interval = bi;
+        if (bi) {
+            if (pattern_only)
+                pd->conflated_last_pattern_interval = bi;
+            else
+                pd->conflated_last_interval = bi;
+        }
         return bi;
     }
 
     bi = zmalloc(sizeof(*bi));
     bi->interval_ms = interval;
+    bi->pattern_only = pattern_only ? 1 : 0;
     bi->head = bi->tail = NULL;
     bi->prev = NULL;
     bi->next = pd->conflated_intervals;
     if (bi->next) bi->next->prev = bi;
     pd->conflated_intervals = bi;
-    bi->index = conflatedLocalIndexAlloc(c, bi);
-    pd->conflated_last_interval = bi;
+    int slot = conflatedLocalIndexAlloc(c, bi);
+    bi->index = slot < 0 ? UINT16_MAX : (uint16_t)slot;
+    if (pattern_only)
+        pd->conflated_last_pattern_interval = bi;
+    else
+        pd->conflated_last_interval = bi;
     conflatedAccountMemory(c, zmalloc_size(bi), 1);
     return bi;
 }
@@ -399,20 +414,38 @@ static void conflatedLocalIntervalFree(client *c, conflatedInterval *bi) {
     else
         pd->conflated_intervals = bi->next;
     if (bi->next) bi->next->prev = bi->prev;
-    serverAssert(bi->index < pd->conflated_interval_count);
-    serverAssert(pd->conflated_interval_index[bi->index] == bi);
-    pd->conflated_interval_index[bi->index] = NULL;
+    if (bi->index != UINT16_MAX) {
+        serverAssert(bi->index < pd->conflated_interval_count);
+        serverAssert(pd->conflated_interval_index[bi->index] == bi);
+        pd->conflated_interval_index[bi->index] = NULL;
+    }
     if (pd->conflated_last_interval == bi) pd->conflated_last_interval = NULL;
+    if (pd->conflated_last_pattern_interval == bi) pd->conflated_last_pattern_interval = NULL;
     conflatedAccountMemory(c, zmalloc_size(bi), 0);
     zfree(bi);
 }
 
-/* The oldest pending value across the client's interval buckets. */
-static conflatedSub *conflatedLocalOldest(ClientPubSubData *pd) {
+/* Find the bucket that owns a pending subscription. The common path is the
+ * 16-bit index; the list walk is only a fallback after index exhaustion. */
+static conflatedInterval *conflatedLocalBucketForSub(conflatedSub *sub) {
+    client *c = conflatedSubClient(sub);
+    ClientPubSubData *pd = c->pubsub_data;
+    int pattern_only = sub->kind == CONFLATED_KIND_PATTERN;
+    if (sub->local_bucket != UINT16_MAX) {
+        conflatedInterval *bi = pd->conflated_interval_index[sub->local_bucket];
+        if (bi && bi->interval_ms == sub->interval_ms && bi->pattern_only == pattern_only) return bi;
+    }
+    return conflatedLocalIntervalFind(c, sub->interval_ms, pattern_only, 0);
+}
+
+/* The oldest pending value across the client's buckets, optionally skipping
+ * `except` (the slot being updated, which cannot free bytes for itself). */
+static conflatedSub *conflatedLocalOldest(ClientPubSubData *pd, conflatedSub *except) {
     conflatedSub *oldest = NULL;
-    for (uint16_t i = 0; i < pd->conflated_interval_count; i++) {
-        conflatedInterval *bi = pd->conflated_interval_index[i];
-        if (bi && bi->head && (oldest == NULL || bi->head->due < oldest->due)) oldest = bi->head;
+    for (conflatedInterval *bi = pd->conflated_intervals; bi; bi = bi->next) {
+        conflatedSub *v = bi->head;
+        if (v == except) v = v->next;
+        if (v && (oldest == NULL || v->due < oldest->due)) oldest = v;
     }
     return oldest;
 }
@@ -425,7 +458,8 @@ static void conflatedLocalQueueInsertDue(conflatedSub *sub) {
     client *c = conflatedSubClient(sub);
     serverAssert((sub->queue & (CONFLATED_QUEUE_PENDING | CONFLATED_QUEUE_NULL)) == 0);
 
-    conflatedInterval *bi = conflatedLocalIntervalFind(c, sub->interval_ms, 1);
+    conflatedInterval *bi = conflatedLocalIntervalFind(c, sub->interval_ms,
+                                                       sub->kind == CONFLATED_KIND_PATTERN, 1);
     serverAssert(bi != NULL);
     sub->local_bucket = bi->index;
     conflatedSub *pos = bi->tail;
@@ -478,8 +512,8 @@ static void conflatedLocalQueueUnlink(conflatedSub *sub) {
     conflatedSub **head;
     conflatedSub **tail;
     if (pending) {
-        bi = pd->conflated_interval_index[sub->local_bucket];
-        serverAssert(bi != NULL && bi->interval_ms == sub->interval_ms);
+        bi = conflatedLocalBucketForSub(sub);
+        serverAssert(bi != NULL);
         head = &bi->head;
         tail = &bi->tail;
     } else {
@@ -507,6 +541,7 @@ static conflatedInterval *conflatedIntervalFind(int32_t interval, int create) {
     bi = zmalloc(sizeof(*bi));
     bi->interval_ms = interval;
     bi->index = 0;
+    bi->pattern_only = 0;
     bi->head = bi->tail = NULL;
     bi->prev = NULL;
     bi->next = server.pubsub_conflated_intervals;
@@ -677,7 +712,7 @@ static int conflatedEvictNullPatternEntry(client *c) {
  * freed under it: when it is the victim, only its payload is cleared. The
  * client pending queue is ordered by due, so the head is the oldest value. */
 static int conflatedEvictOldest(client *c, int protect_pattern, conflatedSub *protect) {
-    conflatedSub *victim = conflatedLocalOldest(c->pubsub_data);
+    conflatedSub *victim = conflatedLocalOldest(c->pubsub_data, protect);
     if (victim == NULL) return 0;
 
     int kind = victim->kind;
@@ -694,12 +729,10 @@ static int conflatedEvictOldest(client *c, int protect_pattern, conflatedSub *pr
  * destroy those values before giving up. */
 static int conflatedEvictOldestPattern(client *c, int protect_pattern, conflatedSub *protect) {
     conflatedSub *victim = NULL;
-    ClientPubSubData *pd = c->pubsub_data;
-    for (uint16_t i = 0; i < pd->conflated_interval_count; i++) {
-        conflatedInterval *bi = pd->conflated_interval_index[i];
-        if (bi == NULL) continue;
+    for (conflatedInterval *bi = c->pubsub_data->conflated_intervals; bi; bi = bi->next) {
+        if (!bi->pattern_only) continue;
         conflatedSub *v = bi->head;
-        while (v && v->kind != CONFLATED_KIND_PATTERN) v = v->next;
+        if (v == protect) v = v->next;
         if (v && (victim == NULL || v->due < victim->due)) victim = v;
     }
     if (victim == NULL) return 0;
@@ -788,15 +821,12 @@ static int conflatedReserve(client *c, size_t new_bytes, int new_entry, int prot
             int seen = 0;
             int buckets = 0;
             ClientPubSubData *pd = c->pubsub_data;
-            for (uint16_t i = 0; i < pd->conflated_interval_count; i++) {
-                if (pd->conflated_interval_index[i]) buckets++;
-            }
+            for (conflatedInterval *bi = pd->conflated_intervals; bi; bi = bi->next) buckets++;
             if (buckets) {
                 conflatedSub **cur = zmalloc(sizeof(*cur) * buckets);
                 int i = 0;
-                for (uint16_t j = 0; j < pd->conflated_interval_count; j++) {
-                    conflatedInterval *bi = pd->conflated_interval_index[j];
-                    if (bi) cur[i++] = bi->head;
+                for (conflatedInterval *bi = pd->conflated_intervals; bi; bi = bi->next) {
+                    cur[i++] = bi->head;
                 }
                 while (seen < 16) {
                     int best = -1;
@@ -1025,8 +1055,8 @@ static void conflatedRelinkSub(conflatedSub *sub) {
     ClientPubSubData *pd = c->pubsub_data;
 
     if (sub->queue & CONFLATED_QUEUE_PENDING) {
-        conflatedInterval *bi = pd->conflated_interval_index[sub->local_bucket];
-        serverAssert(bi != NULL && bi->interval_ms == sub->interval_ms);
+        conflatedInterval *bi = conflatedLocalBucketForSub(sub);
+        serverAssert(bi != NULL);
         if (sub->prev)
             sub->prev->next = sub;
         else
@@ -1174,6 +1204,7 @@ void initClientPubSubData(client *c) {
     c->pubsub_data->conflated_overhead_mem = 0;
     c->pubsub_data->conflated_intervals = NULL;
     c->pubsub_data->conflated_last_interval = NULL;
+    c->pubsub_data->conflated_last_pattern_interval = NULL;
     c->pubsub_data->conflated_interval_index = NULL;
     c->pubsub_data->conflated_interval_count = 0;
     c->pubsub_data->conflated_interval_cap = 0;
@@ -1205,6 +1236,7 @@ void freeClientPubSubData(client *c) {
     serverAssert(c->pubsub_data->conflated_overhead_mem == 0);
     serverAssert(c->pubsub_data->conflated_intervals == NULL);
     serverAssert(c->pubsub_data->conflated_last_interval == NULL);
+    serverAssert(c->pubsub_data->conflated_last_pattern_interval == NULL);
     serverAssert(c->pubsub_data->conflated_null_head == NULL);
     serverAssert(c->pubsub_data->conflated_null_tail == NULL);
     hashtableRelease(c->pubsub_data->pubsub_channels);

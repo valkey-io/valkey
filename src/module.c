@@ -3780,15 +3780,14 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
 
 /* CLIENT PAUSE issued inside MULTI/EXEC takes effect only after that
  * transaction, and native commands in the transaction still propagate (see
- * server.client_pause_in_transaction in propagateNow()). Apply the same
- * exception to the synchronous module context owned by the client currently
- * executing the transaction. This includes module commands run by the
- * transaction and keyspace notification handlers fired by its writes.
- * Timer callbacks, thread-safe contexts and post-notification jobs (which run
- * after EXEC) are still rejected. */
+ * server.client_pause_in_transaction in propagateNow()). When the transaction
+ * paused replica traffic itself, apply the same exception to module code that
+ * runs as part of it: its module commands, scripts, nested calls, and keyspace
+ * notification and server event handlers fired by its commands. Code that runs
+ * while the transaction is busy, thread-safe contexts, timer callbacks and
+ * post-notification jobs (which run after EXEC) are still rejected. */
 static int moduleCanReplicateDuringTransactionPause(ValkeyModuleCtx *ctx) {
-    return server.in_exec && server.client_pause_in_transaction &&
-           !(ctx->flags & VALKEYMODULE_CTX_THREAD_SAFE) && ctx->client == server.executing_client;
+    return ctx->client && !(ctx->flags & VALKEYMODULE_CTX_THREAD_SAFE) && isInsideTransactionThatPausedReplicas();
 }
 
 /* Replicate the specified command and arguments to replicas and AOF, as effect
@@ -3829,8 +3828,8 @@ static int moduleCanReplicateDuringTransactionPause(ValkeyModuleCtx *ctx) {
  * The command returns VALKEYMODULE_ERR if the format specifiers are invalid,
  * the command name does not belong to a known command, or the server is
  * paused for replica traffic (e.g. during CLIENT PAUSE WRITE or CLUSTER
- * FAILOVER). Replication is still allowed when the command runs inside the
- * MULTI/EXEC transaction that issued the CLIENT PAUSE. */
+ * FAILOVER). Replication is still allowed as part of a MULTI/EXEC transaction
+ * that paused replica traffic itself, as it is for native commands. */
 int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...) {
     struct serverCommand *cmd = NULL;
     robj **argv = NULL;
@@ -3839,7 +3838,7 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
     int slot = -1;
 
     /* Reject replication when the server is paused for replica traffic,
-     * unless it comes from the transaction that issued the pause. */
+     * unless it is part of the transaction that paused it. */
     if (isPausedActions(PAUSE_ACTION_REPLICA) && !moduleCanReplicateDuringTransactionPause(ctx)) {
         return VALKEYMODULE_ERR;
     }
@@ -3899,12 +3898,12 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
  *
  * The function returns VALKEYMODULE_ERR if the server is paused for
  * replica traffic (e.g. during CLIENT PAUSE WRITE or CLUSTER FAILOVER),
- * otherwise VALKEYMODULE_OK is returned. Replication is still allowed when
- * the command runs inside the MULTI/EXEC transaction that issued the
- * CLIENT PAUSE. */
+ * otherwise VALKEYMODULE_OK is returned. Replication is still allowed as part
+ * of a MULTI/EXEC transaction that paused replica traffic itself, as it is
+ * for native commands. */
 int VM_ReplicateVerbatim(ValkeyModuleCtx *ctx) {
     /* Reject replication when the server is paused for replica traffic,
-     * unless it comes from the transaction that issued the pause. */
+     * unless it is part of the transaction that paused it. */
     if (isPausedActions(PAUSE_ACTION_REPLICA) && !moduleCanReplicateDuringTransactionPause(ctx)) {
         return VALKEYMODULE_ERR;
     }
@@ -6956,8 +6955,8 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     /* Reject write commands from modules when replica traffic is paused.
      * This prevents module timer callbacks and thread-safe contexts from
      * bypassing the pause and hitting the assertion in propagateNow(). Writes
-     * from the transaction that issued the pause are still allowed, as they
-     * are for native commands. */
+     * that are part of the transaction that paused replica traffic are still
+     * allowed, as they are for native commands. */
     if (replicate && (cmd_flags & (CMD_WRITE | CMD_MAY_REPLICATE)) && isPausedActions(PAUSE_ACTION_REPLICA) &&
         !moduleCanReplicateDuringTransactionPause(ctx)) {
         errno = ENOSPC;

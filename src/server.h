@@ -1911,11 +1911,13 @@ struct valkeyServer {
     size_t initial_memory_usage;                      /* Bytes used after initialization. */
     int always_show_logo;                             /* Show logo even for non-stdout logging. */
     int in_exec;                                      /* Are we inside EXEC? */
+    int in_exec_depth;                                /* ProcessingEventsWhileBlocked depth at which EXEC runs. */
     int in_call;                                      /* Nesting level within the call() function. */
     int busy_module_yield_flags;                      /* Are we inside a busy module? (triggered by RM_Yield). see BUSY_MODULE_YIELD_ flags. */
     const char *busy_module_yield_reply;              /* When non-null, we are inside RM_Yield. */
     char *ignore_warnings;                            /* Config: warnings that should be ignored. */
     int client_pause_in_transaction;                  /* Was a client pause executed during this Exec? */
+    int client_pause_by_transaction;                  /* Did this Exec pause replica traffic itself? See pauseActions(). */
     int server_del_keys_in_slot;                      /* The server is deleting the keys in the dirty slot. */
     int thp_enabled;                                  /* If true, THP is enabled. */
     size_t page_size;                                 /* The page size of OS. */
@@ -3247,6 +3249,7 @@ char *getPausedReason(pause_purpose purpose);
 uint32_t getPausedActionsWithPurpose(pause_purpose purpose);
 mstime_t getPausedActionTimeout(uint32_t action, pause_purpose *purpose);
 void updatePausedActions(void);
+int isInsideTransactionThatPausedReplicas(void);
 void unblockPostponedClients(void);
 void processEventsWhileBlocked(void);
 void whileBlockedCron(void);

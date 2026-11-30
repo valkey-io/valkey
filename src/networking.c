@@ -4452,11 +4452,6 @@ int processCommandAndResetClient(client *c) {
     }
 
     if (server.current_client == NULL) deadclient = 1;
-    if (yielding_pushes) {
-        if (!deadclient) listJoin(c->reply, server.pending_push_messages);
-        listRelease(server.pending_push_messages);
-        server.pending_push_messages = yielding_pushes;
-    }
     /*
      * Restore the old client, this is needed because when a script
      * times out, we will get into this code from processEventsWhileBlocked.
@@ -4465,6 +4460,11 @@ int processCommandAndResetClient(client *c) {
      * is dead and will stop reading from its buffer.
      */
     server.current_client = old_client;
+    if (yielding_pushes) {
+        if (!deadclient) listJoin(c->reply, server.pending_push_messages);
+        listRelease(server.pending_push_messages);
+        server.pending_push_messages = yielding_pushes;
+    }
     /* performEvictions may flush replica output buffers. This may
      * result in a replica, that may be the active client, to be
      * freed. */

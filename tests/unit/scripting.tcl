@@ -1829,6 +1829,147 @@ start_server {tags {"scripting external:skip tls:skip"}} {
     }
 }
 
+start_server {tags {"scripting external:skip tls:skip"}} {
+    test {SCRIPT DEBUG on one client does not debug scripts of other clients} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+
+        assert_equal ok [r eval {local a = 'ok' return a} 0]
+
+        # The debugging client got no debugger output from that script.
+        $rd ping
+        assert_equal PONG [$rd read]
+    }
+
+    test {server.breakpoint() returns false in a script of a client that is not debugging} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+
+        assert_equal false [r eval {return tostring(server.breakpoint())} 0]
+
+        # The debugging client got no debugger output from that script.
+        $rd ping
+        assert_equal PONG [$rd read]
+    }
+
+    test {A debugging session talks to the client that runs the script} {
+        set rd1 [valkey_deferring_client]
+        # rd1 is closed in the body to end its session, so the deferred close
+        # only runs if the test fails before that.
+        test_defer [list catch [list $rd1 close]]
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Read without blocking, so the test fails instead of hanging if the
+        # session talks to the other client.
+        $rd1 eval {return 'hello'} 0
+        set ch [$rd1 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The debugging session did not talk to the client that ran EVAL"
+        }
+        fconfigure $ch -blocking 1
+        $rd1 close
+
+        $rd2 ping
+        assert_equal PONG [$rd2 read]
+    }
+
+    test {A second debugging client gets a working session after the first session ends} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list catch [list $rd1 close]]
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # The first client runs a session and ends it.
+        $rd1 eval {return 'hello'} 0
+        set ch [$rd1 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The first client's session did not stop"
+        }
+        $rd1 close
+
+        # The second client's session must still stop and accept commands.
+        $rd2 eval {return 'hello2'} 0
+        set ch [$rd2 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The second client's session did not stop: [string map {"\r\n" " "} $buf]"
+        }
+        $rd2 continue
+        wait_for_condition 50 100 {
+            [string match {*<endsession>*} [append buf [read $ch]]]
+        } else {
+            fail "The second client's session did not finish: [string map {"\r\n" " "} $buf]"
+        }
+        fconfigure $ch -blocking 1
+        assert_no_match {*Unknown debugger command*} $buf
+    }
+
+    test {A debugging session starts at the default maxlen even after another client lowered it} {
+        set longval [string repeat x 120]
+
+        # Victim client: arm the debugger first, before the other client lowers
+        # maxlen, so it does not reset maxlen again at its own SCRIPT DEBUG.
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Another client runs a SYNC session, which shares the in-process
+        # debugger state, and lowers maxlen to 60.
+        set rd1 [valkey_client]
+        test_defer_fail [list catch [list $rd1 close]]
+        $rd1 script debug sync
+        assert_match {*Stopped at 1*} [$rd1 eval {return 1} 0]
+        assert_match {*truncated at 60*} [$rd1 maxlen 60]
+        $rd1 close
+
+        # The victim's session must start at the default maxlen, so its ARGV
+        # dump is printed in full rather than inheriting the maxlen of 60.
+        $rd2 eval {return 1} 1 k $longval
+        set ch [$rd2 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "the victim session did not stop: [string map {"\r\n" " "} $buf]"
+        }
+        $rd2 print ARGV
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match "*$longval*" [append buf [read $ch]]]
+        } else {
+            fail "the victim's ARGV was trimmed; maxlen carried over from another client's session"
+        }
+        $rd2 continue
+        fconfigure $ch -blocking 1
+    }
+}
+
 start_server {tags {"scripting needs:debug external:skip"}} {
     test {Test scripting debug protocol parsing} {
         r script debug sync

@@ -820,8 +820,8 @@ void clusterCommandSyncSlotsFinish(client *c) {
     addReply(c, shared.ok);
     forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
     /* Avoid duplicate events when a replicated FLUSHALL has already failed the
-     * job. Still accept a different outcome from the primary, since a full sync
-     * may have failed the replica's tracking job locally. */
+     * job. Otherwise follow the primary's outcome, which is authoritative for
+     * the replica's tracking job. */
     if (job->state == target_state) return;
     finishSlotMigrationJob(job, target_state, message);
 }

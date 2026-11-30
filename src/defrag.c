@@ -997,8 +997,8 @@ static void defragConflatedShardScanCallback(void *privdata, void *elemref) {
     hashtable *newclients = hashtableDefragTables(clients, activeDefragAlloc);
     if (newclients) *clients_ref = newclients;
 
-    /* Per-subscriber shard tables are defragged once by
-     * pubsubDefragConflatedClient, not once per channel here. */
+    /* Per-subscriber shard tables are defragged once by the client defrag
+     * step, not once per channel here. */
     server.stat_active_defrag_scanned++;
 }
 
@@ -1010,31 +1010,21 @@ static doneStatus defragStageConflatedShardKvstore(monotime endtime, void *targe
     return defragStageKvstoreHelper(endtime, (kvstore *)target, defragConflatedShardScanCallback, NULL, privdata);
 }
 
-/* The conflated defrag walk is not resumable yet. Bound it to a small fixture;
- * above this cap, skip the stage so a million-slot client cannot monopolize the
- * event loop. A resumable cursor is tracked as follow-up work. */
-#define CONFLATED_DEFRAG_MAX_ENTRIES 10000
-
-/* Defrag the conflated exact/shard client tables and nested pattern channel
- * tables. Shared name/payload SDS buffers are skipped by
- * defragStringObjectSds when a queued reply may still reference them. */
+/* Defrag the conflated exact/pattern tables and per-client indexes with a
+ * resumable cursor. Pattern nested channel tables are compacted at the table
+ * level; their individual entries are intentionally not walked in one pass. */
 static doneStatus defragStageConflatedPubsub(monotime endtime, void *target, void *privdata) {
     UNUSED(target);
     UNUSED(privdata);
-    if (endtime == 0) return DEFRAG_NOT_DONE; /* required initialization */
-    unsigned long long entries = server.pubsub_conflated_subscriptions +
-                                 server.pubsub_conflated_shard_subscriptions +
-                                 server.pubsub_conflated_pattern_entries;
-    if (entries > CONFLATED_DEFRAG_MAX_ENTRIES) return DEFRAG_DONE;
-
-    pubsubDefragConflatedServer();
-    listIter li;
-    listNode *ln;
-    listRewind(server.clients, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        pubsubDefragConflatedClient(listNodeValue(ln));
+    if (endtime == 0) {
+        pubsubDefragConflatedReset();
+        return DEFRAG_NOT_DONE; /* required initialization */
     }
-    return DEFRAG_DONE;
+    if (pubsubDefragConflatedStep(endtime)) {
+        pubsubDefragConflatedReset();
+        return DEFRAG_DONE;
+    }
+    return DEFRAG_NOT_DONE;
 }
 
 
@@ -1082,6 +1072,7 @@ static void addDefragStage(defragStageFn stage_fn, void *target, void *privdata)
 
 // Called at the end of a complete defrag cycle, or when defrag is terminated
 static void endDefragCycle(bool normal_termination) {
+    pubsubDefragConflatedReset();
     if (normal_termination) {
         // For normal termination, we expect...
         serverAssert(!defrag.current_stage);

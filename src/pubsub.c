@@ -1018,32 +1018,66 @@ hashtable *getClientPubSubShardChannels(client *c) {
     return c->pubsub_data->pubsubshard_channels;
 }
 
-/* Defrag the conflated server-side tables and the SDS data of shared channel
- * names. The robj headers stay in place, so every index keeps its pointers. */
-void pubsubDefragConflatedServer(void) {
-    hashtable *new_ht = hashtableDefragTables(server.pubsub_conflated_channels, activeDefragAlloc);
-    if (new_ht) server.pubsub_conflated_channels = new_ht;
-    new_ht = hashtableDefragTables(server.pubsub_conflated_patterns, activeDefragAlloc);
-    if (new_ht) server.pubsub_conflated_patterns = new_ht;
+/* State for the resumable conflated defrag walk. The client list is snapshotted
+ * by ID so a disconnect between stage calls cannot leave a dangling pointer. */
+typedef struct {
+    int initialized;
+    int phase; /* 0 server exact, 1 server patterns, 2 clients, 3 done */
+    size_t cursor;
+    uint64_t *client_ids;
+    size_t client_count;
+    size_t client_pos;
+    int client_phase; /* 0 exact, 1 shard, 2 patterns */
+    size_t client_cursor;
+    int client_started;
+} conflatedDefragState;
 
-    dictIterator *di = dictGetIterator(server.pubsub_conflated_channels);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        defragStringObjectSds(dictGetKey(de));
-        hashtable *clients = dictGetVal(de);
-        new_ht = hashtableDefragTables(clients, activeDefragAlloc);
-        if (new_ht) dictSetVal(server.pubsub_conflated_channels, de, new_ht);
-    }
-    dictReleaseIterator(di);
+static conflatedDefragState conflated_defrag;
 
-    di = dictGetIterator(server.pubsub_conflated_patterns);
-    while ((de = dictNext(di)) != NULL) {
-        defragStringObjectSds(dictGetKey(de));
-        hashtable *clients = dictGetVal(de);
-        new_ht = hashtableDefragTables(clients, activeDefragAlloc);
-        if (new_ht) dictSetVal(server.pubsub_conflated_patterns, de, new_ht);
+void pubsubDefragConflatedReset(void) {
+    if (conflated_defrag.client_ids) zfree(conflated_defrag.client_ids);
+    memset(&conflated_defrag, 0, sizeof(conflated_defrag));
+}
+
+static void conflatedDefragBuildSnapshot(void) {
+    size_t count = listLength(server.clients);
+    conflated_defrag.client_ids = count ? zmalloc(sizeof(uint64_t) * count) : NULL;
+    conflated_defrag.client_count = count;
+    listIter li;
+    listNode *ln;
+    size_t i = 0;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        conflated_defrag.client_ids[i++] = ((client *)listNodeValue(ln))->id;
     }
-    dictReleaseIterator(di);
+    serverAssert(i == count);
+    conflated_defrag.initialized = 1;
+    conflated_defrag.phase = 0;
+    conflated_defrag.cursor = 0;
+    conflated_defrag.client_pos = 0;
+    conflated_defrag.client_phase = 0;
+    conflated_defrag.client_cursor = 0;
+    conflated_defrag.client_started = 0;
+}
+
+/* Server-index callbacks. The dict entry stays in place; only the key SDS and
+ * the nested client table are relocated. */
+static void conflatedDefragServerExactCb(void *privdata, void *entry) {
+    UNUSED(privdata);
+    dictEntry *de = entry;
+    defragStringObjectSds(dictGetKey(de));
+    hashtable *new_ht = hashtableDefragTables(dictGetVal(de), activeDefragAlloc);
+    if (new_ht) dictSetVal(server.pubsub_conflated_channels, de, new_ht);
+    server.stat_active_defrag_scanned++;
+}
+
+static void conflatedDefragServerPatternCb(void *privdata, void *entry) {
+    UNUSED(privdata);
+    dictEntry *de = entry;
+    defragStringObjectSds(dictGetKey(de));
+    hashtable *new_ht = hashtableDefragTables(dictGetVal(de), activeDefragAlloc);
+    if (new_ht) dictSetVal(server.pubsub_conflated_patterns, de, new_ht);
+    server.stat_active_defrag_scanned++;
 }
 
 /* Update the queue links after active defrag moved a subscription struct. The
@@ -1089,84 +1123,149 @@ static void conflatedRelinkSub(conflatedSub *sub) {
     }
 }
 
-/* Defrag one client's conflated tables, including nested pattern channel
- * tables. */
-void pubsubDefragConflatedClient(client *c) {
-    if (!c->pubsub_data) return;
+/* Client-table callbacks. Pattern nested channel entries are intentionally not
+ * walked here; the pattern table buckets and pattern structs are compacted, but
+ * a million nested channels must not create an unbounded pause. */
+static void conflatedDefragClientExactCb(void *privdata, void *entry) {
+    client *c = privdata;
+    dictEntry *de = entry;
+    defragStringObjectSds(dictGetKey(de));
+    conflatedSub *sub = dictGetVal(de);
+    defragStringObjectSds(sub->payload);
+    conflatedSub *new_sub = activeDefragAlloc(sub);
+    if (new_sub) {
+        dictSetVal(c->pubsub_data->conflated_channels, de, new_sub);
+        sub = new_sub;
+        conflatedRelinkSub(sub);
+    }
+    sub->channel = dictGetKey(de);
     server.stat_active_defrag_scanned++;
-    server.pubsub_conflated_defrag_scanned++;
-    hashtable *new_ht = hashtableDefragTables(c->pubsub_data->conflated_channels, activeDefragAlloc);
-    if (new_ht) c->pubsub_data->conflated_channels = new_ht;
-    new_ht = hashtableDefragTables(c->pubsub_data->conflated_patterns, activeDefragAlloc);
-    if (new_ht) c->pubsub_data->conflated_patterns = new_ht;
-    new_ht = hashtableDefragTables(c->pubsub_data->conflated_shard_channels, activeDefragAlloc);
-    if (new_ht) c->pubsub_data->conflated_shard_channels = new_ht;
+}
 
-    dictIterator *cdi = dictGetIterator(c->pubsub_data->conflated_channels);
-    dictEntry *cde;
-    while ((cde = dictNext(cdi)) != NULL) {
-        defragStringObjectSds(dictGetKey(cde));
-        conflatedSub *sub = dictGetVal(cde);
-        defragStringObjectSds(sub->payload);
-        conflatedSub *new_sub = activeDefragAlloc(sub);
-        if (new_sub) {
-            dictSetVal(c->pubsub_data->conflated_channels, cde, new_sub);
-            sub = new_sub;
-            conflatedRelinkSub(sub);
-        }
-        sub->channel = dictGetKey(cde);
+static void conflatedDefragClientShardCb(void *privdata, void *entry) {
+    client *c = privdata;
+    dictEntry *de = entry;
+    defragStringObjectSds(dictGetKey(de));
+    conflatedSub *sub = dictGetVal(de);
+    defragStringObjectSds(sub->payload);
+    conflatedSub *new_sub = activeDefragAlloc(sub);
+    if (new_sub) {
+        dictSetVal(c->pubsub_data->conflated_shard_channels, de, new_sub);
+        sub = new_sub;
+        conflatedRelinkSub(sub);
     }
-    dictReleaseIterator(cdi);
+    sub->channel = dictGetKey(de);
+    server.stat_active_defrag_scanned++;
+}
 
-    cdi = dictGetIterator(c->pubsub_data->conflated_shard_channels);
-    while ((cde = dictNext(cdi)) != NULL) {
-        defragStringObjectSds(dictGetKey(cde));
-        conflatedSub *sub = dictGetVal(cde);
-        defragStringObjectSds(sub->payload);
-        conflatedSub *new_sub = activeDefragAlloc(sub);
-        if (new_sub) {
-            dictSetVal(c->pubsub_data->conflated_shard_channels, cde, new_sub);
-            sub = new_sub;
-            conflatedRelinkSub(sub);
-        }
-        sub->channel = dictGetKey(cde);
-    }
-    dictReleaseIterator(cdi);
+static void conflatedDefragClientPatternCb(void *privdata, void *entry) {
+    UNUSED(privdata);
+    dictEntry *de = entry;
+    defragStringObjectSds(dictGetKey(de));
+    /* The nested conflatedSub entries hold a back-pointer to ps. Since their
+     * entries are not walked here, ps itself must not move. */
+    conflatedPatternSub *ps = dictGetVal(de);
+    hashtable *new_ht = hashtableDefragTables(ps->channels, activeDefragAlloc);
+    if (new_ht) ps->channels = new_ht;
+    server.stat_active_defrag_scanned++;
+}
 
-    dictIterator *di = dictGetIterator(c->pubsub_data->conflated_patterns);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        defragStringObjectSds(dictGetKey(de));
-        conflatedPatternSub *ps = dictGetVal(de);
-        conflatedPatternSub *new_ps = activeDefragAlloc(ps);
-        if (new_ps) {
-            dictSetVal(c->pubsub_data->conflated_patterns, de, new_ps);
-            ps = new_ps;
-        }
-        new_ht = hashtableDefragTables(ps->channels, activeDefragAlloc);
-        if (new_ht) ps->channels = new_ht;
+/* One bounded step of the conflated defrag walk. Returns 1 when the whole
+ * snapshot has been visited, 0 when the time budget expired. */
+int pubsubDefragConflatedStep(monotime endtime) {
+    if (!conflated_defrag.initialized) conflatedDefragBuildSnapshot();
 
-        dictIterator *pdi = dictGetIterator(ps->channels);
-        dictEntry *pde;
-        while ((pde = dictNext(pdi)) != NULL) {
-            defragStringObjectSds(dictGetKey(pde));
-            conflatedSub *sub = dictGetVal(pde);
-            defragStringObjectSds(sub->payload);
-            conflatedSub *new_sub = activeDefragAlloc(sub);
-            if (new_sub) {
-                dictSetVal(ps->channels, pde, new_sub);
-                sub = new_sub;
+    while (getMonotonicUs() < endtime) {
+        if (conflated_defrag.phase == 0) {
+            if (conflated_defrag.cursor == 0) {
+                hashtable *new_ht = hashtableDefragTables(server.pubsub_conflated_channels, activeDefragAlloc);
+                if (new_ht) server.pubsub_conflated_channels = new_ht;
             }
-            /* The pattern may have moved; update the back-pointer before
-             * relinking, because relink resolves the client through it. */
-            sub->owner_or_ps = ps;
-            sub->pattern = dictGetKey(de);
-            sub->channel = dictGetKey(pde);
-            if (new_sub) conflatedRelinkSub(sub);
+            conflated_defrag.cursor = hashtableScanDefrag(server.pubsub_conflated_channels,
+                                                          conflated_defrag.cursor,
+                                                          conflatedDefragServerExactCb,
+                                                          NULL, activeDefragAlloc, 0);
+            if (conflated_defrag.cursor == 0) conflated_defrag.phase = 1;
+            continue;
         }
-        dictReleaseIterator(pdi);
+        if (conflated_defrag.phase == 1) {
+            if (conflated_defrag.cursor == 0) {
+                hashtable *new_ht = hashtableDefragTables(server.pubsub_conflated_patterns, activeDefragAlloc);
+                if (new_ht) server.pubsub_conflated_patterns = new_ht;
+            }
+            conflated_defrag.cursor = hashtableScanDefrag(server.pubsub_conflated_patterns,
+                                                          conflated_defrag.cursor,
+                                                          conflatedDefragServerPatternCb,
+                                                          NULL, activeDefragAlloc, 0);
+            if (conflated_defrag.cursor == 0) conflated_defrag.phase = 2;
+            continue;
+        }
+        if (conflated_defrag.phase == 2) {
+            if (conflated_defrag.client_pos >= conflated_defrag.client_count) {
+                conflated_defrag.phase = 3;
+                return 1;
+            }
+            uint64_t id = conflated_defrag.client_ids[conflated_defrag.client_pos];
+            client *c = lookupClientByID(id);
+            if (c == NULL || c->pubsub_data == NULL) {
+                conflated_defrag.client_pos++;
+                conflated_defrag.client_phase = 0;
+                conflated_defrag.client_cursor = 0;
+                conflated_defrag.client_started = 0;
+                continue;
+            }
+            if (!conflated_defrag.client_started) {
+                conflated_defrag.client_started = 1;
+                server.pubsub_conflated_defrag_scanned++;
+            }
+            if (conflated_defrag.client_phase == 0) {
+                if (conflated_defrag.client_cursor == 0) {
+                    hashtable *new_ht = hashtableDefragTables(c->pubsub_data->conflated_channels,
+                                                              activeDefragAlloc);
+                    if (new_ht) c->pubsub_data->conflated_channels = new_ht;
+                }
+                conflated_defrag.client_cursor = hashtableScanDefrag(c->pubsub_data->conflated_channels,
+                                                                     conflated_defrag.client_cursor,
+                                                                     conflatedDefragClientExactCb, c,
+                                                                     activeDefragAlloc, 0);
+                if (conflated_defrag.client_cursor == 0) conflated_defrag.client_phase = 1;
+                continue;
+            }
+            if (conflated_defrag.client_phase == 1) {
+                if (conflated_defrag.client_cursor == 0) {
+                    hashtable *new_ht = hashtableDefragTables(c->pubsub_data->conflated_shard_channels,
+                                                              activeDefragAlloc);
+                    if (new_ht) c->pubsub_data->conflated_shard_channels = new_ht;
+                }
+                conflated_defrag.client_cursor = hashtableScanDefrag(c->pubsub_data->conflated_shard_channels,
+                                                                     conflated_defrag.client_cursor,
+                                                                     conflatedDefragClientShardCb, c,
+                                                                     activeDefragAlloc, 0);
+                if (conflated_defrag.client_cursor == 0) conflated_defrag.client_phase = 2;
+                continue;
+            }
+            if (conflated_defrag.client_phase == 2) {
+                if (conflated_defrag.client_cursor == 0) {
+                    hashtable *new_ht = hashtableDefragTables(c->pubsub_data->conflated_patterns,
+                                                              activeDefragAlloc);
+                    if (new_ht) c->pubsub_data->conflated_patterns = new_ht;
+                }
+                conflated_defrag.client_cursor = hashtableScanDefrag(c->pubsub_data->conflated_patterns,
+                                                                     conflated_defrag.client_cursor,
+                                                                     conflatedDefragClientPatternCb, c,
+                                                                     activeDefragAlloc, 0);
+                if (conflated_defrag.client_cursor == 0) {
+                    conflated_defrag.client_pos++;
+                    conflated_defrag.client_phase = 0;
+                    conflated_defrag.client_cursor = 0;
+                    conflated_defrag.client_started = 0;
+                }
+                continue;
+            }
+        }
+        return 1;
     }
-    dictReleaseIterator(di);
+    return 0;
 }
 
 /* Return the number of pubsub + pubsub shard level channels

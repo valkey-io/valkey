@@ -689,6 +689,32 @@ start_server {tags {"pubsub"}} {
         r config set conflated-pubsub-interval-ms 0
     }
 
+    test "defrag cursor walks a large pattern table" {
+        r config set conflated-pubsub-interval-ms 60000
+        set rd [valkey_deferring_client]
+        $rd CPSUBSCRIBE bigdefrag:*
+        assert_equal {psubscribe bigdefrag:* 1} [$rd read]
+        for {set i 0} {$i < 20000} {incr i} { r publish bigdefrag:$i x }
+        assert_equal 20000 [dict get [conflated_stats] pattern_entries]
+        assert_equal 20000 [dict get [conflated_stats] pending]
+        set defrag0 [dict get [conflated_stats] defrag_scanned]
+        r config set activedefrag yes
+        r config set active-defrag-threshold-lower 0
+        r config set active-defrag-ignore-bytes 1
+        wait_for_condition 200 20 {
+            [dict get [conflated_stats] defrag_scanned] > $defrag0
+        } else {
+            fail "active defrag did not visit the large pattern table"
+        }
+        assert_equal 20000 [dict get [conflated_stats] pattern_entries]
+        assert_equal 20000 [dict get [conflated_stats] pending]
+        $rd close
+        r config set activedefrag no
+        r config set active-defrag-threshold-lower 10
+        r config set active-defrag-ignore-bytes 100mb
+        r config set conflated-pubsub-interval-ms 0
+    }
+
     test "config include keeps parent auto rules" {
         set dir [tmpdir "conflated-include"]
         set inc [file normalize [file join $dir "include.conf"]]

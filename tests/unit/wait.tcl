@@ -212,6 +212,7 @@ tags {"wait aof network external:skip"} {
         }
 
         test {WAITAOF local wait and then stop aof} {
+            r config resetstat
             r config set appendfsync no
             set rd [valkey_deferring_client]
             $rd incr foo
@@ -220,6 +221,7 @@ tags {"wait aof network external:skip"} {
             wait_for_blocked_client
             r config set appendonly no ;# this should release the blocked client as an error
             assert_error {ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.} {$rd read}
+            assert_match {calls=1,*,rejected_calls=0,failed_calls=1} [cmdrstat waitaof r]
             $rd close
         }
 

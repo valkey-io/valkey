@@ -224,7 +224,9 @@ foreach cmd {rm_call vm_call_argv } {
         }
 
         test "blocking RM_Call abort of WAIT - $cmd" {
+            r config resetstat
             set rd [valkey_deferring_client]
+            test_defer { $rd close }
 
             $rd client id
             set client_id [$rd read]
@@ -237,8 +239,8 @@ foreach cmd {rm_call vm_call_argv } {
             assert_error {*error reading reply*} {$rd read}
 
             wait_for_blocked_clients_count 0
+            assert_equal {} [cmdrstat wait r]
             assert_equal {PONG} [r ping]
-            $rd close
         }
     }
 

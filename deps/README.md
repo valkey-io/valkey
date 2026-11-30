@@ -105,6 +105,7 @@ and our version:
 6. Protection of tables reachable from globals, with a globals whitelist.
 7. Multiple CVE security patches (CVE-2022-24834, CVE-2024-31449, CVE-2024-31227, CVE-2024-31228) in cjson, cmsgpack, and the parser.
 8. In `lbaselib.c`, `coroutine.resume` and `coroutine.wrap` hand the debug hook and its remaining instruction count between the resumer and the coroutine, so script timeouts and SCRIPT KILL apply across coroutines.
+9. In `ldo.c`, `luaD_rawrunprotected` marks its `lua_longjmp` local `__attribute__((uninitialized))` (`LUA_NO_AUTO_INIT`), so builds with `-ftrivial-auto-var-init` don't clear it on every protected call. It expands to nothing when the compiler lacks the attribute.
 
 Hdr_Histogram
 ---

@@ -2010,7 +2010,10 @@ int loadSingleAppendOnlyFile(char *filename) {
             }
         }
         if (ch == '#') { /* Skip annotations */
-            if (fgets(buf, sizeof(buf), fp) == NULL && !feof(fp)) goto readerr;
+            /* A line without a newline at the end of the file is a torn annotation.
+             * Treat it as a short read. Otherwise the next write would be appended
+             * to the torn line, and the next load would fail. */
+            if (fgets(buf, sizeof(buf), fp) == NULL || feof(fp)) goto readerr;
             continue;
         }
         ungetc(ch, fp);
@@ -2823,9 +2826,10 @@ int rewriteAppendOnlyFileRio(rio *aof) {
 
     if (rewriteFunctions(aof) == C_ERR) goto werr;
 
-    for (j = 0; j < server.dbnum; j++) {
-        if (dbHasNoKeys(j)) continue;
-        serverDb *db = server.db[j];
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (kvstoreSize(db->keys) == 0) continue;
+        j = db->id;
 
         /* SELECT the new DB */
         if (rewriteSelectDbRio(aof, j) == C_ERR) goto werr;
@@ -2850,6 +2854,7 @@ int rewriteAppendOnlyFileRio(rio *aof) {
             if (rewriteObjectRio(aof, o, j) == C_ERR) goto werr;
         }
         kvstoreIteratorRelease(kvs_it);
+        kvs_it = NULL;
     }
     return C_OK;
 

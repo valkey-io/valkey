@@ -1960,8 +1960,15 @@ void rdbRemoveTempFile(pid_t childpid, int from_signal) {
 /* Read an unencoded integer, including the full uint64_t range used by stream IDs. */
 static int rdbLoadRedisStreamIdmpLen(rio *rdb, uint64_t *value) {
     int encoded;
-    if (rdbLoadLenByRef(rdb, &encoded, value) == -1 || encoded) {
+    if (rdbLoadLenByRef(rdb, &encoded, value) == -1) {
         rdbReportReadError("Redis stream IDMP metadata loading failed");
+        return C_ERR;
+    }
+    /* Redis writes these lengths unencoded. An encoded marker is a complete but
+     * malformed value -- corruption, not a short read -- so a diskless replica
+     * rejects it instead of retrying the same bad snapshot. */
+    if (encoded) {
+        rdbReportCorruptRDB("Invalid Redis stream IDMP metadata");
         return C_ERR;
     }
     return C_OK;
@@ -3421,9 +3428,18 @@ robj *rdbLoadObject(int rdbtype,
              * DELCONSUMER does) before the owner-assigned check below. The
              * count is not used to size any allocation. */
             if (redis_stream_v5) {
-                uint64_t nacked_count = rdbLoadLen(rdb, NULL);
-                if (nacked_count == RDB_LENERR) {
+                /* Redis writes this count as an unencoded length. Reject an
+                 * encoded marker so it cannot be misread as a small count that
+                 * silently skips the zone. */
+                int nacked_encoded;
+                uint64_t nacked_count;
+                if (rdbLoadLenByRef(rdb, &nacked_encoded, &nacked_count) == -1) {
                     rdbReportReadError("Redis stream NACK zone count loading failed.");
+                    decrRefCount(o);
+                    return NULL;
+                }
+                if (nacked_encoded) {
+                    rdbReportCorruptRDB("Invalid Redis stream NACK zone count");
                     decrRefCount(o);
                     return NULL;
                 }

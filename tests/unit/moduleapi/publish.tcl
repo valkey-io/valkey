@@ -58,4 +58,34 @@ start_server {tags {"modules"}} {
         $rd_script ping
         assert_equal {PONG} [$rd_script read]
     }
+
+    test {Module publish to self from an allow-busy array reply during a busy script} {
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        set rd_script [valkey_deferring_client]
+        test_defer {$rd_script close}
+        $rd hello 3
+        $rd read
+        $rd subscribe foo
+        $rd read
+        test_config_set r busy-reply-threshold 10
+
+        $rd_script eval {while true do end} 0
+        test_defer {catch {r script kill}}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+
+        # The pushes follow the array reply, as they do outside a busy script.
+        $rd publish.busy_multi foo bar vaz
+        assert_equal {1 1} [$rd read]
+        r script kill
+        assert_error {*killed*} {$rd_script read}
+        $rd_script ping
+        assert_equal {PONG} [$rd_script read]
+        assert_equal {message foo bar} [$rd read]
+        assert_equal {message foo vaz} [$rd read]
+    }
 }

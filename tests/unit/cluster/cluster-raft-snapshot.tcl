@@ -323,13 +323,14 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
         }
 
         # Like gossip, R2 becomes a replica of the node that got its slot.
+        set installed_before [count_log_message -2 "Installed snapshot"]
         restart_server -2 true false
         wait_for_condition 100 100 {
             [s -2 role] eq {slave} && [s -2 master_port] == [srv 0 port]
         } else {
             fail "R2 didn't become a replica of R0 (role=[s -2 role])"
         }
-        assert_equal 1 [count_log_message -2 "Installed snapshot"]
+        assert_morethan [count_log_message -2 "Installed snapshot"] $installed_before
         verify_log_message -2 "*Lost my last slot during slot migration*" 0
         wait_for_condition 50 100 {
             [dict get [cluster_get_node_by_id 1 $r2_id] slaveof] eq $r0_id

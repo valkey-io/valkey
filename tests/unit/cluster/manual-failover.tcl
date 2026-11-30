@@ -805,7 +805,7 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         assert_equal OK [R 1 cluster failover]
         # Only logged while the script is still running, so this proves the
         # request arrived inside the busy window.
-        wait_for_log_messages 0 {"*Ignoring MFSTART message*"} 0 100 50
+        wait_for_log_messages 0 {"*Ignoring MFSTART message*while a long command is running*"} 0 100 50
 
         assert_equal done [$rd read]
         $rd close

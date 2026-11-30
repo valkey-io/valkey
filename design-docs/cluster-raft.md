@@ -384,6 +384,16 @@ joiner promotes to follower (applies its own NODE_JOIN). At that
 point, the node has size > 1 and processes deferred meets by sending
 WELCOME and inviting the sender.
 
+### Nodes that MEET each other
+
+Two singletons can MEET each other at the same time, so that each steps
+down for the other's MEET and answers it with ADD_ME. Neither is a leader
+then, and their own MEETs are no longer pending. A joiner that gets ADD_ME
+from the node it stepped down for knows this happened. The one with the
+lower node name leads again, as after a joiner timeout but with the cluster
+ID it has, sends WELCOME to the other one, and invites it. The other one
+ignores the ADD_ME and takes the cluster ID of the WELCOME.
+
 ### Cluster ID
 
 Every cluster has a random 64-bit cluster ID, sent in the header of every

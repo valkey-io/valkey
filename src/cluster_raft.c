@@ -665,6 +665,15 @@ static void clusterRaftSingletonStepDown(clusterNode *via) {
     rs->max_unchanged_index = 0;
 }
 
+/* A joiner goes back to being a singleton leader. */
+static void clusterRaftSingletonLeadAgain(void) {
+    clusterRaftState *rs = RAFT_STATE();
+    rs->role = RAFT_ROLE_LEADER;
+    rs->current_term++;
+    memcpy(rs->voted_for, myself->name, CLUSTER_NAMELEN);
+    memcpy(rs->leader, myself->name, CLUSTER_NAMELEN);
+}
+
 /* Propose NODE_JOIN + SLOT_CHANGE for ourselves. Called once, before the
  * leader appends its first real entry. Ensures the leader's NODE_JOIN is
  * first in the log so followers can look up the leader on apply. */
@@ -989,6 +998,20 @@ static int clusterRaftProcessAddme(clusterLink *link, int argc, sds *argv) {
     if (!link->node) return 1;
 
     clusterNode *sender = link->node;
+    clusterRaftState *rs = RAFT_STATE();
+    if (rs->role == RAFT_ROLE_JOINER && !memcmp(rs->joining_via, sender->name, CLUSTER_NAMELEN)) {
+        /* We MEET each other, and both stepped down for the other. Our MEET
+         * isn't pending any more. The node with the lower name leads again,
+         * with the cluster ID it has, and the other one waits for its WELCOME. */
+        if (memcmp(myself->name, sender->name, CLUSTER_NAMELEN) < 0) {
+            serverLog(LL_NOTICE, "We and %.40s stepped down for each other, leading again.", sender->name);
+            clusterRaftSingletonLeadAgain();
+            clusterRaftAddPendingWelcome(sender, wireMsgClusterId(link));
+            clusterRaftSendPendingWelcomes();
+            clusterRaftInvitePeer(sender);
+        }
+        return 1;
+    }
     if (!clusterRaftHasPendingMeet(sender)) {
         serverLog(LL_NOTICE, "Ignoring ADDME from %.40s, which we didn't MEET.", sender->name);
         return 1;
@@ -3443,11 +3466,8 @@ static void clusterRaftCron(void) {
     if (rs->role == RAFT_ROLE_JOINER &&
         now - rs->joiner_since > server.cluster_node_timeout * 4) {
         serverLog(LL_NOTICE, "Joiner timed out waiting to be added, reverting to singleton leader.");
-        rs->role = RAFT_ROLE_LEADER;
         clusterRaftNewClusterId(); /* We are a new cluster again, not the one we tried to join. */
-        rs->current_term++;
-        memcpy(rs->voted_for, myself->name, CLUSTER_NAMELEN);
-        memcpy(rs->leader, myself->name, CLUSTER_NAMELEN);
+        clusterRaftSingletonLeadAgain();
     }
 
     if (dictSize(server.cluster->nodes) > 1) {

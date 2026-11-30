@@ -399,6 +399,16 @@ reset has forgotten all nodes.
 - A node takes the cluster ID of the cluster it joins when it steps down to
   joiner: from the MEET it received, or from the WELCOME that answered its
   MEET. The node that keeps leading keeps its cluster ID.
+- A singleton can take another cluster ID after nodes stepped down to join
+  it with its old one, for example when MEETs run in parallel along a chain.
+  It keeps the nodes that answered its MEET with ADD_ME, with the cluster ID
+  they took, while it is a singleton. Once it is a leader or a member, it
+  sends WELCOME to those with another cluster ID than its own, and a joiner
+  takes the cluster ID of a WELCOME from the node it stepped down for. A
+  joiner never sends WELCOME, so cluster IDs only come from a cluster, and
+  nodes that MEET each other can't pass them back and forth. If the
+  singleton gives up joining (joiner timeout), it forgets these nodes: its
+  NODE_JOIN proposals for them have expired, and they time out first.
 - The cluster ID is saved as `clusterId` in the vars line, and is shown as
   `cluster_raft_cluster_id` in CLUSTER INFO.
 

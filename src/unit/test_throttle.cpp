@@ -637,6 +637,27 @@ TEST_F(ThrottleTest, removeClient) {
     freeFakeClient(c2);
 }
 
+/* With debug assertions disabled, an early dispatch must leave the command for the throttler. */
+TEST_F(ThrottleTest, throttledClientIsNotReprocessed) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRate(t, 0.0);
+
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _)).WillOnce(Return(1));
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+    EXPECT_TRUE(clientIsThrottled(c));
+
+    EXPECT_CALL(mock, processCommand(_)).Times(0);
+    EXPECT_EQ(processPendingCommandAndInputBuffer(c), C_OK);
+    EXPECT_TRUE(clientIsThrottled(c));
+    EXPECT_EQ(c->flag.pending_command, 1ULL);
+
+    EXPECT_CALL(mock, aeDeleteTimeEvent(_, _)).WillOnce(Return(AE_OK));
+    throttle_removeClient(c);
+    throttle_deregister(t);
+    freeFakeClient(c);
+}
+
 /* Prepares a script run for caller, marks it as timed out (SCRIPT_TIMEDOUT plus
  * server.blocking_op_nesting = 1 to match blockingOperationStarts()), and ends it with
  * scriptResetRun(), which calls exitScriptTimedOutMode(). */

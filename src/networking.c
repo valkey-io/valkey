@@ -4468,7 +4468,10 @@ int processCommandAndResetClient(client *c) {
  * the client. Returns C_ERR if the client is no longer valid after executing
  * the command, and C_OK for all other cases. */
 int processPendingCommandAndInputBuffer(client *c) {
-    serverAssert(!c->flag.blocked && !c->flag.unblocked && !c->flag.throttled);
+    /* Leave pending input for processUnblockedClients() if a read path reaches the client early. */
+    bool awaiting_resumption = c->flag.blocked || c->flag.unblocked || c->flag.throttled;
+    debugServerAssert(!awaiting_resumption);
+    if (awaiting_resumption) return C_OK;
 
     /* Notice, this code is also called from 'processUnblockedClients'.
      * But in case of a module blocked client (see RM_Call 'K' flag) we do not reach this code path.

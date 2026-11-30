@@ -479,7 +479,8 @@ static void clusterRaftCheckSlotCoverage(void);
 static void clusterRaftBroadcastAppendEntries(void);
 static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node);
 static void clusterRaftSendPreVoteRequest(clusterLink *link, uint64_t term);
-static void clusterRaftUnblockMeet(clusterNode *node);
+static bool clusterRaftHasPendingMeet(clusterNode *node);
+static void clusterRaftUnblockMeet(clusterNode *node, const char *error);
 static RaftProposalResult clusterRaftApplySlotChange(sds data, int validate_only);
 static void clusterRaftProcessDeferredMeets(void);
 static void clusterRaftUpdateLocalSlotState(int slot, clusterNode *old_owner, clusterNode *new_owner);
@@ -884,7 +885,7 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
         clusterRaftSendBare(link, "ADD_ME");
         /* Unblock any pending CLUSTER MEET client — we've stepped down to
          * joiner, so we can't form a competing cluster. */
-        clusterRaftUnblockMeet(sender);
+        clusterRaftUnblockMeet(sender, NULL);
     } else {
         /* Already a joiner (stepped down for another node). Defer until
          * we join a cluster and can invite the sender. */
@@ -921,11 +922,15 @@ static int clusterRaftProcessAddme(clusterLink *link, int argc, sds *argv) {
     if (!link->node) return 1;
 
     clusterNode *sender = link->node;
+    if (!clusterRaftHasPendingMeet(sender)) {
+        serverLog(LL_NOTICE, "Ignoring ADDME from %.40s, which we didn't MEET.", sender->name);
+        return 1;
+    }
     serverLog(LL_NOTICE, "Received ADDME from %.40s.", sender->name);
 
     /* Unblock CLUSTER MEET client — the peer has stepped down to joiner,
      * so it can't form a competing cluster. */
-    clusterRaftUnblockMeet(sender);
+    clusterRaftUnblockMeet(sender, NULL);
 
     clusterRaftInvitePeer(sender);
     return 1;
@@ -939,15 +944,20 @@ static int clusterRaftProcessWelcome(clusterLink *link, int argc, sds *argv) {
     if (!link->node) return 1;
 
     clusterNode *sender = link->node;
-    serverLog(LL_NOTICE, "Received WELCOME from %.40s, stepping down.", sender->name);
+    serverLog(LL_NOTICE, "Received WELCOME from %.40s.", sender->name);
 
     clusterRaftState *rs = RAFT_STATE();
     if (rs->role == RAFT_ROLE_LEADER && clusterRaftIsSingleton()) {
+        if (!clusterRaftHasPendingMeet(sender)) {
+            serverLog(LL_NOTICE, "Ignoring WELCOME from %.40s, which we didn't MEET.", sender->name);
+            return 1;
+        }
+        serverLog(LL_NOTICE, "Stepping down to join the cluster of %.40s.", sender->name);
         clusterRaftSingletonStepDown();
         clusterRaftSetClusterId(wireMsgClusterId(link));
     }
 
-    clusterRaftUnblockMeet(sender);
+    clusterRaftUnblockMeet(sender, NULL);
 
     return 1;
 }
@@ -961,26 +971,7 @@ static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv
 
     clusterNode *sender = link->node;
     serverLog(LL_WARNING, "MEET rejected by %.40s: cannot merge two clusters.", sender->name);
-
-    clusterRaftState *rs = RAFT_STATE();
-    if (listLength(rs->pending_meets) == 0) return 1;
-    /* Unblock with error. Find by address. */
-    sds addr = sdscatfmt(sdsempty(), "%s:%i", sender->ip, sender->cport);
-    listIter li;
-    listNode *ln;
-    listRewind(rs->pending_meets, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        raftPendingMeet *pm = listNodeValue(ln);
-        if (!sdscmp(pm->addr, addr)) {
-            sdsfree(addr);
-            listDelNode(rs->pending_meets, ln);
-            pm->callback(pm->ctx, "Cannot merge two existing clusters");
-            sdsfree(pm->addr);
-            zfree(pm);
-            return 1;
-        }
-    }
-    sdsfree(addr);
+    clusterRaftUnblockMeet(sender, "Cannot merge two existing clusters");
     return 1;
 }
 
@@ -1986,7 +1977,7 @@ static void raftLogApply(raftLogEntry *e) {
             {
                 clusterNode *node = clusterLookupNode(argv[0], CLUSTER_NAMELEN);
                 if (node) {
-                    clusterRaftUnblockMeet(node);
+                    clusterRaftUnblockMeet(node, NULL);
                 }
             }
         }
@@ -3939,8 +3930,28 @@ done:
     return ret;
 }
 
-/* Look up a pending CLUSTER MEET for this node and unblock the client. */
-static void clusterRaftUnblockMeet(clusterNode *node) {
+/* Whether we MEET this node with CLUSTER MEET and haven't had an answer yet.
+ * Found by address. The MEET stays pending if its client disconnects, but not
+ * after a restart or CLUSTER RESET. */
+static bool clusterRaftHasPendingMeet(clusterNode *node) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (listLength(rs->pending_meets) == 0) return false;
+    sds addr = sdscatfmt(sdsempty(), "%s:%i", node->ip, node->cport);
+    bool found = false;
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_meets, &li);
+    while (!found && (ln = listNext(&li)) != NULL) {
+        raftPendingMeet *pm = listNodeValue(ln);
+        found = !sdscmp(pm->addr, addr);
+    }
+    sdsfree(addr);
+    return found;
+}
+
+/* Unblock the CLUSTER MEET clients waiting for this node, with an error or
+ * NULL for OK. All of them, if the node was MEET more than once. */
+static void clusterRaftUnblockMeet(clusterNode *node, const char *error) {
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_meets) == 0) return;
     sds addr = sdscatfmt(sdsempty(), "%s:%i", node->ip, node->cport);
@@ -3949,14 +3960,11 @@ static void clusterRaftUnblockMeet(clusterNode *node) {
     listRewind(rs->pending_meets, &li);
     while ((ln = listNext(&li)) != NULL) {
         raftPendingMeet *pm = listNodeValue(ln);
-        if (!sdscmp(pm->addr, addr)) {
-            sdsfree(addr);
-            listDelNode(rs->pending_meets, ln);
-            pm->callback(pm->ctx, NULL);
-            sdsfree(pm->addr);
-            zfree(pm);
-            return;
-        }
+        if (sdscmp(pm->addr, addr)) continue;
+        listDelNode(rs->pending_meets, ln);
+        pm->callback(pm->ctx, error);
+        sdsfree(pm->addr);
+        zfree(pm);
     }
     sdsfree(addr);
 }

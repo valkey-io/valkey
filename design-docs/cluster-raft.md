@@ -344,6 +344,20 @@ The client is unblocked when any of these occur:
   entry is applied locally (e.g., for deferred meets forwarded via
   a follower).
 
+All clients that MEET the same address are unblocked together.
+
+### Accepting ADD_ME and WELCOME
+
+ADD_ME and WELCOME answer a MEET, so they are only accepted from a node
+with a pending CLUSTER MEET, found by its address. Others are ignored, so
+a node can't make a singleton step down or invite it to its cluster
+without being MEET. A pending MEET stays after its client disconnects, but
+not after a restart or CLUSTER RESET.
+
+A pending MEET that is never answered doesn't expire. If its address is
+used by another node much later, that node can still make the singleton
+step down.
+
 ### Why early unblock is safe
 
 The blocking requirement prevents disjoint non-singleton clusters

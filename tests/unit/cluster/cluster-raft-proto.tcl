@@ -2335,4 +2335,57 @@ test "Raft proto: a singleton takes the cluster ID from WELCOME" {
     }
 }
 
+test "Raft proto: a singleton ignores WELCOME and ADD_ME from a node it didn't MEET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set cid [CI 0 cluster_raft_cluster_id]
+        set p_id [string repeat "e" 40]
+        set p_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat c 40]"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $p_id $p_addr]
+        raft_send $fd "WELCOME" 00000000000000ee
+        raft_send $fd "ADD_ME"
+        raft_send $fd "HELLO $p_id $p_addr"
+        assert_match "HI *" [raft_recv_until $fd "HI *"]
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal $cid [CI 0 cluster_raft_cluster_id]
+        assert_equal 0 [CI 0 cluster_raft_log_entries]
+        close $fd
+    }
+}
+
+test "Raft proto: CLUSTER MEET is answered after its client disconnects, and all clients get the answer" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set listen_p [raft_listen p_cport]
+        set p_port [expr {$p_cport - 10000}]
+        set p_id [string repeat "e" 40]
+        set p_addr "127.0.0.1:$p_port@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd1 [valkey_deferring_client]
+        set rd2 [valkey_deferring_client]
+        set rd3 [valkey_deferring_client]
+        $rd1 client id
+        set rd1_id [$rd1 read]
+        $rd1 cluster meet 127.0.0.1 $p_port $p_cport
+        $rd2 cluster meet 127.0.0.1 $p_port $p_cport
+        $rd3 cluster meet 127.0.0.1 $p_port $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+        $rd1 close
+        wait_for_condition 50 100 {
+            [R 0 CLIENT LIST ID $rd1_id] eq ""
+        } else {
+            fail "The client didn't disconnect"
+        }
+        raft_send $fd_p "HI $p_id $p_addr" 00000000000000ee
+        raft_send $fd_p "WELCOME" 00000000000000ee
+        assert_equal OK [$rd2 read]
+        assert_equal OK [$rd3 read]
+        assert_equal joiner [CI 0 cluster_raft_role]
+        assert_equal 00000000000000ee [CI 0 cluster_raft_cluster_id]
+        $rd2 close
+        $rd3 close
+        close $fd_p
+    }
+}
+
 } ;# tags

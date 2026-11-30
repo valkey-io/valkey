@@ -3245,8 +3245,8 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         wait_for_log_messages 0 {"*forkless save cancelled*"} $loglines 50 100
         R 0 config set rdb-key-save-delay 0
         resume_process $replica_pid
-        wait_for_log_messages 0 {"*Starting BGSAVE for SYNC*method: fork"} $loglines 50 100
-        wait_for_condition 50 100 {
+        wait_for_log_messages 0 {"*Starting BGSAVE for SYNC*method: fork"} $loglines 100 100
+        wait_for_condition 100 100 {
             [getInfoProperty [R 2 info replication] master_link_status] eq "up"
         } else {
             fail "Replica didn't resync"

@@ -128,8 +128,10 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         /* TODO: Use separate misses stats and notify event for WRITE */
     }
 
-    /* Charge this lookup to hot-key detection. All the policy (whether detection
-     * is on, which lookups count, and sampling) lives in hotkeys.c. */
+    /* Charge this lookup to hot-key detection. It sits after the hit/miss branch
+     * on purpose, so misses are counted by design: a repeatedly-probed key that
+     * isn't there is still real load, and is what makes key creation visible.
+     * HOTKEYS GET can therefore list a key that does not exist. */
     hotkeysRecordLookup(key, db->id, flags);
 
     return val;
@@ -535,6 +537,10 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
 
         return 1;
     } else {
+        /* Delete miss: the key wasn't there, so nothing was removed. Charged
+         * anyway — a client DEL/UNLINK is activity on the key name whether or
+         * not it resolves, exactly as a lookup miss is counted (lookupKey). */
+        hotkeysRecordDelete(key, db->id, flags);
         return 0;
     }
 }
@@ -766,10 +772,9 @@ int selectDb(client *c, int id) {
 
 long long dbTotalServerKeyCount(void) {
     long long total = 0;
-    int j;
-    for (j = 0; j < server.dbnum; j++) {
-        if (dbHasNoKeys(j)) continue;
-        total += kvstoreSize(server.db[j]->keys);
+    serverDb *db;
+    forEachCreatedDb(db) {
+        total += kvstoreSize(db->keys);
     }
     return total;
 }
@@ -913,7 +918,14 @@ void delGenericCommand(client *c, int lazy) {
     int numdel = 0, j;
 
     for (j = 1; j < c->argc; j++) {
-        if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) continue;
+        if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) {
+            /* The key was logically expired, so it was removed by the
+             * expire path and never reached the DB delete: without this
+             * the client's own DEL would be classified as passive expiry
+             * and counted as nothing. */
+            hotkeysRecordDelete(c->argv[j], c->db->id, DB_FLAG_KEY_DELETED);
+            continue;
+        }
         int deleted = lazy ? dbAsyncDelete(c->db, c->argv[j]) : dbSyncDelete(c->db, c->argv[j]);
         if (deleted) {
             signalModifiedKey(c, c->db, c->argv[j]);
@@ -1431,8 +1443,8 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
             orderedIndexItemGetElement(item, &element, &len);
             addReplyBulkCBuffer(c, element, len);
             if (opts->only_keys) continue;
-            char buf[MAX_LONG_DOUBLE_CHARS];
-            int score_len = ld2string(buf, sizeof(buf), orderedIndexItemGetScore(item), LD_STR_AUTO);
+            char buf[MAX_D2STRING_CHARS];
+            int score_len = d2string(buf, sizeof(buf), orderedIndexItemGetScore(item));
             addReplyBulkCBuffer(c, buf, score_len);
         }
     } else {
@@ -1882,7 +1894,7 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);
-        if (server.db[i] == NULL) server.db[i] = createDatabase(i);
+        if (server.db[i] == NULL) createDatabaseIfNeeded(i);
         serverDb aux = *server.db[i];
         serverDb *activedb = server.db[i], *newdb = tempDb[i];
 

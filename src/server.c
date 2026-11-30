@@ -2952,6 +2952,7 @@ void resetServerStats(void) {
     server.pubsub_conflated_evicted = 0;
     server.pubsub_conflated_flush_truncated = 0;
     server.pubsub_conflated_backpressure = 0;
+    server.pubsub_conflated_defrag_scanned = 0;
     server.stat_total_eviction_exceeded_time = 0;
     server.stat_last_eviction_exceeded_time = 0;
     server.stat_keyspace_misses = 0;
@@ -3249,6 +3250,7 @@ void initServer(void) {
     server.pubsub_conflated_evicted = 0;
     server.pubsub_conflated_flush_truncated = 0;
     server.pubsub_conflated_backpressure = 0;
+    server.pubsub_conflated_defrag_scanned = 0;
     server.pubsub_conflated_intervals = NULL;
     server.pubsub_conflated_next_due = LLONG_MAX;
     server.pubsub_conflated_timer_id = -1;
@@ -7007,6 +7009,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "pubsub_conflated_evicted:%llu\r\n", server.pubsub_conflated_evicted,
                 "pubsub_conflated_flush_truncated:%llu\r\n", server.pubsub_conflated_flush_truncated,
                 "pubsub_conflated_backpressure:%llu\r\n", server.pubsub_conflated_backpressure,
+                "pubsub_conflated_defrag_scanned:%llu\r\n", server.pubsub_conflated_defrag_scanned,
                 "latest_fork_usec:%lld\r\n", server.stat_fork_time,
                 "total_forks:%lld\r\n", server.stat_total_forks,
                 "migrate_cached_sockets:%zu\r\n", dictSize(server.migrate_cached_sockets),

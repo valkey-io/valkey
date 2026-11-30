@@ -1064,6 +1064,7 @@ static void conflatedRelinkSub(conflatedSub *sub) {
 void pubsubDefragConflatedClient(client *c) {
     if (!c->pubsub_data) return;
     server.stat_active_defrag_scanned++;
+    server.pubsub_conflated_defrag_scanned++;
     hashtable *new_ht = hashtableDefragTables(c->pubsub_data->conflated_channels, activeDefragAlloc);
     if (new_ht) c->pubsub_data->conflated_channels = new_ht;
     new_ht = hashtableDefragTables(c->pubsub_data->conflated_patterns, activeDefragAlloc);
@@ -2599,7 +2600,7 @@ void pubsubCommand(client *c) {
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "conflated") && c->argc == 2) {
         /* PUBSUB CONFLATED */
-        addReplyArrayLen(c, 28);
+        addReplyArrayLen(c, 30);
         addReplyBulkCString(c, "channels");
         addReplyLongLong(c, dictSize(server.pubsub_conflated_channels));
         addReplyBulkCString(c, "patterns");
@@ -2628,6 +2629,8 @@ void pubsubCommand(client *c) {
         addReplyLongLong(c, server.pubsub_conflated_flush_truncated);
         addReplyBulkCString(c, "backpressure");
         addReplyLongLong(c, server.pubsub_conflated_backpressure);
+        addReplyBulkCString(c, "defrag_scanned");
+        addReplyLongLong(c, server.pubsub_conflated_defrag_scanned);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "cnumsub") && c->argc >= 2) {
         /* PUBSUB CNUMSUB [<channel> ...] */
         int j;

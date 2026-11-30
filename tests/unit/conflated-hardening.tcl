@@ -236,13 +236,19 @@ start_server {tags {"pubsub"}} {
 
     test "pattern slots survive active defrag with pending and null entries" {
         r config set conflated-pubsub-interval-ms 1000
-        r config set activedefrag yes
-        r config set active-defrag-threshold-lower 0
-        r config set active-defrag-ignore-bytes 1
         set rd [valkey_deferring_client]
         $rd CPSUBSCRIBE pdefrag:*
         assert_equal {psubscribe pdefrag:* 1} [$rd read]
+        set defrag0 [dict get [conflated_stats] defrag_scanned]
         for {set i 0} {$i < 50} {incr i} { r publish pdefrag:$i "v$i" }
+        r config set activedefrag yes
+        r config set active-defrag-threshold-lower 0
+        r config set active-defrag-ignore-bytes 1
+        wait_for_condition 200 20 {
+            [dict get [conflated_stats] defrag_scanned] > $defrag0
+        } else {
+            fail "active defrag did not visit the conflated pattern client"
+        }
         after 1500
         for {set i 0} {$i < 50} {incr i} { $rd read }
         # The first 50 entries are now in the null queue. Add 50 more,
@@ -492,9 +498,6 @@ start_server {tags {"pubsub"}} {
 
     test "long RAW channel names survive defrag and unsubscribe" {
         r config set conflated-pubsub-interval-ms 60000
-        r config set activedefrag yes
-        r config set active-defrag-threshold-lower 0
-        r config set active-defrag-ignore-bytes 1
         set rd [valkey_deferring_client]
         set channels {}
         for {set i 0} {$i < 400} {incr i} {
@@ -502,6 +505,15 @@ start_server {tags {"pubsub"}} {
         }
         $rd CSUBSCRIBE {*}$channels
         for {set i 0} {$i < 400} {incr i} { $rd read }
+        set defrag0 [dict get [conflated_stats] defrag_scanned]
+        r config set activedefrag yes
+        r config set active-defrag-threshold-lower 0
+        r config set active-defrag-ignore-bytes 1
+        wait_for_condition 200 20 {
+            [dict get [conflated_stats] defrag_scanned] > $defrag0
+        } else {
+            fail "active defrag did not visit the RAW-channel client"
+        }
         after 1000
         $rd CUNSUBSCRIBE {*}$channels
         for {set i 0} {$i < 400} {incr i} { $rd read }

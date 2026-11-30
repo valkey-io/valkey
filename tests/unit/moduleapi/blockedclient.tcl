@@ -179,10 +179,9 @@ foreach call_type {nested normal} {
 }
 
     test {Busy module command called from a script} {
-        set busy_time_limit 50
-        set old_time_limit [lindex [r config get busy-reply-threshold] 1]
-        r config set busy-reply-threshold $busy_time_limit
+        test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
+        test_defer [list $rd close]
 
         # The script is not timed out, but the module command it calls yields
         # and lets the server serve other clients until it is released.
@@ -199,16 +198,12 @@ foreach call_type {nested normal} {
             fail "Failed waiting for busy command to end"
         }
         assert_equal [$rd read] "1"
-
-        $rd close
-        r config set busy-reply-threshold $old_time_limit
     }
 
     test {Busy module command called from MULTI/EXEC} {
-        set busy_time_limit 50
-        set old_time_limit [lindex [r config get busy-reply-threshold] 1]
-        r config set busy-reply-threshold $busy_time_limit
+        test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
+        test_defer [list $rd close]
 
         # The module command yields inside EXEC and lets the server serve
         # other clients until it is released.
@@ -229,9 +224,6 @@ foreach call_type {nested normal} {
             fail "Failed waiting for busy command to end"
         }
         assert_equal [$rd read] "1"
-
-        $rd close
-        r config set busy-reply-threshold $old_time_limit
     }
 
     test {RM_Call from blocked client} {

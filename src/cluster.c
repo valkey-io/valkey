@@ -274,6 +274,7 @@ void restoreCommand(client *c) {
     }
 
     bool discarded_idmp = false;
+    unsigned long long discarded_nack = 0;
     obj = rdbLoadObject(type,
                         rdbIsForeignVersion(rdbver) ? rdbver : 0,
                         &payload,
@@ -282,7 +283,8 @@ void restoreCommand(client *c) {
                         NULL,
                         RDBFLAGS_NONE,
                         0,
-                        &discarded_idmp);
+                        &discarded_idmp,
+                        &discarded_nack);
     /* A truncated foreign trailer must not consume the DUMP version/checksum
      * as metadata, nor leave unparsed IDMP state behind. */
     if (obj && rdbIsSupportedForeignType(rdbver, type) &&
@@ -295,6 +297,7 @@ void restoreCommand(client *c) {
         return;
     }
     if (discarded_idmp) rdbLogDiscardedRedisStreamIdmp(objectGetVal(key));
+    if (discarded_nack) rdbLogDiscardedRedisStreamNackZone(objectGetVal(key), discarded_nack);
 
     /* Remove the old key if needed. */
     int deleted = 0;

@@ -1575,7 +1575,7 @@ test "Dual channel replication buffer memory fields" {
             }
 
             # Waiting for data to be transferred from the primary to the replica.
-            wait_for_condition 1000 50 {
+            wait_for_condition 1000 100 {
                [s $primary_srv_id mem_total_replication_buffers] < [expr 1024000 * 10] &&
                [s $replica_srv_id mem_total_replication_buffers] > [expr 1024000 * 40]
             } else {

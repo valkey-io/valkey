@@ -1257,6 +1257,7 @@ static void processAofBioFlushResult(void) {
         server.aof_bio_flush_timed_out = 0;
         aofOffloadFlushStuckEnd();
     }
+    if (state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) server.aof_bio_flush_buf_alloc = 0;
     switch (state) {
     case AOF_BIO_FLUSH_IDLE:
     case AOF_BIO_FLUSH_PENDING:
@@ -1331,6 +1332,9 @@ static int tryOffloadAofFlushToBio(void) {
     server.aof_bio_flush_timed_out = 0;
     server.aof_bio_flush_stuck = 0;
 
+    /* The buffer still uses memory until the write completes; like aof_buf,
+     * it is not counted against maxmemory (freeMemoryGetNotCountedMemory()). */
+    server.aof_bio_flush_buf_alloc = sdsAllocSize(server.aof_buf);
     bioCreateAofFsyncNotifyJob(server.aof_fd, server.aof_buf, server.primary_repl_offset);
     server.aof_buf = sdsempty();
     server.aof_flush_postponed_start = 0;

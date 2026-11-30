@@ -3367,3 +3367,27 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly no ap
         }
     }
 }
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    test "An AOF buffer in an offloaded write is not counted against maxmemory" {
+        set before [s mem_not_counted_for_evict]
+        r debug aof-flush-sleep 2000000
+        set w [valkey_deferring_client]
+        $w set mm:big [string repeat x 5000000]
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info persistence] aof_offload_flush_in_flight_ms] > 0
+        } else {
+            fail "the offloaded write did not start"
+        }
+        assert_morethan [s mem_not_counted_for_evict] [expr {$before + 4000000}]
+        assert_morethan [s mem_aof_buffer] 4000000
+        r debug aof-flush-sleep 0
+        assert_equal OK [$w read]
+        wait_for_condition 50 20 {
+            [s mem_not_counted_for_evict] < $before + 1000000
+        } else {
+            fail "the buffer is still excluded after the write"
+        }
+        $w close
+    }
+}

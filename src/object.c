@@ -1582,6 +1582,7 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
     if (server.aof_state != AOF_OFF) {
         mem += sdsAllocSize(server.aof_buf);
     }
+    mem += server.aof_bio_flush_buf_alloc;
     mh->aof_buffer = mem;
     mem_total += mem;
 

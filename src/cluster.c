@@ -285,9 +285,13 @@ void restoreCommand(client *c) {
                         0,
                         &discarded_idmp,
                         &discarded_nack);
-    /* A truncated foreign trailer must not consume the DUMP version/checksum
-     * as metadata, nor leave unparsed IDMP state behind. */
-    if (obj && rdbIsSupportedForeignType(rdbver, type) &&
+    /* Every foreign payload is re-serialized to a native DUMP below, so a
+     * truncated or trailing-byte payload must not slip through: the object must
+     * consume exactly up to the 10-byte DUMP footer. This applies to every
+     * foreign version, not only the supported stream types -- otherwise a
+     * foreign shared-type value that eats into the footer would be laundered
+     * into a native payload a strict receiver would have rejected. */
+    if (obj && rdbIsForeignVersion(rdbver) &&
         rioTell(&payload) != (off_t)(sdslen(objectGetVal(c->argv[3])) - 10)) {
         decrRefCount(obj);
         obj = NULL;

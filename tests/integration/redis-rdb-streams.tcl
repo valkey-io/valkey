@@ -270,7 +270,12 @@ tags {"rdb stream external:skip"} {
             # 4-4 was never delivered. All four entries survive, but the two
             # unowned pending entries lose their pending status.
             assert_equal [dict get $expected88 nacked entries] [r xrange nacked - +]
-            assert_equal 1 [lindex [r xpending nacked g] 0]
+            # exactly one pending entry remains: 1-1, still owned by "owner",
+            # with its delivery count preserved -- not merely a count of one.
+            set pending [r xpending nacked g - + 10]
+            assert_equal 1 [llength $pending]
+            assert_equal {1-1 owner} [lrange [lindex $pending 0] 0 1]
+            assert_equal 1 [lindex $pending 0 3]
             # One per-key warning plus the end-of-load summary both match.
             assert_equal 2 [count_log_message 0 "unowned pending entries"]
             verify_log_message 0 "*discarded unowned pending entries from 1 Redis streams*" 0
@@ -281,7 +286,12 @@ tags {"rdb stream external:skip"} {
             r save
             r debug reload
             assert_equal 5 [r xlen nacked]
-            assert_equal 1 [lindex [r xpending nacked g] 0]
+            # exactly one pending entry remains: 1-1, still owned by "owner",
+            # with its delivery count preserved -- not merely a count of one.
+            set pending [r xpending nacked g - + 10]
+            assert_equal 1 [llength $pending]
+            assert_equal {1-1 owner} [lrange [lindex $pending 0] 0 1]
+            assert_equal 1 [lindex $pending 0 3]
             assert_equal after-streams [r get sentinel]
         } {} {needs:debug}
     }
@@ -300,7 +310,12 @@ tags {"rdb stream external:skip"} {
             set warnings [count_log_message 0 "unowned pending entries"]
             assert_equal OK [r restore nacked 0 [binary format H* [dict get $dumps88 nacked]]]
             assert_equal [dict get $expected88 nacked entries] [r xrange nacked - +]
-            assert_equal 1 [lindex [r xpending nacked g] 0]
+            # exactly one pending entry remains: 1-1, still owned by "owner",
+            # with its delivery count preserved -- not merely a count of one.
+            set pending [r xpending nacked g - + 10]
+            assert_equal 1 [llength $pending]
+            assert_equal {1-1 owner} [lrange [lindex $pending 0] 0 1]
+            assert_equal 1 [lindex $pending 0 3]
             assert_equal [expr {$warnings + 1}] [count_log_message 0 "unowned pending entries"]
         }
 

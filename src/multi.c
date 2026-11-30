@@ -313,7 +313,7 @@ static int checkExecConditions(client *c) {
 void execCommand(client *c) {
     int j;
     robj **orig_argv;
-    int orig_argc, orig_argv_len, orig_slot;
+    int orig_argc, orig_argv_len, orig_slot, last_slot = -1;
     struct serverCommand *orig_cmd;
 
     if (!c->flag.multi) {
@@ -410,6 +410,7 @@ void execCommand(client *c) {
 
             serverAssert(c->flag.blocked == 0);
         }
+        if (c->slot != -1) last_slot = c->slot;
 
         /* Commands may alter argc/argv, restore mstate. */
         c->mstate->commands[j].argc = c->argc;
@@ -429,9 +430,9 @@ void execCommand(client *c) {
     c->argv_len = orig_argv_len;
     c->argc = orig_argc;
     c->cmd = c->realcmd = orig_cmd;
-    /* A transaction with no slot keeps the one its commands set, which is how
-     * clients we must obey get theirs. */
-    if (orig_slot != -1) c->slot = orig_slot;
+    /* A transaction with no slot takes the last one its commands set, which is
+     * how clients we must obey and keyless transactions running a script get theirs. */
+    c->slot = orig_slot != -1 ? orig_slot : last_slot;
     discardTransaction(c);
 
     server.in_exec = 0;

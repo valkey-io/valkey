@@ -182,13 +182,26 @@ foreach call_type {nested normal} {
         test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
+        # If the test fails while slow_fg_command still yields, release it so
+        # later tests don't get BUSY.
+        test_defer_fail {
+            r stop_slow_fg_command
+            wait_for_condition 50 100 {
+                [catch {r ping}] == 0
+            } else {
+                fail "Failed waiting for busy command to end"
+            }
+        }
 
         # The script is not timed out, but the module command it calls yields
         # and lets the server serve other clients until it is released.
         $rd eval {return redis.call('slow_fg_command', 0)} 0
         $rd flush
-        after 100
-        assert_error {*BUSY Slow module operation*} {r ping}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1 && [string match {*BUSY Slow module operation*} $e]
+        } else {
+            fail "Busy module command didn't make PING return BUSY: $e"
+        }
 
         # abort the blocking operation
         r stop_slow_fg_command
@@ -204,6 +217,16 @@ foreach call_type {nested normal} {
         test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
+        # If the test fails while slow_fg_command still yields, release it so
+        # later tests don't get BUSY.
+        test_defer_fail {
+            r stop_slow_fg_command
+            wait_for_condition 50 100 {
+                [catch {r ping}] == 0
+            } else {
+                fail "Failed waiting for busy command to end"
+            }
+        }
 
         # The module command yields inside EXEC and lets the server serve
         # other clients until it is released.
@@ -213,8 +236,11 @@ foreach call_type {nested normal} {
         assert_equal [$rd read] QUEUED
         $rd exec
         $rd flush
-        after 100
-        assert_error {*BUSY Slow module operation*} {r ping}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1 && [string match {*BUSY Slow module operation*} $e]
+        } else {
+            fail "Busy module command didn't make PING return BUSY: $e"
+        }
 
         # abort the blocking operation
         r stop_slow_fg_command

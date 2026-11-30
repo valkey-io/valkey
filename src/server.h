@@ -672,6 +672,7 @@ typedef enum {
     PAUSE_DURING_SHUTDOWN,
     PAUSE_DURING_FAILOVER,
     PAUSE_DURING_SLOT_MIGRATION,
+    PAUSE_DURING_AOF_STUCK,
     NUM_PAUSE_PURPOSES /* This value is the number of purposes above. */
 } pause_purpose;
 
@@ -2215,6 +2216,7 @@ struct valkeyServer {
     long long aof_offload_failover_timeout;    /* ms an offloaded AOF write may take before held
                                                 * clients are dropped and writes rejected; 0 = never. */
     int aof_bio_flush_stuck;                   /* Gave up on the in-flight offloaded write. */
+    int aof_stuck_failover_sent;               /* Sent the failover request for it. */
     long long aof_offload_flush_timeout;       /* ms an offloaded AOF write may take before it is logged
                                                 * rejected; 0 = never. */
     mstime_t aof_bio_flush_start;              /* When the in-flight offloaded AOF write was submitted. */
@@ -3598,7 +3600,9 @@ int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *k
 int aofIOFlushInProgress(void);
 long long aofOffloadFlushInFlightMs(void);
 int aofOffloadFlushIsStuck(void);
+int clusterAutoFailoverToSyncedReplica(bool log_unable);
 void aofOffloadFlushCheckStuck(void);
+void aofOffloadFlushStuckEnd(void);
 void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);
 

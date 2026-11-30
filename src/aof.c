@@ -1201,17 +1201,44 @@ void aofOffloadFlushCheckStuck(void) {
     if (!server.aof_bio_flush_stuck && server.aof_offload_failover_timeout > 0 &&
         ms > server.aof_offload_failover_timeout) {
         server.aof_bio_flush_stuck = 1;
+        server.aof_stuck_failover_sent = 0;
         serverLog(LL_WARNING,
                   "Offloaded AOF write has been in flight for %lld ms (aof-offload-failover-timeout is %lld ms): "
-                  "dropping clients waiting for it and rejecting writes until it completes.",
-                  ms, server.aof_offload_failover_timeout);
+                  "dropping clients waiting for it and rejecting writes until it completes%s.",
+                  ms, server.aof_offload_failover_timeout,
+                  server.cluster_enabled ? ", and failing over to a replica" : "");
         replyBlockingDropHeldClients();
+        /* None of the writes past the durable offset was acknowledged or
+         * observed, so they may reach the replicas: a replica that gets them
+         * all can take over. Stop new writes, expiry and eviction so nothing
+         * lands after the failover request, and lift the replica cap (see
+         * getReplicationSendLimit()). */
+        if (server.cluster_enabled)
+            pauseActions(PAUSE_DURING_AOF_STUCK, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET & ~PAUSE_ACTION_REPLICA);
+        wakeReplicasForDurableProgress();
     }
+    /* In cluster mode, hand over once a replica has caught up. */
+    if (server.aof_bio_flush_stuck && server.cluster_enabled && !server.aof_stuck_failover_sent) {
+        if (clusterAutoFailoverToSyncedReplica(false)) {
+            server.aof_stuck_failover_sent = 1;
+        } else {
+            replicationRequestAckFromReplicas();
+        }
+    }
+}
+
+/* The stuck write completed, or the node is no longer a primary: undo what
+ * aofOffloadFlushCheckStuck() did. */
+void aofOffloadFlushStuckEnd(void) {
+    if (!server.aof_bio_flush_stuck) return;
+    server.aof_bio_flush_stuck = 0;
+    server.aof_stuck_failover_sent = 0;
+    unpauseActions(PAUSE_DURING_AOF_STUCK);
 }
 
 /* Writes are rejected while aofOffloadFlushCheckStuck() gave up. */
 int aofOffloadFlushIsStuck(void) {
-    return server.aof_bio_flush_stuck && aofIOFlushInProgress();
+    return server.aof_bio_flush_stuck && aofIOFlushInProgress() && iAmPrimary();
 }
 
 static void processAofBioFlushResult(void) {
@@ -1221,7 +1248,7 @@ static void processAofBioFlushResult(void) {
                   (long long)(mstime() - server.aof_bio_flush_start),
                   server.aof_bio_flush_stuck ? ", accepting writes again" : "");
         server.aof_bio_flush_timed_out = 0;
-        server.aof_bio_flush_stuck = 0;
+        aofOffloadFlushStuckEnd();
     }
     switch (state) {
     case AOF_BIO_FLUSH_IDLE:

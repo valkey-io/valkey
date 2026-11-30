@@ -613,7 +613,9 @@ int getReplicationSendLimit(listNode **last_node, size_t *last_pos) {
     if (ln == NULL) return 0;
     replBufBlock *block = listNodeValue(ln);
 
-    if (!isPrimaryReplyBlockingEnabled()) {
+    /* Also uncapped while an offloaded AOF write is stuck: replicas then get
+     * everything, so one can take over (see aofOffloadFlushCheckStuck()). */
+    if (!isPrimaryReplyBlockingEnabled() || server.aof_bio_flush_stuck) {
         *last_node = ln;
         *last_pos = block->used;
         return 1;

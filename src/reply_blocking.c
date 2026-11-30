@@ -1124,6 +1124,8 @@ void replyBlockingDropHeldClients(void) {
 
 void replyBlockingClearPrimaryState(bool was_primary) {
     if (!isReplyBlockingEnabled()) return;
+    /* A stuck-disk handover ends with this demotion. */
+    if (was_primary) aofOffloadFlushStuckEnd();
     if (was_primary) dropUndurableTailOnDemotion();
     replyBlockingResetPrimaryState(true);
     /* Our offset now follows the new primary and may drop below the acked

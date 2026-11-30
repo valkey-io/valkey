@@ -178,25 +178,31 @@ foreach call_type {nested normal} {
     }
 }
 
+    # Failure cleanup for tests that leave slow_fg_command 0 yielding. Stop it
+    # only while ::slow_fg_running says it was sent and not yet stopped.
+    proc release_busy_slow_fg_command {} {
+        if {!$::slow_fg_running} return
+        set ::slow_fg_running 0
+        r stop_slow_fg_command
+        wait_for_condition 50 100 {
+            [catch {r ping}] == 0
+        } else {
+            fail "Failed waiting for busy command to end"
+        }
+    }
+
     test {Busy module command called from a script} {
         test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
-        # If the test fails while slow_fg_command still yields, release it so
-        # later tests don't get BUSY.
-        test_defer_fail {
-            r stop_slow_fg_command
-            wait_for_condition 50 100 {
-                [catch {r ping}] == 0
-            } else {
-                fail "Failed waiting for busy command to end"
-            }
-        }
+        set ::slow_fg_running 0
+        test_defer_fail release_busy_slow_fg_command
 
         # The script is not timed out, but the module command it calls yields
         # and lets the server serve other clients until it is released.
         $rd eval {return redis.call('slow_fg_command', 0)} 0
         $rd flush
+        set ::slow_fg_running 1
         wait_for_condition 50 100 {
             [catch {r ping} e] == 1 && [string match {*BUSY Slow module operation*} $e]
         } else {
@@ -205,6 +211,7 @@ foreach call_type {nested normal} {
 
         # abort the blocking operation
         r stop_slow_fg_command
+        set ::slow_fg_running 0
         wait_for_condition 50 100 {
             [catch {r ping} e] == 0
         } else {
@@ -217,16 +224,8 @@ foreach call_type {nested normal} {
         test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
-        # If the test fails while slow_fg_command still yields, release it so
-        # later tests don't get BUSY.
-        test_defer_fail {
-            r stop_slow_fg_command
-            wait_for_condition 50 100 {
-                [catch {r ping}] == 0
-            } else {
-                fail "Failed waiting for busy command to end"
-            }
-        }
+        set ::slow_fg_running 0
+        test_defer_fail release_busy_slow_fg_command
 
         # The module command yields inside EXEC and lets the server serve
         # other clients until it is released.
@@ -236,6 +235,7 @@ foreach call_type {nested normal} {
         assert_equal [$rd read] QUEUED
         $rd exec
         $rd flush
+        set ::slow_fg_running 1
         wait_for_condition 50 100 {
             [catch {r ping} e] == 1 && [string match {*BUSY Slow module operation*} $e]
         } else {
@@ -244,6 +244,7 @@ foreach call_type {nested normal} {
 
         # abort the blocking operation
         r stop_slow_fg_command
+        set ::slow_fg_running 0
         wait_for_condition 50 100 {
             [catch {r ping} e] == 0
         } else {

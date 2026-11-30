@@ -183,8 +183,10 @@ value.
 ## Persistence and Data Movement
 
 The stored representation is preserved only by RDB-based persistence and full
-synchronization. Logical command streams and locally generated single-value
-transfer payloads use plain bytes.
+synchronization. Outgoing logical command streams and locally generated
+single-value transfer payloads use plain bytes. When an outgoing path needs a
+plain value, it uses a temporary copy and leaves the stored value compressed.
+The read policy does not apply to persistence or data movement.
 
 | Path | Representation |
 |---|---|
@@ -194,13 +196,17 @@ transfer payloads use plain bytes.
 | Command-format AOF and incremental AOF | Plain logical commands. |
 | Incremental replication | Install plain logical values; the normal sweeper may compress them later. |
 | Atomic slot migration | Plain command stream; the target prioritizes resulting compression jobs. |
-| `DUMP` and legacy `MIGRATE` | Emit ordinary uncompressed RDB string payloads. |
-| `RESTORE` | Accept ordinary strings and validated v1 compressed payloads. |
+| `DUMP` and legacy `MIGRATE` of a compressed string | Emit an ordinary uncompressed RDB string payload. |
+| `RESTORE` of a string | Accept ordinary RDB string payloads and reject compressed-string payloads. |
 
 The RDB format uses a dedicated type for compressed strings, and its version is
-bumped for this change. A compressed entry contains the frame bytes. A server
-that accepts this RDB format must keep support for decoding the v1 LZ4 frame
-format, even when new compression is disabled.
+bumped for this change. A compressed entry contains the frame bytes. `RESTORE`
+rejects this dedicated type. External persisted input can therefore restore
+compressed frames only through RDB files, RDB-format AOF bases, and full
+synchronization. A server that accepts this RDB format must keep support for
+decoding the v1 LZ4 frame format, even when new compression is disabled.
+Standalone payloads still carry the current RDB version, so an older target may
+reject them after the version bump even though the string data is plain.
 
 Malformed or unsupported compressed data fails RDB loading before the keyspace
 becomes available.
@@ -238,8 +244,7 @@ documentation lists their names, ranges, and defaults.
 `INFO compression` reports:
 
 - the active mode and worker count;
-- current compressed-value count, original allocation bytes, compressed
-  allocation bytes, and saved allocation bytes;
+- current compressed-value count and memory saved;
 - queued, running, and completed job memory;
 - slot-import backpressure;
 - scan progress and rejection reasons;
@@ -268,6 +273,8 @@ running.
 
 Integration tests will cover both read policies with LRU and LFU, writes,
 modules, RDB and AOF reload, full and incremental replication, slot migration,
-legacy migration, forked and forkless saves, and reading stored compressed
-values when new compression is disabled. Specific edge cases will be covered by
-the tests rather than this document.
+forked and forkless saves, and reading stored compressed values when new
+compression is disabled. They will also verify that `DUMP` and legacy `MIGRATE`
+of compressed strings emit plain string payloads and that `RESTORE` rejects
+compressed-string payloads. Specific edge cases will be covered by the tests
+rather than this document.

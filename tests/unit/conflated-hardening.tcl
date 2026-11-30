@@ -619,6 +619,8 @@ start_server {tags {"pubsub"}} {
     test "drop_oldest does not evict the slot being updated for itself" {
         set old_bytes [lindex [r config get conflated-pubsub-max-pending-bytes] 1]
         set old_total_bytes [lindex [r config get conflated-pubsub-max-total-pending-bytes] 1]
+        set old_keys [lindex [r config get conflated-pubsub-max-pending-keys] 1]
+        set old_total_keys [lindex [r config get conflated-pubsub-max-total-pending-keys] 1]
         set old_policy [lindex [r config get conflated-pubsub-overflow-policy] 1]
         r config set conflated-pubsub-interval-ms 60000
         r config set conflated-pubsub-max-pending-bytes 10
@@ -642,6 +644,8 @@ start_server {tags {"pubsub"}} {
         $rd close
         r config set conflated-pubsub-max-pending-bytes $old_bytes
         r config set conflated-pubsub-max-total-pending-bytes $old_total_bytes
+        r config set conflated-pubsub-max-pending-keys $old_keys
+        r config set conflated-pubsub-max-total-pending-keys $old_total_keys
         r config set conflated-pubsub-overflow-policy $old_policy
         r config set conflated-pubsub-interval-ms 0
     }

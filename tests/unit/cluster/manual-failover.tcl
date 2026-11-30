@@ -803,6 +803,9 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         # The primary must ignore MFSTART instead of pausing and reporting an
         # offset that excludes the script's writes.
         assert_equal OK [R 1 cluster failover]
+        # Only logged while the script is still running, so this proves the
+        # request arrived inside the busy window.
+        wait_for_log_messages 0 {"*Ignoring MFSTART message*"} 0 100 50
 
         assert_equal done [$rd read]
         $rd close

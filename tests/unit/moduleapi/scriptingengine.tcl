@@ -503,7 +503,7 @@ start_server {tags {"modules"}} {
 
 # The debugger I/O API called outside a debugging session must not use a
 # missing or stale session connection.
-start_server {tags {"modules external:skip"}} {
+start_server {tags {"modules external:skip tls:skip"}} {
     r module load $testmodule
 
     test {Debugger FlushLogs on a server that never ran SCRIPT DEBUG} {

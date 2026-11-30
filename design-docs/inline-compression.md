@@ -246,7 +246,8 @@ documentation lists their names, ranges, and defaults.
 - the active mode and worker count;
 - current compressed-value count and memory saved;
 - queued, running, and completed job memory;
-- slot-import backpressure;
+- slot-import backpressure events and time spent paused while the compression
+  queue catches up;
 - scan progress and rejection reasons;
 - successful results and results discarded because they were stale or did not
   save memory;

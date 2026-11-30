@@ -94,7 +94,7 @@ tags {"rdb stream external:skip"} {
             assert_error "*Bad data format*" {r restore invalid 0 "$body\x00$footer"}
             assert_equal 0 [r exists invalid]
             assert_equal $warnings [count_log_message 0 "Discarding Redis stream IDMP state"]
-        }
+        } {} {needs:debug}
 
         test {Strict mode still rejects Redis RDB 13 DUMP payloads} {
             test_config_set r rdb-version-check strict

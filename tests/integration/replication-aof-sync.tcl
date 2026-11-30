@@ -501,7 +501,13 @@ tags {"repl external:skip"} {
                 # Data (and an offset) captured in the AOF base file.
                 $primary set counter 0
                 wait_for_ofs_sync $primary $replica
-                waitForBgrewriteaof $replica
+                $replica bgrewriteaof
+                wait_for_condition 50 100 {
+                    [status $replica aof_rewrite_scheduled] == 0 &&
+                    [status $replica aof_rewrite_in_progress] == 0
+                } else {
+                    fail "AOF rewrite did not complete"
+                }
 
                 # More writes after the rewrite: these only land in the
                 # replica's incremental AOF, on top of the base file's
@@ -529,9 +535,12 @@ tags {"repl external:skip"} {
                 assert_equal 0 [status $primary sync_partial_ok]
                 assert_equal 1 [status $primary sync_full]
 
-                # The counter must reflect exactly the 10 increments once,
-                # not be double-applied by replaying already-loaded
-                # commands again from the primary's backlog.
+                # Consistency check only: the full sync replaces the
+                # replica's dataset with the primary's, so this can't observe
+                # double-application by itself. The sync_full/sync_partial_ok
+                # assertions above are what prove no PSYNC from the stale
+                # offset happened.
+                assert_equal [$primary get counter] [$replica get counter]
                 assert_equal 10 [$replica get counter]
             }
         }

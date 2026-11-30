@@ -28,8 +28,13 @@ proc assert_redis_stream_metadata {key expected} {
     }
 }
 
+# Load the fixture manifests once, at the top level, so every tagged block can
+# read them even when another block is filtered out by --tags (for example a
+# bare "--tags repl" run must still see $dumps / $dumps88).
+lassign [binary format H* [string trim [read_binary_file tests/assets/redis-8.6-streams.txt]]] expected dumps
+lassign [binary format H* [string trim [read_binary_file tests/assets/redis-8.8-streams.txt]]] expected88 dumps88
+
 tags {"rdb stream external:skip"} {
-    lassign [binary format H* [string trim [read_binary_file tests/assets/redis-8.6-streams.txt]]] expected dumps
     set path [tmpdir redis-rdb-streams]
     file copy tests/assets/redis-8.6-streams.rdb [file join $path dump.rdb]
 
@@ -189,15 +194,18 @@ tags {"rdb stream external:skip"} {
             assert_equal 0 [r exists version12]
         } {} {needs:debug}
 
-        test {RESTORE accepts the Redis type-26 layout in later verified RDB versions} {
+        test {RESTORE rejects the Redis type-26 layout outside RDB version 13} {
             test_defer [list r debug set-skip-checksum-validation 0]
             r debug set-skip-checksum-validation 1
             set dump [binary format H* [dict get $dumps idmp]]
-            foreach version {14 15 17} {
+            # Redis only ever wrote type 26 at RDB version 13 (Redis 8.6). From
+            # 8.8 (RDB 14) on, streams are type 27, so a type-26 body under any
+            # other foreign version cannot occur and must be rejected.
+            foreach version {12 14 15 17} {
                 set key "idmp-v$version"
                 set footer "[binary format cc $version 0][string repeat \x00 8]"
-                assert_equal OK [r restore $key 0 "[string range $dump 0 end-10]$footer"]
-                assert_redis_stream_metadata $key [dict get $expected idmp]
+                assert_error "*Bad data format*" {r restore $key 0 "[string range $dump 0 end-10]$footer"}
+                assert_equal 0 [r exists $key]
             }
         } {} {needs:debug}
     }
@@ -207,20 +215,16 @@ tags {"rdb stream external:skip"} {
         assert_match "*RDB looks OK, but loading requires config 'rdb-version-check relaxed'*" $result
     }
 
-    test {Later Redis RDB versions can load and check the same type-26 layout} {
+    test {valkey-check-rdb rejects the type-26 layout under a later Redis version} {
         set data [read_binary_file tests/assets/redis-8.6-streams.rdb]
+        set filename [tmpfile type26-wrong-version.rdb]
         foreach version {14 15 17} {
-            set path [tmpdir "redis-rdb-v$version"]
-            set filename [file join $path dump.rdb]
-            # Reuse the type-26 fixture with a later header and no checksum.
+            # A later header over a type-26 body cannot be produced by a real
+            # Redis (8.8+ uses type 27), so the checker must flag type 26 as
+            # unknown at that version rather than accept it.
             write_binary_file $filename "REDIS[format %04d $version][string range $data 9 end-8][string repeat \x00 8]"
-            set result [exec $::VALKEY_CHECK_RDB_BIN $filename]
-            assert_match "*RDB looks OK, but loading requires config 'rdb-version-check relaxed'*" $result
-            start_server [list overrides [list dir $path rdb-version-check relaxed]] {
-                r select 0
-                assert_redis_stream_metadata idmp [dict get $expected idmp]
-                assert_equal after-streams [r get sentinel]
-            }
+            assert_equal 1 [catch {exec $::VALKEY_CHECK_RDB_BIN $filename} result]
+            assert_match "*Unknown object type 26 in RDB file with foreign version $version*" $result
         }
     }
 
@@ -237,6 +241,110 @@ tags {"rdb stream external:skip"} {
         assert_match "*Unknown object type 26 in RDB file with foreign version 12*" $result
     }
 
+}
+
+# Redis 8.8+ saves streams as RDB type 27 (RDB_TYPE_STREAM_LISTPACKS_5). These
+# fixtures are genuine Redis 8.8.4 SAVE/DUMP outputs. Type 27 adds a per-group
+# NACK zone of pending entries with no consumer owner; Valkey has no such state
+# and drops those entries on import (as XGROUP DELCONSUMER would), keeping the
+# stream entries and every consumer-owned pending entry.
+tags {"rdb stream external:skip"} {
+    set path88 [tmpdir redis-rdb-streams-88]
+    file copy tests/assets/redis-8.8-streams.rdb [file join $path88 dump.rdb]
+
+    start_server [list overrides [list dir $path88 rdb-version-check relaxed] keep_persistence true] {
+        r select 0
+        test {Redis RDB 14 type-27 streams import with full metadata fidelity} {
+            foreach key {plain emptied no-entries} {
+                assert_redis_stream_metadata $key [dict get $expected88 $key]
+            }
+            assert_equal 5 [r dbsize]
+            assert_equal after-streams [r get sentinel]
+            # An imported type-27 stream is stored in native Valkey form (type 21).
+            binary scan [r dump plain] c type
+            assert_equal 21 $type
+        }
+
+        test {Type-27 NACK zone is dropped on import; owned pending and entries kept} {
+            # "nacked": owner owns 1-1; 2-2 and 3-3 were unowned (XNACK FORCE);
+            # 4-4 was never delivered. All four entries survive, but the two
+            # unowned pending entries lose their pending status.
+            assert_equal [dict get $expected88 nacked entries] [r xrange nacked - +]
+            assert_equal 1 [lindex [r xpending nacked g] 0]
+            # One per-key warning plus the end-of-load summary both match.
+            assert_equal 2 [count_log_message 0 "unowned pending entries"]
+            verify_log_message 0 "*discarded unowned pending entries from 1 Redis streams*" 0
+        }
+
+        test {Imported type-27 streams remain writable and persist in Valkey format} {
+            assert_equal 5-0 [r xadd nacked 5-0 f appended]
+            r save
+            r debug reload
+            assert_equal 5 [r xlen nacked]
+            assert_equal 1 [lindex [r xpending nacked g] 0]
+            assert_equal after-streams [r get sentinel]
+        } {} {needs:debug}
+    }
+
+    start_server {overrides {rdb-version-check relaxed}} {
+        test {RESTORE imports Redis 8.8 type-27 streams with full fidelity} {
+            foreach key {plain emptied no-entries} {
+                assert_equal OK [r restore $key 0 [binary format H* [dict get $dumps88 $key]]]
+                assert_redis_stream_metadata $key [dict get $expected88 $key]
+            }
+            binary scan [r dump plain] c type
+            assert_equal 21 $type
+        }
+
+        test {RESTORE of a type-27 stream drops the NACK zone and warns} {
+            set warnings [count_log_message 0 "unowned pending entries"]
+            assert_equal OK [r restore nacked 0 [binary format H* [dict get $dumps88 nacked]]]
+            assert_equal [dict get $expected88 nacked entries] [r xrange nacked - +]
+            assert_equal 1 [lindex [r xpending nacked g] 0]
+            assert_equal [expr {$warnings + 1}] [count_log_message 0 "unowned pending entries"]
+        }
+
+        test {RESTORE does not warn for a type-27 stream without a NACK zone} {
+            set warnings [count_log_message 0 "unowned pending entries"]
+            r restore plain 0 [binary format H* [dict get $dumps88 plain]] replace
+            assert_equal $warnings [count_log_message 0 "unowned pending entries"]
+        }
+
+        test {Strict mode rejects Redis type-27 DUMP payloads} {
+            test_config_set r rdb-version-check strict
+            assert_error "*DUMP payload version or checksum are wrong*" {
+                r restore rejected 0 [binary format H* [dict get $dumps88 plain]]
+            }
+        }
+
+        test {RESTORE rejects Redis type 27 in RDB version 13} {
+            test_defer [list r debug set-skip-checksum-validation 0]
+            r debug set-skip-checksum-validation 1
+            # Type 27 did not exist at RDB 13 (Redis 8.6), so reject it there.
+            set dump [binary format H* [dict get $dumps88 plain]]
+            set footer "[binary format cc 13 0][string repeat \x00 8]"
+            assert_error "*Bad data format*" {r restore v27-13 0 "[string range $dump 0 end-10]$footer"}
+            assert_equal 0 [r exists v27-13]
+        } {} {needs:debug}
+    }
+
+    test {valkey-check-rdb labels Redis RDB 14 type-27 streams} {
+        set result [exec $::VALKEY_CHECK_RDB_BIN tests/assets/redis-8.8-streams.rdb]
+        assert_match "*RDB looks OK, but loading requires config 'rdb-version-check relaxed'*" $result
+    }
+
+    test {Redis stream type 27 is rejected outside the foreign RDB namespace} {
+        set data [read_binary_file tests/assets/redis-8.8-streams.rdb]
+        set filename [tmpfile foreign-stream27-type.rdb]
+        # Under a Valkey magic, 27 is an unassigned Valkey type, not a stream.
+        write_binary_file $filename "VALKEY081[string range $data 9 end]"
+        assert_equal 1 [catch {exec $::VALKEY_CHECK_RDB_BIN $filename} result]
+        assert_match "*Invalid object type: 27*" $result
+        # Under RDB 13 (Redis 8.6), type 27 did not exist yet.
+        write_binary_file $filename "REDIS0013[string range $data 9 end]"
+        assert_equal 1 [catch {exec $::VALKEY_CHECK_RDB_BIN $filename} result]
+        assert_match "*Unknown object type 27 in RDB file with foreign version 13*" $result
+    }
 }
 
 tags {"repl external:skip"} {
@@ -281,10 +389,10 @@ tags {"repl external:skip tls:skip"} {
             set config [string first "\x40\x64\x40\x64\x01" $complete]
             assert {$config >= 0}
             set length_offset [expr {$config + 5}]
-            set allocation_failure [string cat \
-                                        [string range $complete 0 [expr {$length_offset - 1}]] \
-                                        [binary format H* 81fffffffffffffff0] \
-                                        [string range $complete [expr {$length_offset + 1}] end]]
+            # Plain concatenation keeps this compatible with Tcl 8.5 (no "string cat").
+            set allocation_failure [string range $complete 0 [expr {$length_offset - 1}]]
+            append allocation_failure [binary format H* 81fffffffffffffff0]
+            append allocation_failure [string range $complete [expr {$length_offset + 1}] end]
             set malformed_file [tmpfile idmp-allocation-failure]
             write_binary_file $malformed_file $allocation_failure
 

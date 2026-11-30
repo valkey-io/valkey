@@ -163,14 +163,23 @@ enum RdbType {
 #define RDB_FOREIGN_TYPE_MIN 22
 #define RDB_FOREIGN_TYPE_MAX 243
 
-/* Redis RDB 13 streams add an idempotent-producer metadata trailer.
- * Keep foreign types separate from Valkey's type namespace. */
+/* Redis streams carry extra trailers that Valkey does not model. Keep these
+ * foreign types separate from Valkey's own type namespace.
+ *   - type 26 (Redis 8.6, RDB 13): adds the idempotent-producer (IDMP) trailer.
+ *   - type 27 (Redis 8.8+, RDB 14+): adds a per-group NACK zone before the IDMP
+ *     trailer. Redis 8.8 and later always save streams as type 27, never 26. */
 #define RDB_TYPE_REDIS_STREAM_LISTPACKS_4 26
+#define RDB_TYPE_REDIS_STREAM_LISTPACKS_5 27
 
 static inline bool rdbIsSupportedForeignType(int rdbver, int type) {
-    /* Redis 8.6, 8.8, 8.10, and 8.12 all read the same type-26 layout. */
-    return (rdbver == 13 || rdbver == 14 || rdbver == 15 || rdbver == 17) &&
-           type == RDB_TYPE_REDIS_STREAM_LISTPACKS_4;
+    /* A Redis type number is only meaningful under a Redis RDB version;
+     * otherwise 26/27 are unassigned Valkey types. Each stream encoding is
+     * tied to the version that produced it: type 26 only at RDB 13, and
+     * type 27 at RDB 14 and later. */
+    if (!rdbIsForeignVersion(rdbver)) return false;
+    if (type == RDB_TYPE_REDIS_STREAM_LISTPACKS_4) return rdbver == 13;
+    if (type == RDB_TYPE_REDIS_STREAM_LISTPACKS_5) return rdbver >= 14;
+    return false;
 }
 
 /* Test if a type is an object type. */
@@ -259,8 +268,10 @@ robj *rdbLoadObject(int rdbtype,
                     int *error,
                     int rdbflags,
                     mstime_t now,
-                    bool *idmp_discarded);
+                    bool *idmp_discarded,
+                    unsigned long long *nack_discarded);
 void rdbLogDiscardedRedisStreamIdmp(sds key);
+void rdbLogDiscardedRedisStreamNackZone(sds key, unsigned long long entries);
 void backgroundSaveDoneHandler(int exitcode, int bysignal);
 int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid, int rdbver);
 ssize_t rdbSaveSingleModuleAux(rio *rdb, int when, moduleType *mt);

@@ -78,6 +78,7 @@
 #define isRestoreContext() ((server.current_client == NULL || server.current_client->id == CLIENT_ID_AOF) ? 0 : 1)
 
 static unsigned long long rdb_stream_idmp_discarded_count;
+static unsigned long long rdb_stream_nack_discarded_count;
 
 char *rdbFileBeingLoaded = NULL; /* used for rdb checking on read error */
 extern int rdbCheckMode;
@@ -2004,6 +2005,26 @@ void rdbLogDiscardedRedisStreamIdmp(sds key) {
     }
 }
 
+/* Redis stream type 27 keeps a per-group "NACK zone" of pending entries that
+ * were returned to the group with no consumer owner. Valkey has no unowned
+ * pending state (every PEL entry belongs to a consumer), so these entries are
+ * dropped from the group PEL on import, matching Valkey's own XGROUP DELCONSUMER
+ * behavior. The stream entries themselves are kept; only their pending status is
+ * lost. Report how many pending entries were discarded for the key. */
+void rdbLogDiscardedRedisStreamNackZone(sds key, unsigned long long entries) {
+    if (server.hide_user_data_from_log) {
+        serverLog(LL_WARNING,
+                  "Discarding %llu unowned pending entries from a Redis stream: Valkey "
+                  "does not track pending entries without a consumer owner",
+                  entries);
+    } else {
+        serverLog(LL_WARNING,
+                  "Discarding %llu unowned pending entries from Redis stream key '%s': "
+                  "Valkey does not track pending entries without a consumer owner",
+                  entries, key);
+    }
+}
+
 static int rdbLoadRedisStreamIdmpString(rio *rdb, bool *allocation_error) {
     sds value = rdbGenericLoadStringObjectWithError(rdb, RDB_LOAD_SDS, NULL, allocation_error);
     if (value == NULL) return C_ERR;
@@ -2286,15 +2307,21 @@ robj *rdbLoadObject(int rdbtype,
                     int *error,
                     int rdbflags,
                     mstime_t now,
-                    bool *idmp_discarded) {
+                    bool *idmp_discarded,
+                    unsigned long long *nack_discarded) {
     robj *o = NULL, *ele, *dec;
     uint64_t len;
     unsigned int i;
-    bool redis_stream_v4 = rdbIsSupportedForeignType(foreign_rdbver, rdbtype);
+    /* A supported foreign stream is Redis type 26 (v4) or type 27 (v5). Both
+     * carry the IDMP trailer; only v5 also carries the per-group NACK zone. */
+    bool redis_foreign_stream = rdbIsSupportedForeignType(foreign_rdbver, rdbtype);
+    bool redis_stream_v5 = redis_foreign_stream && rdbtype == RDB_TYPE_REDIS_STREAM_LISTPACKS_5;
+    unsigned long long nack_discarded_entries = 0;
 
     /* Set default error of load object, it will be set to 0 on success. */
     if (error) *error = RDB_LOAD_ERR_OTHER;
     if (idmp_discarded) *idmp_discarded = false;
+    if (nack_discarded) *nack_discarded = 0;
 
     if (rdbtype == RDB_TYPE_STRING) {
         /* Read string value */
@@ -3101,7 +3128,7 @@ robj *rdbLoadObject(int rdbtype,
             break;
         }
     } else if (rdbtype == RDB_TYPE_STREAM_LISTPACKS || rdbtype == RDB_TYPE_STREAM_LISTPACKS_2 ||
-               rdbtype == RDB_TYPE_STREAM_LISTPACKS_3 || redis_stream_v4) {
+               rdbtype == RDB_TYPE_STREAM_LISTPACKS_3 || redis_foreign_stream) {
         o = createStreamObject();
         stream *s = objectGetVal(o);
         uint64_t listpacks = rdbLoadLen(rdb, NULL);
@@ -3406,6 +3433,46 @@ robj *rdbLoadObject(int rdbtype,
                 }
             }
 
+            /* Redis type 27 (v5) appends a per-group NACK zone here: a count,
+             * then that many 16-byte stream IDs. Each names a global-PEL entry
+             * that has no consumer owner. Valkey cannot represent an unowned
+             * pending entry, so drop each one from the group PEL (as XGROUP
+             * DELCONSUMER does) before the owner-assigned check below. The
+             * count is not used to size any allocation. */
+            if (redis_stream_v5) {
+                uint64_t nacked_count = rdbLoadLen(rdb, NULL);
+                if (nacked_count == RDB_LENERR) {
+                    rdbReportReadError("Redis stream NACK zone count loading failed.");
+                    decrRefCount(o);
+                    return NULL;
+                }
+                while (nacked_count--) {
+                    unsigned char rawid[sizeof(streamID)];
+                    if (rioRead(rdb, rawid, sizeof(rawid)) == 0) {
+                        rdbReportReadError("Redis stream NACK zone entry ID loading failed.");
+                        decrRefCount(o);
+                        return NULL;
+                    }
+                    void *result;
+                    if (!raxFind(cgroup->pel, rawid, sizeof(rawid), &result)) {
+                        rdbReportCorruptRDB("Redis stream NACK zone entry not found "
+                                            "in group global PEL");
+                        decrRefCount(o);
+                        return NULL;
+                    }
+                    streamNACK *nack = result;
+                    if (nack->consumer != NULL) {
+                        rdbReportCorruptRDB("Redis stream NACK zone entry already "
+                                            "has a consumer");
+                        decrRefCount(o);
+                        return NULL;
+                    }
+                    raxRemove(cgroup->pel, rawid, sizeof(rawid), NULL);
+                    streamFreeNACK(nack);
+                    nack_discarded_entries++;
+                }
+            }
+
             /* Verify that each PEL eventually got a consumer assigned to it. */
             raxIterator ri_cg_pel;
             raxStart(&ri_cg_pel, cgroup->pel);
@@ -3421,7 +3488,7 @@ robj *rdbLoadObject(int rdbtype,
             }
             raxStop(&ri_cg_pel);
         }
-        if (redis_stream_v4) {
+        if (redis_foreign_stream) {
             bool discarded, allocation_error;
             if (rdbLoadRedisStreamIdmp(rdb, &discarded, &allocation_error) != C_OK) {
                 if (allocation_error || rioGetReadError(rdb) || rioGetAsyncCloseError(rdb)) {
@@ -3441,6 +3508,16 @@ robj *rdbLoadObject(int rdbtype,
                     }
                     if (!rdbCheckMode) rdb_stream_idmp_discarded_count++;
                 }
+            }
+        }
+        if (redis_stream_v5 && nack_discarded_entries) {
+            if (nack_discarded) {
+                *nack_discarded = nack_discarded_entries;
+            } else {
+                if (rdbCheckMode || rdb_stream_nack_discarded_count < 10) {
+                    rdbLogDiscardedRedisStreamNackZone(key, nack_discarded_entries);
+                }
+                if (!rdbCheckMode) rdb_stream_nack_discarded_count++;
             }
         }
     } else if (rdbtype == RDB_TYPE_MODULE_PRE_GA) {
@@ -3767,6 +3844,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
     rio *prev_rio = server.loading_rio;
     server.loading_rio = rdb;
     rdb_stream_idmp_discarded_count = 0;
+    rdb_stream_nack_discarded_count = 0;
     retval = rdbLoadRioInternal(rdb, rdbflags, rsi, rdb_loading_ctx);
     server.loading_rio = prev_rio;
     if (retval == RDB_OK && streamReaderFinish(&stream_reader) == C_ERR) {
@@ -4242,7 +4320,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         /* Read key */
         if ((key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) goto eoferr;
         /* Read value */
-        val = rdbLoadObject(type, is_redis_magic ? rdbver : 0, rdb, key, db->id, &error, rdbflags, now, NULL);
+        val = rdbLoadObject(type, is_redis_magic ? rdbver : 0, rdb, key, db->id, &error, rdbflags, now, NULL, NULL);
 
         /* Check if the key already expired. This function is used when loading
          * an RDB file from disk, either at startup, or when an RDB was
@@ -4381,6 +4459,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         serverLog(LL_NOTICE,
                   "Done loading RDB, discarded %llu Redis stream IDMP states.",
                   rdb_stream_idmp_discarded_count);
+    }
+    if (rdb_stream_nack_discarded_count) {
+        serverLog(LL_NOTICE,
+                  "Done loading RDB, discarded unowned pending entries from %llu Redis streams.",
+                  rdb_stream_nack_discarded_count);
     }
     ret = RDB_OK;
     goto cleanup;

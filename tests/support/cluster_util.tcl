@@ -270,11 +270,14 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
         }
     }
 
-    # Raft: wait for auto-promotion to min(n, 5) voters. Skip a singleton:
-    # cluster_size stays 0 until NODE_JOIN/ADD_VOTER apply, and there is no MEET.
+    # All nodes start with the same policy. The bootstrap leader keeps its vote
+    # even with cluster-voter no. A singleton has no membership entry to wait for.
     if {$node_count > 1 && [lindex [R 0 CONFIG GET cluster-protocol] 1] eq "raft"} {
-        set voters $node_count
-        if {$voters > 5} {set voters 5}
+        switch [lindex [R 0 CONFIG GET cluster-voter] 1] {
+            auto {set voters [expr {min($node_count, 5)}]}
+            yes  {set voters $node_count}
+            no   {set voters 1}
+        }
         wait_for_raft_cluster_size $voters
     }
 

@@ -500,3 +500,55 @@ start_server {tags {"modules"}} {
         assert_equal $result "OK"
     }
 }
+
+# The debugger I/O API called outside a debugging session must not use a
+# missing or stale session connection.
+start_server {tags {"modules external:skip tls:skip"}} {
+    r module load $testmodule
+
+    test {Debugger FlushLogs on a server that never ran SCRIPT DEBUG} {
+        assert_equal OK [r hello.debugflush]
+    }
+
+    test {Debugger FlushLogs after a forked session does not write to another client} {
+        set rd [valkey_deferring_client]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+        # The parent frees this client right after the fork.
+        $rd eval {return 1} 0
+        assert_match {*Stopped at 1*} [$rd read]
+        wait_for_condition 50 100 {
+            [s connected_clients] == 1
+        } else {
+            fail "the parent did not free the debugging client"
+        }
+        # End the session, so the child exits and no longer holds the socket.
+        $rd close
+        wait_for_log_messages 0 {"*debugging session child exiting*"} 0 100 100
+        # A new client may get the freed connection's file descriptor.
+        set r2 [valkey_client]
+        assert_equal OK [r hello.debugflush]
+        $r2 close
+    }
+
+    test {Debugger FlushLogs after a sync session does not write to another client} {
+        set rd [valkey_client]
+        $rd script debug sync
+        assert_match {*Stopped at 1*} [$rd eval {return 1} 0]
+        assert_match {*endsession*} [$rd c]
+        $rd close
+        wait_for_condition 50 100 {
+            [s connected_clients] == 1
+        } else {
+            fail "the debugging client was not freed"
+        }
+        # A new client may get the freed connection.
+        set r2 [valkey_client]
+        assert_equal OK [r hello.debugflush]
+        $r2 close
+    }
+
+    test {Debugger ProcessCommands outside a session reports a disconnected client} {
+        assert_equal 1 [r hello.debugread]
+    }
+}

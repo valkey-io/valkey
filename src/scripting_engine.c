@@ -1084,6 +1084,12 @@ void scriptingEngineDebuggerProcessCommands(int *client_disconnected, robj **err
                 break;
             }
 
+            /* No session client to read from: report it as disconnected. */
+            if (ds.conn == NULL) {
+                *client_disconnected = 1;
+                break;
+            }
+
             char buf[1024];
             int nread = connRead(ds.conn, buf, sizeof(buf));
             if (nread <= 0) {

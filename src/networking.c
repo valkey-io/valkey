@@ -1365,7 +1365,8 @@ void addReplyDouble(client *c, double d) {
         dbuf[dlen + 3] = '\0';
         addReplyProto(c, dbuf, dlen + 3);
     } else {
-        char dbuf[MAX_LONG_DOUBLE_CHARS + 32];
+        /* Only the bytes formatted below are sent, so don't clear the whole buffer. */
+        char dbuf[MAX_LONG_DOUBLE_CHARS + 32] VALKEY_NO_AUTO_INIT;
         /* In order to prepend the string length before the formatted number,
          * but still avoid an extra memcpy of the whole number, we reserve space
          * for maximum header `$0000\r\n`, print double, add the resp header in
@@ -2946,7 +2947,8 @@ static void writeToReplica(client *c) {
     /* Multiple blocks case */
     ssize_t total_bytes = 0;
     int iovcnt = 0;
-    struct iovec iov_arr[IOV_MAX];
+    /* Only the first iovcnt entries are read, and they are filled first. */
+    struct iovec iov_arr[IOV_MAX] VALKEY_NO_AUTO_INIT;
     struct iovec *iov = iov_arr;
     int iovmax = min(IOV_MAX, c->conn->iovcnt);
 
@@ -3189,7 +3191,8 @@ static void proceedToUnwritten(replyIOV *reply, int nwritten) {
  * Can be called from the main thread or an I/O thread */
 static int writevToClient(client *c) {
     int iovmax = min(IOV_MAX, c->conn->iovcnt);
-    struct iovec iov_arr[iovmax];
+    /* The arrays here are filled by the reply builder before they are read. */
+    struct iovec iov_arr[iovmax] VALKEY_NO_AUTO_INIT;
     /* Each referenced bulk string needs a $<length>\r\n prefix slot.
      * A non-empty string costs NUM_OF_IOV_PER_BULK_STR (3) iov entries;
      * an empty string costs only 2 because addPlainBufferToReplyIOV skips
@@ -3197,7 +3200,7 @@ static int writevToClient(client *c) {
      * iovmax/2. The +1 is needed because when iovmax is even the last CRLF
      * fills iov_arr before limit_reached is set, so the loop writes one more
      * prefix entry before discovering the array is full. */
-    char prefixes[iovmax / 2 + 1][BULK_STR_LEN_PREFIX_MAX_SIZE];
+    char prefixes[iovmax / 2 + 1][BULK_STR_LEN_PREFIX_MAX_SIZE] VALKEY_NO_AUTO_INIT;
     char crlf[2] = {'\r', '\n'};
     size_t bufcnt = 0;
 
@@ -3214,7 +3217,7 @@ static int writevToClient(client *c) {
     int reply_blocks = (lastblock ? listLength(c->reply) : 0);
     /* +1 is for c->buf */
     size_t replyLen = min(reply_blocks + 1, iovmax);
-    bufWriteMetadata buf_metadata[replyLen];
+    bufWriteMetadata buf_metadata[replyLen] VALKEY_NO_AUTO_INIT;
 
     replyIOV reply;
     initReplyIOV(c, iovmax, iov_arr, prefixes, crlf, &reply);
@@ -4647,7 +4650,8 @@ static int addKeysToIncrFindBatch(client *c,
                                   hashtableIncrementalFindState *incr_states,
                                   int num,
                                   int max) {
-    getKeysResult result;
+    /* keysbuf is only read up to numkeys, which getKeysFromCommand() sets. */
+    getKeysResult result VALKEY_NO_AUTO_INIT;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
     if (numkeys) {
@@ -4680,7 +4684,8 @@ static void prefetchCommandQueueKeys(client *c) {
     /* Prefetching states */
     const int max_keys = server.prefetch_batch_max_size;
     int num_keys = 0;
-    hashtableIncrementalFindState key_incr_states[max_keys];
+    /* Entries [0, num_keys) are initialized before they are stepped. */
+    hashtableIncrementalFindState key_incr_states[max_keys] VALKEY_NO_AUTO_INIT;
     if (max_keys <= 1) return; /* No point to prefetch a single key */
 
     /* If the command is valid, add keys to incremental find batch. */

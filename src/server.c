@@ -4695,9 +4695,11 @@ int processCommand(client *c) {
     debugServerAssert(c->flag.processing_command);
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
 
-    if (!scriptIsTimedOut()) {
+    if (!isInsideYieldingLongCommand()) {
         /* Both EXEC and scripts call call() directly so there should be
-         * no way in_exec or scriptIsRunning() is 1. */
+         * no way in_exec or scriptIsRunning() is 1, unless a timed-out script
+         * or a module command yielding with VALKEYMODULE_YIELD_FLAG_CLIENTS
+         * (from a script or MULTI/EXEC) serves clients from the event loop. */
         serverAssert(!server.in_exec);
         serverAssert(!scriptIsRunning());
     }

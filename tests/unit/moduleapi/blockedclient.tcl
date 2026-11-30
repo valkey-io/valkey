@@ -178,6 +178,62 @@ foreach call_type {nested normal} {
     }
 }
 
+    test {Busy module command called from a script} {
+        set busy_time_limit 50
+        set old_time_limit [lindex [r config get busy-reply-threshold] 1]
+        r config set busy-reply-threshold $busy_time_limit
+        set rd [valkey_deferring_client]
+
+        # The script is not timed out, but the module command it calls yields
+        # and lets the server serve other clients until it is released.
+        $rd eval {return redis.call('slow_fg_command', 0)} 0
+        $rd flush
+        after 100
+        assert_error {*BUSY Slow module operation*} {r ping}
+
+        # abort the blocking operation
+        r stop_slow_fg_command
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 0
+        } else {
+            fail "Failed waiting for busy command to end"
+        }
+        assert_equal [$rd read] "1"
+
+        $rd close
+        r config set busy-reply-threshold $old_time_limit
+    }
+
+    test {Busy module command called from MULTI/EXEC} {
+        set busy_time_limit 50
+        set old_time_limit [lindex [r config get busy-reply-threshold] 1]
+        r config set busy-reply-threshold $busy_time_limit
+        set rd [valkey_deferring_client]
+
+        # The module command yields inside EXEC and lets the server serve
+        # other clients until it is released.
+        $rd multi
+        assert_equal [$rd read] OK
+        $rd slow_fg_command 0
+        assert_equal [$rd read] QUEUED
+        $rd exec
+        $rd flush
+        after 100
+        assert_error {*BUSY Slow module operation*} {r ping}
+
+        # abort the blocking operation
+        r stop_slow_fg_command
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 0
+        } else {
+            fail "Failed waiting for busy command to end"
+        }
+        assert_equal [$rd read] "1"
+
+        $rd close
+        r config set busy-reply-threshold $old_time_limit
+    }
+
     test {RM_Call from blocked client} {
         set busy_time_limit 5
         set old_time_limit [lindex [r config get busy-reply-threshold] 1]

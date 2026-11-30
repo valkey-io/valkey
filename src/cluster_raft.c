@@ -5312,6 +5312,7 @@ static void clusterRaftResetCluster(int hard) {
     listEmpty(rs->pending_reads);
     rs->max_unchanged_index = 0;
     rs->current_term = 1;
+    rs->transfer_deadline = 0;
     rs->ae_ack_index = 0;
     rs->ae_ack_term = 0;
     memset(rs->leader, 0, CLUSTER_NAMELEN);

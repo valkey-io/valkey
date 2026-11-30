@@ -296,6 +296,16 @@ void restoreCommand(client *c) {
         addReplyError(c, "Bad data format");
         return;
     }
+    /* A foreign-version RESTORE re-serializes the object to a native DUMP for
+     * propagation (below), which calls the module type's rdb_save. Some module
+     * types register without one; reject such an object now, before it enters
+     * the keyspace, instead of crashing on a NULL rdb_save after dbAdd(). */
+    if (rdbIsForeignVersion(rdbver) && objectGetType(obj) == OBJ_MODULE &&
+        ((moduleValue *)objectGetVal(obj))->type->rdb_save == NULL) {
+        decrRefCount(obj);
+        addReplyError(c, "Bad data format");
+        return;
+    }
     if (discarded_idmp) rdbLogDiscardedRedisStreamIdmp(objectGetVal(key));
     if (discarded_nack) rdbLogDiscardedRedisStreamNackZone(objectGetVal(key), discarded_nack);
 

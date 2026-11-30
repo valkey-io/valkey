@@ -16,6 +16,28 @@ tags "modules" {
         }
     }
 
+    test {RESTORE of a module value under a foreign RDB version re-serializes to native} {
+        start_server [list overrides [list loadmodule "$testmodule" rdb-version-check relaxed]] {
+            r testrdb.set.key mkey hello
+            set dump [r dump mkey]
+            # Re-stamp the DUMP footer with a foreign (Redis) RDB version. The
+            # module type provides an rdb_save, so the foreign-version RESTORE
+            # path re-serializes it to native form rather than rejecting it;
+            # a module type without rdb_save would be rejected here instead of
+            # crashing on a NULL callback.
+            r debug set-skip-checksum-validation 1
+            set body [string range $dump 0 end-10]
+            set footer "[binary format cc 13 0][string repeat \x00 8]"
+            assert_equal OK [r restore mkey2 0 "$body$footer"]
+            assert_equal hello [r testrdb.get.key mkey2]
+            # Stored natively: a re-dump carries the native RDB version, not 13.
+            set redump [r dump mkey2]
+            binary scan [string range $redump end-9 end-8] c ver
+            assert_equal 81 $ver
+            r debug set-skip-checksum-validation 0
+        }
+    } {} {needs:debug}
+
     test {RDB save writes each database once when a module creates a database during the save} {
         start_server [list overrides [list loadmodule "$testmodule"]] {
             r select 9

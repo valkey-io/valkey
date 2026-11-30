@@ -4698,8 +4698,9 @@ int processCommand(client *c) {
     if (!isInsideYieldingLongCommand()) {
         /* Both EXEC and scripts call call() directly so there should be
          * no way in_exec or scriptIsRunning() is 1, unless a timed-out script
-         * or a module command yielding with VALKEYMODULE_YIELD_FLAG_CLIENTS
-         * (from a script or MULTI/EXEC) serves clients from the event loop. */
+         * or a module command yielding from a script or MULTI/EXEC runs the
+         * event loop. With VALKEYMODULE_YIELD_FLAG_CLIENTS the commands read
+         * there are served, otherwise they are postponed just below. */
         serverAssert(!server.in_exec);
         serverAssert(!scriptIsRunning());
     }

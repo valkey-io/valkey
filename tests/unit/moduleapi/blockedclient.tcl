@@ -253,6 +253,45 @@ foreach call_type {nested normal} {
         assert_equal [$rd read] "1"
     }
 
+    test {Module command yielding without FLAG_CLIENTS called from a script or MULTI/EXEC} {
+        test_config_set r busy-reply-threshold 50
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+
+        # slow_fg_command with a timeout yields without
+        # VALKEYMODULE_YIELD_FLAG_CLIENTS: the event loop runs, but other
+        # clients' commands are postponed until the command ends.
+        foreach mode {script exec} {
+            # Log a marker right before the module command, and wait for it,
+            # so the PING below is sent while the command runs.
+            set loglines [count_log_lines 0]
+            if {$mode eq "script"} {
+                $rd eval {
+                    redis.log(redis.LOG_WARNING, 'starting slow_fg_command')
+                    return redis.call('slow_fg_command', 200000)
+                } 0
+            } else {
+                $rd multi
+                $rd debug log "starting slow_fg_command"
+                $rd slow_fg_command 200000
+                $rd exec
+            }
+            $rd flush
+            wait_for_log_messages 0 {"*starting slow_fg_command*"} $loglines 100 10
+
+            # Postponed until the module command ends, not rejected with BUSY.
+            assert_equal PONG [r ping]
+            if {$mode eq "script"} {
+                assert_equal 1 [$rd read]
+            } else {
+                assert_equal OK [$rd read]
+                assert_equal QUEUED [$rd read]
+                assert_equal QUEUED [$rd read]
+                assert_equal {OK 1} [$rd read]
+            }
+        }
+    }
+
     test {RM_Call from blocked client} {
         set busy_time_limit 5
         set old_time_limit [lindex [r config get busy-reply-threshold] 1]

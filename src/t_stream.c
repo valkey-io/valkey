@@ -3882,8 +3882,10 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
                         acked++;
                         cleared[j] = 1;
                     }
-                } else {
+                } else if (exists[j]) {
                     /* ACKED: check PEL before consulting cg->last_id. */
+                    /* A missing entry has nothing left to keep, so dangling
+                     * PEL references to it do not block it. */
                     unsigned char buf[sizeof(streamID)];
                     streamEncodeID(buf, id);
                     void *result;

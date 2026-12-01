@@ -255,19 +255,21 @@ start_server {tags {"protocol network"}} {
     # check the connection still works
     assert_equal [r ping] {PONG}
 
-    # Send a command followed by PING on a deferring client. If a bulk reply is
-    # short, the client reads into the PING reply and fails its CRLF check
-    # instead of blocking.
-    proc bulk_framing_check {rd expected args} {
+    # Send a command followed by PING on a deferring client and return the
+    # command's reply. If a bulk reply is short, the client reads into the PING
+    # reply and fails its CRLF check instead of blocking.
+    proc command_and_ping {rd args} {
         $rd {*}$args
         $rd ping
-        assert_equal $expected [$rd read]
+        set reply [$rd read]
         assert_equal PONG [$rd read]
+        return $reply
     }
 
     foreach proto {2 3} {
         test "Bulk string replies have exact framing at size boundaries - RESP$proto" {
             set rd [valkey_deferring_client]
+            test_defer [list $rd close]
             $rd hello $proto
             $rd read
 
@@ -275,12 +277,12 @@ start_server {tags {"protocol network"}} {
             # header digit count change and the fused-append limit (512).
             foreach len {1 9 10 31 32 33 99 100 511 512 513 1000} {
                 set v [string range [string repeat 0123456789abcdef [expr {$len / 16 + 1}]] 0 [expr {$len - 1}]]
-                r set rawbulk $v
-                r del rawhash
-                r hset rawhash f $v
-                bulk_framing_check $rd $v GET rawbulk
-                bulk_framing_check $rd $v GETRANGE rawbulk 0 -1
-                bulk_framing_check $rd [list f $v] HGETALL rawhash
+                r set mykey $v
+                r del myhash
+                r hset myhash f $v
+                assert_equal $v [command_and_ping $rd GET mykey]
+                assert_equal $v [command_and_ping $rd GETRANGE mykey 0 -1]
+                assert_equal [list f $v] [command_and_ping $rd HGETALL myhash]
             }
 
             # INT encoded string values. INT encoding holds a long, so the
@@ -288,13 +290,13 @@ start_server {tags {"protocol network"}} {
             set long_max [expr {(1 << ([s arch_bits] - 1)) - 1}]
             set long_min [expr {-$long_max - 1}]
             foreach v [list 0 9 10 -1 123456789 $long_min $long_max] {
-                r set rawbulk $v
-                assert_encoding int rawbulk
-                bulk_framing_check $rd $v GET rawbulk
+                r set mykey $v
+                assert_encoding int mykey
+                assert_equal $v [command_and_ping $rd GET mykey]
             }
 
-            r del rawbulk rawhash
-            $rd close
+            r del mykey
+            r del myhash
         }
     }
 

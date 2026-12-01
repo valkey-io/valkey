@@ -18,9 +18,19 @@ Jemalloc
 
 Jemalloc is used mostly unmodified from upstream. Active defragmentation relies
 on jemalloc's native API rather than custom source patches (those were removed).
-The only source-level modification is in `include/jemalloc/jemalloc.sh`, which
-defines the `VALKEY_VENDORED_JEMALLOC` macro so Valkey can detect the vendored
-copy at build time. A `CMakeLists.txt` is added for the Valkey build system.
+The source-level modifications are:
+
+1. `include/jemalloc/jemalloc.sh` defines the `VALKEY_VENDORED_JEMALLOC` macro so
+   Valkey can detect the vendored copy at build time.
+2. `emap.h` and `jemalloc_internal_macros.h` mark `rtree_ctx_fallback` in
+   `EMAP_DECLARE_RTREE_CTX` with `JEMALLOC_NO_AUTO_INIT`
+   (`__attribute__((uninitialized))`, empty when the compiler lacks it), so
+   builds with `-ftrivial-auto-var-init` don't clear its 384 bytes on every
+   free and size lookup. This is proposed upstream in
+   https://github.com/jemalloc/jemalloc/pull/3113. Drop this change when the
+   jemalloc version Valkey imports contains it.
+
+A `CMakeLists.txt` is added for the Valkey build system.
 
 We change Jemalloc settings via the `configure` script using the
 `--with-lg-quantum` option, setting it to the value of 3 instead of 4. This

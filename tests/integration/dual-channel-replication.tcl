@@ -1821,3 +1821,37 @@ foreach compression {no lz4} {
         }
     }
 }
+
+# The fake primary only speaks plain TCP.
+if {!$::tls} {
+    start_server {tags {"dual-channel-replication external:skip"}} {
+        test "Dual channel replica aborts the sync when the main link write fails after \$ENDOFF" {
+            set port [find_available_port $::baseport $::portcount]
+            set pid [exec [info nameofexecutable] tests/helpers/fake_dual_channel_primary_reset.tcl $port &]
+            wait_for_condition 50 50 {
+                [ping_server 127.0.0.1 $port]
+            } else {
+                fail "Failed to start fake primary"
+            }
+
+            set replica [srv 0 client]
+            set replica_pid [srv 0 pid]
+            set loglines [count_log_lines 0]
+            $replica config set dual-channel-replication-enabled yes
+            $replica replicaof 127.0.0.1 $port
+
+            set rc [catch {
+                # The write of REPLCONF set-rdb-client-id on the reset main link
+                # fails, which aborts the whole dual channel sync.
+                wait_for_log_messages 0 {"*Aborting dual channel sync. Main channel psync result*"} $loglines 100 100
+                # The replica must stay up instead of crashing.
+                assert_equal PONG [$replica ping]
+                assert_equal $replica_pid [srv 0 pid]
+                assert_equal 0 [count_log_message 0 "crashed by signal"]
+                assert_equal 0 [count_log_message 0 "ASSERTION FAILED"]
+            } err]
+            catch {exec kill -9 $pid}
+            if {$rc} {error $err}
+        }
+    }
+}

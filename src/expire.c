@@ -344,17 +344,41 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
 
             int origin_ttl_samples = data.ttl_samples;
 
-            while (data.sampled < num && checked_buckets < max_buckets) {
-                unsigned long cursor = db->expiry[jobType].cursor;
-                cursor = kvstoreScan(kvs, cursor, -1, -1, scan_cb,
-                                     expireShouldSkipTableForSamplingCb, &data);
-                if (!data.has_more_expired_entries) db->expiry[jobType].cursor = cursor;
-                if (db->expiry[jobType].cursor == 0 && !data.has_more_expired_entries) {
-                    db_done = 1;
-                    break;
+            /* KEYS: stop after `num` buckets (each from a random slot) instead of `num` keys,
+             * so the stale ratio is judged over many slots, not 3-5 same-age buckets. */
+            bool cluster_mode = (jobType == KEYS) && (kvstoreNumHashtables(kvs) > 1);
+            while ((cluster_mode ? (unsigned long)checked_buckets < num : data.sampled < num) &&
+                   checked_buckets < max_buckets) {
+                if (cluster_mode) {
+                    /* Pick a random non-empty slot, weighted by key count, so that
+                     * sampling is spread across slots instead of walking them in order. */
+                    int slot = kvstoreGetFairRandomHashtableIndex(kvs);
+                    if (slot == KVSTORE_INDEX_NOT_FOUND) {
+                        db_done = 1;
+                        break;
+                    }
+                    unsigned long long cursor = db->expiry[KEYS].slot_cursors[slot];
+                    cursor = kvstoreScan(kvs, cursor, slot, slot, scan_cb,
+                                         expireShouldSkipTableForSamplingCb, &data);
+                    /* The scan may have emptied and freed this slot's table. Start it
+                     * from 0 next time. A returned cursor of 0 means a full pass is done. */
+                    if (kvstoreHashtableSize(kvs, slot) == 0) cursor = 0;
+                    db->expiry[KEYS].slot_cursors[slot] = cursor;
+                } else {
+                    unsigned long cursor = db->expiry[jobType].cursor;
+                    cursor = kvstoreScan(kvs, cursor, -1, -1, scan_cb,
+                                         expireShouldSkipTableForSamplingCb, &data);
+                    if (!data.has_more_expired_entries) db->expiry[jobType].cursor = cursor;
+                    if (db->expiry[jobType].cursor == 0 && !data.has_more_expired_entries) {
+                        db_done = 1;
+                        break;
+                    }
                 }
                 checked_buckets++;
             }
+            /* All picked slots were skipped (sparse tables): stop instead of
+             * repeating until the time limit. */
+            if (cluster_mode && data.sampled == 0) db_done = 1;
             total_expired += data.expired;
             total_sampled += data.sampled;
 

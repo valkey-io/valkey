@@ -630,7 +630,10 @@ robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o) {
  *
  * Should be called whenever the database is emptied or reinitialized. */
 void resetDbExpiryState(serverDb *db) {
+    unsigned long long *temp_slot_cursors = db->expiry[KEYS].slot_cursors;
+    memset(db->expiry[KEYS].slot_cursors, 0, kvstoreNumHashtables(db->expires) * sizeof(unsigned long long));
     memset(db->expiry, 0, sizeof(db->expiry));
+    db->expiry[KEYS].slot_cursors = temp_slot_cursors;
 }
 
 /* Remove all keys from the database(s) structure. The dbarray argument
@@ -757,6 +760,7 @@ void discardTempDb(serverDb **tempDb) {
             dictRelease(tempDb[i]->blocking_keys_unblock_on_nokey);
             dictRelease(tempDb[i]->ready_keys);
             dictRelease(tempDb[i]->watched_keys);
+            zfree(tempDb[i]->expiry[KEYS].slot_cursors);
             zfree(tempDb[i]);
             tempDb[i] = NULL;
         }

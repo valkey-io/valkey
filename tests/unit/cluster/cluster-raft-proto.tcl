@@ -2162,6 +2162,51 @@ test "Raft proto: another node at a member's address doesn't count as the member
     }
 }
 
+test "Raft proto: a HI on a link to a member's old address doesn't fail the member" {
+    # The leader connects to F's address, then learns F's new address before
+    # the HI. Another node that now has F's old address answers the HI. The
+    # link is dropped, but F isn't failed, since it's at its new address.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set f_id [string repeat "f" 40]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
+        R 0 cluster addslots 0
+        raft_ack_until_idle $fd
+        set f_addr [dict get [cluster_get_node_by_id 0 $f_id] addr]
+        set f_cport [lindex [split [lindex [split $f_addr "@"] 1] ","] 0]
+
+        # The leader reconnects to F's old address and sends HELLO.
+        set listen [raft_listen port $f_cport]
+        close $fd
+        set fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd]
+
+        # F says HELLO from its new address before the HI.
+        set new_listen [raft_listen new_cport]
+        set new_addr "127.0.0.1:[expr {$new_cport - 10000}]@$new_cport,,tls-port=0"
+        set in_fd [raft_connect 127.0.0.1 [expr {[srv 0 port] + 10000}]]
+        raft_send $in_fd "HELLO $f_id $new_addr"
+        assert_match "HI *" [raft_recv $in_fd]
+        assert_match "*@$new_cport*" [dict get [cluster_get_node_by_id 0 $f_id] addr]
+
+        # Another node answers the HI on the link to the old address.
+        set y_id [string repeat "e" 40]
+        set y_addr "127.0.0.1:[expr {$f_cport - 10000}]@$f_cport,,tls-port=0"
+        raft_send $fd "HI $y_id $y_addr"
+        wait_for_condition 50 100 {
+            [count_log_message 0 "answered on the link to $f_id"] == 1
+        } else {
+            fail "the leader didn't drop the link"
+        }
+        assert_equal 0 [count_log_message 0 "answers at the address of $f_id, proposing NODE_FAIL"]
+        assert_equal 0 [count_log_message 0 "Applied NODE_FAIL"]
+
+        # The leader connects to F's new address.
+        set fd2 [raft_accept $new_listen]
+        assert_match "HELLO *" [raft_recv $fd2]
+        foreach f [list $fd $fd2 $in_fd] { close $f }
+    }
+}
+
 test "Raft proto: a HELLO from myself is dropped" {
     # A node that took over another node's address connects to that node,
     # i.e. to itself, and gets its own HELLO.

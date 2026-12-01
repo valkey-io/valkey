@@ -815,14 +815,18 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
     } else if (link->node && memcmp(link->node->name, sender_name, CLUSTER_NAMELEN) != 0) {
         /* Another node answers at this node's address, e.g. a replacement
          * that reuses its IP without its nodes.conf. Its messages must not
-         * count as the old node's, such as its ACKs and votes. We reconnect
-         * and get here again, like for any unreachable node, so log it at
-         * verbose level. The leader fails the old node right away. */
+         * count as the old node's, such as its ACKs and votes. The leader
+         * fails the old node, unless the link is to an old address, since
+         * address updates don't drop the link. */
         clusterNode *node = link->node;
         serverLog(LL_VERBOSE, "Node %.40s answered on the link to %.40s, dropping the link.", sender_name,
                   node->name);
-        if (RAFT_STATE()->role == RAFT_ROLE_LEADER && !(node->flags & CLUSTER_NODE_JOINING) && !nodeFailed(node) &&
-            !RAFT_NODE(node)->pending_fail_change) {
+        char peer_ip[NET_IP_STR_LEN];
+        int peer_port;
+        int at_node_addr = connAddrPeerName(link->conn, peer_ip, sizeof(peer_ip), &peer_port) != -1 &&
+                           peer_port == node->cport && strcmp(peer_ip, node->ip) == 0;
+        if (RAFT_STATE()->role == RAFT_ROLE_LEADER && at_node_addr && !(node->flags & CLUSTER_NODE_JOINING) &&
+            !nodeFailed(node) && !RAFT_NODE(node)->pending_fail_change) {
             serverLog(LL_NOTICE, "Node %.40s answers at the address of %.40s, proposing NODE_FAIL.", sender_name,
                       node->name);
             clusterRaftProposeNodeFail(node);

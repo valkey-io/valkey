@@ -2355,7 +2355,7 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
 
     /* Update commit index, limited to what we verified in this message
      * new_index starts at prev_log_index + 1, plus however many we verified
-     * We ensure we don't move the commmit index backwards */
+     * We ensure we don't move the commit index backwards */
     uint64_t to_commit = new_index - 1;
     if (to_commit > leader_commit) to_commit = leader_commit;
     if (to_commit > rs->commit_index) rs->commit_index = to_commit;

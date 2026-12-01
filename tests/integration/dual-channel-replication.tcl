@@ -1828,19 +1828,21 @@ if {!$::tls} {
         test "Dual channel replica aborts the sync when the main link write fails after \$ENDOFF" {
             set port [find_available_port $::baseport $::portcount]
             set pid [exec [info nameofexecutable] tests/helpers/fake_dual_channel_primary_reset.tcl $port &]
-            wait_for_condition 50 50 {
-                [ping_server 127.0.0.1 $port]
-            } else {
-                fail "Failed to start fake primary"
-            }
-
             set replica [srv 0 client]
             set replica_pid [srv 0 pid]
-            set loglines [count_log_lines 0]
-            $replica config set dual-channel-replication-enabled yes
-            $replica replicaof 127.0.0.1 $port
 
+            # Kill the fake primary even if startup or configuration fails.
             set rc [catch {
+                wait_for_condition 50 50 {
+                    [ping_server 127.0.0.1 $port]
+                } else {
+                    fail "Failed to start fake primary"
+                }
+
+                set loglines [count_log_lines 0]
+                $replica config set dual-channel-replication-enabled yes
+                $replica replicaof 127.0.0.1 $port
+
                 # The write of REPLCONF set-rdb-client-id on the reset main link
                 # fails, which aborts the whole dual channel sync.
                 wait_for_log_messages 0 {"*Aborting dual channel sync. Main channel psync result*"} $loglines 100 100

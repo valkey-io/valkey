@@ -8982,7 +8982,8 @@ size_t VM_GetClusterSize(void) {
  * need to populate back certain info. If an `ip` and `master_id` (only populated
  * if the instance is a slave) are specified, they point to buffers holding
  * at least VALKEYMODULE_NODE_ID_LEN bytes. The strings written back as `ip`
- * and `master_id` are not null terminated.
+ * and `master_id` are not null terminated. The `id` needs to be at least
+ * VALKEYMODULE_NODE_ID_LEN bytes long and doesn't need to be null terminated.
  *
  * The list of flags reported is the following:
  *
@@ -8996,7 +8997,7 @@ size_t VM_GetClusterSize(void) {
 int VM_GetClusterNodeInfo(ValkeyModuleCtx *ctx, const char *id, char *ip, char *master_id, int *port, int *flags) {
     UNUSED(ctx);
 
-    clusterNode *node = clusterLookupNode(id, strlen(id));
+    clusterNode *node = clusterLookupNode(id, VALKEYMODULE_NODE_ID_LEN);
     if (node == NULL ||
         node->flags & (CLUSTER_NODE_NOADDR|CLUSTER_NODE_HANDSHAKE))
     {

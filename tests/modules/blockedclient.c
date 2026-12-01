@@ -954,8 +954,19 @@ int do_fake_bg_true(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
  * and ability to stop the busy work with a different command*/
 static volatile int abort_flag = 0;
 
+static long long get_blocked_clients(ValkeyModuleCtx *ctx) {
+    ValkeyModuleServerInfoData *info = ValkeyModule_GetServerInfo(ctx, "clients");
+    long long blocked = ValkeyModule_ServerInfoGetFieldSigned(info, "blocked_clients", NULL);
+    ValkeyModule_FreeServerInfo(ctx, info);
+    return blocked;
+}
+
+/* SLOW_FG_COMMAND <block_time_us> [UNTIL-POSTPONED]
+ * Yields until stopped by STOP_SLOW_FG_COMMAND, or for block_time_us when it is
+ * not 0. With UNTIL-POSTPONED, it also ends as soon as the yield postpones a
+ * client (blocked_clients goes up). Replies 2 when that ended it, 1 otherwise. */
 int slow_fg_command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    if (argc != 2) {
+    if (argc != 2 && argc != 3) {
         ValkeyModule_WrongArity(ctx);
         return VALKEYMODULE_OK;
     }
@@ -964,19 +975,33 @@ int slow_fg_command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
         ValkeyModule_ReplyWithError(ctx, "Invalid integer value");
         return VALKEYMODULE_OK;
     }
+    int until_postponed = 0;
+    if (argc == 3) {
+        if (strcasecmp(ValkeyModule_StringPtrLen(argv[2], NULL), "until-postponed")) {
+            ValkeyModule_ReplyWithError(ctx, "ERR syntax error");
+            return VALKEYMODULE_OK;
+        }
+        until_postponed = 1;
+    }
 
     uint64_t start_time = ValkeyModule_MonotonicMicroseconds();
+    long long blocked_at_start = until_postponed ? get_blocked_clients(ctx) : 0;
+    long long reply = 1;
     /* when not blocking indefinitely, we don't process client commands in this test. */
     int yield_flags = block_time? VALKEYMODULE_YIELD_FLAG_NONE: VALKEYMODULE_YIELD_FLAG_CLIENTS;
     while (!abort_flag) {
         ValkeyModule_Yield(ctx, yield_flags, "Slow module operation");
+        if (until_postponed && get_blocked_clients(ctx) > blocked_at_start) {
+            reply = 2;
+            break;
+        }
         usleep(1000);
         if (block_time && ValkeyModule_MonotonicMicroseconds() - start_time > (uint64_t)block_time)
             break;
     }
 
     abort_flag = 0;
-    ValkeyModule_ReplyWithLongLong(ctx, 1);
+    ValkeyModule_ReplyWithLongLong(ctx, reply);
     return VALKEYMODULE_OK;
 }
 
@@ -1165,7 +1190,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx, "slow_fg_command", slow_fg_command,"", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
-    if (ValkeyModule_CreateCommand(ctx, "stop_slow_fg_command", stop_slow_fg_command,"allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
+    if (ValkeyModule_CreateCommand(ctx, "stop_slow_fg_command", stop_slow_fg_command,"allow-busy allow-loading", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "reset_slow_fg_command", reset_slow_fg_command, "", 0, 0, 0) == VALKEYMODULE_ERR)

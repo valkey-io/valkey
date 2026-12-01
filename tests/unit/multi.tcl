@@ -1165,32 +1165,6 @@ start_server {overrides {appendonly {yes} appendfilename {appendonly.aof} append
     } {}
 }
 
-start_server {tags {"multi external:skip"}} {
-    test {Clients get LOADING while DEBUG RELOAD inside EXEC serves events} {
-        r debug populate 1000
-        test_config_set r loading-process-events-interval-bytes 1024
-        test_config_set r key-load-delay 1000
-        set rd [valkey_deferring_client]
-        test_defer [list $rd close]
-        $rd multi
-        assert_equal OK [$rd read]
-        $rd debug reload
-        assert_equal QUEUED [$rd read]
-        $rd exec
-        $rd flush
-
-        # The reload runs inside EXEC and serves other clients between keys.
-        # Their commands must be rejected, not run inside the transaction.
-        wait_for_condition 100 10 {
-            [catch {r ping} e] == 1 && [string match {*LOADING*} $e]
-        } else {
-            fail "PING was not rejected with LOADING during the reload: $e"
-        }
-        assert_equal {OK} [$rd read]
-        assert_equal 1000 [r dbsize]
-    } {} {needs:debug}
-}
-
 start_cluster 1 0 {tags {"external:skip cluster"}} {
     test "Regression test for multi-exec with RANDOMKEY accessing the wrong per-slot dictionary" {
         R 0 SETEX FOO 10000 BAR

@@ -178,9 +178,10 @@ foreach call_type {nested normal} {
     }
 }
 
-    # Failure cleanup for tests that leave slow_fg_command 0 yielding. Stop it,
-    # wait for it to end, then clear the stop in case it arrived while nothing
-    # ran, so the next slow_fg_command does not return at once.
+    # Cleanup after each test that runs slow_fg_command 0, so a failed test
+    # does not leave it yielding. Stop it, wait for it to end, then clear the
+    # stop in case it arrived while nothing ran, so the next slow_fg_command
+    # does not return at once.
     proc release_busy_slow_fg_command {} {
         r stop_slow_fg_command
         wait_for_condition 50 100 {
@@ -195,7 +196,7 @@ foreach call_type {nested normal} {
         test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
-        test_defer_fail release_busy_slow_fg_command
+        test_defer release_busy_slow_fg_command
 
         # The script is not timed out, but the module command it calls yields
         # and lets the server serve other clients until it is released.
@@ -221,7 +222,7 @@ foreach call_type {nested normal} {
         test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
-        test_defer_fail release_busy_slow_fg_command
+        test_defer release_busy_slow_fg_command
 
         # The module command yields inside EXEC and lets the server serve
         # other clients until it is released.
@@ -254,7 +255,7 @@ foreach call_type {nested normal} {
         test_config_set r busy-reply-threshold 50
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
-        test_defer_fail release_busy_slow_fg_command
+        test_defer release_busy_slow_fg_command
         test_defer [list r client setname ""]
 
         foreach mode {script exec} {
@@ -298,53 +299,48 @@ foreach call_type {nested normal} {
 
         # slow_fg_command with a timeout yields without
         # VALKEYMODULE_YIELD_FLAG_CLIENTS: the event loop runs, but other
-        # clients' commands are postponed until the command ends.
+        # clients' commands are postponed until the command ends. With
+        # until-postponed the command ends as soon as it postpones a client, and
+        # replies 2 (1 if it hit the timeout first), so the commands below
+        # are sent while it runs.
         foreach mode {script exec} {
-            # Log markers around the module command. Wait for the first, and
-            # retry the attempt if the second is already there, so the PING
-            # below is sent while the command runs.
-            set overlapped 0
-            for {set attempt 0} {$attempt < 5 && !$overlapped} {incr attempt} {
-                set loglines [count_log_lines 0]
-                set finished [count_log_message 0 "finished slow_fg_command"]
-                if {$mode eq "script"} {
-                    $rd eval {
-                        redis.log(redis.LOG_WARNING, 'starting slow_fg_command')
-                        local reply = redis.call('slow_fg_command', 200000)
-                        redis.log(redis.LOG_WARNING, 'finished slow_fg_command')
-                        return reply
-                    } 0
-                } else {
-                    $rd multi
-                    $rd debug log "starting slow_fg_command"
-                    $rd slow_fg_command 200000
-                    $rd debug log "finished slow_fg_command"
-                    $rd exec
-                }
-                $rd flush
-                wait_for_log_messages 0 {"*starting slow_fg_command*"} $loglines 100 10
-                set overlapped [expr {[count_log_message 0 "finished slow_fg_command"] == $finished}]
-
-                # Both are postponed until the module command ends: CLIENT ID
-                # (allow-busy) is not served during the yield, and PING is not
-                # rejected with BUSY.
-                $rd2 client id
-                $rd2 ping
-                $rd2 flush
-                $rd2 read
-                assert_equal [expr {$finished + 1}] [count_log_message 0 "finished slow_fg_command"]
-                assert_equal PONG [$rd2 read]
-                if {$mode eq "script"} {
-                    assert_equal 1 [$rd read]
-                } else {
-                    assert_equal OK [$rd read]
-                    assert_equal QUEUED [$rd read]
-                    assert_equal QUEUED [$rd read]
-                    assert_equal QUEUED [$rd read]
-                    assert_equal {OK 1 OK} [$rd read]
-                }
+            set loglines [count_log_lines 0]
+            set finished [count_log_message 0 "finished slow_fg_command"]
+            if {$mode eq "script"} {
+                $rd eval {
+                    redis.log(redis.LOG_WARNING, 'starting slow_fg_command')
+                    local reply = redis.call('slow_fg_command', 10000000, 'until-postponed')
+                    redis.log(redis.LOG_WARNING, 'finished slow_fg_command')
+                    return reply
+                } 0
+            } else {
+                $rd multi
+                $rd debug log "starting slow_fg_command"
+                $rd slow_fg_command 10000000 until-postponed
+                $rd debug log "finished slow_fg_command"
+                $rd exec
             }
-            assert {$overlapped}
+            $rd flush
+            wait_for_log_messages 0 {"*starting slow_fg_command*"} $loglines 100 10
+
+            # Both are postponed until the module command ends: CLIENT ID
+            # (allow-busy) is not served during the yield, and PING is not
+            # rejected with BUSY.
+            $rd2 client id
+            $rd2 ping
+            $rd2 flush
+            $rd2 read
+            assert_equal [expr {$finished + 1}] [count_log_message 0 "finished slow_fg_command"]
+            assert_equal PONG [$rd2 read]
+            if {$mode eq "script"} {
+                assert_equal 2 [$rd read]
+            } else {
+                assert_equal OK [$rd read]
+                assert_equal QUEUED [$rd read]
+                assert_equal QUEUED [$rd read]
+                assert_equal QUEUED [$rd read]
+                assert_equal {OK 2 OK} [$rd read]
+            }
         }
     }
 
@@ -505,7 +501,7 @@ tags {"modules external:skip"} {
     create_aof $aof_dirpath "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix" {
         append_to_aof [formatCommand multi]
         append_to_aof [formatCommand debug log "starting slow_fg_command"]
-        append_to_aof [formatCommand slow_fg_command 1000000]
+        append_to_aof [formatCommand slow_fg_command 0]
         append_to_aof [formatCommand set k v]
         append_to_aof [formatCommand exec]
     }
@@ -522,6 +518,8 @@ tags {"modules external:skip"} {
             # INFO is allowed while loading, but not from inside the replayed transaction.
             assert_error {*LOADING*} {$rr info}
             assert_error {*LOADING*} {$rr ping}
+            # Checked: end the yield so the load goes on.
+            assert_equal 1 [$rr stop_slow_fg_command]
 
             wait_done_loading $rr
             assert_equal v [$rr get k]
@@ -538,10 +536,10 @@ tags {"modules external:skip"} {
     # DISCARD are rejected.
     create_aof $aof_dirpath "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix" {
         append_to_aof [formatCommand debug log "first slow_fg_command"]
-        append_to_aof [formatCommand slow_fg_command 1000000]
+        append_to_aof [formatCommand slow_fg_command 0]
         append_to_aof [formatCommand multi]
         append_to_aof [formatCommand debug log "second slow_fg_command"]
-        append_to_aof [formatCommand slow_fg_command 1000000]
+        append_to_aof [formatCommand slow_fg_command 0]
         append_to_aof [formatCommand set k v]
         append_to_aof [formatCommand exec]
     }
@@ -556,12 +554,19 @@ tags {"modules external:skip"} {
             test_defer [list $rr1 close]
             set rr2 [valkey [srv host] [srv port] 0 $::tls]
             test_defer [list $rr2 close]
+            set rr3 [valkey [srv host] [srv port] 0 $::tls]
+            test_defer [list $rr3 close]
             assert_equal OK [$rr1 multi]
             assert_equal OK [$rr2 multi]
+            # Checked: end the yield so the load goes on. rr1 and rr2 are
+            # in MULTI, so the stop goes through rr3.
+            assert_equal 1 [$rr3 stop_slow_fg_command]
 
             wait_for_log_messages 0 {"*second slow_fg_command*"} 0 100 10
             assert_error {EXECABORT*LOADING*} {$rr1 exec}
             assert_equal OK [$rr2 discard]
+            # Checked: end the yield so the load goes on.
+            assert_equal 1 [$rr1 stop_slow_fg_command]
 
             # Neither client is still in MULTI.
             wait_done_loading $rr1
@@ -578,7 +583,7 @@ tags {"modules external:skip"} {
     create_aof $aof_dirpath "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix" {
         append_to_aof [formatCommand multi]
         append_to_aof [formatCommand debug log "starting slow_fg_command"]
-        append_to_aof [formatCommand slow_fg_command 1000000]
+        append_to_aof [formatCommand slow_fg_command 0]
         append_to_aof [formatCommand set k v]
         append_to_aof [formatCommand exec]
     }
@@ -597,6 +602,8 @@ tags {"modules external:skip"} {
             assert_equal OK $e
             # Still inside the replayed transaction: INFO is refused there.
             assert_error {*LOADING*} {$rr info}
+            # Checked: end the yield so the load goes on.
+            assert_equal 1 [$rr stop_slow_fg_command]
 
             wait_done_loading $rr
             assert_equal v [$rr get k]
@@ -611,7 +618,7 @@ tags {"modules external:skip"} {
     # Same as above, but the module command yields from inside a replayed EVAL,
     # so scriptIsRunning() is true while a client is served from the yield.
     create_aof $aof_dirpath "$aof_dirpath/appendonly.aof.1$::incr_aof_suffix$::aof_format_suffix" {
-        append_to_aof [formatCommand eval "redis.log(redis.LOG_WARNING, 'starting slow_fg_command'); redis.call('set', 'a', '1'); redis.call('slow_fg_command', 1000000); redis.call('set', 'b', '2')" 0]
+        append_to_aof [formatCommand eval "redis.log(redis.LOG_WARNING, 'starting slow_fg_command'); redis.call('set', 'a', '1'); redis.call('slow_fg_command', 0); redis.call('set', 'b', '2')" 0]
         append_to_aof [formatCommand set k v]
     }
     create_aof_manifest $aof_dirpath "$aof_dirpath/appendonly.aof$::manifest_suffix" {
@@ -625,6 +632,8 @@ tags {"modules external:skip"} {
             test_defer [list $rr close]
 
             assert_error {*LOADING*} {$rr ping}
+            # Checked: end the yield so the load goes on.
+            assert_equal 1 [$rr stop_slow_fg_command]
 
             wait_done_loading $rr
             assert_equal {1 2 v} [$rr mget a b k]

@@ -1066,6 +1066,15 @@ static void syncAofBeforeRelease(void) {
 void replyBlockingOnPromotion(void) {
     if (!isReplyBlockingEnabled()) return;
     syncAofBeforeRelease();
+    /* During the initial rewrite (an AOF restart after a full sync that could
+     * not adopt the RDB) the fsync above goes to a temp INCR file that no
+     * manifest references, so nothing of the dataset is durable until the
+     * rewrite completes. Mark every database dirty so its reads wait for it. */
+    if (server.aof_state == AOF_WAIT_REWRITE) {
+        for (int i = 0; i < server.dbnum; i++) {
+            if (server.db[i] != NULL) server.db[i]->dirty_repl_offset = server.primary_repl_offset;
+        }
+    }
 }
 
 /* Stop tracking durability on this primary. Turning the feature off releases

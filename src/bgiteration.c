@@ -191,6 +191,7 @@ static sds createSdsFromClientArgv(int argc, robj **argv) {
 
 /* bgIteration internal (compile time) configuration values */
 enum {
+    BGITER_EARLY_ITERATE_DICT_INITIAL_SIZE = 8192,   // Prevent initial rehashing
     BGITER_MAX_CLONE_ITEM_BYTES = 512,               // Max size item to clone
     BGITER_MAX_CLONE_POOL_BYTES = (1 * 1024 * 1024), // Total limit for all cloned items
     BGITER_QUEUE_INCREASE_INCR = 100,                // Step size when increasing queue target
@@ -372,11 +373,10 @@ struct bgIterator {
     /* Per-original-DB sets of dbEntry, compared by pointer.  Used to track items which have already
      * been iterated over by out-of-order expedited processing (or newly created ahead of the scan
      * cursor).  Indexed by original DB ID so SWAPDB requires no set movement and FLUSHDB drops only
-     * that DB's entries in O(size of that DB's set).  Allocated lazily per DB.  Used only by main
-     * thread. */
+     * that DB's entries in O(size of that DB's set).  Allocated lazily per DB and freed as each DB
+     * finishes scanning.  Used only by main thread. */
     hashtable **early_iterate_entries;
-    int early_iterate_dbnum;
-    size_t early_iterate_count;
+    int early_iterate_cleared_db;
 
     mutexQueue *items_for_iterator; // Created/Destroyed in main thread, used in both (threadsafe)
 
@@ -928,34 +928,26 @@ static void returnCurrentItemToMainThread(bgIterator *it) {
  *                        Background Iterator (private)
  * ============================================================================================= */
 
-static inline int earlyIterateOrigDb(bgIterator *it, int cur_dbid) {
-    int orig_db = it->keyset_iter->originalDb(it->keyset_iter, cur_dbid);
-    serverAssert(orig_db >= 0 && orig_db < it->early_iterate_dbnum);
-    return orig_db;
+static int earlyIterateOrigDb(bgIterator *it, int cur_dbid) {
+    return it->keyset_iter->originalDb(it->keyset_iter, cur_dbid);
 }
 
-static bool earlyIterateAdd(bgIterator *it, int cur_dbid, dbEntry *de) {
+static void earlyIterateAdd(bgIterator *it, int cur_dbid, dbEntry *de) {
     int orig_db = earlyIterateOrigDb(it, cur_dbid);
     hashtable *ht = it->early_iterate_entries[orig_db];
     if (ht == NULL) {
         ht = hashtableCreate(&dbEntryPtrHashtableType);
+        hashtableExpand(ht, BGITER_EARLY_ITERATE_DICT_INITIAL_SIZE);
         it->early_iterate_entries[orig_db] = ht;
     }
     bool wasAdded = hashtableAdd(ht, de);
-    if (wasAdded) it->early_iterate_count++;
-    return wasAdded;
+    serverAssert(wasAdded);
 }
 
 static bool earlyIterateDeleteOrigDb(bgIterator *it, int orig_db, dbEntry *de) {
-    serverAssert(orig_db >= 0 && orig_db < it->early_iterate_dbnum);
+    if (it->early_iterate_entries == NULL) return false;
     hashtable *ht = it->early_iterate_entries[orig_db];
-    if (ht == NULL) return false;
-    if (hashtableDelete(ht, de)) {
-        serverAssert(it->early_iterate_count > 0);
-        it->early_iterate_count--;
-        return true;
-    }
-    return false;
+    return (ht != NULL && hashtableDelete(ht, de));
 }
 
 static bool earlyIterateDelete(bgIterator *it, int cur_dbid, dbEntry *de) {
@@ -963,18 +955,15 @@ static bool earlyIterateDelete(bgIterator *it, int cur_dbid, dbEntry *de) {
 }
 
 static bool earlyIterateFind(bgIterator *it, int cur_dbid, dbEntry *de) {
-    int orig_db = earlyIterateOrigDb(it, cur_dbid);
-    hashtable *ht = it->early_iterate_entries[orig_db];
+    if (it->early_iterate_entries == NULL) return false;
+    hashtable *ht = it->early_iterate_entries[earlyIterateOrigDb(it, cur_dbid)];
     return (ht != NULL && hashtableFind(ht, de, NULL));
 }
 
 static void earlyIterateClearDb(bgIterator *it, int orig_db) {
-    serverAssert(orig_db >= 0 && orig_db < it->early_iterate_dbnum);
+    if (it->early_iterate_entries == NULL) return;
     hashtable *ht = it->early_iterate_entries[orig_db];
     if (ht != NULL) {
-        size_t count = hashtableSize(ht);
-        serverAssert(it->early_iterate_count >= count);
-        it->early_iterate_count -= count;
         hashtableRelease(ht);
         it->early_iterate_entries[orig_db] = NULL;
     }
@@ -982,10 +971,11 @@ static void earlyIterateClearDb(bgIterator *it, int orig_db) {
 
 static void earlyIterateClearAll(bgIterator *it) {
     if (it->early_iterate_entries == NULL) return;
-    for (int i = 0; i < it->early_iterate_dbnum; i++) {
+    for (int i = 0; i < server.dbnum; i++) {
         earlyIterateClearDb(it, i);
     }
-    serverAssert(it->early_iterate_count == 0);
+    zfree(it->early_iterate_entries);
+    it->early_iterate_entries = NULL;
 }
 
 static void bgIteratorRelease(bgIterator *it) {
@@ -1007,8 +997,6 @@ static void bgIteratorRelease(bgIterator *it) {
     it->keyset_iter = NULL;
 
     earlyIterateClearAll(it);
-    zfree(it->early_iterate_entries);
-    it->early_iterate_entries = NULL;
 
     sdsfree(it->name);
     zfree(it);
@@ -1062,6 +1050,11 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
         fifo *dbEntryFifo = it->keyset_iter->getEntries(it->keyset_iter, &orig_dbid, &cur_dbid);
 
         if (dbEntryFifo == NULL) {
+            // Release any remaining per-DB early-iterate sets now that scanning is finished
+            while (it->early_iterate_cleared_db < server.dbnum) {
+                earlyIterateClearDb(it, it->early_iterate_cleared_db++);
+            }
+
             // Iteration of items is complete for this iterator
             serverAssert(it->dbentries_queued >= it->dbentries_processed);
             serverAssert(it->replication_queued >= it->replication_processed);
@@ -1100,9 +1093,13 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
             }
 
             mutexQueueAdd(it->items_for_iterator, completionItem);
-            earlyIterateClearAll(it);
             it->completed = true;
             break;
+        }
+
+        // Release early-iterate sets for any original DBs that have finished scanning
+        while (it->early_iterate_cleared_db < orig_dbid) {
+            earlyIterateClearDb(it, it->early_iterate_cleared_db++);
         }
 
         int dbid = (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) ? orig_dbid : cur_dbid;
@@ -1160,8 +1157,7 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
 
 
 static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_dbid) {
-    bool wasAdded = earlyIterateAdd(it, cur_dbid, earlyEntry);
-    serverAssert(wasAdded);
+    earlyIterateAdd(it, cur_dbid, earlyEntry);
 
     int dbid = (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)
                    ? it->keyset_iter->originalDb(it->keyset_iter, cur_dbid)
@@ -1922,14 +1918,14 @@ static void handleFlushdb(int dbid) {
         // Let the low-level iterator know the DB is being flushed
         it->keyset_iter->flushDb(it->keyset_iter, dbid);
 
+        if (it->completed || it->terminated) continue;
+
         // Drop early_iterate_entries for the flushed DB(s) before the flush frees them.
         if (dbid == -1) {
             earlyIterateClearAll(it);
         } else {
             earlyIterateClearDb(it, earlyIterateOrigDb(it, dbid));
         }
-
-        if (it->completed || it->terminated) continue;
 
         if (should_abort_iterators || it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) {
             bgIteratorTerminate(it);
@@ -2127,9 +2123,8 @@ static bgIterator *bgIteratorCreate(const char *name,
     it->iteration_type = iter_type;
     it->consistent_modification_id = bgIteration_epoch++;
     it->keyset_iter = keyset_iter;
-    it->early_iterate_dbnum = server.dbnum;
-    it->early_iterate_entries = zcalloc(sizeof(hashtable *) * it->early_iterate_dbnum);
-    it->early_iterate_count = 0;
+    it->early_iterate_entries = zcalloc(sizeof(hashtable *) * server.dbnum);
+    it->early_iterate_cleared_db = 0;
     it->current_item = NULL;
     it->client_is_active = false;
     it->completed = false;
@@ -2262,7 +2257,6 @@ void bgIteratorTerminate(bgIterator *it) {
      * before we get around to fully releasing the iterator.  This allows rehashing to resume, and
      * guards against the possibility that the DB might get deleted before we clean our references. */
     it->keyset_iter->flushDb(it->keyset_iter, -1);
-    earlyIterateClearAll(it);
 
     it->terminated = true;
 }
@@ -2629,7 +2623,10 @@ void bgIteration_handleCommandReplication(int dbid,
             // Handle the special case of a key moved to a different DB
             if (special_dbEntry != NULL) {
                 if (it->cur_cmd_may_replicate &&
-                    !it->keyset_iter->hasPassedItem(it->keyset_iter, special_key, special_dbid)) {
+                    !it->keyset_iter->hasPassedItem(it->keyset_iter, special_key, special_dbid) &&
+                    !earlyIterateFind(it, special_dbid, special_dbEntry)) {
+                    /* MOVE ... REPLACE updates an existing target entry via setKey() ->
+                     * bgIteration_updateDbEntryPtr(), so special_dbEntry may already be present. */
                     earlyIterateAdd(it, special_dbid, special_dbEntry);
                     if (BGITERATION_DEBUG) {
                         sds entryString = createEntryString(special_dbid, special_dbEntry);
@@ -2667,8 +2664,7 @@ void bgIteration_handleCommandReplication(int dbid,
                              * key which we haven't yet reached in iteration, it needs to be added
                              * to the set of early iterate entries.  (We know that it's not already
                              * in that set because it's a newly created key!) */
-                            bool wasAdded = earlyIterateAdd(it, dbid, de);
-                            serverAssert(wasAdded);
+                            earlyIterateAdd(it, dbid, de);
                             if (BGITERATION_DEBUG) {
                                 sds entryString = createEntryString(dbid, de);
                                 debugBuffer = sdscatprintf(debugBuffer, "EARLY(NEW): %s\n", entryString);
@@ -2831,14 +2827,12 @@ void bgIteration_updateDbEntryPtr(int dbid, dbEntry *old, dbEntry *new) {
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
-        if (it->completed || it->terminated || it->early_iterate_count == 0) continue;
-        hashtable *ht = it->early_iterate_entries[earlyIterateOrigDb(it, dbid)];
-        if (ht != NULL && hashtableDelete(ht, old)) {
+        if (it->completed || it->terminated) continue;
+        if (earlyIterateDelete(it, dbid, old)) {
             if (BGITERATION_DEBUG) {
                 debugBuffer = sdscatprintf(debugBuffer, "EARLY LIST UPDATE %p -> %p\n", (void *)old, (void *)new);
             }
-            bool wasAdded = hashtableAdd(ht, new);
-            serverAssert(wasAdded);
+            earlyIterateAdd(it, dbid, new);
         }
     }
 }

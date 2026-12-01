@@ -3566,15 +3566,7 @@ TEST_F(BgIterationTest, flushDB_clearsEarlyIterateEntriesInUnscannedDb) {
 
     // Repeatedly create a new key in unscanned DB 1 (adding it to early_iterate_entries) and flush DB 1.
     for (int round = 0; round < 64; round++) {
-        client *writer = static_cast<client *>(zcalloc(sizeof(client)));
-        writer->cmd = lookupCommandByCString("set");
-        writer->db = server.db[1];
-        writer->argc = 3;
-        writer->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * 3));
-        writer->argv[0] = createStringObjectFromCString("set");
-        writer->argv[1] = createStringObjectFromCString("Z9");
-        writer->argv[2] = createStringObjectFromCString("1");
-
+        client *writer = getWriteClient(ITEMS_PER_DB, "1");
         simulateUnblockedWriteWithModification(writer);
         freeTestClient(writer);
 
@@ -3584,29 +3576,16 @@ TEST_F(BgIterationTest, flushDB_clearsEarlyIterateEntriesInUnscannedDb) {
 
     // Verify SWAPDB followed by FLUSHDB on the swapped DB also clears the original DB's early entries.
     {
-        client *writer = static_cast<client *>(zcalloc(sizeof(client)));
-        writer->cmd = lookupCommandByCString("set");
-        writer->db = server.db[1];
-        writer->argc = 3;
-        writer->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * 3));
-        writer->argv[0] = createStringObjectFromCString("set");
-        writer->argv[1] = createStringObjectFromCString("Z9");
-        writer->argv[2] = createStringObjectFromCString("1");
+        client *writer = getWriteClient(ITEMS_PER_DB, "1");
         simulateUnblockedWriteWithModification(writer);
         freeTestClient(writer);
     }
     simulateSwapDB(0, 1);
-    // Overwrite Z9 with an EMBSTR value after SWAPDB to exercise
+    // Overwrite the swapped key with an EMBSTR value after SWAPDB to exercise
     // bgIteration_updateDbEntryPtr(db->id, old, new) through the swapped DB mapping.
     {
-        client *writer = static_cast<client *>(zcalloc(sizeof(client)));
-        writer->cmd = lookupCommandByCString("set");
+        client *writer = getWriteClient(ITEMS_PER_DB, "updated");
         writer->db = server.db[0];
-        writer->argc = 3;
-        writer->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * 3));
-        writer->argv[0] = createStringObjectFromCString("set");
-        writer->argv[1] = createStringObjectFromCString("Z9");
-        writer->argv[2] = createStringObjectFromCString("updated");
         simulateUnblockedWriteWithModification(writer);
         freeTestClient(writer);
     }
@@ -3614,14 +3593,8 @@ TEST_F(BgIterationTest, flushDB_clearsEarlyIterateEntriesInUnscannedDb) {
     simulateFlushDB(0);
     server.db[0]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
     for (int round = 0; round < 32; round++) {
-        client *writer = static_cast<client *>(zcalloc(sizeof(client)));
-        writer->cmd = lookupCommandByCString("set");
+        client *writer = getWriteClient(ITEMS_PER_DB, "1");
         writer->db = server.db[0];
-        writer->argc = 3;
-        writer->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * 3));
-        writer->argv[0] = createStringObjectFromCString("set");
-        writer->argv[1] = createStringObjectFromCString("Z9");
-        writer->argv[2] = createStringObjectFromCString("1");
         simulateUnblockedWriteWithModification(writer);
         freeTestClient(writer);
 
@@ -3629,16 +3602,6 @@ TEST_F(BgIterationTest, flushDB_clearsEarlyIterateEntriesInUnscannedDb) {
         server.db[0]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
     }
 
-    // Drain and verify the iterator completed normally without being terminated by FLUSHDB.
-    while (true) {
-        bgIteration_feedIterators();
-        bgIteratorItem *item = bgIteratorRead(it);
-        ASSERT_NE(item->type, BGITERATOR_ITEM_TERMINATED);
-        if (item->type == BGITERATOR_ITEM_COMPLETE) {
-            bgIteratorClose(it);
-            break;
-        }
-    }
-    bgIteration_feedIterators();
-    EXPECT_EQ(cleanupCount, 1);
+    expectAnythingCleanup(it);
+    EXPECT_FALSE(cleanupTerminated);
 }

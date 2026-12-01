@@ -2948,8 +2948,8 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save "" forkles
         set primary_port [srv -1 port]
         set replica [srv 0 client]
 
-        test "Forkless full sync handles FLUSHDB and SWAPDB on unscanned DBs without asserting" {
-            # Test clients default to DB 9; populate DB 0 so the scan stays below DBs 1 and 2.
+        test "Forkless full sync handles FLUSHDB and SWAPDB without error" {
+            # Populate DB 0 with enough keys to keep the full sync active while mutating DBs 1 and 2.
             $primary select 0
             $primary debug populate 20000 key 100
             $primary config set rdb-key-save-delay 200
@@ -2963,8 +2963,7 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save "" forkles
                 fail "forkless full sync did not start"
             }
 
-            # Repeatedly create keys and flush DB 1 (both SYNC and ASYNC) while the
-            # non-consistent iterator is still scanning DB 0.
+            # Repeatedly write and flush DB 1 (both SYNC and ASYNC) during the full sync.
             set rd [valkey_deferring_client -1]
             for {set i 0} {$i < 500} {incr i} {
                 $rd select 1
@@ -2981,9 +2980,7 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save "" forkles
             $rd close
             assert_equal 1 [s -1 rdb_bgsave_in_progress]
 
-            # Also verify SWAPDB followed by FLUSHDB on the swapped DB drops early entries.
-            # Flush SYNC, one command at a time, so a later SET reuses the freed entry
-            # address and a stale entry left under the wrong original DB asserts.
+            # Repeatedly swap DBs 1 and 2 and flush the swapped DB during the full sync.
             for {set i 0} {$i < 100} {incr i} {
                 $primary select 1
                 $primary set s 1

@@ -2123,7 +2123,7 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
 
     foreach fill {3 -2} {
         test "List LSET uses exact encoded size at the 8192-byte limit - $fill" {
-            set origin_conf [config_get_set list-max-listpack-size $fill]
+            test_config_set r list-max-listpack-size $fill
             create_listpack lst "a"
 
             # Listpack header and EOF use 7 bytes. A string of this length
@@ -2134,34 +2134,28 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
                 assert_encoding $encoding lst
                 assert_equal [list $value] [r LRANGE lst 0 -1]
             }
-
-            r config set list-max-listpack-size $origin_conf
         }
     }
 
     foreach {max_lp_size large} "3 $largevalue(listpack) -1 $largevalue(quicklist)" {
         test "List LSET keeps listpack encoding when replacement stays within limits - $max_lp_size" {
-            set origin_conf [config_get_set list-max-listpack-size $max_lp_size]
+            test_config_set r list-max-listpack-size $max_lp_size
 
             create_listpack lst "a b c"
             r LSET lst 0 x
             assert_encoding listpack lst
-
-            r config set list-max-listpack-size $origin_conf
         }
 
         test "List LSET converts listpack when replacement exceeds safety limit - $max_lp_size" {
-            set origin_conf [config_get_set list-max-listpack-size $max_lp_size]
+            test_config_set r list-max-listpack-size $max_lp_size
 
             create_listpack lst "a"
             r LSET lst 0 [string repeat x 9000]
             assert_encoding quicklist lst
-
-            r config set list-max-listpack-size $origin_conf
         }
 
         test "List listpack -> quicklist encoding conversion" {
-            set origin_conf [config_get_set list-max-listpack-size $max_lp_size]
+            test_config_set r list-max-listpack-size $max_lp_size
 
             # RPUSH
             create_listpack lst "a b c"
@@ -2188,8 +2182,6 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
             create_listpack ldes{t} "d e f"
             r LMOVE lsrc{t} ldes{t} right right
             assert_encoding quicklist ldes{t}
-
-            r config set list-max-listpack-size $origin_conf
         }
     }
 

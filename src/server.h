@@ -2478,6 +2478,9 @@ struct valkeyServer {
     unsigned long long pubsub_conflated_backpressure;  /* # of deliveries deferred by the output-buffer gate */
     unsigned long long pubsub_conflated_defrag_scanned; /* # of clients visited by the conflated defrag stage */
     struct conflatedInterval *pubsub_conflated_intervals; /* interval -> due-ordered slots */
+    struct conflatedInterval **pubsub_conflated_heap; /* min-heap of non-empty interval buckets */
+    size_t pubsub_conflated_heap_len;
+    size_t pubsub_conflated_heap_cap;
     mstime_t pubsub_conflated_next_due;                /* earliest pending due; LLONG_MAX = none */
     long long pubsub_conflated_timer_id;               /* ae timer id, -1 when not created */
     mstime_t pubsub_conflated_timer_when;              /* wall time of the scheduled timer */

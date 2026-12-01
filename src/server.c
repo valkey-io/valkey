@@ -3252,6 +3252,9 @@ void initServer(void) {
     server.pubsub_conflated_backpressure = 0;
     server.pubsub_conflated_defrag_scanned = 0;
     server.pubsub_conflated_intervals = NULL;
+    server.pubsub_conflated_heap = NULL;
+    server.pubsub_conflated_heap_len = 0;
+    server.pubsub_conflated_heap_cap = 0;
     server.pubsub_conflated_next_due = LLONG_MAX;
     server.pubsub_conflated_timer_id = -1;
     server.pubsub_conflated_timer_when = 0;

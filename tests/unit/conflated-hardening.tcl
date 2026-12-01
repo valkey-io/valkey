@@ -287,6 +287,25 @@ start_server {tags {"pubsub"}} {
         r config set conflated-pubsub-interval-ms 0
     }
 
+    test "heap promotes a later bucket with an earlier due" {
+        r config set conflated-pubsub-interval-ms 1000
+        r config set conflated-pubsub-auto "default fast:* 50 default slow:* 1000"
+        set rd [valkey_deferring_client]
+        $rd SUBSCRIBE slow:x
+        assert_equal {subscribe slow:x 1} [$rd read]
+        $rd SUBSCRIBE fast:x
+        assert_equal {subscribe fast:x 2} [$rd read]
+        assert_equal 1 [r publish slow:x s]
+        assert_equal 1 [r publish fast:x f]
+        after 300
+        assert_equal {message fast:x f} [$rd read]
+        after 1000
+        assert_equal {message slow:x s} [$rd read]
+        $rd close
+        r config set conflated-pubsub-auto ""
+        r config set conflated-pubsub-interval-ms 0
+    }
+
     test "per-rule interval is honored under a larger global interval" {
         r config set conflated-pubsub-interval-ms 1000
         r config set conflated-pubsub-auto "default fast:* 30"

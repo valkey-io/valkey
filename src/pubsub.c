@@ -135,6 +135,7 @@ typedef struct conflatedInterval {
     unsigned char pattern_only; /* 1 for the pattern-entry queue */
     conflatedSub *head, *tail;
     struct conflatedInterval *prev, *next;
+    size_t heap_idx;       /* position in the server min-heap; SIZE_MAX = absent */
 } conflatedInterval;
 
 static client *conflatedSubClient(conflatedSub *sub);
@@ -394,6 +395,7 @@ static conflatedInterval *conflatedLocalIntervalFind(client *c, int32_t interval
     bi->head = bi->tail = NULL;
     bi->prev = NULL;
     bi->next = pd->conflated_intervals;
+    bi->heap_idx = SIZE_MAX;
     if (bi->next) bi->next->prev = bi;
     pd->conflated_intervals = bi;
     int slot = conflatedLocalIndexAlloc(c, bi);
@@ -545,17 +547,108 @@ static conflatedInterval *conflatedIntervalFind(int32_t interval, int create) {
     bi->head = bi->tail = NULL;
     bi->prev = NULL;
     bi->next = server.pubsub_conflated_intervals;
+    bi->heap_idx = SIZE_MAX;
     if (bi->next) bi->next->prev = bi;
     server.pubsub_conflated_intervals = bi;
     return bi;
 }
 
-static void conflatedGlobalRefreshNextDue(void) {
-    mstime_t next = LLONG_MAX;
-    for (conflatedInterval *bi = server.pubsub_conflated_intervals; bi; bi = bi->next) {
-        if (bi->head && bi->head->due < next) next = bi->head->due;
+/* Server interval-bucket min-heap, keyed by the bucket head's due time. */
+static int conflatedHeapLess(conflatedInterval *a, conflatedInterval *b) {
+    return a->head->due < b->head->due;
+}
+
+static void conflatedHeapSwap(size_t i, size_t j) {
+    conflatedInterval *tmp = server.pubsub_conflated_heap[i];
+    server.pubsub_conflated_heap[i] = server.pubsub_conflated_heap[j];
+    server.pubsub_conflated_heap[j] = tmp;
+    server.pubsub_conflated_heap[i]->heap_idx = i;
+    server.pubsub_conflated_heap[j]->heap_idx = j;
+}
+
+static void conflatedHeapSiftUp(size_t i) {
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        if (!conflatedHeapLess(server.pubsub_conflated_heap[i], server.pubsub_conflated_heap[parent])) break;
+        conflatedHeapSwap(i, parent);
+        i = parent;
     }
-    server.pubsub_conflated_next_due = next;
+}
+
+static void conflatedHeapSiftDown(size_t i) {
+    size_t len = server.pubsub_conflated_heap_len;
+    while (1) {
+        size_t left = i * 2 + 1;
+        size_t right = left + 1;
+        size_t smallest = i;
+        if (left < len && conflatedHeapLess(server.pubsub_conflated_heap[left],
+                                            server.pubsub_conflated_heap[smallest]))
+            smallest = left;
+        if (right < len && conflatedHeapLess(server.pubsub_conflated_heap[right],
+                                             server.pubsub_conflated_heap[smallest]))
+            smallest = right;
+        if (smallest == i) break;
+        conflatedHeapSwap(i, smallest);
+        i = smallest;
+    }
+}
+
+static void conflatedHeapAdd(conflatedInterval *bi) {
+    serverAssert(bi->head != NULL && bi->heap_idx == SIZE_MAX);
+    if (server.pubsub_conflated_heap_len == server.pubsub_conflated_heap_cap) {
+        server.pubsub_conflated_heap_cap = server.pubsub_conflated_heap_cap
+                                               ? server.pubsub_conflated_heap_cap * 2
+                                               : 8;
+        server.pubsub_conflated_heap =
+            zrealloc(server.pubsub_conflated_heap,
+                     sizeof(*server.pubsub_conflated_heap) * server.pubsub_conflated_heap_cap);
+    }
+    size_t i = server.pubsub_conflated_heap_len++;
+    server.pubsub_conflated_heap[i] = bi;
+    bi->heap_idx = i;
+    conflatedHeapSiftUp(i);
+}
+
+static void conflatedHeapRemove(conflatedInterval *bi) {
+    size_t i = bi->heap_idx;
+    if (i == SIZE_MAX || i >= server.pubsub_conflated_heap_len ||
+        server.pubsub_conflated_heap[i] != bi)
+        return;
+    size_t last = --server.pubsub_conflated_heap_len;
+    if (i != last) {
+        server.pubsub_conflated_heap[i] = server.pubsub_conflated_heap[last];
+        server.pubsub_conflated_heap[i]->heap_idx = i;
+        conflatedHeapSiftUp(i);
+        conflatedHeapSiftDown(i);
+    }
+    bi->heap_idx = SIZE_MAX;
+}
+
+static void conflatedHeapUpdate(conflatedInterval *bi) {
+    if (bi->head == NULL) {
+        conflatedHeapRemove(bi);
+        return;
+    }
+    if (bi->heap_idx == SIZE_MAX) {
+        conflatedHeapAdd(bi);
+        return;
+    }
+    conflatedHeapSiftUp(bi->heap_idx);
+    conflatedHeapSiftDown(bi->heap_idx);
+}
+
+static void conflatedHeapRebuild(void) {
+    server.pubsub_conflated_heap_len = 0;
+    for (conflatedInterval *bi = server.pubsub_conflated_intervals; bi; bi = bi->next) {
+        bi->heap_idx = SIZE_MAX;
+        if (bi->head) conflatedHeapAdd(bi);
+    }
+}
+
+static void conflatedGlobalRefreshNextDue(void) {
+    server.pubsub_conflated_next_due = server.pubsub_conflated_heap_len
+                                           ? server.pubsub_conflated_heap[0]->head->due
+                                           : LLONG_MAX;
 }
 
 /* Insert a pending value in the bucket for its captured interval. Values with
@@ -564,6 +657,7 @@ static void conflatedGlobalRefreshNextDue(void) {
 static void conflatedGlobalQueueInsert(conflatedSub *sub) {
     serverAssert(!(sub->queue & CONFLATED_QUEUE_GLOBAL));
     conflatedInterval *bi = conflatedIntervalFind((int32_t)sub->interval_ms, 1);
+    int new_head = bi->head == NULL || sub->due < bi->head->due;
 
     conflatedSub *pos = bi->tail;
     if (bi->head && sub->due < bi->head->due) {
@@ -583,6 +677,7 @@ static void conflatedGlobalQueueInsert(conflatedSub *sub) {
     else
         bi->head = sub;
     sub->queue |= CONFLATED_QUEUE_GLOBAL;
+    if (new_head) conflatedHeapUpdate(bi);
     if (sub->due < server.pubsub_conflated_next_due) server.pubsub_conflated_next_due = sub->due;
 }
 
@@ -590,6 +685,7 @@ static void conflatedGlobalQueueUnlink(conflatedSub *sub) {
     if (!(sub->queue & CONFLATED_QUEUE_GLOBAL)) return;
     conflatedInterval *bi = conflatedIntervalFind((int32_t)sub->interval_ms, 0);
     serverAssert(bi != NULL);
+    int was_head = bi->head == sub;
     if (sub->gprev)
         sub->gprev->gnext = sub->gnext;
     else
@@ -601,12 +697,15 @@ static void conflatedGlobalQueueUnlink(conflatedSub *sub) {
     sub->queue &= ~CONFLATED_QUEUE_GLOBAL;
     sub->gprev = sub->gnext = NULL;
     if (bi->head == NULL) {
+        conflatedHeapRemove(bi);
         if (bi->prev)
             bi->prev->next = bi->next;
         else
             server.pubsub_conflated_intervals = bi->next;
         if (bi->next) bi->next->prev = bi->prev;
         zfree(bi);
+    } else if (was_head) {
+        conflatedHeapUpdate(bi);
     }
     conflatedGlobalRefreshNextDue();
 }
@@ -674,6 +773,7 @@ void pubsubConflatedReschedule(void) {
             any = 1;
         }
     }
+    conflatedHeapRebuild();
     server.pubsub_conflated_next_due = any ? due : LLONG_MAX;
     conflatedRearmTimer();
 }
@@ -2164,10 +2264,9 @@ void pubsubConflatedCron(void) {
     if (now < server.pubsub_conflated_next_due) return;
 
     while (budget > 0) {
-        conflatedInterval *bi_min = NULL;
-        for (conflatedInterval *bi = server.pubsub_conflated_intervals; bi; bi = bi->next) {
-            if (bi->head && (bi_min == NULL || bi->head->due < bi_min->head->due)) bi_min = bi;
-        }
+        conflatedInterval *bi_min = server.pubsub_conflated_heap_len
+                                        ? server.pubsub_conflated_heap[0]
+                                        : NULL;
         if (bi_min == NULL || bi_min->head->due > now) break;
         conflatedSub *sub = bi_min->head;
 

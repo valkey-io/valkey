@@ -124,6 +124,25 @@ proc node_seen_as_replica_by_all {node_id} {
     return 1
 }
 
+# Wait until every node but R$replica and the ones in $skip sees R$replica as
+# a replica of R$primary. A node resumed from a pause can send a packet as a
+# primary that arrives after its first one as a replica, and a node that
+# processes them in that order sees it as a primary until its next packet. If
+# R$replica fails over before that, the node denies it the vote, or never
+# sees it as a replica and keeps R$primary as a second primary of the shard.
+proc wait_seen_as_replica_of {replica primary {skip {}}} {
+    set replica_id [R $replica CLUSTER MYID]
+    set primary_id [R $primary CLUSTER MYID]
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        if {$j == $replica || $j in $skip} continue
+        wait_for_condition 100 100 {
+            [cluster_node_is_replica_of $j $replica_id $primary_id]
+        } else {
+            fail "R $j does not see R $replica as a replica of R $primary"
+        }
+    }
+}
+
 # Give the shard back to $primary with a manual failover.
 proc failback {primary} {
     set primary_id [R $primary CLUSTER MYID]
@@ -416,6 +435,7 @@ proc failover_and_back_unseen_by {primary replica observer {first_seen ping}} {
     } else {
         fail "R $primary didn't become a replica of R $replica in time"
     }
+    wait_seen_as_replica_of $primary $replica [list $observer]
     assert_equal {OK} [R $primary CLUSTER FAILOVER TAKEOVER]
     wait_for_condition 100 100 {
         [get_cluster_role $primary] eq "master"
@@ -902,6 +922,7 @@ start_cluster 3 5 {tags {tls:skip external:skip cluster} overrides {cluster-allo
         } else {
             fail "R6 is still flagged as failing by some node"
         }
+        wait_seen_as_replica_of 6 7 {3}
         assert_equal {OK} [R 6 cluster failover]
         wait_for_role 6 master
         assert {[dict get [cluster_get_myself 6] config_epoch] >= $E_new}
@@ -1338,6 +1359,7 @@ proc stale_primary_after_failback {primary replica} {
     } else {
         fail "R $primary didn't become a replica of R $replica in time"
     }
+    wait_seen_as_replica_of $primary $replica [list $replica]
     assert_equal {OK} [R $primary CLUSTER FAILOVER TAKEOVER]
     wait_for_condition 100 100 {
         [get_cluster_role $primary] eq "master"

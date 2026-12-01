@@ -2633,4 +2633,38 @@ test "Raft proto: nodes that MEET each other, the one with the higher name waits
     }
 }
 
+test "Raft proto: a singleton that has invited a node answers its MEET with WELCOME" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 3000}} {
+        set old_cid [CI 0 cluster_raft_cluster_id]
+        set listen_p [raft_listen p_cport]
+        set p_id [string repeat "f" 40]
+        set p_addr "127.0.0.1:[expr {$p_cport - 10000}]@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 [expr {$p_cport - 10000}] $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+
+        # P steps down for our MEET, and its MEET to us crosses ours. Both are
+        # read in one event loop iteration, so our NODE_JOIN for P isn't
+        # committed yet and we are still a singleton.
+        set msgs [raft_msg "HI $p_id $p_addr" $old_cid]
+        append msgs [raft_msg "ADD_ME" $old_cid]
+        append msgs [raft_msg "MEET singleton" $old_cid]
+        puts -nonewline $fd_p $msgs
+        flush $fd_p
+        assert_equal OK [$rd read]
+
+        # We don't step down for a node joining us, well before the joiner
+        # timeout.
+        assert_equal WELCOME [raft_recv_until $fd_p "WELCOME"]
+        assert_match "*NODE_JOIN $p_id *" [raft_recv_until $fd_p "AE *"]
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal $old_cid [CI 0 cluster_raft_cluster_id]
+
+        $rd close
+        close $fd_p
+    }
+}
+
 } ;# tags

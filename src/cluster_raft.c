@@ -714,18 +714,23 @@ static void clusterRaftSelfJoin(void) {
     sdsfree(slots);
 }
 
-/* Propose NODE_JOIN if sender is new to the cluster and I'm not new. */
-static void clusterRaftInvitePeer(clusterNode *node) {
+/* Whether our log has a NODE_JOIN for the node after the given index. */
+static bool clusterRaftLogHasNodeJoin(clusterNode *node, uint64_t after_index) {
     clusterRaftState *rs = RAFT_STATE();
-
-    /* Avoid duplicate NODE_JOIN in the log. */
     for (uint64_t i = 0; i < rs->log_count; i++) {
-        if (rs->log[i]->type == RAFT_ENTRY_NODE_JOIN &&
+        if (rs->log[i]->index > after_index && rs->log[i]->type == RAFT_ENTRY_NODE_JOIN &&
             sdslen(rs->log[i]->data) >= CLUSTER_NAMELEN &&
             memcmp(rs->log[i]->data, node->name, CLUSTER_NAMELEN) == 0) {
-            return;
+            return true;
         }
     }
+    return false;
+}
+
+/* Propose NODE_JOIN if sender is new to the cluster and I'm not new. */
+static void clusterRaftInvitePeer(clusterNode *node) {
+    /* Avoid duplicate NODE_JOIN in the log. */
+    if (clusterRaftLogHasNodeJoin(node, 0)) return;
 
     sds entry = sdsnew("NODE_JOIN ");
     entry = sdscatlen(entry, node->name, CLUSTER_NAMELEN);
@@ -957,6 +962,14 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
          * invite the sender. WELCOME tells the sender to step down. */
         clusterRaftSendBare(link, "WELCOME");
         clusterRaftInvitePeer(sender);
+    } else if (rs->role == RAFT_ROLE_LEADER && clusterRaftLogHasNodeJoin(sender, rs->commit_index)) {
+        /* It stepped down for our MEET and we invited it, but its MEET to us
+         * crossed ours. We are a singleton until the NODE_JOIN commits in
+         * beforeSleep, but must not step down for a node joining us. It is a
+         * joiner, so the WELCOME only unblocks its CLUSTER MEET. A committed
+         * NODE_JOIN is of a node that was forgotten since, which may join us
+         * again. */
+        clusterRaftSendBare(link, "WELCOME");
     } else if (rs->role == RAFT_ROLE_LEADER) {
         /* I'm a singleton leader — step down, reply ADD_ME. */
         clusterRaftSingletonStepDown(sender);

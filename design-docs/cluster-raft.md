@@ -396,6 +396,14 @@ lower node name leads again, as after a joiner timeout but with the cluster
 ID it has, sends WELCOME to the other one, and invites it. The other one
 ignores the ADD_ME and takes the cluster ID of the WELCOME.
 
+The MEETs can also cross after one side has answered: a singleton leader
+gets ADD_ME and invites the node, then reads its MEET in the same event
+loop iteration. It is still a singleton, since the NODE_JOIN commits only
+in beforeSleep. If it stepped down, the other node, already a joiner,
+would get ADD_ME after its own ADD_ME was consumed, and neither would lead
+again. So a singleton leader with an uncommitted NODE_JOIN for the sender
+answers its MEET with WELCOME instead.
+
 ### Cluster ID
 
 Every cluster has a random 64-bit cluster ID, sent in the header of every

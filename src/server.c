@@ -4695,12 +4695,15 @@ int processCommand(client *c) {
     debugServerAssert(c->flag.processing_command);
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
 
-    if (!isInsideYieldingLongCommand()) {
+    if (!isInsideYieldingLongCommand() && !server.loading) {
         /* Both EXEC and scripts call call() directly so there should be
          * no way in_exec or scriptIsRunning() is 1, unless a timed-out script
          * or a module command yielding from a script or MULTI/EXEC runs the
          * event loop. With VALKEYMODULE_YIELD_FLAG_CLIENTS the commands read
-         * there are served, otherwise they are postponed just below. */
+         * there are served, otherwise they are postponed just below. While
+         * loading, VM_Yield (and DEBUG RELOAD queued in a MULTI) runs the
+         * event loop without setting busy_module_yield_flags (see the
+         * -LOADING checks below). */
         serverAssert(!server.in_exec);
         serverAssert(!scriptIsRunning());
     }
@@ -5026,6 +5029,21 @@ int processCommand(client *c) {
     if (server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
         is_denystale_command) {
         rejectCommand(c, shared.primarydownerr, 1);
+        return C_OK;
+    }
+
+    /* Events processed while loading from inside a MULTI/EXEC (a module
+     * command yielding in a transaction replayed from the AOF, or DEBUG RELOAD
+     * queued in a MULTI) serve clients here. Treat them like a busy script:
+     * CMD_ALLOW_BUSY commands go on to the usual loading checks, the rest
+     * get -LOADING, even INFO, so that a client's EXEC can't run nested inside
+     * the running transaction and clear server.in_exec. This applies to async
+     * loading too. It runs after the lookup so that rejectCommand() aborts
+     * the client's own transaction. A yield inside a replayed script is not
+     * rejected here: its clients get the usual loading rules, so INFO is
+     * served there. */
+    if (server.loading && server.in_exec && !(c->cmd->flags & CMD_ALLOW_BUSY)) {
+        rejectCommand(c, shared.loadingerr, 1);
         return C_OK;
     }
 

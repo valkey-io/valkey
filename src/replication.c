@@ -614,8 +614,11 @@ int getReplicationSendLimit(listNode **last_node, size_t *last_pos) {
     replBufBlock *block = listNodeValue(ln);
 
     /* Also uncapped while an offloaded AOF write is stuck: replicas then get
-     * everything, so one can take over (see aofOffloadFlushCheckStuck()). */
-    if (!isPrimaryReplyBlockingEnabled() || server.aof_bio_flush_stuck) {
+     * everything, so one can take over (see aofOffloadFlushCheckStuck()).
+     * Only while it is still in flight: once the worker is done, writes are
+     * accepted again (aofOffloadFlushIsStuck()) before the main thread reaps
+     * the job and clears aof_bio_flush_stuck, and those must stay capped. */
+    if (!isPrimaryReplyBlockingEnabled() || aofOffloadFlushIsStuck()) {
         *last_node = ln;
         *last_pos = block->used;
         return 1;

@@ -1420,3 +1420,188 @@ TEST(AofOffloadReapRaceTest, FailedOffloadedWriteIsNeverReportedDurable) {
     ASSERT_EQ(raced, 0) << "flushAppendOnlyFile() published fsynced_reploff_pending = primary_repl_offset (100) "
                            "while the offloaded write covering (50, 100] had failed and was not reaped yet";
 }
+
+/* ================= Stuck offloaded AOF write: replica send cap ================= */
+
+/* A write accepted once the stuck write completes must stay capped.
+ *
+ * aofOffloadFlushCheckStuck() lifts the replica send cap (aof_bio_flush_stuck=1,
+ * getReplicationSendLimit() returns the tail) and rejects writes while the
+ * offloaded write is in flight. When the BIO worker finishes it stores
+ * aof_bio_flush_state=DONE (bio.c), but aof_bio_flush_stuck is only cleared
+ * when the main thread reaps the result (processAofBioFlushResult(), from
+ * aofPipeReadable() or flushAppendOnlyFile()). In between,
+ * aofOffloadFlushIsStuck() already says "not stuck" (it needs PENDING), so a
+ * new write is accepted and fed to the replication buffer, while
+ * getReplicationSendLimit() still returns the uncapped tail: a replica whose
+ * write handler fires in the same aeProcessEvents receives the new write
+ * before it has even been written to the AOF. */
+class AofStuckReplicaCapTest : public ::testing::Test {
+  protected:
+    int old_aof_state;
+    int old_aof_fsync;
+    char *old_primary_host;
+    int old_cluster_enabled;
+    list *old_blocks;
+    long long old_primary_repl_offset;
+    long long old_fsynced_pending;
+    long long old_fsynced_reploff;
+    reply_blocking_t old_reply_blocking;
+    list *old_replicas;
+    list *old_clients;
+    list *old_clients_pending_write;
+    int old_flush_state;
+    int old_flush_stuck;
+    int old_flush_timed_out;
+    mstime_t old_flush_start;
+    int old_failover_sent;
+    long long old_flush_timeout;
+    long long old_failover_timeout;
+    long long old_stat_timeouts;
+    int old_last_write_status;
+    int old_lastbgsave_status;
+    int old_bio_fsync_status;
+
+    void SetUp() override {
+        initTestEnv();
+        old_aof_state = server.aof_state;
+        old_aof_fsync = server.aof_fsync;
+        old_primary_host = server.primary_host;
+        old_cluster_enabled = server.cluster_enabled;
+        old_blocks = server.repl_buffer_blocks;
+        old_primary_repl_offset = server.primary_repl_offset;
+        old_fsynced_pending = __atomic_load_n(&server.fsynced_reploff_pending, __ATOMIC_RELAXED);
+        old_fsynced_reploff = server.fsynced_reploff;
+        old_reply_blocking = server.reply_blocking;
+        old_replicas = server.replicas;
+        old_clients = server.clients;
+        old_clients_pending_write = server.clients_pending_write;
+        old_flush_state = __atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_RELAXED);
+        old_flush_stuck = server.aof_bio_flush_stuck;
+        old_flush_timed_out = server.aof_bio_flush_timed_out;
+        old_flush_start = server.aof_bio_flush_start;
+        old_failover_sent = server.aof_stuck_failover_sent;
+        old_flush_timeout = server.aof_offload_flush_timeout;
+        old_failover_timeout = server.aof_offload_failover_timeout;
+        old_stat_timeouts = server.stat_aof_offload_flush_timeouts;
+        old_last_write_status = server.aof_last_write_status;
+        old_lastbgsave_status = server.lastbgsave_status;
+        old_bio_fsync_status = __atomic_load_n(&server.aof_bio_fsync_status, __ATOMIC_RELAXED);
+
+        /* Non-cluster primary, appendonly yes, appendfsync always,
+         * bio-aof-offload-enabled yes, default timeouts. */
+        server.aof_state = AOF_ON;
+        server.aof_fsync = AOF_FSYNC_ALWAYS;
+        server.primary_host = nullptr;
+        server.cluster_enabled = 0;
+        server.aof_offload_flush_timeout = 2000;
+        server.aof_offload_failover_timeout = 10000;
+        server.aof_last_write_status = C_OK;
+        server.lastbgsave_status = C_OK;
+        __atomic_store_n(&server.aof_bio_fsync_status, (int)C_OK, __ATOMIC_RELAXED);
+        server.fsynced_reploff = 0;
+        server.replicas = listCreate();
+        server.clients = listCreate();
+        server.clients_pending_write = listCreate();
+        initReplyBlockingForTest();
+    }
+
+    void TearDown() override {
+        cleanupReplyBlockingForTest();
+        listRelease(server.replicas);
+        listRelease(server.clients);
+        listRelease(server.clients_pending_write);
+
+        server.aof_state = old_aof_state;
+        server.aof_fsync = old_aof_fsync;
+        server.primary_host = old_primary_host;
+        server.cluster_enabled = old_cluster_enabled;
+        server.repl_buffer_blocks = old_blocks;
+        server.primary_repl_offset = old_primary_repl_offset;
+        __atomic_store_n(&server.fsynced_reploff_pending, old_fsynced_pending, __ATOMIC_RELAXED);
+        server.fsynced_reploff = old_fsynced_reploff;
+        server.reply_blocking = old_reply_blocking;
+        server.replicas = old_replicas;
+        server.clients = old_clients;
+        server.clients_pending_write = old_clients_pending_write;
+        __atomic_store_n(&server.aof_bio_flush_state, old_flush_state, __ATOMIC_RELAXED);
+        server.aof_bio_flush_stuck = old_flush_stuck;
+        server.aof_bio_flush_timed_out = old_flush_timed_out;
+        server.aof_bio_flush_start = old_flush_start;
+        server.aof_stuck_failover_sent = old_failover_sent;
+        server.aof_offload_flush_timeout = old_flush_timeout;
+        server.aof_offload_failover_timeout = old_failover_timeout;
+        server.stat_aof_offload_flush_timeouts = old_stat_timeouts;
+        server.aof_last_write_status = old_last_write_status;
+        server.lastbgsave_status = old_lastbgsave_status;
+        __atomic_store_n(&server.aof_bio_fsync_status, old_bio_fsync_status, __ATOMIC_RELAXED);
+    }
+
+    /* Last replication offset getReplicationSendLimit() lets a replica get. */
+    long long sendableEnd(void) {
+        listNode *node;
+        size_t pos;
+        if (!getReplicationSendLimit(&node, &pos)) return 0;
+        replBufBlock *blk = (replBufBlock *)listNodeValue(node);
+        return blk->repl_offset + (long long)pos - 1;
+    }
+};
+
+TEST_F(AofStuckReplicaCapTest, WriteAcceptedAfterStuckWriteCompletesIsNotSentToReplicaBeforeFsync) {
+    /* Offsets [1,60] are fsynced. SET k1 is at [61,100]; block B will hold
+     * SET k2 at [101,150], fed later. */
+    replBufBlock *a, *b;
+    list *blocks = makeTwoBlockReplBuffer(100, 50, &a, &b);
+    (void)a;
+    (void)b;
+    listNode *bnode = listLast(blocks);
+    listUnlinkNode(blocks, bnode); /* k2 is not fed yet */
+    server.repl_buffer_blocks = blocks;
+    __atomic_store_n(&server.fsynced_reploff_pending, (long long)60, __ATOMIC_RELAXED);
+    server.primary_repl_offset = 100;
+
+    /* (1) k1 offloaded by tryOffloadAofFlushToBio(): it stores PENDING and the
+     * start time. (2) The disk hangs for 20 s, past aof-offload-failover-timeout. */
+    __atomic_store_n(&server.aof_bio_flush_state, (int)AOF_BIO_FLUSH_PENDING, __ATOMIC_RELEASE);
+    server.aof_bio_flush_start = mstime() - 20000;
+    server.aof_bio_flush_timed_out = 0;
+    server.aof_bio_flush_stuck = 0;
+    ASSERT_TRUE(isPrimaryReplyBlockingEnabled());
+    ASSERT_EQ(sendableEnd(), 60); /* capped at the durable offset */
+
+    /* serverCron: give up on the stuck write; the cap is lifted. */
+    aofOffloadFlushCheckStuck();
+    ASSERT_EQ(server.aof_bio_flush_stuck, 1);
+    ASSERT_EQ(writeCommandsDeniedByDiskError(), DISK_ERROR_TYPE_AOF_STUCK);
+
+    /* (3) The BIO worker completes k1's write+fsync (the stores at the end of
+     * the AOF_FSYNC_NOTIFY job in bio.c); the main thread has not reaped it. */
+    __atomic_store_n(&server.fsynced_reploff_pending, (long long)100, __ATOMIC_RELAXED);
+    __atomic_store_n(&server.aof_bio_flush_state, (int)AOF_BIO_FLUSH_DONE, __ATOMIC_RELEASE);
+
+    /* (4) Client B's SET k2 in the same aeProcessEvents: processCommand()
+     * no longer rejects it ... */
+    ASSERT_EQ(writeCommandsDeniedByDiskError(), DISK_ERROR_TYPE_NONE);
+    /* ... so it is executed and fed to the replication buffer (and aof_buf,
+     * which is only offloaded in the next beforeSleep). */
+    listLinkNodeTail(blocks, bnode);
+    server.primary_repl_offset = 150;
+
+    /* (5) A replica's write handler fires: how far may it be sent? */
+    long long durable = getAofDurableOffset();
+    long long limit = sendableEnd();
+    printf("stuck=%d flush_state=%d durable=%lld primary_repl_offset=%lld replica_send_limit=%lld\n",
+           server.aof_bio_flush_stuck, (int)__atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_RELAXED), durable,
+           server.primary_repl_offset, limit);
+    EXPECT_EQ(durable, 100);
+    /* Intended: a replica never gets a write that is not durable locally (the
+     * stuck give-up only covered writes up to offset 100, all fsynced now). */
+    EXPECT_LE(limit, durable) << "replica may be sent SET k2 (offsets 101..150) before it is written to the AOF";
+
+    /* Contrast: once the result is reaped (processAofBioFlushResult() ->
+     * aofOffloadFlushStuckEnd()), the cap is back at the durable offset. */
+    aofOffloadFlushStuckEnd();
+    EXPECT_EQ(sendableEnd(), 100);
+
+    listRelease(blocks);
+}

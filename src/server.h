@@ -1354,6 +1354,7 @@ typedef struct ClientReplicationData {
                                             should use. */
     char replid[CONFIG_RUN_ID_SIZE + 1]; /* primary replication ID (if primary). */
     int replica_listening_port;          /* As configured with: REPLCONF listening-port */
+    int replica_rdma_port;               /* As advertised with REPLCONF rdma-port. */
     char *replica_addr;                  /* Optionally given by REPLCONF ip-address */
     int replica_version;                 /* Version on the form 0xMMmmpp. */
     short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
@@ -2561,7 +2562,8 @@ struct valkeyServer {
                                               * deadline; otherwise, failover is aborted. */
     char *target_replica_host;               /* Failover target host. If null during a
                                               * failover then any replica can be used. */
-    int target_replica_port;                 /* Failover target port */
+    int target_replica_port;                 /* Failover target's advertised listening port. */
+    int target_replica_sync_port;            /* Port to use for the reverse replication connection. */
     int failover_state;                      /* Failover state */
     int cluster_allow_pubsubshard_when_down; /* Is pubsubshard allowed when the cluster
                                                 is down, doesn't affect pubsub global. */

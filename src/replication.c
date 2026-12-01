@@ -1847,6 +1847,10 @@ void replconfCommand(client *c) {
 
             if ((getLongFromObjectOrReply(c, c->argv[j + 1], &port, NULL) != C_OK)) return;
             c->repl_data->replica_listening_port = port;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "rdma-port")) {
+            long port;
+            if (getRangeLongFromObjectOrReply(c, c->argv[j + 1], 1, 65535, &port, "Invalid RDMA port") != C_OK) return;
+            c->repl_data->replica_rdma_port = port;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ip-address")) {
             sds addr = objectGetVal(c->argv[j + 1]);
             if (sdslen(addr) < NET_HOST_STR_LEN) {
@@ -4473,7 +4477,13 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
      * replica listening port correctly. */
     {
         sds portstr = getReplicaPortString();
-        err = sendCommand(conn, "REPLCONF", "listening-port", portstr, NULL);
+        if (server.rdma_ctx_config.port) {
+            sds rdma_portstr = sdsfromlonglong(server.rdma_ctx_config.port);
+            err = sendCommand(conn, "REPLCONF", "listening-port", portstr, "rdma-port", rdma_portstr, NULL);
+            sdsfree(rdma_portstr);
+        } else {
+            err = sendCommand(conn, "REPLCONF", "listening-port", portstr, NULL);
+        }
         sdsfree(portstr);
         if (err) goto err;
     }
@@ -6247,6 +6257,12 @@ static client *findReplica(char *host, int port) {
     return NULL;
 }
 
+/* Return the advertised port for the reverse replication link, or 0 if unavailable. */
+static int getReplicaFailoverPort(const client *replica) {
+    int port = server.rdma_replication ? replica->repl_data->replica_rdma_port : replica->repl_data->replica_listening_port;
+    return port > 0 && port <= 65535 ? port : 0;
+}
+
 const char *getFailoverStateString(void) {
     switch (server.failover_state) {
     case NO_FAILOVER: return "no-failover";
@@ -6265,6 +6281,7 @@ void clearFailoverState(bool success) {
     zfree(server.target_replica_host);
     server.target_replica_host = NULL;
     server.target_replica_port = 0;
+    server.target_replica_sync_port = 0;
     server.failover_state = NO_FAILOVER;
     if (success) disconnectOrRedirectAllBlockedClients();
     unpauseActions(PAUSE_DURING_FAILOVER);
@@ -6393,10 +6410,26 @@ void failoverCommand(client *c) {
             return;
         }
 
+        server.target_replica_sync_port = getReplicaFailoverPort(replica);
+        if (!server.target_replica_sync_port) {
+            addReplyError(c, "FAILOVER target replica did not advertise a compatible replication port.");
+            return;
+        }
+
         server.target_replica_host = zstrdup(host);
         server.target_replica_port = port;
         serverLog(LL_NOTICE, "FAILOVER requested to %s:%ld.", host, port);
     } else {
+        listIter li;
+        listNode *ln;
+        listRewind(server.replicas, &li);
+        while ((ln = listNext(&li))) {
+            if (getReplicaFailoverPort(listNodeValue(ln))) break;
+        }
+        if (!ln) {
+            addReplyError(c, "FAILOVER requires a replica that advertises a compatible replication port.");
+            return;
+        }
         serverLog(LL_NOTICE, "FAILOVER requested to any replica.");
     }
 
@@ -6429,7 +6462,7 @@ void updateFailoverStatus(void) {
                       server.target_replica_port);
             server.failover_state = FAILOVER_IN_PROGRESS;
             /* If timeout has expired force a failover if requested. */
-            replicationSetPrimary(server.target_replica_host, server.target_replica_port, 0, false);
+            replicationSetPrimary(server.target_replica_host, server.target_replica_sync_port, 0, false);
             return;
         } else {
             /* Force was not requested, so timeout. */
@@ -6451,6 +6484,7 @@ void updateFailoverStatus(void) {
         while ((ln = listNext(&li))) {
             replica = ln->value;
             if (replica->repl_data->repl_ack_off == server.primary_repl_offset) {
+                if (!getReplicaFailoverPort(replica)) continue;
                 char ip[NET_IP_STR_LEN], *replicaaddr = replica->repl_data->replica_addr;
 
                 if (!replicaaddr) {
@@ -6464,14 +6498,20 @@ void updateFailoverStatus(void) {
                 break;
             }
         }
+        if (!ln) return;
     }
 
     /* We've found a replica that is caught up */
     if (replica && (replica->repl_data->repl_ack_off == server.primary_repl_offset)) {
+        int sync_port = getReplicaFailoverPort(replica);
+        if (!sync_port) {
+            abortFailover("Target replica did not advertise a compatible replication port");
+            return;
+        }
         server.failover_state = FAILOVER_IN_PROGRESS;
         serverLog(LL_NOTICE, "Failover target %s:%d is synced, failing over.", server.target_replica_host,
                   server.target_replica_port);
         /* Designated replica is caught up, failover to it. */
-        replicationSetPrimary(server.target_replica_host, server.target_replica_port, 0, false);
+        replicationSetPrimary(server.target_replica_host, sync_port, 0, false);
     }
 }

@@ -156,3 +156,57 @@ start_server [list overrides $options] {
         }
     }
 }
+
+foreach mode {automatic explicit force no-rdma-port} {
+    set primary_rdma_port [find_available_port $::baseport $::portcount]
+    set replica_rdma_port 0
+    if {$mode ne "no-rdma-port"} {
+        set replica_rdma_port [find_available_port $::baseport $::portcount]
+    }
+    set failover_opts [concat $options {rdma-replication yes}]
+    start_server [list overrides [concat $failover_opts [list rdma-port $primary_rdma_port]]] {
+        set primary [srv 0 client]
+        start_server [list overrides [concat $failover_opts [list rdma-port $replica_rdma_port]]] {
+            set replica [srv 0 client]
+            set replica_tcp_port [srv 0 port]
+            test "RDMA FAILOVER preserves the advertised client port ($mode)" {
+                $primary set before-failover initial
+                $replica replicaof $ip $primary_rdma_port
+                wait_for_sync $replica
+                assert_equal 1 [$primary wait 1 5000]
+                assert_match "*port=$replica_tcp_port,state=online,*" [status $primary slave0]
+
+                if {$mode eq "no-rdma-port"} {
+                    assert_error {*advertise*compatible replication port*} {$primary failover}
+                    assert_error {*advertise*compatible replication port*} {$primary failover to $ip $replica_tcp_port}
+                    assert_equal no-failover [status $primary master_failover_state]
+                    assert_equal OK [$primary set after-rejection writable]
+                } else {
+                    switch $mode {
+                        automatic { $primary failover timeout 5000 }
+                        explicit { $primary failover to $ip $replica_tcp_port timeout 5000 }
+                        force {
+                            # Queue one more write with periodic ACKs disabled, so FORCE
+                            # takes the timeout path and uses the saved reverse port.
+                            $replica debug pause-cron 1
+                            $primary set before-force unacknowledged
+                            set loglines [count_log_lines -1]
+                            $primary failover to $ip $replica_tcp_port timeout 100 force
+                            wait_for_log_messages -1 {"*time out exceeded, failing over.*"} $loglines 100 50
+                            $replica debug pause-cron 0
+                        }
+                    }
+                    wait_for_condition 100 100 {
+                        [status $primary master_failover_state] eq "no-failover" &&
+                        [lindex [$replica role] 0] eq "master"
+                    } else {fail "RDMA failover did not finish"}
+                    wait_for_sync $primary
+                    assert_equal $replica_rdma_port [status $primary master_port]
+                    $replica set after-failover confirmed
+                    assert_equal 1 [$replica wait 1 5000]
+                    assert_equal confirmed [$primary get after-failover]
+                }
+            }
+        }
+    }
+}

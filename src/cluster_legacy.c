@@ -1563,7 +1563,17 @@ static inline int areInSameShard(clusterNode *node1, clusterNode *node2) {
  * `from` is the previous owner, `to` the new one (NULL = unassigned). A
  * failover inside the shard changes the owning node but not the shard, so
  * every node keeps its entries; a bystander's shard never served the slot
- * and has nothing to scan. */
+ * and has nothing to scan.
+ *
+ * Two reassignments do not reach the right answer through `from`/`to`, so
+ * they are handled outside this helper:
+ *  - A slot we were importing that is reassigned to a third shard: `from` is
+ *    the import source, in another shard, so this returns early. The caller
+ *    (clusterUpdateSlotsConfigWith) purges it explicitly instead.
+ *  - A shard-mate primary that announces it joined another shard as a replica
+ *    tears down its slots via clusterDelNodeSlots() -> clusterDelSlot(), which
+ *    no longer purges. Its former replicas keep those entries until they age
+ *    out (at most two windows); this is tolerated. */
 static void clusterHotkeysSlotReassigned(int slot, clusterNode *from, clusterNode *to) {
     if (from == NULL || !areInSameShard(from, myself)) return;
     if (to != NULL && areInSameShard(to, myself)) return;
@@ -3456,6 +3466,11 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                         serverLog(LL_NOTICE, "Slot %d is no longer being imported from node %.40s (%s) in shard %.40s.",
                                   j, in->name, humanNodename(in), in->shard_id);
                         setImportingSlotSource(j, NULL);
+                        /* The slot left our shard, so purge its now-stale hot-key
+                         * entries. clusterHotkeysSlotReassigned() below misses this:
+                         * our previous owner is the import source, in another shard.
+                         * Skip when the new owner is in our shard (entries stay valid). */
+                        if (!are_in_same_shard) hotkeysPurgeSlot(j);
                     }
                 }
 

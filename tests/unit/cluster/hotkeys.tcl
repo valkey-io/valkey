@@ -10,6 +10,16 @@ proc hk_names {idx} {
     return $names
 }
 
+# The node id node $idx believes owns $slot, or "" if none.
+proc hk_slot_owner {idx slot} {
+    foreach range [R $idx cluster slots] {
+        if {[lindex $range 0] <= $slot && $slot <= [lindex $range 1]} {
+            return [lindex $range 2 2]
+        }
+    }
+    return ""
+}
+
 # Enable detection on node $idx with a short window so a snapshot freezes
 # quickly. Callers stretch the window once the snapshot exists, so it cannot
 # rotate during a later wait; reconfiguring resets only the live window and
@@ -105,6 +115,74 @@ start_cluster 2 0 {tags {external:skip cluster}} {
         # below can remove it.
         R 0 del $key_moved
         R 0 cluster setslot $slot_moved node [R 1 cluster myid]
+
+        assert {[lsearch [hk_names 0] $key_moved] < 0}
+        assert {[lsearch [hk_names 0] $key_kept] >= 0}
+    }
+}
+
+start_cluster 4 0 {tags {external:skip cluster}} {
+    test "An importing node drops hot-key entries when the slot moves to a third shard" {
+        set n0 [R 0 cluster myid]
+        set n2 [R 2 cluster myid]
+        set n3 [R 3 cluster myid]
+
+        # key_moved: a slot node 1 owns, which node 0 will import and node 2
+        # (a different shard) will then claim. key_kept: a slot node 0 owns,
+        # whose entry must survive. Writing the imported key on node 0 needs
+        # ASKING.
+        set slot_moved ""
+        set key_moved ""
+        set key_kept ""
+        set n1 [R 1 cluster myid]
+        foreach cand {a b c d e f g h i j k l m n o p q r s t u v w x y z} {
+            set sl [R 0 cluster keyslot $cand]
+            set owner [hk_slot_owner 0 $sl]
+            if {$key_moved eq "" && $owner eq $n1} { set key_moved $cand; set slot_moved $sl }
+            if {$key_kept eq "" && $owner eq $n0} { set key_kept $cand }
+        }
+        assert {$key_moved ne "" && $key_kept ne ""}
+
+        hk_enable 0
+        # Import from node 3, a bystander, not from the slot's owner node 1.
+        # The purge decision only compares the new owner's shard with ours, so
+        # the source's identity does not change the path under test. Using a
+        # bystander keeps node 1's later handover from reaching node 0 as its
+        # import source dropping the slot, which would make node 0 absorb the
+        # slot itself (the clusterUpdateSlotsConfigWith takeover branch) instead
+        # of letting it move to node 2. That race is what we are isolating out.
+        R 0 cluster setslot $slot_moved importing $n3
+
+        # Build an entry for each: the imported key via ASKING, the owned key
+        # directly. ASKING is one-shot, so it precedes every imported read.
+        R 0 hotkeys reset
+        R 0 asking
+        R 0 set $key_moved v
+        R 0 set $key_kept v
+        for {set i 0} {$i < 50} {incr i} {
+            R 0 asking
+            R 0 get $key_moved
+            R 0 get $key_kept
+        }
+        hk_wait_frozen 0
+        assert {[lsearch [hk_names 0] $key_moved] >= 0}
+        assert {[lsearch [hk_names 0] $key_kept] >= 0}
+        R 0 config set hotkeys-window-seconds 300
+
+        # Node 2 (a third shard, different from both node 0 and the import
+        # source node 3) claims the slot. Give node 2 the top config epoch
+        # first so node 1's gossip cannot win the slot back before the claim
+        # lands, then claim it and bump again to broadcast the new ownership to
+        # everyone. Node 0 learns through gossip, not a local SETSLOT, so it
+        # runs the import redirect path in clusterUpdateSlotsConfigWith().
+        R 2 cluster bumpepoch
+        R 2 cluster setslot $slot_moved node $n2
+        R 2 cluster bumpepoch
+        wait_for_condition 200 100 {
+            [hk_slot_owner 0 $slot_moved] eq $n2
+        } else {
+            fail "node 0 did not learn node 2 owns slot $slot_moved"
+        }
 
         assert {[lsearch [hk_names 0] $key_moved] < 0}
         assert {[lsearch [hk_names 0] $key_kept] >= 0}

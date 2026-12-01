@@ -300,46 +300,38 @@ foreach call_type {nested normal} {
         # slow_fg_command with a timeout yields without
         # VALKEYMODULE_YIELD_FLAG_CLIENTS: the event loop runs, but other
         # clients' commands are postponed until the command ends. With
-        # until-postponed the command ends as soon as it postpones a client, and
-        # replies 2 (1 if it hit the timeout first), so the commands below
-        # are sent while it runs.
+        # until-postponed the command ends as soon as it postpones a client and
+        # replies 2 (1 if it hit the timeout first). Each probe gets its own
+        # slow_fg_command, so a 2 shows that this probe was postponed: CLIENT ID
+        # (allow-busy) is not served during the yield, and PING is not rejected
+        # with BUSY.
         foreach mode {script exec} {
-            set loglines [count_log_lines 0]
-            set finished [count_log_message 0 "finished slow_fg_command"]
-            if {$mode eq "script"} {
-                $rd eval {
-                    redis.log(redis.LOG_WARNING, 'starting slow_fg_command')
-                    local reply = redis.call('slow_fg_command', 10000000, 'until-postponed')
-                    redis.log(redis.LOG_WARNING, 'finished slow_fg_command')
-                    return reply
-                } 0
-            } else {
-                $rd multi
-                $rd debug log "starting slow_fg_command"
-                $rd slow_fg_command 10000000 until-postponed
-                $rd debug log "finished slow_fg_command"
-                $rd exec
-            }
-            $rd flush
-            wait_for_log_messages 0 {"*starting slow_fg_command*"} $loglines 100 10
+            foreach {probe expected} {{client id} * ping PONG} {
+                set loglines [count_log_lines 0]
+                if {$mode eq "script"} {
+                    $rd eval {
+                        redis.log(redis.LOG_WARNING, 'starting slow_fg_command')
+                        return redis.call('slow_fg_command', 10000000, 'until-postponed')
+                    } 0
+                } else {
+                    $rd multi
+                    $rd debug log "starting slow_fg_command"
+                    $rd slow_fg_command 10000000 until-postponed
+                    $rd exec
+                }
+                $rd flush
+                wait_for_log_messages 0 {"*starting slow_fg_command*"} $loglines 100 10
 
-            # Both are postponed until the module command ends: CLIENT ID
-            # (allow-busy) is not served during the yield, and PING is not
-            # rejected with BUSY.
-            $rd2 client id
-            $rd2 ping
-            $rd2 flush
-            $rd2 read
-            assert_equal [expr {$finished + 1}] [count_log_message 0 "finished slow_fg_command"]
-            assert_equal PONG [$rd2 read]
-            if {$mode eq "script"} {
-                assert_equal 2 [$rd read]
-            } else {
-                assert_equal OK [$rd read]
-                assert_equal QUEUED [$rd read]
-                assert_equal QUEUED [$rd read]
-                assert_equal QUEUED [$rd read]
-                assert_equal {OK 2 OK} [$rd read]
+                $rd2 {*}$probe
+                if {$mode eq "script"} {
+                    assert_equal 2 [$rd read]
+                } else {
+                    assert_equal OK [$rd read]
+                    assert_equal QUEUED [$rd read]
+                    assert_equal QUEUED [$rd read]
+                    assert_equal {OK 2} [$rd read]
+                }
+                assert_match $expected [$rd2 read]
             }
         }
     }

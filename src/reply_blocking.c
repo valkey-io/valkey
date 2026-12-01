@@ -564,6 +564,39 @@ void replyBlockingApplyDeferredReplyBoundary(client *c) {
     }
 }
 
+/* A module writes the reply of a client it blocked (VM_BlockClientOnKeys reply
+ * callback, VM_UnblockClient reply or thread-safe context replies) outside
+ * processCommand, so no command hook records a boundary for it.
+ * moduleHandleBlockedClients() glues those replies into the COB between these
+ * two calls. Which writes the reply depends on is not known, so, as for WAIT
+ * (c->woff), assume all of them: hold it at the current offset. */
+void replyBlockingSnapshotBeforeModuleReply(client *c) {
+    if (!isPrimaryReplyBlockingEnabled() || c->flag.fake) return;
+    trackCommandPreExecutionPosition(c);
+}
+
+void replyBlockingHoldModuleReply(client *c) {
+    if (!c->reply_blocking_state.offset.recorded) return;
+    if (!isPrimaryReplyBlockingEnabled()) {
+        resetPreExecutionOffset(c);
+        return;
+    }
+    /* The callback's own writes (the pop of a blocked pop) propagate when the
+     * unit ends; both callers end it with postExecutionUnitOperations(), which
+     * stamps the placeholder. */
+    if (server.also_propagate.numops > 0) {
+        server.reply_blocking.has_placeholder_responses = true;
+        blockClientOnReplOffset(c, LLONG_MAX);
+        return;
+    }
+    const long long offset = server.primary_repl_offset;
+    if (getDurablyCommittedOffset() >= offset) {
+        resetPreExecutionOffset(c);
+        return;
+    }
+    blockClientOnReplOffset(c, offset);
+}
+
 /*================================= Unblocking ============================== */
 
 // Unblock responses and tasks of all blocked clients with a given consensus acked offset.

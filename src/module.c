@@ -8955,8 +8955,10 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
     ctx.blocked_privdata = bc->privdata;
     ctx.client = bc->client;
     ctx.blocked_client = bc;
+    replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->reply_callback(&ctx, (void **)c->argv, c->argc) == VALKEYMODULE_OK) served = 1;
     moduleFreeContext(&ctx);
+    replyBlockingHoldModuleReply(c);
     return served;
 }
 
@@ -9326,7 +9328,9 @@ void moduleHandleBlockedClients(void) {
                  * reply once it unblocked the client. */
                 if (!listNodeValue(reply_ln)) setDeferredArrayLen(bc->reply_client, reply_ln, 0);
             }
+            replyBlockingSnapshotBeforeModuleReply(c);
             AddReplyFromClient(c, bc->reply_client);
+            replyBlockingHoldModuleReply(c);
         }
         moduleReleaseTempClient(bc->reply_client);
         moduleReleaseTempClient(bc->thread_safe_ctx_client);

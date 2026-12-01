@@ -229,6 +229,8 @@ void replyBlockingDropHeldClients(void);
 void replyBlockingStampExecutionUnit(void);
 bool replyBlockingIsSlotImportRunning(void);
 bool replyBlockingDeniesStaleReads(void);
+void replyBlockingSnapshotBeforeModuleReply(struct client *c);
+void replyBlockingHoldModuleReply(struct client *c);
 bool isClientReplyBufferLimited(struct client *c);
 bool isMonitorOutputHeld(const struct client *c);
 void replyBlockingBeforeWrittenOutputFreed(struct client *c, struct listNode *reply_block);

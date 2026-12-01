@@ -139,7 +139,10 @@ start_server {tags {"modules durability external:skip"} overrides {appendonly ye
         r replicaof 127.0.0.1 1
         r replicaof no one
         r debug reply-blocking-resume aof
-        assert_equal {rbk:list a} [$rd read]
+        # The popped reply was held on the LPUSH, so the demotion dropped the
+        # client, as it drops every client whose reply waits on a write.
+        catch {$rd read} err
+        assert_match {*I/O error*} $err
         $w close
         # The module temp-client pool must still be valid.
         r lpush rbk:list b

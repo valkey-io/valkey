@@ -3304,17 +3304,13 @@ static int isSensitiveCommand(int argc, char **argv) {
         }
         return 0;
         /* HELLO [protover [AUTH username password] [SETNAME clientname]] */
-    } else if (argc > 4 && !strcasecmp(argv[0], "hello")) {
-        for (int j = 2; j < argc; j++) {
-            int moreargs = argc - 1 - j;
-            if (!strcasecmp(argv[j], "AUTH") && moreargs >= 2) {
-                return 1;
-            } else if (!strcasecmp(argv[j], "SETNAME") && moreargs) {
-                j++;
-            } else {
-                return 0;
-            }
+    } else if (argc > 2 && !strcasecmp(argv[0], "hello")) {
+        /* any AUTH with an argument after it carries credentials, same as
+         * the redaction helloCommand() does before validating */
+        for (int j = 1; j < argc - 1; j++) {
+            if (!strcasecmp(argv[j], "AUTH")) return 1;
         }
+        return 0;
         /* MIGRATE host port key|"" destination-db timeout [COPY] [REPLACE]
          * [AUTH password] [AUTH2 username password] [KEYS key [key ...]] */
     } else if (argc > 7 && !strcasecmp(argv[0], "migrate")) {
@@ -5251,12 +5247,12 @@ static int clusterManagerMigrateKeysInSlot(clusterManagerNode *source,
         if (config.conn_info.input_dbnum == dbnum) {
             break;
         }
+        char *dots = NULL;
+        valkeyReply *reply = NULL, *migrate_reply = NULL;
         if (cliSelect(&config, source->context) == VALKEY_ERR) {
             success = 0;
             goto next;
         }
-        char *dots = NULL;
-        valkeyReply *reply = NULL, *migrate_reply = NULL;
         reply = CLUSTER_MANAGER_COMMAND(source,
                                         "CLUSTER "
                                         "GETKEYSINSLOT %d %d",
@@ -7947,7 +7943,7 @@ static int clusterManagerCommandReshard(int argc, char **argv) {
     int opts = CLUSTER_MANAGER_OPT_VERBOSE;
     if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_USE_ATOMIC_SLOT_MIGRATION)
         opts |= CLUSTER_MANAGER_OPT_USE_ATOMIC_SLOT_MIGRATION;
-    if (!clusterApplyReshardTable(table, target, opts)) {
+    if (!(result = clusterApplyReshardTable(table, target, opts))) {
         goto cleanup;
     }
 cleanup:
@@ -8102,7 +8098,7 @@ static int clusterManagerCommandRebalance(int argc, char **argv) {
                 if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_USE_ATOMIC_SLOT_MIGRATION) {
                     opts |= CLUSTER_MANAGER_OPT_USE_ATOMIC_SLOT_MIGRATION;
                 }
-                if (!clusterApplyReshardTable(table, dst, opts)) {
+                if (!(result = clusterApplyReshardTable(table, dst, opts))) {
                     goto end_move;
                 }
             }
@@ -10002,6 +9998,7 @@ void testHint(const char *input) {
 
     sds hint = getHintForInput(input);
     printf("%s\n", hint);
+    sdsfree(hint);
     exit(0);
 }
 

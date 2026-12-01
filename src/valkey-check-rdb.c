@@ -639,7 +639,7 @@ void rdbCheckSetupSignals(void) {
  * otherwise the already open file 'fp' is checked. */
 int redis_check_rdb(char *rdbfilename, FILE *fp) {
     uint64_t dbid;
-    int selected_dbid = -1;
+    int selected_dbid = 0; /* Like the server, keys before any SELECT go to DB 0. */
     int type, rdbver;
     char buf[1024];
     long long expiretime;
@@ -740,6 +740,17 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             rdbstate.doing = RDB_CHECK_DOING_READ_LEN;
             if ((dbid = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             rdbCheckInfo("Selecting DB ID %llu", (unsigned long long)dbid);
+            /* The DB ID is kept in an int, and with --stats it also indexes the
+             * stats array, sized (dbid + 1) * OBJ_TYPE_MAX as an int. */
+            if (dbid > INT_MAX) {
+                rdbCheckError("Invalid DB ID %llu in RDB", (unsigned long long)dbid);
+                goto err;
+            }
+            if (rdbCheckStats && dbid >= INT_MAX / OBJ_TYPE_MAX) {
+                rdbCheckError("DB ID %llu is too large for --stats (max %d)", (unsigned long long)dbid,
+                              INT_MAX / OBJ_TYPE_MAX - 1);
+                goto err;
+            }
             selected_dbid = dbid;
             if (selected_dbid > rdbstate.databases) {
                 rdbstate.databases = dbid;
@@ -780,8 +791,14 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             uint64_t num_slot_ranges;
             if ((num_slot_ranges = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             for (uint64_t i = 0; i < num_slot_ranges; i++) {
-                if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
-                if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
+                uint64_t start_slot, end_slot;
+                if ((start_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+                if ((end_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+                if (start_slot >= CLUSTER_SLOTS || end_slot >= CLUSTER_SLOTS || start_slot > end_slot) {
+                    rdbCheckError("Invalid slot import range in RDB: start=%llu end=%llu",
+                                  (unsigned long long)start_slot, (unsigned long long)end_slot);
+                    goto err;
+                }
             }
             continue; /* Read type again. */
         } else if (type == RDB_OPCODE_AUX) {

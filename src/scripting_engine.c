@@ -936,7 +936,7 @@ static int maxlenCommandHandler(robj **argv, size_t argc, void *context) {
 
     if (argc == 1) {
         /* Show current value */
-        sds msg = sdscatfmt(sdsempty(), "Current maxlen is %U", ds.maxlen);
+        sds msg = sdscatfmt(sdsempty(), "Current maxlen is %U", (unsigned long long)ds.maxlen);
         scriptingEngineDebuggerLog(createObject(OBJ_STRING, msg));
     } else if (argc == 2) {
         long long new_maxlen;
@@ -946,7 +946,7 @@ static int maxlenCommandHandler(robj **argv, size_t argc, void *context) {
                 sds msg = sdscatfmt(sdsempty(), "<value> replies are not truncated.");
                 scriptingEngineDebuggerLog(createObject(OBJ_STRING, msg));
             } else {
-                sds msg = sdscatfmt(sdsempty(), "<value> replies are truncated at %U bytes.", ds.maxlen);
+                sds msg = sdscatfmt(sdsempty(), "<value> replies are truncated at %U bytes.", (unsigned long long)ds.maxlen);
                 scriptingEngineDebuggerLog(createObject(OBJ_STRING, msg));
             }
         } else {

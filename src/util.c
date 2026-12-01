@@ -513,6 +513,12 @@ int string2ull(const char *s, unsigned long long *value) {
         *value = ll;
         return 1;
     }
+    /* strtoull() negates the result when the number has a leading '-'
+     * (after optional whitespace), so a negative value below LLONG_MIN
+     * would wrap to a large positive one. Reject it here. */
+    const char *p = s;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p == '-') return 0;
     errno = 0;
     char *endptr = NULL;
     *value = strtoull(s,&endptr,10);

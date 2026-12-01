@@ -361,7 +361,6 @@ static void clusterRaftSendMsg(clusterLink *link, sds msg) {
     RAFT_STATE()->stats_bytes_sent += len;
 }
 
-/* Broadcast a single node's replication offset to all connected peers. */
 /* Broadcast to all connected peers, or to our shard's connected peers. */
 static int clusterRaftBroadcast(sds msg, bool sharded) {
     size_t msg_len = sdslen(msg);
@@ -386,6 +385,7 @@ static int clusterRaftBroadcast(sds msg, bool sharded) {
     return sent;
 }
 
+/* Broadcast a single node's replication offset to all connected peers. */
 static void clusterRaftBroadcastNodeOffset(clusterNode *node, long long offset) {
     sds msg = wireNewMsg("REPL_OFFSETS");
     msg = sdscatlen(msg, " ", 1);

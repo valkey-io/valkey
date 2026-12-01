@@ -629,7 +629,7 @@ start_server {tags {"tracking network logreqres:skip"}} {
         $rd_sg SELECT 10
         $rd_sg FLUSHDB
         $rd_sg SELECT 9
-    } {OK}
+    } {OK} {singledb:skip cluster:skip}
 
     test {Test ASYNC flushall} {
         clean_all

@@ -2173,6 +2173,7 @@ test "Raft proto: a HELLO from myself is dropped" {
         raft_send $fd "HELLO $node_id $node_addr"
 
         # The node closes the link instead of answering HI.
+        fconfigure $fd -blocking 0
         wait_for_condition 50 100 {
             [read $fd] eq "" && [eof $fd]
         } else {

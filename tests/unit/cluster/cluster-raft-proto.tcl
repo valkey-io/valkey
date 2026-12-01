@@ -2353,6 +2353,31 @@ test "Raft proto: a singleton ignores WELCOME and ADD_ME from a node it didn't M
     }
 }
 
+test "Raft proto: a node that announces another address can answer our MEET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set listen_p [raft_listen p_cport]
+        set p_port [expr {$p_cport - 10000}]
+        set p_id [string repeat "e" 40]
+        # As with cluster-announce-ip and cluster-announce-bus-port.
+        set p_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 $p_port $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+        raft_send $fd_p "HI $p_id $p_addr"
+        raft_send $fd_p "ADD_ME"
+        assert_equal OK [$rd read]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_log_entries] > 0
+        } else {
+            fail "The node wasn't invited"
+        }
+        $rd close
+        close $fd_p
+    }
+}
+
 test "Raft proto: CLUSTER MEET is answered after its client disconnects, and all clients get the answer" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set listen_p [raft_listen p_cport]

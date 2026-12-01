@@ -349,7 +349,9 @@ All clients that MEET the same address are unblocked together.
 ### Accepting ADD_ME and WELCOME
 
 ADD_ME and WELCOME answer a MEET, so they are only accepted from a node
-with a pending CLUSTER MEET, found by its address. Others are ignored, so
+with a pending CLUSTER MEET, found by its address, or by its name once the
+handshake is done, since the node may announce another address
+(`cluster-announce-ip`). Others are ignored, so
 a node can't make a singleton step down or invite it to its cluster
 without being MEET. A pending MEET stays after its client disconnects, but
 not after a restart or CLUSTER RESET.

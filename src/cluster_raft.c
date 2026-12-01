@@ -173,9 +173,11 @@ typedef struct {
 } raftPendingRead;
 
 /* A pending meet tracks a CLUSTER MEET client waiting for the NODE_JOIN
- * to be committed. Matched by target ip:cport. */
+ * to be committed. Matched by target ip:cport, or by the node's name once the
+ * handshake is done, since the node may announce another address. */
 typedef struct {
-    sds addr; /* "ip:cport" */
+    sds addr;                   /* "ip:cport" */
+    char name[CLUSTER_NAMELEN]; /* Zeros until the handshake is done */
     void *ctx;
     void (*callback)(void *ctx, const char *error);
 } raftPendingMeet;
@@ -492,6 +494,7 @@ static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node);
 static void clusterRaftSendPreVoteRequest(clusterLink *link, uint64_t term);
 static bool clusterRaftHasPendingMeet(clusterNode *node);
 static void clusterRaftUnblockMeet(clusterNode *node, const char *error);
+static void clusterRaftNamePendingMeets(clusterNode *handshake, const char *name);
 static RaftProposalResult clusterRaftApplySlotChange(sds data, int validate_only);
 static void clusterRaftProcessDeferredMeets(void);
 static void clusterRaftUpdateLocalSlotState(int slot, clusterNode *old_owner, clusterNode *new_owner);
@@ -845,6 +848,7 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
 
     clusterNode *sender = clusterLookupNode(sender_name, CLUSTER_NAMELEN);
     if (link->node && nodeInHandshake(link->node)) {
+        clusterRaftNamePendingMeets(link->node, sender_name);
         if (!sender) {
             clusterRenameNode(link->node, sender_name);
             link->node->flags &= ~CLUSTER_NODE_HANDSHAKE;
@@ -4035,9 +4039,29 @@ done:
     return ret;
 }
 
+static bool raftPendingMeetMatches(raftPendingMeet *pm, clusterNode *node, sds addr) {
+    return !memcmp(pm->name, node->name, CLUSTER_NAMELEN) || !sdscmp(pm->addr, addr);
+}
+
+/* Remember the name of the node we MEET at this address, now that the
+ * handshake is done. */
+static void clusterRaftNamePendingMeets(clusterNode *handshake, const char *name) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (listLength(rs->pending_meets) == 0) return;
+    sds addr = sdscatfmt(sdsempty(), "%s:%i", handshake->ip, handshake->cport);
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_meets, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        raftPendingMeet *pm = listNodeValue(ln);
+        if (!sdscmp(pm->addr, addr)) memcpy(pm->name, name, CLUSTER_NAMELEN);
+    }
+    sdsfree(addr);
+}
+
 /* Whether we MEET this node with CLUSTER MEET and haven't had an answer yet.
- * Found by address. The MEET stays pending if its client disconnects, but not
- * after a restart or CLUSTER RESET. */
+ * Found by name or address. The MEET stays pending if its client disconnects,
+ * but not after a restart or CLUSTER RESET. */
 static bool clusterRaftHasPendingMeet(clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_meets) == 0) return false;
@@ -4047,8 +4071,7 @@ static bool clusterRaftHasPendingMeet(clusterNode *node) {
     listNode *ln;
     listRewind(rs->pending_meets, &li);
     while (!found && (ln = listNext(&li)) != NULL) {
-        raftPendingMeet *pm = listNodeValue(ln);
-        found = !sdscmp(pm->addr, addr);
+        found = raftPendingMeetMatches(listNodeValue(ln), node, addr);
     }
     sdsfree(addr);
     return found;
@@ -4065,7 +4088,7 @@ static void clusterRaftUnblockMeet(clusterNode *node, const char *error) {
     listRewind(rs->pending_meets, &li);
     while ((ln = listNext(&li)) != NULL) {
         raftPendingMeet *pm = listNodeValue(ln);
-        if (sdscmp(pm->addr, addr)) continue;
+        if (!raftPendingMeetMatches(pm, node, addr)) continue;
         listDelNode(rs->pending_meets, ln);
         pm->callback(pm->ctx, error);
         sdsfree(pm->addr);
@@ -5402,7 +5425,7 @@ static void clusterRaftMeet(const char *ip, int port, int cport, void *ctx, void
     /* Store callback — it fires when the nodes are joined in the cluster. */
     if (callback) {
         clusterRaftState *rs = RAFT_STATE();
-        raftPendingMeet *pm = zmalloc(sizeof(*pm));
+        raftPendingMeet *pm = zcalloc(sizeof(*pm));
         pm->addr = sdscatfmt(sdsempty(), "%s:%i", norm_ip, cport);
         pm->ctx = ctx;
         pm->callback = callback;

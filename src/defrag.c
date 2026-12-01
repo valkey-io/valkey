@@ -1020,6 +1020,17 @@ static doneStatus defragStageConflatedPubsub(monotime endtime, void *target, voi
         pubsubDefragConflatedReset();
         return DEFRAG_NOT_DONE; /* required initialization */
     }
+    /* Nothing is conflated anywhere: there is no server index and therefore no
+     * client index to walk, so finish before the step takes its O(clients)
+     * snapshot (a server with 100k plain clients must pay nothing here). */
+    if (dictSize(server.pubsub_conflated_channels) == 0 &&
+        dictSize(server.pubsub_conflated_patterns) == 0 &&
+        kvstoreSize(server.pubsub_conflated_shard_channels) == 0) {
+        /* Frees nothing on the first call, but releases the snapshot of a
+         * previous step if every subscription disappeared mid-walk. */
+        pubsubDefragConflatedReset();
+        return DEFRAG_DONE;
+    }
     if (pubsubDefragConflatedStep(endtime)) {
         pubsubDefragConflatedReset();
         return DEFRAG_DONE;

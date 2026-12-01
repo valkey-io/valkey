@@ -1,45 +1,95 @@
-# Conflated Pub/Sub tests. C* commands are an extension of this fork.
+# Conflated Pub/Sub tests: the C* subscribe commands, PUBSUB CONFLATED and the
+# interval/auto-rule behavior.
+#
+# The server is restarted and driven through config files below, so these tests
+# only run against a locally spawned server.
 
-start_server {tags {"pubsub"}} {
+start_server {tags {"pubsub external:skip"}} {
+    proc conflated_stat {field} {
+        return [dict get [dict create {*}[r pubsub conflated]] $field]
+    }
+
+    # Waits for 'delta' more conflated deliveries than 'base', a delivered
+    # counter read before the publishes. This replaces fixed sleeps: the value
+    # is delivered when the server says it is.
+    proc conflated_wait_delivered {base delta {what "value"}} {
+        wait_for_condition 200 20 {
+            [conflated_stat delivered] >= $base + $delta
+        } else {
+            fail "$what was not delivered"
+        }
+    }
+
+    # Active defrag needs a jemalloc built with defrag support: a system
+    # jemalloc, or a build without the feature, refuses to enable it. Ask the
+    # server instead of guessing from the allocator name alone.
+    proc conflated_defrag_available {} {
+        if {![string match {*jemalloc*} [s mem_allocator]]} { return 0 }
+        if {[catch {r config get activedefrag} old] || [llength $old] != 2} { return 0 }
+        if {[catch {r config set activedefrag yes}]} { return 0 }
+        r config set activedefrag [lindex $old 1]
+        return 1
+    }
+
+    # Enables active defrag regardless of the fragmentation ratio and waits for
+    # one whole conflated walk, so state built before the call has been visited.
+    # A walk already in progress is stopped first, so the fresh one starts after
+    # the state was built. The settings are restored when the test ends.
+    proc conflated_defrag_visit {what} {
+        test_config_set r activedefrag no
+        set scanned0 [conflated_stat defrag_scanned]
+        set runs0 [conflated_stat defrag_runs]
+        test_config_set r active-defrag-threshold-lower 0
+        test_config_set r active-defrag-ignore-bytes 1
+        test_config_set r activedefrag yes
+        wait_for_condition 400 20 {
+            [conflated_stat defrag_runs] > $runs0 &&
+            [conflated_stat defrag_scanned] > $scanned0
+        } else {
+            fail "active defrag did not complete a walk over $what"
+        }
+    }
+
     test "CSUBSCRIBE delivers only the latest value per interval" {
-        r config set conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd CSUBSCRIBE cfoo
         assert_equal {subscribe cfoo 1} [$rd read]
         # PUBLISH counts the subscriber that accepted the value, even though
         # delivery is deferred to the interval tick. The long interval keeps
         # the timer from delivering between the two publishes.
+        set delivered0 [conflated_stat delivered]
         assert_equal 1 [r publish cfoo 1]
         assert_equal 1 [r publish cfoo 2]
         r config set conflated-pubsub-interval-ms 50
-        after 200
+        conflated_wait_delivered $delivered0 1
         assert_equal {message cfoo 2} [$rd read]
         $rd close
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "CPSUBSCRIBE keeps one latest value per matching channel" {
-        r config set conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd CPSUBSCRIBE cbar:*
         assert_equal {psubscribe cbar:* 1} [$rd read]
+        set delivered0 [conflated_stat delivered]
         assert_equal 1 [r publish cbar:a 1]
         assert_equal 1 [r publish cbar:a 2]
         assert_equal 1 [r publish cbar:b 3]
         r config set conflated-pubsub-interval-ms 50
-        after 200
+        conflated_wait_delivered $delivered0 2 "pattern values"
         set first [$rd read]
         set second [$rd read]
         assert_equal {pmessage cbar:* cbar:a 2} $first
         assert_equal {pmessage cbar:* cbar:b 3} $second
         $rd close
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "conflated-pubsub-auto rules route and set the interval" {
-        r config set conflated-pubsub-interval-ms 200
+        test_config_set r conflated-pubsub-interval-ms 200
         r acl setuser ruleuser on nopass resetchannels &* +@pubsub
-        r config set conflated-pubsub-auto "ruleuser irule:* 30"
+        test_defer {catch {r acl deluser ruleuser}}
+        test_config_set r conflated-pubsub-auto "ruleuser irule:* 30"
         set rd [valkey_deferring_client]
         $rd AUTH ruleuser x
         assert_equal OK [$rd read]
@@ -47,16 +97,15 @@ start_server {tags {"pubsub"}} {
         assert_equal {subscribe irule:x 1} [$rd read]
         # The rule routed it to the conflated index, not the stock one.
         assert_equal {irule:x 1} [r pubsub cnumsub irule:x]
+        set delivered0 [conflated_stat delivered]
         r publish irule:x one
-        after 200
+        conflated_wait_delivered $delivered0 1
         assert_equal {message irule:x one} [$rd read]
         $rd close
-        r config set conflated-pubsub-auto ""
-        r acl deluser ruleuser
     }
 
     test "PUBSUB CONFLATED and CNUMSUB expose conflated subscriptions" {
-        r config set conflated-pubsub-interval-ms 200
+        test_config_set r conflated-pubsub-interval-ms 200
         set rd [valkey_deferring_client]
         $rd CSUBSCRIBE cstats
         assert_equal {subscribe cstats 1} [$rd read]
@@ -68,10 +117,10 @@ start_server {tags {"pubsub"}} {
         $rd close
     }
 
-    test "conflated pending memory caps drop and recycle entries" {
-        r config set conflated-pubsub-interval-ms 60000
-        r config set conflated-pubsub-max-pending-keys 2
-        r config set conflated-pubsub-max-pending-bytes 1024
+    test "pending key and byte caps bound pattern entries" {
+        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-max-pending-keys 2
+        test_config_set r conflated-pubsub-max-pending-bytes 1024
         set rd [valkey_deferring_client]
         $rd CPSUBSCRIBE ccap:*
         assert_equal {psubscribe ccap:* 1} [$rd read]
@@ -84,13 +133,10 @@ start_server {tags {"pubsub"}} {
         assert {[dict get $stats pattern_entries] <= 2}
         assert {[dict get $stats pending_bytes] <= 1024}
         $rd close
-        r config set conflated-pubsub-max-pending-keys 100000
-        r config set conflated-pubsub-max-pending-bytes 67108864
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "CLIENT LIST exposes conflated subscription counts" {
-        r config set conflated-pubsub-interval-ms 100
+        test_config_set r conflated-pubsub-interval-ms 100
         set rd [valkey_deferring_client]
         $rd CSUBSCRIBE clist:exact
         assert_equal {subscribe clist:exact 1} [$rd read]
@@ -112,51 +158,51 @@ start_server {tags {"pubsub"}} {
         }
         set info [r client list]
         assert {![string match {*csub=1*} $info]}
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "CSSUBSCRIBE delivers only the latest shard value" {
-        r config set conflated-pubsub-interval-ms 100
+        # The long interval guarantees both values are pending when the second
+        # publish replaces the first; only the delivery waits for the short one.
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd CSSUBSCRIBE cshard
         assert_equal {ssubscribe cshard 1} [$rd read]
+        set delivered0 [conflated_stat delivered]
         assert_equal 1 [r spublish cshard 1]
         assert_equal 1 [r spublish cshard 2]
         assert_equal {cshard 1} [r pubsub cshardnumsub cshard]
         assert_equal {cshard} [r pubsub cshardchannels csh*]
-        set stats [dict create {*}[r pubsub conflated]]
-        assert_equal 1 [dict get $stats shard_channels]
-        assert_equal 1 [dict get $stats shard_subscriptions]
-        after 300
+        assert_equal 1 [conflated_stat shard_channels]
+        assert_equal 1 [conflated_stat shard_subscriptions]
+        r config set conflated-pubsub-interval-ms 50
+        conflated_wait_delivered $delivered0 1 "shard value"
         assert_equal {smessage cshard 2} [$rd read]
         $rd CSUNSUBSCRIBE cshard
         assert_equal {sunsubscribe cshard 0} [$rd read]
         $rd close
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "SSUBSCRIBE auto rule routes to the conflated shard index" {
-        r config set conflated-pubsub-interval-ms 200
+        test_config_set r conflated-pubsub-interval-ms 200
         r acl setuser sharduser on nopass resetchannels &* +@pubsub
-        r config set conflated-pubsub-auto "sharduser ishard:* 30"
+        test_defer {catch {r acl deluser sharduser}}
+        test_config_set r conflated-pubsub-auto "sharduser ishard:* 30"
         set rd [valkey_deferring_client]
         $rd AUTH sharduser x
         assert_equal OK [$rd read]
         $rd SSUBSCRIBE ishard:x
         assert_equal {ssubscribe ishard:x 1} [$rd read]
         assert_equal {ishard:x 1} [r pubsub cshardnumsub ishard:x]
+        set delivered0 [conflated_stat delivered]
         r spublish ishard:x one
-        after 200
+        conflated_wait_delivered $delivered0 1 "shard value"
         assert_equal {smessage ishard:x one} [$rd read]
         $rd close
-        r config set conflated-pubsub-auto ""
-        r acl deluser sharduser
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "CONFIG REWRITE persists ordered auto rules" {
-        r config set conflated-pubsub-interval-ms 100
-        r config set conflated-pubsub-auto "app tick:* 50 feed * 200"
+        test_config_set r conflated-pubsub-interval-ms 100
+        test_config_set r conflated-pubsub-auto "app tick:* 50 feed * 200"
         r config rewrite
         set config_file [srv 0 config_file]
         set f [open $config_file r]
@@ -171,13 +217,15 @@ start_server {tags {"pubsub"}} {
         set rules [lindex [r config get conflated-pubsub-auto] 1]
         assert_match {*tick:*" 50*} $rules
         assert_match {*feed*200*} $rules
+        # The restart loaded the rewritten file, so the deferred restore above
+        # was skipped (the run id changed); leave the shared server neutral.
         r config set conflated-pubsub-auto ""
         r config set conflated-pubsub-interval-ms 0
     }
 
     test "auto rules support spaces, colons and equals" {
-        r config set conflated-pubsub-interval-ms 100
-        r config set conflated-pubsub-auto {* "space chan:eq=1" 50}
+        test_config_set r conflated-pubsub-interval-ms 100
+        test_config_set r conflated-pubsub-auto {* "space chan:eq=1" 50}
         r config rewrite
         set f [open [srv 0 config_file] r]
         set content [read $f]
@@ -189,35 +237,55 @@ start_server {tags {"pubsub"}} {
         $rd SUBSCRIBE {space chan:eq=1}
         assert_equal [list subscribe "space chan:eq=1" 1] [$rd read]
         assert_equal [list "space chan:eq=1" 1] [r pubsub cnumsub {space chan:eq=1}]
+        set delivered0 [conflated_stat delivered]
         r publish {space chan:eq=1} value
-        after 200
+        conflated_wait_delivered $delivered0 1
         assert_equal [list message "space chan:eq=1" value] [$rd read]
         $rd close
+        # The restart skipped the deferred restore; reset the shared server.
         r config set conflated-pubsub-auto ""
         r config set conflated-pubsub-interval-ms 0
     }
 
+    test "CONFIG REWRITE drops an empty auto table" {
+        r config set conflated-pubsub-auto ""
+        r config rewrite
+        set f [open [srv 0 config_file] r]
+        set content [read $f]
+        close $f
+        set count 0
+        foreach line [split $content "\n"] {
+            if {[string match "conflated-pubsub-auto *" $line]} { incr count }
+        }
+        assert_equal 0 $count
+        restart_server 0 true false
+        assert_equal {} [lindex [r config get conflated-pubsub-auto] 1]
+    }
+
     test "ACL revocation closes conflated shard subscribers" {
-        r config set conflated-pubsub-interval-ms 100
+        test_config_set r conflated-pubsub-interval-ms 100
         r acl setuser shardrevoke on nopass resetchannels &ok:* +@pubsub
+        test_defer {catch {r acl deluser shardrevoke}}
         set rd [valkey_deferring_client]
         $rd AUTH shardrevoke x
         assert_equal OK [$rd read]
         $rd CSSUBSCRIBE ok:shard
         assert_equal {ssubscribe ok:shard 1} [$rd read]
         r acl setuser shardrevoke resetchannels &other:* +@pubsub
-        after 100
-        set stats [dict create {*}[r pubsub conflated]]
-        assert_equal 0 [dict get $stats shard_subscriptions]
-        set info [r client list]
-        assert {![string match {*cssub=1*} $info]}
+        wait_for_condition 50 100 {
+            [conflated_stat shard_subscriptions] == 0 &&
+            ![string match {*cssub=1*} [r client list]]
+        } else {
+            fail "ACL revocation did not close the conflated shard subscriber"
+        }
         $rd close
-        r acl deluser shardrevoke
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "conflated subscriptions survive active defrag" {
-        r config set conflated-pubsub-interval-ms 1000
+        if {![conflated_defrag_available]} {
+            skip "active defrag unavailable"
+        }
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         set channels {}
         for {set i 0} {$i < 50} {incr i} { lappend channels "defrag:$i" }
@@ -228,16 +296,12 @@ start_server {tags {"pubsub"}} {
                 r publish $channel "v$round"
             }
         }
-        set defrag0 [dict get [dict create {*}[r pubsub conflated]] defrag_scanned]
-        r config set activedefrag yes
-        r config set active-defrag-threshold-lower 0
-        r config set active-defrag-ignore-bytes 1
-        wait_for_condition 200 20 {
-            [dict get [dict create {*}[r pubsub conflated]] defrag_scanned] > $defrag0
-        } else {
-            fail "active defrag did not visit the conflated client"
-        }
-        after 1500
+        # The 60 s interval keeps every payload pending while defrag walks the
+        # client, so the latest value is still there to be delivered after.
+        conflated_defrag_visit "the conflated client"
+        set delivered0 [conflated_stat delivered]
+        r config set conflated-pubsub-interval-ms 50
+        conflated_wait_delivered $delivered0 50 "values kept across defrag"
         array set latest {}
         for {set i 0} {$i < 50} {incr i} {
             lassign [$rd read] _ channel payload
@@ -247,71 +311,58 @@ start_server {tags {"pubsub"}} {
             assert_equal v9 $latest($channel)
         }
         $rd close
-        r config set activedefrag no
-        r config set active-defrag-threshold-lower 10
-        r config set active-defrag-ignore-bytes 100mb
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "changing the interval reschedules pending values" {
-        r config set conflated-pubsub-interval-ms 1000
+        # The original interval is far beyond the wait below: if the interval
+        # change did not reschedule the pending value, this test must fail
+        # instead of seeing the original deadline come around.
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd CSUBSCRIBE slow:interval
         assert_equal {subscribe slow:interval 1} [$rd read]
+        set delivered0 [conflated_stat delivered]
         r publish slow:interval value
-        set delivered0 [dict get [dict create {*}[r pubsub conflated]] delivered]
         r config set conflated-pubsub-interval-ms 50
-        wait_for_condition 100 20 {
-            [dict get [dict create {*}[r pubsub conflated]] delivered] > $delivered0
-        } else {
-            fail "rescheduled value was not delivered"
-        }
+        conflated_wait_delivered $delivered0 1 "rescheduled value"
         assert_equal {message slow:interval value} [$rd read]
         $rd close
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "conflated shard subscriptions survive active defrag" {
-        r config set conflated-pubsub-interval-ms 1000
+        if {![conflated_defrag_available]} {
+            skip "active defrag unavailable"
+        }
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd CSSUBSCRIBE defrag:shard
         assert_equal {ssubscribe defrag:shard 1} [$rd read]
         for {set i 0} {$i < 20} {incr i} { r spublish defrag:shard "s$i" }
-        set defrag0 [dict get [dict create {*}[r pubsub conflated]] defrag_scanned]
-        r config set activedefrag yes
-        r config set active-defrag-threshold-lower 0
-        r config set active-defrag-ignore-bytes 1
-        wait_for_condition 200 20 {
-            [dict get [dict create {*}[r pubsub conflated]] defrag_scanned] > $defrag0
-        } else {
-            fail "active defrag did not visit the conflated shard client"
-        }
-        after 1500
+        conflated_defrag_visit "the conflated shard client"
+        set delivered0 [conflated_stat delivered]
+        r config set conflated-pubsub-interval-ms 50
+        conflated_wait_delivered $delivered0 1 "shard value kept across defrag"
         assert_equal {smessage defrag:shard s19} [$rd read]
         $rd close
-        r config set activedefrag no
-        r config set active-defrag-threshold-lower 10
-        r config set active-defrag-ignore-bytes 100mb
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "conflated delivery keeps empty, binary and integer payloads" {
-        r config set conflated-pubsub-interval-ms 100
+        test_config_set r conflated-pubsub-interval-ms 100
         set rd [valkey_deferring_client]
         $rd CSUBSCRIBE cpayload
         assert_equal {subscribe cpayload 1} [$rd read]
+        set delivered0 [conflated_stat delivered]
         r publish cpayload ""
-        after 250
+        conflated_wait_delivered $delivered0 1 "empty payload"
         assert_equal [list message cpayload ""] [$rd read]
         set binary_payload [binary format H* "00ff01"]
         r publish cpayload $binary_payload
-        after 250
+        conflated_wait_delivered $delivered0 2 "binary payload"
         assert_equal [list message cpayload $binary_payload] [$rd read]
         r publish cpayload 12345
-        after 250
+        conflated_wait_delivered $delivered0 3 "integer payload"
         assert_equal [list message cpayload 12345] [$rd read]
         $rd close
-        r config set conflated-pubsub-interval-ms 0
     }
 
     proc conflated_client_field {name field} {
@@ -324,12 +375,8 @@ start_server {tags {"pubsub"}} {
         return $value
     }
 
-    proc conflated_stat {field} {
-        return [dict get [dict create {*}[r pubsub conflated]] $field]
-    }
-
     test "conflated memory is attributed to CLIENT LIST tot-mem" {
-        r config set conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd client setname mem-client
         assert_equal OK [$rd read]
@@ -376,11 +423,10 @@ start_server {tags {"pubsub"}} {
         assert {$after_shard <= $base + 65536}
 
         $rd close
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "interval 0 drops pending payloads and keeps subscriptions" {
-        r config set conflated-pubsub-interval-ms 500
+        test_config_set r conflated-pubsub-interval-ms 500
         set rd [valkey_deferring_client]
         $rd CSUBSCRIBE itest
         assert_equal {subscribe itest 1} [$rd read]
@@ -399,19 +445,19 @@ start_server {tags {"pubsub"}} {
         assert_equal {unsubscribe itest 0} [$rd read]
         $rd CSUBSCRIBE itest
         assert_equal {subscribe itest 1} [$rd read]
+        set delivered0 [conflated_stat delivered]
         r publish itest new
-        after 250
+        conflated_wait_delivered $delivered0 1
         assert_equal {message itest new} [$rd read]
         $rd close
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "byte caps count payload bytes and not slot overhead" {
-        r config set conflated-pubsub-interval-ms 60000
-        r config set conflated-pubsub-max-pending-bytes 100
-        r config set conflated-pubsub-max-total-pending-bytes 0
-        r config set conflated-pubsub-max-pending-keys 0
-        r config set conflated-pubsub-max-total-pending-keys 0
+        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-max-pending-bytes 100
+        test_config_set r conflated-pubsub-max-total-pending-bytes 0
+        test_config_set r conflated-pubsub-max-pending-keys 0
+        test_config_set r conflated-pubsub-max-total-pending-keys 0
         set dropped0 [conflated_stat dropped]
         set rd [valkey_deferring_client]
         $rd CPSUBSCRIBE tiny:*
@@ -425,18 +471,13 @@ start_server {tags {"pubsub"}} {
         assert_equal 100 [conflated_stat pending_bytes]
         assert {[conflated_stat dropped] - $dropped0 >= 1}
         $rd close
-        r config set conflated-pubsub-max-pending-bytes 67108864
-        r config set conflated-pubsub-max-total-pending-bytes 268435456
-        r config set conflated-pubsub-max-pending-keys 100000
-        r config set conflated-pubsub-max-total-pending-keys 1000000
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "single-line auto lists trim spaces and keep literal = aliases" {
-        r config set conflated-pubsub-auto ""
-        r config set conflated-pubsub-auto-users ""
-        r config set conflated-pubsub-auto-patterns "lit=0,inv=abc"
-        r config set conflated-pubsub-interval-ms 100
+        test_config_set r conflated-pubsub-auto ""
+        test_config_set r conflated-pubsub-auto-users ""
+        test_config_set r conflated-pubsub-auto-patterns "lit=0,inv=abc"
+        test_config_set r conflated-pubsub-interval-ms 100
         set rd [valkey_deferring_client]
 
         $rd SUBSCRIBE lit
@@ -455,6 +496,7 @@ start_server {tags {"pubsub"}} {
 
         r config set conflated-pubsub-auto-patterns ""
         r acl setuser spaceuser on nopass resetchannels &* +@pubsub
+        test_defer {catch {r acl deluser spaceuser}}
         r config set conflated-pubsub-auto-users " spaceuser=50 "
         set rd [valkey_deferring_client]
         $rd AUTH spaceuser x
@@ -463,10 +505,6 @@ start_server {tags {"pubsub"}} {
         assert_equal {subscribe spaced 1} [$rd read]
         assert_equal {spaced 1} [r pubsub cnumsub spaced]
         $rd close
-        r acl deluser spaceuser
-        r config set conflated-pubsub-auto-users ""
-        r config set conflated-pubsub-auto-patterns ""
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "overflow at 20k pattern entries stays bounded" {
@@ -475,12 +513,12 @@ start_server {tags {"pubsub"}} {
         } else {
             fail "pending state did not drain"
         }
-        r config set conflated-pubsub-interval-ms 60000
-        r config set conflated-pubsub-max-pending-keys 20000
-        r config set conflated-pubsub-max-total-pending-keys 0
-        r config set conflated-pubsub-max-pending-bytes 0
-        r config set conflated-pubsub-max-total-pending-bytes 0
-        r config set conflated-pubsub-overflow-policy drop_newest
+        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-max-pending-keys 20000
+        test_config_set r conflated-pubsub-max-total-pending-keys 0
+        test_config_set r conflated-pubsub-max-pending-bytes 0
+        test_config_set r conflated-pubsub-max-total-pending-bytes 0
+        test_config_set r conflated-pubsub-overflow-policy drop_newest
         set dropped0 [conflated_stat dropped]
         set evicted0 [conflated_stat evicted]
         set rd [valkey_deferring_client]
@@ -505,23 +543,18 @@ start_server {tags {"pubsub"}} {
         assert_equal 20000 [conflated_stat pending]
 
         $rd close
-        r config set conflated-pubsub-overflow-policy drop_newest
-        r config set conflated-pubsub-max-pending-keys 100000
-        r config set conflated-pubsub-max-total-pending-keys 1000000
-        r config set conflated-pubsub-max-pending-bytes 67108864
-        r config set conflated-pubsub-max-total-pending-bytes 268435456
-        r config set conflated-pubsub-interval-ms 0
     }
 
     test "rescheduled pending values are delivered from the global queue" {
-        r config set conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [valkey_deferring_client]
         $rd CPSUBSCRIBE batch:*
         assert_equal {psubscribe batch:* 1} [$rd read]
         for {set i 0} {$i < 5000} {incr i} { r publish "batch:$i" "v$i" }
         assert_equal 5000 [conflated_stat pending]
+        set delivered0 [conflated_stat delivered]
         r config set conflated-pubsub-interval-ms 50
-        after 500
+        conflated_wait_delivered $delivered0 5000 "rescheduled values"
         array set got {}
         for {set i 0} {$i < 5000} {incr i} {
             lassign [$rd read] _ pattern channel payload
@@ -533,6 +566,5 @@ start_server {tags {"pubsub"}} {
         assert_equal v4999 $got(batch:4999)
         assert_equal 0 [conflated_stat pending]
         $rd close
-        r config set conflated-pubsub-interval-ms 0
     }
 }

@@ -2954,6 +2954,10 @@ void resetServerStats(void) {
     server.pubsub_conflated_backpressure = 0;
     server.pubsub_conflated_defrag_scanned = 0;
     server.pubsub_conflated_defrag_runs = 0;
+    /* Only counters are reset here. The conflated Pub/Sub gauges (subscriptions,
+     * pending, pattern_entries, parked) and the live queue/scheduling state are
+     * owned by pubsub.c and must survive CONFIG RESETSTAT: zeroing the parked
+     * gauge while its list is non-empty would break the list invariants. */
     server.stat_total_eviction_exceeded_time = 0;
     server.stat_last_eviction_exceeded_time = 0;
     server.stat_keyspace_misses = 0;
@@ -3257,6 +3261,12 @@ void initServer(void) {
     server.pubsub_conflated_heap = NULL;
     server.pubsub_conflated_heap_len = 0;
     server.pubsub_conflated_heap_cap = 0;
+    /* Live queue/backpressure state (not RESETSTAT statistics). The parked
+     * gauge counts the slots on the clients in this list, so both are only
+     * zeroed/created here at startup. */
+    server.pubsub_conflated_parked_clients = listCreate();
+    server.pubsub_conflated_backpressure_when = 0;
+    server.pubsub_conflated_parked = 0;
     server.pubsub_conflated_next_due = LLONG_MAX;
     server.pubsub_conflated_timer_id = -1;
     server.pubsub_conflated_timer_when = 0;
@@ -5057,10 +5067,8 @@ int processCommand(client *c) {
         c->cmd->proc != cpsubscribeCommand && c->cmd->proc != punsubscribeCommand && c->cmd->proc != cpunsubscribeCommand &&
         c->cmd->proc != quitCommand && c->cmd->proc != resetCommand) {
         sds pubsub_err = sdscatprintf(sdsempty(),
-                                      "Can't execute '%s': only "
-                                      "SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE/CSUBSCRIBE/CPSUBSCRIBE/CSSUBSCRIBE / "
-                                      "UNSUBSCRIBE/PUNSUBSCRIBE/SUNSUBSCRIBE/CUNSUBSCRIBE/CPUNSUBSCRIBE/CSUNSUBSCRIBE / "
-                                      "PING / QUIT / RESET are allowed in this context",
+                                      "Can't execute '%s': only (P|S)SUBSCRIBE / "
+                                      "(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
                                       c->cmd->fullname);
         sdsmapchars(pubsub_err, "\r\n", "  ", 2);
         rejectCommandSds(c, pubsub_err, 1);
@@ -7014,8 +7022,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "pubsub_conflated_evicted:%llu\r\n", server.pubsub_conflated_evicted,
                 "pubsub_conflated_flush_truncated:%llu\r\n", server.pubsub_conflated_flush_truncated,
                 "pubsub_conflated_backpressure:%llu\r\n", server.pubsub_conflated_backpressure,
-                "pubsub_conflated_defrag_scanned:%llu\r\n", server.pubsub_conflated_defrag_scanned,
-                "pubsub_conflated_defrag_runs:%llu\r\n", server.pubsub_conflated_defrag_runs,
                 "latest_fork_usec:%lld\r\n", server.stat_fork_time,
                 "total_forks:%lld\r\n", server.stat_total_forks,
                 "migrate_cached_sockets:%zu\r\n", dictSize(server.migrate_cached_sockets),

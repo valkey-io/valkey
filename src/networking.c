@@ -288,7 +288,10 @@ static inline int isReplicaReadyForReplData(client *replica) {
 int cmdHasPushAsReply(struct serverCommand *cmd) {
     if (!cmd) return 0;
     return cmd->proc == subscribeCommand || cmd->proc == unsubscribeCommand || cmd->proc == psubscribeCommand ||
-           cmd->proc == punsubscribeCommand || cmd->proc == ssubscribeCommand || cmd->proc == sunsubscribeCommand;
+           cmd->proc == punsubscribeCommand || cmd->proc == ssubscribeCommand || cmd->proc == sunsubscribeCommand ||
+           cmd->proc == csubscribeCommand || cmd->proc == cunsubscribeCommand ||
+           cmd->proc == cpsubscribeCommand || cmd->proc == cpunsubscribeCommand ||
+           cmd->proc == cssubscribeCommand || cmd->proc == csunsubscribeCommand;
 }
 
 /* Publish-to-self push must wait until after the command reply. */

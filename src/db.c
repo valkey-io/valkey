@@ -2620,6 +2620,7 @@ ChannelSpecs commands_with_channels[] = {
     {unsubscribeCommand, CMD_CHANNEL_UNSUBSCRIBE, 1, -1},
     {cunsubscribeCommand, CMD_CHANNEL_UNSUBSCRIBE, 1, -1},
     {cpunsubscribeCommand, CMD_CHANNEL_PATTERN | CMD_CHANNEL_UNSUBSCRIBE, 1, -1},
+    {csunsubscribeCommand, CMD_CHANNEL_UNSUBSCRIBE, 1, -1},
     {sunsubscribeCommand, CMD_CHANNEL_UNSUBSCRIBE, 1, -1},
     {psubscribeCommand, CMD_CHANNEL_PATTERN | CMD_CHANNEL_SUBSCRIBE, 1, -1},
     {punsubscribeCommand, CMD_CHANNEL_PATTERN | CMD_CHANNEL_UNSUBSCRIBE, 1, -1},

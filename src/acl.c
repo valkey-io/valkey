@@ -2623,7 +2623,7 @@ static list *getUpcomingChannelList(user *new, user *original) {
 
 /* Check one conflated index (exact/pattern/shard) against the upcoming
  * channel list. */
-static int ACLShouldKillConflatedIndex(client *c, list *upcoming, dict *index, int pattern) {
+static int ACLShouldKillConflatedIndex(list *upcoming, dict *index, int pattern) {
     dictIterator *di = dictGetIterator(index);
     dictEntry *de;
     int kill = 0;
@@ -2680,9 +2680,9 @@ static int ACLShouldKillPubsubClient(client *c, list *upcoming) {
         }
         if (!kill) {
             /* Check conflated exact/pattern/shard channel violations. */
-            kill = ACLShouldKillConflatedIndex(c, upcoming, c->pubsub_data->conflated_channels, 0) ||
-                   ACLShouldKillConflatedIndex(c, upcoming, c->pubsub_data->conflated_patterns, 1) ||
-                   ACLShouldKillConflatedIndex(c, upcoming, c->pubsub_data->conflated_shard_channels, 0);
+            kill = ACLShouldKillConflatedIndex(upcoming, c->pubsub_data->conflated_channels, 0) ||
+                   ACLShouldKillConflatedIndex(upcoming, c->pubsub_data->conflated_patterns, 1) ||
+                   ACLShouldKillConflatedIndex(upcoming, c->pubsub_data->conflated_shard_channels, 0);
         }
 
         if (kill) {

@@ -1321,6 +1321,10 @@ typedef struct ClientPubSubData {
     uint16_t conflated_interval_cap;
     struct conflatedSub *conflated_null_head; /* delivered pattern entries ready to recycle */
     struct conflatedSub *conflated_null_tail;
+    struct conflatedSub *conflated_parked_head; /* backpressured slots, oldest first */
+    struct conflatedSub *conflated_parked_tail;
+    struct listNode *conflated_parked_node;  /* node in server parked-clients list */
+    int32_t conflated_parked_min_interval;   /* smallest parked interval; 0 = none */
     size_t pubsub_object_mem;        /* Memory used by channel/pattern name robj objects. */
     /* If this client is in tracking mode and this field is non zero,
      * invalidation messages for keys fetched by this client will be sent to
@@ -2482,6 +2486,9 @@ struct valkeyServer {
     struct conflatedInterval **pubsub_conflated_heap; /* min-heap of non-empty interval buckets */
     size_t pubsub_conflated_heap_len;
     size_t pubsub_conflated_heap_cap;
+    list *pubsub_conflated_parked_clients;            /* clients with parked slots */
+    mstime_t pubsub_conflated_backpressure_when;       /* next parked retry check */
+    unsigned long long pubsub_conflated_parked;       /* gauge: parked backpressured slots */
     mstime_t pubsub_conflated_next_due;                /* earliest pending due; LLONG_MAX = none */
     long long pubsub_conflated_timer_id;               /* ae timer id, -1 when not created */
     mstime_t pubsub_conflated_timer_when;              /* wall time of the scheduled timer */

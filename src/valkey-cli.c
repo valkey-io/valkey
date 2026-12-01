@@ -2716,6 +2716,8 @@ static int parseOptions(int argc, char **argv) {
             if (!strcmp(arg, "0")) {
                 config.memkeys_samples = 0;
             } else {
+                /* Unsigned is deliberate: keep negative atoi results wrapping
+                 * to a large count instead of staying negative in long long. */
                 unsigned samples = atoi(arg);
                 if (samples == 0)
                     config.memkeys_samples = MEMKEYS_SAMPLES_DEFAULT;
@@ -10138,6 +10140,7 @@ int main(int argc, char **argv) {
     config.pipe_timeout = CLI_DEFAULT_PIPE_TIMEOUT;
     config.bigkeys = 0;
     config.memkeys = 0;
+    config.memkeys_samples = MEMKEYS_SAMPLES_DEFAULT;
     config.hotkeys = 0;
     config.stdin_lastarg = 0;
     config.stdin_tag_arg = 0;

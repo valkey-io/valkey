@@ -18,6 +18,7 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
         } else {
             fail "Cluster size: [get_cluster_info_field $r0 cluster_size] [get_cluster_info_field $r1 cluster_size]"
         }
+        raft_assert_same_cluster_id {0 -1}
     }
 }
 
@@ -39,6 +40,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
         } else {
             fail "Sizes: [get_cluster_info_field $r0 cluster_size] [get_cluster_info_field [srv -1 client] cluster_size] [get_cluster_info_field [srv -4 client] cluster_size]"
         }
+        raft_assert_same_cluster_id {0 -1 -2 -3 -4}
     }
 }
 
@@ -60,6 +62,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
         } else {
             fail "Sizes: [get_cluster_info_field [srv 0 client] cluster_size] [get_cluster_info_field [srv -1 client] cluster_size] [get_cluster_info_field [srv -4 client] cluster_size]"
         }
+        raft_assert_same_cluster_id {0 -1 -2 -3 -4}
     }
 }
 
@@ -81,6 +84,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
         } else {
             fail "Sizes: [get_cluster_info_field $r0 cluster_size] [get_cluster_info_field [srv -1 client] cluster_size] [get_cluster_info_field [srv -4 client] cluster_size]"
         }
+        raft_assert_same_cluster_id {0 -1 -2 -3 -4}
     }
 }
 
@@ -132,6 +136,36 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
     }
 }
 
+start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 3000}} {
+    test "Raft MEET: two singletons that MEET each other form one cluster" {
+        # Pause r1, so that it gets r0's MEET together with its own.
+        set rd0 [valkey_deferring_client 0]
+        set rd1 [valkey_deferring_client -1]
+        pause_process [srv -1 pid]
+        $rd0 CLUSTER MEET [srv -1 host] [srv -1 port]
+        $rd1 CLUSTER MEET [srv 0 host] [srv 0 port]
+        after 200
+        resume_process [srv -1 pid]
+        assert_equal OK [$rd0 read]
+        assert_equal OK [$rd1 read]
+        $rd0 close
+        $rd1 close
+
+        # Well before the joiner timeout (4x cluster-node-timeout), if they
+        # stepped down for each other.
+        set r0 [srv 0 client]
+        set r1 [srv -1 client]
+        wait_for_condition 50 100 {
+            [get_cluster_info_field $r0 cluster_raft_leader] ne "" &&
+            [get_cluster_info_field $r0 cluster_raft_leader] eq [get_cluster_info_field $r1 cluster_raft_leader] &&
+            [raft_node_visible $r0 [$r1 CLUSTER MYID]] && [raft_node_visible $r1 [$r0 CLUSTER MYID]]
+        } else {
+            fail "No single cluster: [get_cluster_info_field $r0 cluster_raft_leader] [get_cluster_info_field $r1 cluster_raft_leader]"
+        }
+        raft_assert_same_cluster_id {0 -1}
+    }
+}
+
 start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}} {
     test "Raft MEET: merging two clusters is rejected" {
         # Form two separate 2-node clusters.
@@ -150,6 +184,12 @@ start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}}
         # Attempting to merge them should fail.
         catch {[srv 0 client] CLUSTER MEET [srv -2 host] [srv -2 port]} err
         assert_match "ERR Cannot merge*" $err
+
+        # Each cluster keeps its own cluster ID.
+        raft_assert_same_cluster_id {0 -1}
+        raft_assert_same_cluster_id {-2 -3}
+        assert {[get_cluster_info_field [srv 0 client] cluster_raft_cluster_id] ne
+                [get_cluster_info_field [srv -2 client] cluster_raft_cluster_id]}
     }
 }
 

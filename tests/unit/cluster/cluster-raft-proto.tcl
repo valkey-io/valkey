@@ -2,11 +2,18 @@
 # A single valkey-server is started and we connect to its cluster bus port,
 # speaking the raft wire protocol directly.
 
-# Build a raft wire message: "RAFT" + 4-byte big-endian length + payload.
-proc raft_msg {payload} {
-    set len [expr {8 + [string length $payload]}]
+# Cluster ID of the last message received by raft_recv, as 16 hex digits.
+set ::raft_last_cluster_id ""
+
+# Build a raft wire message: "RAFT" + 4-byte big-endian length + 8-byte
+# big-endian cluster ID + payload. By default the message has the server's
+# cluster ID, as if we were in its cluster.
+proc raft_msg {payload {cluster_id ""}} {
+    if {$cluster_id eq ""} {set cluster_id [CI 0 cluster_raft_cluster_id]}
+    set len [expr {16 + [string length $payload]}]
     set hdr "RAFT"
     append hdr [binary format I $len]
+    append hdr [binary format H16 $cluster_id]
     append hdr $payload
     return $hdr
 }
@@ -19,20 +26,20 @@ proc raft_connect {host port} {
 }
 
 # Send a raft message on a cluster bus connection.
-proc raft_send {fd payload} {
-    puts -nonewline $fd [raft_msg $payload]
+proc raft_send {fd payload {cluster_id ""}} {
+    puts -nonewline $fd [raft_msg $payload $cluster_id]
     flush $fd
 }
 
 # Read a raft message from a cluster bus connection. Returns the payload.
 proc raft_recv {fd {timeout 5000}} {
-    # Read 8-byte header
+    # Read 16-byte header
     fconfigure $fd -blocking 0
     set deadline [expr {[clock milliseconds] + $timeout}]
     set hdr ""
-    while {[string length $hdr] < 8} {
-        append hdr [read $fd [expr {8 - [string length $hdr]}]]
-        if {[string length $hdr] < 8} {
+    while {[string length $hdr] < 16} {
+        append hdr [read $fd [expr {16 - [string length $hdr]}]]
+        if {[string length $hdr] < 16} {
             if {[clock milliseconds] > $deadline} {
                 error "timeout reading raft header"
             }
@@ -43,7 +50,8 @@ proc raft_recv {fd {timeout 5000}} {
         error "bad raft header: [string range $hdr 0 3]"
     }
     binary scan [string range $hdr 4 7] I totlen
-    set paylen [expr {$totlen - 8}]
+    binary scan [string range $hdr 8 15] H16 ::raft_last_cluster_id
+    set paylen [expr {$totlen - 16}]
     set payload ""
     while {[string length $payload] < $paylen} {
         append payload [read $fd [expr {$paylen - [string length $payload]}]]
@@ -176,17 +184,21 @@ test "Raft proto: singleton steps down on MEET from singleton" {
         # Send HELLO + MEET(singleton) from a fake singleton.
         set fake_id [string repeat "c" 40]
         set fake_addr "127.0.0.1:9998@19998,,tls-port=0,shard-id=[string repeat d 40]"
+        set cid 0123456789abcdef
         set fd [raft_connect 127.0.0.1 $cport]
-        raft_send $fd "HELLO $fake_id $fake_addr"
-        raft_send $fd "MEET singleton"
+        raft_send $fd "HELLO $fake_id $fake_addr" $cid
+        raft_send $fd "MEET singleton" $cid
         set reply [raft_recv $fd]
         assert_match "HI *" $reply
         set reply [raft_recv $fd]
         assert_match "ADD_ME" $reply
 
-        # After step-down, leader should be empty (unknown).
+        # After step-down, leader should be empty (unknown), and we have the
+        # cluster ID of the node that MEETs us.
         assert_equal "" [CI 0 cluster_raft_leader]
         assert_equal "joiner" [CI 0 cluster_raft_role]
+        assert_equal $cid [CI 0 cluster_raft_cluster_id]
+        assert_equal $cid $::raft_last_cluster_id
 
         close $fd
     }
@@ -226,9 +238,10 @@ test "Raft proto: joiner reverts to leader after timeout" {
 
         set fake_id [string repeat "f" 40]
         set fake_addr "127.0.0.1:9996@19996,,tls-port=0,shard-id=[string repeat a 40]"
+        set cid 0123456789abcdef
         set fd [raft_connect 127.0.0.1 $cport]
-        raft_send $fd "HELLO $fake_id $fake_addr"
-        raft_send $fd "MEET singleton"
+        raft_send $fd "HELLO $fake_id $fake_addr" $cid
+        raft_send $fd "MEET singleton" $cid
         raft_recv $fd; raft_recv $fd
         assert_equal "joiner" [CI 0 cluster_raft_role]
         close $fd
@@ -239,6 +252,20 @@ test "Raft proto: joiner reverts to leader after timeout" {
         } else {
             fail "Joiner did not revert to leader"
         }
+
+        # We are a new cluster again, not the one we tried to join, which
+        # is ignored if it adds us now.
+        assert {[CI 0 cluster_raft_cluster_id] ni [list $cid 0000000000000000]}
+        set node_addr "127.0.0.1:$port@$cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set log "1 NODE_JOIN $fake_id $fake_addr voter\n1 NODE_JOIN [R 0 CLUSTER MYID] $node_addr learner"
+        set term [CI 0 cluster_raft_current_term]
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+        raft_send $fd "AE $fake_id 5 0 0 2 0 2\n$log" $cid
+        raft_send $fd "HELLO $fake_id $fake_addr" $cid
+        assert_match "HI *" [raft_recv_until $fd "HI *"]
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal $term [CI 0 cluster_raft_current_term]
+        close $fd
     }
 }
 
@@ -2107,36 +2134,35 @@ test "Raft proto: NODE_FORGET resets tracking from AE_ACK" {
     }
 }
 
-test "Raft proto: a reset node ignores its old leader until its MEET is answered" {
-    # After CLUSTER RESET, the old leader can still reach the node, before it
-    # MEETs anyone and while its MEET is unanswered. Following the old leader
-    # would pull the node back into the old cluster.
+test "Raft proto: a reset node ignores its old cluster, also after joining another one" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set cport [expr {[srv 0 port] + 10000}]
         set node_id [R 0 CLUSTER MYID]
         set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
         set a_id [string repeat "d" 40]
         set a_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        set a_cid 00000000000000aa
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
-        raft_send $fd "MEET cluster"
+        raft_send $fd "MEET cluster" $a_cid
         assert_match "ADD_ME*" [raft_recv $fd]
         set log "1 NODE_JOIN $a_id $a_addr voter\n1 NODE_JOIN $node_id $node_addr voter"
-        raft_send $fd "AE $a_id 1 0 0 2 0 2\n$log"
+        raft_send $fd "AE $a_id 1 0 0 2 0 2\n$log" $a_cid
         assert_match "AE_ACK *" [raft_recv $fd]
         close $fd
 
         R 0 cluster reset hard
         set term [CI 0 cluster_raft_current_term]
+        assert {[CI 0 cluster_raft_cluster_id] ne $a_cid}
 
         # The old leader reconnects and replays its log in a later term. A
         # stale AE_ACK with a higher term and a proposal follow. The HELLO
         # after them is answered once they have been handled.
         set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
-        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log"
-        raft_send $fd "AE_ACK 5 1 2 0 0"
-        raft_send $fd "PROPOSE NOOP"
-        raft_send $fd "HELLO $a_id $a_addr"
+        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log" $a_cid
+        raft_send $fd "AE_ACK 5 1 2 0 0" $a_cid
+        raft_send $fd "PROPOSE NOOP" $a_cid
+        raft_send $fd "HELLO $a_id $a_addr" $a_cid
         assert_match "HI *" [raft_recv_until $fd "HI *"]
         assert_equal $term [CI 0 cluster_raft_current_term]
         assert_equal leader [CI 0 cluster_raft_role]
@@ -2147,28 +2173,43 @@ test "Raft proto: a reset node ignores its old leader until its MEET is answered
         set listen_p [raft_listen p_cport]
         set p_id [string repeat "e" 40]
         set p_addr "127.0.0.1:[expr {$p_cport - 10000}]@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+        set p_cid 00000000000000bb
         set rd [valkey_deferring_client]
         $rd cluster meet 127.0.0.1 [expr {$p_cport - 10000}] $p_cport
         set fd_p [raft_accept $listen_p]
         assert_match "HELLO *" [raft_recv $fd_p]
         assert_match "MEET *" [raft_recv $fd_p]
-        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log"
-        raft_send $fd "HELLO $a_id $a_addr"
+        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log" $a_cid
+        raft_send $fd "HELLO $a_id $a_addr" $a_cid
         assert_match "HI *" [raft_recv_until $fd "HI *"]
         assert_equal $term [CI 0 cluster_raft_current_term]
 
-        # Once the peer answers, the node is no longer a reset node.
-        raft_send $fd_p "HI $p_id $p_addr"
-        raft_send $fd_p "WELCOME"
+        # The peer answers, and the node steps down to join the peer's
+        # cluster. The old leader is still ignored.
+        raft_send $fd_p "HI $p_id $p_addr" $p_cid
+        raft_send $fd_p "WELCOME" $p_cid
         assert_equal OK [$rd read]
-        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log"
-        wait_for_condition 50 100 {
-            [CI 0 cluster_raft_current_term] == 2
-        } else {
-            fail "the node didn't follow the AE after its MEET was answered"
-        }
+        assert_equal joiner [CI 0 cluster_raft_role]
+        assert_equal $p_cid [CI 0 cluster_raft_cluster_id]
+        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log" $a_cid
+        raft_send $fd "HELLO $a_id $a_addr" $a_cid
+        assert_match "HI *" [raft_recv_until $fd "HI *"]
+        assert_equal joiner [CI 0 cluster_raft_role]
+        assert_equal 0 [CI 0 cluster_raft_last_applied]
+        assert_equal "" [CI 0 cluster_raft_leader]
+
+        # The leader of the new cluster is followed.
+        set l_id [string repeat "f" 40]
+        set l_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=[string repeat 9 40]"
+        set fd_l [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        set new_log "1 NODE_JOIN $l_id $l_addr voter\n1 NODE_JOIN $node_id $node_addr learner"
+        raft_send $fd_l "AE $l_id 1 0 0 2 0 2\n$new_log" $p_cid
+        assert_match "AE_ACK *" [raft_recv $fd_l]
+        assert_equal $l_id [CI 0 cluster_raft_leader]
+        assert_equal 2 [CI 0 cluster_raft_last_applied]
 
         $rd close
+        close $fd_l
         close $fd_p
         close $fd
     }
@@ -2181,37 +2222,448 @@ test "Raft proto: a reset node still ignores its old leader after a restart" {
         set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
         set a_id [string repeat "d" 40]
         set a_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        set a_cid 00000000000000aa
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
-        raft_send $fd "MEET cluster"
+        raft_send $fd "MEET cluster" $a_cid
         assert_match "ADD_ME*" [raft_recv $fd]
         set log "1 NODE_JOIN $a_id $a_addr voter\n1 NODE_JOIN $node_id $node_addr voter"
-        raft_send $fd "AE $a_id 1 0 0 2 0 2\n$log"
+        raft_send $fd "AE $a_id 1 0 0 2 0 2\n$log" $a_cid
         assert_match "AE_ACK *" [raft_recv $fd]
         close $fd
 
-        # The reset is saved, and so is that the node hasn't MEETed yet.
+        # After a restart, the node is still in a new cluster.
         R 0 cluster reset
         restart_server 0 true false
         set term [CI 0 cluster_raft_current_term]
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
-        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log"
-        raft_send $fd "HELLO $a_id $a_addr"
+        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log" $a_cid
+        raft_send $fd "HELLO $a_id $a_addr" $a_cid
         assert_match "HI *" [raft_recv_until $fd "HI *"]
         assert_equal $term [CI 0 cluster_raft_current_term]
         assert_equal leader [CI 0 cluster_raft_role]
 
-        # A MEET ends it.
-        raft_send $fd "MEET cluster"
+        # A MEET from the old cluster joins it again.
+        raft_send $fd "MEET cluster" $a_cid
         assert_match "ADD_ME*" [raft_recv_until $fd "ADD_ME*"]
-        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log"
+        assert_equal $a_cid [CI 0 cluster_raft_cluster_id]
+        raft_send $fd "AE $a_id 2 0 0 2 0 2\n$log" $a_cid
         wait_for_condition 50 100 {
             [CI 0 cluster_raft_current_term] == 2
         } else {
             fail "the node didn't follow the AE after the MEET"
         }
         close $fd
+    }
+}
+
+test "Raft proto: a cluster ID is created by a new node and by CLUSTER RESET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
+        set cid [CI 0 cluster_raft_cluster_id]
+        assert_match {[0-9a-f]*} $cid
+        assert {$cid ne "0000000000000000"}
+        set fd [raft_connect_fake_node 127.0.0.1 [expr {[srv 0 port] + 10000}] [string repeat a 40] \
+                    "127.0.0.1:9999@19999,,tls-port=0,shard-id=[string repeat b 40]"]
+        assert_equal $cid $::raft_last_cluster_id
+        close $fd
+
+        foreach mode {soft hard} {
+            R 0 cluster reset $mode
+            assert {[CI 0 cluster_raft_cluster_id] ni [list $cid 0000000000000000]}
+            set cid [CI 0 cluster_raft_cluster_id]
+        }
+    }
+}
+
+test "Raft proto: a restart keeps the cluster ID of a member, but not of a joiner" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set a_id [string repeat "d" 40]
+        set a_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        set a_cid 00000000000000aa
+        set log "1 NODE_JOIN $a_id $a_addr voter\n1 NODE_JOIN $node_id $node_addr voter"
+
+        # A joiner isn't saved, so it restarts as a new singleton.
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
+        raft_send $fd "MEET cluster" $a_cid
+        assert_match "ADD_ME*" [raft_recv $fd]
+        assert_equal $a_cid [CI 0 cluster_raft_cluster_id]
+        close $fd
+        restart_server 0 true false
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert {[CI 0 cluster_raft_cluster_id] ni [list $a_cid 0000000000000000]}
+
+        # The cluster it tried to join is ignored, until it MEETs us again.
+        set term [CI 0 cluster_raft_current_term]
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
+        raft_send $fd "AE $a_id 5 0 0 2 0 2\n$log" $a_cid
+        raft_send $fd "HELLO $a_id $a_addr" $a_cid
+        assert_match "HI *" [raft_recv_until $fd "HI *"]
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal $term [CI 0 cluster_raft_current_term]
+        raft_send $fd "MEET cluster" $a_cid
+        assert_match "ADD_ME*" [raft_recv_until $fd "ADD_ME*"]
+        raft_send $fd "AE $a_id 1 0 0 2 0 2\n$log" $a_cid
+        assert_match "AE_ACK *" [raft_recv $fd]
+        close $fd
+        restart_server 0 true false
+        assert_equal $a_cid [CI 0 cluster_raft_cluster_id]
+    }
+}
+
+test "Raft proto: a singleton takes the cluster ID from WELCOME" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cid fedcba9876543210
+        set listen_p [raft_listen p_cport]
+        set p_id [string repeat "e" 40]
+        set p_addr "127.0.0.1:[expr {$p_cport - 10000}]@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 [expr {$p_cport - 10000}] $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+        raft_send $fd_p "HI $p_id $p_addr" $cid
+        raft_send $fd_p "WELCOME" $cid
+        assert_equal OK [$rd read]
+        assert_equal joiner [CI 0 cluster_raft_role]
+        assert_equal $cid [CI 0 cluster_raft_cluster_id]
+        $rd close
+        close $fd_p
+    }
+}
+
+test "Raft proto: a singleton ignores WELCOME and ADD_ME from a node it didn't MEET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set cid [CI 0 cluster_raft_cluster_id]
+        set p_id [string repeat "e" 40]
+        set p_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat c 40]"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $p_id $p_addr]
+        raft_send $fd "WELCOME" 00000000000000ee
+        raft_send $fd "ADD_ME"
+        raft_send $fd "HELLO $p_id $p_addr"
+        assert_match "HI *" [raft_recv_until $fd "HI *"]
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal $cid [CI 0 cluster_raft_cluster_id]
+        assert_equal 0 [CI 0 cluster_raft_log_entries]
+        close $fd
+    }
+}
+
+test "Raft proto: a node that announces another address can answer our MEET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set listen_p [raft_listen p_cport]
+        set p_port [expr {$p_cport - 10000}]
+        set p_id [string repeat "e" 40]
+        # As with cluster-announce-ip and cluster-announce-bus-port.
+        set p_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 $p_port $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+        raft_send $fd_p "HI $p_id $p_addr"
+        raft_send $fd_p "ADD_ME"
+        assert_equal OK [$rd read]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_log_entries] > 0
+        } else {
+            fail "The node wasn't invited"
+        }
+        $rd close
+        close $fd_p
+    }
+}
+
+test "Raft proto: CLUSTER MEET is answered after its client disconnects, and all clients get the answer" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set listen_p [raft_listen p_cport]
+        set p_port [expr {$p_cport - 10000}]
+        set p_id [string repeat "e" 40]
+        set p_addr "127.0.0.1:$p_port@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd1 [valkey_deferring_client]
+        set rd2 [valkey_deferring_client]
+        set rd3 [valkey_deferring_client]
+        $rd1 client id
+        set rd1_id [$rd1 read]
+        $rd1 cluster meet 127.0.0.1 $p_port $p_cport
+        $rd2 cluster meet 127.0.0.1 $p_port $p_cport
+        $rd3 cluster meet 127.0.0.1 $p_port $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+        $rd1 close
+        wait_for_condition 50 100 {
+            [R 0 CLIENT LIST ID $rd1_id] eq ""
+        } else {
+            fail "The client didn't disconnect"
+        }
+        raft_send $fd_p "HI $p_id $p_addr" 00000000000000ee
+        raft_send $fd_p "WELCOME" 00000000000000ee
+        assert_equal OK [$rd2 read]
+        assert_equal OK [$rd3 read]
+        assert_equal joiner [CI 0 cluster_raft_role]
+        assert_equal 00000000000000ee [CI 0 cluster_raft_cluster_id]
+        $rd2 close
+        $rd3 close
+        close $fd_p
+    }
+}
+
+test "Raft proto: a node that took our old cluster ID gets the new one once we have joined" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat 9 40]"
+        set old_cid [CI 0 cluster_raft_cluster_id]
+
+        # We MEET C, and before C answers, A MEETs us and we take its ID.
+        set listen_c [raft_listen c_cport]
+        set c_id [string repeat "c" 40]
+        set c_addr "127.0.0.1:[expr {$c_cport - 10000}]@$c_cport,,tls-port=0,shard-id=[string repeat 2 40]"
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 [expr {$c_cport - 10000}] $c_cport
+        set fd_c [raft_accept $listen_c]
+        assert_match "HELLO *" [raft_recv $fd_c]
+        assert_match "MEET singleton" [raft_recv $fd_c]
+        set a_cid 00000000000000aa
+        set a_id [string repeat "a" 40]
+        set a_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat 1 40]"
+        set fd_a [raft_connect 127.0.0.1 $cport]
+        raft_send $fd_a "HELLO $a_id $a_addr" $a_cid
+        raft_send $fd_a "MEET singleton" $a_cid
+        assert_equal ADD_ME [raft_recv_until $fd_a "ADD_ME"]
+
+        # C took our old ID. We are a joiner, so we don't send it A's ID.
+        raft_send $fd_c "HI $c_id $c_addr" $old_cid
+        raft_send $fd_c "ADD_ME" $old_cid
+        assert_equal OK [$rd read]
+
+        # A joins X, gives us X's ID, and X adds us. Then we send it to C.
+        set x_cid 00000000000000ee
+        raft_send $fd_a "WELCOME" $x_cid
+        raft_send $fd_a "AE $a_id 2 0 0 2 0 2\n2 NODE_JOIN $a_id $a_addr voter\n2 NODE_JOIN $node_id $node_addr learner" $x_cid
+        assert_match "AE_ACK *" [raft_recv_until $fd_a "AE_ACK *"]
+        assert_equal learner [CI 0 cluster_raft_role]
+        assert_equal WELCOME [raft_recv_until $fd_c "WELCOME"]
+        assert_equal $x_cid $::raft_last_cluster_id
+
+        $rd close
+        close $fd_a
+        close $fd_c
+    }
+}
+
+test "Raft proto: a joiner takes the cluster ID of a WELCOME only from the node it stepped down for" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set b_id [string repeat "b" 40]
+        set b_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=[string repeat 3 40]"
+        set fd [raft_connect 127.0.0.1 $cport]
+        raft_send $fd "HELLO $b_id $b_addr" 00000000000000bb
+        raft_send $fd "MEET singleton" 00000000000000bb
+        assert_equal ADD_ME [raft_recv_until $fd "ADD_ME"]
+
+        set d_id [string repeat "d" 40]
+        set d_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=[string repeat 4 40]"
+        set fd_d [raft_connect_fake_node 127.0.0.1 $cport $d_id $d_addr]
+        raft_send $fd_d "WELCOME" 00000000000000dd
+        raft_send $fd_d "HELLO $d_id $d_addr"
+        assert_match "HI *" [raft_recv_until $fd_d "HI *"]
+        assert_equal 00000000000000bb [CI 0 cluster_raft_cluster_id]
+        close $fd_d
+
+        raft_send $fd "WELCOME" 00000000000000aa
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_cluster_id] eq "00000000000000aa"
+        } else {
+            fail "The joiner didn't take the cluster ID from WELCOME"
+        }
+        assert_equal joiner [CI 0 cluster_raft_role]
+        close $fd
+    }
+}
+
+test "Raft proto: a node removed from its cluster can't MEET before CLUSTER RESET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set l_id [string repeat "d" 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        set m_id [string repeat "e" 40]
+        set m_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat c 40]"
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        set log "1 NODE_JOIN $l_id $l_addr voter\n1 NODE_JOIN $node_id $node_addr learner"
+        raft_send $fd "AE $l_id 1 0 0 2 0 2\n$log"
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_role] eq "learner" && [CI 0 cluster_known_nodes] == 2
+        } else {
+            fail "the node didn't join"
+        }
+
+        # A MEET that is still pending when we are removed fails.
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 9992 19992
+        wait_for_blocked_client
+        raft_send $fd "AE $l_id 1 2 1 3 0 1\n1 NODE_FORGET $node_id 0"
+        wait_for_condition 50 100 {
+            [CI 0 cluster_known_nodes] == 1
+        } else {
+            fail "the node wasn't removed"
+        }
+        assert_error "*removed from its cluster*CLUSTER RESET*" {$rd read}
+        $rd close
+        close $fd
+
+        # Also after a restart, both ways: our MEET, and a MEET from another
+        # cluster.
+        restart_server 0 true false
+        assert_equal learner [CI 0 cluster_raft_role]
+        assert_error "*CLUSTER RESET*" {R 0 CLUSTER MEET 127.0.0.1 9992 19992}
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr]
+        raft_send $fd "MEET cluster" 00000000000000ee
+        assert_equal "MEET_REJECTED forgotten" [raft_recv_until $fd "MEET_REJECTED*"]
+        close $fd
+
+        R 0 CLUSTER RESET
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr]
+        raft_send $fd "MEET cluster" 00000000000000ee
+        assert_equal ADD_ME [raft_recv_until $fd "ADD_ME"]
+        assert_equal 00000000000000ee [CI 0 cluster_raft_cluster_id]
+        close $fd
+    }
+}
+
+test "Raft proto: CLUSTER MEET of a node removed from its cluster fails" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set listen_p [raft_listen p_cport]
+        set p_port [expr {$p_cport - 10000}]
+        set p_id [string repeat "e" 40]
+        set p_addr "127.0.0.1:$p_port@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 $p_port $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+        raft_send $fd_p "HI $p_id $p_addr" 00000000000000ee
+        raft_send $fd_p "MEET_REJECTED forgotten" 00000000000000ee
+        assert_error "*removed from its cluster*CLUSTER RESET*" {$rd read}
+        assert_equal leader [CI 0 cluster_raft_role]
+        $rd close
+        close $fd_p
+    }
+}
+
+# We and a peer MEET each other, and both step down for the other: we take its
+# cluster ID, and it takes ours. Returns the fds of our link to the peer and of
+# the peer's link to us.
+proc raft_meet_each_other {p_id p_addr_var p_cport_var old_cid p_cid} {
+    upvar $p_addr_var p_addr $p_cport_var p_cport
+    set cport [expr {[srv 0 port] + 10000}]
+    set listen_p [raft_listen p_cport]
+    set p_addr "127.0.0.1:[expr {$p_cport - 10000}]@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+    set rd [valkey_deferring_client]
+    $rd cluster meet 127.0.0.1 [expr {$p_cport - 10000}] $p_cport
+    set fd_out [raft_accept $listen_p]
+    assert_match "HELLO *" [raft_recv $fd_out]
+    assert_match "MEET singleton" [raft_recv $fd_out]
+    set fd_in [raft_connect 127.0.0.1 $cport]
+    raft_send $fd_in "HELLO $p_id $p_addr singleton" $p_cid
+    raft_send $fd_in "MEET singleton" $p_cid
+    assert_equal ADD_ME [raft_recv_until $fd_in "ADD_ME"]
+    assert_equal OK [$rd read]
+    $rd close
+    assert_equal joiner [CI 0 cluster_raft_role]
+    assert_equal $p_cid [CI 0 cluster_raft_cluster_id]
+    raft_send $fd_out "HI $p_id $p_addr" $old_cid
+    raft_send $fd_out "ADD_ME" $old_cid
+    return [list $fd_out $fd_in]
+}
+
+test "Raft proto: nodes that MEET each other, the one with the lower name leads again" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set old_cid [CI 0 cluster_raft_cluster_id]
+        set p_cid 00000000000000ee
+        set p_id [string repeat "f" 40]
+        lassign [raft_meet_each_other $p_id p_addr p_cport $old_cid $p_cid] fd_out fd_in
+
+        # We lead again with the peer's cluster ID, give it to the peer and
+        # add it.
+        assert_equal WELCOME [raft_recv_until $fd_out "WELCOME"]
+        assert_equal $p_cid $::raft_last_cluster_id
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal $p_cid [CI 0 cluster_raft_cluster_id]
+        set ae [raft_recv_until $fd_out "AE *"]
+        assert_match "*NODE_JOIN $p_id *" $ae
+        assert_equal $p_cid $::raft_last_cluster_id
+        close $fd_out
+        close $fd_in
+    }
+}
+
+test "Raft proto: nodes that MEET each other, the one with the higher name waits for WELCOME" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat 9 40]"
+        set old_cid [CI 0 cluster_raft_cluster_id]
+        set p_cid 00000000000000ee
+        set p_id [string repeat "0" 40]
+        lassign [raft_meet_each_other $p_id p_addr p_cport $old_cid $p_cid] fd_out fd_in
+
+        # We wait, and the peer leads again with our old cluster ID.
+        raft_send $fd_in "HELLO $p_id $p_addr" $old_cid
+        assert_match "HI *" [raft_recv_until $fd_in "HI *"]
+        assert_equal joiner [CI 0 cluster_raft_role]
+        raft_send $fd_out "WELCOME" $old_cid
+        raft_send $fd_out "AE $p_id 2 0 0 2 0 2\n2 NODE_JOIN $p_id $p_addr voter\n2 NODE_JOIN $node_id $node_addr learner" $old_cid
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_role] eq "learner"
+        } else {
+            fail "We didn't join the peer's cluster"
+        }
+        assert_equal $old_cid [CI 0 cluster_raft_cluster_id]
+        close $fd_out
+        close $fd_in
+    }
+}
+
+test "Raft proto: a singleton that has invited a node answers its MEET with WELCOME" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 3000}} {
+        set old_cid [CI 0 cluster_raft_cluster_id]
+        set listen_p [raft_listen p_cport]
+        set p_id [string repeat "f" 40]
+        set p_addr "127.0.0.1:[expr {$p_cport - 10000}]@$p_cport,,tls-port=0,shard-id=[string repeat c 40]"
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 [expr {$p_cport - 10000}] $p_cport
+        set fd_p [raft_accept $listen_p]
+        assert_match "HELLO *" [raft_recv $fd_p]
+        assert_match "MEET singleton" [raft_recv $fd_p]
+
+        # P steps down for our MEET, and its MEET to us crosses ours. Both are
+        # read in one event loop iteration, so our NODE_JOIN for P isn't
+        # committed yet and we are still a singleton.
+        set msgs [raft_msg "HI $p_id $p_addr" $old_cid]
+        append msgs [raft_msg "ADD_ME" $old_cid]
+        append msgs [raft_msg "MEET singleton" $old_cid]
+        puts -nonewline $fd_p $msgs
+        flush $fd_p
+        assert_equal OK [$rd read]
+
+        # We don't step down for a node joining us, well before the joiner
+        # timeout.
+        assert_equal WELCOME [raft_recv_until $fd_p "WELCOME"]
+        assert_match "*NODE_JOIN $p_id *" [raft_recv_until $fd_p "AE *"]
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal $old_cid [CI 0 cluster_raft_cluster_id]
+
+        $rd close
+        close $fd_p
     }
 }
 

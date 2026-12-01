@@ -173,12 +173,21 @@ typedef struct {
 } raftPendingRead;
 
 /* A pending meet tracks a CLUSTER MEET client waiting for the NODE_JOIN
- * to be committed. Matched by target ip:cport. */
+ * to be committed. Matched by target ip:cport, or by the node's name once the
+ * handshake is done, since the node may announce another address. */
 typedef struct {
-    sds addr; /* "ip:cport" */
+    sds addr;                   /* "ip:cport" */
+    char name[CLUSTER_NAMELEN]; /* Zeros until the handshake is done */
     void *ctx;
     void (*callback)(void *ctx, const char *error);
 } raftPendingMeet;
+
+/* A node that stepped down to join us (ADD_ME) while our cluster ID could
+ * still change, with the cluster ID it has. */
+typedef struct {
+    char name[CLUSTER_NAMELEN];
+    uint64_t cluster_id;
+} raftPendingWelcome;
 
 /* --------------------------------------------------------------------------
  * Protocol-specific state (stored in clusterState.protocol_data)
@@ -190,6 +199,7 @@ typedef struct {
     uint64_t last_applied;
     uint64_t snapshot_term;          /* Term of the entry at last_applied */
     char voted_for[CLUSTER_NAMELEN]; /* All zeros = none */
+    uint64_t cluster_id;             /* Random ID of the cluster we are in, sent in every message. 0 = none */
 
     /* Volatile Raft state */
     enum raftRole role;
@@ -212,8 +222,9 @@ typedef struct {
     list *pending_reads;     /* Leader: list of raftPendingRead */
 
     /* Pending MEET callbacks waiting for NODE_JOIN commit. */
-    list *pending_meets;  /* CLUSTER MEET commands waiting for OK reply */
-    list *deferred_meets; /* Names (sds) of nodes whose MEET we answer once we're in a multi-member cluster */
+    list *pending_meets;    /* CLUSTER MEET commands waiting for OK reply */
+    list *deferred_meets;   /* Names (sds) of nodes whose MEET we answer once we're in a multi-member cluster */
+    list *pending_welcomes; /* raftPendingWelcome of nodes joining us, see clusterRaftSendPendingWelcomes */
 
     clusterLink *processing_link; /* Link whose message is being processed, or NULL */
 
@@ -230,7 +241,6 @@ typedef struct {
     unsigned int todo_persist_log : 1;
     unsigned int todo_save_config : 1;
     unsigned int todo_send_ae_ack : 1;
-    unsigned int reset_until_meet : 1; /* Reset: ignore the old cluster until a MEET, saved in vars */
     unsigned int todo_send_vote_response : 1;
     unsigned int todo_broadcast_vote_request : 1;
     unsigned int slot_change_pending : 1;
@@ -254,6 +264,7 @@ typedef struct {
     mstime_t pre_vote_started;            /* Last time we started a pre-vote round */
     mstime_t last_repl_offsets_broadcast; /* Last REPL_OFFSETS broadcast */
     mstime_t joiner_since;                /* When we became a joiner (for timeout) */
+    char joining_via[CLUSTER_NAMELEN];    /* The node we stepped down for, as joiner */
 
     /* Leader identity */
     char leader[CLUSTER_NAMELEN]; /* All zeros = unknown */
@@ -315,11 +326,31 @@ static bool nodeIsVoter(clusterNode *n) {
     return !(n->flags & (CLUSTER_NODE_JOINING | CLUSTER_NODE_LEARNER));
 }
 
+/* Set our cluster ID, when we create a cluster or join one. */
+static void clusterRaftSetClusterId(uint64_t cluster_id) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (rs->cluster_id == cluster_id) return;
+    rs->cluster_id = cluster_id;
+    rs->todo_save_config = 1;
+    serverLog(LL_NOTICE, "Cluster ID set to %016llx.", (unsigned long long)cluster_id);
+}
+
+/* Set a new random cluster ID. Zero means none, so it is never picked. */
+static void clusterRaftNewClusterId(void) {
+    uint64_t cluster_id;
+    do {
+        getRandomBytes((unsigned char *)&cluster_id, sizeof(cluster_id));
+    } while (cluster_id == 0);
+    clusterRaftSetClusterId(cluster_id);
+    /* We left the cluster they are joining. */
+    listEmpty(RAFT_STATE()->pending_welcomes);
+}
+
 /* --------------------------------------------------------------------------
  * Wire format helpers
  * -------------------------------------------------------------------------- */
 
-#define RAFT_HDR_SIZE 8
+#define RAFT_HDR_SIZE 16 /* "RAFT", total length (32 bits), cluster ID (64 bits) */
 #define REPL_OFFSETS_BROADCAST_PERIOD_MS 10000
 #define RAFT_LOG_REWRITE_THRESHOLD 100
 #define PROPOSAL_MAX_RETRIES 10
@@ -336,7 +367,16 @@ static sds wireNewMsg(const char *type) {
     sds buf = sdsnewlen(NULL, RAFT_HDR_SIZE);
     memcpy(buf, "RAFT", 4);
     /* totlen patched by wireFinishMsg */
+    uint64_t cluster_id = htonu64(RAFT_STATE()->cluster_id);
+    memcpy(buf + 8, &cluster_id, 8);
     return sdscatfmt(buf, "%s", type);
+}
+
+/* The cluster ID in the header of the message being processed on a link. */
+static uint64_t wireMsgClusterId(clusterLink *link) {
+    uint64_t cluster_id;
+    memcpy(&cluster_id, link->rcvbuf + 8, 8);
+    return ntohu64(cluster_id);
 }
 
 /* Patch the totlen in the header after the message is fully built. */
@@ -452,7 +492,9 @@ static void clusterRaftCheckSlotCoverage(void);
 static void clusterRaftBroadcastAppendEntries(void);
 static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node);
 static void clusterRaftSendPreVoteRequest(clusterLink *link, uint64_t term);
-static void clusterRaftUnblockMeet(clusterNode *node);
+static bool clusterRaftHasPendingMeet(clusterNode *node);
+static void clusterRaftUnblockMeet(clusterNode *node, const char *error);
+static void clusterRaftNamePendingMeets(clusterNode *handshake, const char *name);
 static RaftProposalResult clusterRaftApplySlotChange(sds data, int validate_only);
 static void clusterRaftProcessDeferredMeets(void);
 static void clusterRaftUpdateLocalSlotState(int slot, clusterNode *old_owner, clusterNode *new_owner);
@@ -549,6 +591,12 @@ static bool clusterRaftIsSingleton(void) {
     return server.cluster->size <= 1 && !clusterRaftHasPeerMembers();
 }
 
+/* Removed from our cluster with NODE_FORGET. We still have its cluster ID and
+ * log, so we can't join another cluster before CLUSTER RESET. */
+static bool clusterRaftIsForgotten(void) {
+    return RAFT_STATE()->role == RAFT_ROLE_LEARNER && clusterRaftIsSingleton();
+}
+
 /* True between sending TIMEOUT_NOW and stepping down or giving up. The
  * leader must not append then, or the target may lose the election. */
 static bool clusterRaftTransferSent(void) {
@@ -599,12 +647,14 @@ static int clusterRaftLeaderHasFreshQuorum(mstime_t now) {
     return fresh >= quorum;
 }
 
-/* Singleton leader steps down to joiner when joining another cluster. */
-static void clusterRaftSingletonStepDown(void) {
+/* Singleton leader steps down to joiner when joining another cluster, on a
+ * MEET or WELCOME from the node 'via'. */
+static void clusterRaftSingletonStepDown(clusterNode *via) {
     clusterRaftState *rs = RAFT_STATE();
     clusterRaftDeferPendingProposals();
     rs->role = RAFT_ROLE_JOINER;
     rs->joiner_since = monotonicMs();
+    memcpy(rs->joining_via, via->name, CLUSTER_NAMELEN);
     memset(rs->leader, 0, CLUSTER_NAMELEN);
     memset(rs->voted_for, 0, CLUSTER_NAMELEN);
     clusterRaftRandomizeElectionTimeout();
@@ -616,6 +666,15 @@ static void clusterRaftSingletonStepDown(void) {
     raftSetVerifiedIndex(rs->current_term, rs->last_applied, true);
     /* Indexes in our old log say nothing about the new cluster's log. */
     rs->max_unchanged_index = 0;
+}
+
+/* A joiner goes back to being a singleton leader. */
+static void clusterRaftSingletonLeadAgain(void) {
+    clusterRaftState *rs = RAFT_STATE();
+    rs->role = RAFT_ROLE_LEADER;
+    rs->current_term++;
+    memcpy(rs->voted_for, myself->name, CLUSTER_NAMELEN);
+    memcpy(rs->leader, myself->name, CLUSTER_NAMELEN);
 }
 
 /* Propose NODE_JOIN + SLOT_CHANGE for ourselves. Called once, before the
@@ -655,18 +714,23 @@ static void clusterRaftSelfJoin(void) {
     sdsfree(slots);
 }
 
-/* Propose NODE_JOIN if sender is new to the cluster and I'm not new. */
-static void clusterRaftInvitePeer(clusterNode *node) {
+/* Whether our log has a NODE_JOIN for the node after the given index. */
+static bool clusterRaftLogHasNodeJoin(clusterNode *node, uint64_t after_index) {
     clusterRaftState *rs = RAFT_STATE();
-
-    /* Avoid duplicate NODE_JOIN in the log. */
     for (uint64_t i = 0; i < rs->log_count; i++) {
-        if (rs->log[i]->type == RAFT_ENTRY_NODE_JOIN &&
+        if (rs->log[i]->index > after_index && rs->log[i]->type == RAFT_ENTRY_NODE_JOIN &&
             sdslen(rs->log[i]->data) >= CLUSTER_NAMELEN &&
             memcmp(rs->log[i]->data, node->name, CLUSTER_NAMELEN) == 0) {
-            return;
+            return true;
         }
     }
+    return false;
+}
+
+/* Propose NODE_JOIN if sender is new to the cluster and I'm not new. */
+static void clusterRaftInvitePeer(clusterNode *node) {
+    /* Avoid duplicate NODE_JOIN in the log. */
+    if (clusterRaftLogHasNodeJoin(node, 0)) return;
 
     sds entry = sdsnew("NODE_JOIN ");
     entry = sdscatlen(entry, node->name, CLUSTER_NAMELEN);
@@ -789,6 +853,7 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
 
     clusterNode *sender = clusterLookupNode(sender_name, CLUSTER_NAMELEN);
     if (link->node && nodeInHandshake(link->node)) {
+        clusterRaftNamePendingMeets(link->node, sender_name);
         if (!sender) {
             clusterRenameNode(link->node, sender_name);
             link->node->flags &= ~CLUSTER_NODE_HANDSHAKE;
@@ -825,13 +890,48 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
     return 1;
 }
 
-/* The join handshake has started, so stop ignoring the old cluster after a
- * reset. Saved, so that a restart doesn't bring the guard back. */
-static void clusterRaftEndResetGuard(void) {
+/* Remember a node that stepped down to join us, with the cluster ID it took
+ * from our MEET. clusterRaftSendPendingWelcomes empties the list once we are
+ * not a singleton, since a member's cluster ID doesn't change. */
+static void clusterRaftAddPendingWelcome(clusterNode *node, uint64_t cluster_id) {
     clusterRaftState *rs = RAFT_STATE();
-    if (!rs->reset_until_meet) return;
-    rs->reset_until_meet = 0;
-    rs->todo_save_config = 1;
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_welcomes, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        raftPendingWelcome *pw = listNodeValue(ln);
+        if (!memcmp(pw->name, node->name, CLUSTER_NAMELEN)) {
+            pw->cluster_id = cluster_id;
+            return;
+        }
+    }
+    raftPendingWelcome *pw = zmalloc(sizeof(*pw));
+    memcpy(pw->name, node->name, CLUSTER_NAMELEN);
+    pw->cluster_id = cluster_id;
+    listAddNodeTail(rs->pending_welcomes, pw);
+}
+
+/* The nodes that stepped down to join us took our cluster ID, which changes
+ * if we step down to join another cluster ourselves. Once we are a leader or
+ * a member, send WELCOME with our cluster ID to those that have another one.
+ * A joiner doesn't, so cluster IDs only come from a cluster, and nodes that
+ * MEET each other can't pass them back and forth. */
+static void clusterRaftSendPendingWelcomes(void) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (rs->role == RAFT_ROLE_JOINER) return;
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_welcomes, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        raftPendingWelcome *pw = listNodeValue(ln);
+        if (pw->cluster_id == rs->cluster_id) continue;
+        pw->cluster_id = rs->cluster_id;
+        /* On both links, since we don't know which one it answered on. */
+        clusterNode *node = clusterLookupNode(pw->name, CLUSTER_NAMELEN);
+        if (node && node->link) clusterRaftSendBare(node->link, "WELCOME");
+        if (node && node->inbound_link) clusterRaftSendBare(node->inbound_link, "WELCOME");
+    }
+    if (!clusterRaftIsSingleton()) listEmpty(rs->pending_welcomes);
 }
 
 /* MEET handler: received after HELLO on a MEET-initiated connection.
@@ -847,9 +947,12 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
     serverLog(LL_NOTICE, "Received MEET %s from %.40s.", flag, sender->name);
 
     clusterRaftState *rs = RAFT_STATE();
-    clusterRaftEndResetGuard();
 
-    if (!clusterRaftIsSingleton() && !sender_is_singleton) {
+    if (clusterRaftIsForgotten()) {
+        serverLog(LL_WARNING, "Rejecting MEET from %.40s: we were removed from our cluster, CLUSTER RESET first.",
+                  sender->name);
+        clusterRaftSendBare(link, "MEET_REJECTED forgotten");
+    } else if (!clusterRaftIsSingleton() && !sender_is_singleton) {
         /* Both sides are in a cluster — reject. Merging non-singleton
          * clusters is not supported. */
         serverLog(LL_WARNING, "Rejecting MEET from %.40s: both sides are in a cluster.", sender->name);
@@ -859,14 +962,23 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
          * invite the sender. WELCOME tells the sender to step down. */
         clusterRaftSendBare(link, "WELCOME");
         clusterRaftInvitePeer(sender);
+    } else if (rs->role == RAFT_ROLE_LEADER && clusterRaftLogHasNodeJoin(sender, rs->commit_index)) {
+        /* It stepped down for our MEET and we invited it, but its MEET to us
+         * crossed ours. We are a singleton until the NODE_JOIN commits in
+         * beforeSleep, but must not step down for a node joining us. It is a
+         * joiner, so the WELCOME only unblocks its CLUSTER MEET. A committed
+         * NODE_JOIN is of a node that was forgotten since, which may join us
+         * again. */
+        clusterRaftSendBare(link, "WELCOME");
     } else if (rs->role == RAFT_ROLE_LEADER) {
         /* I'm a singleton leader — step down, reply ADD_ME. */
-        clusterRaftSingletonStepDown();
+        clusterRaftSingletonStepDown(sender);
+        clusterRaftSetClusterId(wireMsgClusterId(link));
         serverLog(LL_NOTICE, "Singleton stepping down on MEET from %.40s.", sender->name);
         clusterRaftSendBare(link, "ADD_ME");
         /* Unblock any pending CLUSTER MEET client — we've stepped down to
          * joiner, so we can't form a competing cluster. */
-        clusterRaftUnblockMeet(sender);
+        clusterRaftUnblockMeet(sender, NULL);
     } else {
         /* Already a joiner (stepped down for another node). Defer until
          * we join a cluster and can invite the sender. */
@@ -903,12 +1015,33 @@ static int clusterRaftProcessAddme(clusterLink *link, int argc, sds *argv) {
     if (!link->node) return 1;
 
     clusterNode *sender = link->node;
+    clusterRaftState *rs = RAFT_STATE();
+    if (rs->role == RAFT_ROLE_JOINER && !memcmp(rs->joining_via, sender->name, CLUSTER_NAMELEN)) {
+        /* We MEET each other, and both stepped down for the other. Our MEET
+         * isn't pending any more. The node with the lower name leads again,
+         * with the cluster ID it has, and the other one waits for its WELCOME. */
+        if (memcmp(myself->name, sender->name, CLUSTER_NAMELEN) < 0) {
+            serverLog(LL_NOTICE, "We and %.40s stepped down for each other, leading again.", sender->name);
+            clusterRaftSingletonLeadAgain();
+            clusterRaftAddPendingWelcome(sender, wireMsgClusterId(link));
+            clusterRaftSendPendingWelcomes();
+            clusterRaftInvitePeer(sender);
+        }
+        return 1;
+    }
+    if (!clusterRaftHasPendingMeet(sender)) {
+        serverLog(LL_NOTICE, "Ignoring ADDME from %.40s, which we didn't MEET.", sender->name);
+        return 1;
+    }
     serverLog(LL_NOTICE, "Received ADDME from %.40s.", sender->name);
-    clusterRaftEndResetGuard(); /* The peer answered our MEET. */
 
     /* Unblock CLUSTER MEET client — the peer has stepped down to joiner,
      * so it can't form a competing cluster. */
-    clusterRaftUnblockMeet(sender);
+    clusterRaftUnblockMeet(sender, NULL);
+
+    /* The peer took the cluster ID of our MEET, which may not be ours any more. */
+    clusterRaftAddPendingWelcome(sender, wireMsgClusterId(link));
+    clusterRaftSendPendingWelcomes();
 
     clusterRaftInvitePeer(sender);
     return 1;
@@ -922,48 +1055,42 @@ static int clusterRaftProcessWelcome(clusterLink *link, int argc, sds *argv) {
     if (!link->node) return 1;
 
     clusterNode *sender = link->node;
-    serverLog(LL_NOTICE, "Received WELCOME from %.40s, stepping down.", sender->name);
+    serverLog(LL_NOTICE, "Received WELCOME from %.40s.", sender->name);
 
     clusterRaftState *rs = RAFT_STATE();
-    clusterRaftEndResetGuard(); /* The peer answered our MEET. */
     if (rs->role == RAFT_ROLE_LEADER && clusterRaftIsSingleton()) {
-        clusterRaftSingletonStepDown();
+        if (!clusterRaftHasPendingMeet(sender)) {
+            serverLog(LL_NOTICE, "Ignoring WELCOME from %.40s, which we didn't MEET.", sender->name);
+            return 1;
+        }
+        serverLog(LL_NOTICE, "Stepping down to join the cluster of %.40s.", sender->name);
+        clusterRaftSingletonStepDown(sender);
+        clusterRaftSetClusterId(wireMsgClusterId(link));
+    } else if (rs->role == RAFT_ROLE_JOINER && !memcmp(rs->joining_via, sender->name, CLUSTER_NAMELEN)) {
+        /* The node we stepped down for has joined another cluster since we
+         * took its cluster ID, see clusterRaftSendPendingWelcomes. */
+        clusterRaftSetClusterId(wireMsgClusterId(link));
     }
 
-    clusterRaftUnblockMeet(sender);
+    clusterRaftUnblockMeet(sender, NULL);
 
     return 1;
 }
 
-/* MEET_REJECTED: the peer refused to merge because both sides are
- * already in a cluster. Unblock CLUSTER MEET with an error. */
+/* MEET_REJECTED [forgotten]: the peer refused to join us, because both sides
+ * are already in a cluster, or because it was removed from its cluster.
+ * Unblock CLUSTER MEET with an error. */
 static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv) {
-    UNUSED(argc);
-    UNUSED(argv);
     if (!link->node) return 1;
 
     clusterNode *sender = link->node;
-    serverLog(LL_WARNING, "MEET rejected by %.40s: cannot merge two clusters.", sender->name);
-
-    clusterRaftState *rs = RAFT_STATE();
-    if (listLength(rs->pending_meets) == 0) return 1;
-    /* Unblock with error. Find by address. */
-    sds addr = sdscatfmt(sdsempty(), "%s:%i", sender->ip, sender->cport);
-    listIter li;
-    listNode *ln;
-    listRewind(rs->pending_meets, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        raftPendingMeet *pm = listNodeValue(ln);
-        if (!sdscmp(pm->addr, addr)) {
-            sdsfree(addr);
-            listDelNode(rs->pending_meets, ln);
-            pm->callback(pm->ctx, "Cannot merge two existing clusters");
-            sdsfree(pm->addr);
-            zfree(pm);
-            return 1;
-        }
+    if (argc >= 2 && !strcasecmp(argv[1], "forgotten")) {
+        serverLog(LL_WARNING, "MEET rejected by %.40s: it was removed from its cluster.", sender->name);
+        clusterRaftUnblockMeet(sender, "The node was removed from its cluster, use CLUSTER RESET on it first");
+    } else {
+        serverLog(LL_WARNING, "MEET rejected by %.40s: cannot merge two clusters.", sender->name);
+        clusterRaftUnblockMeet(sender, "Cannot merge two existing clusters");
     }
-    sdsfree(addr);
     return 1;
 }
 
@@ -1901,6 +2028,7 @@ static void raftLogApply(raftLogEntry *e) {
                 rs->todo_save_config = 1;
 
                 clusterRaftProcessDeferredMeets();
+                clusterRaftSendPendingWelcomes();
             }
             clearCachedClusterSlotsResponse();
             rs->todo_connect_nodes = 1;
@@ -1937,6 +2065,7 @@ static void raftLogApply(raftLogEntry *e) {
 
                 if (was_joiner) {
                     serverLog(LL_NOTICE, "Promoted from joiner to %s.", learner ? "learner" : "follower");
+                    clusterRaftSendPendingWelcomes();
 
                     /* Propose SLOT_CHANGE for slots assigned before joining
                      * the cluster (from our singleton state). */
@@ -1969,7 +2098,7 @@ static void raftLogApply(raftLogEntry *e) {
             {
                 clusterNode *node = clusterLookupNode(argv[0], CLUSTER_NAMELEN);
                 if (node) {
-                    clusterRaftUnblockMeet(node);
+                    clusterRaftUnblockMeet(node, NULL);
                 }
             }
         }
@@ -2775,6 +2904,7 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
     /* Answer MEETs deferred while we were a joiner, as when our own
      * NODE_JOIN is applied. */
     clusterRaftProcessDeferredMeets();
+    clusterRaftSendPendingWelcomes();
     return 1;
 }
 
@@ -3079,6 +3209,8 @@ static void clusterRaftInit(void) {
     listSetFreeMethod(rs->pending_reads, raftPendingReadFree);
     rs->deferred_meets = listCreate();
     listSetFreeMethod(rs->deferred_meets, sdsfreeVoid);
+    rs->pending_welcomes = listCreate();
+    listSetFreeMethod(rs->pending_welcomes, zfree);
     rs->my_last_committed_info = sdsempty();
     rs->last_node_info_check = monotonicMs();
     rs->last_repl_offsets_broadcast = monotonicMs();
@@ -3097,6 +3229,10 @@ static void clusterRaftInitLast(void) {
      * nodes were forgotten, keeps its state and elects itself, since the
      * election timeout only runs when there are other nodes. */
     clusterRaftState *rs = RAFT_STATE();
+    if (rs->cluster_id == 0 && rs->last_applied > 0) {
+        serverLog(LL_WARNING, "No cluster ID in the cluster config file. "
+                              "Upgrading a Raft cluster from a version without cluster IDs is not supported.");
+    }
     if (dictSize(server.cluster->nodes) <= 1 && rs->last_applied == 0) {
         myself->flags |= CLUSTER_NODE_JOINING;
         server.cluster->size = 0;
@@ -3112,6 +3248,8 @@ static void clusterRaftInitLast(void) {
         myself->flags &= ~CLUSTER_NODE_LEARNER;
         rs->role = RAFT_ROLE_LEADER;
         if (rs->current_term == 0) rs->current_term = 1;
+        /* Also after a restart, e.g. as joiner: we didn't join that cluster. */
+        clusterRaftNewClusterId();
         memcpy(rs->leader, myself->name, CLUSTER_NAMELEN);
         serverLog(LL_NOTICE, "Single-node cluster: becoming Raft leader (term %llu).",
                   (unsigned long long)rs->current_term);
@@ -3345,10 +3483,8 @@ static void clusterRaftCron(void) {
     if (rs->role == RAFT_ROLE_JOINER &&
         now - rs->joiner_since > server.cluster_node_timeout * 4) {
         serverLog(LL_NOTICE, "Joiner timed out waiting to be added, reverting to singleton leader.");
-        rs->role = RAFT_ROLE_LEADER;
-        rs->current_term++;
-        memcpy(rs->voted_for, myself->name, CLUSTER_NAMELEN);
-        memcpy(rs->leader, myself->name, CLUSTER_NAMELEN);
+        clusterRaftNewClusterId(); /* We are a new cluster again, not the one we tried to join. */
+        clusterRaftSingletonLeadAgain();
     }
 
     if (dictSize(server.cluster->nodes) > 1) {
@@ -3730,6 +3866,7 @@ static void clusterRaftHandleServerShutdown(void) {
     }
     listRelease(rs->pending_meets);
     listRelease(rs->deferred_meets);
+    listRelease(rs->pending_welcomes);
     listRelease(rs->pending_reads);
     /* Free raft log. */
     for (uint64_t i = 0; i < rs->log_count; i++) {
@@ -3784,15 +3921,7 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
     }
 
     RAFT_STATE()->processing_link = link;
-    if (RAFT_STATE()->reset_until_meet &&
-        strcasecmp(argv[0], "HELLO") && strcasecmp(argv[0], "HI") && strcasecmp(argv[0], "MEET") &&
-        strcasecmp(argv[0], "ADD_ME") && strcasecmp(argv[0], "WELCOME") && strcasecmp(argv[0], "MEET_REJECTED")) {
-        /* After CLUSTER RESET, the old cluster may still send us AE, votes or
-         * proposals before it forgets us. Following it would pull us back
-         * into it, so until we get a MEET or an answer to ours, only accept
-         * the messages of the join handshake. */
-        ret = 1;
-    } else if (!strcasecmp(argv[0], "HELLO")) {
+    if (!strcasecmp(argv[0], "HELLO")) {
         ret = clusterRaftProcessHello(link, argc, argv);
     } else if (!strcasecmp(argv[0], "HI")) {
         ret = clusterRaftProcessHi(link, argc, argv);
@@ -3804,6 +3933,10 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
         ret = clusterRaftProcessWelcome(link, argc, argv);
     } else if (!strcasecmp(argv[0], "MEET_REJECTED")) {
         ret = clusterRaftProcessMeetRejected(link, argc, argv);
+    } else if (wireMsgClusterId(link) != RAFT_STATE()->cluster_id) {
+        /* From another cluster, such as one we left with CLUSTER RESET. Only
+         * the join handshake above is accepted. */
+        serverLog(LL_DEBUG, "Ignoring %s from another cluster.", argv[0]);
     } else if (!strcasecmp(argv[0], "PROPOSE")) {
         ret = clusterRaftProcessPropose(link, argc, argv);
     } else if (!strcasecmp(argv[0], "REJECT")) {
@@ -3919,8 +4052,47 @@ done:
     return ret;
 }
 
-/* Look up a pending CLUSTER MEET for this node and unblock the client. */
-static void clusterRaftUnblockMeet(clusterNode *node) {
+static bool raftPendingMeetMatches(raftPendingMeet *pm, clusterNode *node, sds addr) {
+    return !memcmp(pm->name, node->name, CLUSTER_NAMELEN) || !sdscmp(pm->addr, addr);
+}
+
+/* Remember the name of the node we MEET at this address, now that the
+ * handshake is done. */
+static void clusterRaftNamePendingMeets(clusterNode *handshake, const char *name) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (listLength(rs->pending_meets) == 0) return;
+    sds addr = sdscatfmt(sdsempty(), "%s:%i", handshake->ip, handshake->cport);
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_meets, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        raftPendingMeet *pm = listNodeValue(ln);
+        if (!sdscmp(pm->addr, addr)) memcpy(pm->name, name, CLUSTER_NAMELEN);
+    }
+    sdsfree(addr);
+}
+
+/* Whether we MEET this node with CLUSTER MEET and haven't had an answer yet.
+ * Found by name or address. The MEET stays pending if its client disconnects,
+ * but not after a restart or CLUSTER RESET. */
+static bool clusterRaftHasPendingMeet(clusterNode *node) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (listLength(rs->pending_meets) == 0) return false;
+    sds addr = sdscatfmt(sdsempty(), "%s:%i", node->ip, node->cport);
+    bool found = false;
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_meets, &li);
+    while (!found && (ln = listNext(&li)) != NULL) {
+        found = raftPendingMeetMatches(listNodeValue(ln), node, addr);
+    }
+    sdsfree(addr);
+    return found;
+}
+
+/* Unblock the CLUSTER MEET clients waiting for this node, with an error or
+ * NULL for OK. All of them, if the node was MEET more than once. */
+static void clusterRaftUnblockMeet(clusterNode *node, const char *error) {
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_meets) == 0) return;
     sds addr = sdscatfmt(sdsempty(), "%s:%i", node->ip, node->cport);
@@ -3929,14 +4101,11 @@ static void clusterRaftUnblockMeet(clusterNode *node) {
     listRewind(rs->pending_meets, &li);
     while ((ln = listNext(&li)) != NULL) {
         raftPendingMeet *pm = listNodeValue(ln);
-        if (!sdscmp(pm->addr, addr)) {
-            sdsfree(addr);
-            listDelNode(rs->pending_meets, ln);
-            pm->callback(pm->ctx, NULL);
-            sdsfree(pm->addr);
-            zfree(pm);
-            return;
-        }
+        if (!raftPendingMeetMatches(pm, node, addr)) continue;
+        listDelNode(rs->pending_meets, ln);
+        pm->callback(pm->ctx, error);
+        sdsfree(pm->addr);
+        zfree(pm);
     }
     sdsfree(addr);
 }
@@ -4045,7 +4214,7 @@ static sds clusterRaftAppendVarsLine(sds config) {
         config = sdscat(config, " raftLeader ");
         config = sdscatlen(config, rs->leader, CLUSTER_NAMELEN);
     }
-    if (rs->reset_until_meet) config = sdscat(config, " resetUntilMeet 1");
+    if (rs->cluster_id) config = sdscatprintf(config, " clusterId %016llx", (unsigned long long)rs->cluster_id);
     config = sdscatlen(config, "\n", 1);
     return config;
 }
@@ -4068,8 +4237,8 @@ static int clusterRaftParseVarsLine(const char *name, const char *value) {
     } else if (!strcasecmp(name, "raftLeader")) {
         memcpy(rs->leader, value, CLUSTER_NAMELEN);
         return 1;
-    } else if (!strcasecmp(name, "resetUntilMeet")) {
-        rs->reset_until_meet = atoi(value) != 0;
+    } else if (!strcasecmp(name, "clusterId")) {
+        rs->cluster_id = strtoull(value, NULL, 16);
         return 1;
     }
     return 0;
@@ -4368,6 +4537,7 @@ static sds clusterRaftAppendInfoFields(sds info) {
                         "cluster_raft_last_applied:%llu\r\n"
                         "cluster_raft_log_entries:%llu\r\n"
                         "cluster_raft_leader:%.40s\r\n"
+                        "cluster_raft_cluster_id:%016llx\r\n"
                         "cluster_stats_messages_module_sent:%lld\r\n"
                         "cluster_stats_messages_module_received:%lld\r\n"
                         "cluster_stats_messages_publish_sent:%lld\r\n"
@@ -4388,6 +4558,7 @@ static sds clusterRaftAppendInfoFields(sds info) {
                         role_str, (unsigned long long)rs->current_term,
                         (unsigned long long)rs->commit_index, (unsigned long long)rs->last_applied,
                         (unsigned long long)rs->log_count, rs->leader,
+                        (unsigned long long)rs->cluster_id,
                         rs->stats_module_messages_sent, rs->stats_module_messages_received,
                         rs->stats_publish_messages_sent, rs->stats_publish_messages_received,
                         (unsigned long long)rs->stats_bytes_sent,
@@ -4948,6 +5119,19 @@ static void clusterRaftForgetMyself(void) {
     memset(rs->voted_for, 0, CLUSTER_NAMELEN);
     server.cluster->size = 0;
 
+    /* A MEET sent before we were removed can't join us to any cluster now. */
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_meets, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        raftPendingMeet *pm = listNodeValue(ln);
+        listDelNode(rs->pending_meets, ln);
+        pm->callback(pm->ctx, "This node was removed from its cluster, use CLUSTER RESET first");
+        sdsfree(pm->addr);
+        zfree(pm);
+    }
+    listEmpty(rs->pending_welcomes);
+
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -5204,6 +5388,11 @@ static void clusterRaftMeet(const char *ip, int port, int cport, void *ctx, void
     char norm_ip[NET_IP_STR_LEN];
     struct sockaddr_storage sa;
 
+    if (clusterRaftIsForgotten()) {
+        if (callback) callback(ctx, "This node was removed from its cluster, use CLUSTER RESET first");
+        return;
+    }
+
     /* IP validation and normalization. */
     if (inet_pton(AF_INET, ip, &(((struct sockaddr_in *)&sa)->sin_addr))) {
         sa.ss_family = AF_INET;
@@ -5249,7 +5438,7 @@ static void clusterRaftMeet(const char *ip, int port, int cport, void *ctx, void
     /* Store callback — it fires when the nodes are joined in the cluster. */
     if (callback) {
         clusterRaftState *rs = RAFT_STATE();
-        raftPendingMeet *pm = zmalloc(sizeof(*pm));
+        raftPendingMeet *pm = zcalloc(sizeof(*pm));
         pm->addr = sdscatfmt(sdsempty(), "%s:%i", norm_ip, cport);
         pm->ctx = ctx;
         pm->callback = callback;
@@ -5352,9 +5541,11 @@ static void clusterRaftResetCluster(int hard) {
         flushAllDataAndResetRDB(server.lazyfree_lazy_user_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
     }
 
+    /* Also for a soft reset, which keeps our node ID: we are a new cluster. */
+    clusterRaftNewClusterId();
+
     clearCachedClusterSlotsResponse();
     rs->todo_save_config = 1;
-    rs->reset_until_meet = 1;
     serverLog(LL_NOTICE, "Cluster %s reset, now I'm %.40s",
               hard ? "hard" : "soft", myself->name);
 }

@@ -10,7 +10,9 @@ Enabled via `cluster-protocol raft` (mutually exclusive with gossip).
 
 ## Wire Format
 
-Binary header (8 bytes): `"RAFT" + uint32 BE totlen`.
+Binary header (16 bytes): `"RAFT" + uint32 BE totlen + uint64 BE cluster ID`.
+The cluster ID is a random non-zero value that the sender's cluster got
+when it was created. See [Cluster ID](#cluster-id).
 Payload: space-separated text. First token is the message type.
 Multi-line messages use `\n` to separate the header line from entry lines.
 
@@ -342,6 +344,22 @@ The client is unblocked when any of these occur:
   entry is applied locally (e.g., for deferred meets forwarded via
   a follower).
 
+All clients that MEET the same address are unblocked together.
+
+### Accepting ADD_ME and WELCOME
+
+ADD_ME and WELCOME answer a MEET, so they are only accepted from a node
+with a pending CLUSTER MEET, found by its address, or by its name once the
+handshake is done, since the node may announce another address
+(`cluster-announce-ip`). Others are ignored, so
+a node can't make a singleton step down or invite it to its cluster
+without being MEET. A pending MEET stays after its client disconnects, but
+not after a restart or CLUSTER RESET.
+
+A pending MEET that is never answered doesn't expire. If its address is
+used by another node much later, that node can still make the singleton
+step down.
+
 ### Why early unblock is safe
 
 The blocking requirement prevents disjoint non-singleton clusters
@@ -367,6 +385,71 @@ multiple nodes MEET the same target), the MEET is deferred until the
 joiner promotes to follower (applies its own NODE_JOIN). At that
 point, the node has size > 1 and processes deferred meets by sending
 WELCOME and inviting the sender.
+
+### Nodes that MEET each other
+
+Two singletons can MEET each other at the same time, so that each steps
+down for the other's MEET and answers it with ADD_ME. Neither is a leader
+then, and their own MEETs are no longer pending. A joiner that gets ADD_ME
+from the node it stepped down for knows this happened. The one with the
+lower node name leads again, as after a joiner timeout but with the cluster
+ID it has, sends WELCOME to the other one, and invites it. The other one
+ignores the ADD_ME and takes the cluster ID of the WELCOME.
+
+The MEETs can also cross after one side has answered: a singleton leader
+gets ADD_ME and invites the node, then reads its MEET in the same event
+loop iteration. It is still a singleton, since the NODE_JOIN commits only
+in beforeSleep. If it stepped down, the other node, already a joiner,
+would get ADD_ME after its own ADD_ME was consumed, and neither would lead
+again. So a singleton leader with an uncommitted NODE_JOIN for the sender
+answers its MEET with WELCOME instead.
+
+### Cluster ID
+
+Every cluster has a random 64-bit cluster ID, sent in the header of every
+message. It tells a node which cluster a message comes from: terms can't,
+since each cluster counts its own, and node IDs can't, since a node that was
+reset has forgotten all nodes.
+
+- A node creates a new cluster ID when it starts as a new singleton, on
+  CLUSTER RESET (soft or hard), and when it gives up joining another cluster
+  (joiner timeout). A node that restarts while joining starts as a new
+  singleton too, since nodes that are still joining (JOINING) aren't saved in
+  nodes.conf, so it also gets a new cluster ID.
+- A node takes the cluster ID of the cluster it joins when it steps down to
+  joiner: from the MEET it received, or from the WELCOME that answered its
+  MEET. The node that keeps leading keeps its cluster ID.
+- A singleton can take another cluster ID after nodes stepped down to join
+  it with its old one, for example when MEETs run in parallel along a chain.
+  It keeps the nodes that answered its MEET with ADD_ME, with the cluster ID
+  they took, while it is a singleton. Once it is a leader or a member, it
+  sends WELCOME to those with another cluster ID than its own, and a joiner
+  takes the cluster ID of a WELCOME from the node it stepped down for. A
+  joiner never sends WELCOME, so cluster IDs only come from a cluster, and
+  nodes that MEET each other can't pass them back and forth. If the
+  singleton gives up joining (joiner timeout), it forgets these nodes: its
+  NODE_JOIN proposals for them have expired, and they time out first.
+- The cluster ID is saved as `clusterId` in the vars line, and is shown as
+  `cluster_raft_cluster_id` in CLUSTER INFO.
+
+A message with another cluster ID is dropped, except for the join handshake
+(HELLO, HI, MEET, ADD_ME, WELCOME, MEET_REJECTED), which is how nodes of
+different clusters meet. This keeps a node that left a cluster with CLUSTER
+RESET from following the old leader, which may still send it AE, votes and
+proposals until it forgets the node: before the node MEETs anyone, while its
+MEET is unanswered, and after it has stepped down to join another cluster.
+
+A joiner that times out or restarts has a new cluster ID, so it also ignores
+the cluster it tried to join. If that cluster commits its NODE_JOIN anyway, it
+keeps a member that doesn't respond until it is forgotten, or until it MEETs
+the node again, which gives the node that cluster's ID.
+
+A node removed from its cluster with NODE_FORGET is a learner without peers,
+and still has that cluster's ID and log. It can't join a cluster until
+CLUSTER RESET, also the one it was removed from: CLUSTER MEET fails, and a
+MEET from another node is answered with `MEET_REJECTED forgotten`, which
+makes that node's CLUSTER MEET fail with a hint to use CLUSTER RESET.
+A CLUSTER MEET still pending when the node is removed fails the same way.
 
 ### Two singletons meeting
 

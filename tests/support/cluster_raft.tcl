@@ -11,6 +11,14 @@ proc get_cluster_info_field {client field} {
     return ""
 }
 
+# Assert that the servers at the given srv indexes all have the same cluster ID.
+proc raft_assert_same_cluster_id {indexes} {
+    set cid [get_cluster_info_field [srv [lindex $indexes 0] client] cluster_raft_cluster_id]
+    foreach idx $indexes {
+        assert_equal $cid [get_cluster_info_field [srv $idx client] cluster_raft_cluster_id]
+    }
+}
+
 proc raft_cluster_nodes_line {client node_id} {
     foreach line [split [$client CLUSTER NODES] "\n"] {
         set line [string trim $line "\r"]

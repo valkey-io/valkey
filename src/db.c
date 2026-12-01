@@ -1879,6 +1879,7 @@ int dbSwapDatabases(int id1, int id2) {
      * if needed. */
     scanDatabaseForReadyKeys(db1);
     scanDatabaseForReadyKeys(db2);
+    trackingInvalidateKeysOnFlush(0);
     return C_OK;
 }
 

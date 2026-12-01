@@ -1126,11 +1126,36 @@ void replyBlockingClearPrimaryState(bool was_primary) {
     if (!isReplyBlockingEnabled()) return;
     /* A stuck-disk handover ends with this demotion. */
     if (was_primary) aofOffloadFlushStuckEnd();
-    if (was_primary) dropUndurableTailOnDemotion();
+    if (was_primary) {
+        /* Keep tracking only what is not durable, so that
+         * replyBlockingDeniesStaleReads() refuses exactly those reads. */
+        long long durable = getDurablyCommittedOffset();
+        drainCommittedKeys(durable);
+        if (server.reply_blocking.func_store_blocking_offset <= durable) server.reply_blocking.func_store_blocking_offset = -1;
+        dropUndurableTailOnDemotion();
+    }
     replyBlockingResetPrimaryState(true);
     /* Our offset now follows the new primary and may drop below the acked
      * watermark, which would then never be exceeded after a re-promotion. */
     server.reply_blocking.previous_acked_offset = -1;
+}
+
+/* True on a node that is not a primary but still tracks writes it made as a
+ * primary that are not durable (it was demoted before they were fsynced).
+ * Replicas hold no replies, so such a node would serve values that a crash, or
+ * the resync with the new primary, discards. Reads are refused instead, as with
+ * replica-serve-stale-data no, until replyBlockingClearDatasetState() runs (full
+ * sync or PSYNC) or a re-promotion makes the node hold them again. The check is
+ * coarse: any not-yet-durable key refuses every read, since the window ends
+ * with the resync. */
+bool replyBlockingDeniesStaleReads(void) {
+    /* Turning the feature off clears the tracking (replyBlockingReset()). */
+    if (iAmPrimary() || !isReplyBlockingEnabled()) return false;
+    if (server.reply_blocking.func_store_blocking_offset != -1 || hasUncommittedKeys()) return true;
+    for (int i = 0; i < server.dbnum; i++) {
+        if (server.db[i] != NULL && server.db[i]->dirty_repl_offset != -1) return true;
+    }
+    return false;
 }
 
 // Generate INFO string for reply-blocking stats.

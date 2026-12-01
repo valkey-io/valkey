@@ -7058,7 +7058,9 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             }
         }
 
-        if (server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
+        if (server.primary_host &&
+            ((server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0) ||
+             replyBlockingDeniesStaleReads()) &&
             !(cmd_flags & CMD_STALE)) {
             errno = ESPIPE;
             if (error_as_call_replies) {

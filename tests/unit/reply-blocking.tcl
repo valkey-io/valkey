@@ -1617,7 +1617,8 @@ foreach provider_mode {aof} {
                 catch {$rd read} err
                 assert_match {*I/O error*} $err
                 # Counted once when the role changed, not again on the deferred free.
-                $primary ping
+                # (PING would be refused: the demoted node has writes that are not durable.)
+                $primary info server
                 assert_equal [expr {$before + 1}] [getInfoProperty [$primary info debug] reply_blocking_clients_disconnected_before_unblocking]
             }
 
@@ -1649,7 +1650,9 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         # The held client is disconnected, the server survives and is a replica.
         catch {$rd read} err
         assert_match {*I/O error*} $err
-        assert_equal PONG [r ping]
+        # Alive, and refusing commands while its held write is not durable.
+        catch {r ping} err
+        assert_match {MASTERDOWN*not durable*} $err
         assert_equal slave [lindex [r role] 0]
         $rd close
         # Counted once when the role changed, not again on the deferred free.
@@ -3414,5 +3417,42 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
             assert_equal durable [r get sw:before]
             assert_equal 0 [r exists sw:partial]
         }
+    }
+}
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    test "A demoted primary refuses reads while it has writes that are not durable" {
+        r set dem:base v0
+        r debug reply-blocking-pause aof
+        set w [valkey_deferring_client]
+        $w set dem:k not-durable
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+        } else {
+            fail "the write was not held"
+        }
+        # Demote to a primary that does not exist, so no resync ends the window.
+        r replicaof 127.0.0.1 1
+        catch {r get dem:k} err
+        assert_match {MASTERDOWN*not durable*} $err
+        catch {r get dem:base} err
+        assert_match {MASTERDOWN*not durable*} $err
+        catch {r eval {return server.call("get", "dem:k")} 0} err
+        assert_match {*MASTERDOWN*} $err
+        assert_match {*role:slave*} [r info replication] ;# stale-allowed commands still run
+        r debug reply-blocking-resume aof
+        r replicaof no one
+        # Re-promoted: the AOF is synced at promotion, so the key is served.
+        wait_for_condition 50 20 {[catch {r get dem:k} v] == 0 && $v eq {not-durable}} else {
+            fail "read not served after re-promotion"
+        }
+        catch {$w close}
+    }
+
+    test "A demoted primary with every write durable serves reads" {
+        r set dem:ok v1
+        r replicaof 127.0.0.1 1
+        assert_equal v1 [r get dem:ok]
+        r replicaof no one
     }
 }

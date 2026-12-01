@@ -1267,3 +1267,72 @@ TEST_F(ReplicaSendLimitTest, LimitIsTailWhenReplyBlockingOff) {
 
     listRelease(blocks);
 }
+
+/* A primary demoted before its write at offset 100 is durable (only 50 is
+ * fsynced) keeps tracking the key, and replicas hold no replies, so it must
+ * refuse reads until the resync with the new primary replaces the dataset. */
+TEST_F(FullReplyBlockingTest, DemotedPrimaryRefusesReadsOfUndurableWrites) {
+    long long old_pending = __atomic_load_n(&server.fsynced_reploff_pending, __ATOMIC_RELAXED);
+    list *old_clients = server.clients;
+    pthread_t old_main_thread = server.main_thread_id;
+    server.main_thread_id = pthread_self();
+    server.clients = listCreate();
+    server.replicas = listCreate();
+    robj *key = createStringObject("dem:k", 5);
+
+    server.primary_repl_offset = 100;
+    __atomic_store_n(&server.fsynced_reploff_pending, (long long)50, __ATOMIC_RELAXED);
+    server.fsynced_reploff = 50;
+    server.reply_blocking.previous_acked_offset = 50;
+    markKeyDirty(key, server.db[0]);
+    EXPECT_FALSE(replyBlockingDeniesStaleReads()); /* a primary holds instead */
+
+    replyBlockingClearPrimaryState(true);
+    server.primary_host = sdsnew("127.0.0.1");
+    EXPECT_TRUE(replyBlockingDeniesStaleReads());
+
+    /* The full sync or PSYNC with the new primary ends the window. */
+    replyBlockingClearDatasetState();
+    EXPECT_FALSE(replyBlockingDeniesStaleReads());
+
+    sdsfree(server.primary_host);
+    server.primary_host = nullptr;
+    decrRefCount(key);
+    listRelease(server.clients);
+    listRelease(server.replicas);
+    server.clients = old_clients;
+    server.main_thread_id = old_main_thread;
+    __atomic_store_n(&server.fsynced_reploff_pending, old_pending, __ATOMIC_RELAXED);
+}
+
+/* Demoted once everything is fsynced: keys that only wait for the next drain
+ * are dropped at demotion, so reads are served as on any replica. */
+TEST_F(FullReplyBlockingTest, DemotedPrimaryServesReadsWhenAllDurable) {
+    long long old_pending = __atomic_load_n(&server.fsynced_reploff_pending, __ATOMIC_RELAXED);
+    list *old_clients = server.clients;
+    pthread_t old_main_thread = server.main_thread_id;
+    server.main_thread_id = pthread_self();
+    server.clients = listCreate();
+    server.replicas = listCreate();
+    robj *key = createStringObject("dem:k2", 6);
+
+    server.primary_repl_offset = 100;
+    server.reply_blocking.previous_acked_offset = 50;
+    markKeyDirty(key, server.db[0]);
+    __atomic_store_n(&server.fsynced_reploff_pending, (long long)100, __ATOMIC_RELAXED);
+    server.fsynced_reploff = 100;
+
+    replyBlockingClearPrimaryState(true);
+    server.primary_host = sdsnew("127.0.0.1");
+    EXPECT_FALSE(replyBlockingDeniesStaleReads());
+    EXPECT_EQ(hashtableSize(server.db[0]->uncommitted_keys), 0u);
+
+    sdsfree(server.primary_host);
+    server.primary_host = nullptr;
+    decrRefCount(key);
+    listRelease(server.clients);
+    listRelease(server.replicas);
+    server.clients = old_clients;
+    server.main_thread_id = old_main_thread;
+    __atomic_store_n(&server.fsynced_reploff_pending, old_pending, __ATOMIC_RELAXED);
+}

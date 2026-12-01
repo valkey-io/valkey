@@ -5068,6 +5068,14 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    /* A demoted primary must not serve its own writes that are not durable. */
+    if (server.primary_host && is_denystale_command && !obey_client && replyBlockingDeniesStaleReads()) {
+        rejectCommandFormat(c, 1,
+                            "-MASTERDOWN Demoted with writes that are not durable; commands are refused until the "
+                            "resync with the new primary");
+        return C_OK;
+    }
+
     /* Loading DB? Return an error if the command has not the
      * CMD_LOADING flag. */
     if (server.loading && !server.async_loading && is_denyloading_command) {

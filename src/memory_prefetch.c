@@ -338,7 +338,10 @@ void processClientsCommandsBatch(void) {
         /* Set the client to null immediately to avoid accessing it again recursively when ProcessingEventsWhileBlocked */
         batch->clients[i] = NULL;
         batch->executed_commands++;
-        if (processPendingCommandAndInputBuffer(c) != C_ERR) beforeNextClient(c);
+        if (!c->flag.blocked && !c->flag.unblocked && !c->flag.throttled) {
+            if (processPendingCommandAndInputBuffer(c) == C_ERR) continue;
+        }
+        beforeNextClient(c);
     }
 
     resetCommandsBatch();

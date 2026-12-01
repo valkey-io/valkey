@@ -11,8 +11,22 @@ int getBlockInUseKeyCount(void);
 void releaseBlockInUse(void);
 }
 
-/* These unit tests were introduced at the time of inuse key blocking. Functions
- * introduced earlier are tested only indirectly through integration tests. */
+TEST(BlockedAsyncTest, freeClientRemovesPendingUnblock) {
+    server.clients_pending_async_unblock = listCreate();
+    client *c = (client *)zcalloc(sizeof(client));
+    c->reply = listCreate();
+
+    blockClient(c, BLOCKED_ASYNC);
+    unblockClientAsync(c);
+    EXPECT_EQ(listLength(server.clients_pending_async_unblock), 1UL);
+
+    EXPECT_EQ(freeClient(c), 1);
+    EXPECT_EQ(listLength(server.clients_pending_async_unblock), 0UL);
+
+    listRelease(server.clients_pending_async_unblock);
+    server.clients_pending_async_unblock = NULL;
+}
+
 class BlockedInuseTest : public ::testing::Test {
   protected:
     MockValkey mock;

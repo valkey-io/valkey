@@ -118,6 +118,14 @@ struct _rio {
             off_t buffered;             /* Bytes written since last fsync. */
             off_t autosync;             /* fsync after 'autosync' bytes written. */
             unsigned reclaim_cache : 1; /* A flag to indicate reclaim cache after fsync */
+            /* Optional buffer, see rioSetFileBuffer(). Reads: bytes [buf_pos,
+             * buf_len) are read from the FILE but not consumed yet. Writes
+             * (buf_writing): bytes [0, buf_len) are not handed to the FILE yet. */
+            char *buf;
+            size_t buf_size;
+            size_t buf_pos;
+            size_t buf_len;
+            unsigned buf_writing : 1;
         } file;
         /* Connection object (used to read from socket) */
         struct {
@@ -279,6 +287,10 @@ void rioGenericUpdateChecksum(rio *r, const void *buf, size_t len);
 ssize_t rioReadRawPartial(rio *r, void *buf, size_t len);
 void rioSetAutoSync(rio *r, off_t bytes);
 void rioSetReclaimCache(rio *r, int enabled);
+#define RIO_FILE_BUFFER_SIZE (64 * 1024)
+void rioSetFileBuffer(rio *r, size_t size);
+int rioReleaseFileBuffer(rio *r);
+int rioFileRewind(rio *r, off_t len);
 uint8_t rioCheckType(rio *r);
 void rioInitWithConnset(rio *r, connection **conns, int numconns);
 void rioFreeConnset(rio *r);

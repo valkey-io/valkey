@@ -912,7 +912,18 @@ rdmaAccept(aeEventLoop *el, connListener *listener, char *err, int fd, char *ip,
         }
         break;
 
-    case RDMA_CM_EVENT_ESTABLISHED: ret = rdmaHandleEstablished(ev); break;
+    case RDMA_CM_EVENT_ESTABLISHED:
+        if (rdmaHandleEstablished(ev) == C_ERR) {
+            RdmaContext *ctx = ev->id->context;
+            connection *conn = ctx->conn;
+            if (conn) {
+                conn->state = CONN_STATE_ERROR;
+                conn->last_errno = EIO;
+                rdmaSetPending((rdma_connection *)conn, true);
+            }
+        }
+        ret = ANET_OK;
+        break;
 
     case RDMA_CM_EVENT_UNREACHABLE:
     case RDMA_CM_EVENT_ADDR_ERROR:

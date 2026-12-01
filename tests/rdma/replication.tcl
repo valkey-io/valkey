@@ -69,6 +69,8 @@ start_server [list overrides $options] {
                 assert_equal [$primary debug digest] [$replica debug digest]
             }
             test "RDMA replication: $policy, diskless=$diskless, load=$load partially resynchronizes" {
+                $replica replicaof $ip $rdma_port
+                wait_for_sync $replica 200 50
                 set full [status $primary sync_full]
                 set partial [status $primary sync_partial_ok]
                 assert_equal 1 [$primary client kill type replica]

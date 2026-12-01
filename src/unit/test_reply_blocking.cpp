@@ -7,6 +7,9 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 extern "C" {
 #include "reply_blocking.h"
@@ -1335,4 +1338,85 @@ TEST_F(FullReplyBlockingTest, DemotedPrimaryServesReadsWhenAllDurable) {
     server.clients = old_clients;
     server.main_thread_id = old_main_thread;
     __atomic_store_n(&server.fsynced_reploff_pending, old_pending, __ATOMIC_RELAXED);
+}
+
+/* ===================================== Offloaded AOF reap race ===================================== */
+
+/* flushAppendOnlyFile() reaps the offloaded job (processAofBioFlushResult(),
+ * src/aof.c:1368), which sees PENDING and returns, and then reads the state a
+ * second time (aofIOFlushInProgress(), src/aof.c:1369). If the BIO worker
+ * publishes ERR between the two loads, the job is not in progress any more but
+ * has not been reaped either, so flushAppendOnlyFile() goes on: with an empty
+ * aof_buf it stores fsynced_reploff_pending = primary_repl_offset
+ * (src/aof.c:1394-1406). The failed job's bytes now count as durable, and
+ * beforeSleep() releases the replies and the replica bytes held for them
+ * before the ERR is reaped and the server exits.
+ *
+ * Each attempt runs in a child process, because the ERR reap calls exit(1).
+ * The child sets up a PENDING job that covers offsets (50, 100], a helper
+ * thread publishes ERR exactly the way bioProcessAofFlushOffload() does
+ * (src/bio.c:305-312), and the main thread calls flushAppendOnlyFile(0) as
+ * beforeSleep() does. Outcomes: exit 1 = the reap saw ERR (correct), exit 42 =
+ * getAofDurableOffset() reached primary_repl_offset while the job had failed. */
+static void *publishAofFlushErrAfterSpin(void *arg) {
+    volatile unsigned long spins = (unsigned long)(uintptr_t)arg;
+    while (spins > 0) spins--;
+    __atomic_store_n(&server.aof_bio_flush_size, (off_t)0, __ATOMIC_RELAXED);
+    __atomic_store_n(&server.aof_bio_flush_errno, EIO, __ATOMIC_RELAXED);
+    __atomic_store_n(&server.aof_bio_flush_state, AOF_BIO_FLUSH_ERR, __ATOMIC_RELEASE);
+    return nullptr;
+}
+
+static int runAofReapRaceAttempt(unsigned long spins) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(10);
+        server.verbosity = LL_NOTHING;
+        server.bio_aof_offload_enabled = 1;
+        server.aof_state = AOF_ON;
+        server.aof_fsync = AOF_FSYNC_ALWAYS;
+        server.primary_host = nullptr;
+        server.cluster_enabled = 0;
+        server.reply_blocking.aof_paused = false;
+        server.aof_buf = sdsempty();
+        server.aof_last_incr_size = 0;
+        server.aof_last_incr_fsync_offset = 0;
+        server.aof_no_fsync_on_rewrite = 0;
+        server.primary_repl_offset = 100;
+        server.fsynced_reploff = 50;
+        __atomic_store_n(&server.fsynced_reploff_pending, 50LL, __ATOMIC_RELAXED);
+        __atomic_store_n(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, __ATOMIC_RELEASE);
+        pthread_t t;
+        if (pthread_create(&t, nullptr, publishAofFlushErrAfterSpin, (void *)(uintptr_t)spins) != 0) _exit(5);
+        for (long i = 0; i < 200000000L; i++) {
+            flushAppendOnlyFile(0);
+            if (getAofDurableOffset() >= server.primary_repl_offset &&
+                __atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE) == AOF_BIO_FLUSH_ERR) {
+                _exit(42);
+            }
+        }
+        _exit(3);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return -1;
+    if (!WIFEXITED(status)) return -2;
+    return WEXITSTATUS(status);
+}
+
+TEST(AofOffloadReapRaceTest, FailedOffloadedWriteIsNeverReportedDurable) {
+    int reaped_err = 0, raced = 0, other = 0;
+    for (int attempt = 0; attempt < 300; attempt++) {
+        int rc = runAofReapRaceAttempt((unsigned long)(attempt * 37 % 4000));
+        if (rc == 1)
+            reaped_err++;
+        else if (rc == 42)
+            raced++;
+        else
+            other++;
+    }
+    printf("[reap race] attempts=300 reaped_err(exit 1)=%d durable_past_failed_job(exit 42)=%d other=%d\n",
+           reaped_err, raced, other);
+    ASSERT_EQ(other, 0);
+    ASSERT_EQ(raced, 0) << "flushAppendOnlyFile() published fsynced_reploff_pending = primary_repl_offset (100) "
+                           "while the offloaded write covering (50, 100] had failed and was not reaped yet";
 }

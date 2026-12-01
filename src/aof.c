@@ -1376,6 +1376,12 @@ void flushAppendOnlyFile(int force) {
         bioDrainWorker(BIO_AOF_FSYNC);
         processAofBioFlushResult();
     }
+    /* The worker may have finished (DONE or ERR) after the reap above saw
+     * PENDING and before aofIOFlushInProgress() saw it done. Reap it now:
+     * the code below would otherwise treat a failed job as flushed and
+     * publish its offset as fsynced. Only the main thread moves the state
+     * out of IDLE, so it is IDLE after this. */
+    processAofBioFlushResult();
 
     if (sdslen(server.aof_buf) == 0) {
         /* Check if we need to do fsync even the aof buffer is empty,

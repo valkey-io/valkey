@@ -377,8 +377,11 @@ void execCommand(client *c) {
         /* ACL permissions are also checked at the time of execution in case
          * they were changed after the commands were queued. */
         int acl_errpos;
-        int acl_retval = ACLCheckAllPerm(c, &acl_errpos);
-        if (acl_retval != ACL_OK) {
+        int acl_retval = c->cmd ? ACLCheckAllPerm(c, &acl_errpos) : ACL_OK;
+        if (!c->cmd) {
+            /* A MODULE UNLOAD earlier in this transaction unregistered the command. */
+            addReplyErrorFormat(c, "unknown command '%.128s'", (char *)objectGetVal(c->argv[0]));
+        } else if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {
             case ACL_DENIED_CMD: reason = "no permission to execute the command or subcommand"; break;

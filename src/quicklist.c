@@ -475,17 +475,14 @@ static size_t quicklistNodeNegFillLimit(int fill) {
     return optimization_level[offset];
 }
 
-/* Calculate the size limit or length limit of the quicklist node
- * based on 'fill', and is also used to limit list listpack. */
+/* Return the byte and entry limits for packed quicklist nodes and list objects. */
 void quicklistNodeLimit(int fill, size_t *size, unsigned int *count) {
-    *size = SIZE_MAX;
-    *count = UINT_MAX;
-
     if (fill >= 0) {
-        /* Ensure that one node have at least one entry */
+        *size = SIZE_SAFETY_LIMIT;
         *count = (fill == 0) ? 1 : fill;
     } else {
         *size = quicklistNodeNegFillLimit(fill);
+        *count = UINT_MAX;
     }
 }
 
@@ -498,16 +495,7 @@ int quicklistNodeExceedsLimit(int fill, size_t new_sz, unsigned int new_count) {
     unsigned int count_limit;
     quicklistNodeLimit(fill, &sz_limit, &count_limit);
 
-    if (likely(sz_limit != SIZE_MAX)) {
-        return new_sz > sz_limit;
-    } else if (count_limit != UINT_MAX) {
-        /* when we reach here we know that the limit is a size limit (which is
-         * safe, see comments next to optimization_level and SIZE_SAFETY_LIMIT) */
-        if (!sizeMeetsSafetyLimit(new_sz)) return 1;
-        return new_count > count_limit;
-    }
-
-    valkey_unreachable();
+    return new_sz > sz_limit || new_count > count_limit;
 }
 
 /* Determines whether a given size qualifies as a large element based on a threshold
@@ -559,10 +547,11 @@ static quicklistNode *__quicklistCreateNode(int container, void *value, size_t s
     if (container == QUICKLIST_NODE_CONTAINER_PLAIN) {
         new_node->entry = zmalloc(sz);
         memcpy(new_node->entry, value, sz);
+        new_node->sz = sz;
     } else {
         new_node->entry = lpPrepend(lpNew(0), value, sz);
+        new_node->sz = lpBytes(new_node->entry);
     }
-    new_node->sz = sz;
     new_node->count++;
     return new_node;
 }
@@ -767,14 +756,20 @@ void quicklistReplaceEntry(quicklistIter *iter, quicklistEntry *entry, void *dat
     quicklist *quicklist = iter->quicklist;
     quicklistNode *node = entry->node;
     unsigned char *newentry;
+    int replace_in_place = 0;
 
-    if (likely(!QL_NODE_IS_PLAIN(entry->node) && !isLargeElement(sz, quicklist->fill) &&
-               (newentry = lpReplace(entry->node->entry, &entry->zi, data, sz)) != NULL)) {
-        entry->node->entry = newentry;
-        quicklistNodeUpdateSz(entry->node);
-        /* entry->node is uncompressed (promoted above if it was LZF) */
-        quicklistCompress(quicklist, entry->node);
-    } else if (QL_NODE_IS_PLAIN(entry->node)) {
+    if (likely(!QL_NODE_IS_PLAIN(node) && sz <= UINT32_MAX && !isLargeElement(sz, quicklist->fill))) {
+        uint64_t projected =
+            lpEstimateReplacementBytes(node->entry, entry->zi, (unsigned char *)data, (uint32_t)sz);
+        replace_in_place = projected <= SIZE_MAX &&
+                           !quicklistNodeExceedsLimit(quicklist->fill, (size_t)projected, node->count);
+    }
+
+    if (likely(replace_in_place && (newentry = lpReplace(node->entry, &entry->zi, data, sz)) != NULL)) {
+        node->entry = newentry;
+        quicklistNodeUpdateSz(node);
+        quicklistCompress(quicklist, node);
+    } else if (QL_NODE_IS_PLAIN(node)) {
         if (isLargeElement(sz, quicklist->fill)) {
             zfree(entry->node->entry);
             entry->node->entry = zmalloc(sz);
@@ -815,7 +810,7 @@ void quicklistReplaceEntry(quicklistIter *iter, quicklistEntry *entry, void *dat
              * use quicklistCompress() for compression, which checks if node is within compress
              * depth before compressing. */
             quicklistCompress(quicklist, new_node);
-            quicklistCompress(quicklist, new_node->prev);
+            if (new_node->prev) quicklistCompress(quicklist, new_node->prev);
             if (new_node->next) quicklistCompress(quicklist, new_node->next);
         }
     }

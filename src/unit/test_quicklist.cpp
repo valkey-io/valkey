@@ -1290,6 +1290,76 @@ TEST_F(QuicklistTest, quicklistNumbersLargerListReadB) {
     ASSERT_EQ(err, 0u);
 }
 
+TEST_F(QuicklistTest, quicklistReplaceAggregateOverflowUsesEncodedSizeBoundary) {
+    const int fill = -1;
+    const size_t limit = testOnlyQuicklistNodeNegFillLimit(fill);
+    char first[2296], original[1000], replacement[1800], guard[4097];
+    memset(first, 'a', sizeof(first));
+    memset(original, 'b', sizeof(original));
+    memset(replacement, 'c', sizeof(replacement));
+    memset(guard, 'd', sizeof(guard));
+    ASSERT_EQ(sizeof(first) + sizeof(replacement), limit);
+
+    quicklist *ql = quicklistNew(fill, 1);
+    /* PLAIN nodes at both ends keep the packed node inside the compression depth. */
+    quicklistPushTail(ql, guard, sizeof(guard));
+    quicklistPushTail(ql, first, sizeof(first));
+    quicklistPushTail(ql, original, sizeof(original));
+    quicklistPushTail(ql, guard, sizeof(guard));
+    ASSERT_EQ(ql->len, 3u);
+    ASSERT_EQ(ql->head->next->count, 2u);
+    ASSERT_EQ(ql->head->next->encoding, (unsigned int)QUICKLIST_NODE_ENCODING_LZF);
+
+    ASSERT_TRUE(quicklistReplaceAtIndex(ql, 2, replacement, sizeof(replacement)));
+    ASSERT_EQ(ql->count, 4u);
+    ASSERT_EQ(ql->len, 4u);
+    EXPECT_GT(ql->head->next->sz + ql->tail->prev->sz - 7, limit);
+
+    const char *expected[] = {first, replacement};
+    const size_t sizes[] = {sizeof(first), sizeof(replacement)};
+    for (int i = 0; i < 2; i++) {
+        quicklistEntry entry;
+        quicklistIter *iter = quicklistGetIteratorEntryAtIdx(ql, i + 1, &entry);
+        ASSERT_NE(iter, nullptr);
+        EXPECT_EQ(entry.node->container, (unsigned int)QUICKLIST_NODE_CONTAINER_PACKED);
+        EXPECT_EQ(entry.node->count, 1u);
+        ASSERT_EQ(entry.node->encoding, (unsigned int)QUICKLIST_NODE_ENCODING_LZF);
+        ASSERT_NE(iter->decompressed_buf, nullptr);
+        EXPECT_EQ(entry.node->sz, lpBytes(iter->decompressed_buf));
+        ASSERT_EQ(entry.sz, sizes[i]);
+        EXPECT_EQ(memcmp(entry.value, expected[i], sizes[i]), 0);
+        ql_release_iterator(iter);
+    }
+    quicklistRelease(ql);
+}
+
+TEST_F(QuicklistTest, quicklistReplaceSplitMergeAtHeadDoesNotCompressNullPreviousNode) {
+    char original[1800], replacement[3000];
+    memset(original, 'a', sizeof(original));
+    memset(replacement, 'x', sizeof(replacement));
+
+    quicklist *ql = quicklistNew(-2, 1);
+    for (int i = 0; i < 4; i++) {
+        original[sizeof(original) - 1] = 'a' + i;
+        quicklistPushTail(ql, original, sizeof(original));
+    }
+    ASSERT_EQ(ql->len, 1u);
+
+    ASSERT_TRUE(quicklistReplaceAtIndex(ql, 1, replacement, sizeof(replacement)));
+    ASSERT_EQ(ql->count, 4u);
+    ASSERT_EQ(ql->len, 2u);
+    ASSERT_EQ(ql->head->prev, nullptr);
+
+    quicklistEntry entry;
+    quicklistIter *iter = quicklistGetIteratorEntryAtIdx(ql, 1, &entry);
+    ASSERT_NE(iter, nullptr);
+    ASSERT_EQ(entry.sz, sizeof(replacement));
+    EXPECT_EQ(memcmp(entry.value, replacement, sizeof(replacement)), 0);
+    ql_release_iterator(iter);
+
+    quicklistRelease(ql);
+}
+
 TEST_F(QuicklistTest, quicklistLremTestAtCompress) {
     quicklistIter *iter;
     for (int _i = 0; _i < option_count; _i++) {

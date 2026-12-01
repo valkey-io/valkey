@@ -528,13 +528,13 @@ static void rdmaSetPending(rdma_connection *rdma_conn, bool pending) {
     }
 }
 
-static void rdmaUpdatePending(rdma_connection *rdma_conn) {
+static void rdmaUpdatePending(rdma_connection *rdma_conn, bool can_write) {
     connection *conn = &rdma_conn->c;
     if (conn->state != CONN_STATE_CONNECTED) return;
     RdmaContext *ctx = rdma_conn->cm_id->context;
     bool can_read = conn->read_handler && !(rdma_conn->postpone_mask & CONN_POSTPONE_READ);
     rdmaSetPending(rdma_conn, !(rdma_conn->postpone_mask & CONN_POSTPONE_TRANSPORT) &&
-                                  (conn->write_handler || (can_read && ctx->rx.pos < ctx->rx.offset)));
+                                  (can_write || (can_read && ctx->rx.pos < ctx->rx.offset)));
 }
 
 static void rdmaMarkClosed(rdma_connection *rdma_conn) {
@@ -784,12 +784,12 @@ static void connRdmaEventHandler(struct aeEventLoop *el, int fd, void *clientDat
     if (!(rdma_conn->postpone_mask & CONN_POSTPONE_READ) && ctx->rx.pos == ctx->rx.length) {
         connRdmaRegisterRx(ctx, cm_id);
     }
-    rdmaUpdatePending(rdma_conn);
-
-    /* RDMA comp channel has no POLLOUT event, try to send remaining buffer */
-    if (!(rdma_conn->postpone_mask & CONN_POSTPONE_WRITE) && ctx->tx.offset < ctx->tx.length && conn->write_handler) {
-        callHandler(conn, conn->write_handler);
-    }
+    /* A full send window can make progress again when its update arrives as
+     * a receive completion. Retain pending work only while we can read or write. */
+    bool can_write = conn->write_handler && !(rdma_conn->postpone_mask & CONN_POSTPONE_WRITE) &&
+                     ctx->tx.offset < ctx->tx.length;
+    rdmaUpdatePending(rdma_conn, can_write);
+    if (can_write) callHandler(conn, conn->write_handler);
 }
 
 static long long rdmaKeepaliveTimeProc(struct aeEventLoop *el, long long id, void *clientData) {
@@ -969,7 +969,9 @@ static void connRdmaAcceptHandler(aeEventLoop *el, int fd, void *privdata, int m
 static int connRdmaSetRwHandler(connection *conn) {
     if (conn->fd == -1) return C_OK;
     rdma_connection *rdma_conn = (rdma_connection *)conn;
-    rdmaUpdatePending(rdma_conn);
+    /* The completion channel has no POLLOUT. Give an installed write handler
+     * an immediate attempt even if there is no new completion to process. */
+    rdmaUpdatePending(rdma_conn, conn->write_handler != NULL);
     /* IB channel only has POLLIN event */
     if ((conn->read_handler || conn->write_handler) && !(rdma_conn->postpone_mask & CONN_POSTPONE_TRANSPORT)) {
         if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE | connGetAEPriorityFlag(conn), conn->type->ae_handler, conn) == AE_ERR) {

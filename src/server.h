@@ -1917,7 +1917,6 @@ struct valkeyServer {
     char *ignore_warnings;                            /* Config: warnings that should be ignored. */
     int client_pause_in_transaction;                  /* Was a client pause executed during this Exec? */
     int server_del_keys_in_slot;                      /* The server is deleting the keys in the dirty slot. */
-    int failover_claiming_slots;                      /* The server is claiming its old primary's slots after a failover. */
     int thp_enabled;                                  /* If true, THP is enabled. */
     size_t page_size;                                 /* The page size of OS. */
     /* Modules */

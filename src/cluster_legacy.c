@@ -1559,6 +1559,17 @@ static inline int areInSameShard(clusterNode *node1, clusterNode *node2) {
     return memcmp(node1->shard_id, node2->shard_id, CLUSTER_NAMELEN) == 0;
 }
 
+/* Purge `slot`'s hot-key entries only if it is leaving this node's shard.
+ * `from` is the previous owner, `to` the new one (NULL = unassigned). A
+ * failover inside the shard changes the owning node but not the shard, so
+ * every node keeps its entries; a bystander's shard never served the slot
+ * and has nothing to scan. */
+static void clusterHotkeysSlotReassigned(int slot, clusterNode *from, clusterNode *to) {
+    if (from == NULL || !areInSameShard(from, myself)) return;
+    if (to != NULL && areInSameShard(to, myself)) return;
+    hotkeysPurgeSlot(slot);
+}
+
 static inline uint64_t nodeEpoch(clusterNode *n) {
     return n->replicaof ? n->replicaof->configEpoch : n->configEpoch;
 }
@@ -1829,8 +1840,9 @@ void clusterReset(int hard) {
     clusterCloseAllSlots();
     resetManualFailover();
 
-    /* Unassign all the slots. */
-    hotkeysPurgeAll(); /* Bulk purge before individual clusterDelSlot calls */
+    /* Unassign all the slots. clusterDelSlot() does not touch hot-key state,
+     * so this is where it is dropped: the node stops serving everything. */
+    hotkeysPurgeAll();
     for (j = 0; j < CLUSTER_SLOTS; j++) clusterDelSlot(j);
 
     /* Recreate shards dict */
@@ -3447,8 +3459,10 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                     }
                 }
 
+                clusterNode *prev_owner = server.cluster->slots[j];
                 clusterDelSlot(j);
                 clusterAddSlot(sender, j);
+                clusterHotkeysSlotReassigned(j, prev_owner, sender);
                 bitmapClearBit(server.cluster->owner_not_claiming_slot, j);
                 clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_FSYNC_CONFIG);
             }
@@ -6383,13 +6397,6 @@ void clusterFailoverReplaceYourPrimary(void) {
 
     int remaining = old_primary->numslots;
     /* 2) Claim all the slots assigned to our primary. */
-    /* A failover moves no keys: each slot below is handed straight back to us
-     * and this node goes on serving the same keys. Suppress the per-slot
-     * hot-key purge in clusterDelSlot() for this loop. That purge walks the
-     * whole top-k summary and hashes every key name in it, so running it once
-     * per slot costs O(numslots * hotkeys-top-k) on the main thread right in
-     * the middle of a failover, and it discards state that is still correct. */
-    server.failover_claiming_slots = 1;
     for (unsigned long byte = 0; byte < sizeof(old_primary->slots) && remaining > 0; ++byte) {
         unsigned char bits = old_primary->slots[byte];
         while (bits) {
@@ -6401,7 +6408,6 @@ void clusterFailoverReplaceYourPrimary(void) {
             remaining--;
         }
     }
-    server.failover_claiming_slots = 0;
 
     /* 3) Update state, note that we do not use CLUSTER_TODO_UPDATE_STATE since we want the node
      * to update the cluster state ASAP after failover. */
@@ -7380,9 +7386,6 @@ int clusterDelSlot(int slot) {
     /* Make owner_not_claiming_slot flag consistent with slot ownership information. */
     bitmapClearBit(server.cluster->owner_not_claiming_slot, slot);
     clusterSlotStatReset(slot);
-    /* Not while a failover claim is handing our old primary's slots straight
-     * back to us: see clusterFailoverReplaceYourPrimary(). */
-    if (!server.failover_claiming_slots) hotkeysPurgeSlot(slot);
     return C_OK;
 }
 
@@ -8086,6 +8089,7 @@ void clusterUpdateSlots(client *c, unsigned char *slots, int del) {
 
             retval = del ? clusterDelSlot(j) : clusterAddSlot(myself, j);
             serverAssertWithInfo(c, NULL, retval == C_OK);
+            if (del) hotkeysPurgeSlot(j);
         }
     }
 }
@@ -8792,9 +8796,11 @@ void clusterCommandSetSlot(client *c) {
         }
 
         clusterNode *my_primary = clusterNodeGetPrimary(myself);
-        int slot_was_mine = server.cluster->slots[slot] == my_primary;
+        clusterNode *prev_owner = server.cluster->slots[slot];
+        int slot_was_mine = prev_owner == my_primary;
         clusterDelSlot(slot);
         clusterAddSlot(n, slot);
+        clusterHotkeysSlotReassigned(slot, prev_owner, n);
         int shard_is_empty = my_primary->numslots == 0;
 
         /* If replica migration is allowed, check if the primary of this shard
@@ -8906,6 +8912,10 @@ int clusterCommandSpecial(client *c) {
             return 1;
         }
         clusterDelNodeSlots(myself);
+        /* The node now owns no slots, and clusterDelSlot() no longer purges.
+         * The DB is empty by the check above, so anything left describes a key
+         * that was looked up but never existed. */
+        hotkeysPurgeAll();
         clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG);
         addReply(c, shared.ok);
     } else if ((!strcasecmp(objectGetVal(c->argv[1]), "addslots") || !strcasecmp(objectGetVal(c->argv[1]), "delslots")) && c->argc >= 3) {

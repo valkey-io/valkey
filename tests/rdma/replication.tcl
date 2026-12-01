@@ -38,6 +38,9 @@ start_server [list overrides $options] {
                 $primary del ephemeral
                 $primary incr counter
                 wait_for_sync $replica 200 50
+                # Catch up on the buffered stream before issuing another write.
+                wait_for_ofs_sync $primary $replica
+                assert_equal [expr {$start + 1}] [$replica get counter]
                 $primary incr counter
                 $primary set large-incremental [string repeat "$policy-$load" 16000]
                 wait_for_ofs_sync $primary $replica

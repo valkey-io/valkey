@@ -528,6 +528,15 @@ static void rdmaSetPending(rdma_connection *rdma_conn, bool pending) {
     }
 }
 
+static void rdmaUpdatePending(rdma_connection *rdma_conn) {
+    connection *conn = &rdma_conn->c;
+    if (conn->state != CONN_STATE_CONNECTED) return;
+    RdmaContext *ctx = rdma_conn->cm_id->context;
+    bool can_read = conn->read_handler && !(rdma_conn->postpone_mask & CONN_POSTPONE_READ);
+    rdmaSetPending(rdma_conn, !(rdma_conn->postpone_mask & CONN_POSTPONE_TRANSPORT) &&
+                                  (conn->write_handler || (can_read && ctx->rx.pos < ctx->rx.offset)));
+}
+
 static void rdmaMarkClosed(rdma_connection *rdma_conn) {
     rdma_conn->c.state = CONN_STATE_CLOSED;
     rdma_conn->c.last_errno = ECONNRESET;
@@ -762,16 +771,20 @@ static void connRdmaEventHandler(struct aeEventLoop *el, int fd, void *clientDat
         client *c = connGetPrivateData(conn);
         if (c && c->io_read_state == CLIENT_COMPLETED_IO) break;
 
+        uint32_t pos = ctx->rx.pos;
         /* the connection may be freed inside the handler */
         if (!callHandler(conn, conn->read_handler) || (rdma_conn->postpone_mask & CONN_POSTPONE_TRANSPORT)) {
             return;
         }
+        /* A deferred read may have no further CQ event to wake it. Retry on a later event-loop pass. */
+        if ((rdma_conn->postpone_mask & CONN_POSTPONE_READ) || ctx->rx.pos == pos) break;
     }
 
     /* recv buf is full, register a new RX buffer */
-    if (ctx->rx.pos == ctx->rx.length) {
+    if (!(rdma_conn->postpone_mask & CONN_POSTPONE_READ) && ctx->rx.pos == ctx->rx.length) {
         connRdmaRegisterRx(ctx, cm_id);
     }
+    rdmaUpdatePending(rdma_conn);
 
     /* RDMA comp channel has no POLLOUT event, try to send remaining buffer */
     if (!(rdma_conn->postpone_mask & CONN_POSTPONE_WRITE) && ctx->tx.offset < ctx->tx.length && conn->write_handler) {
@@ -955,8 +968,10 @@ static void connRdmaAcceptHandler(aeEventLoop *el, int fd, void *privdata, int m
 
 static int connRdmaSetRwHandler(connection *conn) {
     if (conn->fd == -1) return C_OK;
+    rdma_connection *rdma_conn = (rdma_connection *)conn;
+    rdmaUpdatePending(rdma_conn);
     /* IB channel only has POLLIN event */
-    if ((conn->read_handler || conn->write_handler) && !(((rdma_connection *)conn)->postpone_mask & CONN_POSTPONE_TRANSPORT)) {
+    if ((conn->read_handler || conn->write_handler) && !(rdma_conn->postpone_mask & CONN_POSTPONE_TRANSPORT)) {
         if (aeCreateFileEvent(server.el, conn->fd, AE_READABLE | connGetAEPriorityFlag(conn), conn->type->ae_handler, conn) == AE_ERR) {
             return C_ERR;
         }
@@ -968,8 +983,6 @@ static int connRdmaSetRwHandler(connection *conn) {
 }
 
 static int connRdmaSetWriteHandler(connection *conn, ConnectionCallbackFunc func, int barrier) {
-    rdma_connection *rdma_conn = (rdma_connection *)conn;
-
     if (conn->state != CONN_STATE_CONNECTED) {
         return C_OK;
     }
@@ -980,8 +993,6 @@ static int connRdmaSetWriteHandler(connection *conn, ConnectionCallbackFunc func
     } else {
         conn->flags &= ~CONN_FLAG_WRITE_BARRIER;
     }
-
-    rdmaSetPending(rdma_conn, func && !(rdma_conn->postpone_mask & CONN_POSTPONE_TRANSPORT));
 
     return connRdmaSetRwHandler(conn);
 }
@@ -1733,7 +1744,6 @@ static void postPoneUpdateRdmaState(struct connection *conn, int postpone_mask) 
     rdma_conn->postpone_mask = postpone_mask;
     if ((previous ^ postpone_mask) & CONN_POSTPONE_TRANSPORT) {
         connRdmaSetRwHandler(conn);
-        rdmaSetPending(rdma_conn, conn->write_handler && !(postpone_mask & CONN_POSTPONE_TRANSPORT));
         if (!(postpone_mask & CONN_POSTPONE_TRANSPORT) &&
             atomic_load_explicit(&rdma_conn->disconnected, memory_order_relaxed)) {
             rdmaMarkClosed(rdma_conn);

@@ -977,6 +977,15 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-skip-checksum-validation") && c->argc == 3) {
         server.skip_checksum_validation = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "aof-offload-short-write") && c->argc == 3) {
+        long long bytes;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &bytes, NULL) != C_OK) return;
+        if (bytes < 0) {
+            addReplyError(c, "bytes must be positive");
+            return;
+        }
+        server.debug_aof_offload_short_write = (size_t)bytes;
+        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "aof-flush-sleep") && c->argc == 3) {
         server.aof_flush_sleep = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
@@ -1144,6 +1153,31 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "client-enforce-reply-list") && c->argc == 3) {
         server.debug_client_enforce_reply_list = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "reply-blocking-pause") && c->argc == 3) {
+        if (!strcasecmp(objectGetVal(c->argv[2]), "aof")) {
+            pauseAofReplyBlocking();
+            addReply(c, shared.ok);
+        } else {
+            addReplyError(c, "No such reply-blocking provider");
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "reply-blocking-resume") && c->argc == 3) {
+        if (!strcasecmp(objectGetVal(c->argv[2]), "aof")) {
+            resumeAofReplyBlocking();
+            addReply(c, shared.ok);
+        } else {
+            addReplyError(c, "No such reply-blocking provider");
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "reply-blocking-ack") && c->argc == 4) {
+        long long offset;
+        if (strcasecmp(objectGetVal(c->argv[2]), "aof")) {
+            addReplyError(c, "No such reply-blocking provider");
+        } else if (getLongLongFromObjectOrReply(c, c->argv[3], &offset, NULL) == C_OK) {
+            if (ackPausedAofReplyBlocking(offset) == C_OK) {
+                addReply(c, shared.ok);
+            } else {
+                addReplyError(c, "The AOF provider is not paused");
+            }
+        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "force-free-primary-async") && c->argc == 3) {
         server.debug_force_free_primary_async = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);

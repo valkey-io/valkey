@@ -79,6 +79,7 @@ int RDBGeneratedByReplication = 0;
 
 /* --------------------------- Utility functions ---------------------------- */
 ConnectionType *connTypeOfReplication(void) {
+    if (server.rdma_replication) return connectionByType(CONN_TYPE_RDMA);
     if (server.tls_replication) {
         return connectionTypeTls();
     }
@@ -1864,7 +1865,7 @@ void replconfCommand(client *c) {
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "psync2"))
                 c->repl_data->replica_capa |= REPLICA_CAPA_PSYNC2;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "dual-channel") && server.dual_channel_replication &&
-                     connGetType(c->conn) != CONN_TYPE_RDMA) {
+                     connSupportsDualChannelReplication(c->conn)) {
                 /* If dual-channel is disable on this primary, treat this command as unrecognized
                  * replconf option. */
                 if (server.repl_diskless_sync) {
@@ -1971,8 +1972,8 @@ void replconfCommand(client *c) {
             if (getRangeLongFromObjectOrReply(c, c->argv[j + 1], 0, 1, &start_with_offset, NULL) != C_OK) {
                 return;
             }
-            if (start_with_offset && connGetType(c->conn) == CONN_TYPE_RDMA) {
-                addReplyError(c, "RDMA replication supports single-channel sync only");
+            if (start_with_offset && !connSupportsDualChannelReplication(c->conn)) {
+                addReplyError(c, "This connection supports single-channel replication only");
                 return;
             }
             if (start_with_offset == 1) {
@@ -3518,8 +3519,7 @@ void receiveRDBinBioThread(bool is_dual_channel) {
         server.repl_transfer_s = NULL;
     }
     connSetReadHandler(conn, NULL);
-    /* RDMA also has a completion queue normally serviced by the event loop. */
-    if (connGetType(conn) == CONN_TYPE_RDMA) connSetPostponeUpdateState(conn, CONN_POSTPONE_TRANSPORT);
+    connSetWorkerTransferActive(conn, true);
     /* Resolve the on-disk target codec now, on the main thread, so a runtime
      * CONFIG SET rdbcompression cannot retarget an already-started transfer. */
     bioCreateSaveRDBToDiskJob(conn, is_dual_channel, rdbStreamCompressionAlgorithm());
@@ -4286,6 +4286,11 @@ int replicaProcessPsyncReply(connection *conn) {
     }
 
     if (!strncmp(reply, "+DUALCHANNELSYNC", strlen("+DUALCHANNELSYNC"))) {
+        if (!connSupportsDualChannelReplication(conn)) {
+            serverLog(LL_WARNING, "Primary requested dual-channel sync on a single-channel connection");
+            sdsfree(reply);
+            return PSYNC_TRY_LATER;
+        }
         /* A response of +DUALCHANNELSYNC from the primary implies that partial
          * synchronization is not possible and that the primary supports full
          * sync using dedicated RDB channel. Full sync will continue that way. */
@@ -4512,7 +4517,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         lens[argc] = strlen(REPLICA_CAPA_INBAND_REPL_STR);
         argc++;
     }
-    if (server.dual_channel_replication && connGetType(conn) != CONN_TYPE_RDMA) {
+    if (server.dual_channel_replication && connSupportsDualChannelReplication(conn)) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
         argc++;
@@ -5001,7 +5006,7 @@ void syncWithPrimary(connection *conn) {
 
 int connectWithPrimary(void) {
     server.repl_compression_advertised = REPL_COMPRESSION_CAPA_UNKNOWN;
-    server.repl_transfer_s = connCreate(server.rdma_replication ? connectionByType(CONN_TYPE_RDMA) : connTypeOfReplication());
+    server.repl_transfer_s = connCreate(connTypeOfReplication());
     /* Tag main replication connection as high-priority before connecting so handshake,
      * heartbeat pings, and PSYNC streaming are processed with QoS priority. */
     connSetPriority(server.repl_transfer_s, true);
@@ -5941,7 +5946,7 @@ void handleBioThreadFinishedRDBDownload(void) {
     /* If the connection was cleared then the bio_save_state should've also been cleared, so we shouldn't have
      * gotten here in the first place */
     debugServerAssert(conn);
-    if (connGetType(conn) == CONN_TYPE_RDMA) connSetPostponeUpdateState(conn, 0);
+    connSetWorkerTransferActive(conn, false);
 
     replicaBeforeLoadPrimaryRDB(conn, 0);
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {

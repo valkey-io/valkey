@@ -166,6 +166,9 @@ typedef struct ConnectionType {
      * When set, processClientIOReadsDone defers clearing postpone until after
      * command batching; leave 0 for transports that do not need that. */
     int sync_handlers_in_update_state;
+    /* Additional IO to postpone while a worker owns a blocking transfer. */
+    int worker_transfer_postpone_mask;
+    bool single_channel_replication_only;
 
     /* TLS specified methods */
     sds (*get_peer_cert)(struct connection *conn);
@@ -581,6 +584,19 @@ static inline void connSetPostponeUpdateState(connection *conn, int postpone_mas
             conn->type->postpone_update_state(conn, postpone_mask);
         }
     }
+}
+
+static inline int connWorkerTransferPostponeMask(const connection *conn) {
+    return conn && conn->type ? conn->type->worker_transfer_postpone_mask : 0;
+}
+
+static inline void connSetWorkerTransferActive(connection *conn, bool active) {
+    int mask = connWorkerTransferPostponeMask(conn);
+    if (mask) connSetPostponeUpdateState(conn, active ? mask : 0);
+}
+
+static inline bool connSupportsDualChannelReplication(const connection *conn) {
+    return !(conn && conn->type && conn->type->single_channel_replication_only);
 }
 
 static inline int connUpdateStateMayInvokeHandlers(connection *conn) {

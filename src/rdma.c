@@ -1804,6 +1804,8 @@ static ConnectionType CT_RDMA = {
     .update_state = updateRdmaState,
     /* updateRdmaState → connRdmaEventHandler may sync-call read/write handlers. */
     .sync_handlers_in_update_state = 1,
+    .worker_transfer_postpone_mask = CONN_POSTPONE_TRANSPORT,
+    .single_channel_replication_only = true,
 
     /* Miscellaneous */
     .connIntegrityChecked = NULL,

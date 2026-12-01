@@ -1545,7 +1545,7 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
     int mask = 0;
     if (c->io_read_state != CLIENT_IDLE) mask |= CONN_POSTPONE_READ;
     if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
-    if (c->flag.forkless_managed) mask |= CONN_POSTPONE_WRITE | CONN_POSTPONE_TRANSPORT;
+    if (c->flag.forkless_managed) mask |= CONN_POSTPONE_WRITE | connWorkerTransferPostponeMask(c->conn);
     return mask;
 }
 

@@ -11,6 +11,11 @@ start_server [list overrides $options] {
     set tcp_port [srv 0 port]
     # Keep the existing control connection but close the TCP listener.
     $primary config set port 0 dual-channel-replication-enabled yes
+    test "RDMA rejects a dedicated RDB channel even when dual-channel replication is enabled" {
+        set cli [list $::VALKEY_CLI_BIN --rdma -h $ip -p $rdma_port --raw]
+        assert_match {*single-channel replication only*} [exec {*}$cli REPLCONF rdb-channel 1]
+        assert_equal OK [exec {*}$cli REPLCONF rdb-channel 0]
+    }
     $primary debug populate 2000 item 256
     $primary set large [string repeat abc 25000]
     $primary set counter 0

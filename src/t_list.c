@@ -353,17 +353,34 @@ void listTypeInsert(listTypeEntry *entry, robj *value, int where) {
     decrRefCount(value);
 }
 
-/* Replaces entry at the current position of the iterator. */
-void listTypeReplace(listTypeEntry *entry, robj *value) {
-    robj *subject = entry->li->subject;
+/* Replace a listpack entry, seeking by index again only if the list must be converted. */
+static void listTypeReplaceListpackEntry(robj *o, unsigned char *p, long index, sds value) {
+    unsigned char *lp = objectGetVal(o);
+    size_t len = sdslen(value);
+    int convert = len > UINT32_MAX;
+    if (!convert) {
+        uint64_t projected = lpEstimateReplacementBytes(lp, p, (unsigned char *)value, len);
+        convert = projected > SIZE_MAX ||
+                  quicklistNodeExceedsLimit(server.list_max_listpack_size, (size_t)projected, lpLength(lp));
+    }
+    if (convert) {
+        listTypeConvertListpackToQuicklist(o);
+        int replaced = quicklistReplaceAtIndex(objectGetVal(o), index, value, len);
+        serverAssert(replaced);
+    } else {
+        objectSetVal(o, lpReplace(lp, &p, (unsigned char *)value, len));
+    }
+}
+
+/* Replace the entry at the iterator's current index. Release the iterator after replacement. */
+void listTypeReplace(listTypeEntry *entry, long index, robj *value) {
     value = getDecodedObject(value);
     sds str = objectGetVal(value);
-    size_t len = sdslen(str);
 
     if (entry->li->encoding == OBJ_ENCODING_QUICKLIST) {
-        quicklistReplaceEntry(entry->li->iter, &entry->entry, str, len);
+        quicklistReplaceEntry(entry->li->iter, &entry->entry, str, sdslen(str));
     } else if (entry->li->encoding == OBJ_ENCODING_LISTPACK) {
-        objectSetVal(subject, lpReplace(objectGetVal(subject), &entry->lpe, (unsigned char *)str, len));
+        listTypeReplaceListpackEntry(entry->li->subject, entry->lpe, index, str);
     } else {
         serverPanic("Unknown list encoding");
     }
@@ -378,31 +395,15 @@ void listTypeReplace(listTypeEntry *entry, robj *value) {
 int listTypeReplaceAtIndex(robj *o, long index, robj *value) {
     value = getDecodedObject(value);
     sds vstr = objectGetVal(value);
-    size_t vlen = sdslen(vstr);
     int replaced = 0;
 
     if (objectGetEncoding(o) == OBJ_ENCODING_QUICKLIST) {
-        quicklist *ql = objectGetVal(o);
-        replaced = quicklistReplaceAtIndex(ql, index, vstr, vlen);
+        replaced = quicklistReplaceAtIndex(objectGetVal(o), index, vstr, sdslen(vstr));
     } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-        unsigned char *lp = objectGetVal(o);
-        unsigned char *p = lpSeek(lp, index);
+        unsigned char *p = lpSeek(objectGetVal(o), index);
         if (p) {
-            int convert = vlen > UINT32_MAX;
-            if (!convert) {
-                uint64_t projected = lpEstimateReplacementBytes(lp, p, (unsigned char *)vstr, vlen);
-                convert = projected > SIZE_MAX ||
-                          quicklistNodeExceedsLimit(server.list_max_listpack_size, (size_t)projected, lpLength(lp));
-            }
-
-            if (convert) {
-                listTypeConvertListpackToQuicklist(o);
-                replaced = quicklistReplaceAtIndex(objectGetVal(o), index, vstr, vlen);
-                serverAssert(replaced);
-            } else {
-                objectSetVal(o, lpReplace(lp, &p, (unsigned char *)vstr, vlen));
-                replaced = 1;
-            }
+            listTypeReplaceListpackEntry(o, p, index, vstr);
+            replaced = 1;
         }
     } else {
         serverPanic("Unknown list encoding");

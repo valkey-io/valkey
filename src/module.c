@@ -4948,20 +4948,11 @@ int VM_ListSet(ValkeyModuleKey *key, long index, ValkeyModuleString *value) {
         errno = EINVAL;
         return VALKEYMODULE_ERR;
     }
-    if (!key->value || objectGetType(key->value) != OBJ_LIST) {
-        errno = ENOTSUP;
-        return VALKEYMODULE_ERR;
-    }
-    listTypeTryConversionAppend(key->value, &value, 0, 0, moduleFreeListIterator, key);
-    if (moduleListIteratorSeek(key, index, VALKEYMODULE_WRITE)) {
-        listTypeReplace(&key->u.list.entry, value);
-        /* A note in quicklist.c forbids use of iterator after insert, so
-         * probably also after replace. */
-        moduleFreeKeyIterator(key);
-        return VALKEYMODULE_OK;
-    } else {
-        return VALKEYMODULE_ERR;
-    }
+    if (!moduleListIteratorSeek(key, index, VALKEYMODULE_WRITE)) return VALKEYMODULE_ERR;
+    listTypeReplace(&key->u.list.entry, index, value);
+    moduleFreeKeyIterator(key);
+    listTypeTryConversion(key->value, LIST_CONV_SHRINKING, NULL, NULL);
+    return VALKEYMODULE_OK;
 }
 
 /* Inserts an element at the given index.

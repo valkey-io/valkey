@@ -756,9 +756,10 @@ void quicklistReplaceEntry(quicklistIter *iter, quicklistEntry *entry, void *dat
     quicklist *quicklist = iter->quicklist;
     quicklistNode *node = entry->node;
     unsigned char *newentry;
-    int replace_in_place = 0;
+    int replace_in_place = !QL_NODE_IS_PLAIN(node) && sz <= UINT32_MAX && !isLargeElement(sz, quicklist->fill);
 
-    if (likely(!QL_NODE_IS_PLAIN(node) && sz <= UINT32_MAX && !isLargeElement(sz, quicklist->fill))) {
+    /* A single value is admitted by its raw size, as when creating a packed node. */
+    if (replace_in_place && node->count > 1) {
         uint64_t projected =
             lpEstimateReplacementBytes(node->entry, entry->zi, (unsigned char *)data, (uint32_t)sz);
         replace_in_place = projected <= SIZE_MAX &&

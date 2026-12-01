@@ -1290,6 +1290,36 @@ TEST_F(QuicklistTest, quicklistNumbersLargerListReadB) {
     ASSERT_EQ(err, 0u);
 }
 
+TEST_F(QuicklistTest, quicklistReplaceReusesSinglePackedNodeAtRawSizeLimit) {
+    char value[4097];
+    memset(value, 'a', sizeof(value));
+    const size_t limit = testOnlyQuicklistNodeNegFillLimit(-1);
+    ASSERT_EQ(limit, sizeof(value) - 1);
+
+    quicklist *ql = quicklistNew(-1, 0);
+    quicklistPushTail(ql, value, limit);
+    quicklistNode *node = ql->head;
+    ASSERT_EQ(node->container, (unsigned int)QUICKLIST_NODE_CONTAINER_PACKED);
+    ASSERT_GT(node->sz, limit);
+
+    for (int i = 0; i < 2; i++) {
+        value[0]++;
+        ASSERT_TRUE(quicklistReplaceAtIndex(ql, 0, value, limit));
+        ASSERT_EQ(ql->head, node);
+        ASSERT_EQ(node->container, (unsigned int)QUICKLIST_NODE_CONTAINER_PACKED);
+        EXPECT_EQ(node->sz, lpBytes(node->entry));
+        EXPECT_TRUE(lpCompare(lpFirst(node->entry), (unsigned char *)value, limit));
+    }
+
+    ASSERT_TRUE(quicklistReplaceAtIndex(ql, 0, value, limit + 1));
+    ASSERT_EQ(ql->len, 1u);
+    ASSERT_EQ(ql->count, 1u);
+    ASSERT_EQ(ql->head->container, (unsigned int)QUICKLIST_NODE_CONTAINER_PLAIN);
+    ASSERT_EQ(ql->head->sz, limit + 1);
+    EXPECT_EQ(memcmp(ql->head->entry, value, limit + 1), 0);
+    quicklistRelease(ql);
+}
+
 TEST_F(QuicklistTest, quicklistReplaceAggregateOverflowUsesEncodedSizeBoundary) {
     const int fill = -1;
     const size_t limit = testOnlyQuicklistNodeNegFillLimit(fill);

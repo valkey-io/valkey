@@ -22,6 +22,22 @@ start_server [list overrides $options] {
 
     set replica_opts [list rdma-replication yes rdma-rx-size 65536 \
                            dual-channel-replication-enabled yes save {}]
+    $primary config set forkless-policy prefer-forkless repl-diskless-sync yes
+    start_server [list overrides [concat $replica_opts [list repl-diskless-load on-empty-db]]] {
+        test "RDMA forkless replication starts the command stream with only the load-completion ACK" {
+            set replica [srv 0 client]
+            $replica select 0
+            # Suppress periodic ACKs so they cannot mask a missed first ACK.
+            $replica debug pause-cron 1
+            $replica replicaof $ip $rdma_port
+            wait_replica_online $primary
+            $primary set first-incremental confirmed
+            set acks [$primary wait 1 1500]
+            $replica debug pause-cron 0
+            assert_equal 1 $acks
+            assert_equal confirmed [$replica get first-incremental]
+        }
+    }
     foreach {policy diskless load method} {
         require-fork yes disabled fork
         prefer-forkless yes on-empty-db forkless

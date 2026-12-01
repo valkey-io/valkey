@@ -1309,7 +1309,7 @@ bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo com
 
 /* Set up every WAIT_BGSAVE_START replica of this cohort for full resync at the
  * given initial offset */
-static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlgo compr, long long offset) {
+static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlgo compr, long long offset, bool socket_target) {
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
@@ -1317,6 +1317,7 @@ static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlg
         client *replica = ln->value;
         if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_START) continue;
         if (!isReplicaInCohort(replica, req, rdbver, compr)) continue;
+        replica->repl_data->repl_start_cmd_stream_on_ack = socket_target;
         replicationSetupReplicaForFullResync(replica, offset);
     }
 }
@@ -1402,7 +1403,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * setup. */
     long long offset =
         (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS && socket_target) ? -1 : getPsyncInitialOffset();
-    setupCohortReplicasForFullResync(req, rdbver, sync_compression_algo, offset);
+    setupCohortReplicasForFullResync(req, rdbver, sync_compression_algo, offset, socket_target);
 
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
         if (socket_target) {
@@ -1899,17 +1900,18 @@ void replconfCommand(client *c) {
                 if (offset > c->repl_data->repl_aof_off) c->repl_data->repl_aof_off = offset;
             }
             c->repl_data->repl_ack_time = server.unixtime;
-            /* If this was a diskless replication, we need to really put
-             * the replica online when the first ACK is received (which
-             * confirms replica is online and ready to get more data). This
+            /* In diskless replication the first ACK confirms that the replica
+             * is online and ready to get more data. Waiting for this ACK
              * allows for simpler and less CPU intensive EOF detection
              * when streaming RDB files.
              * There's a chance the ACK got to us before we detected that the
-             * bgsave is done (since that depends on cron ticks), so run a
-             * quick check first (instead of waiting for the next ACK. */
-            if (server.child_type == CHILD_TYPE_RDB && c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END)
-                checkChildrenDone();
-            if (c->repl_data->repl_start_cmd_stream_on_ack && c->repl_data->repl_state == REPLICA_STATE_ONLINE) {
+             * bgsave is done. Remember the ACK before checking the child,
+             * since checkChildrenDone() can take the replica online here
+             * without waiting for the next cron tick. */
+            if (c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END) {
+                c->repl_data->repl_start_cmd_stream_on_ack = 0;
+                if (server.child_type == CHILD_TYPE_RDB) checkChildrenDone();
+            } else if (c->repl_data->repl_start_cmd_stream_on_ack && c->repl_data->repl_state == REPLICA_STATE_ONLINE) {
                 replicaStartCommandStream(c);
             }
             if (c->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD) {
@@ -2477,25 +2479,26 @@ void updateReplicasWaitingBgsave(int bgsaveerr, int type) {
              * diskless replication, our work is trivial, we can just put
              * the replica online. */
             if (type == RDB_WRITE_TARGET_SOCKET) {
-                serverLog(LL_NOTICE,
-                          "Streamed RDB transfer with replica %s succeeded (socket). Waiting for REPLCONF ACK from "
-                          "replica to enable streaming",
-                          replicationGetReplicaName(replica));
-                /* Note: we wait for a REPLCONF ACK message from the replica in
-                 * order to really put it online (install the write handler
-                 * so that the accumulated data can be transferred). However
-                 * we change the replication state ASAP, since our replica
-                 * is technically online now.
+                serverLog(LL_NOTICE, "Streamed RDB transfer with replica %s succeeded (socket).%s",
+                          replicationGetReplicaName(replica),
+                          replica->repl_data->repl_start_cmd_stream_on_ack ? " Waiting for REPLCONF ACK from replica to enable streaming" : "");
+                /* Note: we wait for a REPLCONF ACK message from the replica
+                 * before sending the accumulated data. However, we change
+                 * the replication state ASAP, since our replica is
+                 * technically online now.
                  *
-                 * So things work like that:
+                 * When we process save completion before the ACK, things work like this:
                  *
                  * 1. We end transferring the RDB file via socket.
                  * 2. The replica is put ONLINE but the write handler
                  *    is not installed.
-                 * 3. The replica however goes really online, and pings us
-                 *    back via REPLCONF ACK commands.
-                 * 4. Now we finally install the write handler, and send
-                 *    the buffers accumulated so far to the replica.
+                 * 3. The replica acknowledges the RDB with REPLCONF ACK.
+                 * 4. The ACK handler starts the command stream and schedules
+                 *    the buffers accumulated so far for transfer to the replica.
+                 *
+                 * If the ACK was processed while we were still waiting for
+                 * BGSAVE to finish, we start the command stream here as soon
+                 * as the replica is ONLINE.
                  *
                  * But why we do that? Because the replica, when we stream
                  * the RDB directly via the socket, must detect the RDB
@@ -2510,7 +2513,7 @@ void updateReplicasWaitingBgsave(int bgsaveerr, int type) {
                     freeClientAsync(replica);
                     continue;
                 }
-                replica->repl_data->repl_start_cmd_stream_on_ack = 1;
+                if (!replica->repl_data->repl_start_cmd_stream_on_ack) replicaStartCommandStream(replica);
             } else {
                 repldbfd = open(server.rdb_filename, O_RDONLY);
                 if (repldbfd == -1) {

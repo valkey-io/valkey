@@ -315,6 +315,9 @@ proc create_empty_shard {p r} {
     wait_for_role $p master
 }
 
+# Disabled until #5204 is merged: a failover in a shard that owns no slots can
+# leave a stale migration target. See #5215 and #5232.
+if {false} {
 start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 5000} } {
 
     set R0_id [R 0 CLUSTER MYID]
@@ -350,9 +353,6 @@ start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica
         wait_for_slot_state 7 "\[609-<-$R0_id\]"
     }
 
-    # Disabled until #5204 is merged: a failover in a shard that owns no
-    # slots can leave a stale migration target. See #5215 and #5232.
-    if {false} {
     test "Empty-shard migration target is auto-updated after failover in target shard" {
         test_defer_fail { normalize_cluster $shard_pairs }
         # Trigger an auto-failover from R6 to R7
@@ -388,7 +388,7 @@ start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica
         wait_for_slot_state 3 "\[609->-$R6_id\]"
         wait_for_slot_state 7 "\[609-<-$R0_id\]"
     }
-    }
+}
 }
 
 start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {

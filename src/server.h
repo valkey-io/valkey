@@ -2223,6 +2223,8 @@ struct valkeyServer {
     int aof_stuck_failover_sent;               /* Sent the failover request for it. */
     long long aof_offload_flush_timeout;       /* ms an offloaded AOF write may take before it is logged
                                                 * rejected; 0 = never. */
+    size_t debug_aof_offload_short_write;      /* DEBUG aof-offload-short-write: write only this many
+                                                * bytes of the next offloaded AOF write; 0 = off. */
     size_t aof_bio_flush_buf_alloc;            /* Allocation size of the AOF buffer an offloaded write
                                                 * is writing; 0 when none is in flight. */
     mstime_t aof_bio_flush_start;              /* When the in-flight offloaded AOF write was submitted. */

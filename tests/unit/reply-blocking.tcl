@@ -3391,3 +3391,28 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         $w close
     }
 }
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes aof-load-truncated no}} {
+    test "A short offloaded AOF write is truncated before the server exits" {
+        set dir [lindex [r config get dir] 1]
+        set pid [srv 0 pid]
+        r set sw:before durable
+        # The next offloaded write stops after 10 bytes, like a full disk.
+        r debug aof-offload-short-write 10
+        set w [valkey_deferring_client]
+        $w set sw:partial [string repeat x 1000]
+        wait_for_condition 100 50 {
+            ![process_is_alive $pid]
+        } else {
+            fail "the server did not exit after the short write"
+        }
+        catch {$w close}
+        verify_log_message 0 "*Short write while writing to the AOF file: (nwritten=10)*" 0
+        verify_log_message 0 "*Can't persist AOF for fsync policy 'always'*" 0
+        # The AOF has no partial command, so it loads with aof-load-truncated no.
+        start_server [list overrides [list dir $dir appendonly yes appendfsync always aof-load-truncated no] keep_persistence true] {
+            assert_equal durable [r get sw:before]
+            assert_equal 0 [r exists sw:partial]
+        }
+    }
+}

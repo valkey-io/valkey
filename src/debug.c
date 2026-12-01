@@ -977,6 +977,15 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-skip-checksum-validation") && c->argc == 3) {
         server.skip_checksum_validation = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "aof-offload-short-write") && c->argc == 3) {
+        long long bytes;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &bytes, NULL) != C_OK) return;
+        if (bytes < 0) {
+            addReplyError(c, "bytes must be positive");
+            return;
+        }
+        server.debug_aof_offload_short_write = (size_t)bytes;
+        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "aof-flush-sleep") && c->argc == 3) {
         server.aof_flush_sleep = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);

@@ -136,6 +136,7 @@ typedef union bio_job {
         unsigned need_reclaim_cache : 1; /* A flag to indicate that reclaim cache is required before
                                           * the file is closed. */
         int sleep_us;                    /* DEBUG aof-flush-sleep for the offloaded AOF write. */
+        size_t short_write;              /* DEBUG aof-offload-short-write: bytes to write, 0 = all. */
     } fd_args;
 
     struct {
@@ -275,6 +276,9 @@ void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff) {
     job->fd_args.need_reclaim_cache = 0;
     /* Read on the main thread, which DEBUG aof-flush-sleep writes. */
     job->fd_args.sleep_us = server.aof_flush_sleep;
+    /* One-shot: the next offloaded write stops after this many bytes. */
+    job->fd_args.short_write = server.debug_aof_offload_short_write;
+    server.debug_aof_offload_short_write = 0;
     bioSubmitJob(BIO_AOF_FSYNC, job);
 }
 
@@ -288,7 +292,10 @@ static void bioProcessAofFlushOffload(bio_job *job) {
     size_t len = sdslen(buf);
     /* Like the synchronous path, DEBUG aof-flush-sleep delays the write. */
     if (job->fd_args.sleep_us && len) usleep(job->fd_args.sleep_us);
-    ssize_t nwritten = aofWrite(job->fd_args.fd, buf, len);
+    /* DEBUG aof-offload-short-write: write only part of the buffer, as a full
+     * disk would, to exercise the short-write handling. */
+    size_t to_write = (job->fd_args.short_write && job->fd_args.short_write < len) ? job->fd_args.short_write : len;
+    ssize_t nwritten = aofWrite(job->fd_args.fd, buf, to_write);
     if (nwritten != (ssize_t)len) {
         err = (nwritten == -1) ? errno : ENOSPC;
     } else if (valkey_fsync(job->fd_args.fd) == -1) {

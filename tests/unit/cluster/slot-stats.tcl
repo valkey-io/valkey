@@ -641,8 +641,6 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         set publisher [Rn 0]
         set subscriber [valkey_client]
         test_defer [list $subscriber close]
-        set replica [valkey_deferring_client -1]
-        test_defer [list $replica close]
 
         # Subscriber client) *3\r\n$10\r\nssubscribe\r\n$7\r\nchannel\r\n:1\r\n --> 38 bytes
         $subscriber SSUBSCRIBE $channel 
@@ -673,8 +671,6 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         set publisher [Rn 0]
         set subscriber [valkey_client]
         test_defer [list $subscriber close]
-        set replica [valkey_deferring_client -1]
-        test_defer [list $replica close]
 
         # Stack multi-slot subscriptions against a single client.
         # For primary channel;

@@ -900,6 +900,13 @@ static int conflatedPayloadExceedsCaps(size_t new_bytes) {
  * drop_oldest eviction may clear the very slot being updated. `self` is NULL
  * for a brand-new pattern entry. */
 static int conflatedReserve(client *c, size_t new_bytes, int new_entry, int protect_pattern, conflatedSub *self) {
+    /* The benchmark and many deployments run without caps; skip all accounting
+     * branches when there is no limit to enforce. */
+    if (server.pubsub_conflated_max_pending_bytes == 0 &&
+        server.pubsub_conflated_max_total_pending_bytes == 0 &&
+        server.pubsub_conflated_max_pending_keys == 0 &&
+        server.pubsub_conflated_max_total_pending_keys == 0)
+        return 1;
     if (conflatedPayloadExceedsCaps(new_bytes)) return 0;
 
     for (int attempt = 0;; attempt++) {

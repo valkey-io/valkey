@@ -11,6 +11,10 @@ get_valkey_server_linker_option(VALKEY_SERVER_LDFLAGS)
 list(APPEND SERVER_LIBS "fpconv")
 list(APPEND SERVER_LIBS "hdr_histogram")
 list(APPEND SERVER_LIBS "ffc")
+list(APPEND SERVER_LIBS "lz4")
+if (USE_ZSTD)
+    list(APPEND SERVER_LIBS "valkey_zstd")
+endif ()
 valkey_build_and_install_bin(valkey-server "${VALKEY_SERVER_SRCS}" "${VALKEY_SERVER_LDFLAGS}" "${SERVER_LIBS}"
                              "redis-server")
 add_dependencies(valkey-server generate_commands_def)
@@ -28,7 +32,7 @@ if (NOT BUILD_LUA STREQUAL "no")
     endif ()
     add_subdirectory(modules/lua)
     if (BUILD_LUA STREQUAL "static")
-        target_link_libraries(valkey-server $<LINK_LIBRARY:WHOLE_ARCHIVE,valkeylua>)
+        target_link_libraries(valkey-server PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,valkeylua>)
     else ()
         add_dependencies(valkey-server valkeylua)
     endif ()
@@ -60,10 +64,10 @@ endif ()
 
 if (BUILD_SANITIZER)
     # 'BUILD_SANITIZER' is defined in ValkeySetup module (based on user input) If defined, the variables
-    # 'VALKEY_SANITAIZER_CFLAGS' and 'VALKEY_SANITAIZER_LDFLAGS' are set with the link & compile flags required
+    # 'VALKEY_SANITIZER_CFLAGS' and 'VALKEY_SANITIZER_LDFLAGS' are set with the link & compile flags required
     message(STATUS "Adding sanitizer flags for target valkey-server")
-    target_compile_options(valkey-server PRIVATE ${VALKEY_SANITAIZER_CFLAGS})
-    target_link_options(valkey-server PRIVATE ${VALKEY_SANITAIZER_LDFLAGS})
+    target_compile_options(valkey-server PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+    target_link_options(valkey-server PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
 endif ()
 unset(BUILD_SANITIZER CACHE)
 
@@ -74,6 +78,7 @@ list(APPEND CLI_LIBS "ffc")
 valkey_build_and_install_bin(valkey-cli "${VALKEY_CLI_SRCS}" "${VALKEY_SERVER_LDFLAGS}" "${CLI_LIBS}" "redis-cli")
 add_dependencies(valkey-cli generate_commands_def)
 add_dependencies(valkey-cli generate_fmtargs_h)
+add_dependencies(valkey-cli release_header)
 
 # Target: valkey-benchmark
 list(APPEND BENCH_LIBS "fpconv")
@@ -83,6 +88,7 @@ valkey_build_and_install_bin(valkey-benchmark "${VALKEY_BENCHMARK_SRCS}" "${VALK
                              "redis-benchmark")
 add_dependencies(valkey-benchmark generate_commands_def)
 add_dependencies(valkey-benchmark generate_fmtargs_h)
+add_dependencies(valkey-benchmark release_header)
 
 # Targets: valkey-sentinel, valkey-check-aof and valkey-check-rdb are just symbolic links
 valkey_create_symlink("valkey-server" "valkey-sentinel")
@@ -95,7 +101,7 @@ if (BUILD_RDMA_MODULE)
     message(STATUS "Building RDMA module")
     add_library(${MODULE_NAME} SHARED "${VALKEY_RDMA_MODULE_SRCS}")
     target_compile_options(${MODULE_NAME} PRIVATE -DBUILD_RDMA_MODULE=2 -DUSE_RDMA=1)
-    target_link_libraries(${MODULE_NAME} "${RDMA_LIBS}")
+    target_link_libraries(${MODULE_NAME} PRIVATE "${RDMA_LIBS}")
     # remove the "lib" prefix from the module
     set_target_properties(${MODULE_NAME} PROPERTIES PREFIX "")
     valkey_install_bin(${MODULE_NAME})

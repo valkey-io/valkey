@@ -45,12 +45,6 @@
 #include <errno.h>
 #include <time.h>
 
-/* Forward declarations of module API functions not publicly exposed */
-extern int VM_CallArgv(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int flags, const ValkeyModuleReplyHandlers *resp_handlers, void *reply_ctx);
-extern int VM_ReplyRaw(ValkeyModuleCtx *ctx, const char *proto, size_t proto_len);
-#define ValkeyModule_CallArgv VM_CallArgv
-#define ValkeyModule_ReplyRaw VM_ReplyRaw
-
 #define LUA_CMD_OBJCACHE_SIZE 32
 #define LUA_CMD_OBJCACHE_MAX_LEN 64
 
@@ -222,9 +216,15 @@ char *lm_asprintf(char const *fmt, ...) {
     va_list args;
 
     va_start(args, fmt);
-    size_t str_len = vsnprintf(NULL, 0, fmt, args) + 1;
+    int len = vsnprintf(NULL, 0, fmt, args);
     va_end(args);
 
+    /* vsnprintf() fails if the output would be longer than INT_MAX, which a
+     * script can cause with a long enough string. Return an empty string
+     * instead of a buffer that nothing writes to. */
+    if (len < 0) return lm_strcpy("");
+
+    size_t str_len = (size_t)len + 1;
     char *str = ValkeyModule_Alloc(str_len);
 
     va_start(args, fmt);
@@ -275,10 +275,11 @@ static void luaPushErrorBuff(lua_State *lua, const char *err_buffer) {
 
     char *final_msg = NULL;
     /* There are two possible formats for the received `error` string:
-     * 1) "-CODE msg": in this case we remove the leading '-' since we don't store it as part of the lua error format.
-     * 2) "msg": in this case we prepend a generic 'ERR' code since all error statuses need some error code.
+     * 1) "-CODE msg": we remove the leading '-' since we don't store it as part of the lua error format.
+     * 2) "msg":       we prepend a generic 'ERR' code since all error statuses need some error code.
      * We support format (1) so this function can reuse the error messages used in other places.
      * We support format (2) so it'll be easy to pass descriptive errors to this function without worrying about format.
+     * Callers must not embed an error code in the message — pass "-CODE msg" if they want a specific code.
      */
     if (err_buffer[0] == '-') {
         /* derive error code from the message */
@@ -295,7 +296,7 @@ static void luaPushErrorBuff(lua_State *lua, const char *err_buffer) {
     } else {
         msg = lm_strcpy(err_buffer);
         msg = lm_strtrim(msg, "\r\n");
-        final_msg = lm_asprintf("%s", msg);
+        final_msg = lm_asprintf("ERR %s", msg);
     }
     /* Trim newline at end of string. If we reuse the ready-made error objects (case 1 above) then we might
      * have a newline that needs to be trimmed. In any case the lua server error table shouldn't end with a newline. */
@@ -725,7 +726,7 @@ static ValkeyModuleString **luaArgsToServerArgv(ValkeyModuleCtx *ctx, lua_State 
      * integers as well). */
     if (j != *argc) {
         freeLuaServerArgv(ctx, lua_argv, j);
-        luaPushError(lua, "ERR Command arguments must be strings or integers");
+        luaPushError(lua, "Command arguments must be strings or integers");
         return NULL;
     }
 
@@ -747,22 +748,22 @@ static void luaProcessReplyError(const char *err, lua_State *lua) {
      * with the previous Lua engine that was implemented in Valkey core. */
     if (errno == ESPIPE) {
         if (strncmp(err, "ERR command ", strlen("ERR command ")) == 0) {
-            luaPushError(lua, "ERR This Valkey command is not allowed from script");
+            luaPushError(lua, "This Valkey command is not allowed from script");
             push_error = 0;
         }
     } else if (errno == EINVAL) {
         if (strncmp(err, "ERR wrong number of arguments for ", strlen("ERR wrong number of arguments for ")) == 0) {
-            luaPushError(lua, "ERR Wrong number of args calling command from script");
+            luaPushError(lua, "Wrong number of args calling command from script");
             push_error = 0;
         }
     } else if (errno == ENOENT) {
         if (strncmp(err, "ERR unknown command '", strlen("ERR unknown command '")) == 0) {
-            luaPushError(lua, "ERR Unknown command called from script");
+            luaPushError(lua, "Unknown command called from script");
             push_error = 0;
         }
     } else if (errno == EACCES) {
         if (strncmp(err, "NOPERM ", strlen("NOPERM ")) == 0) {
-            const char *err_prefix = "ERR ACL failure in script: ";
+            const char *err_prefix = "ACL failure in script: ";
             size_t err_len = strlen(err_prefix) + strlen(err + strlen("NOPERM ")) + 1;
             char *err_msg = ValkeyModule_Alloc(err_len * sizeof(char));
             bzero(err_msg, err_len);
@@ -775,10 +776,13 @@ static void luaProcessReplyError(const char *err, lua_State *lua) {
     }
 
     if (push_error) {
-        if (err[0] == '-') {
-            err = err + 1; /* Skip the initial '-' char */
-        }
-        luaPushError(lua, err);
+        /* The reply parser strips the leading '-' from the RESP error, so `err`
+         * is of the form "CODE msg" (e.g. "OOM command not allowed..."). Re-add
+         * the '-' so luaPushErrorBuff() treats the leading word as the error
+         * code and doesn't prepend another "ERR" code. */
+        char *err_with_dash = lm_asprintf("-%s", err);
+        luaPushError(lua, err_with_dash);
+        ValkeyModule_Free(err_with_dash);
     }
     /* push a field indicate to ignore updating the stats on this error
      * because it was already updated when executing the command. */
@@ -944,7 +948,14 @@ static void errorCallback(void *ctx, const char *msg, size_t len) {
         ValkeyModule_Log(call_ctx->module_ctx, "debug", "command returned an error: %s errno=%d", msg, errno);
         luaProcessReplyError(msg, lua);
     } else {
-        luaPushErrorBuff(lua, msg);
+        /* The reply parser strips the leading '-' from the RESP error, so
+         * `msg` is of the form "CODE rest" (e.g. "WRONGTYPE Operation..."
+         * or "ERR DB index is out of range"). Re-add the '-' so
+         * luaPushErrorBuff() goes through its "-CODE msg" branch and
+         * preserves the code instead of double-prefixing with "ERR ". */
+        char *msg_with_dash = lm_asprintf("-%s", msg);
+        luaPushErrorBuff(lua, msg_with_dash);
+        ValkeyModule_Free(msg_with_dash);
         /* push a field indicate to ignore updating the stats on this error
          * because it was already updated when executing the command. */
         lua_pushstring(lua, "ignore_error_stats_update");
@@ -1389,7 +1400,7 @@ static int luaRedisAclCheckCmdPermissionsCommand(lua_State *lua) {
 
     if (ValkeyModule_ACLCheckPermissions(user, argv, argc, dbid, NULL) != VALKEYMODULE_OK) {
         if (errno == EINVAL) {
-            luaPushError(lua, "ERR Invalid command passed to server.acl_check_cmd()");
+            luaPushError(lua, "Invalid command passed to server.acl_check_cmd()");
             raise_error = 1;
         } else {
             ValkeyModule_Assert(errno == EACCES);
@@ -1410,8 +1421,8 @@ static int luaRedisAclCheckCmdPermissionsCommand(lua_State *lua) {
 
 /* server.log() */
 static int luaLogCommand(lua_State *lua) {
+    /* There is no run context when called from a library body during FUNCTION LOAD. */
     luaFuncCallCtx *rctx = luaGetFromRegistry(lua, REGISTRY_RUN_CTX_NAME);
-    ValkeyModule_Assert(rctx); /* Only supported inside script invocation */
 
     int j, argc = lua_gettop(lua);
     int level;
@@ -1430,21 +1441,24 @@ static int luaLogCommand(lua_State *lua) {
     }
 
     /* Glue together all the arguments */
-    char *log = NULL;
+    ValkeyModuleString *log = ValkeyModule_CreateString(NULL, "", 0);
     for (j = 1; j < argc; j++) {
-        size_t len;
         char *s;
 
-        s = (char *)lua_tolstring(lua, (-argc) + j, &len);
+        s = (char *)lua_tostring(lua, (-argc) + j);
         if (s) {
-            if (j != 1) {
-                char *next_log = lm_asprintf("%s %s", log, s);
-                ValkeyModule_Free(log);
-                log = next_log;
-            } else {
-                log = lm_asprintf("%s", s);
-            }
+            if (j != 1) ValkeyModule_StringAppendBuffer(NULL, log, " ", 1);
+            /* Stop each argument at a NUL, like the "%s" that logs it. */
+            ValkeyModule_StringAppendBuffer(NULL, log, s, strlen(s));
         }
+    }
+
+    /* The legacy log format writes the message verbatim, so a line break
+     * would let the script start a record without the module tag. */
+    size_t len;
+    char *msg = (char *)ValkeyModule_StringPtrLen(log, &len);
+    for (size_t i = 0; i < len; i++) {
+        if (msg[i] == '\r' || msg[i] == '\n') msg[i] = ' ';
     }
 
     const char *level_str = NULL;
@@ -1456,8 +1470,8 @@ static int luaLogCommand(lua_State *lua) {
     default: ValkeyModule_Assert(0);
     }
 
-    ValkeyModule_Log(rctx->module_ctx, level_str, "%s", log);
-    ValkeyModule_Free(log);
+    ValkeyModule_Log(rctx ? rctx->module_ctx : NULL, level_str, "%s", msg);
+    ValkeyModule_FreeString(NULL, log);
     return 0;
 }
 
@@ -1916,9 +1930,9 @@ static void luaMaskCountHook(lua_State *lua, lua_Debug *ar) {
     if (state == VMSE_STATE_KILLED) {
         char *err = NULL;
         if (rctx->type == VMSE_EVAL) {
-            err = "ERR Script killed by user with SCRIPT KILL.";
+            err = "Script killed by user with SCRIPT KILL.";
         } else {
-            err = "ERR Script killed by user with FUNCTION KILL.";
+            err = "Script killed by user with FUNCTION KILL.";
         }
         ValkeyModule_Log(NULL, "notice", "%s", err);
 
@@ -1949,25 +1963,29 @@ void luaExtractErrorInformation(lua_State *lua, errorInfo *err_info) {
         return;
     }
 
-    lua_getfield(lua, -1, "err");
+    lua_pushstring(lua, "err");
+    lua_rawget(lua, -2);
     if (lua_isstring(lua, -1)) {
         err_info->msg = lm_strcpy(lua_tostring(lua, -1));
     }
     lua_pop(lua, 1);
 
-    lua_getfield(lua, -1, "source");
+    lua_pushstring(lua, "source");
+    lua_rawget(lua, -2);
     if (lua_isstring(lua, -1)) {
         err_info->source = lm_strcpy(lua_tostring(lua, -1));
     }
     lua_pop(lua, 1);
 
-    lua_getfield(lua, -1, "line");
+    lua_pushstring(lua, "line");
+    lua_rawget(lua, -2);
     if (lua_isstring(lua, -1)) {
         err_info->line = lm_strcpy(lua_tostring(lua, -1));
     }
     lua_pop(lua, 1);
 
-    lua_getfield(lua, -1, "ignore_error_stats_update");
+    lua_pushstring(lua, "ignore_error_stats_update");
+    lua_rawget(lua, -2);
     if (lua_isboolean(lua, -1)) {
         err_info->ignore_err_stats_update = lua_toboolean(lua, -1);
     }
@@ -2042,7 +2060,7 @@ void luaCallFunction(ValkeyModuleCtx *ctx,
     int delhook = 0;
 
     /* We must set it before we set the Lua hook, theoretically the
-     * Lua hook might be called wheneven we run any Lua instruction
+     * Lua hook might be called whenever we run any Lua instruction
      * such as 'luaSetGlobalArray' and we want the run_ctx to be available
      * each time the Lua hook is invoked. */
 

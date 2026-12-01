@@ -22,6 +22,8 @@
 #define LUA_ENGINE_NAME "LUA"
 #define REGISTRY_ERROR_HANDLER_NAME "__ERROR_HANDLER__"
 
+static int isLuaInsecureAPIEnabled(ValkeyModuleCtx *module_ctx);
+
 /* Adds server.debug() function used by lua debugger
  *
  * Log a string message into the output console.
@@ -60,7 +62,7 @@ static int luaServerBreakpointCommand(lua_State *lua) {
  *
  * DEPRECATED: Now do nothing and always return true.
  * Turn on single commands replication if the script never called
- * a write command so far, and returns true. Otherwise if the script
+ * a write command so far, and returns true. Otherwise, if the script
  * already started to write, returns false and stick to whole scripts
  * replication, which is our default. */
 int luaServerReplicateCommandsCommand(lua_State *lua) {
@@ -201,7 +203,7 @@ static struct luaEngineCtx *createEngineContext(ValkeyModuleCtx *ctx) {
                      &lua_engine_ctx->valkey_version,
                      &lua_engine_ctx->valkey_version_num);
 
-    lua_engine_ctx->lua_enable_insecure_api = 0;
+    lua_engine_ctx->lua_enable_insecure_api = isLuaInsecureAPIEnabled(ctx);
 
     initializeLuaState(lua_engine_ctx, VMSE_EVAL);
     initializeLuaState(lua_engine_ctx, VMSE_FUNCTION);
@@ -421,10 +423,10 @@ static void luaEngineFreeFunction(ValkeyModuleCtx *module_ctx,
     ValkeyModule_Free(script);
 
     if (compiled_function->name) {
-        ValkeyModule_Free(compiled_function->name);
+        ValkeyModule_FreeString(NULL, compiled_function->name);
     }
     if (compiled_function->desc) {
-        ValkeyModule_Free(compiled_function->desc);
+        ValkeyModule_FreeString(NULL, compiled_function->desc);
     }
     ValkeyModule_Free(compiled_function);
 }
@@ -435,6 +437,7 @@ static ValkeyModuleScriptingEngineDebuggerEnableRet luaEngineDebuggerEnable(Valk
                                                                             const ValkeyModuleScriptingEngineDebuggerCommand **commands,
                                                                             size_t *commands_len) {
     VALKEYMODULE_NOT_USED(module_ctx);
+    VALKEYMODULE_NOT_USED(engine_ctx);
 
     if (type != VMSE_EVAL) {
         return VMSE_DEBUG_NOT_SUPPORTED;
@@ -442,10 +445,7 @@ static ValkeyModuleScriptingEngineDebuggerEnableRet luaEngineDebuggerEnable(Valk
 
     ldbEnable();
 
-    luaEngineCtx *lua_engine_ctx = engine_ctx;
-    ldbGenerateDebuggerCommandsArray(lua_engine_ctx->eval_lua,
-                                     commands,
-                                     commands_len);
+    ldbGenerateDebuggerCommandsArray(commands, commands_len);
 
     return VMSE_DEBUG_ENABLED;
 }
@@ -502,7 +502,8 @@ LUA_MODULE_VISIBILITY int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx,
     }
 
     ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_REPL_ASYNC_LOAD |
-                                           VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
+                                           VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION |
+                                           VALKEYMODULE_OPTIONS_HANDLE_FORKLESS);
 
     engine_ctx = createEngineContext(ctx);
 

@@ -2477,6 +2477,7 @@ struct valkeyServer {
     unsigned long long pubsub_conflated_flush_truncated; /* # of ticks that hit the flush budget */
     unsigned long long pubsub_conflated_backpressure;  /* # of deliveries deferred by the output-buffer gate */
     unsigned long long pubsub_conflated_defrag_scanned; /* # of clients visited by the conflated defrag stage */
+    unsigned long long pubsub_conflated_defrag_runs; /* # of completed conflated defrag walks */
     struct conflatedInterval *pubsub_conflated_intervals; /* interval -> due-ordered slots */
     struct conflatedInterval **pubsub_conflated_heap; /* min-heap of non-empty interval buckets */
     size_t pubsub_conflated_heap_len;

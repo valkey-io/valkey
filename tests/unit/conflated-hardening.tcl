@@ -717,13 +717,15 @@ start_server {tags {"pubsub"}} {
         assert_equal 20000 [dict get [conflated_stats] pattern_entries]
         assert_equal 20000 [dict get [conflated_stats] pending]
         set defrag0 [dict get [conflated_stats] defrag_scanned]
+        set runs0 [dict get [conflated_stats] defrag_runs]
         r config set activedefrag yes
         r config set active-defrag-threshold-lower 0
         r config set active-defrag-ignore-bytes 1
         wait_for_condition 200 20 {
-            [dict get [conflated_stats] defrag_scanned] > $defrag0
+            [dict get [conflated_stats] defrag_scanned] > $defrag0 &&
+            [dict get [conflated_stats] defrag_runs] > $runs0
         } else {
-            fail "active defrag did not visit the large pattern table"
+            fail "active defrag did not complete the large pattern table walk"
         }
         assert_equal 20000 [dict get [conflated_stats] pattern_entries]
         assert_equal 20000 [dict get [conflated_stats] pending]
@@ -733,6 +735,147 @@ start_server {tags {"pubsub"}} {
         r config set active-defrag-ignore-bytes 100mb
         r config set conflated-pubsub-interval-ms 0
     }
+
+    test "two clients on one channel keep independent intervals" {
+        wait_for_condition 100 20 {
+            [dict get [conflated_stats] pending] == 0
+        } else {
+            fail "pending state did not drain before the two-client test"
+        }
+        r config set conflated-pubsub-interval-ms 1000
+        r acl setuser f2fast on nopass resetchannels &f2:* +@pubsub
+        r acl setuser f2slow on nopass resetchannels &f2:* +@pubsub
+        r config set conflated-pubsub-auto "f2fast f2:* 50 f2slow f2:* 1000"
+        set fast [valkey_deferring_client]
+        set slow [valkey_deferring_client]
+        $fast AUTH f2fast x
+        assert_equal OK [$fast read]
+        $slow AUTH f2slow x
+        assert_equal OK [$slow read]
+        $fast SUBSCRIBE f2:ch
+        assert_equal {subscribe f2:ch 1} [$fast read]
+        $slow SUBSCRIBE f2:ch
+        assert_equal {subscribe f2:ch 1} [$slow read]
+        assert_equal {f2:ch 2} [r pubsub cnumsub f2:ch]
+        assert_equal 2 [r publish f2:ch v1]
+        wait_for_condition 100 20 {
+            [dict get [conflated_stats] pending] == 1
+        } else {
+            fail "fast subscriber did not receive v1"
+        }
+        assert_equal {message f2:ch v1} [$fast read]
+        assert_equal 2 [r publish f2:ch v2]
+        wait_for_condition 100 20 {
+            [dict get [conflated_stats] pending] == 1
+        } else {
+            fail "fast subscriber did not receive v2"
+        }
+        assert_equal {message f2:ch v2} [$fast read]
+        wait_for_condition 100 20 {
+            [dict get [conflated_stats] pending] == 0
+        } else {
+            fail "slow subscriber did not receive the latest value"
+        }
+        # The slow slot started at v1 but was replaced by v2 before its due.
+        assert_equal {message f2:ch v2} [$slow read]
+        $fast close
+        $slow close
+        r acl deluser f2fast
+        r acl deluser f2slow
+        r config set conflated-pubsub-auto ""
+        r config set conflated-pubsub-interval-ms 0
+    }
+
+    test "pattern cap with many exact values preserves the exact slots" {
+        wait_for_condition 100 20 {
+            [dict get [conflated_stats] pending] == 0
+        } else {
+            fail "pending state did not drain before the pattern cap test"
+        }
+        set old_bytes [lindex [r config get conflated-pubsub-max-pending-bytes] 1]
+        set old_total_bytes [lindex [r config get conflated-pubsub-max-total-pending-bytes] 1]
+        set old_keys [lindex [r config get conflated-pubsub-max-pending-keys] 1]
+        set old_total_keys [lindex [r config get conflated-pubsub-max-total-pending-keys] 1]
+        set old_policy [lindex [r config get conflated-pubsub-overflow-policy] 1]
+        r config set conflated-pubsub-interval-ms 60000
+        r config set conflated-pubsub-max-pending-bytes 0
+        r config set conflated-pubsub-max-total-pending-bytes 0
+        r config set conflated-pubsub-max-pending-keys 1
+        r config set conflated-pubsub-max-total-pending-keys 0
+        r config set conflated-pubsub-overflow-policy drop_oldest
+        set rd [valkey_deferring_client]
+        set channels {}
+        for {set i 0} {$i < 5000} {incr i} { lappend channels "pexact:$i" }
+        $rd CSUBSCRIBE {*}$channels
+        for {set i 0} {$i < 5000} {incr i} { $rd read }
+        $rd CPSUBSCRIBE pat1:* pat2:*
+        assert_equal {psubscribe pat1:* 5001} [$rd read]
+        assert_equal {psubscribe pat2:* 5002} [$rd read]
+        for {set i 0} {$i < 5000} {incr i} { r publish pexact:$i x }
+        assert_equal 5000 [dict get [conflated_stats] pending]
+        assert_equal 1 [r publish pat1:a x]
+        assert_equal 5001 [dict get [conflated_stats] pending]
+        set evicted0 [dict get [conflated_stats] evicted]
+        assert_equal 1 [r publish pat2:a y]
+        assert_equal 5001 [dict get [conflated_stats] pending]
+        assert_equal 5001 [dict get [conflated_stats] pending_bytes]
+        assert_equal 1 [dict get [conflated_stats] pattern_entries]
+        assert_equal [expr {$evicted0 + 1}] [dict get [conflated_stats] evicted]
+        $rd close
+        r config set conflated-pubsub-max-pending-bytes $old_bytes
+        r config set conflated-pubsub-max-total-pending-bytes $old_total_bytes
+        r config set conflated-pubsub-max-pending-keys $old_keys
+        r config set conflated-pubsub-max-total-pending-keys $old_total_keys
+        r config set conflated-pubsub-overflow-policy $old_policy
+        r config set conflated-pubsub-interval-ms 0
+    }
+
+    test "CONFIG RESETSTAT clears conflated counters" {
+        r config set conflated-pubsub-interval-ms 50
+        set rd [valkey_deferring_client]
+        $rd CSUBSCRIBE resetstat
+        assert_equal {subscribe resetstat 1} [$rd read]
+        set delivered0 [dict get [conflated_stats] delivered]
+        assert_equal 1 [r publish resetstat value]
+        wait_for_condition 100 20 {
+            [dict get [conflated_stats] delivered] > $delivered0
+        } else {
+            fail "value was not delivered before RESETSTAT"
+        }
+        r config resetstat
+        set stats [conflated_stats]
+        assert_equal 0 [dict get $stats delivered]
+        assert_equal 0 [dict get $stats replaced]
+        assert_equal 0 [dict get $stats dropped]
+        assert_equal 0 [dict get $stats evicted]
+        assert_equal 0 [dict get $stats flush_truncated]
+        assert_equal 0 [dict get $stats backpressure]
+        assert_equal 0 [dict get $stats defrag_scanned]
+        assert_equal 0 [dict get $stats defrag_runs]
+        $rd close
+        r config set conflated-pubsub-interval-ms 0
+    }
+
+    test "CPSUBSCRIBE delivers RESP3 push frames" {
+        r config set conflated-pubsub-interval-ms 100
+        set rd [valkey_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd CPSUBSCRIBE r3:*
+        assert_equal {psubscribe r3:* 1} [$rd read]
+        set delivered0 [dict get [conflated_stats] delivered]
+        assert_equal 1 [r publish r3:a value]
+        wait_for_condition 100 20 {
+            [dict get [conflated_stats] delivered] > $delivered0
+        } else {
+            fail "RESP3 value was not delivered"
+        }
+        assert_equal {pmessage r3:* r3:a value} [$rd read]
+        $rd RESET
+        assert_equal RESET [$rd read]
+        $rd close
+        r config set conflated-pubsub-interval-ms 0
+    } undefined {resp3}
 
     test "config include keeps parent auto rules" {
         set dir [tmpdir "conflated-include"]

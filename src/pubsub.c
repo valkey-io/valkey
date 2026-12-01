@@ -1310,6 +1310,7 @@ int pubsubDefragConflatedStep(monotime endtime) {
         if (conflated_defrag.phase == 2) {
             if (conflated_defrag.client_pos >= conflated_defrag.client_count) {
                 conflated_defrag.phase = 3;
+                server.pubsub_conflated_defrag_runs++;
                 return 1;
             }
             uint64_t id = conflated_defrag.client_ids[conflated_defrag.client_pos];
@@ -2837,7 +2838,7 @@ void pubsubCommand(client *c) {
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "conflated") && c->argc == 2) {
         /* PUBSUB CONFLATED */
-        addReplyArrayLen(c, 30);
+        addReplyArrayLen(c, 32);
         addReplyBulkCString(c, "channels");
         addReplyLongLong(c, dictSize(server.pubsub_conflated_channels));
         addReplyBulkCString(c, "patterns");
@@ -2868,6 +2869,8 @@ void pubsubCommand(client *c) {
         addReplyLongLong(c, server.pubsub_conflated_backpressure);
         addReplyBulkCString(c, "defrag_scanned");
         addReplyLongLong(c, server.pubsub_conflated_defrag_scanned);
+        addReplyBulkCString(c, "defrag_runs");
+        addReplyLongLong(c, server.pubsub_conflated_defrag_runs);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "cnumsub") && c->argc >= 2) {
         /* PUBSUB CNUMSUB [<channel> ...] */
         int j;

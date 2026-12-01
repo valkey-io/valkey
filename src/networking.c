@@ -1160,7 +1160,8 @@ void trimReplyUnusedTailSpace(client *c) {
      *    reply's leading bytes. A pointer check is NOT enough at the consumer
      *    side because that recycle reuses the same address (ABA); the only
      *    robust fix is to not free the bookmarked block in the first place.
-     * See https://github.com/valkey-io/valkey/pull/4060 */
+     * See https://github.com/valkey-io/valkey/pull/4060 and
+     * https://github.com/valkey-io/valkey/pull/5669 */
     if (tail->size - tail->used > tail->size / 4 && tail->used < PROTO_REPLY_CHUNK_BYTES &&
         canMutateReplyBlocks(c) && tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
         size_t usable_size;
@@ -1236,7 +1237,8 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * - And it is safe to mutate the target node: canMutateReplyBlocks(c)
      *   AND the target node is not the one io_last_written references
      *   (mutating the bookmarked block desyncs the write bookmark).
-     *   See https://github.com/valkey-io/valkey/pull/4060 */
+     *   See https://github.com/valkey-io/valkey/pull/4060 and
+     *   https://github.com/valkey-io/valkey/pull/5669 */
     if (ln->prev != NULL && (prev = listNodeValue(ln->prev)) && prev->size > prev->used &&
         canMutateReplyBlocks(c) && prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
         size_t len_to_copy = prev->size - prev->used;

@@ -1113,6 +1113,7 @@ TEST_F(NetworkingTest, TestStaleBookmarkSurvivesReorderedCompletion) {
     c->io_last_written.bufpos = 0; /* partial write */
     c->io_last_written.data_len = 16;
     c->io_write_state = CLIENT_IDLE;
+    /* Only needs to be > 0 to pass the nwritten <= 0 early return in _postWriteToClient(). */
     c->nwritten = a->used - 8 + 16;
 
     testOnlyPostWriteToClient(c);

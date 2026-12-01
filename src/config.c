@@ -3293,6 +3293,8 @@ static int updateRdmaPort(const char **err) {
         return 0;
     }
 
+    /* Tell the primary which port to use for a reverse replication link. */
+    if (server.repl_state == REPL_STATE_CONNECTED && !server.primary->flag.pre_psync) replicationSendAck();
     return 1;
 }
 

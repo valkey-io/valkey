@@ -159,7 +159,7 @@ start_server [list overrides $options] {
     }
 }
 
-foreach mode {automatic explicit force no-rdma-port} {
+foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
     set primary_rdma_port [find_available_port $::baseport $::portcount]
     set replica_rdma_port 0
     if {$mode ne "no-rdma-port"} {
@@ -187,6 +187,15 @@ foreach mode {automatic explicit force no-rdma-port} {
                     switch $mode {
                         automatic { $primary failover timeout 5000 }
                         explicit { $primary failover to $ip $replica_tcp_port timeout 5000 }
+                        changed-rdma-port {
+                            set partial [status $primary sync_partial_ok]
+                            set replica_rdma_port [find_available_port $::baseport $::portcount]
+                            $replica config set rdma-port $replica_rdma_port
+                            $primary set after-port-change updated
+                            assert_equal 1 [$primary wait 1 5000]
+                            assert_equal $partial [status $primary sync_partial_ok]
+                            $primary failover to $ip $replica_tcp_port timeout 5000
+                        }
                         force {
                             # Queue one more write with periodic ACKs disabled, so FORCE
                             # takes the timeout path and uses the saved reverse port.

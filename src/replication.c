@@ -62,7 +62,7 @@ void replicationAbortSyncTransfer(void);
 void replicationDiscardCachedPrimary(void);
 void replicationResurrectCachedPrimary(connection *conn);
 void replicationResurrectProvisionalPrimary(void);
-void replicationSendAck(void);
+static void setReplicaRdmaPort(client *replica, int port);
 static int replicaPutOnline(client *replica);
 static void replicaStartCommandStream(client *replica);
 int cancelReplicationHandshake(int reconnect);
@@ -76,6 +76,7 @@ void syncWithPrimary(connection *conn);
  * because of replication, so that we can remove the RDB file in case
  * the instance is configured to have no persistence. */
 int RDBGeneratedByReplication = 0;
+static int advertised_rdma_port; /* Last port sent on the current upstream link. */
 
 /* --------------------------- Utility functions ---------------------------- */
 ConnectionType *connTypeOfReplication(void) {
@@ -1797,9 +1798,10 @@ void freeClientReplicationData(client *c) {
  *              replicas configured for swapdb loading or with a module that does not
  *              handle forkless operations do not advertise it.
  *
- * - ack <offset> [fack <aofofs>]
+ * - ack <offset> [fack <aofofs>] [rdma-port <port>]
  * Replica informs the primary the amount of replication stream that it
  * processed so far, and optionally the replication offset fsynced to the AOF file.
+ * A changed RDMA listening port is included here, with zero withdrawing it.
  * This special pattern doesn't reply to the caller.
  *
  * - getack <dummy>
@@ -1850,7 +1852,7 @@ void replconfCommand(client *c) {
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "rdma-port")) {
             long port;
             if (getRangeLongFromObjectOrReply(c, c->argv[j + 1], 1, 65535, &port, "Invalid RDMA port") != C_OK) return;
-            c->repl_data->replica_rdma_port = port;
+            setReplicaRdmaPort(c, port);
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ip-address")) {
             sds addr = objectGetVal(c->argv[j + 1]);
             if (sdslen(addr) < NET_HOST_STR_LEN) {
@@ -1899,9 +1901,16 @@ void replconfCommand(client *c) {
             if (!c->flag.replica) return;
             if ((getLongLongFromObject(c->argv[j + 1], &offset) != C_OK)) return;
             if (offset > c->repl_data->repl_ack_off) c->repl_data->repl_ack_off = offset;
-            if (c->argc > j + 3 && !strcasecmp(objectGetVal(c->argv[j + 2]), "fack")) {
-                if ((getLongLongFromObject(c->argv[j + 3], &offset) != C_OK)) return;
+            int opt = j + 2;
+            if (opt < c->argc && !strcasecmp(objectGetVal(c->argv[opt]), "fack")) {
+                if (getLongLongFromObject(c->argv[opt + 1], &offset) != C_OK) return;
                 if (offset > c->repl_data->repl_aof_off) c->repl_data->repl_aof_off = offset;
+                opt += 2;
+            }
+            if (opt < c->argc && !strcasecmp(objectGetVal(c->argv[opt]), "rdma-port")) {
+                long long port;
+                if (getLongLongFromObject(c->argv[opt + 1], &port) != C_OK || port < 0 || port > 65535) return;
+                setReplicaRdmaPort(c, port);
             }
             c->repl_data->repl_ack_time = server.unixtime;
             /* In diskless replication the first ACK confirms that the replica
@@ -4486,6 +4495,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         }
         sdsfree(portstr);
         if (err) goto err;
+        advertised_rdma_port = server.rdma_ctx_config.port;
     }
 
     /* Set the replica ip, so that primary's INFO command can list the
@@ -5427,14 +5437,21 @@ void replicationSendAck(void) {
 
     if (c != NULL) {
         int send_fack = server.fsynced_reploff != -1;
+        bool send_rdma_port = advertised_rdma_port != server.rdma_ctx_config.port;
         c->flag.primary_force_reply = 1;
-        addReplyArrayLen(c, send_fack ? 5 : 3);
+        addReplyArrayLen(c, 3 + (send_fack ? 2 : 0) + (send_rdma_port ? 2 : 0));
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, c->repl_data->reploff);
         if (send_fack) {
             addReplyBulkCString(c, "FACK");
             addReplyBulkLongLong(c, server.fsynced_reploff);
+        }
+        /* Older primaries ignore extra options after ACK and FACK. */
+        if (send_rdma_port) {
+            addReplyBulkCString(c, "rdma-port");
+            addReplyBulkLongLong(c, server.rdma_ctx_config.port);
+            advertised_rdma_port = server.rdma_ctx_config.port;
         }
         c->flag.primary_force_reply = 0;
 
@@ -6261,6 +6278,18 @@ static client *findReplica(char *host, int port) {
 static int getReplicaFailoverPort(const client *replica) {
     int port = server.rdma_replication ? replica->repl_data->replica_rdma_port : replica->repl_data->replica_listening_port;
     return port > 0 && port <= 65535 ? port : 0;
+}
+
+static void setReplicaRdmaPort(client *replica, int port) {
+    replica->repl_data->replica_rdma_port = port;
+    /* A targeted failover may already have saved the port for FORCE. */
+    if (server.rdma_replication && server.failover_state == FAILOVER_WAIT_FOR_SYNC && server.target_replica_host &&
+        findReplica(server.target_replica_host, server.target_replica_port) == replica) {
+        if (port)
+            server.target_replica_sync_port = port;
+        else
+            abortFailover("Target replica withdrew its RDMA port");
+    }
 }
 
 const char *getFailoverStateString(void) {

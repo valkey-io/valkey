@@ -26,7 +26,7 @@ set current_epoch [CI 1 cluster_current_epoch]
 
 set paused_pid [srv 0 pid]
 test "Killing one master node" {
-    pause_process $paused_pid
+    pause_process_persistent $paused_pid
 }
 
 test "Wait for failover" {
@@ -85,7 +85,7 @@ start_cluster 3 6 {tags {external:skip cluster}} {
 
     set paused_pid [srv 0 pid]
     test "Killing the first primary node" {
-        pause_process $paused_pid
+        pause_process_persistent $paused_pid
     }
 
     test "Wait for failover" {
@@ -256,4 +256,27 @@ start_cluster 5 5 {tags {external:skip cluster}} {
             assert {[CI $id cluster_current_epoch] >= [CI $id cluster_my_epoch]}
         }
     }
+} ;# start_cluster
+
+proc test_small_timeout {timeout} {
+    test "Failover with cluster-node-time set to $timeout" {
+        R 3 config set cluster-node-timeout $timeout
+
+        pause_process [srv 0 pid]
+        wait_for_condition 1000 50 {
+            [s -3 role] == "master"
+        } else {
+            fail "Failover did not happen"
+        }
+
+        resume_process [srv 0 pid]
+    }
+}
+
+start_cluster 3 1 {tags {external:skip cluster}} {
+    test_small_timeout 30
+} ;# start_cluster
+
+start_cluster 3 1 {tags {external:skip cluster}} {
+    test_small_timeout 0
 } ;# start_cluster

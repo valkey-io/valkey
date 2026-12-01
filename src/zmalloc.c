@@ -93,7 +93,6 @@ void zlibc_free(void *ptr) {
 
 #define thread_local _Thread_local
 
-#define PADDING_ELEMENT_NUM (CACHE_LINE_SIZE / sizeof(size_t) - 1)
 #define MAX_THREADS_NUM (IO_THREADS_MAX_NUM + 3 + 1)
 /* A thread-local storage which keep the current thread's index in the used_memory_thread array. */
 static thread_local int thread_index = -1;
@@ -102,18 +101,30 @@ static thread_local int thread_index = -1;
  * used_memory_thread array was written, it could be read by another thread simultaneously,
  * the reader will see the inconsistency memory on non x86 architecture potentially.
  * For the ARM and PowerPC platform, we can solve this issue by make the memory aligned.
- * For the other architecture, lets fall back to the atomic operation to keep safe. */
+ * For the other architecture, lets fall back to the atomic operation to keep safe.
+ *
+ * Each element is aligned to CACHE_LINE_SIZE, so every thread's counter occupies a cache
+ * line of its own and a counter update by one thread does not invalidate the line holding
+ * another thread's counter (false sharing). The cost is that zmalloc_used_memory(), which
+ * the main thread calls after every command, reads one cache line per active thread. */
 #if defined(__i386__) || defined(__x86_64__) || defined(__amd64__) || defined(__POWERPC__) || defined(__arm__) || \
     defined(__arm64__)
-static __attribute__((aligned(CACHE_LINE_SIZE))) size_t used_memory_thread_padded[MAX_THREADS_NUM + PADDING_ELEMENT_NUM];
-static size_t *used_memory_thread = &used_memory_thread_padded[PADDING_ELEMENT_NUM];
+typedef struct {
+    __attribute__((aligned(CACHE_LINE_SIZE))) size_t value;
+} used_memory_entry;
 #else
-static __attribute__((aligned(CACHE_LINE_SIZE))) _Atomic size_t used_memory_thread_padded[MAX_THREADS_NUM + PADDING_ELEMENT_NUM];
-static _Atomic size_t *used_memory_thread = &used_memory_thread_padded[PADDING_ELEMENT_NUM];
+typedef struct {
+    __attribute__((aligned(CACHE_LINE_SIZE))) _Atomic size_t value;
+} used_memory_entry;
 #endif
+static_assert(sizeof(used_memory_entry) == CACHE_LINE_SIZE, "each used_memory_thread counter must occupy exactly one cache line");
+static used_memory_entry used_memory_thread[MAX_THREADS_NUM];
 static atomic_int total_active_threads = 0;
 /* This is a simple protection. It's used only if some modules create a lot of threads. */
 static atomic_size_t used_memory_for_additional_threads = 0;
+/* Memory tracked by modules outside the allocator. Writers are serialized by moduleGIL,
+ * but readers may sample it without the GIL. */
+static atomic_size_t used_memory_external = 0;
 
 /* Register the thread index in start_routine. */
 static inline void zmalloc_register_thread_index(void) {
@@ -125,7 +136,7 @@ static inline void update_zmalloc_stat_alloc(size_t size) {
     if (unlikely(thread_index >= MAX_THREADS_NUM)) {
         atomic_fetch_add_explicit(&used_memory_for_additional_threads, size, memory_order_relaxed);
     } else {
-        used_memory_thread[thread_index] += size;
+        used_memory_thread[thread_index].value += size;
     }
 }
 
@@ -134,7 +145,7 @@ static inline void update_zmalloc_stat_free(size_t size) {
     if (unlikely(thread_index >= MAX_THREADS_NUM)) {
         atomic_fetch_sub_explicit(&used_memory_for_additional_threads, size, memory_order_relaxed);
     } else {
-        used_memory_thread[thread_index] -= size;
+        used_memory_thread[thread_index].value -= size;
     }
 }
 
@@ -524,9 +535,36 @@ size_t zmalloc_used_memory(void) {
         threads_num = MAX_THREADS_NUM;
     }
     for (int i = 0; i < threads_num; i++) {
-        um += used_memory_thread[i];
+        um += used_memory_thread[i].value;
     }
+    um += atomic_load_explicit(&used_memory_external, memory_order_relaxed);
     return um;
+}
+
+size_t zmalloc_used_external_memory(void) {
+    return atomic_load_explicit(&used_memory_external, memory_order_relaxed);
+}
+
+int zmalloc_increase_used_memory_external(size_t size) {
+    size_t current = atomic_load_explicit(&used_memory_external, memory_order_relaxed);
+    while (1) {
+        size_t next;
+        if (SIZE_MAX - current < size) return -1;
+        next = current + size;
+        if (atomic_compare_exchange_weak_explicit(&used_memory_external, &current, next, memory_order_relaxed, memory_order_relaxed))
+            return 0;
+    }
+}
+
+int zmalloc_decrease_used_memory_external(size_t size) {
+    size_t current = atomic_load_explicit(&used_memory_external, memory_order_relaxed);
+    while (1) {
+        size_t next;
+        if (current < size) return -1;
+        next = current - size;
+        if (atomic_compare_exchange_weak_explicit(&used_memory_external, &current, next, memory_order_relaxed, memory_order_relaxed))
+            return 0;
+    }
 }
 
 void zmalloc_set_oom_handler(void (*oom_handler)(size_t)) {
@@ -576,7 +614,7 @@ void zmadvise_dontneed(void *ptr, size_t size_hint) {
  * This is useful when we want to release a portion of a larger allocation that
  * is no longer needed. */
 void zmadvise_dontneed_range(void *ptr, size_t size) {
-#if defined(__linux__)
+#if defined(USE_JEMALLOC) && defined(__linux__)
     if (ptr == NULL || size == 0) return;
     madvise(ptr, size, MADV_DONTNEED);
 #else
@@ -797,7 +835,7 @@ int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *reside
         je_mallctl("stats.retained", retained, &sz, NULL, 0);
     }
 
-    /* Unlike retained, Muzzy representats memory released with `madvised(..., MADV_FREE)`.
+    /* Unlike retained, Muzzy represents memory released with `madvised(..., MADV_FREE)`.
      * These pages will show as RSS for the process, until the OS decides to re-use them. */
     if (muzzy) {
         size_t pmuzzy, page;
@@ -816,18 +854,6 @@ void set_jemalloc_bg_thread(int enable) {
     je_mallctl("background_thread", NULL, 0, &val, 1);
 }
 
-int jemalloc_purge(void) {
-    /* return all unused (reserved) pages to the OS */
-    char tmp[32];
-    unsigned narenas = 0;
-    size_t sz = sizeof(unsigned);
-    if (!je_mallctl("arenas.narenas", &narenas, &sz, NULL, 0)) {
-        snprintf(tmp, sizeof(tmp), "arena.%d.purge", narenas);
-        if (!je_mallctl(tmp, NULL, 0, NULL, 0)) return 0;
-    }
-    return -1;
-}
-
 #else
 
 int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy) {
@@ -841,13 +867,29 @@ void set_jemalloc_bg_thread(int enable) {
     ((void)(enable));
 }
 
-int jemalloc_purge(void) {
-    return 0;
-}
-
 #endif
 
-/* This function provides us access to the libc malloc_trim(). */
+int zmalloc_purge(void) {
+    int ret = 0;
+#if defined(USE_JEMALLOC)
+    /* Return all unused (reserved) jemalloc pages to the OS. */
+    char tmp[32];
+    unsigned narenas = 0;
+    size_t sz = sizeof(unsigned);
+    ret = -1;
+    if (!je_mallctl("arenas.narenas", &narenas, &sz, NULL, 0)) {
+        snprintf(tmp, sizeof(tmp), "arena.%d.purge", narenas);
+        if (!je_mallctl(tmp, NULL, 0, NULL, 0)) ret = 0;
+    }
+#endif
+    zlibc_trim();
+    return ret;
+}
+
+/* Release free pages of the libc main arena back to the OS via malloc_trim(3).
+ * Even with jemalloc, libc-internal allocations (getaddrinfo(3), NSS, pthread,
+ * stdio, or modules calling malloc() directly) live in the [heap] segment and
+ * are otherwise rarely returned to the OS. */
 void zlibc_trim(void) {
 #if defined(__GLIBC__) && !defined(USE_LIBC)
     malloc_trim(0);

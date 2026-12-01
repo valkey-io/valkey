@@ -739,6 +739,25 @@ static void clusterRaftSendBare(clusterLink *link, const char *verb) {
     clusterRaftSendMsg(link, msg);
 }
 
+/* Free a node's outbound link if its IP or cluster port changed, so we
+ * reconnect to the new address, like gossip. Then a node's link is always to
+ * its current address, and a HI from another node on it means that another
+ * node has that address. The link of the message being processed is kept. */
+static void clusterRaftNodeAddressUpdated(clusterNode *node, const char *old_ip, int old_cport) {
+    if (!node->link || node->link == RAFT_STATE()->processing_link) return;
+    if (node->cport == old_cport && strcmp(node->ip, old_ip) == 0) return;
+    serverLog(LL_NOTICE, "Address of node %.40s changed to %s:%d, dropping the link.", node->name, node->ip,
+              node->cport);
+    freeClusterLink(node->link);
+}
+
+static void clusterRaftUpdateNodeAddress(clusterNode *node, char *addr) {
+    char old_ip[NET_IP_STR_LEN];
+    int old_cport = node->cport;
+    memcpy(old_ip, node->ip, sizeof(old_ip));
+    if (clusterNodeParseAddressString(node, addr) == C_OK) clusterRaftNodeAddressUpdated(node, old_ip, old_cport);
+}
+
 /* HELLO handler: received on an inbound link. Binds the link to the sender. */
 static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     if (argc < 3 || sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
@@ -761,6 +780,9 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     }
 
     /* Update sender address. */
+    char old_ip[NET_IP_STR_LEN];
+    int old_cport = sender->cport;
+    memcpy(old_ip, sender->ip, sizeof(old_ip));
     if (clusterNodeParseAddressString(sender, argv[2]) == C_ERR) {
         serverLog(LL_WARNING, "Bad address in HELLO from %.40s", sender_name);
         return 1;
@@ -768,6 +790,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     if (sender->ip[0] == '\0') {
         connAddrPeerName(link->conn, sender->ip, sizeof(sender->ip), NULL);
     }
+    clusterRaftNodeAddressUpdated(sender, old_ip, old_cport);
 
     /* Learn our own IP from the inbound connection if not yet known. */
     if (myself->ip[0] == '\0' && server.cluster_announce_ip == NULL) {
@@ -816,17 +839,12 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
         /* Another node answers at this node's address, e.g. a replacement
          * that reuses its IP without its nodes.conf. Its messages must not
          * count as the old node's, such as its ACKs and votes. The leader
-         * fails the old node, unless the link is to an old address, since
-         * address updates don't drop the link. */
+         * fails the old node. */
         clusterNode *node = link->node;
         serverLog(LL_VERBOSE, "Node %.40s answered on the link to %.40s, dropping the link.", sender_name,
                   node->name);
-        char peer_ip[NET_IP_STR_LEN];
-        int peer_port;
-        int at_node_addr = connAddrPeerName(link->conn, peer_ip, sizeof(peer_ip), &peer_port) != -1 &&
-                           peer_port == node->cport && strcmp(peer_ip, node->ip) == 0;
-        if (RAFT_STATE()->role == RAFT_ROLE_LEADER && at_node_addr && !(node->flags & CLUSTER_NODE_JOINING) &&
-            !nodeFailed(node) && !RAFT_NODE(node)->pending_fail_change) {
+        if (RAFT_STATE()->role == RAFT_ROLE_LEADER && !(node->flags & CLUSTER_NODE_JOINING) && !nodeFailed(node) &&
+            !RAFT_NODE(node)->pending_fail_change) {
             serverLog(LL_NOTICE, "Node %.40s answers at the address of %.40s, proposing NODE_FAIL.", sender_name,
                       node->name);
             clusterRaftProposeNodeFail(node);
@@ -1910,7 +1928,7 @@ static void raftLogApply(raftLogEntry *e) {
                 }
             } else if (existing != myself) {
                 /* Update address for existing node. */
-                clusterNodeParseAddressString(existing, argv[1]);
+                clusterRaftUpdateNodeAddress(existing, argv[1]);
             }
             /* On first official join, clear JOINING and mark voter/learner. */
             clusterNode *joined = existing ? existing : clusterLookupNode(argv[0], CLUSTER_NAMELEN);
@@ -2102,7 +2120,7 @@ static void raftLogApply(raftLogEntry *e) {
 
             if (node && node != myself) {
                 clusterRaftClearOptionalNodeInfo(node);
-                clusterNodeParseAddressString(node, argv[1]);
+                clusterRaftUpdateNodeAddress(node, argv[1]);
                 /* Apply self-set flags. TODO: split on comma and compare
                  * each part individually when more flags are added. */
                 if (argc >= 3) {
@@ -2668,13 +2686,26 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
      * sets it again, as when loading nodes.conf. A joiner keeps JOINING until it
      * finds itself in the snapshot. Nodes that we know of but that aren't in
      * the log yet (JOINING or HANDSHAKE) are left out of snapshots, so if the
-     * snapshot doesn't include them, they are kept as they are. */
+     * snapshot doesn't include them, they are kept as they are. The old
+     * addresses are kept, to drop the links of nodes whose address changes. */
+    struct {
+        clusterNode *node;
+        char ip[NET_IP_STR_LEN];
+        int cport;
+    } *old_addrs = zmalloc(sizeof(*old_addrs) * dictSize(server.cluster->nodes));
+    int num_old_addrs = 0;
     {
         dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
             clusterNode *node = dictGetVal(de);
             if (node != myself && clusterRaftIsLocalOnlyNode(node, seen)) continue;
+            if (node != myself) {
+                old_addrs[num_old_addrs].node = node;
+                memcpy(old_addrs[num_old_addrs].ip, node->ip, NET_IP_STR_LEN);
+                old_addrs[num_old_addrs].cport = node->cport;
+                num_old_addrs++;
+            }
             int keep = CLUSTER_NODE_MYSELF;
             if (node == myself && rs->role == RAFT_ROLE_JOINER) keep |= CLUSTER_NODE_JOINING;
             node->flags &= keep;
@@ -2706,6 +2737,10 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
         }
         sdsfreesplitres(largv, largc);
     }
+    for (int i = 0; i < num_old_addrs; i++) {
+        clusterRaftNodeAddressUpdated(old_addrs[i].node, old_addrs[i].ip, old_addrs[i].cport);
+    }
+    zfree(old_addrs);
     clusterRaftClearOptionalNodeInfo(myself);
     if (clusterNodeParseAddressString(myself, my_addr) == C_ERR) {
         serverPanic("INSTALL_SNAPSHOT: failed to restore our address: %s", my_addr);

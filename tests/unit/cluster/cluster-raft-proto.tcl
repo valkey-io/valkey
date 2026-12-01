@@ -2162,10 +2162,10 @@ test "Raft proto: another node at a member's address doesn't count as the member
     }
 }
 
-test "Raft proto: a HI on a link to a member's old address doesn't fail the member" {
+test "Raft proto: the link to a member's old address is dropped when the address changes" {
     # The leader connects to F's address, then learns F's new address before
-    # the HI. Another node that now has F's old address answers the HI. The
-    # link is dropped, but F isn't failed, since it's at its new address.
+    # the HI. It drops the link to the old address, like gossip, so a node
+    # that now has the old address can't answer on it as F.
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set f_id [string repeat "f" 40]
         set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
@@ -2188,19 +2188,16 @@ test "Raft proto: a HI on a link to a member's old address doesn't fail the memb
         assert_match "HI *" [raft_recv $in_fd]
         assert_match "*@$new_cport*" [dict get [cluster_get_node_by_id 0 $f_id] addr]
 
-        # Another node answers the HI on the link to the old address.
-        set y_id [string repeat "e" 40]
-        set y_addr "127.0.0.1:[expr {$f_cport - 10000}]@$f_cport,,tls-port=0"
-        raft_send $fd "HI $y_id $y_addr"
-        wait_for_condition 50 100 {
-            [count_log_message 0 "answered on the link to $f_id"] == 1
+        # The link to the old address is closed right away, before the cron
+        # would drop it for not getting a HI, and the leader connects to the
+        # new address.
+        fconfigure $fd -blocking 0
+        wait_for_condition 10 100 {
+            [read $fd] eq "" && [eof $fd]
         } else {
-            fail "the leader didn't drop the link"
+            fail "the leader didn't drop the link to the old address"
         }
-        assert_equal 0 [count_log_message 0 "answers at the address of $f_id, proposing NODE_FAIL"]
-        assert_equal 0 [count_log_message 0 "Applied NODE_FAIL"]
-
-        # The leader connects to F's new address.
+        assert_equal 1 [count_log_message 0 "Address of node $f_id changed to 127.0.0.1:$new_cport"]
         set fd2 [raft_accept $new_listen]
         assert_match "HELLO *" [raft_recv $fd2]
         foreach f [list $fd $fd2 $in_fd] { close $f }

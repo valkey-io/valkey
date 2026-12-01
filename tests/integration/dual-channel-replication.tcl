@@ -1846,7 +1846,7 @@ if {!$::tls} {
                 wait_for_log_messages 0 {"*Aborting dual channel sync. Main channel psync result*"} $loglines 100 100
                 # The replica must stay up instead of crashing.
                 assert_equal PONG [$replica ping]
-                assert_equal $replica_pid [srv 0 pid]
+                assert_equal $replica_pid [s 0 process_id]
                 assert_equal 0 [count_log_message 0 "crashed by signal"]
                 assert_equal 0 [count_log_message 0 "ASSERTION FAILED"]
             } err]

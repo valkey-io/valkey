@@ -1328,8 +1328,9 @@ start_cluster 1 0 {tags {"expire external:skip cluster"}} {
             fail "expired keys in other slots were not reclaimed: dbsize [r dbsize]"
         }
         r config set hz $old_hz
-        # The live keys must all still be there.
-        assert_morethan_equal [r dbsize] $live
+        # The live keys must all still be there. All short-TTL tags are in
+        # higher slots, so slot 749 holds only the live keys.
+        assert_equal $live [r cluster countkeysinslot 749]
     } {} {needs:debug}
 
     test "cluster mode: active expire works when a slot is emptied and filled again" {
@@ -1384,5 +1385,5 @@ start_cluster 1 0 {tags {"expire external:skip cluster"}} {
         } else {
             fail "keys were not expired after DEBUG RELOAD: dbsize [r dbsize]"
         }
-    } {} {needs:debug needs:reload}
+    } {} {needs:debug}
 }

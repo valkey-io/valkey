@@ -286,6 +286,10 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                 kvs = db->expires;
                 scan_cb = expireScanCallback;
                 time_check_mask = 0xf; /* For regular keys we can check the time condition every 16 loop iterations */
+                /* With more than one hashtable (cluster mode), a round scans `num` buckets
+                 * from random slots instead of `num` keys, so it can do several times more
+                 * work. Check the time condition every iteration to keep the overshoot small. */
+                if (kvstoreNumHashtables(kvs) > 1) time_check_mask = 0x0;
                 break;
             case FIELDS:
                 kvs = db->keys_with_volatile_items;

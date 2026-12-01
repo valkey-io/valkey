@@ -2750,6 +2750,10 @@ static void fullSyncWithPrimary(connection *conn) {
         server.repl_state = REPL_STATE_SEND_HANDSHAKE;
         serverAssert(connSetReadHandler(server.repl_transfer_s, setupMainConnForPsync) != C_ERR);
         setupMainConnForPsync(server.repl_transfer_s);
+        if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_STATE_NONE) {
+            /* The main channel setup already aborted the whole sync. The error path would abort it again and assert. */
+            return;
+        }
 
         /* As the next block we will receive using this connection is the rdb, we need to prepare
          * the connection accordingly */

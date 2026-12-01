@@ -373,6 +373,8 @@ start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-slot-stats-en
         # SET key value\r\n --> 15 bytes.
         $rd write "SET $key value\r\n"
         $rd flush
+        # Wait for response to ensure command is fully processed.
+        $rd read
 
         set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
         set expected_slot_stats [
@@ -474,8 +476,8 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-slot-stats-en
         set slot [R 0 cluster keyslot $channel]
         set primary [Rn 0]
         set replica [Rn 1]
-        set replica_subcriber [valkey_deferring_client -1]
-        $replica_subcriber SSUBSCRIBE $channel
+        set replica_subscriber [valkey_deferring_client -1]
+        $replica_subscriber SSUBSCRIBE $channel
         # *2\r\n$10\r\nssubscribe\r\n$7\r\nchannel\r\n --> 34 bytes.
         $primary SPUBLISH $channel hello
         # *3\r\n$8\r\nspublish\r\n$7\r\nchannel\r\n$5\r\nhello\r\n --> 42 bytes.
@@ -525,7 +527,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         # +OK\r\n --> 5 bytes
 
         R 0 GET $key
-        # $3\r\nvalue\r\n -> 11 bytes
+        # $5\r\nvalue\r\n -> 11 bytes
 
         set expected_slot_stats [
             dict create $key_slot [
@@ -534,6 +536,27 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         ]
         set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
         assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
+    }
+    R 0 CONFIG RESETSTAT
+    R 0 FLUSHALL
+
+    test "CLUSTER SLOT-STATS network-bytes-out, for slot specific commands, for reply copy avoidance" {
+        set copy_avoid [lindex [R 0 config get min-string-size-avoid-copy-reply] 1]
+        R 0 config set min-string-size-avoid-copy-reply 1
+
+        set value [string repeat A 1024] ;# Make sure it is a RAW string
+        R 0 set $key $value ;# +OK\r\n --> 5 bytes
+        R 0 get $key        ;# $1024\r\nAA..AA\r\n -> 1033 bytes
+
+        set expected_slot_stats [
+            dict create $key_slot [
+                dict create network-bytes-out 1038
+            ]
+        ]
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE $key_slot $key_slot]
+        assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
+
+        R 0 config set min-string-size-avoid-copy-reply $copy_avoid
     }
     R 0 CONFIG RESETSTAT
     R 0 FLUSHALL
@@ -738,6 +761,146 @@ start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-slot-stats-en
         set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
         assert {[dict size $expected_slots] == 16384}
         assert_slot_visibility $slot_stats $expected_slots
+    }
+}
+
+# -----------------------------------------------------------------------------
+# Test cases for CLUSTER SLOT-STATS key-count with multiple databases.
+# key-count is the sum over all databases.
+# -----------------------------------------------------------------------------
+
+proc slot_key_count {slot} {
+    set slot_stats [convert_array_into_dict [R 0 CLUSTER SLOT-STATS SLOTSRANGE $slot $slot]]
+    return [dict get [dict get $slot_stats $slot] key-count]
+}
+
+start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-databases 16 cluster-slot-stats-enabled yes}} {
+
+    set key "FOO"
+    set key_slot [R 0 cluster keyslot $key]
+
+    # Writes 1 key for $key in db 0 and 2 in db 5, 3 in total in $key_slot.
+    proc populate_two_dbs {key} {
+        R 0 FLUSHALL
+        R 0 SELECT 0
+        R 0 SET $key v0
+        R 0 SELECT 5
+        R 0 SET $key v5
+        R 0 SET "{$key}2" v5
+        R 0 SELECT 0
+    }
+
+    test "CLUSTER SLOT-STATS key-count sums keys over databases" {
+        populate_two_dbs $key
+        R 0 SELECT 5
+        assert_equal 2 [R 0 CLUSTER COUNTKEYSINSLOT $key_slot]
+        R 0 SELECT 0
+        assert_equal 3 [slot_key_count $key_slot]
+    }
+
+    test "CLUSTER SLOT-STATS ORDERBY key-count ranks slots by the sum over databases" {
+        R 0 FLUSHALL
+        # Slot of {A} leads in db 0 (2 vs 1), slot of {B} leads in total (4 vs 2).
+        R 0 SELECT 0
+        R 0 SET "{A}1" v
+        R 0 SET "{A}2" v
+        R 0 SET "{B}1" v
+        R 0 SELECT 5
+        R 0 SET "{B}2" v
+        R 0 SET "{B}3" v
+        R 0 SET "{B}4" v
+        R 0 SELECT 0
+        set slot_stats [R 0 CLUSTER SLOT-STATS ORDERBY key-count LIMIT 2 DESC]
+        assert_equal [R 0 cluster keyslot "{B}"] [lindex [lindex $slot_stats 0] 0]
+        assert_equal 4 [dict get [lindex [lindex $slot_stats 0] 1] key-count]
+        assert_equal [R 0 cluster keyslot "{A}"] [lindex [lindex $slot_stats 1] 0]
+        assert_equal 2 [dict get [lindex [lindex $slot_stats 1] 1] key-count]
+    }
+
+    test "CLUSTER SLOT-STATS key-count with a database created out of id order" {
+        R 0 FLUSHALL
+        # Database 3 is created after database 5.
+        R 0 SELECT 5
+        R 0 SET $key v5
+        R 0 SELECT 3
+        R 0 SET $key v3
+        R 0 SELECT 0
+        assert_equal 2 [slot_key_count $key_slot]
+    }
+
+    test "CLUSTER SLOT-STATS ORDERBY non key-count metric sums keys over databases" {
+        populate_two_dbs $key
+        set slot_stats [convert_array_into_dict [R 0 CLUSTER SLOT-STATS ORDERBY cpu-usec LIMIT 16384]]
+        assert_equal 3 [dict get [dict get $slot_stats $key_slot] key-count]
+    }
+
+    test "CLUSTER SLOT-STATS key-count after DEBUG RELOAD" {
+        populate_two_dbs $key
+        R 0 DEBUG RELOAD
+        assert_equal 3 [slot_key_count $key_slot]
+    }
+
+    test "CLUSTER SLOT-STATS key-count after FLUSHALL" {
+        populate_two_dbs $key
+        R 0 FLUSHALL
+        assert_equal 0 [slot_key_count $key_slot]
+    }
+}
+
+start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-databases 16}} {
+
+    set key "FOO"
+    set key_slot [R 0 cluster keyslot $key]
+
+    test "CLUSTER SLOT-STATS key-count after loading a database from RDB on startup" {
+        R 0 SELECT 7
+        R 0 SET $key v7
+        R 0 SET "{$key}2" v7
+        R 0 SAVE
+        restart_server 0 true false
+
+        # Database 7 is created by the RDB load. Query it before any SELECT.
+        assert_equal 2 [slot_key_count $key_slot]
+        assert_equal 2 [dict get [lindex [lindex [R 0 CLUSTER SLOT-STATS ORDERBY key-count LIMIT 1 DESC] 0] 1] key-count]
+        R 0 SELECT 7
+        assert_equal 2 [R 0 CLUSTER COUNTKEYSINSLOT $key_slot]
+    }
+}
+
+start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-databases 16}} {
+
+    set key "FOO"
+    set key_slot [R 0 cluster keyslot $key]
+
+    test "CLUSTER SLOT-STATS key-count on replica after diskless load with swapdb" {
+        set primary [srv 0 client]
+        $primary config set repl-diskless-sync yes
+        $primary config set repl-diskless-sync-delay 0
+        R 1 config set repl-diskless-load swapdb
+
+        # Drop the replication link while the replica is paused, so database 9
+        # reaches the replica only through the full sync RDB, which is loaded
+        # into a temp database and swapped into the main one.
+        set replica_pid [srv -1 pid]
+        pause_process $replica_pid
+        $primary client kill type replica
+        $primary SELECT 9
+        $primary SET $key v9
+        $primary SET "{$key}2" v9
+        $primary SET "{$key}3" v9
+        $primary debug change-repl-id
+        set loglines [count_log_lines -1]
+        resume_process $replica_pid
+
+        wait_for_log_messages -1 {"*Swapping active DB with loaded DB*"} $loglines 1000 50
+        wait_for_condition 1000 50 {
+            [s -1 master_link_status] eq "up"
+        } else {
+            fail "Replica did not complete the full sync"
+        }
+
+        set slot_stats [convert_array_into_dict [R 1 CLUSTER SLOT-STATS SLOTSRANGE $key_slot $key_slot]]
+        assert_equal 3 [dict get [dict get $slot_stats $key_slot] key-count]
     }
 }
 
@@ -974,4 +1137,56 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-slot-stats-en
     }
     R 0 CONFIG RESETSTAT
     R 1 CONFIG RESETSTAT
+}
+
+start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-slot-stats-enabled yes}} {
+    set key "testslotbytes"
+    set key_slot [R 0 cluster keyslot $key]
+    set metrics_to_assert [list network-bytes-out]
+
+    test "CLUSTER SLOT-STATS network-bytes-out with copy avoidance and commandlog disabled" {
+        set copy_avoid [lindex [R 0 config get min-string-size-avoid-copy-reply] 1]
+        R 0 config set min-string-size-avoid-copy-reply 1
+        
+        # Disable commandlog tracking
+        R 0 config set commandlog-reply-larger-than -1
+        R 0 config resetstat
+        
+        set value [string repeat A 2048]
+        R 0 set $key $value
+        
+        # Reset stats after SET to only measure GET reply
+        R 0 config resetstat
+        
+        # Get should use copy avoidance path
+        R 0 get $key
+        
+        # Verify cluster slot stats tracked the bytes correctly
+        # Even though commandlog tracking is disabled, cluster slot stats should work
+        # via IO thread accounting in releaseBufReferences()
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set slot_stats [convert_array_into_dict $slot_stats]
+        
+        set network_bytes_out [dict get $slot_stats $key_slot network-bytes-out]
+        
+        # For 2048 bytes: $2048\r\n<data>\r\n = 2057 bytes
+        assert_equal $network_bytes_out 2057
+        
+        # Re-enable commandlog
+        R 0 config set commandlog-reply-larger-than 1024
+        R 0 config resetstat
+        
+        # Get should still track correctly
+        R 0 get $key
+        
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set slot_stats [convert_array_into_dict $slot_stats]
+        set network_bytes_out [dict get $slot_stats $key_slot network-bytes-out]
+        
+        assert_equal $network_bytes_out 2057
+        
+        # Cleanup
+        R 0 del $key
+        R 0 config set min-string-size-avoid-copy-reply $copy_avoid
+    }
 }

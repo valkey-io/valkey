@@ -2353,11 +2353,13 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
         raftLogAppend(raftLogCreate(e_term, new_index, e_type, e_data));
     }
 
-    /* Update commit index, limited to what we verified in this message */
-    uint64_t verified = entry_line_count == 0 ? prev_log_index : new_index - 1;
-    if (leader_commit > rs->commit_index && verified > rs->commit_index) {
-        rs->commit_index = leader_commit < verified ? leader_commit : verified;
-    }
+    /* Update commit index, limited to what we verified in this message
+     * new_index starts at prev_log_index + 1, plus however many we verified
+     * We ensure we don't move the commmit index backwards */
+    uint64_t verified = new_index - 1;
+    if (verified > leader_commit) verified = leader_commit;
+    if (verified > rs-> commit_index) rs->commit_index = verified;
+
     raftApplyCommitted();
     clusterRaftReleaseSlotChangePendingIfCaughtUp();
 

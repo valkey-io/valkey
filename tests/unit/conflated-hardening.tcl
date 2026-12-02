@@ -20,6 +20,10 @@ start_server {tags {"pubsub external:skip"}} {
         }
     }
 
+    proc conflated_accept {chan addr port} {
+        close $chan
+    }
+
     # Active defrag needs a jemalloc built with defrag support: a system
     # jemalloc, or a build without the feature, refuses to enable it. Ask the
     # server instead of guessing from the allocator name alone.
@@ -217,6 +221,28 @@ start_server {tags {"pubsub external:skip"}} {
         assert_equal 1 [r publish ptest:b new]
         conflated_wait_delivered $delivered0 1
         assert_equal {pmessage ptest:* ptest:b new} [$rd read]
+        $rd close
+    }
+
+    test "failed CONFIG SET keeps pending values" {
+        test_config_set r conflated-pubsub-interval-ms 60000
+        set rd [valkey_deferring_client]
+        $rd CSUBSCRIBE atomic
+        assert_equal {subscribe atomic 1} [$rd read]
+        assert_equal 1 [r publish atomic value]
+        assert_equal 1 [dict get [conflated_stats] pending]
+
+        set listener [socket -server conflated_accept 0]
+        set busy_port [lindex [fconfigure $listener -sockname] 2]
+        assert_error {*CONFIG SET failed*} {
+            r config set conflated-pubsub-interval-ms 0 port $busy_port
+        }
+        close $listener
+
+        assert_equal 60000 [lindex [r config get conflated-pubsub-interval-ms] 1]
+        assert_equal 1 [dict get [conflated_stats] pending]
+        r config set conflated-pubsub-interval-ms 0
+        assert_equal 0 [dict get [conflated_stats] pending]
         $rd close
     }
 

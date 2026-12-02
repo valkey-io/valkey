@@ -1095,9 +1095,9 @@ void configSetCommand(client *c) {
         goto err;
     }
 
+    pubsubConflatedApplyConfig();
     ValkeyModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};
     moduleFireServerEvent(VALKEYMODULE_EVENT_CONFIG, VALKEYMODULE_SUBEVENT_CONFIG_CHANGE, &cc);
-    pubsubConflatedApplyConfig();
     addReply(c, shared.ok);
     goto end;
 

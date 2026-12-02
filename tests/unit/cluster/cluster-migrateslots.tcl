@@ -3393,4 +3393,57 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         assert_equal PONG [R 1 ping]
         R 1 flushall
     }
+
+    test "Slot migration target disconnect during snapshot does not busy-spin event loop" {
+        # Pick a slot owned by node 1 (no replica) and populate keys so the
+        # snapshot child stays alive long enough to disconnect the target.
+        set tag ""
+        set slot 0
+        for {set i 0} {$i < 1000} {incr i} {
+            set s [R 1 CLUSTER KEYSLOT "{$i}"]
+            if {$s >= 8192 && $s < 16383} {
+                set tag "{$i}"
+                set slot $s
+                break
+            }
+        }
+        assert {$tag ne ""}
+        R 1 debug populate 50 $tag 100
+        R 1 config set rdb-key-save-delay 100000
+        R 1 config set hz 1
+
+        set loglines [count_log_lines -1]
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $node0_id]
+        set jobname [get_job_name 1 $slot]
+
+        # Wait until snapshotting begins (triggered from serverCron, so the
+        # next serverCron with hz=1 is ~1s away).
+        wait_for_condition 500 20 {
+            [dict get [get_migration_by_name 1 $jobname] state] eq "snapshotting"
+        } else {
+            fail "Migration did not enter snapshotting state"
+        }
+
+        set cycles_before [getInfoProperty [R 1 info stats] eventloop_cycles]
+
+        # Cancel/disconnect the target during snapshotting.
+        R 1 CLUSTER CANCELSLOTMIGRATIONS
+        wait_for_log_messages -1 {"*Slot migration target dropped, killing fork child.*"} $loglines 200 20
+        wait_for_log_messages -1 {"*Background SLOT MIGRATION transfer terminated by signal*"} $loglines 200 50
+
+        set cycles_after [getInfoProperty [R 1 info stats] eventloop_cycles]
+        set delta [expr {$cycles_after - $cycles_before}]
+
+        # Restore config before asserting so subsequent tests stay clean.
+        R 1 config set rdb-key-save-delay 0
+        R 1 config set hz 10
+        R 1 flushall
+
+        # Without the fix, slotMigrationPipeReadHandler busy-spins in epoll_wait
+        # until serverCron reaps the child (~1s), causing tens/hundreds of
+        # thousands of event loop cycles.
+        if {$delta >= 10000} {
+            fail "Event loop busy-spun after slot migration target disconnect ($delta cycles)"
+        }
+    }
 }

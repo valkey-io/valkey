@@ -2370,9 +2370,9 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
     }
 
     /* Defer AE_ACK until after persistence in beforeSleep. This ensures
-     * entries are on stable storage before the leader counts our ACK. If we
-     * have no entries sent, we have verified our prev_log_index and term.
-     * Otherwise, we can verify up to the new index applied */
+     * entries are on stable storage before the leader counts our ACK. We
+     * verified up to new_index - 1, which is equal to prev_log_index when
+     * we processed no entries */
     raftSetVerifiedIndex(msg_term, new_index - 1, false);
     rs->todo_send_ae_ack = 1;
     return 1;

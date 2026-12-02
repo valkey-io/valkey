@@ -569,6 +569,35 @@ start_multiple_servers 3 [list overrides $base_conf] {
 
 } ;# foreach use_atomic_slot_migration
 
+# Test rebalance validation and rounding with two primaries.
+set base_conf [list cluster-enabled yes cluster-node-timeout 1000]
+start_multiple_servers 2 [list overrides $base_conf] {
+    test {valkey-cli rebalance reports uncovered slots before invalid total weight} {
+        set status [catch {
+            valkeycli_exec_with_timeout 5000 --cluster rebalance \
+                127.0.0.1:[srv 0 port] --cluster-simulate
+        } output]
+        assert_equal 1 $status
+        assert_match {*Not all 16384 slots are covered*} $output
+        assert_match {*Please fix your cluster problems before rebalancing*} $output
+    }
+
+    test {valkey-cli rebalance corrects rounding when every balance is positive} {
+        R 0 cluster meet 127.0.0.1 [srv -1 port]
+        R 0 cluster addslots 0
+        R 1 cluster addslotsrange 1 16383
+        wait_for_cluster_state ok
+
+        set output [valkeycli_exec_with_timeout 5000 --cluster rebalance \
+            127.0.0.1:[srv 0 port] --cluster-simulate --verbose \
+            --cluster-weight [R 0 cluster myid]=0.7 [R 1 cluster myid]=11468.1]
+        assert_match {*Rebalancing across 2 nodes*} $output
+        foreach id {0 1} {
+            assert_match "*127.0.0.1:[srv [expr {-$id}] port] balance is 0 slots*" $output
+        }
+    }
+}
+
 # Test valkey-cli --cluster del-node
 set base_conf [list cluster-enabled yes cluster-node-timeout 1000]
 start_multiple_servers 3 [list overrides $base_conf] {
@@ -791,6 +820,21 @@ start_multiple_servers 3 [list overrides $base_conf] {
             127.0.0.1:[srv 0 port] --cluster-simulate \
             --cluster-weight $node_id=0]
         assert_match {*Rebalancing across 3 nodes*} $output
+    }
+
+    test {valkey-cli rebalance keeps a zero target during rounding correction} {
+        set zero_id [R 0 cluster myid]
+        set zero_slots 0
+        foreach range [R 0 cluster slots] {
+            if {[lindex $range 2 2] eq $zero_id} {
+                incr zero_slots [expr {[lindex $range 1] - [lindex $range 0] + 1}]
+            }
+        }
+        assert {$zero_slots > 0}
+        set output [valkeycli_exec_with_timeout 5000 --cluster rebalance \
+            127.0.0.1:[srv 0 port] --cluster-simulate --verbose \
+            --cluster-weight $zero_id=0 [R 1 cluster myid]=0.7 [R 2 cluster myid]=11468.1]
+        assert_match "*127.0.0.1:[srv 0 port] balance is $zero_slots slots*" $output
     }
 
     test {valkey-cli rebalance propagates migration failure} {

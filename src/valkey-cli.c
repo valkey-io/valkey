@@ -8013,11 +8013,6 @@ static int clusterManagerCommandRebalance(int argc, char **argv) {
         nodes_involved++;
         listAddNodeTail(involved, n);
     }
-    if (!isfinite(total_weight) || total_weight <= 0) {
-        clusterManagerLogErr("*** Total weight must be positive and finite\n");
-        result = 0;
-        goto cleanup;
-    }
     weightedNodes = zmalloc(nodes_involved * sizeof(clusterManagerNode *));
     if (weightedNodes == NULL) goto cleanup;
     /* Check cluster, only proceed if it looks sane. */
@@ -8025,6 +8020,11 @@ static int clusterManagerCommandRebalance(int argc, char **argv) {
     if (cluster_manager.errors && listLength(cluster_manager.errors) > 0) {
         clusterManagerLogErr("*** Please fix your cluster problems "
                              "before rebalancing\n");
+        result = 0;
+        goto cleanup;
+    }
+    if (!isfinite(total_weight) || total_weight <= 0) {
+        clusterManagerLogErr("*** Total weight must be positive and finite\n");
         result = 0;
         goto cleanup;
     }
@@ -8068,7 +8068,9 @@ static int clusterManagerCommandRebalance(int argc, char **argv) {
         listRewind(involved, &li);
         while ((ln = listNext(&li)) != NULL) {
             clusterManagerNode *n = ln->value;
-            if (n->balance <= 0 && total_balance > 0) {
+            /* Assign rounding remainders to positive-weight nodes, even when
+             * every node initially has a positive balance. */
+            if (n->weight > 0 && total_balance > 0) {
                 n->balance--;
                 total_balance--;
             }

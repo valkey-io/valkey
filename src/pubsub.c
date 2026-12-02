@@ -960,7 +960,7 @@ static int conflatedBackpressureCron(mstime_t now, size_t *budget) {
     if (client_budget == 0) client_budget = 1;
     size_t threshold = server.pubsub_conflated_backpressure_bytes;
 
-    while (server.pubsub_conflated_parked_heap_len > 0 && client_budget-- > 0) {
+    while (server.pubsub_conflated_parked_heap_len > 0 && client_budget > 0) {
         ClientPubSubData *pd = server.pubsub_conflated_parked_heap[0];
         if (pd->conflated_parked_when > now) break;
 
@@ -983,6 +983,7 @@ static int conflatedBackpressureCron(mstime_t now, size_t *budget) {
         } else {
             serverAssert(pd->conflated_parked_heap_idx == SIZE_MAX);
         }
+        client_budget--;
         if (*budget == 0) break;
     }
     conflatedParkedHeapRefreshWhen();

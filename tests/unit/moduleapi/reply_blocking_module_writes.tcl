@@ -94,6 +94,38 @@ start_server {tags {"modules durability external:skip"} overrides {appendonly ye
         $writer close
     }
 
+    test "Reply and MONITOR feed of a flagless module command that writes through VM_Call wait for durability" {
+        r del rbw:flagless
+        set mon [valkey_deferring_client]
+        $mon monitor
+        assert_equal OK [$mon read]
+        r debug reply-blocking-pause aof
+        set writer [valkey_deferring_client]
+        # SET with "!" through VM_Call: propagated to the AOF, whose fsync is paused.
+        $writer rbw.flaglesscallset rbw:flagless v1
+        wait_for_condition 50 100 {
+            [catch {r debug object rbw:flagless}] == 0
+        } else {
+            r debug reply-blocking-resume aof
+            fail "write was not applied"
+        }
+        # Give a leaked reply / monitor line time to arrive.
+        after 200
+        set wfd [$writer channel]
+        fconfigure $wfd -blocking 0
+        set wgot [read $wfd]
+        fconfigure $wfd -blocking 1
+        set mfd [$mon channel]
+        fconfigure $mfd -blocking 0
+        set mgot [read $mfd]
+        fconfigure $mfd -blocking 1
+        r debug reply-blocking-resume aof
+        $writer close
+        $mon close
+        assert_equal "" $wgot "writer received its reply before the SET was fsynced"
+        assert_equal -1 [string first "rbw:flagless" $mgot] "MONITOR saw the SET before it was fsynced"
+    }
+
     test "A module write that propagates nothing is not held" {
         # Nothing reaches the AOF, so the replication offset doesn't move and
         # there is nothing to wait for. The reply must not wait for an

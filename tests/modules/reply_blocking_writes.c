@@ -104,6 +104,11 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   if (ValkeyModule_CreateCommand(ctx, "rbw.timerset", rbw_timerset, "", 0, 0,
                                  0) == VALKEYMODULE_ERR)
     return VALKEYMODULE_ERR;
+  /* Same as RBW.CALLSET, but registered without flags, like a third-party
+   * module command that declares neither "write" nor "readonly". */
+  if (ValkeyModule_CreateCommand(ctx, "rbw.flaglesscallset", rbw_callset, "",
+                                 0, 0, 0) == VALKEYMODULE_ERR)
+    return VALKEYMODULE_ERR;
   if (ValkeyModule_CreateCommand(ctx, "rbw.keyget", rbw_keyget, "readonly", 0,
                                  0, 0) == VALKEYMODULE_ERR)
     return VALKEYMODULE_ERR;

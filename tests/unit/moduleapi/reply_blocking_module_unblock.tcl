@@ -101,6 +101,29 @@ start_server {tags {"modules durability external:skip"} overrides {appendonly ye
         assert_equal "" $b_seen
     }
 
+    test "Flagless module command reading a key that is not durable waits for durability" {
+        r del fslr
+        r debug reply-blocking-pause aof
+        set a [valkey_deferring_client]
+        $a fsl.push fslr 3
+        wait_for_condition 50 100 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] >= 1
+        } else {
+            r debug reply-blocking-resume aof
+            fail "the FSL.PUSH reply was not held"
+        }
+        set b [valkey_deferring_client]
+        # FSL.GETALL is registered with no "readonly" or "write" flag.
+        $b fsl.getall fslr
+        after 200
+        set b_seen [pending_bytes $b]
+        r debug reply-blocking-resume aof
+        assert_equal "" $b_seen
+        assert_equal 3 [$b read]
+        $a close
+        $b close
+    }
+
     test "VM_BlockClientOnKeys reply is released once the write is durable" {
         r del fslk2
         set b [valkey_deferring_client]

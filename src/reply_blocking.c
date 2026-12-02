@@ -263,7 +263,11 @@ static bool clientEligibleForResponseTracking(client *c) {
         return false;
     }
 
-    return ((c->cmd->flags & (CMD_WRITE | CMD_READONLY)) || isClientDoingTransaction(c) || is_keyspace_global_cmd || isFunctionStoreRWCommand(c));
+    /* A module command may read or write keys whatever flags it declares
+     * (many declare neither "write" nor "readonly"), and stock appendfsync
+     * always fsyncs before any of its replies, so track it too. */
+    return ((c->cmd->flags & (CMD_WRITE | CMD_READONLY)) || c->cmd->module_cmd != NULL || isClientDoingTransaction(c) ||
+            is_keyspace_global_cmd || isFunctionStoreRWCommand(c));
 }
 
 /* True for a MONITOR client while a command it is recording is still running.

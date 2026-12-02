@@ -573,6 +573,28 @@ void replyBlockingApplyDeferredReplyBoundary(client *c) {
     }
 }
 
+/* A VM_Call outside any client command (a module timer, a thread-safe context,
+ * a server event) feeds MONITOR from call() with no command hook to record the
+ * monitors' positions, so its lines went out before the write was durable.
+ * Inside a client command the command's own snapshot covers them. */
+void replyBlockingBeforeModuleCall(client *c) {
+    if (!isPrimaryReplyBlockingEnabled()) return;
+    snapshotMonitors(c); /* no-op when a client command already owns it */
+}
+
+void replyBlockingAfterModuleCall(client *c) {
+    if (monitor_snapshot_owner != c) return;
+    long long offset = server.primary_repl_offset;
+    if (server.also_propagate.numops > 0) {
+        /* Propagated when the module's unit ends, which stamps the placeholder. */
+        server.reply_blocking.has_placeholder_responses = true;
+        offset = LLONG_MAX;
+    } else if (getDurablyCommittedOffset() >= offset) {
+        offset = -1;
+    }
+    finalizeMonitors(c, offset);
+}
+
 /* A module writes the reply of a client it blocked (VM_BlockClientOnKeys reply
  * callback, VM_UnblockClient reply or thread-safe context replies) outside
  * processCommand, so no command hook records a boundary for it.

@@ -7121,7 +7121,9 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     /* Mirror processInputBuffer: set pending_command so that if the command
      * blocks on keys, unblockClientOnKey will reprocess it on unblock. */
     c->flag.pending_command = 1;
+    replyBlockingBeforeModuleCall(c);
     call(c, call_flags);
+    replyBlockingAfterModuleCall(c);
 
     /* Propagate database changes from the temporary client back to the context client
      * when running in script mode to make next commands execute in the correct db */

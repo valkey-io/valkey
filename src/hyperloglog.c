@@ -557,20 +557,20 @@ static void hllDenseRegHisto(uint8_t *registers, int *reghisto) {
      * with other values by modifying the defines, but for our target value
      * we take a faster path with unrolled loops. */
     if (HLL_REGISTERS == 16384 && HLL_BITS == 6) {
-        /* Most registers hold one of a few values, so incrementing a single
-         * histogram makes each increment wait on the previous store to the
-         * same counter. Spread the increments over four histograms and add
-         * them up at the end. The histograms are 68 counters apart rather
-         * than 64, so a value's counters sit at different offsets within
-         * their cache lines, which is faster on Neoverse cores. */
+        /* Most registers hold one of a few values, so with a single
+         * histogram, each increment waits for the previous store to the same
+         * counter. Spread the increments over four histograms and sum them at
+         * the end. The histograms are 68 counters apart so that a value's
+         * counters don't share a cache-line offset, which is faster on
+         * Neoverse cores. */
         int h[4][68] = {{0}};
         int *h0 = h[0], *h1 = h[1], *h2 = h[2], *h3 = h[3];
         uint8_t *r = registers;
         for (j = 0; j < 1024; j++) {
             /* Handle 16 registers (12 bytes) per iteration. Bytes 0-5 hold
-             * registers 0-7 and bytes 6-11 hold registers 8-15. Both 64 bit
-             * words stay within the 12 bytes: the second one starts at byte 4
-             * and is shifted down by 16 bits. */
+             * registers 0-7, and bytes 6-11 hold registers 8-15. Both 64-bit
+             * loads stay within the 12 bytes: the second starts at byte 4 and
+             * is shifted right by 16 bits. */
             uint64_t a, b;
             memcpy(&a, r, sizeof(a));
             memcpy(&b, r + 4, sizeof(b));
@@ -1015,8 +1015,8 @@ static void hllSparseRegHisto(uint8_t *sparse, int sparselen, int *invalid, int 
 /* Implements the register histogram calculation for uint8_t data type
  * which is only used internally as speedup for PFCOUNT with multiple keys. */
 static void hllRawRegHisto(uint8_t *registers, int *reghisto) {
-    /* Four histograms and a separate zero count, so that back to back
-     * increments of the same counter don't wait on each other. See
+    /* Use four histograms and a separate zero count so that back-to-back
+     * increments of the same counter don't wait for each other. See
      * hllDenseRegHisto(). */
     int h[4][68] = {{0}};
     int *h0 = h[0], *h1 = h[1], *h2 = h[2], *h3 = h[3];
@@ -1029,7 +1029,7 @@ static void hllRawRegHisto(uint8_t *registers, int *reghisto) {
         if (w == 0) {
             zeros += 8;
         } else {
-            /* One register per byte. The byte order doesn't matter, since
+            /* Each byte is one register. Byte order doesn't matter because
              * every byte is counted once. */
             h0[w & 0xff]++;
             h1[(w >> 8) & 0xff]++;

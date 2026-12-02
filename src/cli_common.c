@@ -44,7 +44,10 @@
 #ifdef USE_OPENSSL
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <valkey/tls.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #endif
 #ifdef USE_RDMA
 #include <valkey/rdma.h>
@@ -55,12 +58,29 @@
 char *serverGitSHA1(void);
 char *serverGitDirty(void);
 
+#ifdef USE_OPENSSL
+/* Returns 1 when host is an IPv4 or IPv6 literal rather than a DNS name.
+ *
+ * A certificate carries a literal address in an iPAddress SAN, which
+ * X509_VERIFY_PARAM_set1_host() does not consult, so the two kinds of identity
+ * have to be bound through different calls. */
+static int cliIsIPLiteral(const char *host) {
+    struct in_addr in4;
+    struct in6_addr in6;
+
+    return inet_pton(AF_INET, host, &in4) == 1 || inet_pton(AF_INET6, host, &in6) == 1;
+}
+#endif
+
 /* Wrapper around valkeyInitiateTLS to avoid libvalkey_tls dependencies if
  * not building with TLS support.
  */
 int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err) {
 #ifdef USE_OPENSSL
     static SSL_CTX *ssl_ctx = NULL;
+    /* The warning below concerns the invocation, not the connection, so it is
+     * emitted once however many contexts the caller opens. */
+    static int warned_insecure = 0;
 
     if (!ssl_ctx) {
         ssl_ctx = SSL_CTX_new(SSLv23_client_method());
@@ -70,6 +90,14 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
         }
         SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
         SSL_CTX_set_verify(ssl_ctx, config.skip_cert_verify ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, NULL);
+
+        if (config.skip_cert_verify && !warned_insecure) {
+            warned_insecure = 1;
+            fprintf(stderr,
+                    "Warning: certificate verification is disabled. Neither the certificate chain "
+                    "nor the server identity will be checked, so this connection is open to "
+                    "interception.\n");
+        }
 
         if (config.cacert || config.cacertdir) {
             if (!SSL_CTX_load_verify_locations(ssl_ctx, config.cacert, config.cacertdir)) {
@@ -114,6 +142,51 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
         *err = "Failed to configure SNI";
         SSL_free(ssl);
         return VALKEY_ERR;
+    }
+
+    /* Bind the identity we require the peer to prove.
+     *
+     * SSL_VERIFY_PEER above only establishes that the certificate chains to a
+     * trusted issuer. On its own that accepts any certificate from any such
+     * issuer, whatever name it asserts, so a peer able to redirect the
+     * connection can present a valid certificate for a name it controls and
+     * the handshake still succeeds. Setting SNI does not help: it only tells
+     * the server which name we want, and is never checked against the
+     * certificate that comes back.
+     *
+     * Require the SNI name when the operator supplied one, since that is the
+     * identity they asked for, and otherwise the host we connected to. The
+     * parameters are set on the SSL object rather than the cached SSL_CTX so
+     * that each connection carries its own expected host, which the cluster
+     * manager relies on when it connects to a different node per context.
+     *
+     * Unix sockets are exempt: they assert no network identity and cannot be
+     * redirected, so there is nothing to check. */
+    if (!config.skip_cert_verify && c->connection_type != VALKEY_CONN_UNIX) {
+        const char *expected_host = config.sni ? config.sni : c->tcp.host;
+
+        if (expected_host == NULL || expected_host[0] == '\0') {
+            *err = "No hostname available to verify the server certificate against; "
+                   "use --sni to supply one, or --insecure to skip verification";
+            SSL_free(ssl);
+            return VALKEY_ERR;
+        }
+
+        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        int configured;
+
+        X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (cliIsIPLiteral(expected_host)) {
+            configured = X509_VERIFY_PARAM_set1_ip_asc(param, expected_host);
+        } else {
+            configured = X509_VERIFY_PARAM_set1_host(param, expected_host, 0);
+        }
+
+        if (!configured) {
+            *err = "Failed to configure server identity verification";
+            SSL_free(ssl);
+            return VALKEY_ERR;
+        }
     }
 
     return valkeyInitiateTLS(c, ssl);

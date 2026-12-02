@@ -20,6 +20,26 @@ start_server {tags {"tls"}} {
             set e
         } {*I/O error*}
 
+        # The server certificate is chain-valid and asserts IP:127.0.0.1 and
+        # DNS:localhost. Chain validation alone would accept it for any name, so
+        # these two tests pin the peer-identity check: the only thing that varies
+        # between them is the identity requested, not the certificate or the CA.
+        test {TLS: valkey-cli rejects a CA-valid certificate asserting another name} {
+            set rc [catch {
+                exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
+                    --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
+                    --cacert $::tlsdir/ca.crt --sni wrong.example.invalid PING
+            } e]
+            assert_equal 1 $rc
+            assert_match {*certificate verify failed*} $e
+        }
+
+        test {TLS: valkey-cli accepts the certificate asserting the requested name} {
+            exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
+                --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
+                --cacert $::tlsdir/ca.crt PING
+        } {PONG}
+
         test {TLS: Verify tls-auth-clients behaves as expected} {
             set s [valkey [srv 0 host] [srv 0 port]]
             ::tls::import [$s channel] -cafile $::tlsdir/ca.crt

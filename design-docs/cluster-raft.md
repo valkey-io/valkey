@@ -564,6 +564,10 @@ learner, including when it is configured `yes`.
   leave it a learner. The leader does not demote itself, and does not
   demote the last voter.
 
+The leader promotes eligible learners before demoting voters. It defers
+demotion of a `no` voter while a connected, healthy `yes` or `auto`
+learner is catching up. Once caught up, an `auto` learner can be promoted
+when the voting set falls below the target.
 For both `auto` and `no`, the leader defers demotion until enough of the
 remaining voters are responsive to form a majority of the smaller set.
 

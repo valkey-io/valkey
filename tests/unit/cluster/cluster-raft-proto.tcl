@@ -2153,6 +2153,43 @@ test "Raft proto: lagged learner is not auto-promoted" {
     }
 }
 
+# Leave the replacement connected without ACKing the old voter's policy change.
+proc raft_join_lagging_replacement {policy} {
+    set voters [CI 0 cluster_size]
+    set old_id [R 1 CLUSTER MYID]
+    set fd [raft_join_fake_follower [string repeat a 40] [string repeat b 40] $policy 0]
+    set loglines [count_log_lines 0]
+    raft_set_voter 1 no
+    set ae [raft_recv_until $fd "* NODE_INFO $old_id *voter=no*"]
+    wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+    after 300
+    assert_equal $voters [CI 0 cluster_size]
+    return [list $fd $ae]
+}
+
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+    test "Raft proto: keep the old voter until its yes replacement catches up" {
+        set loglines [count_log_lines 0]
+        lassign [raft_join_lagging_replacement yes] fd ae
+        raft_reply_ae_ack $fd $ae 0
+        wait_for_condition 100 50 {
+            [CI 1 cluster_raft_role] eq "learner"
+        } else {fail "Old voter was not demoted"}
+        verify_log_message 0 "*Leader appended ADD_VOTER*Leader appended DEL_VOTER*" $loglines
+        assert_equal 2 [CI 0 cluster_size]
+        close $fd
+    }
+}
+
+start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+    test "Raft proto: keep the old voter until its lagging auto replacement disconnects" {
+        lassign [raft_join_lagging_replacement auto] fd
+        close $fd
+        wait_for_raft_cluster_size 4
+        assert {![cluster_has_flag [cluster_get_node_by_id 0 [string repeat a 40]] fail]}
+    }
+}
+
 start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}} {
     test "Raft proto: at most one distinct membership transition in flight" {
         # Pause followers so the leader can append but not commit (quorum 2/3).

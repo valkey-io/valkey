@@ -498,7 +498,7 @@ static bool raftEntryAffectsQuorum(int type, sds data);
 static raftQuorumChangeStatus clusterRaftQuorumChangeStatus(int type, sds data, uint64_t *same_index);
 static uint64_t raftQuorumChangeRetryIndex(void);
 static void clusterRaftScheduleRetryAfter(void);
-static clusterNode *clusterRaftSelectLearnerToPromote(void);
+static clusterNode *clusterRaftSelectLearnerToPromote(bool *learner_catching_up);
 static clusterNode *clusterRaftSelectVoterToDemote(mstime_t now);
 static void clusterRaftReconcileVoters(mstime_t now);
 
@@ -3534,20 +3534,25 @@ static void clusterRaftReapJoiningStubs(void) {
 
 /* A caught-up learner the leader may promote. cluster-voter no is never
  * eligible. yes is eligible above the target. auto is eligible only while
- * the voting set is below RAFT_TARGET_VOTERS. */
-static clusterNode *clusterRaftSelectLearnerToPromote(void) {
+ * the voting set is below RAFT_TARGET_VOTERS. Report lagging learners even
+ * at the target so a no voter can wait for its replacement. */
+static clusterNode *clusterRaftSelectLearnerToPromote(bool *learner_catching_up) {
     uint64_t last = raftLogLastIndex();
+    *learner_catching_up = false;
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         clusterNode *n = dictGetVal(de);
         if (!nodeIsLearner(n)) continue;
         if (n->voter_policy == CLUSTER_VOTER_NO) continue;
-        if (n->voter_policy == CLUSTER_VOTER_AUTO && server.cluster->size >= RAFT_TARGET_VOTERS) continue;
         if (n->flags & CLUSTER_NODE_MEET) continue;
         if (nodeFailed(n)) continue;
-        if (!n->link) continue;
-        if (RAFT_NODE(n)->match_index < last) continue;
+        if (!n->link || connGetState(n->link->conn) != CONN_STATE_CONNECTED) continue;
+        if (RAFT_NODE(n)->match_index < last) {
+            *learner_catching_up = true;
+            continue;
+        }
+        if (n->voter_policy == CLUSTER_VOTER_AUTO && server.cluster->size >= RAFT_TARGET_VOTERS) continue;
         dictReleaseIterator(di);
         return n;
     }
@@ -3605,23 +3610,22 @@ static void clusterRaftAppendMembershipChange(int type, clusterNode *node) {
     if (clusterRaftHasPeerMembers()) rs->todo_broadcast_ae = 1;
 }
 
-/* Leader-only. Turn each node's cluster-voter wish into one membership
- * change. Demote first (no, then excess auto above the target), then promote.
- * Stops while any quorum change is in flight. */
+/* Promote replacements before demoting voters, one quorum change at a time. */
 static void clusterRaftReconcileVoters(mstime_t now) {
     clusterRaftState *rs = RAFT_STATE();
     if (rs->role != RAFT_ROLE_LEADER) return;
     if (raftInFlightQuorumChangeIndex()) return;
 
-    clusterNode *demote = clusterRaftSelectVoterToDemote(now);
-    if (demote) {
-        clusterRaftAppendMembershipChange(RAFT_ENTRY_DEL_VOTER, demote);
+    bool learner_catching_up;
+    clusterNode *promote = clusterRaftSelectLearnerToPromote(&learner_catching_up);
+    if (promote) {
+        clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, promote);
         return;
     }
 
-    clusterNode *promote = clusterRaftSelectLearnerToPromote();
-    if (!promote) return;
-    clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, promote);
+    clusterNode *demote = clusterRaftSelectVoterToDemote(now);
+    if (!demote || (demote->voter_policy == CLUSTER_VOTER_NO && learner_catching_up)) return;
+    clusterRaftAppendMembershipChange(RAFT_ENTRY_DEL_VOTER, demote);
 }
 
 static void clusterRaftCron(void) {

@@ -1158,7 +1158,12 @@ static void holdReadsUntilInitialRewriteDone(void) {
  * still in aof_buf or in an in-flight offloaded write. */
 void replyBlockingOnPromotion(void) {
     demoted_with_undurable_writes = false; /* a primary holds such reads again */
-    if (!isReplyBlockingEnabled()) return;
+    if (!isReplyBlockingEnabled()) {
+        /* Tracking kept across a disable on the demoted node (see
+         * replyBlockingReset()) has no use on a primary with the feature off. */
+        replyBlockingClearDatasetState();
+        return;
+    }
     syncAofBeforeRelease();
     holdReadsUntilInitialRewriteDone();
 }
@@ -1350,6 +1355,8 @@ void replyBlockingReset(void) {
         }
         if (iAmPrimary()) {
             if (server.bio_aof_offload_enabled || holds_anything) replyBlockingResetPrimaryState(false);
+            /* Everything held was released, placeholders included. */
+            server.reply_blocking.has_placeholder_responses = false;
             /* The replica send limit is the buffer tail again; queue replicas
              * that were parked at the durable offset (a no-op if none are). */
             wakeReplicasForDurableProgress();

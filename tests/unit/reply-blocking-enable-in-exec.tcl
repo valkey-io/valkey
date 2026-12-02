@@ -1,19 +1,17 @@
-# a transaction that turns bio-aof-offload-enabled on mid-EXEC.
+# A transaction that turns bio-aof-offload-enabled on mid-EXEC.
 #
 # Stock Valkey with appendonly yes + appendfsync always writes and fsyncs the
 # AOF synchronously in beforeSleep() before any reply is written, so a client
 # never sees +OK for a write that is not on disk.
 #
-# Here the EXEC starts with bio_aof_offload_enabled = 0 (src/server.c:5134), so
-# beginCommandReplyBlocking() records no position and finalize never runs. The
-# CONFIG SET inside the EXEC turns the feature on (src/config.c:2902,
-# src/reply_blocking.c:1164). In the next beforeSleep the AOF flush is offloaded
-# to the bio thread (src/aof.c:1435) and the EXEC reply is sent at once, before
-# the SET is written or fsynced.
+# Here the EXEC starts with the feature off, so beginCommandReplyBlocking()
+# records no position for it. The CONFIG SET inside the EXEC turns the feature
+# on (replyBlockingReset()). The EXEC reply must still not be sent before the
+# SET is written and fsynced, although later flushes are offloaded to BIO.
 #
-# DEBUG aof-flush-sleep makes the offloaded write take 3 s
-# (src/bio.c:278, 294), the same lever the PR's own tests use to keep a write
-# in flight, so the window is wide enough to observe deterministically.
+# DEBUG aof-flush-sleep makes the next AOF write take 3 s (both the stock and
+# the offloaded path), the same lever the PR's own tests use to keep a write in
+# flight, so the window is wide enough to observe deterministically.
 
 proc dwl4_in_aof {needle} {
     set dir [file join [lindex [r config get dir] 1] [lindex [r config get appenddirname] 1]]

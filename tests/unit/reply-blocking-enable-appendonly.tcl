@@ -1,14 +1,10 @@
-# a primary runs with bio-aof-offload-enabled yes, appendfsync always
-# and appendonly no, so reply blocking is off and a write is not tracked.
-# CONFIG SET appendonly yes enables it: startAppendOnly() puts the AOF in
-# AOF_WAIT_REWRITE (src/aof.c) and replyBlockingReset() sets
-# previous_acked_offset = -1 (src/reply_blocking.c:1167). Until the initial
-# rewrite completes nothing is durable: writes are held, because
-# getAofDurableOffset() returns previous_acked_offset in AOF_WAIT_REWRITE
-# (src/reply_blocking.c:72-74). But a read of a key written before the enable
-# has no uncommitted entry and db->dirty_repl_offset is -1, so the GET reply is
-# released right away. A kill -9 before the rewrite completes loses the value
-# the client read.
+# A primary with bio-aof-offload-enabled yes and appendfsync always but
+# appendonly no has reply blocking off, so its writes are not tracked. CONFIG
+# SET appendonly yes turns it on and starts the initial rewrite
+# (AOF_WAIT_REWRITE): until the rewrite completes nothing is durable. Writes
+# are held (getAofDurableOffset() stays at the watermark), and a read of a key
+# written before the enable must be held too: a kill -9 before the rewrite
+# completes loses the value the client read.
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly no appendfsync always bio-aof-offload-enabled yes save ""}} {
     set node [srv 0 client]

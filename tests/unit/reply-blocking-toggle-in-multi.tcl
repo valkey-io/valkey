@@ -1,9 +1,8 @@
 # A FLUSHALL inside MULTI/EXEC is only stamped at the end of the EXEC
-# (all_dbs_dirty_in_current_cmd, src/uncommitted_keys.c:169-186, 347-353).
-# A CONFIG SET appendfsync everysec queued after it in the same transaction
-# disables reply blocking, and replyBlockingReset() -> replyBlockingClearDatasetState()
-# -> clearAllUncommittedKeys() resets all_dbs_dirty_in_current_cmd to false
-# (src/reply_blocking.c:1177-1185, 1064-1068, src/uncommitted_keys.c:281).
+# (all_dbs_dirty_in_current_cmd in uncommitted_keys.c). A CONFIG SET
+# appendfsync everysec queued after it in the same transaction disables reply
+# blocking, and replyBlockingReset() -> replyBlockingClearDatasetState() ->
+# clearAllUncommittedKeys() resets that mark.
 # The following CONFIG SET appendfsync always re-enables the feature. The
 # FLUSHALL (still unpropagated, so not covered by syncAofBeforeRelease()) must
 # still hold a read of a flushed key from another client until the FLUSHALL is

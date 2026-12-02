@@ -9423,7 +9423,10 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     long long prev_error_replies;
     if (!from_module) prev_error_replies = server.stat_total_error_replies;
 
-    replyBlockingSnapshotBeforeModuleReply(c);
+    /* From a module thread (VM_UnblockClient on a keys-blocked client) the
+     * reply goes to bc->reply_client and is held when moduleHandleBlockedClients()
+     * glues it; reply-blocking state is main-thread only. */
+    if (!from_module) replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->timeout_callback) {
         /* In theory, the user should always pass the timeout handler as an
          * argument, but better to be safe than sorry. */
@@ -9431,7 +9434,7 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     }
 
     moduleFreeContext(&ctx);
-    replyBlockingHoldModuleReply(c);
+    if (!from_module) replyBlockingHoldModuleReply(c);
 
     if (!from_module) {
         updateStatsOnUnblock(c, bc->background_duration, 0,

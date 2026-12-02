@@ -2738,3 +2738,41 @@ TEST_F(FullReplyBlockingTest, AbandonedSlotImportStampIsSettledBeforeSleep) {
     server.clients = old_clients;
     server.main_thread_id = old_main_thread;
 }
+
+/* A demoted node keeps its undurable tracking across a disable (it still
+ * refuses reads), and drops it once promoted with the feature off. */
+TEST_F(FullReplyBlockingTest, PromotionWithFeatureOffDropsKeptTracking) {
+    long long old_pending = __atomic_load_n(&server.fsynced_reploff_pending, __ATOMIC_RELAXED);
+    list *old_clients = server.clients;
+    pthread_t old_main_thread = server.main_thread_id;
+    server.clients = listCreate();
+    server.replicas = listCreate();
+    server.main_thread_id = pthread_self();
+    robj *key = createStringObject("dem:off", 7);
+
+    server.primary_repl_offset = 100;
+    __atomic_store_n(&server.fsynced_reploff_pending, (long long)50, __ATOMIC_RELAXED);
+    server.fsynced_reploff = 50;
+    server.reply_blocking.previous_acked_offset = 50;
+    markKeyDirty(key, server.db[0]);
+
+    replyBlockingClearPrimaryState(true);
+    server.primary_host = sdsnew("127.0.0.1");
+    server.aof_fsync = AOF_FSYNC_EVERYSEC; /* CONFIG SET appendfsync everysec */
+    replyBlockingReset();
+    EXPECT_TRUE(replyBlockingDeniesStaleReads());
+    EXPECT_EQ(hashtableSize(server.db[0]->uncommitted_keys), 1u);
+
+    sdsfree(server.primary_host); /* REPLICAOF NO ONE */
+    server.primary_host = nullptr;
+    replyBlockingOnPromotion();
+    EXPECT_FALSE(replyBlockingDeniesStaleReads());
+    EXPECT_EQ(hashtableSize(server.db[0]->uncommitted_keys), 0u);
+
+    decrRefCount(key);
+    listRelease(server.clients);
+    listRelease(server.replicas);
+    server.clients = old_clients;
+    server.main_thread_id = old_main_thread;
+    __atomic_store_n(&server.fsynced_reploff_pending, old_pending, __ATOMIC_RELAXED);
+}

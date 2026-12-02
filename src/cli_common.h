@@ -14,10 +14,12 @@ typedef struct cliSSLconfig {
     char *cacertdir;
     /* Skip server certificate verification. */
     int skip_cert_verify;
-    /* Skip checking that the server certificate asserts the expected hostname,
-     * while still validating the certificate chain. Needed where the address
-     * dialed is not the name the certificate carries, as in cluster mode. */
-    int skip_hostname_verify;
+    /* Verify that the server certificate asserts the host being connected to
+     * (the --sni name when given, else the connection host). Off by default:
+     * the chain is always checked when skip_cert_verify is 0, but the peer
+     * identity is only bound when the operator opts in, since cluster node
+     * addresses and IP-dialed endpoints often do not match the certificate. */
+    int verify_hostname;
     /* Client certificate to authenticate with, or NULL */
     char *cert;
     /* Private key file to authenticate with, or NULL */

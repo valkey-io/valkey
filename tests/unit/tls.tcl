@@ -34,53 +34,74 @@ start_server {tags {"tls"}} {
             return [list $rc $out]
         }
 
-        test {TLS: valkey-cli accepts a certificate asserting the connected IP} {
-            lassign [cli_tls PING] rc out
-            assert_equal 0 $rc
-            set out
-        } {PONG}
-
-        test {TLS: valkey-cli accepts a certificate asserting the requested name} {
-            lassign [cli_tls --sni localhost PING] rc out
-            assert_equal 0 $rc
-            set out
-        } {PONG}
-
-        test {TLS: valkey-cli accepts a host name with a trailing dot} {
-            # "localhost." is the absolute form of the DNS:localhost SAN.
-            lassign [cli_tls -h localhost. PING] rc out
-            assert_equal 0 $rc
-            set out
-        } {PONG}
-
-        test {TLS: valkey-cli rejects a CA-valid certificate asserting another name} {
+        # Hostname verification is opt-in (--verify-hostname). The server
+        # certificate is chain-valid and asserts IP:127.0.0.1, IP:::1 and
+        # DNS:localhost; the tests below vary only the identity requested, never
+        # the certificate or the CA, and cover the DNS and IP paths in both
+        # directions plus the legacy IP forms.
+        test {TLS: default connection does not verify the host name} {
+            # Without --verify-hostname a mismatched name is accepted, preserving
+            # the pre-existing default behaviour.
             lassign [cli_tls --sni wrong.example.invalid PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
+        test {TLS: --verify-hostname accepts a certificate asserting the connected IP} {
+            lassign [cli_tls --verify-hostname PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
+        test {TLS: --verify-hostname accepts a certificate asserting the requested name} {
+            lassign [cli_tls --verify-hostname --sni localhost PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
+        test {TLS: --verify-hostname accepts a host name with a trailing dot} {
+            # "localhost." is the absolute form of the DNS:localhost SAN.
+            lassign [cli_tls --verify-hostname -h localhost. PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
+        test {TLS: --verify-hostname accepts a legacy short-form IPv4 address} {
+            # inet_pton rejects "127.1" but it is the valid compact form of
+            # 127.0.0.1, which the IP SAN carries.
+            lassign [cli_tls --verify-hostname -h 127.1 PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
+        test {TLS: --verify-hostname accepts an IPv4-mapped IPv6 address} {
+            lassign [cli_tls --verify-hostname -h ::ffff:127.0.0.1 PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
+        test {TLS: --verify-hostname rejects a certificate asserting another name} {
+            lassign [cli_tls --verify-hostname --sni wrong.example.invalid PING] rc out
             assert_equal 1 $rc
             assert_match {*does not match the expected host*} $out
         }
 
-        test {TLS: valkey-cli rejects a CA-valid certificate asserting another address} {
-            lassign [cli_tls --sni 127.0.0.2 PING] rc out
+        test {TLS: --verify-hostname rejects a certificate asserting another address} {
+            lassign [cli_tls --verify-hostname --sni 127.0.0.2 PING] rc out
             assert_equal 1 $rc
             assert_match {*does not match the expected host*} $out
         }
 
-        test {TLS: valkey-cli refuses an expected hostname starting with a dot} {
-            lassign [cli_tls --sni .example.invalid PING] rc out
+        test {TLS: --verify-hostname refuses an expected hostname starting with a dot} {
+            lassign [cli_tls --verify-hostname --sni .example.invalid PING] rc out
             assert_equal 1 $rc
             assert_match {*must not start with a dot*} $out
         }
 
-        test {TLS: --skip-hostname-verify accepts a name the certificate omits} {
-            lassign [cli_tls --sni wrong.example.invalid --skip-hostname-verify PING] rc out
-            assert_equal 0 $rc
-            set out
-        } {PONG}
-
-        test {TLS: --skip-hostname-verify still validates the certificate chain} {
+        test {TLS: the certificate chain is validated by default} {
             # Point --cacertdir at an empty directory so the test CA is not
-            # trusted and the chain must fail, even though the identity check is
-            # off. An empty dir (rather than omitting --cacert) keeps the result
+            # trusted and the chain must fail, independent of --verify-hostname.
+            # An empty dir (rather than omitting --cacert) keeps the result
             # independent of SSL_CERT_FILE and the system trust store.
             set emptyca [file join [pwd] tests/tmp emptyca-[pid]]
             file mkdir $emptyca
@@ -88,7 +109,7 @@ start_server {tags {"tls"}} {
                 set rc [catch {
                     exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
                         --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
-                        --cacertdir $emptyca --skip-hostname-verify PING
+                        --cacertdir $emptyca PING
                 } out]
                 assert_equal 1 $rc
                 assert_match {*certificate verify failed*} $out

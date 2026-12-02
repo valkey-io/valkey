@@ -59,16 +59,31 @@ char *serverGitSHA1(void);
 char *serverGitDirty(void);
 
 #ifdef USE_OPENSSL
-/* Returns 1 when host is an IPv4 or IPv6 literal rather than a DNS name.
+/* Canonicalize an IP literal into the textual form that matches an iPAddress
+ * SAN, writing it to out and returning 1; return 0 when host is not an IP.
  *
- * A certificate carries a literal address in an iPAddress SAN, which
- * X509_VERIFY_PARAM_set1_host() does not consult, so the two kinds of identity
- * have to be bound through different calls. */
-static int cliIsIPLiteral(const char *host) {
+ * A certificate stores an iPAddress SAN as raw bytes, which
+ * X509_VERIFY_PARAM_set1_host() does not consult, so IP literals have to be
+ * bound through X509_VERIFY_PARAM_set1_ip_asc() instead. Two forms need
+ * normalizing first: the legacy compact IPv4 forms such as 127.1 or a bare
+ * integer, which inet_pton rejects but inet_aton and getaddrinfo accept; and
+ * an IPv4-mapped IPv6 address such as ::ffff:127.0.0.1, which must be reduced
+ * to its 4-byte IPv4 form to match an IPv4 SAN. */
+static int cliCanonicalIP(const char *host, char *out, size_t outlen) {
     struct in_addr in4;
     struct in6_addr in6;
 
-    return inet_pton(AF_INET, host, &in4) == 1 || inet_pton(AF_INET6, host, &in6) == 1;
+    if (inet_pton(AF_INET6, host, &in6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&in6)) {
+            memcpy(&in4, &in6.s6_addr[12], sizeof(in4));
+            return inet_ntop(AF_INET, &in4, out, outlen) != NULL;
+        }
+        return inet_ntop(AF_INET6, &in6, out, outlen) != NULL;
+    }
+    if (inet_aton(host, &in4) != 0) {
+        return inet_ntop(AF_INET, &in4, out, outlen) != NULL;
+    }
+    return 0;
 }
 #endif
 
@@ -133,36 +148,33 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
         return VALKEY_ERR;
     }
 
-    /* Bind the identity we require the peer to prove.
+    /* Optionally bind the identity we require the peer to prove.
      *
      * SSL_VERIFY_PEER above only establishes that the certificate chains to a
      * trusted issuer. On its own that accepts any certificate from any such
-     * issuer, whatever name it asserts, so a peer able to redirect the
-     * connection can present a valid certificate for a name it controls and
-     * the handshake still succeeds. Setting SNI does not help: it only tells
-     * the server which name we want, and is never checked against the
-     * certificate that comes back.
+     * issuer, whatever name it asserts. Binding an expected host additionally
+     * requires the certificate to carry that name, so a peer that redirected
+     * the connection cannot present a valid certificate for a name it controls.
      *
-     * Require the SNI name when the operator supplied one, since that is the
-     * identity they asked for, and otherwise the host we connected to. The
-     * parameters are set on the SSL object rather than the cached SSL_CTX so
-     * that each connection carries its own expected host, which the cluster
-     * manager relies on when it connects to a different node per context.
+     * This is opt-in (verify_hostname). Many working setups dial an address the
+     * certificate does not assert: cluster node addresses learned from CLUSTER
+     * NODES and MOVED/ASK replies are usually bare IPs, and operators routinely
+     * connect to an IP whose certificate carries only DNS names. Verifying by
+     * default would break those, so the chain is always checked but the host is
+     * bound only when the operator asks for it.
      *
-     * Unix sockets are exempt: they assert no network identity and cannot be
-     * redirected, so there is nothing to check.
-     *
-     * skip_hostname_verify exempts the caller that dials an address the
-     * certificate does not carry, which cluster mode does: the node addresses
-     * learned from CLUSTER NODES and from MOVED/ASK replies are usually bare
-     * IPs. Chain validation still applies in that case. */
-    if (!config.skip_cert_verify && !config.skip_hostname_verify && c->connection_type != VALKEY_CONN_UNIX) {
+     * The expected host is the --sni name when the operator supplied one, since
+     * that is the identity they asked for, and otherwise the host we connected
+     * to. The parameters are set on the SSL object rather than the cached
+     * SSL_CTX so that each connection carries its own expected host, which the
+     * cluster manager relies on when it connects to a different node per
+     * context. Unix sockets assert no network identity, so they are exempt. */
+    if (!config.skip_cert_verify && config.verify_hostname && c->connection_type != VALKEY_CONN_UNIX) {
         const char *expected_host = config.sni ? config.sni : c->tcp.host;
 
         if (expected_host == NULL || expected_host[0] == '\0') {
             *err = "No hostname available to verify the server certificate against; "
-                   "use --sni to supply one, --skip-hostname-verify to check only the "
-                   "certificate chain, or --insecure to skip verification entirely";
+                   "use --sni to supply the name to require, or drop --verify-hostname";
             SSL_free(ssl);
             return VALKEY_ERR;
         }
@@ -196,10 +208,11 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
 
         X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
         int configured;
+        char ip_canon[INET6_ADDRSTRLEN];
 
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (cliIsIPLiteral(identity)) {
-            configured = X509_VERIFY_PARAM_set1_ip_asc(param, identity);
+        if (cliCanonicalIP(identity, ip_canon, sizeof(ip_canon))) {
+            configured = X509_VERIFY_PARAM_set1_ip_asc(param, ip_canon);
         } else {
             /* "localhost." is the absolute form of "localhost" and is valid
              * input, but a DNS SAN never carries the trailing dot, so drop a
@@ -241,7 +254,7 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
     long verify = SSL_get_verify_result(ssl);
     if (verify == X509_V_ERR_HOSTNAME_MISMATCH || verify == X509_V_ERR_IP_ADDRESS_MISMATCH) {
         *err = "Server certificate does not match the expected host; use --sni to name the "
-               "host it was issued for, or --skip-hostname-verify to check only the chain";
+               "host it was issued for, or drop --verify-hostname to check only the chain";
     }
     return VALKEY_ERR;
 

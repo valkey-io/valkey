@@ -2848,8 +2848,8 @@ static int parseOptions(int argc, char **argv) {
             config.sslconfig.ciphers = argv[++i];
         } else if (!strcmp(argv[i], "--insecure")) {
             config.sslconfig.skip_cert_verify = 1;
-        } else if (!strcmp(argv[i], "--skip-hostname-verify")) {
-            config.sslconfig.skip_hostname_verify = 1;
+        } else if (!strcmp(argv[i], "--verify-hostname")) {
+            config.sslconfig.verify_hostname = 1;
 #ifdef TLS1_3_VERSION
         } else if (!strcmp(argv[i], "--tls-ciphersuites") && !lastarg) {
             config.sslconfig.ciphersuites = argv[++i];
@@ -2990,18 +2990,17 @@ static void usage(int err) {
     const char *tls_usage =
 #ifdef USE_OPENSSL
         "  --tls              Establish a secure TLS connection.\n"
-        "  --sni <host>       Server name indication for TLS. Also the name the server\n"
-        "                     certificate is required to assert.\n"
+        "  --sni <host>       Server name indication for TLS. With --verify-hostname, also\n"
+        "                     the name the certificate must assert.\n"
         "  --cacert <file>    CA Certificate file to verify with.\n"
         "  --cacertdir <dir>  Directory where trusted CA certificates are stored.\n"
         "                     If neither cacert nor cacertdir are specified, the default\n"
         "                     system-wide trusted root certs configuration will apply.\n"
         "  --insecure         Allow insecure TLS connection by skipping cert validation.\n"
-        "  --skip-hostname-verify\n"
-        "                     Skip checking that the server certificate asserts the host\n"
-        "                     being connected to, but still validate the certificate\n"
-        "                     chain. Needed in cluster mode when nodes are reached by an\n"
-        "                     address their certificates do not carry.\n"
+        "  --verify-hostname  Require the server certificate to assert the host being\n"
+        "                     connected to (or the --sni name, if given). Off by default,\n"
+        "                     since cluster nodes and IP-dialed endpoints are often\n"
+        "                     reached by an address their certificates do not carry.\n"
         "  --cert <file>      Client certificate to authenticate with.\n"
         "  --key <file>       Private key file to authenticate with.\n"
         "  --tls-ciphers <list> Sets the list of preferred ciphers (TLSv1.2 and below)\n"

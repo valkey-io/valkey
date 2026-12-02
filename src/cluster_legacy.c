@@ -7037,7 +7037,8 @@ static void clusterApplyHostnameResolveResult(clusterResolveRequest *r) {
         /* Not fatal, keep using the last known address and retry later. */
         if (!node->hostname_resolve_failed) {
             serverLog(LL_NOTICE, "Unable to resolve hostname %s of node %.40s (%s): %s. Keeping last known address '%s'.",
-                      r->hostname, node->name, humanNodename(node), r->err, node->ip);
+                      r->hostname, node->name, humanNodename(node), r->err,
+                      (node->flags & CLUSTER_NODE_NOADDR) ? node->noaddr_ip : node->ip);
         }
         node->hostname_resolve_failed = 1;
         return;

@@ -2312,16 +2312,10 @@ test "Raft proto: another node at a member's address doesn't count as the member
     # old member's.
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set f_id [string repeat "f" 40]
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
+        # Hold F's first ACK so the slot assignment commits before promotion.
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto 0]
         R 0 cluster addslots 0
-        raft_ack_until_idle $fd
-
-        # Make F a voter, so nothing commits without its ACK.
-        set rd [valkey_deferring_client]
-        $rd cluster addvoter $f_id
-        assert_equal OK [$rd read]
-        $rd close
-        set last [raft_ack_until_idle $fd]
+        set last [raft_wait_for_fake_voters $fd 2]
         set commit [CI 0 cluster_raft_commit_index]
         set term [CI 0 cluster_raft_current_term]
         set f_addr [dict get [cluster_get_node_by_id 0 $f_id] addr]

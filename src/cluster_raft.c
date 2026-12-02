@@ -496,7 +496,7 @@ static void raftSetVerifiedIndex(uint64_t msg_term, uint64_t verified_index, boo
 static int clusterRaftLeaderHasFreshQuorum(mstime_t now);
 static bool raftEntryAffectsQuorum(int type, sds data);
 static raftQuorumChangeStatus clusterRaftQuorumChangeStatus(int type, sds data, uint64_t *same_index);
-static uint64_t raftInFlightQuorumChangeIndex(void);
+static uint64_t raftQuorumChangeRetryIndex(void);
 static void clusterRaftScheduleRetryAfter(void);
 static clusterNode *clusterRaftSelectLearnerToPromote(void);
 static clusterNode *clusterRaftSelectVoterToDemote(mstime_t now);
@@ -1061,7 +1061,7 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
         /* Pre-validate on the leader to reject obviously stale/invalid proposals. */
         pre_result = clusterRaftPreValidate(type, data);
         if (pre_result == RAFT_RESULT_RETRY_AFTER) {
-            retry_after = raftInFlightQuorumChangeIndex();
+            retry_after = raftQuorumChangeRetryIndex();
         } else if (pre_result != RAFT_RESULT_OK && pre_result != RAFT_RESULT_UNCHANGED) {
             if (callback) callback(ctx, raftProposalResultMsg(pre_result));
             sdsfree(data);
@@ -1424,7 +1424,7 @@ static int clusterRaftProcessPropose(clusterLink *link, int argc, sds *argv) {
          * Other REJECT reasons carry the leader's last_applied. */
         if (link) {
             uint64_t reject_index = pre_result == RAFT_RESULT_RETRY_AFTER
-                                        ? raftInFlightQuorumChangeIndex()
+                                        ? raftQuorumChangeRetryIndex()
                                         : rs->last_applied;
             sds msg = wireNewMsg("REJECT");
             msg = sdscatfmt(msg, " %s %U ", raftProposalResultWireReason(pre_result),
@@ -1518,7 +1518,7 @@ static void clusterRaftResolvePendingRead(raftPendingRead *r) {
         clusterRaftReplyProposer(r->proposer, wireFinishMsg(msg));
     } else {
         uint64_t reject_index = result == RAFT_RESULT_RETRY_AFTER
-                                    ? raftInFlightQuorumChangeIndex()
+                                    ? raftQuorumChangeRetryIndex()
                                     : rs->last_applied;
         sds msg = wireNewMsg("REJECT");
         msg = sdscatfmt(msg, " %s %U %s %S", raftProposalResultWireReason(result),
@@ -1955,8 +1955,7 @@ static raftQuorumChangeStatus clusterRaftQuorumChangeStatus(int type, sds data, 
     return RAFT_QC_SAME;
 }
 
-/* Latest unapplied quorum-changing log index, or last_applied if none.
- * Return at least 1 because pending proposals reserve retry_after == 0. */
+/* Latest unapplied quorum-changing log index, or 0 if none. */
 static uint64_t raftInFlightQuorumChangeIndex(void) {
     clusterRaftState *rs = RAFT_STATE();
     uint64_t last = 0;
@@ -1964,7 +1963,14 @@ static uint64_t raftInFlightQuorumChangeIndex(void) {
         raftLogEntry *e = raftLogGet(idx);
         if (e && raftEntryAffectsQuorum(e->type, e->data)) last = e->index;
     }
-    if (last) return last;
+    return last;
+}
+
+/* Fall back to last_applied, reserving zero for proposals with no retry_after. */
+static uint64_t raftQuorumChangeRetryIndex(void) {
+    uint64_t index = raftInFlightQuorumChangeIndex();
+    if (index) return index;
+    clusterRaftState *rs = RAFT_STATE();
     return rs->last_applied ? rs->last_applied : 1;
 }
 
@@ -3460,7 +3466,7 @@ static void clusterRaftRetryProposals(int include_pending) {
 
             /* A different membership transition is in flight: retry after it applies. */
             if (status == RAFT_QC_CONFLICT) {
-                pp->retry_after = raftInFlightQuorumChangeIndex();
+                pp->retry_after = raftQuorumChangeRetryIndex();
                 continue;
             }
 
@@ -3479,7 +3485,7 @@ static void clusterRaftRetryProposals(int include_pending) {
             }
             if (pre_result != RAFT_RESULT_OK) {
                 if (pre_result == RAFT_RESULT_RETRY_AFTER) {
-                    pp->retry_after = raftInFlightQuorumChangeIndex();
+                    pp->retry_after = raftQuorumChangeRetryIndex();
                     continue;
                 }
                 if (pre_result == RAFT_RESULT_STALE_EPOCH && pp->retries > 0) {
@@ -3587,8 +3593,7 @@ static void clusterRaftAppendMembershipChange(int type, clusterNode *node) {
     if (rs->role != RAFT_ROLE_LEADER || clusterRaftTransferSent()) return;
 
     sds data = sdsnewlen(node->name, CLUSTER_NAMELEN);
-    if (clusterRaftQuorumChangeStatus(type, data, NULL) != RAFT_QC_NONE ||
-        clusterRaftPreValidate(type, data) != RAFT_RESULT_OK) {
+    if (clusterRaftPreValidate(type, data) != RAFT_RESULT_OK) {
         sdsfree(data);
         return;
     }
@@ -3606,6 +3611,7 @@ static void clusterRaftAppendMembershipChange(int type, clusterNode *node) {
 static void clusterRaftReconcileVoters(mstime_t now) {
     clusterRaftState *rs = RAFT_STATE();
     if (rs->role != RAFT_ROLE_LEADER) return;
+    if (raftInFlightQuorumChangeIndex()) return;
 
     clusterNode *demote = clusterRaftSelectVoterToDemote(now);
     if (demote) {

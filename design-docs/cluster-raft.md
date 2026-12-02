@@ -444,116 +444,46 @@ without increasing the majority required to commit. Once the learner has
 caught up to the leader's log, the leader can append `ADD_VOTER` to
 promote it to a voting follower.
 
-Not every membership entry is a configuration change. Only entries that
-touch `server.cluster->size` are:
+| Entry                             | Effect on voting set |
+|-----------------------------------|----------------------|
+| `NODE_JOIN ... learner`           | Unchanged            |
+| `NODE_FORGET` of a learner        | Unchanged            |
+| `NODE_JOIN ... voter` (self-join) | Adds one voter       |
+| `ADD_VOTER`                       | Adds one voter       |
+| `DEL_VOTER`                       | Removes one voter    |
+| `NODE_FORGET` of a voter          | Removes one voter    |
 
-| Entry                                | Changes quorum |
-|--------------------------------------|----------------|
-| `NODE_JOIN ... learner`              | no             |
-| `NODE_FORGET` of a learner           | no             |
-| `NODE_JOIN ... voter` (self-join)    | yes (size++)   |
-| `ADD_VOTER`                          | yes (size++)   |
-| `DEL_VOTER`                          | yes (size--)   |
-| `NODE_FORGET` of a voter             | yes (size--)   |
+The leader allows **at most one unapplied change to the voting set at a time**.
+A retry with the same entry type and payload reuses the existing entry.
+A different voter change waits until the leader applies the first one.
+Multiple learner joins can be in flight together, including while a voter
+change is pending, because they leave the voting set unchanged.
 
-Adding or removing a learner does not affect quorum, so the safety
-discussion below only applies to the quorum-changing entries.
+The leader commits a voter change with a majority of the **old** voting
+set. Each node starts using the new set when it applies the committed
+entry. For example, the leader can commit the promotion of a fourth
+voter once two of the three existing voters have the entry. After the
+leader applies it, the quorum for new entries is three of four.
 
-**Config takes effect on apply, not on append.** Quorum is computed
-from `server.cluster->size`, which is updated when NODE_JOIN is
-applied (after commit). This differs from Ongaro's single-server
-approach (§4.1) where the new configuration takes effect when the
-entry is appended to the log.
+Ongaro describes switching configurations when the entry is appended.
+Valkey follows etcd's approach for single-voter changes. Switching on
+apply is safe here because adding or removing one voter guarantees that
+every majority of the old set intersects every majority of the new set.
+See [Ongaro's dissertation, §4.1](https://github.com/ongardie/dissertation/blob/master/online.pdf)
+and the [etcd Raft implementation notes](https://github.com/etcd-io/raft#implementation-notes).
 
-**Implications of config-on-apply:**
+`CLUSTER FORGET` can shrink the voting set to a single voter. In a
+two-voter cluster, both voters must participate to commit the removal.
+If one is down, the remaining voter cannot commit its removal or any
+other new entry.
 
-1. Multiple NODE_JOINs can be in flight simultaneously. The leader
-   does not need to wait for one to commit before proposing the next.
-   This enables fast cluster formation (all nodes invited in one
-   batch).
+#### Voter management
 
-2. NODE_JOIN is committed using the **old** quorum (the cluster size
-   before the new node is added). For example, adding D to {A,B,C}
-   requires 2 ACKs (majority of 3), not 3 ACKs (majority of 4).
-
-3. If a leader election truncates uncommitted NODE_JOINs, no
-   configuration rollback is needed — the config never took effect.
-   Affected nodes time out as joiners and revert to singleton leaders.
-
-4. Joint consensus is not needed. The quorum transitions atomically
-   at apply time in a single step.
-
-**Comparison to config-on-append (Ongaro §4.1):**
-
-With config-on-append, the new quorum is used to commit the
-membership entry itself. This guarantees the new node has the entry
-before it takes effect, eliminating any window of reduced redundancy.
-However, it adds complexity:
-
-- Only one membership change can be in flight at a time (the leader
-  must wait for commit before proposing the next change).
-- If the entry is truncated after append but before commit, nodes
-  must roll back to the previous configuration.
-- The new node must be caught up before the entry is proposed
-  (otherwise it can't ACK in time, stalling the commit).
-
-**Safety of committing with old quorum — known limitation:**
-
-After committing NODE_JOIN(F) to {A,B,C,D,E} with old quorum
-(3 ACKs), the nodes that have the entry operate at size=6
-(quorum=4), while nodes that don't have it still believe size=5
-(quorum=3). This split in quorum views can violate safety:
-
-Example (size 5→6): 3 nodes have the entry (size=6 view). The
-other 3 nodes don't have it (size=5 view, quorum=3). If 2 of the
-3 nodes with the entry crash, the 3 nodes without it can elect a
-leader among themselves (they have quorum=3 under their view). That
-leader overwrites the entry via log truncation. The committed
-NODE_JOIN is lost.
-
-For size 3→4: 2 nodes have the entry (size=4 view). The other 2
-don't (size=3 view, quorum=2). If 1 node with the entry crashes,
-the 2 without can elect a leader (quorum=2 under their view).
-
-The root cause: nodes disagree on cluster size, leading to two
-different quorum calculations coexisting. This is exactly what
-Ongaro's config-on-append prevents — by making all nodes adopt the
-new config immediately on append, they all agree on quorum.
-
-In practice, this requires crashes within the brief window between
-commit and AE delivery. The leader sends AE immediately after
-commit, so the window is one network round-trip. Once AE is
-delivered, all nodes agree on the new size and the split disappears.
-
-**Worst case if this occurs:** The new node is orphaned — it stepped
-down to joiner but its NODE_JOIN was lost. It reverts to singleton
-leader after timeout. The CLUSTER MEET client already returned OK,
-so the admin believes the node joined. No data loss or split brain
-occurs (the node never had slots). The admin can detect the issue
-via CLUSTER NODES and retry CLUSTER MEET.
-
-**Accepted tradeoff:** We accept this limitation because:
-- The window is extremely brief (one AE round-trip after commit).
-- It enables fast cluster formation (multiple NODE_JOINs in flight,
-  no need to catch up the new node before committing).
-- It avoids the complexity of config-on-append or joint consensus.
-- Kafka's KRaft uses the same approach.
-
-**Future fix:** To eliminate this window entirely, use either
-config-on-append (Ongaro §4.1, where the new configuration takes
-effect on append and its quorum is used for commit) or joint
-consensus (§4.3). Both require the new node to receive AE as a
-non-voting member before its NODE_JOIN is committed, adding
-complexity to the leader's replication logic.
-
-#### Automatic learner promotion
-
-The leader reconciles each node's `cluster-voter` wish (`auto`, `yes`,
-or `no`; default `auto`) into the voting set. The wish is carried in the
-address string of `NODE_JOIN` and `NODE_INFO` (`voter=yes` or `voter=no`;
-absent means `auto`) and does not change `cluster_size` by itself. Only
-the leader appends `ADD_VOTER` or `DEL_VOTER`. A node always joins as a
-learner, including when it is configured `yes`.
+Each node's `cluster-voter` policy can be set at startup or changed with
+`CONFIG SET`. The leader learns the policy through the address string
+in `NODE_JOIN` and `NODE_INFO` (`voter=yes`, `voter=no`, or neither
+for the default `auto`). It reconciles the voting set by appending
+`ADD_VOTER` and `DEL_VOTER` entries.
 
 - **auto.** Promote a caught-up learner while `size < RAFT_TARGET_VOTERS`
   (5). At the target this is a no-op. If `size` is above the target,
@@ -573,17 +503,8 @@ remaining voters are responsive to form a majority of the smaller set.
 
 A promotion candidate must have finished joining (no MEET flag), not be
 failed, have an active link, and have `match_index` caught up with the
-leader's last log index. `CLUSTER FORGET` of a voter can still shrink
-the set down to one node. Afterwards the controller promotes another
-eligible `auto` or `yes` learner when one exists.
-
-To avoid overlapping membership transitions, the leader allows **at
-most one unapplied quorum-changing entry at a time**. A transition is
-identified by its entry type and target node. Learner joins do not
-change quorum and are not serialized this way. If the same transition
-is already in the log, the leader does not append another copy;
-callers wait for the existing entry to apply. A different transition
-is rejected until that entry is applied.
+leader's last log index. After a voter is forgotten, the leader can
+promote an eligible learner to refill the voting set.
 
 ## Failure Detection
 
@@ -1074,7 +995,6 @@ excluded as transfer targets.
   per-node availability-zone info to add/remove voters so that voters
   are spread across at least 3 zones, letting the cluster survive a
   single zone outage.
-- Safety regarding membership changes (use new quorum).
 - Cluster merging via MEET: when two independently configured clusters
   are joined via CLUSTER MEET, the clusters should merge, either
   atomically or not.

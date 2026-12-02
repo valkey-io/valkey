@@ -378,12 +378,12 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         foreach scenario {"new key MOVE" "recreated key MOVE" "recreated key COPY"} {
             test "bgsave $bgsave_type snapshot ignores $scenario done during the save" {
                 r flushall
                 r config set rdb-key-save-delay 0
-                r config set bgsave-default-method $bgsave_type
+                r config set forkless-policy $policy
                 populate 2000 "" 16
                 r set k before-save
                 r config set rdb-key-save-delay 1000

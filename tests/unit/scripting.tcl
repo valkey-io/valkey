@@ -1774,10 +1774,11 @@ start_server {tags {"scripting repl external:skip"}} {
             eval $setup
             set before [eval $state]
             set repl [attach_to_replication_stream]
-            run_script "redis.set_repl(redis.REPL_AOF); $script" 1 k
-            r set marker 1
-            assert_equal {} [stream_until_marker $repl]
-            close_replication_stream $repl
+            with_cleanup {
+                run_script "redis.set_repl(redis.REPL_AOF); $script" 1 k
+                r set marker 1
+                assert_equal {} [stream_until_marker $repl]
+            } {close_replication_stream $repl}
             set after [eval $state]
             assert {$after ne $before}
             r debug loadaof
@@ -1819,12 +1820,12 @@ start_server {tags {"scripting repl external:skip"}} {
             r set k v px 1
             after 10
             set repl [attach_to_replication_stream]
+            test_defer {close_replication_stream $repl}
             run_script {redis.set_repl(redis.REPL_NONE); return redis.call('get', KEYS[1])} 1 k
             r set marker 1
             # DEL or UNLINK, depending on lazyfree-lazy-expire.
             set cmds [stream_until_marker $repl]
             assert {$cmds eq {{del k}} || $cmds eq {{unlink k}}}
-            close_replication_stream $repl
         } {}
 
         test "PRNG is seeded randomly for command replication" {

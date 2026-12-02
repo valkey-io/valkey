@@ -673,21 +673,16 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-interval-ms 20
         test_config_set r conflated-pubsub-backpressure-bytes 1mb
         set rd [conflated_deferring_client]
-        $rd CSUBSCRIBE bp bp2
+        $rd SUBSCRIBE bp
         assert_equal {subscribe bp 1} [$rd read]
+        $rd CSUBSCRIBE bp2
         assert_equal {subscribe bp2 2} [$rd read]
+        # Fill the output buffer with stock frames; bp2 is the only conflated
+        # value that can increment the backpressure counter.
         set payload [string repeat x 4194304]
-        set delivered0 [dict get [conflated_stats] delivered]
         for {set i 0} {$i < 4} {incr i} {
             assert_equal 1 [r publish bp $payload]
             after 40
-        }
-        # The client never reads, so the delivered reply leaves its buffer over
-        # the threshold; the next value must be parked instead of delivered.
-        wait_for_condition 200 20 {
-            [dict get [conflated_stats] delivered] > $delivered0
-        } else {
-            fail "the large payload was not delivered"
         }
         set bp0 [dict get [conflated_stats] backpressure]
         assert_equal 1 [r publish bp2 small]

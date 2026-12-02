@@ -132,6 +132,8 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-interval-ms 60000
         test_config_set r conflated-pubsub-max-pending-keys 2
         test_config_set r conflated-pubsub-max-pending-bytes 1024
+        test_config_set r conflated-pubsub-overflow-policy drop_newest
+        set dropped0 [conflated_stat dropped]
         set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE ccap:*
         assert_equal {psubscribe ccap:* 1} [$rd read]
@@ -140,7 +142,7 @@ start_server {tags {"pubsub external:skip"}} {
             r publish ccap:$i $payload
         }
         set stats [dict create {*}[r pubsub conflated]]
-        assert {[dict get $stats dropped] > 0}
+        assert {[dict get $stats dropped] > $dropped0}
         assert {[dict get $stats pattern_entries] <= 2}
         assert {[dict get $stats pending_bytes] <= 1024}
         $rd close
@@ -474,6 +476,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-total-pending-bytes 0
         test_config_set r conflated-pubsub-max-pending-keys 0
         test_config_set r conflated-pubsub-max-total-pending-keys 0
+        test_config_set r conflated-pubsub-overflow-policy drop_newest
         set dropped0 [conflated_stat dropped]
         set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE tiny:*

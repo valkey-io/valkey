@@ -1,6 +1,6 @@
 {
     "CNUMSUB": {
-        "summary": "Returns a count of conflated subscribers to channels.",
+        "summary": "Returns a count of direct conflated subscribers to channels, excluding pattern subscriptions.",
         "complexity": "O(N) where N is the number of requested channels.",
         "group": "pubsub",
         "since": "9.2.2",
@@ -21,7 +21,7 @@
             }
         ],
         "reply_schema": {
-            "description": "The number of conflated subscribers per channel, each even element is the channel name and each odd element is the count.",
+            "description": "The number of direct conflated subscribers per exact channel; pattern subscriptions are excluded. Each even element is the channel name and each odd element is the count.",
             "type": "array"
         },
         "acl_categories": [

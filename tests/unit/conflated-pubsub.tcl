@@ -97,7 +97,7 @@ start_server {tags {"pubsub external:skip"}} {
     }
 
     test "conflated-pubsub-auto rules route and set the interval" {
-        test_config_set r conflated-pubsub-interval-ms 200
+        test_config_set r conflated-pubsub-interval-ms 60000
         r acl setuser ruleuser on nopass resetchannels &* +@pubsub
         test_defer {catch {r acl deluser ruleuser}}
         test_config_set r conflated-pubsub-auto "ruleuser irule:* 30"
@@ -224,10 +224,10 @@ start_server {tags {"pubsub external:skip"}} {
             if {[string match "conflated-pubsub-auto *" $line]} { incr count }
         }
         assert_equal 2 $count
+        set before_rules [lindex [r config get conflated-pubsub-auto] 1]
         restart_server 0 true false
         set rules [lindex [r config get conflated-pubsub-auto] 1]
-        assert_match {*tick:*" 50*} $rules
-        assert_match {*feed*200*} $rules
+        assert_equal $before_rules $rules
         # The restart loaded the rewritten file, so the deferred restore above
         # was skipped (the run id changed); leave the shared server neutral.
         r config set conflated-pubsub-auto ""
@@ -259,6 +259,9 @@ start_server {tags {"pubsub external:skip"}} {
     }
 
     test "CONFIG REWRITE drops an empty auto table" {
+        r config set conflated-pubsub-auto "app stale:* 50"
+        r config rewrite
+        assert_match {*stale:*} [lindex [r config get conflated-pubsub-auto] 1]
         r config set conflated-pubsub-auto ""
         r config rewrite
         set f [open [srv 0 config_file] r]

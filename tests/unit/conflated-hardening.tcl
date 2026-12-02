@@ -256,6 +256,7 @@ start_server {tags {"pubsub external:skip"}} {
         assert_equal 1 [dict get [conflated_stats] pending]
 
         set listener [socket -server conflated_accept 0]
+        test_defer [list catch [list close $listener]]
         set busy_port [lindex [fconfigure $listener -sockname] 2]
         assert_error {*CONFIG SET failed*} {
             r config set conflated-pubsub-interval-ms 0 port $busy_port
@@ -366,13 +367,17 @@ start_server {tags {"pubsub external:skip"}} {
         $rd SUBSCRIBE slow:x
         assert_equal {subscribe slow:x 3} [$rd read]
         set delivered0 [dict get [conflated_stats] delivered]
-        assert_equal 1 [r publish fast:x f]
-        assert_equal 1 [r publish mid:x m]
-        assert_equal 1 [r publish slow:x s]
-        conflated_wait_delivered $delivered0 2 "fast and mid values"
-        set got [list [$rd read] [$rd read]]
-        assert {[lsearch -exact $got {message fast:x f}] >= 0}
-        assert {[lsearch -exact $got {message mid:x m}] >= 0}
+        # Queue in reverse due order in one EXEC; publish order must not decide
+        # delivery order.
+        r multi
+        assert_equal QUEUED [r publish slow:x s]
+        assert_equal QUEUED [r publish mid:x m]
+        assert_equal QUEUED [r publish fast:x f]
+        assert_equal {1 1 1} [r exec]
+        conflated_wait_delivered $delivered0 1 "fast value"
+        assert_equal {message fast:x f} [$rd read]
+        conflated_wait_delivered $delivered0 2 "mid value"
+        assert_equal {message mid:x m} [$rd read]
         # The 1000 ms bucket is the last one due.
         conflated_wait_delivered $delivered0 3 "slow value"
         assert_equal {message slow:x s} [$rd read]
@@ -566,8 +571,15 @@ start_server {tags {"pubsub external:skip"}} {
         $rd SUBSCRIBE fast:x
         assert_equal {subscribe fast:x 1} [$rd read]
         set delivered0 [dict get [conflated_stats] delivered]
-        assert_equal 1 [r publish fast:x value]
-        test_config_set r conflated-pubsub-interval-ms 1000
+        r multi
+        assert_equal QUEUED [r publish fast:x value]
+        assert_equal QUEUED [r pubsub conflated]
+        assert_equal QUEUED [r config set conflated-pubsub-interval-ms 1000]
+        set res [r exec]
+        assert_equal 1 [lindex $res 0]
+        set mid [dict create {*}[lindex $res 1]]
+        assert_equal 1 [dict get $mid pending]
+        assert_equal OK [lindex $res 2]
         wait_for_condition 50 10 {
             [dict get [conflated_stats] delivered] >= $delivered0 + 1
         } else {
@@ -636,9 +648,11 @@ start_server {tags {"pubsub external:skip"}} {
         }
         $rd CSUBSCRIBE {*}$channels
         for {set i 0} {$i < 400} {incr i} { $rd read }
+        assert_equal 400 [llength [r pubsub cchannels raw:*]]
         conflated_defrag_visit "the RAW-channel client"
         $rd CUNSUBSCRIBE {*}$channels
         for {set i 0} {$i < 400} {incr i} { $rd read }
+        assert_equal {} [r pubsub cchannels raw:*]
         assert_equal 0 [dict get [conflated_stats] pending]
         assert_equal 0 [dict get [conflated_stats] pending_bytes]
         $rd close
@@ -694,27 +708,23 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-backpressure-bytes 1mb
         set a [conflated_deferring_client]
         set b [conflated_deferring_client]
-        $a CSUBSCRIBE bpa_fill bpa_park
+        # Fill the output buffers with stock subscriptions. Stock frames are
+        # delivered immediately, so neither client has a conflated fill slot
+        # that could be mistaken for the parked probe.
+        $a SUBSCRIBE bpa_fill
         assert_equal {subscribe bpa_fill 1} [$a read]
-        assert_equal {subscribe bpa_park 2} [$a read]
-        $b CSUBSCRIBE bpb_fill bpb_park
+        $b SUBSCRIBE bpb_fill
         assert_equal {subscribe bpb_fill 1} [$b read]
+        $a CSUBSCRIBE bpa_park
+        assert_equal {subscribe bpa_park 2} [$a read]
+        $b CSUBSCRIBE bpb_park
         assert_equal {subscribe bpb_park 2} [$b read]
 
-        # Fill both output buffers before creating a fresh parked slot. Using
-        # separate fill/park channels matters: replacing an already parked slot
-        # does not create a new deferred delivery.
         set payload [string repeat x 4194304]
-        set delivered0 [dict get [conflated_stats] delivered]
         for {set i 0} {$i < 4} {incr i} {
             assert_equal 1 [r publish bpa_fill $payload]
             assert_equal 1 [r publish bpb_fill $payload]
             after 40
-        }
-        wait_for_condition 200 20 {
-            [dict get [conflated_stats] delivered] >= $delivered0 + 2
-        } else {
-            fail "the filling values were not delivered"
         }
 
         set bp0 [dict get [conflated_stats] backpressure]
@@ -727,12 +737,12 @@ start_server {tags {"pubsub external:skip"}} {
         }
 
         # Drain only A. B must stay parked: a per-client list removes A without
-        # disturbing B, and the parked gauge still counts B's slot.
+        # disturbing B, and only B's probe remains pending and parked.
         set raw [conflated_drain_client $a 5000 "a2"]
         assert_match {*message*bpa_park*a2*} $raw
         wait_for_condition 100 20 {
-            [dict get [conflated_stats] pending] > 0 &&
-            [dict get [conflated_stats] parked] >= 1
+            [dict get [conflated_stats] pending] == 1 &&
+            [dict get [conflated_stats] parked] == 1
         } else {
             fail "B stopped being parked when A drained"
         }
@@ -760,12 +770,16 @@ start_server {tags {"pubsub external:skip"}} {
     }
 
     test "byte cap does not drain the null pattern queue" {
-        test_config_set r conflated-pubsub-interval-ms 50
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE nullc:*
         assert_equal {psubscribe nullc:* 1} [$rd read]
         set delivered0 [dict get [conflated_stats] delivered]
         for {set i 0} {$i < 20} {incr i} { r publish "nullc:$i" x }
+        # Shorten only for the initial drain; the subscription captured 60 s,
+        # so the later byte-cap probe remains pending after the global is
+        # restored.
+        test_config_set r conflated-pubsub-interval-ms 50
         conflated_wait_delivered $delivered0 20 "null queue fill"
         for {set i 0} {$i < 20} {incr i} { $rd read }
         assert_equal 20 [dict get [conflated_stats] pattern_entries]

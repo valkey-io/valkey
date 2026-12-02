@@ -341,6 +341,38 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
     zfree(c);
 }
 
+TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
+    client *c = (client *)(zcalloc(sizeof(client)));
+    initClientReplicationData(c);
+    c->flag.replica = 1;
+    c->reply = listCreate();
+    /* No backlog cursor, so the compression branch alone decides the result. */
+    replicaCompressionState *compression = (replicaCompressionState *)zcalloc(sizeof(*compression));
+    compression->out_buf = sdsnewlen("compressed", 10);
+    compression->out_buf_pos = 4;
+    c->repl_data->repl_compression = compression;
+    size_t staging =
+        zmalloc_size(compression) + sdsAllocSize(compression->out_buf) + compression->compressor.ctx_memory;
+
+    const int states[] = {CLIENT_PENDING_IO, CLIENT_COMPLETED_IO, CLIENT_IDLE};
+    size_t mem[3];
+    for (int s = 0; s < 3; s++) {
+        c->io_write_state = states[s];
+        ASSERT_EQ(clientHasPendingReplies(c), states[s] == CLIENT_IDLE) << "state " << states[s];
+        mem[s] = getClientMemoryUsage(c, NULL);
+    }
+    ASSERT_EQ(mem[1], mem[0] + staging);
+    ASSERT_EQ(mem[2], mem[1]);
+
+    c->repl_data->repl_compression = NULL;
+    sdsfree(compression->out_buf);
+    zfree(compression);
+    c->flag.replica = 0;
+    freeClientReplicationData(c);
+    listRelease(c->reply);
+    zfree(c);
+}
+
 TEST_F(NetworkingTest, TestBackupAndUpdateClientArgv) {
     client *c = (client *)(zmalloc(sizeof(client)));
     /* Test 1: Initial backup of arguments */

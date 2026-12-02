@@ -3,7 +3,7 @@
         "summary": "Stops listening to messages posted to shard channels with conflation.",
         "complexity": "O(N) where N is the number of shard channels to unsubscribe.",
         "group": "pubsub",
-        "since": "9.2.0",
+        "since": "9.2.2",
         "arity": -1,
         "function": "csunsubscribeCommand",
         "command_flags": [

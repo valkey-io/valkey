@@ -3,7 +3,7 @@
         "summary": "Stops listening to conflated messages posted to channels.",
         "complexity": "O(N) where N is the number of channels to unsubscribe.",
         "group": "pubsub",
-        "since": "9.2.0",
+        "since": "9.2.2",
         "arity": -1,
         "function": "cunsubscribeCommand",
         "command_flags": [

@@ -3,7 +3,7 @@
         "summary": "Returns the count of conflated subscribers of shard channels.",
         "complexity": "O(N) for the CSHARDNUMSUB subcommand, where N is the number of requested shard channels",
         "group": "pubsub",
-        "since": "9.2.0",
+        "since": "9.2.2",
         "arity": -2,
         "container": "PUBSUB",
         "function": "pubsubCommand",

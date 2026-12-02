@@ -3,7 +3,7 @@
         "summary": "Returns a count of conflated subscribers to channels.",
         "complexity": "O(N) where N is the number of requested channels.",
         "group": "pubsub",
-        "since": "9.2.0",
+        "since": "9.2.2",
         "arity": -2,
         "container": "PUBSUB",
         "function": "pubsubCommand",

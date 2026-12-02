@@ -3042,13 +3042,13 @@ int rioWriteStreamEmptyConsumer(rio *r,
     return 1;
 }
 
-/* Emit the commands needed to rebuild a bitmap: R.IMPORT with its bits, which
+/* Emit the commands needed to rebuild a bitmap: BITIMPORT with its bits, which
  * makes the bitmap just long enough for its last set bit, then, if the last
  * bit of the bitmap is clear, a SETBIT clearing it to restore the length.
  * The function returns 0 on error, 1 on success. */
 static int rewriteBitmapObject(rio *r, robj *key, robj *o) {
     sds payload = bitmapRoaringExport(o);
-    int ok = rioWriteBulkCount(r, '*', 3) && rioWriteBulkString(r, "R.IMPORT", 8) && rioWriteBulkObject(r, key) &&
+    int ok = rioWriteBulkCount(r, '*', 3) && rioWriteBulkString(r, "BITIMPORT", 9) && rioWriteBulkObject(r, key) &&
              rioWriteBulkString(r, payload, sdslen(payload));
     sdsfree(payload);
     if (!ok) return 0;

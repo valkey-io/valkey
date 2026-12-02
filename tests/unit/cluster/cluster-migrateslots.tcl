@@ -582,7 +582,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_equal 1 [R 2 BITCONVERT $clear BITMAP]
             R 2 SETBIT $clear 5 1
             R 2 SETBIT $clear 70000 0
-            R 2 R.IMPORT $full [R 2 R.EXPORT $clear]
+            R 2 BITIMPORT $full [R 2 BITEXPORT $clear]
             R 2 SETBIT $full 99999 1
             set digests {}
             foreach k [list $empty $clear $full] { lappend digests [R 2 DEBUG DIGEST-VALUE $k] }

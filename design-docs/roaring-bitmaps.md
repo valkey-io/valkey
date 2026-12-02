@@ -25,7 +25,7 @@ vendored under `deps/croaring`.
 - Bitmaps are persisted, replicated and migrated in their compressed form.
 
 Nothing changes for strings unless a user creates a bitmap, with `BITCONVERT`
-or `R.IMPORT`. There is no configuration: a bit write keeps the type of its
+or `BITIMPORT`. There is no configuration: a bit write keeps the type of its
 key, and no node's settings change the type a command produces. The one change
 to existing behavior is a fix for `BITFIELD`: when it only extends its key, it
 now counts as a write (Section 3.1).
@@ -49,7 +49,8 @@ robj { type = OBJ_BITMAP, encoding = OBJ_ENCODING_ROARING }
 - **Containers.** See Section 2.1.
 
 All CRoaring allocations go through `zmalloc`, so `INFO` and `maxmemory`
-account for them exactly. `MEMORY USAGE` is an estimate (Section 2.3).
+account for them exactly. `MEMORY USAGE` adds up the allocator's size of every
+allocation of the bitmap (Section 2.3).
 
 ### 2.1 Roaring architecture
 
@@ -86,21 +87,21 @@ bitmap is built at once:
 
 | Path | `run_optimize` | `shrink_to_fit` |
 |---|---|---|
-| String to bitmap: `BITCONVERT key BITMAP`, string sources of `BITOP`, `R.EXPORT` of a string | yes | yes |
-| `R.IMPORT`, RDB load, `RESTORE` (also full sync) | no: the containers are those of the payload | yes, though there is little to free: the deserializer allocates exact sizes |
+| String to bitmap: `BITCONVERT key BITMAP`, string sources of `BITOP`, `BITEXPORT` of a string | yes | yes |
+| `BITIMPORT`, RDB load, `RESTORE` (also full sync) | no: the containers are those of the payload | yes, though there is little to free: the deserializer allocates exact sizes |
 | `SETBIT`, `BITFIELD` | no | no |
 | `BITOP` result | no: CRoaring picks the containers (for example, `NOT` of a sparse bitmap gives run containers) | no |
 | `COPY` (`roaring_bitmap_copy`) | no | no: the copy has the same containers |
 
 So a bitmap built by bit writes keeps whatever containers the writes left,
-until it is converted to a string and back. `R.IMPORT` keeps the containers of
+until it is converted to a string and back. `BITIMPORT` keeps the containers of
 its payload, like `RESTORE`, so AOF rewrite and atomic slot migration, which
-send `R.IMPORT`, rebuild the source's containers exactly. A client that wants
+send `BITIMPORT`, rebuild the source's containers exactly. A client that wants
 run containers calls `runOptimize()` in its Roaring library before sending. In a test, `BITOP NOT` of a sparse
 bitmap of 1,527 chunks took 37.9 KB, and 32.1 KB after `BITCONVERT` to a
 string and back: the difference is modest.
 
-Payloads from outside (`R.IMPORT`, RDB, `RESTORE`) are validated before use
+Payloads from outside (`BITIMPORT`, RDB, `RESTORE`) are validated before use
 (Section 4.3).
 
 ### 2.3 What a write does to the containers
@@ -138,9 +139,11 @@ No capacity is returned on its own: arrays keep their spare capacity, and the
 top-level array keeps its size after containers are removed, until a rebuild of
 Section 2.2 (for example `DEBUG RELOAD`, a restart, or `BITCONVERT` to a string
 and back). `INFO` and `maxmemory` see the spare capacity, since it is
-allocated through `zmalloc`. `MEMORY USAGE` counts the spare capacity of the
-top-level array, but counts containers by their contents, so it can
-underestimate a bitmap whose containers have spare capacity.
+allocated through `zmalloc`, and so does `MEMORY USAGE`: it walks every
+container and adds the allocator's size of its struct and of its values
+(`zmalloc_size`), rather than CRoaring's serialized sizes, which leave out the
+structs and the spare capacity. With at most 2^16 containers, it does not
+sample.
 
 Code: [`src/bitmap_roaring.c`](../src/bitmap_roaring.c) (data structure),
 [`src/bitops.c`](../src/bitops.c) (commands).
@@ -160,7 +163,7 @@ Every path that sets or increases the length checks it:
 | `BITOP` | The result is as long as its longest source. It is a bitmap only if that length is at most 2^29, otherwise a string (Section 3.1). |
 | `BITCONVERT key BITMAP` | A string longer than 2^29 bytes is refused. |
 | `BITCONVERT key STRING` | A bitmap longer than `proto-max-bulk-len` is refused, so no client gets a string that `SETRANGE` could not make. |
-| `R.IMPORT` | Values are 32-bit, so the length is at most 2^29. A length above `proto-max-bulk-len` is refused. |
+| `BITIMPORT` | Values are 32-bit, so the length is at most 2^29. A length above `proto-max-bulk-len` is refused. |
 | RDB load, `RESTORE` | A length above 2^29, or a bit past the length, is reported as corrupt data. |
 
 Nothing else changes the length, and `serverAssert`s in `bitmap_roaring.c`
@@ -175,7 +178,7 @@ The two limits differ when `proto-max-bulk-len` is changed:
   write past bit 2^32 - 1 of a bitmap fails, and a `BITOP` with a longer
   string source stores a string.
 - **Lowered**, the offset check limits bitmaps as it limits strings.
-  `BITCONVERT key STRING` and `R.IMPORT` refuse a bitmap longer than the new
+  `BITCONVERT key STRING` and `BITIMPORT` refuse a bitmap longer than the new
   limit; a bitmap made before the change stays usable with the bit commands.
 
 One difference from strings remains at the default limit. For a string,
@@ -234,12 +237,12 @@ stores a bitmap. The cost: `GET dest` after such a `BITOP` replies
   way back to a string (for `GET`). For a missing key, `BITCONVERT key BITMAP`
   creates an empty bitmap, which `SETBIT` and `BITFIELD` then grow. It replies
   1 when it creates or converts the key, and 0 when nothing changes.
-- `R.EXPORT key` returns the bits of a bitmap or a string in the
+- `BITEXPORT key` returns the bits of a bitmap or a string in the
   [portable Roaring format](https://roaringbitmap.github.io/RoaringFormatSpec/),
   which the Roaring libraries of many languages read and write (table below).
   Applications can fetch a large membership set compressed, and use it
   natively.
-- `R.IMPORT key payload` stores a bitmap from that format. Like `SET`, it
+- `BITIMPORT key payload` stores a bitmap from that format. Like `SET`, it
   replaces any value and TTL. Payloads come from clients, so they are read with
   CRoaring's safe deserialization and then checked with
   `roaring_bitmap_internal_validate()`.
@@ -272,7 +275,7 @@ RDB_TYPE_BITMAP | length in bytes (rdbSaveLen) | portable Roaring bitmap (string
 
 - A sparse bitmap stays small in snapshots, full syncs and `DUMP` payloads, and
   loads directly as a bitmap.
-- Loading validates the payload like `R.IMPORT` does, and checks that no bit
+- Loading validates the payload like `BITIMPORT` does, and checks that no bit
   lies past the length. An invalid payload is reported as a corrupt RDB, and
   `RESTORE` replies `Bad data format`.
 - Like path hashes (RDB 81), a bitmap cannot be written for a target that only
@@ -280,7 +283,7 @@ RDB_TYPE_BITMAP | length in bytes (rdbSaveLen) | portable Roaring bitmap (string
   older replica fails its full sync while newer replicas sync normally.
 - **Size limit.** A client cannot send an argument longer than
   `proto-max-bulk-len`, so a `DUMP` payload (for `RESTORE` and `MIGRATE`) or an
-  `R.EXPORT` payload (for `R.IMPORT`) longer than that cannot be sent back.
+  `BITEXPORT` payload (for `BITIMPORT`) longer than that cannot be sent back.
   Strings already have this problem: at the default limit of 512 MB, a 512 MB
   string gives a `DUMP` payload 16 bytes too long. A bitmap close to 2^32 bits
   (512 MB as a string) and dense, with most chunks stored as 8 KB bitsets, has
@@ -292,14 +295,14 @@ RDB_TYPE_BITMAP | length in bytes (rdbSaveLen) | portable Roaring bitmap (string
 
 ### 4.2 AOF rewrite and atomic slot migration
 
-`rewriteBitmapObject()` emits `R.IMPORT key <payload>`, which makes the bitmap
+`rewriteBitmapObject()` emits `BITIMPORT key <payload>`, which makes the bitmap
 just long enough for its last set bit, followed by `SETBIT key <last bit> 0`
 when the length extends past it. Atomic slot migration sends keys in this
 format too.
 
 ### 4.3 Corrupted payloads
 
-A bitmap payload can come from a client (`R.IMPORT`, `RESTORE`), a file (RDB,
+A bitmap payload can come from a client (`BITIMPORT`, `RESTORE`), a file (RDB,
 AOF) or another node (full sync, slot migration). Any of them can be corrupted
 or crafted, and an invalid Roaring bitmap could make CRoaring read or write out
 of bounds later. So every payload goes through the same checks
@@ -320,7 +323,7 @@ of bounds later. So every payload goes through the same checks
    (they would have been merged) and within the 2^16 values of their chunk.
    Validation needs the deserialized structure, so it runs after step 2.
 4. **Length.** For RDB and `RESTORE`, the saved length must be at most 2^29
-   bytes, and no bit may lie past it. For `R.IMPORT`, the length must not
+   bytes, and no bit may lie past it. For `BITIMPORT`, the length must not
    exceed `proto-max-bulk-len` (Section 2.4).
 
 These checks cost one pass over the payload, which deserialization makes
@@ -328,21 +331,21 @@ anyway. A payload that fails any of them is rejected, and nothing is stored:
 
 | Source | What happens |
 |---|---|
-| `R.IMPORT` | `ERR invalid Roaring bitmap payload`; the key is unchanged. |
+| `BITIMPORT` | `ERR invalid Roaring bitmap payload`; the key is unchanged. |
 | `RESTORE` (and the target of `MIGRATE`) | `Bad data format`, as for other types; the key is unchanged. The `DUMP` checksum and RDB version are checked first, so a corrupted payload is usually caught before the bitmap checks. |
 | RDB file at startup | `Invalid bitmap`, reported as a corrupt RDB: the server runs the RDB check and exits, as for any corrupt RDB. |
 | Full sync, disk-based or diskless | Same as a corrupt RDB: the replica logs the error and exits. |
-| AOF loading | The `R.IMPORT` fails like any command that fails while loading: the server logs `== CRITICAL == This server is sending an error to its AOF-loading-client`, the key is missing, and loading goes on. |
+| AOF loading | The `BITIMPORT` fails like any command that fails while loading: the server logs `== CRITICAL == This server is sending an error to its AOF-loading-client`, the key is missing, and loading goes on. |
 | `valkey-check-rdb` | Reports the bitmap as invalid. |
 
 The checks catch payloads that are not valid Roaring bitmaps; they cannot
 catch a corruption that leaves a valid bitmap with other bits. RDB files and
-`DUMP` payloads carry a checksum for that; `R.IMPORT` payloads and the AOF do
+`DUMP` payloads carry a checksum for that; `BITIMPORT` payloads and the AOF do
 not, as for every other command.
 
-The tests cover truncated, extended, garbage and unsorted `R.IMPORT` payloads,
+The tests cover truncated, extended, garbage and unsorted `BITIMPORT` payloads,
 and `RESTORE` of payloads with a wrong length or a corrupted header. A fuzzer
-also sends randomly mutated `R.IMPORT` and `RESTORE` payloads (bit flips,
+also sends randomly mutated `BITIMPORT` and `RESTORE` payloads (bit flips,
 truncations, insertions, overwritten counts) to servers built with ASAN and
 UBSAN. The server must not crash, and every payload it accepts must behave like
 the string holding its bits.
@@ -366,8 +369,8 @@ value (Section 4.2).
 | `DEBUG DIGEST` | Mixes the bits of each chunk, not the containers, so two bitmaps with the same bits have the same digest whatever their containers. |
 | Keyspace events | Bit commands keep their events (`setbit`, `set`) in the string class `$`, so existing subscribers see no change. `BITCONVERT` emits `bitconvert`, after `new` when it creates the key. |
 | Modules | `VALKEYMODULE_KEYTYPE_BITMAP`; `ValueLength()` returns the length in bytes. The string API (`StringDMA`, ...) rejects bitmaps like other types. |
-| Lazy free | Effort is the number of containers. |
-| Active defrag | Not implemented yet: bitmaps are skipped. |
+| Lazy free | Effort is the number of allocations: two per container, plus three. |
+| Active defrag | Moves the bitmap, its top-level array, and each container's struct and values. A bitmap with more containers than `active-defrag-max-scan-fields` is deferred and defragged 64 containers per step. Shared (copy-on-write) containers are skipped; we never create them. |
 | `valkey-check-rdb` | Reports bitmaps as their own type. |
 
 ## 7. A New Type or a String Encoding?
@@ -387,7 +390,7 @@ what users and the rest of the server see:
 | `SORT ... BY` and `GET` patterns | Read the bytes. | A bitmap counts as a missing key, like any key that is not a string. |
 | Code outside bit commands | Every place that reads a string's bytes must handle the encoding (`object.c`, `networking.c`, `t_string.c`, `sort.c`, `hyperloglog.c`, ...). | The usual per-type plumbing, as for any type. |
 | Persistence | A plain string, unless a new RDB type is also added for the encoding. | Its own RDB type. |
-| Turning it on | A configuration can apply to every key. | Per key, with `BITCONVERT` or `R.IMPORT`. |
+| Turning it on | A configuration can apply to every key. | Per key, with `BITCONVERT` or `BITIMPORT`. |
 | Compatibility | Existing clients and scripts work unchanged. | Nothing changes until a key is converted, apart from the `BITFIELD` fix (Section 3.1). Clients that check `TYPE` or call `GET` on a bitmap, or on a `BITOP` result with a bitmap source, must adapt; the bit commands return the same results. |
 | Redis 8.12 | Different. | Same type model, without the configuration (Section 8). |
 
@@ -420,7 +423,7 @@ from string commands. The differences:
 | Creating an empty bitmap | `BITCONVERT key BITMAP` on a missing key | None documented; bit writes create bitmaps when the configuration is on |
 | Offsets | 32-bit (2^32 bits) | 64-bit (CRoaring's `roaring64`) |
 | Getting the bytes | `BITCONVERT key STRING` | `DEBUG BITMAP-RAW` |
-| Portable import/export | `R.IMPORT`, `R.EXPORT` | None |
+| Portable import/export | `BITIMPORT`, `BITEXPORT` | None |
 | Replicating conversions | Commands propagate verbatim | Internal commands `BITCONVERT key` and `BITROAROP` |
 | Keyspace events | String class `$` | New class `b`, plus `type_changed` |
 | RDB type | 24, RDB 82 | 33, RDB 16 (both formats are already incompatible) |
@@ -478,9 +481,10 @@ with about 99% of bits set.
    not the transparency of the string encoding: a converted key is a bitmap,
    so `GET`, `APPEND`, `INCR` and the other string commands reply
    `WRONGTYPE` for it.
-2. **Names:** `R.EXPORT`/`R.IMPORT` look like a module's, and an `R` prefix
-   usually means "right" in Valkey (`RPUSH`). `BITEXPORT`/`BITIMPORT`?
-   Should `OBJECT ENCODING` match Redis's `bitmap-roaring`?
+2. **Names:** `BITEXPORT`/`BITIMPORT` were first `R.EXPORT`/`R.IMPORT`,
+   renamed in review: a dotted prefix reads like a module's commands, and an
+   `R` prefix usually means "right" in Valkey (`RPUSH`). Should
+   `OBJECT ENCODING` match Redis's `bitmap-roaring`?
 3. **Keyspace events:** keep the string class, or add a bitmap class as Redis
    does?
 4. **64-bit offsets** with `roaring64`, as in Redis: it lifts the 2^32 limit

@@ -282,15 +282,50 @@ size_t bitmapRoaringLen(const robj *o) {
     return getBitmap(o)->len;
 }
 
-/* Approximate memory used by the bitmap. */
+/* Bytes allocated for a container: its struct and its values. CRoaring's
+ * *_size_in_bytes helpers give the serialized size, which leaves out the
+ * struct and the capacity of array and run containers past their
+ * cardinality. */
+static size_t containerAllocSize(const container_t *c, uint8_t typecode) {
+    size_t size = zmalloc_size((void *)c);
+    switch (typecode) {
+    case BITSET_CONTAINER_TYPE: {
+        const bitset_container_t *bc = const_CAST_bitset(c);
+        if (bc->words) size += zmalloc_size(bc->words);
+        break;
+    }
+    case ARRAY_CONTAINER_TYPE: {
+        const array_container_t *ac = const_CAST_array(c);
+        if (ac->array) size += zmalloc_size(ac->array);
+        break;
+    }
+    case RUN_CONTAINER_TYPE: {
+        const run_container_t *rc = const_CAST_run(c);
+        if (rc->runs) size += zmalloc_size(rc->runs);
+        break;
+    }
+    case SHARED_CONTAINER_TYPE: {
+        /* Only made by copy-on-write, which we never enable. */
+        const shared_container_t *sc = const_CAST_shared(c);
+        size += containerAllocSize(sc->container, sc->typecode);
+        break;
+    }
+    default: serverPanic("Unknown Roaring container type %d", typecode);
+    }
+    return size;
+}
+
+/* Memory used by the bitmap. Every allocation is counted, so this is what
+ * freeing the bitmap releases. A bitmap has at most 2^16 containers, so we
+ * walk them all rather than sample. */
 size_t bitmapRoaringAllocSize(const robj *o) {
     const bitmapRoaring *bm = getBitmap(o);
-    roaring_statistics_t stats;
-    roaring_bitmap_statistics(bm->rb, &stats);
     const roaring_array_t *ra = &bm->rb->high_low_container;
-    return sizeof(*bm) + sizeof(*bm->rb) +
-           (size_t)ra->allocation_size * (sizeof(void *) + sizeof(uint16_t) + sizeof(uint8_t)) +
-           (size_t)stats.n_bytes_array_containers + stats.n_bytes_run_containers + stats.n_bytes_bitset_containers;
+    size_t size = zmalloc_size((void *)bm) + zmalloc_size(bm->rb);
+    /* One block holds the container pointers, the keys and the typecodes. */
+    if (ra->containers) size += zmalloc_size(ra->containers);
+    for (int32_t i = 0; i < ra->size; i++) size += containerAllocSize(ra->containers[i], ra->typecodes[i]);
+    return size;
 }
 
 /* Number of set bits. */
@@ -318,7 +353,91 @@ void bitmapRoaringDigest(unsigned char *digest, const robj *o) {
 
 /* Number of allocations to release, for lazy freeing. */
 size_t bitmapRoaringFreeEffort(const robj *o) {
-    return (size_t)getBitmap(o)->rb->high_low_container.size + 1;
+    /* Two allocations per container, plus the bitmap, the Roaring bitmap and
+     * the array of containers. */
+    return (size_t)getBitmap(o)->rb->high_low_container.size * 2 + 3;
+}
+
+/* ----------------------------- Defrag ------------------------------------ */
+
+/* Number of containers of the bitmap, for active defrag to decide whether to
+ * defrag it right away or later, in steps. */
+size_t bitmapRoaringContainerCount(const robj *o) {
+    return (size_t)getBitmap(o)->rb->high_low_container.size;
+}
+
+/* Moves the allocations of the bitmap itself (but not of its containers)
+ * with 'defragfn', which returns the new pointer, or NULL if the allocation
+ * was not moved. */
+void bitmapRoaringDefragHeader(robj *o, void *(*defragfn)(void *)) {
+    bitmapRoaring *bm = getBitmap(o), *newbm;
+    if ((newbm = defragfn(bm))) {
+        bm = newbm;
+        objectSetVal(o, bm);
+    }
+    roaring_bitmap_t *newrb;
+    if ((newrb = defragfn(bm->rb))) bm->rb = newrb;
+    roaring_array_t *ra = &bm->rb->high_low_container;
+    container_t **newcontainers;
+    if (ra->containers && (newcontainers = defragfn(ra->containers))) {
+        /* The keys and the typecodes follow the pointers in the same block. */
+        ra->containers = newcontainers;
+        ra->keys = (uint16_t *)(ra->containers + ra->allocation_size);
+        ra->typecodes = (uint8_t *)(ra->keys + ra->allocation_size);
+    }
+}
+
+static void defragContainer(roaring_array_t *ra, int32_t i, void *(*defragfn)(void *)) {
+    container_t *c = ra->containers[i], *newc;
+    uint8_t typecode = ra->typecodes[i];
+    /* Shared containers are only made by copy-on-write, which we never enable,
+     * and other bitmaps may point to them. */
+    if (typecode == SHARED_CONTAINER_TYPE) return;
+    if ((newc = defragfn(c))) {
+        c = newc;
+        ra->containers[i] = c;
+    }
+    switch (typecode) {
+    case BITSET_CONTAINER_TYPE: {
+        bitset_container_t *bc = CAST_bitset(c);
+        uint64_t *newwords;
+        if (bc->words && (newwords = defragfn(bc->words))) {
+            /* CRoaring allocates the words aligned to a cache line. jemalloc
+             * aligns blocks of this size (8 KB) to a page. */
+            serverAssert(((uintptr_t)newwords & (CACHE_LINE_SIZE - 1)) == 0);
+            bc->words = newwords;
+        }
+        break;
+    }
+    case ARRAY_CONTAINER_TYPE: {
+        array_container_t *ac = CAST_array(c);
+        uint16_t *newarray;
+        if (ac->array && (newarray = defragfn(ac->array))) ac->array = newarray;
+        break;
+    }
+    case RUN_CONTAINER_TYPE: {
+        run_container_t *rc = CAST_run(c);
+        rle16_t *newruns;
+        if (rc->runs && (newruns = defragfn(rc->runs))) rc->runs = newruns;
+        break;
+    }
+    default: serverPanic("Unknown Roaring container type %d", typecode);
+    }
+}
+
+/* Moves the allocations of up to 'count' containers, starting with the
+ * container at index 'cursor', with 'defragfn'. Returns the cursor to pass to
+ * the next call, or 0 once every container has been visited. Containers can
+ * come and go between calls: a cursor past the end just ends the scan. */
+unsigned long bitmapRoaringDefragContainers(robj *o, unsigned long cursor, size_t count, void *(*defragfn)(void *)) {
+    roaring_array_t *ra = &getBitmap(o)->rb->high_low_container;
+    unsigned long end = cursor + count;
+    if (end > (unsigned long)ra->size) end = (unsigned long)ra->size;
+    for (unsigned long i = cursor; i < end; i++) {
+        defragContainer(ra, (int32_t)i, defragfn);
+        server.stat_active_defrag_scanned++;
+    }
+    return end < (unsigned long)ra->size ? end : 0;
 }
 
 /* ---------------------------- Bit access --------------------------------- */
@@ -499,7 +618,7 @@ sds bitmapRoaringExport(robj *o) {
  * valid bitmap. The bitmap is just long enough to hold the largest value, so
  * an empty Roaring bitmap gives a bitmap of zero bytes. The containers are
  * kept as the payload has them, as for RESTORE: AOF rewrite and slot
- * migration, which send R.IMPORT, then rebuild the same containers. */
+ * migration, which send BITIMPORT, then rebuild the same containers. */
 robj *bitmapRoaringImport(const char *payload, size_t size) {
     roaring_bitmap_t *rb = deserializeRoaring(payload, size);
     if (rb == NULL) return NULL;

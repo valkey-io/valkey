@@ -35,6 +35,15 @@ size_t bitmapRoaringAllocSize(const struct serverObject *o);
 size_t bitmapRoaringFreeEffort(const struct serverObject *o);
 void bitmapRoaringDigest(unsigned char *digest, const struct serverObject *o);
 
+/* Active defrag. 'defragfn' returns the new pointer of a moved allocation, or
+ * NULL if it was not moved. */
+size_t bitmapRoaringContainerCount(const struct serverObject *o);
+void bitmapRoaringDefragHeader(struct serverObject *o, void *(*defragfn)(void *));
+unsigned long bitmapRoaringDefragContainers(struct serverObject *o,
+                                            unsigned long cursor,
+                                            size_t count,
+                                            void *(*defragfn)(void *));
+
 /* Bit access. Offsets must be below BITMAP_ROARING_MAX_BYTES * 8. */
 void bitmapRoaringGrow(struct serverObject *o, size_t len);
 int bitmapRoaringGetBit(const struct serverObject *o, uint64_t offset);
@@ -49,7 +58,7 @@ void bitmapRoaringWriteBytes(struct serverObject *o, size_t start, size_t count,
 sds bitmapRoaringSerialize(const struct serverObject *o);
 struct serverObject *bitmapRoaringDeserialize(const char *payload, size_t size, size_t len);
 
-/* Portable serialization format of Roaring bitmaps (R.EXPORT, R.IMPORT). */
+/* Portable serialization format of Roaring bitmaps (BITEXPORT, BITIMPORT). */
 sds bitmapRoaringExport(struct serverObject *o);
 struct serverObject *bitmapRoaringImport(const char *payload, size_t size);
 

@@ -650,6 +650,25 @@ static void defragModule(serverDb *db, robj *obj) {
     if (!moduleDefragValue(sds_key_passed_as_robj, obj, db->id)) defragLater(obj);
 }
 
+/* Containers of a bitmap defragged at each step of a later scan. */
+#define DEFRAG_BITMAP_CONTAINERS_PER_STEP 64
+
+static void scanLaterBitmap(robj *ob, unsigned long *cursor) {
+    serverAssert(ob->type == OBJ_BITMAP && ob->encoding == OBJ_ENCODING_ROARING);
+    *cursor = bitmapRoaringDefragContainers(ob, *cursor, DEFRAG_BITMAP_CONTAINERS_PER_STEP, activeDefragAlloc);
+}
+
+/* A bitmap has two allocations per container, up to 2^16 containers. */
+static void defragBitmap(robj *ob) {
+    serverAssert(ob->type == OBJ_BITMAP && ob->encoding == OBJ_ENCODING_ROARING);
+    bitmapRoaringDefragHeader(ob, activeDefragAlloc);
+    size_t n = bitmapRoaringContainerCount(ob);
+    if (n > server.active_defrag_max_scan_fields)
+        defragLater(ob);
+    else
+        bitmapRoaringDefragContainers(ob, 0, n, activeDefragAlloc);
+}
+
 /* for each key we scan in the main dict, this function will attempt to defrag
  * all the various pointers it has. */
 static void defragKey(defragKeysCtx *ctx, robj **elemref) {
@@ -716,7 +735,7 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
     } else if (ob->type == OBJ_PATH_HASH) {
         /* Path hash payload defragmentation is intentionally deferred. */
     } else if (ob->type == OBJ_BITMAP) {
-        /* Defragmentation of the Roaring containers is not implemented yet. */
+        defragBitmap(ob);
     } else if (ob->type == OBJ_MODULE) {
         defragModule(db, ob);
     } else {
@@ -796,6 +815,8 @@ static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime, in
             scanLaterHash(ob, cursor);
         } else if (ob->type == OBJ_STREAM && ob->encoding == OBJ_ENCODING_STREAM) {
             return scanLaterStreamListpacks(ob, cursor, endtime);
+        } else if (ob->type == OBJ_BITMAP && ob->encoding == OBJ_ENCODING_ROARING) {
+            scanLaterBitmap(ob, cursor);
         } else if (ob->type == OBJ_MODULE) {
             /* Fun fact (and a bug since forever): The key is passed to
              * moduleLateDefrag as an sds string, but the parameter is declared

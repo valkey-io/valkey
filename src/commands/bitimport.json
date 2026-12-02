@@ -1,24 +1,25 @@
 {
-    "R.EXPORT": {
-        "summary": "Returns the set bits of a bitmap or a string as a Roaring bitmap in the portable serialization format.",
-        "complexity": "O(N) where N is the size of the serialized bitmap, or the length of the string for a string.",
+    "BITIMPORT": {
+        "summary": "Creates a bitmap from a Roaring bitmap in the portable serialization format.",
+        "complexity": "O(N) where N is the size of the serialized bitmap.",
         "group": "bitmap",
         "since": "9.3.0",
-        "arity": 2,
-        "function": "rexportCommand",
+        "arity": 3,
+        "function": "bitimportCommand",
         "command_flags": [
-            "READONLY"
+            "WRITE",
+            "DENYOOM"
         ],
         "acl_categories": [
             "BITMAP",
-            "READ",
+            "WRITE",
             "SLOW"
         ],
         "key_specs": [
             {
                 "flags": [
-                    "RO",
-                    "ACCESS"
+                    "OW",
+                    "UPDATE"
                 ],
                 "begin_search": {
                     "index": {
@@ -35,22 +36,17 @@
             }
         ],
         "reply_schema": {
-            "oneOf": [
-                {
-                    "description": "The set bits, as a Roaring bitmap in the portable serialization format.",
-                    "type": "string"
-                },
-                {
-                    "description": "Key does not exist.",
-                    "type": "null"
-                }
-            ]
+            "const": "OK"
         },
         "arguments": [
             {
                 "name": "key",
                 "type": "key",
                 "key_spec_index": 0
+            },
+            {
+                "name": "payload",
+                "type": "string"
             }
         ]
     }

@@ -122,7 +122,7 @@ start_server {tags {"bitmap"}} {
         r rpush list a
         foreach cmd {{setbit list 0 1} {getbit list 0} {bitcount list} {bitpos list 1}
                      {bitfield list get u8 0} {bitfield_ro list get u8 0} {bitop or list list}
-                     {bitconvert list bitmap} {r.export list}} {
+                     {bitconvert list bitmap} {bitexport list}} {
             assert_error {*WRONGTYPE*} {r {*}$cmd}
         }
         r del list
@@ -441,6 +441,23 @@ start_server {tags {"bitmap"}} {
         assert_equal "" [bitmap_bytes empty]
     } {} {needs:debug}
 
+    test {Bitmap: MEMORY USAGE counts the memory that DEL frees} {
+        test_config_set r lazyfree-lazy-user-del no
+        bitmap_new k
+        # One bit in each of 2000 containers: the container structs and the
+        # spare capacity of the arrays are most of the memory, and both used
+        # to be left out.
+        r eval {for i = 0, 1999 do server.call('setbit', KEYS[1], i * 65536 + 7, 1) end} 1 k
+        assert_equal 2000 [r bitcount k]
+        set usage [r memory usage k]
+        set before [s used_memory]
+        assert_equal 1 [r del k]
+        set freed [expr {$before - [s used_memory]}]
+        # MEMORY USAGE also counts the key and its object, which DEL frees too.
+        # Allow some noise from client buffers.
+        assert_range $usage [expr {$freed * 95 / 100}] [expr {$freed * 105 / 100}]
+    }
+
     test {Bitmap: sparse bitmaps use little memory} {
         bitmap_new k
         r setbit k [expr {(1 << 32) - 1}] 1
@@ -467,13 +484,13 @@ start_server {tags {"bitmap"}} {
         r del k
     }
 
-    test {Bitmap: R.EXPORT writes the portable format, from strings and bitmaps} {
+    test {Bitmap: BITEXPORT writes the portable format, from strings and bitmaps} {
         foreach type {string bitmap} {
             r del k
             if {$type eq {bitmap}} { bitmap_new k }
             foreach bit {9 1 5} { r setbit k $bit 1 }
             assert_equal $type [r type k]
-            assert_equal [roaring_array_payload 0 {1 5 9}] [r r.export k]
+            assert_equal [roaring_array_payload 0 {1 5 9}] [r bitexport k]
         }
         # A string encoded as an integer exports the bits of its digits.
         r set k 12345
@@ -481,21 +498,21 @@ start_server {tags {"bitmap"}} {
         r set plain x
         r setrange plain 0 12345
         assert_encoding raw plain
-        assert_equal [r r.export plain] [r r.export k]
+        assert_equal [r bitexport plain] [r bitexport k]
         # Strings without set bits export the empty bitmap.
         r set k ""
-        assert_equal [binary format ii 12346 0] [r r.export k]
+        assert_equal [binary format ii 12346 0] [r bitexport k]
         r set k [string repeat "\x00" 100]
-        assert_equal [binary format ii 12346 0] [r r.export k]
-        assert_equal {} [r r.export nosuchkey]
+        assert_equal [binary format ii 12346 0] [r bitexport k]
+        assert_equal {} [r bitexport nosuchkey]
     }
 
-    test {Bitmap: R.IMPORT reads the portable format} {
+    test {Bitmap: BITIMPORT reads the portable format} {
         r del k
         r rpush k a
         r expire k 1000
         # Like SET, it replaces any value and its time to live.
-        assert_equal OK [r r.import k [roaring_array_payload 1 {3 7}]]
+        assert_equal OK [r bitimport k [roaring_array_payload 1 {3 7}]]
         assert_equal bitmap [r type k]
         assert_equal -1 [r ttl k]
         # Values 65539 and 65543: the bitmap ends with the byte of the last.
@@ -504,13 +521,13 @@ start_server {tags {"bitmap"}} {
         assert_equal 8193 [string length [bitmap_bytes k]]
         assert_equal {1 0 1} [list [r getbit k 65539] [r getbit k 65540] [r getbit k 65543]]
         # It exports the same bytes.
-        assert_equal [roaring_array_payload 1 {3 7}] [r r.export k]
+        assert_equal [roaring_array_payload 1 {3 7}] [r bitexport k]
         # The empty bitmap gives a bitmap of zero bytes.
-        assert_equal OK [r r.import k [binary format ii 12346 0]]
+        assert_equal OK [r bitimport k [binary format ii 12346 0]]
         assert_equal {1 bitmap 0} [list [r exists k] [r type k] [r bitcount k]]
     }
 
-    test {Bitmap: R.EXPORT and R.IMPORT round trip} {
+    test {Bitmap: BITEXPORT and BITIMPORT round trip} {
         foreach type {string bitmap} {
             bitmap_del k copy
             if {$type eq {bitmap}} { bitmap_new k }
@@ -521,8 +538,8 @@ start_server {tags {"bitmap"}} {
             for {set i 800000} {$i < 872000} {incr i 7} { r setbit k $i 1 }
             # The last byte holds a set bit, so the lengths are the same.
             r setbit k 3000000 1
-            r r.import copy [r r.export k]
-            assert_equal [r r.export k] [r r.export copy]
+            r bitimport copy [r bitexport k]
+            assert_equal [r bitexport k] [r bitexport copy]
             assert_equal [r bitcount k] [r bitcount copy]
             if {$type eq {bitmap}} {
                 assert_equal [debug_digest_value k] [debug_digest_value copy]
@@ -530,23 +547,23 @@ start_server {tags {"bitmap"}} {
         }
     }
 
-    test {Bitmap: R.IMPORT rejects invalid payloads} {
+    test {Bitmap: BITIMPORT rejects invalid payloads} {
         r del k
         set good [roaring_array_payload 0 {1 5 9}]
         foreach bad [list "" garbage [string range $good 0 end-1] "${good}x" [roaring_array_payload 0 {5 1 9}]] {
-            assert_error {*invalid Roaring bitmap payload*} {r r.import k $bad}
+            assert_error {*invalid Roaring bitmap payload*} {r bitimport k $bad}
         }
         assert_equal 0 [r exists k]
     }
 
-    test {Bitmap: R.IMPORT respects proto-max-bulk-len} {
+    test {Bitmap: BITIMPORT respects proto-max-bulk-len} {
         set last [roaring_array_payload 65535 {65535}]
         set old [lindex [r config get proto-max-bulk-len] 1]
         test_config_set r proto-max-bulk-len 1048576
-        assert_error {*proto-max-bulk-len*} {r r.import k $last}
+        assert_error {*proto-max-bulk-len*} {r bitimport k $last}
         r config set proto-max-bulk-len $old
         if {$old >= (1 << 29)} {
-            assert_equal OK [r r.import k $last]
+            assert_equal OK [r bitimport k $last]
             assert_equal 1 [r getbit k [expr {(1 << 32) - 1}]]
         }
         r del k
@@ -627,7 +644,7 @@ start_server {tags {"bitmap aofrw external:skip"} overrides {appendonly yes aof-
         r bitconvert e bitmap
         r setbit e 5 1
         r setbit e 4000 0
-        r r.import f [binary format ii 12346 0]
+        r bitimport f [binary format ii 12346 0]
         r bitconvert g bitmap
         r bitconvert h bitmap
         r bitfield h overflow fail incrby u8 800 300
@@ -683,7 +700,7 @@ start_server {tags {"bitmap repl external:skip"}} {
             $primary set s1 "abc"
             $primary bitop or dest s1 conv
             $primary bitop not k2 k
-            $primary r.import k3 [$primary r.export k]
+            $primary bitimport k3 [$primary bitexport k]
             $primary set back "xyz"
             $primary bitconvert back bitmap
             $primary bitconvert back string

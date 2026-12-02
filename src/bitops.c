@@ -1611,7 +1611,7 @@ void bitconvertCommand(client *c) {
     addReply(c, shared.cone);
 }
 
-/* R.EXPORT key
+/* BITEXPORT key
  *
  * Returns the bits of the bitmap or the string at 'key' in the portable
  * serialization format of Roaring bitmaps
@@ -1619,7 +1619,7 @@ void bitconvertCommand(client *c) {
  * libraries of most languages: CRoaring (C and C++), RoaringBitmap (Java),
  * roaring (Go), roaring-rs (Rust), pyroaring (Python); see
  * https://roaringbitmap.org. The length in bytes is not exported. */
-void rexportCommand(client *c) {
+void bitexportCommand(client *c) {
     robj *o = lookupKeyRead(c->db, c->argv[1]);
     if (o == NULL) {
         addReplyNull(c);
@@ -1634,13 +1634,13 @@ void rexportCommand(client *c) {
     addReplyBulkSds(c, payload);
 }
 
-/* R.IMPORT key payload
+/* BITIMPORT key payload
  *
  * Stores at 'key' the bitmap whose set bits are those of 'payload', a Roaring
  * bitmap in the portable serialization format. Like SET, it replaces any
  * value and its time to live. The bitmap is just long enough to hold the
  * largest value. */
-void rimportCommand(client *c) {
+void bitimportCommand(client *c) {
     robj *payload = getDecodedObject(c->argv[2]);
     robj *o = bitmapRoaringImport(objectGetVal(payload), sdslen(objectGetVal(payload)));
     decrRefCount(payload);

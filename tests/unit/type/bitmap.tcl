@@ -458,6 +458,33 @@ start_server {tags {"bitmap"}} {
         assert_range $usage [expr {$freed * 95 / 100}] [expr {$freed * 105 / 100}]
     }
 
+    test {Bitmap: a container stays near 8 KB when writes split its runs} {
+        # A full chunk is one run. Clearing every other bit, with SETBIT or
+        # BITFIELD, would split it into 32,768 runs (128 KB); the container
+        # must become a bitset instead, as large as the string's 8 KB.
+        foreach how {setbit bitfield} {
+            r set k [string repeat "\xff" 8192]
+            assert_equal 1 [r bitconvert k bitmap]
+            if {$how eq "setbit"} {
+                r eval {for i = 0, 65534, 2 do server.call('setbit', KEYS[1], i, 0) end} 1 k
+            } else {
+                r eval {for i = 0, 8191 do server.call('bitfield', KEYS[1], 'set', 'u8', i * 8, 85) end} 1 k
+            }
+            assert_equal 32768 [r bitcount k]
+            assert_equal [string repeat "U" 8192] [bitmap_bytes k]
+            assert_range [r memory usage k] 8192 9500
+        }
+
+        # The same container, imported as 32,768 runs of one value each.
+        set runs {}
+        for {set i 0} {$i < 32768} {incr i} {lappend runs [expr {2 * $i + 1}] 0}
+        set payload [binary format ssc 12347 0 1][binary format ss 0 32767][binary format s 32768][binary format s* $runs]
+        assert_equal OK [r bitimport k $payload]
+        assert_equal 32768 [r bitcount k]
+        assert_equal [string repeat "U" 8192] [bitmap_bytes k]
+        assert_range [r memory usage k] 8192 9500
+    }
+
     test {Bitmap: sparse bitmaps use little memory} {
         bitmap_new k
         r setbit k [expr {(1 << 32) - 1}] 1

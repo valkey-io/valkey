@@ -125,7 +125,43 @@ static inline uint64_t reverseBitsInBytes(uint64_t w) {
     return w;
 }
 
+/* --------------------------- Run containers ------------------------------ */
+
+/* A run container is larger than a bitset (8 KB) past this many runs. */
+#define RUN_MAX_RUNS (CHUNK_BYTES / sizeof(rle16_t))
+
+/* CRoaring does not convert a run container when a single value is added or
+ * removed, so SETBIT and BITFIELD can split one into up to 32,768 runs (128 KB,
+ * 16 times the bitset), and a payload can hold such containers too. Converting
+ * a run container that grows past the size of a bitset bounds every container
+ * to about 8 KB, as for the string. The new container (a bitset or an array)
+ * does not turn back into runs on writes, so this does not flip back and
+ * forth. */
+static void compactRunContainerAt(roaring_array_t *ra, int32_t i) {
+    if (ra->typecodes[i] != RUN_CONTAINER_TYPE) return;
+    run_container_t *rc = CAST_run(ra->containers[i]);
+    if ((size_t)rc->n_runs <= RUN_MAX_RUNS) return;
+    uint8_t typecode;
+    ra->containers[i] = convert_run_to_efficient_container_and_free(rc, &typecode);
+    ra->typecodes[i] = typecode;
+}
+
+/* Compacts the container holding 'value', after a write to it. */
+static void compactRunContainerOf(roaring_bitmap_t *rb, uint32_t value) {
+    roaring_array_t *ra = &rb->high_low_container;
+    int32_t i = ra_get_index(ra, (uint16_t)(value >> 16));
+    if (i >= 0) compactRunContainerAt(ra, i);
+}
+
+static void compactRunContainers(roaring_bitmap_t *rb) {
+    roaring_array_t *ra = &rb->high_low_container;
+    for (int32_t i = 0; i < ra->size; i++) compactRunContainerAt(ra, i);
+}
+
+/* Every bitmap is made here, so no container is larger than about 8 KB,
+ * whatever its source (BITCONVERT, BITIMPORT, RDB, BITOP). */
 static robj *createObjectFromRoaring(roaring_bitmap_t *rb, size_t len) {
+    compactRunContainers(rb);
     bitmapRoaring *bm = zmalloc(sizeof(*bm));
     bm->rb = rb;
     bm->len = len;
@@ -459,8 +495,10 @@ int bitmapRoaringGetBit(const robj *o, uint64_t offset) {
 int bitmapRoaringSetBit(robj *o, uint64_t offset, int on) {
     bitmapRoaring *bm = getBitmap(o);
     serverAssert(offset >> 3 < bm->len);
-    if (on) return !roaring_bitmap_add_checked(bm->rb, (uint32_t)offset);
-    return roaring_bitmap_remove_checked(bm->rb, (uint32_t)offset);
+    int old = on ? !roaring_bitmap_add_checked(bm->rb, (uint32_t)offset)
+                 : roaring_bitmap_remove_checked(bm->rb, (uint32_t)offset);
+    compactRunContainerOf(bm->rb, (uint32_t)offset);
+    return old;
 }
 
 /* Number of set bits from offset 'first' to 'last', inclusive. */
@@ -549,6 +587,9 @@ void bitmapRoaringWriteBytes(robj *o, size_t start, size_t count, const unsigned
         }
     }
     roaring_bitmap_add_many(bm->rb, n, values);
+    /* At most 9 bytes: one container, or two. */
+    compactRunContainerOf(bm->rb, (uint32_t)first);
+    compactRunContainerOf(bm->rb, (uint32_t)(first + (uint64_t)count * 8 - 1));
 }
 
 /* ------------------------ Portable serialization -------------------------- */

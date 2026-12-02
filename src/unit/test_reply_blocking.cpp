@@ -13,6 +13,7 @@
 
 extern "C" {
 #include "bio.h"
+#include "monotonic.h"
 #include "reply_blocking.h"
 #include "server.h"
 #include "uncommitted_keys.h"
@@ -2303,4 +2304,206 @@ TEST_F(FuncStoreModuleUnitTest, ModuleFunctionLoadHoldsNextFunctionRead) {
     listRelease(server.clients);
     server.clients = old_clients;
     server.main_thread_id = old_main_thread;
+}
+
+/* ===================== Re-executed pop blocked by a module KSN ===================== */
+
+/* A blocked BLMPOP/BLPOP is re-executed by unblockClientOnKey() inside an
+ * execution unit of its own (blocked.c:766-776): the pop reply is written while
+ * execution_nesting > 0 and the LPOP is still only in server.also_propagate.
+ * A module subscribed to the list event blocks the client from its KSN callback
+ * (RM_BlockClient, module.c), so listPopRangeAndReplyWithKey() leaves the reply
+ * in c->deferred_reply (t_list.c:640-650). The reply contains the popped
+ * element, so it must not reach the client before the LPOP's offset is durable. */
+class CobDeferredReplyBoundaryTest : public FullReplyBlockingTest {
+  protected:
+    void SetUp() override {
+        FullReplyBlockingTest::SetUp();
+        /* A held response starts its latency timer (initCmdMetrics); the server
+         * calls monotonicInit() at startup. */
+        monotonicInit();
+    }
+};
+
+static void appendDeferredReplyBlock(client *c, const char *s) {
+    size_t len = strlen(s);
+    clientReplyBlock *blk = (clientReplyBlock *)zcalloc(sizeof(clientReplyBlock) + 64);
+    blk->size = 64;
+    memcpy(blk->buf, s, len);
+    blk->used = len;
+    listAddNodeTail(c->deferred_reply, blk);
+    c->deferred_reply_bytes += 64;
+}
+
+/* Drive the real hooks in the order the server runs them for the re-executed
+ * pop. ready_key_offset is the offset at which the write that made the key
+ * ready was stamped, or -1 when that write propagated nothing.
+ * Returns the client; the caller checks and frees it. */
+static client *runReexecutedPop(struct serverCommand *cmd, robj *key, long long ready_key_offset,
+                                long long pop_offset, bool ksn_block) {
+    client *c = (client *)zcalloc(sizeof(client));
+    replyBlockingClientInit(c);
+    c->reply = listCreate();
+    listSetFreeMethod(c->reply, freeClientReplyValue);
+    c->deferred_reply = listCreate();
+    listSetFreeMethod(c->deferred_reply, freeClientReplyValue);
+    c->deferred_reply_bytes = ULLONG_MAX; /* deferred buffer off, as for any client */
+    c->db = server.db[0];
+    c->cmd = cmd;
+
+    /* unblockClientOnKey(): reexecuting_command = 1, current_client = c,
+     * enterExecutionUnit(1, 0), then processCommandAndResetClient(). */
+    c->flag.reexecuting_command = 1;
+    server.current_client = c;
+    server.execution_nesting = 1;
+    server.also_propagate.numops = 0;
+
+    /* processCommand(): server.c:5135 */
+    beginCommandReplyBlocking(c);
+    EXPECT_TRUE(c->reply_blocking_state.offset.recorded);
+    /* call(): server.c:4259 */
+    recordReplOffsetBaseline(c);
+
+    /* blmpopCommand -> listPopRangeAndReplyWithKey(): lookupKey of the ready key
+     * (replyBlockingTrackKeyRead), initDeferredReplyBuffer(), reply into the
+     * deferred buffer, LPOP queued in also_propagate, KSN "lpop" -> the module
+     * calls RM_BlockClient() (c->flag.blocked, deferred buffer kept). */
+    if (ready_key_offset != -1) replyBlockingTrackKeyRead(c->db, key);
+    c->deferred_reply_bytes = 0;
+    appendDeferredReplyBlock(c, "*2\r\n$1\r\nk\r\n*1\r\n$5\r\nvalue\r\n");
+    server.also_propagate.numops = 1;
+    if (!ksn_block) {
+        /* Control: no module blocks the client, the reply lands in the COB
+         * before finalize (commitDeferredReplyBuffer(c, 1) at t_list.c:650). */
+        listJoin(c->reply, c->deferred_reply);
+        c->deferred_reply_bytes = ULLONG_MAX;
+    }
+    /* call(): server.c:4520. Run here before the blocked flag is set, which only
+     * skips its isClientBlockedByModule() gate (needs a module handle); with
+     * execution_nesting > 0 a replicating command contributes -1 either way
+     * (reply_blocking.c:751-755). */
+    computeCommandBlockingOffset(c);
+    if (ksn_block) {
+        c->flag.blocked = 1;
+        commitDeferredReplyBuffer(c, 1); /* t_list.c:650: skipped, client is blocked */
+        EXPECT_EQ(listLength(c->reply), 0u);
+    }
+
+    /* processCommand(): server.c:5138 */
+    finalizeCommandReplyBlocking(c);
+
+    /* unblockClientOnKey(): exitExecutionUnit(); afterCommand() ->
+     * postExecutionUnitOperations(): propagate the LPOP, stamp the unit. */
+    server.execution_nesting = 0;
+    server.also_propagate.numops = 0;
+    server.primary_repl_offset = pop_offset;
+    replyBlockingStampExecutionUnit();
+    c->flag.reexecuting_command = 0;
+    server.current_client = nullptr;
+    if (!ksn_block) return c;
+
+    /* The module's worker calls RM_UnblockClient(); moduleHandleBlockedClients()
+     * -> commitDeferredReplyBuffer(c, 0) (module.c:9314). Its body up to
+     * prepareClientToWrite(), which needs a connection (networking.c:1779-1793). */
+    c->flag.blocked = 0;
+    replyBlockingSnapshotBeforeDeferredReplyCommit(c);
+    listJoin(c->reply, c->deferred_reply);
+    c->reply_bytes += c->deferred_reply_bytes;
+    c->deferred_reply_bytes = ULLONG_MAX;
+    replyBlockingApplyDeferredReplyBoundary(c);
+    return c;
+}
+
+static void freeReexecClient(client *c) {
+    replyBlockingClientReset(c);
+    listRelease(c->reply);
+    listRelease(c->deferred_reply);
+    zfree(c);
+}
+
+/* The cex: the key was made ready by a write that propagated nothing (or is
+ * already durable), so nothing raises the command offset; the LPOP of the
+ * re-execution propagates at 150 and is not durable (fsynced at 100). */
+TEST_F(CobDeferredReplyBoundaryTest, ReexecutedPopReplyHeldUntilPopIsDurable) {
+    struct serverCommand blmpop_cmd = {};
+    blmpop_cmd.declared_name = (char *)"blmpop";
+    blmpop_cmd.flags = CMD_WRITE | CMD_BLOCKING;
+    blmpop_cmd.proc = blmpopCommand;
+    robj *key = createStringObject("k", 1);
+
+    server.primary_repl_offset = 100;
+    server.fsynced_reploff = 100;
+    server.reply_blocking.previous_acked_offset = 100;
+
+    client *c = runReexecutedPop(&blmpop_cmd, key, -1, 150, true);
+
+    /* The popped element is now in the COB and the LPOP at 150 is not durable. */
+    ASSERT_EQ(listLength(c->reply), 1u);
+    ASSERT_LT(getDurablyCommittedOffset(), 150);
+    EXPECT_EQ(listLength(c->reply_blocking_state.blocked_responses), 1u)
+        << "pop reply committed to the COB with no held boundary: it is sent while the LPOP (offset 150) "
+           "is not durable (durable offset "
+        << getDurablyCommittedOffset() << ")";
+    if (listLength(c->reply_blocking_state.blocked_responses) > 0) {
+        blockedResponse *br = (blockedResponse *)listNodeValue(listLast(c->reply_blocking_state.blocked_responses));
+        EXPECT_EQ(br->primary_repl_offset, 150);
+    }
+    EXPECT_EQ(listLength(server.reply_blocking.clients_waiting_ack), 1u);
+
+    freeReexecClient(c);
+    decrRefCount(key);
+}
+
+/* Same path with the usual trigger, a replicated LPUSH at 120 that is not yet
+ * durable: the read raises the offset to 120, so the reply is held at 120, not
+ * at the LPOP's 150. An fsync covering 120 but not 150 releases it. */
+TEST_F(CobDeferredReplyBoundaryTest, ReexecutedPopReplyNotReleasedByReadyKeyAck) {
+    struct serverCommand blmpop_cmd = {};
+    blmpop_cmd.declared_name = (char *)"blmpop";
+    blmpop_cmd.flags = CMD_WRITE | CMD_BLOCKING;
+    blmpop_cmd.proc = blmpopCommand;
+    robj *key = createStringObject("k", 1);
+
+    server.fsynced_reploff = 100;
+    server.reply_blocking.previous_acked_offset = 100;
+    server.primary_repl_offset = 120;
+    markKeyDirty(key, server.db[0]); /* LPUSH k stamped at 120 */
+
+    client *c = runReexecutedPop(&blmpop_cmd, key, 120, 150, true);
+
+    ASSERT_EQ(listLength(c->reply), 1u);
+    ASSERT_EQ(listLength(c->reply_blocking_state.blocked_responses), 1u);
+    blockedResponse *br = (blockedResponse *)listNodeValue(listLast(c->reply_blocking_state.blocked_responses));
+    EXPECT_EQ(br->primary_repl_offset, 150)
+        << "pop reply held at the ready key's offset, not at the LPOP's offset 150: an ack of "
+        << br->primary_repl_offset << " releases the popped element while the LPOP is not durable";
+
+    freeReexecClient(c);
+    decrRefCount(key);
+}
+
+/* Control (passes): the same re-execution without a module KSN block is held
+ * at the LLONG_MAX placeholder and stamped with the LPOP's offset 150 when the
+ * unit propagates. Only the KSN-deferred branch, which runs first in
+ * finalizeCommandReplyBlocking(), loses that. */
+TEST_F(CobDeferredReplyBoundaryTest, ControlReexecutedPopWithoutKsnBlockHeldAtPopOffset) {
+    struct serverCommand blmpop_cmd = {};
+    blmpop_cmd.declared_name = (char *)"blmpop";
+    blmpop_cmd.flags = CMD_WRITE | CMD_BLOCKING;
+    blmpop_cmd.proc = blmpopCommand;
+    robj *key = createStringObject("k", 1);
+
+    server.primary_repl_offset = 100;
+    server.fsynced_reploff = 100;
+    server.reply_blocking.previous_acked_offset = 100;
+
+    client *c = runReexecutedPop(&blmpop_cmd, key, -1, 150, false);
+
+    ASSERT_EQ(listLength(c->reply), 1u);
+    ASSERT_EQ(listLength(c->reply_blocking_state.blocked_responses), 1u);
+    blockedResponse *br = (blockedResponse *)listNodeValue(listLast(c->reply_blocking_state.blocked_responses));
+    EXPECT_EQ(br->primary_repl_offset, 150);
+
+    freeReexecClient(c);
+    decrRefCount(key);
 }

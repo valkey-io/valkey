@@ -558,6 +558,8 @@ void replyBlockingApplyDeferredReplyBoundary(client *c) {
     if (c->reply_blocking_state.deferred_block_offset == -1) return;
     long long offset = c->reply_blocking_state.deferred_block_offset;
     c->reply_blocking_state.deferred_block_offset = -1;
+    /* The placeholder of a re-executed pop: its unit has propagated by now. */
+    if (offset > server.primary_repl_offset) offset = server.primary_repl_offset;
     if (!isPrimaryReplyBlockingEnabled()) {
         resetPreExecutionOffset(c);
         return;
@@ -969,7 +971,10 @@ void finalizeCommandReplyBlocking(client *c) {
          * deferred buffer, not the COB. Stash the offset and apply the boundary when the
          * reply is committed (commitDeferredReplyBuffer); block monitors now (not deferred). */
         resetPreExecutionOffset(c);
-        c->reply_blocking_state.deferred_block_offset = blocking_repl_offset;
+        /* A re-executed pop has not propagated yet (see below), so its own
+         * offset is not known: stash the placeholder, which the commit caps at
+         * the offset reached by then. */
+        c->reply_blocking_state.deferred_block_offset = placeholder ? LLONG_MAX : blocking_repl_offset;
     } else if (placeholder) {
         server.reply_blocking.has_placeholder_responses = true;
         blockClientOnReplOffset(c, LLONG_MAX);

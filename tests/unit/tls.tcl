@@ -99,23 +99,17 @@ start_server {tags {"tls"}} {
         }
 
         test {TLS: the certificate chain is validated by default} {
-            # Point --cacertdir at an empty directory so the test CA is not
-            # trusted and the chain must fail, independent of --verify-hostname.
-            # An empty dir (rather than omitting --cacert) keeps the result
-            # independent of SSL_CERT_FILE and the system trust store.
-            set emptyca [file join [pwd] tests/tmp emptyca-[pid]]
-            file mkdir $emptyca
-            try {
-                set rc [catch {
-                    exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
-                        --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
-                        --cacertdir $emptyca PING
-                } out]
-                assert_equal 1 $rc
-                assert_match {*certificate verify failed*} $out
-            } finally {
-                file delete -force $emptyca
-            }
+            # tests/tls/ca-empty is an empty trust directory created by
+            # gen-test-certs.sh. With it, the test CA is not trusted and the
+            # chain must fail, independent of --verify-hostname, SSL_CERT_FILE
+            # and the system trust store.
+            set rc [catch {
+                exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
+                    --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
+                    --cacertdir $::tlsdir/ca-empty PING
+            } out]
+            assert_equal 1 $rc
+            assert_match {*certificate verify failed*} $out
         }
 
         test {TLS: Verify tls-auth-clients behaves as expected} {

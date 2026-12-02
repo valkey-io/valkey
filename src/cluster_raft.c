@@ -436,6 +436,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
  * -------------------------------------------------------------------------- */
 
 static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx, const char *error));
+static void clusterRaftProposeNodeFail(clusterNode *node);
 static void clusterRaftDeferPendingProposals(void);
 static void clusterRaftCompletePendingProposal(int type, sds data, RaftProposalResult result, uint64_t index);
 static void clusterRaftCompleteUnchangedProposals(void);
@@ -738,12 +739,39 @@ static void clusterRaftSendBare(clusterLink *link, const char *verb) {
     clusterRaftSendMsg(link, msg);
 }
 
+/* Free a node's outbound link if its IP or cluster port changed, so we
+ * reconnect to the new address, like gossip. Then a node's link is always to
+ * its current address, and a HI from another node on it means that another
+ * node has that address. The link of the message being processed is kept. */
+static void clusterRaftNodeAddressUpdated(clusterNode *node, const char *old_ip, int old_cport) {
+    if (!node->link || node->link == RAFT_STATE()->processing_link) return;
+    if (node->cport == old_cport && strcmp(node->ip, old_ip) == 0) return;
+    serverLog(LL_NOTICE, "Address of node %.40s changed to %s:%d, dropping the link.", node->name, node->ip,
+              node->cport);
+    freeClusterLink(node->link);
+}
+
+static void clusterRaftUpdateNodeAddress(clusterNode *node, char *addr) {
+    char old_ip[NET_IP_STR_LEN];
+    int old_cport = node->cport;
+    memcpy(old_ip, node->ip, sizeof(old_ip));
+    if (clusterNodeParseAddressString(node, addr) == C_OK) clusterRaftNodeAddressUpdated(node, old_ip, old_cport);
+}
+
 /* HELLO handler: received on an inbound link. Binds the link to the sender. */
 static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     if (argc < 3 || sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
     char *sender_name = argv[1];
 
     serverLog(LL_DEBUG, "Received HELLO from %.40s.", sender_name);
+
+    /* We connected to ourselves, at an address another node had, e.g. one
+     * that we replaced. Don't treat our own link as a peer's. */
+    if (memcmp(sender_name, myself->name, CLUSTER_NAMELEN) == 0) {
+        serverLog(LL_VERBOSE, "Received HELLO from myself, dropping the link.");
+        freeClusterLink(link);
+        return 0;
+    }
 
     clusterNode *sender = clusterLookupNode(sender_name, CLUSTER_NAMELEN);
     if (!sender) {
@@ -752,6 +780,9 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     }
 
     /* Update sender address. */
+    char old_ip[NET_IP_STR_LEN];
+    int old_cport = sender->cport;
+    memcpy(old_ip, sender->ip, sizeof(old_ip));
     if (clusterNodeParseAddressString(sender, argv[2]) == C_ERR) {
         serverLog(LL_WARNING, "Bad address in HELLO from %.40s", sender_name);
         return 1;
@@ -759,6 +790,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     if (sender->ip[0] == '\0') {
         connAddrPeerName(link->conn, sender->ip, sizeof(sender->ip), NULL);
     }
+    clusterRaftNodeAddressUpdated(sender, old_ip, old_cport);
 
     /* Learn our own IP from the inbound connection if not yet known. */
     if (myself->ip[0] == '\0' && server.cluster_announce_ip == NULL) {
@@ -803,6 +835,22 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
             clusterDelNode(handshake);
         }
         serverLog(LL_NOTICE, "Handshake with node %.40s completed.", sender_name);
+    } else if (link->node && memcmp(link->node->name, sender_name, CLUSTER_NAMELEN) != 0) {
+        /* Another node answers at this node's address, e.g. a replacement
+         * that reuses its IP without its nodes.conf. Its messages must not
+         * count as the old node's, such as its ACKs and votes. The leader
+         * fails the old node. */
+        clusterNode *node = link->node;
+        serverLog(LL_VERBOSE, "Node %.40s answered on the link to %.40s, dropping the link.", sender_name,
+                  node->name);
+        if (RAFT_STATE()->role == RAFT_ROLE_LEADER && !(node->flags & CLUSTER_NODE_JOINING) && !nodeFailed(node) &&
+            !RAFT_NODE(node)->pending_fail_change) {
+            serverLog(LL_NOTICE, "Node %.40s answers at the address of %.40s, proposing NODE_FAIL.", sender_name,
+                      node->name);
+            clusterRaftProposeNodeFail(node);
+        }
+        freeClusterLink(link);
+        return 0;
     }
 
     clusterRaftState *rs = RAFT_STATE();
@@ -1469,6 +1517,32 @@ static void clusterRaftResolvePendingRead(raftPendingRead *r) {
     }
 }
 
+static int compareU64Desc(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x < y) - (x > y);
+}
+
+/* The quorum-th highest voter round confirms every read up to that round. */
+static uint64_t clusterRaftConfirmedRound(void) {
+    int quorum = clusterRaftQuorum();
+    if (quorum == 1 && nodeIsVoter(myself)) return UINT64_MAX;
+
+    uint64_t *rounds = zmalloc(dictSize(server.cluster->nodes) * sizeof(*rounds));
+    size_t count = 0;
+    dictIterator di;
+    dictInitIterator(&di, server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(&di)) != NULL) {
+        clusterNode *node = dictGetVal(de);
+        if (nodeIsVoter(node)) rounds[count++] = node == myself ? UINT64_MAX : RAFT_NODE(node)->acked_round;
+    }
+    dictResetIterator(&di);
+    qsort(rounds, count, sizeof(*rounds), compareU64Desc);
+    uint64_t confirmed = count >= (size_t)quorum ? rounds[quorum - 1] : 0;
+    zfree(rounds);
+    return confirmed;
+}
+
 /* Resolve the reads that a quorum has confirmed. If we're no longer the
  * leader, drop them: the proposers retry with the new leader. During a
  * leadership transfer, wait, since resolving a read may append. */
@@ -1476,6 +1550,8 @@ static void clusterRaftProcessPendingReads(void) {
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_reads) == 0) return;
     if (clusterRaftTransferSent()) return;
+    bool have_confirmed_round = false;
+    uint64_t confirmed_round = 0;
     listIter li;
     listNode *ln;
     listRewind(rs->pending_reads, &li);
@@ -1485,15 +1561,11 @@ static void clusterRaftProcessPendingReads(void) {
             listDelNode(rs->pending_reads, ln);
             continue;
         }
-        int acked = nodeIsVoter(myself) ? 1 : 0;
-        dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-        dictEntry *de;
-        while ((de = dictNext(di)) != NULL) {
-            clusterNode *node = dictGetVal(de);
-            if (node != myself && nodeIsVoter(node) && RAFT_NODE(node)->acked_round >= r->round) acked++;
+        if (!have_confirmed_round) {
+            confirmed_round = clusterRaftConfirmedRound();
+            have_confirmed_round = true;
         }
-        dictReleaseIterator(di);
-        if (acked < clusterRaftQuorum()) continue;
+        if (r->round > confirmed_round) break;
         listUnlinkNode(rs->pending_reads, ln);
         clusterRaftResolvePendingRead(r);
         raftPendingReadFree(r);
@@ -1880,7 +1952,7 @@ static void raftLogApply(raftLogEntry *e) {
                 }
             } else if (existing != myself) {
                 /* Update address for existing node. */
-                clusterNodeParseAddressString(existing, argv[1]);
+                clusterRaftUpdateNodeAddress(existing, argv[1]);
             }
             /* On first official join, clear JOINING and mark voter/learner. */
             clusterNode *joined = existing ? existing : clusterLookupNode(argv[0], CLUSTER_NAMELEN);
@@ -2072,7 +2144,7 @@ static void raftLogApply(raftLogEntry *e) {
 
             if (node && node != myself) {
                 clusterRaftClearOptionalNodeInfo(node);
-                clusterNodeParseAddressString(node, argv[1]);
+                clusterRaftUpdateNodeAddress(node, argv[1]);
                 /* Apply self-set flags. TODO: split on comma and compare
                  * each part individually when more flags are added. */
                 if (argc >= 3) {
@@ -2378,11 +2450,6 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
     return 1;
 }
 
-static int raftCompareIndexDesc(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x < y) - (x > y);
-}
-
 /* Commit the highest index that a quorum of voters has, if it's from the
  * current term (Raft paper §5.4.2). Terms never decrease along the log, so if
  * it isn't, no lower index is either. */
@@ -2407,7 +2474,7 @@ static void clusterRaftAdvanceCommitIndex(void) {
     dictReleaseIterator(di);
 
     if (count >= quorum) {
-        qsort(match, count, sizeof(uint64_t), raftCompareIndexDesc);
+        qsort(match, count, sizeof(uint64_t), compareU64Desc);
         uint64_t candidate = match[quorum - 1];
         if (candidate > rs->commit_index && raftLogTermAt(candidate) == rs->current_term)
             rs->commit_index = candidate;
@@ -2636,13 +2703,26 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
      * sets it again, as when loading nodes.conf. A joiner keeps JOINING until it
      * finds itself in the snapshot. Nodes that we know of but that aren't in
      * the log yet (JOINING or HANDSHAKE) are left out of snapshots, so if the
-     * snapshot doesn't include them, they are kept as they are. */
+     * snapshot doesn't include them, they are kept as they are. The old
+     * addresses are kept, to drop the links of nodes whose address changes. */
+    struct {
+        clusterNode *node;
+        char ip[NET_IP_STR_LEN];
+        int cport;
+    } *old_addrs = zmalloc(sizeof(*old_addrs) * dictSize(server.cluster->nodes));
+    int num_old_addrs = 0;
     {
         dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
             clusterNode *node = dictGetVal(de);
             if (node != myself && clusterRaftIsLocalOnlyNode(node, seen)) continue;
+            if (node != myself) {
+                old_addrs[num_old_addrs].node = node;
+                memcpy(old_addrs[num_old_addrs].ip, node->ip, NET_IP_STR_LEN);
+                old_addrs[num_old_addrs].cport = node->cport;
+                num_old_addrs++;
+            }
             int keep = CLUSTER_NODE_MYSELF;
             if (node == myself && rs->role == RAFT_ROLE_JOINER) keep |= CLUSTER_NODE_JOINING;
             node->flags &= keep;
@@ -2674,6 +2754,10 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
         }
         sdsfreesplitres(largv, largc);
     }
+    for (int i = 0; i < num_old_addrs; i++) {
+        clusterRaftNodeAddressUpdated(old_addrs[i].node, old_addrs[i].ip, old_addrs[i].cport);
+    }
+    zfree(old_addrs);
     clusterRaftClearOptionalNodeInfo(myself);
     if (clusterNodeParseAddressString(myself, my_addr) == C_ERR) {
         serverPanic("INSTALL_SNAPSHOT: failed to restore our address: %s", my_addr);
@@ -3116,6 +3200,48 @@ static void clusterRaftInitLast(void) {
     }
 }
 
+/* Leader: propose NODE_FAIL for a node. If it's a primary with replicas,
+ * first send REPL_OFFSETS to each replica with all sibling offsets so they
+ * can rank themselves for automatic failover. */
+static void clusterRaftProposeNodeFail(clusterNode *node) {
+    if (!nodeIsReplica(node) && clusterNodeNumReplicas(node) > 0) {
+        int num_replicas = clusterNodeNumReplicas(node);
+        sds hint = wireNewMsg("REPL_OFFSETS");
+        for (int r = 0; r < num_replicas; r++) {
+            clusterNode *replica = clusterNodeGetReplica(node, r);
+            long long roff = (replica == myself) ? clusterRaftMyReplicationOffset() : replica->repl_offset;
+            hint = sdscatlen(hint, " ", 1);
+            hint = sdscatlen(hint, replica->name, CLUSTER_NAMELEN);
+            hint = sdscatfmt(hint, " %I", roff);
+        }
+        hint = wireFinishMsg(hint);
+
+        /* Build a send block and send to remote replicas. */
+        size_t hint_len = sdslen(hint);
+        clusterMsgSendBlock *block = clusterAllocMsgSendBlock(hint_len);
+        memcpy(block->data, hint, hint_len);
+        sdsfree(hint);
+        for (int r = 0; r < num_replicas; r++) {
+            clusterNode *replica = clusterNodeGetReplica(node, r);
+            if (replica == myself) continue;
+            clusterLink *link = replica->link;
+            if (link) {
+                clusterLinkSendBlock(link, block);
+            } else {
+                serverLog(LL_WARNING, "No outbound link to replica %.40s for REPL_OFFSETS.",
+                          replica->name);
+            }
+        }
+        clusterMsgSendBlockDecrRefCount(block);
+    }
+
+    sds entry = sdsnew("NODE_FAIL ");
+    entry = sdscatlen(entry, node->name, CLUSTER_NAMELEN);
+    clusterRaftPropose(entry, NULL, NULL);
+    sdsfree(entry);
+    RAFT_NODE(node)->pending_fail_change = 1;
+}
+
 /* Leader: detect node failures and propose NODE_FAIL. */
 static void clusterRaftDetectFailures(mstime_t now) {
     mstime_t node_timeout = server.cluster_node_timeout;
@@ -3147,45 +3273,7 @@ static void clusterRaftDetectFailures(mstime_t now) {
             now - rd->last_ack_time > node_timeout) {
             serverLog(LL_NOTICE, "Node %.40s not responding, proposing NODE_FAIL.", node->name);
 
-            /* If the failed node is a primary with replicas, send
-             * REPL_OFFSETS to each replica with all sibling offsets
-             * so they can rank themselves for automatic failover. */
-            if (!nodeIsReplica(node) && clusterNodeNumReplicas(node) > 0) {
-                int num_replicas = clusterNodeNumReplicas(node);
-                sds hint = wireNewMsg("REPL_OFFSETS");
-                for (int r = 0; r < num_replicas; r++) {
-                    clusterNode *replica = clusterNodeGetReplica(node, r);
-                    long long roff = (replica == myself) ? clusterRaftMyReplicationOffset() : replica->repl_offset;
-                    hint = sdscatlen(hint, " ", 1);
-                    hint = sdscatlen(hint, replica->name, CLUSTER_NAMELEN);
-                    hint = sdscatfmt(hint, " %I", roff);
-                }
-                hint = wireFinishMsg(hint);
-
-                /* Build a send block and send to remote replicas. */
-                size_t hint_len = sdslen(hint);
-                clusterMsgSendBlock *block = clusterAllocMsgSendBlock(hint_len);
-                memcpy(block->data, hint, hint_len);
-                sdsfree(hint);
-                for (int r = 0; r < num_replicas; r++) {
-                    clusterNode *replica = clusterNodeGetReplica(node, r);
-                    if (replica == myself) continue;
-                    clusterLink *link = replica->link;
-                    if (link) {
-                        clusterLinkSendBlock(link, block);
-                    } else {
-                        serverLog(LL_WARNING, "No outbound link to replica %.40s for REPL_OFFSETS.",
-                                  replica->name);
-                    }
-                }
-                clusterMsgSendBlockDecrRefCount(block);
-            }
-
-            sds entry = sdsnew("NODE_FAIL ");
-            entry = sdscatlen(entry, node->name, CLUSTER_NAMELEN);
-            clusterRaftPropose(entry, NULL, NULL);
-            sdsfree(entry);
-            rd->pending_fail_change = 1;
+            clusterRaftProposeNodeFail(node);
         }
     }
     dictReleaseIterator(di);
@@ -4109,19 +4197,18 @@ static sds clusterRaftAppendLogLines(sds config) {
  * and the caller replaces it with a full rewrite before sending AE_ACK. */
 static int clusterRaftPersistNewLogEntries(uint64_t from) {
     clusterRaftState *rs = RAFT_STATE();
+    if (rs->log_count == 0) return C_OK;
+    uint64_t base = rs->log[0]->index;
+    uint64_t start = from > base ? from - base : 0;
+    if (start >= rs->log_count) return C_OK;
+
     sds buf = sdsempty();
     size_t offset = 0, len;
     int fd;
-    for (uint64_t i = 0; i < rs->log_count; i++) {
-        raftLogEntry *e = rs->log[i];
-        if (e->index < from) continue;
-        buf = raftLogFormatLine(buf, e);
+    for (uint64_t i = start; i < rs->log_count; i++) {
+        buf = raftLogFormatLine(buf, rs->log[i]);
     }
     len = sdslen(buf);
-    if (len == 0) {
-        sdsfree(buf);
-        return C_OK;
-    }
     fd = open(server.cluster_configfile, O_WRONLY | O_APPEND);
     if (fd == -1) {
         serverLog(LL_WARNING, "Could not open cluster config for log append: %s", strerror(errno));

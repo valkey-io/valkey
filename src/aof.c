@@ -1250,7 +1250,11 @@ int aofOffloadFlushIsStuck(void) {
 
 static void processAofBioFlushResult(void) {
     int state = atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire);
-    if ((state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) && server.aof_bio_flush_timed_out) {
+    /* The give-up does not need the warning first: with
+     * aof-offload-flush-timeout 0 or >= aof-offload-failover-timeout the write
+     * is stuck without having timed out, and must be ended all the same. */
+    if ((state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) &&
+        (server.aof_bio_flush_timed_out || server.aof_bio_flush_stuck)) {
         serverLog(LL_WARNING, "Offloaded AOF write completed after %lld ms%s.",
                   (long long)(mstime() - server.aof_bio_flush_start),
                   server.aof_bio_flush_stuck ? ", accepting writes again" : "");
@@ -1330,7 +1334,8 @@ static int tryOffloadAofFlushToBio(void) {
     atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, memory_order_release);
     server.aof_bio_flush_start = mstime();
     server.aof_bio_flush_timed_out = 0;
-    server.aof_bio_flush_stuck = 0;
+    /* Also lifts the stuck pause, which clearing the flag alone left set. */
+    aofOffloadFlushStuckEnd();
 
     /* The buffer still uses memory until the write completes; like aof_buf,
      * it is not counted against maxmemory (freeMemoryGetNotCountedMemory()). */

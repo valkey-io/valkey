@@ -498,8 +498,8 @@ static bool raftEntryAffectsQuorum(int type, sds data);
 static raftQuorumChangeStatus clusterRaftQuorumChangeStatus(int type, sds data, uint64_t *same_index);
 static uint64_t raftInFlightQuorumChangeIndex(void);
 static void clusterRaftScheduleRetryAfter(void);
-static clusterNode *clusterRaftSelectPromotionCandidate(void);
-static clusterNode *clusterRaftSelectDemotionCandidate(mstime_t now);
+static clusterNode *clusterRaftSelectLearnerToPromote(void);
+static clusterNode *clusterRaftSelectVoterToDemote(mstime_t now);
 static void clusterRaftReconcileVoters(mstime_t now);
 
 static void clusterRaftRandomizeElectionTimeout(void) {
@@ -3529,7 +3529,7 @@ static void clusterRaftReapJoiningStubs(void) {
 /* A caught-up learner the leader may promote. cluster-voter no is never
  * eligible. yes is eligible above the target. auto is eligible only while
  * the voting set is below RAFT_TARGET_VOTERS. */
-static clusterNode *clusterRaftSelectPromotionCandidate(void) {
+static clusterNode *clusterRaftSelectLearnerToPromote(void) {
     uint64_t last = raftLogLastIndex();
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
@@ -3551,7 +3551,7 @@ static clusterNode *clusterRaftSelectPromotionCandidate(void) {
 
 /* Prefer cluster-voter no over excess auto voters. Keep a responsive majority
  * of the voting set that will remain after the demotion. */
-static clusterNode *clusterRaftSelectDemotionCandidate(mstime_t now) {
+static clusterNode *clusterRaftSelectVoterToDemote(mstime_t now) {
     if (server.cluster->size <= 1) return NULL;
     int responsive_voters = 1; /* The leader keeps its vote. */
     clusterNode *candidate = NULL, *unresponsive_candidate = NULL;
@@ -3607,13 +3607,13 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     clusterRaftState *rs = RAFT_STATE();
     if (rs->role != RAFT_ROLE_LEADER) return;
 
-    clusterNode *demote = clusterRaftSelectDemotionCandidate(now);
+    clusterNode *demote = clusterRaftSelectVoterToDemote(now);
     if (demote) {
         clusterRaftAppendMembershipChange(RAFT_ENTRY_DEL_VOTER, demote);
         return;
     }
 
-    clusterNode *promote = clusterRaftSelectPromotionCandidate();
+    clusterNode *promote = clusterRaftSelectLearnerToPromote();
     if (!promote) return;
     clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, promote);
 }

@@ -2925,6 +2925,76 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         wait_for_migration 2 16383
     }
 
+    test "RESP BGREWRITEAOF during slot import preserves keys and import state" {
+        # Disable RDB preamble so BGREWRITEAOF uses rewriteAppendOnlyFileRio()
+        assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble no]
+        assert_match "OK" [R 3 CONFIG SET aof-use-rdb-preamble no]
+
+        # Load data into slot 16383 on source node 2
+        populate 500 "$16383_slot_tag:1:" 1000 -2
+
+        # Pause migration after snapshot is imported while slot is still importing
+        set_debug_prevent_pause 1
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 2 16383]
+        wait_for_migration_field 2 $jobname state waiting-to-pause
+        wait_for_countkeysinslot 0 16383 500
+        wait_for_countkeysinslot 3 16383 500
+
+        # Rewrite AOF in RESP format on target primary and its replica while importing
+        assert_match "0" [R 0 DBSIZE]
+        assert_match "0" [R 3 DBSIZE]
+        R 0 BGREWRITEAOF
+        waitForBgrewriteaof [srv 0 client]
+        R 3 BGREWRITEAOF
+        waitForBgrewriteaof [srv -3 client]
+
+        # Allow migration to complete and verify keys survive AOF reload
+        set_debug_prevent_pause 0
+        wait_for_migration 0 16383
+        wait_for_countkeysinslot 3 16383 500
+        assert_match "1 1" [R 0 WAITAOF 1 1 0]
+
+        R 0 DEBUG LOADAOF
+        assert_match "500" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
+        assert_match "500" [R 0 DBSIZE]
+
+        R 3 DEBUG LOADAOF
+        assert_match "500" [R 3 CLUSTER COUNTKEYSINSLOT 16383]
+        assert_match "500" [R 3 DBSIZE]
+
+        # Move slot back to node 2 to test mid-import restart cleanup after RESP BGREWRITEAOF
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+        assert_match "500" [R 2 CLUSTER COUNTKEYSINSLOT 16383]
+        assert_match "0" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
+
+        set_debug_prevent_pause 1
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 2 16383]
+        wait_for_migration_field 2 $jobname state waiting-to-pause
+        wait_for_countkeysinslot 0 16383 500
+
+        # Rewrite AOF in RESP format on target primary while importing, then restart mid-import
+        R 0 BGREWRITEAOF
+        waitForBgrewriteaof [srv 0 client]
+        do_node_restart 0
+        wait_for_cluster_state ok
+        wait_for_migration_field 2 $jobname state failed
+
+        # Partial importing keys must be cleaned up on restart, not exposed
+        wait_for_countkeysinslot 0 16383 0
+        assert_match "0" [R 0 DBSIZE]
+        wait_for_sync [srv -3 client] 50 1000
+        wait_for_countkeysinslot 3 16383 0
+
+        # Restore defaults and clean up
+        set_debug_prevent_pause 0
+        assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble yes]
+        assert_match "OK" [R 3 CONFIG SET aof-use-rdb-preamble yes]
+        assert_match "OK" [R 2 FLUSHDB SYNC]
+    }
+
     test "AOF maintains consistency through many migrations" {
         # Load some data before the migration
         populate 500 "$16383_slot_tag:1:" 1 -2

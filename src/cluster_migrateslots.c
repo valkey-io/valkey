@@ -273,7 +273,7 @@ list *parseSlotRangesOrReply(client *c,
                              int *end_index_out,
                              clusterNode **node_out) {
     list *slot_ranges = createSlotRangeList();
-    *node_out = NULL;
+    if (node_out) *node_out = NULL;
     *end_index_out = c->argc;
     for (int i = start_index; i < c->argc; i += 2) {
         if (getLongLongFromObject(c->argv[i], NULL) != C_OK) {
@@ -301,17 +301,19 @@ list *parseSlotRangesOrReply(client *c,
                                 startslot, endslot);
             goto cleanup;
         }
-        /* Check if the current slot range is ready to do the migration. */
-        for (int j = startslot; j <= endslot; j++) {
-            if (server.cluster->slots[j] == NULL) {
-                addReplyErrorFormat(c, "Slot %d has no node served.", j);
-                goto cleanup;
-            }
-            if (!*node_out) {
-                *node_out = server.cluster->slots[j];
-            } else if (*node_out != server.cluster->slots[j]) {
-                addReplyError(c, "Requested slots span multiple shards");
-                goto cleanup;
+        if (node_out) {
+            /* Check if the current slot range is ready to do the migration. */
+            for (int j = startslot; j <= endslot; j++) {
+                if (server.cluster->slots[j] == NULL) {
+                    addReplyErrorFormat(c, "Slot %d has no node served.", j);
+                    goto cleanup;
+                }
+                if (!*node_out) {
+                    *node_out = server.cluster->slots[j];
+                } else if (*node_out != server.cluster->slots[j]) {
+                    addReplyError(c, "Requested slots span multiple shards");
+                    goto cleanup;
+                }
             }
         }
 
@@ -365,6 +367,41 @@ void fireModuleSlotMigrationEvent(slotMigrationJob *job, int subevent) {
     memcpy(info.job_name, job->name, CLUSTER_NAMELEN);
     moduleFireServerEvent(VALKEYMODULE_EVENT_ATOMIC_SLOT_MIGRATION, subevent, &info);
     zfree(info.slot_ranges);
+}
+
+/* Save the active slot imports to the AOF file using CLUSTER SYNCSLOTS ESTABLISH.
+ * The import job name and slot ranges are saved; SOURCE is omitted because AOF
+ * replay creates a tracking-only import job and does not require it. */
+int clusterAOFSaveSlotImports(rio *aof) {
+    if (!server.cluster_enabled) return C_OK;
+    if (listLength(server.cluster->slot_migration_jobs) == 0) return C_OK;
+    listNode *ln;
+    listIter li;
+    listNode *ln2;
+    listIter li2;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (isSlotMigrationJobFinished(job)) continue;
+        if (job->type == SLOT_MIGRATION_EXPORT) continue;
+
+        /* CLUSTER SYNCSLOTS ESTABLISH NAME <name> SLOTSRANGE <start> <end> ... */
+        long argc = 6 + (long)listLength(job->slot_ranges) * 2;
+        if (rioWriteBulkCount(aof, '*', argc) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "CLUSTER", 7) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "SYNCSLOTS", 9) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "ESTABLISH", 9) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "NAME", 4) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, job->name, CLUSTER_NAMELEN) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "SLOTSRANGE", 10) == 0) return C_ERR;
+        listRewind(job->slot_ranges, &li2);
+        while ((ln2 = listNext(&li2)) != NULL) {
+            slotRange *range = ln2->value;
+            if (rioWriteBulkLongLong(aof, range->start_slot) == 0) return C_ERR;
+            if (rioWriteBulkLongLong(aof, range->end_slot) == 0) return C_ERR;
+        }
+    }
+    return C_OK;
 }
 
 /* Save the active slot imports to the RDB file. The import job name and the
@@ -615,7 +652,7 @@ void clusterCommandSyncSlotsEstablish(client *c) {
                 goto cleanup;
             }
             /* parseSlotRanges will set i for the next iteration */
-            slot_ranges = parseSlotRangesOrReply(c, i + 1, &i, &owning_node);
+            slot_ranges = parseSlotRangesOrReply(c, i + 1, &i, is_tracking_only ? NULL : &owning_node);
             if (slot_ranges == NULL) {
                 goto cleanup;
             }

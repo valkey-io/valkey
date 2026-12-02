@@ -346,7 +346,7 @@ TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
     initClientReplicationData(c);
     c->flag.replica = 1;
     c->reply = listCreate();
-    /* Unsent compressed bytes and no backlog cursor. */
+    /* No backlog cursor, so the compression branch alone decides the result. */
     replicaCompressionState *compression = (replicaCompressionState *)zcalloc(sizeof(*compression));
     compression->out_buf = sdsnewlen("compressed", 10);
     compression->out_buf_pos = 4;

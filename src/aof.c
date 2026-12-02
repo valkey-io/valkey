@@ -2922,24 +2922,26 @@ int rewriteHashObject(rio *r, robj *key, robj *o) {
     long long count = 0, non_volatile_items;
     sds field, value;
 
-    /* First serialize volatile items if exist */
+    /* First serialize volatile items if exist. Replicas and servers in import
+     * mode must preserve expired-but-unreaped fields so they stay consistent
+     * with their primary/import source until an explicit HDEL/DEL arrives. */
     if (hashTypeHasVolatileFields(o)) {
-        hashTypeInitVolatileIterator(o, &hi);
+        bool preserve_expired = !iAmPrimary() || server.import_mode;
+        hashTypeInitVolatileIterator(o, &hi, preserve_expired);
         while (hashTypeNext(&hi) != C_ERR) {
             long long expiry = hashTypeCurrentExpiry(o, &hi);
+            if (!preserve_expired && expiry <= commandTimeSnapshot()) continue;
             field = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
             value = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_VALUE);
-            if (expiry > commandTimeSnapshot()) {
-                if (rioWriteBulkCount(r, '*', 8) == 0) goto werr;
-                if (rioWriteBulkString(r, "HSETEX", 6) == 0) goto werr;
-                if (rioWriteBulkObject(r, key) == 0) goto werr;
-                if (rioWriteBulkString(r, "PXAT", 4) == 0) goto werr;
-                if (rioWriteBulkLongLong(r, expiry) == 0) goto werr;
-                if (rioWriteBulkString(r, "FIELDS", 6) == 0) goto werr;
-                if (rioWriteBulkLongLong(r, 1) == 0) goto werr;
-                if (rioWriteBulkString(r, field, sdslen(field)) == 0) goto werr;
-                if (rioWriteBulkString(r, value, sdslen(value)) == 0) goto werr;
-            }
+            if (rioWriteBulkCount(r, '*', 8) == 0) goto werr;
+            if (rioWriteBulkString(r, "HSETEX", 6) == 0) goto werr;
+            if (rioWriteBulkObject(r, key) == 0) goto werr;
+            if (rioWriteBulkString(r, "PXAT", 4) == 0) goto werr;
+            if (rioWriteBulkLongLong(r, expiry) == 0) goto werr;
+            if (rioWriteBulkString(r, "FIELDS", 6) == 0) goto werr;
+            if (rioWriteBulkLongLong(r, 1) == 0) goto werr;
+            if (rioWriteBulkString(r, field, sdslen(field)) == 0) goto werr;
+            if (rioWriteBulkString(r, value, sdslen(value)) == 0) goto werr;
             sdsfree(field);
             sdsfree(value);
         }

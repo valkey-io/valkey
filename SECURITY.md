@@ -8,7 +8,7 @@ If you would like to be added to our list of vendors, please reach out to the Va
 ## Severity and CVEs
 
 We score vulnerabilities with CVSS 4.0, so you can estimate the severity before you contact the Valkey team: https://www.first.org/cvss/calculator/4.0
-We assign a CVE and follow our responsible disclosure procedure for issues that score High (7.0 or above).
+We assign a CVE and follow our responsible disclosure procedure for issues that score 7.5 or higher.
 Lower scores are fixed through a normal public pull request and noted in the release.
 Please still report those privately and we will tell you if we plan to fix it in public.
 When you report, please include the Valkey version, the relevant configuration, a reproducer if you have one, and the name you would like us to credit.

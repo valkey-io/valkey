@@ -12,11 +12,13 @@
 #include <unistd.h>
 
 extern "C" {
+#include "bio.h"
 #include "reply_blocking.h"
 #include "server.h"
 #include "uncommitted_keys.h"
 
 /* Forward declarations used by tests */
+int updateAppendFsync(const char **err); /* config.c */
 }
 
 /* ========================= Test Helpers ========================= */
@@ -2033,4 +2035,161 @@ TEST_F(AofStuckClusterPauseTest, FlushTimeoutAboveFailoverTimeoutLiftsPauseWhenS
     EXPECT_EQ(server.aof_bio_flush_stuck, 0) << "stuck flag survives the completed write";
     EXPECT_EQ(isPausedActions(PAUSE_ACTION_CLIENT_WRITE | PAUSE_ACTION_EXPIRE | PAUSE_ACTION_EVICT), 0u)
         << "client writes/expire/evict stay paused (PAUSE_DURING_AOF_STUCK, until LLONG_MAX) after the disk recovered";
+}
+
+/* ======================= Turning reply blocking on ======================= */
+
+/* Replies queued before reply blocking was on carry no boundary: a write that
+ * ran with it off, a GET of a key written under everysec, an EXEC that turned
+ * it on. The first flush after it turns on must therefore be the stock
+ * synchronous write+fsync, which runs before beforeSleep() sends replies, and
+ * not an offload to the BIO thread. */
+class ReplyBlockingEnableFlushTest : public FullReplyBlockingTest {
+  protected:
+    int old_aof_fd;
+    sds old_aof_buf;
+    int old_aof_pipe[2];
+    off_t old_last_incr_size;
+    off_t old_last_incr_fsync_offset;
+    off_t old_current_size;
+    long long old_pending;
+    list *old_clients;
+    list *old_replicas;
+    char path[512];
+    int fd;
+    int pipefds[2];
+
+    void SetUp() override {
+        FullReplyBlockingTest::SetUp();
+        static bool bio_started = false;
+        if (!bio_started) {
+            bioInit();
+            bio_started = true;
+        }
+        old_aof_fd = server.aof_fd;
+        old_aof_buf = server.aof_buf;
+        old_aof_pipe[0] = server.aof_pipe[0];
+        old_aof_pipe[1] = server.aof_pipe[1];
+        old_last_incr_size = server.aof_last_incr_size;
+        old_last_incr_fsync_offset = server.aof_last_incr_fsync_offset;
+        old_current_size = server.aof_current_size;
+        old_pending = __atomic_load_n(&server.fsynced_reploff_pending, __ATOMIC_RELAXED);
+        old_clients = server.clients;
+        old_replicas = server.replicas;
+        const char *tmpdir = getenv("TMPDIR");
+        snprintf(path, sizeof(path), "%s/rb-enable-aof-XXXXXX", tmpdir ? tmpdir : "/tmp");
+        fd = mkstemp(path);
+        ASSERT_GE(fd, 0);
+        ASSERT_EQ(pipe(pipefds), 0);
+        server.clients = listCreate();
+        server.replicas = listCreate();
+        server.aof_fd = fd;
+        server.aof_pipe[0] = pipefds[0];
+        server.aof_pipe[1] = pipefds[1];
+        server.aof_buf = sdsempty();
+        server.aof_last_incr_size = 0;
+        server.aof_last_incr_fsync_offset = 0;
+        server.aof_current_size = 0;
+        server.aof_flush_sleep = 0;
+        server.aof_no_fsync_on_rewrite = 0;
+        server.aof_last_write_status = C_OK;
+        server.aof_state = AOF_ON;
+        server.execution_nesting = 0;
+        __atomic_store_n(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, __ATOMIC_RELEASE);
+        server.fsynced_reploff = 0;
+        __atomic_store_n(&server.fsynced_reploff_pending, 0, __ATOMIC_RELAXED);
+        server.primary_repl_offset = 0;
+        server.mstime = mstime();
+    }
+
+    void TearDown() override {
+        bioDrainWorker(BIO_AOF_FSYNC);
+        __atomic_store_n(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, __ATOMIC_RELEASE);
+        server.aof_bio_flush_buf_alloc = 0;
+        server.aof_flush_sleep = 0;
+        sdsfree(server.aof_buf);
+        close(fd);
+        unlink(path);
+        close(pipefds[0]);
+        close(pipefds[1]);
+        listRelease(server.clients);
+        listRelease(server.replicas);
+        server.clients = old_clients;
+        server.replicas = old_replicas;
+        server.aof_fd = old_aof_fd;
+        server.aof_buf = old_aof_buf;
+        server.aof_pipe[0] = old_aof_pipe[0];
+        server.aof_pipe[1] = old_aof_pipe[1];
+        server.aof_last_incr_size = old_last_incr_size;
+        server.aof_last_incr_fsync_offset = old_last_incr_fsync_offset;
+        server.aof_current_size = old_current_size;
+        __atomic_store_n(&server.fsynced_reploff_pending, old_pending, __ATOMIC_RELAXED);
+        FullReplyBlockingTest::TearDown();
+    }
+
+    /* After beforeSleep()'s flush: everything written is fsynced on the main
+     * thread and counted durable, so queued replies may go out. */
+    void expectFlushedSynchronously(long long offset) {
+        EXPECT_EQ(__atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE), AOF_BIO_FLUSH_IDLE)
+            << "the flush was offloaded, so replies without a boundary go out before the fsync";
+        EXPECT_EQ(server.aof_last_incr_fsync_offset, server.aof_last_incr_size);
+        EXPECT_GE(getAofDurableOffset(), offset);
+    }
+};
+
+/* CONFIG SET bio-aof-offload-enabled yes after a SET in the same event-loop
+ * iteration (also inside MULTI/EXEC). */
+TEST_F(ReplyBlockingEnableFlushTest, EnablingOffloadSyncsTheNextFlush) {
+    server.bio_aof_offload_enabled = 0;
+    server.aof_fsync = AOF_FSYNC_ALWAYS;
+    replyBlockingReset();
+    ASSERT_FALSE(isReplyBlockingEnabled());
+
+    server.primary_repl_offset = 100;
+    server.aof_buf = sdscat(server.aof_buf, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
+    server.bio_aof_offload_enabled = 1;
+    replyBlockingReset();
+    ASSERT_TRUE(isPrimaryReplyBlockingEnabled());
+
+    server.aof_flush_sleep = 500000; /* an offloaded write would still be in flight */
+    flushAppendOnlyFile(0);
+    expectFlushedSynchronously(100);
+
+    /* Later flushes are offloaded again. */
+    server.aof_flush_sleep = 0;
+    server.primary_repl_offset = 150;
+    server.aof_buf = sdscat(server.aof_buf, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nw\r\n");
+    flushAppendOnlyFile(0);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    EXPECT_EQ(__atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE), AOF_BIO_FLUSH_DONE);
+}
+
+/* CONFIG SET appendfsync everysec -> always with a key written under everysec
+ * and not fsynced yet, and a new write in the same iteration. Also covers the
+ * empty-buffer "all fsync'd" branch of everysec, which publishes the offset of
+ * data that is not fsynced: after the enable it must not seed the watermark. */
+TEST_F(ReplyBlockingEnableFlushTest, EnablingAppendfsyncAlwaysSyncsEverysecData) {
+    server.bio_aof_offload_enabled = 1;
+    server.aof_fsync = AOF_FSYNC_EVERYSEC;
+    replyBlockingReset();
+    ASSERT_FALSE(isReplyBlockingEnabled());
+    server.aof_last_fsync = server.mstime - 100; /* last background fsync 100 ms ago */
+
+    server.primary_repl_offset = 100;
+    server.aof_buf = sdscat(server.aof_buf, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
+    flushAppendOnlyFile(0); /* written, not fsynced */
+    flushAppendOnlyFile(0); /* empty buffer: publishes offset 100 */
+    ASSERT_NE(server.aof_last_incr_fsync_offset, server.aof_last_incr_size);
+
+    server.aof_fsync = AOF_FSYNC_ALWAYS;
+    ASSERT_EQ(updateAppendFsync(nullptr), 1);
+    ASSERT_TRUE(isPrimaryReplyBlockingEnabled());
+
+    server.primary_repl_offset = 200;
+    server.aof_buf = sdscat(server.aof_buf, "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$1\r\nv\r\n");
+    server.aof_flush_sleep = 500000;
+    flushAppendOnlyFile(0);
+    expectFlushedSynchronously(200);
+    notifyReplyBlockingProgress();
+    EXPECT_LE(server.reply_blocking.previous_acked_offset, getAofDurableOffset());
 }

@@ -60,6 +60,9 @@ void aof_background_fsync_and_close(int fd);
 
 static void processAofBioFlushResult(void);
 static int tryOffloadAofFlushToBio(void);
+/* Set when reply blocking turns on: the next flush is synchronous, see
+ * aofSyncNextFlush(). */
+static int aof_sync_next_flush = 0;
 
 /* ----------------------------------------------------------------------------
  * AOF Manifest file implementation.
@@ -1243,6 +1246,13 @@ void aofOffloadFlushStuckEnd(void) {
     unpauseActions(PAUSE_DURING_AOF_STUCK);
 }
 
+/* Make the next flushAppendOnlyFile() write and fsync on the main thread, as
+ * stock appendfsync always does, so replies queued before reply blocking was
+ * on (which carry no boundary) are not sent before their data is on disk. */
+void aofSyncNextFlush(void) {
+    aof_sync_next_flush = 1;
+}
+
 /* Writes are rejected while aofOffloadFlushCheckStuck() gave up. */
 int aofOffloadFlushIsStuck(void) {
     return server.aof_bio_flush_stuck && aofIOFlushInProgress() && iAmPrimary();
@@ -1443,7 +1453,10 @@ void flushAppendOnlyFile(int force) {
         }
     }
 
-    if (server.bio_aof_offload_enabled && server.aof_fsync == AOF_FSYNC_ALWAYS && !force && tryOffloadAofFlushToBio() == C_OK) {
+    if (aof_sync_next_flush) {
+        aof_sync_next_flush = 0;
+    } else if (server.bio_aof_offload_enabled && server.aof_fsync == AOF_FSYNC_ALWAYS && !force &&
+               tryOffloadAofFlushToBio() == C_OK) {
         return;
     }
 

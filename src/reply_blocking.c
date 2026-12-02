@@ -1067,18 +1067,21 @@ static void syncAofBeforeRelease(void) {
  * is promoted its reads are served right away. Write and fsync what it
  * received from its primary first, so nothing it serves as a primary is
  * still in aof_buf or in an in-flight offloaded write. */
+/* During the initial AOF rewrite (CONFIG SET appendonly yes, or an AOF restart
+ * after a full sync that could not adopt the RDB) fsyncs go to a temp INCR file
+ * that no manifest references, so nothing of the dataset is durable until the
+ * rewrite completes. Mark every database dirty so its reads wait for it. */
+static void holdReadsUntilInitialRewriteDone(void) {
+    if (server.aof_state != AOF_WAIT_REWRITE) return;
+    for (int i = 0; i < server.dbnum; i++) {
+        if (server.db[i] != NULL) server.db[i]->dirty_repl_offset = server.primary_repl_offset;
+    }
+}
+
 void replyBlockingOnPromotion(void) {
     if (!isReplyBlockingEnabled()) return;
     syncAofBeforeRelease();
-    /* During the initial rewrite (an AOF restart after a full sync that could
-     * not adopt the RDB) the fsync above goes to a temp INCR file that no
-     * manifest references, so nothing of the dataset is durable until the
-     * rewrite completes. Mark every database dirty so its reads wait for it. */
-    if (server.aof_state == AOF_WAIT_REWRITE) {
-        for (int i = 0; i < server.dbnum; i++) {
-            if (server.db[i] != NULL) server.db[i]->dirty_repl_offset = server.primary_repl_offset;
-        }
-    }
+    holdReadsUntilInitialRewriteDone();
 }
 
 /* Stop tracking durability on this primary. Turning the feature off releases
@@ -1237,6 +1240,13 @@ void replyBlockingReset(void) {
      * acked watermark from the next progress notification. */
     server.reply_blocking.previous_acked_offset = -1;
     if (isReplyBlockingEnabled()) {
+        /* Nothing written before the feature was on is tracked: replies already
+         * queued (the write that ran with it off, a GET of a key written under
+         * everysec, an EXEC that turned it on) carry no boundary. Make the next
+         * flush the stock synchronous write+fsync, which runs before replies
+         * are sent, so all of it is on disk first. */
+        aofSyncNextFlush();
+        holdReadsUntilInitialRewriteDone();
         server.reply_blocking.pre_command_replication_offset = server.primary_repl_offset;
         listIter li;
         listNode *ln;

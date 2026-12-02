@@ -255,6 +255,51 @@ start_server {tags {"protocol network"}} {
     # check the connection still works
     assert_equal [r ping] {PONG}
 
+    # Send a command followed by PING on a deferring client and return the
+    # command's reply. If a bulk reply is short, the client reads into the PING
+    # reply and fails its CRLF check instead of blocking.
+    proc command_and_ping {rd args} {
+        $rd {*}$args
+        $rd ping
+        set reply [$rd read]
+        assert_equal PONG [$rd read]
+        return $reply
+    }
+
+    foreach proto {2 3} {
+        test "Bulk string replies have exact framing at size boundaries - RESP$proto" {
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd hello $proto
+            $rd read
+
+            # Lengths around the shared "$<len>\r\n" headers (< 32), the
+            # header digit count change and the fused-append limit (512).
+            foreach len {1 9 10 31 32 33 99 100 511 512 513 1000} {
+                set v [string range [string repeat 0123456789abcdef [expr {$len / 16 + 1}]] 0 [expr {$len - 1}]]
+                r set mykey $v
+                r del myhash
+                r hset myhash f $v
+                assert_equal $v [command_and_ping $rd GET mykey]
+                assert_equal $v [command_and_ping $rd GETRANGE mykey 0 -1]
+                assert_equal [list f $v] [command_and_ping $rd HGETALL myhash]
+            }
+
+            # INT encoded string values. INT encoding holds a long, so the
+            # bounds depend on the build (32-bit vs 64-bit).
+            set long_max [expr {(1 << ([s arch_bits] - 1)) - 1}]
+            set long_min [expr {-$long_max - 1}]
+            foreach v [list 0 9 10 -1 123456789 $long_min $long_max] {
+                r set mykey $v
+                assert_encoding int mykey
+                assert_equal $v [command_and_ping $rd GET mykey]
+            }
+
+            r del mykey
+            r del myhash
+        }
+    }
+
     test {RESP3 attributes} {
         r hello 3
         assert_equal {Some real reply following the attribute} [r debug protocol attrib]

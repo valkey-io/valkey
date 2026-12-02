@@ -1696,6 +1696,15 @@ start_server {
         r MEMORY USAGE mystream3{t}
         r XADD mystream3{t} * f v
         r MEMORY USAGE mystream3{t}
+
+        # An exact trim that removes the last live entry of a node frees it.
+        r DEL mystream4{t}
+        r XADD mystream4{t} 1-0 f v
+        r XADD mystream4{t} 2-0 f v
+        r XDEL mystream4{t} 2-0
+        assert_equal 1 [r XTRIM mystream4{t} MINID 2-0]
+        assert_equal 0 [dict get [r XINFO STREAM mystream4{t}] radix-tree-keys]
+        r MEMORY USAGE mystream4{t}
     } {*}
 
     test {MEMORY USAGE of a stream drops after XTRIM MAXLEN 0} {
@@ -1886,6 +1895,19 @@ start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-
         r debug loadaof
         r XADD mystream * xitem v
         assert {[r xlen mystream] == 72}
+    }
+}
+
+start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-max-entries 2}} {
+    test {XTRIM that leaves a node with no live entries can propagate correctly} {
+        r XADD s 1-0 f v
+        r XADD s 2-0 f v
+        r XDEL s 2-0
+        assert_equal 1 [r XTRIM s MINID 2-0]
+        assert_equal 0 [r XTRIM s MINID 3-0]
+        set keys [dict get [r XINFO STREAM s] radix-tree-keys]
+        r debug loadaof
+        assert_equal $keys [dict get [r XINFO STREAM s] radix-tree-keys]
     }
 }
 

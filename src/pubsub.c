@@ -1239,19 +1239,26 @@ static size_t conflatedTotalKeyDeficit(int new_slot) {
     return used > cap ? used - cap : 0;
 }
 
+static int conflatedSubExcluded(conflatedSub *sub, conflatedSub **exclude, size_t exclude_count) {
+    for (size_t i = 0; i < exclude_count; i++)
+        if (exclude[i] == sub) return 1;
+    return 0;
+}
+
 /* Sum what the first `limit` evictions can free: the client's parked values
  * (the oldest, outside the buckets) followed by the bucket heads in due order,
- * skipping `self`, which the caller protects. Stored payload bytes and pending
- * slots; a pattern victim also frees its learned entry but the global cap
- * counts the pending slot once. */
-static void conflatedOldestWindow(client *c, conflatedSub *self, size_t limit,
-                                  size_t *bytes, size_t *slots) {
+ * skipping `self` and the pattern victims already planned. Stored payload
+ * bytes and pending slots; a pattern victim also frees its learned entry but
+ * the global cap counts the pending slot once. */
+static void conflatedOldestWindow(client *c, conflatedSub *self,
+                                  conflatedSub **exclude, size_t exclude_count,
+                                  size_t limit, size_t *bytes, size_t *slots) {
     ClientPubSubData *pd = c->pubsub_data;
     size_t seen = 0;
     *bytes = *slots = 0;
 
     for (conflatedSub *v = pd->conflated_parked_head; v && seen < limit; v = v->next) {
-        if (v == self) continue;
+        if (v == self || conflatedSubExcluded(v, exclude, exclude_count)) continue;
         *bytes += conflatedPayloadBytes(v->payload);
         (*slots)++;
         seen++;
@@ -1272,12 +1279,90 @@ static void conflatedOldestWindow(client *c, conflatedSub *self, size_t limit,
         if (best < 0) break;
         conflatedSub *v = cur[best];
         cur[best] = v->next;
-        if (v == self) continue;
+        if (v == self || conflatedSubExcluded(v, exclude, exclude_count)) continue;
         *bytes += conflatedPayloadBytes(v->payload);
         (*slots)++;
         seen++;
     }
     zfree(cur);
+}
+
+/* Plan the pattern-cap victims and the remaining byte/key victims against the
+ * same 16-eviction budget. Pattern entries have no payload in the null queue,
+ * so they cannot fix a byte deficit; the caller must reject before deleting
+ * anything when the combined plan cannot fit. */
+static int conflatedPlanPatternEvictions(client *c, size_t new_bytes, size_t old_bytes,
+                                         int new_slot, int new_entry) {
+    size_t key_cap = (size_t)server.pubsub_conflated_max_pending_keys;
+    if (key_cap == 0) return 1;
+    size_t entries = c->pubsub_data->conflated_pattern_entries + (size_t)new_entry;
+    if (entries <= key_cap) return 1;
+    size_t pattern_need = entries - key_cap;
+    if (pattern_need > 16) return 0;
+
+    ClientPubSubData *pd = c->pubsub_data;
+    conflatedSub *exclude[16];
+    size_t excluded = 0;
+
+    for (conflatedSub *v = pd->conflated_null_head; v && excluded < pattern_need; v = v->next)
+        exclude[excluded++] = v;
+
+    while (excluded < pattern_need) {
+        conflatedSub *best = NULL;
+        for (conflatedSub *v = pd->conflated_parked_head; v; v = v->next) {
+            if (v->kind == CONFLATED_KIND_PATTERN && !conflatedSubExcluded(v, exclude, excluded)) {
+                best = v;
+                break;
+            }
+        }
+        if (best == NULL) {
+            for (conflatedInterval *bi = pd->conflated_intervals; bi; bi = bi->next) {
+                if (!bi->pattern_only) continue;
+                for (conflatedSub *v = bi->head; v; v = v->next) {
+                    if (conflatedSubExcluded(v, exclude, excluded)) continue;
+                    if (best == NULL || v->due < best->due) best = v;
+                }
+            }
+        }
+        if (best == NULL) return 0;
+        exclude[excluded++] = best;
+    }
+
+    size_t freed_bytes = 0;
+    size_t freed_slots = 0;
+    for (size_t i = 0; i < excluded; i++) {
+        if (exclude[i]->payload == NULL) continue;
+        freed_bytes += conflatedPayloadBytes(exclude[i]->payload);
+        freed_slots++;
+    }
+    serverAssert(c->pubsub_data->conflated_pending_bytes >= old_bytes + freed_bytes);
+    serverAssert(server.pubsub_conflated_pending_bytes >= old_bytes + freed_bytes);
+    serverAssert(server.pubsub_conflated_pending >= freed_slots);
+
+    size_t client_bytes = c->pubsub_data->conflated_pending_bytes - old_bytes - freed_bytes;
+    size_t total_bytes = server.pubsub_conflated_pending_bytes - old_bytes - freed_bytes;
+    size_t pending = server.pubsub_conflated_pending - freed_slots;
+
+    size_t client_cap = (size_t)server.pubsub_conflated_max_pending_bytes;
+    size_t total_cap = (size_t)server.pubsub_conflated_max_total_pending_bytes;
+    size_t total_key_cap = (size_t)server.pubsub_conflated_max_total_pending_keys;
+    size_t key_need = 0;
+    if (total_key_cap != 0 && pending + (size_t)new_slot > total_key_cap)
+        key_need = pending + (size_t)new_slot - total_key_cap;
+
+    size_t byte_need = 0;
+    if (client_cap != 0 && client_bytes + new_bytes > client_cap)
+        byte_need = client_bytes + new_bytes - client_cap;
+    if (total_cap != 0 && total_bytes + new_bytes > total_cap) {
+        size_t d = total_bytes + new_bytes - total_cap;
+        if (d > byte_need) byte_need = d;
+    }
+    if (byte_need != 0 || key_need != 0) {
+        size_t bytes, slots;
+        conflatedOldestWindow(c, NULL, exclude, excluded, 16 - excluded, &bytes, &slots);
+        if (bytes < byte_need || slots < key_need) return 0;
+    }
+    return 1;
 }
 
 /* Whether the evictions drop_oldest is allowed to perform can satisfy the byte
@@ -1291,7 +1376,7 @@ static int conflatedWindowCanFit(client *c, size_t new_bytes, size_t old_bytes,
     size_t byte_need = conflatedByteCapDeficit(c, new_bytes, old_bytes);
     size_t key_need = conflatedTotalKeyDeficit(new_slot);
     size_t bytes, slots;
-    conflatedOldestWindow(c, self, 16, &bytes, &slots);
+    conflatedOldestWindow(c, self, NULL, 0, 16, &bytes, &slots);
     if (bytes < byte_need) return 0;
     if (slots < key_need) return 0;
     return 1;
@@ -1310,6 +1395,14 @@ static int conflatedReserve(client *c, size_t new_bytes, int new_entry, int prot
         server.pubsub_conflated_max_total_pending_keys == 0)
         return 1;
     if (conflatedPayloadExceedsCaps(new_bytes)) return 0;
+
+    if (new_entry && conflatedPatternKeyCapExceeded(c, new_entry) &&
+        server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_OLDEST) {
+        size_t old_bytes = self ? conflatedPayloadBytes(self->payload) : 0;
+        int new_slot = self ? (self->payload == NULL) : 1;
+        if (!conflatedPlanPatternEvictions(c, new_bytes, old_bytes, new_slot, new_entry))
+            return 0;
+    }
 
     for (int attempt = 0;; attempt++) {
         size_t old_bytes = self ? conflatedPayloadBytes(self->payload) : 0;

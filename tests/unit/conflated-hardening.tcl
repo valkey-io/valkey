@@ -839,6 +839,46 @@ start_server {tags {"pubsub external:skip"}} {
         $rd close
     }
 
+    test "pattern and byte eviction plan shares one budget" {
+        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-max-pending-bytes 18
+        test_config_set r conflated-pubsub-max-total-pending-bytes 0
+        test_config_set r conflated-pubsub-max-pending-keys 1
+        test_config_set r conflated-pubsub-max-total-pending-keys 0
+        test_config_set r conflated-pubsub-overflow-policy drop_oldest
+        set rd [conflated_deferring_client]
+        set exact {}
+        for {set i 0} {$i < 17} {incr i} { lappend exact "pexact:$i" }
+        $rd CSUBSCRIBE {*}$exact
+        for {set i 0} {$i < 17} {incr i} { $rd read }
+        $rd CPSUBSCRIBE plan:*
+        assert_equal {psubscribe plan:* 18} [$rd read]
+        for {set i 0} {$i < 17} {incr i} { r publish "pexact:$i" x }
+        assert_equal 1 [r publish plan:old x]
+        assert_equal 18 [dict get [conflated_stats] pending]
+
+        set dropped0 [dict get [conflated_stats] dropped]
+        set evicted0 [dict get [conflated_stats] evicted]
+        # One pattern victim plus sixteen exact victims is seventeen, above the
+        # shared budget: reject before deleting anything.
+        assert_equal 0 [r publish plan:new [string repeat y 17]]
+        set stats [conflated_stats]
+        assert_equal 18 [dict get $stats pending]
+        assert_equal 1 [dict get $stats pattern_entries]
+        assert_equal [expr {$dropped0 + 1}] [dict get $stats dropped]
+        assert_equal $evicted0 [dict get $stats evicted]
+
+        # Sixteen total victims fit the budget and leave two exact values plus
+        # the new pattern value.
+        assert_equal 1 [r publish plan:new [string repeat z 16]]
+        set stats [conflated_stats]
+        assert_equal 3 [dict get $stats pending]
+        assert_equal 18 [dict get $stats pending_bytes]
+        assert_equal 1 [dict get $stats pattern_entries]
+        assert_equal [expr {$evicted0 + 16}] [dict get $stats evicted]
+        $rd close
+    }
+
     test "drop_oldest rechecks capacity after the last eviction" {
         test_config_set r conflated-pubsub-interval-ms 60000
         test_config_set r conflated-pubsub-max-pending-bytes 16

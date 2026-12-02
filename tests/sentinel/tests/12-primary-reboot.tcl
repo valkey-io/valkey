@@ -79,15 +79,11 @@ test "Primary reboot in very short time" {
     set addr [S 0 SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster]
     set master_id [get_instance_id_by_port valkey [lindex $addr 1]]
 
-    # Make sure the instance load all the dataset
-    while 1 {
-        catch {R $old_id ping} retval
-        if {[string match {*LOADING*} $retval]} {
-            after 100
-            continue
-        } else {
-            break
-        }
+    # Make sure the old primary loads the whole dataset
+    wait_for_condition 1000 100 {
+        [catch {R $old_id ping} reply] == 0 || ![string match {*LOADING*} $reply]
+    } else {
+        fail "Old primary did not finish loading"
     }
 }
 

@@ -20,25 +20,67 @@ start_server {tags {"tls"}} {
             set e
         } {*I/O error*}
 
-        # The server certificate is chain-valid and asserts IP:127.0.0.1 and
-        # DNS:localhost. Chain validation alone would accept it for any name, so
-        # these two tests pin the peer-identity check: the only thing that varies
-        # between them is the identity requested, not the certificate or the CA.
-        test {TLS: valkey-cli rejects a CA-valid certificate asserting another name} {
+        # The server certificate is chain-valid and asserts IP:127.0.0.1,
+        # IP:::1 and DNS:localhost. Chain validation alone would accept it for
+        # any name, so the tests below pin the peer-identity check. Each pair
+        # varies only the identity requested, never the certificate or the CA,
+        # and the DNS and IP matching paths are covered in both directions.
+        proc cli_tls {args} {
             set rc [catch {
                 exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
                     --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
-                    --cacert $::tlsdir/ca.crt --sni wrong.example.invalid PING
-            } e]
-            assert_equal 1 $rc
-            assert_match {*certificate verify failed*} $e
+                    --cacert $::tlsdir/ca.crt {*}$args
+            } out]
+            return [list $rc $out]
         }
 
-        test {TLS: valkey-cli accepts the certificate asserting the requested name} {
-            exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
-                --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
-                --cacert $::tlsdir/ca.crt PING
+        test {TLS: valkey-cli accepts a certificate asserting the connected IP} {
+            lassign [cli_tls PING] rc out
+            assert_equal 0 $rc
+            set out
         } {PONG}
+
+        test {TLS: valkey-cli accepts a certificate asserting the requested name} {
+            lassign [cli_tls --sni localhost PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
+        test {TLS: valkey-cli rejects a CA-valid certificate asserting another name} {
+            lassign [cli_tls --sni wrong.example.invalid PING] rc out
+            assert_equal 1 $rc
+            assert_match {*certificate verify failed*} $out
+        }
+
+        test {TLS: valkey-cli rejects a CA-valid certificate asserting another address} {
+            lassign [cli_tls --sni 127.0.0.2 PING] rc out
+            assert_equal 1 $rc
+            assert_match {*certificate verify failed*} $out
+        }
+
+        test {TLS: valkey-cli refuses an expected hostname starting with a dot} {
+            lassign [cli_tls --sni .example.invalid PING] rc out
+            assert_equal 1 $rc
+            assert_match {*must not start with a dot*} $out
+        }
+
+        test {TLS: --skip-hostname-verify accepts a name the certificate omits} {
+            lassign [cli_tls --sni wrong.example.invalid --skip-hostname-verify PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
+        test {TLS: --skip-hostname-verify still validates the certificate chain} {
+            # No --cacert, so the test CA is untrusted and the chain must fail
+            # even though the identity check is off.
+            set rc [catch {
+                exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
+                    --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
+                    --skip-hostname-verify PING
+            } out]
+            assert_equal 1 $rc
+            assert_match {*certificate verify failed*} $out
+        }
 
         test {TLS: Verify tls-auth-clients behaves as expected} {
             set s [valkey [srv 0 host] [srv 0 port]]

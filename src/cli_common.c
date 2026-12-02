@@ -161,13 +161,30 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
      * manager relies on when it connects to a different node per context.
      *
      * Unix sockets are exempt: they assert no network identity and cannot be
-     * redirected, so there is nothing to check. */
-    if (!config.skip_cert_verify && c->connection_type != VALKEY_CONN_UNIX) {
+     * redirected, so there is nothing to check.
+     *
+     * skip_hostname_verify exempts the caller that dials an address the
+     * certificate does not carry, which cluster mode does: the node addresses
+     * learned from CLUSTER NODES and from MOVED/ASK replies are usually bare
+     * IPs. Chain validation still applies in that case. */
+    if (!config.skip_cert_verify && !config.skip_hostname_verify && c->connection_type != VALKEY_CONN_UNIX) {
         const char *expected_host = config.sni ? config.sni : c->tcp.host;
 
         if (expected_host == NULL || expected_host[0] == '\0') {
             *err = "No hostname available to verify the server certificate against; "
                    "use --sni to supply one, or --insecure to skip verification";
+            SSL_free(ssl);
+            return VALKEY_ERR;
+        }
+
+        /* A leading dot turns the name into a suffix match, so ".example.com"
+         * would accept a certificate for any host under it. That is never what
+         * an operator naming a peer means, and X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
+         * does not prevent it, so refuse the name instead of silently widening
+         * what we accept. */
+        if (expected_host[0] == '.') {
+            *err = "Expected hostname must not start with a dot: a leading dot matches "
+                   "every name under that suffix rather than one host";
             SSL_free(ssl);
             return VALKEY_ERR;
         }

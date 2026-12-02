@@ -78,9 +78,6 @@ static int cliIsIPLiteral(const char *host) {
 int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err) {
 #ifdef USE_OPENSSL
     static SSL_CTX *ssl_ctx = NULL;
-    /* The warning below concerns the invocation, not the connection, so it is
-     * emitted once however many contexts the caller opens. */
-    static int warned_insecure = 0;
 
     if (!ssl_ctx) {
         ssl_ctx = SSL_CTX_new(SSLv23_client_method());
@@ -90,14 +87,6 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
         }
         SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
         SSL_CTX_set_verify(ssl_ctx, config.skip_cert_verify ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, NULL);
-
-        if (config.skip_cert_verify && !warned_insecure) {
-            warned_insecure = 1;
-            fprintf(stderr,
-                    "Warning: certificate verification is disabled. Neither the certificate chain "
-                    "nor the server identity will be checked, so this connection is open to "
-                    "interception.\n");
-        }
 
         if (config.cacert || config.cacertdir) {
             if (!SSL_CTX_load_verify_locations(ssl_ctx, config.cacert, config.cacertdir)) {
@@ -172,7 +161,8 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
 
         if (expected_host == NULL || expected_host[0] == '\0') {
             *err = "No hostname available to verify the server certificate against; "
-                   "use --sni to supply one, or --insecure to skip verification";
+                   "use --sni to supply one, --skip-hostname-verify to check only the "
+                   "certificate chain, or --insecure to skip verification entirely";
             SSL_free(ssl);
             return VALKEY_ERR;
         }
@@ -189,12 +179,27 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
             return VALKEY_ERR;
         }
 
+        /* A link-local IPv6 address can carry a zone id, as in fe80::1%eth0.
+         * The connection keeps it (getaddrinfo needs it), but inet_pton and the
+         * iPAddress SAN do not, so match on the address without the zone. */
+        char ip_match[INET6_ADDRSTRLEN];
+        const char *identity = expected_host;
+        const char *zone = strchr(expected_host, '%');
+        if (zone != NULL) {
+            size_t n = (size_t)(zone - expected_host);
+            if (n < sizeof(ip_match)) {
+                memcpy(ip_match, expected_host, n);
+                ip_match[n] = '\0';
+                identity = ip_match;
+            }
+        }
+
         X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
         int configured;
 
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (cliIsIPLiteral(expected_host)) {
-            configured = X509_VERIFY_PARAM_set1_ip_asc(param, expected_host);
+        if (cliIsIPLiteral(identity)) {
+            configured = X509_VERIFY_PARAM_set1_ip_asc(param, identity);
         } else {
             configured = X509_VERIFY_PARAM_set1_host(param, expected_host, 0);
         }

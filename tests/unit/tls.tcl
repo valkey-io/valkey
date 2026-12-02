@@ -71,15 +71,23 @@ start_server {tags {"tls"}} {
         } {PONG}
 
         test {TLS: --skip-hostname-verify still validates the certificate chain} {
-            # No --cacert, so the test CA is untrusted and the chain must fail
-            # even though the identity check is off.
-            set rc [catch {
-                exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
-                    --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
-                    --skip-hostname-verify PING
-            } out]
-            assert_equal 1 $rc
-            assert_match {*certificate verify failed*} $out
+            # Point --cacertdir at an empty directory so the test CA is not
+            # trusted and the chain must fail, even though the identity check is
+            # off. An empty dir (rather than omitting --cacert) keeps the result
+            # independent of SSL_CERT_FILE and the system trust store.
+            set emptyca [file join [pwd] tests/tmp emptyca-[pid]]
+            file mkdir $emptyca
+            try {
+                set rc [catch {
+                    exec $::VALKEY_CLI_BIN -h [srv 0 host] -p [srv 0 port] \
+                        --tls --cert $::tlsdir/client.crt --key $::tlsdir/client.key \
+                        --cacertdir $emptyca --skip-hostname-verify PING
+                } out]
+                assert_equal 1 $rc
+                assert_match {*certificate verify failed*} $out
+            } finally {
+                file delete -force $emptyca
+            }
         }
 
         test {TLS: Verify tls-auth-clients behaves as expected} {

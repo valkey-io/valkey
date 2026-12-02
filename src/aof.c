@@ -791,7 +791,7 @@ void aofUpgradePrepare(aofManifest *am) {
     sds migrated_path = makePath(server.aof_dirname, server.aof_filename);
     int migrated_res = aofCheckPathExists(migrated_path, 0, NULL);
     if (migrated_res == -1) {
-        serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", server.aof_filename, strerror(errno));
+        serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", migrated_path, strerror(errno));
         sdsfree(migrated_path);
         exit(1);
     }
@@ -2659,8 +2659,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
             sds migrated_path = makePath(server.aof_dirname, server.aof_filename);
             int migrated_res = aofCheckPathExists(migrated_path, 0, NULL);
             if (migrated_res == -1) {
-                serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", server.aof_filename,
-                          strerror(errno));
+                serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", migrated_path, strerror(errno));
                 sdsfree(migrated_path);
                 return AOF_OPEN_ERR;
             }
@@ -2700,11 +2699,16 @@ int loadAppendOnlyFiles(aofManifest *am) {
     }
     /* A base written with integrity is never empty: a RESP base ends with its CRC,
      * and an RDB base has a header. */
-    if (server.aof_integrity_check && am->base_aof_info && am->base_aof_info->integrity &&
-        getAppendOnlyFileSize(am->base_aof_info->file_name, NULL) == 0) {
-        serverLog(LL_WARNING, "AOF base file %s is empty, but it was written with integrity",
-                  am->base_aof_info->file_name);
-        return AOF_FAILED;
+    if (server.aof_integrity_check && am->base_aof_info && am->base_aof_info->integrity) {
+        off_t integrity_base_size = getAppendOnlyFileSize(am->base_aof_info->file_name, &status);
+        if (status != AOF_OK) {
+            return status == AOF_NOT_EXIST ? AOF_FAILED : status;
+        }
+        if (integrity_base_size == 0) {
+            serverLog(LL_WARNING, "AOF base file %s is empty, but it was written with integrity",
+                      am->base_aof_info->file_name);
+            return AOF_FAILED;
+        }
     }
     if (total_size == 0) {
         return AOF_EMPTY;

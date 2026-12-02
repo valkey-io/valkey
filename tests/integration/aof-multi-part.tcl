@@ -51,6 +51,26 @@ tags {"external:skip"} {
         clean_aof_persistence $aof_dirpath
     }
 
+    test {Multi Part AOF fails closed when AOF directory stat fails with ELOOP} {
+        file delete -force $aof_dirpath
+        exec ln -s $aof_dirname $aof_dirpath
+        set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF directory"]
+        set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        try {
+            start_server_aof_ex [list dir $server_path] [list wait_ready false] {
+                wait_for_condition 100 50 {
+                    ! [is_alive [srv pid]]
+                } else {
+                    fail "Server did not fail closed on AOF directory stat ELOOP"
+                }
+            }
+            assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF directory"]
+            assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        } finally {
+            file delete -force $aof_dirpath
+        }
+    }
+
     test {Multi Part AOF fails closed when manifest stat fails with ELOOP} {
         create_aof $aof_dirpath $aof_base1_file {
             append_to_aof [formatCommand set k1 v1]

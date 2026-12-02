@@ -2782,4 +2782,82 @@ test "Raft proto: a reset node still ignores its old leader after a restart" {
     }
 }
 
+test "Raft proto: HELLO from a member doesn't change its shard" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # L leads a cluster of L and us (voters), and Q, P and R (learners)
+        # Q owns slot 100, and R replicates P
+        # L commits P as Q's replica, which takes R along into Q's shard
+        # R missed that, so it reconnects with its old nodes.conf, and its HELLO
+        # says it's still in P's shard
+        # L then commits two failovers, stamped with the shards in the log:
+        #   - First, R takes over from Q
+        #   - Second, Q takes back over from R
+        # If the HELLO moved R back to P's shard, we skip the second FAILOVER
+        # ("shard mismatch") and R stays primary here, unlike on every other node
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+
+        set l_id [string repeat 1 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+
+        set q_id [string repeat 2 40]
+        set q_shard [string repeat c 40]
+        set q_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$q_shard"
+
+        set p_id [string repeat 3 40]
+        set p_shard [string repeat d 40]
+        set p_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=$p_shard"
+
+        set r_id [string repeat 4 40]
+        set r_shard [string repeat e 40]
+        set r_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=$r_shard"
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+
+        # L commits the cluster, R as P's replica, then P as Q's replica
+        set entries [list \
+            "1 NODE_JOIN $l_id $l_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter" \
+            "1 NODE_JOIN $q_id $q_addr learner" \
+            "1 NODE_JOIN $p_id $p_addr learner" \
+            "1 NODE_JOIN $r_id $r_addr learner" \
+            "1 SLOT_CHANGE - 0 $q_id 0 100" \
+            "1 SET_REPLICA_OF $r_id $r_shard 0 $p_id $p_shard 0" \
+            "1 SET_REPLICA_OF $p_id $p_shard 1 $q_id $q_shard 0"]
+        set n [llength $entries]
+        raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
+
+        # R reconnects, saying it's in P's shard
+        set r_fd [raft_connect_fake_node 127.0.0.1 $cport $r_id \
+            "127.0.0.1:9994@19994,,tls-port=0,shard-id=$p_shard"]
+
+        # L commits R taking over from Q, then Q taking back over
+        set entries [list \
+            "1 FAILOVER $r_id $q_id $q_shard 1" \
+            "1 FAILOVER $q_id $r_id $q_shard 2"]
+        raft_send $fd "AE $l_id 1 $n 1 [expr {$n + 2}] 1 2\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 [expr {$n + 2}] *" [raft_recv_until $fd "AE_ACK *"]
+
+        # Probe with an AE we know is rejected, read in a later pass, as an end marker
+        raft_send $fd "AE $l_id 1 1000 1 0 2 0"
+        raft_recv_until $fd "AE_ACK 1 0 *"
+
+        # Q is primary of slot 100 again, R is its replica, and R is in Q's shard
+        assert [cluster_node_is_replica_of 0 $r_id $q_id]
+        assert_equal {100} [dict get [cluster_get_node_by_id 0 $q_id] slots]
+        assert_equal $q_shard [shard_of 0 $r_id]
+
+        close $r_fd
+        close $fd
+    }
+}
+
 } ;# tags

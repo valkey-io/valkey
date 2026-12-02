@@ -3101,13 +3101,18 @@ serverDb *createDatabaseIfNeeded(int id) {
     return server.db[id];
 }
 
-/* Like createDatabaseIfNeeded(), for code that fills either server.db or a
- * temporary database array (for example RDB loading into a temp db). Only
- * databases created in server.db are tracked. */
-serverDb *createDatabaseInArrayIfNeeded(serverDb **dbarray, int id) {
-    if (dbarray == server.db) return createDatabaseIfNeeded(id);
-    if (dbarray[id] == NULL) dbarray[id] = createDatabase(id);
-    return dbarray[id];
+/* Temporary RDB databases have their own sparse index. Big-endian IDs keep
+ * them in numeric order when they are installed in the live database list. */
+serverDb *createDatabaseForLoad(rax *temp_dbs, int id) {
+    if (temp_dbs == NULL) return createDatabaseIfNeeded(id);
+
+    uint32_t key = htonl(id);
+    void *db;
+    if (!raxFind(temp_dbs, (unsigned char *)&key, sizeof(key), &db)) {
+        db = createDatabase(id);
+        serverAssert(raxInsert(temp_dbs, (unsigned char *)&key, sizeof(key), db, NULL));
+    }
+    return db;
 }
 
 void initServer(void) {

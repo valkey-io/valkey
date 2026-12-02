@@ -57,14 +57,16 @@ TEST_F(CreatedDbsTest, HoldsAllDatabases) {
     for (int i = 0; i < server.dbnum; i++) EXPECT_EQ(server.created_db_ids[i], i);
 }
 
-/* Databases created in an array other than server.db are not tracked. */
-TEST_F(CreatedDbsTest, TempArrayIsNotTracked) {
-    serverDb **tmp = (serverDb **)zcalloc(sizeof(serverDb *) * server.dbnum);
-    createDatabaseInArrayIfNeeded(tmp, 3);
-    createDatabaseInArrayIfNeeded(tmp, 7);
+TEST_F(CreatedDbsTest, TemporaryLoadTracksOnlyCreatedDatabases) {
+    server.dbnum = 1048576;
+    rax *temp_dbs = raxNew();
+    serverDb *last = createDatabaseForLoad(temp_dbs, server.dbnum - 1);
+    serverDb *first = createDatabaseForLoad(temp_dbs, 0);
 
-    EXPECT_NE(tmp[3], nullptr);
-    EXPECT_NE(tmp[7], nullptr);
+    EXPECT_EQ(createDatabaseForLoad(temp_dbs, server.dbnum - 1), last);
+    EXPECT_EQ(last->id, server.dbnum - 1);
+    EXPECT_EQ(first->id, 0);
+    EXPECT_EQ(raxSize(temp_dbs), 2u);
     EXPECT_EQ(server.created_db_count, 0);
-    discardTempDb(tmp);
+    discardTempDb(temp_dbs);
 }

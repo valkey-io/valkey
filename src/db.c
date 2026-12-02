@@ -737,31 +737,29 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     return removed;
 }
 
-/* Discard tempDb array. It's always async. */
-void discardTempDb(serverDb **tempDb) {
-    /* Release temp DBs. */
-    emptyDbStructure(tempDb, -1, 1, NULL);
-    for (int i = 0; i < server.dbnum; i++) {
-        if (tempDb[i]) {
-            kvstoreRelease(tempDb[i]->keys);
-            kvstoreRelease(tempDb[i]->expires);
-            kvstoreRelease(tempDb[i]->keys_with_volatile_items);
+static void discardTempDatabase(void *ptr) {
+    serverDb *db = ptr;
+    if (kvstoreSize(db->keys)) emptyDbAsync(db);
+    kvstoreRelease(db->keys);
+    kvstoreRelease(db->expires);
+    kvstoreRelease(db->keys_with_volatile_items);
 
-            /* These are expected to be empty on temporary databases */
-            serverAssert(dictSize(tempDb[i]->blocking_keys) == 0);
-            serverAssert(dictSize(tempDb[i]->blocking_keys_unblock_on_nokey) == 0);
-            serverAssert(dictSize(tempDb[i]->ready_keys) == 0);
-            serverAssert(dictSize(tempDb[i]->watched_keys) == 0);
+    /* These are expected to be empty on temporary databases */
+    serverAssert(dictSize(db->blocking_keys) == 0);
+    serverAssert(dictSize(db->blocking_keys_unblock_on_nokey) == 0);
+    serverAssert(dictSize(db->ready_keys) == 0);
+    serverAssert(dictSize(db->watched_keys) == 0);
 
-            dictRelease(tempDb[i]->blocking_keys);
-            dictRelease(tempDb[i]->blocking_keys_unblock_on_nokey);
-            dictRelease(tempDb[i]->ready_keys);
-            dictRelease(tempDb[i]->watched_keys);
-            zfree(tempDb[i]);
-            tempDb[i] = NULL;
-        }
-    }
-    zfree(tempDb);
+    dictRelease(db->blocking_keys);
+    dictRelease(db->blocking_keys_unblock_on_nokey);
+    dictRelease(db->ready_keys);
+    dictRelease(db->watched_keys);
+    zfree(db);
+}
+
+/* The old dataset is always freed asynchronously. */
+void discardTempDb(rax *temp_dbs) {
+    raxFreeWithCallback(temp_dbs, discardTempDatabase);
 }
 
 int selectDb(client *c, int id) {
@@ -1886,18 +1884,27 @@ int dbSwapDatabases(int id1, int id2) {
 /* Logically, this discards (flushes) the old main database, and apply the newly loaded
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
-void swapMainDbWithTempDb(serverDb **tempDb) {
+void swapMainDbWithTempDb(rax *temp_dbs) {
     /* The old main DB stops being the active keyspace here. Synchronously tear
      * down any background iterators (e.g. a forkless save) borrowing live
      * references into it, before the old keyspace is handed off to be freed. */
     bgIteration_flushall();
 
-    for (int i = 0; i < server.dbnum; i++) {
-        if (tempDb[i] == NULL && server.db[i] == NULL) continue;
-        if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);
-        if (server.db[i] == NULL) createDatabaseIfNeeded(i);
-        serverDb aux = *server.db[i];
-        serverDb *activedb = server.db[i], *newdb = tempDb[i];
+    /* The live index must cover both the old and the incoming datasets:
+     * old-only DBs swap with an empty database, and new-only DBs are installed. */
+    raxIterator ri;
+    raxStart(&ri, temp_dbs);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) {
+        serverDb *db = ri.data;
+        createDatabaseIfNeeded(db->id);
+    }
+    raxStop(&ri);
+
+    serverDb *activedb;
+    forEachCreatedDb(activedb) {
+        serverDb aux = *activedb;
+        serverDb *newdb = createDatabaseForLoad(temp_dbs, activedb->id);
 
         /* Swapping databases should make transaction fail if there is any
          * client watching keys. */

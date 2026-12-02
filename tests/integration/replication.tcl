@@ -668,6 +668,31 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
     }
 }
 
+start_server {tags {repl external:skip singledb:skip} overrides {databases 1024 save {} repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+    set primary [srv 0 client]
+    $primary select 3
+    $primary set common new
+    $primary select 1023
+    $primary set incoming new
+
+    start_server {overrides {databases 1024 save {} repl-diskless-load swapdb}} {
+        test {Diskless swapdb load replaces overlapping and disjoint sparse databases} {
+            set replica [srv 0 client]
+            $replica select 3
+            $replica set common old
+            $replica select 1022
+            $replica set outgoing old
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+            assert_equal 0 [$replica dbsize]
+            $replica select 3
+            assert_equal new [$replica get common]
+            $replica select 1023
+            assert_equal new [$replica get incoming]
+        }
+    }
+}
+
 # Diskless load swapdb when NOT async_loading (different master replid)
 foreach testType {Successful Aborted} dualchannel {yes no} {
     start_server {tags {"repl external:skip"}} {

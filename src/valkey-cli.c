@@ -4004,7 +4004,7 @@ static clusterManagerNode *clusterManagerNewNode(char *ip, int port, int bus_por
     node->migrating_count = 0;
     node->importing_count = 0;
     node->replicas_count = 0;
-    node->weight = 1.0f;
+    node->weight = 1.0;
     node->balance = 0;
     clusterManagerNodeResetSlots(node);
     return node;
@@ -7981,7 +7981,7 @@ static int clusterManagerCommandRebalance(int argc, char **argv) {
             char *end;
             double w = valkey_strtod(++p, &end);
             if (end == p || *end != '\0' || errno == EINVAL || errno == ERANGE || !isfinite(w) || w < 0) {
-                clusterManagerLogErr("*** Invalid weight %s for node %s\n", p, name);
+                clusterManagerLogErr("*** Invalid weight '%s' for node %s\n", p, name);
                 result = 0;
                 goto cleanup;
             }

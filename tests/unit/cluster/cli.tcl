@@ -745,14 +745,14 @@ start_multiple_servers 3 [list overrides $base_conf] {
 
     test {valkey-cli rebalance rejects invalid weights} {
         set node_id [R 0 cluster myid]
-        foreach weight {-1 nan inf -inf 1e309 1e-999 garbage 1junk {}} {
+        foreach weight {-1 nan inf -inf 1e309 1e-999 garbage 1junk {} {   }} {
             set status [catch {
-                exec $::VALKEY_CLI_BIN --cluster rebalance \
+                valkeycli_exec_with_timeout 5000 --cluster rebalance \
                     127.0.0.1:[srv 0 port] --cluster-simulate \
                     --cluster-weight $node_id=$weight
             } output]
             assert_equal 1 $status
-            assert_match {*Invalid weight*} $output
+            assert_match "*Invalid weight '$weight'*" $output
         }
     }
 
@@ -763,7 +763,7 @@ start_multiple_servers 3 [list overrides $base_conf] {
                 lappend weights [R $id cluster myid]=$weight
             }
             set status [catch {
-                exec $::VALKEY_CLI_BIN --cluster rebalance \
+                valkeycli_exec_with_timeout 5000 --cluster rebalance \
                     127.0.0.1:[srv 0 port] --cluster-simulate \
                     --cluster-weight {*}$weights
             } output]
@@ -773,12 +773,12 @@ start_multiple_servers 3 [list overrides $base_conf] {
     }
 
     test {valkey-cli rebalance handles very small and large finite weights} {
-        foreach weight {1e-300 1e300} {
+        foreach weight {1e-306 1e-300 1e300} {
             set weights {}
             foreach id {0 1 2} {
                 lappend weights [R $id cluster myid]=$weight
             }
-            set output [exec $::VALKEY_CLI_BIN --cluster rebalance \
+            set output [valkeycli_exec_with_timeout 5000 --cluster rebalance \
                 127.0.0.1:[srv 0 port] --cluster-simulate \
                 --cluster-weight {*}$weights]
             assert_match {*No rebalancing needed*} $output
@@ -787,7 +787,7 @@ start_multiple_servers 3 [list overrides $base_conf] {
 
     test {valkey-cli rebalance permits a zero weight to drain a node} {
         set node_id [R 0 cluster myid]
-        set output [exec $::VALKEY_CLI_BIN --cluster rebalance \
+        set output [valkeycli_exec_with_timeout 5000 --cluster rebalance \
             127.0.0.1:[srv 0 port] --cluster-simulate \
             --cluster-weight $node_id=0]
         assert_match {*Rebalancing across 3 nodes*} $output

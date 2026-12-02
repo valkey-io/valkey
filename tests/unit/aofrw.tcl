@@ -62,6 +62,52 @@ start_server {tags {"aofrw external:skip logreqres:skip"} overrides {save {}}} {
     }
 }
 
+if {[file writable /dev/full]} {
+    start_server {tags {"aofrw external:skip"} overrides {appendonly yes appendfsync no auto-aof-rewrite-percentage 0 save {}}} {
+        test {AOF rewrite backs off on write errors and AOF can be re-enabled} {
+            # Make the next incremental AOF fail writes without filling the disk.
+            set dir [file dirname [get_last_incr_aof_path r]]
+            set filename [lindex [r config get appendfilename] 1]
+            set failed_incr [file join $dir "$filename.2.incr.aof"]
+            file link -symbolic $failed_incr /dev/full
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_equal ok [s aof_last_bgrewrite_status]
+            assert_equal $failed_incr [get_last_incr_aof_path r]
+
+            assert_equal 1 [r incr counter]
+            assert_equal err [s aof_last_write_status]
+            assert {[s aof_buffer_length] > 0}
+            set rewrites [s aof_rewrites]
+            assert_error {*Can't execute an AOF background rewriting*} {r bgrewriteaof}
+            assert_equal err [s aof_last_bgrewrite_status]
+            assert_equal 1 [s aof_rewrites_consecutive_failures]
+            assert_equal $failed_incr [get_last_incr_aof_path r]
+
+            # Schedule a rewrite so serverCron retries while the error persists.
+            set loglines [count_log_lines 0]
+            r multi
+            r bgrewriteaof
+            assert_match {*scheduled*} [r exec]
+            wait_for_log_messages 0 {"*Background AOF rewrite has repeatedly failed and triggered the limit*"} $loglines 100 100
+            assert_equal 3 [s aof_rewrites_consecutive_failures]
+            assert_equal $rewrites [s aof_rewrites]
+
+            # Disabling AOF discards the buffer, but leaves the last write error.
+            r config set appendonly no
+            assert_equal err [s aof_last_write_status]
+            assert_equal OK [r config set appendonly yes]
+            waitForBgrewriteaof r
+            assert_equal ok [s aof_last_write_status]
+            assert_equal ok [s aof_last_bgrewrite_status]
+            assert_equal 0 [s aof_rewrites_consecutive_failures]
+            assert_equal 2 [r incr counter]
+            r debug loadaof
+            assert_equal 2 [r get counter]
+        }
+    }
+}
+
 start_server {tags {"aofrw external:skip"} overrides {aof-use-rdb-preamble no}} {
     test {Turning off AOF kills the background writing child if any} {
         r config set appendonly yes

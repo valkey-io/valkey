@@ -1256,7 +1256,13 @@ void replyBlockingReset(void) {
             replyBlockingClientInit(c);
         }
     } else {
-        if (iAmPrimary()) {
+        /* Stock Valkey (flag off, nothing ever held) must not pay a forced AOF
+         * write and fsync on every CONFIG SET appendfsync/appendonly. */
+        bool holds_anything = listLength(server.reply_blocking.clients_waiting_ack) > 0 || hasPendingDeferredTasks();
+        for (int i = 0; i < POST_COMMIT_TASK_TYPE_MAX && !holds_anything; i++) {
+            if (listLength(server.reply_blocking.tasks_waiting_ack[i]) > 0) holds_anything = true;
+        }
+        if (iAmPrimary() && (server.bio_aof_offload_enabled || holds_anything)) {
             replyBlockingResetPrimaryState(false);
             /* The replica send limit is the buffer tail again; queue replicas
              * that were parked at the durable offset. */

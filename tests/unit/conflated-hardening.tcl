@@ -717,6 +717,40 @@ start_server {tags {"pubsub external:skip"}} {
         assert_equal PONG [r ping]
     }
 
+    test "byte cap does not drain the null pattern queue" {
+        test_config_set r conflated-pubsub-interval-ms 50
+        set rd [valkey_deferring_client]
+        $rd CPSUBSCRIBE nullc:*
+        assert_equal {psubscribe nullc:* 1} [$rd read]
+        set delivered0 [dict get [conflated_stats] delivered]
+        for {set i 0} {$i < 20} {incr i} { r publish "nullc:$i" x }
+        conflated_wait_delivered $delivered0 20 "null queue fill"
+        for {set i 0} {$i < 20} {incr i} { $rd read }
+        assert_equal 20 [dict get [conflated_stats] pattern_entries]
+
+        test_config_set r conflated-pubsub-interval-ms 60000
+        set exact {}
+        for {set i 0} {$i < 16} {incr i} { lappend exact "bytecap:$i" }
+        $rd CSUBSCRIBE {*}$exact
+        for {set i 0} {$i < 16} {incr i} { $rd read }
+        for {set i 0} {$i < 16} {incr i} { r publish "bytecap:$i" x }
+        test_config_set r conflated-pubsub-max-pending-bytes 16
+        test_config_set r conflated-pubsub-max-pending-keys 0
+        test_config_set r conflated-pubsub-max-total-pending-keys 0
+        test_config_set r conflated-pubsub-overflow-policy drop_oldest
+        set dropped0 [dict get [conflated_stats] dropped]
+
+        # The byte cap needs one eviction. Null pattern entries have no payload,
+        # so recycling them cannot satisfy it; the exact victim must be used.
+        assert_equal 1 [r publish nullc:new y]
+        set stats [conflated_stats]
+        assert_equal 16 [dict get $stats pending]
+        assert_equal 16 [dict get $stats pending_bytes]
+        assert_equal 21 [dict get $stats pattern_entries]
+        assert_equal $dropped0 [dict get $stats dropped]
+        $rd close
+    }
+
     test "pattern cap is repaired before byte evictions" {
         test_config_set r conflated-pubsub-interval-ms 60000
         test_config_set r conflated-pubsub-max-pending-bytes 17

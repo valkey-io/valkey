@@ -1316,7 +1316,11 @@ static int conflatedReserve(client *c, size_t new_bytes, int new_entry, int prot
          * entry count, and could use the whole attempt budget before the cap
          * is retried. Evicting a pattern entry first also frees its payload,
          * so it can satisfy part of the byte deficit. */
-        if (new_entry && conflatedEvictNullPatternEntry(c)) continue;
+        if (new_entry &&
+            (conflatedPatternKeyCapExceeded(c, new_entry) ||
+             conflatedTotalKeyDeficit(new_slot, new_entry) != 0) &&
+            conflatedEvictNullPatternEntry(c))
+            continue;
         if (conflatedPatternKeyCapExceeded(c, new_entry)) {
             if (server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_NEWEST) return 0;
             if (!conflatedEvictOldestPattern(c, protect_pattern, self)) return 0;

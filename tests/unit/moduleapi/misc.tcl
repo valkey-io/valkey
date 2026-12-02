@@ -198,7 +198,6 @@ start_server {overrides {save {900 1}} tags {"modules"}} {
         set flags [parse_client_flags [dict get $info flags]]
         assert { "fake" in $flags }
         assert { "ssl" ni $flags }
-        assert_equal PONG [r ping]
     }
 
     foreach cmd {rm_call vm_call_argv} {

@@ -93,18 +93,11 @@ foreach reset_both {no yes} {
             $r0 CLUSTER RESET
             if {$reset_both} {$r1 CLUSTER RESET}
             $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-            raft_add_voter $r0 [$r1 CLUSTER MYID]
-
-            wait_for_condition 50 100 {
-                [get_cluster_info_field $r0 cluster_size] == 2 &&
-                [get_cluster_info_field $r1 cluster_size] == 2
-            } else {
-                fail "Cluster size: [get_cluster_info_field $r0 cluster_size] [get_cluster_info_field $r1 cluster_size]"
-            }
+            wait_for_raft_cluster_size 2
 
             # The saved term must be valid, so that the node can start again.
             restart_server 0 true false
-            assert_equal 2 [get_cluster_info_field [srv 0 client] cluster_size]
+            assert_equal 2 [CI 0 cluster_size]
         }
     }
 }

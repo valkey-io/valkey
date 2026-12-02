@@ -3117,7 +3117,7 @@ void pubsubCommand(client *c) {
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "conflated") && c->argc == 2) {
         /* PUBSUB CONFLATED */
-        addReplyArrayLen(c, 32);
+        addReplyArrayLen(c, 34);
         addReplyBulkCString(c, "channels");
         addReplyLongLong(c, dictSize(server.pubsub_conflated_channels));
         addReplyBulkCString(c, "patterns");
@@ -3130,6 +3130,8 @@ void pubsubCommand(client *c) {
         addReplyLongLong(c, server.pubsub_conflated_shard_subscriptions);
         addReplyBulkCString(c, "pending");
         addReplyLongLong(c, server.pubsub_conflated_pending);
+        addReplyBulkCString(c, "parked");
+        addReplyLongLong(c, server.pubsub_conflated_parked);
         addReplyBulkCString(c, "pending_bytes");
         addReplyLongLong(c, server.pubsub_conflated_pending_bytes);
         addReplyBulkCString(c, "pattern_entries");

@@ -1694,7 +1694,7 @@ static int setConfigConflatedAutoOption(standardConfig *config, sds *argv, int a
         return 0;
     }
     for (int j = 0; j < argc; j += 3) {
-        if (argv[j][0] == '\0' || argv[j + 1][0] == '\0') {
+        if (sdslen(argv[j]) == 0 || sdslen(argv[j + 1]) == 0) {
             *err = "Invalid conflated-pubsub-auto rule: empty user or pattern";
             return 0;
         }

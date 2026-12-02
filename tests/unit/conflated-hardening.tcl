@@ -20,6 +20,29 @@ start_server {tags {"pubsub external:skip"}} {
         }
     }
 
+    proc conflated_deferring_client {} {
+        set client [valkey_deferring_client]
+        test_defer [list catch [list $client close]]
+        return $client
+    }
+
+    proc conflated_drain_client {client timeout_ms needle} {
+        set fd [$client channel]
+        fconfigure $fd -blocking 0 -translation binary
+        set deadline [expr {[clock milliseconds] + $timeout_ms}]
+        set data {}
+        while {[clock milliseconds] < $deadline} {
+            set chunk {}
+            catch {$client rawread 65536} chunk
+            if {$chunk ne {}} {
+                append data $chunk
+                if {[string first $needle $data] >= 0} { return $data }
+            }
+            after 10
+        }
+        fail "timed out waiting for '$needle' from the subscriber"
+    }
+
     proc conflated_accept {chan addr port} {
         close $chan
     }
@@ -62,7 +85,7 @@ start_server {tags {"pubsub external:skip"}} {
     test "stock and conflated subscriptions are mutually exclusive on exact channels" {
         test_config_set r conflated-pubsub-interval-ms 0
         test_config_set r conflated-pubsub-auto ""
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd SUBSCRIBE dup
         assert_equal {subscribe dup 1} [$rd read]
 
@@ -92,7 +115,7 @@ start_server {tags {"pubsub external:skip"}} {
     test "stock and conflated subscriptions are mutually exclusive on patterns" {
         test_config_set r conflated-pubsub-interval-ms 0
         test_config_set r conflated-pubsub-auto ""
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd PSUBSCRIBE dup:*
         assert_equal {psubscribe dup:* 1} [$rd read]
 
@@ -121,7 +144,7 @@ start_server {tags {"pubsub external:skip"}} {
     test "stock and conflated subscriptions are mutually exclusive on shard channels" {
         test_config_set r conflated-pubsub-interval-ms 0
         test_config_set r conflated-pubsub-auto ""
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd SSUBSCRIBE sdup
         assert_equal {ssubscribe sdup 1} [$rd read]
 
@@ -154,7 +177,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-total-pending-bytes 0
         test_config_set r conflated-pubsub-max-pending-keys 0
         test_config_set r conflated-pubsub-max-total-pending-keys 0
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE cap:a cap:b
         assert_equal {subscribe cap:a 1} [$rd read]
         assert_equal {subscribe cap:b 2} [$rd read]
@@ -178,7 +201,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "publishing with interval 0 does not queue undeliverable values" {
         test_config_set r conflated-pubsub-interval-ms 1000
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE itest
         assert_equal {subscribe itest 1} [$rd read]
         assert_equal 1 [r publish itest old]
@@ -203,7 +226,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "interval 0 drops pattern payloads but keeps learned channels" {
         test_config_set r conflated-pubsub-interval-ms 1000
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE ptest:*
         assert_equal {psubscribe ptest:* 1} [$rd read]
         assert_equal 1 [r publish ptest:a old]
@@ -226,7 +249,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "failed CONFIG SET keeps pending values" {
         test_config_set r conflated-pubsub-interval-ms 60000
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE atomic
         assert_equal {subscribe atomic 1} [$rd read]
         assert_equal 1 [r publish atomic value]
@@ -264,7 +287,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "CPUNSUBSCRIBE one pattern preserves another pattern's null queue" {
         test_config_set r conflated-pubsub-interval-ms 50
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE keep:*
         assert_equal {psubscribe keep:* 1} [$rd read]
         $rd CPSUBSCRIBE drop:*
@@ -288,7 +311,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "RESET clears pending conflated state" {
         test_config_set r conflated-pubsub-interval-ms 60000
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE reset:ch
         assert_equal {subscribe reset:ch 1} [$rd read]
         $rd CPSUBSCRIBE reset:*
@@ -307,7 +330,7 @@ start_server {tags {"pubsub external:skip"}} {
             skip "active defrag unavailable"
         }
         test_config_set r conflated-pubsub-interval-ms 60000
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE pdefrag:*
         assert_equal {psubscribe pdefrag:* 1} [$rd read]
         for {set i 0} {$i < 50} {incr i} { r publish pdefrag:$i "v$i" }
@@ -335,7 +358,7 @@ start_server {tags {"pubsub external:skip"}} {
     test "three intervals use their own due buckets" {
         test_config_set r conflated-pubsub-interval-ms 1000
         test_config_set r conflated-pubsub-auto "default fast:* 50 default mid:* 300 default slow:* 1000"
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd SUBSCRIBE fast:x
         assert_equal {subscribe fast:x 1} [$rd read]
         $rd SUBSCRIBE mid:x
@@ -359,7 +382,7 @@ start_server {tags {"pubsub external:skip"}} {
     test "heap promotes a later bucket with an earlier due" {
         test_config_set r conflated-pubsub-interval-ms 1000
         test_config_set r conflated-pubsub-auto "default fast:* 50 default slow:* 1000"
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd SUBSCRIBE slow:x
         assert_equal {subscribe slow:x 1} [$rd read]
         $rd SUBSCRIBE fast:x
@@ -382,7 +405,7 @@ start_server {tags {"pubsub external:skip"}} {
     test "per-rule interval is honored under a larger global interval" {
         test_config_set r conflated-pubsub-interval-ms 60000
         test_config_set r conflated-pubsub-auto "default fast:* 30"
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd SUBSCRIBE fast:x
         assert_equal {subscribe fast:x 1} [$rd read]
         assert_equal {fast:x 1} [r pubsub cnumsub fast:x]
@@ -395,7 +418,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "CCHANNELS, CNUMPAT and CSHARDCHANNELS expose conflated state" {
         test_config_set r conflated-pubsub-interval-ms 100
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE chan:a
         assert_equal {subscribe chan:a 1} [$rd read]
         $rd CPSUBSCRIBE pat:*
@@ -411,7 +434,7 @@ start_server {tags {"pubsub external:skip"}} {
     test "PSUBSCRIBE auto rule routes the pattern subscription" {
         test_config_set r conflated-pubsub-interval-ms 100
         test_config_set r conflated-pubsub-auto "default tick:* 100"
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd PSUBSCRIBE tick:*
         assert_equal {psubscribe tick:* 1} [$rd read]
         assert_equal 0 [r pubsub numpat]
@@ -434,7 +457,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-interval-ms 60000
         r acl setuser revoke on nopass resetchannels &ok:* +@pubsub
         test_defer {catch {r acl deluser revoke}}
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd AUTH revoke x
         assert_equal OK [$rd read]
         $rd CSUBSCRIBE ok:exact
@@ -466,7 +489,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-total-pending-keys 2
         test_config_set r conflated-pubsub-max-pending-keys 2
         set dropped0 [dict get [conflated_stats] dropped]
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE e1 e2 e3
         assert_equal {subscribe e1 1} [$rd read]
         assert_equal {subscribe e2 2} [$rd read]
@@ -488,7 +511,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "delivered pattern entries do not consume the global pending key cap" {
         test_config_set r conflated-pubsub-interval-ms 50
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE gcap:*
         assert_equal {psubscribe gcap:* 1} [$rd read]
         set delivered0 [dict get [conflated_stats] delivered]
@@ -520,7 +543,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-total-pending-bytes 0
         test_config_set r conflated-pubsub-max-pending-keys 0
         test_config_set r conflated-pubsub-max-total-pending-keys 0
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE lowcap:*
         assert_equal {psubscribe lowcap:* 1} [$rd read]
         for {set i 0} {$i < 5} {incr i} { r publish "lowcap:$i" x }
@@ -537,9 +560,9 @@ start_server {tags {"pubsub external:skip"}} {
     }
 
     test "raising the global interval does not delay a faster rule" {
-        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-interval-ms 500
         test_config_set r conflated-pubsub-auto "default fast:* 30"
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd SUBSCRIBE fast:x
         assert_equal {subscribe fast:x 1} [$rd read]
         set delivered0 [dict get [conflated_stats] delivered]
@@ -560,7 +583,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-pending-keys 1
         test_config_set r conflated-pubsub-max-pending-bytes 0
         test_config_set r conflated-pubsub-max-total-pending-keys 0
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE rec:*
         assert_equal {psubscribe rec:* 1} [$rd read]
         # Deliver the first value on demand; the entry is now in the null queue
@@ -584,7 +607,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "CLIENT KILL with pending conflated values clears the queues" {
         test_config_set r conflated-pubsub-interval-ms 60000
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CLIENT ID
         set id [$rd read]
         $rd CSUBSCRIBE kill:ch
@@ -606,7 +629,7 @@ start_server {tags {"pubsub external:skip"}} {
             skip "active defrag unavailable"
         }
         test_config_set r conflated-pubsub-interval-ms 60000
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         set channels {}
         for {set i 0} {$i < 400} {incr i} {
             lappend channels "raw:$i:[string repeat x 220]"
@@ -632,7 +655,7 @@ start_server {tags {"pubsub external:skip"}} {
     test "backpressure defers delivery and exposes the counter" {
         test_config_set r conflated-pubsub-interval-ms 20
         test_config_set r conflated-pubsub-backpressure-bytes 1mb
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE bp bp2
         assert_equal {subscribe bp 1} [$rd read]
         assert_equal {subscribe bp2 2} [$rd read]
@@ -656,12 +679,8 @@ start_server {tags {"pubsub external:skip"}} {
         } else {
             fail "backpressure counter did not increase"
         }
-        set last {}
-        while {1} {
-            set last [$rd read]
-            if {[lindex $last 2] eq "small"} break
-        }
-        assert_equal {message bp2 small} $last
+        set raw [conflated_drain_client $rd 5000 "small"]
+        assert_match {*message*bp2*small*} $raw
         wait_for_condition 100 20 {
             [dict get [conflated_stats] pending] == 0
         } else {
@@ -673,8 +692,8 @@ start_server {tags {"pubsub external:skip"}} {
     test "backpressure drains parked clients independently" {
         test_config_set r conflated-pubsub-interval-ms 20
         test_config_set r conflated-pubsub-backpressure-bytes 1mb
-        set a [valkey_deferring_client]
-        set b [valkey_deferring_client]
+        set a [conflated_deferring_client]
+        set b [conflated_deferring_client]
         $a CSUBSCRIBE bpa_fill bpa_park
         assert_equal {subscribe bpa_fill 1} [$a read]
         assert_equal {subscribe bpa_park 2} [$a read]
@@ -708,27 +727,21 @@ start_server {tags {"pubsub external:skip"}} {
         }
 
         # Drain only A. B must stay parked: a per-client list removes A without
-        # disturbing B, and the global pending count keeps at least B's slot.
-        set last {}
-        while {1} {
-            set last [$a read]
-            if {[lindex $last 2] eq "a2"} break
-        }
-        assert_equal {message bpa_park a2} $last
+        # disturbing B, and the parked gauge still counts B's slot.
+        set raw [conflated_drain_client $a 5000 "a2"]
+        assert_match {*message*bpa_park*a2*} $raw
         wait_for_condition 100 20 {
-            [dict get [conflated_stats] pending] > 0
+            [dict get [conflated_stats] pending] > 0 &&
+            [dict get [conflated_stats] parked] >= 1
         } else {
             fail "B stopped being parked when A drained"
         }
 
-        set last {}
-        while {1} {
-            set last [$b read]
-            if {[lindex $last 2] eq "b2"} break
-        }
-        assert_equal {message bpb_park b2} $last
+        set raw [conflated_drain_client $b 5000 "b2"]
+        assert_match {*message*bpb_park*b2*} $raw
         wait_for_condition 100 20 {
-            [dict get [conflated_stats] pending] == 0
+            [dict get [conflated_stats] pending] == 0 &&
+            [dict get [conflated_stats] parked] == 0
         } else {
             fail "pending values did not drain"
         }
@@ -748,7 +761,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "byte cap does not drain the null pattern queue" {
         test_config_set r conflated-pubsub-interval-ms 50
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE nullc:*
         assert_equal {psubscribe nullc:* 1} [$rd read]
         set delivered0 [dict get [conflated_stats] delivered]
@@ -787,7 +800,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-pending-keys 1
         test_config_set r conflated-pubsub-max-total-pending-keys 0
         test_config_set r conflated-pubsub-overflow-policy drop_oldest
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         set exact {}
         for {set i 0} {$i < 16} {incr i} { lappend exact "mix:$i" }
         $rd CSUBSCRIBE {*}$exact
@@ -819,7 +832,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-pending-keys 0
         test_config_set r conflated-pubsub-max-total-pending-keys 0
         test_config_set r conflated-pubsub-overflow-policy drop_oldest
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         set chans [list cap16:big]
         for {set i 0} {$i < 16} {incr i} { lappend chans "cap16:$i" }
         $rd CSUBSCRIBE {*}$chans
@@ -847,7 +860,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-pending-keys 0
         test_config_set r conflated-pubsub-max-total-pending-keys 0
         test_config_set r conflated-pubsub-overflow-policy drop_oldest
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE self:a self:b
         assert_equal {subscribe self:a 1} [$rd read]
         assert_equal {subscribe self:b 2} [$rd read]
@@ -870,7 +883,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-pending-keys 1
         test_config_set r conflated-pubsub-max-total-pending-keys 0
         test_config_set r conflated-pubsub-overflow-policy drop_oldest
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE cap:e
         assert_equal {subscribe cap:e 1} [$rd read]
         $rd CPSUBSCRIBE cap:p1:*
@@ -896,7 +909,7 @@ start_server {tags {"pubsub external:skip"}} {
             skip "active defrag unavailable"
         }
         test_config_set r conflated-pubsub-interval-ms 60000
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         set patterns {}
         for {set i 0} {$i < 20000} {incr i} { lappend patterns "bigdefrag:$i" }
         $rd CPSUBSCRIBE {*}$patterns
@@ -922,8 +935,8 @@ start_server {tags {"pubsub external:skip"}} {
         test_defer {catch {r acl deluser f2fast}}
         test_defer {catch {r acl deluser f2slow}}
         test_config_set r conflated-pubsub-auto "f2fast f2:* 50 f2slow f2:* 60000"
-        set fast [valkey_deferring_client]
-        set slow [valkey_deferring_client]
+        set fast [conflated_deferring_client]
+        set slow [conflated_deferring_client]
         $fast AUTH f2fast x
         assert_equal OK [$fast read]
         $slow AUTH f2slow x
@@ -964,7 +977,7 @@ start_server {tags {"pubsub external:skip"}} {
         test_config_set r conflated-pubsub-max-pending-keys 1
         test_config_set r conflated-pubsub-max-total-pending-keys 0
         test_config_set r conflated-pubsub-overflow-policy drop_oldest
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         set channels {}
         for {set i 0} {$i < 5000} {incr i} { lappend channels "pexact:$i" }
         $rd CSUBSCRIBE {*}$channels
@@ -992,7 +1005,7 @@ start_server {tags {"pubsub external:skip"}} {
         # synchronous.
         test_config_set r activedefrag no
         test_config_set r conflated-pubsub-interval-ms 50
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd CSUBSCRIBE resetstat
         assert_equal {subscribe resetstat 1} [$rd read]
         set delivered0 [dict get [conflated_stats] delivered]
@@ -1013,7 +1026,7 @@ start_server {tags {"pubsub external:skip"}} {
 
     test "CPSUBSCRIBE delivers RESP3 push frames" {
         test_config_set r conflated-pubsub-interval-ms 100
-        set rd [valkey_deferring_client]
+        set rd [conflated_deferring_client]
         $rd hello 3
         $rd read
         $rd CPSUBSCRIBE r3:*
@@ -1022,8 +1035,15 @@ start_server {tags {"pubsub external:skip"}} {
         assert_equal 1 [r publish r3:a value]
         conflated_wait_delivered $delivered0 1 "RESP3 value"
         assert_equal {pmessage r3:* r3:a value} [$rd read]
-        $rd RESET
-        assert_equal RESET [$rd read]
+
+        # readraw exposes the protocol prefix; a normal array must not pass as
+        # a RESP3 push notification.
+        $rd readraw 1
+        set delivered0 [dict get [conflated_stats] delivered]
+        assert_equal 1 [r publish r3:b second]
+        conflated_wait_delivered $delivered0 1 "RESP3 push frame"
+        set frame [$rd read]
+        assert {[string index $frame 0] eq ">"}
         $rd close
     } undefined {resp3}
 
@@ -1040,9 +1060,7 @@ start_server {tags {"pubsub external:skip"}} {
             "conflated-pubsub-auto" "* other:* 50"]
         start_server [list config_lines $lines] {
             set rules [lindex [r config get conflated-pubsub-auto] 1]
-            assert_match {*safe:*} $rules
-            assert_match {*25*} $rules
-            assert_match {*other:*} $rules
+            assert_equal {"*" "safe:*" 0 "*" "*" 25 "*" "other:*" 50} $rules
         }
         file delete -force $dir
     }

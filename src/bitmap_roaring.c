@@ -127,8 +127,9 @@ static inline uint64_t reverseBitsInBytes(uint64_t w) {
 
 /* --------------------------- Run containers ------------------------------ */
 
-/* A run container is larger than a bitset (8 KB) past this many runs. */
-#define RUN_MAX_RUNS (CHUNK_BYTES / sizeof(rle16_t))
+/* The most runs a run container keeps. From 2,048 runs, the runs alone take
+ * 8 KB, as much as a bitset, and the run count makes the container larger. */
+#define RUN_MAX_RUNS (CHUNK_BYTES / sizeof(rle16_t) - 1)
 
 /* CRoaring does not convert a run container when a single value is added or
  * removed, so SETBIT and BITFIELD can split one into up to 32,768 runs (128 KB,

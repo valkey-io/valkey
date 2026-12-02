@@ -483,6 +483,20 @@ start_server {tags {"bitmap"}} {
         assert_equal 32768 [r bitcount k]
         assert_equal [string repeat "U" 8192] [bitmap_bytes k]
         assert_range [r memory usage k] 8192 9500
+
+        # A run container keeps up to 2,047 runs: from 2,048, it takes more
+        # than a bitset. The export keeps the containers: its cookie is 12347
+        # when it holds a run container, and 12346 when it does not.
+        foreach {nruns cookie} {2047 12347 2048 12346} {
+            set runs {}
+            for {set i 0} {$i < $nruns} {incr i} {lappend runs [expr {2 * $i + 1}] 0}
+            set payload [binary format ssc 12347 0 1][binary format ss 0 [expr {$nruns - 1}]]
+            append payload [binary format s $nruns][binary format s* $runs]
+            assert_equal OK [r bitimport k $payload]
+            assert_equal $nruns [r bitcount k]
+            binary scan [r bitexport k] s first
+            assert_equal $cookie $first
+        }
     }
 
     test {Bitmap: sparse bitmaps use little memory} {

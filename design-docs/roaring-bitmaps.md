@@ -188,17 +188,17 @@ bitmap checks the end of the field, and that write fails.
 
 **Memory.** The length bounds the memory: at most 65,536 containers. CRoaring
 does not convert a run container when one value is added or removed, so
-`SETBIT` and `BITFIELD` could split a container into up to 32,768 runs
-(128 KB, 16 times a bitset), and an imported payload can hold such
-containers. We convert a run container to a bitset or an array as soon as it
-has more than 2,048 runs (8 KB), after each write and whenever a bitmap is
-made (`BITCONVERT`, `BITIMPORT`, RDB, `BITOP`). A container then takes at
-most about 10 KB, its spare capacity included, plus a 16-byte struct and 11
-bytes in the top-level array: at most about 650 MB for a full bitmap, against
-512 MB for the equivalent string. Typical bitmaps use far less (Section 9). `maxmemory`
-applies as usual: the commands that can grow a bitmap are `DENYOOM`. Payloads
-near the limit can also be too long to send back as a client argument (Section
-4.1).
+`SETBIT` and `BITFIELD` could split a container into up to 32,768 runs (128 KB,
+16 times a bitset), and an imported payload can hold such containers. We
+convert a run container to a bitset or an array as soon as it has more than
+2,047 runs (from 2,048 runs, it takes more than a bitset's 8 KB), after each
+write and whenever a bitmap is made (`BITCONVERT`, `BITIMPORT`, RDB, `BITOP`).
+A container then takes at most about 10 KB, its spare capacity included, plus a
+16-byte struct and 11 bytes in the top-level array: at most about 650 MB for a
+full bitmap, against 512 MB for the equivalent string. Typical bitmaps use far
+less (Section 9). `maxmemory` applies as usual: the commands that can grow a
+bitmap are `DENYOOM`. Payloads near the limit can also be too long to send back
+as a client argument (Section 4.1).
 
 ## 3. Commands
 

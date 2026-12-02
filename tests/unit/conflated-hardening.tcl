@@ -303,10 +303,13 @@ start_server {tags {"pubsub external:skip"}} {
 
         $rd CPUNSUBSCRIBE drop:*
         assert_match {punsubscribe drop:* *} [$rd read]
+        test_config_set r conflated-pubsub-max-pending-keys 1
+        test_config_set r conflated-pubsub-overflow-policy drop_newest
         set delivered0 [dict get [conflated_stats] delivered]
         assert_equal 1 [r publish keep:b three]
         conflated_wait_delivered $delivered0 1
         assert_equal {pmessage keep:* keep:b three} [$rd read]
+        assert_equal 1 [dict get [conflated_stats] pattern_entries]
         $rd close
     }
 

@@ -853,8 +853,12 @@ static void conflatedPark(conflatedSub *sub) {
         pd->conflated_parked_head = sub;
     pd->conflated_parked_tail = sub;
 
-    if (pd->conflated_parked_min_interval == 0 || sub->interval_ms < pd->conflated_parked_min_interval)
+    if (pd->conflated_parked_min_interval == 0 || sub->interval_ms < pd->conflated_parked_min_interval) {
         pd->conflated_parked_min_interval = sub->interval_ms;
+        pd->conflated_parked_min_count = 1;
+    } else if (sub->interval_ms == pd->conflated_parked_min_interval) {
+        pd->conflated_parked_min_count++;
+    }
 
     mstime_t when = mstime() + conflatedBackpressureRetry(sub->interval_ms);
     if (pd->conflated_parked_heap_idx == SIZE_MAX) {
@@ -897,9 +901,26 @@ static void conflatedBackpressureUnlink(conflatedSub *sub) {
         conflatedParkedHeapRemove(pd);
         pd->conflated_parked_when = 0;
         pd->conflated_parked_min_interval = 0;
+        pd->conflated_parked_min_count = 0;
         conflatedParkedHeapRefreshWhen();
     } else {
         serverAssert(pd->conflated_parked_heap_idx != SIZE_MAX);
+        if (sub->interval_ms == pd->conflated_parked_min_interval) {
+            serverAssert(pd->conflated_parked_min_count > 0);
+            pd->conflated_parked_min_count--;
+            if (pd->conflated_parked_min_count == 0) {
+                pd->conflated_parked_min_interval = 0;
+                for (conflatedSub *v = pd->conflated_parked_head; v; v = v->next) {
+                    if (pd->conflated_parked_min_interval == 0 ||
+                        v->interval_ms < pd->conflated_parked_min_interval) {
+                        pd->conflated_parked_min_interval = v->interval_ms;
+                        pd->conflated_parked_min_count = 1;
+                    } else if (v->interval_ms == pd->conflated_parked_min_interval) {
+                        pd->conflated_parked_min_count++;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1000,6 +1021,7 @@ static void conflatedClearPayload(client *c, conflatedSub *sub) {
     conflatedGlobalQueueUnlink(sub);
     conflatedLocalQueueUnlink(sub);
     conflatedAccountPayload(c, bytes, 0);
+    updateClientMemUsageAndBucket(c);
     if (sub->kind == CONFLATED_KIND_PATTERN) conflatedLocalQueuePushTail(sub, CONFLATED_QUEUE_NULL);
 }
 
@@ -1088,7 +1110,11 @@ void pubsubConflatedReschedule(void) {
     for (conflatedInterval *bi = server.pubsub_conflated_intervals; bi; bi = bi->next) {
         long long captured = bi->interval_ms > 0 ? bi->interval_ms : interval;
         mstime_t due = now + (captured < interval ? captured : interval);
-        for (conflatedSub *sub = bi->head; sub; sub = sub->gnext) sub->due = due;
+        for (conflatedSub *sub = bi->head; sub; sub = sub->gnext) {
+            /* The new deadline is an upper bound: increasing the global value
+             * must not postpone a value that is already due sooner. */
+            if (sub->due == 0 || due < sub->due) sub->due = due;
+        }
     }
     conflatedHeapRebuild();
     conflatedGlobalRefreshNextDue();
@@ -1111,6 +1137,31 @@ static void conflatedPatternEntryDelete(client *c, conflatedSub *sub) {
     serverAssert(deleted == DICT_OK);
     size_t after = dictMemUsage(channels);
     conflatedPatternTableSync(c, ps, after);
+    updateClientMemUsageAndBucket(c);
+}
+
+/* Maintain the small index the defrag stage walks: only clients with at least
+ * one conflated subscription, not every connected client. */
+static void conflatedClientTrack(client *c) {
+    ClientPubSubData *pd = c->pubsub_data;
+    if (pd->conflated_clients_node != NULL) return;
+    if (hashtableSize(pd->conflated_channels) == 0 &&
+        hashtableSize(pd->conflated_patterns) == 0 &&
+        hashtableSize(pd->conflated_shard_channels) == 0)
+        return;
+    listAddNodeTail(server.pubsub_conflated_clients, c);
+    pd->conflated_clients_node = listLast(server.pubsub_conflated_clients);
+}
+
+static void conflatedClientUntrack(client *c) {
+    ClientPubSubData *pd = c->pubsub_data;
+    if (pd->conflated_clients_node == NULL) return;
+    if (hashtableSize(pd->conflated_channels) != 0 ||
+        hashtableSize(pd->conflated_patterns) != 0 ||
+        hashtableSize(pd->conflated_shard_channels) != 0)
+        return;
+    listDelNode(server.pubsub_conflated_clients, pd->conflated_clients_node);
+    pd->conflated_clients_node = NULL;
 }
 
 /* Recycle a pattern channel entry that was already delivered. It costs no
@@ -1321,6 +1372,7 @@ static int conflatedPlanPatternEvictions(client *c, size_t new_bytes, size_t old
                 for (conflatedSub *v = bi->head; v; v = v->next) {
                     if (conflatedSubExcluded(v, exclude, excluded)) continue;
                     if (best == NULL || v->due < best->due) best = v;
+                    break;
                 }
             }
         }
@@ -1622,13 +1674,13 @@ void pubsubDefragConflatedReset(void) {
 }
 
 static void conflatedDefragBuildSnapshot(void) {
-    size_t count = listLength(server.clients);
+    size_t count = listLength(server.pubsub_conflated_clients);
     conflated_defrag.client_ids = count ? zmalloc(sizeof(uint64_t) * count) : NULL;
     conflated_defrag.client_count = count;
     listIter li;
     listNode *ln;
     size_t i = 0;
-    listRewind(server.clients, &li);
+    listRewind(server.pubsub_conflated_clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         conflated_defrag.client_ids[i++] = ((client *)listNodeValue(ln))->id;
     }
@@ -1921,6 +1973,8 @@ void initClientPubSubData(client *c) {
     c->pubsub_data->conflated_parked_heap_idx = SIZE_MAX;
     c->pubsub_data->conflated_parked_when = 0;
     c->pubsub_data->conflated_parked_min_interval = 0;
+    c->pubsub_data->conflated_parked_min_count = 0;
+    c->pubsub_data->conflated_clients_node = NULL;
     c->pubsub_data->pubsub_object_mem = 0;
     c->pubsub_data->client_tracking_redirection = 0;
     c->pubsub_data->client_tracking_prefixes = NULL;
@@ -1955,6 +2009,8 @@ void freeClientPubSubData(client *c) {
     serverAssert(c->pubsub_data->conflated_parked_heap_idx == SIZE_MAX);
     serverAssert(c->pubsub_data->conflated_parked_when == 0);
     serverAssert(c->pubsub_data->conflated_parked_min_interval == 0);
+    serverAssert(c->pubsub_data->conflated_parked_min_count == 0);
+    serverAssert(c->pubsub_data->conflated_clients_node == NULL);
     hashtableRelease(c->pubsub_data->pubsub_channels);
     c->pubsub_data->pubsub_channels = NULL;
     hashtableRelease(c->pubsub_data->pubsub_patterns);
@@ -2231,6 +2287,7 @@ int pubsubSubscribeConflatedChannel(client *c, robj *channel, long long interval
         server.pubsub_conflated_subscriptions++;
         added = 1;
     }
+    conflatedClientTrack(c);
     /* A regular "subscribe" frame: existing Pub/Sub decoders keep working. */
     addReplyPubsubSubscribed(c, channel, pubSubType);
     return added;
@@ -2254,6 +2311,7 @@ int pubsubUnsubscribeConflatedChannel(client *c, robj *channel, int notify) {
         if (hashtableSize(clients) == 0) dictDelete(server.pubsub_conflated_channels, channel);
         server.pubsub_conflated_subscriptions--;
     }
+    conflatedClientUntrack(c);
     if (notify) addReplyPubsubUnsubscribed(c, channel, pubSubType);
     decrRefCount(channel);
     return deleted;
@@ -2318,6 +2376,7 @@ int pubsubSubscribeConflatedPattern(client *c, robj *pattern, long long interval
         server.pubsub_conflated_subscriptions++;
         added = 1;
     }
+    conflatedClientTrack(c);
     addReplyPubsubPatSubscribed(c, pattern);
     return added;
 }
@@ -2338,6 +2397,7 @@ int pubsubUnsubscribeConflatedPattern(client *c, robj *pattern, int notify) {
         if (hashtableSize(clients) == 0) dictDelete(server.pubsub_conflated_patterns, pattern);
         server.pubsub_conflated_subscriptions--;
     }
+    conflatedClientUntrack(c);
     if (notify) addReplyPubsubPatUnsubscribed(c, pattern);
     decrRefCount(pattern);
     return deleted;
@@ -2410,6 +2470,7 @@ int pubsubSubscribeConflatedShardChannel(client *c, robj *channel, long long int
         server.pubsub_conflated_shard_subscriptions++;
         added = 1;
     }
+    conflatedClientTrack(c);
     addReplyPubsubSubscribed(c, channel, pubSubShardType);
     return added;
 }
@@ -2436,6 +2497,7 @@ int pubsubUnsubscribeConflatedShardChannel(client *c, robj *channel, int notify)
         }
         server.pubsub_conflated_shard_subscriptions--;
     }
+    conflatedClientUntrack(c);
     if (notify) addReplyPubsubUnsubscribed(c, channel, pubSubShardType);
     decrRefCount(channel);
     return deleted;
@@ -2645,6 +2707,7 @@ int pubsubPublishConflatedChannel(robj *channel, robj *message) {
         sub->payload = message;
         incrRefCount(message);
         conflatedAccountPayload(c, new_bytes, 1);
+        updateClientMemUsageAndBucket(c);
         receivers++;
     }
     hashtableCleanupIterator(&iter);
@@ -2690,6 +2753,7 @@ int pubsubPublishConflatedShardedChannel(robj *channel, robj *message, int slot)
         sub->payload = message;
         incrRefCount(message);
         conflatedAccountPayload(c, new_bytes, 1);
+        updateClientMemUsageAndBucket(c);
         receivers++;
     }
     hashtableCleanupIterator(&iter);
@@ -2760,6 +2824,7 @@ int pubsubPublishConflatedPatterns(robj *channel, robj *message) {
             sub->payload = message;
             incrRefCount(message);
             conflatedAccountPayload(c, new_bytes, 1);
+            updateClientMemUsageAndBucket(c);
             receivers++;
         }
         hashtableCleanupIterator(&iter);

@@ -5,8 +5,6 @@
 #include <assert.h>
 #include <unistd.h>
 
-#define UNUSED(V) ((void) V)
-
 #define LIST_SIZE 1024
 
 /* The FSL (Fixed-Size List) data type is a low-budget imitation of the
@@ -714,6 +712,42 @@ static int blockonkeys_block_multi_slot(ValkeyModuleCtx *ctx, ValkeyModuleString
     return VALKEYMODULE_OK;
 }
 
+/* BLOCKONKEYS.BLOCK_MULTI_SLOT_WAIT declared_key blocked_key [blocked_key ...]
+ *
+ * The command's key spec declares only `declared_key` (firstkey=1), so the
+ * server computes c->slot from it. The module then blocks on the supplied
+ * `blocked_key`s, which the caller provides in a DIFFERENT slot.
+ *
+ * Unlike blockonkeys_block_multi_slot, this command does not call UnblockClient()
+ * right after blocking. The client stays blocked until the short timeout fires,
+ * giving a chance to call clusterRedirectBlockedClientIfNeeded().
+ *
+ * This is only meaningful when a module has set CLUSTER_FLAG_NO_REDIRECTION,
+ * which makes cross-slot blocking legal. In normal cluster mode moduleBlockClient()
+ * rejects the call and returns an aborted handle that this command intentionally
+ * does not release. */
+static int blockonkeys_block_multi_slot_wait(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 3) return ValkeyModule_WrongArity(ctx);
+
+    /* Block on every key from argv[2] onward. The command key spec only
+     * advertised argv[1], so c->slot is unrelated to these blocked keys. */
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnKeys(ctx, blockonkeys_reply, blockonkeys_timeout,
+                                                                   NULL, 100, &argv[2], argc - 2, NULL);
+    VALKEYMODULE_NOT_USED(bc);
+    return VALKEYMODULE_OK;
+}
+
+/* BLOCKONKEYS.SET_NO_REDIRECTION
+ *
+ * Lets a cluster test opt into the module-managed distribution mode where
+ * redirections and slot checks are disabled. */
+static int blockonkeys_set_no_redirection(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    ValkeyModule_SetClusterFlags(ctx, VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -790,6 +824,14 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_multi_slot",
                                   blockonkeys_block_multi_slot, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_multi_slot_wait",
+                                  blockonkeys_block_multi_slot_wait, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.set_no_redirection",
+                                  blockonkeys_set_no_redirection, "write", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     return VALKEYMODULE_OK;

@@ -514,6 +514,22 @@ start_cluster 1 0 [list config_lines $modules] {
         assert_equal [r ping] "PONG"
         assert_equal [s blocked_clients] 0
     }
+
+    test "Module blocking across slots is allowed with NO_REDIRECTION" {
+        set k1 "{a}declared"
+        set k2 "{b}blocked1"
+        set k3 "{c}blocked2"
+        r blockonkeys.set_no_redirection
+        set rd [valkey_deferring_client]
+
+        # Reading waits until the module timeout unblocks the client.
+        $rd blockonkeys.block_multi_slot_wait $k1 $k2 $k3
+        assert_equal {TIMEOUT} [$rd read]
+        assert_equal [r ping] "PONG"
+        assert_equal [s blocked_clients] 0
+
+        $rd close
+    }
 }
 
 } ;# end tag

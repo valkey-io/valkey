@@ -8703,14 +8703,11 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     } else {
         if (keys) {
             /* In cluster mode, reject blocking on keys from different slots. */
-            if (server.cluster_enabled) {
-                int slot = -1;
+            if (server.cluster_enabled && !(server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION)) {
                 for (int i = 0; i < numkeys; i++) {
                     sds key = objectGetVal(keys[i]);
                     int keyslot = keyHashSlot(key, sdslen(key));
-                    if (slot == -1) {
-                        slot = keyslot;
-                    } else if (keyslot != slot) {
+                    if (keyslot != c->slot) {
                         bc->client = NULL;
                         c->bstate->module_blocked_handle = NULL;
                         addReplyError(c, "Blocking on keys that belong to different slots is not allowed in cluster mode");
@@ -10164,8 +10161,8 @@ int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
  * a different distributed system, but still want to use the Cluster
  * message bus. Flags that can be set:
  *
- * * CLUSTER_MODULE_FLAG_NO_FAILOVER
- * * CLUSTER_MODULE_FLAG_NO_REDIRECTION
+ * * VALKEYMODULE_CLUSTER_FLAG_NO_FAILOVER
+ * * VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION
  *
  * With the following effects:
  *

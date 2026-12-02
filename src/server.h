@@ -1323,7 +1323,8 @@ typedef struct ClientPubSubData {
     struct conflatedSub *conflated_null_tail;
     struct conflatedSub *conflated_parked_head; /* backpressured slots, oldest first */
     struct conflatedSub *conflated_parked_tail;
-    struct listNode *conflated_parked_node;  /* node in server parked-clients list */
+    size_t conflated_parked_heap_idx;        /* slot in server parked-client heap */
+    mstime_t conflated_parked_when;          /* next retry for this client */
     int32_t conflated_parked_min_interval;   /* smallest parked interval; 0 = none */
     size_t pubsub_object_mem;        /* Memory used by channel/pattern name robj objects. */
     /* If this client is in tracking mode and this field is non zero,
@@ -2486,7 +2487,9 @@ struct valkeyServer {
     struct conflatedInterval **pubsub_conflated_heap; /* min-heap of non-empty interval buckets */
     size_t pubsub_conflated_heap_len;
     size_t pubsub_conflated_heap_cap;
-    list *pubsub_conflated_parked_clients;            /* clients with parked slots */
+    ClientPubSubData **pubsub_conflated_parked_heap;  /* parked clients, keyed by retry time */
+    size_t pubsub_conflated_parked_heap_len;
+    size_t pubsub_conflated_parked_heap_cap;
     mstime_t pubsub_conflated_backpressure_when;       /* next parked retry check */
     unsigned long long pubsub_conflated_parked;       /* gauge: parked backpressured slots */
     mstime_t pubsub_conflated_next_due;                /* earliest pending due; LLONG_MAX = none */
@@ -3994,6 +3997,8 @@ hashtable *getClientPubSubShardChannels(client *c);
 void pubsubDefragConflatedReset(void);
 int pubsubDefragConflatedStep(monotime endtime);
 void pubsubConflatedReschedule(void);
+void pubsubConflatedConfigChanged(void);
+void pubsubConflatedApplyConfig(void);
 void initClientPubSubData(client *c);
 void freeClientPubSubData(client *c);
 

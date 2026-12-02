@@ -1097,10 +1097,12 @@ void configSetCommand(client *c) {
 
     ValkeyModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};
     moduleFireServerEvent(VALKEYMODULE_EVENT_CONFIG, VALKEYMODULE_SUBEVENT_CONFIG_CHANGE, &cc);
+    pubsubConflatedApplyConfig();
     addReply(c, shared.ok);
     goto end;
 
 err:
+    pubsubConflatedApplyConfig();
     if (deny_loading_error) {
         /* We give the loading error precedence because it may be handled by clients differently, unlike a plain -ERR. */
         addReplyErrorObject(c, shared.loadingerr);
@@ -1452,6 +1454,20 @@ static void rewriteConfigBlankOptionLines(struct rewriteConfigState *state, cons
     sdsfree(opt);
 }
 
+/* Return non-zero when a config line is an include directive, including the
+ * quoted "include" spelling accepted by sdssplitargs. */
+static int rewriteConfigLineIsInclude(sds line) {
+    sds *argv = NULL;
+    int argc = 0;
+    int is_include = 0;
+    argv = sdssplitargs(line, &argc);
+    if (argv != NULL) {
+        is_include = argc >= 1 && !strcasecmp(argv[0], "include");
+        sdsfreesplitres(argv, argc);
+    }
+    return is_include;
+}
+
 /* Prepare to rewrite an option as a self-contained block that starts with an
  * explicit reset. An "include" directive can append rules of its own when the
  * file is loaded again, and those lines are processed before an appended
@@ -1465,11 +1481,7 @@ static int rewriteConfigPrepareOptionBlock(struct rewriteConfigState *state, con
     int first_option = INT_MAX;
 
     for (int j = 0; j < state->numlines; j++) {
-        sds line = state->lines[j];
-        const char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (!strncasecmp(p, "include", 7) && (p[7] == '\0' || p[7] == ' ' || p[7] == '\t'))
-            last_include = j;
+        if (rewriteConfigLineIsInclude(state->lines[j])) last_include = j;
     }
 
     sds opt = sdsnew(option);
@@ -1687,8 +1699,10 @@ static int setConfigConflatedAutoOption(standardConfig *config, sds *argv, int a
             return 0;
         }
         char *end = NULL;
-        long long interval = strtoll(argv[j + 2], &end, 10);
-        if (end == argv[j + 2] || *end != '\0' || interval < 0 || interval > INT_MAX) {
+        sds interval_arg = argv[j + 2];
+        long long interval = strtoll(interval_arg, &end, 10);
+        size_t consumed = end ? (size_t)(end - interval_arg) : 0;
+        if (end == interval_arg || consumed != sdslen(interval_arg) || interval < 0 || interval > INT_MAX) {
             *err = "Invalid conflated-pubsub-auto interval";
             return 0;
         }
@@ -2986,7 +3000,7 @@ static int updateDefragConfiguration(const char **err) {
 
 static int updateConflatedIntervalConfig(const char **err) {
     UNUSED(err);
-    pubsubConflatedReschedule();
+    pubsubConflatedConfigChanged();
     return 1;
 }
 

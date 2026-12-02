@@ -733,10 +733,104 @@ static mstime_t conflatedBackpressureRetry(int32_t interval) {
     return interval > 1000 ? 1000 : interval;
 }
 
+/* Min-heap of parked clients by next retry time. A client appears once, no
+ * matter how many slots it has parked; the timer checks one client's buffer at
+ * a time and reschedules it without touching the due order. */
+static int conflatedParkedLess(ClientPubSubData *a, ClientPubSubData *b) {
+    if (a->conflated_parked_when != b->conflated_parked_when)
+        return a->conflated_parked_when < b->conflated_parked_when;
+    return (size_t)a < (size_t)b;
+}
+
+static void conflatedParkedSwap(size_t i, size_t j) {
+    ClientPubSubData *tmp = server.pubsub_conflated_parked_heap[i];
+    server.pubsub_conflated_parked_heap[i] = server.pubsub_conflated_parked_heap[j];
+    server.pubsub_conflated_parked_heap[j] = tmp;
+    server.pubsub_conflated_parked_heap[i]->conflated_parked_heap_idx = i;
+    server.pubsub_conflated_parked_heap[j]->conflated_parked_heap_idx = j;
+}
+
+static void conflatedParkedSiftUp(size_t i) {
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        if (!conflatedParkedLess(server.pubsub_conflated_parked_heap[i],
+                                 server.pubsub_conflated_parked_heap[parent]))
+            break;
+        conflatedParkedSwap(i, parent);
+        i = parent;
+    }
+}
+
+static void conflatedParkedSiftDown(size_t i) {
+    size_t len = server.pubsub_conflated_parked_heap_len;
+    while (1) {
+        size_t left = i * 2 + 1;
+        size_t right = left + 1;
+        size_t smallest = i;
+        if (left < len && conflatedParkedLess(server.pubsub_conflated_parked_heap[left],
+                                              server.pubsub_conflated_parked_heap[smallest]))
+            smallest = left;
+        if (right < len && conflatedParkedLess(server.pubsub_conflated_parked_heap[right],
+                                               server.pubsub_conflated_parked_heap[smallest]))
+            smallest = right;
+        if (smallest == i) break;
+        conflatedParkedSwap(i, smallest);
+        i = smallest;
+    }
+}
+
+static void conflatedParkedHeapAdd(ClientPubSubData *pd) {
+    serverAssert(pd->conflated_parked_heap_idx == SIZE_MAX);
+    if (server.pubsub_conflated_parked_heap_len == server.pubsub_conflated_parked_heap_cap) {
+        server.pubsub_conflated_parked_heap_cap = server.pubsub_conflated_parked_heap_cap
+                                                      ? server.pubsub_conflated_parked_heap_cap * 2
+                                                      : 8;
+        server.pubsub_conflated_parked_heap =
+            zrealloc(server.pubsub_conflated_parked_heap,
+                     sizeof(*server.pubsub_conflated_parked_heap) *
+                         server.pubsub_conflated_parked_heap_cap);
+    }
+    size_t i = server.pubsub_conflated_parked_heap_len++;
+    server.pubsub_conflated_parked_heap[i] = pd;
+    pd->conflated_parked_heap_idx = i;
+    conflatedParkedSiftUp(i);
+}
+
+static void conflatedParkedHeapRemove(ClientPubSubData *pd) {
+    size_t i = pd->conflated_parked_heap_idx;
+    if (i == SIZE_MAX) return;
+    serverAssert(i < server.pubsub_conflated_parked_heap_len);
+    serverAssert(server.pubsub_conflated_parked_heap[i] == pd);
+    size_t last = --server.pubsub_conflated_parked_heap_len;
+    if (i != last) {
+        server.pubsub_conflated_parked_heap[i] = server.pubsub_conflated_parked_heap[last];
+        server.pubsub_conflated_parked_heap[i]->conflated_parked_heap_idx = i;
+        conflatedParkedSiftUp(i);
+        conflatedParkedSiftDown(i);
+    }
+    pd->conflated_parked_heap_idx = SIZE_MAX;
+}
+
+static void conflatedParkedHeapUpdate(ClientPubSubData *pd) {
+    if (pd->conflated_parked_heap_idx == SIZE_MAX) {
+        conflatedParkedHeapAdd(pd);
+    } else {
+        conflatedParkedSiftUp(pd->conflated_parked_heap_idx);
+        conflatedParkedSiftDown(pd->conflated_parked_heap_idx);
+    }
+}
+
+static void conflatedParkedHeapRefreshWhen(void) {
+    server.pubsub_conflated_backpressure_when =
+        server.pubsub_conflated_parked_heap_len
+            ? server.pubsub_conflated_parked_heap[0]->conflated_parked_when
+            : 0;
+}
+
 /* Park a backpressured slot outside the due orders. The slot stays on its
  * client's parked list, so a cap preflight or an eviction still sees it, and
- * the client is recorded once in the server's parked-client list. Delivery is
- * retried per client, not per slot. */
+ * the client is scheduled once in the parked-client heap. Delivery is retried
+ * per client, not per slot. */
 static void conflatedPark(conflatedSub *sub) {
     serverAssert(sub->payload != NULL);
     serverAssert(sub->queue == (CONFLATED_QUEUE_GLOBAL | CONFLATED_QUEUE_PENDING));
@@ -759,23 +853,25 @@ static void conflatedPark(conflatedSub *sub) {
         pd->conflated_parked_head = sub;
     pd->conflated_parked_tail = sub;
 
-    if (pd->conflated_parked_node == NULL) {
-        listAddNodeTail(server.pubsub_conflated_parked_clients, c);
-        pd->conflated_parked_node = listLast(server.pubsub_conflated_parked_clients);
-    }
     if (pd->conflated_parked_min_interval == 0 || sub->interval_ms < pd->conflated_parked_min_interval)
         pd->conflated_parked_min_interval = sub->interval_ms;
 
+    mstime_t when = mstime() + conflatedBackpressureRetry(sub->interval_ms);
+    if (pd->conflated_parked_heap_idx == SIZE_MAX) {
+        pd->conflated_parked_when = when;
+        conflatedParkedHeapAdd(pd);
+    } else if (when < pd->conflated_parked_when) {
+        pd->conflated_parked_when = when;
+        conflatedParkedHeapUpdate(pd);
+    }
+
     sub->queue |= CONFLATED_QUEUE_BACKPRESSURE;
     server.pubsub_conflated_parked++;
-    mstime_t when = mstime() + conflatedBackpressureRetry(sub->interval_ms);
-    if (server.pubsub_conflated_backpressure_when == 0 ||
-        when < server.pubsub_conflated_backpressure_when)
-        server.pubsub_conflated_backpressure_when = when;
+    conflatedParkedHeapRefreshWhen();
 }
 
-/* Unlink a parked slot from the client list. The client leaves the server's
- * parked-client list with its last slot. */
+/* Unlink a parked slot from the client list. The client leaves the
+ * parked-client heap with its last slot. */
 static void conflatedBackpressureUnlink(conflatedSub *sub) {
     if (!(sub->queue & CONFLATED_QUEUE_BACKPRESSURE)) return;
     client *c = conflatedSubClient(sub);
@@ -797,33 +893,14 @@ static void conflatedBackpressureUnlink(conflatedSub *sub) {
     server.pubsub_conflated_parked--;
 
     if (pd->conflated_parked_head == NULL) {
-        serverAssert(pd->conflated_parked_node != NULL);
-        listDelNode(server.pubsub_conflated_parked_clients, pd->conflated_parked_node);
-        pd->conflated_parked_node = NULL;
+        serverAssert(pd->conflated_parked_heap_idx != SIZE_MAX);
+        conflatedParkedHeapRemove(pd);
+        pd->conflated_parked_when = 0;
         pd->conflated_parked_min_interval = 0;
-        if (listLength(server.pubsub_conflated_parked_clients) == 0)
-            server.pubsub_conflated_backpressure_when = 0;
+        conflatedParkedHeapRefreshWhen();
     } else {
-        serverAssert(pd->conflated_parked_node != NULL);
+        serverAssert(pd->conflated_parked_heap_idx != SIZE_MAX);
     }
-}
-
-/* Earliest retry among clients that still have parked slots. Per-client
- * intervals are captured at subscription time; a stale smaller value only
- * makes the retry earlier, never loses a slot. */
-static mstime_t conflatedParkedRetry(void) {
-    mstime_t retry = 0;
-    listIter li;
-    listNode *ln;
-    listRewind(server.pubsub_conflated_parked_clients, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        client *c = listNodeValue(ln);
-        ClientPubSubData *pd = c->pubsub_data;
-        if (pd == NULL || pd->conflated_parked_head == NULL) continue;
-        mstime_t interval = conflatedBackpressureRetry(pd->conflated_parked_min_interval);
-        if (retry == 0 || interval < retry) retry = interval;
-    }
-    return retry ? retry : 1;
 }
 
 /* Deliver one slot. `parked` selects the queue to unlink: a parked slot is
@@ -851,13 +928,18 @@ static void conflatedDeliverSub(client *c, conflatedSub *sub, int parked) {
     if (kind == CONFLATED_KIND_PATTERN) {
         addReplyPubsubPatMessage(c, pattern, channel, payload);
     } else {
+        size_t before = c->net_output_bytes_curr_cmd;
         addReplyPubsubMessage(c, channel, payload,
                               kind == CONFLATED_KIND_SHARD ? shared.smessagebulk : shared.messagebulk);
         if (kind == CONFLATED_KIND_SHARD) {
             unsigned int slot = server.cluster_enabled
                                      ? keyHashSlot(objectGetVal(channel), (int)sdslen(objectGetVal(channel)))
                                      : 0;
+            size_t frame = c->net_output_bytes_curr_cmd - before;
+            size_t saved = c->net_output_bytes_curr_cmd;
+            c->net_output_bytes_curr_cmd = frame;
             clusterSlotStatsAddNetworkBytesOutForShardedPubSubInternalPropagation(c, slot);
+            c->net_output_bytes_curr_cmd = saved - frame;
         }
     }
     updateClientMemUsageAndBucket(c);
@@ -866,23 +948,23 @@ static void conflatedDeliverSub(client *c, conflatedSub *sub, int parked) {
     server.pubsub_conflated_delivered++;
 }
 
-/* Check each client that has parked slots once. A drained client is delivered
- * directly from its parked list until the list empties or its output buffer
- * passes the threshold again; no sorted reinsert is needed. */
+/* Check the parked clients whose retry deadline has passed. Per-client
+ * deadlines and a bounded number of checks keep one fast interval from
+ * forcing a full scan of every slow subscriber on every tick. */
 static int conflatedBackpressureCron(mstime_t now, size_t *budget) {
     int delivered = 0;
-    if (listLength(server.pubsub_conflated_parked_clients) == 0) return 0;
+    if (server.pubsub_conflated_parked_heap_len == 0) return 0;
     if (now < server.pubsub_conflated_backpressure_when) return 0;
 
+    size_t client_budget = (size_t)server.pubsub_conflated_flush_budget;
+    if (client_budget == 0) client_budget = 1;
     size_t threshold = server.pubsub_conflated_backpressure_bytes;
-    listIter li;
-    listNode *ln;
-    listRewind(server.pubsub_conflated_parked_clients, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        client *c = listNodeValue(ln);
-        ClientPubSubData *pd = c->pubsub_data;
-        if (pd == NULL || pd->conflated_parked_head == NULL) continue;
 
+    while (server.pubsub_conflated_parked_heap_len > 0 && client_budget-- > 0) {
+        ClientPubSubData *pd = server.pubsub_conflated_parked_heap[0];
+        if (pd->conflated_parked_when > now) break;
+
+        client *c = conflatedSubClient(pd->conflated_parked_head);
         int blocked = threshold != 0 && getClientOutputBufferMemoryUsage(c) > threshold;
         while (!blocked && *budget > 0 && pd->conflated_parked_head != NULL) {
             conflatedDeliverSub(c, pd->conflated_parked_head, 1);
@@ -890,16 +972,20 @@ static int conflatedBackpressureCron(mstime_t now, size_t *budget) {
             (*budget)--;
             blocked = threshold != 0 && getClientOutputBufferMemoryUsage(c) > threshold;
         }
-    }
 
-    if (listLength(server.pubsub_conflated_parked_clients) == 0) {
-        server.pubsub_conflated_backpressure_when = 0;
-    } else if (delivered && *budget == 0) {
-        /* Finish the drained client's burst on the next tick. */
-        server.pubsub_conflated_backpressure_when = now + 1;
-    } else {
-        server.pubsub_conflated_backpressure_when = now + conflatedParkedRetry();
+        if (pd->conflated_parked_head != NULL) {
+            /* A drained client continues on the next tick; a blocked one keeps
+             * its captured interval (capped at one second). */
+            pd->conflated_parked_when = now + ((!blocked && *budget == 0)
+                                                   ? 1
+                                                   : conflatedBackpressureRetry(pd->conflated_parked_min_interval));
+            conflatedParkedHeapUpdate(pd);
+        } else {
+            serverAssert(pd->conflated_parked_heap_idx == SIZE_MAX);
+        }
+        if (*budget == 0) break;
     }
+    conflatedParkedHeapRefreshWhen();
     return delivered;
 }
 
@@ -938,6 +1024,23 @@ static void conflatedRearmTimer(void) {
     server.pubsub_conflated_timer_when = now + delay;
 }
 
+/* A CONFIG SET may change several parameters in one command. Applying the
+ * destructive part of an interval change immediately would discard pending
+ * values even if a later parameter fails and the configuration rolls back.
+ * The setter only marks the change; CONFIG SET calls the apply hook after all
+ * parameters have been accepted. */
+static int conflated_reschedule_pending;
+
+void pubsubConflatedConfigChanged(void) {
+    conflated_reschedule_pending = 1;
+}
+
+void pubsubConflatedApplyConfig(void) {
+    if (!conflated_reschedule_pending) return;
+    conflated_reschedule_pending = 0;
+    pubsubConflatedReschedule();
+}
+
 /* Re-schedule all pending values after conflated-pubsub-interval-ms changes.
  * Setting the interval to 0 disables delivery and drops the pending payloads
  * immediately; the subscription indexes and the learned pattern channels stay,
@@ -952,10 +1055,11 @@ void pubsubConflatedReschedule(void) {
          * bucket, so re-read the head after each one. Parked values have no
          * due time and are not in the intervals, so they are cleared first;
          * otherwise they would survive with delivery disabled. */
-        while (listLength(server.pubsub_conflated_parked_clients) > 0) {
-            client *c = listNodeValue(listFirst(server.pubsub_conflated_parked_clients));
-            while (c->pubsub_data->conflated_parked_head) {
-                conflatedClearPayload(c, c->pubsub_data->conflated_parked_head);
+        while (server.pubsub_conflated_parked_heap_len > 0) {
+            ClientPubSubData *pd = server.pubsub_conflated_parked_heap[0];
+            client *c = conflatedSubClient(pd->conflated_parked_head);
+            while (pd->conflated_parked_head) {
+                conflatedClearPayload(c, pd->conflated_parked_head);
             }
         }
         while (server.pubsub_conflated_intervals) {
@@ -1206,6 +1310,18 @@ static int conflatedReserve(client *c, size_t new_bytes, int new_entry, int prot
          * the sixteenth before refusing the reservation. */
         if (attempt >= 16) return 0;
 
+        /* Repair the per-client pattern cap before the byte branch. A byte
+         * eviction may destroy exact/shard values without reducing the pattern
+         * entry count, and could use the whole attempt budget before the cap
+         * is retried. Evicting a pattern entry first also frees its payload,
+         * so it can satisfy part of the byte deficit. */
+        if (new_entry && conflatedEvictNullPatternEntry(c)) continue;
+        if (conflatedPatternKeyCapExceeded(c, new_entry)) {
+            if (server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_NEWEST) return 0;
+            if (!conflatedEvictOldestPattern(c, protect_pattern, self)) return 0;
+            continue;
+        }
+
         size_t byte_deficit = conflatedByteCapDeficit(c, new_bytes, old_bytes);
         if (byte_deficit != 0) {
             if (server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_NEWEST) return 0;
@@ -1216,16 +1332,8 @@ static int conflatedReserve(client *c, size_t new_bytes, int new_entry, int prot
             continue;
         }
 
-        /* Key caps: a delivered pattern entry is the cheapest thing to
-         * recycle, but never recycle the entry currently being updated. A
-         * per-client pattern-entry cap can only be fixed by removing a
-         * pattern entry, not by destroying exact/shard payloads. */
-        if (new_entry && conflatedEvictNullPatternEntry(c)) continue;
-        if (conflatedPatternKeyCapExceeded(c, new_entry)) {
-            if (server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_NEWEST) return 0;
-            if (!conflatedEvictOldestPattern(c, protect_pattern, self)) return 0;
-            continue;
-        }
+        /* Global key caps. A per-client pattern-entry cap was already
+         * repaired above, so the remaining victims are interchangeable. */
         if (server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_NEWEST) return 0;
         if (!conflatedWindowCanFit(c, new_bytes, old_bytes, new_slot, new_entry, self)) return 0;
         if (!conflatedEvictOldest(c, protect_pattern, self)) return 0;
@@ -1705,7 +1813,8 @@ void initClientPubSubData(client *c) {
     c->pubsub_data->conflated_null_tail = NULL;
     c->pubsub_data->conflated_parked_head = NULL;
     c->pubsub_data->conflated_parked_tail = NULL;
-    c->pubsub_data->conflated_parked_node = NULL;
+    c->pubsub_data->conflated_parked_heap_idx = SIZE_MAX;
+    c->pubsub_data->conflated_parked_when = 0;
     c->pubsub_data->conflated_parked_min_interval = 0;
     c->pubsub_data->pubsub_object_mem = 0;
     c->pubsub_data->client_tracking_redirection = 0;
@@ -1738,7 +1847,8 @@ void freeClientPubSubData(client *c) {
     serverAssert(c->pubsub_data->conflated_null_tail == NULL);
     serverAssert(c->pubsub_data->conflated_parked_head == NULL);
     serverAssert(c->pubsub_data->conflated_parked_tail == NULL);
-    serverAssert(c->pubsub_data->conflated_parked_node == NULL);
+    serverAssert(c->pubsub_data->conflated_parked_heap_idx == SIZE_MAX);
+    serverAssert(c->pubsub_data->conflated_parked_when == 0);
     serverAssert(c->pubsub_data->conflated_parked_min_interval == 0);
     hashtableRelease(c->pubsub_data->pubsub_channels);
     c->pubsub_data->pubsub_channels = NULL;
@@ -2611,7 +2721,7 @@ long long pubsubConflatedTimer(struct aeEventLoop *eventLoop, long long id, void
     mstime_t wake = server.pubsub_conflated_next_due;
     /* A dormant parked-clients list has no due time of its own; wake at its
      * retry deadline so the throttled check keeps firing. */
-    if (listLength(server.pubsub_conflated_parked_clients) > 0 &&
+    if (server.pubsub_conflated_parked_heap_len > 0 &&
         server.pubsub_conflated_backpressure_when != 0 &&
         server.pubsub_conflated_backpressure_when < wake)
         wake = server.pubsub_conflated_backpressure_when;
@@ -2728,8 +2838,11 @@ static long long pubsubAutoConflateInterval(client *c, robj *expression) {
         listRewind(server.pubsub_conflated_auto_rules, &li);
         while ((ln = listNext(&li)) != NULL) {
             conflatedAutoRule *rule = listNodeValue(ln);
-            int any_user = (rule->user[0] == '*' && rule->user[1] == '\0');
-            if (!any_user && strcmp(rule->user, name) != 0) continue;
+            int any_user = sdslen(rule->user) == 1 && rule->user[0] == '*';
+            size_t name_len = strlen(name);
+            if (!any_user &&
+                (sdslen(rule->user) != name_len || memcmp(rule->user, name, name_len) != 0))
+                continue;
             if (stringmatchlen(rule->pattern, sdslen(rule->pattern), objectGetVal(decoded),
                                sdslen(objectGetVal(decoded)), 0)) {
                 long long interval = rule->interval_ms;

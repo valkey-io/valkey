@@ -3262,9 +3262,11 @@ void initServer(void) {
     server.pubsub_conflated_heap_len = 0;
     server.pubsub_conflated_heap_cap = 0;
     /* Live queue/backpressure state (not RESETSTAT statistics). The parked
-     * gauge counts the slots on the clients in this list, so both are only
-     * zeroed/created here at startup. */
-    server.pubsub_conflated_parked_clients = listCreate();
+     * gauge counts the slots owned by clients in this heap, so both are only
+     * zeroed here at startup. */
+    server.pubsub_conflated_parked_heap = NULL;
+    server.pubsub_conflated_parked_heap_len = 0;
+    server.pubsub_conflated_parked_heap_cap = 0;
     server.pubsub_conflated_backpressure_when = 0;
     server.pubsub_conflated_parked = 0;
     server.pubsub_conflated_next_due = LLONG_MAX;

@@ -37,6 +37,11 @@ start_server {tags {"pubsub external:skip"}} {
     # the state was built. The settings are restored when the test ends.
     proc conflated_defrag_visit {what} {
         test_config_set r activedefrag no
+        wait_for_condition 100 10 {
+            [s active_defrag_running] eq 0
+        } else {
+            fail "active defrag did not stop before the next walk"
+        }
         set scanned0 [conflated_stat defrag_scanned]
         set runs0 [conflated_stat defrag_runs]
         test_config_set r active-defrag-threshold-lower 0

@@ -37,6 +37,11 @@ start_server {tags {"pubsub external:skip"}} {
     # the state was built. The settings are restored when the test ends.
     proc conflated_defrag_visit {what} {
         test_config_set r activedefrag no
+        wait_for_condition 100 10 {
+            [s active_defrag_running] eq 0
+        } else {
+            fail "active defrag did not stop before the next walk"
+        }
         set scanned0 [dict get [conflated_stats] defrag_scanned]
         set runs0 [dict get [conflated_stats] defrag_runs]
         test_config_set r active-defrag-threshold-lower 0
@@ -334,8 +339,12 @@ start_server {tags {"pubsub external:skip"}} {
         $rd SUBSCRIBE fast:x
         assert_equal {subscribe fast:x 2} [$rd read]
         set delivered0 [dict get [conflated_stats] delivered]
-        assert_equal 1 [r publish slow:x s]
-        assert_equal 1 [r publish fast:x f]
+        # Enqueue both in one EXEC so a test-runner pause cannot make the slow
+        # value due before the fast one.
+        r multi
+        assert_equal QUEUED [r publish slow:x s]
+        assert_equal QUEUED [r publish fast:x f]
+        assert_equal {1 1} [r exec]
         # fast:x was queued second but is due first.
         conflated_wait_delivered $delivered0 1 "fast value"
         assert_equal {message fast:x f} [$rd read]
@@ -345,7 +354,7 @@ start_server {tags {"pubsub external:skip"}} {
     }
 
     test "per-rule interval is honored under a larger global interval" {
-        test_config_set r conflated-pubsub-interval-ms 1000
+        test_config_set r conflated-pubsub-interval-ms 60000
         test_config_set r conflated-pubsub-auto "default fast:* 30"
         set rd [valkey_deferring_client]
         $rd SUBSCRIBE fast:x
@@ -682,6 +691,38 @@ start_server {tags {"pubsub external:skip"}} {
         assert_equal PONG [r ping]
     }
 
+    test "pattern cap is repaired before byte evictions" {
+        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-max-pending-bytes 17
+        test_config_set r conflated-pubsub-max-total-pending-bytes 0
+        test_config_set r conflated-pubsub-max-pending-keys 1
+        test_config_set r conflated-pubsub-max-total-pending-keys 0
+        test_config_set r conflated-pubsub-overflow-policy drop_oldest
+        set rd [valkey_deferring_client]
+        set exact {}
+        for {set i 0} {$i < 16} {incr i} { lappend exact "mix:$i" }
+        $rd CSUBSCRIBE {*}$exact
+        for {set i 0} {$i < 16} {incr i} { $rd read }
+        $rd CPSUBSCRIBE mix:*
+        assert_equal {psubscribe mix:* 17} [$rd read]
+        for {set i 0} {$i < 16} {incr i} { r publish "mix:$i" x }
+        assert_equal 1 [r publish mix:old x]
+        assert_equal 17 [dict get [conflated_stats] pending_bytes]
+        assert_equal 1 [dict get [conflated_stats] pattern_entries]
+
+        # The new pattern channel needs one entry and 16 bytes. The pattern
+        # cap must be repaired first, otherwise the byte branch can evict all
+        # 16 exact values and still reject the publish at the attempt limit.
+        set dropped0 [dict get [conflated_stats] dropped]
+        assert_equal 1 [r publish mix:new [string repeat y 16]]
+        set stats [conflated_stats]
+        assert_equal 2 [dict get $stats pending]
+        assert_equal 17 [dict get $stats pending_bytes]
+        assert_equal 1 [dict get $stats pattern_entries]
+        assert_equal $dropped0 [dict get $stats dropped]
+        $rd close
+    }
+
     test "drop_oldest rechecks capacity after the last eviction" {
         test_config_set r conflated-pubsub-interval-ms 60000
         test_config_set r conflated-pubsub-max-pending-bytes 16
@@ -923,15 +964,15 @@ start_server {tags {"pubsub external:skip"}} {
         set f [open $inc w]
         puts $f "conflated-pubsub-auto * included:* 25"
         close $f
-        # Indent the include on purpose: the rewrite must still recognize it
-        # and place the serialized block after it.
+        # Use the quoted spelling on purpose: the rewrite must recognize both
+        # `include` and `"include"` and place the serialized block after it.
         set lines [list \
             "conflated-pubsub-auto" "* before:* 0" \
-            "  include" $inc]
+            "\"include\"" $inc]
         start_server [list config_lines $lines] {
-            set rules [lindex [r config get conflated-pubsub-auto] 1]
-            assert_match {*before:*} $rules
-            assert_match {*included:*} $rules
+            set before_rules [lindex [r config get conflated-pubsub-auto] 1]
+            assert_match {*before:*} $before_rules
+            assert_match {*included:*} $before_rules
 
             r config rewrite
             set f [open [srv 0 config_file] r]
@@ -944,8 +985,7 @@ start_server {tags {"pubsub external:skip"}} {
 
             restart_server 0 true false
             set rules [lindex [r config get conflated-pubsub-auto] 1]
-            assert_match {*before:*} $rules
-            assert_match {*included:*} $rules
+            assert_equal $before_rules $rules
 
             # A runtime replacement must survive a rewrite even though the
             # include still contributes rules on a fresh start.

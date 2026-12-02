@@ -747,7 +747,7 @@ void clusterCommandSyncSlotsFailoverGranted(client *c) {
     unsigned long long epoch = 0;
     if (c->argc > 3) {
         sds arg = objectGetVal(c->argv[3]);
-        if (c->argc != 4 || !string2ull(arg, sdslen(arg), &epoch) || epoch == UINT64_MAX) {
+        if (!string2ull(arg, sdslen(arg), &epoch) || epoch == UINT64_MAX) {
             finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
                                    "Invalid source config epoch in failover grant");
             return;

@@ -7187,14 +7187,13 @@ int processClientIOReadsDone(client *c) {
         c->flag.pending_command = 1;
     }
 
-    /* try to add the command to the batch */
-    int ret = addCommandToBatchAndProcessIfFull(c);
-    /* If the command was not added to the commands batch, process it immediately */
-    if (ret == C_ERR) {
-        if (c->flag.blocked || c->flag.unblocked || c->flag.throttled || processPendingCommandAndInputBuffer(c) == C_OK) {
-            beforeNextClient(c);
-        }
+    if (addCommandToBatchAndProcessIfFull(c) == C_OK) return needs_post_read_update;
+
+    /* With batching disabled, process the client here. */
+    if (!clientAwaitingResumption(c)) {
+        if (processPendingCommandAndInputBuffer(c) == C_ERR) return needs_post_read_update;
     }
+    beforeNextClient(c);
     return needs_post_read_update;
 }
 

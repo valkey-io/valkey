@@ -1240,7 +1240,7 @@ static void handleReadJobs(client **read_jobs, int read_count) {
             if (!c || !c->conn) continue;
 
             /* The batch may have left the client waiting for processUnblockedClients(). */
-            if (!c->flag.blocked && !c->flag.unblocked && !c->flag.throttled) {
+            if (!clientAwaitingResumption(c)) {
                 if (processPendingCommandAndInputBuffer(c) == C_ERR) continue;
             }
             beforeNextClient(c);

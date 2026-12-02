@@ -9982,7 +9982,8 @@ void VM_RegisterClusterMessageReceiver(ValkeyModuleCtx *ctx,
  *
  * The function returns VALKEYMODULE_OK if the message was successfully sent,
  * otherwise if the node is not connected or such node ID does not map to any
- * known cluster node, VALKEYMODULE_ERR is returned. */
+ * known cluster node, or if the payload exceeds the cluster bus message size
+ * limit, VALKEYMODULE_ERR is returned. */
 int VM_SendClusterMessage(ValkeyModuleCtx *ctx, const char *target_id, uint8_t type, const char *msg, uint32_t len) {
     if (!server.cluster_enabled) return VALKEYMODULE_ERR;
     uint64_t module_id = moduleTypeEncodeId(ctx->module->name, 0);
@@ -10061,7 +10062,8 @@ int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
  * need to populate back certain info. If an `ip` and `primary_id` (only populated
  * if the instance is a replica) are specified, they point to buffers holding
  * at least VALKEYMODULE_NODE_ID_LEN bytes. The strings written back as `ip`
- * and `primary_id` are not null terminated.
+ * and `primary_id` are not null terminated. The `id` needs to be at least
+ * VALKEYMODULE_NODE_ID_LEN bytes long and doesn't need to be null terminated.
  *
  * The list of flags reported is the following:
  *
@@ -10102,7 +10104,7 @@ int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
                                       int *flags) {
     UNUSED(ctx);
 
-    clusterNode *node = clusterLookupNode(node_id, strlen(node_id));
+    clusterNode *node = clusterLookupNode(node_id, VALKEYMODULE_NODE_ID_LEN);
     if (node == NULL || clusterNodePending(node)) {
         return VALKEYMODULE_ERR;
     }

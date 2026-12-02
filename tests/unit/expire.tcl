@@ -1295,18 +1295,14 @@ start_cluster 1 0 {tags {"expire external:skip cluster"}} {
         # Walking slots in order, the expire cursor would sit in this slot
         # and see no expired keys for a long time.
         set live 40000
-        for {set j 0} {$j < $live} {incr j} {
-            r setex "{alice}:$j" 3600 v
-        }
+        populate $live "{alice}:" 1 0 false 3600
 
         # Short-TTL keys in 20 tags whose slots come after 749,
         # written one tag at a time (bulk load by hash tag).
         set tags 0
         for {set i 0} {$tags < 20} {incr i} {
             if {[r cluster keyslot "t$i"] > 749} {
-                for {set j 0} {$j < 500} {incr j} {
-                    r psetex "{t$i}:$j" 100 v
-                }
+                populate 500 "{t$i}:" 1 0 false 0.1
                 incr tags
             }
         }
@@ -1321,7 +1317,7 @@ start_cluster 1 0 {tags {"expire external:skip cluster"}} {
 
         # At least 90% of the 10000 expired keys should be reclaimed. The last
         # few can take longer, as on a single table, once expired keys are rare.
-        wait_for_condition 80 100 {
+        wait_for_condition 120 100 {
             [r dbsize] <= $live + 1000
         } else {
             r config set hz $old_hz

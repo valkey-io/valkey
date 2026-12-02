@@ -125,6 +125,7 @@ int activeExpireCycleTryExpire(serverDb *db, robj *val, mstime_t now, int didx) 
 #define ACTIVE_EXPIRE_CYCLE_FAST_DURATION 1000  /* Microseconds. */
 #define ACTIVE_EXPIRE_CYCLE_SLOW_TIME_PERC 25   /* Max % of CPU to use. */
 #define ACTIVE_EXPIRE_CYCLE_ACCEPTABLE_STALE 10 /* % of stale keys after which */
+#define ACTIVE_EXPIRE_CYCLE_BUCKETS_PER_SLOT 4  /* Cluster mode: buckets scanned per random slot pick. */
 
 /* Data used by the key expire kvstore scan callback. */
 typedef struct {
@@ -362,11 +363,20 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                         break;
                     }
                     unsigned long long cursor = db->expiry[KEYS].slot_cursors[slot];
-                    cursor = kvstoreScan(kvs, cursor, slot, slot, scan_cb,
-                                         expireShouldSkipTableForSamplingCb, &data);
-                    /* The scan may have emptied and freed this slot's table. Start it
-                     * from 0 next time. A returned cursor of 0 means a full pass is done. */
-                    if (kvstoreHashtableSize(kvs, slot) == 0) cursor = 0;
+                    /* Scan up to ACTIVE_EXPIRE_CYCLE_BUCKETS_PER_SLOT buckets of this slot
+                     * before picking another one, to keep the cost of picking low. Stop early
+                     * when the slot finishes a full pass or the round has enough buckets. */
+                    for (int i = 0; i < ACTIVE_EXPIRE_CYCLE_BUCKETS_PER_SLOT &&
+                                    (unsigned long)checked_buckets < num && checked_buckets < max_buckets;
+                         i++) {
+                        cursor = kvstoreScan(kvs, cursor, slot, slot, scan_cb,
+                                             expireShouldSkipTableForSamplingCb, &data);
+                        checked_buckets++;
+                        /* The scan may have emptied and freed this slot's table. Start it
+                         * from 0 next time. A returned cursor of 0 means a full pass is done. */
+                        if (kvstoreHashtableSize(kvs, slot) == 0) cursor = 0;
+                        if (cursor == 0) break;
+                    }
                     db->expiry[KEYS].slot_cursors[slot] = cursor;
                 } else {
                     unsigned long cursor = db->expiry[jobType].cursor;
@@ -377,8 +387,8 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                         db_done = 1;
                         break;
                     }
+                    checked_buckets++;
                 }
-                checked_buckets++;
             }
             /* All picked slots were skipped (sparse tables): stop instead of
              * repeating until the time limit. */
@@ -434,7 +444,6 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                     data.ttl_samples = 0;
                 }
             }
-            /* check time limit for every FIELDS job iteration or every 16 iterations for KEYS. */
             if ((iteration & time_check_mask) == 0) {
                 if (elapsedUs(start) > (uint64_t)timelimit_us) {
                     state->timelimit_exit = 1;

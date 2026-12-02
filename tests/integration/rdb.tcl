@@ -1,5 +1,41 @@
 tags {"rdb external:skip"} {
 
+start_server {overrides {save "" rdbcompression no forkless-infrastructure-enabled yes}} {
+    set rdb_path [server_rdb_path r]
+
+    test {INFO persistence reports zero when there is no RDB file} {
+        assert_equal 0 [getInfoProperty [r info persistence] rdb_current_size]
+    }
+
+    test {INFO persistence reports the RDB size after SAVE} {
+        r set rdb-size-test [string repeat x 1000]
+        r save
+        assert_equal [file size $rdb_path] [s rdb_current_size]
+    }
+
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
+        test "INFO persistence reports the RDB size after $bgsave_type BGSAVE" {
+            set previous_size [s rdb_current_size]
+            r set rdb-size-test [string repeat x [expr {$previous_size + 1000}]]
+            r config set forkless-policy $policy
+            r bgsave
+            waitForBgsave r
+            assert {[s rdb_current_size] > $previous_size}
+            assert_equal [file size $rdb_path] [s rdb_current_size]
+        }
+    }
+
+    test {Failed SAVE preserves the last successful RDB size} {
+        r save
+        set saved_size [file size $rdb_path]
+        file delete $rdb_path
+        file mkdir $rdb_path
+        assert_error {ERR*} {r save}
+        assert_equal $saved_size [s rdb_current_size]
+        file delete $rdb_path
+    }
+}
+
 # Helper function to start a server and kill it, just to check the error
 # logged.
 set defaults {}
@@ -28,6 +64,9 @@ start_server [list overrides [list "dir" $server_path "dbfilename" "list-quickli
         assert_encoding listpack list
         r lpop list
     } {7}
+    test {INFO persistence reports the size of an RDB loaded at startup} {
+        assert_equal [s rdb_current_size] [file size [file join $server_path list-quicklist.rdb]]
+    }
 }
 
 set csv_dump {"0","compressible","string","aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -294,6 +333,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave $bgsave_type metrics are correct after failure" {
             set saves_before [s rdb_saves]
+            set size_before [s rdb_current_size]
             populate 1000 "" 16
             r config set forkless-policy $policy
             r config set rdb-key-save-delay 10000000
@@ -320,6 +360,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             waitForBgsave r
             assert {[s rdb_last_bgsave_time_sec] >= 0 && [s rdb_last_bgsave_time_sec] < 3600}
             assert_equal [s rdb_last_bgsave_status] "err"
+            assert_equal $size_before [s rdb_current_size]
             assert_equal [s rdb_last_bgsave_type] $bgsave_type
             assert {[s rdb_bgsave_in_progress] == 0}
             assert {[s current_fork_perc] == 0}

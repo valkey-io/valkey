@@ -1726,7 +1726,7 @@ int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, 
     return retval;
 }
 
-static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int rdbflags) {
+static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int rdbflags, off_t *size) {
     char cwd[MAXPATHLEN]; /* Current working dir path for error messages. */
     rio rdb;
     int error = 0;
@@ -1776,6 +1776,7 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
     if (!(rdbflags & RDBFLAGS_KEEP_CACHE) && reclaimFilePageCache(fileno(fp), 0, 0) == -1) {
         serverLog(LL_NOTICE, "Unable to reclaim cache after saving RDB: %s", strerror(errno));
     }
+    if (size) *size = ftello(fp);
     if (fclose(fp)) {
         fp = NULL;
         err_op = "fclose";
@@ -1798,7 +1799,7 @@ werr:
 int rdbSaveToFile(const char *filename) {
     startSaving(RDBFLAGS_NONE);
 
-    if (rdbSaveInternal(REPLICA_REQ_NONE, filename, NULL, RDBFLAGS_NONE) != C_OK) {
+    if (rdbSaveInternal(REPLICA_REQ_NONE, filename, NULL, RDBFLAGS_NONE, NULL) != C_OK) {
         int saved_errno = errno;
         stopSaving(0);
         errno = saved_errno;
@@ -1817,7 +1818,8 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
     startSaving(rdbflags);
     snprintf(tmpfile, 256, "temp-%d.rdb", (int)getpid());
 
-    if (rdbSaveInternal(req, tmpfile, rsi, rdbflags) != C_OK) {
+    off_t size;
+    if (rdbSaveInternal(req, tmpfile, rsi, rdbflags, &size) != C_OK) {
         stopSaving(0);
         return C_ERR;
     }
@@ -1844,6 +1846,7 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
     serverLog(LL_NOTICE, "DB saved on disk");
     server.dirty = 0;
     server.lastsave = time(NULL);
+    server.rdb_current_size = size;
     server.lastbgsave_status = C_OK;
     stopSaving(1);
     return C_OK;
@@ -4323,6 +4326,7 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
         return RDB_FAILED;
     }
 
+    bool snapshot = !strcmp(filename, server.rdb_filename);
     if (fstat(fileno(fp), &sb) == -1) sb.st_size = 0;
 
     startLoadingFile(sb.st_size, filename, rdbflags);
@@ -4330,6 +4334,7 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
 
     retval = rdbLoadRio(&rdb, rdbflags, rsi, filename);
 
+    if (retval == RDB_OK && snapshot) server.rdb_current_size = sb.st_size;
     fclose(fp);
     stopLoading(retval == RDB_OK);
     /* Reclaim the cache backed by rdb */

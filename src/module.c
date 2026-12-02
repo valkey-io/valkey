@@ -3969,7 +3969,9 @@ int modulePopulateClientInfoStructure(void *ci, client *client, int structver) {
     if (client->flag.unix_socket) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_UNIXSOCKET;
     if (client->flag.tracking) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_TRACKING;
     if (client->flag.blocked) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_BLOCKED;
-    if (client->conn->type == connectionTypeTls()) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_SSL;
+    /* Fake clients, such as the one a script or VM_Call runs commands
+     * through, have no connection, so no TLS state, address or port. */
+    if (client->conn && client->conn->type == connectionTypeTls()) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_SSL;
     if (client->flag.readonly) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_READONLY;
     if (client->flag.primary) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_PRIMARY;
     if (client->flag.replica) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_REPLICA;
@@ -3979,9 +3981,11 @@ int modulePopulateClientInfoStructure(void *ci, client *client, int structver) {
     if (client->flag.ever_authenticated) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_EVER_AUTHENTICATED;
     if (client->flag.fake) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_FAKE;
 
-    int port;
-    connAddrPeerName(client->conn, ci1->addr, sizeof(ci1->addr), &port);
-    ci1->port = port;
+    if (client->conn) {
+        int port;
+        connAddrPeerName(client->conn, ci1->addr, sizeof(ci1->addr), &port);
+        ci1->port = port;
+    }
     ci1->db = client->db->id;
     ci1->id = client->id;
     return VALKEYMODULE_OK;

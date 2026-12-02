@@ -35,7 +35,6 @@
  */
 
 #include "server.h"
-#include "intrinsics.h"
 
 #include <stdint.h>
 #include <math.h>
@@ -507,7 +506,7 @@ static int hllPatLen(unsigned char *ele, size_t elesize, long *regp) {
     hash >>= HLL_P;                 /* Remove bits used to address the register. */
     hash |= ((uint64_t)1 << HLL_Q); /* Make sure count will be <= Q+1. */
     count = 1;                      /* Initialized to 1 since we count the "00000...1" pattern. */
-    count += builtin_ctzll(hash);
+    count += __builtin_ctzll(hash);
     *regp = (int)index;
     return count;
 }

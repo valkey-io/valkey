@@ -1688,21 +1688,13 @@ test "Raft proto: the leader answers UNCHANGED only after a quorum acks a later 
 test "Raft proto: one voter ACK confirms two reads in order while another voter lags" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 20000}} {
         set leader [R 0 CLUSTER MYID]
-        set voter_id [string repeat "a" 40]
-        set lagging_id [string repeat "b" 40]
-        set voter [raft_join_fake_follower $voter_id [string repeat "8" 40]]
-        set lagging [raft_join_fake_follower $lagging_id [string repeat "9" 40]]
         R 0 cluster addslots 0 1
-        raft_ack_until_idle $voter
-        raft_add_voter [srv 0 client] $voter_id
-
-        # Propose the second promotion on the same link as its catch-up ACK.
-        # The first voter and the leader commit it.
-        raft_ack_until_idle $lagging
-        raft_send $lagging "PROPOSE ADD_VOTER $lagging_id"
-        raft_reply_ae_ack $voter [raft_recv_until $voter "AE *ADD_VOTER $lagging_id*"] 0
-        wait_for_condition 50 100 {[CI 0 cluster_size] == 3} else {fail "Third voter did not join"}
-        set commit [raft_ack_until_idle $voter]
+        # Hold the lagging peer's ACK until the other peer becomes a voter.
+        set lagging [raft_join_fake_follower [string repeat "b" 40] [string repeat "9" 40] auto 0]
+        set voter [raft_join_fake_follower [string repeat "a" 40] [string repeat "8" 40] auto]
+        set last [raft_wait_for_fake_voters $voter 2]
+        raft_ack_until $lagging $last
+        set commit [raft_wait_for_fake_voters $voter 3]
 
         # The REJECT marks when the leader has received each read. Wait for
         # a broadcast after it before proposing the next read.

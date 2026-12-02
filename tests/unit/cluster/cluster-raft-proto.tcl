@@ -1361,11 +1361,11 @@ test "Raft proto: proposal waits for a new leader and ignores the old leader's R
         raft_send $fd_b "AE $b_id 2 3 1 4 0 2\n2 NOOP \n2 DEL_VOTER $a_id"
         assert_equal $propose [raft_recv_until $out_b "PROPOSE *"]
 
-        # B parks the proposal until index 5. A's late reply refers to
-        # index 7 in its old log. Deliver the replies in that order.
+        # B asks the follower to retry after applying index 5. A's late reply
+        # refers to index 7 in its old log. Deliver the replies in that order.
         foreach {fd index} [list $out_b 5 $out_a 7] {
             set received [CI 0 cluster_stats_bytes_received]
-            raft_send $fd "REJECT voter-change-pending $index $entry"
+            raft_send $fd "REJECT retry-after $index $entry"
             wait_for_condition 50 10 {
                 [CI 0 cluster_stats_bytes_received] > $received
             } else {
@@ -2173,12 +2173,12 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}}
         set fd2 [raft_connect_fake_node 127.0.0.1 $cport $f2 $a2]
         raft_send $fd2 "PROPOSE NODE_JOIN $f2 $a2 voter"
         set reply [raft_recv $fd2 2000]
-        assert_match "REJECT voter-change-pending $idx NODE_JOIN *" $reply
+        assert_match "REJECT retry-after $idx NODE_JOIN *" $reply
 
         # Same node, different payload is CONFLICT, not SAME.
         raft_send $fd1 "PROPOSE NODE_JOIN $f1 $a2 voter"
         set reply [raft_recv $fd1 2000]
-        assert_match "REJECT voter-change-pending $idx NODE_JOIN *" $reply
+        assert_match "REJECT retry-after $idx NODE_JOIN *" $reply
         assert_equal 1 [raft_inflight_count [srv 0 client] NODE_JOIN]
 
         # Re-proposing the in-flight NODE_JOIN is SAME, not a second entry.
@@ -2198,9 +2198,8 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}}
 
 start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}} {
     test "Raft proto: duplicate FORGET shares an entry and a conflicting FORGET retries after apply" {
-        # Two quorum changes from the leader: the second parks until the
-        # first applies, then retries. Pause followers so the first cannot
-        # commit until we resume.
+        # The leader retries the second quorum change once it applies the first.
+        # Pause followers so the first cannot commit until we resume them.
         set id1 [R 1 CLUSTER MYID]
         set id2 [R 2 CLUSTER MYID]
         assert_equal OK [R 1 CLUSTER FLUSHSLOTS]
@@ -2229,7 +2228,7 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}}
         wait_for_condition 100 50 {
             [CI 0 cluster_size] == 1
         } else {
-            fail "parked FORGET did not retry: size=[CI 0 cluster_size]"
+            fail "second FORGET did not retry after the first was applied: size=[CI 0 cluster_size]"
         }
         wait_for_blocked_clients_count 0
         assert_equal OK [$c1 read]

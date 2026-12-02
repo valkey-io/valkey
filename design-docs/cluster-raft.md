@@ -92,9 +92,10 @@ REJECT <reason> <index> <entry>
     "conflict" (stale shard epoch; the proposer retries with fresh
     epochs), "transfer" (the leader is handing off leadership; the
     proposer retries with the new leader), "rejected" (the client gets
-    an error) or "voter-change-pending" (another voter change is in
-    flight). <index> is the in-flight voter-change log index for
-    voter-change-pending, otherwise last_applied.
+    an error) or "retry-after" (the proposer retries once its own
+    last_applied reaches <index>). For conflicting voter changes, the
+    leader sets <index> to the in-flight change's log index. Other
+    REJECT reasons carry the leader's last_applied.
 
 UNCHANGED <index> <entry>
     Reply to PROPOSE for an entry that wouldn't change anything, as found
@@ -1020,13 +1021,13 @@ with a fresh epoch (up to 5 attempts):
   the primary is still failed. The next attempt uses the current epoch.
   For automatic failover, no cap on retry attempt to avoid leaderless shard.
 
-Only `STALE_SHARD_EPOCH_REJECTION_MSG` triggers retry. Other errors
-(format errors, invalid state) are forwarded to the client immediately.
+Only a stale shard epoch triggers a retry with fresh epochs. Format errors
+and other terminal rejections are forwarded to the client immediately.
 
 When the leader rejects a forwarded proposal at pre-validation, it sends
 a `REJECT <reason> <index> <type> <data...>` message back. The reason is a
 token: `conflict` (stale epoch, retryable), `transfer` (retried with the new
-leader), `voter-change-pending` (retry after applying `<index>`), or
+leader), `retry-after` (retry after applying `<index>`), or
 `rejected` (permanent error).
 
 ### Entries that don't carry an epoch

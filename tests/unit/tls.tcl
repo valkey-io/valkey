@@ -46,16 +46,23 @@ start_server {tags {"tls"}} {
             set out
         } {PONG}
 
+        test {TLS: valkey-cli accepts a host name with a trailing dot} {
+            # "localhost." is the absolute form of the DNS:localhost SAN.
+            lassign [cli_tls -h localhost. PING] rc out
+            assert_equal 0 $rc
+            set out
+        } {PONG}
+
         test {TLS: valkey-cli rejects a CA-valid certificate asserting another name} {
             lassign [cli_tls --sni wrong.example.invalid PING] rc out
             assert_equal 1 $rc
-            assert_match {*certificate verify failed*} $out
+            assert_match {*does not match the expected host*} $out
         }
 
         test {TLS: valkey-cli rejects a CA-valid certificate asserting another address} {
             lassign [cli_tls --sni 127.0.0.2 PING] rc out
             assert_equal 1 $rc
-            assert_match {*certificate verify failed*} $out
+            assert_match {*does not match the expected host*} $out
         }
 
         test {TLS: valkey-cli refuses an expected hostname starting with a dot} {

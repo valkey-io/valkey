@@ -201,7 +201,28 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
         if (cliIsIPLiteral(identity)) {
             configured = X509_VERIFY_PARAM_set1_ip_asc(param, identity);
         } else {
-            configured = X509_VERIFY_PARAM_set1_host(param, expected_host, 0);
+            /* "localhost." is the absolute form of "localhost" and is valid
+             * input, but a DNS SAN never carries the trailing dot, so drop a
+             * single one before matching. */
+            const char *name = expected_host;
+            char host_match[256];
+            size_t hlen = strlen(expected_host);
+            if (hlen > 1 && expected_host[hlen - 1] == '.' && hlen - 1 < sizeof(host_match)) {
+                memcpy(host_match, expected_host, hlen - 1);
+                host_match[hlen - 1] = '\0';
+                name = host_match;
+            }
+            configured = X509_VERIFY_PARAM_set1_host(param, name, 0);
+
+            /* Send the verified name as SNI when the operator supplied none.
+             * Otherwise an SNI-routed endpoint answers with its default
+             * certificate, which will not carry the name we now require. IP
+             * literals are never sent as SNI (RFC 6066). */
+            if (configured && config.sni == NULL && !SSL_set_tlsext_host_name(ssl, name)) {
+                *err = "Failed to configure SNI";
+                SSL_free(ssl);
+                return VALKEY_ERR;
+            }
         }
 
         if (!configured) {
@@ -211,7 +232,18 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
         }
     }
 
-    return valkeyInitiateTLS(c, ssl);
+    if (valkeyInitiateTLS(c, ssl) == VALKEY_OK) return VALKEY_OK;
+
+    /* An identity mismatch and an untrusted chain are both reported by the
+     * library as "certificate verify failed", but the remedy differs, so name
+     * the mismatch specifically. ssl is still valid here: on failure
+     * valkeyTLSConnect frees only its own wrapper, not the SSL object. */
+    long verify = SSL_get_verify_result(ssl);
+    if (verify == X509_V_ERR_HOSTNAME_MISMATCH || verify == X509_V_ERR_IP_ADDRESS_MISMATCH) {
+        *err = "Server certificate does not match the expected host; use --sni to name the "
+               "host it was issued for, or --skip-hostname-verify to check only the chain";
+    }
+    return VALKEY_ERR;
 
 error:
     SSL_CTX_free(ssl_ctx);

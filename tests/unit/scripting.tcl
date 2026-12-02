@@ -1828,6 +1828,29 @@ start_server {tags {"scripting repl external:skip"}} {
             assert {$cmds eq {{del k}} || $cmds eq {{unlink k}}}
         } {}
 
+        test "server.set_repl() AOF-only write followed by a replicated write during a forkless save" {
+            start_server {overrides {forkless-infrastructure-enabled yes appendonly yes} tags {needs:debug}} {
+                r config set forkless-policy prefer-forkless
+                r debug populate 100
+                r sadd k a b c d e
+                r config set rdb-key-save-delay 10000
+                r bgsave
+                wait_for_condition 50 100 {
+                    [s rdb_bgsave_in_progress] == 1
+                } else {
+                    fail "bgsave did not start"
+                }
+                run_script {
+                    redis.set_repl(redis.REPL_AOF); redis.call('spop', KEYS[1])
+                    redis.set_repl(redis.REPL_ALL); redis.call('set', 'b', '2')
+                } 1 k
+                assert_equal 4 [r scard k]
+                assert_equal 2 [r get b]
+                r config set rdb-key-save-delay 0
+                waitForBgsave r
+            }
+        }
+
         test "PRNG is seeded randomly for command replication" {
             if {$is_eval eq 1 && $script_compatibility_api == "redis"} {
                 # on is_eval Lua we need to call redis.replicate_commands() to get real randomization

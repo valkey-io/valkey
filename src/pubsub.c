@@ -2746,139 +2746,34 @@ long long pubsubConflatedTimer(struct aeEventLoop *eventLoop, long long id, void
  * Pubsub commands implementation
  *----------------------------------------------------------------------------*/
 
-/* Parse an entry of the form name=interval_ms. Returns the name length and
- * sets *interval_ms (0 when the suffix is absent or not a positive integer). */
-static size_t conflatedEntryNameLen(const char *entry, size_t len, long long *interval_ms) {
-    *interval_ms = 0;
-    size_t eq = len;
-    for (size_t i = len; i > 0; i--) {
-        if (entry[i - 1] == '=') {
-            eq = i - 1;
-            break;
-        }
-    }
-    if (eq == len || eq == 0 || eq == len - 1) return len;
-
-    long long value = 0;
-    for (size_t i = eq + 1; i < len; i++) {
-        if (entry[i] < '0' || entry[i] > '9') return len;
-        value = value * 10 + (entry[i] - '0');
-        if (value > INT_MAX) return len;
-    }
-    if (value <= 0) return len;
-    *interval_ms = value;
-    return eq;
-}
-
-/* Returns -1 when the value is not listed, otherwise the entry interval
- * (0 when the entry has no explicit =ms suffix). */
-static long long conflatedListContains(const char *list, const char *value) {
-    if (list == NULL || *list == '\0') return -1;
-    size_t value_len = strlen(value);
-    const char *p = list;
-    while (1) {
-        const char *comma = strchr(p, ',');
-        size_t len = comma ? (size_t)(comma - p) : strlen(p);
-        /* Whitespace around an entry is configuration formatting; spaces
-         * inside a name are significant. */
-        while (len > 0 && (p[0] == ' ' || p[0] == '\t')) {
-            p++;
-            len--;
-        }
-        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
-        if (len > 0) {
-            long long interval = 0;
-            size_t name_len = conflatedEntryNameLen(p, len, &interval);
-            if (name_len == value_len && memcmp(p, value, name_len) == 0) return interval;
-        }
-        if (comma == NULL) break;
-        p = comma + 1;
-    }
-    return -1;
-}
-
-static long long conflatedListMatches(const char *list, robj *expression) {
-    if (list == NULL || *list == '\0') return -1;
-    robj *decoded = getDecodedObject(expression);
-    long long result = -1;
-    const char *p = list;
-    while (1) {
-        const char *comma = strchr(p, ',');
-        size_t len = comma ? (size_t)(comma - p) : strlen(p);
-        while (len > 0 && (p[0] == ' ' || p[0] == '\t')) {
-            p++;
-            len--;
-        }
-        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
-        if (len > 0) {
-            long long interval = 0;
-            size_t name_len = conflatedEntryNameLen(p, len, &interval);
-            if (name_len > 0 &&
-                stringmatchlen(p, (int)name_len, objectGetVal(decoded), (int)sdslen(objectGetVal(decoded)), 0)) {
-                result = interval;
-                break;
-            }
-        }
-        if (comma == NULL) break;
-        p = comma + 1;
-    }
-    decrRefCount(decoded);
-    return result;
-}
-
 /* Resolve the transparent delivery interval. Returns 0 when the subscription
- * is not auto-conflated. An entry interval overrides the global value, and a
- * matching pattern entry wins over the user entry. */
+ * is not auto-conflated. The ordered rule table is the only configuration
+ * form: first matching rule wins, and interval 0 is an explicit exemption. */
 static long long pubsubAutoConflateInterval(client *c, robj *expression) {
     if (server.pubsub_conflated_interval_ms <= 0) return 0;
+    if (listLength(server.pubsub_conflated_auto_rules) == 0) return 0;
 
-    /* The rule table is authoritative when present: ordered, first match wins.
-     * A non-match stays stock; the single-line lists are read only when the
-     * table is empty. */
-    if (listLength(server.pubsub_conflated_auto_rules) > 0) {
-        const char *name = (c->user && c->user->name) ? c->user->name : "";
-        robj *decoded = getDecodedObject(expression);
-        listIter li;
-        listNode *ln;
-        listRewind(server.pubsub_conflated_auto_rules, &li);
-        while ((ln = listNext(&li)) != NULL) {
-            conflatedAutoRule *rule = listNodeValue(ln);
-            int any_user = sdslen(rule->user) == 1 && rule->user[0] == '*';
-            size_t name_len = strlen(name);
-            if (!any_user &&
-                (sdslen(rule->user) != name_len || memcmp(rule->user, name, name_len) != 0))
-                continue;
-            if (stringmatchlen(rule->pattern, sdslen(rule->pattern), objectGetVal(decoded),
-                               sdslen(objectGetVal(decoded)), 0)) {
-                long long interval = rule->interval_ms;
-                decrRefCount(decoded);
-                return interval;
-            }
+    const char *name = (c->user && c->user->name) ? c->user->name : "";
+    robj *decoded = getDecodedObject(expression);
+    listIter li;
+    listNode *ln;
+    listRewind(server.pubsub_conflated_auto_rules, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        conflatedAutoRule *rule = listNodeValue(ln);
+        int any_user = sdslen(rule->user) == 1 && rule->user[0] == '*';
+        size_t name_len = strlen(name);
+        if (!any_user &&
+            (sdslen(rule->user) != name_len || memcmp(rule->user, name, name_len) != 0))
+            continue;
+        if (stringmatchlen(rule->pattern, sdslen(rule->pattern), objectGetVal(decoded),
+                           sdslen(objectGetVal(decoded)), 0)) {
+            long long interval = rule->interval_ms;
+            decrRefCount(decoded);
+            return interval;
         }
-        decrRefCount(decoded);
-        return 0;
     }
-
-    const char *users = server.pubsub_conflated_auto_users;
-    const char *patterns = server.pubsub_conflated_auto_patterns;
-    int has_users = users != NULL && *users != '\0';
-    int has_patterns = patterns != NULL && *patterns != '\0';
-    if (!has_users && !has_patterns) return 0;
-
-    long long user_interval = 0;
-    if (has_users) {
-        const char *name = (c->user && c->user->name) ? c->user->name : "";
-        user_interval = conflatedListContains(users, name);
-        if (user_interval < 0) return 0;
-    }
-    long long pattern_interval = 0;
-    if (has_patterns) {
-        pattern_interval = conflatedListMatches(patterns, expression);
-        if (pattern_interval < 0) return 0;
-    }
-    if (pattern_interval > 0) return pattern_interval;
-    if (user_interval > 0) return user_interval;
-    return server.pubsub_conflated_interval_ms;
+    decrRefCount(decoded);
+    return 0;
 }
 
 /* Remove a channel from both the plain and the conflated subscription sets,

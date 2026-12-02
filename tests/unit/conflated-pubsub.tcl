@@ -478,40 +478,6 @@ start_server {tags {"pubsub external:skip"}} {
         $rd close
     }
 
-    test "single-line auto lists trim spaces and keep literal = aliases" {
-        test_config_set r conflated-pubsub-auto ""
-        test_config_set r conflated-pubsub-auto-users ""
-        test_config_set r conflated-pubsub-auto-patterns "lit=0,inv=abc"
-        test_config_set r conflated-pubsub-interval-ms 100
-        set rd [valkey_deferring_client]
-
-        $rd SUBSCRIBE lit
-        assert_equal {subscribe lit 1} [$rd read]
-        assert_equal {lit 0} [r pubsub cnumsub lit]
-        $rd SUBSCRIBE lit=0
-        assert_equal {subscribe lit=0 2} [$rd read]
-        assert_equal {lit=0 1} [r pubsub cnumsub lit=0]
-        $rd SUBSCRIBE inv
-        assert_equal {subscribe inv 3} [$rd read]
-        assert_equal {inv 0} [r pubsub cnumsub inv]
-        $rd SUBSCRIBE inv=abc
-        assert_equal {subscribe inv=abc 4} [$rd read]
-        assert_equal {inv=abc 1} [r pubsub cnumsub inv=abc]
-        $rd close
-
-        r config set conflated-pubsub-auto-patterns ""
-        r acl setuser spaceuser on nopass resetchannels &* +@pubsub
-        test_defer {catch {r acl deluser spaceuser}}
-        r config set conflated-pubsub-auto-users " spaceuser=50 "
-        set rd [valkey_deferring_client]
-        $rd AUTH spaceuser x
-        assert_equal OK [$rd read]
-        $rd SUBSCRIBE spaced
-        assert_equal {subscribe spaced 1} [$rd read]
-        assert_equal {spaced 1} [r pubsub cnumsub spaced]
-        $rd close
-    }
-
     test "overflow at 20k pattern entries stays bounded" {
         wait_for_condition 50 100 {
             [conflated_stat pending] == 0 && [conflated_stat pattern_entries] == 0

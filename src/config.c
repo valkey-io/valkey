@@ -3926,11 +3926,6 @@ standardConfig static_configs[] = {
     createLongLongConfig("latency-monitor-threshold", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.latency_monitor_threshold, 0, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("proto-max-bulk-len", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, 1024 * 1024, LONG_MAX, server.proto_max_bulk_len, 512ll * 1024 * 1024, MEMORY_CONFIG, NULL, NULL), /* Bulk request max size */
     createIntConfig("conflated-pubsub-interval-ms", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_interval_ms, 0, INTEGER_CONFIG, NULL, updateConflatedIntervalConfig), /* Conflated delivery interval; 0 disables conflation. */
-    /* Single-line comma-separated compatibility form of the same feature. It is
-     * read only while the ordered conflated-pubsub-auto table is empty; both
-     * syntaxes are kept on purpose, one does not replace the other. */
-    createStringConfig("conflated-pubsub-auto-users", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.pubsub_conflated_auto_users, NULL, NULL, NULL),     /* Users whose plain subscriptions are conflated. */
-    createStringConfig("conflated-pubsub-auto-patterns", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.pubsub_conflated_auto_patterns, NULL, NULL, NULL), /* Subscription patterns auto-conflated. */
     createIntConfig("conflated-pubsub-max-pending-bytes", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_pending_bytes, 64 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
     createIntConfig("conflated-pubsub-max-total-pending-bytes", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_total_pending_bytes, 256 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
     createIntConfig("conflated-pubsub-max-pending-keys", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_pending_keys, 100000, INTEGER_CONFIG, NULL, NULL),

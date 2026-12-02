@@ -2503,8 +2503,6 @@ struct valkeyServer {
     int pubsub_conflated_overflow_policy;              /* drop_newest (default) or drop_oldest */
     int pubsub_conflated_flush_budget;                 /* max deliveries per timer tick */
     size_t pubsub_conflated_backpressure_bytes;        /* defer delivery above this output-buffer size; 0 = off */
-    char *pubsub_conflated_auto_users;                 /* Single-line comma-separated users; empty = all */
-    char *pubsub_conflated_auto_patterns;              /* Single-line comma-separated subscription patterns; empty = all */
     list *pubsub_conflated_auto_rules;                 /* Ordered conflatedAutoRule entries from conflated-pubsub-auto */
     /* Cluster */
     int cluster_enabled;                                   /* Is cluster enabled? */

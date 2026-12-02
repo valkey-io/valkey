@@ -423,51 +423,12 @@ start_server {tags {"pubsub external:skip"}} {
         $rd close
     }
 
-    test "ordered auto table wins over the single-line lists" {
-        test_config_set r conflated-pubsub-interval-ms 100
-        test_config_set r conflated-pubsub-auto-users "default=50"
-        test_config_set r conflated-pubsub-auto-patterns "list:*=50"
-        test_config_set r conflated-pubsub-auto "default table:* 100"
-        set rd [valkey_deferring_client]
-        $rd SUBSCRIBE list:x
-        assert_equal {subscribe list:x 1} [$rd read]
-        assert_equal {list:x 0} [r pubsub cnumsub list:x]
-        $rd SUBSCRIBE table:x
-        assert_equal {subscribe table:x 2} [$rd read]
-        assert_equal {table:x 1} [r pubsub cnumsub table:x]
-        $rd close
-    }
-
-    test "single-line lists use AND and literal suffix semantics" {
-        test_config_set r conflated-pubsub-interval-ms 100
-        test_config_set r conflated-pubsub-auto ""
-        test_config_set r conflated-pubsub-auto-users "default=50"
-        test_config_set r conflated-pubsub-auto-patterns "tick:*=50,app=0,inv=abc"
-        set rd [valkey_deferring_client]
-        $rd SUBSCRIBE tick:x
-        assert_equal {subscribe tick:x 1} [$rd read]
-        assert_equal {tick:x 1} [r pubsub cnumsub tick:x]
-        $rd SUBSCRIBE other:x
-        assert_equal {subscribe other:x 2} [$rd read]
-        assert_equal {other:x 0} [r pubsub cnumsub other:x]
-        # A suffix that is not a positive decimal integer is a literal name.
-        $rd SUBSCRIBE app=0
-        assert_equal {subscribe app=0 3} [$rd read]
-        assert_equal {app=0 1} [r pubsub cnumsub app=0]
-        $rd SUBSCRIBE app
-        assert_equal {subscribe app 4} [$rd read]
-        assert_equal {app 0} [r pubsub cnumsub app]
-        $rd SUBSCRIBE inv=abc
-        assert_equal {subscribe inv=abc 5} [$rd read]
-        assert_equal {inv=abc 1} [r pubsub cnumsub inv=abc]
-        $rd SUBSCRIBE inv
-        assert_equal {subscribe inv 6} [$rd read]
-        assert_equal {inv 0} [r pubsub cnumsub inv]
-        $rd close
+    test "ordered auto rules reject malformed input" {
         assert_error {*expected*} {r config set conflated-pubsub-auto "a b"}
         assert_error {*interval*} {r config set conflated-pubsub-auto "a b -1"}
         assert_error {*Invalid quoted*} {r config set conflated-pubsub-auto "a \"b 10"}
     }
+
 
     test "ACL revocation removes exact and pattern conflated pending values" {
         test_config_set r conflated-pubsub-interval-ms 60000

@@ -554,6 +554,26 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert {[lindex msg 2] eq {} }
     }
 
+    test {Invalidation message received for swapdb} {
+        clean_all
+        r HELLO 3
+        r CLIENT TRACKING on
+        $rd_sg SELECT 9
+        $rd_sg SET key1 old
+        $rd_sg SELECT 10
+        $rd_sg SET key1 new
+        $rd_sg SELECT 9
+        assert_equal [r GET key1] old
+        $rd_sg SWAPDB 9 10
+        # A null invalidation means that all the cached keys are invalid.
+        assert_equal [r read] {invalidate {}}
+        assert_equal [r GET key1] new
+        r CLIENT TRACKING off
+        $rd_sg SELECT 10
+        $rd_sg FLUSHDB
+        $rd_sg SELECT 9
+    } {OK} {singledb:skip cluster:skip}
+
     test {Test ASYNC flushall} {
         clean_all
         r CLIENT TRACKING on REDIRECT $redir_id

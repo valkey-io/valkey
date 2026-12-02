@@ -547,10 +547,16 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             # Populate data before migration
             populate 1000 "$16383_slot_tag:" 1000 -2
 
+            set source_epoch [CI 2 cluster_my_epoch]
+            set witness [R 2 GET "${16383_slot_tag}:0"]
+
             # Perform one-shot import
             assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
             set jobname [get_job_name 2 16383]
             wait_for_migration 0 16383
+
+            assert_morethan [CI 0 cluster_my_epoch] $source_epoch
+            assert_equal $witness [R 0 GET "${16383_slot_tag}:0"]
 
             # Keys successfully migrated
             assert_match "1000" [R 0 CLUSTER COUNTKEYSINSLOT 16383]

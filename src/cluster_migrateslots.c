@@ -80,6 +80,7 @@ typedef struct slotMigrationJob {
     mstime_t mf_end;                          /* End time for the manual
                                                * failover, after this we will
                                                * unpause. */
+    uint64_t source_config_epoch;             /* Source epoch at the time of the failover grant. */
     slotMigrationJobState post_cleanup_state; /* Target state, after pending
                                                * cleanup is done. */
     sds description;                          /* Description, used for
@@ -107,7 +108,7 @@ static int connectSlotExportJob(slotMigrationJob *job);
 static const char *slotMigrationJobStateToString(slotMigrationJobState state);
 static void updateSlotMigrationJobState(slotMigrationJob *job,
                                         slotMigrationJobState state);
-static void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand);
+static void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand, const char *arg);
 static void proceedWithSlotMigration(slotMigrationJob *job);
 static slotMigrationJob *createSlotExportJob(clusterNode *target_node,
                                              list *slot_ranges,
@@ -694,7 +695,7 @@ void clusterCommandSyncSlotsSnapshotEof(client *c) {
               "Slot migration %s successfully received slot snapshot. "
               "Beginning incremental stream...",
               c->slot_migration_job->description);
-    sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-PAUSE");
+    sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-PAUSE", NULL);
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_IMPORT_WAITING_FOR_PAUSED);
 }
@@ -717,7 +718,7 @@ void clusterCommandSyncSlotsPaused(client *c) {
                                "Unexpected state machine transition");
         return;
     }
-    sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-FAILOVER");
+    sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-FAILOVER", NULL);
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_IMPORT_FAILOVER_REQUESTED);
 }
@@ -741,6 +742,18 @@ void clusterCommandSyncSlotsFailoverGranted(client *c) {
                                "Unexpected state machine transition");
         return;
     }
+    /* Older sources send a bare grant. Newer ones include the epoch that
+     * other nodes may already associate with the slots being handed off. */
+    unsigned long long epoch = 0;
+    if (c->argc > 3) {
+        sds arg = objectGetVal(c->argv[3]);
+        if (c->argc != 4 || !string2ull(arg, sdslen(arg), &epoch) || epoch == UINT64_MAX) {
+            finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Invalid source config epoch in failover grant");
+            return;
+        }
+    }
+    c->slot_migration_job->source_config_epoch = epoch;
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_IMPORT_FAILOVER_GRANTED);
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
@@ -900,8 +913,8 @@ slotMigrationJob *createSlotImportJob(client *c,
  * propagates the new configuration. */
 void performSlotImportJobFailover(slotMigrationJob *job) {
     serverAssert(job->type == SLOT_MIGRATION_IMPORT);
-    /* 1) Force bump the epoch to facilitate propagation. */
-    clusterBumpConfigEpochWithoutConsensus();
+    /* 1) Claim the slots with a newer epoch than the source granted them at. */
+    clusterBumpConfigEpochWithoutConsensus(job->source_config_epoch);
 
     /* 2) Claim all the slots in the slot migration job to myself. */
     listNode *ln;
@@ -1567,7 +1580,7 @@ int slotExportTryDoPause(slotMigrationJob *job) {
     job->mf_end = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
     pauseActions(PAUSE_DURING_SLOT_MIGRATION, job->mf_end,
                  PAUSE_ACTIONS_CLIENT_WRITE_SET);
-    sendSyncSlotsMessage(job, "PAUSED");
+    sendSyncSlotsMessage(job, "PAUSED", NULL);
     return C_OK;
 }
 
@@ -1648,7 +1661,9 @@ void clusterCommandSyncSlotsRequestFailover(client *c) {
                      PAUSE_ACTIONS_CLIENT_WRITE_SET);
     }
 
-    sendSyncSlotsMessage(c->slot_migration_job, "FAILOVER-GRANTED");
+    char epoch[LONG_STR_SIZE];
+    ull2string(epoch, sizeof(epoch), server.cluster->myself->configEpoch);
+    sendSyncSlotsMessage(c->slot_migration_job, "FAILOVER-GRANTED", epoch);
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_EXPORT_FAILOVER_GRANTED);
 }
@@ -2071,7 +2086,7 @@ void slotMigrationJobReadEstablishResponse(connection *conn) {
 
     /* We need to send an ACK to take the import out of WAIT_ACK state. This
      * will kickstart the health checks, effectively taking the job online. */
-    sendSyncSlotsMessage(job, "ACK");
+    sendSyncSlotsMessage(job, "ACK", NULL);
 
     sdsfree(job->response_buf);
     job->response_buf = NULL;
@@ -2586,7 +2601,7 @@ void clusterCommandGetSlotMigrations(client *c) {
 
 
 /* Helper function to send a SYNCSLOTS subcommand for the provided job. */
-void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand) {
+void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand, const char *arg) {
     serverAssert(job->client);
     ClientFlags old_flags = job->client->flag;
     if (job->type == SLOT_MIGRATION_IMPORT) {
@@ -2594,10 +2609,11 @@ void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand) {
          * flag to bypass this. */
         job->client->flag.pushing = 1;
     }
-    addReplyArrayLen(job->client, 3);
+    addReplyArrayLen(job->client, arg ? 4 : 3);
     addReplyBulkCString(job->client, "CLUSTER");
     addReplyBulkCString(job->client, "SYNCSLOTS");
     addReplyBulkCString(job->client, subcommand);
+    if (arg) addReplyBulkCString(job->client, arg);
     if (!old_flags.pushing) job->client->flag.pushing = 0;
 }
 
@@ -2681,7 +2697,7 @@ void clusterSlotMigrationCron(void) {
              * don't need to send an ACK if we wrote this cron loop already. */
             bool timer_already_refreshed = (job->type != SLOT_MIGRATION_IMPORT && job->client->flag.pending_write);
             if (!timer_already_refreshed) {
-                run_with_period(1000) sendSyncSlotsMessage(job, "ACK");
+                run_with_period(1000) sendSyncSlotsMessage(job, "ACK", NULL);
             }
         }
     }
@@ -2764,7 +2780,7 @@ void clusterCommandSyncSlots(client *c) {
         return;
     }
     if (!strcasecmp(objectGetVal(c->argv[2]), "failover-granted")) {
-        /* CLUSTER SYNCSLOTS FAILOVER-GRANTED */
+        /* CLUSTER SYNCSLOTS FAILOVER-GRANTED [source-config-epoch] */
         clusterCommandSyncSlotsFailoverGranted(c);
         return;
     }

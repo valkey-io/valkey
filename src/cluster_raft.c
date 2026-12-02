@@ -2595,11 +2595,13 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
         raftLogAppend(raftLogCreate(e_term, new_index, e_type, e_data));
     }
 
-    /* Update commit index and apply. */
-    if (leader_commit > rs->commit_index) {
-        rs->commit_index = leader_commit;
-        if (rs->commit_index > raftLogLastIndex()) rs->commit_index = raftLogLastIndex();
-    }
+    /* Update commit index, limited to what we verified in this message
+     * new_index starts at prev_log_index + 1, plus however many we verified
+     * We ensure we don't move the commit index backwards */
+    uint64_t to_commit = new_index - 1;
+    if (to_commit > leader_commit) to_commit = leader_commit;
+    if (to_commit > rs->commit_index) rs->commit_index = to_commit;
+
     raftApplyCommitted();
     clusterRaftReleaseSlotChangePendingIfCaughtUp();
 
@@ -2610,14 +2612,10 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
     }
 
     /* Defer AE_ACK until after persistence in beforeSleep. This ensures
-     * entries are on stable storage before the leader counts our ACK. If we
-     * have no entries sent, we have verified our prev_log_index and term.
-     * Otherwise, we can verify up to the new index applied */
-    if (entry_line_count == 0) {
-        raftSetVerifiedIndex(msg_term, prev_log_index, false);
-    } else {
-        raftSetVerifiedIndex(msg_term, new_index - 1, false);
-    }
+     * entries are on stable storage before the leader counts our ACK. We
+     * verified up to new_index - 1, which is equal to prev_log_index when
+     * we processed no entries */
+    raftSetVerifiedIndex(msg_term, new_index - 1, false);
     rs->todo_send_ae_ack = 1;
     return 1;
 }

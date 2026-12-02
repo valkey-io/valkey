@@ -1300,6 +1300,7 @@ void replyBlockingReset(void) {
          * are sent, so all of it is on disk first. */
         aofSyncNextFlush();
         holdReadsUntilInitialRewriteDone();
+        uncommittedKeysMarkAllDbsDirtyInCurrentUnit();
         server.reply_blocking.pre_command_replication_offset = server.primary_repl_offset;
         listIter li;
         listNode *ln;

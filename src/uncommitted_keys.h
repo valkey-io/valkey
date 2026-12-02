@@ -58,6 +58,7 @@ void stampPendingUncommittedData(long long blocking_repl_offset);
 
 // Initialize the pending uncommitted data structures.
 void uncommittedKeysInitPending(void);
+void uncommittedKeysMarkAllDbsDirtyInCurrentUnit(void);
 
 // Clean up the pending uncommitted data structures.
 void uncommittedKeysCleanupPending(void);

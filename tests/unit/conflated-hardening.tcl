@@ -486,6 +486,74 @@ start_server {tags {"pubsub external:skip"}} {
         $rd close
     }
 
+    test "delivered pattern entries do not consume the global pending key cap" {
+        test_config_set r conflated-pubsub-interval-ms 50
+        set rd [valkey_deferring_client]
+        $rd CPSUBSCRIBE gcap:*
+        assert_equal {psubscribe gcap:* 1} [$rd read]
+        set delivered0 [dict get [conflated_stats] delivered]
+        for {set i 0} {$i < 100} {incr i} { r publish "gcap:$i" x }
+        conflated_wait_delivered $delivered0 100 "pattern values"
+        for {set i 0} {$i < 100} {incr i} { $rd read }
+        assert_equal 0 [dict get [conflated_stats] pending]
+        assert_equal 100 [dict get [conflated_stats] pattern_entries]
+
+        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-max-pending-bytes 0
+        test_config_set r conflated-pubsub-max-total-pending-bytes 0
+        test_config_set r conflated-pubsub-max-pending-keys 0
+        test_config_set r conflated-pubsub-max-total-pending-keys 100
+        set dropped0 [dict get [conflated_stats] dropped]
+        $rd CSUBSCRIBE gcap-exact
+        assert_equal {subscribe gcap-exact 2} [$rd read]
+        assert_equal 1 [r publish gcap-exact value]
+        set stats [conflated_stats]
+        assert_equal 1 [dict get $stats pending]
+        assert_equal 100 [dict get $stats pattern_entries]
+        assert_equal $dropped0 [dict get $stats dropped]
+        $rd close
+    }
+
+    test "lowered pattern cap does not block exact publishes" {
+        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-max-pending-bytes 0
+        test_config_set r conflated-pubsub-max-total-pending-bytes 0
+        test_config_set r conflated-pubsub-max-pending-keys 0
+        test_config_set r conflated-pubsub-max-total-pending-keys 0
+        set rd [valkey_deferring_client]
+        $rd CPSUBSCRIBE lowcap:*
+        assert_equal {psubscribe lowcap:* 1} [$rd read]
+        for {set i 0} {$i < 5} {incr i} { r publish "lowcap:$i" x }
+        assert_equal 5 [dict get [conflated_stats] pattern_entries]
+        test_config_set r conflated-pubsub-max-pending-keys 2
+        $rd CSUBSCRIBE lowcap-exact
+        assert_equal {subscribe lowcap-exact 2} [$rd read]
+        set dropped0 [dict get [conflated_stats] dropped]
+        assert_equal 1 [r publish lowcap-exact value]
+        assert_equal 6 [dict get [conflated_stats] pending]
+        assert_equal 5 [dict get [conflated_stats] pattern_entries]
+        assert_equal $dropped0 [dict get [conflated_stats] dropped]
+        $rd close
+    }
+
+    test "raising the global interval does not delay a faster rule" {
+        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-auto "default fast:* 30"
+        set rd [valkey_deferring_client]
+        $rd SUBSCRIBE fast:x
+        assert_equal {subscribe fast:x 1} [$rd read]
+        set delivered0 [dict get [conflated_stats] delivered]
+        assert_equal 1 [r publish fast:x value]
+        test_config_set r conflated-pubsub-interval-ms 1000
+        wait_for_condition 50 10 {
+            [dict get [conflated_stats] delivered] >= $delivered0 + 1
+        } else {
+            fail "the captured 30 ms rule was delayed by the larger global interval"
+        }
+        assert_equal {message fast:x value} [$rd read]
+        $rd close
+    }
+
     test "drop_newest recycles a delivered pattern entry" {
         test_config_set r conflated-pubsub-interval-ms 60000
         test_config_set r conflated-pubsub-overflow-policy drop_newest

@@ -1043,7 +1043,10 @@ void pubsubConflatedApplyConfig(void) {
 }
 
 /* Re-schedule all pending values after conflated-pubsub-interval-ms changes.
- * Setting the interval to 0 disables delivery and drops the pending payloads
+ * Pending values use the smaller of their captured interval and the new global
+ * value, so a fast per-rule value is not delayed by a larger global setting
+ * while shortening the global value still takes effect immediately. Setting
+ * the interval to 0 disables delivery and drops the pending payloads
  * immediately; the subscription indexes and the learned pattern channels stay,
  * so re-enabling the interval resumes delivery without re-subscribing. */
 void pubsubConflatedReschedule(void) {
@@ -1072,16 +1075,14 @@ void pubsubConflatedReschedule(void) {
         return;
     }
 
-    mstime_t due = mstime() + interval;
-    int any = 0;
+    mstime_t now = mstime();
     for (conflatedInterval *bi = server.pubsub_conflated_intervals; bi; bi = bi->next) {
-        for (conflatedSub *sub = bi->head; sub; sub = sub->gnext) {
-            sub->due = due;
-            any = 1;
-        }
+        long long captured = bi->interval_ms > 0 ? bi->interval_ms : interval;
+        mstime_t due = now + (captured < interval ? captured : interval);
+        for (conflatedSub *sub = bi->head; sub; sub = sub->gnext) sub->due = due;
     }
     conflatedHeapRebuild();
-    server.pubsub_conflated_next_due = any ? due : LLONG_MAX;
+    conflatedGlobalRefreshNextDue();
     conflatedRearmTimer();
 }
 
@@ -1181,12 +1182,12 @@ static int conflatedCapsExceeded(client *c, size_t new_bytes, size_t old_bytes, 
     if (total_cap != 0 && (total_bytes > total_cap || new_bytes > total_cap - total_bytes)) return 1;
 
     unsigned long long key_cap = (unsigned long long)server.pubsub_conflated_max_pending_keys;
-    if (key_cap != 0 && c->pubsub_data->conflated_pattern_entries + (unsigned)new_entry > key_cap) return 1;
+    if (new_entry && key_cap != 0 &&
+        c->pubsub_data->conflated_pattern_entries + (unsigned)new_entry > key_cap)
+        return 1;
 
     unsigned long long total_key_cap = (unsigned long long)server.pubsub_conflated_max_total_pending_keys;
-    if (total_key_cap != 0 &&
-        server.pubsub_conflated_pending + server.pubsub_conflated_pattern_entries + (unsigned)(new_slot + new_entry) >
-            total_key_cap)
+    if (total_key_cap != 0 && server.pubsub_conflated_pending + (unsigned)new_slot > total_key_cap)
         return 1;
     return 0;
 }
@@ -1219,32 +1220,31 @@ static int conflatedPayloadExceedsCaps(size_t new_bytes) {
     return 0;
 }
 
-/* Key units (pending slots plus pattern entries) that must be freed for the
- * global key cap to hold again. */
-static size_t conflatedTotalKeyDeficit(int new_slot, int new_entry) {
+/* Pending key units that must be freed for the global key cap to hold again.
+ * Delivered pattern entries have no payload and are bounded by the per-client
+ * pattern cap; they are not pending keys and must not block other publishes. */
+static size_t conflatedTotalKeyDeficit(int new_slot) {
     size_t cap = (size_t)server.pubsub_conflated_max_total_pending_keys;
     if (cap == 0) return 0;
-    size_t used = (size_t)server.pubsub_conflated_pending +
-                  (size_t)server.pubsub_conflated_pattern_entries +
-                  (size_t)(new_slot + new_entry);
+    size_t used = (size_t)server.pubsub_conflated_pending + (size_t)new_slot;
     return used > cap ? used - cap : 0;
 }
 
 /* Sum what the first `limit` evictions can free: the client's parked values
  * (the oldest, outside the buckets) followed by the bucket heads in due order,
- * skipping `self`, which the caller protects. Stored payload bytes, pending
- * slots and the pattern entries among them (each also frees its key unit). */
+ * skipping `self`, which the caller protects. Stored payload bytes and pending
+ * slots; a pattern victim also frees its learned entry but the global cap
+ * counts the pending slot once. */
 static void conflatedOldestWindow(client *c, conflatedSub *self, size_t limit,
-                                  size_t *bytes, size_t *slots, size_t *patterns) {
+                                  size_t *bytes, size_t *slots) {
     ClientPubSubData *pd = c->pubsub_data;
     size_t seen = 0;
-    *bytes = *slots = *patterns = 0;
+    *bytes = *slots = 0;
 
     for (conflatedSub *v = pd->conflated_parked_head; v && seen < limit; v = v->next) {
         if (v == self) continue;
         *bytes += conflatedPayloadBytes(v->payload);
         (*slots)++;
-        if (v->kind == CONFLATED_KIND_PATTERN) (*patterns)++;
         seen++;
     }
     if (seen == limit) return;
@@ -1266,7 +1266,6 @@ static void conflatedOldestWindow(client *c, conflatedSub *self, size_t limit,
         if (v == self) continue;
         *bytes += conflatedPayloadBytes(v->payload);
         (*slots)++;
-        if (v->kind == CONFLATED_KIND_PATTERN) (*patterns)++;
         seen++;
     }
     zfree(cur);
@@ -1279,13 +1278,13 @@ static void conflatedOldestWindow(client *c, conflatedSub *self, size_t limit,
  * being dropped anyway. The per-client pattern cap is repaired on its own
  * pattern victims and is not part of this window. */
 static int conflatedWindowCanFit(client *c, size_t new_bytes, size_t old_bytes,
-                                 int new_slot, int new_entry, conflatedSub *self) {
+                                 int new_slot, conflatedSub *self) {
     size_t byte_need = conflatedByteCapDeficit(c, new_bytes, old_bytes);
-    size_t key_need = conflatedTotalKeyDeficit(new_slot, new_entry);
-    size_t bytes, slots, patterns;
-    conflatedOldestWindow(c, self, 16, &bytes, &slots, &patterns);
+    size_t key_need = conflatedTotalKeyDeficit(new_slot);
+    size_t bytes, slots;
+    conflatedOldestWindow(c, self, 16, &bytes, &slots);
     if (bytes < byte_need) return 0;
-    if (slots + patterns < key_need) return 0;
+    if (slots < key_need) return 0;
     return 1;
 }
 
@@ -1316,12 +1315,10 @@ static int conflatedReserve(client *c, size_t new_bytes, int new_entry, int prot
          * entry count, and could use the whole attempt budget before the cap
          * is retried. Evicting a pattern entry first also frees its payload,
          * so it can satisfy part of the byte deficit. */
-        if (new_entry &&
-            (conflatedPatternKeyCapExceeded(c, new_entry) ||
-             conflatedTotalKeyDeficit(new_slot, new_entry) != 0) &&
+        if (new_entry && conflatedPatternKeyCapExceeded(c, new_entry) &&
             conflatedEvictNullPatternEntry(c))
             continue;
-        if (conflatedPatternKeyCapExceeded(c, new_entry)) {
+        if (new_entry && conflatedPatternKeyCapExceeded(c, new_entry)) {
             if (server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_NEWEST) return 0;
             if (!conflatedEvictOldestPattern(c, protect_pattern, self)) return 0;
             continue;
@@ -1332,15 +1329,15 @@ static int conflatedReserve(client *c, size_t new_bytes, int new_entry, int prot
             if (server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_NEWEST) return 0;
             /* Before destroying anything, verify that the eviction window can
              * free the needed bytes and still satisfy the global key cap. */
-            if (!conflatedWindowCanFit(c, new_bytes, old_bytes, new_slot, new_entry, self)) return 0;
+            if (!conflatedWindowCanFit(c, new_bytes, old_bytes, new_slot, self)) return 0;
             if (!conflatedEvictOldest(c, protect_pattern, self)) return 0;
             continue;
         }
 
-        /* Global key caps. A per-client pattern-entry cap was already
+        /* Global pending key cap. A per-client pattern-entry cap was already
          * repaired above, so the remaining victims are interchangeable. */
         if (server.pubsub_conflated_overflow_policy == PUBSUB_CONFLATED_DROP_NEWEST) return 0;
-        if (!conflatedWindowCanFit(c, new_bytes, old_bytes, new_slot, new_entry, self)) return 0;
+        if (!conflatedWindowCanFit(c, new_bytes, old_bytes, new_slot, self)) return 0;
         if (!conflatedEvictOldest(c, protect_pattern, self)) return 0;
     }
     return 0;

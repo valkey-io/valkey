@@ -3537,7 +3537,7 @@ static clusterNode *clusterRaftSelectLearnerToPromote(void) {
         clusterNode *n = dictGetVal(de);
         if (!nodeIsLearner(n)) continue;
         if (n->voter_policy == CLUSTER_VOTER_NO) continue;
-        if (n->voter_policy != CLUSTER_VOTER_YES && server.cluster->size >= RAFT_TARGET_VOTERS) continue;
+        if (n->voter_policy == CLUSTER_VOTER_AUTO && server.cluster->size >= RAFT_TARGET_VOTERS) continue;
         if (n->flags & CLUSTER_NODE_MEET) continue;
         if (nodeFailed(n)) continue;
         if (!n->link) continue;

@@ -1833,7 +1833,7 @@ start_server {tags {"scripting repl external:skip"}} {
                 r config set forkless-policy prefer-forkless
                 r debug populate 100
                 r sadd k a b c d e
-                r config set rdb-key-save-delay 10000
+                r config set rdb-key-save-delay 100000
                 r bgsave
                 wait_for_condition 50 100 {
                     [s rdb_bgsave_in_progress] == 1
@@ -1844,10 +1844,13 @@ start_server {tags {"scripting repl external:skip"}} {
                     redis.set_repl(redis.REPL_AOF); redis.call('spop', KEYS[1])
                     redis.set_repl(redis.REPL_ALL); redis.call('set', 'b', '2')
                 } 1 k
+                # The save was running before and after the script.
+                assert_equal 1 [s rdb_bgsave_in_progress]
                 assert_equal 4 [r scard k]
                 assert_equal 2 [r get b]
                 r config set rdb-key-save-delay 0
                 waitForBgsave r
+                assert_equal ok [s rdb_last_bgsave_status]
             }
         }
 

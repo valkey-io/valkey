@@ -9300,9 +9300,11 @@ void moduleHandleBlockedClients(void) {
             ctx.blocked_client = bc;
             monotime replyTimer;
             elapsedStart(&replyTimer);
+            replyBlockingSnapshotBeforeModuleReply(c);
             bc->reply_callback(&ctx, (void **)c->argv, c->argc);
             reply_us = elapsedUs(replyTimer);
             moduleFreeContext(&ctx);
+            replyBlockingHoldModuleReply(c);
         }
         /* Hold onto the blocked client if module auth is in progress. The reply callback is invoked
          * when the client is reprocessed. */
@@ -9421,6 +9423,7 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     long long prev_error_replies;
     if (!from_module) prev_error_replies = server.stat_total_error_replies;
 
+    replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->timeout_callback) {
         /* In theory, the user should always pass the timeout handler as an
          * argument, but better to be safe than sorry. */
@@ -9428,6 +9431,7 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     }
 
     moduleFreeContext(&ctx);
+    replyBlockingHoldModuleReply(c);
 
     if (!from_module) {
         updateStatsOnUnblock(c, bc->background_duration, 0,

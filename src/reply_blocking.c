@@ -32,6 +32,18 @@ static void replyBlockingResetPrimaryState(bool is_free_clients_needed);
  * that run while it yields (busy script, module yield) leave them alone. */
 static client *monitor_snapshot_owner = NULL;
 
+/* Set at demotion when writes this node made as a primary are still not
+ * durable; cleared when the resync replaces the dataset (or a PSYNC adopts it)
+ * and on promotion. See replyBlockingDeniesStaleReads(). */
+static bool demoted_with_undurable_writes = false;
+
+static bool anyDatabaseDirty(void) {
+    for (int i = 0; i < server.dbnum; i++) {
+        if (server.db[i] != NULL && server.db[i]->dirty_repl_offset != -1) return true;
+    }
+    return false;
+}
+
 
 /*================================= Utility functions ======================== */
 
@@ -259,15 +271,18 @@ static bool clientEligibleForResponseTracking(client *c) {
 
     bool is_keyspace_global_cmd = IS_KEYSPACE_GLOBAL(c->cmd);
 
+    /* A module command may read or write keys whatever flags it declares
+     * (many declare neither "write" nor "readonly", some are "admin"), and
+     * stock appendfsync always fsyncs before any of its replies, so it is
+     * always tracked. */
+    if (c->cmd->module_cmd != NULL) return true;
+
     if ((c->cmd->flags & CMD_ADMIN) && !(c->cmd->flags & CMD_WRITE) && !is_keyspace_global_cmd) {
         return false;
     }
 
-    /* A module command may read or write keys whatever flags it declares
-     * (many declare neither "write" nor "readonly"), and stock appendfsync
-     * always fsyncs before any of its replies, so track it too. */
-    return ((c->cmd->flags & (CMD_WRITE | CMD_READONLY)) || c->cmd->module_cmd != NULL || isClientDoingTransaction(c) ||
-            is_keyspace_global_cmd || isFunctionStoreRWCommand(c));
+    return ((c->cmd->flags & (CMD_WRITE | CMD_READONLY)) || isClientDoingTransaction(c) || is_keyspace_global_cmd ||
+            isFunctionStoreRWCommand(c));
 }
 
 /* True for a MONITOR client while a command it is recording is still running.
@@ -722,6 +737,10 @@ long long replyBlockingDurableOffsetForThreads(void) {
 
 void notifyReplyBlockingProgress(void) {
     replyBlockingPublishDurableOffset();
+    /* Safety net: commandProcessed() settles a deferred slot import stamp, but
+     * if the import client was freed or its command aborted first, settle it
+     * here, or no later unit would ever be stamped. */
+    if (!ProcessingEventsWhileBlocked && !server.execution_nesting) replyBlockingStampSlotImport();
     if (!isPrimaryReplyBlockingEnabled()) {
         return;
     }
@@ -1020,6 +1039,12 @@ void finalizeCommandReplyBlocking(client *c) {
          * offset is not known: stash the placeholder, which the commit caps at
          * the offset reached by then. */
         c->reply_blocking_state.deferred_block_offset = placeholder ? LLONG_MAX : blocking_repl_offset;
+        if (placeholder) {
+            /* Monitors are held now, so at the placeholder, stamped when the
+             * pop's unit has propagated. */
+            server.reply_blocking.has_placeholder_responses = true;
+            blocking_repl_offset = LLONG_MAX;
+        }
     } else if (placeholder) {
         server.reply_blocking.has_placeholder_responses = true;
         blockClientOnReplOffset(c, LLONG_MAX);
@@ -1116,10 +1141,6 @@ static void syncAofBeforeRelease(void) {
     }
 }
 
-/* A replica offloads its AOF writes too, but tracks no dirty keys, so once it
- * is promoted its reads are served right away. Write and fsync what it
- * received from its primary first, so nothing it serves as a primary is
- * still in aof_buf or in an in-flight offloaded write. */
 /* During the initial AOF rewrite (CONFIG SET appendonly yes, or an AOF restart
  * after a full sync that could not adopt the RDB) fsyncs go to a temp INCR file
  * that no manifest references, so nothing of the dataset is durable until the
@@ -1131,7 +1152,12 @@ static void holdReadsUntilInitialRewriteDone(void) {
     }
 }
 
+/* A replica offloads its AOF writes too, but tracks no dirty keys, so once it
+ * is promoted its reads are served right away. Write and fsync what it
+ * received from its primary first, so nothing it serves as a primary is
+ * still in aof_buf or in an in-flight offloaded write. */
 void replyBlockingOnPromotion(void) {
+    demoted_with_undurable_writes = false; /* a primary holds such reads again */
     if (!isReplyBlockingEnabled()) return;
     syncAofBeforeRelease();
     holdReadsUntilInitialRewriteDone();
@@ -1165,6 +1191,7 @@ static void replyBlockingResetPrimaryState(bool is_free_clients_needed) {
  * passed the old offsets. */
 void replyBlockingClearDatasetState(void) {
     clearAllUncommittedKeys();
+    demoted_with_undurable_writes = false;
     server.reply_blocking.func_store_blocking_offset = -1;
     server.reply_blocking.processed_func_write_in_transaction = false;
 }
@@ -1234,6 +1261,8 @@ void replyBlockingClearPrimaryState(bool was_primary) {
         long long durable = getDurablyCommittedOffset();
         drainCommittedKeys(durable);
         if (server.reply_blocking.func_store_blocking_offset <= durable) server.reply_blocking.func_store_blocking_offset = -1;
+        demoted_with_undurable_writes =
+            hasUncommittedKeys() || anyDatabaseDirty() || server.reply_blocking.func_store_blocking_offset != -1;
         dropUndurableTailOnDemotion();
     }
     replyBlockingResetPrimaryState(true);
@@ -1251,13 +1280,7 @@ void replyBlockingClearPrimaryState(bool was_primary) {
  * coarse: any not-yet-durable key refuses every read, since the window ends
  * with the resync. */
 bool replyBlockingDeniesStaleReads(void) {
-    /* Turning the feature off clears the tracking (replyBlockingReset()). */
-    if (iAmPrimary() || !isReplyBlockingEnabled()) return false;
-    if (server.reply_blocking.func_store_blocking_offset != -1 || hasUncommittedKeys()) return true;
-    for (int i = 0; i < server.dbnum; i++) {
-        if (server.db[i] != NULL && server.db[i]->dirty_repl_offset != -1) return true;
-    }
-    return false;
+    return demoted_with_undurable_writes && !iAmPrimary();
 }
 
 // Generate INFO string for reply-blocking stats.
@@ -1299,8 +1322,11 @@ void replyBlockingReset(void) {
          * flush the stock synchronous write+fsync, which runs before replies
          * are sent, so all of it is on disk first. */
         aofSyncNextFlush();
-        holdReadsUntilInitialRewriteDone();
-        uncommittedKeysMarkAllDbsDirtyInCurrentUnit();
+        /* A replica holds no replies and never drains this state. */
+        if (iAmPrimary()) {
+            holdReadsUntilInitialRewriteDone();
+            uncommittedKeysMarkAllDbsDirtyInCurrentUnit();
+        }
         server.reply_blocking.pre_command_replication_offset = server.primary_repl_offset;
         listIter li;
         listNode *ln;
@@ -1310,18 +1336,26 @@ void replyBlockingReset(void) {
             replyBlockingClientInit(c);
         }
     } else {
-        /* Stock Valkey (flag off, nothing ever held) must not pay a forced AOF
-         * write and fsync on every CONFIG SET appendfsync/appendonly. */
-        bool holds_anything = listLength(server.reply_blocking.clients_waiting_ack) > 0 || hasPendingDeferredTasks();
+        /* Stock Valkey (flag off, nothing ever tracked) must not pay a forced
+         * AOF write and fsync on every CONFIG SET appendfsync/appendonly. Any
+         * state left from when it was on, including a write with no reply
+         * (a module timer) that is still in an offloaded flush, is released
+         * only once the AOF is synced. */
+        bool holds_anything = listLength(server.reply_blocking.clients_waiting_ack) > 0 ||
+                              hasPendingDeferredTasks() || hasPendingUncommittedData() || hasUncommittedKeys() ||
+                              anyDatabaseDirty() || server.reply_blocking.func_store_blocking_offset != -1 ||
+                              server.reply_blocking.has_placeholder_responses || aofIOFlushInProgress();
         for (int i = 0; i < POST_COMMIT_TASK_TYPE_MAX && !holds_anything; i++) {
             if (listLength(server.reply_blocking.tasks_waiting_ack[i]) > 0) holds_anything = true;
         }
-        if (iAmPrimary() && (server.bio_aof_offload_enabled || holds_anything)) {
-            replyBlockingResetPrimaryState(false);
+        if (iAmPrimary()) {
+            if (server.bio_aof_offload_enabled || holds_anything) replyBlockingResetPrimaryState(false);
             /* The replica send limit is the buffer tail again; queue replicas
-             * that were parked at the durable offset. */
+             * that were parked at the durable offset (a no-op if none are). */
             wakeReplicasForDurableProgress();
         }
-        replyBlockingClearDatasetState();
+        /* A demoted node keeps refusing reads of its undurable writes until the
+         * resync, whatever the config says. */
+        if (!demoted_with_undurable_writes || iAmPrimary()) replyBlockingClearDatasetState();
     }
 }

@@ -145,3 +145,63 @@ start_server {tags {"modules durability external:skip"} overrides {appendonly ye
         $b close
     }
 }
+
+set bgmodule [file normalize tests/modules/blockonbackground.so]
+
+start_server {tags {"modules durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    r module load $bgmodule
+
+    proc pending_bytes {rd} {
+        set fd [$rd channel]
+        fconfigure $fd -blocking 0
+        set data [read $fd]
+        fconfigure $fd -blocking 1
+        return $data
+    }
+
+    test "VM_BlockClient reply callback reply waits for durability" {
+        set b [valkey_deferring_client]
+        $b block.block 0
+        wait_for_blocked_clients_count 1
+        r debug reply-blocking-pause aof
+        set a [valkey_deferring_client]
+        $a set pk v
+        wait_for_condition 50 100 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] >= 1
+        } else {
+            r debug reply-blocking-resume aof
+            fail "SET not held"
+        }
+        r block.release x
+        after 200
+        set b_seen [pending_bytes $b]
+        r debug reply-blocking-resume aof
+        assert_equal "" $b_seen
+        assert_equal x [$b read]
+        assert_equal OK [$a read]
+        $a close
+        $b close
+    }
+
+    test "VM_BlockClient timeout callback reply waits for durability" {
+        set b [valkey_deferring_client]
+        r debug reply-blocking-pause aof
+        set a [valkey_deferring_client]
+        $a set pk2 v
+        wait_for_condition 50 100 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] >= 1
+        } else {
+            r debug reply-blocking-resume aof
+            fail "SET not held"
+        }
+        $b block.block 100
+        after 400
+        set b_seen [pending_bytes $b]
+        r debug reply-blocking-resume aof
+        assert_equal "" $b_seen
+        assert_equal {Timed out} [$b read]
+        assert_equal OK [$a read]
+        $a close
+        $b close
+    }
+}

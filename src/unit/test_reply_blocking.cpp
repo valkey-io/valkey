@@ -2632,3 +2632,109 @@ TEST_F(FullReplyBlockingTest, SlotImportKeyNotStampedByInterveningUnit) {
     decrRefCount(key_a);
     decrRefCount(key_b);
 }
+
+/* Turning the offload off while a write with no reply (a module timer) is
+ * tracked but not on disk must sync the AOF before the tracking is dropped:
+ * a read queued in the same iteration carries no boundary any more. */
+TEST_F(ReplyBlockingEnableFlushTest, DisablingWithTrackedWriteSyncsFirst) {
+    server.bio_aof_offload_enabled = 1;
+    server.aof_fsync = AOF_FSYNC_ALWAYS;
+    replyBlockingReset();
+    ASSERT_TRUE(isPrimaryReplyBlockingEnabled());
+    flushAppendOnlyFile(0); /* consume the synchronous first flush */
+
+    robj *key = createStringObject("timer:k", 7);
+    server.primary_repl_offset = 100;
+    markKeyDirty(key, server.db[0]);
+    server.aof_buf = sdscat(server.aof_buf, "*3\r\n$3\r\nSET\r\n$7\r\ntimer:k\r\n$1\r\nv\r\n");
+    ASSERT_EQ(listLength(server.reply_blocking.clients_waiting_ack), 0u);
+
+    /* CONFIG SET bio-aof-offload-enabled no: the callback sees the new value. */
+    server.bio_aof_offload_enabled = 0;
+    replyBlockingReset();
+    EXPECT_EQ(sdslen(server.aof_buf), 0u) << "tracking dropped while the write was only in aof_buf";
+    EXPECT_GT(server.aof_last_incr_size, 0);
+    EXPECT_EQ(server.aof_last_incr_fsync_offset, server.aof_last_incr_size);
+    EXPECT_EQ(hashtableSize(server.db[0]->uncommitted_keys), 0u);
+    decrRefCount(key);
+}
+
+/* Turning the feature on while the AOF is idle and fully fsynced must not leave
+ * the synchronous-flush request set for some later, unrelated write. */
+TEST_F(ReplyBlockingEnableFlushTest, IdleEnableDoesNotSyncALaterFlush) {
+    server.bio_aof_offload_enabled = 0;
+    server.aof_fsync = AOF_FSYNC_ALWAYS;
+    replyBlockingReset();
+    server.bio_aof_offload_enabled = 1;
+    replyBlockingReset();
+    ASSERT_TRUE(isPrimaryReplyBlockingEnabled());
+    flushAppendOnlyFile(0); /* idle: empty buffer, nothing to fsync */
+
+    server.primary_repl_offset = 100;
+    server.aof_buf = sdscat(server.aof_buf, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
+    flushAppendOnlyFile(0);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    EXPECT_EQ(__atomic_load_n(&server.aof_bio_flush_state, __ATOMIC_ACQUIRE), AOF_BIO_FLUSH_DONE)
+        << "the first write after an idle enable was flushed on the main thread";
+}
+
+/* A slot import client whose unit deferred its stamp may be freed (or its
+ * command aborted) before commandProcessed() settles it. The next
+ * beforeSleep() progress notification must settle it, or no later execution
+ * unit would ever be stamped and its keys would stay at the placeholder. */
+TEST_F(FullReplyBlockingTest, AbandonedSlotImportStampIsSettledBeforeSleep) {
+    ensureModuleSystemForPostExecUnit();
+    client *old_current_client = server.current_client;
+    int old_nesting = server.execution_nesting;
+    list *old_clients = server.clients;
+    pthread_t old_main_thread = server.main_thread_id;
+    server.clients = listCreate();
+    server.replicas = listCreate();
+    server.main_thread_id = pthread_self();
+    server.execution_nesting = 0;
+    ASSERT_EQ(server.also_propagate.numops, 0);
+
+    slotMigrationJob *job = createFakeImportJob();
+    client *import_client = (client *)zcalloc(sizeof(client));
+    replyBlockingClientInit(import_client);
+    import_client->slot_migration_job = job;
+    client *other = (client *)zcalloc(sizeof(client));
+    replyBlockingClientInit(other);
+    robj *imported = createStringObject("abandoned-import", 16);
+    robj *later = createStringObject("later-write", 11);
+
+    server.primary_repl_offset = 100;
+    server.reply_blocking.previous_acked_offset = 100;
+    server.current_client = import_client;
+    trackModifiedKey(server.db[0], imported);
+    postExecutionUnitOperations(); /* the stamp is deferred to commandProcessed() */
+
+    /* The import client goes away: commandProcessed() never runs for it. */
+    import_client->slot_migration_job = nullptr;
+    server.current_client = nullptr;
+    notifyReplyBlockingProgress();
+
+    /* A later unit of another client is stamped at its own offset. */
+    server.primary_repl_offset = 150;
+    server.current_client = other;
+    trackModifiedKey(server.db[0], later);
+    postExecutionUnitOperations();
+    EXPECT_EQ(getUncommittedKeyOffset((sds)objectGetVal(later), server.db[0],
+                                      server.reply_blocking.previous_acked_offset),
+              150)
+        << "the later unit was never stamped: the slot import stamp stayed pending";
+
+    server.current_client = old_current_client;
+    server.execution_nesting = old_nesting;
+    replyBlockingClientReset(other);
+    replyBlockingClientReset(import_client);
+    zfree(other);
+    zfree(import_client);
+    zfree(job);
+    decrRefCount(imported);
+    decrRefCount(later);
+    listRelease(server.clients);
+    listRelease(server.replicas);
+    server.clients = old_clients;
+    server.main_thread_id = old_main_thread;
+}

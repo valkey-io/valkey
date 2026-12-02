@@ -945,6 +945,7 @@ void killAppendOnlyChild(void) {
  * at runtime using the CONFIG command. */
 void stopAppendOnly(void) {
     serverAssert(server.aof_state != AOF_OFF);
+    aof_sync_next_flush = 0;
     if (server.aof_fd != -1) {
         flushAppendOnlyFile(1);
         if (valkey_fsync(server.aof_fd) == -1) {
@@ -1344,7 +1345,8 @@ static int tryOffloadAofFlushToBio(void) {
     atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, memory_order_release);
     server.aof_bio_flush_start = mstime();
     server.aof_bio_flush_timed_out = 0;
-    /* Also lifts the stuck pause, which clearing the flag alone left set. */
+    /* The reap of a stuck job already ends the stuck state; kept as a guard,
+     * since clearing the flag alone would leave the stuck pause set. */
     aofOffloadFlushStuckEnd();
 
     /* The buffer still uses memory until the write completes; like aof_buf,
@@ -1399,6 +1401,9 @@ void flushAppendOnlyFile(int force) {
     processAofBioFlushResult();
 
     if (sdslen(server.aof_buf) == 0) {
+        /* Nothing to write: the paths below fsync on the main thread if
+         * anything written is not fsynced, so the request is satisfied. */
+        aof_sync_next_flush = 0;
         /* Check if we need to do fsync even the aof buffer is empty,
          * because previously in AOF_FSYNC_EVERYSEC mode, fsync is
          * called only when aof buffer is not empty, so if users

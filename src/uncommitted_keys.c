@@ -300,12 +300,13 @@ int hasUncommittedKeys(void) {
 
 /*================================= Pending Data Processing ================== */
 
-/* Reply blocking was turned on inside an execution unit (CONFIG SET in MULTI
- * or a script): the unit's writes made while it was off are not tracked, and a
- * toggle off/on in the unit dropped its pending keys. Hold reads of every
- * database until the unit is durable. */
+/* Reply blocking was turned on inside a transaction or a script (CONFIG SET
+ * run nested in EXEC, EVAL or a module command): the unit's writes made while
+ * it was off are not tracked, and a toggle off/on in the unit dropped its
+ * pending keys. Hold reads of every database until the unit is durable. A
+ * top-level CONFIG SET runs at nesting 1 and has no such writes. */
 void uncommittedKeysMarkAllDbsDirtyInCurrentUnit(void) {
-    if (server.execution_nesting) all_dbs_dirty_in_current_cmd = true;
+    if (server.execution_nesting > 1) all_dbs_dirty_in_current_cmd = true;
 }
 
 void uncommittedKeysInitPending(void) {

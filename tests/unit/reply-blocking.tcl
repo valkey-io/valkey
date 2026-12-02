@@ -3440,6 +3440,11 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         catch {r eval {return server.call("get", "dem:k")} 0} err
         assert_match {*MASTERDOWN*} $err
         assert_match {*role:slave*} [r info replication] ;# stale-allowed commands still run
+        # Turning the feature off before the resync does not end the window.
+        r config set appendfsync everysec
+        catch {r get dem:k} err
+        assert_match {MASTERDOWN*not durable*} $err
+        r config set appendfsync always
         r debug reply-blocking-resume aof
         r replicaof no one
         # Re-promoted: the AOF is synced at promotion, so the key is served.

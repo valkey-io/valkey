@@ -80,6 +80,9 @@ class ReplyBlockingFlagOffTest : public ::testing::Test {
         uncommittedKeysInitPending();
         initTaskTypes();
         server.reply_blocking.previous_acked_offset = -1;
+        /* As replyBlockingInit() does: nothing tracked. */
+        server.reply_blocking.func_store_blocking_offset = -1;
+        server.reply_blocking.has_placeholder_responses = false;
         server.reply_blocking.clients_waiting_ack = listCreate();
         postCommitTaskInitLists();
 

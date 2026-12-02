@@ -802,6 +802,22 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
         clusterAddNode(sender);
     }
 
+    /* A member's shard comes from the log. Its HELLO may say otherwise, e.g.
+     * after a restart with an old nodes.conf, or after a CLUSTER RESET whose
+     * NODE_FORGET we haven't applied yet. */
+    if (!(sender->flags & CLUSTER_NODE_JOINING)) {
+        char *p = strstr(argv[2], ",shard-id=");
+        if (p) {
+            char *end = strchr(p + 1, ',');
+            if (end) {
+                memmove(p, end, strlen(end) + 1);
+            } else {
+                *p = '\0';
+            }
+            sdsupdatelen(argv[2]);
+        }
+    }
+
     /* Update sender address. */
     char old_ip[NET_IP_STR_LEN];
     int old_cport = sender->cport;

@@ -18,6 +18,7 @@ typedef struct {
 } fsl_t; /* Fixed-size list */
 
 static ValkeyModuleType *fsltype = NULL;
+static long long blockonkeys_aborted_handle_freed = 0;
 
 fsl_t *fsl_type_create(void) {
     fsl_t *o;
@@ -673,6 +674,12 @@ static int blockonkeys_timeout(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, 
     return ValkeyModule_ReplyWithSimpleString(ctx, "TIMEOUT");
 }
 
+static void blockonkeys_aborted_free(ValkeyModuleCtx *ctx, void *privdata) {
+    VALKEYMODULE_NOT_USED(ctx);
+    VALKEYMODULE_NOT_USED(privdata);
+    blockonkeys_aborted_handle_freed++;
+}
+
 /* BLOCKONKEYS.BLOCK_AND_UNBLOCK key timeout
  *
  * Blocks the client on a single key, then immediately unblocks it through the
@@ -694,6 +701,32 @@ static int blockonkeys_block_and_unblock(ValkeyModuleCtx *ctx, ValkeyModuleStrin
                                                                    NULL, timeout, &argv[1], 1, NULL);
     ValkeyModule_UnblockClient(bc, NULL);
     return VALKEYMODULE_OK;
+}
+
+/* BLOCKONKEYS.BLOCK_AND_UNBLOCK_NO_TIMEOUT_CB key timeout
+ *
+ * Same as BLOCKONKEYS.BLOCK_AND_UNBLOCK, but with no timeout callback. When
+ * BlockClientOnKeys() rejects the call, the returned handle is detached from
+ * the client and must still be releasable with UnblockClient(). */
+static int blockonkeys_block_and_unblock_no_timeout_cb(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+
+    long long timeout;
+    if (ValkeyModule_StringToLongLong(argv[2], &timeout) != VALKEYMODULE_OK)
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid timeout");
+
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnKeys(ctx, blockonkeys_reply, NULL,
+                                                                   blockonkeys_aborted_free, timeout, &argv[1], 1,
+                                                                   (void *)1);
+    ValkeyModule_UnblockClient(bc, NULL);
+    return VALKEYMODULE_OK;
+}
+
+/* BLOCKONKEYS.ABORTED_HANDLE_FREED_COUNT */
+static int blockonkeys_aborted_handle_freed_count(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    return ValkeyModule_ReplyWithLongLong(ctx, blockonkeys_aborted_handle_freed);
 }
 
 /* BLOCKONKEYS.BLOCK_MULTI_SLOT declared_key blocked_key [blocked_key ...]
@@ -746,6 +779,19 @@ static int blockonkeys_set_no_redirection(ValkeyModuleCtx *ctx, ValkeyModuleStri
     VALKEYMODULE_NOT_USED(argc);
     ValkeyModule_SetClusterFlags(ctx, VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION);
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* BLOCKONKEYS.BLOCK_UNDECLARED_KEY key
+ *
+ * The command's key spec declares no keys, so c->slot is -1 in cluster mode.
+ * The module then tries to block on the supplied key. */
+static int blockonkeys_block_undeclared_key(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnKeys(ctx, blockonkeys_reply, blockonkeys_timeout,
+                                                                   NULL, 0, &argv[1], 1, NULL);
+    ValkeyModule_UnblockClient(bc, NULL);
+    return VALKEYMODULE_OK;
 }
 
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -819,7 +865,15 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_and_unblock",
-                                   blockonkeys_block_and_unblock, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+                                  blockonkeys_block_and_unblock, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_and_unblock_no_timeout_cb",
+                                  blockonkeys_block_and_unblock_no_timeout_cb, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.aborted_handle_freed_count",
+                                  blockonkeys_aborted_handle_freed_count, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_multi_slot",
@@ -832,6 +886,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx, "blockonkeys.set_no_redirection",
                                   blockonkeys_set_no_redirection, "write", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_undeclared_key",
+                                   blockonkeys_block_undeclared_key, "write", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     return VALKEYMODULE_OK;

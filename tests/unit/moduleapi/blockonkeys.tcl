@@ -356,6 +356,19 @@ start_server {tags {"modules"}} {
         assert_equal [s blocked_clients] 0
     }
 
+    test {Module block aborted: no timeout callback} {
+        r del k
+        set before [r blockonkeys.aborted_handle_freed_count]
+        assert_error "*timeout is out of range*" {r blockonkeys.block_and_unblock_no_timeout_cb k 9223372036854775807}
+        wait_for_condition 50 100 {
+            [r blockonkeys.aborted_handle_freed_count] > $before
+        } else {
+            fail "Aborted handle without timeout callback was not freed"
+        }
+        assert_equal [r ping] {PONG}
+        assert_equal [s blocked_clients] 0
+    }
+
     test {Module block aborted: called from MULTI} {
         r del k
         r multi

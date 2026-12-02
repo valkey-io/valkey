@@ -510,7 +510,13 @@ start_cluster 1 0 [list config_lines $modules] {
         set k1 "{a}declared"
         set k2 "{b}blocked1"
         set k3 "{c}blocked2"
-        assert_error "ERR *different slots*" {r blockonkeys.block_multi_slot $k1 $k2 $k3}
+        assert_error "ERR *outside the command slot*" {r blockonkeys.block_multi_slot $k1 $k2 $k3}
+        assert_equal [r ping] "PONG"
+        assert_equal [s blocked_clients] 0
+    }
+
+    test "Module blocking on keys without declared keys is rejected" {
+        assert_error "ERR *outside the command slot*" {r blockonkeys.block_undeclared_key "{a}key"}
         assert_equal [r ping] "PONG"
         assert_equal [s blocked_clients] 0
     }

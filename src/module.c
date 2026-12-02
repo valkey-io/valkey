@@ -8710,7 +8710,7 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
                     if (keyslot != c->slot) {
                         bc->client = NULL;
                         c->bstate->module_blocked_handle = NULL;
-                        addReplyError(c, "Blocking on keys that belong to different slots is not allowed in cluster mode");
+                        addReplyError(c, "Blocking on keys outside the command slot is not allowed in cluster mode");
                         return bc;
                     }
                 }
@@ -8998,6 +8998,10 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
  * 3. If the client is a temporary module client.
  * 4. If the client is already blocked.
  *
+ * ValkeyModule_BlockClientOnKeys() has one additional refusal in cluster mode:
+ * keys must hash to the slot of the command's declared keys unless the module
+ * set VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION.
+ *
  * In cases 1 and 2, a call to ValkeyModule_BlockClient() will **not** block the
  * client, but instead produce a specific error reply. Note that if the
  * BlockClient call originated from within a keyspace notification, no error
@@ -9115,10 +9119,18 @@ void VM_BlockClientSetPrivateData(ValkeyModuleBlockedClient *blocked_client, voi
  * However the reply callback will be able to access the argument vector of
  * the command, so the private data is often not needed.
  *
+ * In cluster mode, all keys passed here must hash to the slot of the keys
+ * declared by the command, unless VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION is
+ * set. Otherwise the client is not blocked, an error reply is generated, and
+ * the returned handle is already aborted. The module must still call
+ * ValkeyModule_UnblockClient() on that handle to release it.
+ *
  * Note: Under normal circumstances ValkeyModule_UnblockClient should not be
  *       called for clients that are blocked on keys (Either the key will
- *       become ready or a timeout will occur). If for some reason you do want
- *       to call ValkeyModule_UnblockClient it is possible: Client will be
+ *       become ready or a timeout will occur). It must be called, however,
+ *       on an already-aborted handle returned when blocking is refused. If
+ *       for some reason you do want to call ValkeyModule_UnblockClient for
+ *       a live client blocked on keys, it is possible: Client will be
  *       handled as if it were timed-out (You must implement the timeout
  *       callback in that case).
  */
@@ -9206,7 +9218,7 @@ int moduleClientIsBlockedOnKeys(client *c) {
  * and `errno` is set as follows:
  *
  * - EINVAL if bc is NULL.
- * - ENOTSUP if bc contains `blocked on keys` but its timeout callback is NULL.
+ * - ENOTSUP if bc is attached to a client, is blocked on keys, and has no timeout callback.
  *
  * Note 1: this function can be called from threads spawned by the module.
  *
@@ -9224,8 +9236,11 @@ int VM_UnblockClient(ValkeyModuleBlockedClient *bc, void *privdata) {
     }
     if (bc->blocked_on_keys) {
         /* In theory the user should always pass the timeout handler as an
-         * argument, but better to be safe than sorry. */
-        if (bc->timeout_callback == NULL) {
+         * argument, but better to be safe than sorry.
+         *
+         * Only a client that is still attached needs it to produce a reply;
+         * a detached handle only needs to be queued for cleanup. */
+        if (bc->client && bc->timeout_callback == NULL) {
             errno = ENOTSUP;
             return VALKEYMODULE_ERR;
         }

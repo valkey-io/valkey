@@ -1,6 +1,6 @@
 # Manual takeover test
 
-start_cluster 5 5 {tags {external:skip cluster}} {
+start_cluster 5 5 {tags {external:skip cluster} overrides {cluster-voter yes}} {
 
 test "Cluster is up" {
     wait_for_cluster_state ok
@@ -16,16 +16,6 @@ test "Cluster is writable" {
 set replica_ids { 5 6 7 }
 foreach id $replica_ids {
     R $id config set cluster-replica-no-failover yes
-}
-
-# With all ten nodes voting, the seven survivors can commit the takeovers
-# regardless of which primaries were promoted during cluster setup.
-if {$::cluster_raft} {
-    set node_count [llength $::servers]
-    for {set id 0} {$id < $node_count} {incr id} {
-        R $id CONFIG SET cluster-voter yes
-    }
-    wait_for_raft_cluster_size $node_count
 }
 
 set paused_pid [srv 0 pid]

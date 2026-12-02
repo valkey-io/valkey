@@ -289,10 +289,8 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
     wait_for_cluster_propagation
     wait_for_cluster_state "ok"
 
-    # Some tests pause nodes as soon as setup returns. Wait here so voter
-    # promotion can run during slot and replica allocation.
-    # All nodes start with the same policy. The bootstrap leader keeps its vote
-    # even with cluster-voter no. A singleton has no membership entry to wait for.
+    # Wait for voter promotion. Some tests pause nodes as soon as setup
+    # returns. The leader is always a voter, even with "cluster-voter no".
     if {$node_count > 1 && [lindex [R 0 CONFIG GET cluster-protocol] 1] eq "raft"} {
         switch [lindex [R 0 CONFIG GET cluster-voter] 1] {
             auto {set voters [expr {min($node_count, 5)}]}

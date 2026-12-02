@@ -30,6 +30,7 @@ start_server {overrides {save "" rdbcompression no forkless-infrastructure-enabl
         set saved_size [file size $rdb_path]
         file delete $rdb_path
         file mkdir $rdb_path
+        r set extra-key [string repeat x 4096]
         assert_error {ERR*} {r save}
         assert_equal $saved_size [s rdb_current_size]
         file delete $rdb_path

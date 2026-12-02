@@ -1852,6 +1852,10 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
     return C_OK;
 }
 
+void rdbRemoveSyncFile(void) {
+    if (bg_unlink(server.rdb_filename) == 0 || errno == ENOENT) server.rdb_current_size = 0;
+}
+
 int isForkBgsaveInProgress(void) {
     return server.child_type == CHILD_TYPE_RDB;
 }

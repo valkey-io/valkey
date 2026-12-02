@@ -138,6 +138,38 @@ test "Raft: leader doesn't append after sending TIMEOUT_NOW" {
     }
 }
 
+test "Raft: CLUSTER RESET cancels a leader transfer" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        raft_form_cluster 2 3
+        set leader_id [R 0 CLUSTER MYID]
+        set target_id [R 1 CLUSTER MYID]
+        set loglines [count_log_lines 0]
+
+        # The paused target gets TIMEOUT_NOW but can't start the election yet
+        pause_process [srv -1 pid]
+        set rd [valkey_deferring_client -2]
+        $rd CLUSTER FORGET $leader_id
+        wait_for_log_messages 0 [list "*sent TIMEOUT_NOW to $target_id*"] $loglines 50 100
+
+        # The other old node must not disturb the new cluster either
+        pause_process [srv -2 pid]
+        R 0 CLUSTER RESET HARD
+        R 0 CLUSTER MEET 127.0.0.1 [srv -3 port]
+
+        # The new cluster has a voter. Node 3 may also be promoted.
+        wait_for_condition 50 100 {
+            [CI 0 cluster_size] >= 1 &&
+            [CI 3 cluster_size] >= 1
+        } else {
+            fail "The new cluster has no voter: [CI 0 cluster_size] [CI 3 cluster_size]"
+        }
+
+        $rd close
+        resume_process [srv -1 pid]
+        resume_process [srv -2 pid]
+    }
+}
+
 test "Raft: CLUSTER FORGET rejects leader transfer without another voter" {
     start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         raft_form_cluster 1 2

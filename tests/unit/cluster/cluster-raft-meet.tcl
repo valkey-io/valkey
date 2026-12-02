@@ -84,6 +84,24 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
     }
 }
 
+foreach reset_both {no yes} {
+    start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}} {
+        test "Raft MEET: a node can join a reset node (reset both: $reset_both)" {
+            set r0 [srv 0 client]
+            set r1 [srv -1 client]
+
+            $r0 CLUSTER RESET
+            if {$reset_both} {$r1 CLUSTER RESET}
+            $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
+            wait_for_raft_cluster_size 2
+
+            # The saved term must be valid, so that the node can start again.
+            restart_server 0 true false
+            assert_equal 2 [CI 0 cluster_size]
+        }
+    }
+}
+
 start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}} {
     test "Raft MEET: merging two clusters is rejected" {
         # Form two separate 2-node clusters.

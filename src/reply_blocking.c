@@ -476,6 +476,9 @@ static inline int isCommandReplicatedToMonitors(void) {
 void replyBlockingStampExecutionUnit(void) {
     stampPendingUncommittedData(server.primary_repl_offset);
     replyBlockingStampPlaceholderResponses(server.primary_repl_offset);
+    /* A function write in a nested unit (VM_Call from a module timer or
+     * thread) has no client command to finalize it. */
+    updateFuncStoreBlockingOffsetForWrite(server.primary_repl_offset);
     certifyPendingDeferredTasks();
 }
 

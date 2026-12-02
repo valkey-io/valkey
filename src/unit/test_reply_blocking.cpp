@@ -2193,3 +2193,114 @@ TEST_F(ReplyBlockingEnableFlushTest, EnablingAppendfsyncAlwaysSyncsEverysecData)
     notifyReplyBlockingProgress();
     EXPECT_LE(server.reply_blocking.previous_acked_offset, getAofDurableOffset());
 }
+
+/* ===================== Function store written by a module unit ===================== */
+
+/* A module timer (or keyspace-notification callback, or a thread-safe context
+ * under the GIL) runs VM_Call("FUNCTION", "!...", "LOAD", ...).
+ * moduleCreateContext() / moduleGILAfterLock() entered an execution unit, so
+ * when the inner call() computes the command's offset execution_nesting is 1
+ * and handleUncommittedFunctionStore() only sets the deferred
+ * processed_func_write_in_transaction flag. The unit then ends in
+ * moduleFreeContext() / moduleGILBeforeUnlock() -> postExecutionUnitOperations():
+ * FUNCTION LOAD is propagated (primary_repl_offset grows) and the unit is
+ * stamped, but no client command finalizes, so func_store_blocking_offset is
+ * never set. A FUNCTION LIST (or FCALL) that follows must be held until the
+ * library change is durable. */
+class FuncStoreModuleUnitTest : public FullReplyBlockingTest {};
+
+TEST_F(FuncStoreModuleUnitTest, ModuleFunctionLoadHoldsNextFunctionRead) {
+    client *old_current_client = server.current_client;
+    int old_nesting = server.execution_nesting;
+    list *old_clients = server.clients;
+    pthread_t old_main_thread = server.main_thread_id;
+    server.clients = listCreate();
+    server.main_thread_id = pthread_self();
+    monotonicInit(); /* blockLastResponseIfExist() starts the blocked-reply timer */
+
+    struct serverCommand function_parent = {};
+    function_parent.declared_name = (char *)"function";
+    struct serverCommand load_cmd = {};
+    load_cmd.declared_name = (char *)"load";
+    load_cmd.parent = &function_parent;
+    load_cmd.proc = functionLoadCommand;
+    load_cmd.flags = CMD_WRITE | CMD_NOSCRIPT;
+    struct serverCommand list_cmd = {};
+    list_cmd.declared_name = (char *)"list";
+    list_cmd.parent = &function_parent;
+    list_cmd.proc = functionListCommand;
+    list_cmd.flags = CMD_NOSCRIPT;
+
+    /* Everything up to offset 100 is durable. */
+    server.primary_repl_offset = 100;
+    server.reply_blocking.previous_acked_offset = 100;
+    server.reply_blocking.func_store_blocking_offset = -1;
+    server.reply_blocking.processed_func_write_in_transaction = false;
+    ASSERT_FALSE(isUncommittedFunctionStore());
+
+    /* 1. Module timer callback: moduleCreateContext() -> enterExecutionUnit(). */
+    server.current_client = nullptr;
+    server.execution_nesting = 1;
+
+    /* VM_Call("FUNCTION", "!...", "LOAD", code) on the module's fake client:
+     * call() records the baseline, runs the command (which queues FUNCTION LOAD
+     * in also_propagate), leaves its own unit and computes the offset. */
+    client *mc = (client *)zcalloc(sizeof(client));
+    replyBlockingClientInit(mc);
+    mc->flag.fake = 1;
+    mc->db = server.db[0];
+    mc->cmd = &load_cmd;
+    recordReplOffsetBaseline(mc);
+    server.also_propagate.numops = 1; /* alsoPropagate(FUNCTION LOAD) */
+    computeCommandBlockingOffset(mc);
+    ASSERT_TRUE(server.reply_blocking.processed_func_write_in_transaction);
+
+    /* 2. moduleFreeContext() -> exitExecutionUnit() -> postExecutionUnitOperations():
+     * propagatePendingCommands() feeds FUNCTION LOAD to the AOF/backlog, then
+     * replyBlockingStampExecutionUnit(). No client command finalizes here. */
+    server.execution_nesting = 0;
+    server.also_propagate.numops = 0;
+    server.primary_repl_offset = 200;
+    replyBlockingStampExecutionUnit();
+
+    /* The library change is at offset 200, which is not durable (acked 100). */
+    EXPECT_TRUE(isUncommittedFunctionStore())
+        << "func_store_blocking_offset=" << getFuncStoreBlockingOffset()
+        << " previous_acked_offset=" << server.reply_blocking.previous_acked_offset
+        << " primary_repl_offset=" << server.primary_repl_offset
+        << " processed_func_write_in_transaction=" << server.reply_blocking.processed_func_write_in_transaction;
+
+    /* 3. A client sends FUNCTION LIST: processCommand -> beginCommandReplyBlocking,
+     * call() -> recordReplOffsetBaseline, proc adds the reply,
+     * computeCommandBlockingOffset, then finalizeCommandReplyBlocking. */
+    client *c = (client *)zcalloc(sizeof(client));
+    replyBlockingClientInit(c);
+    c->reply = listCreate();
+    c->db = server.db[0];
+    c->cmd = &list_cmd;
+    server.current_client = c;
+    beginCommandReplyBlocking(c);
+    ASSERT_TRUE(c->reply_blocking_state.offset.recorded);
+    recordReplOffsetBaseline(c);
+    c->bufpos += 16; /* the reply listing the not-yet-durable library */
+    computeCommandBlockingOffset(c);
+    long long computed = c->reply_blocking_state.current_command_repl_offset;
+    finalizeCommandReplyBlocking(c);
+
+    EXPECT_EQ(computed, 200) << "FUNCTION LIST reply offset computed in call()";
+    EXPECT_EQ(listLength(server.reply_blocking.clients_waiting_ack), 1u)
+        << "FUNCTION LIST reply was not held although the library it lists is only at offset 200 (acked 100)";
+    EXPECT_EQ(listLength(c->reply_blocking_state.blocked_responses), 1u);
+    EXPECT_FALSE(server.reply_blocking.processed_func_write_in_transaction);
+
+    server.current_client = old_current_client;
+    server.execution_nesting = old_nesting;
+    replyBlockingClientReset(c);
+    listRelease(c->reply);
+    zfree(c);
+    replyBlockingClientReset(mc);
+    zfree(mc);
+    listRelease(server.clients);
+    server.clients = old_clients;
+    server.main_thread_id = old_main_thread;
+}

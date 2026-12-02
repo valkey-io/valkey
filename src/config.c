@@ -827,6 +827,13 @@ static int performInterfaceSet(standardConfig *config, sds value, const char **e
             argv = NULL;
             argc = 0;
         } else {
+            /* sdssplitargs stops at a raw NUL; reject it so a valid prefix
+             * cannot silently replace the value. Quoted \x00 escapes still
+             * decode inside the setter. */
+            if (memchr(value, '\0', sdslen(value)) != NULL) {
+                *errstr = "Invalid quoted argument(s)";
+                return 0;
+            }
             argv = sdssplitargs(value, &argc);
             if (argv == NULL || argc == 0) {
                 if (argv) sdsfreesplitres(argv, argc);
@@ -1102,7 +1109,7 @@ void configSetCommand(client *c) {
     goto end;
 
 err:
-    pubsubConflatedApplyConfig();
+    pubsubConflatedConfigRollback();
     if (deny_loading_error) {
         /* We give the loading error precedence because it may be handled by clients differently, unlike a plain -ERR. */
         addReplyErrorObject(c, shared.loadingerr);
@@ -1688,7 +1695,7 @@ static void freeConflatedAutoRules(void) {
  * triples in one value; an empty value clears it. */
 static int setConfigConflatedAutoOption(standardConfig *config, sds *argv, int argc, const char **err) {
     UNUSED(config);
-    if (argc == 1 && !strcasecmp(argv[0], "")) argc = 0;
+    if (argc == 1 && sdslen(argv[0]) == 0) argc = 0;
     if (argc % 3 != 0) {
         *err = "Invalid conflated-pubsub-auto rule: expected <user> <pattern> <interval-ms>";
         return 0;

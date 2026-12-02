@@ -3997,6 +3997,7 @@ int pubsubDefragConflatedStep(monotime endtime);
 void pubsubConflatedReschedule(void);
 void pubsubConflatedConfigChanged(void);
 void pubsubConflatedApplyConfig(void);
+void pubsubConflatedConfigRollback(void);
 void initClientPubSubData(client *c);
 void freeClientPubSubData(client *c);
 

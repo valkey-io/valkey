@@ -942,9 +942,9 @@ static void conflatedDeliverSub(client *c, conflatedSub *sub, int parked) {
             c->net_output_bytes_curr_cmd = saved - frame;
         }
     }
-    updateClientMemUsageAndBucket(c);
     decrRefCount(payload);
     conflatedAccountPayload(c, bytes, 0);
+    updateClientMemUsageAndBucket(c);
     server.pubsub_conflated_delivered++;
 }
 
@@ -1012,6 +1012,9 @@ static void conflatedRearmTimer(void) {
     mstime_t next = server.pubsub_conflated_next_due;
     if (next == LLONG_MAX) return;
     mstime_t now = mstime();
+    if (next <= now && server.pubsub_conflated_timer_when != 0 &&
+        server.pubsub_conflated_timer_when <= now)
+        return; /* the timer is already eligible; do not replace it */
     if (next > now && next >= server.pubsub_conflated_timer_when) return;
     long long delay = next > now ? next - now : 1;
     aeDeleteTimeEvent(server.el, server.pubsub_conflated_timer_id);
@@ -1040,6 +1043,12 @@ void pubsubConflatedApplyConfig(void) {
     if (!conflated_reschedule_pending) return;
     conflated_reschedule_pending = 0;
     pubsubConflatedReschedule();
+}
+
+/* A failed CONFIG SET restores the old interval and its already scheduled due
+ * times; applying the deferred change would only push those deadlines out. */
+void pubsubConflatedConfigRollback(void) {
+    conflated_reschedule_pending = 0;
 }
 
 /* Re-schedule all pending values after conflated-pubsub-interval-ms changes.
@@ -1676,6 +1685,7 @@ int pubsubDefragConflatedStep(monotime endtime) {
         if (conflated_defrag.initialized) pubsubDefragConflatedReset();
         return 1;
     }
+    if (getMonotonicUs() >= endtime) return 0;
     if (!conflated_defrag.initialized) conflatedDefragBuildSnapshot();
 
     while (getMonotonicUs() < endtime) {

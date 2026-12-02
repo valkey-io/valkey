@@ -2340,8 +2340,7 @@ static void appendDeferredReplyBlock(client *c, const char *s) {
  * pop. ready_key_offset is the offset at which the write that made the key
  * ready was stamped, or -1 when that write propagated nothing.
  * Returns the client; the caller checks and frees it. */
-static client *runReexecutedPop(struct serverCommand *cmd, robj *key, long long ready_key_offset,
-                                long long pop_offset, bool ksn_block) {
+static client *runReexecutedPop(struct serverCommand *cmd, robj *key, long long ready_key_offset, long long pop_offset, bool ksn_block) {
     client *c = (client *)zcalloc(sizeof(client));
     replyBlockingClientInit(c);
     c->reply = listCreate();
@@ -2570,13 +2569,13 @@ TEST_F(FullReplyBlockingTest, SlotImportKeyNotStampedByInterveningUnit) {
     server.reply_blocking.previous_acked_offset = 100;
     server.current_client = import_client;
     ASSERT_TRUE(replyBlockingIsSlotImportRunning());
-    trackModifiedKey(server.db[0], key_a);          /* signalModifiedKey in call() */
-    postExecutionUnitOperations();                   /* afterCommand: skipped */
+    trackModifiedKey(server.db[0], key_a); /* signalModifiedKey in call() */
+    postExecutionUnitOperations();         /* afterCommand: skipped */
     ASSERT_EQ(getUncommittedKeyOffset((sds)objectGetVal(key_a), server.db[0],
                                       server.reply_blocking.previous_acked_offset),
               LLONG_MAX);
-    server.primary_repl_offset = 150;                /* replicationFeedStreamFromSlotImport */
-    replyBlockingStampSlotImport();                  /* commandProcessed() */
+    server.primary_repl_offset = 150; /* replicationFeedStreamFromSlotImport */
+    replyBlockingStampSlotImport();   /* commandProcessed() */
     ASSERT_EQ(getUncommittedKeyOffset((sds)objectGetVal(key_a), server.db[0],
                                       server.reply_blocking.previous_acked_offset),
               150);

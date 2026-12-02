@@ -228,6 +228,8 @@ void replyBlockingOnPromotion(void);
 void replyBlockingDropHeldClients(void);
 void replyBlockingStampExecutionUnit(void);
 bool replyBlockingIsSlotImportRunning(void);
+void replyBlockingStampOrDeferExecutionUnit(void);
+void replyBlockingStampSlotImport(void);
 bool replyBlockingDeniesStaleReads(void);
 void replyBlockingBeforeModuleCall(struct client *c);
 void replyBlockingAfterModuleCall(struct client *c);

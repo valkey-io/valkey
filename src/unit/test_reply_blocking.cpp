@@ -13,6 +13,7 @@
 
 extern "C" {
 #include "bio.h"
+#include "module.h"
 #include "monotonic.h"
 #include "reply_blocking.h"
 #include "server.h"
@@ -2506,4 +2507,128 @@ TEST_F(CobDeferredReplyBoundaryTest, ControlReexecutedPopWithoutKsnBlockHeldAtPo
 
     freeReexecClient(c);
     decrRefCount(key);
+}
+
+/* ===== Slot import stamped by an intervening unit =====
+ *
+ * A slot import client's write is tracked at the LLONG_MAX placeholder, and
+ * postExecutionUnitOperations() skips the stamp while the import client is
+ * server.current_client (server.c:4176-4179, reply_blocking.c:483-486), so
+ * that commandProcessed() stamps it after the import stream has been fed and
+ * primary_repl_offset covers the write (networking.c:4519-4526).
+ *
+ * Between call() and commandProcessed(), processCommand() runs
+ * handleClientsBlockedOnKeys() (server.c:5139). unblockClientOnKey() and
+ * moduleUnblockClientOnKey() set server.current_client to the unblocked client
+ * and call afterCommand() -> postExecutionUnitOperations() at nesting 0
+ * (blocked.c:771-790, 803-816). The slot-import gate is now false, so the
+ * import client's pending key must not be stamped at the pre-import offset,
+ * which is already acknowledged. The test drives that sequence of engine calls. */
+
+static void ensureModuleSystemForPostExecUnit(void) {
+    /* postExecutionUnitOperations() reads the module post-exec job list,
+     * created by moduleInitModulesSystem(). Release the GIL it takes so a later
+     * suite (test_bgiteration) can initialise the module system again. */
+    static bool initialised = false;
+    if (initialised || server.loadmodule_queue != nullptr) return;
+    moduleInitModulesSystem();
+    moduleReleaseGIL();
+    initialised = true;
+}
+
+/* slotMigrationJob is opaque outside cluster_migrateslots.c and its
+ * constructor is static. isImportSlotMigrationJob() only reads the first field
+ * (slotMigrationJobType type; SLOT_MIGRATION_IMPORT == 1), so a zeroed block
+ * with type = 1 is what a real import job looks like to the code under test. */
+static slotMigrationJob *createFakeImportJob(void) {
+    int *job = (int *)zcalloc(4096);
+    job[0] = 1; /* SLOT_MIGRATION_IMPORT */
+    return (slotMigrationJob *)job;
+}
+
+TEST_F(FullReplyBlockingTest, SlotImportKeyNotStampedByInterveningUnit) {
+    ensureModuleSystemForPostExecUnit();
+    client *old_current_client = server.current_client;
+    int old_nesting = server.execution_nesting;
+    server.execution_nesting = 0;
+    ASSERT_EQ(server.also_propagate.numops, 0);
+
+    slotMigrationJob *job = createFakeImportJob();
+    client *import_client = (client *)zcalloc(sizeof(client));
+    replyBlockingClientInit(import_client);
+    import_client->slot_migration_job = job;
+    client *unblocked_client = (client *)zcalloc(sizeof(client));
+    replyBlockingClientInit(unblocked_client);
+    client *reader = (client *)zcalloc(sizeof(client));
+    replyBlockingClientInit(reader);
+    robj *key_a = createStringObject("imported-a", 10);
+    robj *key_b = createStringObject("imported-b", 10);
+
+    /* Control: without an intervening unit the import write gets the
+     * post-import offset, as designed. */
+    server.primary_repl_offset = 100;
+    server.reply_blocking.previous_acked_offset = 100;
+    server.current_client = import_client;
+    ASSERT_TRUE(replyBlockingIsSlotImportRunning());
+    trackModifiedKey(server.db[0], key_a);          /* signalModifiedKey in call() */
+    postExecutionUnitOperations();                   /* afterCommand: skipped */
+    ASSERT_EQ(getUncommittedKeyOffset((sds)objectGetVal(key_a), server.db[0],
+                                      server.reply_blocking.previous_acked_offset),
+              LLONG_MAX);
+    server.primary_repl_offset = 150;                /* replicationFeedStreamFromSlotImport */
+    replyBlockingStampSlotImport();                  /* commandProcessed() */
+    ASSERT_EQ(getUncommittedKeyOffset((sds)objectGetVal(key_a), server.db[0],
+                                      server.reply_blocking.previous_acked_offset),
+              150);
+
+    /* 1. Everything up to P = 150 is acknowledged (AOF fsynced). */
+    server.reply_blocking.previous_acked_offset = 150;
+
+    /* 2. The import client writes key_b; its afterCommand skips the stamp. */
+    server.current_client = import_client;
+    trackModifiedKey(server.db[0], key_b);
+    postExecutionUnitOperations();
+    ASSERT_EQ(getUncommittedKeyOffset((sds)objectGetVal(key_b), server.db[0],
+                                      server.reply_blocking.previous_acked_offset),
+              LLONG_MAX);
+
+    /* 3. processCommand -> handleClientsBlockedOnKeys -> unblockClientOnKey:
+     * current_client is the unblocked client, its re-executed command
+     * propagates nothing, then afterCommand -> postExecutionUnitOperations. */
+    server.current_client = unblocked_client;
+    ASSERT_FALSE(replyBlockingIsSlotImportRunning());
+    postExecutionUnitOperations();
+    server.current_client = import_client;
+
+    /* 4. commandProcessed: the import stream is fed (P' = 200), stamp. */
+    server.primary_repl_offset = 200;
+    replyBlockingStampSlotImport();
+    server.current_client = old_current_client;
+
+    /* The imported write to key_b is covered only by offset 200, which is not
+     * acknowledged yet, so key_b must still be uncommitted. */
+    long long key_b_offset = getUncommittedKeyOffset((sds)objectGetVal(key_b), server.db[0],
+                                                     server.reply_blocking.previous_acked_offset);
+    EXPECT_EQ(key_b_offset, 200);
+
+    /* 5. A GET key_b must be held until offset 200 is durable. */
+    server.current_client = reader;
+    reader->reply_blocking_state.offset.recorded = true;
+    reader->reply_blocking_state.current_command_repl_offset = -1;
+    replyBlockingTrackKeyRead(server.db[0], key_b);
+    EXPECT_EQ(reader->reply_blocking_state.current_command_repl_offset, 200);
+
+    server.current_client = old_current_client;
+    server.execution_nesting = old_nesting;
+    reader->reply_blocking_state.offset.recorded = false;
+    replyBlockingClientReset(reader);
+    replyBlockingClientReset(unblocked_client);
+    import_client->slot_migration_job = nullptr;
+    replyBlockingClientReset(import_client);
+    zfree(reader);
+    zfree(unblocked_client);
+    zfree(import_client);
+    zfree(job);
+    decrRefCount(key_a);
+    decrRefCount(key_b);
 }

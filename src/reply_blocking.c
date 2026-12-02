@@ -492,6 +492,29 @@ bool replyBlockingIsSlotImportRunning(void) {
     return c != NULL && c->slot_migration_job != NULL && isImportSlotMigrationJob(c->slot_migration_job);
 }
 
+/* Set from the end of a slot import command's unit until commandProcessed()
+ * stamps it. A unit of another client can end in between (a client blocked on
+ * an imported key is served by handleClientsBlockedOnKeys()); stamping then
+ * would give the imported keys the pre-import offset, which may already be
+ * acked. That unit's own keys and tasks wait for the import stamp instead,
+ * whose offset is higher, so they are held at least as long. */
+static bool slot_import_stamp_pending = false;
+
+void replyBlockingStampOrDeferExecutionUnit(void) {
+    if (replyBlockingIsSlotImportRunning()) {
+        slot_import_stamp_pending = true;
+        return;
+    }
+    if (slot_import_stamp_pending) return;
+    replyBlockingStampExecutionUnit();
+}
+
+void replyBlockingStampSlotImport(void) {
+    if (!slot_import_stamp_pending) return;
+    slot_import_stamp_pending = false;
+    replyBlockingStampExecutionUnit();
+}
+
 /* Set the real offset on replies held at the LLONG_MAX placeholder. Called
  * once the execution unit has propagated. Placeholders are always the newest
  * held response of a client, so only the tail of each list is visited. */

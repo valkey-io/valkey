@@ -4175,9 +4175,7 @@ void postExecutionUnitOperations(void) {
          * propagatePendingCommands() so the offset is final.
          * hasPostExecutionUnitPendingWork() accounts for them, so this is never
          * skipped by the gate above. */
-        if (server.bio_aof_offload_enabled && !replyBlockingIsSlotImportRunning()) {
-            replyBlockingStampExecutionUnit();
-        }
+        if (server.bio_aof_offload_enabled) replyBlockingStampOrDeferExecutionUnit();
 
         /* Module subsystem post-execution-unit logic */
         modulePostExecutionUnitOperations();

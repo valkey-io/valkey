@@ -1064,6 +1064,7 @@ typedef struct blockingState {
     union {
         listNode *client_waiting_acks_list_node; /* list node in server.clients_waiting_acks list. */
         listNode *postponed_list_node;           /* list node in server.postponed_clients */
+        listNode *async_unblock_list_node;       /* list node in server.clients_pending_async_unblock */
         listNode *generic_blocked_list_node;     /* generic placeholder for blocked clients utility lists.
                                                     Since a client cannot be blocked multiple times, we can assume
                                                     it will be held in only one extra utility list, so it is ok to maintain

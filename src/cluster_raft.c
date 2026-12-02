@@ -1529,6 +1529,32 @@ static void clusterRaftResolvePendingRead(raftPendingRead *r) {
     }
 }
 
+static int compareU64Desc(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x < y) - (x > y);
+}
+
+/* The quorum-th highest voter round confirms every read up to that round. */
+static uint64_t clusterRaftConfirmedRound(void) {
+    int quorum = clusterRaftQuorum();
+    if (quorum == 1 && nodeIsVoter(myself)) return UINT64_MAX;
+
+    uint64_t *rounds = zmalloc(dictSize(server.cluster->nodes) * sizeof(*rounds));
+    size_t count = 0;
+    dictIterator di;
+    dictInitIterator(&di, server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(&di)) != NULL) {
+        clusterNode *node = dictGetVal(de);
+        if (nodeIsVoter(node)) rounds[count++] = node == myself ? UINT64_MAX : RAFT_NODE(node)->acked_round;
+    }
+    dictResetIterator(&di);
+    qsort(rounds, count, sizeof(*rounds), compareU64Desc);
+    uint64_t confirmed = count >= (size_t)quorum ? rounds[quorum - 1] : 0;
+    zfree(rounds);
+    return confirmed;
+}
+
 /* Resolve the reads that a quorum has confirmed. If we're no longer the
  * leader, drop them: the proposers retry with the new leader. During a
  * leadership transfer, wait, since resolving a read may append. */
@@ -1536,6 +1562,8 @@ static void clusterRaftProcessPendingReads(void) {
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_reads) == 0) return;
     if (clusterRaftTransferSent()) return;
+    bool have_confirmed_round = false;
+    uint64_t confirmed_round = 0;
     listIter li;
     listNode *ln;
     listRewind(rs->pending_reads, &li);
@@ -1545,15 +1573,11 @@ static void clusterRaftProcessPendingReads(void) {
             listDelNode(rs->pending_reads, ln);
             continue;
         }
-        int acked = nodeIsVoter(myself) ? 1 : 0;
-        dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-        dictEntry *de;
-        while ((de = dictNext(di)) != NULL) {
-            clusterNode *node = dictGetVal(de);
-            if (node != myself && nodeIsVoter(node) && RAFT_NODE(node)->acked_round >= r->round) acked++;
+        if (!have_confirmed_round) {
+            confirmed_round = clusterRaftConfirmedRound();
+            have_confirmed_round = true;
         }
-        dictReleaseIterator(di);
-        if (acked < clusterRaftQuorum()) continue;
+        if (r->round > confirmed_round) break;
         listUnlinkNode(rs->pending_reads, ln);
         clusterRaftResolvePendingRead(r);
         raftPendingReadFree(r);
@@ -2548,11 +2572,6 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
     return 1;
 }
 
-static int raftCompareIndexDesc(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x < y) - (x > y);
-}
-
 /* Commit the highest index that a quorum of voters has, if it's from the
  * current term (Raft paper §5.4.2). Terms never decrease along the log, so if
  * it isn't, no lower index is either. */
@@ -2577,7 +2596,7 @@ static void clusterRaftAdvanceCommitIndex(void) {
     dictReleaseIterator(di);
 
     if (count >= quorum) {
-        qsort(match, count, sizeof(uint64_t), raftCompareIndexDesc);
+        qsort(match, count, sizeof(uint64_t), compareU64Desc);
         uint64_t candidate = match[quorum - 1];
         if (candidate > rs->commit_index && raftLogTermAt(candidate) == rs->current_term)
             rs->commit_index = candidate;
@@ -4415,19 +4434,18 @@ static sds clusterRaftAppendLogLines(sds config) {
  * and the caller replaces it with a full rewrite before sending AE_ACK. */
 static int clusterRaftPersistNewLogEntries(uint64_t from) {
     clusterRaftState *rs = RAFT_STATE();
+    if (rs->log_count == 0) return C_OK;
+    uint64_t base = rs->log[0]->index;
+    uint64_t start = from > base ? from - base : 0;
+    if (start >= rs->log_count) return C_OK;
+
     sds buf = sdsempty();
     size_t offset = 0, len;
     int fd;
-    for (uint64_t i = 0; i < rs->log_count; i++) {
-        raftLogEntry *e = rs->log[i];
-        if (e->index < from) continue;
-        buf = raftLogFormatLine(buf, e);
+    for (uint64_t i = start; i < rs->log_count; i++) {
+        buf = raftLogFormatLine(buf, rs->log[i]);
     }
     len = sdslen(buf);
-    if (len == 0) {
-        sdsfree(buf);
-        return C_OK;
-    }
     fd = open(server.cluster_configfile, O_WRONLY | O_APPEND);
     if (fd == -1) {
         serverLog(LL_WARNING, "Could not open cluster config for log append: %s", strerror(errno));

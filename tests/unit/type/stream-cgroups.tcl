@@ -1169,7 +1169,7 @@ start_server {
 
             set names {}
             foreach c [r xinfo consumers mystream mygroup] {
-                lappend names [lindex $c 1]
+                lappend names [dict get $c name]
             }
             assert_equal [lsort $names] {c1 c2 c3 c4 c5}
 
@@ -1177,7 +1177,7 @@ start_server {
 
             set names {}
             foreach c [r xinfo consumers mystream mygroup] {
-                lappend names [lindex $c 1]
+                lappend names [dict get $c name]
             }
             assert_equal [lsort $names] {c1 c2 c3 c4 c5}
         }
@@ -1663,13 +1663,13 @@ start_server {
 
             set names {}
             foreach c [$master xinfo consumers mystream mygroup] {
-                lappend names [lindex $c 1]
+                lappend names [dict get $c name]
             }
             assert_equal [lsort $names] {c1 c2 c3 c4 c5}
 
             set names {}
             foreach c [$replica xinfo consumers mystream mygroup] {
-                lappend names [lindex $c 1]
+                lappend names [dict get $c name]
             }
             assert_equal [lsort $names] {c1 c2 c3 c4 c5}
         }

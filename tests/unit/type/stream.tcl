@@ -1741,6 +1741,22 @@ start_server {
         assert_equal 1 [r XLEN mystream]
     }
 
+    test {XTRIM MINID keeps an entry equal to the last ID in a node} {
+        test_config_set r stream-node-max-entries 2
+        foreach {mode deleted expected} {
+            = 3 {{4-0 {f v}} {5-0 {f v}} {6-0 {f v}}}
+            ~ 2 {{3-0 {f v}} {4-0 {f v}} {5-0 {f v}} {6-0 {f v}}}
+        } {
+            r DEL mystream
+            for {set j 1} {$j <= 6} {incr j} {
+                r XADD mystream $j-0 f v
+            }
+            assert_equal 3 [dict get [r XINFO STREAM mystream] radix-tree-keys]
+            assert_equal $deleted [r XTRIM mystream MINID $mode 4-0]
+            assert_equal $expected [r XRANGE mystream - +]
+        }
+    }
+
     test {XADD with LIMIT consecutive calls} {
         r del mystream
         r config set stream-node-max-entries 10

@@ -7958,8 +7958,10 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     /* We need to handle the invalid operation of calling modules blocking
      * commands from Lua or MULTI. We actually create an already aborted
      * (client set to NULL) blocked client handle, and actually reply with
-     * an error. */
-    bc->client = (islua || ismulti) ? NULL : c;
+     * an error. The same applies to the other error paths below: they must
+     * reset bc->client to NULL, otherwise a later VM_UnblockClient() would
+     * call unblockClient() on a client that was never blocked. */
+    bc->client = c;
     bc->module = ctx->module;
     bc->reply_callback = reply_callback;
     bc->auth_reply_cb = auth_reply_callback;
@@ -7980,6 +7982,7 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     if (timeout_ms) {
         mstime_t now = mstime();
         if (timeout_ms > LLONG_MAX - now) {
+            bc->client = NULL;
             c->bstate->module_blocked_handle = NULL;
             addReplyError(c, "timeout is out of range"); /* 'timeout_ms+now' would overflow */
             return bc;
@@ -7988,17 +7991,33 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     }
 
     if (islua || ismulti) {
+        bc->client = NULL;
         c->bstate->module_blocked_handle = NULL;
         addReplyError(c, islua ? "Blocking module command called from Lua script"
                                : "Blocking module command called from transaction");
     } else if (ctx->flags & VALKEYMODULE_CTX_BLOCKED_REPLY) {
+        bc->client = NULL;
         c->bstate->module_blocked_handle = NULL;
         addReplyError(c, "Blocking module command called from a Reply callback context");
     } else if (!auth_reply_callback && clientHasModuleAuthInProgress(c)) {
+        bc->client = NULL;
         c->bstate->module_blocked_handle = NULL;
         addReplyError(c, "Clients undergoing module based authentication can only be blocked on auth");
     } else {
         if (keys) {
+            /* In cluster mode, reject blocking on keys from different slots. */
+            if (server.cluster_enabled && !(server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION)) {
+                for (int i = 0; i < numkeys; i++) {
+                    sds key = keys[i]->ptr;
+                    int keyslot = keyHashSlot(key, sdslen(key));
+                    if (keyslot != c->slot) {
+                        bc->client = NULL;
+                        c->bstate->module_blocked_handle = NULL;
+                        addReplyError(c, "Blocking on keys outside the command slot is not allowed in cluster mode");
+                        return bc;
+                    }
+                }
+            }
             blockForKeys(c, BLOCKED_MODULE, keys, numkeys, timeout, flags & VALKEYMODULE_BLOCK_UNBLOCK_DELETED);
         } else {
             c->bstate->timeout = timeout;
@@ -8278,6 +8297,10 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
  * 3. If the client is a temporary module client.
  * 4. If the client is already blocked.
  *
+ * ValkeyModule_BlockClientOnKeys() has one additional refusal in cluster mode:
+ * keys must hash to the slot of the command's declared keys unless the module
+ * set VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION.
+ *
  * In cases 1 and 2, a call to ValkeyModule_BlockClient() will **not** block the
  * client, but instead produce a specific error reply. Note that if the
  * BlockClient call originated from within a keyspace notification, no error
@@ -8395,10 +8418,18 @@ void VM_BlockClientSetPrivateData(ValkeyModuleBlockedClient *blocked_client, voi
  * However the reply callback will be able to access the argument vector of
  * the command, so the private data is often not needed.
  *
+ * In cluster mode, all keys passed here must hash to the slot of the keys
+ * declared by the command, unless VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION is
+ * set. Otherwise the client is not blocked, an error reply is generated, and
+ * the returned handle is already aborted. The module must still call
+ * ValkeyModule_UnblockClient() on that handle to release it.
+ *
  * Note: Under normal circumstances ValkeyModule_UnblockClient should not be
  *       called for clients that are blocked on keys (Either the key will
- *       become ready or a timeout will occur). If for some reason you do want
- *       to call ValkeyModule_UnblockClient it is possible: Client will be
+ *       become ready or a timeout will occur). It must be called, however,
+ *       on an already-aborted handle returned when blocking is refused. If
+ *       for some reason you do want to call ValkeyModule_UnblockClient for
+ *       a live client blocked on keys, it is possible: Client will be
  *       handled as if it were timed-out (You must implement the timeout
  *       callback in that case).
  */
@@ -8486,7 +8517,7 @@ int moduleClientIsBlockedOnKeys(client *c) {
  * and `errno` is set as follows:
  *
  * - EINVAL if bc is NULL.
- * - ENOTSUP if bc contains `blocked on keys` but its timeout callback is NULL.
+ * - ENOTSUP if bc is attached to a client, is blocked on keys, and has no timeout callback.
  *
  * Note 1: this function can be called from threads spawned by the module.
  *
@@ -8504,8 +8535,11 @@ int VM_UnblockClient(ValkeyModuleBlockedClient *bc, void *privdata) {
     }
     if (bc->blocked_on_keys) {
         /* In theory the user should always pass the timeout handler as an
-         * argument, but better to be safe than sorry. */
-        if (bc->timeout_callback == NULL) {
+         * argument, but better to be safe than sorry.
+         *
+         * Only a client that is still attached needs it to produce a reply;
+         * a detached handle only needs to be queued for cleanup. */
+        if (bc->client && bc->timeout_callback == NULL) {
             errno = ENOTSUP;
             return VALKEYMODULE_ERR;
         }
@@ -9428,8 +9462,8 @@ int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
  * a different distributed system, but still want to use the Cluster
  * message bus. Flags that can be set:
  *
- * * CLUSTER_MODULE_FLAG_NO_FAILOVER
- * * CLUSTER_MODULE_FLAG_NO_REDIRECTION
+ * * VALKEYMODULE_CLUSTER_FLAG_NO_FAILOVER
+ * * VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION
  *
  * With the following effects:
  *

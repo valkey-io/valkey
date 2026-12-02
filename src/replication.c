@@ -63,6 +63,7 @@ void replicationDiscardCachedPrimary(void);
 void replicationResurrectCachedPrimary(connection *conn);
 void replicationResurrectProvisionalPrimary(void);
 static void setReplicaRdmaPort(client *replica, int port);
+static void updateFailoverTargetPort(client *replica);
 static int replicaPutOnline(client *replica);
 static void replicaStartCommandStream(client *replica);
 int cancelReplicationHandshake(int reconnect);
@@ -1510,6 +1511,9 @@ void syncCommand(client *c) {
 
     /* Don't let replicas sync with us while we're failing over */
     if (server.failover_state != NO_FAILOVER) {
+        /* A reconnecting FORCE target has advertised its endpoint by the time it requests PSYNC. */
+        if (server.force_failover && c->argc == 3 && !strcasecmp(objectGetVal(c->argv[1]), server.replid))
+            updateFailoverTargetPort(c);
         addReplyError(c, "-NOMASTERLINK Can't SYNC while failing over");
         return;
     }
@@ -6253,6 +6257,16 @@ void replicationStartPendingFork(void) {
     }
 }
 
+static bool replicaMatchesAddress(client *replica, const char *host, int port) {
+    if (port != replica->repl_data->replica_listening_port) return false;
+    char ip[NET_IP_STR_LEN], *replicaip = replica->repl_data->replica_addr;
+    if (!replicaip) {
+        if (connAddrPeerName(replica->conn, ip, sizeof(ip), NULL) == -1) return false;
+        replicaip = ip;
+    }
+    return !strcasecmp(host, replicaip);
+}
+
 /* Find replica at IP:PORT from replica list */
 static client *findReplica(char *host, int port) {
     listIter li;
@@ -6262,14 +6276,7 @@ static client *findReplica(char *host, int port) {
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li))) {
         replica = ln->value;
-        char ip[NET_IP_STR_LEN], *replicaip = replica->repl_data->replica_addr;
-
-        if (!replicaip) {
-            if (connAddrPeerName(replica->conn, ip, sizeof(ip), NULL) == -1) continue;
-            replicaip = ip;
-        }
-
-        if (!strcasecmp(host, replicaip) && (port == replica->repl_data->replica_listening_port)) return replica;
+        if (replicaMatchesAddress(replica, host, port)) return replica;
     }
 
     return NULL;
@@ -6281,16 +6288,26 @@ static int getReplicaFailoverPort(const client *replica) {
     return port > 0 && port <= 65535 ? port : 0;
 }
 
+static void updateFailoverTargetPort(client *replica) {
+    if (!server.rdma_replication || server.failover_state != FAILOVER_WAIT_FOR_SYNC || !server.target_replica_host)
+        return;
+    client *target = findReplica(server.target_replica_host, server.target_replica_port);
+    if (replica->flag.replica) {
+        if (target != replica) return;
+    } else if (target || !replicaMatchesAddress(replica, server.target_replica_host, server.target_replica_port)) {
+        return;
+    }
+
+    int port = replica->repl_data->replica_rdma_port;
+    if (port)
+        server.target_replica_sync_port = port;
+    else
+        abortFailover("Target replica withdrew its RDMA port");
+}
+
 static void setReplicaRdmaPort(client *replica, int port) {
     replica->repl_data->replica_rdma_port = port;
-    /* A targeted failover may already have saved the port for FORCE. */
-    if (server.rdma_replication && server.failover_state == FAILOVER_WAIT_FOR_SYNC && server.target_replica_host &&
-        findReplica(server.target_replica_host, server.target_replica_port) == replica) {
-        if (port)
-            server.target_replica_sync_port = port;
-        else
-            abortFailover("Target replica withdrew its RDMA port");
-    }
+    if (replica->flag.replica) updateFailoverTargetPort(replica);
 }
 
 const char *getFailoverStateString(void) {

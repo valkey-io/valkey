@@ -202,9 +202,14 @@ foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
                             $replica debug pause-cron 1
                             $primary set before-force unacknowledged
                             set loglines [count_log_lines -1]
-                            $primary failover to $ip $replica_tcp_port timeout 100 force
-                            wait_for_log_messages -1 {"*time out exceeded, failing over.*"} $loglines 100 50
+                            $primary failover to $ip $replica_tcp_port timeout 4000 force
+                            assert_equal 1 [$primary client kill type replica]
+                            # The replacement connection advertises its new port before PSYNC is rejected.
+                            set replica_rdma_port [find_available_port $::baseport $::portcount]
+                            $replica config set rdma-port $replica_rdma_port
                             $replica debug pause-cron 0
+                            wait_for_log_messages 0 {"*Can't SYNC while failing over*"} 0 100 50
+                            wait_for_log_messages -1 {"*time out exceeded, failing over.*"} $loglines 150 50
                         }
                     }
                     wait_for_condition 100 100 {

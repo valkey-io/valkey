@@ -1596,7 +1596,7 @@ void streamPropagateXCLAIM(client *c, robj *key, streamCG *group, robj *groupnam
     argv[12] = shared.lastid;
     argv[13] = createObjectFromStreamID(&group->last_id);
 
-    alsoPropagate(c->db->id, argv, 14, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    alsoPropagate(c->db->id, argv, 14, server.call_propagate_flags, c->slot);
 
     decrRefCount(argv[3]);
     decrRefCount(argv[7]);
@@ -1620,7 +1620,7 @@ void streamPropagateGroupID(client *c, robj *key, streamCG *group, robj *groupna
     argv[5] = shared.entriesread;
     argv[6] = createStringObjectFromLongLong(group->entries_read);
 
-    alsoPropagate(c->db->id, argv, 7, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    alsoPropagate(c->db->id, argv, 7, server.call_propagate_flags, c->slot);
 
     decrRefCount(argv[4]);
     decrRefCount(argv[6]);
@@ -1640,7 +1640,7 @@ void streamPropagateConsumerCreation(client *c, robj *key, robj *groupname, sds 
     argv[3] = groupname;
     argv[4] = createObject(OBJ_STRING, sdsdup(consumername));
 
-    alsoPropagate(c->db->id, argv, 5, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    alsoPropagate(c->db->id, argv, 5, server.call_propagate_flags, c->slot);
 
     decrRefCount(argv[4]);
 }
@@ -1659,7 +1659,7 @@ static void streamPropagateDelIDs(client *c, robj *key, streamID *ids, int count
     argv[1] = key;
     for (int j = 0; j < count; j++) argv[2 + j] = createObjectFromStreamID(&ids[j]);
 
-    alsoPropagate(c->db->id, argv, 2 + count, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    alsoPropagate(c->db->id, argv, 2 + count, server.call_propagate_flags, c->slot);
 
     for (int j = 0; j < count; j++) decrRefCount(argv[2 + j]);
     zfree(argv);
@@ -1680,7 +1680,7 @@ static void streamPropagateAckIDs(client *c, robj *key, robj *groupname, streamI
     argv[2] = groupname;
     for (int j = 0; j < count; j++) argv[3 + j] = createObjectFromStreamID(&ids[j]);
 
-    alsoPropagate(c->db->id, argv, 3 + count, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    alsoPropagate(c->db->id, argv, 3 + count, server.call_propagate_flags, c->slot);
 
     for (int j = 0; j < count; j++) decrRefCount(argv[3 + j]);
     zfree(argv);

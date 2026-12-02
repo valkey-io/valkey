@@ -1754,6 +1754,79 @@ start_server {tags {"scripting repl external:skip"}} {
             assert {[r mget a b c d] eq {1 {} 3 4}}
         }
 
+        # Commands in the replication stream up to the marker, without SELECT,
+        # MULTI/EXEC and FUNCTION LOAD (sent when the script is a function).
+        proc stream_until_marker {repl} {
+            set cmds {}
+            while 1 {
+                set cmd [read_from_replication_stream $repl]
+                if {$cmd eq ""} {fail "marker not found in the replication stream"}
+                if {$cmd eq {set marker 1}} break
+                if {[lindex $cmd 0] in {select multi exec function}} continue
+                lappend cmds $cmd
+            }
+            return $cmds
+        }
+
+        # Run a script with REPL_AOF: nothing may reach the replication stream,
+        # but the AOF must have the effects.
+        proc test_set_repl_aof {setup script state} {
+            eval $setup
+            set before [eval $state]
+            set repl [attach_to_replication_stream]
+            run_script "redis.set_repl(redis.REPL_AOF); $script" 1 k
+            r set marker 1
+            assert_equal {} [stream_until_marker $repl]
+            close_replication_stream $repl
+            set after [eval $state]
+            assert {$after ne $before}
+            r debug loadaof
+            assert_equal $after [eval $state]
+        }
+
+        proc fill_set {key n} {
+            r del $key
+            set l {}
+            for {set i 0} {$i < $n} {incr i} {lappend l x$i}
+            r sadd $key {*}$l
+        }
+
+        test "server.set_repl() applies to commands that propagate their own effects" {
+            # SPOP is propagated as SREM, in batches of up to 1024 elements.
+            # Cover the small case, and the listpack, hashtable and "pop almost
+            # everything" strategies with more than one batch.
+            set state {lsort [r smembers k]}
+            test_set_repl_aof {r del k; r sadd k a b c d e} {redis.call('spop', KEYS[1], 2)} $state
+            with_config set-max-listpack-entries 5000 {
+                test_set_repl_aof {fill_set k 1500} {redis.call('spop', KEYS[1], 1100)} $state
+            }
+            test_set_repl_aof {fill_set k 1500} {redis.call('spop', KEYS[1], 1100)} $state
+            test_set_repl_aof {fill_set k 1500} {redis.call('spop', KEYS[1], 1400)} $state
+
+            # XREADGROUP is propagated as XCLAIM and XGROUP SETID, and with
+            # NOACK as XGROUP CREATECONSUMER. XACKDEL as XACK and XDEL.
+            set setup {r del k; r xadd k 1-1 f v; r xgroup create k g 0}
+            set state {list [r xpending k g] [llength [r xinfo consumers k g]] \
+                [dict get [lindex [r xinfo groups k] 0] last-delivered-id] [r xlen k]}
+            test_set_repl_aof $setup {redis.call('xreadgroup','group','g','c','streams',KEYS[1],'>')} $state
+            test_set_repl_aof $setup {redis.call('xreadgroup','group','g','c','noack','streams',KEYS[1],'>')} $state
+            test_set_repl_aof "$setup; r xreadgroup group g c streams k >" {redis.call('xackdel',KEYS[1],'g','ACKED','IDS',1,'1-1')} $state
+        } {}
+
+        test "server.set_repl(REPL_NONE) still propagates deletion of expired keys" {
+            r debug set-active-expire 0
+            test_defer {r debug set-active-expire 1}
+            r set k v px 1
+            after 10
+            set repl [attach_to_replication_stream]
+            run_script {redis.set_repl(redis.REPL_NONE); return redis.call('get', KEYS[1])} 1 k
+            r set marker 1
+            # DEL or UNLINK, depending on lazyfree-lazy-expire.
+            set cmds [stream_until_marker $repl]
+            assert {$cmds eq {{del k}} || $cmds eq {{unlink k}}}
+            close_replication_stream $repl
+        } {}
+
         test "PRNG is seeded randomly for command replication" {
             if {$is_eval eq 1 && $script_compatibility_api == "redis"} {
                 # on is_eval Lua we need to call redis.replicate_commands() to get real randomization

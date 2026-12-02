@@ -30,7 +30,6 @@ proc test_cluster_publish {instance instances} {
     for {set j 0} {$j < $instances} {incr j} {
         if {$j != $instance} {
             set sc [valkey_deferring_client -$j]
-            $sc deferred 1
             $sc subscribe testchannel
             $sc read; # Read the subscribe reply
             dict set sub_clients $j $sc
@@ -58,7 +57,6 @@ proc test_cluster_publish {instance instances} {
             assert {$data eq [lindex $msg 2]}
             $sc unsubscribe testchannel
             $sc read; # Read the unsubscribe reply
-            $sc deferred 0
             $sc close
         }
     }

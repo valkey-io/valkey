@@ -3821,12 +3821,16 @@ int modulePopulateClientInfoStructure(void *ci, client *client, int structver) {
     if (client->flag.unix_socket) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_UNIXSOCKET;
     if (client->flag.tracking) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_TRACKING;
     if (client->flag.blocked) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_BLOCKED;
-    if (client->conn->type == connectionTypeTls()) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_SSL;
+    /* Fake clients, such as the one a script or VM_Call runs commands
+     * through, have no connection, so no TLS state, address or port. */
+    if (connIsTLS(client->conn)) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_SSL;
     if (client->flag.readonly) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_READONLY;
 
-    int port;
-    connAddrPeerName(client->conn, ci1->addr, sizeof(ci1->addr), &port);
-    ci1->port = port;
+    if (client->conn) {
+        int port;
+        connAddrPeerName(client->conn, ci1->addr, sizeof(ci1->addr), &port);
+        ci1->port = port;
+    }
     ci1->db = client->db->id;
     ci1->id = client->id;
     return VALKEYMODULE_OK;
@@ -3883,6 +3887,10 @@ int modulePopulateReplicationInfoStructure(void *ri, int structver) {
  *     VALKEYMODULE_CLIENTINFO_FLAG_UNIXSOCKET   Client using unix domain socket.
  *     VALKEYMODULE_CLIENTINFO_FLAG_MULTI        Client in MULTI state.
  *     VALKEYMODULE_CLIENTINFO_FLAG_READONLY     Client in ReadOnly state.
+ *
+ * Note: A client without a connection, such as the fake client a script or
+ *       ValkeyModule_Call() runs a command through, has an empty addr and
+ *       port 0.
  *
  * However passing NULL is a way to just check if the client exists in case
  * we are not interested in any additional information.

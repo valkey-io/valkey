@@ -24,9 +24,13 @@
  * reverse order. To get bytes back, we read the bitmap as 64-bit words with
  * roaring_bitmap_word_range_to_bitset(). */
 
-/* roaring.h comes first: on x86 it includes the intrinsic headers, whose
- * mm_malloc.h calls malloc() and free(), which server.h marks deprecated.
- * The vendored header also does not build cleanly with our warning flags. */
+/* Before any system header, as in server.h. */
+#include "fmacros.h"
+
+/* roaring.h comes before server.h: on x86 it includes the intrinsic headers,
+ * whose mm_malloc.h calls malloc() and free(), which server.h marks
+ * deprecated. The vendored header also does not build cleanly with our
+ * warning flags. */
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wundef"

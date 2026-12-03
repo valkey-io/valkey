@@ -10,6 +10,7 @@
 
 extern "C" {
 #include "listpack.h"
+#include "server.h"
 #include "stream.h"
 }
 
@@ -149,6 +150,22 @@ TEST_F(StreamListpackIntegrityTest, TestTrimPrimaryOnlyNode) {
 }
 
 class StreamIdTest : public ::testing::Test {};
+
+TEST_F(StreamIdTest, TestTrimAllRequiresEveryNodeToEndBeforeCutoff) {
+    stream *s = streamNew();
+    robj *fields[] = {createStringObject("f", 1), createStringObject("v", 1)};
+    streamID first = {5, 0}, last = {5, 1}, added;
+    EXPECT_EQ(streamAppendItem(s, fields, 1, &added, &first, 1), C_OK);
+    EXPECT_EQ(streamAppendItem(s, fields, 1, &added, &last, 1), C_OK);
+    decrRefCount(fields[0]);
+    decrRefCount(fields[1]);
+
+    streamID after = {5, 2};
+    EXPECT_FALSE(streamAllNodesBeforeID(s, &first));
+    EXPECT_FALSE(streamAllNodesBeforeID(s, &last));
+    EXPECT_TRUE(streamAllNodesBeforeID(s, &after));
+    freeStream(s);
+}
 
 TEST_F(StreamIdTest, TestStreamEncodeDecodeRoundtrip) {
     streamID id = {0x0102030405060708ULL, 0x090a0b0c0d0e0f10ULL};

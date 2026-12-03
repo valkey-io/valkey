@@ -446,8 +446,9 @@ start_server {tags {"bitmap"}} {
         bitmap_new k
         # One bit in each of 2000 containers: the container structs and the
         # spare capacity of the arrays are most of the memory, and both used
-        # to be left out.
-        r eval {for i = 0, 1999 do server.call('setbit', KEYS[1], i * 65536 + 7, 1) end} 1 k
+        # to be left out. No Lua here: the Lua heap counts in used_memory, and
+        # a garbage collection between the two readings would skew 'freed'.
+        for {set i 0} {$i < 2000} {incr i} { r setbit k [expr {$i * 65536 + 7}] 1 }
         assert_equal 2000 [r bitcount k]
         set usage [r memory usage k]
         set before [s used_memory]

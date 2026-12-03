@@ -378,6 +378,55 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
+        foreach scenario {"new key MOVE" "recreated key MOVE" "recreated key COPY"} {
+            test "bgsave $bgsave_type snapshot ignores $scenario done during the save" {
+                r flushall
+                r config set rdb-key-save-delay 0
+                r config set forkless-policy $policy
+                populate 2000 "" 16
+                r set k before-save
+                r config set rdb-key-save-delay 1000
+                r bgsave
+                assert_equal [s rdb_bgsave_in_progress] 1
+
+                switch $scenario {
+                    "new key MOVE" {
+                        r set n created-after-bgsave
+                        assert_equal 1 [r move n 1]
+                    }
+                    "recreated key MOVE" {
+                        r del k
+                        r set k recreated
+                        assert_equal 1 [r move k 1]
+                    }
+                    "recreated key COPY" {
+                        r del k
+                        r set k recreated
+                        assert_equal 1 [r copy k k2]
+                    }
+                }
+                assert_equal [s rdb_bgsave_in_progress] 1
+
+                r config set rdb-key-save-delay 0
+                waitForBgsave r
+                assert_equal [s rdb_last_bgsave_status] "ok"
+
+                # The snapshot holds the dataset as of the start of the save.
+                r debug reload nosave
+                assert_equal 2001 [r dbsize]
+                assert_equal 0 [r exists n]
+                assert_equal 0 [r exists k2]
+                assert_equal before-save [r get k]
+                r select 1
+                assert_equal 0 [r dbsize]
+                r select 9
+            } {OK} {needs:debug}
+        }
+    }
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     test "forkless bgsave contains expired keys from when save started" {
         
         # Set two keys that expire together
@@ -487,6 +536,29 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         waitForBgsave r
         assert_equal [r ping] "PONG"
     } {} {needs:debug}
+
+    test "forkless save survives PHGET on a path hash payload that is rehashing" {
+        r flushall
+        r config set forkless-policy prefer-forkless
+        r config set rdb-key-save-delay 0
+        # Just past a growth threshold (buckets * entries per bucket: 7 * 2^15 on 64-bit,
+        # 12 * 2^14 on 32-bit), the payload hashtable is partway through a resize, and
+        # each PHGET on it does an incremental rehash step unless rehashing is paused.
+        # The small path keeps a listpack payload in the same key.
+        set fields [expr {[s arch_bits] == 64 ? 230000 : 200000}]
+        r eval {for i = 1, tonumber(ARGV[1]) do
+            redis.call('phset', KEYS[1], 'p', 'FIELDS', 1, 'f' .. i, 'v')
+        end} 1 ph $fields
+        r phset ph small FIELDS 1 f v
+
+        r bgsave
+        set deadline [expr {[clock seconds] + 120}]
+        while {[s rdb_bgsave_in_progress]} {
+            r phget ph p f1
+            if {[clock seconds] > $deadline} { fail "forkless bgsave did not finish" }
+        }
+        assert_equal [s rdb_last_bgsave_status] ok
+    }
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {

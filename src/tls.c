@@ -586,19 +586,29 @@ static bool loadCaCertDir(SSL_CTX *ctx, const char *ca_cert_dir) {
 static bool areAllCaCertsValid(SSL_CTX *ctx) {
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
     if (!store) return false;
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+    /* X509_STORE_get0_objects() is deprecated in OpenSSL 4.0. */
+    STACK_OF(X509_OBJECT) *objs = X509_STORE_get1_objects(store);
+#else
     STACK_OF(X509_OBJECT) *objs = X509_STORE_get0_objects(store);
+#endif
     if (!objs) return false;
+    bool valid = true;
     for (int i = 0; i < sk_X509_OBJECT_num(objs); i++) {
         X509_OBJECT *obj = sk_X509_OBJECT_value(objs, i);
         int type = X509_OBJECT_get_type(obj);
         if (type == X509_LU_X509) {
             X509 *ca_cert = X509_OBJECT_get0_X509(obj);
             if (ca_cert && !isCertValid(ca_cert)) {
-                return false;
+                valid = false;
+                break;
             }
         }
     }
-    return true;
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+    sk_X509_OBJECT_pop_free(objs, X509_OBJECT_free);
+#endif
+    return valid;
 }
 
 /* Create a *base* SSL_CTX using the SSL configuration provided. The base context
@@ -1433,6 +1443,21 @@ static void updateSSLState(connection *conn_) {
     updatePendingData(conn);
 }
 
+/* Return the length in bytes of the content of s, or 0 if it has none.
+ *
+ * ASN1_STRING_length() is deprecated in OpenSSL 4.1 in favor of
+ * ASN1_STRING_get_length(), which returns a size_t and reports a length
+ * that does not fit (a negative one) as 0. Older versions only have the
+ * int variant, so a negative length is mapped to 0 the same way. */
+static size_t asn1StringLength(const ASN1_STRING *s) {
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    return ASN1_STRING_get_length(s);
+#else
+    int len = ASN1_STRING_length(s);
+    return len > 0 ? (size_t)len : 0;
+#endif
+}
+
 /* Return the named field of cert's subject, or NULL if it is absent or empty.
  * Caller frees.
  *
@@ -1471,8 +1496,8 @@ static sds getCertSubjectFieldByName(X509 *cert, const char *field) {
     if (!data) return NULL;
 
     const unsigned char *str = ASN1_STRING_get0_data(data);
-    int str_len = ASN1_STRING_length(data);
-    if (!str || str_len <= 0) return NULL;
+    size_t str_len = asn1StringLength(data);
+    if (!str || str_len == 0) return NULL;
 
     return sdsnewlen(str, str_len);
 }
@@ -1495,9 +1520,9 @@ static user *getValidUserFromCertSanUri(X509 *cert, sds *cert_username) {
         if (name->type == GEN_URI) {
             ASN1_STRING *uri_asn1 = name->d.uniformResourceIdentifier;
             const unsigned char *uri_data = ASN1_STRING_get0_data(uri_asn1);
-            int uri_len = ASN1_STRING_length(uri_asn1);
+            size_t uri_len = asn1StringLength(uri_asn1);
 
-            if (!uri_data || uri_len <= 0 || memchr(uri_data, '\0', uri_len)) {
+            if (!uri_data || uri_len == 0 || memchr(uri_data, '\0', uri_len)) {
                 serverLog(LL_DEBUG, "TLS: Invalid or malformed SAN URI in certificate");
                 continue;
             }

@@ -275,6 +275,7 @@ foreach type {single multiple single_multiple} {
         # Larger than the sets checked for duplicates with lpFind().
         set rdb_mixed [concat [lrange $rdb_ints 0 9] [lrange $rdb_strings 0 29]]
         r debug set-skip-checksum-validation 1
+        test_defer { r debug set-skip-checksum-validation 0 }
         foreach {rdb_elements rdb_encoding} [list \
             $rdb_mixed listpack \
             {1 2 3} intset \
@@ -284,14 +285,15 @@ foreach type {single multiple single_multiple} {
             [list 1 a $rdb_long b] hashtable \
             $rdb_strings hashtable \
             [concat [lrange $rdb_ints 0 99] [lrange $rdb_strings 0 99]] hashtable \
+            [concat [lrange $rdb_ints 0 0] [lrange $rdb_strings 0 126]] listpack \
+            [concat [lrange $rdb_ints 0 0] [lrange $rdb_strings 0 127]] hashtable \
         ] {
             r del myset
             r restore myset 0 [rdb_set_payload $rdb_elements]
             assert_encoding $rdb_encoding myset
             assert_equal [lsort $rdb_elements] [lsort [r smembers myset]]
         }
-        r debug set-skip-checksum-validation 0
-    } {OK} {needs:debug}
+    } {} {needs:debug}
 
     test "Set with duplicate members in an RDB_TYPE_SET is rejected" {
         set rdb_strings {}
@@ -303,6 +305,7 @@ foreach type {single multiple single_multiple} {
         set rdb_long [string repeat x 40]
         set rdb_mixed [concat [lrange $rdb_ints 0 9] [lrange $rdb_strings 0 29]]
         r debug set-skip-checksum-validation 1
+        test_defer { r debug set-skip-checksum-validation 0 }
         foreach rdb_elements [list \
             [concat $rdb_mixed 5] \
             [concat $rdb_mixed m7] \
@@ -319,8 +322,7 @@ foreach type {single multiple single_multiple} {
             assert_error "*Bad data format*" {r restore myset 0 [rdb_set_payload $rdb_elements]}
             assert_equal 0 [r exists myset]
         }
-        r debug set-skip-checksum-validation 0
-    } {OK} {needs:debug}
+    } {} {needs:debug}
 
     foreach type {listpack hashtable} {
         test {SREM basics - $type} {

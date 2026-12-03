@@ -1446,18 +1446,35 @@ tags {"external:skip"} {
             assert_equal v1 [r get k1]
             assert_equal v2 [r get k2]
 
-            # Re-enabling GC removes the remaining HISTORY files and tolerates
-            # the ones that are already gone.
+            # The next rewrite drops the entry of the deleted file from the
+            # manifest and keeps the rest, so the manifest doesn't grow
+            # with the history the tool already removed.
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_aof_manifest_content $gc_manifest {
+                {file appendonly.aof.3.base.rdb seq 3 type b}
+                {file appendonly.aof.2.incr.aof seq 2 type h}
+                {file appendonly.aof.2.base.rdb seq 2 type h}
+                {file appendonly.aof.1.incr.aof seq 1 type h}
+                {file appendonly.aof.3.incr.aof seq 3 type i}
+            }
+
+            # The tool deletes another file, then GC is re-enabled. The
+            # remaining HISTORY files are removed, and the missing one is only
+            # dropped from the manifest.
+            file delete "$gc_dirpath/${aof_basename}.1${::incr_aof_suffix}${::aof_format_suffix}"
             r config set aof-disable-auto-gc no
             assert_aof_manifest_content $gc_manifest {
-                {file appendonly.aof.2.base.rdb seq 2 type b}
-                {file appendonly.aof.2.incr.aof seq 2 type i}
+                {file appendonly.aof.3.base.rdb seq 3 type b}
+                {file appendonly.aof.3.incr.aof seq 3 type i}
             }
             wait_for_condition 1000 10 {
-                [check_file_exist $gc_dirpath "${aof_basename}.1${::incr_aof_suffix}${::aof_format_suffix}"] == 0
+                [check_file_exist $gc_dirpath "${aof_basename}.2${::base_aof_suffix}${::rdb_format_suffix}"] == 0 &&
+                [check_file_exist $gc_dirpath "${aof_basename}.2${::incr_aof_suffix}${::aof_format_suffix}"] == 0
             } else {
                 fail "Failed to delete history AOF"
             }
+            assert_equal 0 [count_log_message 0 "Removing the history file appendonly.aof.1.incr.aof"]
             assert_equal v2 [r get k2]
         }
 

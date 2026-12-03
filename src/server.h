@@ -1629,32 +1629,9 @@ struct sharedObjectsStruct {
 typedef struct OrderedIndex OrderedIndex;
 
 typedef struct zset {
-    hashtable *ht;
+    hashtable *ht; /* member -> record (the record handle is the entry) */
     OrderedIndex *oi;
 } zset;
-
-/* Lookup-key marking for fbtree hashtable disambiguation.
- * Packed fbtree items ([score][ele]) are stored in the hashtable. When doing
- * a lookup with a plain sds key, we mark it so the hash/compare callbacks
- * can distinguish it from a packed stored item. */
-#define ZSET_LOOKUP_TYPE5_MARKER 6
-static inline void zsetMarkLookupKey(sds s) {
-    if (sdsType(s) == SDS_TYPE_5)
-        s[-1] = (s[-1] & ~SDS_TYPE_MASK) | ZSET_LOOKUP_TYPE5_MARKER;
-    else
-        sdsSetAuxBit(s, 0, 1);
-}
-static inline void zsetUnmarkLookupKey(sds s) {
-    unsigned char type = s[-1] & SDS_TYPE_MASK;
-    if (type == ZSET_LOOKUP_TYPE5_MARKER)
-        s[-1] = (s[-1] & ~SDS_TYPE_MASK) | SDS_TYPE_5;
-    else
-        sdsSetAuxBit(s, 0, 0);
-}
-static inline int zsetIsLookupKey(const_sds s) {
-    unsigned char type = s[-1] & SDS_TYPE_MASK;
-    return type == ZSET_LOOKUP_TYPE5_MARKER || sdsGetAuxBit(s, 0);
-}
 
 typedef struct clientBufferLimitsConfig {
     unsigned long long hard_limit_bytes;
@@ -3717,6 +3694,8 @@ unsigned char *zzlFirstInRange(unsigned char *zl, zrangespec *range);
 unsigned char *zzlLastInRange(unsigned char *zl, zrangespec *range);
 unsigned long zsetLength(const robj *zobj);
 void zsetConvert(robj *zobj, int encoding);
+void zsetAttachIndexHook(zset *zs);
+extern long long zset_index_moves;
 void zsetConvertToListpackIfNeeded(robj *zobj, size_t maxelelen, size_t totelelen);
 int zsetScore(robj *zobj, sds member, double *score);
 int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, double *newscore);

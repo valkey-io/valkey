@@ -2367,15 +2367,20 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             if (sdslen(sdsele) > maxelelen) maxelelen = sdslen(sdsele);
             totelelen += sdslen(sdsele);
 
-            znode = orderedIndexInsert(zs->oi, score, sdsele, sdslen(sdsele));
-            sdsfree(sdsele);
-            if (!hashtableAdd(zs->ht, znode)) {
+            /* The record is embedded by the insert, so check for a duplicate
+             * before it. */
+            if (hashtableFind(zs->ht, sdsele, NULL)) {
                 rdbReportCorruptRDB("Duplicate zset fields detected");
                 decrRefCount(o);
-                /* no need to free 'sdsele', will be released with 'o' */
+                sdsfree(sdsele);
                 return NULL;
             }
+            znode = orderedIndexInsert(zs->oi, score, sdsele, sdslen(sdsele));
+            sdsfree(sdsele);
+            serverAssert(hashtableAdd(zs->ht, znode));
         }
+        /* Descending load order fills prepend leaves of the largest class. */
+        orderedIndexShrinkToFit(zs->oi);
 
         /* Convert *after* loading, since sorted sets are not stored ordered. */
         if (zsetLength(o) <= server.zset_max_listpack_entries && maxelelen <= server.zset_max_listpack_value &&

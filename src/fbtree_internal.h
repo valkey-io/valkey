@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "fbtree.h"
+#include "fbtree_item.h"
 #include "sds.h"
 
 /* Fanout of a full node (leaf capacity and maximum inner fanout). */
@@ -54,6 +55,8 @@ typedef struct {
  * Always use the innerXxx() accessors in fbtree.c, never fixed offsets. */
 typedef struct {
     node header;
+    uint32_t compact_recheck_at; /* skip the exact compaction check while the subtree holds more items
+                                  * than this (0 = check; see maybeCompactLeaves) */
     size_t prefix_len; /* Common prefix length of this node's anchor values (NOT all subtree keys).
                         * Features are the 4 bytes at offset prefix_len in each anchor, so the
                         * prefix skips identical leading bytes to keep features discriminating.
@@ -79,26 +82,74 @@ typedef struct {
 /* Largest inline prefix any class holds (the full-size class). */
 #define EMBED_PREFIX_LEN 240
 
+/* Leaf node: one block sized to a natural allocator size class, at most
+ * LEAF_MAX_BYTES (variable, class-fitted leaves).
+ *   header (LEAF_HDR bytes)
+ *   uint16_t offs[num_items]   offset of each item handle from the leaf start, in key order
+ *   free space
+ *   record heap [top, cap)     records (see fbtree_item.h), any order, may have holes
+ * Holes (freed records below the top) form a list inside the heap: each hole
+ * starts with [2 B size][2 B offset of the next hole], the head is `holes`
+ * (0 = none). An insert takes a hole of the exact size or one at least 4 B
+ * larger (the rest stays a hole) before it compacts the heap, so records
+ * move less. Invariant: live + sum of hole sizes == cap - top (records under
+ * 4 B, possible only for non-zset test keys, are not listed: then <=).
+ * cap = leaf_class_bytes[header.cls]. An item handle is (char *)leaf + offs[i]:
+ * an interior pointer. Blocks have no special alignment, so a handle does not
+ * name its leaf; the tree finds the leaf by key. Records move on heap
+ * compaction, split, leaf rebuild (grow, shrink), leaf compaction and defrag;
+ * every move is reported through the tree's moved hook (fbtreeSetMovedCallback).
+ * A rebuild copies the records into a NEW block and reports all of them before
+ * the old block is freed. */
+#define LEAF_MAX_BYTES 2048
+#define LEAF_HDR 26
+#define LEAF_MAX_ITEMS 128
+#define LEAF_MAX_PAYLOAD (LEAF_MAX_BYTES - LEAF_HDR)
+#define LEAF_NUM_CLASSES 22
+/* Natural jemalloc size classes from 48 B (a header, one slot and the
+ * smallest record) to 2048 B. */
+static const uint16_t leaf_class_bytes[LEAF_NUM_CLASSES] = {48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+                                                            448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048};
+
 typedef struct leafNode {
-    node header;
+    node header; /* header.cls: index into leaf_class_bytes[] */
+    uint8_t pad;
+    uint16_t live; /* bytes of live records in the heap */
+    uint16_t top;  /* lowest heap byte in use; records live in [top, cap) */
     struct leafNode *prev;
     struct leafNode *next;
-    sds values[NODE_SIZE];
+    uint16_t holes; /* offset of the first hole in the heap, 0 = none */
+    uint16_t offs[];
 } leafNode;
+
+typedef void (*fbtreeMovedFn)(const char *old_item, const char *new_item, void *ctx);
 
 struct fbtreeIndex {
     node *root;
-    leafNode *leftmost_leaf;  /* Cache for fast-path prepend */
-    leafNode *rightmost_leaf; /* Cache for fast-path append */
-    size_t num_leaves;        /* Leaf nodes currently allocated, maintained at every leaf birth and death */
+    leafNode *leftmost_leaf;        /* Cache for fast-path prepend */
+    leafNode *rightmost_leaf;       /* Cache for fast-path append */
+    size_t num_leaves;              /* Leaf nodes currently allocated, maintained at every leaf birth and death */
+    size_t leaf_bytes;              /* Sum of the class sizes of all leaves */
+    fbtreeMovedFn moved;            /* Called after a record moved (old handle, new handle); may be NULL */
+    void *moved_ctx;
+    const char *tracked; /* Handle kept current across moves (see fbtreeTrack) */
 };
 
-#if SIZE_MAX == UINT64_MAX /* 64-bit */
-static_assert(sizeof(leafNode) == 512, "64-bit leafNode should fit perfectly in jemalloc size class");
-#elif SIZE_MAX == UINT32_MAX /* 32-bit */
-static_assert(sizeof(leafNode) <= 512, "32-bit leafNode must fit in 512-byte jemalloc size class");
-#endif
+static_assert(offsetof(leafNode, offs) == LEAF_HDR, "leaf header size");
+static_assert(LEAF_HDR + LEAF_MAX_ITEMS * 2 < LEAF_MAX_BYTES, "offset array must fit");
+static_assert(LEAF_MAX_BYTES <= 65535, "offsets are 16 bit");
 static_assert(NODE_SIZE <= FEATURE_ROW_SIZE, "NODE_SIZE must fit in feature row");
+
+static inline const char *leafItemAt(const leafNode *leaf, int i) {
+    return (const char *)leaf + leaf->offs[i];
+}
+static inline size_t leafCap(const leafNode *leaf) {
+    return leaf_class_bytes[leaf->header.cls];
+}
+/* True if the handle points into this leaf's block. */
+static inline bool leafHoldsItem(const leafNode *leaf, const char *item) {
+    return item > (const char *)leaf + LEAF_HDR && item < (const char *)leaf + leafCap(leaf);
+}
 
 /* Long prefix: when prefix_len > the class's embed size, a char* to a heap
  * block is stored at the start of the (8-byte aligned) prefix buffer. */

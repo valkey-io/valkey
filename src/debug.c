@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "fbtree.h"
 #include "ordered_index.h"
 #include "util.h"
 #include "sha1.h" /* SHA1 is used for DEBUG DIGEST */
@@ -216,12 +217,11 @@ void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o)
             }
         } else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
             zset *zs = objectGetVal(o);
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, zs->ht, 0);
+            OrderedIndexIterator iter;
+            orderedIndexInitIterator(&iter, zs->oi);
 
-            void *next;
-            while (hashtableNext(&iter, &next)) {
-                OrderedIndexItem *node = next;
+            OrderedIndexItem *node;
+            while ((node = orderedIndexNext(&iter)) != NULL) {
                 const char *ele;
                 size_t ele_len;
                 orderedIndexItemGetElement(node, &ele, &ele_len);
@@ -232,7 +232,6 @@ void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o)
                 mixDigest(eledigest, buf, strlen(buf));
                 xorDigest(digest, eledigest, 20);
             }
-            hashtableCleanupIterator(&iter);
         } else {
             serverPanic("Unknown sorted set encoding");
         }
@@ -1054,7 +1053,16 @@ void debugCommand(client *c) {
         if (ht != NULL) {
             char buf[4096];
             hashtableGetStats(buf, sizeof(buf), ht, full);
-            addReplyVerbatim(c, buf, strlen(buf), "txt");
+            size_t len = strlen(buf);
+            if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
+                /* Process-wide record move counters by reason (INFO has the total, zset_index_moves). */
+                len += snprintf(buf + len, sizeof(buf) - len,
+                                "record moves: heap %lld, grow %lld, shrink %lld, split %lld, leafcompact %lld, defrag %lld, fit %lld, replace %lld\n",
+                                fbtree_moves[FBTREE_MOVE_HEAP], fbtree_moves[FBTREE_MOVE_GROW], fbtree_moves[FBTREE_MOVE_SHRINK],
+                                fbtree_moves[FBTREE_MOVE_SPLIT], fbtree_moves[FBTREE_MOVE_LEAFCOMPACT], fbtree_moves[FBTREE_MOVE_DEFRAG],
+                                fbtree_moves[FBTREE_MOVE_FIT], fbtree_moves[FBTREE_MOVE_REPLACE]);
+            }
+            addReplyVerbatim(c, buf, len, "txt");
         } else {
             addReplyError(c, "The value stored at the specified key is not "
                              "represented using an hash table");

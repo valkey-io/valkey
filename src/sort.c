@@ -330,7 +330,7 @@ void sortCommandGeneric(client *c, int readonly) {
     switch (sortval->type) {
     case OBJ_LIST: vectorlen = listTypeLength(sortval); break;
     case OBJ_SET: vectorlen = setTypeSize(sortval); break;
-    case OBJ_ZSET: vectorlen = hashtableSize(((zset *)objectGetVal(sortval))->ht); break;
+    case OBJ_ZSET: vectorlen = zsetLength(sortval); break;
     default: vectorlen = 0; serverPanic("Bad SORT type"); /* Avoid GCC warning */
     }
 
@@ -423,7 +423,7 @@ void sortCommandGeneric(client *c, int readonly) {
 
         /* Check if starting point is trivial, before doing log(N) lookup. */
         if (desc) {
-            long zsetlen = hashtableSize(((zset *)objectGetVal(sortval))->ht);
+            long zsetlen = zsetLength(sortval);
             orderedIndexSeekToIndex(&iter, zsetlen - start);
             ln = orderedIndexPrev(&iter);
         } else {
@@ -448,20 +448,18 @@ void sortCommandGeneric(client *c, int readonly) {
         end -= start;
         start = 0;
     } else if (sortval->type == OBJ_ZSET) {
-        hashtable *ht = ((zset *)objectGetVal(sortval))->ht;
-        hashtableIterator iter;
-        hashtableInitIterator(&iter, ht, 0);
-        void *next;
-        while (hashtableNext(&iter, &next)) {
+        OrderedIndexIterator iter;
+        orderedIndexInitIterator(&iter, ((zset *)objectGetVal(sortval))->oi);
+        OrderedIndexItem *next;
+        while ((next = orderedIndexNext(&iter)) != NULL) {
             const char *ele;
             size_t ele_len;
-            orderedIndexItemGetElement((const OrderedIndexItem *)next, &ele, &ele_len);
+            orderedIndexItemGetElement(next, &ele, &ele_len);
             vector[j].obj = createStringObject(ele, ele_len);
             vector[j].u.score = 0;
             vector[j].u.cmpobj = NULL;
             j++;
         }
-        hashtableCleanupIterator(&iter);
     } else {
         serverPanic("Unknown type");
     }

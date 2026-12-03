@@ -14,11 +14,13 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "fbtree.h"
+#include "fbtree_item.h"
 #include "endianconv.h"
 #include <math.h>
 
 static_assert(sizeof(OrderedIndexIterator) >= sizeof(fbtreeIterator),
               "OrderedIndexIterator must be large enough to hold fbtreeIterator");
+static_assert(ORDERED_INDEX_ITEM_BUF_SIZE >= FBTREE_ITEM_BUF_SIZE, "pop buffer size");
 
 #define SCORE_SIZE 8 /* Normalized score prefix size */
 
@@ -49,37 +51,39 @@ static inline uint64_t scoreToSortable(double score) {
     return htonu64(bits);
 }
 
-static inline double sortableToScore(uint64_t be) {
-    uint64_t bits = ntohu64(be);
-    if (bits & (1ULL << 63)) {
-        bits ^= (1ULL << 63);
-    } else {
-        bits = ~bits;
-    }
-    double score;
-    memcpy(&score, &bits, sizeof(score));
-    return score;
+/* Items are fbtree records: key = [8-byte sortable score][element]. An item
+ * handle is an fbtreeItem (see fbtree_item.h for the record layout). */
+#define OI_STACK_KEY 256
+
+/* The 8 big-endian sortable score bytes of an item, as the uint64_t a packed
+ * key starts with (memcpy of this value gives the key's first 8 bytes). */
+static inline uint64_t itemScoreBE(fbtreeItem it) {
+    return __builtin_bswap64(fbtreeItemSortable((const char *)it));
 }
 
-/* Pack score and element into sds: [8-byte sortable score][element] */
-static sds packScoreElement(double score, const char *ele, size_t ele_len) {
+static inline const char *unpackElement(fbtreeItem item, size_t *len) {
+    return fbtreeItemMember((const char *)item, len);
+}
+
+static inline double unpackScore(fbtreeItem item) {
+    return fbtreeItemScore((const char *)item);
+}
+
+/* Build the key [score][ele] in buf when it fits, else in a new sds (*heap). */
+static const char *packKey(double score, const char *ele, size_t ele_len, char *buf, sds *heap, size_t *klen) {
     uint64_t sortable = scoreToSortable(score);
-    size_t total = SCORE_SIZE + ele_len;
-    sds packed = sdsnewlen(NULL, total);
-    memcpy(packed, &sortable, SCORE_SIZE);
-    memcpy(packed + SCORE_SIZE, ele, ele_len);
-    return packed;
-}
-
-static inline const char *unpackElement(const_sds packed, size_t *len) {
-    *len = sdslen(packed) - SCORE_SIZE;
-    return packed + SCORE_SIZE;
-}
-
-static inline double unpackScore(const_sds packed) {
-    uint64_t sortable;
-    memcpy(&sortable, packed, SCORE_SIZE);
-    return sortableToScore(sortable);
+    *klen = SCORE_SIZE + ele_len;
+    char *k;
+    if (*klen <= OI_STACK_KEY) {
+        k = buf;
+        *heap = NULL;
+    } else {
+        *heap = sdsnewlen(NULL, *klen);
+        k = *heap;
+    }
+    memcpy(k, &sortable, SCORE_SIZE);
+    memcpy(k + SCORE_SIZE, ele, ele_len);
+    return k;
 }
 
 /* ==========================================================================
@@ -94,51 +98,88 @@ void orderedIndexFree(OrderedIndex *oi) {
     fbtreeFree((fbtreeIndex *)oi);
 }
 
+void orderedIndexSetMovedCallback(OrderedIndex *oi, OrderedIndexMovedCallback moved, void *privdata) {
+    fbtreeSetMovedCallback((fbtreeIndex *)oi, (void (*)(const char *, const char *, void *))moved, privdata);
+}
+
+void orderedIndexShrinkToFit(OrderedIndex *oi) {
+    fbtreeShrinkToFit((fbtreeIndex *)oi);
+}
+
 /* ==========================================================================
  * Modification
  * ========================================================================== */
 
 OrderedIndexItem *orderedIndexInsert(OrderedIndex *oi, double score, const char *ele, size_t len) {
-    sds packed = packScoreElement(score, ele, len);
-    return (OrderedIndexItem *)fbtreeInsert((fbtreeIndex *)oi, packed);
+    char buf[OI_STACK_KEY];
+    sds heap;
+    size_t klen;
+    const char *k = packKey(score, ele, len, buf, &heap, &klen);
+    if (heap) return (OrderedIndexItem *)fbtreeInsert((fbtreeIndex *)oi, heap); /* the tree keeps or frees it */
+    return (OrderedIndexItem *)fbtreeInsertKey((fbtreeIndex *)oi, k, klen);
 }
 
 void orderedIndexDelete(OrderedIndex *oi, OrderedIndexItem *item) {
-    fbtreeDelete((fbtreeIndex *)oi, (const_sds)item);
+    fbtreeDelete((fbtreeIndex *)oi, (fbtreeItem)item);
 }
 
 OrderedIndexItem *orderedIndexUpdateScore(OrderedIndex *oi, OrderedIndexItem *item, double newscore) {
-    const_sds packed = (const_sds)item;
     size_t ele_len;
-    const char *ele = unpackElement(packed, &ele_len);
-    sds new_packed = packScoreElement(newscore, ele, ele_len);
-    fbtreeDelete((fbtreeIndex *)oi, packed);
-    return (OrderedIndexItem *)fbtreeInsert((fbtreeIndex *)oi, new_packed);
+    const char *ele = unpackElement((fbtreeItem)item, &ele_len);
+    char buf[OI_STACK_KEY];
+    sds heap;
+    size_t klen;
+    /* The new key is built before the tree changes: ele points into the record. */
+    const char *k = packKey(newscore, ele, ele_len, buf, &heap, &klen);
+    fbtreeItem h = fbtreeReplaceKey((fbtreeIndex *)oi, (fbtreeItem)item, k, klen);
+    sdsfree(heap);
+    return (OrderedIndexItem *)h;
 }
 
-OrderedIndexItem *orderedIndexPopFirst(OrderedIndex *oi) {
-    return (OrderedIndexItem *)fbtreePopMin((fbtreeIndex *)oi);
+OrderedIndexItem *orderedIndexPopFirst(OrderedIndex *oi, void *buf) {
+    return (OrderedIndexItem *)fbtreePopMinInto((fbtreeIndex *)oi, buf);
 }
 
-OrderedIndexItem *orderedIndexPopLast(OrderedIndex *oi) {
-    return (OrderedIndexItem *)fbtreePopMax((fbtreeIndex *)oi);
+OrderedIndexItem *orderedIndexPopLast(OrderedIndex *oi, void *buf) {
+    return (OrderedIndexItem *)fbtreePopMaxInto((fbtreeIndex *)oi, buf);
+}
+
+void orderedIndexItemRelease(OrderedIndexItem *item) {
+    fbtreeItemReleaseBuffer((fbtreeItem)item);
 }
 
 void orderedIndexItemFree(OrderedIndexItem *item) {
-    sdsfree((sds)item);
+    fbtreeItemFreeDetached((fbtreeItem)item);
 }
 
 OrderedIndexItem *orderedIndexItemCreate(double score, const char *ele, size_t len) {
-    return (OrderedIndexItem *)packScoreElement(score, ele, len);
+    char buf[OI_STACK_KEY];
+    sds heap;
+    size_t klen;
+    const char *k = packKey(score, ele, len, buf, &heap, &klen);
+    fbtreeItem h = fbtreeItemCreateDetached(k, klen);
+    sdsfree(heap);
+    return (OrderedIndexItem *)h;
 }
 
 void orderedIndexItemSetScore(OrderedIndexItem *item, double score) {
     uint64_t sortable = scoreToSortable(score);
-    memcpy((char *)item, &sortable, SCORE_SIZE);
+    /* Only detached items are rewritten in place. */
+    const char *it = (const char *)item;
+    char *dst = fbtreeItemIsEscape(it) ? fbtreeItemEscapeSds(it) : (char *)it;
+    memcpy(dst, &sortable, SCORE_SIZE);
 }
 
 OrderedIndexItem *orderedIndexInsertItem(OrderedIndex *oi, OrderedIndexItem *item) {
-    return (OrderedIndexItem *)fbtreeInsert((fbtreeIndex *)oi, (sds)item);
+    size_t klen;
+    const char *k = fbtreeItemKey((const char *)item, &klen);
+    fbtreeItem h = fbtreeInsertKey((fbtreeIndex *)oi, k, klen);
+    fbtreeItemFreeDetached((fbtreeItem)item);
+    return (OrderedIndexItem *)h;
+}
+
+size_t orderedIndexItemExtraMemory(const OrderedIndexItem *item) {
+    return fbtreeItemExtraAllocSize((fbtreeItem)item);
 }
 
 /* ==========================================================================
@@ -153,7 +194,7 @@ typedef struct {
     void *user_ctx;
 } rangeDeleteArgs;
 
-static void rangeDeleteCallback(sds item, void *ctx) {
+static void rangeDeleteCallback(fbtreeItem item, void *ctx) {
     rangeDeleteArgs *args = (rangeDeleteArgs *)ctx;
     if (args->on_delete) {
         args->on_delete((OrderedIndexItem *)item, args->user_ctx);
@@ -181,7 +222,7 @@ unsigned long orderedIndexDeleteRangeByIndex(OrderedIndex *oi, unsigned long sta
 
 /* True if the index holds more than one score, so lex matches may not be contiguous. */
 static bool hasMixedScores(fbtreeIndex *fbt) {
-    return memcmp(fbtreePeekMin(fbt), fbtreePeekMax(fbt), SCORE_SIZE) != 0;
+    return itemScoreBE(fbtreePeekMin(fbt)) != itemScoreBE(fbtreePeekMax(fbt));
 }
 
 /* The listpack's early exits (zzlIsInLexRange): false if the range can't match anything. */
@@ -208,7 +249,7 @@ static bool lexRangeLastRankMixedScores(fbtreeIndex *fbt, const_sds min, const_s
     unsigned long rank = fbtreeLength(fbt);
     fbtreeSeekToRank(&iter, rank);
     bool found = false;
-    const_sds item;
+    fbtreeItem item;
     while ((item = fbtreePrev(&iter)) != NULL) {
         rank--;
         const char *ele;
@@ -237,7 +278,7 @@ static bool lexRangeRanksMixedScores(fbtreeIndex *fbt, const_sds min, const_sds 
     fbtreeInitIterator(&iter, fbt);
     bool found = false;
     unsigned long rank = 0;
-    const_sds item;
+    fbtreeItem item;
     while ((item = fbtreeNext(&iter)) != NULL) {
         orderedIndexItemGetElement((const OrderedIndexItem *)item, &ele, &len);
         if (found) {
@@ -267,10 +308,10 @@ unsigned long orderedIndexDeleteRangeByLex(OrderedIndex *oi, const_sds min, cons
         return orderedIndexDeleteRangeByIndex(oi, start, end, on_delete, privdata);
     }
 
-    const_sds first = fbtreePeekMin(fbt);
+    fbtreeItem first = fbtreePeekMin(fbt);
     if (!first) return 0;
     uint64_t score_prefix;
-    memcpy(&score_prefix, first, SCORE_SIZE);
+    score_prefix = itemScoreBE(first);
 
     sds min_packed, max_packed;
 
@@ -336,17 +377,16 @@ OrderedIndexItem *orderedIndexGetLast(const OrderedIndex *oi) {
 }
 
 unsigned long orderedIndexGetIndex(const OrderedIndex *oi, const OrderedIndexItem *item) {
-    long rank = fbtreeGetIndexOfItem((fbtreeIndex *)oi, (const_sds)item);
+    long rank = fbtreeGetIndexOfItem((fbtreeIndex *)oi, (fbtreeItem)item);
     return (unsigned long)rank;
 }
 
 void orderedIndexItemGetElement(const OrderedIndexItem *item, const char **ptr, size_t *len) {
-    *len = sdslen((const_sds)item) - SCORE_SIZE;
-    *ptr = (const char *)item + SCORE_SIZE;
+    *ptr = unpackElement((fbtreeItem)item, len);
 }
 
 double orderedIndexItemGetScore(const OrderedIndexItem *item) {
-    return unpackScore((const_sds)item);
+    return unpackScore((fbtreeItem)item);
 }
 
 unsigned long orderedIndexCountScoreRange(const OrderedIndex *oi, double min, double max, bool min_ex, bool max_ex) {
@@ -375,10 +415,10 @@ unsigned long orderedIndexCountLexRange(const OrderedIndex *oi, const_sds min, c
         return lexRangeRanksMixedScores(fbt, min, max, min_ex, max_ex, &start, &end) ? end - start + 1 : 0;
     }
 
-    const_sds first = fbtreePeekMin(fbt);
+    fbtreeItem first = fbtreePeekMin(fbt);
     if (!first) return 0;
     uint64_t score_prefix;
-    memcpy(&score_prefix, first, SCORE_SIZE);
+    score_prefix = itemScoreBE(first);
 
     /* Pack the bounds into [score][element] keys, then count in one shared
      * descent. The minstring sentinel packs to the bare score prefix, which
@@ -445,8 +485,8 @@ static long seekForBound(fbtreeIterator *fbt_iter, sds packed, int reverse, int 
          * bound, leave it consumed so fbtreeNext() returns the element after it
          * (the bound is excluded). If it is already past the bound, step back so
          * fbtreeNext() returns it. */
-        const_sds pos = fbtreeNext(fbt_iter);
-        if (pos != NULL && sdscmp(pos, packed) != 0) {
+        fbtreeItem pos = fbtreeNext(fbt_iter);
+        if (pos != NULL && fbtreeItemCmpSds(pos, packed) != 0) {
             fbtreePrev(fbt_iter);
         } else if (pos != NULL) {
             rank++;
@@ -456,8 +496,8 @@ static long seekForBound(fbtreeIterator *fbt_iter, sds packed, int reverse, int 
          * bound, leave it consumed so fbtreePrev() returns the bound. If it is
          * past the bound (bound absent), step back so fbtreePrev() returns the
          * last element < bound. */
-        const_sds pos = fbtreeNext(fbt_iter);
-        if (pos != NULL && sdscmp(pos, packed) != 0) {
+        fbtreeItem pos = fbtreeNext(fbt_iter);
+        if (pos != NULL && fbtreeItemCmpSds(pos, packed) != 0) {
             fbtreePrev(fbt_iter);
         } else if (pos != NULL) {
             rank++;
@@ -553,7 +593,7 @@ void orderedIndexSeekToScoreRange(OrderedIndexIterator *iter, double min, double
     }
 
     /* Validate the element at target is within [min, max]. */
-    const_sds item = fbtreeGetAtRank(fbt, (unsigned long)target);
+    fbtreeItem item = fbtreeGetAtRank(fbt, (unsigned long)target);
     if (item) {
         double score = unpackScore(item);
         if (score > max || (max_ex && score == max) ||
@@ -577,9 +617,9 @@ void orderedIndexSeekToLexRange(OrderedIndexIterator *iter, const_sds min, const
     if (!fbt || fbtreeLength(fbt) == 0) return;
 
     /* Get score prefix from first element (all share same score in lex zsets) */
-    const_sds first = fbtreePeekMin(fbt);
+    fbtreeItem first = fbtreePeekMin(fbt);
     uint64_t score_prefix;
-    memcpy(&score_prefix, first, SCORE_SIZE);
+    score_prefix = itemScoreBE(first);
 
     unsigned long len = fbtreeLength(fbt);
     int reverse = (offset < 0);
@@ -653,7 +693,7 @@ void orderedIndexSeekToLexRange(OrderedIndexIterator *iter, const_sds min, const
 
     /* The seek above honoured the near bound only. Like the score seek, detach
      * when the first element the caller would get lies outside the far bound. */
-    const_sds item = reverse ? fbtreePeekPrev(fbt_iter) : fbtreePeekNext(fbt_iter);
+    fbtreeItem item = reverse ? fbtreePeekPrev(fbt_iter) : fbtreePeekNext(fbt_iter);
     bool in_range = false;
     if (item != NULL) {
         size_t ele_len;
@@ -703,12 +743,13 @@ typedef struct {
     void *privdata;
 } defragScanCtx;
 
-static void defragItemCallback(sds old_item, sds new_item, void *ctx_raw) {
+static void defragItemCallback(const char *old_item, const char *new_item, void *ctx_raw) {
     defragScanCtx *ctx = (defragScanCtx *)ctx_raw;
     ctx->callback((OrderedIndexItem *)old_item, (OrderedIndexItem *)new_item, ctx->privdata);
 }
 
 unsigned long orderedIndexScanDefrag(OrderedIndex *oi, unsigned long cursor, OrderedIndexDefragCallback callback, void *privdata, void *(*defragfn)(void *)) {
+    if (callback == NULL) return fbtreeDefragScan((fbtreeIndex *)oi, cursor, NULL, NULL, defragfn);
     defragScanCtx ctx = {callback, privdata};
     return fbtreeDefragScan((fbtreeIndex *)oi, cursor, defragItemCallback, &ctx, defragfn);
 }

@@ -32,8 +32,10 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
+#include "fbtree.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
+#include "fbtree_item.h"
 #include "connection.h"
 #include "monotonic.h"
 #include "cluster.h"
@@ -632,30 +634,17 @@ hashtableType setHashtableType = {
     .keyCompare = dictSdsKeyCompare,
     .entryDestructor = dictSdsDestructor};
 
-/* Zset hashtable callbacks for fbtree backend.
- * Stored entries are packed [8B score][element]. Lookup keys are plain sds
- * marked via zsetMarkLookupKey. The callbacks extract the element portion
- * based on whether the key is marked (plain sds) or unmarked (packed item). */
-
-#define FBTREE_SCORE_SIZE 8
+/* Zset hashtable callbacks (the member table of a btree zset and the temporary
+ * tables of ZUNIONSTORE and ZRANDMEMBER). Stored entries are ordered-index
+ * record handles: the key [8B score][element] is preceded by a header whose
+ * low 3 bits are 5 or 7 (fbtree_item.h). Lookup keys are plain sds (types
+ * 0-4). The type bits of s[-1] tell the two apart. */
 
 static const char *zsetExtractElement(const void *key, size_t *len) {
     const_sds s = (const_sds)key;
-    if (zsetIsLookupKey(s)) {
-        /* Plain sds lookup key — use as-is.
-         * For SDS_TYPE_5 keys that were marked, sdslen is broken (type bits
-         * were overwritten), so read length directly from the flags byte. */
-        unsigned char flags = s[-1];
-        if ((flags & SDS_TYPE_MASK) == ZSET_LOOKUP_TYPE5_MARKER) {
-            *len = flags >> SDS_TYPE_BITS;
-        } else {
-            *len = sdslen(s);
-        }
-        return (const char *)s;
-    }
-    /* Packed fbtree item — skip 8-byte score prefix */
-    *len = sdslen(s) - FBTREE_SCORE_SIZE;
-    return (const char *)s + FBTREE_SCORE_SIZE;
+    if (fbtreeItemIsStored(s)) return fbtreeItemMember(s, len);
+    *len = sdslen(s);
+    return (const char *)s;
 }
 
 static uint64_t zsetHashFunction(const void *key) {
@@ -2956,6 +2945,8 @@ void resetServerStats(void) {
     server.stat_active_defrag_key_hits = 0;
     server.stat_active_defrag_key_misses = 0;
     server.stat_active_defrag_scanned = 0;
+    zset_index_moves = 0;
+    memset(fbtree_moves, 0, sizeof(fbtree_moves));
     server.stat_total_active_defrag_time = 0;
     server.stat_last_active_defrag_time = 0;
     server.stat_fork_time = 0;
@@ -6961,6 +6952,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "active_defrag_misses:%lld\r\n", server.stat_active_defrag_misses,
                 "active_defrag_key_hits:%lld\r\n", server.stat_active_defrag_key_hits,
                 "active_defrag_key_misses:%lld\r\n", server.stat_active_defrag_key_misses,
+                "zset_index_moves:%lld\r\n", zset_index_moves,
                 "total_active_defrag_time:%lld\r\n", (server.stat_total_active_defrag_time + current_active_defrag_time) / 1000,
                 "current_active_defrag_time:%lld\r\n", current_active_defrag_time / 1000,
                 "tracking_total_keys:%lld\r\n", (unsigned long long)trackingGetTotalKeys(),

@@ -671,6 +671,7 @@ robj *createZsetObject(void) {
 
     zs->ht = hashtableCreate(&zsetHashtableType);
     zs->oi = orderedIndexCreate();
+    zsetAttachIndexHook(zs);
     o = createObject(OBJ_ZSET, zs);
     objectSetEncoding(o, OBJ_ENCODING_BTREE);
     return o;
@@ -1385,18 +1386,18 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
             asize += zmalloc_size(objectGetVal(o));
         } else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
             zset *zs = objectGetVal(o);
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, zs->ht, 0);
-            void *next;
+            OrderedIndexIterator iter;
+            orderedIndexInitIterator(&iter, zs->oi);
+            OrderedIndexItem *next;
 
             asize += sizeof(zset) + orderedIndexEstimateStructureMemory(zs->oi) + hashtableMemUsage(zs->ht);
-            /* The hashtable entries are the packed items shared with the
-             * ordered index, so sampling them covers the member payloads. */
-            while (hashtableNext(&iter, &next) && samples < sample_size) {
-                elesize += sdsAllocSize((sds)next);
+            /* Items are embedded in the index leaves, which the structure
+             * estimate already counts. Only long elements kept outside the
+             * leaves add bytes; sample those. */
+            while (samples < sample_size && (next = orderedIndexNext(&iter)) != NULL) {
+                elesize += orderedIndexItemExtraMemory(next);
                 samples++;
             }
-            hashtableCleanupIterator(&iter);
             if (samples) asize += (double)elesize / samples * hashtableSize(zs->ht);
         } else {
             serverPanic("Unknown sorted set encoding");

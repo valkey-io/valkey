@@ -29,8 +29,7 @@ typedef struct KeyPrefetchInfo {
     PrefetchState state; /* Current state of the prefetch operation */
     hashtableIncrementalFindState hashtab_state;
     /* Fields for nested prefetching of inner hashtables (hash/zset) */
-    robj *member;      /* field/member to look up in the inner table, NULL if none */
-    int inner_is_zset; /* inner table is a zset index: lookup keys need marking */
+    robj *member; /* field/member to look up in the inner table, NULL if none */
     NestedPrefetchPhase nested_phase;
     hashtableIncrementalFindState inner_hashtab_state;
 } KeyPrefetchInfo;
@@ -132,7 +131,6 @@ static void initBatchInfo(hashtable **tables) {
         }
         info->state = PREFETCH_ENTRY;
         info->member = batch->key_members[i];
-        info->inner_is_zset = 0;
         info->nested_phase = NESTED_PREFETCH_INIT;
         hashtableIncrementalFindInit(&info->hashtab_state, tables[i], batch->keys[i]);
     }
@@ -194,31 +192,22 @@ static void prefetchValueNested(KeyPrefetchInfo *info) {
         if (val->encoding == OBJ_ENCODING_HASHTABLE) {
             inner_ht = objectGetVal(val);
         } else if (val->type == OBJ_ZSET && val->encoding == OBJ_ENCODING_BTREE) {
-            zset *zs = objectGetVal(val);
-            inner_ht = zs->ht;
-            info->inner_is_zset = 1;
+            /* The stored records carry their own header, so a plain sds member
+             * is a valid lookup key for the zset hashtable callbacks. */
+            inner_ht = ((zset *)objectGetVal(val))->ht;
         }
         if (!inner_ht || hashtableSize(inner_ht) == 0) {
             markKeyAsdone(info);
             return;
         }
-        /* The zset hashtable stores packed [score][element] items, so a plain sds
-         * lookup key must be marked for the callbacks to read it as an element. */
-        sds member = objectGetVal(info->member);
-        if (info->inner_is_zset) zsetMarkLookupKey(member);
-        hashtableIncrementalFindInit(&info->inner_hashtab_state, inner_ht, member);
-        if (info->inner_is_zset) zsetUnmarkLookupKey(member);
+        hashtableIncrementalFindInit(&info->inner_hashtab_state, inner_ht, objectGetVal(info->member));
         info->nested_phase = NESTED_PREFETCH_STEP;
         moveToNextKey();
         return;
     }
 
     case NESTED_PREFETCH_STEP: {
-        /* A step may invoke the compare callback, so mark the lookup key here too. */
-        sds step_member = objectGetVal(info->member);
-        if (info->inner_is_zset) zsetMarkLookupKey(step_member);
         int more = hashtableIncrementalFindStep(&info->inner_hashtab_state);
-        if (info->inner_is_zset) zsetUnmarkLookupKey(step_member);
         if (more) {
             moveToNextKey();
             return;

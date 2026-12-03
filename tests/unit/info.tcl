@@ -573,17 +573,25 @@ start_server {tags {"info" "external:skip"}} {
     test {memory: used_memory_dataset does not underflow when overhead exceeds used_memory} {
         r flushall
 
-        # Multiple clients subscribing to the same large channel share one robj,
-        # while pubsubMemOverhead() attributes the channel size to each client.
-        # Once clientsCron updates stat_clients_type_memory, used_memory_overhead
-        # deterministically exceeds used_memory.
-        set chan [string repeat "c" 262144]
-        for {set i 0} {$i < 12} {incr i} {
-            set rd [valkey_deferring_client]
-            test_defer [list $rd close]
-            $rd subscribe $chan
-            $rd read
+        # Client memory is accounted incrementally by clientsCron, so the
+        # overhead estimate can be stale. Let clientsCron account a transaction
+        # holding ~8mb of queued arguments, then pause the cron and discard the
+        # transaction: the memory is released while stat_clients_type_memory is
+        # not updated, so used_memory_overhead deterministically exceeds
+        # used_memory.
+        set rr [valkey_client]
+        $rr multi
+        set arg [string repeat "x" 16384]
+        for {set i 0} {$i < 512} {incr i} {
+            $rr echo $arg
         }
+        wait_for_condition 50 100 {
+            [s mem_clients_normal] > 4194304
+        } else {
+            fail "queued transaction was not accounted as client memory"
+        }
+        r debug pause-cron 1
+        $rr discard
 
         r set k v
         wait_for_condition 50 100 {
@@ -595,5 +603,8 @@ start_server {tags {"info" "external:skip"}} {
         set mem_stats [r memory stats]
         assert_equal [dict get $mem_stats dataset.bytes] 0
         assert_equal [dict get $mem_stats keys.bytes-per-key] 0
+
+        r debug pause-cron 0
+        $rr close
     }
 }

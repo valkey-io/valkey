@@ -44,13 +44,9 @@ static void setupTwoDbs(void) {
     server.child_info_pipe[1] = -1;
     server.dbnum = 2;
     server.db = (serverDb **)zcalloc(sizeof(serverDb *) * server.dbnum);
-    server.created_db_ids = (int *)zcalloc(sizeof(int) * server.dbnum);
-    server.created_db_count = server.dbnum;
-    server.created_db_capacity = server.dbnum;
     for (int j = 0; j < server.dbnum; j++) {
         server.db[j] = (serverDb *)zcalloc(sizeof(serverDb));
         server.db[j]->id = j;
-        server.created_db_ids[j] = j;
         server.db[j]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
     }
 }

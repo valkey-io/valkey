@@ -19,7 +19,7 @@ start_cluster 3 1 {tags {external:skip cluster} overrides {cluster-ping-interval
     test "A retried election does not override primaries that see the failed primary as up" {
         set CLUSTERMSG_TYPE_FAILOVER_AUTH_REQUEST 5
         set R0_nodeid [R 0 cluster myid]
-        set R1_nodeid [R 1 cluster myid]
+        set R3_nodeid [R 3 cluster myid]
 
         # Write some data to R0 so that R3 has a non-zero offset.
         for {set i 0} {$i < 10} {incr i} {
@@ -31,18 +31,21 @@ start_cluster 3 1 {tags {external:skip cluster} overrides {cluster-ping-interval
         R 0 debug drop-cluster-packet-filter $CLUSTERMSG_TYPE_FAILOVER_AUTH_REQUEST
         R 2 debug drop-cluster-packet-filter $CLUSTERMSG_TYPE_FAILOVER_AUTH_REQUEST
 
+        set loglines1 [count_log_lines -1]
         set loglines2 [count_log_lines -2]
         set loglines3 [count_log_lines -3]
         pause_process [srv 0 pid]
         wait_for_condition 1000 50 {
-            [cluster_all_see_flag {1 2 3} [list $R0_nodeid] fail]
+            [cluster_has_flag [cluster_get_node_by_id 1 $R0_nodeid] fail] &&
+            [cluster_has_flag [cluster_get_node_by_id 2 $R0_nodeid] fail] &&
+            [cluster_has_flag [cluster_get_node_by_id 3 $R0_nodeid] fail]
         } else {
             fail "R1, R2 and R3 did not mark R0 as FAIL"
         }
 
         # R3 starts the election immediately and only R1 votes for it.
         wait_for_log_messages -3 {"*This is the best ranked replica and can initiate the election immediately*"} $loglines3 1000 50
-        wait_for_log_messages -3 [list "*Failover auth ACK from $R1_nodeid * (ACKs 1, quorum 2)*"] $loglines3 1000 50
+        wait_for_log_messages -1 [list "*Failover auth granted to $R3_nodeid*"] $loglines1 1000 50
 
         # R2 has dropped that request, so it can answer the next one.
         wait_for_log_messages -2 {"*Dropping packet of type auth-req*"} $loglines2 1000 50

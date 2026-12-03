@@ -2254,8 +2254,9 @@ start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastruc
     set primary_host [srv 0 host]
     set primary_port [srv 0 port]
 
-    # Plain keys alongside path hash keys, so the transferred RDB mixes types.
-    for {set i 0} {$i < 100} {incr i} { $primary set key:$i val:$i }
+    # Plain keys alongside path hash keys, so the transferred RDB mixes types
+    # and gives the scan a prefix to advance past before mid-scan writes.
+    $primary debug populate 10000
 
     # A few paths per key, including hierarchical prefixes. One path holds
     # 600 fields, past the default hash-max-listpack-entries (512), so its
@@ -2270,25 +2271,30 @@ start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastruc
     set binfield [binary format H* 66ff]
     set binvalue [binary format H* 0076ff]
     $primary phset tree2 [binary format H* 00ff] fields 1 $binfield $binvalue
-    set primary_dbsize [$primary dbsize]
 
     start_server {overrides {save {}}} {
         set replica [srv 0 client]
 
         test "Forkless full sync transfers path hash keys intact" {
             set loglines [count_log_lines -1]
-            # Hold the keyspace scan open so the path hash writes below are
-            # made while the iterator is still scanning and get inlined into
-            # the RDB stream.
-            $primary config set rdb-key-save-delay 50000
+            # Pace the scan so we can wait past a scanned prefix before
+            # mutating tree1 and tree2 mid-scan.
+            $primary config set rdb-key-save-delay 500
             $replica replicaof $primary_host $primary_port
 
             # The forkless socket path (diskless transfer, inlined updates) ran.
             wait_for_log_messages -1 {"*target: replicas sockets*method: forkless*"} $loglines 100 100
 
-            # The writes below happen while the iterator is still scanning.
-            assert_equal 1 [s -1 rdb_bgsave_in_progress]
-            assert_equal 0 [log_file_matches [srv -1 stdout] "*forkless-save: replication done*"]
+            wait_for_condition 300 100 {
+                [s -1 current_save_keys_processed] >= 4000
+            } else {
+                fail "Scan didn't reach 4000 keys"
+            }
+
+            # Hold the rest of the scan open so the path hash writes below
+            # land while the iterator is still scanning and get inlined into
+            # the RDB stream.
+            $primary config set rdb-key-save-delay 20000
 
             # Mutate the path hash keys mid-scan: overwrite and add paths in
             # tree1, delete a path's last field, and overwrite and delete
@@ -2300,11 +2306,15 @@ start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastruc
             $primary phdel tree2 p field:1
             $primary phdel tree2 p field:2
 
+            # The writes above happened while the iterator was still scanning.
+            assert_equal 1 [s -1 rdb_bgsave_in_progress]
+            assert_equal 0 [log_file_matches [srv -1 stdout] "*forkless-save: replication done*"]
+
             $primary config set rdb-key-save-delay 0
-            wait_for_sync $replica
+            wait_for_sync $replica 500 100
             wait_for_ofs_sync $primary $replica
 
-            assert_equal $primary_dbsize [$replica dbsize]
+            assert_equal [$primary dbsize] [$replica dbsize]
             assert_equal [$primary debug digest] [$replica debug digest]
 
             # Path hash structure and values read back identically.

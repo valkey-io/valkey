@@ -864,7 +864,7 @@ start_server {} {
 
         # Set the limit so freeing just the big client's memory suffices; the
         # small clients must not need to be touched.
-        set limit [expr {$control_mem + $small0_mem + $small1_mem + 1024}]
+        set limit [expr {$control_mem + $small0_mem + $small1_mem + $small_size / 2}]
         r config set maxmemory-clients $limit
 
         # The big client should be marked for (async) close: flags contains 'A'.

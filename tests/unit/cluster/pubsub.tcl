@@ -60,32 +60,6 @@ start_cluster 3 0 {tags {external:skip cluster}} {
     }
 }
 
-start_cluster 3 3 {tags {external:skip cluster}} {
-    test "SPUBLISH is only sent to nodes in the same shard" {
-        for {set j 0} {$j < 6} {incr j} {
-            R $j CONFIG RESETSTAT
-        }
-
-        # Slot 866 is served by node 0.
-        R 0 SPUBLISH hello world
-        set sent [CI 0 cluster_stats_pubsub_bytes_sent]
-        assert_morethan $sent 0
-
-        set shard [R 0 CLUSTER MYSHARDID]
-        for {set j 1} {$j < 6} {incr j} {
-            if {[R $j CLUSTER MYSHARDID] eq $shard} {
-                wait_for_condition 50 100 {
-                    [CI $j cluster_stats_pubsub_bytes_received] == $sent
-                } else {
-                    fail "node $j in the same shard didn't receive the SPUBLISH"
-                }
-            } else {
-                assert_equal 0 [CI $j cluster_stats_pubsub_bytes_received]
-            }
-        }
-    }
-}
-
 start_cluster 2 0 {tags {external:skip cluster}} {
     test "PUBLISH larger than the cluster bus packet cap reaches other nodes" {
         set rd [valkey_deferring_client -1]

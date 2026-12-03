@@ -135,4 +135,32 @@ test "PUBSUB channels/shardchannels" {
     assert {[lsearch -exact $channel_list "\{channel.0\}3"] >= 0}
 }
 
+test "SPUBLISH is only sent to nodes in the same shard" {
+    for {set j 0} {$j < 6} {incr j} {
+        R $j CONFIG RESETSTAT
+    }
+
+    # Slot 866 is served by node 0.
+    R 0 SPUBLISH hello world
+    set sent [CI 0 cluster_stats_pubsub_bytes_sent]
+    assert_morethan $sent 0
+
+    set shard [R 0 CLUSTER MYSHARDID]
+    set others {}
+    for {set j 1} {$j < 6} {incr j} {
+        if {[R $j CLUSTER MYSHARDID] ne $shard} {
+            lappend others $j
+            continue
+        }
+        wait_for_condition 50 100 {
+            [CI $j cluster_stats_pubsub_bytes_received] == $sent
+        } else {
+            fail "node $j in the same shard didn't receive the SPUBLISH"
+        }
+    }
+    foreach j $others {
+        assert_equal 0 [CI $j cluster_stats_pubsub_bytes_received]
+    }
+}
+
 } ;# start_cluster

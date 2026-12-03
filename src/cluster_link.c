@@ -503,6 +503,12 @@ void clusterConnectNodes(void) {
             continue;
         }
 
+        /* A node that hasn't joined the cluster yet only gets an outbound
+         * link for a handshake we started. Otherwise it connected to us,
+         * and connecting back could make it learn us in the same way, so
+         * that two such nodes keep each other known and connected. */
+        if ((node->flags & CLUSTER_NODE_JOINING) && !nodeInHandshake(node)) continue;
+
         if (node->link) continue;
 
         /* Throttle reconnection attempts. If an inbound link exists the peer

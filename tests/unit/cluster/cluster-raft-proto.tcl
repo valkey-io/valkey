@@ -167,6 +167,32 @@ test "Raft proto: connect to cluster bus and exchange HELLO" {
     }
 }
 
+test "Raft proto: no outbound link to a node only known from its HELLO" {
+    # A node that's not in the log and that we didn't MEET, e.g. a forgotten
+    # node that reconnects before it resets, is only known from its HELLO. If
+    # we connected back to it, it would learn us from our HELLO in the same
+    # way, and the two would keep each other's leftover nodes alive.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set listen [raft_listen fake_cport]
+        set fake_id [string repeat "a" 40]
+        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+        assert_equal 2 [CI 0 cluster_known_nodes]
+
+        # The node doesn't connect to the fake node.
+        assert_error "*timeout*" {raft_accept $listen 2000}
+
+        # Once the fake node disconnects, it's forgotten.
+        close $fd
+        wait_for_condition 50 100 {
+            [CI 0 cluster_known_nodes] == 1
+        } else {
+            fail "The node didn't drop the fake node"
+        }
+    }
+}
+
 test "Raft proto: singleton steps down on MEET from singleton" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
         set port [srv 0 port]

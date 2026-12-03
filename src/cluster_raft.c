@@ -3580,9 +3580,10 @@ static void clusterRaftAssertLearnerRole(void) {
 }
 
 /* Drop JOINING nodes that never got NODE_JOIN and have no live link.
- * HELLO leftovers also get an outbound from clusterConnectNodes(); drop
- * that once it is old enough for the stub to go idle. A node still waiting
- * on MEET or NODE_JOIN keeps a young link. MEET after HI only has outbound. */
+ * clusterConnectNodes() only connects to them for our MEET. If such a node
+ * also has an inbound link, drop the outbound once it is old enough for the
+ * node to go idle. A node still waiting on MEET or NODE_JOIN keeps a young
+ * link. MEET after HI only has outbound. */
 static void clusterRaftReapJoiningStubs(void) {
     mstime_t now = mstime();
     mstime_t timeout = max(server.cluster_node_timeout, 1000);

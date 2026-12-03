@@ -47,9 +47,10 @@ int ldbIsEnabled(void) {
     return ldb.active && ldb.step;
 }
 
-/* Enable debug mode of Lua scripts for this client. */
+/* Enable debug mode of Lua scripts for this client. Do not set ldb.active
+ * here: ldbStart() sets it when this client's own session starts. Setting it
+ * here makes every other client's script run under the debugger. */
 void ldbEnable(void) {
-    ldb.active = 1;
     ldb.step = 1;
     ldb.bpcount = 0;
     ldb.luabp = 0;
@@ -64,7 +65,7 @@ void ldbDisable(void) {
 }
 
 static char **split_text_by_lines(const char *text, size_t len, int *lines) {
-    ValkeyModule_Assert(text != NULL && len > 0);
+    ValkeyModule_Assert(text != NULL);
 
     int count = 1;
     for (size_t i = 0; i < len; i++) {

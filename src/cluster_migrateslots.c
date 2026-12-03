@@ -9,6 +9,7 @@
 #include "io_threads.h"
 #include "module.h"
 #include "functions.h"
+#include "forkless.h"
 #include "sds.h"
 #include "server.h"
 
@@ -100,7 +101,8 @@ static bool isSlotMigrationJobInProgress(slotMigrationJob *job);
 static slotMigrationJob *createSlotImportJob(client *c,
                                              clusterNode *source_node,
                                              char *name,
-                                             list *slot_ranges);
+                                             list *slot_ranges,
+                                             serverDb **dbarray);
 static int connectSlotExportJob(slotMigrationJob *job);
 static const char *slotMigrationJobStateToString(slotMigrationJobState state);
 static void updateSlotMigrationJobState(slotMigrationJob *job,
@@ -252,8 +254,8 @@ void setSlotImportingStateInDb(serverDb *db,
 }
 
 void setSlotImportingStateInAllDbs(list *slot_ranges, int is_importing) {
-    for (int i = 0; i < server.dbnum; i++) {
-        serverDb *db = server.db[i];
+    serverDb *db;
+    forEachCreatedDb(db) {
         setSlotImportingStateInDb(db, slot_ranges, is_importing);
     }
 }
@@ -396,8 +398,8 @@ int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
     return C_OK;
 }
 
-/* Load a single slot import from the RDB. */
-int clusterRDBLoadSlotImport(rio *rdb) {
+/* Load a single slot import from the RDB into dbarray. */
+int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
     robj *job_name = NULL;
     list *slot_ranges = createSlotRangeList();
     uint64_t num_slot_ranges;
@@ -423,7 +425,7 @@ int clusterRDBLoadSlotImport(rio *rdb) {
         slot_range->end_slot = end_slot;
         listAddNodeTail(slot_ranges, slot_range);
     }
-    slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges);
+    slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, dbarray);
     listAddNodeTail(server.cluster->slot_migration_jobs, new_import);
     decrRefCount(job_name);
     return C_OK;
@@ -650,9 +652,12 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         goto cleanup;
     }
 
-    slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges);
+    slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
     listAddNodeHead(server.cluster->slot_migration_jobs, job);
+    /* A forkless sync that is still scanning would drop the migration's
+     * SYNCSLOTS commands, so stop it. The replicas retry with a fork. */
+    if (forklessIteratorOwnsIncomingReplication()) forklessSaveCancel();
 
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
     forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
@@ -814,13 +819,18 @@ void clusterCommandSyncSlotsFinish(client *c) {
 
     addReply(c, shared.ok);
     forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
+    /* Avoid duplicate events when a replicated FLUSHALL has already failed the
+     * job. Otherwise follow the primary's outcome, which is authoritative for
+     * the replica's tracking job. */
+    if (job->state == target_state) return;
     finishSlotMigrationJob(job, target_state, message);
 }
 
 slotMigrationJob *createSlotImportJob(client *c,
                                       clusterNode *source_node,
                                       char *name,
-                                      list *slot_ranges) {
+                                      list *slot_ranges,
+                                      serverDb **dbarray) {
     slotMigrationJob *job = zcalloc(sizeof(slotMigrationJob));
     memcpy(job->name, name, CLUSTER_NAMELEN);
     job->ctime = server.unixtime;
@@ -831,8 +841,10 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->slot_ranges_str = representSlotRangeList(slot_ranges);
     job->description = generateSlotMigrationJobDescription(job, source_node);
 
-    /* Mark all the slots as importing in the kvstore */
-    setSlotImportingStateInAllDbs(slot_ranges, 1);
+    /* Mark all the slots as importing in the kvstore. During a swapdb load,
+     * dbarray is the temporary db, not server.db, which still holds the old
+     * dataset. */
+    for (int i = 0; i < server.dbnum; i++) setSlotImportingStateInDb(dbarray[i], slot_ranges, 1);
 
     serverLog(LL_NOTICE, "New slot import job created: %s.", job->description);
 
@@ -1033,11 +1045,18 @@ void propagateSyncSlotsFinish(slotMigrationJob *job) {
     }
 
     /* Perform the propagation. Notably, we may not already be in an execution
-     * unit (cron, beforeSleep). */
+     * unit (cron, beforeSleep).
+     *
+     * The import can finish from cron or beforeSleep while writes are paused,
+     * e.g. a failed import right after delKeysInSlot() propagated its DELs.
+     * The FINISH only settles slot ownership for replicas, like those DELs, so
+     * it gets the same exemption in propagateNow(). */
+    server.server_del_keys_in_slot = 1;
     enterExecutionUnit(1, 0);
     alsoPropagate(-1, argv, argc, PROPAGATE_REPL | PROPAGATE_AOF, -1);
     exitExecutionUnit();
     postExecutionUnitOperations();
+    server.server_del_keys_in_slot = 0;
 
     if (name_obj) decrRefCount(name_obj);
     if (message_obj) decrRefCount(message_obj);
@@ -1061,11 +1080,6 @@ void cleanupSlotImportsWithReason(char *reason) {
  * afterwards will it send a FINISH notification to its replicas. */
 void clusterCleanSlotImportsOnPromotion(void) {
     cleanupSlotImportsWithReason("A failover occurred during slot import");
-}
-
-/* Cleanup all active imports on resyncing with a primary. */
-void clusterCleanSlotImportsOnFullSync(void) {
-    cleanupSlotImportsWithReason("Full resynchronization occurred");
 }
 
 /* Remove all slot migrations in anticipation for a load. */
@@ -1170,9 +1184,9 @@ bool clusterIsSlotExporting(int slot) {
     return false;
 }
 
-/* Returns the name of the slot export target for the given slot, or NULL if the
- * slot is not being exported. */
-bool clusterSlotFailoverGranted(int slot) {
+/* Returns true if the given slot is being exported to the given node, and we
+ * already granted the failover to it. */
+bool clusterSlotFailoverGranted(int slot, clusterNode *sender) {
     listNode *ln;
     listIter li;
     listRewind(server.cluster->slot_migration_jobs, &li);
@@ -1181,7 +1195,8 @@ bool clusterSlotFailoverGranted(int slot) {
         if (job->type != SLOT_MIGRATION_EXPORT) continue;
         if (!isSlotMigrationJobInProgress(job)) continue;
         if (!isSlotInSlotRanges(slot, job->slot_ranges)) continue;
-        return job->state == SLOT_EXPORT_FAILOVER_GRANTED;
+        return job->state == SLOT_EXPORT_FAILOVER_GRANTED &&
+               !memcmp(sender->name, job->target_node_name, CLUSTER_NAMELEN);
     }
     return false;
 }
@@ -1649,7 +1664,9 @@ bool shouldRewriteHashtableIndex(int didx, hashtable *ht, void *privdata) {
 int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
     list *slot_ranges = job->slot_ranges;
     size_t key_count = 0;
-    for (int db_num = 0; db_num < server.dbnum; db_num++) {
+    serverDb *db;
+    forEachCreatedDb(db) {
+        int db_num = db->id;
         listIter li;
         listNode *ln;
         listRewind(slot_ranges, &li);
@@ -1752,6 +1769,9 @@ int slotExportJobBeginSnapshotToTargetSocket(slotMigrationJob *job) {
             close(slot_migration_pipe_write);
             close(server.slot_migration_pipe_read);
             close(server.slot_migration_child_exit_pipe);
+            close(safe_to_exit_pipe);
+            server.slot_migration_pipe_read = -1;
+            server.slot_migration_child_exit_pipe = -1;
             server.slot_migration_pipe_conn = NULL;
             return C_ERR;
         }

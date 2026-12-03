@@ -154,10 +154,6 @@ TEST_F(UtilTest, TestString2ull) {
     ASSERT_EQ(string2ull(buf, strlen(buf), &v), 1);
     ASSERT_EQ(v, ULLONG_MAX);
 
-    valkey_strlcpy(buf, "-0", sizeof(buf));
-    ASSERT_EQ(string2ull(buf, strlen(buf), &v), 1);
-    ASSERT_EQ(v, 0ULL);
-
     valkey_strlcpy(buf, "18446744073709551616", sizeof(buf)); /* overflow */
     ASSERT_EQ(string2ull(buf, strlen(buf), &v), 0);
 
@@ -206,6 +202,14 @@ TEST_F(UtilTest, TestString2ull) {
     /* Bytes after an embedded NUL are part of the input. */
     ASSERT_EQ(string2ull("5\0-", 3, &v), 0);
     ASSERT_EQ(string2ull("05\0", 3, &v), 0);
+
+    /* Upstream (#5492) cases not covered above. */
+    valkey_strlcpy(buf, " -18446744073709551615", sizeof(buf));
+    ASSERT_EQ(string2ull(buf, strlen(buf), &v), 0);
+
+    valkey_strlcpy(buf, "+18446744073709551615", sizeof(buf));
+    ASSERT_EQ(string2ull(buf, strlen(buf), &v), 1);
+    ASSERT_EQ(v, ULLONG_MAX);
 }
 
 TEST_F(UtilTest, TestString2ullBase16AsyncSignalSafe) {

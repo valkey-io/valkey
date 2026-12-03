@@ -1685,7 +1685,10 @@ start_server {tags {"hashexpire"}} {
         r copy myhash{t} nwhash{t}
 
         # Verify initial TTL state
-        assert_equal [r MEMORY USAGE myhash{t}] [r MEMORY USAGE nwhash{t}]
+        # With libc malloc, MEMORY USAGE of the copy can differ by an allocator chunk.
+        assert_equal [r OBJECT ENCODING myhash{t}] [r OBJECT ENCODING nwhash{t}]
+        set mem_src [r MEMORY USAGE myhash{t}]
+        assert_range [r MEMORY USAGE nwhash{t}] [expr {$mem_src - 16}] [expr {$mem_src + 16}]
         assert_equal "v1 v3 v4" [r HMGET myhash{t} f1 f3 f4]
         assert_equal "v1 v3 v4" [r HMGET nwhash{t} f1 f3 f4]
         assert_equal [r HEXPIRETIME myhash{t} FIELDS 1 f1] [r HEXPIRETIME nwhash{t} FIELDS 1 f1] 
@@ -1767,6 +1770,35 @@ start_server {tags {"hashexpire"}} {
 
         assert_equal {value {} {}} [r hmget hmgetbatchhfetest alive expired missing]
         assert_equal {} [r hget hmgetbatchhfetest expired]
+
+        r DEBUG SET-ACTIVE-EXPIRE 1
+    } {OK} {needs:debug}
+
+    test {MEMORY USAGE counts expired but unreaped hash fields} {
+        r DEBUG SET-ACTIVE-EXPIRE 0
+
+        # One small live field and 99 large fields that expire right away.
+        # With active expiry off nothing is reclaimed, so the large fields
+        # still occupy memory. If the size estimate sampled only live fields
+        # it would extrapolate the small one across the whole table and
+        # report a few hundred bytes for a ~100KB hash.
+        r del memusagehfe
+        r hset memusagehfe live v
+        set value [string repeat x 1000]
+        for {set i 1} {$i <= 99} {incr i} {
+            r hset memusagehfe f$i $value
+        }
+        assert_encoding hashtable memusagehfe
+        set fields {}
+        for {set i 1} {$i <= 99} {incr i} {
+            lappend fields f$i
+        }
+        assert_equal 99 [llength [r hpexpire memusagehfe 1 fields 99 {*}$fields]]
+        after 5
+        assert_equal 100 [r hlen memusagehfe]
+        assert_equal {} [r hget memusagehfe f1]
+
+        assert_morethan [r memory usage memusagehfe samples 0] 99000
 
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
@@ -4465,8 +4497,9 @@ start_server {tags {"hashexpire external:skip"}} {
             while {$i < $read_amount} {
                 set curr_read [$rd_replica read]
                 
-                # Skip lines with INFO commands
-                if {[regexp {\"info\"} $curr_read] || [regexp {\"SELECT\"} $curr_read]} {
+                # Skip lines with INFO and SELECT commands, and the pings the
+                # primary sends at regular intervals in the replication stream.
+                if {[regexp {\"info\"} $curr_read] || [regexp {\"SELECT\"} $curr_read] || [regexp {\"ping\"} $curr_read]} {
                     continue
                 }
                 lappend res $curr_read
@@ -5665,5 +5698,22 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
             assert_equal 0 [r hexists myhash live]
             assert_equal 1 [r exists myhash]
         }
+    }
+}
+
+start_server {tags {hashexpire aof external:skip} overrides {appendonly yes appendfsync always auto-aof-rewrite-percentage 0}} {
+    test {HINCRBY preserves large integers after AOF restart} {
+        set expiry [expr {[clock milliseconds] + 600000}]
+        r hset myhash expiring 9007199254740992 persistent 9007199254740992
+        r hpexpireat myhash $expiry FIELDS 1 expiring
+
+        # Exercise both the HSETEX and HSET propagation paths.
+        assert_equal 9007199254740993 [r hincrby myhash expiring 1]
+        assert_equal 9007199254740993 [r hincrby myhash persistent 1]
+
+        restart_server 0 true false
+
+        assert_equal {9007199254740993 9007199254740993} [r hmget myhash expiring persistent]
+        assert_equal [list $expiry -1] [r hpexpiretime myhash FIELDS 2 expiring persistent]
     }
 }

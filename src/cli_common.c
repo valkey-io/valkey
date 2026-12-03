@@ -64,20 +64,19 @@ char *serverGitDirty(void);
  *
  * A certificate stores an iPAddress SAN as raw bytes, which
  * X509_VERIFY_PARAM_set1_host() does not consult, so IP literals have to be
- * bound through X509_VERIFY_PARAM_set1_ip_asc() instead. Two forms need
- * normalizing first: the legacy compact IPv4 forms such as 127.1 or a bare
- * integer, which inet_pton rejects but inet_aton and getaddrinfo accept; and
- * an IPv4-mapped IPv6 address such as ::ffff:127.0.0.1, which must be reduced
- * to its 4-byte IPv4 form to match an IPv4 SAN. */
+ * bound through X509_VERIFY_PARAM_set1_ip_asc() instead. The legacy compact
+ * IPv4 forms such as 127.1 or a bare integer, which inet_pton rejects but
+ * inet_aton and getaddrinfo accept, are normalized to canonical dotted-quad so
+ * they match an IPv4 SAN. An IPv4-mapped IPv6 address such as ::ffff:127.0.0.1
+ * is deliberately left in its 16-byte IPv6 form: it is a distinct textual
+ * identity, and OpenSSL's own matching treats it as not equal to a 4-byte IPv4
+ * SAN, so a certificate issued for 127.0.0.1 does not satisfy a connection made
+ * to ::ffff:127.0.0.1. */
 static int cliCanonicalIP(const char *host, char *out, size_t outlen) {
     struct in_addr in4;
     struct in6_addr in6;
 
     if (inet_pton(AF_INET6, host, &in6) == 1) {
-        if (IN6_IS_ADDR_V4MAPPED(&in6)) {
-            memcpy(&in4, &in6.s6_addr[12], sizeof(in4));
-            return inet_ntop(AF_INET, &in4, out, outlen) != NULL;
-        }
         return inet_ntop(AF_INET6, &in6, out, outlen) != NULL;
     }
     if (inet_aton(host, &in4) != 0) {

@@ -74,11 +74,14 @@ start_server {tags {"tls"}} {
             set out
         } {PONG}
 
-        test {TLS: --verify-hostname accepts an IPv4-mapped IPv6 address} {
+        test {TLS: --verify-hostname without --sni rejects a mismatched address} {
+            # With no --sni the identity is the host dialed. The IPv4-mapped IPv6
+            # form reaches the IPv4 listener, but it is a 16-byte address that
+            # the certificate's 4-byte IP:127.0.0.1 does not match.
             lassign [cli_tls --verify-hostname -h ::ffff:127.0.0.1 PING] rc out
-            assert_equal 0 $rc
-            set out
-        } {PONG}
+            assert_equal 1 $rc
+            assert_match {*does not match the expected host*} $out
+        }
 
         test {TLS: --verify-hostname rejects a certificate asserting another name} {
             lassign [cli_tls --verify-hostname --sni wrong.example.invalid PING] rc out

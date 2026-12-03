@@ -1074,11 +1074,11 @@ start_server {tags {"scripting"}} {
 
     test {FUNCTION - sanitize function list errors} {
         set rd [valkey_client]
-        test_defer {$rd close}
         assert_error {*Unknown argument bad  +FAKE*} {
             $rd function list "bad\r\n+FAKE"
         }
         assert_equal PONG [$rd ping]
+        $rd close
     }
 
     test {FUNCTION - test function list with bad argument to library name} {

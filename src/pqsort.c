@@ -46,6 +46,7 @@ static inline char	*med3 (char *, char *, char *,
     int (*)(const void *, const void *));
 static inline void	 swapfunc (char *, char *, size_t, int);
 
+#undef min /* QNX's <stdlib.h> defines one */
 #define min(a, b)	(a) < (b) ? a : b
 
 /*

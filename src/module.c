@@ -9634,6 +9634,15 @@ void VM_ThreadSafeContextUnlock(ValkeyModuleCtx *ctx) {
     moduleReleaseGIL();
 }
 
+/* A QNX mutex stays owned by the thread that locked it: after fork() the
+ * child can neither unlock nor lock it (unlock fails with EPERM). The GIL is
+ * locked from startup, before daemonize() forks, so the daemon starts it
+ * over with a new lock held by its own main thread. */
+void moduleReinitGILAfterFork(void) {
+    pthread_mutex_init(&moduleGIL, NULL);
+    pthread_mutex_lock(&moduleGIL);
+}
+
 void moduleAcquireGIL(void) {
     pthread_mutex_lock(&moduleGIL);
 }

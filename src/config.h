@@ -100,6 +100,21 @@
 #endif
 #endif
 
+#ifdef __QNX__
+/* QNX defines no IOV_MAX; writev() takes up to UIO_MAXIOV entries. Its
+ * <sys/param.h> has no MIN() and MAX(). */
+#include <sys/uio.h>
+#ifndef IOV_MAX
+#define IOV_MAX UIO_MAXIOV
+#endif
+#ifndef MIN
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) (((a) > (b)) ? (a) : (b))
+#endif
+#endif
+
 /* Test for polling API */
 #ifdef __linux__
 #define HAVE_EPOLL 1
@@ -113,8 +128,8 @@
 #endif
 
 /* Detect for pipe2() */
-#if defined(__linux__) || defined(__FreeBSD__) || defined(OpenBSD5_7) || \
-    (defined(__DragonFly__) && __DragonFly_version >= 400106) ||         \
+#if defined(__linux__) || defined(__FreeBSD__) || defined(OpenBSD5_7) || defined(__QNX__) || \
+    (defined(__DragonFly__) && __DragonFly_version >= 400106) ||                             \
     (defined(__NetBSD__) && (defined(NetBSD6_0) || __NetBSD_Version__ >= 600000000))
 #define HAVE_PIPE2 1
 #endif
@@ -344,6 +359,9 @@ void setproctitle(const char *fmt, ...);
 #elif defined __HAIKU__
 #include <kernel/OS.h>
 #define valkey_set_thread_title(name) rename_thread(find_thread(0), name)
+#elif defined __QNX__
+#include <pthread.h>
+#define valkey_set_thread_title(name) pthread_setname_np(pthread_self(), name)
 #else
 #if (defined __APPLE__ && defined(MAC_OS_X_VERSION_MAX_ALLOWED) && MAC_OS_X_VERSION_MAX_ALLOWED >= 1070)
 int pthread_setname_np(const char *name);

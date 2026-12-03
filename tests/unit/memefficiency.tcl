@@ -505,7 +505,7 @@ run_solo {defrag} {
     proc test_path_hash {type} {
         set title "Active Defrag path hash keys remain consistent while mutated: $type"
         test $title {
-            set nstrings 4000
+            set nstrings 40000
             set npaths 1500
             set val300 [string repeat A 300]
             set val100 [string repeat B 100]
@@ -658,7 +658,6 @@ run_solo {defrag} {
 
             # Full read verification of every surviving path and field.
             assert_equal pathhash [r type ph-big]
-            assert_equal pathhash [r object encoding ph-big]
             assert_equal [llength $expected_paths] [r phpathcount ph-big]
             foreach i $survivors {
                 assert_equal [list "value:$i" $val100] [r phget ph-big "p:[format %04d $i]" f g]

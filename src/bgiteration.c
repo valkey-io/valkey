@@ -2435,7 +2435,6 @@ bool bgIteration_blockClientIfRequired(client *c) {
     bool mustBlock = false;
     hashtable *waitOnKeys = hashtableCreate(&tempKeysetHashtableType); // set of robj(sds)
     listEmpty(curCmdMissingKeys);
-    listEmpty(curCmdPatternKeys);
 
     if (c->cmd->proc == execCommand) {
         mustBlock = expediteKeysForMultiExec(c, waitOnKeys);
@@ -2476,6 +2475,7 @@ bool bgIteration_blockClientIfRequired(client *c) {
                 while (mustBlock) {
                     receiveItemsBackFromIterators(true); // Blocking
                     hashtableEmpty(waitOnKeys, NULL);
+                    listEmpty(curCmdPatternKeys);
                     mustBlock = expediteKeysForWriteOnAllIterators(
                         c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
                 }
@@ -2513,6 +2513,8 @@ bool bgIteration_blockClientIfRequired(client *c) {
     }
 
     hashtableRelease(waitOnKeys);
+    /* The SORT pattern key names only had to stay alive while waitOnKeys pointed at them. */
+    listEmpty(curCmdPatternKeys);
 
     if (BGITERATION_DEBUG) {
         if (mustBlock) debugBuffer = sdscat(debugBuffer, " (blocked)\n");

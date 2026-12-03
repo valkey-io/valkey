@@ -6980,40 +6980,6 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         }
     }
 
-    /* If this is a Cluster node, we need to make sure the module is not
-     * trying to access non-local keys, with the exception of commands
-     * received from our primary. */
-    if (server.cluster_enabled && !mustObeyClient(ctx->client)) {
-        int error_code;
-        /* Duplicate relevant flags in the module client. */
-        c->flag.readonly = ctx->client->flag.readonly;
-        c->flag.asking = ctx->client->flag.asking;
-        c->slot = clusterSlotByCommand(c->cmd, c->argv, c->argc, &c->read_flags);
-        if (getNodeByQuery(c, &error_code) != getMyClusterNode()) {
-            serverAssert(reply_error_msg == NULL);
-            if (error_code == CLUSTER_REDIR_DOWN_RO_STATE) {
-                if (error_as_call_replies) {
-                    reply_error_msg = sdscatfmt(sdsempty(),
-                                                "Can not execute a write command '%S' while the cluster is down and readonly",
-                                                c->cmd->fullname);
-                }
-                errno = EROFS;
-            } else if (error_code == CLUSTER_REDIR_DOWN_STATE) {
-                if (error_as_call_replies) {
-                    reply_error_msg = sdscatfmt(sdsempty(), "Can not execute a command '%S' while the cluster is down",
-                                                c->cmd->fullname);
-                }
-                errno = ENETDOWN;
-            } else {
-                if (error_as_call_replies) {
-                    reply_error_msg = sdsnew("Attempted to access a non local key in a cluster node");
-                }
-                errno = EPERM;
-            }
-            goto cleanup;
-        }
-    }
-
     /* Script mode tests */
     if (flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) {
         /* A write command, on an RO command or an RO script is rejected ASAP.
@@ -7078,8 +7044,43 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             }
             goto cleanup;
         }
+    }
 
-        if (is_running_script && server.cluster_enabled && !mustObeyClient(ctx->client)) {
+    /* If this is a Cluster node, we need to make sure the module is not
+     * trying to access non-local keys, with the exception of commands
+     * received from our primary. */
+    if (server.cluster_enabled && !mustObeyClient(ctx->client)) {
+        int error_code;
+        /* Duplicate relevant flags in the module client. */
+        c->flag.readonly = ctx->client->flag.readonly;
+        c->flag.asking = ctx->client->flag.asking;
+        c->slot = clusterSlotByCommand(c->cmd, c->argv, c->argc, &c->read_flags);
+        if (getNodeByQuery(c, &error_code) != getMyClusterNode()) {
+            serverAssert(reply_error_msg == NULL);
+            if (error_code == CLUSTER_REDIR_DOWN_RO_STATE) {
+                if (error_as_call_replies) {
+                    reply_error_msg = sdscatfmt(sdsempty(),
+                                                "Can not execute a write command '%S' while the cluster is down and readonly",
+                                                c->cmd->fullname);
+                }
+                errno = EROFS;
+            } else if (error_code == CLUSTER_REDIR_DOWN_STATE) {
+                if (error_as_call_replies) {
+                    reply_error_msg = sdscatfmt(sdsempty(), "Can not execute a command '%S' while the cluster is down",
+                                                c->cmd->fullname);
+                }
+                errno = ENETDOWN;
+            } else {
+                if (error_as_call_replies) {
+                    reply_error_msg = sdsnew("Attempted to access a non local key in a cluster node");
+                }
+                errno = EPERM;
+            }
+            goto cleanup;
+        }
+
+        /* Script mode cluster slot checks. */
+        if ((flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) && is_running_script) {
             if (c->slot != -1 && !scriptAllowsCrossSlot()) {
                 if (scriptGetSlot() == -1) {
                     scriptSetSlot(c->slot);

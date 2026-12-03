@@ -1873,10 +1873,10 @@ int clientHasPendingReplies(client *c) {
          * private output buffer. */
         serverAssert(c->bufpos == 0 && listLength(c->reply) == 0);
 
-        /* Unsent compressed data counts as pending. Skip while CLIENT_PENDING_IO:
-         * the IO thread owns the compression state; postWriteToReplica re-checks
-         * when the job completes. */
-        if (c->repl_data->repl_compression && c->io_write_state != CLIENT_PENDING_IO &&
+        /* Unsent compressed data counts as pending. Read it only when CLIENT_IDLE:
+         * the IO thread's writes are visible once the completion is dequeued,
+         * and processClientIOWriteDone re-checks then. */
+        if (c->repl_data->repl_compression && c->io_write_state == CLIENT_IDLE &&
             c->repl_data->repl_compression->out_buf_pos < sdslen(c->repl_data->repl_compression->out_buf)) {
             return 1;
         }
@@ -6733,8 +6733,10 @@ size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage) {
     mem += zmalloc_size(c);
     mem += c->buf_usable_size;
     /* Compression staging capacity is retained for reuse, so account it as
-     * client memory rather than pending output. Skip while an IO thread may
-     * reallocate the buffer. */
+     * client memory rather than pending output. Skip while CLIENT_PENDING_IO:
+     * the IO thread may reallocate the buffer. Callers that see
+     * CLIENT_COMPLETED_IO come through waitForClientIO(), whose acquire fence
+     * pairs with the release before that store. */
     if (getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_compression &&
         c->io_write_state != CLIENT_PENDING_IO) {
         replicaCompressionState *compression = c->repl_data->repl_compression;

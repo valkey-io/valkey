@@ -249,12 +249,14 @@ int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err)
     /* An identity mismatch and an untrusted chain are both reported by the
      * library as "certificate verify failed", but the remedy differs, so name
      * the mismatch specifically. ssl is still valid here: on failure
-     * valkeyTLSConnect frees only its own wrapper, not the SSL object. */
+     * valkeyTLSConnect frees only its own wrapper, not the SSL object, so this
+     * function still owns ssl and must free it. */
     long verify = SSL_get_verify_result(ssl);
     if (verify == X509_V_ERR_HOSTNAME_MISMATCH || verify == X509_V_ERR_IP_ADDRESS_MISMATCH) {
         *err = "Server certificate does not match the expected host; use --sni to name the "
                "host it was issued for, or drop --verify-hostname to check only the chain";
     }
+    SSL_free(ssl);
     return VALKEY_ERR;
 
 error:

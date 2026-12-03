@@ -47,6 +47,7 @@ set ::all_tests {
     integration/replication-3
     integration/replication-4
     integration/replication-psync
+    integration/replication-busy-psync
     integration/replication-buffer
     integration/shutdown
     integration/aof
@@ -803,6 +804,10 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         incr j
     } elseif {$opt eq {--valgrind}} {
         set ::valgrind 1
+        # The crash report's fast memory test scribbles over every anonymous
+        # mapping, including Valgrind's own, which buries a real crash under
+        # bogus memcheck errors and can abort Valgrind itself.
+        lappend ::global_overrides crash-memcheck-enabled no
     } elseif {$opt eq {--stack-logging}} {
         if {[string match {*Darwin*} [exec uname -a]]} {
             set ::stack_logging 1

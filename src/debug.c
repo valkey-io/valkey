@@ -501,6 +501,8 @@ void debugCommand(client *c) {
 "    In case RESET is provided the peak reset time will be restored to the default value",
 "REPLYBUFFER RESIZING <0|1>",
 "    Enable or disable the reply buffer resize cron job",
+"PAUSE-BEFORE-PSYNC <0|1>",
+"    Stop the server's main process before sending PSYNC.",
 "CLUSTERLINK KILL <to|from|all> <node-id>",
 "    Kills the link based on the direction to/from (both) with the provided node." ,
 "CLIENT-ENFORCE-REPLY-LIST <0|1>",
@@ -546,6 +548,11 @@ NULL
         sdsdup(c->argv[2]->ptr);
         addReply(c,shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr,"reload")) {
+        if (server.loading || server.async_loading) {
+            addReplyErrorObject(c, shared.loadingerr);
+            return;
+        }
+
         int flush = 1, save = 1;
         int flags = RDBFLAGS_NONE;
 
@@ -592,6 +599,11 @@ NULL
         serverLog(LL_NOTICE,"DB reloaded by DEBUG RELOAD");
         addReply(c,shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr,"loadaof")) {
+        if (server.loading || server.async_loading) {
+            addReplyErrorObject(c, shared.loadingerr);
+            return;
+        }
+
         if (server.aof_state != AOF_OFF) flushAppendOnlyFile(1);
         emptyData(-1,EMPTYDB_NO_FLAGS,NULL);
         protectClient(c);
@@ -1046,6 +1058,9 @@ NULL
             addReplySubcommandSyntaxError(c);
             return;
         }
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(c->argv[1]->ptr, "pause-before-psync") && c->argc == 3) {
+        server.debug_pause_before_psync = atoi(c->argv[2]->ptr);
         addReply(c, shared.ok);
     } else if(!strcasecmp(c->argv[1]->ptr,"CLUSTERLINK") &&
         !strcasecmp(c->argv[2]->ptr,"KILL") &&
@@ -2044,7 +2059,7 @@ int memtest_test_linux_anonymous_maps(void) {
                 (unsigned long) start_vect[regions],
                 (unsigned long) size_vect[regions]);
         if (write(fd,logbuf,strlen(logbuf)) == -1) { /* Nothing to do. */ }
-        regions++;
+        if (++regions == MEMTEST_MAX_REGIONS) break;
     }
 
     int errors = 0;

@@ -413,6 +413,30 @@ start_server {tags {"tracking network logreqres:skip"}} {
         $r CLIENT TRACKING OFF
     }
 
+    test {BCAST self-collision at later index is rejected} {
+        set r [redis_client]
+        catch {$r CLIENT TRACKING ON BCAST PREFIX aaa PREFIX bbb PREFIX bbbc} output
+        assert_match {ERR*Prefix*overlaps*} $output
+        assert_match {*off*} [$r CLIENT TRACKINGINFO]
+        $r close
+    }
+
+    test {BCAST identical prefix at later index is rejected} {
+        set r [redis_client]
+        catch {$r CLIENT TRACKING ON BCAST PREFIX xxx PREFIX yyy PREFIX yyy} output
+        assert_match {ERR*Prefix*overlaps*} $output
+        assert_match {*off*} [$r CLIENT TRACKINGINFO]
+        $r close
+    }
+
+    test {BCAST empty prefix collides with any prefix} {
+        set r [redis_client]
+        catch {$r CLIENT TRACKING ON BCAST PREFIX {} PREFIX foo} output
+        assert_match {ERR*Prefix*overlaps*} $output
+        assert_match {*off*} [$r CLIENT TRACKINGINFO]
+        $r close
+    }
+
     test {hdel deliver invalidate message after response in the same connection} {
         r CLIENT TRACKING off
         r HELLO 3
@@ -553,6 +577,26 @@ start_server {tags {"tracking network logreqres:skip"}} {
         set msg [$rd_redirection read]
         assert {[lindex msg 2] eq {} }
     }
+
+    test {Invalidation message received for swapdb} {
+        clean_all
+        r HELLO 3
+        r CLIENT TRACKING on
+        $rd_sg SELECT 9
+        $rd_sg SET key1 old
+        $rd_sg SELECT 10
+        $rd_sg SET key1 new
+        $rd_sg SELECT 9
+        assert_equal [r GET key1] old
+        $rd_sg SWAPDB 9 10
+        # A null invalidation means that all the cached keys are invalid.
+        assert_equal [r read] {invalidate {}}
+        assert_equal [r GET key1] new
+        r CLIENT TRACKING off
+        $rd_sg SELECT 10
+        $rd_sg FLUSHDB
+        $rd_sg SELECT 9
+    } {OK} {singledb:skip cluster:skip}
 
     test {Test ASYNC flushall} {
         clean_all

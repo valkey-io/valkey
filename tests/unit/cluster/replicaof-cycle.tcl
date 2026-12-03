@@ -179,8 +179,9 @@ start_cluster 2 6 {tags {external:skip cluster tls:skip}} {
 
         # Copy the observer's nodes.conf with A -> B and B -> A written in,
         # and start a separate server on the copy.
+        set nodes_conf [file join [lindex [R $obs config get dir] 1] [lindex [R $obs config get cluster-config-file] 1]]
         set new_lines {}
-        foreach line [split [read_file [cluster_nodes_conf_path $obs]] "\n"] {
+        foreach line [split [exec cat $nodes_conf] "\n"] {
             set fields [split $line " "]
             if {[lindex $fields 0] eq $::cid($a)} {
                 set line [join [lreplace $fields 3 3 $::cid($b)] " "]
@@ -190,7 +191,9 @@ start_cluster 2 6 {tags {external:skip cluster tls:skip}} {
             lappend new_lines $line
         }
         set dir [file normalize [tmpdir replicaof-cycle]]
-        write_file [file join $dir nodes-cycle.conf] [join $new_lines "\n"]
+        set fd [open [file join $dir nodes-cycle.conf] w]
+        puts $fd [join $new_lines "\n"]
+        close $fd
 
         set logfile [file join $dir cycle-node.log]
         set pid [exec $::VALKEY_SERVER_BIN --port 0 \
@@ -203,13 +206,13 @@ start_cluster 2 6 {tags {external:skip cluster tls:skip}} {
         # enabled, the exit after a panic can take a long time.
         wait_for_condition 100 100 {
             [file exists $logfile] &&
-            [string match "*corrupted cluster config file*" [read_file $logfile]]
+            [string match "*corrupted cluster config file*" [exec cat $logfile]]
         } else {
             catch {exec kill -9 $pid}
             fail "server started with a replicaof cycle in nodes.conf"
         }
         catch {exec kill -9 $pid}
-        set log [read_file $logfile]
+        set log [exec cat $logfile]
         assert_no_match "*Ready to accept connections*" $log
         assert_match "*Replicaof cycle detected*" $log
     }

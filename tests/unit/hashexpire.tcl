@@ -1685,7 +1685,10 @@ start_server {tags {"hashexpire"}} {
         r copy myhash{t} nwhash{t}
 
         # Verify initial TTL state
-        assert_equal [r MEMORY USAGE myhash{t}] [r MEMORY USAGE nwhash{t}]
+        # With libc malloc, MEMORY USAGE of the copy can differ by an allocator chunk.
+        assert_equal [r OBJECT ENCODING myhash{t}] [r OBJECT ENCODING nwhash{t}]
+        set mem_src [r MEMORY USAGE myhash{t}]
+        assert_range [r MEMORY USAGE nwhash{t}] [expr {$mem_src - 16}] [expr {$mem_src + 16}]
         assert_equal "v1 v3 v4" [r HMGET myhash{t} f1 f3 f4]
         assert_equal "v1 v3 v4" [r HMGET nwhash{t} f1 f3 f4]
         assert_equal [r HEXPIRETIME myhash{t} FIELDS 1 f1] [r HEXPIRETIME nwhash{t} FIELDS 1 f1] 
@@ -4494,8 +4497,9 @@ start_server {tags {"hashexpire external:skip"}} {
             while {$i < $read_amount} {
                 set curr_read [$rd_replica read]
                 
-                # Skip lines with INFO commands
-                if {[regexp {\"info\"} $curr_read] || [regexp {\"SELECT\"} $curr_read]} {
+                # Skip lines with INFO and SELECT commands, and the pings the
+                # primary sends at regular intervals in the replication stream.
+                if {[regexp {\"info\"} $curr_read] || [regexp {\"SELECT\"} $curr_read] || [regexp {\"ping\"} $curr_read]} {
                     continue
                 }
                 lappend res $curr_read
@@ -5694,5 +5698,22 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
             assert_equal 0 [r hexists myhash live]
             assert_equal 1 [r exists myhash]
         }
+    }
+}
+
+start_server {tags {hashexpire aof external:skip} overrides {appendonly yes appendfsync always auto-aof-rewrite-percentage 0}} {
+    test {HINCRBY preserves large integers after AOF restart} {
+        set expiry [expr {[clock milliseconds] + 600000}]
+        r hset myhash expiring 9007199254740992 persistent 9007199254740992
+        r hpexpireat myhash $expiry FIELDS 1 expiring
+
+        # Exercise both the HSETEX and HSET propagation paths.
+        assert_equal 9007199254740993 [r hincrby myhash expiring 1]
+        assert_equal 9007199254740993 [r hincrby myhash persistent 1]
+
+        restart_server 0 true false
+
+        assert_equal {9007199254740993 9007199254740993} [r hmget myhash expiring persistent]
+        assert_equal [list $expiry -1] [r hpexpiretime myhash FIELDS 2 expiring persistent]
     }
 }

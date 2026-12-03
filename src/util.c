@@ -988,9 +988,6 @@ int trimDoubleString(char *buf, size_t len) {
     return len;
 }
 
-#if defined(__QNX__) || defined(LD2STRING_EXACT_FIXED)
-#include <float.h>
-
 /* Exact "%.17Lf".
  *
  * QNX libc prints a long double with "%Lf" correctly only up to about 21
@@ -1006,7 +1003,7 @@ int trimDoubleString(char *buf, size_t len) {
  *
  * Returns the length written, or -1 if buf is too small. */
 #define LD_FIXED17_WORDS ((LDBL_MAX_EXP + LDBL_MANT_DIG + 64) / 32 + 4)
-static int ld2stringFixed17(char *buf, size_t len, long double value) {
+int ld2stringFixed17(char *buf, size_t len, long double value) {
     uint32_t big[LD_FIXED17_WORDS]; /* Little endian, base 2^32. */
     char digits[LD_FIXED17_WORDS * 10 + 20];
     int words = (LDBL_MANT_DIG + 31) / 32, n = words, nd = 0, shift, i, e;
@@ -1092,7 +1089,6 @@ static int ld2stringFixed17(char *buf, size_t len, long double value) {
     buf[i] = '\0';
     return i;
 }
-#endif
 
 /* Create a string object from a long double.
  * If mode is humanfriendly it does not use exponential format and trims trailing
@@ -1142,8 +1138,11 @@ int ld2string(char *buf, size_t len, long double value, ld2string_mode mode) {
              * decimal numbers will be represented in a way that when converted
              * back into a string are exactly the same as what the user typed.) */
 #if defined(__QNX__) || defined(LD2STRING_EXACT_FIXED)
-            l = ld2stringFixed17(buf, len, value);
-            if (l < 0) goto err; /* No room. */
+        {
+            int fixed_len = ld2stringFixed17(buf, len, value);
+            if (fixed_len < 0) goto err; /* No room. */
+            l = fixed_len;
+        }
 #else
             l = snprintf(buf, len, "%.17Lf", value);
             if (l + 1 > len) goto err; /* No room. */

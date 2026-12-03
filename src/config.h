@@ -148,6 +148,11 @@
 #endif
 #endif
 
+/* QNX Neutrino: ionotify() with pulses */
+#ifdef __QNX__
+#define HAVE_QNX_IONOTIFY 1
+#endif
+
 /* Define valkey_fsync to fdatasync() in Linux and fsync() for all the rest */
 #if defined(__linux__)
 #define valkey_fsync(fd) fdatasync(fd)

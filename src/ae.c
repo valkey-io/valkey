@@ -50,7 +50,12 @@
 #include "config.h"
 
 /* Include the best multiplexing layer supported by this system.
- * The following should be ordered by performances, descending. */
+ * The following should be ordered by performances, descending.
+ * HAVE_QNX_IONOTIFY is only ever set on QNX; it comes first so a host build
+ * can select ae_qnx.c on purpose, against a simulated kernel, in tests. */
+#ifdef HAVE_QNX_IONOTIFY
+#include "ae_qnx.c"
+#else
 #ifdef HAVE_EVPORT
 #include "ae_evport.c"
 #else
@@ -61,6 +66,7 @@
 #include "ae_kqueue.c"
 #else
 #include "ae_select.c"
+#endif
 #endif
 #endif
 #endif

@@ -853,7 +853,7 @@ start_server {tags {"expire"}} {
 
     test {replicaKeysWithExpire memory leak verification and cleanup} {
         # This test verifies the memory leak issue and cleanup mechanism for replicaKeysWithExpire
-        
+
         # Set up a primary-replica relationship
         start_server {tags {needs:repl external:skip}} {
             # Set the outer layer server as primary
@@ -864,18 +864,18 @@ start_server {tags {"expire"}} {
             set replica [srv 0 client]
             set replica_host [srv 0 host]
             set replica_port [srv 0 port]
-            
+
             $replica replicaof $primary_host $primary_port
-            
+
             # Wait for replication to sync
             wait_for_sync $replica
-            
+
             # Enable writable replica mode
             $replica config set replica-read-only no
-            
+
             # Disable the cleanup via debug command to simulate the memory leak scenario
             $replica debug set-active-expire 0
-            
+
             # Write a batch of keys with expiration directly to the replica
             $replica flushall
             set key_count 10
@@ -883,25 +883,25 @@ start_server {tags {"expire"}} {
                 $replica set "expire_key_$i" "value_from_replica_$i"
                 $replica expire "expire_key_$i" 1
             }
-            
+
             # Check the initial replicaKeysWithExpire count via info command
             set replica_count_before [s 0 slave_expires_tracked_keys]
             assert {$replica_count_before > 0}
-            
+
             # Now perform failover from primary to this replica
             $primary failover to $replica_host $replica_port
-            
+
             # Verify the failover completed and this server is now primary
             wait_for_condition 50 100 {
                 [s -1 master_failover_state] == "no-failover"
             } else {
                 fail "Failover from primary to replica did not finish"
             }
-            
+
             # Verify that the count is the same - this demonstrates the memory leak
             set primary_count_before_cleanup [s 0 slave_expires_tracked_keys]
-            assert {$primary_count_before_cleanup == $replica_count_before} 
-            
+            assert {$primary_count_before_cleanup == $replica_count_before}
+
             # Now enable the cleanup via debug command
             $replica debug set-active-expire 1
 
@@ -911,7 +911,7 @@ start_server {tags {"expire"}} {
             } else {
                 fail "Count should be 0 after cleanup"
             }
-            
+
             # Clean up
             $replica flushall
             assert_equal [$replica dbsize] 0

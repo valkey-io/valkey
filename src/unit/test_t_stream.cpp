@@ -154,13 +154,19 @@ class StreamIdTest : public ::testing::Test {};
 TEST_F(StreamIdTest, TestTrimAllRequiresEveryNodeToEndBeforeCutoff) {
     stream *s = streamNew();
     robj *fields[] = {createStringObject("f", 1), createStringObject("v", 1)};
-    streamID first = {5, 0}, last = {5, 1}, added;
-    EXPECT_EQ(streamAppendItem(s, fields, 1, &added, &first, 1), C_OK);
-    EXPECT_EQ(streamAppendItem(s, fields, 1, &added, &last, 1), C_OK);
+    streamID first = {5, 0}, last = {5, 3}, added;
+    const long long previous_max_entries = server.stream_node_max_entries;
+    server.stream_node_max_entries = 2;
+    for (uint64_t seq = first.seq; seq <= last.seq; seq++) {
+        streamID id = {first.ms, seq};
+        EXPECT_EQ(streamAppendItem(s, fields, 1, &added, &id, 1), C_OK);
+    }
+    server.stream_node_max_entries = previous_max_entries;
     decrRefCount(fields[0]);
     decrRefCount(fields[1]);
 
-    streamID after = {5, 2};
+    EXPECT_EQ(raxSize(s->rax), 2u);
+    streamID after = {5, 4};
     EXPECT_FALSE(streamAllNodesBeforeID(s, &first));
     EXPECT_FALSE(streamAllNodesBeforeID(s, &last));
     EXPECT_TRUE(streamAllNodesBeforeID(s, &after));

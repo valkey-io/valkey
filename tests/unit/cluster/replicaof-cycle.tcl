@@ -67,6 +67,27 @@ proc view_has_flag {obs node_idx flag} {
     return [expr {[lsearch -exact [dict get $node flags] $flag] != -1}]
 }
 
+# Same helpers as in noflags-role-recovery.tcl. On this branch they are not
+# in a shared support file, so define them here as well.
+proc cluster_nodes_conf_path {id} {
+    set dir [lindex [R $id config get dir] 1]
+    set conf [lindex [R $id config get cluster-config-file] 1]
+    return [file join $dir $conf]
+}
+
+proc read_file {path} {
+    set fd [open $path r]
+    set data [read $fd]
+    close $fd
+    return $data
+}
+
+proc write_file {path content} {
+    set fd [open $path w]
+    puts $fd $content
+    close $fd
+}
+
 # Instance indexes: R0 and R1 are primaries. R2, R4 and R6 replicate R0.
 # R3, R5 and R7 replicate R1.
 start_cluster 2 6 {tags {external:skip cluster tls:skip}} {
@@ -193,7 +214,7 @@ start_cluster 2 6 {tags {external:skip cluster tls:skip}} {
         write_file [file join $dir nodes-cycle.conf] [join $new_lines "\n"]
 
         set logfile [file join $dir cycle-node.log]
-        set pid [exec $::VALKEY_SERVER_BIN --port 0 \
+        set pid [exec src/valkey-server --port 0 \
                      --unixsocket [file join $dir cycle-node.sock] \
                      --cluster-enabled yes \
                      --dir $dir \

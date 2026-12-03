@@ -62,7 +62,10 @@ tags {"check-rdb external:skip logreqres:skip"} {
     test {Check RDB stats when a key precedes any SELECTDB} {
         # String key "k" -> "v" without SELECTDB, EOF, zero checksum.
         set rdb [tmpfile no-selectdb.rdb]
-        write_binary_file $rdb [binary format a9H* REDIS0009 00016b0176ff0000000000000000]
+        set fd [open $rdb w]
+        fconfigure $fd -translation binary
+        puts -nonewline $fd [binary format a9H* REDIS0009 00016b0176ff0000000000000000]
+        close $fd
         set status [catch {
             exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
         } result]
@@ -73,7 +76,10 @@ tags {"check-rdb external:skip logreqres:skip"} {
     test {Check RDB with a DB ID too large for the stats} {
         # SELECTDB 4294967295, string key "k" -> "v", EOF, zero checksum.
         set rdb [tmpfile huge-selectdb.rdb]
-        write_binary_file $rdb [binary format a9H* REDIS0009 fe80ffffffff00016b0176ff0000000000000000]
+        set fd [open $rdb w]
+        fconfigure $fd -translation binary
+        puts -nonewline $fd [binary format a9H* REDIS0009 fe80ffffffff00016b0176ff0000000000000000]
+        close $fd
         set status [catch {
             exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
         } result options]
@@ -85,10 +91,13 @@ tags {"check-rdb external:skip logreqres:skip"} {
     }
 
     test {Check RDB with a DB ID at the stats limit, with and without --stats} {
-        # SELECTDB 268435455 (INT_MAX / OBJ_TYPE_MAX), string key "k" -> "v",
+        # SELECTDB 306783378 (INT_MAX / OBJ_TYPE_MAX), string key "k" -> "v",
         # EOF, zero checksum. Without --stats the DB ID is valid.
         set rdb [tmpfile stats-limit-selectdb.rdb]
-        write_binary_file $rdb [binary format a9H* REDIS0009 fe800fffffff00016b0176ff0000000000000000]
+        set fd [open $rdb w]
+        fconfigure $fd -translation binary
+        puts -nonewline $fd [binary format a9H* REDIS0009 fe801249249200016b0176ff0000000000000000]
+        close $fd
         set status [catch {
             exec $::VALKEY_CHECK_RDB_BIN $rdb
         } result]
@@ -103,7 +112,7 @@ tags {"check-rdb external:skip logreqres:skip"} {
         set errorcode [dict get $options -errorcode]
         assert_equal CHILDSTATUS [lindex $errorcode 0]
         assert_equal 1 [lindex $errorcode 2]
-        assert_match {*DB ID 268435455 is too large for --stats (max 268435454)*} $result
+        assert_match {*DB ID 306783378 is too large for --stats (max 306783377)*} $result
     }
 }
 

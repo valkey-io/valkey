@@ -1,4 +1,4 @@
-start_cluster 1 1 {tags {external:skip cluster}} {
+start_cluster 1 0 {tags {external:skip cluster}} {
 
     test {Eval scripts with shebangs and functions default to no cross slots} {
         # Test that scripts with shebang block cross slot operations
@@ -101,7 +101,9 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         assert_error "*non local key*" {r 0 eval "return redis.call('mget', 'foo', 'bar')" 0}
         assert_equal PONG [r 0 eval "return redis.call('ping')" 0]
     }
+}
 
+start_cluster 1 1 {tags {external:skip cluster}} {
     test "Write command in script on readonly replica returns READONLY" {
         R 1 READONLY
         catch {R 1 eval {return redis.call('del', KEYS[1])} 1 script_ro_key} err

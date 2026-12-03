@@ -67,6 +67,25 @@ proc view_has_flag {obs node_idx flag} {
     return [expr {[lsearch -exact [dict get $node flags] $flag] != -1}]
 }
 
+proc cluster_nodes_conf_path {id} {
+    set dir [lindex [R $id config get dir] 1]
+    set conf [lindex [R $id config get cluster-config-file] 1]
+    return [file join $dir $conf]
+}
+
+proc read_file {path} {
+    set fd [open $path r]
+    set data [read $fd]
+    close $fd
+    return $data
+}
+
+proc write_file {path content} {
+    set fd [open $path w]
+    puts $fd $content
+    close $fd
+}
+
 # Instance indexes: R0 and R1 are primaries. R2, R4 and R6 replicate R0.
 # R3, R5 and R7 replicate R1.
 start_cluster 2 6 {tags {external:skip cluster tls:skip}} {

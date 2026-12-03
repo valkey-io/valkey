@@ -82,16 +82,19 @@ PROPOSE <entry>
     proposer completes the proposal when it applies an identical entry
     that isn't older than the proposal: one after everything committed
     or reported as unchanged when the proposal was made (on the leader,
-    after its whole log). One such entry completes every identical
-    proposal. A follower can still match an older identical entry that
-    was committed before the proposal, if it hadn't learned that yet.
+    after its whole log unless it reuses an in-flight quorum change).
+    One such entry completes every eligible identical proposal. A follower
+    can still match an older identical entry that was committed before the
+    proposal, if it hadn't learned that yet.
 
-REJECT <reason> <entry>
+REJECT <reason> <index> <entry>
     Reply to PROPOSE when the leader's pre-validation fails. <reason> is
-    "conflict" (stale shard epoch; the proposer retries with fresh
-    epochs), "transfer" (the leader is handing off leadership; the
-    proposer retries with the new leader) or "rejected" (the client gets
-    an error). The entry is included so the proposer can match it.
+    "transfer" (retry with the new leader), "rejected" (return an error)
+    or "retry-after" (retry once the proposer has applied <index>).
+    For conflicting voter changes or a shard epoch predicted by an
+    unapplied entry, <index> identifies the conflicting entry. For a
+    conflict with an applied epoch, it is the leader's last_applied.
+    Other REJECT reasons also carry the leader's last_applied.
 
 UNCHANGED <index> <entry>
     Reply to PROPOSE for an entry that wouldn't change anything, as found
@@ -440,107 +443,67 @@ without increasing the majority required to commit. Once the learner has
 caught up to the leader's log, the leader can append `ADD_VOTER` to
 promote it to a voting follower.
 
-Not every membership entry is a configuration change. Only entries that
-touch `server.cluster->size` are:
+| Entry                             | Effect on voting set |
+|-----------------------------------|----------------------|
+| `NODE_JOIN ... learner`           | Unchanged            |
+| `NODE_FORGET` of a learner        | Unchanged            |
+| `NODE_JOIN ... voter` (self-join) | Adds one voter       |
+| `ADD_VOTER`                       | Adds one voter       |
+| `DEL_VOTER`                       | Removes one voter    |
+| `NODE_FORGET` of a voter          | Removes one voter    |
 
-| Entry                                | Changes quorum |
-|--------------------------------------|----------------|
-| `NODE_JOIN ... learner`              | no             |
-| `NODE_FORGET` of a learner           | no             |
-| `NODE_JOIN ... voter` (self-join)    | yes (size++)   |
-| `ADD_VOTER`                          | yes (size++)   |
-| `DEL_VOTER`                          | yes (size--)   |
-| `NODE_FORGET` of a voter             | yes (size--)   |
+The leader allows **at most one unapplied change to the voting set at a time**.
+A retry with the same entry type and payload reuses the existing entry.
+A different voter change waits until the leader applies the first one.
+Multiple learner joins can be in flight together, including while a voter
+change is pending, because they leave the voting set unchanged.
 
-Adding or removing a learner does not affect quorum, so the safety
-discussion below only applies to the quorum-changing entries.
+The leader commits a voter change with a majority of the **old** voting
+set. Each node starts using the new set when it applies the committed
+entry. For example, the leader can commit the promotion of a fourth
+voter once two of the three existing voters have the entry. After the
+leader applies it, the quorum for new entries is three of four.
 
-**Config takes effect on apply, not on append.** Quorum is computed
-from `server.cluster->size`, which is updated when NODE_JOIN is
-applied (after commit). This differs from Ongaro's single-server
-approach (§4.1) where the new configuration takes effect when the
-entry is appended to the log.
+Ongaro describes switching configurations when the entry is appended.
+Valkey follows etcd's approach for single-voter changes. Switching on
+apply is safe here because adding or removing one voter guarantees that
+every majority of the old set intersects every majority of the new set.
+See [Ongaro's dissertation, §4.1](https://github.com/ongardie/dissertation/blob/master/online.pdf)
+and the [etcd Raft implementation notes](https://github.com/etcd-io/raft#implementation-notes).
 
-**Implications of config-on-apply:**
+`CLUSTER FORGET` can shrink the voting set to a single voter. In a
+two-voter cluster, both voters must participate to commit the removal.
+If one is down, the remaining voter cannot commit its removal or any
+other new entry.
 
-1. Multiple NODE_JOINs can be in flight simultaneously. The leader
-   does not need to wait for one to commit before proposing the next.
-   This enables fast cluster formation (all nodes invited in one
-   batch).
+#### Voter management
 
-2. NODE_JOIN is committed using the **old** quorum (the cluster size
-   before the new node is added). For example, adding D to {A,B,C}
-   requires 2 ACKs (majority of 3), not 3 ACKs (majority of 4).
+Each node's `cluster-voter` policy can be set at startup or changed with
+`CONFIG SET`. The leader learns the policy through the address string
+in `NODE_JOIN` and `NODE_INFO` (`voter=yes`, `voter=no`, or neither
+for the default `auto`). It reconciles the voting set by appending
+`ADD_VOTER` and `DEL_VOTER` entries.
 
-3. If a leader election truncates uncommitted NODE_JOINs, no
-   configuration rollback is needed — the config never took effect.
-   Affected nodes time out as joiners and revert to singleton leaders.
+- **auto.** Promote a caught-up learner while `size < RAFT_TARGET_VOTERS`
+  (5). At the target this is a no-op. If `size` is above the target,
+  demote an auto voter until the set is 5 again.
+- **yes.** The same catch-up check, then promote even when the voting
+  set is already at the target. yes is never demoted automatically.
+- **no.** Do not promote. If the node is already a voter, demote it and
+  leave it a learner. The leader does not demote itself, and does not
+  demote the last voter.
 
-4. Joint consensus is not needed. The quorum transitions atomically
-   at apply time in a single step.
+The leader promotes eligible learners before demoting voters. It defers
+demotion of a `no` voter while a connected, healthy `yes` or `auto`
+learner is catching up. Once caught up, an `auto` learner can be promoted
+when the voting set falls below the target.
+For both `auto` and `no`, the leader defers demotion until enough of the
+remaining voters are responsive to form a majority of the smaller set.
 
-**Comparison to config-on-append (Ongaro §4.1):**
-
-With config-on-append, the new quorum is used to commit the
-membership entry itself. This guarantees the new node has the entry
-before it takes effect, eliminating any window of reduced redundancy.
-However, it adds complexity:
-
-- Only one membership change can be in flight at a time (the leader
-  must wait for commit before proposing the next change).
-- If the entry is truncated after append but before commit, nodes
-  must roll back to the previous configuration.
-- The new node must be caught up before the entry is proposed
-  (otherwise it can't ACK in time, stalling the commit).
-
-**Safety of committing with old quorum — known limitation:**
-
-After committing NODE_JOIN(F) to {A,B,C,D,E} with old quorum
-(3 ACKs), the nodes that have the entry operate at size=6
-(quorum=4), while nodes that don't have it still believe size=5
-(quorum=3). This split in quorum views can violate safety:
-
-Example (size 5→6): 3 nodes have the entry (size=6 view). The
-other 3 nodes don't have it (size=5 view, quorum=3). If 2 of the
-3 nodes with the entry crash, the 3 nodes without it can elect a
-leader among themselves (they have quorum=3 under their view). That
-leader overwrites the entry via log truncation. The committed
-NODE_JOIN is lost.
-
-For size 3→4: 2 nodes have the entry (size=4 view). The other 2
-don't (size=3 view, quorum=2). If 1 node with the entry crashes,
-the 2 without can elect a leader (quorum=2 under their view).
-
-The root cause: nodes disagree on cluster size, leading to two
-different quorum calculations coexisting. This is exactly what
-Ongaro's config-on-append prevents — by making all nodes adopt the
-new config immediately on append, they all agree on quorum.
-
-In practice, this requires crashes within the brief window between
-commit and AE delivery. The leader sends AE immediately after
-commit, so the window is one network round-trip. Once AE is
-delivered, all nodes agree on the new size and the split disappears.
-
-**Worst case if this occurs:** The new node is orphaned — it stepped
-down to joiner but its NODE_JOIN was lost. It reverts to singleton
-leader after timeout. The CLUSTER MEET client already returned OK,
-so the admin believes the node joined. No data loss or split brain
-occurs (the node never had slots). The admin can detect the issue
-via CLUSTER NODES and retry CLUSTER MEET.
-
-**Accepted tradeoff:** We accept this limitation because:
-- The window is extremely brief (one AE round-trip after commit).
-- It enables fast cluster formation (multiple NODE_JOINs in flight,
-  no need to catch up the new node before committing).
-- It avoids the complexity of config-on-append or joint consensus.
-- Kafka's KRaft uses the same approach.
-
-**Future fix:** To eliminate this window entirely, use either
-config-on-append (Ongaro §4.1, where the new configuration takes
-effect on append and its quorum is used for commit) or joint
-consensus (§4.3). Both require the new node to receive AE as a
-non-voting member before its NODE_JOIN is committed, adding
-complexity to the leader's replication logic.
+A promotion candidate must have finished joining (no MEET flag), not be
+failed, have an active link, and have `match_index` caught up with the
+leader's last log index. After a voter is forgotten, the leader can
+promote an eligible learner to refill the voting set.
 
 ## Failure Detection
 
@@ -962,24 +925,23 @@ Epoch validation happens at two points:
    This is a best-effort optimization that rejects obviously stale
    proposals early, saving log space and replication bandwidth. It
    performs a read-only check without bumping the applied epoch.
-   Epochs are compared against the applied value plus uncommitted
-   bumping entries (`FAILOVER`, `SET_REPLICA_OF`, `NODE_FORGET`).
-   `SLOT_CHANGE` only checks, so concurrent slot moves still pass.
+   The leader also considers unapplied entries that would advance the
+   shard epoch (`FAILOVER`, `SET_REPLICA_OF`, `NODE_FORGET`).
+   `SLOT_CHANGE` only checks the epoch, so concurrent slot moves still pass.
 
 2. **Apply-time validation** — the authoritative check. Each apply
    function validates the entry's epoch against the applied shard
-   epoch. On match (or epoch 0 for a new shard), the epoch is bumped
-   and the entry is applied. On mismatch, the entry is a no-op and
-   the error is propagated to the caller's callback.
+   epoch. On a match (or epoch 0 for a new shard), the entry takes
+   effect. On a mismatch, the entry is skipped and the proposer can retry.
 
 ### Retry on stale epoch
 
 Proposals rejected due to a stale shard epoch are automatically retried
-with a fresh epoch (up to 5 attempts):
+after applying the specified index (up to 10 retries):
 
 - **SET_REPLICA_OF / NODE_FORGET / FAILOVER (force) / SLOT_CHANGE** —
   the proposal is rebuilt with current epoch(s) and re-submitted.
-  If an uncommitted entry caused the conflict but was skipped on apply
+  If an unapplied entry caused the conflict but was skipped on apply
   or dropped on leader change, the proposal can retry at the same epoch.
 
 - **Automatic failover** — if the FAILOVER proposal is rejected, the
@@ -987,13 +949,7 @@ with a fresh epoch (up to 5 attempts):
   the primary is still failed. The next attempt uses the current epoch.
   For automatic failover, no cap on retry attempt to avoid leaderless shard.
 
-Only `STALE_SHARD_EPOCH_REJECTION_MSG` triggers retry. Other errors
-(format errors, invalid state) are forwarded to the client immediately.
-
-When the leader rejects a forwarded proposal at pre-validation, it sends
-a `REJECT <reason> <type> <data...>` message back. The reason is a token:
-`conflict` (stale epoch, retryable), `transfer` (retried with the new
-leader) or `rejected` (permanent error).
+Format errors and other terminal rejections are forwarded to the client immediately.
 
 ### Entries that don't carry an epoch
 
@@ -1027,13 +983,14 @@ excluded as transfer targets.
 
 ## Future Work
 
-- Automatic learner promotion (promote the first 5 or 7 nodes to voters).
+- Configurable voter target and automatic failed-voter replacement (the
+  current controller hardcodes `RAFT_TARGET_VOTERS` and never replaces a
+  failed voter).
 - Chained learner replication.
 - Balancing voters over availability zones: the leader can use the
   per-node availability-zone info to add/remove voters so that voters
   are spread across at least 3 zones, letting the cluster survive a
   single zone outage.
-- Safety regarding membership changes (use new quorum).
 - Cluster merging via MEET: when two independently configured clusters
   are joined via CLUSTER MEET, the clusters should merge, either
   atomically or not.

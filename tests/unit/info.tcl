@@ -535,28 +535,19 @@ start_server {tags {"info" "external:skip"}} {
         assert_range [dict get $mem_stats overhead.db.hashtable.rehashing] 1 64
         assert_equal [dict get $mem_stats db.dict.rehashing.count] {1}
     }
+}
 
+# On this branch pubsubMemOverhead() does not attribute a shared channel name to
+# each subscriber, so used_memory_overhead is pushed above used_memory another
+# way: a large config string allocated while loading the config file is part of
+# the startup memory baseline, which is always counted as overhead. Releasing it
+# at runtime leaves used_memory deterministically below used_memory_overhead.
+start_server [list tags {"info" "external:skip"} overrides [list primaryauth [string repeat "a" 4194304]]] {
     test {memory: used_memory_dataset does not underflow when overhead exceeds used_memory} {
-        r flushall
-
-        # Multiple clients subscribing to the same large channel share one robj,
-        # while pubsubMemOverhead() attributes the channel size to each client.
-        # Once clientsCron updates stat_clients_type_memory, used_memory_overhead
-        # deterministically exceeds used_memory.
-        set chan [string repeat "c" 262144]
-        for {set i 0} {$i < 12} {incr i} {
-            set rd [valkey_deferring_client]
-            test_defer [list $rd close]
-            $rd subscribe $chan
-            $rd read
-        }
+        r config set primaryauth ""
 
         r set k v
-        wait_for_condition 50 100 {
-            [s used_memory_overhead] > [s used_memory]
-        } else {
-            fail "used_memory_overhead never exceeded used_memory"
-        }
+        assert_morethan [s used_memory_overhead] [s used_memory]
         assert_equal [s used_memory_dataset] 0
         set mem_stats [r memory stats]
         assert_equal [dict get $mem_stats dataset.bytes] 0

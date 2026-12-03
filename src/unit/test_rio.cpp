@@ -198,3 +198,46 @@ TEST(RioFileBuffer, UnbufferedIsUnchanged) {
     ASSERT_EQ(ftello(fp), (off_t)3);
     fclose(fp);
 }
+
+TEST(RioFileBuffer, RewindAfterPartialReadFromFile) {
+    FILE *fp = patternFile();
+    ASSERT_NE(fp, nullptr);
+    rio r;
+    rioInitWithFile(&r, fp);
+    rioSetFileBuffer(&r, TEST_BUF_SIZE);
+    /* Fill the buffer, then consume all of it, so the partial read goes to
+     * the FILE. */
+    expectRead(&r, 0, 4);
+    expectRead(&r, 4, TEST_BUF_SIZE - 4);
+    unsigned char buf[TEST_DATA_SIZE];
+    ASSERT_EQ(rioReadRawPartial(&r, buf, 10), (ssize_t)10);
+    ASSERT_EQ(buf[0], patternByte(TEST_BUF_SIZE));
+    /* The rewind must replay the bytes the partial read returned. */
+    ASSERT_EQ(rioFileRewind(&r, 5), 1);
+    ASSERT_EQ(rioTell(&r), (off_t)(TEST_BUF_SIZE + 5));
+    expectRead(&r, TEST_BUF_SIZE + 5, 5);
+    rioReleaseFileBuffer(&r);
+    fclose(fp);
+}
+
+/* Write errors must be reported, both for the pending bytes handed over by
+ * rioReleaseFileBuffer() and for a piece too large for the buffer, which goes
+ * straight to stdio. /dev/full fails every write(2), but stdio keeps small
+ * writes in its own buffer, so each write is larger than stdio's buffer for
+ * the error to show at once. */
+TEST(RioFileBuffer, WriteFailuresAreReported) {
+    static unsigned char data[64 * 1024];
+    fillPattern(data, sizeof(data));
+    FILE *fp = fopen("/dev/full", "w");
+    if (fp == NULL) GTEST_SKIP() << "Test requires /dev/full";
+    rio r;
+    rioInitWithFile(&r, fp);
+    rioSetFileBuffer(&r, sizeof(data));
+    ASSERT_EQ(rioWrite(&r, data, sizeof(data) / 2), 1u);
+    ASSERT_EQ(rioReleaseFileBuffer(&r), 0);
+    clearerr(fp);
+    rioSetFileBuffer(&r, TEST_BUF_SIZE);
+    ASSERT_EQ(rioWrite(&r, data, sizeof(data)), 0u);
+    ASSERT_EQ(rioReleaseFileBuffer(&r), 1);
+    fclose(fp);
+}

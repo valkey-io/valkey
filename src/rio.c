@@ -231,6 +231,8 @@ static ssize_t rioFileReadSome(rio *r, void *buf, size_t len) {
         r->io.file.buf_pos += len;
         return (ssize_t)len;
     }
+    /* Drop the consumed bytes, so that rioFileRewind() can't replay them. */
+    r->io.file.buf_pos = r->io.file.buf_len = 0;
     size_t got = fread(buf, 1, len, r->io.file.fp);
     if (got == 0 && ferror(r->io.file.fp)) return -1;
     return (ssize_t)got;

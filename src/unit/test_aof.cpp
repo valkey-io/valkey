@@ -32,7 +32,7 @@ static size_t failOnSelectWrite(rio *r, const void *buf, size_t len) {
 
 static void addStringKey(serverDb *db, const char *key, const char *val) {
     sds keysds = sdsnew(key);
-    robj *o = createStringObjectWithKeyAndExpire(val, strlen(val), keysds, -1);
+    robj *o = objectSetKeyAndExpire(createStringObject(val, strlen(val)), keysds, -1);
     sdsfree(keysds);
     ASSERT_TRUE(kvstoreHashtableAdd(db->keys, 0, o));
 }
@@ -40,17 +40,15 @@ static void addStringKey(serverDb *db, const char *key, const char *val) {
 /* Two created databases with only a keys kvstore. Unit tests run one per
  * process, so the global state set here is not restored. */
 static void setupTwoDbs(void) {
+    /* functionsInit() iterates the registered scripting engines. */
+    scriptingEngineManagerInit();
     functionsInit();
     server.child_info_pipe[1] = -1;
     server.dbnum = 2;
     server.db = (serverDb **)zcalloc(sizeof(serverDb *) * server.dbnum);
-    server.created_db_ids = (int *)zcalloc(sizeof(int) * server.dbnum);
-    server.created_db_count = server.dbnum;
-    server.created_db_capacity = server.dbnum;
     for (int j = 0; j < server.dbnum; j++) {
         server.db[j] = (serverDb *)zcalloc(sizeof(serverDb));
         server.db[j]->id = j;
-        server.created_db_ids[j] = j;
         server.db[j]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
     }
 }

@@ -24,10 +24,9 @@
  * reverse order. To get bytes back, we read the bitmap as 64-bit words with
  * roaring_bitmap_word_range_to_bitset(). */
 
-#include "server.h"
-#include "bitmap_roaring.h"
-
-/* The vendored header does not build cleanly with our warning flags. */
+/* roaring.h comes first: on x86 it includes the intrinsic headers, whose
+ * mm_malloc.h calls malloc() and free(), which server.h marks deprecated.
+ * The vendored header also does not build cleanly with our warning flags. */
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wundef"
@@ -40,6 +39,12 @@
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+/* server.h defines its own. */
+#undef STRINGIFY
+#undef STRINGIFY_IMPLEMENTATION_
+
+#include "server.h"
+#include "bitmap_roaring.h"
 
 typedef struct bitmapRoaring {
     roaring_bitmap_t *rb;

@@ -97,7 +97,11 @@ void geoPolygonPointsFree(GeoShape *shape) {
 /* ====================================================================
  * Helpers
  * ==================================================================== */
+/* Decode a zset score into longitude/latitude. Converting a double outside the
+ * uint64_t range (negative, >= 2^64, NaN) is undefined, so treat it as
+ * undecodable and return 0. */
 int decodeGeohash(double bits, double *xy) {
+    if (!(bits >= 0 && bits < 18446744073709551616.0)) return 0;
     GeoHashBits hash = {.bits = (uint64_t)bits, .step = GEO_STEP_MAX};
     return geohashDecodeToLongLatWGS84(hash, xy);
 }

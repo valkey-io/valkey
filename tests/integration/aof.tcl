@@ -876,8 +876,8 @@ tags {"aof cluster external:skip singledb"} {
             assert_equal {{1-1 {f v}}} [$client xrange s - +]
             assert_equal {{1-1 c2}} [lmap e [$client xpending s g - + 10] {lrange $e 0 1}]
             assert_equal {{1-1 {f v}}} [$client xrange s2 - +]
-            assert_error "*Invalid stream ID*" {$client xadd s 2--1 f v}
-            assert_error "*Invalid stream ID*" {$client eval {return server.call('xadd', 's', '3--1', 'f', 'v')} 0}
+            assert_error "*Invalid stream ID*" {$client xadd s 2--18446744073709551615 f v}
+            assert_error "*Invalid stream ID*" {$client eval {return server.call('xadd', 's', '3--18446744073709551615', 'f', 'v')} 0}
         }
         clean_aof_persistence $aof_dirpath
     }

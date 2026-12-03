@@ -491,8 +491,10 @@ for the default `auto`). It reconciles the voting set by appending
 - **yes.** The same catch-up check, then promote even when the voting
   set is already at the target. yes is never demoted automatically.
 - **no.** Do not promote. If the node is already a voter, demote it and
-  leave it a learner. The leader does not demote itself, and does not
-  demote the last voter.
+  leave it a learner. A leader with this policy transfers leadership to a
+  reachable `yes` or `auto` voter once it catches up. The new leader can
+  then demote the former leader. If there is no eligible voter, the
+  policy stays pending and the leader retries during reconciliation.
 
 The leader promotes eligible learners before demoting voters. It defers
 demotion of a `no` voter while a connected, healthy `yes` or `auto`

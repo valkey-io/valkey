@@ -1,5 +1,5 @@
 // !!! DO NOT EDIT - THIS IS AN AUTO-GENERATED FILE !!!
-// Created by amalgamation.sh on 2026-11-04T20:03:15Z
+// Created by amalgamation.sh on 2026-12-03T02:21:55Z
 
 /*
  * The CRoaring project is under a dual license (Apache/MIT).
@@ -167,6 +167,20 @@ bool art_is_empty(const art_t *art);
  * `art_deserialize_frozen_safe`.
  */
 void art_free(art_t *art);
+
+/**
+ * Initializes `dst` as a copy of `src`, which may be a frozen view. Nodes keep
+ * their indices, so references into `src` (such as leaf values) remain valid
+ * in `dst`. The copy also keeps the free nodes of `src`, except for a run of
+ * free nodes at the end of each node array, which is dropped. Does not free
+ * any nodes `dst` held before.
+ */
+void art_copy(const art_t *src, art_t *dst);
+
+/**
+ * Returns the number of leaves the ART has room for, used or free.
+ */
+uint64_t art_leaf_capacity(const art_t *art);
 
 /**
  * Prints the ART using printf, useful for debugging.
@@ -4859,6 +4873,45 @@ void art_free(art_t *art) {
     }
 }
 
+/**
+ * Returns the capacity a copy of the given node array needs. If the free list
+ * ends with the last nodes of the array in order, those are left out: the free
+ * node before them then points at the new capacity, which ends the list.
+ */
+static uint64_t art_trimmed_capacity(const art_t *art,
+                                     art_typecode_t typecode) {
+    uint64_t capacity = art->capacities[typecode];
+    uint64_t trimmed = art->first_free[typecode];
+    for (uint64_t i = trimmed; i < capacity;) {
+        uint64_t next = art_node_get_next_free(art, art_to_ref(i, typecode));
+        if (next != i + 1) {
+            trimmed = next;
+        }
+        i = next;
+    }
+    return trimmed;
+}
+
+void art_copy(const art_t *src, art_t *dst) {
+    art_init_cleared(dst);
+    dst->root = src->root;
+    for (art_typecode_t t = CROARING_ART_MIN_TYPE; t <= CROARING_ART_MAX_TYPE;
+         ++t) {
+        uint64_t capacity = art_trimmed_capacity(src, t);
+        dst->first_free[t] = src->first_free[t];
+        dst->capacities[t] = capacity;
+        size_t size = capacity * ART_NODE_SIZES[t];
+        if (size > 0) {
+            dst->nodes[t] = roaring_malloc(size);
+            memcpy(dst->nodes[t], src->nodes[t], size);
+        }
+    }
+}
+
+uint64_t art_leaf_capacity(const art_t *art) {
+    return art->capacities[CROARING_ART_LEAF_TYPE];
+}
+
 void art_reserve(art_t *art, uint64_t num_leaves) {
     art_grow_to(art, CROARING_ART_LEAF_TYPE, num_leaves);
 }
@@ -9173,7 +9226,7 @@ bool bitset_container_select(const bitset_container_t *container,
                              uint32_t *start_rank, uint32_t rank,
                              uint32_t *element) {
     int card = bitset_container_cardinality(container);
-    if (rank >= *start_rank + card) {
+    if ((uint64_t)rank - *start_rank >= (uint32_t)card) {
         *start_rank += card;
         return false;
     }
@@ -12599,7 +12652,7 @@ bool array_array_container_inplace_union(array_container_t *src_1,
             // See report https://github.com/RoaringBitmap/CRoaring/issues/476
             // So we copy src_1 aside first, which costs about as much as
             // moving it to the end of its array for the scalar union.
-            uint16_t buffer[DEFAULT_MAX_SIZE];
+            CROARING_INDETERMINATE uint16_t buffer[DEFAULT_MAX_SIZE];
             memcpy(buffer, src_1->array, src_1->cardinality * sizeof(uint16_t));
             src_1->cardinality = (int32_t)fast_union_uint16(
                 buffer, src_1->cardinality, src_2->array, src_2->cardinality,
@@ -15338,6 +15391,7 @@ roaring_bitmap_t *roaring_bitmap_copy(const roaring_bitmap_t *r) {
 
 bool roaring_bitmap_overwrite(roaring_bitmap_t *dest,
                               const roaring_bitmap_t *src) {
+    if (dest == src) return true;
     // ra_overwrite() frees dest's containers, shared or not. Setting the flag
     // with roaring_bitmap_set_copy_on_write() would first copy the shared ones.
     if (is_cow(src)) {
@@ -15937,6 +15991,7 @@ static void roaring_inplace_union_few(roaring_bitmap_t *x1,
 // inplace or (modifies its first argument).
 void roaring_bitmap_or_inplace(roaring_bitmap_t *x1,
                                const roaring_bitmap_t *x2) {
+    if (x1 == x2) return;
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
     const int length2 = x2->high_low_container.size;
@@ -16079,7 +16134,11 @@ roaring_bitmap_t *roaring_bitmap_xor(const roaring_bitmap_t *x1,
 
 void roaring_bitmap_xor_inplace(roaring_bitmap_t *x1,
                                 const roaring_bitmap_t *x2) {
-    assert(x1 != x2);
+    if (x1 == x2) {  // empty, keeping the capacity
+        ra_clear_containers(&x1->high_low_container);
+        x1->high_low_container.size = 0;
+        return;
+    }
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
     const int length2 = x2->high_low_container.size;
@@ -16221,7 +16280,11 @@ roaring_bitmap_t *roaring_bitmap_andnot(const roaring_bitmap_t *x1,
 
 void roaring_bitmap_andnot_inplace(roaring_bitmap_t *x1,
                                    const roaring_bitmap_t *x2) {
-    assert(x1 != x2);
+    if (x1 == x2) {  // empty, keeping the capacity
+        ra_clear_containers(&x1->high_low_container);
+        x1->high_low_container.size = 0;
+        return;
+    }
 
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
@@ -17439,6 +17502,7 @@ roaring_bitmap_t *roaring_bitmap_lazy_or(const roaring_bitmap_t *x1,
 void roaring_bitmap_lazy_or_inplace(roaring_bitmap_t *x1,
                                     const roaring_bitmap_t *x2,
                                     const bool bitsetconversion) {
+    if (x1 == x2) return;
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
     const int length2 = x2->high_low_container.size;
@@ -17601,7 +17665,11 @@ roaring_bitmap_t *roaring_bitmap_lazy_xor(const roaring_bitmap_t *x1,
 
 void roaring_bitmap_lazy_xor_inplace(roaring_bitmap_t *x1,
                                      const roaring_bitmap_t *x2) {
-    assert(x1 != x2);
+    if (x1 == x2) {  // empty, keeping the capacity
+        ra_clear_containers(&x1->high_low_container);
+        x1->high_low_container.size = 0;
+        return;
+    }
     uint8_t result_type = 0;
     int length1 = x1->high_low_container.size;
     const int length2 = x2->high_low_container.size;
@@ -18915,13 +18983,7 @@ static void ensure_container_capacity(roaring64_bitmap_t *r, uint64_t extra) {
         }
         new_capacity = grown;
     }
-    uint64_t increase = new_capacity - r->capacity;
-    r->containers = (container_t **)roaring_realloc(
-        r->containers, new_capacity * sizeof(container_t *));
-    memset(r->containers + r->capacity, 0, increase * sizeof(container_t *));
-    r->typecodes = (uint8_t *)roaring_realloc(r->typecodes,
-                                              new_capacity * sizeof(uint8_t));
-    r->capacity = new_capacity;
+    grow_containers_to(r, new_capacity);
 }
 
 // Frees a slot (it does not free the container in it).
@@ -19070,21 +19132,75 @@ void roaring64_bitmap_free(roaring64_bitmap_t *r) {
     roaring_free(r);
 }
 
-roaring64_bitmap_t *roaring64_bitmap_copy(const roaring64_bitmap_t *r) {
-    roaring64_bitmap_t *result = roaring64_bitmap_create();
-    reserve_containers(result, art_num_leaves(&r->art));
-
-    art_iterator_t it = art_init_iterator((art_t *)&r->art, /*first=*/true);
+// Makes `dst`, whose ART holds no nodes and whose container slots are all
+// NULL, a copy of `src` by inserting every key into a new ART. The result is
+// compact.
+static void copy_rebuild(roaring64_bitmap_t *dst, const roaring64_bitmap_t *src,
+                         uint64_t live) {
+    art_init_cleared(&dst->art);
+    dst->first_free = 0;
+    dst->end = 0;
+    holes_clear(dst);
+    reserve_containers(dst, live);
+    art_iterator_t it = art_init_iterator((art_t *)&src->art, /*first=*/true);
     while (it.value != NULL) {
         leaf_t leaf = (leaf_t)*it.value;
-        uint8_t result_typecode = get_typecode(leaf);
-        container_t *result_container =
-            container_clone(get_container(r, leaf), result_typecode);
-        leaf_t result_leaf =
-            add_container(result, result_container, result_typecode);
-        art_insert(&result->art, it.key, (art_val_t)result_leaf);
+        uint8_t typecode = get_typecode(leaf);
+        container_t *container =
+            container_clone(get_container(src, leaf), typecode);
+        leaf_t dst_leaf = add_container(dst, container, typecode);
+        art_insert(&dst->art, it.key, (art_val_t)dst_leaf);
         art_iterator_next(&it);
     }
+}
+
+// Makes `dst`, whose ART holds no nodes and whose container slots are all
+// NULL, a copy of `src`. Unless `src` is mostly free space, the nodes are
+// copied as they are and each container goes to the same slot, so the leaves
+// stay valid without rebuilding the ART.
+static void copy_into_empty(roaring64_bitmap_t *dst,
+                            const roaring64_bitmap_t *src) {
+    // Every slot below end not in the heap of holes holds a container.
+    uint64_t live = src->end - src->num_holes;
+    if (live < src->end / 2 || live < art_leaf_capacity(&src->art) / 2) {
+        copy_rebuild(dst, src, live);
+        return;
+    }
+    art_copy(&src->art, &dst->art);
+    // A frozen view marks all its slots as taken, so the slot bookkeeping is
+    // derived from the slots rather than copied.
+    uint64_t end = 0;
+    uint64_t num_containers = 0;
+    grow_containers_to(dst, src->end);
+    for (uint64_t i = 0; i < src->end; ++i) {
+        container_t *container = src->containers[i];
+        if (container != NULL) {
+            uint8_t typecode = src->typecodes[i];
+            set_container_at(dst, i, container_clone(container, typecode),
+                             typecode);
+            end = i + 1;
+            num_containers++;
+        }
+    }
+    dst->end = end;
+    holes_clear(dst);
+    uint64_t num_holes = end - num_containers;
+    if (num_holes > dst->holes_capacity) {
+        dst->holes = (uint64_t *)roaring_realloc(dst->holes,
+                                                 num_holes * sizeof(uint64_t));
+        dst->holes_capacity = num_holes;
+    }
+    for (uint64_t i = 0; i < end; ++i) {
+        if (dst->containers[i] == NULL) {
+            holes_push(dst, i);  // in increasing order: no sifting
+        }
+    }
+    update_first_free(dst);
+}
+
+roaring64_bitmap_t *roaring64_bitmap_copy(const roaring64_bitmap_t *r) {
+    roaring64_bitmap_t *result = roaring64_bitmap_create();
+    copy_into_empty(result, r);
     return result;
 }
 
@@ -19103,28 +19219,12 @@ void roaring64_bitmap_overwrite(roaring64_bitmap_t *dest,
     }
     art_free(&dest->art);
 
-    // Reinitialize dest.
-    art_init_cleared(&dest->art);
     dest->flags = 0;
-    dest->first_free = 0;
-    dest->end = 0;
-    holes_clear(dest);
     if (dest->capacity > 0) {
         memset(dest->containers, 0,
                sizeof(dest->containers[0]) * dest->capacity);
     }
-
-    // Copy src's containers into dest.
-    it = art_init_iterator((art_t *)&src->art, /*first=*/true);
-    while (it.value != NULL) {
-        leaf_t leaf = (leaf_t)*it.value;
-        uint8_t typecode = get_typecode(leaf);
-        container_t *container =
-            container_clone(get_container(src, leaf), typecode);
-        leaf_t dest_leaf = add_container(dest, container, typecode);
-        art_insert(&dest->art, it.key, (art_val_t)dest_leaf);
-        art_iterator_next(&it);
-    }
+    copy_into_empty(dest, src);
 }
 
 /**
@@ -19946,17 +20046,31 @@ void roaring64_bitmap_statistics(const roaring64_bitmap_t *r,
     }
 }
 
+typedef struct roaring64_validate_context_s {
+    const roaring64_bitmap_t *r;
+    uint64_t *seen;  // one bit per container slot
+    uint64_t num_leaves;
+} roaring64_validate_context_t;
+
 static bool roaring64_leaf_internal_validate(const art_val_t val,
                                              const char **reason,
                                              void *context) {
     leaf_t leaf = (leaf_t)val;
-    roaring64_bitmap_t *r = (roaring64_bitmap_t *)context;
+    roaring64_validate_context_t *ctx = (roaring64_validate_context_t *)context;
+    const roaring64_bitmap_t *r = ctx->r;
     uint64_t index = get_index(leaf);
     uint8_t typecode = get_typecode(leaf);
     if (index >= r->capacity || r->containers[index] == NULL) {
         *reason = "ART leaf points at an empty container slot";
         return false;
     }
+    uint64_t bit = UINT64_C(1) << (index % 64);
+    if (ctx->seen[index / 64] & bit) {
+        *reason = "two ART leaves point at the same container slot";
+        return false;
+    }
+    ctx->seen[index / 64] |= bit;
+    ctx->num_leaves++;
     if (r->typecodes[index] != typecode) {
         *reason = "typecode array does not match ART leaf";
         return false;
@@ -19974,11 +20088,9 @@ static int compare_uint64(const void *a, const void *b) {
 }
 
 // Checks the bookkeeping of the container slots (see roaring64_bitmap_s).
+// A frozen view has no holes: its slots below end all hold a container.
 static bool roaring64_slots_internal_validate(const roaring64_bitmap_t *r,
                                               const char **reason) {
-    if (r->flags & ROARING_FLAG_FROZEN) {
-        return true;  // read-only: every slot is marked as taken
-    }
     if (r->end > r->capacity) {
         *reason = "container slots end beyond capacity";
         return false;
@@ -20042,8 +20154,25 @@ bool roaring64_bitmap_internal_validate(const roaring64_bitmap_t *r,
     if (!roaring64_slots_internal_validate(r, reason)) {
         return false;
     }
-    return art_internal_validate(&r->art, reason,
-                                 roaring64_leaf_internal_validate, (void *)r);
+    // Every container must belong to exactly one leaf: copies keep the slot
+    // indices, and freeing goes through the leaves.
+    roaring64_validate_context_t ctx;
+    ctx.r = r;
+    ctx.num_leaves = 0;
+    ctx.seen = (uint64_t *)roaring_calloc((r->capacity + 63) / 64 + 1,
+                                          sizeof(uint64_t));
+    if (ctx.seen == NULL) {
+        *reason = "out of memory";
+        return false;
+    }
+    bool ok = art_internal_validate(&r->art, reason,
+                                    roaring64_leaf_internal_validate, &ctx);
+    roaring_free(ctx.seen);
+    if (ok && ctx.num_leaves != r->end - r->num_holes) {
+        *reason = "a container slot is not referenced by any ART leaf";
+        return false;
+    }
+    return ok;
 }
 
 bool roaring64_bitmap_equals(const roaring64_bitmap_t *r1,
@@ -20375,6 +20504,10 @@ void roaring64_bitmap_or_inplace(roaring64_bitmap_t *r1,
     if (r1 == r2) {
         return;
     }
+    if (art_is_empty(&r1->art)) {
+        roaring64_bitmap_overwrite(r1, r2);
+        return;
+    }
     art_iterator_t it1 = art_init_iterator(&r1->art, /*first=*/true);
     art_iterator_t it2 = art_init_iterator((art_t *)&r2->art, /*first=*/true);
 
@@ -20492,7 +20625,10 @@ uint64_t roaring64_bitmap_xor_cardinality(const roaring64_bitmap_t *r1,
 
 void roaring64_bitmap_xor_inplace(roaring64_bitmap_t *r1,
                                   const roaring64_bitmap_t *r2) {
-    assert(r1 != r2);
+    if (r1 == r2) {
+        roaring64_bitmap_clear(r1);
+        return;
+    }
     art_iterator_t it1 = art_init_iterator(&r1->art, /*first=*/true);
     art_iterator_t it2 = art_init_iterator((art_t *)&r2->art, /*first=*/true);
 
@@ -20619,6 +20755,10 @@ uint64_t roaring64_bitmap_andnot_cardinality(const roaring64_bitmap_t *r1,
 
 void roaring64_bitmap_andnot_inplace(roaring64_bitmap_t *r1,
                                      const roaring64_bitmap_t *r2) {
+    if (r1 == r2) {
+        roaring64_bitmap_clear(r1);
+        return;
+    }
     art_iterator_t it1 = art_init_iterator(&r1->art, /*first=*/true);
     art_iterator_t it2 = art_init_iterator((art_t *)&r2->art, /*first=*/true);
 
@@ -21000,7 +21140,7 @@ size_t roaring64_bitmap_portable_size_in_bytes(const roaring64_bitmap_t *r) {
             // Read the containers in batches, so that their cache misses
             // overlap instead of each one waiting behind the tree walk.
             enum { LEAF_BATCH_SIZE = 64 };
-            leaf_t leaves[LEAF_BATCH_SIZE];
+            CROARING_INDETERMINATE leaf_t leaves[LEAF_BATCH_SIZE];
             int32_t num_leaves = 0;
             do {
                 leaves[num_leaves++] = (leaf_t)*it.value;

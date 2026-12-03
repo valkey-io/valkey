@@ -88,14 +88,14 @@ bitmap is built at once:
 | Path | `run_optimize` | `shrink_to_fit` |
 |---|---|---|
 | String to bitmap: `BITCONVERT key BITMAP`, string sources of `BITOP`, `BITEXPORT` of a string | yes | yes |
-| `BITIMPORT`, RDB load, `RESTORE` (also full sync) | no: the containers are those of the payload | yes, though there is little to free: the deserializer allocates exact sizes |
+| `BITIMPORT`, RDB load, `RESTORE` (also full sync) | no: the containers are those of the payload, except that a run container of more than 2,047 runs is converted (Section 2.4) | yes, though there is little to free: the deserializer allocates exact sizes |
 | `SETBIT`, `BITFIELD` | no | no |
 | `BITOP` result | no: CRoaring picks the containers (for example, `NOT` of a sparse bitmap gives run containers) | no |
 | `COPY` (`roaring_bitmap_copy`) | no | no: the copy has the same containers |
 
 So a bitmap built by bit writes keeps whatever containers the writes left,
 until it is converted to a string and back. `BITIMPORT` keeps the containers of
-its payload, like `RESTORE`, so AOF rewrite and atomic slot migration, which
+its payload, like `RESTORE` (but for run containers larger than a bitset), so AOF rewrite and atomic slot migration, which
 send `BITIMPORT`, rebuild the source's containers exactly. A client that wants
 run containers calls `runOptimize()` in its Roaring library before sending. In a test, `BITOP NOT` of a sparse
 bitmap of 1,527 chunks took 37.9 KB, and 32.1 KB after `BITCONVERT` to a
@@ -119,7 +119,9 @@ Payloads from outside (`BITIMPORT`, RDB, `RESTORE`) are validated before use
   toggling one value around 4,096 converts the container back and forth.
 - **Run.** Adding or removing a value extends, merges or splits runs; the run
   list grows like an array. A run container stays a run container, even when
-  an array or a bitset would be smaller, until the next `run_optimize`.
+  an array would be smaller, until the next `run_optimize`. Once it has more
+  than 2,047 runs (from 2,048 runs, it takes more than a bitset's 8 KB),
+  CRoaring (since 5.6.0) converts it to a bitset or an array.
 - **Empty container.** Removing the last value of a chunk frees its container
   and removes it from the top-level array.
 
@@ -186,13 +188,13 @@ One difference from strings remains at the default limit. For a string,
 below bit 2^32 and ends past it grows the string a few bytes past 512 MB. A
 bitmap checks the end of the field, and that write fails.
 
-**Memory.** The length bounds the memory: at most 65,536 containers. CRoaring
-does not convert a run container when one value is added or removed, so
-`SETBIT` and `BITFIELD` could split a container into up to 32,768 runs (128 KB,
-16 times a bitset), and an imported payload can hold such containers. We
-convert a run container to a bitset or an array as soon as it has more than
-2,047 runs (from 2,048 runs, it takes more than a bitset's 8 KB), after each
-write and whenever a bitmap is made (`BITCONVERT`, `BITIMPORT`, RDB, `BITOP`).
+**Memory.** The length bounds the memory: at most 65,536 containers. A run
+container can hold up to 32,768 runs (128 KB, 16 times a bitset). Since 5.6.0,
+CRoaring converts a run container to a bitset or an array once it has more
+than 2,047 runs (from 2,048 runs, it takes more than a bitset's 8 KB), on every
+write (`SETBIT`, `BITFIELD`) and set operation (`BITOP`). A payload
+(`BITIMPORT`, RDB, `RESTORE`) can still hold larger run containers, and the
+deserializer keeps them, so we convert those when we load the payload.
 A container then takes at most about 10 KB, its spare capacity included, plus a
 16-byte struct and 11 bytes in the top-level array: at most about 650 MB for a
 full bitmap, against 512 MB for the equivalent string. Typical bitmaps use far

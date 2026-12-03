@@ -93,11 +93,7 @@ CRoaring is imported as the single-file amalgamation (`roaring.c` and
 which hides the CRoaring symbols to avoid conflicts with modules loaded by
 Valkey.
 
-The vendored copy is built from commit
-`b4cc0c48cd608addf91cf1595b2f268d9b2d2e66` (the merge of
-RoaringBitmap/CRoaring#961, after release 5.5.5), so `ROARING_VERSION` in
-`roaring.h` still reads 5.5.5. Once a release includes that commit, prefer the
-release files.
+The vendored copy is release 5.6.0.
 
 To upgrade CRoaring to a release:
 

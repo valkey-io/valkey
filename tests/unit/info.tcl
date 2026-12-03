@@ -572,27 +572,36 @@ start_server {tags {"info" "external:skip"}} {
 
     test {memory: used_memory_dataset does not underflow when overhead exceeds used_memory} {
         r flushall
-
-        # Multiple clients subscribing to the same large channel share one robj,
-        # while pubsubMemOverhead() attributes the channel size to each client.
-        # Once clientsCron updates stat_clients_type_memory, used_memory_overhead
-        # deterministically exceeds used_memory.
-        set chan [string repeat "c" 262144]
-        for {set i 0} {$i < 12} {incr i} {
-            set rd [valkey_deferring_client]
-            test_defer [list $rd close]
-            $rd subscribe $chan
-            $rd read
-        }
-
         r set k v
-        wait_for_condition 50 100 {
-            [s used_memory_overhead] > [s used_memory]
-        } else {
-            fail "used_memory_overhead never exceeded used_memory"
+
+        # Client memory is accounted incrementally by clientsCron. Queue large
+        # commands in a transaction and wait for the cron to account them in
+        # stat_clients_type_memory, then pause the cron and discard the
+        # transaction. The memory is released while the stale client accounting
+        # remains, so used_memory_overhead deterministically exceeds used_memory.
+        set val [string repeat "v" 262144]
+        set count 32
+        set total [expr {$count * [string length $val]}]
+        set rd [valkey_client]
+        $rd multi
+        for {set i 0} {$i < $count} {incr i} {
+            $rd set foo $val
         }
-        assert_equal [s used_memory_dataset] 0
+        wait_for_condition 50 100 {
+            [s mem_clients_normal] >= $total
+        } else {
+            fail "queued commands were not accounted as client memory"
+        }
+
+        r debug pause-cron 1
+        $rd discard
+        set info_mem [r info memory]
         set mem_stats [r memory stats]
+        r debug pause-cron 0
+        $rd close
+
+        assert_morethan [getInfoProperty $info_mem used_memory_overhead] [getInfoProperty $info_mem used_memory]
+        assert_equal [getInfoProperty $info_mem used_memory_dataset] 0
         assert_equal [dict get $mem_stats dataset.bytes] 0
         assert_equal [dict get $mem_stats keys.bytes-per-key] 0
     }

@@ -53,7 +53,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         assert_equal "bar" [r 0 get foo]
         assert_equal "foo" [r 0 get bar]
     }
-    
+
     test {Cross slot commands are also blocked if they disagree with pre-declared keys} {
         assert_error "ERR Script attempted to access keys that do not hash to the same slot*" {
             r 0 eval {#!lua
@@ -85,7 +85,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
                 return 1
             } 0
         } e
-        
+
         assert_match {*Can not run script on cluster, 'no-cluster' flag is set*} $e
     }
 
@@ -114,5 +114,52 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         R 1 READONLY
         catch {R 1 eval_ro {return redis.call('del', KEYS[1])} 1 script_ro_key} err
         assert_match {*Write commands are not allowed from read-only scripts*} $err
+    }
+}
+
+start_cluster 2 0 {tags {external:skip cluster}} {
+    test "Script stays killable after its write to a non-local key is rejected" {
+        R 0 flushall
+        R 0 config set busy-reply-threshold 10
+        set rd [valkey_deferring_client 0]
+        test_defer_fail {catch {R 0 shutdown nosave}}
+
+        $rd eval "server.pcall('del', 'foo'); while true do end" 0
+        wait_for_condition 100 50 {
+            [catch {R 0 ping} e] && [string match {BUSY*} $e]
+        } else {
+            fail "script never became busy"
+        }
+
+        # Nothing was written, so SCRIPT KILL must not reply UNKILLABLE.
+        assert_equal OK [R 0 script kill]
+        assert_error {ERR*killed by user*} {$rd read}
+        assert_equal 0 [R 0 dbsize]
+        $rd close
+    }
+
+    test "SCRIPT KILL works after a script's cross-slot write was rejected" {
+        R 0 flushall
+        R 0 config set busy-reply-threshold 10
+        set rd [valkey_deferring_client 0]
+        test_defer_fail {catch {R 0 shutdown nosave}}
+
+        # baz and bar hash to different slots, both owned by node 0.
+        $rd eval {#!lua
+            server.pcall('get', 'baz')
+            server.pcall('set', 'bar', 'x')
+            while true do end
+        } 0
+        wait_for_condition 100 50 {
+            [catch {r 0 ping} e] && [string match {BUSY*} $e]
+        } else {
+            fail "script never became busy"
+        }
+
+        # The rejected write must not mark the script as having written.
+        assert_equal OK [R 0 script kill]
+        assert_error {ERR*killed by user*} {$rd read}
+        assert_equal 0 [R 0 dbsize]
+        $rd close
     }
 }

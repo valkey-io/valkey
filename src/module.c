@@ -6788,6 +6788,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     sds reply_error_msg = NULL;
     int replicate = 0;             /* Replicate this command? */
     int error_as_call_replies = 0; /* return errors as ValkeyModuleCallReply object */
+    int set_script_dirty = 0;      /* Mark the script dirty. */
     uint64_t cmd_flags;
     errno = 0;
 
@@ -7028,7 +7029,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             }
 
             if (is_running_script) {
-                scriptSetWriteDirtyFlag();
+                set_script_dirty = 1;
             }
         }
 
@@ -7099,6 +7100,13 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
 
     if (flags & VALKEYMODULE_CALL_ARGV_DRY_RUN) {
         goto cleanup;
+    }
+
+    /* Set the dirty flag only after all validations have passed. A rejected
+     * write caught by server.pcall must not mark the script as having modified
+     * data, otherwise SCRIPT KILL would report UNKILLABLE. */
+    if (set_script_dirty) {
+        scriptSetWriteDirtyFlag();
     }
 
     /* We need to use a global replication_allowed flag in order to prevent

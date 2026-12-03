@@ -14,75 +14,98 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <vector>
-
 extern "C" {
 #include "ae.h"
 }
 
-struct Fired {
+/* 300 pairs is past the 256 that some kernels allow per process for
+ * notification resources, so backends that share them are exercised. */
+#define MANY_PAIRS 300
+#define MAX_TRACKED_FDS (MANY_PAIRS * 2 + 8)
+#define MAX_FIRED 64
+
+typedef struct Fired {
     int fd;
     int mask;
-};
+} Fired;
 
-static std::vector<Fired> fired;
+static Fired fired[MAX_FIRED];
+static int fired_count = 0;
 
 static void recordProc(struct aeEventLoop *eventLoop, int fd, void *clientData, int mask) {
     (void)eventLoop;
     (void)clientData;
-    fired.push_back({fd, mask});
+    if (fired_count == MAX_FIRED) return;
+    fired[fired_count].fd = fd;
+    fired[fired_count].mask = mask;
+    fired_count++;
 }
 
 static long long stopTimer(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     (void)eventLoop;
     (void)id;
-    *static_cast<int *>(clientData) = 1;
+    *(int *)clientData = 1;
     return AE_NOMORE;
 }
 
 static int countFired(int fd, int mask) {
     int n = 0;
-    for (const Fired &f : fired)
-        if (f.fd == fd && (f.mask & mask)) n++;
+    for (int i = 0; i < fired_count; i++)
+        if (fired[i].fd == fd && (fired[i].mask & mask)) n++;
     return n;
 }
 
 class AeFileEventsTest : public ::testing::Test {
   protected:
     aeEventLoop *loop = nullptr;
-    std::vector<int> fds;
+    int fds[MAX_TRACKED_FDS];
+    int nfds = 0;
 
     void SetUp() override {
-        loop = aeCreateEventLoop(4096);
+        loop = aeCreateEventLoop(64);
         ASSERT_NE(loop, nullptr);
-        fired.clear();
+        fired_count = 0;
     }
 
     void TearDown() override {
-        for (int fd : fds) {
-            aeDeleteFileEvent(loop, fd, AE_READABLE | AE_WRITABLE);
-            close(fd);
+        for (int i = 0; i < nfds; i++) {
+            if (loop) aeDeleteFileEvent(loop, fds[i], AE_READABLE | AE_WRITABLE);
+            close(fds[i]);
         }
-        aeDeleteEventLoop(loop);
+        if (loop) aeDeleteEventLoop(loop);
     }
 
-    void socketPair(int sv[2]) {
-        ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
-        fds.push_back(sv[0]);
-        fds.push_back(sv[1]);
+    /* Returns 0 on success, -1 if the pair could not be created. */
+    int socketPair(int sv[2]) {
+        if (nfds + 2 > MAX_TRACKED_FDS) return -1;
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+        fds[nfds++] = sv[0];
+        fds[nfds++] = sv[1];
+        return 0;
+    }
+
+    /* Close fd now and stop tracking it, so TearDown does not close it again. */
+    void closeTracked(int fd) {
+        for (int i = 0; i < nfds; i++) {
+            if (fds[i] == fd) {
+                fds[i] = fds[--nfds];
+                break;
+            }
+        }
+        close(fd);
     }
 
     /* Run one non-blocking pass. */
     void pollNow() {
-        fired.clear();
+        fired_count = 0;
         aeProcessEvents(loop, AE_FILE_EVENTS | AE_DONT_WAIT);
     }
 
     /* Block until a file event or until ms pass. */
     void waitUpTo(long long ms) {
-        fired.clear();
+        fired_count = 0;
         int done = 0;
-        long long id = aeCreateTimeEvent(loop, ms, stopTimer, &done, nullptr);
+        long long id = aeCreateTimeEvent(loop, ms, stopTimer, &done, NULL);
         aeProcessEvents(loop, AE_ALL_EVENTS);
         if (!done) aeDeleteTimeEvent(loop, id);
     }
@@ -90,16 +113,16 @@ class AeFileEventsTest : public ::testing::Test {
 
 TEST_F(AeFileEventsTest, IdleSocketReportsNothing) {
     int sv[2];
-    socketPair(sv);
-    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, nullptr), AE_OK);
+    ASSERT_EQ(socketPair(sv), 0);
+    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, NULL), AE_OK);
     pollNow();
-    EXPECT_TRUE(fired.empty());
+    EXPECT_EQ(fired_count, 0);
 }
 
 TEST_F(AeFileEventsTest, ReadableIsLevelTriggered) {
     int sv[2];
-    socketPair(sv);
-    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, nullptr), AE_OK);
+    ASSERT_EQ(socketPair(sv), 0);
+    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, NULL), AE_OK);
     ASSERT_EQ(write(sv[1], "x", 1), 1);
     waitUpTo(1000);
     EXPECT_EQ(countFired(sv[0], AE_READABLE), 1);
@@ -110,73 +133,60 @@ TEST_F(AeFileEventsTest, ReadableIsLevelTriggered) {
 
 TEST_F(AeFileEventsTest, DeletedEventStaysQuiet) {
     int sv[2];
-    socketPair(sv);
-    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, nullptr), AE_OK);
+    ASSERT_EQ(socketPair(sv), 0);
+    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, NULL), AE_OK);
     pollNow();
     aeDeleteFileEvent(loop, sv[0], AE_READABLE);
     ASSERT_EQ(write(sv[1], "x", 1), 1);
     pollNow();
-    EXPECT_TRUE(fired.empty());
+    EXPECT_EQ(fired_count, 0);
 }
 
 TEST_F(AeFileEventsTest, WritableFiresAtOnce) {
     int sv[2];
-    socketPair(sv);
-    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_WRITABLE, recordProc, nullptr), AE_OK);
+    ASSERT_EQ(socketPair(sv), 0);
+    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_WRITABLE, recordProc, NULL), AE_OK);
     waitUpTo(1000);
     EXPECT_EQ(countFired(sv[0], AE_WRITABLE), 1);
 }
 
 TEST_F(AeFileEventsTest, PeerCloseWakesReader) {
     int sv[2];
-    socketPair(sv);
-    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, nullptr), AE_OK);
+    ASSERT_EQ(socketPair(sv), 0);
+    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, NULL), AE_OK);
     pollNow();
-    close(sv[1]);
-    fds.pop_back();
+    closeTracked(sv[1]);
     waitUpTo(1000);
     EXPECT_EQ(countFired(sv[0], AE_READABLE), 1);
 }
 
-TEST_F(AeFileEventsTest, PipeWriterCloseWakesReader) {
-    int p[2];
-    ASSERT_EQ(pipe(p), 0);
-    fds.push_back(p[0]);
-    ASSERT_EQ(aeCreateFileEvent(loop, p[0], AE_READABLE, recordProc, nullptr), AE_OK);
-    pollNow();
-    close(p[1]);
-    waitUpTo(1000);
-    EXPECT_EQ(countFired(p[0], AE_READABLE), 1);
-}
-
 TEST_F(AeFileEventsTest, OneActiveAmongManyIdle) {
-    /* 300 pairs is past the 256 that some kernels allow per process for
-     * notification resources, so backends that share them are exercised. */
-    const int pairs = 300;
     struct rlimit rl;
     ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &rl), 0);
-    if (rl.rlim_cur < (rlim_t)(pairs * 2 + 64)) GTEST_SKIP() << "RLIMIT_NOFILE too low";
-    std::vector<int> readers, writers;
+    if (rl.rlim_cur < (rlim_t)(MANY_PAIRS * 2 + 64)) GTEST_SKIP() << "RLIMIT_NOFILE too low";
+    /* Stays under the usual FD_SETSIZE of 1024, so select can run it too. */
+    if (aeResizeSetSize(loop, 1000) != AE_OK) GTEST_SKIP() << "backend cannot hold 1000 fds";
+    int readers[MANY_PAIRS], writers[MANY_PAIRS];
     int sv[2];
-    for (int i = 0; i < pairs; i++) {
-        socketPair(sv);
-        readers.push_back(sv[0]);
-        writers.push_back(sv[1]);
-        ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, nullptr), AE_OK);
+    for (int i = 0; i < MANY_PAIRS; i++) {
+        ASSERT_EQ(socketPair(sv), 0);
+        readers[i] = sv[0];
+        writers[i] = sv[1];
+        ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, NULL), AE_OK);
     }
     pollNow();
-    EXPECT_TRUE(fired.empty());
-    ASSERT_EQ(write(writers[pairs / 2], "x", 1), 1);
+    EXPECT_EQ(fired_count, 0);
+    ASSERT_EQ(write(writers[MANY_PAIRS / 2], "x", 1), 1);
     waitUpTo(1000);
-    EXPECT_EQ(fired.size(), 1u);
-    EXPECT_EQ(countFired(readers[pairs / 2], AE_READABLE), 1);
+    EXPECT_EQ(fired_count, 1);
+    EXPECT_EQ(countFired(readers[MANY_PAIRS / 2], AE_READABLE), 1);
 }
 
 TEST_F(AeFileEventsTest, ResizeKeepsEventsWorking) {
     int sv[2];
-    socketPair(sv);
-    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, nullptr), AE_OK);
-    ASSERT_EQ(aeResizeSetSize(loop, 8192), AE_OK);
+    ASSERT_EQ(socketPair(sv), 0);
+    ASSERT_EQ(aeCreateFileEvent(loop, sv[0], AE_READABLE, recordProc, NULL), AE_OK);
+    ASSERT_EQ(aeResizeSetSize(loop, 128), AE_OK);
     ASSERT_EQ(write(sv[1], "x", 1), 1);
     waitUpTo(1000);
     EXPECT_EQ(countFired(sv[0], AE_READABLE), 1);

@@ -378,6 +378,30 @@ size_t bitmapRoaringFreeEffort(const robj *o) {
     return (size_t)getBitmap(o)->rb->high_low_container.size * 2 + 3;
 }
 
+/* ----------------------------- Fork child -------------------------------- */
+
+/* Releases to the OS the pages of the bitmap, in a fork child that has saved
+ * it and will not read it again, so that writes in the parent do not copy
+ * them. 'size_hint' is the serialized size: as for the other types, we walk
+ * the containers only when they average at least a page, as bitsets (8 KB)
+ * do. */
+void bitmapRoaringDismiss(robj *o, size_t size_hint) {
+    const roaring_array_t *ra = &getBitmap(o)->rb->high_low_container;
+    if (ra->size > 0 && size_hint / (size_t)ra->size >= server.page_size) {
+        for (int32_t i = 0; i < ra->size; i++) {
+            const container_t *c = ra->containers[i];
+            switch (ra->typecodes[i]) {
+            case BITSET_CONTAINER_TYPE: dismissMemory(const_CAST_bitset(c)->words, 0); break;
+            case ARRAY_CONTAINER_TYPE: dismissMemory(const_CAST_array(c)->array, 0); break;
+            case RUN_CONTAINER_TYPE: dismissMemory(const_CAST_run(c)->runs, 0); break;
+            default: break; /* Shared containers may belong to other bitmaps. */
+            }
+        }
+    }
+    /* One block holds the container pointers, the keys and the typecodes. */
+    dismissMemory(ra->containers, 0);
+}
+
 /* ----------------------------- Defrag ------------------------------------ */
 
 /* Number of containers of the bitmap, for active defrag to decide whether to
@@ -423,8 +447,15 @@ static void defragContainer(roaring_array_t *ra, int32_t i, void *(*defragfn)(vo
         uint64_t *newwords;
         if (bc->words && (newwords = defragfn(bc->words))) {
             /* CRoaring allocates the words aligned to a cache line. jemalloc
-             * aligns blocks of this size (8 KB) to a page. */
-            serverAssert(((uintptr_t)newwords & (CACHE_LINE_SIZE - 1)) == 0);
+             * puts blocks of this size (8 KB) on a page, but the allocator of
+             * DEBUG_FORCE_DEFRAG builds without jemalloc (libc malloc) does
+             * not align them: copy them to an aligned block. */
+            if ((uintptr_t)newwords & (CACHE_LINE_SIZE - 1)) {
+                uint64_t *aligned = zmalloc_cache_aligned(BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t));
+                memcpy(aligned, newwords, BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t));
+                zfree(newwords);
+                newwords = aligned;
+            }
             bc->words = newwords;
         }
         break;

@@ -35,6 +35,9 @@ size_t bitmapRoaringAllocSize(const struct serverObject *o);
 size_t bitmapRoaringFreeEffort(const struct serverObject *o);
 void bitmapRoaringDigest(unsigned char *digest, const struct serverObject *o);
 
+/* Fork child: releases the pages of a saved bitmap. */
+void bitmapRoaringDismiss(struct serverObject *o, size_t size_hint);
+
 /* Active defrag. 'defragfn' returns the new pointer of a moved allocation, or
  * NULL if it was not moved. */
 size_t bitmapRoaringContainerCount(const struct serverObject *o);

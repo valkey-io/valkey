@@ -464,10 +464,16 @@ run_solo {defrag} {
             set big 24000
             set small 1000
             # 32 bytes set to 0xff per container: 256 values, an array
-            # container of a few hundred bytes.
+            # container of a few hundred bytes. Every 32nd container gets 65
+            # words of 64 set bits, one word out of two: 4,160 values, a
+            # bitset container (8 KB, aligned to a cache line).
             set ops {}
             for {set j 0} {$j < 32} {incr j} {
                 lappend ops set u8 [expr {$j * 256}] 255
+            }
+            set dense_ops {}
+            for {set j 0} {$j < 65} {incr j} {
+                lappend dense_ops set i64 [expr {$j * 128}] -1
             }
 
             perform_defrag_test $title populate {
@@ -490,7 +496,7 @@ run_solo {defrag} {
                         }
                         set base [expr {$c << 16}]
                         set cmd [list bitfield $key]
-                        foreach {op enc off val} $ops {
+                        foreach {op enc off val} [expr {$c % 32 == 0 ? $dense_ops : $ops}] {
                             lappend cmd $op $enc [expr {$base + $off}] $val
                         }
                         $rd {*}$cmd
@@ -499,7 +505,8 @@ run_solo {defrag} {
                 }
                 client_reply_off_wait_for_server $rd
                 assert_equal bitmap [r type a0]
-                assert_equal [expr {$big * 256}] [r bitcount a0]
+                set dense [expr {$big / 32}]
+                assert_equal [expr {($big - $dense) * 256 + $dense * 4160}] [r bitcount a0]
             } fragment {
                 foreach key $keys {
                     if {[string index $key 0] eq "b"} {$rd del $key}

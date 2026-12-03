@@ -874,13 +874,15 @@ static insertResult innerNodeHandleChildSplit(innerNode *parent, node *new_child
 
 /* Class a full leaf grows to for one more record, or -1 if it must split
  * (largest class, or the item cap). An insert at a tree edge (append or
- * prepend) grows straight to the largest class: more edge inserts follow. */
+ * prepend) grows straight to the largest class when the tree has more than
+ * one leaf: more edge inserts follow. A single-leaf tree is a small set and
+ * grows to the fitting class, so a set of 2 to 10 members stays small. */
 /* A grow takes exactly the class that fits: any slack shows up 1:1 in the
  * bytes per element after a random load (measured: one extra class cost
  * +2.8 B/elem at 1M x 24 B members). */
-static int leafGrowClass(const leafNode *leaf, size_t rec, TraversalHint hint) {
+static int leafGrowClass(const fbtreeIndex *fbt, const leafNode *leaf, size_t rec, TraversalHint hint) {
     if (leaf->header.num_items >= LEAF_MAX_ITEMS || leaf->header.cls == LEAF_MAX_CLASS) return -1;
-    if (hint != HINT_NONE) return LEAF_MAX_CLASS;
+    if (hint != HINT_NONE && fbt->root != (const node *)leaf) return LEAF_MAX_CLASS;
     return leafClassFor(LEAF_HDR + leafUsed(leaf) + slotCost(rec));
 }
 
@@ -897,7 +899,7 @@ static insertResult subtreeInsert(fbtreeIndex *fbt, node *n, const newKey *nk, T
         leafNode *leaf = (leafNode *)n;
         size_t rec = newKeyRecSize(nk);
         if (!leafCanFit(leaf, rec)) {
-            int cls = leafGrowClass(leaf, rec, hint);
+            int cls = leafGrowClass(fbt, leaf, rec, hint);
             if (cls < 0) return leafNodeSplit(fbt, leaf, nk, hint);
             /* Grow: rebuild into the next fitting class (all handles move). */
             leafNode *nl;

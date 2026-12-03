@@ -1,3 +1,9 @@
+/*
+ * Copyright Valkey Contributors.
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
 /* ae_qnx.c: QNX Neutrino (8.0) backend for the ae event library.
  *
  * QNX has no epoll, kqueue or event ports. Its native readiness primitive
@@ -15,7 +21,8 @@
  *    message per fd both verifies the pulse and renews the arm. The
  *    conditions cover what poll() reports as hang-up and error: a closed
  *    peer is input, a reset is input and output, a refused connect is
- *    output (probes/ionotify_semantics.c). poll() is not used at all.
+ *    output; this was measured against io-sock and the pipe manager on
+ *    QNX 8.0. poll() is not used at all.
  *
  * 2. Registered events are scarce. MsgRegisterEvent() is capped per
  *    process by RLIMIT_SIGEVENT_NP, which defaults to 256. That is also the
@@ -54,6 +61,9 @@
  *    the two: the second state's events are registered again to send their
  *    pulses, under their own code, to the main channel. The main state
  *    then wakes for high-priority traffic and reports the token readable.
+ *    Both states then touch each other's lists, and with io-threads ae.c
+ *    may poll the main state on an IO thread while the main thread polls
+ *    the QoS state, so a linked pair polls under one mutex.
  *
  * Arming is lazy: aeApiAddEvent() only records the mask and queues the fd.
  * Mask changes made by handlers during one loop iteration collapse into a
@@ -62,14 +72,15 @@
  * Deleting an event does not disarm it; a stale pulse costs one check of
  * its bucket and reports nothing.
  *
- * QNX API references (8.0): docs/design.md lists every call with its URL.
- *
- * This file is released under the BSD 3-Clause license, like the rest of
- * Valkey.
+ * The calls used are documented in the QNX 8.0 C library reference, for
+ * example https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/i/ionotify.html
+ * and, in the same directory, m/msgregisterevent.html and
+ * m/msgreceivepulse.html.
  */
 
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <sys/iomsg.h>
@@ -102,7 +113,7 @@
  * every client that sends its first request becomes busy, including the idle
  * clients that connect, send one request and then sit; they stay in busy
  * buckets until AE_QNX_DEMOTE_SCANS checks have found nothing, and each of
- * those checks is a kernel message (evidence/vm/slow-corner-timing.txt). */
+ * those checks is a kernel message. */
 #ifndef AE_QNX_PROMOTE_FIRES
 #define AE_QNX_PROMOTE_FIRES 2
 #endif
@@ -211,6 +222,7 @@ typedef struct aeApiState {
 
     struct aeApiState *qos;    /* rule 5: the state whose pulses arrive on our channel */
     struct aeApiState *parent; /* rule 5, on that state: the state it is linked to */
+    pthread_mutex_t poll_lock; /* rule 5: held by either aeApiPoll() of a linked pair */
 
 #if AE_QNX_SWEEP_MS > 0
     uint64_t next_sweep_ns;
@@ -263,6 +275,19 @@ static void aeQnxSplitBuckets(aeApiState *state, int setsize) {
 static int aeQnxSizeFds(aeApiState *state, int setsize) {
     int old = state->setsize;
 
+    /* ae.c only shrinks below maxfd + 1, so listed fds past the new end
+     * have no mask left. Drop them while the lists still have their old
+     * size: a deleted fd stays listed until the next round, so either list
+     * can be longer than setsize. */
+    int j = 0;
+    for (int i = 0; i < state->nrearm; i++)
+        if (state->rearm[i] < setsize) state->rearm[j++] = state->rearm[i];
+    state->nrearm = j;
+    j = 0;
+    for (int i = 0; i < state->nready; i++)
+        if (state->ready[i] < setsize) state->ready[j++] = state->ready[i];
+    state->nready = j;
+
     state->mask = zrealloc(state->mask, setsize);
     state->armed = zrealloc(state->armed, setsize);
     state->flags = zrealloc(state->flags, setsize);
@@ -277,17 +302,6 @@ static int aeQnxSizeFds(aeApiState *state, int setsize) {
         memset(state->rmask + old, 0, setsize - old);
         memset(state->quiet + old, 0, setsize - old);
     }
-
-    /* ae.c only shrinks below maxfd + 1, so listed fds past the new end
-     * have no mask left. Drop them. */
-    int j = 0;
-    for (int i = 0; i < state->nrearm; i++)
-        if (state->rearm[i] < setsize) state->rearm[j++] = state->rearm[i];
-    state->nrearm = j;
-    j = 0;
-    for (int i = 0; i < state->nready; i++)
-        if (state->ready[i] < setsize) state->ready[j++] = state->ready[i];
-    state->nready = j;
     if (setsize < old) old = setsize;
     state->setsize = old; /* aeQnxSplitBuckets() walks the fds that exist */
     aeQnxSplitBuckets(state, setsize);
@@ -326,6 +340,7 @@ static void aeApiFree(aeApiState *state) {
     zfree(state->quiet);
     zfree(state->rearm);
     zfree(state->ready);
+    pthread_mutex_destroy(&state->poll_lock);
     zfree(state);
 }
 
@@ -358,6 +373,10 @@ static aeApiState *aeApiCreate(int setsize) {
     }
 #endif
     state->chid = state->coid = state->sock_anchor = state->pipe_anchor = -1;
+    if (pthread_mutex_init(&state->poll_lock, NULL) != 0) {
+        zfree(state);
+        return NULL;
+    }
     /* FIXED_PRIORITY: a pulse must not change the priority of the thread
      * that runs the event loop. */
     state->chid = ChannelCreate(_NTO_CHF_PRIVATE | _NTO_CHF_FIXED_PRIORITY);
@@ -634,8 +653,12 @@ static int aeApiPoll(aeApiState *state,
     /* Rule 5: a linked QoS state has no channel traffic of its own. */
     aeApiState *rx = state->parent ? state->parent : state;
     aeApiState *qos = state->qos;
+    /* The pair is linked once, while the loop is set up, before any IO
+     * thread polls it. Both polls are then serialized on the main state. */
+    pthread_mutex_t *lock = rx->qos != NULL ? &rx->poll_lock : NULL;
     int numevents = 0;
 
+    if (lock) pthread_mutex_lock(lock);
     AE_QNX_COUNT(rounds);
 #if AE_QNX_SWEEP_MS > 0
     uint64_t now = aeQnxNow();
@@ -736,6 +759,7 @@ static int aeApiPoll(aeApiState *state,
         fired[numevents].mask = AE_READABLE;
         numevents++;
     }
+    if (lock) pthread_mutex_unlock(lock);
     return numevents;
 }
 

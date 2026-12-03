@@ -19,8 +19,9 @@
  *   PAUSETEST.WRITE_NOFLAGS    - VM_Call or VM_Replicate from a non-write command
  *   PAUSETEST.PAUSE_INCR       - VM_Call("CLIENT PAUSE"), then VM_Call("INCR")
  *   PAUSETEST.TSC_INCR         - VM_Call("INCR") through a thread-safe context
- *   PAUSETEST.ARM_HOOK         - arms a one-shot client connect/disconnect hook
+ *   PAUSETEST.ARM_HOOK         - arms a one-shot disconnect, connect or postjob hook
  *   PAUSETEST.HOOK_RESULT      - returns the result of the last hook write
+ *   PAUSETEST.GATE             - controls the gate that busy test scripts wait on
  *   PAUSETEST.TIMER_CALL       - schedules a timer that does VM_Call("SET")
  *   PAUSETEST.TIMER_REPLICATE  - schedules a timer that does VM_Replicate
  *   PAUSETEST.TIMER_VERBATIM   - schedules a timer that does VM_ReplicateVerbatim
@@ -32,6 +33,11 @@
  *   pausetest_ksn:*    - VM_Call("INCR", "!") on pausetest_ksn_counter
  *   pausetest_ksnrep:* - VM_Call("INCR") on pausetest_ksnrep_counter, then
  *                        VM_Replicate("INCR")
+ *
+ * The hooks armed by PAUSETEST.ARM_HOOK run VM_Call("INCR", "!") on
+ * pausetest_hook_counter: on the next client disconnect or connect, or in the
+ * post-notification job that a second keyspace notification handler adds on
+ * the next write to a pausetest_postjob:* string key.
  *
  * The WRITE_NOFLAGS and PAUSE_INCR commands have no write flag and are allowed
  * while the server is busy, so only the module-side check can reject them.
@@ -184,10 +190,12 @@ int PauseTestTscIncr_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, in
     return ValkeyModule_ReplyWithSimpleString(ctx, result);
 }
 
-/* One-shot client change hooks. When armed, the next matching event runs
- * VM_Call("INCR", "!") on pausetest_hook_counter and records whether it was
- * allowed. */
-static int hook_disconnect = 0, hook_connect = 0;
+/* One-shot hooks. When armed, the next client disconnect or connect event, or
+ * the post-notification job added by the next write to a string key with
+ * POSTJOB_KEY_PREFIX, runs VM_Call("INCR", "!") on pausetest_hook_counter and
+ * records whether it was allowed. */
+#define POSTJOB_KEY_PREFIX "pausetest_postjob:"
+static int hook_disconnect = 0, hook_connect = 0, hook_postjob = 0;
 static const char *hook_result = "NONE";
 
 static void hookIncr(ValkeyModuleCtx *ctx) {
@@ -207,7 +215,28 @@ static void clientChangeHook(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t
     hookIncr(ctx);
 }
 
-/* PAUSETEST.ARM_HOOK disconnect|connect - Arm a one-shot hook. */
+static void postJobHook(ValkeyModuleCtx *ctx, void *pd) {
+    UNUSED(pd);
+    hookIncr(ctx);
+}
+
+/* Keyspace notification handler for the postjob hook. The job it adds runs
+ * after the command that fired the notification returns, and for a command in
+ * MULTI/EXEC after execCommand() returns. */
+static int postJobKsnHandler(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
+    UNUSED(type);
+    UNUSED(event);
+    if (!hook_postjob) return VALKEYMODULE_OK;
+
+    size_t len;
+    const char *name = ValkeyModule_StringPtrLen(key, &len);
+    if (!hasPrefix(name, len, POSTJOB_KEY_PREFIX)) return VALKEYMODULE_OK;
+    hook_postjob = 0;
+    ValkeyModule_AddPostNotificationJob(ctx, postJobHook, NULL, NULL);
+    return VALKEYMODULE_OK;
+}
+
+/* PAUSETEST.ARM_HOOK disconnect|connect|postjob - Arm a one-shot hook. */
 int PauseTestArmHook_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     if (argc != 2) return ValkeyModule_WrongArity(ctx);
     const char *hook = ValkeyModule_StringPtrLen(argv[1], NULL);
@@ -215,6 +244,8 @@ int PauseTestArmHook_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, in
         hook_disconnect = 1;
     } else if (!strcasecmp(hook, "connect")) {
         hook_connect = 1;
+    } else if (!strcasecmp(hook, "postjob")) {
+        hook_postjob = 1;
     } else {
         return ValkeyModule_ReplyWithError(ctx, "ERR unknown hook");
     }
@@ -227,6 +258,27 @@ int PauseTestHookResult_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
     UNUSED(argv);
     UNUSED(argc);
     return ValkeyModule_ReplyWithSimpleString(ctx, hook_result);
+}
+
+/* Busy test scripts loop until the gate is open, so a transaction stays busy
+ * until the test opens it. */
+static int gate_open = 1;
+
+/* PAUSETEST.GATE CLOSE|OPEN|ISOPEN - Close or open the gate, or reply 1 if it
+ * is open and 0 otherwise. */
+int PauseTestGate_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    const char *op = ValkeyModule_StringPtrLen(argv[1], NULL);
+    if (!strcasecmp(op, "close")) {
+        gate_open = 0;
+    } else if (!strcasecmp(op, "open")) {
+        gate_open = 1;
+    } else if (!strcasecmp(op, "isopen")) {
+        return ValkeyModule_ReplyWithLongLong(ctx, gate_open);
+    } else {
+        return ValkeyModule_ReplyWithError(ctx, "ERR unknown gate operation");
+    }
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 /* Timer callback: VM_Call with replication. */
@@ -350,10 +402,17 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
                                    0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
+    if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.GATE", PauseTestGate_Command, "allow-busy", 0, 0, 0) ==
+        VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, ksnStringHandler) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_ClientChange, clientChangeHook) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, postJobKsnHandler) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.TIMER_CALL", PauseTestTimerCall_Command, "", 0, 0, 0) ==

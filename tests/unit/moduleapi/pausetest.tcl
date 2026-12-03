@@ -16,28 +16,41 @@ proc pausetest_paused_exec {client cmds} {
     return $exec_reply
 }
 
-# Start MULTI; [CLIENT PAUSE 100000 WRITE]; EVAL <500 ms loop>; EXEC on a new
-# client of the primary (server level $level), and wait until the primary
-# replies BUSY. Commands with the allow-busy flag can then run while the
-# transaction is busy. Call pausetest_finish_busy_exec afterwards.
-proc pausetest_start_busy_exec {primary pause {level -1}} {
+# Start MULTI; CLIENT PAUSE $pause_ms WRITE if $pause is 1; EVAL <script>; the
+# commands in $after_cmds; EXEC on a new client of the primary (server level
+# $level) and wait until the primary replies BUSY. The script loops until the
+# test opens PAUSETEST.GATE, so allow-busy commands that the test sends before
+# then run while the transaction is busy. Call pausetest_finish_busy_exec to
+# release it. Cleanup is registered with test_defer, so a failing step does not
+# leave the primary busy or paused for the next tests.
+proc pausetest_start_busy_exec {primary pause {level -1} {after_cmds {}} {pause_ms 100000}} {
+    $primary PAUSETEST.GATE CLOSE
     set rd [valkey_deferring_client $level]
+    test_defer [list $rd close]
+    test_defer [list pausetest_cleanup_busy_exec $primary]
     $rd MULTI
     $rd read
     if {$pause} {
-        $rd CLIENT PAUSE 100000 WRITE
+        $rd CLIENT PAUSE $pause_ms WRITE
         $rd read
     }
+    # The 10 s timeout only ends the script if the gate is not opened in time.
     $rd EVAL {
         local start = server.call('TIME')
         local start_us = start[1] * 1000000 + start[2]
-        while true do
+        while server.call('PAUSETEST.GATE', 'ISOPEN') == 0 do
             local now = server.call('TIME')
-            if (now[1] * 1000000 + now[2]) - start_us > 500000 then break end
+            if (now[1] * 1000000 + now[2]) - start_us > 10000000 then
+                return server.error_reply('busy script was not released')
+            end
         end
         return 1
     } 0
     $rd read
+    foreach cmd $after_cmds {
+        $rd {*}$cmd
+        $rd read
+    }
     $rd EXEC
     wait_for_condition 200 10 {
         [catch {$primary PING} err] && [string match {*BUSY*} $err]
@@ -47,9 +60,28 @@ proc pausetest_start_busy_exec {primary pause {level -1}} {
     return $rd
 }
 
+# Release the transaction started by pausetest_start_busy_exec, lift any
+# CLIENT PAUSE and return the EXEC reply.
 proc pausetest_finish_busy_exec {primary rd} {
-    catch {$rd read}
-    $rd close
+    $primary PAUSETEST.GATE OPEN
+    set exec_failed [catch {$rd read} exec_reply]
+    $primary CLIENT UNPAUSE
+    if {$exec_failed} {
+        fail "EXEC failed: $exec_reply"
+    }
+    return $exec_reply
+}
+
+# Deferred cleanup for pausetest_start_busy_exec: release the script, wait
+# until the primary is no longer busy and lift any CLIENT PAUSE. It runs at the
+# end of the test whether or not pausetest_finish_busy_exec ran.
+proc pausetest_cleanup_busy_exec {primary} {
+    $primary PAUSETEST.GATE OPEN
+    wait_for_condition 100 10 {
+        ![catch {$primary PING}]
+    } else {
+        fail "Primary is still busy after the transaction was released"
+    }
     $primary CLIENT UNPAUSE
 }
 
@@ -170,11 +202,11 @@ start_server {tags {"modules needs:repl"}} {
         # part of it as well.
         test "Disconnect event write from CLIENT KILL succeeds after CLIENT PAUSE inside EXEC" {
             set victim [valkey_client -1]
+            test_defer [list $victim close]
             set victim_id [$victim CLIENT ID]
             $primary DEL pausetest_hook_counter
             $primary PAUSETEST.ARM_HOOK disconnect
             pausetest_paused_exec $primary [list [list CLIENT KILL ID $victim_id]]
-            catch {$victim close}
             assert_equal OK [$primary PAUSETEST.HOOK_RESULT]
             wait_for_ofs_sync $primary $replica
             assert_equal 1 [$replica GET pausetest_hook_counter]
@@ -184,7 +216,9 @@ start_server {tags {"modules needs:repl"}} {
         # traffic itself. Writes from anywhere else stay rejected.
         test "Module write in a pausing EXEC is rejected while another client's pause is active" {
             set other [valkey_client -1]
+            test_defer [list $other close]
             $other CLIENT PAUSE 60000 WRITE
+            test_defer [list $other CLIENT UNPAUSE]
             set offset_before [status $primary master_repl_offset]
             $primary MULTI
             $primary CLIENT PAUSE 1000 WRITE
@@ -192,7 +226,6 @@ start_server {tags {"modules needs:repl"}} {
             set exec_failed [catch {$primary EXEC} exec_reply]
             set offset_after [status $primary master_repl_offset]
             $other CLIENT UNPAUSE
-            $other close
 
             if {$exec_failed} {
                 fail "EXEC failed: $exec_reply"
@@ -201,18 +234,59 @@ start_server {tags {"modules needs:repl"}} {
             assert_equal $offset_before $offset_after
         }
 
+        # A pause that has expired does not count as already active, even
+        # before the server clears it, so the transaction's own pause still
+        # exempts its module write. The first pause, a DEBUG SLEEP that
+        # outlasts it and the transaction go out in one flush, so the server
+        # reads them together and the transaction's CLIENT PAUSE runs before
+        # the event loop can clear the expired pause.
+        test "Module write in a pausing EXEC succeeds after an earlier pause has expired" {
+            set rd [valkey_deferring_client -1]
+            test_defer [list $rd close]
+            test_defer [list $primary CLIENT UNPAUSE]
+            $rd write [format_command CLIENT PAUSE 100 WRITE]
+            $rd write [format_command DEBUG SLEEP 0.2]
+            $rd write [format_command MULTI]
+            $rd write [format_command CLIENT PAUSE 1000 WRITE]
+            $rd write [format_command PAUSETEST.WRITE_NOFLAGS CALL pause_expired]
+            $rd write [format_command EXEC]
+            $rd flush
+            set replies {}
+            for {set i 0} {$i < 6} {incr i} {
+                lappend replies [$rd read]
+            }
+            $primary CLIENT UNPAUSE
+            assert_equal {OK OK OK QUEUED QUEUED {OK OK}} $replies
+            wait_for_ofs_sync $primary $replica
+            assert_equal 1 [$replica GET pause_expired]
+        } {} {needs:debug}
+
         test "Another client's module write is rejected during CLIENT PAUSE WRITE" {
             set other [valkey_client -1]
+            test_defer [list $other close]
             $other CLIENT PAUSE 60000 WRITE
+            test_defer [list $other CLIENT UNPAUSE]
             set res [$primary PAUSETEST.WRITE_NOFLAGS CALL pause_other_client]
             $other CLIENT UNPAUSE
-            $other close
             assert_equal REJECTED $res
         }
 
         test "Thread-safe context write is rejected after CLIENT PAUSE inside EXEC" {
             assert_equal OK [$primary PAUSETEST.TSC_INCR pause_tsc_unpaused]
             assert_equal {OK REJECTED} [pausetest_paused_exec $primary {{PAUSETEST.TSC_INCR pause_tsc}}]
+        }
+
+        # A post-notification job runs after execCommand() returns, while the
+        # transaction's pause flags are still set, so only server.in_exec keeps
+        # its write from counting as part of the transaction even though its
+        # keyspace notification fired inside it.
+        test "Post-notification job write is rejected after CLIENT PAUSE inside EXEC" {
+            $primary PAUSETEST.ARM_HOOK postjob
+            $primary SET pausetest_postjob:unpaused value
+            assert_equal OK [$primary PAUSETEST.HOOK_RESULT]
+            $primary PAUSETEST.ARM_HOOK postjob
+            assert_equal {OK OK} [pausetest_paused_exec $primary {{SET pausetest_postjob:paused value}}]
+            assert_equal REJECTED [$primary PAUSETEST.HOOK_RESULT]
         }
 
         test "Another client's module write succeeds during a busy EXEC that did not pause" {
@@ -240,6 +314,7 @@ start_server {tags {"modules needs:repl"}} {
             # Send a command so the connection is set up while the transaction
             # is busy, including the TLS handshake when TLS is enabled.
             set conn [valkey_deferring_client_by_addr $primary_host $primary_port]
+            test_defer [list $conn close]
             $conn PING
             wait_for_condition 100 10 {
                 [$primary PAUSETEST.HOOK_RESULT] ne "NONE"
@@ -247,18 +322,38 @@ start_server {tags {"modules needs:repl"}} {
                 fail "Connect event did not fire"
             }
             set res [$primary PAUSETEST.HOOK_RESULT]
-            $conn close
             pausetest_finish_busy_exec $primary $rd
             assert_equal REJECTED $res
         }
 
-        test "Another client's CLIENT PAUSE during a busy EXEC does not exempt its own write" {
-            set rd [pausetest_start_busy_exec $primary 0]
+        # A pause that another client issues while the transaction is busy is
+        # not the transaction's own, so it exempts neither that client's write
+        # nor the transaction's module write queued after the busy script.
+        test "Another client's CLIENT PAUSE during a busy EXEC exempts no module write" {
+            set after_cmds {{PAUSETEST.WRITE_NOFLAGS CALL pause_busy_tx_after}}
+            set rd [pausetest_start_busy_exec $primary 0 -1 $after_cmds]
             set res [$primary PAUSETEST.PAUSE_INCR pause_busy_pauser]
-            pausetest_finish_busy_exec $primary $rd
+            set exec_reply [pausetest_finish_busy_exec $primary $rd]
             wait_for_ofs_sync $primary $replica
             assert_equal REJECTED $res
+            assert_equal {1 REJECTED} $exec_reply
             assert_equal 0 [$replica EXISTS pause_busy_pauser]
+            assert_equal 0 [$replica EXISTS pause_busy_tx_after]
+        }
+
+        # CLIENT PAUSE 0 pauses nothing, so the transaction has not paused
+        # replica traffic itself, and a pause that another client issues while
+        # it is busy exempts none of its module writes.
+        test "CLIENT PAUSE 0 in a busy EXEC exempts no module write under another client's pause" {
+            set after_cmds {{PAUSETEST.WRITE_NOFLAGS CALL pause_zero_tx_after}}
+            set rd [pausetest_start_busy_exec $primary 1 -1 $after_cmds 0]
+            set res [$primary PAUSETEST.PAUSE_INCR pause_zero_pauser]
+            set exec_reply [pausetest_finish_busy_exec $primary $rd]
+            wait_for_ofs_sync $primary $replica
+            assert_equal REJECTED $res
+            assert_equal {OK 1 REJECTED} $exec_reply
+            assert_equal 0 [$replica EXISTS pause_zero_pauser]
+            assert_equal 0 [$replica EXISTS pause_zero_tx_after]
         }
     }
 }
@@ -315,6 +410,7 @@ foreach {apiname cmdsuffix expected} {
                 # TIMER_* is not a write command, so it can be scheduled after the
                 # pause; the write runs inside the timer callback while paused.
                 $primary CLIENT PAUSE 60000 WRITE
+                test_defer [list $primary CLIENT UNPAUSE]
                 $primary PAUSETEST.TIMER_$cmdsuffix 1
                 # Without fix: server crashes (assertion in propagateNow)
                 # With fix: the write is rejected (result != OK)

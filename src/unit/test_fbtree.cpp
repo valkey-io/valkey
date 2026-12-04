@@ -7025,6 +7025,73 @@ TEST_F(FbtreeTest, DefragRelocatesLeavesWithMixedKeys) {
     }
 }
 
+/* Escaped keys (above FBTREE_EMBED_MAX_KEY, member 128 to 300 B with the
+ * 8 B score): the leaf holds only the escape record. Insert, delete, pop,
+ * split, grow, shrink and defrag move that record to any address, so the
+ * pointer must follow it and the keys must stay readable and in order. Under
+ * the address sanitizer the pointer is 8-aligned and the record is 17 B;
+ * otherwise it sits at the handle and the record is 10 B. */
+TEST_F(FbtreeTest, EscapedKeys136To308ChurnDefragKeepsKeysAndOrder) {
+#ifdef FBTREE_ESC_ALIGNED
+    EXPECT_EQ(FBTREE_ITEM_ESC_RECORD, 17);
+#else
+    EXPECT_EQ(FBTREE_ITEM_ESC_RECORD, 10);
+#endif
+    uint32_t seed = 4242;
+    int counter = 0;
+    std::vector<sds> live;
+    auto checkOrder = [&]() {
+        std::vector<std::string> ref;
+        for (sds s : live) ref.emplace_back(s, sdslen(s));
+        std::sort(ref.begin(), ref.end());
+        ASSERT_EQ(fbtreeLength(fbt), ref.size());
+        for (size_t r = 0; r < ref.size(); r += 7) {
+            const_sds v = fbtreeGetAtRank(fbt, r);
+            ASSERT_EQ(std::string(v, sdslen(v)), ref[r]) << "rank " << r;
+        }
+    };
+    for (int i = 0; i < 3000; i++) live.push_back(fbtreeInsert(fbt, mixedKey(&seed, &counter, 136, 308)));
+    expectValid();
+    ASSERT_NO_FATAL_FAILURE(checkOrder());
+    for (int op = 0; op < 3000; op++) {
+        int t = testRandNext(&seed) % 10;
+        if (t < 5 || live.size() < 50) {
+            live.push_back(fbtreeInsert(fbt, mixedKey(&seed, &counter, 136, 308)));
+        } else if (t < 8) {
+            size_t idx = testRandNext(&seed) % live.size();
+            ASSERT_TRUE(fbtreeDelete(fbt, live[idx]));
+            live[idx] = live.back();
+            live.pop_back();
+        } else {
+            sds p = (testRandNext(&seed) % 2) ? fbtreePopMin(fbt) : fbtreePopMax(fbt);
+            for (size_t i = 0; i < live.size(); i++)
+                if (live[i] == p) {
+                    live[i] = live.back();
+                    live.pop_back();
+                    break;
+                }
+            sdsfree(p);
+        }
+        if (op % 100 == 0) {
+            ASSERT_NO_FATAL_FAILURE(expectValid()) << "op " << op;
+            ASSERT_NO_FATAL_FAILURE(checkOrder()) << "op " << op;
+        }
+    }
+    for (int pass = 0; pass < 3; pass++) {
+        g_fbtreeDefragCounter = 0;
+        g_fbtreeDefragEveryN = pass + 1;
+        unsigned long cursor = 0;
+        int calls = 0;
+        do {
+            cursor = fbtreeDefragScan(fbt, cursor, fbtreeDefragNoopItemCallback, NULL, fbtreeDefragEveryN);
+            calls++;
+        } while (cursor != 0 && calls < 100000);
+        ASSERT_EQ(cursor, 0u);
+        ASSERT_NO_FATAL_FAILURE(expectValid()) << "pass " << pass;
+        ASSERT_NO_FATAL_FAILURE(checkOrder()) << "pass " << pass;
+    }
+}
+
 /* ReplaceKey (the UpdateScore path) inserts first, reports (old, new) once,
  * then deletes old; the returned handle must survive the delete's moves. */
 static int g_replace_moves = 0;

@@ -41,7 +41,7 @@ static_assert(JOB_RES_COUNT <= 8, "JOB_RES_COUNT must not exceed 8 for pointer a
 
 typedef void (*job_handler)(void *);
 
-static inline bool clientAwaitingResumption(const client *c) {
+static bool clientAwaitingResumption(const client *c) {
     return c->flag.blocked || c->flag.unblocked || c->flag.throttled;
 }
 

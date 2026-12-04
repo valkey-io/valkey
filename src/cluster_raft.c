@@ -5075,6 +5075,10 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
     int argc;
     sds *argv = sdssplitlen(data, sdslen(data), " ", 1, &argc);
     if (!argv || argc != 6) goto reject;
+    if (verifyClusterNodeId(argv[1], sdslen(argv[1])) != C_OK ||
+        verifyClusterNodeId(argv[4], sdslen(argv[4])) != C_OK) {
+        goto reject;
+    }
 
     clusterNode *replica = clusterLookupNode(argv[0], sdslen(argv[0]));
     if (!replica) goto reject;
@@ -5174,6 +5178,7 @@ static RaftProposalResult clusterRaftApplyFailover(sds data, int validate_only) 
     int argc;
     sds *argv = sdssplitlen(data, sdslen(data), " ", 1, &argc);
     if (!argv || argc != 4) goto reject;
+    if (verifyClusterNodeId(argv[2], sdslen(argv[2])) != C_OK) goto reject;
 
     clusterNode *replica = clusterLookupNode(argv[0], sdslen(argv[0]));
     clusterNode *primary = clusterLookupNode(argv[1], sdslen(argv[1]));

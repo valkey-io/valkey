@@ -1972,6 +1972,38 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 lo
             close $fd
         }
     }
+
+    # An invalid shard-id is rejected before it's used as a shard-id. A short
+    # one used to be read past its end, and a promoting SET_REPLICA_OF with a
+    # non-hex one was committed into the node's shard-id.
+    set invalid_shard_proposals [list \
+        [list "FAILOVER with a short shard-id" "PROPOSE FAILOVER $node1_id $node_id x 0"] \
+        [list "SET_REPLICA_OF with a short shard-id" "PROPOSE SET_REPLICA_OF $node1_id x 0 - y 0"] \
+        [list "SET_REPLICA_OF with a non-hex shard-id" \
+            "PROPOSE SET_REPLICA_OF $node1_id [string repeat a 40] 0 - [string repeat X 40] 0"] \
+    ]
+
+    foreach case $invalid_shard_proposals {
+        lassign $case desc propose_msg
+
+        test "Raft shard epoch: $desc is rejected at pre-validation" {
+            set commit_before [CI 0 cluster_raft_commit_index]
+            set loglines [count_log_lines 0]
+
+            set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+            raft_send $fd $propose_msg
+            if {[catch {raft_recv $fd 2000} reply]} {
+                fail "$desc wasn't rejected: $reply"
+            }
+            assert_match "REJECT *" $reply
+            wait_for_log_messages 0 {"*Leader pre-validation: rejecting*"} $loglines 1000 10
+
+            assert_equal $commit_before [CI 0 cluster_raft_commit_index]
+            assert_match "*$node1_id*slave $node_id*" [R 0 CLUSTER NODES]
+
+            close $fd
+        }
+    }
 }
 
 test "Raft proto: INSTALL_SNAPSHOT is not ACKed past the snapshot" {

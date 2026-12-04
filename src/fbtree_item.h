@@ -52,12 +52,19 @@ static_assert(FBTREE_EMBED_MAX_KEY >= FBTREE_ITEM_SHORT_MAX_KEY && FBTREE_EMBED_
 /* An escape record: 2 B header, then the 8 B sds pointer at the handle. The
  * pointer is not 8-aligned, so a sanitizer build, whose leak scan only sees
  * aligned pointers, keeps it at the first 8-aligned address instead (15 B,
- * offset 0..7 from the handle): then the record is 17 B. */
+ * offset 0..7 from the handle): then the record is 17 B. The leak scanner
+ * (LeakSanitizer) has the same limit, so the aligned layout is also used when
+ * it runs alone. gcc has no predefined macro for -fsanitize=leak: build with
+ * -DFBTREE_ESC_ALIGNED=1 (make SANITIZER=leak does this). */
 #if defined(__SANITIZE_ADDRESS__)
+#ifndef FBTREE_ESC_ALIGNED
 #define FBTREE_ESC_ALIGNED 1
+#endif
 #elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+#ifndef FBTREE_ESC_ALIGNED
 #define FBTREE_ESC_ALIGNED 1
+#endif
 #endif
 #endif
 #ifdef FBTREE_ESC_ALIGNED

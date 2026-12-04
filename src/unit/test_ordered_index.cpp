@@ -8,6 +8,7 @@
 
 extern "C" {
 #include "ordered_index.h"
+#include "fbtree_item.h"
 #include "server.h"
 }
 
@@ -2174,6 +2175,20 @@ TEST_F(OrderedIndexTest, EstimateStructureMemoryTracksTreeShape) {
     size_t small_members = orderedIndexEstimateStructureMemory(oi);
     ASSERT_GT(small_members, 0UL);
 
+    /* Reference tree: members of 8 B, so each key is 16 B with the score and
+     * each record is 17 B. That is not smaller than an escape record in
+     * either layout (10 B, or 17 B in a sanitizer build), so the escape tree
+     * cannot need more nodes than this one. */
+    static_assert(1 + 8 + 8 >= FBTREE_ITEM_ESC_RECORD, "reference record must cover the escape record");
+    orderedIndexFree(oi);
+    oi = orderedIndexCreate();
+    for (int i = 0; i < N; i++) {
+        char b[16];
+        snprintf(b, sizeof(b), "s%07d", i);
+        orderedIndexInsert(oi, 1.0, b, 8);
+    }
+    size_t ref_members = orderedIndexEstimateStructureMemory(oi);
+
     orderedIndexFree(oi);
     oi = orderedIndexCreate();
     static char big[BIG];
@@ -2185,9 +2200,9 @@ TEST_F(OrderedIndexTest, EstimateStructureMemoryTracksTreeShape) {
     }
     size_t big_members = orderedIndexEstimateStructureMemory(oi);
 
-    /* Payload bytes are not included: a 1024 B member costs an escape record
-     * (10 B), never more than a 6 B member's record. */
-    ASSERT_LE(big_members, small_members);
+    /* Payload bytes are not included: a 1024 B member costs one escape record,
+     * never more than the 17 B record of the reference tree. */
+    ASSERT_LE(big_members, ref_members);
     ASSERT_LT(big_members, (size_t)N * BIG);
 
     /* Ten times the items needs roughly ten times the leaves. The band is

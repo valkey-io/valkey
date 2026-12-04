@@ -498,6 +498,20 @@ start_server {tags {"bitmap"}} {
             binary scan [r bitexport k] s first
             assert_equal $cookie $first
         }
+
+        # BITOP NOT of a chunk with 3,000 scattered bits has 3,001 runs: it
+        # must come out as a bitset too.
+        bitmap_new src{t}
+        r del str{t}
+        for {set i 0} {$i < 3000} {incr i} {
+            r setbit src{t} [expr {$i * 21}] 1
+            r setbit str{t} [expr {$i * 21}] 1
+        }
+        r bitop not dst{t} src{t}
+        r bitop not sdst{t} str{t}
+        assert_equal bitmap [r type dst{t}]
+        assert_equal [r get sdst{t}] [bitmap_bytes dst{t}]
+        assert_range [r memory usage dst{t}] 7800 9500
     }
 
     test {Bitmap: sparse bitmaps use little memory} {

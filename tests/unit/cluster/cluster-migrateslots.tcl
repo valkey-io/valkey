@@ -2264,6 +2264,12 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             wait_for_migration_field 2 $jobname state waiting-to-pause
             test_config_set {R 2} client-output-buffer-limit "replica 10k 0 0"
 
+            # Filling the source's output buffer can take longer than the node
+            # timeout on a slow machine. Keep the paused target from being marked
+            # as failed meanwhile, which would take the cluster down and let its
+            # replica fail over.
+            for {set j 0} {$j < 6} {incr j} {test_config_set [list R $j] cluster-node-timeout 120000}
+
             # Pause the target
             set node0_pid [srv -0 pid]
             pause_process $node0_pid
@@ -2380,6 +2386,12 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
                         break
                     }
                 }
+
+                # Filling the source's output buffer can take longer than the node
+                # timeout on a slow machine. Keep the paused target from being marked
+                # as failed meanwhile, which would take the cluster down and let its
+                # replica fail over.
+                for {set j 0} {$j < 6} {incr j} {test_config_set [list R $j] cluster-node-timeout 120000}
 
                 # Pause the target
                 set node0_pid [srv -0 pid]

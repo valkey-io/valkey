@@ -120,8 +120,10 @@ start_cluster 1 1 {tags {external:skip cluster}} {
 start_cluster 2 0 {tags {external:skip cluster}} {
     test "Script stays killable after its write to a non-local key is rejected" {
         R 0 flushall
-        R 0 config set busy-reply-threshold 10
+        test_config_set {R 0} busy-reply-threshold 10
+
         set rd [valkey_deferring_client 0]
+        test_defer { $rd close }
         test_defer_fail {catch {R 0 shutdown nosave}}
 
         $rd eval "server.pcall('del', 'foo'); while true do end" 0
@@ -132,16 +134,20 @@ start_cluster 2 0 {tags {external:skip cluster}} {
         }
 
         # Nothing was written, so SCRIPT KILL must not reply UNKILLABLE.
-        assert_equal OK [R 0 script kill]
+        catch {R 0 script kill} e
+        assert_equal OK $e
         assert_error {ERR*killed by user*} {$rd read}
         assert_equal 0 [R 0 dbsize]
-        $rd close
     }
+}
 
+start_cluster 2 0 {tags {external:skip cluster}} {
     test "SCRIPT KILL works after a script's cross-slot write was rejected" {
         R 0 flushall
-        R 0 config set busy-reply-threshold 10
+        test_config_set {R 0} busy-reply-threshold 10
+
         set rd [valkey_deferring_client 0]
+        test_defer { $rd close }
         test_defer_fail {catch {R 0 shutdown nosave}}
 
         # baz and bar hash to different slots, both owned by node 0.
@@ -157,9 +163,9 @@ start_cluster 2 0 {tags {external:skip cluster}} {
         }
 
         # The rejected write must not mark the script as having written.
-        assert_equal OK [R 0 script kill]
+        catch {R 0 script kill} e
+        assert_equal OK $e
         assert_error {ERR*killed by user*} {$rd read}
         assert_equal 0 [R 0 dbsize]
-        $rd close
     }
 }

@@ -139,24 +139,19 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1200}} 
 }
 
 start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
-    test "Raft autopromote: leader with voter policy no can cancel a transfer during catch-up" {
-        set term [CI 0 cluster_raft_current_term]
+    test "Raft autopromote: transfer completes if the leader returns to auto during catch-up" {
         set target [R 1 CLUSTER MYID]
         set loglines [count_log_lines 0]
         pause_process [srv -1 pid]
-        set applied [CI 0 cluster_raft_last_applied]
         raft_set_voter 0 no
         wait_for_log_messages 0 [list "*waiting for $target to catch up*"] $loglines 50 100
         raft_set_voter 0 auto
         resume_process [srv -1 pid]
 
-        # Both NODE_INFO entries must reach the follower before checking for a transfer.
         wait_for_condition 100 50 {
-            [CI 1 cluster_raft_last_applied] >= $applied + 2
-        } else {fail "The voter did not catch up with the leader's policy changes"}
-        verify_no_log_message 0 "*sent TIMEOUT_NOW*" $loglines
-        assert_equal leader [CI 0 cluster_raft_role]
-        assert_equal $term [CI 0 cluster_raft_current_term]
+            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "follower"
+        } else {fail "The target did not take over after the old leader returned to auto"}
+        verify_log_message 0 "*sent TIMEOUT_NOW to $target*" $loglines
     }
 }
 

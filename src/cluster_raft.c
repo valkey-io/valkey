@@ -270,7 +270,6 @@ typedef struct {
     uint64_t transfer_term;
     mstime_t transfer_deadline; /* 0 = no transfer in progress */
     int transfer_sent;          /* TIMEOUT_NOW was sent, wait for the election */
-    bool transfer_for_voter_policy;
 
     /* Manual failover state (on the replica side) */
     mstime_t mf_end;             /* Timeout for manual failover, 0 = not in progress */
@@ -491,7 +490,7 @@ static int clusterRaftPersistNewLogEntries(uint64_t from);
 static uint64_t raftLogLastTerm(void);
 static int clusterRaftCanGrantVote(clusterRaftState *rs, uint64_t candidate_last_index, uint64_t candidate_last_term);
 static void clusterRaftStartElection(void);
-static int clusterRaftRequestLeaderTransfer(bool for_voter_policy);
+static int clusterRaftRequestLeaderTransfer(void);
 static void clusterRaftMaybeSendTimeoutNow(void);
 static void raftSetVerifiedIndex(uint64_t msg_term, uint64_t verified_index, bool force);
 static int clusterRaftLeaderHasFreshQuorum(mstime_t now);
@@ -1463,7 +1462,7 @@ static int clusterRaftProcessPropose(clusterLink *link, int argc, sds *argv) {
     }
     if (pre_result == RAFT_RESULT_UNCHANGED) pre_result = RAFT_RESULT_OK;
 
-    if (pre_result == RAFT_RESULT_LEADER_TRANSFER && !clusterRaftRequestLeaderTransfer(false)) {
+    if (pre_result == RAFT_RESULT_LEADER_TRANSFER && !clusterRaftRequestLeaderTransfer()) {
         serverLog(LL_NOTICE, "Rejecting NODE_FORGET for myself: no eligible voter for leadership transfer.");
         pre_result = RAFT_RESULT_REJECTED;
     }
@@ -1762,21 +1761,21 @@ static int clusterRaftIsVotedForNone(void) {
     return memcmp(RAFT_STATE()->voted_for, zero, CLUSTER_NAMELEN) == 0;
 }
 
-static bool clusterRaftCanTransferTo(clusterNode *node, bool for_voter_policy) {
-    if (!node || node == myself || !node->link || nodeFailed(node)) return false;
-    if (!nodeIsVoter(node) || nodeInHandshake(node)) return false;
-    return !for_voter_policy || (node->voter_policy != CLUSTER_VOTER_NO && connGetState(node->link->conn) == CONN_STATE_CONNECTED);
+static bool clusterRaftCanTransferTo(clusterNode *node) {
+    if (!node || node == myself || !nodeIsVoter(node) || nodeInHandshake(node)) return false;
+    if (nodeFailed(node) || node->voter_policy == CLUSTER_VOTER_NO) return false;
+    return node->link && connGetState(node->link->conn) == CONN_STATE_CONNECTED;
 }
 
 /* Return the eligible voter with the highest match_index, or NULL. */
-static clusterNode *clusterRaftSelectTransferTarget(bool for_voter_policy) {
+static clusterNode *clusterRaftSelectTransferTarget(void) {
     clusterNode *best = NULL;
     uint64_t best_match = 0;
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         clusterNode *node = dictGetVal(de);
-        if (!clusterRaftCanTransferTo(node, for_voter_policy)) continue;
+        if (!clusterRaftCanTransferTo(node)) continue;
         uint64_t mi = RAFT_NODE(node)->match_index;
         if (!best || mi > best_match) {
             best = node;
@@ -1788,22 +1787,17 @@ static clusterNode *clusterRaftSelectTransferTarget(bool for_voter_policy) {
 }
 
 /* Hand off leadership to the best voter. Returns 0 if there is none. */
-static int clusterRaftRequestLeaderTransfer(bool for_voter_policy) {
+static int clusterRaftRequestLeaderTransfer(void) {
     clusterRaftState *rs = RAFT_STATE();
-    if (rs->transfer_deadline && rs->transfer_term == rs->current_term) {
-        /* A FORGET also waiting for this transfer still needs it if the policy changes. */
-        if (!for_voter_policy) rs->transfer_for_voter_policy = false;
-        return 1;
-    }
+    if (rs->transfer_deadline && rs->transfer_term == rs->current_term) return 1;
 
-    clusterNode *best = clusterRaftSelectTransferTarget(for_voter_policy);
+    clusterNode *best = clusterRaftSelectTransferTarget();
     if (!best) return 0;
 
     memcpy(rs->transfer_target, best->name, CLUSTER_NAMELEN);
     rs->transfer_term = rs->current_term;
     rs->transfer_deadline = monotonicMs() + server.cluster_node_timeout;
     rs->transfer_sent = 0;
-    rs->transfer_for_voter_policy = for_voter_policy;
     clusterRaftMaybeSendTimeoutNow();
     if (rs->transfer_deadline && !rs->transfer_sent) {
         serverLog(LL_NOTICE, "Leadership transfer: waiting for %.40s to catch up (match index %llu, last index %llu).",
@@ -1818,14 +1812,13 @@ static int clusterRaftRequestLeaderTransfer(bool for_voter_policy) {
 static void clusterRaftMaybeSendTimeoutNow(void) {
     clusterRaftState *rs = RAFT_STATE();
     if (!rs->transfer_deadline || rs->transfer_sent) return;
-    if (rs->role != RAFT_ROLE_LEADER || rs->transfer_term != rs->current_term ||
-        (rs->transfer_for_voter_policy && myself->voter_policy != CLUSTER_VOTER_NO)) {
+    if (rs->role != RAFT_ROLE_LEADER || rs->transfer_term != rs->current_term) {
         rs->transfer_deadline = 0;
         return;
     }
 
     clusterNode *target = clusterLookupNode(rs->transfer_target, CLUSTER_NAMELEN);
-    if (!clusterRaftCanTransferTo(target, rs->transfer_for_voter_policy)) {
+    if (!clusterRaftCanTransferTo(target)) {
         serverLog(LL_NOTICE, "Leadership transfer aborted: target %.40s is no longer eligible.",
                   rs->transfer_target);
         rs->transfer_deadline = 0;
@@ -3703,7 +3696,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     }
 
     /* Let the next leader reconcile our own demotion. */
-    if (myself->voter_policy == CLUSTER_VOTER_NO && clusterRaftRequestLeaderTransfer(true)) return;
+    if (myself->voter_policy == CLUSTER_VOTER_NO && clusterRaftRequestLeaderTransfer()) return;
 
     clusterNode *demote = clusterRaftSelectVoterToDemote(now);
     if (!demote || (demote->voter_policy == CLUSTER_VOTER_NO && learner_catching_up)) return;
@@ -4104,7 +4097,7 @@ static void clusterRaftPrepareShutdown(void) {
     clusterRaftState *rs = RAFT_STATE();
     if (rs->role != RAFT_ROLE_LEADER || server.cluster->size <= 1) return;
 
-    clusterNode *best = clusterRaftSelectTransferTarget(false);
+    clusterNode *best = clusterRaftSelectTransferTarget();
     if (best) {
         sds msg = wireNewMsg("TIMEOUT_NOW");
         msg = sdscatfmt(msg, " %U", (unsigned long long)rs->current_term);

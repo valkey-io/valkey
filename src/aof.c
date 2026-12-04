@@ -1105,7 +1105,7 @@ void killAppendOnlyChild(void) {
     /* Kill AOFRW child, wait for child exit. */
     serverLog(LL_NOTICE, "Killing running AOF rewrite child: %ld", (long)server.child_pid);
     if (kill(server.child_pid, SIGUSR1) != -1) {
-        while (waitpid(-1, &statloc, 0) != server.child_pid);
+        while (waitpid(server.child_pid, &statloc, 0) != server.child_pid);
     }
     aofRemoveTempFile(server.child_pid, 0);
     resetChildState();
@@ -1768,7 +1768,7 @@ sds genAofTimestampAnnotationIfNeeded(int force) {
 
     if (force || server.aof_cur_timestamp < server.unixtime) {
         server.aof_cur_timestamp = force ? time(NULL) : server.unixtime;
-        ts = sdscatfmt(sdsempty(), "#TS:%I\r\n", server.aof_cur_timestamp);
+        ts = sdscatfmt(sdsempty(), "#TS:%I\r\n", (long long)server.aof_cur_timestamp);
         serverAssert(sdslen(ts) <= AOF_ANNOTATION_LINE_MAX_LEN);
     }
     return ts;

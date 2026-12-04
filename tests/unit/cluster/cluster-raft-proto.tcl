@@ -167,6 +167,67 @@ test "Raft proto: connect to cluster bus and exchange HELLO" {
     }
 }
 
+test "Raft proto: no outbound link to a node only known from its HELLO" {
+    # A node that's not in the log and that we didn't MEET, e.g. a forgotten
+    # node that reconnects before it resets, is only known from its HELLO. If
+    # we connected back to it, it would learn us from our HELLO in the same
+    # way, and the two would keep each other's leftover nodes alive.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set listen [raft_listen fake_cport]
+        set fake_id [string repeat "a" 40]
+        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+        assert_equal 2 [CI 0 cluster_known_nodes]
+
+        # The node doesn't connect to the fake node.
+        assert_error "*timeout*" {raft_accept $listen 1000}
+
+        # Once the fake node disconnects, it's forgotten.
+        close $fd
+        wait_for_condition 50 100 {
+            [CI 0 cluster_known_nodes] == 1
+        } else {
+            fail "The node didn't drop the fake node"
+        }
+    }
+}
+
+test "Raft proto: reconnect to a node until it answers our MEET" {
+    # A joiner defers our MEET and answers later on the link from us. If that
+    # link drops after the HI, we must reconnect, or the MEET never returns.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set listen [raft_listen fake_cport]
+        set fake_id [string repeat "a" 40]
+        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set meet [valkey_deferring_client]
+        $meet CLUSTER MEET 127.0.0.1 [expr {$fake_cport - 10000}]
+
+        set fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd]
+        assert_match "MEET *" [raft_recv $fd]
+        set listen [raft_listen port $fake_cport]
+        raft_send $fd "HI $fake_id $fake_addr"
+        wait_for_condition 50 100 {
+            [cluster_get_node_by_id 0 $fake_id] ne {}
+        } else {
+            fail "The node didn't complete the handshake"
+        }
+        # The link drops after the node timeout, when a node only known from
+        # its HELLO would be dropped right away.
+        after 1500
+        close $fd
+
+        # The node reconnects, and the MEET returns once it's answered.
+        set fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd]
+        raft_send $fd "ADD_ME"
+        assert_equal OK [$meet read]
+        $meet close
+        close $fd
+    }
+}
+
 test "Raft proto: singleton steps down on MEET from singleton" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
         set port [srv 0 port]

@@ -854,6 +854,7 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
             link->node = sender;
             if (sender->link) freeClusterLink(sender->link);
             sender->link = link;
+            sender->flags |= handshake->flags & CLUSTER_NODE_MEET;
             handshake->link = NULL;
             clusterDelNode(handshake);
         }
@@ -976,6 +977,7 @@ static int clusterRaftProcessAddme(clusterLink *link, int argc, sds *argv) {
     clusterNode *sender = link->node;
     serverLog(LL_NOTICE, "Received ADDME from %.40s.", sender->name);
     clusterRaftEndResetGuard(); /* The peer answered our MEET. */
+    sender->flags &= ~CLUSTER_NODE_MEET;
 
     /* Unblock CLUSTER MEET client — the peer has stepped down to joiner,
      * so it can't form a competing cluster. */
@@ -997,6 +999,7 @@ static int clusterRaftProcessWelcome(clusterLink *link, int argc, sds *argv) {
 
     clusterRaftState *rs = RAFT_STATE();
     clusterRaftEndResetGuard(); /* The peer answered our MEET. */
+    sender->flags &= ~CLUSTER_NODE_MEET;
     if (rs->role == RAFT_ROLE_LEADER && clusterRaftIsSingleton()) {
         clusterRaftSingletonStepDown();
     }
@@ -1015,6 +1018,7 @@ static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv
 
     clusterNode *sender = link->node;
     serverLog(LL_WARNING, "MEET rejected by %.40s: cannot merge two clusters.", sender->name);
+    sender->flags &= ~CLUSTER_NODE_MEET;
 
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_meets) == 0) return 1;
@@ -2121,7 +2125,7 @@ static void raftLogApply(raftLogEntry *e) {
             bool first_join = false;
             if (joined && (!existing || (joined->flags & CLUSTER_NODE_JOINING))) {
                 first_join = true;
-                joined->flags &= ~CLUSTER_NODE_JOINING;
+                joined->flags &= ~(CLUSTER_NODE_JOINING | CLUSTER_NODE_MEET);
                 /* A node joins as a primary. A node created by our own MEET
                  * handshake has no role yet. */
                 if (!(joined->flags & CLUSTER_NODE_REPLICA)) joined->flags |= CLUSTER_NODE_PRIMARY;
@@ -3580,10 +3584,10 @@ static void clusterRaftAssertLearnerRole(void) {
 }
 
 /* Drop JOINING nodes that never got NODE_JOIN and have no live link.
- * clusterConnectNodes() only connects to them for our MEET. If such a node
- * also has an inbound link, drop the outbound once it is old enough for the
- * node to go idle. A node still waiting on MEET or NODE_JOIN keeps a young
- * link. MEET after HI only has outbound. */
+ * clusterConnectNodes() only connects to them until our MEET is answered.
+ * If such a node also has an inbound link, drop the outbound once it is old
+ * enough for the node to go idle. A node still waiting on MEET or NODE_JOIN
+ * keeps a young link. MEET after HI only has outbound. */
 static void clusterRaftReapJoiningStubs(void) {
     mstime_t now = mstime();
     mstime_t timeout = max(server.cluster_node_timeout, 1000);
@@ -5607,7 +5611,9 @@ static void clusterRaftMeet(const char *ip, int port, int cport, void *ctx, void
     dictReleaseIterator(di);
 
     if (!already) {
-        clusterNode *n = createClusterNode(NULL, CLUSTER_NODE_JOINING | CLUSTER_NODE_HANDSHAKE);
+        /* CLUSTER_NODE_MEET stays set until the MEET is answered, so that we
+         * reconnect if the link drops before then. */
+        clusterNode *n = createClusterNode(NULL, CLUSTER_NODE_JOINING | CLUSTER_NODE_HANDSHAKE | CLUSTER_NODE_MEET);
         memcpy(n->ip, norm_ip, sizeof(n->ip));
         if (server.tls_cluster) {
             n->tls_port = port;

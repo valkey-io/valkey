@@ -4797,6 +4797,7 @@ static void prefetchCommandQueueKeys(client *c) {
 
 int processInputBuffer(client *c) {
     monotime startTime = getMonotonicUs();
+    bool cmd_processed = false;
     /* Parse the query buffer and/or execute already parsed commands. */
     while ((c->querybuf && c->qb_pos < sdslen(c->querybuf)) ||
            c->cmd_queue.off < c->cmd_queue.len) {
@@ -4807,7 +4808,7 @@ int processInputBuffer(client *c) {
         c->read_flags = isReplicatedClient(c) ? READ_FLAGS_REPLICATED : 0;
         c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
 
-        if (getClientType(c) == CLIENT_TYPE_NORMAL) {
+        if (getClientType(c) == CLIENT_TYPE_NORMAL && cmd_processed) {
             if (server.pipelined_limit_us > 0 &&
                 elapsedUs(startTime) >= server.pipelined_limit_us) {
                 deferPipelineClient(c);
@@ -4858,6 +4859,7 @@ int processInputBuffer(client *c) {
              * ASAP in that case. */
             return C_ERR;
         }
+        cmd_processed = true;
     }
 
     return C_OK;

@@ -373,11 +373,11 @@ start_server {tags {logreqres:skip}} {
 
 start_server {tags {"network external:skip"}} {
 
-    # Sends n * 100ms sleep commands at once without reading the response
+    # Sends n * 5ms sleep commands at once without reading the response
     proc run_slow_pipeline {rd n} {
         set buf ""
         for {set i 0} {$i < $n} {incr i} {
-            append buf [format_command debug sleep 0.1]
+            append buf [format_command debug sleep 0.005]
         }
         $rd write $buf
         $rd flush
@@ -388,20 +388,17 @@ start_server {tags {"network external:skip"}} {
 
     foreach {pipelined_limit_us test_name} {
         0      {Slow pipelined commands without time limit starve other clients}
-        100000 {Slow pipelined commands with time limit do not starve other clients}
+        5000   {Slow pipelined commands with time limit do not starve other clients}
     } {
         set deferrals_before [status r total_deferred_pipeline_clients]
 
         test $test_name {
             r config set pipelined-limit-us $pipelined_limit_us
 
-            # Send 25 slow commands pipelined
+            # Send 400 * 5ms = 2000ms (~2s) worth of long pipelined commands
             set rd [valkey_deferring_client]
-            set n 25
+            set n 400
             run_slow_pipeline $rd $n
-
-            # Let the pipeline start executing before sending competing commands.
-            after 100
 
             set max_latency 0
 
@@ -416,14 +413,14 @@ start_server {tags {"network external:skip"}} {
             }
 
             if {$pipelined_limit_us == 0} {
-                # Without a pipeline time limit, the concurrent client waits for at least 10 commands (1000ms)
+                # Without a pipeline time limit, the concurrent client waits for at least 200 commands (1000ms)
                 # depending on the amount of data read from socket.
                 assert_morethan_equal $max_latency 1000
                 assert_equal $deferrals_before [status r total_deferred_pipeline_clients]
             } else {
                 # The GET can wait for one pipeline command before it is processed and another
-                # before its reply is written, plus one command for timing and scheduling jitter.
-                assert_lessthan $max_latency 300
+                # before its reply is written, and some milliseconds for other timing jitters.
+                assert_lessthan $max_latency 50
                 assert_morethan [status r total_deferred_pipeline_clients] $deferrals_before
             }
 

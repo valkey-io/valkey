@@ -196,7 +196,7 @@ test "Raft proto: no outbound link to a node only known from its HELLO" {
 test "Raft proto: reconnect to a node until it answers our MEET" {
     # A joiner defers our MEET and answers later on the link from us. If that
     # link drops after the HI, we must reconnect, or the MEET never returns.
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set listen [raft_listen fake_cport]
         set fake_id [string repeat "a" 40]
         set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
@@ -213,6 +213,9 @@ test "Raft proto: reconnect to a node until it answers our MEET" {
         } else {
             fail "The node didn't complete the handshake"
         }
+        # The link drops after the node timeout, when a node only known from
+        # its HELLO would be dropped right away.
+        after 1500
         close $fd
 
         # The node reconnects, and the MEET returns once it's answered.

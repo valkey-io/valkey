@@ -73,6 +73,43 @@ start_cluster 2 0 {overrides {cluster-protocol raft}} {
     }
 }
 
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 5000 loglevel debug}} {
+    test "Raft autopromote: a newly promoted voter takes over on the first TIMEOUT_NOW" {
+        set target [R 1 CLUSTER MYID]
+        raft_set_voter 1 no
+        wait_for_raft_cluster_size 2
+
+        # Apply all three policies before reconciliation can demote R2.
+        R 0 DEBUG PAUSE-CRON 1
+        set applied [CI 0 cluster_raft_last_applied]
+        raft_set_voter 2 no
+        raft_set_voter 1 yes
+        raft_set_voter 0 no
+        wait_for_condition 100 50 {
+            [CI 1 cluster_raft_last_applied] >= $applied + 3
+        } else {fail "The learner did not apply the voter policies"}
+
+        # R1 has the promotion entry, but only R2's ACK can commit it.
+        pause_process [srv -2 pid]
+        set index [expr {[CI 0 cluster_raft_last_applied] + 1}]
+        set loglines [count_log_lines 0]
+        R 0 DEBUG PAUSE-CRON 0
+        wait_for_log_messages 0 [list "*Received AE_ACK: *last_index=$index from $target*"] $loglines 100 50
+
+        # Release the ACK just after a heartbeat, with a cron tick due on R0.
+        wait_for_log_messages 0 [list "*Sending AE to $target:*count=0*"] [count_log_lines 0] 100 50
+        pause_process [srv 0 pid]
+        resume_process [srv -2 pid]
+        after 150
+        resume_process [srv 0 pid]
+
+        wait_for_condition 200 50 {
+            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "learner"
+        } else {fail "The newly promoted voter did not take over"}
+        assert_equal 1 [count_log_message 0 "sent TIMEOUT_NOW to $target"]
+    }
+}
+
 start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1200}} {
     test "Raft autopromote: leader with voter policy no skips failed and unwilling voters" {
         set term [CI 0 cluster_raft_current_term]

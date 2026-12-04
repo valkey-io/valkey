@@ -1833,6 +1833,8 @@ static void clusterRaftMaybeSendTimeoutNow(void) {
     }
     if (RAFT_NODE(target)->match_index < raftLogLastIndex()) return;
 
+    /* A newly promoted voter must apply its ADD_VOTER before it receives TIMEOUT_NOW. */
+    if (rs->transfer_for_voter_policy) clusterRaftSendAppendEntries(target->link, target);
     sds msg = wireNewMsg("TIMEOUT_NOW");
     msg = sdscatfmt(msg, " %U", (unsigned long long)rs->current_term);
     msg = wireFinishMsg(msg);

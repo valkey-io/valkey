@@ -2277,8 +2277,7 @@ static void raftLogApply(raftLogEntry *e) {
          * to beforeSleep. This avoids acting on stale NODE_FAIL entries
          * when catching up on old log entries — a subsequent NODE_RECOVER
          * in the same batch will clear the flag. */
-        if (node && nodeIsReplica(myself) && myself->replicaof == node &&
-            !nodeCantFailover(myself)) {
+        if (node && nodeIsReplica(myself) && myself->replicaof == node) {
             rs->todo_schedule_failover = 1;
             rs->failover_time = 0; /* beforeSleep schedules it again with a fresh rank. */
         }
@@ -3027,7 +3026,7 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
     /* If our primary is failed, schedule a failover, as applying its
      * NODE_FAIL would have done. A pending one may be for an old primary. */
     rs->failover_time = 0;
-    if (nodeIsReplica(myself) && myself->replicaof && nodeFailed(myself->replicaof) && !nodeCantFailover(myself)) {
+    if (nodeIsReplica(myself) && myself->replicaof && nodeFailed(myself->replicaof)) {
         rs->todo_schedule_failover = 1;
     }
     /* Answer MEETs deferred while we were a joiner, as when our own
@@ -3905,9 +3904,8 @@ static void clusterRaftCron(void) {
                                      "'cluster-replica-no-failover' configuration option.");
             }
         } else if (!nodeCantFailover(myself)) {
-            /* Propose, unless cluster-replica-no-failover was set to yes after
-             * scheduling. Then stay pending, so the failover goes ahead once it
-             * is turned off. */
+            /* Propose, unless cluster-replica-no-failover is yes. Then stay
+             * pending, so the failover goes ahead once it is turned off. */
             rs->failover_time = 0;
             clusterNode *primary = myself->replicaof;
             serverLog(LL_NOTICE, "Automatic failover: proposing FAILOVER for primary %.40s.",
@@ -4078,8 +4076,7 @@ static void clusterRaftBeforeSleep(bool blocked) {
     if (rs->todo_schedule_failover) {
         rs->todo_schedule_failover = 0;
         /* Schedule automatic failover if my primary is still failed. */
-        if (nodeIsReplica(myself) && myself->replicaof &&
-            nodeFailed(myself->replicaof) && !nodeCantFailover(myself)) {
+        if (nodeIsReplica(myself) && myself->replicaof && nodeFailed(myself->replicaof)) {
             long long my_offset = replicationGetReplicaOffset();
             int rank = 0;
             for (int r = 0; r < clusterNodeNumReplicas(myself->replicaof); r++) {
@@ -5492,8 +5489,7 @@ static void clusterRaftAutoFailoverCallback(void *ctx, const char *error) {
     if (!error) return; /* Success — nothing to do. */
 
     clusterNode *myself = getMyClusterNode();
-    if (nodeIsReplica(myself) && myself->replicaof &&
-        nodeFailed(myself->replicaof) && !nodeCantFailover(myself)) {
+    if (nodeIsReplica(myself) && myself->replicaof && nodeFailed(myself->replicaof)) {
         RAFT_STATE()->todo_schedule_failover = 1;
         serverLog(LL_NOTICE, "Automatic failover proposal rejected (%s), re-scheduling.", error);
     }

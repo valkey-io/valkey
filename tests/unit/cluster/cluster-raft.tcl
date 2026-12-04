@@ -301,6 +301,40 @@ start_cluster 3 3 {tags {needs:debug} overrides {cluster-protocol raft}} {
     }
 } ;# start_cluster
 
+# Setting cluster-replica-no-failover to no after our primary has failed must
+# let the failover go ahead, as when it is turned off after scheduling.
+start_cluster 3 3 {overrides {cluster-protocol raft}} {
+    test "Raft: no-failover turned off after the primary failed lets the failover go ahead" {
+        set R0_nodeid [R 0 CLUSTER MYID]
+        R 3 CONFIG SET cluster-replica-no-failover yes
+        wait_for_condition 1000 50 {
+            [s -3 master_link_status] eq {up}
+        } else {
+            fail "Instance #3 master link status is not up"
+        }
+
+        pause_process [srv 0 pid]
+        wait_for_condition 1000 50 {
+            [cluster_has_flag [cluster_get_node_by_id 3 $R0_nodeid] fail]
+        } else {
+            fail "Instance #3 doesn't see R0 as failed"
+        }
+
+        # Wait past the time an immediate failover would have fired.
+        after 2000
+        assert_equal {slave} [s -3 role]
+
+        R 3 CONFIG SET cluster-replica-no-failover no
+        wait_for_condition 1000 50 {
+            [s -3 role] eq {master}
+        } else {
+            fail "Instance #3 did not fail over after no-failover was turned off"
+        }
+
+        resume_process [srv 0 pid]
+    }
+} ;# start_cluster
+
 # A failover scheduled for our old primary must not fire for a new primary.
 # When we move to a primary that has already failed, a new failover must be
 # scheduled with the offset and rank we have in the new shard.

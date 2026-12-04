@@ -71,6 +71,12 @@ void syncWithPrimary(connection *conn);
  * the instance is configured to have no persistence. */
 int RDBGeneratedByReplication = 0;
 
+/* Bumped by every cancelReplicationHandshake() that cancels a sync. Loading
+ * a primary RDB from disk processes events, and one of them (e.g. a cluster
+ * bus message that moves us to a new primary) can cancel the sync being
+ * loaded. */
+static unsigned long long repl_handshake_cancellations = 0;
+
 /* --------------------------- Utility functions ---------------------------- */
 ConnectionType *connTypeOfReplication(void) {
     if (server.tls_replication) {
@@ -2530,7 +2536,16 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     emptyData(-1, empty_db_flags, replicationEmptyDbCallback);
 
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
-    if (rdbLoad(server.rdb_filename, rsi, RDBFLAGS_REPLICATION) != RDB_OK) {
+    unsigned long long cancellations = repl_handshake_cancellations;
+    int retval = rdbLoad(server.rdb_filename, rsi, RDBFLAGS_REPLICATION);
+    if (retval == RDB_OK && cancellations != repl_handshake_cancellations) {
+        /* The sync was cancelled during the load. Its transfer state is gone
+         * or belongs to a newer sync, so don't finalize it. */
+        serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while loading the DB");
+        retval = RDB_FAILED;
+    }
+
+    if (retval != RDB_OK) {
         serverLog(LL_WARNING, "Failed trying to load the PRIMARY synchronization "
                               "DB from disk, check server logs.");
         if (server.rdb_del_sync_files && allPersistenceDisabled()) {
@@ -2541,7 +2556,7 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
         }
 
         /* If disk-based RDB loading fails, remove the half-loaded dataset. */
-        serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the half-loaded data");
+        serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the loaded data");
         emptyData(-1, empty_db_flags, replicationEmptyDbCallback);
 
         /* Note that there's no point in restarting the AOF on sync failure,
@@ -4402,6 +4417,7 @@ int cancelReplicationHandshake(int reconnect) {
     } else {
         return 0;
     }
+    repl_handshake_cancellations++;
 
     if (!reconnect) return 1;
 

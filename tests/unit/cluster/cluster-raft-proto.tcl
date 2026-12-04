@@ -1082,6 +1082,33 @@ proc raft_wait_for_fake_voters {fds voters} {
     return [CI 0 cluster_raft_last_applied]
 }
 
+test "Raft proto: FORGET skips a voter whose policy changes to no during catch-up" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set target [string repeat a 40]
+        set fd [raft_join_fake_follower $target [string repeat b 40] auto]
+        raft_wait_for_fake_voters $fd 2
+        set cport [lindex [fconfigure $fd -sockname] 2]
+        set addr "127.0.0.1:[expr {$cport - 10000}]@$cport,,voter=no"
+        set forget "NODE_FORGET [R 0 CLUSTER MYID] [dict get [cluster_get_myself 0] config_epoch]"
+        set loglines [count_log_lines 0]
+
+        # Hold the ACK so the leader still sees an eligible voter when FORGET arrives.
+        raft_send $fd "PROPOSE NODE_INFO $target $addr -"
+        set ae [raft_recv_until $fd "*NODE_INFO $target *voter=no*"]
+        raft_send $fd "PROPOSE $forget"
+        assert_match "REJECT transfer * $forget" [raft_recv_until $fd "REJECT *"]
+
+        # The catch-up ACK also commits the target's new policy.
+        set index [raft_reply_ae_ack $fd $ae 0]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_last_applied] >= $index
+        } else {fail "The target's policy change did not commit"}
+        verify_log_message 0 "*target $target is no longer eligible*" $loglines
+        verify_no_log_message 0 "*sent TIMEOUT_NOW to $target*" $loglines
+        close $fd
+    }
+}
+
 test "Raft proto: leader backs off next_index to the follower's last index on rejection" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set fd [raft_join_fake_follower [string repeat "a" 40] [string repeat "b" 40]]

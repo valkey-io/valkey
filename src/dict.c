@@ -1589,8 +1589,18 @@ static int dictTypeResizeAllowed(dict *d, size_t size) {
  * and there is nothing else we need to do about this dictionary currently. While DICT_ERR indicates
  * that expand has not been triggered (may be try shrinking?)*/
 int dictExpandIfNeeded(dict *d) {
-    /* Incremental rehashing already in progress. Return. */
-    if (dictIsRehashing(d)) return DICT_OK;
+    /* Incremental rehashing already in progress. If the rehash target is
+     * already full, speed up the ongoing rehash instead, so that new entries
+     * do not keep piling into a too small table. */
+    if (dictIsRehashing(d)) {
+        unsigned long used = d->ht_used[0] + d->ht_used[1];
+        unsigned long target_size = DICTHT_SIZE(d->ht_size_exp[1]);
+        int target_full = (dict_can_resize == DICT_RESIZE_ENABLE && used >= target_size) ||
+                          (dict_can_resize != DICT_RESIZE_FORBID && used >= dict_force_resize_ratio * target_size);
+        if (!target_full || dictIsRehashingPaused(d)) return DICT_OK;
+        dictRehash(d, 1000);
+        if (dictIsRehashing(d)) return DICT_OK;
+    }
 
     /* If the hash table is empty expand it to the initial size. */
     if (DICTHT_SIZE(d->ht_size_exp[0]) == 0) {

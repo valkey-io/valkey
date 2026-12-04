@@ -861,8 +861,16 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
             /* TODO: perform a garbage collection. */
         }
 
-        /* Update the listpack with the new pointer. */
-        raxInsert(s->rax, ri.key, ri.key_len, lp, NULL);
+        if (entries == 0) {
+            /* As XDEL does, free a node left with no live entries. Otherwise
+             * a later trim frees it while removing no entry, and that trim
+             * is not propagated. */
+            lpFree(lp);
+            raxRemove(s->rax, ri.key, ri.key_len, NULL);
+        } else {
+            /* Update the listpack with the new pointer. */
+            raxInsert(s->rax, ri.key, ri.key_len, lp, NULL);
+        }
 
         break; /* If we are here, there was enough to delete in the current
                   node, so no need to go to the next node. */
@@ -1934,6 +1942,27 @@ robj *streamTypeLookupWriteOrCreate(client *c, robj *key, int no_create) {
     return o;
 }
 
+/* Parse one numeric part of a stream ID. string2ull() rejects negative
+ * numbers, but older versions accepted them through strtoull(), which wraps
+ * them (e.g. "1--18446744073709551615" was read as 1-1). Explicit IDs are
+ * propagated as given, so such commands may exist in AOF files or come from
+ * older primaries: keep the old conversion while executing commands from
+ * those sources. Check the client that is executing the command rather than
+ * the one passed to the parser, since some callers pass NULL to suppress
+ * error replies (XCLAIM), and scripts run commands through their own client.
+ * Plain negative numbers such as "-3" were already rejected by older versions
+ * (string2ll() succeeds on them), so they are not accepted here either. */
+static int streamParseIDPart(const char *s, size_t slen, unsigned long long *value) {
+    if (string2ull(s, slen, value)) return 1;
+    if (server.current_client == NULL || !mustObeyClient(server.current_client)) return 0;
+    long long ll;
+    if (string2ll(s, slen, &ll)) return 0;
+    errno = 0;
+    char *endptr = NULL;
+    *value = strtoull(s, &endptr, 10);
+    return errno != EINVAL && errno != ERANGE && *s != '\0' && *endptr == '\0';
+}
+
 /* Parse a stream ID in the format given by clients to the server, that is
  * <ms>-<seq>, and converts it into a streamID structure. If
  * the specified ID is invalid C_ERR is returned and an error is reported
@@ -1982,14 +2011,14 @@ int streamGenericParseIDOrReply(client *c,
     unsigned long long ms, seq;
     char *dot = strchr(buf, '-');
     if (dot) *dot = '\0';
-    if (string2ull(buf, strlen(buf), &ms) == 0) goto invalid;
+    if (streamParseIDPart(buf, strlen(buf), &ms) == 0) goto invalid;
     if (dot) {
         size_t seqlen = strlen(dot + 1);
         if (seq_given != NULL && seqlen == 1 && *(dot + 1) == '*') {
             /* Handle the <ms>-* form. */
             seq = 0;
             *seq_given = 0;
-        } else if (string2ull(dot + 1, seqlen, &seq) == 0) {
+        } else if (streamParseIDPart(dot + 1, seqlen, &seq) == 0) {
             goto invalid;
         }
     } else {
@@ -3238,8 +3267,8 @@ void xpendingCommand(client *c) {
  * 4. FORCE:
  *      Creates the pending message entry in the PEL even if certain
  *      specified IDs are not already in the PEL assigned to a different
- *      client. However the message must be exist in the stream; otherwise,
- *      the IDs of nonexistent messages are ignored.
+ *      client. The message must exist in the stream, except AOF/slot
+ *      replay of FORCE JUSTID which may restore a deleted ID.
  *
  * 5. JUSTID:
  *      Return just an array of IDs of messages successfully claimed,
@@ -3376,9 +3405,10 @@ void xclaimCommand(client *c) {
         void *result = NULL;
         raxFind(group->pel, buf, sizeof(buf), &result);
         streamNACK *nack = result;
+        int exists = streamEntryExists(objectGetVal(o), &id);
 
-        /* Item must exist for us to transfer it to another consumer. */
-        if (!streamEntryExists(objectGetVal(o), &id)) {
+        /* Drop PEL entries whose stream item is gone, except AOF/slot replay. */
+        if (!exists) {
             /* Clear this entry from the PEL, it no longer exists */
             if (nack != NULL) {
                 /* Propagate this change (we are going to delete the NACK). */
@@ -3390,15 +3420,12 @@ void xclaimCommand(client *c) {
                 raxRemove(group->pel, buf, sizeof(buf), NULL);
                 raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
                 streamFreeNACK(nack);
+                continue;
             }
-            continue;
+            if (!(force && justid && mustObeyClient(c))) continue;
         }
 
-        /* If FORCE is passed, let's check if at least the entry
-         * exists in the Stream. In such case, we'll create a new
-         * entry in the PEL from scratch, so that XCLAIM can also
-         * be used to create entries in the PEL. Useful for AOF
-         * and replication of consumer groups. */
+        /* FORCE: create a PEL entry from scratch (AOF/replication). */
         if (force && nack == NULL) {
             /* Create the NACK. */
             nack = streamCreateNACK(NULL);
@@ -3440,6 +3467,7 @@ void xclaimCommand(client *c) {
             if (justid) {
                 addReplyStreamID(c, &id);
             } else {
+                serverAssert(exists);
                 serverAssert(streamReplyWithRange(c, objectGetVal(o), &id, &id, 1, 0, NULL, NULL, STREAM_RWR_RAWENTRIES, NULL) ==
                              1);
             }

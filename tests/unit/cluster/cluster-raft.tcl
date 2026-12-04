@@ -269,4 +269,81 @@ test "Raft: a proposal that changes nothing is answered without a log entry" {
     }
 }
 
+test "Raft: a replica restarted with a stale shard id doesn't become a second primary" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 2000}} {
+        # --------------------------------------------------------------------------
+        # A (leader), Q, P and R are voters. Q owns 8192-16383, R replicates P
+        # While R is down, P replicates Q and takes R along into Q's shard
+        # R restarts with its old nodes.conf, and its HELLO puts R back in P's old
+        # shard on A, Q and P, outside the log
+        # Then only crashes, with cluster-replica-no-failover picking the winners:
+        #   - Q crashes and R takes over
+        #   - Q restarts, and gets R's real shard from R's HELLO
+        #   - R crashes and P takes over. Q and R skip that FAILOVER, because their
+        #     view of R's shard differs from the one P stamped
+        # Every node should agree that P is the primary and R its replica
+        # --------------------------------------------------------------------------
+        set a 0; set q 1; set p 2; set r 3
+
+        # Setup
+        raft_form_cluster 4 4
+        foreach n {a q p r} {set ${n}_id [R [set $n] CLUSTER MYID]}
+        assert_equal OK [R $a CLUSTER ADDSLOTSRANGE 0 8191]
+        assert_equal OK [R $q CLUSTER ADDSLOTSRANGE 8192 16383]
+        assert_equal OK [R $r CLUSTER REPLICATE $p_id]
+
+        # R goes down while P replicates Q, then restarts with its old nodes.conf
+        exec kill -9 [srv -$r pid]
+        wait_for_condition 50 100 {![process_is_alive [srv -$r pid]]} else {fail "R didn't stop"}
+        assert_equal OK [R $p CLUSTER REPLICATE $q_id]
+        restart_server -$r true false
+        wait_for_condition 100 100 {
+            [cluster_node_is_replica_of $r $r_id $q_id]
+        } else {
+            fail "R didn't follow P to Q: [R $r CLUSTER NODES]"
+        }
+
+        # Q crashes, and R takes over
+        R $p CONFIG SET cluster-replica-no-failover yes
+        exec kill -9 [srv -$q pid]
+        foreach i [list $a $p $r] {
+            wait_for_condition 100 200 {
+                [cluster_node_is_replica_of $i $q_id $r_id]
+            } else {
+                fail "R didn't take over from Q on node $i: [R $i CLUSTER NODES]"
+            }
+        }
+
+        # Q restarts as R's replica
+        restart_server -$q true false
+        wait_for_condition 100 200 {
+            [cluster_node_is_replica_of $q $q_id $r_id] &&
+            ![cluster_has_flag [cluster_get_node_by_id $a $q_id] fail]
+        } else {
+            fail "Q didn't rejoin as R's replica: [R $q CLUSTER NODES]"
+        }
+
+        # R crashes, and P takes over
+        R $q CONFIG SET cluster-replica-no-failover yes
+        R $p CONFIG SET cluster-replica-no-failover no
+        exec kill -9 [srv -$r pid]
+        wait_for_condition 100 200 {
+            [cluster_node_is_replica_of $a $r_id $p_id]
+        } else {
+            fail "P didn't take over from R: [R $a CLUSTER NODES]"
+        }
+
+        # R restarts. Every node agrees P is the primary, and R replicates it
+        restart_server -$r true false
+        foreach i [list $a $q $p $r] {
+            wait_for_condition 100 200 {
+                [cluster_node_is_replica_of $i $r_id $p_id]
+            } else {
+                fail "node $i doesn't have R as P's replica: [R $i CLUSTER NODES]"
+            }
+        }
+        assert_equal slave [s -$r role]
+    }
+}
+
 } ;# tags

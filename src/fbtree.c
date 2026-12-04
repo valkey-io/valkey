@@ -160,7 +160,8 @@ static leafNode *leafNodeCreate(fbtreeIndex *fbt, int cls) {
     size_t cap = leaf_class_bytes[cls];
     leafNode *leaf = zmalloc(cap);
     /* Leaf classes are multiples of 16 and blocks are at least 8-aligned, so a
-     * block copy or relocation keeps the 8-alignment of escape pointers. */
+     * block copy or relocation keeps the 8-alignment of escape pointers (needed
+     * in a sanitizer build, see FBTREE_ESC_ALIGNED). */
     assert(((uintptr_t)leaf & 7) == 0);
     memset(leaf, 0, LEAF_HDR);
     leaf->header.is_leaf = true;

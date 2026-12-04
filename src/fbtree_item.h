@@ -98,7 +98,8 @@ static inline void fbtreeItemSetEscapeSds(char *item, sds s) {
 }
 /* Copy a record of `sz` bytes whose handle is `src` (header `hdr` bytes before
  * it) to the record start `dst_rec`, which may overlap the source. An escape
- * record gets its pointer re-placed at the aligned offset of the new handle. */
+ * record gets its pointer re-placed at the offset of the new handle (0, or the
+ * aligned offset in a sanitizer build). */
 static inline void fbtreeItemCopyRecord(char *dst_rec, const char *src, size_t hdr, size_t sz) {
     int esc = hdr == 2 && (unsigned char)src[-2] == FBTREE_ITEM_ESC;
     sds s = esc ? fbtreeItemEscapeSds(src) : NULL;

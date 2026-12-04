@@ -8,11 +8,12 @@
  *
  *   short:  [flags][key]            flags = (keylen - 8) << 3 | 5,  8 <= keylen <= 39
  *   long:   [L][flags][key]         flags = 7, L = keylen (0..254, not 0xFF)
- *   escape: [0xFF][flags][15 B]     flags = 7; the 8 B sds pointer to the key
- *                                   sits at the first 8-aligned address at or
- *                                   after the handle (fbtEscOff), so that a
- *                                   conservative pointer scan (LeakSanitizer)
- *                                   sees it; the record is always 17 B
+ *   escape: [0xFF][flags][8 B]      flags = 7; the 8 B sds pointer to the key
+ *                                   sits at the handle (fbtEscOff). A sanitizer
+ *                                   build keeps it at the first 8-aligned
+ *                                   address at or after the handle, so that
+ *                                   the leak scan sees it: the record is then
+ *                                   [0xFF][flags][15 B], 17 B
  *
  * sds type values 5, 6 and 7 are unused by sds.h (a plain sds has type 0..4),
  * so a stored item is never mistaken for a lookup key.
@@ -48,9 +49,22 @@ static_assert(FBTREE_EMBED_MAX_KEY >= FBTREE_ITEM_SHORT_MAX_KEY && FBTREE_EMBED_
 
 /* Largest record: 2 B header, 8 B score, member. */
 #define FBTREE_ITEM_MAX_RECORD (2 + FBTREE_EMBED_MAX_KEY)
-/* An escape record: 2 B header, then 15 B that hold the 8 B pointer at the
- * 8-aligned offset (0..7 from the handle). */
+/* An escape record: 2 B header, then the 8 B sds pointer at the handle. The
+ * pointer is not 8-aligned, so a sanitizer build, whose leak scan only sees
+ * aligned pointers, keeps it at the first 8-aligned address instead (15 B,
+ * offset 0..7 from the handle): then the record is 17 B. */
+#if defined(__SANITIZE_ADDRESS__)
+#define FBTREE_ESC_ALIGNED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define FBTREE_ESC_ALIGNED 1
+#endif
+#endif
+#ifdef FBTREE_ESC_ALIGNED
 #define FBTREE_ITEM_ESC_RECORD (2 + 7 + 8)
+#else
+#define FBTREE_ITEM_ESC_RECORD (2 + 8)
+#endif
 
 #define FBTREE_SCORE_BYTES 8
 
@@ -65,9 +79,14 @@ static inline int fbtreeItemIsShort(const char *item) {
 static inline int fbtreeItemIsEscape(const char *item) {
     return !fbtreeItemIsShort(item) && (unsigned char)item[-2] == FBTREE_ITEM_ESC;
 }
-/* Offset of the sds pointer from an escape handle: the first 8-aligned address. */
+/* Offset of the sds pointer from an escape handle. */
 static inline size_t fbtEscOff(const char *item) {
+#ifdef FBTREE_ESC_ALIGNED
     return (size_t)(-(uintptr_t)item) & 7;
+#else
+    (void)item;
+    return 0;
+#endif
 }
 static inline sds fbtreeItemEscapeSds(const char *item) {
     sds s;

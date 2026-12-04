@@ -2185,8 +2185,9 @@ TEST_F(OrderedIndexTest, EstimateStructureMemoryTracksTreeShape) {
     }
     size_t big_members = orderedIndexEstimateStructureMemory(oi);
 
-    /* Same shape, same structural cost — payload bytes are not included. */
-    ASSERT_EQ(big_members, small_members);
+    /* Payload bytes are not included: a 1024 B member costs an escape record
+     * (10 B), never more than a 6 B member's record. */
+    ASSERT_LE(big_members, small_members);
     ASSERT_LT(big_members, (size_t)N * BIG);
 
     /* Ten times the items needs roughly ten times the leaves. The band is

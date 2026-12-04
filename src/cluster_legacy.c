@@ -1245,6 +1245,12 @@ cleanup:
     return retval;
 }
 
+/* Return true while the cluster is configured to neither read nor write the
+ * cluster config file. Only called from the main thread. */
+static bool clusterConfigSaveDisabled(void) {
+    return server.cluster_configfile_save_behavior == CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_DISKLESS;
+}
+
 /* Save cluster config file.
  *
  * This function writes the node config and returns C_OK, on error C_ERR
@@ -1253,6 +1259,10 @@ cleanup:
 static int clusterSaveConfig(bool use_bio, bool do_fsync) {
     server.cluster->todo_before_sleep &= ~CLUSTER_TODO_SAVE_CONFIG;
     if (do_fsync) server.cluster->todo_before_sleep &= ~CLUSTER_TODO_FSYNC_CONFIG;
+
+    /* In diskless mode the pending save flags have been dropped above and
+     * no file is touched. */
+    if (clusterConfigSaveDisabled()) return C_OK;
 
     /* The subsequent function will take ownership of the string and be responsible for freeing it. */
     sds content = clusterGenNodesConfContent();
@@ -1356,6 +1366,18 @@ int clusterLockConfig(char *filename) {
 #endif /* __sun */
 
     return C_OK;
+}
+
+/* Release the cluster config file lock and close the descriptor. Called at
+ * runtime when the save behavior is switched to diskless. */
+void clusterReleaseConfigLock(void) {
+    if (server.cluster_config_file_lock_fd == -1) return;
+
+#if !defined(__sun)
+    flock(server.cluster_config_file_lock_fd, LOCK_UN | LOCK_NB);
+#endif
+    close(server.cluster_config_file_lock_fd);
+    server.cluster_config_file_lock_fd = -1;
 }
 
 /* Derives our ports to be announced in the cluster bus. */
@@ -1616,6 +1638,7 @@ void clusterUpdateMyselfReplicaPriority(void) {
 }
 
 void clusterInit(void) {
+    int addmyself = 0;
     int saveconf = 0;
 
     server.cluster = zmalloc(sizeof(struct clusterState));
@@ -1653,20 +1676,35 @@ void clusterInit(void) {
 
     memset(server.cluster->owner_not_claiming_slot, 0, sizeof(server.cluster->owner_not_claiming_slot));
 
+    bool diskless = clusterConfigSaveDisabled();
+
     /* Lock the cluster config file to make sure every node uses
      * its own nodes.conf. */
     server.cluster_config_file_lock_fd = -1;
-    if (clusterLockConfig(server.cluster_configfile) == C_ERR) exit(1);
+    if (!diskless && clusterLockConfig(server.cluster_configfile) == C_ERR) exit(1);
 
     /* Load or create a new nodes configuration. */
-    if (clusterLoadConfig(server.cluster_configfile) == C_ERR) {
+    if (!diskless && clusterLoadConfig(server.cluster_configfile) == C_ERR) {
         /* No configuration found. We will just use the random name provided
          * by the createClusterNode() function. */
         myself = server.cluster->myself = createClusterNode(NULL, CLUSTER_NODE_MYSELF | CLUSTER_NODE_PRIMARY);
         serverLog(LL_NOTICE, "No cluster configuration found, I'm %.40s", myself->name);
+        addmyself = 1;
+        saveconf = 1;
+    }
+
+    /* Diskless mode: start with a fresh identity and never persist it. */
+    if (diskless) {
+        myself = server.cluster->myself = createClusterNode(NULL, CLUSTER_NODE_MYSELF | CLUSTER_NODE_PRIMARY);
+        serverLog(LL_NOTICE, "Cluster config diskless mode enabled, I'm %.40s", myself->name);
+        addmyself = 1;
+    }
+
+    /* Register the node in both cases. Only the non-diskless case writes
+     * nodes.conf, so saveconf stays 0 in diskless mode. */
+    if (addmyself) {
         clusterAddNode(myself);
         clusterAddNodeToShard(myself->shard_id, myself);
-        saveconf = 1;
     }
     if (saveconf) clusterSaveConfigOrDie(true);
 
@@ -1810,7 +1848,7 @@ void clusterHandleServerShutdown(bool auto_failover) {
     if (auto_failover) clusterAutoFailoverOnShutdown();
 
     /* The error logs have been logged in the save function if the save fails. */
-    serverLog(LL_NOTICE, "Saving the cluster configuration file before exiting.");
+    if (!clusterConfigSaveDisabled()) serverLog(LL_NOTICE, "Saving the cluster configuration file before exiting.");
     bioDrainWorker(BIO_CLUSTER_SAVE);
     clusterSaveConfig(false, true);
 

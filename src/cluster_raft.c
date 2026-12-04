@@ -369,35 +369,38 @@ static void clusterRaftSendMsg(clusterLink *link, sds msg) {
     RAFT_STATE()->stats_bytes_sent += len;
 }
 
-/* Broadcast a single node's replication offset to all connected peers. */
-/* Broadcast a message to all connected peers (excluding myself).
- * If shard_filter is non-NULL, only send to nodes in that shard. */
-static int clusterRaftBroadcast(sds msg, const char *shard_filter) {
+/* Broadcast to all connected peers, or to our shard's connected peers. */
+static int clusterRaftBroadcast(sds msg, bool sharded) {
     size_t msg_len = sdslen(msg);
     clusterMsgSendBlock *block = clusterAllocMsgSendBlock(msg_len);
     memcpy(block->data, msg, msg_len);
-    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-    dictEntry *de;
+    ClusterNodeIterator iter;
+    if (sharded) {
+        clusterNodeIterInitMyShard(&iter);
+    } else {
+        clusterNodeIterInitAllNodes(&iter);
+    }
+
     int sent = 0;
-    while ((de = dictNext(di)) != NULL) {
-        clusterNode *n = dictGetVal(de);
-        if (n == myself || !n->link) continue;
-        if (shard_filter && memcmp(n->shard_id, shard_filter, CLUSTER_NAMELEN) != 0) continue;
-        clusterLinkSendBlock(n->link, block);
+    clusterNode *node;
+    while ((node = clusterNodeIterNext(&iter)) != NULL) {
+        if (node == myself || !node->link) continue;
+        clusterLinkSendBlock(node->link, block);
         sent++;
     }
-    dictReleaseIterator(di);
+    clusterNodeIterReset(&iter);
     clusterMsgSendBlockDecrRefCount(block);
     return sent;
 }
 
+/* Broadcast a single node's replication offset to all connected peers. */
 static void clusterRaftBroadcastNodeOffset(clusterNode *node, long long offset) {
     sds msg = wireNewMsg("REPL_OFFSETS");
     msg = sdscatlen(msg, " ", 1);
     msg = sdscatlen(msg, node->name, CLUSTER_NAMELEN);
     msg = sdscatfmt(msg, " %I", offset);
     msg = wireFinishMsg(msg);
-    clusterRaftBroadcast(msg, NULL);
+    clusterRaftBroadcast(msg, false);
     sdsfree(msg);
 }
 
@@ -4663,7 +4666,7 @@ static void clusterRaftPropagatePublish(robj *channel, robj *message, int sharde
     msg = sdscatlen(msg, data, sdslen(data));
     msg = wireFinishMsg(msg);
 
-    int sent = clusterRaftBroadcast(msg, sharded ? myself->shard_id : NULL);
+    int sent = clusterRaftBroadcast(msg, sharded);
     RAFT_STATE()->stats_publish_messages_sent += sent;
     RAFT_STATE()->stats_pubsub_bytes_sent += sdslen(msg) * sent;
     sdsfree(msg);
@@ -4686,7 +4689,7 @@ static int clusterRaftSendModuleMessage(const char *target, uint64_t module_id, 
         RAFT_STATE()->stats_module_messages_sent++;
         RAFT_STATE()->stats_module_bytes_sent += msg_len;
     } else {
-        int sent = clusterRaftBroadcast(msg, NULL);
+        int sent = clusterRaftBroadcast(msg, false);
         sdsfree(msg);
         RAFT_STATE()->stats_module_messages_sent += sent;
         RAFT_STATE()->stats_module_bytes_sent += msg_len * sent;

@@ -935,7 +935,6 @@ test {corrupt payload: stream listpack with a non-minimal integer encoding of th
             assert_equal 2 [r xlen $key]
             assert_equal {{2-0 {g w}} {3-0 {h x}}} [r xrange $key - +]
         }
-        r ping
     }
 }
 

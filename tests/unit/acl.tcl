@@ -352,6 +352,8 @@ start_server {tags {"acl external:skip"}} {
                 } else {
                     $rd AUTH reauth_b reauth_b_pass
                     assert_equal OK [$rd read]
+                    set unsubscribe [string map {subscribe unsubscribe} [string tolower $subscribe]]
+                    assert_equal [list $unsubscribe $drop 1] [$rd read]
                     $rd ACL WHOAMI
                     assert_equal reauth_b [$rd read]
 
@@ -459,6 +461,7 @@ start_server {tags {"acl external:skip"}} {
 
         $switched AUTH origin_b origin_b_pass
         assert_equal OK [$switched read]
+        assert_equal {unsubscribe origin:sealed 0} [$switched read]
         $switched ACL WHOAMI
         assert_equal origin_b [$switched read]
         r ACL SETUSER origin_a resetchannels
@@ -513,7 +516,8 @@ start_server {tags {"acl external:skip"}} {
         $rd read
 
         $rd HELLO 3 AUTH reauth_hello_b reauth_hello_b_pass
-        $rd read
+        assert_equal 3 [dict get [$rd read] proto]
+        assert_equal {unsubscribe reauth:hello:drop 1} [$rd read]
         $rd ACL WHOAMI
         assert_equal reauth_hello_b [$rd read]
         assert_equal {reauth:hello:drop 0} [r PUBSUB NUMSUB reauth:hello:drop]
@@ -521,6 +525,122 @@ start_server {tags {"acl external:skip"}} {
 
         $rd close
         r ACL DELUSER reauth_hello_a reauth_hello_b
+    }
+
+    test {HELLO 2 AUTH replies before RESP2 unsubscribe notifications} {
+        r AUTH default ""
+        r ACL SETUSER hello2_a reset on >hello2_a_pass ~* resetchannels &hello2:* +@all
+        r ACL SETUSER hello2_b reset on >hello2_b_pass ~* resetchannels &hello2:keep +@all
+
+        set rd [valkey_deferring_client]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH hello2_a hello2_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE hello2:keep hello2:drop
+        $rd read
+        $rd read
+
+        $rd HELLO 2 AUTH hello2_b hello2_b_pass
+        assert_equal 2 [dict get [$rd read] proto]
+        set drop hello2:drop
+        set expected "*3\r\n\$11\r\nunsubscribe\r\n\$[string length $drop]\r\n$drop\r\n:1\r\n"
+        assert_equal $expected [$rd rawread [string length $expected]]
+        assert_equal {hello2:drop 0} [r PUBSUB NUMSUB hello2:drop]
+        assert_equal {hello2:keep 1} [r PUBSUB NUMSUB hello2:keep]
+        $rd ACL WHOAMI
+        assert_error {*only (P|S)SUBSCRIBE*} {$rd read}
+        $rd PING
+        assert_equal {pong {}} [$rd read]
+
+        $rd close
+        r ACL DELUSER hello2_a hello2_b
+    }
+
+    test {AUTH reports direct, pattern and shard removal counts in order} {
+        r AUTH default ""
+        r ACL SETUSER reauth_all_a reset on >reauth_all_a_pass ~* resetchannels \
+            &reauth:all:keep* &reauth:all:drop* +@all
+        r ACL SETUSER reauth_all_b reset on >reauth_all_b_pass ~* resetchannels \
+            &reauth:all:keep* +@all
+
+        set rd [valkey_deferring_client]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH reauth_all_a reauth_all_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE reauth:all:keep reauth:all:drop
+        $rd read
+        $rd read
+        $rd PSUBSCRIBE reauth:all:keep* reauth:all:drop*
+        $rd read
+        $rd read
+        $rd SSUBSCRIBE reauth:all:keep reauth:all:drop
+        $rd read
+        $rd read
+
+        $rd AUTH reauth_all_b reauth_all_b_pass
+        assert_equal OK [$rd read]
+        assert_equal {unsubscribe reauth:all:drop 3} [$rd read]
+        assert_equal {punsubscribe reauth:all:drop* 2} [$rd read]
+        assert_equal {sunsubscribe reauth:all:drop 1} [$rd read]
+        assert_equal {reauth:all:drop 0} [r PUBSUB NUMSUB reauth:all:drop]
+        assert_equal {reauth:all:drop 0} [r PUBSUB SHARDNUMSUB reauth:all:drop]
+        assert_equal {reauth:all:keep 1} [r PUBSUB NUMSUB reauth:all:keep]
+        assert_equal {reauth:all:keep 1} [r PUBSUB SHARDNUMSUB reauth:all:keep]
+        assert_equal 1 [r PUBSUB NUMPAT]
+        $rd PING
+        assert_equal PONG [$rd read]
+
+        $rd close
+        r ACL DELUSER reauth_all_a reauth_all_b
+    }
+
+    test {RESET silently removes RESP3 subscriptions} {
+        r AUTH default ""
+        set rd [valkey_deferring_client]
+        $rd HELLO 3
+        $rd read
+        $rd SUBSCRIBE reset:direct
+        $rd read
+        $rd PSUBSCRIBE reset:pattern*
+        $rd read
+        $rd SSUBSCRIBE reset:shard
+        $rd read
+        $rd RESET
+        assert_equal RESET [$rd read]
+        $rd PING
+        assert_equal PONG [$rd read]
+        assert_equal {reset:direct 0} [r PUBSUB NUMSUB reset:direct]
+        assert_equal {reset:shard 0} [r PUBSUB SHARDNUMSUB reset:shard]
+        $rd close
+    }
+
+    test {AUTH in MULTI reports removals after EXEC reply} {
+        r AUTH default ""
+        r ACL SETUSER multi_a reset on >multi_a_pass ~* resetchannels &multi:drop +@all
+        r ACL SETUSER multi_b reset on >multi_b_pass ~* resetchannels +@all
+
+        set rd [valkey_deferring_client]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH multi_a multi_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE multi:drop
+        $rd read
+        $rd MULTI
+        assert_equal OK [$rd read]
+        $rd AUTH multi_b multi_b_pass
+        assert_equal QUEUED [$rd read]
+        $rd PING
+        assert_equal QUEUED [$rd read]
+        $rd EXEC
+        assert_equal {OK PONG} [$rd read]
+        assert_equal {unsubscribe multi:drop 0} [$rd read]
+        assert_equal {multi:drop 0} [r PUBSUB NUMSUB multi:drop]
+
+        $rd close
+        r ACL DELUSER multi_a multi_b
     }
 
     test {blocked command gets rejected when reprocessed after permission change} {

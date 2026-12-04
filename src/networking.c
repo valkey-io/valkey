@@ -263,8 +263,6 @@ void clientSetUser(client *c, user *u, int authenticated) {
     c->flag.authenticated = authenticated;
     if (authenticated)
         c->flag.ever_authenticated = authenticated;
-    if (authenticated && u && c->pubsub_data)
-        pubsubRemoveUnauthorizedSubscriptions(c, u);
 }
 
 static int clientEverAuthenticated(client *c) {
@@ -6516,6 +6514,10 @@ void helloCommand(client *c) {
         addReplyBulkCString(c, "availability_zone");
         addReplyBulkCBuffer(c, server.availability_zone, sdslen(server.availability_zone));
     }
+
+    /* Authentication precedes the RESP switch. Generate notifications only
+     * after the HELLO reply, using the negotiated protocol. */
+    if (username && c->pubsub_data) pubsubRemoveUnauthorizedSubscriptions(c, c->user, 1);
 }
 
 /* This callback is bound to POST and "Host:" command names. Those are not

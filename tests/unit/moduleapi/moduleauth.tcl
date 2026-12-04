@@ -19,6 +19,34 @@ start_server {tags {"modules"}} {
         assert_equal {OK} [r testmoduleone.rm_register_auth_cb]
     }
 
+    foreach password {allow block_allow} {
+        foreach command {AUTH HELLO} {
+            test "$command module callback $password reports removed subscriptions after its reply" {
+                r auth default ""
+                r acl setuser foo reset on >pwd ~* resetchannels &modulecb:keep +@all
+                set rd [valkey_deferring_client]
+                $rd HELLO 3
+                $rd read
+                $rd SUBSCRIBE modulecb:keep modulecb:drop
+                $rd read
+                $rd read
+
+                if {$command eq "AUTH"} {
+                    $rd AUTH foo $password
+                    assert_equal OK [$rd read]
+                } else {
+                    $rd HELLO 2 AUTH foo $password
+                    assert_equal 2 [dict get [$rd read] proto]
+                }
+                assert_equal {unsubscribe modulecb:drop 1} [$rd read]
+                assert_equal {modulecb:drop 0} [r PUBSUB NUMSUB modulecb:drop]
+                assert_equal {modulecb:keep 1} [r PUBSUB NUMSUB modulecb:keep]
+                $rd close
+                r acl deluser foo
+            }
+        }
+    }
+
     test {test module AUTH for nonexistent / disabled users} {
         r config resetstat
         # Validate that an error is thrown for nonexistent users.

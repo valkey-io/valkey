@@ -11040,6 +11040,8 @@ static int authenticateClientWithUser(ValkeyModuleCtx *ctx,
 
     if (clientHasModuleAuthInProgress(ctx->client)) {
         ctx->client->flag.module_auth_has_result = 1;
+    } else if (ctx->client->pubsub_data) {
+        pubsubRemoveUnauthorizedSubscriptions(ctx->client, user, 1);
     }
 
     if (callback) {

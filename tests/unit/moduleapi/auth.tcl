@@ -86,6 +86,7 @@ start_server {tags {"modules"}} {
 
         $rd auth.authrealuser module_sub_b
         $rd read
+        assert_equal {unsubscribe module:drop 1} [$rd read]
         $rd ACL WHOAMI
         assert_equal module_sub_b [$rd read]
         assert_equal {module:drop 0} [r PUBSUB NUMSUB module:drop]

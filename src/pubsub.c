@@ -260,7 +260,7 @@ void unmarkClientAsPubSub(client *c) {
 
 /* A subscription survives a user change only if the newly authenticated user
  * can subscribe to its channel or pattern. */
-void pubsubRemoveUnauthorizedSubscriptions(client *c, user *new_user) {
+void pubsubRemoveUnauthorizedSubscriptions(client *c, user *new_user, int notify) {
     if (!c->pubsub_data) return;
 
     hashtableIterator iter;
@@ -270,7 +270,7 @@ void pubsubRemoveUnauthorizedSubscriptions(client *c, user *new_user) {
     while (hashtableNext(&iter, &name)) {
         robj *channel = name;
         if (ACLUserCheckChannelPerm(new_user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribeChannel(c, channel, 0, pubSubType);
+            pubsubUnsubscribeChannel(c, channel, notify, pubSubType);
     }
     hashtableCleanupIterator(&iter);
 
@@ -278,7 +278,7 @@ void pubsubRemoveUnauthorizedSubscriptions(client *c, user *new_user) {
     while (hashtableNext(&iter, &name)) {
         robj *pattern = name;
         if (ACLUserCheckChannelPerm(new_user, objectGetVal(pattern), 1) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribePattern(c, pattern, 0);
+            pubsubUnsubscribePattern(c, pattern, notify);
     }
     hashtableCleanupIterator(&iter);
 
@@ -286,7 +286,7 @@ void pubsubRemoveUnauthorizedSubscriptions(client *c, user *new_user) {
     while (hashtableNext(&iter, &name)) {
         robj *channel = name;
         if (ACLUserCheckChannelPerm(new_user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribeChannel(c, channel, 0, pubSubShardType);
+            pubsubUnsubscribeChannel(c, channel, notify, pubSubShardType);
     }
     hashtableCleanupIterator(&iter);
 

@@ -41,10 +41,6 @@ static_assert(JOB_RES_COUNT <= 8, "JOB_RES_COUNT must not exceed 8 for pointer a
 
 typedef void (*job_handler)(void *);
 
-static bool clientAwaitingResumption(const client *c) {
-    return c->flag.blocked || c->flag.unblocked || c->flag.throttled;
-}
-
 void initIOThreads(int prev_threads_num);
 void killIOThreads(void);
 int inMainThread(void);
@@ -71,6 +67,7 @@ int trySendClusterAcceptToIOThreads(connection *conn);
 int updateIOThreads(const char **err);
 long long getIOThreadActiveTimeMicroseconds(int id);
 int clientHasPendingIO(struct client *c);
+bool clientAwaitingResumption(const client *c);
 int processIOThreadsResponses(void);
 int getCurTid(void);
 void sendToMainThread(void *data, int type);

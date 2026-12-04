@@ -134,6 +134,10 @@ int clientHasPendingIO(client *c) {
     return c->io_read_state != CLIENT_IDLE || c->io_write_state != CLIENT_IDLE;
 }
 
+bool clientAwaitingResumption(const client *c) {
+    return c->flag.blocked || c->flag.unblocked || c->flag.throttled;
+}
+
 /* Wait until the IO-thread is done with the client */
 void waitForClientIO(client *c) {
     /* No need to wait if the client was not offloaded to the IO thread. */

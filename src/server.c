@@ -4696,7 +4696,7 @@ int processCommand(client *c) {
     /* evictClients() below relies on this flag to skip clients that are still
      * executing further up the stack. Callers must go through processCommandAndResetClient(). */
     debugServerAssert(c->flag.processing_command);
-    serverAssert(!c->flag.blocked && !c->flag.unblocked && !c->flag.throttled);
+    serverAssert(!clientAwaitingResumption(c));
 
     if (!scriptIsTimedOut()) {
         /* Both EXEC and scripts call call() directly so there should be

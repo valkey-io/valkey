@@ -102,7 +102,7 @@ static slotMigrationJob *createSlotImportJob(client *c,
                                              clusterNode *source_node,
                                              char *name,
                                              list *slot_ranges,
-                                             serverDb **dbarray);
+                                             rax *temp_dbs);
 static int connectSlotExportJob(slotMigrationJob *job);
 static const char *slotMigrationJobStateToString(slotMigrationJobState state);
 static void updateSlotMigrationJobState(slotMigrationJob *job,
@@ -398,8 +398,8 @@ int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
     return C_OK;
 }
 
-/* Load a single slot import from the RDB into dbarray. */
-int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
+/* Load a slot import into the same dataset as the RDB keys. */
+int clusterRDBLoadSlotImport(rio *rdb, rax *temp_dbs) {
     robj *job_name = NULL;
     list *slot_ranges = createSlotRangeList();
     uint64_t num_slot_ranges;
@@ -425,7 +425,7 @@ int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
         slot_range->end_slot = end_slot;
         listAddNodeTail(slot_ranges, slot_range);
     }
-    slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, dbarray);
+    slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, temp_dbs);
     listAddNodeTail(server.cluster->slot_migration_jobs, new_import);
     decrRefCount(job_name);
     return C_OK;
@@ -652,7 +652,7 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         goto cleanup;
     }
 
-    slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
+    slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, NULL);
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
     listAddNodeHead(server.cluster->slot_migration_jobs, job);
     /* A forkless sync that is still scanning would drop the migration's
@@ -830,7 +830,7 @@ slotMigrationJob *createSlotImportJob(client *c,
                                       clusterNode *source_node,
                                       char *name,
                                       list *slot_ranges,
-                                      serverDb **dbarray) {
+                                      rax *temp_dbs) {
     slotMigrationJob *job = zcalloc(sizeof(slotMigrationJob));
     memcpy(job->name, name, CLUSTER_NAMELEN);
     job->ctime = server.unixtime;
@@ -841,10 +841,20 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->slot_ranges_str = representSlotRangeList(slot_ranges);
     job->description = generateSlotMigrationJobDescription(job, source_node);
 
-    /* Mark all the slots as importing in the kvstore. During a swapdb load,
-     * dbarray is the temporary db, not server.db, which still holds the old
-     * dataset. */
-    for (int i = 0; i < server.dbnum; i++) setSlotImportingStateInDb(dbarray[i], slot_ranges, 1);
+    /* A swapdb load marks only the incoming dataset. Databases created later
+     * pick up the job's importing slots in createDatabase(). */
+    if (temp_dbs) {
+        raxIterator ri;
+        raxStart(&ri, temp_dbs);
+        raxSeek(&ri, "^", NULL, 0);
+        while (raxNext(&ri)) setSlotImportingStateInDb(ri.data, slot_ranges, 1);
+        raxStop(&ri);
+    } else {
+        serverDb *db;
+        forEachCreatedDb(db) {
+            setSlotImportingStateInDb(db, slot_ranges, 1);
+        }
+    }
 
     serverLog(LL_NOTICE, "New slot import job created: %s.", job->description);
 

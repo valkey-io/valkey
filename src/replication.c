@@ -2610,9 +2610,7 @@ void replicationSendNewlineToPrimary(void) {
     }
 }
 
-/* Callback used by emptyData() while flushing away old data to load
- * the new dataset received by the primary and by discardTempDb()
- * after loading succeeded or failed. */
+/* Keep the primary connection alive while synchronously flushing the old data. */
 void replicationEmptyDbCallback(hashtable *ht) {
     UNUSED(ht);
     if (server.repl_state == REPL_STATE_TRANSFER) replicationSendNewlineToPrimary();
@@ -2704,19 +2702,6 @@ static int useDisklessLoad(void) {
  * We can RDB checksum when data is transmitted through a verified stream. */
 int replicationSupportSkipRDBChecksum(connection *conn, int is_replica_stream_verified, int is_primary_stream_verified) {
     return is_replica_stream_verified && is_primary_stream_verified && connIsIntegrityChecked(conn);
-}
-
-/* Helper function for replicaLoadPrimaryRDBFromSocket() to initialize tempDb
- * before socket-loading the new db from primary. The tempDb may be populated
- * by swapMainDbWithTempDb or freed by disklessLoadDiscardTempDb later. */
-serverDb **disklessLoadInitTempDb(void) {
-    return zcalloc(sizeof(serverDb *) * server.dbnum);
-}
-
-/* Helper function for replicaLoadPrimaryRDBFromSocket() to discard our tempDb
- * when the loading succeeded or failed. */
-void disklessLoadDiscardTempDb(serverDb **tempDb) {
-    discardTempDb(tempDb);
 }
 
 /* Helper function to initialize temp function lib context.
@@ -2920,16 +2905,14 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
 
 int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, int *usemark, rdbSaveInfo *rsi) {
     rio rdb;
-    serverDb **dbarray;
     functionsLibCtx *functions_lib_ctx;
-    serverDb **diskless_load_tempDb = NULL;
+    rax *temp_dbs = NULL;
     functionsLibCtx *temp_functions_lib_ctx = NULL;
     int empty_db_flags = server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS;
     int asyncLoading = 0;
 
     if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
-        /* Initialize empty tempDb dictionaries. */
-        diskless_load_tempDb = disklessLoadInitTempDb();
+        temp_dbs = raxNew();
         temp_functions_lib_ctx = disklessLoadFunctionsLibCtxCreate();
 
         moduleFireServerEvent(VALKEYMODULE_EVENT_REPL_ASYNC_LOAD, VALKEYMODULE_SUBEVENT_REPL_ASYNC_LOAD_STARTED, NULL);
@@ -2941,13 +2924,11 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
         if (memcmp(server.replid, server.primary_replid, CONFIG_RUN_ID_SIZE) == 0) {
             asyncLoading = 1;
         }
-        dbarray = diskless_load_tempDb;
         functions_lib_ctx = temp_functions_lib_ctx;
     } else {
         /* We will soon start loading the RDB from socket, the replication history is changed,
          * we must discard the cached primary structure and force resync of sub-replicas. */
         replicationAttachToNewPrimary();
-        dbarray = server.db;
         functions_lib_ctx = functionsLibCtxGetCurrent();
     }
 
@@ -2962,10 +2943,10 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     startLoading(server.repl_transfer_size, RDBFLAGS_REPLICATION, asyncLoading);
     if (replicationSupportSkipRDBChecksum(conn, 1, *usemark)) rdb.flags |= RIO_FLAG_SKIP_RDB_CHECKSUM;
     int loadingFailed = 0;
-    rdbLoadingCtx loadingCtx = {.dbarray = dbarray, .functions_lib_ctx = functions_lib_ctx};
+    rdbLoadingCtx loadingCtx = {.temp_dbs = temp_dbs, .functions_lib_ctx = functions_lib_ctx};
     int flags = RDBFLAGS_REPLICATION;
     /* If we aren't using the swapdb method, then we want to empty the data before loading the rdb */
-    if (server.repl_diskless_load != REPL_DISKLESS_LOAD_SWAPDB) flags |= RDBFLAGS_EMPTY_DATA;
+    if (temp_dbs == NULL) flags |= RDBFLAGS_EMPTY_DATA;
     int retval = rdbLoadRioWithLoadingCtx(&rdb, flags, rsi, &loadingCtx, "primary replication stream");
     if (retval != RDB_OK) {
         /* RDB loading failed. */
@@ -2984,12 +2965,12 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
         stopLoading(0);
         rioFreeConn(&rdb, NULL);
 
-        if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
+        if (temp_dbs != NULL) {
             /* Discard potentially partially loaded tempDb. */
             moduleFireServerEvent(VALKEYMODULE_EVENT_REPL_ASYNC_LOAD, VALKEYMODULE_SUBEVENT_REPL_ASYNC_LOAD_ABORTED,
                                   NULL);
 
-            disklessLoadDiscardTempDb(diskless_load_tempDb);
+            discardTempDb(temp_dbs);
             disklessLoadDiscardFunctionsLibCtx(temp_functions_lib_ctx);
             serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding temporary DB in background");
         } else {
@@ -3010,14 +2991,14 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     }
 
     /* RDB loading succeeded if we reach this point. */
-    if (server.repl_diskless_load == REPL_DISKLESS_LOAD_SWAPDB) {
+    if (temp_dbs != NULL) {
         /* We will soon swap main db with tempDb and replicas will start
          * to apply data from new primary, we must discard the cached
          * primary structure and force resync of sub-replicas. */
         replicationAttachToNewPrimary();
 
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Swapping active DB with loaded DB");
-        swapMainDbWithTempDb(diskless_load_tempDb);
+        swapMainDbWithTempDb(temp_dbs);
 
         /* swap existing functions ctx with the temporary one */
         functionsLibCtxSwapWithCurrent(temp_functions_lib_ctx, 1);
@@ -3026,7 +3007,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
                               NULL);
 
         /* Delete the old db as it's useless now. */
-        disklessLoadDiscardTempDb(diskless_load_tempDb);
+        discardTempDb(temp_dbs);
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding old DB in background");
     }
 

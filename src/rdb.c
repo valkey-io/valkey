@@ -3680,7 +3680,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
  * The filename is used only for diagnostic messages. */
 int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi, const char *filename) {
     functionsLibCtx *functions_lib_ctx = functionsLibCtxGetCurrent();
-    rdbLoadingCtx loading_ctx = {.dbarray = server.db, .functions_lib_ctx = functions_lib_ctx};
+    rdbLoadingCtx loading_ctx = {.functions_lib_ctx = functions_lib_ctx};
     return rdbLoadRioWithLoadingCtx(rdb, rdbflags, rsi, &loading_ctx, filename);
 }
 
@@ -3796,7 +3796,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         rdb_loading_ctx->functions_lib_ctx = functionsLibCtxGetCurrent();
     }
 
-    serverDb *db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, 0);
+    serverDb *db = createDatabaseForLoad(rdb_loading_ctx->temp_dbs, 0);
 
     /* Key-specific attributes, set by opcodes before the key type. */
     long long lru_idle = -1, lfu_freq = -1, expiretime = -1, now = mstime();
@@ -3825,7 +3825,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 serverLog(LL_WARNING, "Opcode %d requires RDB version 81 or newer", type);
                 goto loaderr;
             }
-            if (rdb_loading_ctx->dbarray != server.db) {
+            if (rdb_loading_ctx->temp_dbs != NULL) {
                 serverLog(LL_WARNING, "Inline RDB commands are not supported with swapdb loading");
                 goto loaderr;
             }
@@ -3902,7 +3902,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                           SERVER_TITLE, server.dbnum);
                 exit(1);
             }
-            db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, dbid);
+            db = createDatabaseForLoad(rdb_loading_ctx->temp_dbs, dbid);
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_RESIZEDB) {
             /* RESIZEDB: Hint about the size of the keys in the currently
@@ -3925,7 +3925,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             }
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
-            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
+            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->temp_dbs) == C_ERR) goto eoferr;
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB

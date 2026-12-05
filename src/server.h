@@ -998,13 +998,10 @@ typedef struct serverDb {
 /* forward declaration for functions ctx */
 typedef struct functionsLibCtx functionsLibCtx;
 
-/* Holding object that need to be populated during
- * rdb loading. On loading end it is possible to decide
- * whether not to set those objects on their rightful place.
- * For example: dbarray need to be set as main database on
- *              successful loading and dropped on failure. */
+/* A swapdb load owns its temporary databases until the new dataset is installed
+ * or the load is discarded. Other loads populate the active databases. */
 typedef struct rdbLoadingCtx {
-    serverDb **dbarray;
+    rax *temp_dbs; /* NULL when loading into server.db */
     functionsLibCtx *functions_lib_ctx;
     client *update_client; /* Fake client for executing inline replication commands during RDB load. */
 } rdbLoadingCtx;
@@ -4108,8 +4105,7 @@ int parseFlushCommandFlags(client *c, int *flags);
 int parseFlushCommandFlagsOrReply(client *c, int *flags);
 void flushAllDataAndResetRDB(int flags);
 long long dbTotalServerKeyCount(void);
-serverDb *initTempDb(int id);
-void discardTempDb(serverDb **tempDb);
+void discardTempDb(rax *temp_dbs);
 int selectDb(client *c, int id);
 void signalModifiedKey(client *c, serverDb *db, robj *key);
 void signalFlushedDb(int dbid, int async);
@@ -4628,7 +4624,7 @@ serverDb *createDatabase(int id);
 int dbHasNoKeys(int dbid);
 bool dbsHaveNoKeys(void);
 serverDb *createDatabaseIfNeeded(int id);
-serverDb *createDatabaseInArrayIfNeeded(serverDb **dbarray, int id);
+serverDb *createDatabaseForLoad(rax *temp_dbs, int id);
 void trackCreatedDatabase(int id);
 
 /* Returns the first position at or after pos in server.created_db_ids that
@@ -4647,12 +4643,12 @@ static inline int createdDbIndexAfter(int pos, int last_id) {
  * first id greater than it, so every database that existed when the loop
  * started is visited exactly once. A database created with an id greater than
  * the current one is visited too; one created with a smaller id is not. */
-#define forEachCreatedDb(db)                                                                \
+#define forEachCreatedDb(current_db)                                                        \
     for (int _cdb_idx = 0, _cdb_last = -1;                                                  \
          (_cdb_idx = createdDbIndexAfter(_cdb_idx, _cdb_last)) < server.created_db_count && \
-         ((db) = server.db[_cdb_last = server.created_db_ids[_cdb_idx]], 1);                \
+         ((current_db) = server.db[_cdb_last = server.created_db_ids[_cdb_idx]], 1);        \
          _cdb_idx++)
-void swapMainDbWithTempDb(serverDb **tempDb);
+void swapMainDbWithTempDb(rax *temp_dbs);
 sds getVersion(void);
 void debugPauseProcess(void);
 

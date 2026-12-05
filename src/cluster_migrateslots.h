@@ -37,6 +37,6 @@ void clusterCleanSlotImportsOnPromotion(void);
 void clusterCleanSlotImportsBeforeLoad(void);
 void clusterCleanSlotImportsAfterLoad(void);
 int clusterRDBSaveSlotImports(rio *rdb, int rdbver);
-int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray);
+int clusterRDBLoadSlotImport(rio *rdb, rax *temp_dbs);
 
 #endif /* __CLUSTER_MIGRATESLOTS_H */

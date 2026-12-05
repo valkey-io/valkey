@@ -235,9 +235,19 @@ ifeq ($(uname_S),Haiku)
 	FINAL_LDFLAGS+= -lbsd -lnetwork
 	FINAL_LIBS+= -lpthread
 else
+ifeq ($(uname_S),QNX)
+	# QNX Neutrino. pthreads, dlopen() and the realtime calls live in libc;
+	# sockets live in libsocket. -E exports the server's symbols to modules.
+	# The main thread's stack is 512 KB by default, which lzf_compress()
+	# alone fills with its hash table, so ask for the 8 MB Linux gives.
+	FINAL_CFLAGS+= -D_QNX_SOURCE
+	FINAL_LDFLAGS+= -Wl,-E -Wl,-z,stack-size=8388608
+	FINAL_LIBS+= -lsocket
+else
 	# All the other OSes (notably Linux)
 	FINAL_LDFLAGS+= -rdynamic
 	FINAL_LIBS+=-ldl -pthread -lrt
+endif
 endif
 endif
 endif

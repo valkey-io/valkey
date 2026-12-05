@@ -929,7 +929,7 @@ void blockClientInUseOnKeys(client *c, int num_keys, robj *keys[]) {
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
     serverAssert(c->flag.pending_command == 1);
     serverAssert(num_keys > 0);
-    serverAssert(!c->flag.replica);
+    serverAssert(!c->flag.replica_or_monitor);
 
     if (!inuse_key_to_clients) inuse_key_to_clients = hashtableCreate(&keyToClientsHashtableType);
 

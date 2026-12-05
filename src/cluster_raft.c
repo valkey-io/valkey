@@ -366,35 +366,38 @@ static void clusterRaftSendMsg(clusterLink *link, sds msg) {
     RAFT_STATE()->stats_bytes_sent += len;
 }
 
-/* Broadcast a single node's replication offset to all connected peers. */
-/* Broadcast a message to all connected peers (excluding myself).
- * If shard_filter is non-NULL, only send to nodes in that shard. */
-static int clusterRaftBroadcast(sds msg, const char *shard_filter) {
+/* Broadcast to all connected peers, or to our shard's connected peers. */
+static int clusterRaftBroadcast(sds msg, bool sharded) {
     size_t msg_len = sdslen(msg);
     clusterMsgSendBlock *block = clusterAllocMsgSendBlock(msg_len);
     memcpy(block->data, msg, msg_len);
-    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-    dictEntry *de;
+    ClusterNodeIterator iter;
+    if (sharded) {
+        clusterNodeIterInitMyShard(&iter);
+    } else {
+        clusterNodeIterInitAllNodes(&iter);
+    }
+
     int sent = 0;
-    while ((de = dictNext(di)) != NULL) {
-        clusterNode *n = dictGetVal(de);
-        if (n == myself || !n->link) continue;
-        if (shard_filter && memcmp(n->shard_id, shard_filter, CLUSTER_NAMELEN) != 0) continue;
-        clusterLinkSendBlock(n->link, block);
+    clusterNode *node;
+    while ((node = clusterNodeIterNext(&iter)) != NULL) {
+        if (node == myself || !node->link) continue;
+        clusterLinkSendBlock(node->link, block);
         sent++;
     }
-    dictReleaseIterator(di);
+    clusterNodeIterReset(&iter);
     clusterMsgSendBlockDecrRefCount(block);
     return sent;
 }
 
+/* Broadcast a single node's replication offset to all connected peers. */
 static void clusterRaftBroadcastNodeOffset(clusterNode *node, long long offset) {
     sds msg = wireNewMsg("REPL_OFFSETS");
     msg = sdscatlen(msg, " ", 1);
     msg = sdscatlen(msg, node->name, CLUSTER_NAMELEN);
     msg = sdscatfmt(msg, " %I", offset);
     msg = wireFinishMsg(msg);
-    clusterRaftBroadcast(msg, NULL);
+    clusterRaftBroadcast(msg, false);
     sdsfree(msg);
 }
 
@@ -487,7 +490,6 @@ static int clusterRaftPersistNewLogEntries(uint64_t from);
 static uint64_t raftLogLastTerm(void);
 static int clusterRaftCanGrantVote(clusterRaftState *rs, uint64_t candidate_last_index, uint64_t candidate_last_term);
 static void clusterRaftStartElection(void);
-static clusterNode *clusterRaftSelectTransferTarget(void);
 static int clusterRaftRequestLeaderTransfer(void);
 static void clusterRaftMaybeSendTimeoutNow(void);
 static void raftSetVerifiedIndex(uint64_t msg_term, uint64_t verified_index, bool force);
@@ -1794,7 +1796,13 @@ static int clusterRaftIsVotedForNone(void) {
     return memcmp(RAFT_STATE()->voted_for, zero, CLUSTER_NAMELEN) == 0;
 }
 
-/* Return the reachable voter with the highest match_index, or NULL. */
+static bool clusterRaftCanTransferTo(clusterNode *node) {
+    if (!node || node == myself || !nodeIsVoter(node) || nodeInHandshake(node)) return false;
+    if (nodeFailed(node) || node->voter_policy == CLUSTER_VOTER_NO) return false;
+    return node->link && connGetState(node->link->conn) == CONN_STATE_CONNECTED;
+}
+
+/* Return the eligible voter with the highest match_index, or NULL. */
 static clusterNode *clusterRaftSelectTransferTarget(void) {
     clusterNode *best = NULL;
     uint64_t best_match = 0;
@@ -1802,9 +1810,7 @@ static clusterNode *clusterRaftSelectTransferTarget(void) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         clusterNode *node = dictGetVal(de);
-        if (node == myself || !node->link) continue;
-        if (nodeFailed(node)) continue;
-        if (!nodeIsVoter(node) || (node->flags & CLUSTER_NODE_HANDSHAKE)) continue;
+        if (!clusterRaftCanTransferTo(node)) continue;
         uint64_t mi = RAFT_NODE(node)->match_index;
         if (!best || mi > best_match) {
             best = node;
@@ -1847,14 +1853,16 @@ static void clusterRaftMaybeSendTimeoutNow(void) {
     }
 
     clusterNode *target = clusterLookupNode(rs->transfer_target, CLUSTER_NAMELEN);
-    if (!target || !target->link || nodeFailed(target) || !nodeIsVoter(target)) {
-        serverLog(LL_NOTICE, "Leadership transfer aborted: target %.40s is no longer available.",
+    if (!clusterRaftCanTransferTo(target)) {
+        serverLog(LL_NOTICE, "Leadership transfer aborted: target %.40s is no longer eligible.",
                   rs->transfer_target);
         rs->transfer_deadline = 0;
         return;
     }
     if (RAFT_NODE(target)->match_index < raftLogLastIndex()) return;
 
+    /* A newly promoted voter must apply its ADD_VOTER before it receives TIMEOUT_NOW. */
+    clusterRaftSendAppendEntries(target->link, target);
     sds msg = wireNewMsg("TIMEOUT_NOW");
     msg = sdscatfmt(msg, " %U", (unsigned long long)rs->current_term);
     msg = wireFinishMsg(msg);
@@ -2729,10 +2737,6 @@ static int clusterRaftProcessAppendEntriesResponse(clusterLink *link, int argc, 
         rd->replicating = 1;
         /* Installed: a newer snapshot needn't wait for the resend timeout. */
         if (follower_last_index >= rd->last_snapshot_index) rd->last_snapshot_time = 0;
-        if (rs->transfer_deadline &&
-            memcmp(node->name, rs->transfer_target, CLUSTER_NAMELEN) == 0) {
-            clusterRaftMaybeSendTimeoutNow();
-        }
 
         /* Only a voter's ACK past commitIndex can advance it. */
         if (nodeIsVoter(node) && follower_last_index > rs->commit_index) clusterRaftAdvanceCommitIndex();
@@ -2745,6 +2749,10 @@ static int clusterRaftProcessAppendEntriesResponse(clusterLink *link, int argc, 
             if (listLength(link->send_msg_queue) > 0) return 1;
             freeClusterLink(link);
             return 0;
+        }
+        /* This ACK may have committed the target's new voter policy. */
+        if (rs->transfer_deadline && memcmp(node->name, rs->transfer_target, CLUSTER_NAMELEN) == 0) {
+            clusterRaftMaybeSendTimeoutNow();
         }
         /* If commit advanced, broadcast so followers learn the new commit. */
         if (rs->last_applied > prev_commit) {
@@ -3685,6 +3693,9 @@ static void clusterRaftReconcileVoters(mstime_t now) {
         clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, promote);
         return;
     }
+
+    /* Let the next leader reconcile our own demotion. */
+    if (myself->voter_policy == CLUSTER_VOTER_NO && clusterRaftRequestLeaderTransfer()) return;
 
     clusterNode *demote = clusterRaftSelectVoterToDemote(now);
     if (!demote || (demote->voter_policy == CLUSTER_VOTER_NO && learner_catching_up)) return;
@@ -4658,7 +4669,7 @@ static void clusterRaftPropagatePublish(robj *channel, robj *message, int sharde
     msg = sdscatlen(msg, data, sdslen(data));
     msg = wireFinishMsg(msg);
 
-    int sent = clusterRaftBroadcast(msg, sharded ? myself->shard_id : NULL);
+    int sent = clusterRaftBroadcast(msg, sharded);
     RAFT_STATE()->stats_publish_messages_sent += sent;
     RAFT_STATE()->stats_pubsub_bytes_sent += sdslen(msg) * sent;
     sdsfree(msg);
@@ -4681,7 +4692,7 @@ static int clusterRaftSendModuleMessage(const char *target, uint64_t module_id, 
         RAFT_STATE()->stats_module_messages_sent++;
         RAFT_STATE()->stats_module_bytes_sent += msg_len;
     } else {
-        int sent = clusterRaftBroadcast(msg, NULL);
+        int sent = clusterRaftBroadcast(msg, false);
         sdsfree(msg);
         RAFT_STATE()->stats_module_messages_sent += sent;
         RAFT_STATE()->stats_module_bytes_sent += msg_len * sent;
@@ -5067,6 +5078,10 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, uint64_t *retry_a
     int argc;
     sds *argv = sdssplitlen(data, sdslen(data), " ", 1, &argc);
     if (!argv || argc != 6) goto reject;
+    if (verifyClusterNodeId(argv[1], sdslen(argv[1])) != C_OK ||
+        verifyClusterNodeId(argv[4], sdslen(argv[4])) != C_OK) {
+        goto reject;
+    }
 
     clusterNode *replica = clusterLookupNode(argv[0], sdslen(argv[0]));
     if (!replica) goto reject;
@@ -5166,6 +5181,7 @@ static RaftProposalResult clusterRaftApplyFailover(sds data, uint64_t *retry_aft
     int argc;
     sds *argv = sdssplitlen(data, sdslen(data), " ", 1, &argc);
     if (!argv || argc != 4) goto reject;
+    if (verifyClusterNodeId(argv[2], sdslen(argv[2])) != C_OK) goto reject;
 
     clusterNode *replica = clusterLookupNode(argv[0], sdslen(argv[0]));
     clusterNode *primary = clusterLookupNode(argv[1], sdslen(argv[1]));

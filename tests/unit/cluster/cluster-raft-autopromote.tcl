@@ -56,6 +56,105 @@ start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
     }
 }
 
+start_cluster 2 0 {overrides {cluster-protocol raft}} {
+    test "Raft autopromote: leader with voter policy no waits for a learner to become a voter" {
+        raft_set_voter 1 no
+        wait_for_raft_cluster_size 1
+        assert_equal OK [raft_set_voter 0 no]
+        after 300
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal 1 [CI 0 cluster_size]
+
+        raft_set_voter 1 yes
+        wait_for_condition 100 50 {
+            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "learner"
+        } else {fail "The promoted voter did not take over and demote the old leader"}
+        wait_for_raft_cluster_size 1
+    }
+}
+
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 5000 loglevel debug}} {
+    test "Raft autopromote: a newly promoted voter takes over on the first TIMEOUT_NOW" {
+        set target [R 1 CLUSTER MYID]
+        raft_set_voter 1 no
+        wait_for_raft_cluster_size 2
+
+        # Apply all three policies before reconciliation can demote R2.
+        R 0 DEBUG PAUSE-CRON 1
+        set applied [CI 0 cluster_raft_last_applied]
+        raft_set_voter 2 no
+        raft_set_voter 1 yes
+        raft_set_voter 0 no
+        wait_for_condition 100 50 {
+            [CI 1 cluster_raft_last_applied] >= $applied + 3
+        } else {fail "The learner did not apply the voter policies"}
+
+        # R1 has the promotion entry, but only R2's ACK can commit it.
+        pause_process [srv -2 pid]
+        set index [expr {[CI 0 cluster_raft_last_applied] + 1}]
+        set loglines [count_log_lines 0]
+        R 0 DEBUG PAUSE-CRON 0
+        wait_for_log_messages 0 [list "*Received AE_ACK: *last_index=$index from $target*"] $loglines 100 50
+
+        # Release the ACK just after a heartbeat, with a cron tick due on R0.
+        wait_for_log_messages 0 [list "*Sending AE to $target:*count=0*"] [count_log_lines 0] 100 50
+        pause_process [srv 0 pid]
+        resume_process [srv -2 pid]
+        after 150
+        resume_process [srv 0 pid]
+
+        wait_for_condition 200 50 {
+            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "learner"
+        } else {fail "The newly promoted voter did not take over"}
+        assert_equal 1 [count_log_message 0 "sent TIMEOUT_NOW to $target"]
+    }
+}
+
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1200}} {
+    test "Raft autopromote: leader with voter policy no skips failed and unwilling voters" {
+        set term [CI 0 cluster_raft_current_term]
+        set target [R 2 CLUSTER MYID]
+        pause_process [srv -2 pid]
+        wait_for_condition 100 50 {
+            [cluster_all_see_flag {0 1} [list $target] fail]
+        } else {fail "The paused voter was not marked failed"}
+
+        # R1 must keep its vote while R2 is down to preserve a responsive majority.
+        set loglines [count_log_lines 0]
+        raft_set_voter 1 no
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        raft_set_voter 0 no
+        after 300
+        assert_equal 3 [CI 0 cluster_size]
+        assert_equal leader [CI 0 cluster_raft_role]
+        assert_equal $term [CI 0 cluster_raft_current_term]
+        verify_no_log_message 0 "*sent TIMEOUT_NOW*" $loglines
+
+        resume_process [srv -2 pid]
+        wait_for_condition 100 50 {
+            [CI 2 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "learner"
+        } else {fail "The recovered auto voter did not take over and demote the old leader"}
+        verify_log_message 0 "*sent TIMEOUT_NOW to $target*" $loglines
+    }
+}
+
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+    test "Raft autopromote: transfer completes if the leader returns to auto during catch-up" {
+        set target [R 1 CLUSTER MYID]
+        set loglines [count_log_lines 0]
+        pause_process [srv -1 pid]
+        raft_set_voter 0 no
+        wait_for_log_messages 0 [list "*waiting for $target to catch up*"] $loglines 50 100
+        raft_set_voter 0 auto
+        resume_process [srv -1 pid]
+
+        wait_for_condition 100 50 {
+            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "follower"
+        } else {fail "The target did not take over after the old leader returned to auto"}
+        verify_log_message 0 "*sent TIMEOUT_NOW to $target*" $loglines
+    }
+}
+
 start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
     test "Raft autopromote: yes above target stays; extra auto voters are demoted" {
         set remaining [raft_find_learner 0 6]

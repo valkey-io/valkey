@@ -490,8 +490,12 @@ for the default `auto`). It reconciles the voting set by appending
 - **yes.** The same catch-up check, then promote even when the voting
   set is already at the target. yes is never demoted automatically.
 - **no.** Do not promote. If the node is already a voter, demote it and
-  leave it a learner. The leader does not demote itself, and does not
-  demote the last voter.
+  leave it a learner. A leader with this policy transfers leadership to a
+  reachable `yes` or `auto` voter once it catches up. The new leader can
+  then demote the former leader. If there is no eligible voter, the
+  policy stays pending and the leader retries during reconciliation.
+  Once a transfer starts, it continues even if the leader changes its
+  policy to `yes` or `auto`.
 
 The leader promotes eligible learners before demoting voters. It defers
 demotion of a `no` voter while a connected, healthy `yes` or `auto`
@@ -958,8 +962,13 @@ Format errors and other terminal rejections are forwarded to the client immediat
 
 ## Leader Transfer
 
-On graceful shutdown, the leader sends a `TIMEOUT_NOW` message to the
-follower with the highest `match_index`. The message is flushed
+For shutdown, `CLUSTER FORGET`, and voter reconciliation, the leader
+selects the voter with the highest `match_index` among peers with a
+connected link and a voter policy of `yes` or `auto`. It skips failed
+nodes and nodes in handshake.
+
+On graceful shutdown, the leader sends `TIMEOUT_NOW` to the selected
+voter if one is available. The message is flushed
 synchronously to the socket before shutdown proceeds. The target
 immediately starts a real election (skipping pre-vote) without waiting
 for the election timeout.
@@ -977,9 +986,6 @@ or the transfer times out, so the target's log stays complete for the
 election. The proposing node keeps the proposal pending. It is resent to
 the new leader after the leader change, or to the same leader on
 reconnect, which starts a new transfer. Otherwise it times out.
-
-Nodes in handshake, learners and nodes not yet in the raft log are
-excluded as transfer targets.
 
 ## Future Work
 

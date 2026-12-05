@@ -1082,6 +1082,33 @@ proc raft_wait_for_fake_voters {fds voters} {
     return [CI 0 cluster_raft_last_applied]
 }
 
+test "Raft proto: FORGET skips a voter whose policy changes to no during catch-up" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set target [string repeat a 40]
+        set fd [raft_join_fake_follower $target [string repeat b 40] auto]
+        raft_wait_for_fake_voters $fd 2
+        set cport [lindex [fconfigure $fd -sockname] 2]
+        set addr "127.0.0.1:[expr {$cport - 10000}]@$cport,,voter=no"
+        set forget "NODE_FORGET [R 0 CLUSTER MYID] [dict get [cluster_get_myself 0] config_epoch]"
+        set loglines [count_log_lines 0]
+
+        # Hold the ACK so the leader still sees an eligible voter when FORGET arrives.
+        raft_send $fd "PROPOSE NODE_INFO $target $addr -"
+        set ae [raft_recv_until $fd "*NODE_INFO $target *voter=no*"]
+        raft_send $fd "PROPOSE $forget"
+        assert_match "REJECT transfer * $forget" [raft_recv_until $fd "REJECT *"]
+
+        # The catch-up ACK also commits the target's new policy.
+        set index [raft_reply_ae_ack $fd $ae 0]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_last_applied] >= $index
+        } else {fail "The target's policy change did not commit"}
+        verify_log_message 0 "*target $target is no longer eligible*" $loglines
+        verify_no_log_message 0 "*sent TIMEOUT_NOW to $target*" $loglines
+        close $fd
+    }
+}
+
 test "Raft proto: leader backs off next_index to the follower's last index on rejection" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set fd [raft_join_fake_follower [string repeat "a" 40] [string repeat "b" 40]]
@@ -2007,6 +2034,38 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 lo
             # Verify log index unchanged (rejected at pre-validation, epoch not bumped).
             set commit_after [CI 0 cluster_raft_commit_index]
             assert_equal $commit_before $commit_after
+
+            close $fd
+        }
+    }
+
+    # An invalid shard-id is rejected before it's used as a shard-id. A short
+    # one used to be read past its end, and a promoting SET_REPLICA_OF with a
+    # non-hex one was committed into the node's shard-id.
+    set invalid_shard_proposals [list \
+        [list "FAILOVER with a short shard-id" "PROPOSE FAILOVER $node1_id $node_id x 0"] \
+        [list "SET_REPLICA_OF with a short shard-id" "PROPOSE SET_REPLICA_OF $node1_id x 0 - y 0"] \
+        [list "SET_REPLICA_OF with a non-hex shard-id" \
+            "PROPOSE SET_REPLICA_OF $node1_id [string repeat a 40] 0 - [string repeat X 40] 0"] \
+    ]
+
+    foreach case $invalid_shard_proposals {
+        lassign $case desc propose_msg
+
+        test "Raft shard epoch: $desc is rejected at pre-validation" {
+            set commit_before [CI 0 cluster_raft_commit_index]
+            set loglines [count_log_lines 0]
+
+            set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+            raft_send $fd $propose_msg
+            if {[catch {raft_recv $fd 2000} reply]} {
+                fail "$desc wasn't rejected: $reply"
+            }
+            assert_match "REJECT *" $reply
+            wait_for_log_messages 0 {"*Leader pre-validation: rejecting*"} $loglines 1000 10
+
+            assert_equal $commit_before [CI 0 cluster_raft_commit_index]
+            assert_match "*$node1_id*slave $node_id*" [R 0 CLUSTER NODES]
 
             close $fd
         }

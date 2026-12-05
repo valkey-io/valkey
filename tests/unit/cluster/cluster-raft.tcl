@@ -164,6 +164,7 @@ test "Raft: leader transfer waits for the target to catch up" {
 
         # The leader appends an entry the paused target doesn't get
         pause_process [srv -1 pid]
+        set target_loglines [count_log_lines -1]
         R 0 CONFIG SET cluster-announce-hostname lagging-target.example.com
         set rd [valkey_deferring_client -2]
         $rd CLUSTER FORGET $leader_id
@@ -183,6 +184,8 @@ test "Raft: leader transfer waits for the target to catch up" {
         } else {
             fail "Leadership was not transferred to the caught-up voter"
         }
+        # The target must learn the commit index before it starts the election.
+        verify_log_message -1 "*Applied NODE_INFO*Received TIMEOUT_NOW*" $target_loglines
     }
 }
 

@@ -260,6 +260,18 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     /* Reset the client for a new query, unless the client has pending command to process
      * or in case a shutdown operation was canceled and we are still in the processCommand sequence  */
     if (!c->flag.pending_command && c->bstate->btype != BLOCKED_SHUTDOWN) {
+        /* A blocked primary command (e.g. BLOCKED_MODULE) is reset here
+         * without calling commandProcessed(). Advance data_reploff to reploff
+         * immediately so a disconnect before the next commandProcessed()
+         * cannot rewind past this unblocked write, and latch
+         * repl_unblocked_has_data so the next commandProcessed() also covers
+         * its pending bytes in querybuf. */
+        if (c->flag.primary && c->repl_data) {
+            c->repl_data->repl_unblocked_has_data = true;
+            c->repl_data->data_reploff = c->repl_data->reploff;
+            if (c == server.primary && c->repl_data->data_reploff > server.primary_data_repl_offset)
+                server.primary_data_repl_offset = c->repl_data->data_reploff;
+        }
         /* Clients that are not blocked on keys are not reprocessed so we must
          * call reqresAppendResponse here (for clients blocked on key,
          * unblockClientOnKey is called, which eventually calls processCommand,

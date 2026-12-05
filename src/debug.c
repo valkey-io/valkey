@@ -982,6 +982,9 @@ void debugCommand(client *c) {
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "replicate") && c->argc >= 3) {
         replicationFeedReplicas(-1, c->argv + 2, c->argc - 2);
+        if (server.primary_host == NULL && !isNonDataReplCommand(lookupCommand(c->argv + 2, c->argc - 2))) {
+            server.primary_data_repl_offset = server.primary_repl_offset;
+        }
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "error") && c->argc == 3) {
         sds errstr = sdsnewlen("-", 1);

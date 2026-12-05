@@ -828,7 +828,8 @@ static void restoreBackupConfig(standardConfig **set_configs,
             serverLog(LL_WARNING, "Failed restoring failed CONFIG SET command. Error setting %s to '%s': %s",
                       set_configs[i]->name, old_values[i], errstr);
     }
-    /* Apply backup */
+    /* Apply backup. The caller restores the default user afterwards, since
+     * updateRequirePass drops passwords set through ACL. */
     if (apply_fns) {
         for (i = 0; i < count && apply_fns[i] != NULL; i++) {
             if (!apply_fns[i](&errstr))
@@ -912,6 +913,7 @@ void configSetCommand(client *c) {
     int config_count, i, j;
     int invalid_args = 0, deny_loading_error = 0;
     int *config_map_fns;
+    user *default_user_snapshot = NULL;
 
     /* Make sure we have an even number of arguments: conf-val pairs */
     if (c->argc & 1) {
@@ -1016,6 +1018,15 @@ void configSetCommand(client *c) {
         }
     }
 
+    /* Rollback re-applies requirepass, which would drop passwords set
+     * through ACL. Snapshot the default user to restore it instead. */
+    for (i = 0; i < config_count; i++) {
+        if (!strcmp(set_configs[i]->name, "requirepass")) {
+            default_user_snapshot = ACLSnapshotDefaultUser();
+            break;
+        }
+    }
+
     /* Apply all configs after being set */
     for (i = 0; i < config_count && apply_fns[i] != NULL; i++) {
         if (!apply_fns[i](&errstr)) {
@@ -1035,6 +1046,13 @@ void configSetCommand(client *c) {
         goto err;
     }
 
+    /* The snapshot counts as a member of the default user's roles, so free it
+     * before modules see the event (ACL DELROLE on those roles would fail). */
+    if (default_user_snapshot) {
+        ACLFreeUser(default_user_snapshot);
+        default_user_snapshot = NULL;
+    }
+
     ValkeyModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};
     moduleFireServerEvent(VALKEYMODULE_EVENT_CONFIG, VALKEYMODULE_SUBEVENT_CONFIG_CHANGE, &cc);
     addReply(c, shared.ok);
@@ -1051,6 +1069,7 @@ err:
     } else {
         addReplyErrorFormat(c, "CONFIG SET failed (possibly related to argument '%s')", err_arg_name);
     }
+    if (default_user_snapshot) ACLRestoreDefaultUser(default_user_snapshot);
 end:
     zfree(set_configs);
     zfree(config_names);
@@ -1060,6 +1079,7 @@ end:
     zfree(apply_fns);
     zfree(config_map_fns);
     listRelease(module_configs_apply);
+    if (default_user_snapshot) ACLFreeUser(default_user_snapshot);
 }
 
 /* Used by configGetCommand */

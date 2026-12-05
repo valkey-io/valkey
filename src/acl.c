@@ -4356,3 +4356,15 @@ void ACLUpdateDefaultUserPassword(sds password) {
         ACLSetUser(DefaultUser, "nopass", -1);
     }
 }
+
+/* Unlinked copy of the default user. Free with ACLFreeUser(). */
+user *ACLSnapshotDefaultUser(void) {
+    user *snapshot = ACLCreateUnlinkedUser();
+    ACLCopyUser(snapshot, DefaultUser);
+    return snapshot;
+}
+
+/* Restore the default user from a snapshot. Does not free it. */
+void ACLRestoreDefaultUser(user *snapshot) {
+    ACLCopyUser(DefaultUser, snapshot);
+}

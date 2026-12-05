@@ -277,3 +277,21 @@ start_server {tags {"modules"}} {
         assert_equal {40 50 60 70} [module_get_args moduleparameter]
     }
 }
+
+start_server {tags {"modules acl"}} {
+    r module load $testmodule
+
+    test {Failed module config apply with requirepass keeps the default user's ACL password} {
+        # SHA-256 of "secret".
+        set h 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        # Equal values fail the module apply.
+        catch {r config set requirepass foo moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        assert_equal {} [lindex [r config get requirepass] 1]
+        set u [r acl getuser default]
+        assert_equal [list $h] [dict get $u passwords]
+        assert_equal -1 [lsearch [dict get $u flags] nopass]
+    }
+}

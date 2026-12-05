@@ -3300,6 +3300,39 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
     }
 }
 
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes auto-aof-rewrite-percentage 0}} {
+    foreach cmd {bgrewriteaof {config set appendonly no}} {
+        test "$cmd while an offloaded AOF write is in flight keeps the held write in the AOF" {
+            r config set appendonly yes
+            waitForBgrewriteaof r
+            # The next offloaded write takes 1s, so it is still in flight when
+            # the command below forces a flush: that drains the bio worker and,
+            # for BGREWRITEAOF, switches to a new INCR file.
+            r debug aof-flush-sleep 1000000
+            set w [valkey_deferring_client]
+            $w set "inflight:$cmd" v
+            wait_for_condition 50 20 {
+                [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+            } else {
+                fail "the write was not held"
+            }
+            r {*}$cmd
+            r debug aof-flush-sleep 0
+            assert_equal OK [$w read]
+            $w close
+            if {$cmd eq "bgrewriteaof"} {
+                waitForBgrewriteaof r
+            } else {
+                r config set appendonly yes
+                waitForBgrewriteaof r
+            }
+            # Reload from the files on disk: the write must be there.
+            r debug loadaof
+            assert_equal v [r get "inflight:$cmd"]
+        }
+    }
+}
+
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
     test "A FLUSHALL that fails does not hold reads in other databases" {
         r select 10

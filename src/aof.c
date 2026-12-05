@@ -1464,6 +1464,10 @@ void flushAppendOnlyFile(int force) {
         aof_sync_next_flush = 0;
     } else if (server.bio_aof_offload_enabled && server.aof_fsync == AOF_FSYNC_ALWAYS && !force &&
                tryOffloadAofFlushToBio() == C_OK) {
+        /* The offloaded job always fsyncs, even with no-appendfsync-on-rewrite
+         * yes and a child running: replies are held until the fsync, so
+         * skipping it would hold them for the whole rewrite. This is
+         * deliberate, unlike the try_fsync path below. */
         return;
     }
 

@@ -2212,6 +2212,26 @@ test "Raft proto: lagged learner is not auto-promoted" {
     }
 }
 
+start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 2500}} {
+    test "Raft proto: a lagging learner replaces a failed voter only after catch-up" {
+        set old [R 4 CLUSTER MYID]
+        pause_process [srv -4 pid]
+        wait_for_condition 100 50 {[cluster_all_see_flag {0} [list $old] fail]} else {fail "Missing FAIL"}
+        set learner [string repeat a 40]
+        set fd [raft_join_fake_follower $learner [string repeat b 40] auto 0]
+        after 300
+        assert_equal 5 [CI 0 cluster_size]
+        assert {[cluster_has_flag [cluster_get_node_by_id 0 $learner] learner]}
+        assert {![cluster_has_flag [cluster_get_node_by_id 0 $old] learner]}
+        raft_ack_until $fd [CI 0 cluster_raft_last_applied]
+        wait_for_condition 100 50 {
+            [cluster_all_see_flag {0} [list $old] learner] &&
+            ![cluster_has_flag [cluster_get_node_by_id 0 $learner] learner] && [CI 0 cluster_size] == 5
+        } else {fail "Caught-up learner did not replace the failed voter"}
+        close $fd
+    }
+}
+
 # Leave the replacement connected without ACKing the old voter's policy change.
 proc raft_join_lagging_replacement {policy} {
     set voters [CI 0 cluster_size]

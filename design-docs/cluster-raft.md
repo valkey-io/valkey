@@ -485,11 +485,10 @@ in `NODE_JOIN` and `NODE_INFO` (`voter=yes`, `voter=no`, or neither
 for the default `auto`). It reconciles the voting set by appending
 `ADD_VOTER` and `DEL_VOTER` entries.
 
-- **auto.** Promote a caught-up learner while `size < RAFT_TARGET_VOTERS`
-  (5). At the target this is a no-op. If `size` is above the target,
-  demote an auto voter until the set is 5 again.
-- **yes.** The same catch-up check, then promote even when the voting
-  set is already at the target. yes is never demoted automatically.
+- **auto.** Promote a caught-up learner while the number of non-FAIL voters
+  is below `RAFT_TARGET_VOTERS` (5). Demote surplus auto voters above the target.
+- **yes.** Promote a caught-up learner even above the target. A failed yes
+  voter can be demoted and will be eligible for promotion again after recovery.
 - **no.** Do not promote. If the node is already a voter, demote it and
   leave it a learner. A leader with this policy transfers leadership to a
   reachable `yes` or `auto` voter once it catches up. The new leader can
@@ -498,12 +497,16 @@ for the default `auto`). It reconciles the voting set by appending
   Once a transfer starts, it continues even if the leader changes its
   policy to `yes` or `auto`.
 
-The leader promotes eligible learners before demoting voters. It defers
-demotion of a `no` voter while a connected, healthy `yes` or `auto`
-learner is catching up. Once caught up, an `auto` learner can be promoted
-when the voting set falls below the target.
-For both `auto` and `no`, the leader defers demotion until enough of the
-remaining voters are responsive to form a majority of the smaller set.
+At or below the target, a failed `auto` or `yes` voter keeps its vote until an
+eligible learner can be promoted. A leader that observed the promotion can
+then demote one voter that was already marked `FAIL` and is still failed.
+A leader that lost this history keeps the vote. Above the target, the leader
+demotes a voter that is still marked `FAIL` before promoting another learner.
+After each change is applied, the leader checks the current membership again.
+
+The leader defers a policy-requested demotion of a `no` voter while an eligible
+learner is catching up. Every automatic demotion requires a responsive majority
+of the remaining voters.
 
 A promotion candidate must have finished joining (no MEET flag), not be
 failed, have an active link, and have `match_index` caught up with the
@@ -993,9 +996,7 @@ reconnect, which starts a new transfer. Otherwise it times out.
 
 ## Future Work
 
-- Configurable voter target and automatic failed-voter replacement (the
-  current controller hardcodes `RAFT_TARGET_VOTERS` and never replaces a
-  failed voter).
+- Configurable voter target (currently `RAFT_TARGET_VOTERS`).
 - Chained learner replication.
 - Balancing voters over availability zones: the leader can use the
   per-node availability-zone info to add/remove voters so that voters

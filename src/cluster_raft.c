@@ -147,6 +147,12 @@ enum raftRole {
     RAFT_ROLE_LEADER = 5,
 };
 
+enum raftReplicationAddressSource {
+    RAFT_REPLICATION_ADDRESS_NONE,
+    RAFT_REPLICATION_ADDRESS_HELLO,
+    RAFT_REPLICATION_ADDRESS_COMMITTED,
+};
+
 /* --------------------------------------------------------------------------
  * Helper types for pending operations
  * -------------------------------------------------------------------------- */
@@ -232,7 +238,6 @@ typedef struct {
     unsigned int todo_retry_after : 1;    /* A pending proposal has reached its retry_after index. */
     unsigned int todo_schedule_failover : 1;
     unsigned int todo_update_replication : 1;
-    unsigned int todo_check_replication_address : 1;
     unsigned int todo_lost_last_slot : 1; /* Our shard lost its last slot, see below */
     unsigned int todo_full_sync : 1;      /* Myself moved to another shard: don't reuse our data. */
     unsigned int todo_persist_log : 1;
@@ -244,6 +249,10 @@ typedef struct {
     unsigned int slot_change_pending : 1;
     uint64_t persist_log_from;     /* First index to persist in next batch */
     uint64_t last_rewrite_applied; /* last_applied at last full rewrite */
+
+    enum raftReplicationAddressSource pending_replication_address_source;
+    char pending_replication_ip[NET_IP_STR_LEN];
+    int pending_replication_port;
 
     /* The node that got our shard's last slot, for todo_lost_last_slot. */
     char lost_last_slot_target[CLUSTER_NAMELEN];
@@ -463,6 +472,7 @@ static void clusterRaftProcessPendingReads(void);
 static void raftPendingReadFree(void *ptr);
 static RaftProposalResult clusterRaftPreValidate(int type, sds data);
 static void clusterRaftAutoFailoverCallback(void *ctx, const char *error);
+static void clusterRaftCancelManualFailover(void);
 static void clusterRaftSlotChange(slotRange *ranges, int numranges, clusterNode *target, void *ctx, void (*callback)(void *ctx, const char *error));
 static void clusterRaftUpdateMyself(int old_flags);
 static sds clusterRaftBuildMyNodeInfo(void);
@@ -767,16 +777,23 @@ static bool clusterRaftReplicationTargetChanged(const char *ip, int port) {
     return !server.primary_host || strcmp(server.primary_host, ip) != 0 || server.primary_port != port;
 }
 
+static void clusterRaftScheduleReplicationAddress(clusterNode *node, enum raftReplicationAddressSource source) {
+    if (!nodeIsReplica(myself) || myself->replicaof != node) return;
+
+    clusterRaftState *rs = RAFT_STATE();
+    if (source == RAFT_REPLICATION_ADDRESS_HELLO &&
+        rs->pending_replication_address_source == RAFT_REPLICATION_ADDRESS_COMMITTED) return;
+
+    rs->pending_replication_address_source = source;
+    memcpy(rs->pending_replication_ip, node->ip, NET_IP_STR_LEN);
+    rs->pending_replication_port = getNodeDefaultReplicationPort(node);
+}
+
 /* Free a node's outbound link if its IP or cluster port changed, so we
  * reconnect to the new address, like gossip. Then a node's link is always to
  * its current address, and a HI from another node on it means that another
  * node has that address. The link of the message being processed is kept. */
 static void clusterRaftNodeAddressUpdated(clusterNode *node, const char *old_ip, int old_cport) {
-    /* The replication port can change independently of the cluster port. */
-    if (nodeIsReplica(myself) && myself->replicaof == node) {
-        RAFT_STATE()->todo_check_replication_address = 1;
-    }
-
     if (!node->link || node->link == RAFT_STATE()->processing_link) return;
     if (node->cport == old_cport && strcmp(node->ip, old_ip) == 0) return;
     serverLog(LL_NOTICE, "Address of node %.40s changed to %s:%d, dropping the link.", node->name, node->ip,
@@ -788,7 +805,10 @@ static void clusterRaftUpdateNodeAddress(clusterNode *node, char *addr) {
     char old_ip[NET_IP_STR_LEN];
     int old_cport = node->cport;
     memcpy(old_ip, node->ip, sizeof(old_ip));
-    if (clusterNodeParseAddressString(node, addr) == C_OK) clusterRaftNodeAddressUpdated(node, old_ip, old_cport);
+    if (clusterNodeParseAddressString(node, addr) == C_OK) {
+        clusterRaftScheduleReplicationAddress(node, RAFT_REPLICATION_ADDRESS_COMMITTED);
+        clusterRaftNodeAddressUpdated(node, old_ip, old_cport);
+    }
 }
 
 /* HELLO handler: received on an inbound link. Binds the link to the sender. */
@@ -823,6 +843,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     if (sender->ip[0] == '\0') {
         connAddrPeerName(link->conn, sender->ip, sizeof(sender->ip), NULL);
     }
+    clusterRaftScheduleReplicationAddress(sender, RAFT_REPLICATION_ADDRESS_HELLO);
     clusterRaftNodeAddressUpdated(sender, old_ip, old_cport);
 
     /* Learn our own IP from the inbound connection if not yet known. */
@@ -3931,7 +3952,6 @@ static void clusterRaftCheckSlotCoverage(void) {
 }
 
 static void clusterRaftBeforeSleep(bool blocked) {
-    UNUSED(blocked);
     clusterRaftState *rs = RAFT_STATE();
     clusterRaftSyncSlotChangePending();
 
@@ -3974,7 +3994,7 @@ static void clusterRaftBeforeSleep(bool blocked) {
      * after moving to another shard, not the offset from before it. */
     if (rs->todo_update_replication) {
         rs->todo_update_replication = 0;
-        rs->todo_check_replication_address = 0;
+        rs->pending_replication_address_source = RAFT_REPLICATION_ADDRESS_NONE;
         /* Set when SET_REPLICA_OF or a snapshot moved myself to another
          * shard. myself is already in the new shard by now. */
         int full_sync = rs->todo_full_sync;
@@ -3991,16 +4011,16 @@ static void clusterRaftBeforeSleep(bool blocked) {
         } else if (nodeIsPrimary(myself) && server.primary_host) {
             replicationUnsetPrimary();
         }
-    } else if (rs->todo_check_replication_address) {
-        rs->todo_check_replication_address = 0;
-        clusterNode *primary = myself->replicaof;
-        if (nodeIsReplica(myself) && primary) {
-            int port = getNodeDefaultReplicationPort(primary);
-            if (primary->ip[0] && port > 0 && port <= UINT16_MAX &&
-                clusterRaftReplicationTargetChanged(primary->ip, port)) {
-                /* The primary is unchanged, so keep any manual failover in progress. */
-                replicationSetPrimary(primary->ip, port, 0, false);
-            }
+    } else if (!blocked && rs->pending_replication_address_source != RAFT_REPLICATION_ADDRESS_NONE) {
+        /* A delayed HELLO can advertise an address that is no longer current. */
+        bool committed = rs->pending_replication_address_source == RAFT_REPLICATION_ADDRESS_COMMITTED;
+        rs->pending_replication_address_source = RAFT_REPLICATION_ADDRESS_NONE;
+        char *ip = rs->pending_replication_ip;
+        int port = rs->pending_replication_port;
+        if (nodeIsReplica(myself) && myself->replicaof && (committed || server.repl_state != REPL_STATE_CONNECTED) &&
+            ip[0] && port > 0 && port <= UINT16_MAX && clusterRaftReplicationTargetChanged(ip, port)) {
+            clusterRaftCancelManualFailover();
+            replicationSetPrimary(ip, port, 0, false);
         }
     }
 

@@ -1873,6 +1873,30 @@ test "Raft proto: the leader doesn't append a slot change that changes nothing" 
 # to the raft log (commit index unchanged, cluster state unchanged).
 # --------------------------------------------------------------------------
 
+start_cluster 1 1 {overrides {cluster-protocol raft}} {
+    test "Raft: a delayed HELLO does not redirect a replica connected to the new port" {
+        wait_for_sync [Rn 1]
+        set primary_id [R 0 cluster myid]
+        set old_port [srv 0 port]
+        set bus_port [expr {$old_port + 10000}]
+        set new_port [find_available_port $::baseport $::portcount]
+        assert_equal OK [R 0 config set port $new_port cluster-announce-bus-port $bus_port]
+        wait_for_condition 100 50 {
+            [s -1 master_port] == $new_port && [s -1 master_link_status] eq "up"
+        } else {
+            fail "Replica did not reconnect after NODE_INFO"
+        }
+
+        R 0 DEBUG DISABLE-CLUSTER-RECONNECTION 1
+        set replica_bus_port [expr {[srv -1 port] + 10000}]
+        set fd [raft_connect_fake_node [srv -1 host] $replica_bus_port $primary_id \
+            "[srv 0 host]:$old_port@$bus_port"]
+        test_defer [list close $fd]
+        assert_equal $new_port [s -1 master_port]
+        assert_equal up [s -1 master_link_status]
+    } {} {needs:debug}
+}
+
 start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 loglevel debug}} {
     set node_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]

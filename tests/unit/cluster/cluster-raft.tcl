@@ -300,7 +300,7 @@ test "Raft: replica reconnects after its primary restarts on new ports" {
 }
 
 start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-manual-failover-timeout 10000}} {
-    test "Raft: replica reconnects after NODE_INFO changes its primary's port during failover" {
+    test "Raft: reconnecting to a new primary port aborts manual failover" {
         raft_form_cluster 1 2
         assert_equal OK [R 0 cluster addslotsrange 0 16383]
         set primary_id [R 0 cluster myid]
@@ -333,9 +333,47 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft c
         }
 
         R 1 DEBUG PAUSE-CRON 0
-        set status [catch {$failover_client read} reply]
-        assert_equal {0 OK} [list $status $reply]
+        assert_error "*manual failover aborted*" {$failover_client read}
     } {} {needs:debug}
+}
+
+test "Raft: replica defers a primary port change while loading an RDB" {
+    start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft repl-diskless-sync-delay 0 rdbcompression no}} {
+        raft_form_cluster 1 2
+        assert_equal OK [R 0 cluster addslotsrange 0 16383]
+        set primary_id [R 0 cluster myid]
+        set old_port [srv 0 port]
+        set bus_port [expr {$old_port + 10000}]
+        set new_port [find_available_port $::baseport $::portcount]
+        set port_config [expr {$::tls ? "tls-port" : "port"}]
+
+        R 1 config set repl-diskless-load swapdb key-load-delay 10000 loading-process-events-interval-bytes 1024
+        set value [string repeat A 2048]
+        for {set i 0} {$i < 300} {incr i} {
+            R 0 set key$i $value
+        }
+        assert_equal OK [R 1 cluster replicate $primary_id]
+        wait_for_condition 100 20 {
+            [s -1 loading] == 1
+        } else {
+            fail "Replica did not begin loading the primary's RDB"
+        }
+
+        assert_equal OK [R 0 config set $port_config $new_port cluster-announce-bus-port $bus_port]
+        wait_for_condition 100 20 {
+            [string match "*:$new_port@$bus_port" [dict get [cluster_get_node_by_id 1 $primary_id] addr]]
+        } else {
+            fail "Replica did not apply NODE_INFO during RDB loading"
+        }
+        assert_equal 1 [s -1 loading]
+        assert_equal $old_port [s -1 master_port]
+
+        wait_for_condition 100 100 {
+            [s -1 master_port] == $new_port && [s -1 master_link_status] eq "up"
+        } else {
+            fail "Replica did not reconnect after RDB loading"
+        }
+    }
 }
 
 test "Raft: replica keeps its connection when a NODE_INFO batch ends with port zero" {

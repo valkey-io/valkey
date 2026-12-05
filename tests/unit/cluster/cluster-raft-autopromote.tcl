@@ -178,6 +178,7 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-node-timeout 30000}}
             # Make three voters unresponsive without marking them FAIL, so the
             # controller considers R1 for demotion while only four can vote.
             R 0 DEBUG DISABLE-CLUSTER-RECONNECTION 1
+            test_defer {R 0 DEBUG DISABLE-CLUSTER-RECONNECTION 0}
             foreach i {4 5 6} {
                 set id [R $i CLUSTER MYID]
                 pause_process [srv -$i pid]

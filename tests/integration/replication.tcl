@@ -2940,3 +2940,152 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save "" forkles
         }
     }
 }
+
+# Open a raw socket to the server, over TLS when the suite runs with --tls.
+proc raw_socket {host port} {
+    if {$::tls} {
+        return [::tls::socket $host $port]
+    }
+    return [socket $host $port]
+}
+
+# Send one inline command on a raw socket. Pass expect "" to skip the reply read.
+proc repl_raw_cmd {fd cmd {expect +OK}} {
+    puts -nonewline $fd "$cmd\r\n"
+    flush $fd
+    if {$expect ne ""} {
+        assert_equal $expect [string trimright [gets $fd] "\r"]
+    }
+}
+
+# Open a raw connection that has completed the REPLCONF capa handshake.
+proc repl_raw_replica {host port} {
+    set fd [raw_socket $host $port]
+    fconfigure $fd -translation binary -blocking 1
+    repl_raw_cmd $fd "REPLCONF capa eof capa psync2"
+    return $fd
+}
+
+# Return the number of times the REPLCONF command has been processed by the server.
+proc replconf_calls {client} {
+    set stats [$client info commandstats]
+    if {[regexp {cmdstat_replconf:calls=(\d+)} $stats -> calls]} {
+        return $calls
+    }
+    return 0
+}
+
+start_server {tags {"repl external:skip"}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+
+    $primary config set repl-diskless-sync yes
+    $primary config set repl-diskless-sync-delay 0
+    $primary config set loglevel notice
+
+    test "REPLCONF rdb-only with ack after SYNC does not crash the primary" {
+        # rdb-only applies before the ack branch, which returns without a reply. On
+        # base that trips assert(!repl_rdbonly) in replicaStartCommandStream.
+        set refusal "sending an error to its replica: 'REPLCONF rdb-only is not allowed after SYNC/PSYNC'"
+
+        set fd [repl_raw_replica $primary_host $primary_port]
+        test_defer {catch {close $fd}}
+        repl_raw_cmd $fd "PSYNC ? -1" ""
+
+        # Drain the RDB until the replica is online, waiting for its first ACK.
+        fconfigure $fd -blocking 0
+        wait_for_condition 200 25 {
+            [catch {read $fd}] >= 0 && [string match "*state=online*" [$primary info replication]]
+        } else {
+            fail "replica did not come online"
+        }
+
+        repl_raw_cmd $fd "REPLCONF rdb-only 1 ack 0" ""
+        # A read error (reset) or EOF both mean the primary closed the connection.
+        wait_for_condition 100 50 {
+            [catch {read $fd}] || [eof $fd]
+        } else {
+            fail "replica connection was not closed after REPLCONF rdb-only"
+        }
+
+        assert_equal 0 [count_log_message 0 "ASSERTION FAILED"]
+        wait_for_log_messages 0 [list "*$refusal*"] 0 500 20
+        wait_for_log_messages 0 {"*Replica generated a reply to command 'replconf', disconnecting it*"} 0 500 20
+    }
+
+    test "REPLCONF rdb-filter-only after SYNC does not change the cohort of an in-progress disk BGSAVE" {
+        # A waits on a full-RDB disk BGSAVE, then sends rdb-filter-only plus getack,
+        # whose suppressed reply would otherwise leave A with a changed replica_req.
+        # B then asks for that filter: if A's replica_req decides the cohort match, B
+        # attaches to a BGSAVE writing content it never asked for.
+        test_config_set $primary repl-diskless-sync no
+        test_config_set $primary rdb-key-save-delay 1000000
+        test_defer {
+            wait_for_condition 200 50 {
+                [s 0 rdb_bgsave_in_progress] == 0
+            } else {
+                fail "BGSAVE did not finish"
+            }
+        }
+        $primary set k1 v1
+        $primary set k2 v2
+
+        set fdA [repl_raw_replica $primary_host $primary_port]
+        test_defer {catch {close $fdA}}
+        # Without a reported version the BGSAVE falls back to a socket target.
+        repl_raw_cmd $fdA "REPLCONF version 255.255.255"
+        repl_raw_cmd $fdA "PSYNC ? -1" ""
+        wait_for_log_messages 0 {"*Starting BGSAVE for SYNC with target: disk*"} 0 500 20
+        # The log line is written before the fork, so wait until the child exists.
+        wait_for_condition 50 100 {
+            [s 0 rdb_bgsave_in_progress] == 1
+        } else {
+            fail "BGSAVE child was not started"
+        }
+        # Hold the child until B's decision. The framework resumes it at test end.
+        pause_process [get_child_pid 0]
+
+        # C keeps the child alive once the gate disconnects A, since without
+        # persistence the primary kills it when its last waiting replica drops.
+        # C sorts after A, so without the gate B still meets A first.
+        set attach_from [count_log_lines 0]
+        set fdC [repl_raw_replica $primary_host $primary_port]
+        test_defer {catch {close $fdC}}
+        repl_raw_cmd $fdC "REPLCONF version 255.255.255"
+        repl_raw_cmd $fdC "PSYNC ? -1" ""
+        wait_for_log_messages 0 {"*Waiting for end of BGSAVE for SYNC*"} $attach_from 500 20
+
+        set refusal_from [count_log_lines 0]
+        set replconf_before [replconf_calls $primary]
+        repl_raw_cmd $fdA "REPLCONF rdb-filter-only \"\" getack 1" ""
+        # calls counts refused commands too, so A's REPLCONF is known to be
+        # processed before B connects, with or without the fix.
+        wait_for_condition 50 100 {
+            [replconf_calls $primary] > $replconf_before
+        } else {
+            fail "primary did not process A's REPLCONF"
+        }
+        # The original BGSAVE must still be running, so B is checked against it.
+        assert_equal 1 [s 0 rdb_bgsave_in_progress]
+
+        set attach_before [count_log_message 0 "Waiting for end of BGSAVE for SYNC"]
+        set refuse_before [count_log_message 0 "Can't attach the replica to the current BGSAVE"]
+
+        set fdB [repl_raw_replica $primary_host $primary_port]
+        test_defer {catch {close $fdB}}
+        repl_raw_cmd $fdB "REPLCONF rdb-filter-only \"\""
+        repl_raw_cmd $fdB "PSYNC ? -1" ""
+
+        wait_for_condition 200 25 {
+            [count_log_message 0 "Waiting for end of BGSAVE for SYNC"] > $attach_before ||
+            [count_log_message 0 "Can't attach the replica to the current BGSAVE"] > $refuse_before
+        } else {
+            fail "replica B got no decision on the in-progress BGSAVE"
+        }
+        assert_equal [count_log_message 0 "Waiting for end of BGSAVE for SYNC"] $attach_before \
+            "replica B attached to a BGSAVE that writes a full RDB"
+        # Last, so a regression reports the wrong attach above rather than this.
+        wait_for_log_messages 0 {"*sending an error to its replica: 'REPLCONF rdb-filter-only is not allowed after SYNC/PSYNC'*"} $refusal_from 50 100
+    }
+}

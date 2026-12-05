@@ -536,3 +536,21 @@ start_server {tags {"info" "external:skip"}} {
         assert_equal [dict get $mem_stats db.dict.rehashing.count] {1}
     }
 }
+
+# On this branch pubsubMemOverhead() does not attribute a shared channel name to
+# each subscriber, so used_memory_overhead is pushed above used_memory another
+# way: a large config string allocated while loading the config file is part of
+# the startup memory baseline, which is always counted as overhead. Releasing it
+# at runtime leaves used_memory deterministically below used_memory_overhead.
+start_server [list tags {"info" "external:skip"} overrides [list primaryauth [string repeat "a" 4194304]]] {
+    test {memory: used_memory_dataset does not underflow when overhead exceeds used_memory} {
+        r config set primaryauth ""
+
+        r set k v
+        assert_morethan [s used_memory_overhead] [s used_memory]
+        assert_equal [s used_memory_dataset] 0
+        set mem_stats [r memory stats]
+        assert_equal [dict get $mem_stats dataset.bytes] 0
+        assert_equal [dict get $mem_stats keys.bytes-per-key] 0
+    }
+}

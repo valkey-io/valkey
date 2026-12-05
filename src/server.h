@@ -2036,6 +2036,8 @@ struct valkeyServer {
                                                 * to establish psync. */
     int debug_pause_after_fork;                /* Debug param that pauses the main process
                                                 * after a replication fork() (for bgsave). */
+    int debug_pause_before_psync;              /* Replica pauses (SIGSTOP) right before
+                                                * sending PSYNC to its primary. */
     size_t repl_buffer_mem;                    /* The memory of replication buffer. */
     list *repl_buffer_blocks;                  /* Replication buffers blocks list
                                                 * (serving replica clients and repl backlog) */
@@ -3355,7 +3357,7 @@ void dismissMemoryInChild(void);
 #define RESTART_SERVER_GRACEFULLY (1 << 0)     /* Do proper shutdown. */
 #define RESTART_SERVER_CONFIG_REWRITE (1 << 1) /* CONFIG REWRITE before restart.*/
 int restartServer(client *c, int flags, mstime_t delay);
-int getKeySlot(sds key);
+int getCachedKeySlot(sds key);
 int calculateKeySlot(sds key);
 
 /* kvstore wrappers */

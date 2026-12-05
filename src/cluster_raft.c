@@ -147,6 +147,12 @@ enum raftRole {
     RAFT_ROLE_LEADER = 5,
 };
 
+enum raftReplicationAddressSource {
+    RAFT_REPLICATION_ADDRESS_NONE,
+    RAFT_REPLICATION_ADDRESS_HELLO,
+    RAFT_REPLICATION_ADDRESS_COMMITTED,
+};
+
 /* --------------------------------------------------------------------------
  * Helper types for pending operations
  * -------------------------------------------------------------------------- */
@@ -243,6 +249,10 @@ typedef struct {
     unsigned int slot_change_pending : 1;
     uint64_t persist_log_from;     /* First index to persist in next batch */
     uint64_t last_rewrite_applied; /* last_applied at last full rewrite */
+
+    enum raftReplicationAddressSource pending_replication_address_source;
+    char pending_replication_ip[NET_IP_STR_LEN];
+    int pending_replication_port;
 
     /* The node that got our shard's last slot, for todo_lost_last_slot. */
     char lost_last_slot_target[CLUSTER_NAMELEN];
@@ -465,6 +475,7 @@ static void clusterRaftProcessPendingReads(void);
 static void raftPendingReadFree(void *ptr);
 static RaftProposalResult clusterRaftPreValidate(int type, sds data);
 static void clusterRaftAutoFailoverCallback(void *ctx, const char *error);
+static void clusterRaftCancelManualFailover(void);
 static void clusterRaftSlotChange(slotRange *ranges, int numranges, clusterNode *target, void *ctx, void (*callback)(void *ctx, const char *error));
 static void clusterRaftUpdateMyself(int old_flags);
 static sds clusterRaftBuildMyNodeInfo(void);
@@ -764,6 +775,22 @@ static void clusterRaftSendBare(clusterLink *link, const char *verb) {
     clusterRaftSendMsg(link, msg);
 }
 
+static bool clusterRaftReplicationTargetChanged(const char *ip, int port) {
+    return !server.primary_host || strcmp(server.primary_host, ip) != 0 || server.primary_port != port;
+}
+
+static void clusterRaftScheduleReplicationAddress(clusterNode *node, enum raftReplicationAddressSource source) {
+    if (!nodeIsReplica(myself) || myself->replicaof != node) return;
+
+    clusterRaftState *rs = RAFT_STATE();
+    if (source == RAFT_REPLICATION_ADDRESS_HELLO &&
+        rs->pending_replication_address_source == RAFT_REPLICATION_ADDRESS_COMMITTED) return;
+
+    rs->pending_replication_address_source = source;
+    memcpy(rs->pending_replication_ip, node->ip, NET_IP_STR_LEN);
+    rs->pending_replication_port = getNodeDefaultReplicationPort(node);
+}
+
 /* Free a node's outbound link if its IP or cluster port changed, so we
  * reconnect to the new address, like gossip. Then a node's link is always to
  * its current address, and a HI from another node on it means that another
@@ -780,7 +807,10 @@ static void clusterRaftUpdateNodeAddress(clusterNode *node, char *addr) {
     char old_ip[NET_IP_STR_LEN];
     int old_cport = node->cport;
     memcpy(old_ip, node->ip, sizeof(old_ip));
-    if (clusterNodeParseAddressString(node, addr) == C_OK) clusterRaftNodeAddressUpdated(node, old_ip, old_cport);
+    if (clusterNodeParseAddressString(node, addr) == C_OK) {
+        clusterRaftScheduleReplicationAddress(node, RAFT_REPLICATION_ADDRESS_COMMITTED);
+        clusterRaftNodeAddressUpdated(node, old_ip, old_cport);
+    }
 }
 
 /* HELLO handler: received on an inbound link. Binds the link to the sender. */
@@ -815,6 +845,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     if (sender->ip[0] == '\0') {
         connAddrPeerName(link->conn, sender->ip, sizeof(sender->ip), NULL);
     }
+    clusterRaftScheduleReplicationAddress(sender, RAFT_REPLICATION_ADDRESS_HELLO);
     clusterRaftNodeAddressUpdated(sender, old_ip, old_cport);
 
     /* Learn our own IP from the inbound connection if not yet known. */
@@ -3932,7 +3963,6 @@ static void clusterRaftCheckSlotCoverage(void) {
 }
 
 static void clusterRaftBeforeSleep(bool blocked) {
-    UNUSED(blocked);
     clusterRaftState *rs = RAFT_STATE();
     clusterRaftSyncSlotChangePending();
 
@@ -3975,6 +4005,7 @@ static void clusterRaftBeforeSleep(bool blocked) {
      * after moving to another shard, not the offset from before it. */
     if (rs->todo_update_replication) {
         rs->todo_update_replication = 0;
+        rs->pending_replication_address_source = RAFT_REPLICATION_ADDRESS_NONE;
         /* Set when SET_REPLICA_OF or a snapshot moved myself to another
          * shard. myself is already in the new shard by now. */
         int full_sync = rs->todo_full_sync;
@@ -3984,14 +4015,23 @@ static void clusterRaftBeforeSleep(bool blocked) {
             /* Only call clusterSetPrimary if the target's address changed, or
              * if we moved to another shard at the same address, e.g. another
              * node took over that address. */
-            if (full_sync || !server.primary_host ||
-                strcmp(server.primary_host, primary->ip) != 0 ||
-                server.primary_port != getNodeDefaultReplicationPort(primary)) {
+            if (full_sync || clusterRaftReplicationTargetChanged(primary->ip, getNodeDefaultReplicationPort(primary))) {
                 if (memcmp(myself->shard_id, primary->shard_id, CLUSTER_NAMELEN) != 0) full_sync = 1;
                 clusterSetPrimary(primary, full_sync, full_sync);
             }
         } else if (nodeIsPrimary(myself) && server.primary_host) {
             replicationUnsetPrimary();
+        }
+    } else if (!blocked && rs->pending_replication_address_source != RAFT_REPLICATION_ADDRESS_NONE) {
+        /* A delayed HELLO can advertise an address that is no longer current. */
+        bool committed = rs->pending_replication_address_source == RAFT_REPLICATION_ADDRESS_COMMITTED;
+        rs->pending_replication_address_source = RAFT_REPLICATION_ADDRESS_NONE;
+        char *ip = rs->pending_replication_ip;
+        int port = rs->pending_replication_port;
+        if (nodeIsReplica(myself) && myself->replicaof && (committed || server.repl_state != REPL_STATE_CONNECTED) &&
+            ip[0] && port > 0 && port <= UINT16_MAX && clusterRaftReplicationTargetChanged(ip, port)) {
+            clusterRaftCancelManualFailover();
+            replicationSetPrimary(ip, port, 0, false);
         }
     }
 

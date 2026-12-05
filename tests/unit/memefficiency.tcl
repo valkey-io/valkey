@@ -452,6 +452,71 @@ run_solo {defrag} {
         }
     }
 
+    proc test_big_bitmap {type} {
+        set title "Active Defrag bitmap: $type"
+        test $title {
+            # Containers are made in pairs, one for a key of group a and one
+            # for a key of group b, so deleting group b leaves holes between
+            # the allocations of group a. Containers 0 to 23999 go to one big
+            # key per group, which is defragged later, in steps; the others to
+            # keys of 1000 containers, which are defragged right away.
+            set n 48000
+            set big 24000
+            set small 1000
+            # 32 bytes set to 0xff per container: 256 values, an array
+            # container of a few hundred bytes. Every 32nd container gets 65
+            # words of 64 set bits, one word out of two: 4,160 values, a
+            # bitset container (8 KB, aligned to a cache line).
+            set ops {}
+            for {set j 0} {$j < 32} {incr j} {
+                lappend ops set u8 [expr {$j * 256}] 255
+            }
+            set dense_ops {}
+            for {set j 0} {$j < 65} {incr j} {
+                lappend dense_ops set i64 [expr {$j * 128}] -1
+            }
+
+            perform_defrag_test $title populate {
+                set rd [valkey_deferring_client]
+                $rd client reply off
+                set keys {}
+                for {set i 0} {$i < $n} {incr i} {
+                    if {$i < $big} {
+                        set suffix 0
+                        set c $i
+                    } else {
+                        set suffix [expr {1 + ($i - $big) / $small}]
+                        set c [expr {($i - $big) % $small}]
+                    }
+                    foreach g {a b} {
+                        set key $g$suffix
+                        if {$c == 0} {
+                            $rd bitconvert $key bitmap
+                            lappend keys $key
+                        }
+                        set base [expr {$c << 16}]
+                        set cmd [list bitfield $key]
+                        foreach {op enc off val} [expr {$c % 32 == 0 ? $dense_ops : $ops}] {
+                            lappend cmd $op $enc [expr {$base + $off}] $val
+                        }
+                        $rd {*}$cmd
+                    }
+                    if {$i % 500 == 499} {client_reply_off_wait_for_server $rd}
+                }
+                client_reply_off_wait_for_server $rd
+                assert_equal bitmap [r type a0]
+                set dense [expr {$big / 32}]
+                assert_equal [expr {($big - $dense) * 256 + $dense * 4160}] [r bitcount a0]
+            } fragment {
+                foreach key $keys {
+                    if {[string index $key 0] eq "b"} {$rd del $key}
+                }
+                client_reply_off_wait_for_server $rd
+                $rd close
+            }
+        }
+    }
+
     proc test_defrag_later_type_change {type} {
         set key "{t}big"
         set src "{t}h"
@@ -818,6 +883,7 @@ run_solo {defrag} {
     lappend tests [list test_big_hash standalone $std_overrides]
     lappend tests [list test_big_list standalone $std_overrides]
     lappend tests [list test_big_set standalone $std_overrides]
+    lappend tests [list test_big_bitmap standalone $std_overrides]
     lappend tests [list test_big_zset_random_score standalone $std_overrides]
     lappend tests [list test_big_zset_fixed_score standalone $std_overrides]
     lappend tests [list test_stream standalone $std_overrides]
@@ -831,6 +897,7 @@ run_solo {defrag} {
     lappend tests [list test_big_hash cluster $std_overrides]
     lappend tests [list test_big_list cluster $std_overrides]
     lappend tests [list test_big_set cluster $std_overrides]
+    lappend tests [list test_big_bitmap cluster $std_overrides]
     lappend tests [list test_big_zset_random_score cluster $std_overrides]
     lappend tests [list test_big_zset_fixed_score cluster $std_overrides]
     lappend tests [list test_stream cluster $std_overrides]

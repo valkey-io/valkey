@@ -63,7 +63,7 @@ typedef enum {
 #define STALE_SHARD_EPOCH_REJECTION_MSG "proposal rejected due to stale shard epoch"
 
 /* Wire-protocol tokens used in REJECT proposal between leader -> follower. */
-#define REJECT_WIRE_CONFLICT "conflict"       /* Legacy name for retryable epoch conflicts. */
+#define REJECT_WIRE_CONFLICT "conflict"       /* Retry after applying the index of an epoch conflict. */
 #define REJECT_WIRE_REJECTED "rejected"       /* for any other validation fail. */
 #define REJECT_WIRE_TRANSFER "transfer"       /* the leader is handing off leadership first. */
 #define REJECT_WIRE_RETRY_AFTER "retry-after" /* retry once the specified index is applied. */
@@ -85,7 +85,8 @@ static inline const char *raftProposalResultMsg(RaftProposalResult result) {
 /* Map a RaftProposalResult to a wire-protocol token for REJECT messages. */
 static inline const char *raftProposalResultWireReason(RaftProposalResult result) {
     if (result == RAFT_RESULT_LEADER_TRANSFER) return REJECT_WIRE_TRANSFER;
-    if (result == RAFT_RESULT_RETRY_AFTER || result == RAFT_RESULT_STALE_EPOCH) return REJECT_WIRE_RETRY_AFTER;
+    if (result == RAFT_RESULT_STALE_EPOCH) return REJECT_WIRE_CONFLICT;
+    if (result == RAFT_RESULT_RETRY_AFTER) return REJECT_WIRE_RETRY_AFTER;
     return REJECT_WIRE_REJECTED;
 }
 
@@ -159,7 +160,8 @@ typedef struct {
     void (*callback)(void *ctx, const char *error);
     mstime_t ctime;        /* Creation time, for the overall expiry cap */
     mstime_t propose_time; /* Last time it was sent to the leader, for expiry */
-    int retries;           /* Remaining retries for entries with epochs, -1 for other entries. */
+    int retries;           /* Remaining retries for stale epoch conflicts. */
+    bool stale_epoch;      /* The retry_after wait is for an epoch conflict. */
     uint64_t wait_index;   /* Got UNCHANGED: complete once applied up to this */
     uint64_t min_index;    /* Lowest index our entry can have, see clusterRaftCompletePendingProposal() */
     uint64_t retry_after;  /* Retry once last_applied reaches this index. Zero means no index to wait for. */
@@ -1125,6 +1127,8 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
         pp->propose_time = pp->ctime;
         pp->wait_index = 0;
         pp->retry_after = retry_after;
+        pp->stale_epoch = pre_result == RAFT_RESULT_STALE_EPOCH;
+        pp->retries = PROPOSAL_MAX_RETRIES;
         /* The leader can reuse an in-flight quorum change. New entries follow
          * its whole log. On followers they follow everything known to be
          * committed or reported as unchanged. */
@@ -1132,18 +1136,6 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
             pp->min_index = same_index ? same_index : raftLogLastIndex() + 1;
         } else {
             pp->min_index = (rs->commit_index > rs->max_unchanged_index ? rs->commit_index : rs->max_unchanged_index) + 1;
-        }
-        /* Entry types carrying shard epochs get automatic retry. */
-        switch (type) {
-        case RAFT_ENTRY_FAILOVER:
-        case RAFT_ENTRY_SET_REPLICA_OF:
-        case RAFT_ENTRY_SLOT_CHANGE:
-        case RAFT_ENTRY_NODE_FORGET:
-            pp->retries = PROPOSAL_MAX_RETRIES;
-            break;
-        default:
-            pp->retries = -1;
-            break;
         }
         listAddNodeTail(rs->pending_proposals, pp);
         if (retry_after) clusterRaftScheduleRetryAfter();
@@ -2118,6 +2110,7 @@ static void clusterRaftCompletePendingProposal(int type, sds data, RaftProposalR
         if (result == RAFT_RESULT_LEADER_TRANSFER) continue;
         if (result == RAFT_RESULT_RETRY_AFTER || result == RAFT_RESULT_STALE_EPOCH) {
             pp->retry_after = index ? index : 1;
+            pp->stale_epoch = result == RAFT_RESULT_STALE_EPOCH;
             if (pp->retry_after <= rs->last_applied) rs->todo_retry_after = 1;
         } else {
             clusterRaftFinishPendingProposal(ln, raftProposalResultMsg(result));
@@ -3550,17 +3543,15 @@ static void clusterRaftRetryProposals(int include_pending) {
 
         /* A reconnect before retry_after is applied resends the original proposal
          * without consuming an epoch retry. */
-        if (pp->retry_after && rs->last_applied >= pp->retry_after) {
+        bool retry_after_reached = pp->retry_after && rs->last_applied >= pp->retry_after;
+        if (!retry_after_reached && !include_pending) continue;
+        if (retry_after_reached && pp->stale_epoch) {
             if (pp->retries == 0) {
                 clusterRaftFinishPendingProposal(ln, STALE_SHARD_EPOCH_REJECTION_MSG);
                 continue;
             }
-            if (pp->retries > 0) {
-                pp->retries--;
-                raftRefreshEpochInData(pp->type, &pp->data);
-            }
-        } else if (!include_pending) {
-            continue;
+            pp->retries--;
+            raftRefreshEpochInData(pp->type, &pp->data);
         }
         pp->retry_after = 0;
 
@@ -3581,6 +3572,7 @@ static void clusterRaftRetryProposals(int include_pending) {
             }
             if (pre_result != RAFT_RESULT_OK) {
                 if (pp->retry_after) {
+                    pp->stale_epoch = pre_result == RAFT_RESULT_STALE_EPOCH;
                     clusterRaftScheduleRetryAfter();
                     continue;
                 }

@@ -1446,9 +1446,9 @@ test "Raft proto: a new leader uses its no-op as the retry index for inherited c
         # no-op, even if an unrelated entry follows it.
         R 0 CONFIG SET cluster-announce-hostname after-election.example
         set slot_change "SLOT_CHANGE - 0 $self $epoch 1"
-        foreach entry [list $slot_change "DEL_VOTER $peer"] {
+        foreach {entry reason} [list $slot_change conflict "DEL_VOTER $peer" retry-after] {
             raft_send $fd "PROPOSE $entry"
-            assert_equal "REJECT retry-after $noop_index $entry" [raft_recv_until $fd "REJECT *"]
+            assert_equal "REJECT $reason $noop_index $entry" [raft_recv_until $fd "REJECT *"]
         }
 
         raft_reply_ae_ack $fd $noop 0
@@ -1458,7 +1458,7 @@ test "Raft proto: a new leader uses its no-op as the retry index for inherited c
     }
 }
 
-test "Raft proto: a follower rebases its epoch at retry-after and bounds repeated retries" {
+test "Raft proto: a quorum wait preserves all ten epoch retries for FORGET" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set cport [expr {[srv 0 port] + 10000}]
         set node_id [R 0 CLUSTER MYID]
@@ -1478,17 +1478,22 @@ test "Raft proto: a follower rebases its epoch at retry-after and bounds repeate
         raft_send $out "HI $leader $addr"
 
         set rd [valkey_deferring_client]
-        $rd CLUSTER ADDSLOTS 0
-        set entry "SLOT_CHANGE - 0 $node_id 0 0"
-        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
-        raft_send $out "REJECT retry-after 3 $entry"
-        # Applying index 3 bumps the target shard's epoch from 0 to 1.
-        raft_send $fd "AE $leader 1 2 1 3 0 1\n1 SET_REPLICA_OF $leader $leader_shard 0 $node_id $shard 0"
+        $rd CLUSTER FORGET $leader
+        set entry "NODE_FORGET $leader 0"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
 
-        set entry "SLOT_CHANGE - 0 $node_id 1 0"
+        # FORGET waits for another voter change, then retries at the same epoch.
+        raft_send $out "REJECT retry-after 3 $entry"
+        raft_send $fd "AE $leader 1 2 1 3 0 1\n1 DEL_VOTER $node_id"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
+
+        # Index 4 moves the target to a shard with epoch 1. All ten retries remain.
+        raft_send $out "REJECT conflict 4 $entry"
+        raft_send $fd "AE $leader 1 3 1 4 0 1\n1 SET_REPLICA_OF $leader $leader_shard 0 $node_id $shard 0"
+        set entry "NODE_FORGET $leader 1"
         for {set i 0} {$i < 10} {incr i} {
-            assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
-            raft_send $out "REJECT retry-after 3 $entry"
+            assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
+            raft_send $out "REJECT conflict 4 $entry"
         }
         assert_error "*stale shard epoch*" {$rd read}
         $rd close
@@ -2022,7 +2027,7 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 lo
 
             # Expect a REJECT message back from the leader.
             set entry [string range $propose_msg [string length "PROPOSE "] end]
-            assert_equal "REJECT retry-after $commit_before $entry" [raft_recv_until $fd "REJECT *"]
+            assert_equal "REJECT conflict $commit_before $entry" [raft_recv_until $fd "REJECT *"]
 
             # Verify rejection logged.
             wait_for_log_messages 0 {"*Leader pre-validation: rejecting*"} $loglines 1000 10
@@ -2137,7 +2142,7 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 lo
         foreach proposal [list $failover_msg "PROPOSE SLOT_CHANGE $node_id 1 $node1_id 1 0-100"] {
             raft_send $fd $proposal
             set entry [string range $proposal [string length "PROPOSE "] end]
-            assert_equal "REJECT retry-after $failover_index $entry" [raft_recv_until $fd "REJECT *"]
+            assert_equal "REJECT conflict $failover_index $entry" [raft_recv_until $fd "REJECT *"]
             assert_equal $logs_after [CI 0 cluster_raft_log_entries]
             assert_equal $applied_before [CI 0 cluster_raft_last_applied]
         }

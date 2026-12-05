@@ -89,8 +89,10 @@ PROPOSE <entry>
 
 REJECT <reason> <index> <entry>
     Reply to PROPOSE when the leader's pre-validation fails. <reason> is
-    "transfer" (retry with the new leader), "rejected" (return an error)
-    or "retry-after" (retry once the proposer has applied <index>).
+    "transfer" (retry with the new leader), "rejected" (return an error),
+    "conflict" (stale shard epoch) or "retry-after" (another voter change
+    is in flight). For the last two reasons, the proposer retries after
+    applying <index>. Only "conflict" consumes an epoch retry.
     For conflicting voter changes or a shard epoch predicted by an
     unapplied entry, <index> identifies the conflicting entry. For a
     conflict with an applied epoch, it is the leader's last_applied.

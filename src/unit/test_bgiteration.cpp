@@ -1016,6 +1016,8 @@ class BgIterationTest : public ::testing::Test {
         serverDb *aux = server.db[dbid0];
         server.db[dbid0] = server.db[dbid1];
         server.db[dbid1] = aux;
+        server.db[dbid0]->id = dbid0;
+        server.db[dbid1]->id = dbid1;
         bgIteration_swapdb(dbid0, dbid1);
 
         bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv);
@@ -3551,4 +3553,55 @@ TEST_F(BgIterationTest, queueTargetGrowsWithExpeditedKeysWaiting) {
     EXPECT_GT(status.queue_length_target, target);
 
     expectAnythingCleanup(it);
+}
+
+TEST_F(BgIterationTest, flushDB_clearsEarlyIterateEntriesInUnscannedDb) {
+    // Keep DB 1 smaller than DB 0 so FLUSHDB on DB 1 does not abort the non-consistent iterator.
+    simpleDelItem(ITEMS_PER_DB);
+    simpleDelItem(ITEMS_PER_DB + 1);
+
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+
+    // Repeatedly create a new key in unscanned DB 1 (adding it to early_iterate_entries) and flush DB 1.
+    for (int round = 0; round < 64; round++) {
+        client *writer = getWriteClient(ITEMS_PER_DB, "1");
+        simulateUnblockedWriteWithModification(writer);
+        freeTestClient(writer);
+
+        simulateFlushDB(1);
+        server.db[1]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
+    }
+
+    // Verify SWAPDB followed by FLUSHDB on the swapped DB also clears the original DB's early entries.
+    {
+        client *writer = getWriteClient(ITEMS_PER_DB, "1");
+        simulateUnblockedWriteWithModification(writer);
+        freeTestClient(writer);
+    }
+    simulateSwapDB(0, 1);
+    // Overwrite the swapped key with an EMBSTR value after SWAPDB to exercise
+    // bgIteration_updateDbEntryPtr(db->id, old, new) through the swapped DB mapping.
+    {
+        client *writer = getWriteClient(ITEMS_PER_DB, "updated");
+        writer->db = server.db[0];
+        simulateUnblockedWriteWithModification(writer);
+        freeTestClient(writer);
+    }
+    // DB 0 now holds original DB 1 (1 key < total/2), so FLUSHDB 0 keeps the iterator alive.
+    simulateFlushDB(0);
+    server.db[0]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
+    for (int round = 0; round < 32; round++) {
+        client *writer = getWriteClient(ITEMS_PER_DB, "1");
+        writer->db = server.db[0];
+        simulateUnblockedWriteWithModification(writer);
+        freeTestClient(writer);
+
+        simulateFlushDB(0);
+        server.db[0]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
+    }
+
+    expectAnythingCleanup(it);
+    EXPECT_FALSE(cleanupTerminated);
 }

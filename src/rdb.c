@@ -77,6 +77,9 @@
 /* This macro tells if we are in the context of a RESTORE command, and not loading an RDB or AOF. */
 #define isRestoreContext() ((server.current_client == NULL || server.current_client->id == CLIENT_ID_AOF) ? 0 : 1)
 
+static unsigned long long rdb_stream_idmp_discarded_count;
+static unsigned long long rdb_stream_nack_discarded_count;
+
 char *rdbFileBeingLoaded = NULL; /* used for rdb checking on read error */
 extern int rdbCheckMode;
 void rdbCheckError(const char *fmt, ...);
@@ -803,12 +806,12 @@ int rdbGetObjectType(robj *o, int rdbver) {
     return -1; /* avoid warning */
 }
 
-/* Use rdbLoadType() to load a TYPE in RDB format, but returns -1 if the
- * type is not specifically a valid Object Type. */
-int rdbLoadObjectType(rio *rdb) {
+/* Use rdbLoadType() to load an object type, accepting foreign types only in
+ * their own version namespace. Return -1 for an unsupported object type. */
+int rdbLoadObjectType(rio *rdb, int rdbver) {
     int type;
     if ((type = rdbLoadType(rdb)) == -1) return -1;
-    if (!rdbIsObjectType(type)) return -1;
+    if (!rdbIsObjectType(type) && !rdbIsSupportedForeignType(rdbver, type)) return -1;
     return type;
 }
 
@@ -1956,6 +1959,111 @@ void rdbRemoveTempFile(pid_t childpid, int from_signal) {
     }
 }
 
+/* Read an unencoded integer, including the full uint64_t range used by stream IDs. */
+static int rdbLoadRedisStreamIdmpLen(rio *rdb, uint64_t *value) {
+    int encoded;
+    if (rdbLoadLenByRef(rdb, &encoded, value) == -1) {
+        rdbReportReadError("Redis stream IDMP metadata loading failed");
+        return C_ERR;
+    }
+    /* Redis writes these lengths unencoded. An encoded marker is a complete but
+     * malformed value -- corruption, not a short read -- so a diskless replica
+     * rejects it instead of retrying the same bad snapshot. */
+    if (encoded) {
+        rdbReportCorruptRDB("Invalid Redis stream IDMP metadata");
+        return C_ERR;
+    }
+    return C_OK;
+}
+
+/* Redis stream type 26 appends IDMP configuration, producer/IID mappings and
+ * two counters to the type 21 payload. Valkey has no IDMP implementation.
+ * Consume the trailer and report whether any state is discarded. No allocation
+ * is based on the untrusted producer or entry counts. */
+void rdbLogDiscardedRedisStreamIdmp(sds key) {
+    if (server.hide_user_data_from_log) {
+        serverLog(LL_WARNING,
+                  "Discarding Redis stream IDMP state: Valkey does not support "
+                  "idempotent message producers");
+    } else {
+        serverLog(LL_WARNING,
+                  "Discarding Redis stream IDMP state for key '%s': Valkey does not "
+                  "support idempotent message producers",
+                  key);
+    }
+}
+
+/* Redis stream type 27 keeps a per-group "NACK zone" of pending entries that
+ * were returned to the group with no consumer owner. Valkey has no unowned
+ * pending state (every PEL entry belongs to a consumer), so these entries are
+ * dropped from the group PEL on import, matching Valkey's own XGROUP DELCONSUMER
+ * behavior. The stream entries themselves are kept; only their pending status is
+ * lost. Report how many pending entries were discarded for the key. */
+void rdbLogDiscardedRedisStreamNackZone(sds key, unsigned long long entries) {
+    if (server.hide_user_data_from_log) {
+        serverLog(LL_WARNING,
+                  "Discarding %llu unowned pending entries from a Redis stream: Valkey "
+                  "does not track pending entries without a consumer owner",
+                  entries);
+    } else {
+        serverLog(LL_WARNING,
+                  "Discarding %llu unowned pending entries from Redis stream key '%s': "
+                  "Valkey does not track pending entries without a consumer owner",
+                  entries, key);
+    }
+}
+
+/* Load and discard one IDMP string (a producer ID or an IID). A NULL result is
+ * reported as a read error, exactly like every other string load in the stream
+ * branch; this also covers an allocation failure, which must not reach the
+ * corruption path (that path exits the process during a socket load). */
+static int rdbLoadRedisStreamIdmpString(rio *rdb) {
+    sds value = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+    if (value == NULL) {
+        rdbReportReadError("Redis stream IDMP metadata loading failed");
+        return C_ERR;
+    }
+    sdsfree(value);
+    return C_OK;
+}
+
+static int rdbLoadRedisStreamIdmp(rio *rdb, bool *discarded) {
+    uint64_t duration, max_entries, producers, added, duplicates;
+    *discarded = false;
+    if (rdbLoadRedisStreamIdmpLen(rdb, &duration) != C_OK ||
+        rdbLoadRedisStreamIdmpLen(rdb, &max_entries) != C_OK ||
+        rdbLoadRedisStreamIdmpLen(rdb, &producers) != C_OK)
+        return C_ERR;
+    /* Redis 8.6's wire-format limits for IDMP duration and maximum entries. An
+     * out-of-range value is corruption, not a short read. */
+    if (duration < 1 || duration > 86400 || max_entries < 1 || max_entries > 10000) {
+        rdbReportCorruptRDB("Invalid Redis stream IDMP metadata");
+        return C_ERR;
+    }
+
+    bool has_discarded_state = producers != 0 || duration != 100 || max_entries != 100;
+    while (producers--) {
+        if (rdbLoadRedisStreamIdmpString(rdb) != C_OK) return C_ERR;
+
+        uint64_t entries;
+        if (rdbLoadRedisStreamIdmpLen(rdb, &entries) != C_OK) return C_ERR;
+        while (entries--) {
+            if (rdbLoadRedisStreamIdmpString(rdb) != C_OK) return C_ERR;
+
+            uint64_t ms, seq;
+            if (rdbLoadRedisStreamIdmpLen(rdb, &ms) != C_OK ||
+                rdbLoadRedisStreamIdmpLen(rdb, &seq) != C_OK)
+                return C_ERR;
+        }
+    }
+
+    if (rdbLoadRedisStreamIdmpLen(rdb, &added) != C_OK ||
+        rdbLoadRedisStreamIdmpLen(rdb, &duplicates) != C_OK)
+        return C_ERR;
+    *discarded = has_discarded_state || added || duplicates;
+    return C_OK;
+}
+
 /* This function is called by rdbLoadObject() when the code is in RDB-check
  * mode and we find a module value of type 2 that can be parsed without
  * the need of the actual module. The value is parsed for errors, finally
@@ -2186,14 +2294,32 @@ int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int pairs, int al
 /* Load an Object of the specified type from the specified file.
  * On success a newly allocated object is returned; otherwise, NULL.
  * When the function returns NULL and if 'error' is not NULL, the
- * integer pointed by 'error' is set to the type of error that occurred */
-robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rdbflags, mstime_t now) {
+ * integer pointed by 'error' is set to the type of error that occurred.
+ * Pass the source version in 'foreign_rdbver' for Redis input, or zero to
+ * interpret type numbers in Valkey's namespace. */
+robj *rdbLoadObject(int rdbtype,
+                    int foreign_rdbver,
+                    rio *rdb,
+                    sds key,
+                    int dbid,
+                    int *error,
+                    int rdbflags,
+                    mstime_t now,
+                    bool *idmp_discarded,
+                    unsigned long long *nack_discarded) {
     robj *o = NULL, *ele, *dec;
     uint64_t len;
     unsigned int i;
+    /* A supported foreign stream is Redis type 26 (v4) or type 27 (v5). Both
+     * carry the IDMP trailer; only v5 also carries the per-group NACK zone. */
+    bool redis_foreign_stream = rdbIsSupportedForeignType(foreign_rdbver, rdbtype);
+    bool redis_stream_v5 = redis_foreign_stream && rdbtype == RDB_TYPE_REDIS_STREAM_LISTPACKS_5;
+    unsigned long long nack_discarded_entries = 0;
 
     /* Set default error of load object, it will be set to 0 on success. */
     if (error) *error = RDB_LOAD_ERR_OTHER;
+    if (idmp_discarded) *idmp_discarded = false;
+    if (nack_discarded) *nack_discarded = 0;
 
     if (rdbtype == RDB_TYPE_STRING) {
         /* Read string value */
@@ -3000,7 +3126,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             break;
         }
     } else if (rdbtype == RDB_TYPE_STREAM_LISTPACKS || rdbtype == RDB_TYPE_STREAM_LISTPACKS_2 ||
-               rdbtype == RDB_TYPE_STREAM_LISTPACKS_3) {
+               rdbtype == RDB_TYPE_STREAM_LISTPACKS_3 || redis_foreign_stream) {
         o = createStreamObject();
         stream *s = objectGetVal(o);
         uint64_t listpacks = rdbLoadLen(rdb, NULL);
@@ -3305,6 +3431,55 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                 }
             }
 
+            /* Redis type 27 (v5) appends a per-group NACK zone here: a count,
+             * then that many 16-byte stream IDs. Each names a global-PEL entry
+             * that has no consumer owner. Valkey cannot represent an unowned
+             * pending entry, so drop each one from the group PEL (as XGROUP
+             * DELCONSUMER does) before the owner-assigned check below. The
+             * count is not used to size any allocation. */
+            if (redis_stream_v5) {
+                /* Redis writes this count as an unencoded length. Reject an
+                 * encoded marker so it cannot be misread as a small count that
+                 * silently skips the zone. */
+                int nacked_encoded;
+                uint64_t nacked_count;
+                if (rdbLoadLenByRef(rdb, &nacked_encoded, &nacked_count) == -1) {
+                    rdbReportReadError("Redis stream NACK zone count loading failed.");
+                    decrRefCount(o);
+                    return NULL;
+                }
+                if (nacked_encoded) {
+                    rdbReportCorruptRDB("Invalid Redis stream NACK zone count");
+                    decrRefCount(o);
+                    return NULL;
+                }
+                while (nacked_count--) {
+                    unsigned char rawid[sizeof(streamID)];
+                    if (rioRead(rdb, rawid, sizeof(rawid)) == 0) {
+                        rdbReportReadError("Redis stream NACK zone entry ID loading failed.");
+                        decrRefCount(o);
+                        return NULL;
+                    }
+                    void *result;
+                    if (!raxFind(cgroup->pel, rawid, sizeof(rawid), &result)) {
+                        rdbReportCorruptRDB("Redis stream NACK zone entry not found "
+                                            "in group global PEL");
+                        decrRefCount(o);
+                        return NULL;
+                    }
+                    streamNACK *nack = result;
+                    if (nack->consumer != NULL) {
+                        rdbReportCorruptRDB("Redis stream NACK zone entry already "
+                                            "has a consumer");
+                        decrRefCount(o);
+                        return NULL;
+                    }
+                    raxRemove(cgroup->pel, rawid, sizeof(rawid), NULL);
+                    streamFreeNACK(nack);
+                    nack_discarded_entries++;
+                }
+            }
+
             /* Verify that each PEL eventually got a consumer assigned to it. */
             raxIterator ri_cg_pel;
             raxStart(&ri_cg_pel, cgroup->pel);
@@ -3319,6 +3494,35 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                 }
             }
             raxStop(&ri_cg_pel);
+        }
+        if (redis_foreign_stream) {
+            bool discarded;
+            /* The parser reports a read error or corruption at the point of
+             * failure, matching the rest of the stream loader. */
+            if (rdbLoadRedisStreamIdmp(rdb, &discarded) != C_OK) {
+                decrRefCount(o);
+                return NULL;
+            }
+            if (discarded) {
+                if (idmp_discarded) {
+                    *idmp_discarded = true;
+                } else {
+                    if (rdbCheckMode || rdb_stream_idmp_discarded_count < 10) {
+                        rdbLogDiscardedRedisStreamIdmp(key);
+                    }
+                    if (!rdbCheckMode) rdb_stream_idmp_discarded_count++;
+                }
+            }
+        }
+        if (redis_stream_v5 && nack_discarded_entries) {
+            if (nack_discarded) {
+                *nack_discarded = nack_discarded_entries;
+            } else {
+                if (rdbCheckMode || rdb_stream_nack_discarded_count < 10) {
+                    rdbLogDiscardedRedisStreamNackZone(key, nack_discarded_entries);
+                }
+                if (!rdbCheckMode) rdb_stream_nack_discarded_count++;
+            }
         }
     } else if (rdbtype == RDB_TYPE_MODULE_PRE_GA) {
         rdbReportCorruptRDB("Pre-release module format not supported");
@@ -3645,6 +3849,8 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
 
     rio *prev_rio = server.loading_rio;
     server.loading_rio = rdb;
+    rdb_stream_idmp_discarded_count = 0;
+    rdb_stream_nack_discarded_count = 0;
     retval = rdbLoadRioInternal(rdb, rdbflags, rsi, rdb_loading_ctx);
     server.loading_rio = prev_rio;
     if (retval == RDB_OK && streamReaderFinish(&stream_reader) == C_ERR) {
@@ -3809,7 +4015,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         if ((type = rdbLoadType(rdb)) == -1) goto eoferr;
 
         /* Safeguard for unknown foreign opcode interpretations. */
-        if (is_redis_magic && type >= RDB_FOREIGN_TYPE_MIN && type <= RDB_FOREIGN_TYPE_MAX) {
+        if (is_redis_magic && type >= RDB_FOREIGN_TYPE_MIN && type <= RDB_FOREIGN_TYPE_MAX &&
+            !rdbIsSupportedForeignType(rdbver, type)) {
             serverLog(LL_WARNING, "Can't handle foreign type or opcode %d in RDB with version %d",
                       type, rdbver);
             goto loaderr;
@@ -4119,7 +4326,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         /* Read key */
         if ((key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) goto eoferr;
         /* Read value */
-        val = rdbLoadObject(type, rdb, key, db->id, &error, rdbflags, now);
+        val = rdbLoadObject(type, is_redis_magic ? rdbver : 0, rdb, key, db->id, &error, rdbflags, now, NULL, NULL);
 
         /* Check if the key already expired. This function is used when loading
          * an RDB file from disk, either at startup, or when an RDB was
@@ -4253,6 +4460,16 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
     } else {
         serverLog(LL_NOTICE, "Done loading RDB, keys loaded: %lld, keys expired: %lld, all fields expired hashes: %lld.",
                   server.rdb_last_load_keys_loaded, server.rdb_last_load_keys_expired, rdb_last_load_all_fields_expired);
+    }
+    if (rdb_stream_idmp_discarded_count) {
+        serverLog(LL_NOTICE,
+                  "Done loading RDB, discarded %llu Redis stream IDMP states.",
+                  rdb_stream_idmp_discarded_count);
+    }
+    if (rdb_stream_nack_discarded_count) {
+        serverLog(LL_NOTICE,
+                  "Done loading RDB, discarded unowned pending entries from %llu Redis streams.",
+                  rdb_stream_nack_discarded_count);
     }
     ret = RDB_OK;
     goto cleanup;

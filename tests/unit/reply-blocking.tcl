@@ -1212,6 +1212,14 @@ foreach provider_mode {aof} {
                 set rd [valkey_deferring_client -1]
                 $rd set durable:disconnect-test value
 
+                # Barrier: wait until the SET is held. Otherwise the empty read
+                # below is also true when the SET was never held.
+                wait_for_condition 50 100 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] == 1
+                } else {
+                    fail "SET reply was not held"
+                }
+
                 set fd [$rd channel]
                 fconfigure $fd -blocking 0
                 set early_reply [read $fd]
@@ -1219,10 +1227,11 @@ foreach provider_mode {aof} {
 
                 $rd close
 
-                after 200
-
-                set info [$primary info debug]
-                assert_match "*reply_blocking_clients_waiting_ack:0*" $info
+                wait_for_condition 50 100 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] == 0
+                } else {
+                    fail "the closed client is still counted as waiting"
+                }
 
                 # Resume the provider so subsequent tests aren't affected
                 unblock_with_provider
@@ -1256,6 +1265,14 @@ foreach provider_mode {aof} {
 
                 set rd [valkey_deferring_client -1]
                 $rd set durable:toggle-blocked value
+
+                # Barrier: wait until the SET is held. Otherwise the empty read
+                # below is also true when the SET was never held.
+                wait_for_condition 50 100 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] == 1
+                } else {
+                    fail "SET reply was not held"
+                }
 
                 set fd [$rd channel]
                 fconfigure $fd -blocking 0

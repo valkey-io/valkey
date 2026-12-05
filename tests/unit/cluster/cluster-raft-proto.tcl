@@ -1867,12 +1867,6 @@ test "Raft proto: the leader doesn't append a slot change that changes nothing" 
     }
 }
 
-# --------------------------------------------------------------------------
-# Shard epoch: stale proposal rejection tests (parameterized).
-# These verify that the leader rejects stale proposals BEFORE appending
-# to the raft log (commit index unchanged, cluster state unchanged).
-# --------------------------------------------------------------------------
-
 start_cluster 1 1 {overrides {cluster-protocol raft}} {
     test "Raft: a delayed HELLO does not redirect a replica connected to the new port" {
         wait_for_sync [Rn 1]
@@ -1896,6 +1890,12 @@ start_cluster 1 1 {overrides {cluster-protocol raft}} {
         assert_equal up [s -1 master_link_status]
     } {} {needs:debug}
 }
+
+# --------------------------------------------------------------------------
+# Shard epoch: stale proposal rejection tests (parameterized).
+# These verify that the leader rejects stale proposals BEFORE appending
+# to the raft log (commit index unchanged, cluster state unchanged).
+# --------------------------------------------------------------------------
 
 start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 loglevel debug}} {
     set node_id [R 0 CLUSTER MYID]

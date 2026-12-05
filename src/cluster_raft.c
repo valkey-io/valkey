@@ -1292,7 +1292,7 @@ static void raftRefreshEpochInData(int type, sds *data) {
     sds *argv = sdssplitlen(*data, sdslen(*data), " ", 1, &argc);
     if (!argv) return;
 
-    int advanced = 0;
+    bool changed = false;
     switch (type) {
     case RAFT_ENTRY_FAILOVER: {
         /* Format: <replica-id> <primary-id> <shard-id> <shard-epoch> */
@@ -1300,7 +1300,7 @@ static void raftRefreshEpochInData(int type, sds *data) {
             uint64_t entry_epoch = strtoull(argv[3], NULL, 10);
             uint64_t current = clusterGetShardEpoch(argv[2]);
             if (current > entry_epoch) {
-                advanced = 1;
+                changed = true;
                 sdsfree(argv[3]);
                 argv[3] = sdsfromlonglong(current);
             }
@@ -1315,7 +1315,7 @@ static void raftRefreshEpochInData(int type, sds *data) {
             uint64_t tgt_epoch = strtoull(argv[5], NULL, 10);
             uint64_t tgt_current = clusterGetShardEpoch(argv[4]);
             if (src_current > src_epoch || tgt_current > tgt_epoch) {
-                advanced = 1;
+                changed = true;
                 sdsfree(argv[2]);
                 argv[2] = sdsfromlonglong(src_current);
                 sdsfree(argv[5]);
@@ -1334,10 +1334,10 @@ static void raftRefreshEpochInData(int type, sds *data) {
                                       ? clusterLookupNode(argv[2], CLUSTER_NAMELEN)
                                       : NULL;
             if (source && clusterGetShardEpoch(source->shard_id) > strtoull(argv[1], NULL, 10))
-                advanced = 1;
+                changed = true;
             if (target && clusterGetShardEpoch(target->shard_id) > strtoull(argv[3], NULL, 10))
-                advanced = 1;
-            if (advanced) {
+                changed = true;
+            if (changed) {
                 if (source) {
                     sdsfree(argv[1]);
                     argv[1] = sdsfromlonglong(clusterGetShardEpoch(source->shard_id));
@@ -1357,8 +1357,9 @@ static void raftRefreshEpochInData(int type, sds *data) {
             if (node) {
                 uint64_t entry_epoch = strtoull(argv[1], NULL, 10);
                 uint64_t current = clusterGetShardEpoch(node->shard_id);
-                if (current > entry_epoch) {
-                    advanced = 1;
+                /* FORGET follows the node even if its new shard has a lower epoch. */
+                if (current != entry_epoch) {
+                    changed = true;
                     sdsfree(argv[1]);
                     argv[1] = sdsfromlonglong(current);
                 }
@@ -1370,7 +1371,7 @@ static void raftRefreshEpochInData(int type, sds *data) {
         break;
     }
 
-    if (advanced) {
+    if (changed) {
         sdsfree(*data);
         *data = sdsjoinsds(argv, argc, " ", 1);
     }
@@ -3532,9 +3533,9 @@ static void clusterRaftRetryProposals(int include_pending) {
         /* Already answered UNCHANGED, waiting for us to catch up. */
         if (pp->wait_index) continue;
 
-        if (pp->retry_after) {
-            if (!include_pending && rs->last_applied < pp->retry_after) continue;
-            pp->retry_after = 0;
+        /* A reconnect before retry_after is applied resends the original proposal
+         * without consuming an epoch retry. */
+        if (pp->retry_after && rs->last_applied >= pp->retry_after) {
             if (pp->retries == 0) {
                 clusterRaftFinishPendingProposal(ln, STALE_SHARD_EPOCH_REJECTION_MSG);
                 continue;
@@ -3546,6 +3547,7 @@ static void clusterRaftRetryProposals(int include_pending) {
         } else if (!include_pending) {
             continue;
         }
+        pp->retry_after = 0;
 
         if (rs->role == RAFT_ROLE_LEADER) {
             uint64_t same_index;

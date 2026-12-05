@@ -78,8 +78,8 @@ test "Raft: concurrent CLUSTER FORGET requests for the same learner both return 
     }
 }
 
-test "Raft: an applied FAILOVER completes its client after a rejected resend" {
-    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+test "Raft: an applied FAILOVER completes its client after repeated reconnects" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 30000}} {
         raft_form_cluster 2 3
         set leader [R 0 CLUSTER MYID]
         set voter [R 1 CLUSTER MYID]
@@ -93,15 +93,46 @@ test "Raft: an applied FAILOVER completes its client after a rejected resend" {
         pause_process [srv -1 pid]
         $rd CLUSTER FAILOVER FORCE
         wait_for_log_messages 0 {"*Leader appended proposed FAILOVER*"} $loglines 100 20
-        R 2 DEBUG CLUSTERLINK KILL TO $leader
+        # Reconnect more times than the epoch retry limit before the entry can commit.
+        for {set i 0} {$i < 12} {incr i} {
+            R 2 DEBUG CLUSTERLINK KILL TO $leader
+            # Wait for a reply on the new link before dropping it again.
+            assert_error "*proposal rejected by raft leader*" {R 2 CLUSTER FORGET $voter}
+        }
         wait_for_log_messages 0 {"*Leader pre-validation: rejecting FAILOVER*"} $loglines 100 20
-        # This reply on the same link arrives after the FAILOVER rejection.
-        assert_error "*proposal rejected by raft leader*" {R 2 CLUSTER FORGET $voter}
         resume_process [srv -1 pid]
 
         assert_equal OK [$rd read]
         assert_equal master [lindex [R 2 ROLE] 0]
         $rd close
+    }
+}
+
+test "Raft: FORGET retries after its target moves to a shard with a lower epoch" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        raft_form_cluster 2 4
+        set leader [R 0 CLUSTER MYID]
+        set voter [R 1 CLUSTER MYID]
+        set target [R 2 CLUSTER MYID]
+        # Joining both learners raises the source shard's epoch to 2.
+        R 3 CLUSTER REPLICATE $leader
+        R 2 CLUSTER REPLICATE $leader
+
+        set move [valkey_deferring_client -2]
+        set forget [valkey_deferring_client]
+        set loglines [count_log_lines 0]
+        pause_process [srv -1 pid]
+        $move CLUSTER REPLICATE $voter
+        wait_for_log_messages 0 {"*Leader appended proposed SET_REPLICA_OF*"} $loglines 100 20
+        $forget CLUSTER FORGET $target
+        wait_for_log_messages 0 {"*Leader pre-validation: rejecting NODE_FORGET*"} $loglines 100 20
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$move read]
+        assert_equal OK [$forget read]
+        assert_equal {} [cluster_get_node_by_id 0 $target]
+        $move close
+        $forget close
     }
 }
 

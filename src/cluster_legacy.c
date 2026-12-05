@@ -100,7 +100,7 @@ sds representClusterNodeFlags(sds ci, uint16_t flags);
 sds representSlotInfo(sds ci, uint16_t *slot_info_pairs, int slot_info_pairs_count);
 void clusterFreeNodesSlotsInfo(clusterNode *n);
 uint64_t clusterGetMaxEpoch(int filter);
-int clusterBumpConfigEpochWithoutConsensus(void);
+int clusterBumpConfigEpochWithoutConsensus(uint64_t epoch_floor);
 void moduleCallClusterReceivers(const char *sender_id,
                                 uint64_t module_id,
                                 uint8_t type,
@@ -2663,9 +2663,11 @@ uint64_t clusterGetMaxEpoch(int filter) {
  * resolution algorithm will eventually move colliding nodes to different
  * config epochs. However using this function may violate the "last failover
  * wins" rule, so should only be used with care. */
-int clusterBumpConfigEpochWithoutConsensus(void) {
+int clusterBumpConfigEpochWithoutConsensus(uint64_t epoch_floor) {
     /* Find the highest configEpoch held by any node other than ourselves. */
     uint64_t maxEpoch = clusterGetMaxEpoch(CLUSTER_NODE_MYSELF);
+    /* A migration grant may be newer than our gossip view of the source. */
+    if (epoch_floor > maxEpoch) maxEpoch = epoch_floor;
 
     /* Something that should never happen: currentEpoch smaller than
      * the max epoch found in the nodes configuration. However we handle this
@@ -3553,7 +3555,7 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                      * practice. */
                     clusterDelSlot(j);
                     clusterAddSlot(myself, j);
-                    clusterBumpConfigEpochWithoutConsensus();
+                    clusterBumpConfigEpochWithoutConsensus(0);
                     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE |
                                          CLUSTER_TODO_FSYNC_CONFIG);
                 }
@@ -8874,7 +8876,7 @@ void clusterCommandSetSlot(client *c) {
                  * failover happens at the same time we close the slot, the
                  * configEpoch collision resolution will fix it assigning
                  * a different epoch to each node. */
-                if (clusterBumpConfigEpochWithoutConsensus() == C_OK) {
+                if (clusterBumpConfigEpochWithoutConsensus(0) == C_OK) {
                     serverLog(LL_NOTICE, "ConfigEpoch updated after importing slot %d", slot);
                 }
                 /* After importing this slot, let the other nodes know as
@@ -9025,7 +9027,7 @@ int clusterCommandSpecial(client *c) {
         clusterCommandSetSlot(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "bumpepoch") && c->argc == 2) {
         /* CLUSTER BUMPEPOCH */
-        int retval = clusterBumpConfigEpochWithoutConsensus();
+        int retval = clusterBumpConfigEpochWithoutConsensus(0);
         sds reply = sdscatfmt(sdsempty(), "+%s %U\r\n", (retval == C_OK) ? "BUMPED" : "STILL",
                               (unsigned long long)myself->configEpoch);
         addReplySds(c, reply);
@@ -9202,7 +9204,7 @@ int clusterCommandSpecial(client *c) {
              * consensus, claims the primary's slots, and broadcast the new
              * configuration. */
             serverLog(LL_NOTICE, "Taking over the primary (user request from '%s').", client);
-            clusterBumpConfigEpochWithoutConsensus();
+            clusterBumpConfigEpochWithoutConsensus(0);
             clusterFailoverReplaceYourPrimary();
         } else if (force) {
             /* If this is a forced failover, we don't need to talk with our

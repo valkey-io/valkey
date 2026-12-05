@@ -2775,6 +2775,25 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
 
     set 16383_slot_tag "{6ZJ}"
 
+    test "Import claims the slot above a source epoch missing from gossip" {
+        set_debug_prevent_pause 1
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 1 1 NODE $node2_id]
+        set jobname [get_job_name 0 1]
+        wait_for_migration_field 0 $jobname state waiting-to-pause
+
+        # The target can only learn the source's new epoch from the grant.
+        assert_equal OK [R 2 DEBUG DROP-CLUSTER-PACKET-FILTER -2]
+        test_defer {R 2 DEBUG DROP-CLUSTER-PACKET-FILTER -1}
+        assert_match "BUMPED *" [R 0 CLUSTER BUMPEPOCH]
+        set source_epoch [CI 0 cluster_my_epoch]
+        assert_morethan $source_epoch [CI 2 cluster_current_epoch]
+
+        set_debug_prevent_pause 0
+        wait_for_migration_field 2 $jobname state success
+        assert_morethan [CI 2 cluster_my_epoch] $source_epoch
+        wait_for_migration_field 0 $jobname state success
+    }
+
     test "Migration with no replicas" {
         set_debug_prevent_pause 1
 

@@ -1752,6 +1752,7 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
     }
 
     rioInitWithFile(&rdb, fp);
+    rioSetFileBuffer(&rdb, RIO_FILE_BUFFER_SIZE);
 
     if (server.rdb_save_incremental_fsync) {
         rioSetAutoSync(&rdb, REDIS_AUTOSYNC_BYTES);
@@ -1764,6 +1765,10 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
         goto werr;
     }
 
+    if (!rioReleaseFileBuffer(&rdb)) {
+        err_op = "fwrite";
+        goto werr;
+    }
     /* Make sure data will not remain on the OS's output buffers */
     if (fflush(fp)) {
         err_op = "fflush";
@@ -1787,6 +1792,7 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
 werr:
     saved_errno = errno;
     serverLog(LL_WARNING, "Write error while saving DB to the disk(%s): %s", err_op, strerror(errno));
+    rioReleaseFileBuffer(&rdb);
     if (fp) fclose(fp);
     unlink(filename);
     errno = saved_errno;
@@ -3576,7 +3582,7 @@ rdbStreamReaderInitResult rdbInitStreamReader(rio *rdb,
          * path while retaining it for sources that cannot be rewound. */
         if ((size_t)rewind_len == probe_len &&
             probe_len <= rdb->stream_processed_bytes &&
-            fseeko(rdb->io.file.fp, -rewind_len, SEEK_CUR) == 0) {
+            rioFileRewind(rdb, rewind_len)) {
             rdb->stream_processed_bytes -= probe_len;
         } else {
             rioAttachStreamReader(rdb, reader);
@@ -4327,9 +4333,11 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
 
     startLoadingFile(sb.st_size, filename, rdbflags);
     rioInitWithFile(&rdb, fp);
+    rioSetFileBuffer(&rdb, RIO_FILE_BUFFER_SIZE);
 
     retval = rdbLoadRio(&rdb, rdbflags, rsi, filename);
 
+    rioReleaseFileBuffer(&rdb);
     fclose(fp);
     stopLoading(retval == RDB_OK);
     /* Reclaim the cache backed by rdb */

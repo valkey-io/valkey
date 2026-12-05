@@ -47,6 +47,17 @@ struct lua_longjmp {
   volatile int status;  /* error code */
 };
 
+/* Keep -ftrivial-auto-var-init from clearing the jmp_buf, which setjmp fills,
+   on every protected call. */
+#if defined(__has_attribute)
+#if __has_attribute(uninitialized)
+#define LUA_NO_AUTO_INIT __attribute__((uninitialized))
+#endif
+#endif
+#if !defined(LUA_NO_AUTO_INIT)
+#define LUA_NO_AUTO_INIT
+#endif
+
 
 void luaD_seterrorobj (lua_State *L, int errcode, StkId oldtop) {
   switch (errcode) {
@@ -109,7 +120,7 @@ void luaD_throw (lua_State *L, int errcode) {
 
 
 int luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {
-  struct lua_longjmp lj;
+  struct lua_longjmp lj LUA_NO_AUTO_INIT;
   lj.status = 0;
   lj.previous = L->errorJmp;  /* chain new error handler */
   L->errorJmp = &lj;

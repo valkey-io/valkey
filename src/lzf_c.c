@@ -97,6 +97,24 @@
 #endif
 
 /*
+ * htab is deliberately left uninitialized when INIT_HTAB is 0: every slot is
+ * checked against the input (ref > in_data, off < MAX_OFF) and the bytes are
+ * compared before a match is used, so stale contents only cost a missed
+ * match. Compilers that zero-initialize automatic variables
+ * (-ftrivial-auto-var-init=zero) would otherwise clear the whole table, 512 KB
+ * with 64-bit pointers, on every call.
+ */
+#if defined(__has_attribute)
+# if __has_attribute(uninitialized)
+#  define LZF_NO_AUTO_INIT __attribute__((uninitialized))
+# endif
+#endif
+
+#if !defined(LZF_NO_AUTO_INIT)
+# define LZF_NO_AUTO_INIT
+#endif
+
+/*
  * compressed format
  *
  * 000LLLLL <L+1>    ; literal, L+1=1..33 octets
@@ -114,7 +132,7 @@ lzf_compress (const void *const in_data, size_t in_len,
               )
 {
 #if !LZF_STATE_ARG
-  LZF_STATE htab;
+  LZF_STATE htab LZF_NO_AUTO_INIT;
 #endif
   const u8 *ip = (const u8 *)in_data;
         u8 *op = (u8 *)out_data;

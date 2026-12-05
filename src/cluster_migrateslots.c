@@ -140,7 +140,7 @@ static void clusterCleanupSlotMigrationLog(size_t max_len);
  * and slot ranges never change after it is created, so no other event can
  * change the index. */
 static struct {
-    bool dirty;
+    bool clean;
     /* Number of non-terminal export and import jobs. */
     int num_exports;
     int num_imports;
@@ -149,12 +149,12 @@ static struct {
     /* Slots covered by a non-terminal export or import job. */
     bool slot_exporting[CLUSTER_SLOTS];
     bool slot_importing[CLUSTER_SLOTS];
-} slot_migration_index = {.dirty = true};
+} slot_migration_index;
 
 /* Must be called after adding a job to server.cluster->slot_migration_jobs,
  * freeing a job, or moving a job between finished and unfinished states. */
 static void markSlotMigrationIndexDirty(void) {
-    slot_migration_index.dirty = true;
+    slot_migration_index.clean = false;
 }
 
 /* Keep job list insertion and index invalidation together. */
@@ -171,7 +171,7 @@ static void slotMigrationJobListAdd(slotMigrationJob *job, bool at_head) {
  * Do not refresh the cache here: a missed invalidation must remain visible.
  * Compare export pointers without dereferencing potentially stale jobs. */
 static bool verifySlotMigrationIndex(void) {
-    serverAssert(!slot_migration_index.dirty);
+    serverAssert(slot_migration_index.clean);
     int num_exports = 0, num_imports = 0;
     bool slot_exporting[CLUSTER_SLOTS] = {0};
     bool slot_importing[CLUSTER_SLOTS] = {0};
@@ -220,11 +220,11 @@ static bool verifySlotMigrationIndex(void) {
  * rebuild. Every lookup that reads the index calls this first. With debug
  * assertions enabled, check even a clean index to catch missed invalidation. */
 static void refreshSlotMigrationIndex(void) {
-    if (!slot_migration_index.dirty) {
+    if (slot_migration_index.clean) {
         debugServerAssert(verifySlotMigrationIndex());
         return;
     }
-    slot_migration_index.dirty = false;
+    slot_migration_index.clean = true;
 
     memset(slot_migration_index.slot_exporting, 0, sizeof(slot_migration_index.slot_exporting));
     memset(slot_migration_index.slot_importing, 0, sizeof(slot_migration_index.slot_importing));
@@ -1971,19 +1971,11 @@ bool clusterSlotMigrationShouldInstallWriteHandler(client *c) {
 /* Feed the slot export jobs with the given argv and argc from the replication
  * log. Slot is pre-populated using the original command that was run. */
 void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
-    if (slot == -1) {
-        /* We can safely ignore any commands with no keys. This includes
-         * MULTI/EXEC. This isn't a problem since the entire slot migration is
-         * atomically visible and therefore transactions are redundant. */
-        return;
-    }
+    /* Keyless commands, including MULTI/EXEC, have no slot to forward.
+     * The slot migration itself is atomically visible. */
+    if (!clusterIsSlotExporting(slot)) return;
 
-    /* Only exports in progress can take the command, so walk the index
-     * rather than the whole job log. Nothing in the loop below changes the
-     * job list or refreshes the index. */
-    refreshSlotMigrationIndex();
-    if (!slot_migration_index.slot_exporting[slot]) return;
-
+    /* Nothing in this loop changes the job list or refreshes the index. */
     listIter li;
     listNode *ln;
     listRewind(slot_migration_index.exports, &li);
@@ -2011,7 +2003,7 @@ void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
             addReplyBulk(job->client, argv[i]);
         }
     }
-    serverAssert(!slot_migration_index.dirty);
+    serverAssert(slot_migration_index.clean);
     if (selectcmd) {
         decrRefCount(selectcmd);
     }

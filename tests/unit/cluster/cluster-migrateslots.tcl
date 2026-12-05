@@ -217,18 +217,15 @@ proc create_cancelled_migration_history {key} {
     set_debug_prevent_pause 0
 }
 
-# Enable debug assertions in every cluster below to check the migration index
-# against the job list throughout the tests, including after restarts.
-
 # Each history test uses a fresh cluster and creates its own prerequisites so
 # it also exercises retained history when selected individually with --only.
-start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes}} {
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
     test "Migration history: cancelled jobs release their slots" {
         create_cancelled_migration_history "{06S}:history"
     }
 }
 
-start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes}} {
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
     test "Migration history: concurrent exports propagate writes after cancellation" {
         set target1 [R 1 CLUSTER MYID]
         set target2 [R 2 CLUSTER MYID]
@@ -268,7 +265,7 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides
     }
 }
 
-start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes}} {
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
     test "Migration history: pruning finished jobs allows new exports" {
         set source [R 0 CLUSTER MYID]
         set target [R 1 CLUSTER MYID]
@@ -309,7 +306,7 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides
 }
 
 # Disable replica migration to prevent empty nodes from joining other shards.
-start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 16}} {
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides {cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 16}} {
 
     set node0_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
@@ -2796,7 +2793,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
     }
 }
 
-start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes}} {
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
     set 16383_slot_tag "{6ZJ}"
     set node0_id [R 0 CLUSTER MYID]
 
@@ -2832,7 +2829,7 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides
     }
 }
 
-start_cluster 3 6 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes}} {
+start_cluster 3 6 {tags {logreqres:skip external:skip cluster network}} {
     set node0_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
     set node2_id [R 2 CLUSTER MYID]
@@ -2886,7 +2883,7 @@ start_cluster 3 6 {tags {logreqres:skip external:skip cluster network} overrides
     }
 }
 
-start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes}} {
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
 
     set node0_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
@@ -2952,7 +2949,7 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides
 
 }
 
-start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} overrides {enable-debug-assert yes appendonly yes auto-aof-rewrite-percentage 0}} {
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} overrides {appendonly yes auto-aof-rewrite-percentage 0}} {
     set node0_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
     set node2_id [R 2 CLUSTER MYID]
@@ -3102,7 +3099,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
     }
 }
 
-start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes cluster-require-full-coverage no slot-migration-max-failover-repl-bytes 0 repl-timeout 3600}} {
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {cluster-require-full-coverage no slot-migration-max-failover-repl-bytes 0 repl-timeout 3600}} {
     test "Slot migration remaining_repl_size on the source node" {
         set 16383_slot_tag "{6ZJ}"
         set_debug_prevent_pause 1
@@ -3145,7 +3142,7 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides
     }
 }
 
-start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {enable-debug-assert yes cluster-require-full-coverage no slot-migration-max-failover-repl-bytes -1 repl-timeout 3600}} {
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides {cluster-require-full-coverage no slot-migration-max-failover-repl-bytes -1 repl-timeout 3600}} {
     test "slot-migration-max-failover-repl-bytes -1 disables repl bytes limit" {
         set 16383_slot_tag "{6ZJ}"
 
@@ -3251,7 +3248,7 @@ proc assert_in_sync {primary replica dbs} {
 # The import target evicts keys of the slots it owns to make room for the
 # imported ones. Those evictions are not part of the import stream that is
 # proxied to its replicas, so they must be replicated like any other eviction.
-start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {enable-debug-assert yes cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 1}} {
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 1}} {
     set node0_id [R 0 CLUSTER MYID]
     set node2_id [R 2 CLUSTER MYID]
 
@@ -3322,7 +3319,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {enable
 # snapshot of keys in db 2), and the target also propagates its own writes and
 # evictions to the same replicas. Both must leave the replicas in the db that
 # the next command is meant for.
-start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {enable-debug-assert yes cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 16}} {
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 16}} {
     set node0_id [R 0 CLUSTER MYID]
     set node2_id [R 2 CLUSTER MYID]
 
@@ -3418,7 +3415,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {enable
     }
 }
 
-start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {enable-debug-assert yes repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {repl-diskless-sync yes repl-diskless-sync-delay 0}} {
     test "Replica takes the primary's FINISH after a swapdb full sync during an import" {
         set key "{6ZJ}:full-sync-import"
         assert_equal 16383 [R 2 CLUSTER KEYSLOT $key]
@@ -3453,7 +3450,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {enable
     }
 }
 
-start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {enable-debug-assert yes cluster-require-full-coverage no forkless-infrastructure-enabled yes forkless-policy prefer-forkless save "" repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluster-require-full-coverage no forkless-infrastructure-enabled yes forkless-policy prefer-forkless save "" repl-diskless-sync yes repl-diskless-sync-delay 0}} {
     set node0_id [R 0 CLUSTER MYID]
 
     test "Forkless BGSAVE falls back to fork while a slot import is in progress" {

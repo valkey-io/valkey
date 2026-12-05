@@ -2724,6 +2724,14 @@ static int dualChannelReplHandleHandshake(connection *conn, sds *err) {
         return C_ERR;
     }
 
+    if (server.replica_announce_ip) {
+        *err = sendCommand(conn, "REPLCONF", "ip-address", server.replica_announce_ip, NULL);
+        if (*err) {
+            dualChannelServerLog(LL_WARNING, "Sending command to primary in dual channel replication handshake: %s", *err);
+            return C_ERR;
+        }
+    }
+
     if (connSetReadHandler(conn, dualChannelFullSyncWithPrimary) == C_ERR) {
         char conninfo[CONN_INFO_LEN];
         dualChannelServerLog(LL_WARNING, "Can't create readable event for SYNC: %s (%s)", strerror(errno),
@@ -2759,6 +2767,22 @@ static int dualChannelReplHandleReplconfReply(connection *conn, sds *err) {
                              *err);
         return C_ERR;
     }
+
+    /* If replica-announce-ip is configured, we sent an additional REPLCONF ip-address command
+     * and need to read its response as well. */
+    if (server.replica_announce_ip) {
+        sdsfree(*err);
+        *err = receiveSynchronousResponse(conn);
+        if (*err == NULL) {
+            dualChannelServerLog(LL_WARNING, "Primary did not respond to REPLCONF ip-address command during SYNC handshake");
+            return C_ERR;
+        }
+        if ((*err)[0] == '-') {
+            dualChannelServerLog(LL_WARNING, "Primary rejected REPLCONF ip-address: %s", *err);
+            return C_ERR;
+        }
+    }
+
     if (connSyncWrite(conn, "SYNC\r\n", 6, server.repl_syncio_timeout * 1000) == -1) {
         dualChannelServerLog(LL_WARNING, "I/O error writing to Primary: %s", connGetLastError(conn));
         return C_ERR;
@@ -2802,6 +2826,10 @@ static int dualChannelReplHandleEndOffsetResponse(connection *conn, sds *err) {
     server.repl_state = REPL_STATE_SEND_HANDSHAKE;
     serverAssert(connSetReadHandler(server.repl_transfer_s, dualChannelSetupMainConnForPsync) != C_ERR);
     dualChannelSetupMainConnForPsync(server.repl_transfer_s);
+    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_STATE_NONE) {
+        /* The main channel setup already aborted the whole sync. C_ERR would abort it again and assert. */
+        return C_RETRY;
+    }
 
     /* As the next block we will receive using this connection is the rdb, we need to prepare
      * the connection accordingly */
@@ -2982,6 +3010,21 @@ void bufferReplData(connection *conn) {
 }
 
 /* Replication: Replica side.
+ * While the local buffer is streamed into the DB the primary client has no
+ * read handler, so a dropped connection is only noticed when the progress
+ * callback's write to it fails. When that happens the rest of the buffer is
+ * discarded and the sync is aborted, the same way the transfer is aborted when
+ * the main channel is lost while buffering (see readIntoReplDataBlock). The
+ * replica can't complete or acknowledge the sync without the link, and it
+ * resyncs once it reconnects. */
+static int primaryConnBrokenWhileStreaming(client *c) {
+    if (!c->conn || connGetState(c->conn) == CONN_STATE_CONNECTED) return 0;
+    dualChannelServerLog(LL_WARNING, "Primary connection lost while streaming local replication buffer: %s",
+                         connGetLastError(c->conn));
+    return 1;
+}
+
+/* Replication: Replica side.
  * Streams accumulated replication data into the database while freeing read nodes */
 int streamReplDataBufToDb(client *c) {
     serverAssert(c->flag.primary);
@@ -3000,6 +3043,10 @@ int streamReplDataBufToDb(client *c) {
         offset += used;
         listDelNode(server.pending_repl_data.blocks, cur);
         replStreamProgressCallback(offset, used, &last_progress_callback);
+        if (!server.pending_repl_data.blocks || primaryConnBrokenWhileStreaming(c)) {
+            blockingOperationEnds();
+            return C_ERR;
+        }
     }
     blockingOperationEnds();
     if (!server.pending_repl_data.blocks) {
@@ -3024,7 +3071,7 @@ void dualChannelSyncSuccess(void) {
         /* Verify sync is still in progress */
         if (server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE) {
             replicationAbortDualChannelSyncTransfer();
-            replicationUnsetPrimary();
+            freeClientAsync(server.primary);
         }
         return;
     }
@@ -3290,7 +3337,12 @@ int replicaTryPartialResynchronization(connection *conn, int read_reply) {
      * Return PSYNC_NOT_SUPPORTED on errors we don't understand, otherwise
      * return PSYNC_TRY_LATER if we believe this is a transient error. */
 
-    if (!strncmp(reply, "-NOMASTERLINK", 13) || !strncmp(reply, "-LOADING", 8)) {
+    /* The primary replied with a transient error: it cannot serve a PSYNC
+     * right now, but will be able to in the future. Retry PSYNC later instead
+     * of falling back to the legacy SYNC command, because a SYNC full resync
+     * does not carry the +FULLRESYNC offset baseline, which would leave the
+     * replica in pre_psync mode (no ACKs, breaking WAIT / psync / failover). */
+    if (!strncmp(reply, "-NOMASTERLINK", 13) || !strncmp(reply, "-LOADING", 8) || !strncmp(reply, "-BUSY", 5)) {
         serverLog(LL_NOTICE,
                   "Primary is currently unable to PSYNC "
                   "but should be in the future: %s",
@@ -3731,6 +3783,14 @@ void syncWithPrimary(connection *conn) {
      * and the global offset, to try a partial resync at the next
      * reconnection attempt. */
     if (server.repl_state == REPL_STATE_SEND_PSYNC) {
+        /* Debug hook: pause the replica right before it sends PSYNC to its
+         * primary, so a test can put the primary into a transient (e.g. BUSY)
+         * state and deterministically reproduce the PSYNC -> SYNC downgrade race. */
+        if (server.debug_pause_before_psync) {
+            server.debug_pause_before_psync = 0;
+            debugPauseProcess();
+        }
+
         if (replicaTryPartialResynchronization(conn, 0) == PSYNC_WRITE_ERROR) {
             err = sdsnew("Write error sending the PSYNC command.");
             abortFailover("Write error to failover target");

@@ -1242,6 +1242,13 @@ void stopAppendOnly(void) {
     server.aof_integrity_active = 0;
 }
 
+/* Clear latched BIO AOF fsync error metadata before release-storing C_OK. */
+static void aofResetBioFsyncError(void) {
+    atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_release);
+}
+
 /* Called when the user switches from "appendonly no" to "appendonly yes"
  * at runtime using the CONFIG command. */
 int startAppendOnly(void) {
@@ -1287,9 +1294,7 @@ int startAppendOnly(void) {
     int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
     if (aof_bio_fsync_status == C_ERR) {
         serverLog(LL_WARNING, "AOF reopen, just ignore the AOF fsync error in bio job");
-        atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
-        atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
-        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_release);
+        aofResetBioFsyncError();
     }
 
     /* If AOF was in error state, we just ignore it and log the event. */
@@ -1396,9 +1401,7 @@ int restartAOFWithSyncRdb(void) {
     int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
     if (aof_bio_fsync_status == C_ERR) {
         serverLog(LL_WARNING, "AOF reopen, just ignore the AOF fsync error in bio job");
-        atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
-        atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
-        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_release);
+        aofResetBioFsyncError();
     }
 
     if (server.aof_last_write_status == C_ERR) {
@@ -1693,9 +1696,7 @@ void aofClearCoveredFsyncError(void) {
     if (atomic_load_explicit(&server.aof_bio_fsync_error_gen, memory_order_relaxed) <
         server.aof_committed_base_fd_gen) {
         server.aof_last_incr_fsync_offset = 0;
-        atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
-        atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
-        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_release);
+        aofResetBioFsyncError();
         serverLog(LL_NOTICE, "Background AOF rewrite succeeded; cleared previous AOF fsync error state");
     }
 }

@@ -873,21 +873,25 @@ static long long getSingleCommandBlockingOffsetForNonReplicatingCommand(client *
         blocking_repl_offset = c->db->dirty_repl_offset;
         /* Not only a safety net: some commands depend on a key without
          * lookupKey() (DEL and UNLINK delete directly, MEMORY USAGE uses
-         * dbFind()), so replyBlockingTrackKeyRead() never sees them. */
-        getKeysResult result;
-        initGetKeysResult(&result);
-        int numkeys = getKeysUsingKeySpecs(c->cmd, c->argv, c->argc, GET_KEYSPEC_DEFAULT, &result);
-        keyReference *keys = result.keys;
+         * dbFind()), so replyBlockingTrackKeyRead() never sees them. With no
+         * uncommitted key in the db there is nothing to find, so skip the
+         * key spec extraction, as replyBlockingTrackKeyRead() does. */
+        if (hashtableSize(c->db->uncommitted_keys) > 0) {
+            getKeysResult result;
+            initGetKeysResult(&result);
+            int numkeys = getKeysUsingKeySpecs(c->cmd, c->argv, c->argc, GET_KEYSPEC_DEFAULT, &result);
+            keyReference *keys = result.keys;
 
-        for (int i = 0; i < numkeys; i++) {
-            sds keystr = objectGetVal(c->argv[keys[i].pos]);
-            long long offset = getUncommittedKeyOffset(keystr, c->db, server.reply_blocking.previous_acked_offset);
-            if (offset > blocking_repl_offset) {
-                blocking_repl_offset = offset;
+            for (int i = 0; i < numkeys; i++) {
+                sds keystr = objectGetVal(c->argv[keys[i].pos]);
+                long long offset = getUncommittedKeyOffset(keystr, c->db, server.reply_blocking.previous_acked_offset);
+                if (offset > blocking_repl_offset) {
+                    blocking_repl_offset = offset;
+                }
             }
-        }
 
-        getKeysFreeResult(&result);
+            getKeysFreeResult(&result);
+        }
     }
 
     return blocking_repl_offset;

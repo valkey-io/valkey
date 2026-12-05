@@ -1410,7 +1410,6 @@ tags {"external:skip"} {
 
         set test_dir [tmpdir aof.manifest.fsyncdir]
         set test_aof_dirpath "$test_dir/$aof_dirname"
-        set test_aof_manifest_file "$test_aof_dirpath/${aof_basename}$::manifest_suffix"
         file mkdir $test_aof_dirpath
         test_defer [list clean_aof_persistence $test_aof_dirpath]
         test_defer [list catch [list file attributes $test_aof_dirpath -permissions 0755]]

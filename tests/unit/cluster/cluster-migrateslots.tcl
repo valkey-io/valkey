@@ -3353,18 +3353,25 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
 
     test "Forkless sync to a replica falls back to fork when a slot migration starts during the scan" {
         R 0 debug populate 2000 {b}
-        R 0 config set rdb-key-save-delay 1000
+        test_config_set {R 0} rdb-key-save-delay 1000
         set loglines [count_log_lines 0]
         R 0 debug change-repl-id
         R 0 client kill type replica
         wait_for_log_messages 0 {"*Starting BGSAVE for SYNC*method: forkless*"} $loglines 50 100
+        # Keep the replica paused until the key delay is reset. Otherwise its
+        # reconnect after the cancel can fork before the reset, and the fork
+        # child inherits rdb-key-save-delay and runs far past the wait below.
         set_debug_prevent_pause 1
+        set replica_pid [srv -2 pid]
+        pause_process $replica_pid
         assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        test_defer_fail {catch {R 1 CLUSTER CANCELSLOTMIGRATIONS}}
         set jobname [get_job_name 1 16383]
         wait_for_log_messages 0 {"*forkless save cancelled*"} $loglines 50 100
         R 0 config set rdb-key-save-delay 0
-        wait_for_log_messages 0 {"*Starting BGSAVE for SYNC*method: fork"} $loglines 50 100
-        wait_for_condition 50 100 {
+        resume_process $replica_pid
+        wait_for_log_messages 0 {"*Starting BGSAVE for SYNC*method: fork"} $loglines 100 100
+        wait_for_condition 100 100 {
             [getInfoProperty [R 2 info replication] master_link_status] eq "up"
         } else {
             fail "Replica didn't resync"

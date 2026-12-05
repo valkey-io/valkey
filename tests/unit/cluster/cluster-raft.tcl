@@ -54,6 +54,118 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
     }
 }
 
+test "Raft: concurrent CLUSTER FORGET requests for the same learner both return OK" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        raft_form_cluster 2 3
+        set target [R 2 CLUSTER MYID]
+        set first [valkey_deferring_client]
+        set second [valkey_deferring_client]
+        set loglines [count_log_lines 0]
+
+        # Hold the first FORGET in the log until the leader has seen the second.
+        pause_process [srv -1 pid]
+        $first CLUSTER FORGET $target
+        $second CLUSTER FORGET $target
+        wait_for_log_messages 0 {"*Leader pre-validation: rejecting NODE_FORGET*"} $loglines 50 100
+        assert_equal 3 [CI 0 cluster_known_nodes]
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$first read]
+        assert_equal OK [$second read]
+        assert_equal 2 [CI 0 cluster_known_nodes]
+        $first close
+        $second close
+    }
+}
+
+test "Raft: an applied FAILOVER completes its client after repeated reconnects" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 30000}} {
+        raft_form_cluster 2 3
+        set leader [R 0 CLUSTER MYID]
+        set voter [R 1 CLUSTER MYID]
+        R 1 CLUSTER ADDSLOTS 1
+        R 0 CLUSTER ADDSLOTS 0
+        R 2 CLUSTER REPLICATE $leader
+        set rd [valkey_deferring_client -2]
+        set loglines [count_log_lines 0]
+
+        # Hold the original entry uncommitted while the replica reconnects and resends it.
+        pause_process [srv -1 pid]
+        $rd CLUSTER FAILOVER FORCE
+        wait_for_log_messages 0 {"*Leader appended proposed FAILOVER*"} $loglines 100 20
+        # Reconnect more times than the epoch retry limit before the entry can commit.
+        for {set i 0} {$i < 12} {incr i} {
+            R 2 DEBUG CLUSTERLINK KILL TO $leader
+            # Wait for a reply on the new link before dropping it again.
+            assert_error "*proposal rejected by raft leader*" {R 2 CLUSTER FORGET $voter}
+        }
+        wait_for_log_messages 0 {"*Leader pre-validation: rejecting FAILOVER*"} $loglines 100 20
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$rd read]
+        assert_equal master [lindex [R 2 ROLE] 0]
+        $rd close
+    }
+}
+
+test "Raft: FORGET retries after its target moves to a shard with a lower epoch" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        raft_form_cluster 2 4
+        set leader [R 0 CLUSTER MYID]
+        set voter [R 1 CLUSTER MYID]
+        set target [R 2 CLUSTER MYID]
+        # Joining both learners raises the source shard's epoch to 2.
+        R 3 CLUSTER REPLICATE $leader
+        R 2 CLUSTER REPLICATE $leader
+
+        set move [valkey_deferring_client -2]
+        set forget [valkey_deferring_client]
+        set loglines [count_log_lines 0]
+        pause_process [srv -1 pid]
+        $move CLUSTER REPLICATE $voter
+        wait_for_log_messages 0 {"*Leader appended proposed SET_REPLICA_OF*"} $loglines 100 20
+        $forget CLUSTER FORGET $target
+        wait_for_log_messages 0 {"*Leader pre-validation: rejecting NODE_FORGET*"} $loglines 100 20
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$move read]
+        assert_equal OK [$forget read]
+        assert_equal {} [cluster_get_node_by_id 0 $target]
+        $move close
+        $forget close
+    }
+}
+
+test "Raft: a skipped FORGET lets a deferred slot change retry at the same epoch" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        raft_form_cluster 2 3
+        set target [R 2 CLUSTER MYID]
+        set first [valkey_deferring_client -2]
+        set forget [valkey_deferring_client]
+        set second [valkey_deferring_client -2]
+        set loglines [count_log_lines 0]
+
+        # FORGET passes pre-validation while slot 0 is uncommitted. Its predicted
+        # epoch bump then prevents the leader from appending the request for slot 1.
+        pause_process [srv -1 pid]
+        $first CLUSTER ADDSLOTS 0
+        wait_for_log_messages 0 {"*Leader appended proposed SLOT_CHANGE*"} $loglines 100 20
+        $forget CLUSTER FORGET $target
+        wait_for_log_messages 0 {"*Leader appended NODE_FORGET*"} $loglines 100 20
+        $second CLUSTER ADDSLOTS 1
+        wait_for_log_messages 0 {"*Leader pre-validation: rejecting SLOT_CHANGE*"} $loglines 100 20
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$first read]
+        assert_error "*proposal rejected by raft leader*" {$forget read}
+        assert_equal OK [$second read]
+        assert_equal 2 [CI 2 cluster_slots_assigned]
+        $first close
+        $forget close
+        $second close
+    }
+}
+
 test "Raft: CLUSTER FORGET transfers leadership when target is leader" {
     start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         raft_form_cluster 2 3

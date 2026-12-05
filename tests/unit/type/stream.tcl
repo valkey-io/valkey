@@ -778,7 +778,7 @@ start_server {
         assert_equal {} [lindex [r XPENDING testxadstream testxadgrp2] 1]
     }
 
-    test {XACKDEL w/ ACKED doesn't delete when 2nd group has message pending after plain XDEL} {
+    test {XACKDEL w/ ACKED replies 1 when 2nd group has a dangling ref after plain XDEL} {
         r DEL testxadstream
         r XADD testxadstream 1-0 msg hello
         r XGROUP CREATE testxadstream testxadgrp1 0
@@ -790,10 +790,11 @@ start_server {
         r XREADGROUP GROUP testxadgrp2 testxadcnsmr COUNT 1 STREAMS testxadstream >
         assert_equal 1 [r XDEL testxadstream 1-0]
 
-        # Group 2 still has the message pending, so deletion stays blocked (2).
+        # Group 2's reference dangles: there is no entry left to keep, so the
+        # ack replies 1 (acked, entry already absent), not 2.
         set ids [r XACKDEL testxadstream testxadgrp1 ACKED IDS 1 1-0]
         assert_equal 1 [llength $ids]
-        assert_equal 2 [lindex $ids 0]
+        assert_equal 1 [lindex $ids 0]
 
         # Group 1 was acked, group 2's reference is untouched.
         assert_equal {} [lindex [r XPENDING testxadstream testxadgrp1] 1]
@@ -1292,7 +1293,7 @@ start_server {
         assert_equal 1 [r XLEN testxadstream]
     }
 
-    test {XDELEX ACKED reports pending ref even when a clean group is iterated first} {
+    test {XDELEX ACKED returns -1 for a dangling ref even when a clean group is iterated first} {
         r DEL testxadstream
         r XADD testxadstream 1-0 f v1
         r XADD testxadstream 5-0 f v5
@@ -1304,10 +1305,10 @@ start_server {
         # Remove the stream entry, leaving 5-0 dangling only in zgrp's PEL.
         r XDEL testxadstream 5-0
 
-        # The dangling pending ref must block ACKED with 2; the reply cannot
-        # depend on which consumer group the iteration reaches first.
+        # A dangling pending ref has no entry to keep, so ACKED replies -1
+        # whichever consumer group the iteration reaches first.
         set ids [r XDELEX testxadstream ACKED IDS 1 5-0]
-        assert_equal 2 [lindex $ids 0]
+        assert_equal -1 [lindex $ids 0]
         assert_equal 1 [r XLEN testxadstream]
         set pend [r XPENDING testxadstream zgrp]
         assert_equal 2 [lindex $pend 0]
@@ -1330,7 +1331,7 @@ start_server {
         assert_equal 1 [r XLEN testxadstream]
     }
 
-    test {XDELEX ACKED reports pending ref, not -1, when entry is deleted below a rewound last_id} {
+    test {XDELEX ACKED returns -1 when entry is deleted below a rewound last_id} {
         r DEL testxadstream
         r XADD testxadstream 1-0 f v1
         r XADD testxadstream 5-0 f v5
@@ -1343,13 +1344,30 @@ start_server {
         # Remove the stream entry, leaving 5-0 dangling in the PEL.
         r XDEL testxadstream 5-0
 
-        # The dangling pending ref must block ACKED (2), like when the group
-        # cursor is ahead of the ID, instead of reporting -1 (not found).
+        # The entry is gone, so ACKED replies -1 (not found) even though a
+        # dangling ref is pending below the rewound last_id.
         set ids [r XDELEX testxadstream ACKED IDS 1 5-0]
-        assert_equal 2 [lindex $ids 0]
+        assert_equal -1 [lindex $ids 0]
         assert_equal 1 [r XLEN testxadstream]
         set pend [r XPENDING testxadstream testxadgrp1]
         assert_equal 2 [lindex $pend 0]
+    }
+
+    test {XDELEX ACKED returns -1 for an ID left dangling by KEEPREF} {
+        r DEL testxadstream
+        r XADD testxadstream 1-0 f v1
+        r XADD testxadstream 2-0 f v2
+        r XGROUP CREATE testxadstream testxadgrp1 0
+        r XGROUP CREATE testxadstream testxadgrp2 0
+        r XREADGROUP GROUP testxadgrp1 testxadcnsmr COUNT 2 STREAMS testxadstream >
+        r XREADGROUP GROUP testxadgrp2 testxadcnsmr COUNT 2 STREAMS testxadstream >
+        assert_equal 1 [r XDELEX testxadstream KEEPREF IDS 1 1-0]
+
+        # 1-0 is gone but still pending in both groups; 2-0 exists and is pending.
+        assert_equal {-1 2} [r XDELEX testxadstream ACKED IDS 2 1-0 2-0]
+        assert_equal 1 [r XLEN testxadstream]
+        assert_equal 2 [lindex [r XPENDING testxadstream testxadgrp1] 0]
+        assert_equal 2 [lindex [r XPENDING testxadstream testxadgrp2] 0]
     }
 
     test {XDELEX DELREF clears PEL ref even when last_id was rewound below it} {

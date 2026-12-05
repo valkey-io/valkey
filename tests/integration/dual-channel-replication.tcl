@@ -1822,15 +1822,6 @@ foreach compression {no lz4} {
     }
 }
 
-# Return the number of times the REPLCONF command has been processed by the server.
-proc replconf_calls {client} {
-    set stats [$client info commandstats]
-    if {[regexp {cmdstat_replconf:calls=(\d+)} $stats -> calls]} {
-        return $calls
-    }
-    return 0
-}
-
 start_server {tags {"dual-channel-replication external:skip"}} {
     set primary [srv 0 client]
     set primary_host [srv 0 host]
@@ -1842,84 +1833,129 @@ start_server {tags {"dual-channel-replication external:skip"}} {
     $primary config set repl-backlog-size [expr {10 ** 6}]
     $primary config set loglevel notice
 
-    test "Dual channel: freed rdb client is removed from replicas_waiting_psync after REPLCONF rdb-channel 0" {
-        # freeReplicaReferencedReplBuffer() must remove the rdb client from
-        # replicas_waiting_psync unconditionally. Gating it on repl_rdb_channel
-        # leaves a dangling pointer when a client clears that flag (REPLCONF
-        # rdb-channel 0) while still tracked. Follow-up actions may dereference the
-        # dangling pointer.
+    test "Dual channel: REPLCONF rdb-channel 0 is refused on a waiting rdb client, which is removed from replicas_waiting_psync" {
+        # The refusal must not clear repl_rdb_channel, and freeing the client must
+        # drop it from replicas_waiting_psync so its id no longer resolves.
+        set refusal "sending an error to its replica: 'REPLCONF rdb-channel is not allowed after SYNC/PSYNC'"
+
+        # Hold the RDB open until the refusal is seen, otherwise a small RDB finishes
+        # first and the postponed client loses its read handler. The per-key delay
+        # applies in the fork child, so write the keys and set it before SYNC.
+        for {set i 0} {$i < 100} {incr i} { $primary set rdb-hold-$i $i }
+        # Deferred scripts run in reverse order, so the delay is restored before the wait.
+        test_config_set $primary rdb-key-save-delay 100000
+        test_defer {
+            wait_for_condition 200 100 {
+                [s 0 rdb_bgsave_in_progress] eq 0
+            } else {
+                fail "RDB child did not finish after the rdb client was freed"
+            }
+        }
 
         # Drive the real dual-channel rdb-channel handshake:
         set rdb_chan [valkey $primary_host $primary_port 0 $::tls {} 1]
-        test_defer { catch {$rdb_chan close} }
+        test_defer {catch {$rdb_chan close}}
         assert_equal "+OK" [$rdb_chan REPLCONF capa eof rdb-only 1 rdb-channel 1 listening-port 0]
 
-        # SYNC returns the $ENDOFF line once the fork has admitted this client.
-        # The 4th field is the rdb client id we need.
+        # SYNC returns $ENDOFF once the fork admitted this client; field 4 is its id.
         set endoff_line [$rdb_chan SYNC]
         assert_match {$ENDOFF:*} $endoff_line
         set rdb_client_id [lindex [split $endoff_line " "] 3]
         assert {$rdb_client_id ne ""}
 
-        # The fork admits this client to the wait set. Wait for it to appear.
+        # Wait for the fork to admit this client to the wait set.
         wait_for_condition 50 100 {
             [string match {*replicas_waiting_psync:1*} [$primary info replication]]
         } else {
             fail "rdb-channel client was not added to replicas_waiting_psync"
         }
 
-        # Clear repl_rdb_channel on this client while it is still tracked in replicas_waiting_psync.
-        # To observe that this change took effect we check for changes on `cmdstat_replconf`.
-        set replconf_before [replconf_calls $primary]
-        # Deferred. The reply would sit behind the RDB payload on this socket, so it cannot be read here.
+        # The RDB must still be running and the client still connected, or the
+        # refusal below cannot be read.
+        assert_equal 1 [s 0 rdb_bgsave_in_progress]
+        assert {[string match "*id=$rdb_client_id *" [$primary client list]]}
+
+        set refused_before [count_log_message 0 $refusal]
+
+        # Replicas cannot receive replies, so the primary logs the refusal and
+        # disconnects. Deferred, since the RDB payload sits in front of the reply.
         $rdb_chan deferred 1
-        $rdb_chan REPLCONF rdb-channel 0
+        catch {$rdb_chan REPLCONF rdb-channel 0}
         wait_for_condition 50 100 {
-            [replconf_calls $primary] > $replconf_before
+            [count_log_message 0 $refusal] > $refused_before
         } else {
-            fail "primary did not process REPLCONF rdb-channel 0 on the waiting rdb client"
+            fail "primary did not refuse REPLCONF rdb-channel 0 on the rdb client"
         }
-        # Skip the default grace period
+        catch {$rdb_chan close}
+
+        # Skip the grace period only now, so the client is freed. DEBUG has no getter,
+        # so restore the default (DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE) by hand.
+        test_defer {$primary debug delay-rdb-client-free-seconds 5}
         $primary debug delay-rdb-client-free-seconds 0
-        $rdb_chan close
 
-        # Wait until the RDB client is unregistered. The "Freeing RDB client" log
-        # line is written before a free that can still be deferred by pending I/O.
+        # The freed client must not be counted as waiting. The "Freeing RDB client"
+        # log is written before a free that pending I/O can still defer, so wait on
+        # the stat instead.
         wait_for_condition 100 200 {
-            [$primary client list id $rdb_client_id] eq ""
+            [string match {*replicas_waiting_psync:0*} [$primary info replication]]
         } else {
-            fail "primary did not free the disconnected rdb client within the grace period"
+            fail "freed rdb client is still counted in replicas_waiting_psync"
         }
-
-        # Trigger the use-after-free. set-rdb-client-id only does a rax lookup, so
-        # it cannot crash by itself. The dereference happens in PSYNC and on the next
-        # propagated write. PSYNC needs the real replid and an offset inside the backlog range,
-        # so write a few keys first.
-        set replid [status $primary master_replid]
-        for {set i 0} {$i < 100} {incr i} { $primary set key-$i $i }
-        set offset [status $primary repl_backlog_first_byte_offset]
 
         set main_chan [valkey $primary_host $primary_port 0 $::tls {} 1]
-        test_defer { catch {$main_chan close} }
+        test_defer {catch {$main_chan close}}
         assert_equal "+OK" [$main_chan REPLCONF capa eof capa psync2]
 
-        # With the fix, the freed id was removed from the rax on free, so
-        # set-rdb-client-id returns an error here and we never reach PSYNC. Without
-        # the fix, it is accepted and the PSYNC below dereferences freed memory.
-        set idreply [$main_chan REPLCONF set-rdb-client-id $rdb_client_id]
-        if {[string match "+OK*" $idreply]} {
-            # Deferred: the PSYNC reply is not needed. The dereference happens
-            # while the primary processes this command, and a read could hang or
-            # fail if the primary has already aborted.
-            $main_chan deferred 1
-            catch {$main_chan PSYNC $replid $offset}
+        # The id left the rax when the client was freed, so it must no longer resolve.
+        assert_match "-ERR Unrecognized RDB client id*" [$main_chan REPLCONF set-rdb-client-id $rdb_client_id]
+    }
+
+    test "Dual channel: REPLCONF rdb-channel is refused on a replica connection after PSYNC" {
+        # +CONTINUE sends no RDB payload, so a REPLCONF reply right after it is
+        # readable. Stop PINGs so no other bytes enter the stream.
+        test_config_set $primary repl-ping-replica-period 3600
+        set refusal "sending an error to its replica: 'REPLCONF rdb-channel is not allowed after SYNC/PSYNC'"
+        # A throwaway full SYNC creates the backlog, so the PSYNC below gets +CONTINUE
+        # even when this test runs alone. Its REPLCONF reply is read first, since SYNC
+        # is refused while a reply is pending. The backlog outlives the client.
+        set tmp_chan [valkey $primary_host $primary_port 0 $::tls]
+        test_defer {catch {$tmp_chan close}}
+        assert_equal OK [$tmp_chan REPLCONF capa eof]
+        $tmp_chan deferred 1
+        $tmp_chan SYNC
+        wait_for_condition 50 100 {
+            [status $primary repl_backlog_active] == 1
+        } else {
+            fail "throwaway SYNC did not create the replication backlog"
         }
+        $tmp_chan close
+        for {set i 0} {$i < 100} {incr i} { $primary set key-$i $i }
+        set replid [status $primary master_replid]
+        # Just past the end, so +CONTINUE carries no backlog bytes and the next bytes
+        # on the socket are the REPLCONF replies.
+        set offset [expr {[status $primary master_repl_offset] + 1}]
 
-        # Validate server is still responsive with correct info stats
-        assert_match "-ERR Unrecognized RDB client id*" $idreply
-        assert_match {*replicas_waiting_psync:0*} [$primary info replication]
+        # After PSYNC the connection is a replica, so each value is refused and
+        # disconnected. Each value needs its own connection.
+        foreach val {0 1 2} {
+            # Not readraw: the client must raise on a read error.
+            set main_chan [valkey $primary_host $primary_port 0 $::tls]
+            test_defer [list catch [list $main_chan close]]
+            assert_equal "OK" [$main_chan REPLCONF capa eof capa psync2]
+            assert_match "*CONTINUE*" [$main_chan PSYNC $replid $offset]
 
-        $main_chan close
+            set refused_before [count_log_message 0 $refusal]
+            set err ""
+            catch {$main_chan REPLCONF rdb-channel $val} err
+            # The connection is closed, so the reply read fails.
+            assert_match "*I/O error*" $err
+            wait_for_condition 50 100 {
+                [count_log_message 0 $refusal] > $refused_before
+            } else {
+                fail "primary did not log the refusal for REPLCONF rdb-channel $val"
+            }
+            catch {$main_chan close}
+        }
     }
 }
 

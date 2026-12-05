@@ -1836,6 +1836,9 @@ void freeClientReplicationData(client *c) {
  *
  * - set-cluster-node-id <node-id>
  * Used to inform the primary of the node-id of the replica in cluster mode.
+ *
+ * Only "ack" and "getack" are allowed after SYNC/PSYNC. Every other option is
+ * refused once the connection has become a replica.
  * */
 void replconfCommand(client *c) {
     int j;
@@ -1851,6 +1854,14 @@ void replconfCommand(client *c) {
 
     /* Process every option-value pair. */
     for (j = 1; j < c->argc; j += 2) {
+        /* Every option other than "ack" and "getack" configures a sync that has not
+         * started yet, and a replica only sends those two after SYNC/PSYNC. Refuse
+         * the rest, so a late option cannot change state we already serve from. */
+        if (getClientType(c) == CLIENT_TYPE_REPLICA && strcasecmp(objectGetVal(c->argv[j]), "ack") &&
+            strcasecmp(objectGetVal(c->argv[j]), "getack")) {
+            addReplyErrorFormat(c, "REPLCONF %s is not allowed after SYNC/PSYNC", (char *)objectGetVal(c->argv[j]));
+            return;
+        }
         if (!strcasecmp(objectGetVal(c->argv[j]), "listening-port")) {
             long port;
 

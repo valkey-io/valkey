@@ -97,6 +97,11 @@ configEnum supervised_mode_enum[] = {
     {"no", SUPERVISED_NONE},
     {NULL, 0}};
 
+configEnum conflated_overflow_enum[] = {
+    {"drop_newest", PUBSUB_CONFLATED_DROP_NEWEST},
+    {"drop_oldest", PUBSUB_CONFLATED_DROP_OLDEST},
+    {NULL, 0}};
+
 configEnum aof_fsync_enum[] = {
     {"everysec", AOF_FSYNC_EVERYSEC},
     {"always", AOF_FSYNC_ALWAYS},
@@ -492,6 +497,25 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
  * abnormal aggregate `save T C` functionality. Remove in the future. */
 static int reading_config_file;
 
+/* Configuration-file bookkeeping for conflated-pubsub-auto, kept private to
+ * this file and never exposed through CONFIG GET or INFO.
+ *
+ * conflated_auto_rules_from_include records that an "include" load contributed
+ * rules. A rewrite cannot see the included file, so if those rules are no
+ * longer in the table the file still needs an explicit reset or a restart
+ * would load them again.
+ *
+ * conflated_auto_rules_loaded records that the first directive of the current
+ * top-level load has already reset the table; later directives append.
+ *
+ * conflated_config_depth counts nested config-file loads. It is separate from
+ * reading_config_file: `save` keeps the stock behavior after an include, while
+ * conflated-pubsub-auto still knows it is parsing a file and appends rules. */
+static int conflated_auto_rules_from_include;
+static int conflated_auto_rules_loaded;
+static unsigned long conflated_auto_directives_seen;
+static int conflated_config_depth;
+
 void loadServerConfigFromString(sds config) {
     deprecatedConfig deprecated_configs[] = {
         {"list-max-ziplist-entries", 2, 2},
@@ -511,6 +535,7 @@ void loadServerConfigFromString(sds config) {
     int argc;
 
     reading_config_file = 1;
+    conflated_config_depth++;
     lines = sdssplitlen(config, sdslen(config), "\n", 1, &totlines);
 
     for (i = 0; i < totlines; i++) {
@@ -552,6 +577,13 @@ void loadServerConfigFromString(sds config) {
                 sds *new_argv;
                 int new_argc;
                 new_argv = sdssplitargs(argv[1], &new_argc);
+                /* Only unbalanced quotes make this fail. A valid quoted value
+                 * that splits to zero arguments (for example `bind " "`) must
+                 * still reach the setter with argc == 0, as it always did. */
+                if (new_argv == NULL) {
+                    err = "Invalid quoted argument(s)";
+                    goto loaderr;
+                }
                 if (!config->interface.set(config, new_argv, new_argc, &err)) {
                     if (new_argv) sdsfreesplitres(new_argv, new_argc);
                     goto loaderr;
@@ -584,7 +616,14 @@ void loadServerConfigFromString(sds config) {
 
         /* Execute config directives */
         if (!strcasecmp(argv[0], "include") && argc == 2) {
+            /* Track whether the include ran any conflated-pubsub-auto directive,
+             * not just whether the table grew: an include can reset it or add
+             * the same number of rules it removed. Keep reading_config_file at
+             * its stock value so `save` after an include is unaffected. */
+            unsigned long directives_before = conflated_auto_directives_seen;
             loadServerConfig(argv[1], 0, NULL);
+            if (conflated_auto_directives_seen != directives_before)
+                conflated_auto_rules_from_include = 1;
         } else if (!strcasecmp(argv[0], "rename-command") && argc == 3) {
             struct serverCommand *cmd = lookupCommandBySds(argv[1]);
 
@@ -682,6 +721,8 @@ void loadServerConfigFromString(sds config) {
     if (server.hz > CONFIG_MAX_HZ) server.hz = CONFIG_MAX_HZ;
 
     sdsfreesplitres(lines, totlines);
+    serverAssert(conflated_config_depth > 0);
+    conflated_config_depth--;
     reading_config_file = 0;
     return;
 
@@ -709,6 +750,14 @@ void loadServerConfig(char *filename, char config_from_stdin, char *options) {
     char buf[CONFIG_READ_LEN + 1];
     FILE *fp;
     glob_t globbuf;
+
+    /* A top-level load starts a fresh configuration. Nested "include" loads
+     * keep the depth non-zero and must keep accumulating rules. */
+    if (conflated_config_depth == 0) {
+        conflated_auto_rules_from_include = 0;
+        conflated_auto_rules_loaded = 0;
+        conflated_auto_directives_seen = 0;
+    }
 
     /* Load the file content */
     if (filename) {
@@ -773,7 +822,26 @@ static int performInterfaceSet(standardConfig *config, sds value, const char **e
     sds *argv;
     int argc, res;
 
-    if (config->flags & MULTI_ARG_CONFIG) {
+    if (config->flags & MULTI_ARG_QUOTED_CONFIG) {
+        if (sdslen(value) == 0) {
+            argv = NULL;
+            argc = 0;
+        } else {
+            /* sdssplitargs stops at a raw NUL; reject it so a valid prefix
+             * cannot silently replace the value. Quoted \x00 escapes still
+             * decode inside the setter. */
+            if (memchr(value, '\0', sdslen(value)) != NULL) {
+                *errstr = "Invalid quoted argument(s)";
+                return 0;
+            }
+            argv = sdssplitargs(value, &argc);
+            if (argv == NULL || argc == 0) {
+                if (argv) sdsfreesplitres(argv, argc);
+                *errstr = "Invalid quoted argument(s)";
+                return 0;
+            }
+        }
+    } else if (config->flags & MULTI_ARG_CONFIG) {
         argv = sdssplitlen(value, sdslen(value), " ", 1, &argc);
     } else {
         argv = (char **)&value;
@@ -782,7 +850,7 @@ static int performInterfaceSet(standardConfig *config, sds value, const char **e
 
     /* Set the config */
     res = config->interface.set(config, argv, argc, errstr);
-    if (config->flags & MULTI_ARG_CONFIG) sdsfreesplitres(argv, argc);
+    if ((config->flags & (MULTI_ARG_CONFIG | MULTI_ARG_QUOTED_CONFIG)) && argv) sdsfreesplitres(argv, argc);
     return res;
 }
 
@@ -1034,12 +1102,14 @@ void configSetCommand(client *c) {
         goto err;
     }
 
+    pubsubConflatedApplyConfig();
     ValkeyModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};
     moduleFireServerEvent(VALKEYMODULE_EVENT_CONFIG, VALKEYMODULE_SUBEVENT_CONFIG_CHANGE, &cc);
     addReply(c, shared.ok);
     goto end;
 
 err:
+    pubsubConflatedConfigRollback();
     if (deny_loading_error) {
         /* We give the loading error precedence because it may be handled by clients differently, unlike a plain -ERR. */
         addReplyErrorObject(c, shared.loadingerr);
@@ -1366,6 +1436,70 @@ int rewriteConfigRewriteLine(struct rewriteConfigState *state, const char *optio
     return 1;
 }
 
+/* Blank every line the old file used for "option" and mark it as processed.
+ * A caller that serializes an option as a self-contained block can use this to
+ * append the block at the end of the file instead of reusing the old
+ * positions, so the block always lands after any "include" line the original
+ * file had. The lines are blanked here rather than by
+ * rewriteConfigRemoveOrphaned(), which only sees options still in the map. */
+static void rewriteConfigBlankOptionLines(struct rewriteConfigState *state, const char *option) {
+    sds opt = sdsnew(option);
+    list *l = dictFetchValue(state->option_to_line, opt);
+
+    rewriteConfigMarkAsProcessed(state, option);
+    if (l) {
+        listIter li;
+        listNode *ln;
+        listRewind(l, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            int linenum = (long)ln->value;
+            sdsfree(state->lines[linenum]);
+            state->lines[linenum] = sdsempty();
+        }
+        dictDelete(state->option_to_line, opt);
+    }
+    sdsfree(opt);
+}
+
+/* Return non-zero when a config line is an include directive, including the
+ * quoted "include" spelling accepted by sdssplitargs. */
+static int rewriteConfigLineIsInclude(sds line) {
+    sds *argv = NULL;
+    int argc = 0;
+    int is_include = 0;
+    argv = sdssplitargs(line, &argc);
+    if (argv != NULL) {
+        is_include = argc >= 1 && !strcasecmp(argv[0], "include");
+        sdsfreesplitres(argv, argc);
+    }
+    return is_include;
+}
+
+/* Prepare to rewrite an option as a self-contained block that starts with an
+ * explicit reset. An "include" directive can append rules of its own when the
+ * file is loaded again, and those lines are processed before an appended
+ * block, so a block that reused a position in front of an include would be
+ * loaded after that include's rules. Blank the old positions in that case so
+ * the caller appends the whole block at the end of the file.
+ * Returns non-zero when the old file has an include directive, which means the
+ * block must start with the reset line. */
+static int rewriteConfigPrepareOptionBlock(struct rewriteConfigState *state, const char *option) {
+    int last_include = -1;
+    int first_option = INT_MAX;
+
+    for (int j = 0; j < state->numlines; j++) {
+        if (rewriteConfigLineIsInclude(state->lines[j])) last_include = j;
+    }
+
+    sds opt = sdsnew(option);
+    list *l = dictFetchValue(state->option_to_line, opt);
+    if (l) first_option = (int)(long)listFirst(l)->value;
+    sdsfree(opt);
+
+    if (last_include >= 0 && first_option < last_include) rewriteConfigBlankOptionLines(state, option);
+    return last_include >= 0;
+}
+
 /* Write the unsigned long long 'bytes' value as a string in a way that is parsable
  * inside valkey.conf. If possible uses the GB, MB, KB notation. */
 int rewriteConfigFormatMemory(char *buf, size_t len, unsigned long long bytes) {
@@ -1534,6 +1668,138 @@ void rewriteConfigSaveOption(standardConfig *config, const char *name, struct re
 
     /* Mark "save" as processed in case server.saveparamslen is zero. */
     rewriteConfigMarkAsProcessed(state, name);
+}
+
+static void freeConflatedAutoRules(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.pubsub_conflated_auto_rules, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        conflatedAutoRule *rule = listNodeValue(ln);
+        sdsfree(rule->user);
+        sdsfree(rule->pattern);
+        zfree(rule);
+    }
+    listEmpty(server.pubsub_conflated_auto_rules);
+}
+
+/* conflated-pubsub-auto <user|*> <subscription-pattern> <interval-ms>
+ *
+ * A config file may repeat the line and each line appends a rule (the first
+ * line of a load starts from an empty table), which is also how an include
+ * contributes its rules in file order. An explicit empty directive resets at
+ * any point; CONFIG REWRITE emits one before the serialized rules so a runtime
+ * replacement wins over rules an include supplied earlier, and emits one alone
+ * when the table is empty but an include supplied rules that a restart would
+ * otherwise reload. CONFIG SET replaces the table with the space-separated
+ * triples in one value; an empty value clears it. */
+static int setConfigConflatedAutoOption(standardConfig *config, sds *argv, int argc, const char **err) {
+    UNUSED(config);
+    if (argc == 1 && sdslen(argv[0]) == 0) argc = 0;
+    if (argc % 3 != 0) {
+        *err = "Invalid conflated-pubsub-auto rule: expected <user> <pattern> <interval-ms>";
+        return 0;
+    }
+    for (int j = 0; j < argc; j += 3) {
+        if (sdslen(argv[j]) == 0 || sdslen(argv[j + 1]) == 0) {
+            *err = "Invalid conflated-pubsub-auto rule: empty user or pattern";
+            return 0;
+        }
+        char *end = NULL;
+        sds interval_arg = argv[j + 2];
+        long long interval = strtoll(interval_arg, &end, 10);
+        size_t consumed = end ? (size_t)(end - interval_arg) : 0;
+        if (end == interval_arg || consumed != sdslen(interval_arg) || interval < 0 || interval > INT_MAX) {
+            *err = "Invalid conflated-pubsub-auto interval";
+            return 0;
+        }
+    }
+
+    if (conflated_config_depth > 0) conflated_auto_directives_seen++;
+
+    if (conflated_config_depth == 0) {
+        /* A runtime CONFIG SET replaces the table, but it does not touch the
+         * config file: if an include supplied rules, a later rewrite still
+         * needs a reset before (or instead of) the serialized table. Keep the
+         * include flag for that decision. */
+        freeConflatedAutoRules();
+        conflated_auto_rules_loaded = 1;
+    } else if (argc == 0) {
+        /* An explicit empty directive always clears the table, but rules an
+         * include supplied remain recorded so a rewrite can clear them again
+         * on restart. */
+        freeConflatedAutoRules();
+        conflated_auto_rules_loaded = 1;
+    } else if (!conflated_auto_rules_loaded) {
+        conflated_auto_rules_loaded = 1;
+        freeConflatedAutoRules();
+    }
+    for (int j = 0; j < argc; j += 3) {
+        conflatedAutoRule *rule = zmalloc(sizeof(*rule));
+        /* sdsdup, not sdsnew: the pattern may legitimately contain NUL bytes
+         * and those are part of the subscription expression. */
+        rule->user = sdsdup(argv[j]);
+        rule->pattern = sdsdup(argv[j + 1]);
+        rule->interval_ms = strtoll(argv[j + 2], NULL, 10);
+        listAddNodeTail(server.pubsub_conflated_auto_rules, rule);
+    }
+    return 1;
+}
+
+static sds getConfigConflatedAutoOption(standardConfig *config) {
+    UNUSED(config);
+    sds buf = sdsempty();
+    listIter li;
+    listNode *ln;
+    listRewind(server.pubsub_conflated_auto_rules, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        conflatedAutoRule *rule = listNodeValue(ln);
+        if (sdslen(buf)) buf = sdscatlen(buf, " ", 1);
+        buf = sdscatrepr(buf, rule->user, sdslen(rule->user));
+        buf = sdscatlen(buf, " ", 1);
+        buf = sdscatrepr(buf, rule->pattern, sdslen(rule->pattern));
+        buf = sdscatprintf(buf, " %lld", rule->interval_ms);
+    }
+    return buf;
+}
+
+static void rewriteConfigConflatedAutoOption(standardConfig *config, const char *name,
+                                             struct rewriteConfigState *state) {
+    UNUSED(config);
+    if (listLength(server.pubsub_conflated_auto_rules) == 0) {
+        if (!conflated_auto_rules_from_include) {
+            /* The default is the empty table; do not force an empty directive
+             * into every config file. Marking it processed still drops stale
+             * lines. */
+            rewriteConfigMarkAsProcessed(state, name);
+            return;
+        }
+        /* An include supplied rules and they are gone from the table now.
+         * Without a reset the next start would load them from the include
+         * again, so record the reset after the include. */
+        rewriteConfigPrepareOptionBlock(state, name);
+        rewriteConfigRewriteLine(state, name, sdscatprintf(sdsempty(), "%s \"\"", name), 1);
+        return;
+    }
+    /* The rules may have come from an include, which this rewrite does not
+     * read: the file it rewrites can only record the final table. When the old
+     * file has an include, the block is placed after it and starts with an
+     * explicit reset, so a restart loads the include's rules first and then
+     * replaces them with this exact table. */
+    if (rewriteConfigPrepareOptionBlock(state, name))
+        rewriteConfigRewriteLine(state, name, sdscatprintf(sdsempty(), "%s \"\"", name), 1);
+    listIter li;
+    listNode *ln;
+    listRewind(server.pubsub_conflated_auto_rules, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        conflatedAutoRule *rule = listNodeValue(ln);
+        sds line = sdscatprintf(sdsempty(), "%s ", name);
+        line = sdscatrepr(line, rule->user, sdslen(rule->user));
+        line = sdscatlen(line, " ", 1);
+        line = sdscatrepr(line, rule->pattern, sdslen(rule->pattern));
+        line = sdscatprintf(line, " %lld", rule->interval_ms);
+        rewriteConfigRewriteLine(state, name, line, 1);
+    }
 }
 
 /* Rewrite the user or role option. */
@@ -2739,6 +3005,12 @@ static int updateDefragConfiguration(const char **err) {
     return 1;
 }
 
+static int updateConflatedIntervalConfig(const char **err) {
+    UNUSED(err);
+    pubsubConflatedConfigChanged();
+    return 1;
+}
+
 /* Dynamic configuration apply callback for priority-preemptive-poll-interval-us.
  * Updates the preemption threshold on the active event loop. */
 static int updatePriorityPreemptivePollInterval(const char **err) {
@@ -3672,6 +3944,14 @@ standardConfig static_configs[] = {
     createLongLongConfig("commandlog-reply-larger-than", NULL, MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold, 1024 * 1024, MEMORY_CONFIG | SIGNED_MEMORY_CONFIG, NULL, NULL),
     createLongLongConfig("latency-monitor-threshold", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.latency_monitor_threshold, 0, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("proto-max-bulk-len", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, 1024 * 1024, LONG_MAX, server.proto_max_bulk_len, 512ll * 1024 * 1024, MEMORY_CONFIG, NULL, NULL), /* Bulk request max size */
+    createIntConfig("conflated-pubsub-interval-ms", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_interval_ms, 0, INTEGER_CONFIG, NULL, updateConflatedIntervalConfig), /* Conflated delivery interval; 0 disables conflation. */
+    createIntConfig("conflated-pubsub-max-pending-bytes", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_pending_bytes, 64 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
+    createIntConfig("conflated-pubsub-max-total-pending-bytes", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_total_pending_bytes, 256 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
+    createIntConfig("conflated-pubsub-max-pending-keys", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_pending_keys, 100000, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("conflated-pubsub-max-total-pending-keys", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_total_pending_keys, 1000000, INTEGER_CONFIG, NULL, NULL),
+    createEnumConfig("conflated-pubsub-overflow-policy", NULL, MODIFIABLE_CONFIG, conflated_overflow_enum, server.pubsub_conflated_overflow_policy, PUBSUB_CONFLATED_DROP_NEWEST, NULL, NULL),
+    createIntConfig("conflated-pubsub-flush-budget", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.pubsub_conflated_flush_budget, 4096, INTEGER_CONFIG, NULL, NULL),
+    createSizeTConfig("conflated-pubsub-backpressure-bytes", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.pubsub_conflated_backpressure_bytes, 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
@@ -3732,6 +4012,7 @@ standardConfig static_configs[] = {
     /* Special configs */
     createSpecialConfig("dir", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG | DENY_LOADING_CONFIG, setConfigDirOption, getConfigDirOption, rewriteConfigDirOption, NULL),
     createSpecialConfig("save", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigSaveOption, getConfigSaveOption, rewriteConfigSaveOption, NULL),
+    createSpecialConfig("conflated-pubsub-auto", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG | MULTI_ARG_QUOTED_CONFIG, setConfigConflatedAutoOption, getConfigConflatedAutoOption, rewriteConfigConflatedAutoOption, NULL),
     createSpecialConfig("client-output-buffer-limit", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigClientOutputBufferLimitOption, getConfigClientOutputBufferLimitOption, rewriteConfigClientOutputBufferLimitOption, NULL),
     createSpecialConfig("oom-score-adj-values", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigOOMScoreAdjValuesOption, getConfigOOMScoreAdjValuesOption, rewriteConfigOOMScoreAdjValuesOption, updateOOMScoreAdj),
     createSpecialConfig("notify-keyspace-events", NULL, MODIFIABLE_CONFIG, setConfigNotifyKeyspaceEventsOption, getConfigNotifyKeyspaceEventsOption, rewriteConfigNotifyKeyspaceEventsOption, NULL),

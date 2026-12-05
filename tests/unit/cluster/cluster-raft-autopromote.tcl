@@ -261,6 +261,28 @@ start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
     }
 }
 
+start_cluster 4 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
+    test "Raft autopromote: replace a failed voter below the target" {
+        raft_set_voter 3 no
+        wait_for_raft_cluster_size 3
+        set failed [R 2 CLUSTER MYID]
+        pause_process [srv -2 pid]
+        wait_for_condition 100 50 {[cluster_all_see_flag {0} [list $failed] fail]} else {fail "Missing FAIL"}
+        assert {![cluster_has_flag [cluster_get_node_by_id 0 $failed] learner]}
+        set loglines [count_log_lines 0]
+        raft_set_voter 3 auto
+        wait_for_condition 100 50 {
+            [CI 3 cluster_raft_role] eq "follower" && [CI 0 cluster_size] == 3 &&
+            [cluster_has_flag [cluster_get_node_by_id 0 $failed] learner]
+        } else {fail "Failed voter was not replaced in the three-voter cluster"}
+        verify_log_message 0 "*Applied ADD_VOTER*Applied DEL_VOTER*" $loglines
+
+        # The leader and the replacement can still commit with another voter down.
+        pause_process [srv -1 pid]
+        assert_equal OK [R 0 CLUSTER DELSLOTS 0]
+    }
+}
+
 start_cluster 7 0 {overrides {cluster-protocol raft cluster-node-timeout 1500}} {
     test "Raft autopromote: replace two failed voters one at a time" {
         set learners {}
@@ -356,7 +378,14 @@ start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 500}} {
         assert {$new_leader_idx > 0}
 
         set remaining_id [R $remaining CLUSTER MYID]
-        raft_add_voter $new_leader_idx $remaining
+        raft_set_voter $remaining yes
+        set config [cluster_nodes_conf_path $new_leader_idx]
+        set policy [format {(?m)^%s \S*,voter=yes(?:,| )} $remaining_id]
+        wait_for_condition 100 50 {
+            [R $new_leader_idx CLUSTER SAVECONFIG] eq "OK" &&
+            [file_has_pattern $config $policy] &&
+            ![cluster_has_flag [cluster_get_node_by_id $new_leader_idx $remaining_id] learner]
+        } else {fail "New leader did not apply the yes policy and promote the voter"}
         resume_process [srv 0 pid]
         wait_for_raft_cluster_size 5
         assert {![cluster_has_flag [cluster_get_node_by_id $new_leader_idx $remaining_id] learner]}

@@ -498,9 +498,11 @@ for the default `auto`). It reconciles the voting set by appending
   policy to `yes` or `auto`.
 
 At or below the target, a failed `auto` or `yes` voter keeps its vote until an
-eligible learner can be promoted. Above the target, the leader demotes a voter
-that is still marked `FAIL` before promoting another learner. After each
-change is applied, the leader checks the current membership again.
+eligible learner can be promoted. A leader that observed the promotion can
+then demote one voter that was already marked `FAIL` and is still failed.
+A leader that lost this history keeps the vote. Above the target, the leader
+demotes a voter that is still marked `FAIL` before promoting another learner.
+After each change is applied, the leader checks the current membership again.
 
 The leader defers a policy-requested demotion of a `no` voter while an eligible
 learner is catching up. Every automatic demotion requires a responsive majority

@@ -112,6 +112,51 @@ start_server {tags {"modules"}} {
         assert_equal [r list.getall k] {y z}
     }
 
+    test {Module ListSet keeps listpack at the count limit and rejects writes without conversion} {
+        test_config_set r list-max-listpack-size 3
+        r del k
+        r rpush k a b c
+
+        # LIST.GETALL exercises ListSet through a read-only handle.
+        assert_equal {a b c} [r list.getall k]
+        assert_encoding listpack k
+
+        foreach index {3 -4} {
+            assert_error {ERR index out of bounds} {r list.set k $index [string repeat x 9000]}
+        }
+        assert_encoding listpack k
+        assert_equal {a b c} [r lrange k 0 -1]
+
+        assert_equal OK [r list.set k -2 new]
+        assert_encoding listpack k
+        assert_equal {a new c} [r lrange k 0 -1]
+    }
+
+    test {Module ListSet converts a cached listpack entry and shrinks after a replacement} {
+        test_config_set r list-max-listpack-size 4
+        set big [string repeat x 9000]
+        r del k
+        r rpush k a b c d
+
+        # Deleting c leaves the iterator on d. Seek back to b and replace it.
+        verify_list_edit_reply [r list.edit k reverse kdr $big] {d 1 r 1 index -3 entry a}
+        assert_encoding quicklist k
+        assert_equal [list a $big d] [r lrange k 0 -1]
+
+        r del k
+        r rpush k small
+        # Including listpack overhead, these values occupy 8192 and 8193 bytes.
+        foreach {length encoding} {8178 listpack 8179 quicklist} {
+            set value [string repeat x $length]
+            assert_equal OK [r list.set k 0 $value]
+            assert_encoding $encoding k
+            assert_equal [list $value] [r lrange k 0 -1]
+        }
+        assert_equal OK [r list.set k 0 small]
+        assert_encoding listpack k
+        assert_equal small [r lrange k 0 -1]
+    }
+
     test {Module list - list entry and index should be updated when deletion} {
         set original_config [config_get_set list-max-listpack-size 1]
 

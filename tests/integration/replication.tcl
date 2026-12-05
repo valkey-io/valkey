@@ -2254,9 +2254,13 @@ start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastruc
     set primary_host [srv 0 host]
     set primary_port [srv 0 port]
 
-    # Plain keys alongside path hash keys, so the transferred RDB mixes types
-    # and gives the scan a prefix to advance past before mid-scan writes.
+    # Populate plain keys in db 1 while keeping tree1 and tree2 in db 0, so
+    # the transferred RDB mixes types and the forkless scan (which proceeds db
+    # by db) always emits tree1 and tree2 before current_save_keys_processed
+    # advances through db 1.
+    $primary select 1
     $primary debug populate 10000
+    $primary select 0
 
     # A few paths per key, including hierarchical prefixes. One path holds
     # 600 fields, past the default hash-max-listpack-entries (512), so its
@@ -2274,11 +2278,12 @@ start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastruc
 
     start_server {overrides {save {}}} {
         set replica [srv 0 client]
+        $replica select 0
 
         test "Forkless full sync transfers path hash keys intact" {
             set loglines [count_log_lines -1]
-            # Pace the scan so we can wait past a scanned prefix before
-            # mutating tree1 and tree2 mid-scan.
+            # Pace the scan so we can wait until db 0 has been emitted and the
+            # iterator is well into db 1 before mutating tree1 and tree2.
             $primary config set rdb-key-save-delay 500
             $replica replicaof $primary_host $primary_port
 

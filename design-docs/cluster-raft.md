@@ -94,6 +94,8 @@ REJECT <reason> <index> <entry>
     For conflicting voter changes or a shard epoch predicted by an
     unapplied entry, <index> identifies the conflicting entry. For a
     conflict with an applied epoch, it is the leader's last_applied.
+    While the leader's election no-op is unapplied, its index is the
+    minimum retry index. A proposer may already have applied earlier entries.
     Other REJECT reasons also carry the leader's last_applied.
 
 UNCHANGED <index> <entry>

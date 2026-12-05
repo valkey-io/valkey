@@ -1472,6 +1472,21 @@ static RaftProposalResult clusterRaftPreValidate(int type, sds data, uint64_t *r
     return result;
 }
 
+static uint64_t clusterRaftRejectIndex(uint64_t retry_after) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (!retry_after) return rs->last_applied;
+
+    /* A proposer may have applied an inherited entry before we became leader.
+     * Have it wait at least for our election no-op so we can catch up. */
+    if (rs->snapshot_term != rs->current_term) {
+        uint64_t last = raftLogLastIndex();
+        for (uint64_t i = retry_after; i <= last; i++) {
+            if (raftLogTermAt(i) == rs->current_term) return i;
+        }
+    }
+    return retry_after;
+}
+
 static int clusterRaftProcessPropose(clusterLink *link, int argc, sds *argv) {
     clusterRaftState *rs = RAFT_STATE();
 
@@ -1521,7 +1536,7 @@ static int clusterRaftProcessPropose(clusterLink *link, int argc, sds *argv) {
     if (pre_result != RAFT_RESULT_OK) {
         /* Include the state against which the leader validated the proposal. */
         if (link) {
-            uint64_t reject_index = retry_after ? retry_after : rs->last_applied;
+            uint64_t reject_index = clusterRaftRejectIndex(retry_after);
             sds msg = wireNewMsg("REJECT");
             msg = sdscatfmt(msg, " %s %U ", raftProposalResultWireReason(pre_result),
                             (unsigned long long)reject_index);
@@ -1614,7 +1629,7 @@ static void clusterRaftResolvePendingRead(raftPendingRead *r) {
         msg = sdscatfmt(msg, " %U %s %S", (unsigned long long)rs->last_applied, raftEntryTypeName(r->type), r->data);
         clusterRaftReplyProposer(r->proposer, wireFinishMsg(msg));
     } else {
-        uint64_t reject_index = retry_after ? retry_after : rs->last_applied;
+        uint64_t reject_index = clusterRaftRejectIndex(retry_after);
         sds msg = wireNewMsg("REJECT");
         msg = sdscatfmt(msg, " %s %U %s %S", raftProposalResultWireReason(result),
                         (unsigned long long)reject_index, raftEntryTypeName(r->type), r->data);

@@ -1422,6 +1422,42 @@ proc shard_of {id node_id} {
     }
 }
 
+test "Raft proto: a new leader uses its no-op as the retry index for inherited conflicts" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set self [R 0 CLUSTER MYID]
+        set peer [string repeat a 40]
+        set fd [raft_join_fake_follower $peer [string repeat b 40] auto]
+        set last [raft_wait_for_fake_voters $fd 2]
+        set epoch [dict get [cluster_get_node_by_id 0 $self] config_epoch]
+
+        # The peer led term 2. We have its slot grant and FORGET, but have only
+        # applied its no-op. The slot grant will make the FORGET fail on apply.
+        set ae "AE $peer 2 $last 1 [expr {$last + 1}] 0 3\n2 NOOP "
+        append ae "\n2 SLOT_CHANGE - 0 $self $epoch 0\n2 NODE_FORGET $self $epoch"
+        raft_send $fd $ae
+        raft_recv_until $fd "AE_ACK 2 1 [expr {$last + 3}] *"
+        raft_send $fd "TIMEOUT_NOW 2"
+        raft_recv_until $fd "VOTE_REQ $self 3 *"
+        raft_send $fd "VOTE 3 1"
+        set noop [raft_recv_until $fd "AE *\n3 NOOP*"]
+        set noop_index [expr {$last + 4}]
+
+        # The peer may already have applied the FORGET. It must wait for our
+        # no-op, even if an unrelated entry follows it.
+        R 0 CONFIG SET cluster-announce-hostname after-election.example
+        set slot_change "SLOT_CHANGE - 0 $self $epoch 1"
+        foreach entry [list $slot_change "DEL_VOTER $peer"] {
+            raft_send $fd "PROPOSE $entry"
+            assert_equal "REJECT retry-after $noop_index $entry" [raft_recv_until $fd "REJECT *"]
+        }
+
+        raft_reply_ae_ack $fd $noop 0
+        raft_send $fd "PROPOSE $slot_change"
+        raft_recv_until $fd "AE *\n3 $slot_change*"
+        close $fd
+    }
+}
+
 test "Raft proto: a follower rebases its epoch at retry-after and bounds repeated retries" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set cport [expr {[srv 0 port] + 10000}]

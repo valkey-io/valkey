@@ -410,7 +410,7 @@ foreach provider_mode {aof} {
                     fail "monitor never received the script's lines"
                 }
                 fconfigure $fd -blocking 1
-                assert_equal PONG [$primary ping]
+                assert_equal alive [$primary echo alive]
             }
 
             test "($provider_mode) Key-targeting reads block per-key, not on the global dirty offset" {
@@ -3248,6 +3248,55 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         $w2 close
         r config set aof-offload-flush-timeout 2000
         r config set aof-offload-failover-timeout 10000
+    }
+}
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+    start_server {overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+        set replica [srv 0 client]
+        test "A full sync that starts while the primary's offloaded AOF write is stuck does not wait for the disk" {
+            # A replica that is already past the handshake waits for the sync
+            # delay, so its BGSAVE starts from replicationCron while the write
+            # is stuck. (A new handshake is refused with MISCONF in that state.)
+            $primary config set repl-diskless-sync yes
+            $primary config set repl-diskless-sync-delay 3
+            $primary config set aof-offload-flush-timeout 100
+            $primary config set aof-offload-failover-timeout 500
+            $replica replicaof $primary_host $primary_port
+            wait_for_condition 100 20 {
+                [string match {*state=wait_bgsave*} [$primary info replication]]
+            } else {
+                fail "the replica did not reach wait_bgsave"
+            }
+            # The next offloaded write takes 10s, like a hung disk.
+            $primary debug aof-flush-sleep 10000000
+            set w [valkey_deferring_client -1]
+            $w set stuck:sync:k v
+            wait_for_log_messages -1 {"*dropping clients waiting for it and rejecting writes until it completes*"} 0 100 20
+            set start [clock milliseconds]
+            # The sync must not drain the stuck write on the main thread: the
+            # primary keeps answering, and the replica syncs before the disk
+            # comes back.
+            wait_for_condition 150 50 {
+                [s 0 master_link_status] eq {up}
+            } else {
+                fail "the replica did not sync while the write was stuck"
+            }
+            assert_morethan 7000 [expr {[clock milliseconds] - $start}]
+            assert_equal v [$replica get stuck:sync:k]
+            assert_equal alive [$primary echo alive]
+            $primary debug aof-flush-sleep 0
+            assert_error {*I/O error*} {$w read}
+            $w close
+            wait_for_condition 300 50 {
+                [catch {$primary set stuck:sync:k2 v}] == 0
+            } else {
+                fail "writes were not accepted again"
+            }
+        }
     }
 }
 

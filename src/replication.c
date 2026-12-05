@@ -1503,8 +1503,12 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * replication stream. Drain any offloaded AOF flush first so everything
      * in the snapshot is fsynced before it can reach a replica. A forkless
      * socket sync also carries writes made during the sync; it holds back
-     * the RDB EOF marker until those are durable (see forkless.c). */
-    if (isPrimaryReplyBlockingEnabled()) {
+     * the RDB EOF marker until those are durable (see forkless.c).
+     * Not while the offloaded write is stuck: the drain would block the main
+     * thread until the disk comes back, which is the hang the stuck handling
+     * avoids. The send limit is lifted in that state too (see
+     * getReplicationSendLimit()), so the snapshot may carry everything. */
+    if (isPrimaryReplyBlockingEnabled() && !aofOffloadFlushIsStuck()) {
         flushAppendOnlyFile(1);
         debugServerAssert(atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed) ==
                           server.primary_repl_offset);

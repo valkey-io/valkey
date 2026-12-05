@@ -1227,6 +1227,8 @@ void aofOffloadFlushCheckStuck(void) {
         if (server.cluster_enabled)
             pauseActions(PAUSE_DURING_AOF_STUCK, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET & ~PAUSE_ACTION_REPLICA);
         wakeReplicasForDurableProgress();
+        /* A forkless save waiting for durability stops waiting. */
+        replyBlockingPublishDurableOffset();
     }
     /* In cluster mode, hand over once a replica has caught up. */
     if (server.aof_bio_flush_stuck && server.cluster_enabled && !server.aof_stuck_failover_sent) {

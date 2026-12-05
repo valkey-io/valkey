@@ -725,7 +725,10 @@ static _Atomic long long durable_offset_for_threads = LLONG_MAX;
 
 /* Publish the current durably committed offset for other threads. */
 void replyBlockingPublishDurableOffset(void) {
-    long long offset = isPrimaryReplyBlockingEnabled() ? getDurablyCommittedOffset() : LLONG_MAX;
+    /* While the offloaded write is stuck the send limit is lifted, so a forkless
+     * save must not wait for durability either (see forkless.c). */
+    long long offset =
+        (isPrimaryReplyBlockingEnabled() && !aofOffloadFlushIsStuck()) ? getDurablyCommittedOffset() : LLONG_MAX;
     atomic_store_explicit(&durable_offset_for_threads, offset, memory_order_release);
 }
 

@@ -13826,9 +13826,57 @@ int moduleFreeCommand(struct ValkeyModule *module, struct serverCommand *cmd) {
     return C_OK;
 }
 
+/* Forget a parsed command that belongs to a module being unloaded, so it is
+ * rejected as an unknown command, same as a fresh lookup after the unload. */
+static void moduleForgetParsedCommand(struct serverCommand **cmd, int *read_flags, int *slot) {
+    *cmd = NULL;
+    *read_flags &= ~(READ_FLAGS_BAD_ARITY | READ_FLAGS_CROSSSLOT | READ_FLAGS_NO_KEYS);
+    *read_flags |= READ_FLAGS_COMMAND_NOT_FOUND;
+    *slot = -1;
+}
+
+/* Clients can hold pointers to the module's commands past the unload: the last
+ * command, a command parsed by an IO thread or queued in the client's command
+ * queue, a postponed command, or a command queued in MULTI. Drop all of them
+ * before the commands are freed so nothing reads a freed serverCommand. */
+static void moduleReleaseClientCommandRefs(struct ValkeyModule *module) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (c->lastcmd && moduleIsModuleCommand(module, c->lastcmd)) c->lastcmd = NULL;
+        if (c->realcmd && moduleIsModuleCommand(module, c->realcmd)) c->realcmd = NULL;
+        /* A client postponed (for example by CLIENT PAUSE) keeps its command in
+         * c->cmd and reprocesses it later. Clearing both makes processCommand
+         * reject it as an unknown command. */
+        if ((c->cmd && moduleIsModuleCommand(module, c->cmd)) ||
+            (c->parsed_cmd && moduleIsModuleCommand(module, c->parsed_cmd))) {
+            c->cmd = NULL;
+            moduleForgetParsedCommand(&c->parsed_cmd, &c->read_flags, &c->slot);
+        }
+        for (int i = c->cmd_queue.off; i < c->cmd_queue.len; i++) {
+            parsedCommand *p = &c->cmd_queue.cmds[i];
+            if (p->cmd && moduleIsModuleCommand(module, p->cmd)) moduleForgetParsedCommand(&p->cmd, &p->read_flags, &p->slot);
+        }
+        if (c->mstate) {
+            for (int j = 0; j < c->mstate->count; j++) {
+                multiCmd *mc = c->mstate->commands + j;
+                if (mc->cmd && moduleIsModuleCommand(module, mc->cmd)) {
+                    /* EXEC aborts with EXECABORT. If this client is running
+                     * EXEC right now, execCommand skips the NULL entry. */
+                    mc->cmd = NULL;
+                    c->flag.dirty_exec = 1;
+                }
+            }
+        }
+    }
+}
+
 void moduleUnregisterCommands(struct ValkeyModule *module) {
     /* Drain IO queue before modifying commands dictionary to prevent concurrent access while modifying it. */
     drainIOThreadsQueue();
+    moduleReleaseClientCommandRefs(module);
     /* Unregister all the commands registered by this module. */
     hashtableIterator iter;
     void *next;

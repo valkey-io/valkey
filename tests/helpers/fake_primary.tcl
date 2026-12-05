@@ -14,6 +14,9 @@
 set port [lindex $argv 0]
 set payload_file [lindex $argv 1]
 set announce_size [lindex $argv 2]
+# argv cannot carry NUL bytes, so allow a "<NUL>" placeholder for the
+# tests that exercise headers with embedded NULs.
+set announce_size [string map {"<NUL>" "\x00"} $announce_size]
 set stream_file [lindex $argv 3]
 set psync_reply [lindex $argv 4]
 set fullresync_offset [expr {$argc > 5 ? [lindex $argv 5] : 0}]

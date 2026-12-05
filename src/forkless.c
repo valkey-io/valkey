@@ -64,24 +64,9 @@ static int forklessSaveShouldAbort(rio *r) {
 
 
 static int connSetBlocking(connection *conn, bool blocking) {
-    int rc = (blocking) ? connBlock(conn) : connNonBlock(conn);
-    if (rc == ANET_ERR) {
-        serverLog(LL_WARNING, "forkless-save: error setting FD blocking(%d)", blocking);
-        return C_ERR;
-    }
-
-    if (blocking) {
-        if (connSendTimeout(conn, server.repl_timeout * 1000) == ANET_ERR) {
-            serverLog(LL_WARNING, "forkless-save: error setting send timeout");
-            return C_ERR;
-        }
-        if (connRecvTimeout(conn, server.repl_timeout * 1000) == ANET_ERR) {
-            serverLog(LL_WARNING, "forkless-save: error setting receive timeout");
-            return C_ERR;
-        }
-    }
-
-    return C_OK;
+    int rc = connSetTransferTimeout(conn, blocking ? server.repl_timeout * 1000LL : 0, true);
+    if (rc == C_ERR) serverLog(LL_WARNING, "forkless-save: error setting connection blocking(%d)", blocking);
+    return rc;
 }
 
 static int writeSelectDb(forklessSaveInfo *saveInfo, int new_db) {

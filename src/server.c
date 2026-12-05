@@ -2547,6 +2547,7 @@ void initServerConfig(void) {
     server.force_failover = 0;
     server.target_replica_host = NULL;
     server.target_replica_port = 0;
+    server.target_replica_sync_port = 0;
     server.failover_state = NO_FAILOVER;
 
     /* Client output buffer limits */
@@ -3410,6 +3411,10 @@ void initListeners(void) {
         listener->priv = &server.unix_ctx_config; /* Unix socket specified */
     }
 
+    if (server.rdma_replication && !connectionByType(CONN_TYPE_RDMA)) {
+        serverLog(LL_WARNING, "rdma-replication requires built-in RDMA support or the RDMA module");
+        exit(1);
+    }
     if (server.rdma_ctx_config.port != 0) {
         ct = connectionByType(CONN_TYPE_RDMA);
         if (!ct) serverPanic("Failed finding connection listener of %s", getConnectionTypeName(CONN_TYPE_RDMA));

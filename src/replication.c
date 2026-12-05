@@ -71,6 +71,12 @@ void syncWithPrimary(connection *conn);
  * the instance is configured to have no persistence. */
 int RDBGeneratedByReplication = 0;
 
+/* Bumped by every cancelReplicationHandshake() that cancels a sync. Loading
+ * a primary RDB from disk processes events, and one of them (e.g. a cluster
+ * bus message that moves us to a new primary) can cancel the sync being
+ * loaded. */
+static unsigned long long repl_handshake_cancellations = 0;
+
 /* --------------------------- Utility functions ---------------------------- */
 ConnectionType *connTypeOfReplication(void) {
     if (server.tls_replication) {
@@ -2228,9 +2234,6 @@ void replicationAttachToNewPrimary(void) {
     serverAssert(server.primary == NULL);
     replicationDiscardCachedPrimary();
 
-    /* Cancel any in progress imports (we will now use the primary's) */
-    clusterCleanSlotImportsOnFullSync();
-
     disconnectReplicas();     /* Force our replicas to resync with us as well. */
     freeReplicationBacklog(); /* Don't allow our chained replicas to PSYNC. */
 }
@@ -2533,7 +2536,16 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     emptyData(-1, empty_db_flags, replicationEmptyDbCallback);
 
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
-    if (rdbLoad(server.rdb_filename, rsi, RDBFLAGS_REPLICATION) != RDB_OK) {
+    unsigned long long cancellations = repl_handshake_cancellations;
+    int retval = rdbLoad(server.rdb_filename, rsi, RDBFLAGS_REPLICATION);
+    if (retval == RDB_OK && cancellations != repl_handshake_cancellations) {
+        /* The sync was cancelled during the load. Its transfer state is gone
+         * or belongs to a newer sync, so don't finalize it. */
+        serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while loading the DB");
+        retval = RDB_FAILED;
+    }
+
+    if (retval != RDB_OK) {
         serverLog(LL_WARNING, "Failed trying to load the PRIMARY synchronization "
                               "DB from disk, check server logs.");
         if (server.rdb_del_sync_files && allPersistenceDisabled()) {
@@ -2544,7 +2556,7 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
         }
 
         /* If disk-based RDB loading fails, remove the half-loaded dataset. */
-        serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the half-loaded data");
+        serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the loaded data");
         emptyData(-1, empty_db_flags, replicationEmptyDbCallback);
 
         /* Note that there's no point in restarting the AOF on sync failure,
@@ -3111,6 +3123,10 @@ static int dualChannelReplHandleEndOffsetResponse(connection *conn, sds *err) {
     server.repl_state = REPL_STATE_SEND_HANDSHAKE;
     serverAssert(connSetReadHandler(server.repl_transfer_s, dualChannelSetupMainConnForPsync) != C_ERR);
     dualChannelSetupMainConnForPsync(server.repl_transfer_s);
+    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_STATE_NONE) {
+        /* The main channel setup already aborted the whole sync. C_ERR would abort it again and assert. */
+        return C_RETRY;
+    }
 
     /* As the next block we will receive using this connection is the rdb, we need to prepare
      * the connection accordingly */
@@ -3298,6 +3314,21 @@ void bufferReplData(connection *conn) {
 }
 
 /* Replication: Replica side.
+ * While the local buffer is streamed into the DB the primary client has no
+ * read handler, so a dropped connection is only noticed when the progress
+ * callback's write to it fails. When that happens the rest of the buffer is
+ * discarded and the sync is aborted, the same way the transfer is aborted when
+ * the main channel is lost while buffering (see readIntoReplDataBlock). The
+ * replica can't complete or acknowledge the sync without the link, and it
+ * resyncs once it reconnects. */
+static int primaryConnBrokenWhileStreaming(client *c) {
+    if (!c->conn || connGetState(c->conn) == CONN_STATE_CONNECTED) return 0;
+    dualChannelServerLog(LL_WARNING, "Primary connection lost while streaming local replication buffer: %s",
+                         connGetLastError(c->conn));
+    return 1;
+}
+
+/* Replication: Replica side.
  * Streams accumulated replication data into the database while freeing read nodes */
 int streamReplDataBufToDb(client *c) {
     serverAssert(c->flag.primary);
@@ -3316,6 +3347,10 @@ int streamReplDataBufToDb(client *c) {
         offset += used;
         listDelNode(server.pending_repl_data.blocks, cur);
         replStreamProgressCallback(offset, used, &last_progress_callback);
+        if (!server.pending_repl_data.blocks || primaryConnBrokenWhileStreaming(c)) {
+            blockingOperationEnds();
+            return C_ERR;
+        }
     }
     blockingOperationEnds();
     if (!server.pending_repl_data.blocks) {
@@ -3340,7 +3375,7 @@ void dualChannelSyncSuccess(void) {
         /* Verify sync is still in progress */
         if (server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE) {
             replicationAbortDualChannelSyncTransfer();
-            replicationUnsetPrimary();
+            freeClientAsync(server.primary);
         }
         return;
     }
@@ -3589,7 +3624,12 @@ int replicaProcessPsyncReply(connection *conn) {
      * Return PSYNC_NOT_SUPPORTED on errors we don't understand, otherwise
      * return PSYNC_TRY_LATER if we believe this is a transient error. */
 
-    if (!strncmp(reply, "-NOMASTERLINK", 13) || !strncmp(reply, "-LOADING", 8)) {
+    /* The primary replied with a transient error: it cannot serve a PSYNC
+     * right now, but will be able to in the future. Retry PSYNC later instead
+     * of falling back to the legacy SYNC command, because a SYNC full resync
+     * does not carry the +FULLRESYNC offset baseline, which would leave the
+     * replica in pre_psync mode (no ACKs, breaking WAIT / psync / failover). */
+    if (!strncmp(reply, "-NOMASTERLINK", 13) || !strncmp(reply, "-LOADING", 8) || !strncmp(reply, "-BUSY", 5)) {
         serverLog(LL_NOTICE,
                   "Primary is currently unable to PSYNC "
                   "but should be in the future: %s",
@@ -3934,6 +3974,14 @@ int syncWithPrimaryHandleReceiveNodeIDReplyState(connection *conn) {
 }
 
 int syncWithPrimaryHandleSendPsyncState(connection *conn) {
+    /* Debug hook: pause the replica right before it sends PSYNC to its
+     * primary, so a test can put the primary into a transient (e.g. BUSY)
+     * state and deterministically reproduce the PSYNC -> SYNC downgrade race. */
+    if (server.debug_pause_before_psync) {
+        server.debug_pause_before_psync = 0;
+        debugPauseProcess();
+    }
+
     if (replicaSendPsyncCommand(conn) == PSYNC_WRITE_ERROR) {
         sds err = sdsnew("Write error sending the PSYNC command.");
         abortFailover(err);
@@ -4369,6 +4417,7 @@ int cancelReplicationHandshake(int reconnect) {
     } else {
         return 0;
     }
+    repl_handshake_cancellations++;
 
     if (!reconnect) return 1;
 

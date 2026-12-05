@@ -76,6 +76,7 @@ int clusterDelNodeSlots(clusterNode *node);
 void clusterMoveNodeSlots(clusterNode *from_node, clusterNode *to_node, int *slots, int *importing_slots, int *migrating_slots);
 void clusterNodeSetSlotBit(clusterNode *n, int slot);
 static void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required);
+static int clusterReplicaChainReaches(clusterNode *node, clusterNode *target);
 void clusterHandleReplicaFailover(void);
 void clusterHandleReplicaMigration(int max_replicas);
 int bitmapTestBit(unsigned char *bitmap, int pos);
@@ -592,6 +593,23 @@ static clusterMsg *getMessageFromSendBlock(clusterMsgSendBlock *msgblock) {
  * Initialization
  * -------------------------------------------------------------------------- */
 
+/* Returns a node whose replicaof chain leads back to itself, or NULL if the
+ * loaded config has no replicaof cycle (for example A -> B -> A). */
+static clusterNode *clusterFindReplicaofCycle(void) {
+    clusterNode *found = NULL;
+    dictIterator *di = dictGetIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        clusterNode *n = dictGetVal(de);
+        if (n->replicaof && clusterReplicaChainReaches(n->replicaof, n)) {
+            found = n;
+            break;
+        }
+    }
+    dictReleaseIterator(di);
+    return found;
+}
+
 /* Load the cluster config from 'filename'.
  *
  * If the file does not exist or is zero-length (this may happen because
@@ -936,6 +954,17 @@ int clusterLoadConfig(char *filename) {
     }
     /* Config sanity check */
     if (server.cluster->myself == NULL) goto fmterr;
+
+    /* A replicaof cycle cannot be resolved from the file alone, since there is
+     * no way to tell which link is stale, and it can make
+     * clusterNodeGetPrimary() loop forever. Refuse to load it. */
+    clusterNode *cycle_node = clusterFindReplicaofCycle();
+    if (cycle_node) {
+        serverLog(LL_WARNING,
+                  "Replicaof cycle detected: node %.40s replicates node %.40s, whose replicaof chain leads back to it",
+                  cycle_node->name, cycle_node->replicaof->name);
+        goto fmterr;
+    }
 
     zfree(line);
     fclose(fp);
@@ -2662,7 +2691,9 @@ int verifyGossipSectionNodeIds(clusterMsgDataGossip *g, uint16_t count) {
 void clusterProcessGossipSection(clusterMsg *hdr, clusterLink *link) {
     uint16_t count = ntohs(hdr->count);
     clusterMsgDataGossip *g = (clusterMsgDataGossip *)hdr->data.ping.gossip;
-    clusterNode *sender = link->node ? link->node : clusterLookupNode(hdr->sender, CLUSTER_NAMELEN);
+    /* A node still in handshake has a random name and is not known yet, so it
+     * must not be trusted to introduce new nodes. */
+    clusterNode *sender = link->node && !nodeInHandshake(link->node) ? link->node : clusterLookupNode(hdr->sender, CLUSTER_NAMELEN);
 
     /* Abort if the gossip contains invalid node IDs to avoid adding incorrect information to
      * the nodes dictionary. An invalid ID indicates memory corruption on the sender side. */
@@ -3391,8 +3422,11 @@ static char *getLoadableIpExtension(char *value, int af) {
 }
 
 /* We previously validated the extensions, so this function just needs to
- * handle the extensions. */
-void clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
+ * handle the extensions.
+ *
+ * The function returns 1 if the link is still valid after the extensions
+ * were processed, otherwise 0 if the link was freed. */
+int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     clusterNode *sender = link->node ? link->node : clusterLookupNode(hdr->sender, CLUSTER_NAMELEN);
     char *ext_hostname = NULL;
     char *ext_humannodename = NULL;
@@ -3432,6 +3466,13 @@ void clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_FORGOTTEN_NODE) {
             clusterMsgPingExtForgottenNode *forgotten_node_ext = &(ext->ext[0].forgotten_node);
             clusterNode *n = clusterLookupNode(forgotten_node_ext->name, CLUSTER_NAMELEN);
+            if (n == sender) {
+                serverLog(LL_WARNING,
+                          "Received invalid FORGOTTEN_NODE extension from node %.40s naming itself; closing link",
+                          sender->name);
+                freeClusterLink(link);
+                return 0;
+            }
             if (n && n != myself && !(nodeIsReplica(myself) && myself->replicaof == n)) {
                 sds id = sdsnewlen(forgotten_node_ext->name, CLUSTER_NAMELEN);
                 dictEntry *de = dictAddOrFind(server.cluster->nodes_black_list, id);
@@ -3477,6 +3518,7 @@ void clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     if (ext_shardid == NULL) ext_shardid = clusterNodeGetPrimary(sender)->shard_id;
 
     updateShardId(sender, ext_shardid);
+    return 1;
 }
 
 static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) {
@@ -3709,6 +3751,20 @@ int clusterIsValidPacket(clusterLink *link) {
     return 1;
 }
 
+/* Returns 1 if `target` is on the replicaof chain starting at `node`. Making
+ * `target` the replica of `node` would then close a cycle in our view. The
+ * walk is bounded by the node count because the chain may already contain a
+ * cycle that does not include `target`. */
+static int clusterReplicaChainReaches(clusterNode *node, clusterNode *target) {
+    unsigned long hops = dictSize(server.cluster->nodes);
+    clusterNode *n = node;
+    while (n != NULL && hops-- > 0) {
+        if (n == target) return 1;
+        n = n->replicaof;
+    }
+    return 0;
+}
+
 /* When this function is called, there is a packet to process starting
  * at link->rcvbuf. Releasing the buffer is up to the caller, so this
  * function should just handle the higher level stuff of processing the
@@ -3914,8 +3970,7 @@ int clusterProcessPacket(clusterLink *link) {
                 }
 
                 /* If this is a MEET packet from an unknown node, we still process
-                 * the gossip section here since we have to trust the sender because
-                 * of the message type. */
+                 * the gossip section here, but only to update nodes we already know. */
                 clusterProcessGossipSection(hdr, link);
             } else if (sender->link && nodeExceedsHandshakeTimeout(sender, now)) {
                 /* The MEET packet is from a known node, after the handshake timeout, so the sender
@@ -4157,8 +4212,22 @@ int clusterProcessPacket(clusterLink *link) {
                     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE);
                 }
 
-                /* Primary node changed for this replica? */
-                if (sender_claimed_primary && sender->replicaof != sender_claimed_primary) {
+                /* Primary node changed for this replica?
+                 *
+                 * Skip the update if the claimed primary is still a replica of
+                 * `sender` in our view. That view is stale, because `sender` now
+                 * claims it as its primary. Adopting the claim would close a
+                 * replicaof cycle and trip the assertion in clusterNodeGetPrimary().
+                 * We keep the current link and let the claimed primary's own
+                 * packet, which announces its primary role, correct our view. */
+                int primary_changed = sender_claimed_primary && sender->replicaof != sender_claimed_primary;
+                if (primary_changed && clusterReplicaChainReaches(sender_claimed_primary, sender)) {
+                    serverLog(LL_NOTICE,
+                              "Ignoring claim of node %.40s (%s) that it replicates node %.40s (%s): in our view the claimed "
+                              "primary replicates it, directly or through a chain, so adopting the claim would close a replicaof cycle",
+                              sender->name, sender->human_nodename, sender_claimed_primary->name,
+                              sender_claimed_primary->human_nodename);
+                } else if (primary_changed) {
                     if (sender->replicaof) clusterNodeRemoveReplica(sender->replicaof, sender);
                     serverLog(LL_NOTICE, "Node %.40s (%s) is now a replica of node %.40s (%s) in shard %.40s",
                               sender->name, sender->human_nodename, sender_claimed_primary->name,
@@ -4280,7 +4349,7 @@ int clusterProcessPacket(clusterLink *link) {
         /* Get info from the gossip section */
         if (sender) {
             clusterProcessGossipSection(hdr, link);
-            clusterProcessPingExtensions(hdr, link);
+            if (!clusterProcessPingExtensions(hdr, link)) return 0;
         }
     } else if (type == CLUSTERMSG_TYPE_FAIL) {
         clusterNode *failing;
@@ -7627,7 +7696,12 @@ void clusterCommandSetSlot(client *c) {
             }
         }
 
-        if (num_eligible_replicas != 0) {
+        if (num_eligible_replicas != 0 && c->flag.deny_blocking) {
+            /* The client cannot block (MULTI, scripts), so it cannot wait for
+             * the acks. Apply the change now and replicate it afterwards, the
+             * way WAIT returns immediately for such clients. */
+            forceCommandPropagation(c, PROPAGATE_REPL);
+        } else if (num_eligible_replicas != 0) {
             forceCommandPropagation(c, PROPAGATE_REPL);
             /* We are a primary and this is the first time we see this `SETSLOT`
              * command. Force-replicate the command to all of our replicas

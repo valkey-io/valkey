@@ -1264,8 +1264,18 @@ void databasesCron(void) {
     if (server.active_expire_enabled) {
         if (!iAmPrimary()) {
             expireReplicaKeys();
-        } else if (!server.import_mode) {
-            activeExpireCycle(ACTIVE_EXPIRE_CYCLE_SLOW);
+        } else {
+            if (!server.import_mode) {
+                activeExpireCycle(ACTIVE_EXPIRE_CYCLE_SLOW);
+            }
+            /* If this node was previously a writable replica
+             * and replicaKeysWithExpire is not empty,
+             * it needs to be cleaned up;
+             * otherwise, it may lead to memory leaks. */
+            size_t replica_key_count = getReplicaKeyWithExpireCount();
+            if (replica_key_count > 0) {
+                flushReplicaKeysWithExpireList();
+            }
         }
     }
 
@@ -1587,10 +1597,16 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     }
 
     /* Check if a background saving or AOF rewrite in progress terminated. */
-    if (hasActiveChildProcess() || ldbPendingChildren()) {
+    int had_child = hasActiveChildProcess();
+    if (had_child || ldbPendingChildren()) {
         run_with_period(1000) receiveChildInfo();
         checkChildrenDone();
-    } else {
+    }
+
+    /* Forked script debugging sessions are not the active child, and an idle
+     * one can live indefinitely, so they must not postpone the save points and
+     * the automatic AOF rewrite. */
+    if (!had_child && !hasActiveChildProcess()) {
         /* If there is not a background saving/rewrite in progress check if
          * we have to save/rewrite now. */
         for (j = 0; j < server.saveparamslen; j++) {
@@ -2900,6 +2916,7 @@ void initServer(void) {
     server.client_mem_usage_buckets = NULL;
     server.debug_client_enforce_reply_list = 0;
     server.debug_force_free_primary_async = 0;
+    server.debug_pause_before_psync = 0;
     resetReplicationBuffer();
 
     /* Make sure the locale is set on startup based on the config file. */
@@ -7506,19 +7523,22 @@ __attribute__((weak)) int main(int argc, char **argv) {
  * HSET specific command extended options - FXX/FNX
  * Common command extended options - EX/EXAT/PX/PXAT/KEEPTTL
  *
- * Function takes pointers to client, flags, unit, expire_idx, pointer to pointer of expire obj if needed
- * to be determined and command_type which can be COMMAND_GET or COMMAND_SET.
+ * Function takes pointers to client, flags, unit, expire_idx, pointer to pointer of expire obj, compare_idx,
+ * pointer to pointer of compare obj if needed to be determined and command_type which can be COMMAND_GET
+ * or COMMAND_SET.
  *
  * If there are any syntax violations C_ERR is returned else C_OK is returned.
  *
  * Input flags are updated upon parsing the arguments. Unit, expire_idx and expire are updated if there are any
- * EX/EXAT/PX/PXAT arguments. Unit is updated to millisecond if PX/PXAT is set.
+ * EX/EXAT/PX/PXAT arguments. Unit is updated to millisecond if PX/PXAT is set. compare_idx and compare_val are
+ * updated if there is an IFEQ argument.
  *
  * max_args provides a way to limit the scan to a specific range of arguments.
  */
-int parseExtendedCommandArgumentsOrReply(client *c, int *flags, int *unit, int *expire_idx, robj **expire, robj **compare_val, int command_type, int max_args) {
+int parseExtendedCommandArgumentsOrReply(client *c, int *flags, int *unit, int *expire_idx, robj **expire, int *compare_idx, robj **compare_val, int command_type, int max_args) {
     int j = command_type == COMMAND_SET ? 3 : 2;
     if (expire_idx) *expire_idx = -1;
+    if (compare_idx) *compare_idx = -1;
     for (; j < max_args; j++) {
         char *opt = c->argv[j]->ptr;
         robj *next = (j == max_args - 1) ? NULL : c->argv[j + 1];
@@ -7555,6 +7575,7 @@ int parseExtendedCommandArgumentsOrReply(client *c, int *flags, int *unit, int *
         {
             *flags |= ARGS_SET_IFEQ;
             *compare_val = next;
+            if (compare_idx) *compare_idx = j + 1;
             j++;
         } else if ((opt[0] == 'g' || opt[0] == 'G') &&
                    (opt[1] == 'e' || opt[1] == 'E') &&

@@ -151,11 +151,11 @@ proc wait_replica_acked_ofs {primary replica replica_host replica_port} {
     $replica config set hz 10
 }
 
-proc wait_for_ofs_sync {r1 r2} {
-    wait_for_condition 50 100 {
+proc wait_for_ofs_sync {r1 r2 {maxtries 50} {delay 100}} {
+    wait_for_condition $maxtries $delay {
         [status $r1 master_repl_offset] eq [status $r2 master_repl_offset]
     } else {
-        fail "replica offset didn't match in time"
+        fail "replica offset didn't match in time ([status $r1 master_repl_offset] vs [status $r2 master_repl_offset])"
     }
 }
 
@@ -712,14 +712,19 @@ proc process_is_paused pid {
     return [string match {*T*} [lindex [exec ps j $pid] 16]]
 }
 
-proc pause_process pid {
-    exec kill -SIGSTOP $pid
+# Wait until the process enters a paused state.
+proc wait_process_paused pid {
     wait_for_condition 50 100 {
-        [string match {*T*} [lindex [exec ps j $pid] 16]]
+        [process_is_paused $pid]
     } else {
         puts [exec ps j $pid]
         fail "process didn't stop"
     }
+}
+
+proc pause_process pid {
+    exec kill -SIGSTOP $pid
+    wait_process_paused $pid
 }
 
 proc resume_process pid {

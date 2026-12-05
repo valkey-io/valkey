@@ -23,6 +23,7 @@ typedef struct {
         struct {
             sds temp_file;
             sds final_file;
+            off_t size;
         } file;
         struct {
             list *clients;
@@ -487,6 +488,7 @@ static void cleanupSaveInfoAndEmitEndMetrics(forklessSaveInfo *saveInfo) {
     /* A cancel must not count as a failed save, so skip the metrics that set
      * lastbgsave_status (like the fork child's SIGUSR1 whitelist). */
     if (!cancelled && saveInfo->write_target == RDB_WRITE_TARGET_DISK) {
+        if (success) server.rdb_current_size = saveInfo->u.file.size;
         rdbRecordEndMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->err_code, time(NULL));
     }
     /* startSaving() fired the persistence start event in this process, so a
@@ -543,6 +545,7 @@ static void forklessSaveCloseSnapshotFile(void *args[]) {
                   saveInfo->u.file.temp_file, strerror(errno));
         saveInfo->err_code = C_ERR;
     }
+    saveInfo->u.file.size = ftello(saveInfo->save_rio.io.file.fp);
     if (fclose(saveInfo->save_rio.io.file.fp) != 0) {
         serverLog(LL_WARNING, "forkless-save: error closing temp file [%s]: %s",
                   saveInfo->u.file.temp_file, strerror(errno));

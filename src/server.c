@@ -6836,6 +6836,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "rdb_current_bgsave_type:%s\r\n", current_bgsave_type,
                 "rdb_last_bgsave_type:%s\r\n", last_bgsave_type,
                 "rdb_last_save_time:%jd\r\n", (intmax_t)server.lastsave,
+                "rdb_current_size:%lld\r\n", (long long)server.rdb_current_size,
                 "rdb_last_bgsave_status:%s\r\n", (server.lastbgsave_status == C_OK) ? "ok" : "err",
                 "rdb_last_bgsave_time_sec:%jd\r\n", (intmax_t)server.rdb_save_time_last,
                 "rdb_current_bgsave_time_sec:%jd\r\n", (intmax_t)(isSaveInProgress() ? time(NULL) - server.rdb_save_time_start : -1),

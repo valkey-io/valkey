@@ -2280,7 +2280,7 @@ void unlinkClient(client *c) {
         if (server.child_type && !c->flag.repl_rdb_channel) {
             connShutdown(c->conn);
         } else if (c->flag.repl_rdb_channel) {
-            shutdown(c->conn->fd, SHUT_RDWR);
+            connShutdownTransport(c->conn);
         }
         connClose(c->conn);
         c->conn = NULL;

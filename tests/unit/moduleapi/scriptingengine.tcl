@@ -554,3 +554,55 @@ start_server {tags {"modules external:skip tls:skip"}} {
         assert_equal 1 [r hello.debugread]
     }
 }
+
+start_server {tags {"modules external:skip tls:skip"}} {
+    r module load $testmodule
+
+    test {Script debugger keeps engine selection per client} {
+        set c1 [valkey_client]
+        test_defer [list catch [list $c1 close]]
+        set c2 [valkey_client]
+        test_defer [list catch [list $c2 close]]
+        set c3 [valkey_client]
+        test_defer [list catch [list $c3 close]]
+
+        assert_equal OK [$c1 script debug sync lua]
+        assert_equal OK [$c2 script debug sync hello]
+        # Disabling debug on an unarmed client must not affect armed clients.
+        assert_equal OK [$c3 script debug no]
+
+        # Client 1 selected lua; client 2's SCRIPT DEBUG must not hijack it.
+        assert_match {*Stopped at 1*} [$c1 eval {return 1} 0]
+        assert_match {*LUA debugger help:*} [$c1 help]
+        assert_match {*<endsession>*} [$c1 c]
+        $c1 close
+
+        # Client 2 selected hello; client 1's session must not affect it.
+        assert_equal {{>>>   0: ARGS 0}} [$c2 eval "#!hello\nFUNCTION foo\nARGS 0\nRETURN" 0 167]
+        assert_match {*HELLO debugger help:*} [$c2 help]
+        assert_equal {<endsession>} [$c2 c]
+        $c2 close
+        $c3 close
+    }
+
+    test {Unloading a scripting engine detaches only clients debugging it} {
+        set c1 [valkey_client]
+        test_defer [list catch [list $c1 close]]
+        set c2 [valkey_client]
+        test_defer [list catch [list $c2 close]]
+
+        assert_equal OK [$c1 script debug sync hello]
+        assert_equal OK [$c2 script debug sync lua]
+        assert_equal OK [r module unload helloengine]
+
+        # Client 1 was debugging the unloaded engine: detached cleanly, no UAF/crash.
+        assert_equal 1 [$c1 eval {return 1} 0]
+        assert_equal PONG [r ping]
+        $c1 close
+
+        # Client 2 was debugging lua: unaffected by unloading helloengine.
+        assert_match {*Stopped at 1*} [$c2 eval {return 2} 0]
+        assert_match {*<endsession>*} [$c2 c]
+        $c2 close
+    }
+}

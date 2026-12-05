@@ -164,6 +164,8 @@ int scriptingEngineManagerRegister(const char *engine_name,
  *
  * - `engine_name`: name of the engine to remove
  */
+static void scriptingEngineDebuggerDetachEngine(scriptingEngine *engine);
+
 int scriptingEngineManagerUnregister(const char *engine_name) {
     dictEntry *entry = dictUnlink(engineMgr.engines, engine_name);
     if (entry == NULL) {
@@ -173,6 +175,7 @@ int scriptingEngineManagerUnregister(const char *engine_name) {
 
     scriptingEngine *e = dictGetVal(entry);
 
+    scriptingEngineDebuggerDetachEngine(e);
     functionsRemoveLibFromEngine(e);
     evalRemoveScriptsFromEngine(e);
 
@@ -509,6 +512,8 @@ static inline void freeLogEntry(void *obj) {
 /* Initialize script debugger data structures. */
 void scriptingEngineDebuggerInit(void) {
     ds.engine = NULL;
+    ds.commands = NULL;
+    ds.commands_len = 0;
     ds.conn = NULL;
     ds.active = 0;
     ds.logs = listCreate();
@@ -526,11 +531,13 @@ void debugScriptFlushLog(list *log) {
 
 /* Enable debug mode of scripts for this client. */
 int scriptingEngineDebuggerEnable(client *c, scriptingEngine *engine, sds *err) {
+    const debuggerCommand *commands = NULL;
+    size_t commands_len = 0;
     debuggerEnableRet ret = scriptingEngineCallDebuggerEnable(
         engine,
         VMSE_EVAL,
-        &ds.commands,
-        &ds.commands_len);
+        &commands,
+        &commands_len);
 
     if (ret == VMSE_DEBUG_NOT_SUPPORTED) {
         *err = sdscatfmt(sdsempty(),
@@ -543,11 +550,9 @@ int scriptingEngineDebuggerEnable(client *c, scriptingEngine *engine, sds *err) 
                          scriptingEngineGetName(engine));
         return C_ERR;
     }
-    ds.engine = engine;
+    c->debug_engine = engine;
     c->flag.lua_debug = 1;
-    debugScriptFlushLog(ds.logs);
-    sdsfree(ds.cbuf);
-    ds.cbuf = sdsempty();
+    c->flag.lua_debug_sync = 0;
     return C_OK;
 }
 
@@ -555,16 +560,44 @@ int scriptingEngineDebuggerEnable(client *c, scriptingEngine *engine, sds *err) 
  * to properly shut down a client debugging session, see scriptingEngineDebuggerEndSession()
  * for more information. */
 void scriptingEngineDebuggerDisable(client *c) {
-    if (ds.engine == NULL) {
-        /* No debug session enabled. */
+    if (c->debug_engine == NULL) {
+        /* No debug session enabled for this client. */
+        c->flag.lua_debug = 0;
+        c->flag.lua_debug_sync = 0;
         return;
     }
 
-    ds.commands = NULL;
-    ds.commands_len = 0;
+    scriptingEngine *engine = c->debug_engine;
+    c->debug_engine = NULL;
     c->flag.lua_debug = 0;
     c->flag.lua_debug_sync = 0;
-    scriptingEngineCallDebuggerDisable(ds.engine, VMSE_EVAL);
+    if (ds.engine == engine && !ds.active) {
+        ds.engine = NULL;
+        ds.commands = NULL;
+        ds.commands_len = 0;
+    }
+    scriptingEngineCallDebuggerDisable(engine, VMSE_EVAL);
+}
+
+/* Detach any clients and debugger state referencing an engine before it is freed. */
+static void scriptingEngineDebuggerDetachEngine(scriptingEngine *engine) {
+    if (server.clients != NULL) {
+        listIter li;
+        listNode *ln;
+
+        listRewind(server.clients, &li);
+        while ((ln = listNext(&li))) {
+            client *c = listNodeValue(ln);
+            if (c->debug_engine == engine) {
+                scriptingEngineDebuggerDisable(c);
+            }
+        }
+    }
+    if (ds.engine == engine) {
+        ds.engine = NULL;
+        ds.commands = NULL;
+        ds.commands_len = 0;
+    }
 }
 
 /* Append a log entry to the specified debug state log. */
@@ -642,24 +675,37 @@ void scriptingEngineDebuggerFlushLogs(void) {
  * The caller should call scriptingEngineDebuggerEndSession() only if
  * scriptDebugStartSession() returned 1. */
 int scriptingEngineDebuggerStartSession(client *c) {
+    if (c->debug_engine == NULL) {
+        return 0;
+    }
+
     /* The session talks to the client running this script, not to the last
      * client that ran SCRIPT DEBUG. Another client's session, or SCRIPT DEBUG NO
      * from another client, may have reset the engine's debugger since this
      * client enabled it, so enable it again. */
-    if (scriptingEngineCallDebuggerEnable(ds.engine, VMSE_EVAL, &ds.commands, &ds.commands_len) != VMSE_DEBUG_ENABLED) {
+    if (scriptingEngineCallDebuggerEnable(c->debug_engine, VMSE_EVAL, &ds.commands, &ds.commands_len) != VMSE_DEBUG_ENABLED) {
         addReplyErrorFormat(c, "The scripting engine '%s' failed to initialize interactive script debugging",
-                            scriptingEngineGetName(ds.engine));
+                            scriptingEngineGetName(c->debug_engine));
+        ds.commands = NULL;
+        ds.commands_len = 0;
         return 0;
     }
+    ds.engine = c->debug_engine;
     ds.conn = c->conn;
     ds.maxlen = DS_MAX_LEN_DEFAULT;
     ds.maxlen_hint_sent = 0;
     ds.forked = !c->flag.lua_debug_sync;
+    debugScriptFlushLog(ds.logs);
+    sdsfree(ds.cbuf);
+    ds.cbuf = sdsempty();
     if (ds.forked) {
         pid_t cp = serverFork(CHILD_TYPE_LDB);
         if (cp == -1) {
             addReplyErrorFormat(c, "Fork() failed: can't run EVAL in debugging mode: %s", strerror(errno));
             ds.conn = NULL;
+            ds.engine = NULL;
+            ds.commands = NULL;
+            ds.commands_len = 0;
             return 0;
         } else if (cp == 0) {
             /* Child. Let's ignore important signals handled by the parent. */
@@ -679,6 +725,9 @@ int scriptingEngineDebuggerStartSession(client *c) {
             listAddNodeTail(ds.children, (void *)(unsigned long)cp);
             freeClientAsync(c); /* Close the client in the parent side. */
             ds.conn = NULL;     /* The session belongs to the child. */
+            ds.engine = NULL;
+            ds.commands = NULL;
+            ds.commands_len = 0;
             return 0;
         }
     } else {
@@ -723,8 +772,11 @@ void scriptingEngineDebuggerEndSession(client *c) {
     scriptingEngineCallDebuggerEnd(ds.engine, VMSE_EVAL);
 
     /* The client is closed after this reply, so the session must not keep
-     * using its connection. */
+     * using its connection or engine reference. */
     ds.conn = NULL;
+    ds.engine = NULL;
+    ds.commands = NULL;
+    ds.commands_len = 0;
     ds.active = 0;
 }
 

@@ -45,6 +45,10 @@
 #include <string.h>
 #include "entry.h"
 
+#define HASH_FIND_BATCH_SIZE 16
+static_assert(HASH_FIND_BATCH_SIZE <= HASHTABLE_FIND_BATCH_MAX_SIZE,
+              "Hash batch size exceeds hashtable batch lookup limit");
+
 /* enumeration of all the possible return values of commands manipulating fields expiration. */
 typedef enum {
     /* SDS aux flag. If set, it indicates that the entry has TTL metadata set. */
@@ -1278,9 +1282,7 @@ void hincrbyCommand(client *c) {
      * when hash has volatile item, since we do not know what will the field state be when the command reach the replica.
      * HSET is used to override the resulting value and HSETEX is used in order to maintain the expiration time on the target. */
     if (has_volatile_fields) {
-        char buf[MAX_LONG_DOUBLE_CHARS];
-        int len = ld2string(buf, sizeof(buf), value, LD_STR_HUMAN);
-        robj *newobj = createRawStringObject(buf, len);
+        robj *newobj = createStringObjectFromLongLong(value);
         if (expiry == EXPIRY_NONE) {
             rewriteClientCommandArgument(c, 0, shared.hset);
             rewriteClientCommandArgument(c, 3, newobj);
@@ -1407,10 +1409,6 @@ static void addHashFieldToReply(client *c, robj *o, sds field) {
     }
 }
 
-#define HMGET_FIND_BATCH_SIZE 16
-static_assert(HMGET_FIND_BATCH_SIZE <= HASHTABLE_FIND_BATCH_MAX_SIZE,
-              "HMGET batch size exceeds hashtable batch lookup limit");
-
 static void addHashEntryToReply(client *c, const entry *hash_entry) {
     if (hash_entry == NULL) {
         addReplyNull(c);
@@ -1424,10 +1422,10 @@ static void addHashEntryToReply(client *c, const entry *hash_entry) {
 }
 
 static void hmgetReplyWithHashtable(client *c, hashtable *ht, robj **fields, size_t count) {
-    const void *keys[HMGET_FIND_BATCH_SIZE];
-    void *found_entries[HMGET_FIND_BATCH_SIZE];
+    const void *keys[HASH_FIND_BATCH_SIZE];
+    void *found_entries[HASH_FIND_BATCH_SIZE];
     while (count) {
-        size_t batch = count > HMGET_FIND_BATCH_SIZE ? HMGET_FIND_BATCH_SIZE : count;
+        size_t batch = count > HASH_FIND_BATCH_SIZE ? HASH_FIND_BATCH_SIZE : count;
 
         for (size_t i = 0; i < batch; i++) {
             keys[i] = objectGetVal(fields[i]);
@@ -1794,7 +1792,7 @@ void hsetexCommand(client *c) {
     for (; fields_index < c->argc - 1; fields_index++) {
         if (!strcasecmp(objectGetVal(c->argv[fields_index]), "fields")) {
             /* checking optional flags */
-            if (parseExtendedCommandArgumentsOrReply(c, COMMAND_HSET, 2, fields_index++, &flags, &unit, &expire_idx, &expire, &comparison, NULL, NULL, NULL) != C_OK) return;
+            if (parseExtendedCommandArgumentsOrReply(c, COMMAND_HSET, 2, fields_index++, &flags, &unit, &expire_idx, &expire, NULL, &comparison, NULL, NULL, NULL) != C_OK) return;
             if (getLongLongFromObjectOrReply(c, c->argv[fields_index++], &num_fields, NULL) != C_OK) return;
             break;
         }
@@ -2059,7 +2057,7 @@ void hgetexCommand(client *c) {
     for (; fields_index < c->argc - 1; fields_index++) {
         if (!strcasecmp(objectGetVal(c->argv[fields_index]), "fields")) {
             /* checking optional flags */
-            if (parseExtendedCommandArgumentsOrReply(c, COMMAND_HGET, 2, fields_index++, &flags, &unit, NULL, &expire, &comparison, NULL, NULL, NULL) != C_OK) return;
+            if (parseExtendedCommandArgumentsOrReply(c, COMMAND_HGET, 2, fields_index++, &flags, &unit, NULL, &expire, NULL, &comparison, NULL, NULL, NULL) != C_OK) return;
             if (getLongLongFromObjectOrReply(c, c->argv[fields_index++], &num_fields, NULL) != C_OK) return;
             break;
         }
@@ -2612,6 +2610,41 @@ void hpersistCommand(client *c) {
     commitDeferredReplyBuffer(c, 1);
 }
 
+static void addHashExpiryToReply(client *c, mstime_t expiry, mstime_t basetime, int unit) {
+    if (expiry == EXPIRY_NONE) {
+        addReplyLongLong(c, -1);
+    } else {
+        mstime_t ttl = expiry - basetime;
+        if (ttl < 0) ttl = 0;
+        addReplyLongLong(c, unit == UNIT_MILLISECONDS ? ttl : ((ttl + 500) / 1000));
+    }
+}
+
+static void httlReplyWithHashtable(client *c, hashtable *ht, robj **fields, size_t count, mstime_t basetime, int unit) {
+    const void *keys[HASH_FIND_BATCH_SIZE];
+    void *found_entries[HASH_FIND_BATCH_SIZE];
+    while (count) {
+        size_t batch = count > HASH_FIND_BATCH_SIZE ? HASH_FIND_BATCH_SIZE : count;
+
+        for (size_t i = 0; i < batch; i++) {
+            keys[i] = objectGetVal(fields[i]);
+        }
+
+        uint32_t found = hashtableFindBatch(ht, (int)batch, keys, found_entries);
+
+        for (size_t i = 0; i < batch; i++) {
+            if ((found >> i) & 1) {
+                addHashExpiryToReply(c, entryGetExpiry(found_entries[i]), basetime, unit);
+            } else {
+                addReplyLongLong(c, -2);
+            }
+        }
+
+        fields += batch;
+        count -= batch;
+    }
+}
+
 /* High-Level Algorithm of HTTL / HPTTL / HEXPIRETIME / HPEXPIRETIME Commands:
  *
  * - These commands return the remaining time to live (TTL) or absolute expiry time
@@ -2664,15 +2697,16 @@ void httlGenericCommand(client *c, mstime_t basetime, int unit) {
     /* From this point we would return array reply */
     addReplyArrayLen(c, num_fields);
 
+    if (hash && hash->encoding == OBJ_ENCODING_HASHTABLE && num_fields > 1) {
+        httlReplyWithHashtable(c, objectGetVal(hash), c->argv + fields_index, num_fields, basetime, unit);
+        return;
+    }
+
     for (int i = 0; i < num_fields; i++) {
         if (!hash || hashTypeGetExpiry(hash, objectGetVal(c->argv[fields_index + i]), &result) == C_ERR) {
             addReplyLongLong(c, -2);
-        } else if (result == EXPIRY_NONE) {
-            addReplyLongLong(c, -1);
         } else {
-            result = result - basetime;
-            if (result < 0) result = 0;
-            addReplyLongLong(c, unit == UNIT_MILLISECONDS ? result : ((result + 500) / 1000));
+            addHashExpiryToReply(c, result, basetime, unit);
         }
     }
 }

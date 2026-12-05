@@ -617,7 +617,13 @@ int getReplicationSendLimit(listNode **last_node, size_t *last_pos) {
      * everything, so one can take over (see aofOffloadFlushCheckStuck()).
      * Only while it is still in flight: once the worker is done, writes are
      * accepted again (aofOffloadFlushIsStuck()) before the main thread reaps
-     * the job and clears aof_bio_flush_stuck, and those must stay capped. */
+     * the job and clears aof_bio_flush_stuck, and those must stay capped.
+     *
+     * Lifting the cap is only acceptable because async replicas do not
+     * promise prefix consistency with the durable log: a replica may hold
+     * bytes the primary has not made durable. Once synchronous replication
+     * exists, keep async replicas capped here and hand over to an in-sync
+     * replica instead. */
     if (!isPrimaryReplyBlockingEnabled() || aofOffloadFlushIsStuck()) {
         *last_node = ln;
         *last_pos = block->used;

@@ -4,9 +4,9 @@ proc get_cluster_role {srv_idx} {
     return $role
 }
 
-proc get_myself_primary_flags {srv_idx} {
+proc myself_primary_is_healthy {srv_idx} {
     set flags [dict get [cluster_get_myself_primary $srv_idx] flags]
-    return $flags
+    expr {"master" in $flags && "fail" ni $flags && "fail?" ni $flags}
 }
 
 proc get_myself_primary_linkstate {srv_idx} {
@@ -52,7 +52,7 @@ proc wait_for_role {srv_idx role} {
     if {$role eq "slave"} {
         # Wait for the flags, make sure the primary node is not failed.
         wait_for_condition 100 100 {
-            [get_myself_primary_flags $srv_idx] eq "master"
+            [myself_primary_is_healthy $srv_idx]
         } else {
             puts "R $srv_idx CLUSTER NODES: [R $srv_idx CLUSTER NODES]"
             fail "R $srv_idx didn't assume the primary state in time"

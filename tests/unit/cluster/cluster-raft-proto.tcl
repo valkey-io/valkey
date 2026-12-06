@@ -2212,6 +2212,44 @@ test "Raft proto: lagged learner is not auto-promoted" {
     }
 }
 
+start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 2500 loglevel debug}} {
+    test "Raft proto: a lagging learner replaces a failed voter only after catch-up" {
+        set failed [list [R 3 CLUSTER MYID] [R 4 CLUSTER MYID]]
+        pause_process [srv -3 pid]
+        pause_process [srv -4 pid]
+        wait_for_condition 100 50 {[cluster_all_see_flag {0} $failed fail]} else {fail "Missing FAIL"}
+        set learner [string repeat a 40]
+        set fd [raft_join_fake_follower $learner [string repeat b 40] auto 0]
+        test_defer [list close $fd]
+        after 300
+        assert_equal 5 [CI 0 cluster_size]
+        assert {[cluster_has_flag [cluster_get_node_by_id 0 $learner] learner]}
+        foreach id $failed {assert {![cluster_has_flag [cluster_get_node_by_id 0 $id] learner]}}
+        set loglines [count_log_lines 0]
+        raft_ack_until $fd [CI 0 cluster_raft_last_applied]
+
+        # ACK the promotion, then withhold the fourth vote for the demotion.
+        raft_reply_ae_ack $fd [raft_recv_until $fd "* ADD_VOTER $learner*"] 0
+        set demotion [raft_recv_until $fd "* DEL_VOTER *"]
+        set header [raft_ae_header $demotion]
+        set last [expr {[lindex $header 3] + [lindex $header 7]}]
+        foreach i {1 2} {
+            set id [R $i CLUSTER MYID]
+            wait_for_log_messages 0 [list "*Received AE_ACK: *success=1 last_index=$last from $id*"] $loglines 100 50
+        }
+        assert_equal 6 [CI 0 cluster_size]
+        regexp { DEL_VOTER (\S+)} $demotion -> old
+        assert {$old in $failed}
+        assert {![cluster_has_flag [cluster_get_node_by_id 0 $old] learner]}
+
+        raft_reply_ae_ack $fd $demotion 0
+        wait_for_condition 100 50 {
+            [cluster_all_see_flag {0} [list $old] learner] &&
+            ![cluster_has_flag [cluster_get_node_by_id 0 $learner] learner] && [CI 0 cluster_size] == 5
+        } else {fail "Caught-up learner did not replace the failed voter"}
+    }
+}
+
 # Leave the replacement connected without ACKing the old voter's policy change.
 proc raft_join_lagging_replacement {policy} {
     set voters [CI 0 cluster_size]

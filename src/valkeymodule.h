@@ -2196,6 +2196,7 @@ VALKEYMODULE_API void (*ValkeyModule_SendChildHeartbeat)(double progress) VALKEY
 VALKEYMODULE_API int (*ValkeyModule_ExitFromChild)(int retcode) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_KillForkChild)(int child_pid) VALKEYMODULE_ATTR;
 VALKEYMODULE_API float (*ValkeyModule_GetUsedMemoryRatio)(void) VALKEYMODULE_ATTR;
+VALKEYMODULE_API int (*ValkeyModule_OverMaxmemoryAfterAlloc)(size_t moremem) VALKEYMODULE_ATTR;
 VALKEYMODULE_API size_t (*ValkeyModule_MallocSize)(void *ptr) VALKEYMODULE_ATTR;
 VALKEYMODULE_API size_t (*ValkeyModule_MallocUsableSize)(void *ptr) VALKEYMODULE_ATTR;
 VALKEYMODULE_API size_t (*ValkeyModule_MallocSizeString)(ValkeyModuleString *str) VALKEYMODULE_ATTR;
@@ -2692,6 +2693,7 @@ static int ValkeyModule_Init(ValkeyModuleCtx *ctx, const char *name, int ver, in
     VALKEYMODULE_GET_API(ExitFromChild);
     VALKEYMODULE_GET_API(KillForkChild);
     VALKEYMODULE_GET_API(GetUsedMemoryRatio);
+    VALKEYMODULE_GET_API(OverMaxmemoryAfterAlloc);
     VALKEYMODULE_GET_API(MallocSize);
     VALKEYMODULE_GET_API(MallocUsableSize);
     VALKEYMODULE_GET_API(MallocSizeString);

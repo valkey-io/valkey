@@ -12249,6 +12249,16 @@ float VM_GetUsedMemoryRatio(void) {
     return level;
 }
 
+/* Check whether allocating 'moremem' bytes would push used memory over the
+ * server "maxmemory" configuration, using the same accounting as eviction.
+ *
+ * * 0 - No memory limit configured, or the allocation stays within the limit.
+ * * 1 - The allocation would push used memory over the limit.
+ */
+int VM_OverMaxmemoryAfterAlloc(size_t moremem) {
+    return overMaxmemoryAfterAlloc(moremem);
+}
+
 /* --------------------------------------------------------------------------
  * ## Scanning keyspace and hashes
  * -------------------------------------------------------------------------- */
@@ -16110,6 +16120,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(SignalKeyAsReady);
     REGISTER_API(GetBlockedClientReadyKey);
     REGISTER_API(GetUsedMemoryRatio);
+    REGISTER_API(OverMaxmemoryAfterAlloc);
     REGISTER_API(MallocSize);
     REGISTER_API(MallocUsableSize);
     REGISTER_API(MallocSizeString);

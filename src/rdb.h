@@ -237,6 +237,7 @@ int rdbStartBgsave(int bgsave_type);
 int resolveBgsaveType(void);
 int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSaveInfo *rsi);
 void rdbRemoveTempFile(pid_t childpid, int from_signal);
+void rdbRemoveSyncFile(void);
 int rdbSaveToFile(const char *filename);
 compressionAlgo rdbCompressionAlgorithm(rdb_compression_mode mode);
 int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags);

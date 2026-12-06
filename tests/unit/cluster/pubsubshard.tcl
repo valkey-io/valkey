@@ -8,14 +8,19 @@ start_cluster 3 3 {tags {external:skip cluster}} {
 set cluster [valkey_cluster 127.0.0.1:[srv 0 port]]
 
 test "SPUBLISH is only sent to nodes in the same shard" {
-    for {set j 0} {$j < 6} {incr j} {
+    for {set j 1} {$j < 6} {incr j} {
         R $j CONFIG RESETSTAT
     }
 
     # Slot 866 is served by node 0.
+    R 0 MULTI
+    R 0 CONFIG RESETSTAT
     R 0 SPUBLISH hello world
-    set sent [CI 0 cluster_stats_pubsub_bytes_sent]
+    R 0 CLUSTER INFO
+    set info [lindex [R 0 EXEC] 2]
+    set sent [getInfoProperty $info cluster_stats_pubsub_bytes_sent]
     assert_morethan $sent 0
+    assert_equal $sent [getInfoProperty $info cluster_stats_bytes_sent]
 
     set shard [R 0 CLUSTER MYSHARDID]
     set others {}

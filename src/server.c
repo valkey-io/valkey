@@ -2431,6 +2431,7 @@ void initServerConfig(void) {
     int j;
     char *default_bindaddr[CONFIG_DEFAULT_BINDADDR_COUNT] = CONFIG_DEFAULT_BINDADDR;
 
+    server.pubsub_conflated_auto_rules = listCreate();
     initConfigValues();
     updateCachedTime(1);
     server.cmd_time_snapshot = server.mstime;
@@ -2947,6 +2948,18 @@ void resetServerStats(void) {
     server.stat_evictedkeys = 0;
     server.stat_evictedclients = 0;
     server.stat_evictedscripts = 0;
+    server.pubsub_conflated_delivered = 0;
+    server.pubsub_conflated_replaced = 0;
+    server.pubsub_conflated_dropped = 0;
+    server.pubsub_conflated_evicted = 0;
+    server.pubsub_conflated_flush_truncated = 0;
+    server.pubsub_conflated_backpressure = 0;
+    server.pubsub_conflated_defrag_scanned = 0;
+    server.pubsub_conflated_defrag_runs = 0;
+    /* Only counters are reset here. The conflated Pub/Sub gauges (subscriptions,
+     * pending, pattern_entries, parked) and the live queue/scheduling state are
+     * owned by pubsub.c and must survive CONFIG RESETSTAT: zeroing the parked
+     * gauge while its list is non-empty would break the list invariants. */
     server.stat_total_eviction_exceeded_time = 0;
     server.stat_last_eviction_exceeded_time = 0;
     server.stat_keyspace_misses = 0;
@@ -3227,6 +3240,41 @@ void initServer(void) {
      * (which has to be kvstore), see pubsubtype.serverPubSubChannels */
     server.pubsub_channels = kvstoreCreate(&kvstoreChannelHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
     server.pubsub_patterns = dictCreate(&objToHashtableDictType);
+    server.pubsub_conflated_channels = dictCreate(&objToHashtableDictType);
+    server.pubsub_conflated_patterns = dictCreate(&objToHashtableDictType);
+    server.pubsub_conflated_shard_channels = kvstoreCreate(&kvstoreChannelHashtableType,
+                                                           server.cluster_enabled ? CLUSTER_SLOT_MASK_BITS : 0,
+                                                           KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND |
+                                                               KVSTORE_FREE_EMPTY_HASHTABLES);
+    server.pubsub_conflated_subscriptions = 0;
+    server.pubsub_conflated_shard_subscriptions = 0;
+    server.pubsub_conflated_delivered = 0;
+    server.pubsub_conflated_replaced = 0;
+    server.pubsub_conflated_pending = 0;
+    server.pubsub_conflated_pending_bytes = 0;
+    server.pubsub_conflated_pattern_entries = 0;
+    server.pubsub_conflated_dropped = 0;
+    server.pubsub_conflated_evicted = 0;
+    server.pubsub_conflated_flush_truncated = 0;
+    server.pubsub_conflated_backpressure = 0;
+    server.pubsub_conflated_defrag_scanned = 0;
+    server.pubsub_conflated_defrag_runs = 0;
+    server.pubsub_conflated_intervals = NULL;
+    server.pubsub_conflated_heap = NULL;
+    server.pubsub_conflated_heap_len = 0;
+    server.pubsub_conflated_heap_cap = 0;
+    /* Live queue/backpressure state (not RESETSTAT statistics). The parked
+     * gauge counts the slots owned by clients in this heap, so both are only
+     * zeroed here at startup. */
+    server.pubsub_conflated_parked_heap = NULL;
+    server.pubsub_conflated_parked_heap_len = 0;
+    server.pubsub_conflated_parked_heap_cap = 0;
+    server.pubsub_conflated_clients = listCreate();
+    server.pubsub_conflated_backpressure_when = 0;
+    server.pubsub_conflated_parked = 0;
+    server.pubsub_conflated_next_due = LLONG_MAX;
+    server.pubsub_conflated_timer_id = -1;
+    server.pubsub_conflated_timer_when = 0;
     server.pubsubshard_channels = kvstoreCreate(&kvstoreChannelHashtableType, server.cluster_enabled ? CLUSTER_SLOT_MASK_BITS : 0,
                                                 KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
     server.pubsub_clients = 0;
@@ -3304,6 +3352,16 @@ void initServer(void) {
         serverPanic("Can't create event clientsTimeProc timer.");
         exit(1);
     }
+    /* Conflated Pub/Sub has its own timer: serverCron runs at hz (10 by
+     * default), which is too coarse for sub-100ms delivery intervals. The
+     * callback re-arms itself at the earliest due. */
+    server.pubsub_conflated_timer_id =
+        aeCreateTimeEvent(server.el, 1, pubsubConflatedTimer, NULL, NULL);
+    if (server.pubsub_conflated_timer_id == AE_ERR) {
+        serverPanic("Can't create conflated Pub/Sub timer.");
+        exit(1);
+    }
+    server.pubsub_conflated_timer_when = mstime() + 1;
 
     /* Register a readable event for the pipe used to awake the event loop
      * from module threads. */
@@ -5008,9 +5066,12 @@ int processCommand(client *c) {
     /* Only allow a subset of commands in the context of Pub/Sub if the
      * connection is in RESP2 mode. With RESP3 there are no limits. */
     if ((c->flag.pubsub && c->resp == 2) && c->cmd->proc != pingCommand && c->cmd->proc != subscribeCommand &&
+        c->cmd->proc != csubscribeCommand && c->cmd->proc != cssubscribeCommand &&
         c->cmd->proc != ssubscribeCommand && c->cmd->proc != unsubscribeCommand &&
+        c->cmd->proc != cunsubscribeCommand && c->cmd->proc != csunsubscribeCommand &&
         c->cmd->proc != sunsubscribeCommand && c->cmd->proc != psubscribeCommand &&
-        c->cmd->proc != punsubscribeCommand && c->cmd->proc != quitCommand && c->cmd->proc != resetCommand) {
+        c->cmd->proc != cpsubscribeCommand && c->cmd->proc != punsubscribeCommand && c->cmd->proc != cpunsubscribeCommand &&
+        c->cmd->proc != quitCommand && c->cmd->proc != resetCommand) {
         sds pubsub_err = sdscatprintf(sdsempty(),
                                       "Can't execute '%s': only (P|S)SUBSCRIBE / "
                                       "(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
@@ -6953,6 +7014,20 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "pubsub_channels:%llu\r\n", kvstoreSize(server.pubsub_channels),
                 "pubsub_patterns:%zu\r\n", dictSize(server.pubsub_patterns),
                 "pubsubshard_channels:%llu\r\n", kvstoreSize(server.pubsubshard_channels),
+                "pubsub_conflated_channels:%zu\r\n", dictSize(server.pubsub_conflated_channels),
+                "pubsub_conflated_patterns:%zu\r\n", dictSize(server.pubsub_conflated_patterns),
+                "pubsub_conflated_shard_channels:%llu\r\n", kvstoreSize(server.pubsub_conflated_shard_channels),
+                "pubsub_conflated_subscriptions:%llu\r\n", server.pubsub_conflated_subscriptions,
+                "pubsub_conflated_shard_subscriptions:%llu\r\n", server.pubsub_conflated_shard_subscriptions,
+                "pubsub_conflated_delivered:%llu\r\n", server.pubsub_conflated_delivered,
+                "pubsub_conflated_replaced:%llu\r\n", server.pubsub_conflated_replaced,
+                "pubsub_conflated_pending:%llu\r\n", server.pubsub_conflated_pending,
+                "pubsub_conflated_pending_bytes:%llu\r\n", server.pubsub_conflated_pending_bytes,
+                "pubsub_conflated_pattern_entries:%llu\r\n", server.pubsub_conflated_pattern_entries,
+                "pubsub_conflated_dropped:%llu\r\n", server.pubsub_conflated_dropped,
+                "pubsub_conflated_evicted:%llu\r\n", server.pubsub_conflated_evicted,
+                "pubsub_conflated_flush_truncated:%llu\r\n", server.pubsub_conflated_flush_truncated,
+                "pubsub_conflated_backpressure:%llu\r\n", server.pubsub_conflated_backpressure,
                 "latest_fork_usec:%lld\r\n", server.stat_fork_time,
                 "total_forks:%lld\r\n", server.stat_total_forks,
                 "migrate_cached_sockets:%zu\r\n", dictSize(server.migrate_cached_sockets),

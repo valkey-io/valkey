@@ -288,7 +288,10 @@ static inline int isReplicaReadyForReplData(client *replica) {
 int cmdHasPushAsReply(struct serverCommand *cmd) {
     if (!cmd) return 0;
     return cmd->proc == subscribeCommand || cmd->proc == unsubscribeCommand || cmd->proc == psubscribeCommand ||
-           cmd->proc == punsubscribeCommand || cmd->proc == ssubscribeCommand || cmd->proc == sunsubscribeCommand;
+           cmd->proc == punsubscribeCommand || cmd->proc == ssubscribeCommand || cmd->proc == sunsubscribeCommand ||
+           cmd->proc == csubscribeCommand || cmd->proc == cunsubscribeCommand ||
+           cmd->proc == cpsubscribeCommand || cmd->proc == cpunsubscribeCommand ||
+           cmd->proc == cssubscribeCommand || cmd->proc == csunsubscribeCommand;
 }
 
 /* Publish-to-self push must wait until after the command reply. */
@@ -5084,6 +5087,9 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
             " sub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->pubsub_channels) : 0,
             " psub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->pubsub_patterns) : 0,
             " ssub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->pubsubshard_channels) : 0,
+            " csub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->conflated_channels) : 0,
+            " cpsub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->conflated_patterns) : 0,
+            " cssub=%i", client->pubsub_data ? (int)hashtableSize(client->pubsub_data->conflated_shard_channels) : 0,
             " multi=%i", client->mstate ? client->mstate->count : -1,
             " watch=%i", client->mstate ? (int)listLength(&client->mstate->watched_keys) : 0,
             " qbuf=%U", client->querybuf ? (unsigned long long)sdslen(client->querybuf) : 0,

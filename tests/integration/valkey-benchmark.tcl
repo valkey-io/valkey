@@ -655,6 +655,14 @@ tags {"benchmark network external:skip logreqres:skip"} {
                 assert_match  {} [cmdstat get]
             }
 
+            test {benchmark: tls --verify-hostname against the connected address} {
+                # The server certificate asserts IP:127.0.0.1, so verifying the
+                # host being connected to succeeds and the run completes.
+                set cmd [valkeybenchmark $master_host $master_port "-r 50 -t set -n 1000 --verify-hostname"]
+                common_bench_setup $cmd
+                assert_match  {*calls=1000,*} [cmdstat set]
+            }
+
             test {benchmark: tls connecting using URI with authentication set,get} {
                 r config set primaryauth pass
                 set cmd [valkeybenchmarkuriuserpass $master_host $master_port "default" pass "-c 5 -n 10 -t set,get"]

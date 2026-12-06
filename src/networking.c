@@ -4790,7 +4790,7 @@ void resetCommand(client *c) {
         flags.replica = 0;
     }
 
-    if (flags.replica || flags.primary || flags.module) {
+    if (flags.replica || flags.primary || flags.module || c->slot_migration_job) {
         addReplyError(c, "can only reset normal client connections");
         return;
     }
@@ -6722,7 +6722,10 @@ int processIOThreadsReadDone(void) {
             }
         }
 
-        if (c->argc > 0) {
+        /* With READ_FLAGS_DONT_PARSE nothing was parsed, so argc may belong to a
+         * partial command left over from an earlier read. Only a completed parse
+         * may mark a command as pending. */
+        if (c->argc > 0 && !(c->read_flags & READ_FLAGS_DONT_PARSE)) {
             c->flag.pending_command = 1;
         }
 

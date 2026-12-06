@@ -45,6 +45,75 @@ tags {"check-rdb external:skip logreqres:skip"} {
         assert_match {*\[offset ??\] Unknown object type 150 in RDB file with future version 987*} $result
         assert_no_match {*RDB looks OK*} $result
     }
+
+    test {Check RDB stats when the highest selected DB has no keys} {
+        # SELECTDB 2, EOF, zero checksum.
+        set rdb [tmpfile empty-last-db.rdb]
+        set fd [open $rdb w]
+        fconfigure $fd -translation binary
+        puts -nonewline $fd [binary format a9H* REDIS0009 fe02ff0000000000000000]
+        close $fd
+        catch {
+            exec src/valkey-check-rdb $rdb --stats --format info
+        } result
+        assert_match {*db.2.type.string.keys.total:0*} $result
+    }
+
+    test {Check RDB stats when a key precedes any SELECTDB} {
+        # String key "k" -> "v" without SELECTDB, EOF, zero checksum.
+        set rdb [tmpfile no-selectdb.rdb]
+        set fd [open $rdb w]
+        fconfigure $fd -translation binary
+        puts -nonewline $fd [binary format a9H* REDIS0009 00016b0176ff0000000000000000]
+        close $fd
+        set status [catch {
+            exec src/valkey-check-rdb $rdb --stats --format info
+        } result]
+        assert_equal 0 $status
+        assert_match {*db.0.type.string.keys.total:1*} $result
+    }
+
+    test {Check RDB with a DB ID too large for the stats} {
+        # SELECTDB 4294967295, string key "k" -> "v", EOF, zero checksum.
+        set rdb [tmpfile huge-selectdb.rdb]
+        set fd [open $rdb w]
+        fconfigure $fd -translation binary
+        puts -nonewline $fd [binary format a9H* REDIS0009 fe80ffffffff00016b0176ff0000000000000000]
+        close $fd
+        set status [catch {
+            exec src/valkey-check-rdb $rdb --stats --format info
+        } result options]
+        assert_equal 1 $status
+        set errorcode [dict get $options -errorcode]
+        assert_equal CHILDSTATUS [lindex $errorcode 0]
+        assert_equal 1 [lindex $errorcode 2]
+        assert_match {*Invalid DB ID 4294967295*} $result
+    }
+
+    test {Check RDB with a DB ID at the stats limit, with and without --stats} {
+        # SELECTDB 306783378 (INT_MAX / OBJ_TYPE_MAX), string key "k" -> "v",
+        # EOF, zero checksum. Without --stats the DB ID is valid.
+        set rdb [tmpfile stats-limit-selectdb.rdb]
+        set fd [open $rdb w]
+        fconfigure $fd -translation binary
+        puts -nonewline $fd [binary format a9H* REDIS0009 fe801249249200016b0176ff0000000000000000]
+        close $fd
+        set status [catch {
+            exec src/valkey-check-rdb $rdb
+        } result]
+        assert_equal 0 $status
+        assert_match {*RDB looks OK!*} $result
+
+        # With --stats it would overflow the stats array size.
+        set status [catch {
+            exec src/valkey-check-rdb $rdb --stats --format info
+        } result options]
+        assert_equal 1 $status
+        set errorcode [dict get $options -errorcode]
+        assert_equal CHILDSTATUS [lindex $errorcode 0]
+        assert_equal 1 [lindex $errorcode 2]
+        assert_match {*DB ID 306783378 is too large for --stats (max 306783377)*} $result
+    }
 }
 
 tags {"check-rdb network external:skip logreqres:skip"} {

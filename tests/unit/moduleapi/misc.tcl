@@ -131,6 +131,18 @@ start_server {overrides {save {900 1}} tags {"modules"}} {
         assert { [dict get $info flags] == "${ssl_flag}:::::" }
     }
 
+    test {test module clientinfo api - called from a script} {
+        # The script runs the command through a fake client without a
+        # connection. Its info must be returned instead of crashing.
+        set res [r eval {return server.call('test.clientinfo')} 0]
+        set info [dict create {*}$res]
+        assert { [dict get $info db] == 9 }
+        assert_equal "" [dict get $info addr]
+        assert_equal 0 [dict get $info port]
+        # No connection, so no ssl flag, even when the caller uses TLS.
+        assert { [dict get $info flags] == "::::::" }
+    }
+
     test {tracking with rm_call sanity} {
         set rd_trk [valkey_client]
         $rd_trk HELLO 3
@@ -516,6 +528,19 @@ start_server {overrides {save {900 1}} tags {"modules"}} {
 
     test "Cluster keyslot" {
         assert_equal 12182 [r test.keyslot foo]
+    }
+
+    foreach {cond initial} {IFEQ GET} {
+        test "RM_Call SET $cond GET with one object as comparison value and GET option" {
+            r del k
+            r set k $initial
+            set repl [attach_to_replication_stream]
+            assert_equal $initial [r test.set_shared_get k newval $cond]
+            assert_equal newval [r get k]
+            assert_replication_stream $repl [list {select *} "set k newval $cond GET"]
+            r del k
+            close_replication_stream $repl
+        } {} {needs:repl}
     }
 }
 

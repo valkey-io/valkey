@@ -512,6 +512,8 @@ void debugCommand(client *c) {
             "    Enable or disable the reply buffer resize cron job",
             "PAUSE-AFTER-FORK <0|1>",
             "    Stop the server's main process after fork.",
+            "PAUSE-BEFORE-PSYNC <0|1>",
+            "    Stop the server's main process before sending PSYNC.",
             "DELAY-RDB-CLIENT-FREE-SECOND <seconds>",
             "    Grace period in seconds for replica main channel to establish psync.",
             "DICT-RESIZING <0|1>",
@@ -529,6 +531,8 @@ void debugCommand(client *c) {
             "    Protect a client from being freed, forcing deferred close.",
             "FORCE-TLS-WRITE-ERROR <0|1>",
             "    Force TLS write error for testing.",
+            "SET-CLOSE-AFTER-REPLY <id>",
+            "    Mark a client to be closed after its pending replies are written.",
             NULL};
         addExtendedReplyHelp(c, help, clusterDebugCommandExtendedHelp());
     } else if (!strcasecmp(c->argv[1]->ptr, "segfault")) {
@@ -563,6 +567,11 @@ void debugCommand(client *c) {
         sdsdup(c->argv[2]->ptr);
         addReply(c, shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr, "reload")) {
+        if (server.loading || server.async_loading) {
+            addReplyErrorObject(c, shared.loadingerr);
+            return;
+        }
+
         int flush = 1, save = 1;
         int flags = RDBFLAGS_NONE;
 
@@ -609,6 +618,11 @@ void debugCommand(client *c) {
         serverLog(LL_NOTICE, "DB reloaded by DEBUG RELOAD");
         addReply(c, shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr, "loadaof")) {
+        if (server.loading || server.async_loading) {
+            addReplyErrorObject(c, shared.loadingerr);
+            return;
+        }
+
         if (server.aof_state != AOF_OFF) flushAppendOnlyFile(1);
         emptyData(-1, EMPTYDB_NO_FLAGS, NULL);
         protectClient(c);
@@ -1068,6 +1082,9 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(c->argv[1]->ptr, "pause-after-fork") && c->argc == 3) {
         server.debug_pause_after_fork = atoi(c->argv[2]->ptr);
         addReply(c, shared.ok);
+    } else if (!strcasecmp(c->argv[1]->ptr, "pause-before-psync") && c->argc == 3) {
+        server.debug_pause_before_psync = atoi(c->argv[2]->ptr);
+        addReply(c, shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr, "delay-rdb-client-free-seconds") && c->argc == 3) {
         server.wait_before_rdb_client_free = atoi(c->argv[2]->ptr);
         addReply(c, shared.ok);
@@ -1109,6 +1126,17 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(c->argv[1]->ptr, "force-free-primary-async") && c->argc == 3) {
         server.debug_force_free_primary_async = atoi(c->argv[2]->ptr);
         addReply(c, shared.ok);
+    } else if (!strcasecmp(c->argv[1]->ptr, "set-close-after-reply") && c->argc == 3) {
+        long long target_id;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &target_id, NULL) != C_OK) return;
+        client *target = lookupClientByID(target_id);
+        if (!target) {
+            addReplyError(c, "No such client");
+            return;
+        }
+        /* Queue the reply first, so it is not dropped when targeting ourselves. */
+        addReply(c, shared.ok);
+        target->flag.close_after_reply = 1;
     } else if (!handleDebugClusterCommand(c)) {
         addReplySubcommandSyntaxError(c);
         return;
@@ -2060,7 +2088,7 @@ int memtest_test_linux_anonymous_maps(void) {
                  (unsigned long)start_vect[regions], (unsigned long)size_vect[regions]);
         if (write(fd, logbuf, strlen(logbuf)) == -1) { /* Nothing to do. */
         }
-        regions++;
+        if (++regions == MEMTEST_MAX_REGIONS) break;
     }
 
     int errors = 0;

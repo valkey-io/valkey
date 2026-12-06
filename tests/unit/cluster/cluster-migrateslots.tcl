@@ -172,6 +172,122 @@ proc do_node_restart {idx} {
     }
 }
 
+# Retain three cancelled slot-0 exports on a fresh three-primary cluster,
+# checking that cancellation releases both the export and import guards.
+proc create_cancelled_migration_history {key} {
+    set target1 [R 1 CLUSTER MYID]
+    set target2 [R 2 CLUSTER MYID]
+    assert_equal OK [R 0 SET $key before]
+    set_debug_prevent_pause 1
+    for {set i 0} {$i < 3} {incr i} {
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target1]
+        set job [get_job_name 0 0]
+        wait_for_migration_field 0 $job state waiting-to-pause
+        assert_error {*I am already migrating slot 0*} {
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target2
+        }
+        assert_error {*Slot export in progress*} {R 0 CLUSTER SETSLOT 1 STABLE}
+        assert_error {*Slot import in progress*} {R 1 CLUSTER SETSLOT 1 STABLE}
+        assert_equal OK [R 0 CLUSTER CANCELSLOTMIGRATIONS]
+        wait_for_migration_field 0 $job state cancelled
+        wait_for_migration_field 1 $job state failed
+        wait_for_countkeysinslot 1 0 0
+        assert_equal OK [R 0 CLUSTER SETSLOT 1 STABLE]
+        assert_equal OK [R 1 CLUSTER SETSLOT 1 STABLE]
+    }
+    assert_equal 3 [llength [R 0 CLUSTER GETSLOTMIGRATIONS]]
+    assert_equal before [R 0 GET $key]
+    set_debug_prevent_pause 0
+}
+
+# Each history test uses a fresh cluster and creates its own prerequisites so
+# it also exercises retained history when selected individually with --only.
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
+    test "Migration history: cancelled jobs release their slots" {
+        create_cancelled_migration_history "{06S}:history"
+    }
+}
+
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
+    test "Migration history: concurrent exports propagate writes after cancellation" {
+        set target1 [R 1 CLUSTER MYID]
+        set target2 [R 2 CLUSTER MYID]
+        set key0 "{06S}:history"
+        set key1 "{Qi}:history"
+        create_cancelled_migration_history $key0
+        set_debug_prevent_pause 1
+        assert_equal OK [R 0 SET $key1 before]
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target1 SLOTSRANGE 1 1 NODE $target2]
+        set job0 [get_job_name 0 0]
+        set job1 [get_job_name 0 1]
+        wait_for_migration_field 0 $job0 state waiting-to-pause
+        wait_for_migration_field 0 $job1 state waiting-to-pause
+
+        # Both snapshots have finished. These changes must use the live export
+        # streams even though the job list also contains cancelled exports.
+        assert_equal OK [R 0 SET $key0 after]
+        assert_equal 1 [R 0 DEL $key1]
+        assert_equal OK [R 0 SET "{Qi}:new" new]
+        assert_equal OK [R 0 SET "{06S}:deleted" transient]
+        assert_equal 1 [R 0 DEL "{06S}:deleted"]
+        set_debug_prevent_pause 0
+        wait_for_migration 1 0
+        wait_for_migration 2 1
+        wait_for_migration_field 0 $job0 state success
+        wait_for_migration_field 0 $job1 state success
+        wait_for_migration_field 1 $job0 state success
+        wait_for_migration_field 2 $job1 state success
+        assert_equal after [R 1 GET $key0]
+        assert_equal 0 [R 1 EXISTS "{06S}:deleted"]
+        assert_equal 0 [R 2 EXISTS $key1]
+        assert_equal new [R 2 GET "{Qi}:new"]
+        assert_equal 5 [llength [R 0 CLUSTER GETSLOTMIGRATIONS]]
+        assert_equal OK [R 0 CLUSTER SETSLOT 2 STABLE]
+        assert_equal OK [R 1 CLUSTER SETSLOT 2 STABLE]
+        assert_equal OK [R 2 CLUSTER SETSLOT 2 STABLE]
+    }
+}
+
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
+    test "Migration history: pruning finished jobs allows new exports" {
+        set source [R 0 CLUSTER MYID]
+        set target [R 1 CLUSTER MYID]
+        set key0 "{06S}:history"
+
+        # Establish slot ownership and non-empty history before pruning it.
+        assert_equal OK [R 0 SET $key0 before]
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target]
+        set job [get_job_name 0 0]
+        wait_for_migration 1 0
+        wait_for_migration_field 0 $job state success
+        wait_for_migration_field 1 $job state success
+        assert_equal before [R 1 GET $key0]
+        foreach node {0 1} {
+            assert_equal 1 [llength [R $node CLUSTER GETSLOTMIGRATIONS]]
+        }
+
+        foreach node {0 1 2} {
+            R $node CONFIG SET cluster-slot-migration-log-max-len 0
+            wait_for_condition 100 50 {
+                [llength [R $node CLUSTER GETSLOTMIGRATIONS]] == 0
+            } else {
+                fail "Finished migrations were not pruned on node $node"
+            }
+            R $node CONFIG SET cluster-slot-migration-log-max-len 1000
+        }
+        set_debug_prevent_pause 1
+        assert_equal OK [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $source]
+        set job [get_job_name 1 0]
+        wait_for_migration_field 1 $job state waiting-to-pause
+        assert_equal OK [R 1 SET $key0 returned]
+        set_debug_prevent_pause 0
+        wait_for_migration 0 0
+        wait_for_migration_field 1 $job state success
+        wait_for_migration_field 0 $job state success
+        assert_equal returned [R 0 GET $key0]
+    }
+}
+
 # Disable replica migration to prevent empty nodes from joining other shards.
 start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides {cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 16}} {
 
@@ -1290,6 +1406,40 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
         }
     }
 
+    foreach mode {swapdb on-empty-db disabled} {
+        foreach keys {500 0} {
+            test "Full sync ($mode) of a replica during import with $keys keys in the slot keeps the import" {
+                populate $keys "$16383_slot_tag:1:" 1000 -2
+                set_debug_prevent_pause 1
+                assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+                set jobname [get_job_name 2 16383]
+                wait_for_migration_field 2 $jobname state waiting-to-pause
+                wait_for_countkeysinslot 3 16383 $keys
+
+                set old_diskless_load [lindex [R 3 CONFIG GET repl-diskless-load] 1]
+                R 3 CONFIG SET repl-diskless-load $mode
+                set syncs [status [Rn 0] sync_full]
+                R 0 DEBUG CHANGE-REPL-ID
+                R 0 CLIENT KILL TYPE replica
+                wait_for_condition 100 100 {
+                    [status [Rn 0] sync_full] > $syncs && [status [Rn 3] master_link_status] eq "up"
+                } else {
+                    fail "Replica did not full sync"
+                }
+                assert_equal "occurring-on-primary" [dict get [get_migration_by_name 3 $jobname] state]
+
+                set_debug_prevent_pause 0
+                wait_for_migration 0 16383
+                wait_for_migration_field 3 $jobname state success
+                wait_for_countkeysinslot 3 16383 $keys
+                assert_match "OK" [R 0 FLUSHDB SYNC]
+                assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+                wait_for_migration 2 16383
+                R 3 CONFIG SET repl-diskless-load $old_diskless_load
+            }
+        }
+    }
+
     test "Partial data in replica removed on failover" {
         # Load some data before the snapshot
         populate 500 "$16383_slot_tag:1:" 1000 -2
@@ -1567,6 +1717,16 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
                 $client CLUSTER SYNCSLOTS ESTABLISH SOURCE $node2_id NAME $fake_jobname SLOTSRANGE 16383 16383
                 $client CLUSTER SYNCSLOTS ESTABLISH SOURCE $node2_id NAME $fake_jobname SLOTSRANGE 10923 10923
             }
+        }
+    }
+
+    test "RESET is rejected on a slot migration client" {
+        assert_does_not_resync {
+            assert_causes_conn_drop 0 {
+                $client CLUSTER SYNCSLOTS ESTABLISH SOURCE $node2_id NAME $fake_jobname SLOTSRANGE 16383 16383
+                $client RESET
+            }
+            assert_equal PONG [R 0 PING]
         }
     }
 

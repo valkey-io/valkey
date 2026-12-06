@@ -569,4 +569,42 @@ start_server {tags {"info" "external:skip"}} {
         assert_range [dict get $mem_stats overhead.db.hashtable.rehashing] 1 64
         assert_equal [dict get $mem_stats db.dict.rehashing.count] {1}
     }
+
+    test {memory: used_memory_dataset does not underflow when overhead exceeds used_memory} {
+        r flushall
+
+        # Client memory is accounted incrementally by clientsCron, so the
+        # overhead estimate can be stale. Let clientsCron account a transaction
+        # holding ~8mb of queued arguments, then pause the cron and discard the
+        # transaction: the memory is released while stat_clients_type_memory is
+        # not updated, so used_memory_overhead deterministically exceeds
+        # used_memory.
+        set rr [valkey_client]
+        $rr multi
+        set arg [string repeat "x" 16384]
+        for {set i 0} {$i < 512} {incr i} {
+            $rr echo $arg
+        }
+        wait_for_condition 50 100 {
+            [s mem_clients_normal] > 4194304
+        } else {
+            fail "queued transaction was not accounted as client memory"
+        }
+        r debug pause-cron 1
+        $rr discard
+
+        r set k v
+        wait_for_condition 50 100 {
+            [s used_memory_overhead] > [s used_memory]
+        } else {
+            fail "used_memory_overhead never exceeded used_memory"
+        }
+        assert_equal [s used_memory_dataset] 0
+        set mem_stats [r memory stats]
+        assert_equal [dict get $mem_stats dataset.bytes] 0
+        assert_equal [dict get $mem_stats keys.bytes-per-key] 0
+
+        r debug pause-cron 0
+        $rr close
+    }
 }

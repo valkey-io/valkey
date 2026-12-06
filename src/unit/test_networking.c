@@ -1,5 +1,8 @@
 #include "../networking.c"
 #include "../server.c"
+/* Gives the AOF rewrite test below access to the engine manager, which has no
+ * release function, so that the test can free what it initializes. */
+#include "../scripting_engine.c"
 #include "test_help.h"
 
 #include <stdatomic.h>
@@ -1681,4 +1684,99 @@ int test_trackingSweeperPreservesLiveIds(int argc, char **argv, int flags) {
     UNUSED(argv);
     UNUSED(flags);
     return runTrackingSweepTest(trackingSweeperPreservesLiveIds);
+}
+
+/* -----------------------------------------------------------------------------
+ * AOF rewrite: releasing the key iterator on a write error.
+ *
+ * rewriteAppendOnlyFileRio() walks the function libraries and every database,
+ * so the test installs an empty functions context and two hand-built databases.
+ * All unit tests share one process, so everything the test sets up is released
+ * and the globals it touches are restored before it returns.
+ * -------------------------------------------------------------------------- */
+
+/* Internal to aof.c and absent from server.h. */
+int rewriteAppendOnlyFileRio(rio *aof);
+
+/* A buffer rio whose write fails on the Nth SELECT command header. */
+static const char aofRewriteTestSelectHeader[] = "*2\r\n$6\r\nSELECT\r\n";
+static size_t (*aofRewriteTestBufferWrite)(rio *, const void *, size_t);
+static int aofRewriteTestSelectWrites;
+static int aofRewriteTestFailOnSelect;
+
+static size_t aofRewriteTestFailOnSelectWrite(rio *r, const void *buf, size_t len) {
+    if (len == sizeof(aofRewriteTestSelectHeader) - 1 && memcmp(buf, aofRewriteTestSelectHeader, len) == 0 &&
+        ++aofRewriteTestSelectWrites == aofRewriteTestFailOnSelect) {
+        return 0;
+    }
+    return aofRewriteTestBufferWrite(r, buf, len);
+}
+
+static int aofRewriteTestAddStringKey(serverDb *db, const char *key, const char *val) {
+    sds keysds = sdsnew(key);
+    robj *o = objectSetKeyAndExpire(createStringObject(val, strlen(val)), keysds, -1);
+    sdsfree(keysds);
+    return kvstoreHashtableAdd(db->keys, 0, o);
+}
+
+/* The SELECT for the second non-empty db fails after the iterator of the
+ * first db was released. The error path must not release it again. */
+int test_aofRewriteSelectWriteErrorOnSecondDbReleasesIteratorOnce(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    serverDb **saved_db = server.db;
+    int saved_dbnum = server.dbnum;
+    int saved_child_info_pipe = server.child_info_pipe[1];
+
+    /* The functions context keeps stats per scripting engine, so the engine
+     * manager has to exist before the context is created. */
+    scriptingEngineManagerInit();
+    functionsInit();
+
+    /* Two created databases with only a keys kvstore. */
+    server.child_info_pipe[1] = -1;
+    server.dbnum = 2;
+    server.db = zcalloc(sizeof(serverDb *) * server.dbnum);
+    for (int j = 0; j < server.dbnum; j++) {
+        server.db[j] = zcalloc(sizeof(serverDb));
+        server.db[j]->id = j;
+        server.db[j]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
+    }
+    TEST_EXPECT(aofRewriteTestAddStringKey(server.db[0], "k0", "v0"));
+    TEST_EXPECT(aofRewriteTestAddStringKey(server.db[1], "k1", "v1"));
+
+    size_t used_before = zmalloc_used_memory();
+    rio r;
+    rioInitWithBuffer(&r, sdsempty());
+    aofRewriteTestBufferWrite = r.write;
+    r.write = aofRewriteTestFailOnSelectWrite;
+    aofRewriteTestSelectWrites = 0;
+    aofRewriteTestFailOnSelect = 2;
+
+    TEST_EXPECT(rewriteAppendOnlyFileRio(&r) == C_ERR);
+    TEST_EXPECT(aofRewriteTestSelectWrites == 2);
+
+    sdsfree(r.io.buffer.ptr);
+    /* A second zfree of the db 0 iterator also subtracts its size twice. */
+    TEST_EXPECT(zmalloc_used_memory() == used_before);
+
+    /* Release the databases and restore the server state. */
+    for (int j = 0; j < server.dbnum; j++) {
+        kvstoreRelease(server.db[j]->keys);
+        zfree(server.db[j]);
+    }
+    zfree(server.db);
+    server.db = saved_db;
+    server.dbnum = saved_dbnum;
+    server.child_info_pipe[1] = saved_child_info_pipe;
+
+    /* Free the functions context, leaving none installed as before the test,
+     * and then the engine manager. */
+    functionsLibCtxSwapWithCurrent(NULL, 0);
+    dictRelease(engineMgr.engines);
+    engineMgr.engines = NULL;
+
+    return 0;
 }

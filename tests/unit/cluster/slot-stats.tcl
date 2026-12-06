@@ -277,6 +277,48 @@ start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-slot-stats-en
     R 0 CONFIG RESETSTAT
     R 0 FLUSHALL
 
+    test "CLUSTER SLOT-STATS cpu-usec for transactions ending in a script." {
+        set r1 [valkey_client]
+        test_defer {$r1 close}
+        $r1 MULTI
+        $r1 SET $key value
+        $r1 EVAL {return redis.call('get', KEYS[1])} 1 $key
+        $r1 EXEC
+
+        # EXEC's own time is charged to the transaction's slot, not to the slot the script left behind.
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set exec_usec [get_cmdstat_usec exec r]
+        set expected_slot_stats [
+            dict create $key_slot [
+                dict create cpu-usec $exec_usec
+            ]
+        ]
+        assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
+    }
+    R 0 CONFIG RESETSTAT
+    R 0 FLUSHALL
+
+    test "CLUSTER SLOT-STATS cpu-usec for keyless transactions with a script followed by a keyless command." {
+        set r1 [valkey_client]
+        test_defer {$r1 close}
+        $r1 MULTI
+        $r1 EVAL [format "#!lua\nreturn redis.call('set', '%s', 'value')" $key] 0
+        $r1 PING
+        $r1 EXEC
+
+        # The script is the only command that touches a slot, so EXEC is charged to it, as when the script runs alone.
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set exec_usec [get_cmdstat_usec exec r]
+        set expected_slot_stats [
+            dict create $key_slot [
+                dict create cpu-usec $exec_usec
+            ]
+        ]
+        assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
+    }
+    R 0 CONFIG RESETSTAT
+    R 0 FLUSHALL
+
     test "CLUSTER SLOT-STATS cpu-usec for lua-scripts, without cross-slot keys." {
         r eval [format "#!lua
             redis.call('set', '%s', 'bar'); redis.call('get', '%s')" $key $key] 0
@@ -1140,6 +1182,42 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-slot-stats-en
         set slot_stats_replica [R 1 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
         assert_equal_slot_stats $slot_stats_master $slot_stats_replica $deterministic_metrics $non_deterministic_metrics
         assert_empty_slot_stats $slot_stats_replica $empty_metrics
+    }
+    R 0 CONFIG RESETSTAT
+    R 1 CONFIG RESETSTAT
+
+    test "CLUSTER SLOT-STATS metrics replication for transactions" {
+        R 0 MULTI
+        R 0 SET $key VALUE
+        R 0 APPEND $key VALUE
+        R 0 EXEC
+
+        wait_for_condition 500 10 {
+            [string match {*calls=1,*} [cmdrstat exec $replica]]
+        } else {
+            fail "Replica did not receive the command."
+        }
+        set slot_stats_master [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set slot_stats_replica [R 1 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        assert_equal_slot_stats $slot_stats_master $slot_stats_replica $deterministic_metrics $non_deterministic_metrics
+    }
+    R 0 CONFIG RESETSTAT
+    R 1 CONFIG RESETSTAT
+
+    test "CLUSTER SLOT-STATS metrics replication for transactions ending in a keyless write" {
+        R 0 MULTI
+        R 0 SET $key VALUE
+        R 0 FLUSHDB
+        R 0 EXEC
+
+        wait_for_condition 500 10 {
+            [string match {*calls=1,*} [cmdrstat exec $replica]]
+        } else {
+            fail "Replica did not receive the command."
+        }
+        set slot_stats_master [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set slot_stats_replica [R 1 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        assert_equal_slot_stats $slot_stats_master $slot_stats_replica $deterministic_metrics $non_deterministic_metrics
     }
     R 0 CONFIG RESETSTAT
     R 1 CONFIG RESETSTAT

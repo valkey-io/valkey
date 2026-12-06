@@ -153,3 +153,71 @@ start_cluster 3 1 {tags {external:skip cluster} overrides {cluster-node-timeout 
         R 0 client unpause
     }
 }
+
+# Returns the ID of the node that node idx sees as the owner of the slot.
+proc slot_owner_seen_by {idx slot} {
+    foreach range [R $idx CLUSTER SLOTS] {
+        if {$slot >= [lindex $range 0] && $slot <= [lindex $range 1]} {
+            return [lindex $range 2 2]
+        }
+    }
+    return ""
+}
+
+start_cluster 3 0 {tags {external:skip cluster}} {
+    test "A slot claimed again by its owner rejects a stale claim" {
+        set node0_id [R 0 CLUSTER MYID]
+        set node1_id [R 1 CLUSTER MYID]
+        set node2_id [R 2 CLUSTER MYID]
+
+        # Node 1 must claim the slot with a lower epoch than node 0.
+        R 0 CLUSTER BUMPEPOCH
+        assert_morethan [CI 0 cluster_my_epoch] [CI 1 cluster_my_epoch]
+
+        # Node 0 stops claiming slot 0. Node 2 keeps the slot bound to node 0
+        # but marks it as not claimed by its owner.
+        set loglines [count_log_lines -2]
+        assert_match "OK" [R 0 CLUSTER DELSLOTS 0]
+        wait_for_log_messages -2 [list "*Mismatch in topology information for sender node $node0_id*"] $loglines 100 100
+        assert_equal $node0_id [slot_owner_seen_by 2 0]
+
+        # Node 0 claims slot 0 again. Kill the links between node 2 and node 0,
+        # so every packet node 2 gets from node 0 from now on claims the slot.
+        # Then wait until node 2 has processed such a packet.
+        assert_match "OK" [R 0 CLUSTER ADDSLOTS 0]
+        assert_match "OK" [R 2 DEBUG CLUSTERLINK KILL ALL $node0_id]
+        set killed_at [clock milliseconds]
+        wait_for_condition 100 100 {
+            [dict get [cluster_get_node_by_id 2 $node0_id] pong_recv] > $killed_at
+        } else {
+            fail "Node 2 did not get a PONG from node 0"
+        }
+
+        # Node 1 claims slot 0 with a lower epoch. Node 1 drops all packets, so
+        # it cannot give up the slot before node 2 has seen the claim. Killing
+        # the link to node 2 makes node 1 send the claim right away.
+        set loglines [count_log_lines -2]
+        assert_match "OK" [R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]
+        assert_match "OK" [R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -2]
+        assert_match "OK" [R 1 CLUSTER SETSLOT 0 NODE $node1_id]
+        assert_match "OK" [R 1 DEBUG CLUSTERLINK KILL TO $node2_id]
+        wait_for_log_messages -2 [list "*Mismatch in topology information for sender node $node1_id*"] $loglines 100 100
+
+        # Node 0 claims the slot with a higher epoch, so node 2 must reject
+        # the claim of node 1.
+        assert_equal $node0_id [slot_owner_seen_by 2 0]
+
+        assert_match "OK" [R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -1]
+        assert_match "OK" [R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0]
+        wait_for_condition 100 100 {
+            [slot_owner_seen_by 1 0] eq $node0_id
+        } else {
+            fail "Node 1 still claims slot 0"
+        }
+
+        # If node 2 took the claim, a later packet from node 0 moves the slot
+        # back. Make sure that this did not happen either.
+        verify_no_log_message -2 "*Slot range \\\[0, 0\\\] is migrated from node $node1_id*" $loglines
+        assert_equal $node0_id [slot_owner_seen_by 2 0]
+    }
+}

@@ -1694,6 +1694,9 @@ lpNextRandom(unsigned char *lp, unsigned char *p, unsigned int *index, unsigned 
      * equally likely to be picked. */
     unsigned int i = *index;
     unsigned int total_size = lpLength(lp);
+    /* Nothing left to pick. Without this, an element is still picked whenever
+     * rand() returns 0, because 0 <= 0 below. */
+    if (remaining == 0) return NULL;
     while (i < total_size && p != NULL) {
         if (even_only && i % 2 != 0) {
             p = lpNext(lp, p);

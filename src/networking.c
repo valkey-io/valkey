@@ -380,6 +380,7 @@ client *createClient(connection *conn) {
     c->cmd_queue.len = c->cmd_queue.off = c->cmd_queue.cap = 0;
     c->cmd = c->lastcmd = c->realcmd = c->parsed_cmd = NULL;
     c->cur_script = NULL;
+    c->debug_engine = NULL;
     c->multibulklen = 0;
     c->bulklen = -1;
     c->raw_flag1 = 0;
@@ -2492,6 +2493,7 @@ int freeClient(client *c) {
     /* Unlink the client: this will close the socket, remove the I/O
      * handlers, and remove references of the client from different
      * places where active clients may be referenced. */
+    c->debug_engine = NULL;
     unlinkClient(c);
 
     freeClientReplicationData(c);

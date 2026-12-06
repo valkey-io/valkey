@@ -4,34 +4,102 @@ _Issue: [valkey-io/valkey #3423](https://github.com/valkey-io/valkey/issues/3423
 
 ## Overview
 
-Inline in-memory compression reduces memory used by cold string values. The
-feature is opt-in. It uses LZ4 workers to compress values outside the client
-request path and keeps the compressed form only when it uses less memory than
-the original value.
+Inline compression lets Valkey users fit more data in the same amount of
+memory by compressing string values. The feature is opt-in. The first version
+uses LZ4 workers to compress values outside the client request path and keeps
+the compressed form only when it uses less memory than the original value. Future versions may add Zstandard (zstd), with or
+without a compression dictionary.
+
+The memory saving has a cost. Compression and decompression use CPU, reduce
+throughput, and increase latency.
+
+Compression does not benefit every dataset. Repetitive data, such as JSON, can
+shrink a great deal. Data that is already compressed, such as common image and
+video formats, may shrink very little or not at all. Valkey keeps the compressed
+form only when it saves memory, but users still need to measure the benefit for
+their own workload.
 
 Clients continue to read and write the same logical bytes. Physical
 introspection, such as `OBJECT ENCODING` and `MEMORY USAGE`, may expose the
 compressed representation.
 
-The release targets for representative workloads are at least 30% lower memory
-use and less than a 20% throughput reduction. The maximum value size bounds the
-cost of one compression or decompression operation.
-
 ### Scope
 
 The first version supports:
 
-- `OBJ_STRING` values with `OBJ_ENCODING_RAW`;
+- string values;
 - the LZ4 block compression backend, without dictionaries;
 - background compression of cold values;
-- `copy` and `hot` read policies;
+- reads use `copy`: the stored value remains compressed and the read uses a
+  temporary plain copy; supported read commands use I/O threads for
+  decompression when available;
 - prioritized compression of slot-import writes;
 - transparent reads and writes;
 - RDB, AOF, replication, slot migration, and module access; and
 - resource and performance metrics.
 
-Compression dictionaries, Zstandard, non-string values, and compressed
-node-to-node protocols are outside this design.
+## Read-path Design Rationale
+
+The measurements below led to two design choices: reads use `copy`, and
+supported read commands decompress temporary copies on I/O threads when
+available.
+
+The benchmark setup was:
+
+- server: 64-core ARM64, 123.52 GiB of memory, 12 I/O threads, 12 compression
+  threads, the `allkeys-lfu` policy, and active defrag;
+- client: 512 connections and 16 client threads; and
+- data: 5 million JSON values of about 2 KiB.
+
+Without active defrag, RSS does not follow the memory reduction reported by
+Valkey. The I/O-thread comparison kept the I/O threads always active; the
+`copy` vs in-place comparison did not. Results should therefore be compared
+only within the same table. The 100K limit shows latency under a fixed
+workload. The no-limit run shows the maximum throughput.
+
+### Main thread vs I/O-thread decompression
+
+In this test, clients read all keys with `GET`. Both compressed variants used
+`copy`, so the stored values stayed compressed. The only difference was whether
+the main thread or an I/O thread decompressed the temporary copy.
+
+| Rate | Variant | Memory | RSS | RPS | p99 |
+|---|---|---:|---:|---:|---:|
+| 100K limit | No compression | 10.82 GiB | 10.95 GiB | 99,977 | 0.453 ms |
+| 100K limit | Decompress on main thread | 5.30 GiB | 5.50 GiB | 99,967 | 0.711 ms |
+| 100K limit | Decompress on I/O thread | 5.29 GiB | 5.51 GiB | 99,949 | 0.595 ms |
+| No limit | No compression | 10.84 GiB | 10.97 GiB | 1,338,244 | 0.471 ms |
+| No limit | Decompress on main thread | 5.30 GiB | 5.51 GiB | 545,935 | 1.215 ms |
+| No limit | Decompress on I/O thread | 5.30 GiB | 5.52 GiB | 936,795 | 0.679 ms |
+
+At the 100K limit, both compressed variants sustained the requested rate, and
+I/O-thread decompression had the lower p99. With no limit, I/O-thread
+decompression gave 72% more RPS than main-thread decompression with the same
+memory saving. The design therefore uses I/O-thread decompression when
+available and falls back to main-thread decompression when needed.
+
+### `copy` vs in-place decompression
+
+In this test, clients ran one `SET` for every four `GET` commands. Both
+compressed variants decompressed values on the main thread. `copy` kept the
+stored value compressed, while the other variant changed it to plain on its
+first read. Memory was measured immediately after the workload. It is higher
+than in the pure `GET` test because each `SET` wrote a plain, hot value that had
+not yet become eligible for compression.
+
+| Rate | Read behavior | Immediate memory / RSS | RPS | p99 |
+|---|---|---:|---:|---:|
+| 100K limit | No compression | 10.83 / 11.03 GiB | 99,965 | 1.639 ms |
+| 100K limit | `copy` | 6.31 / 7.42 GiB | 99,961 | 1.431 ms |
+| 100K limit | Decompress in place | 10.72 / 11.40 GiB | 99,589 | 4.671 ms |
+| No limit | No compression | 10.82 / 11.00 GiB | 1,240,307 | 0.539 ms |
+| No limit | `copy` | 6.33 / 7.50 GiB | 441,745 | 2.047 ms |
+| No limit | Decompress in place | 10.82 / 12.60 GiB | 1,062,857 | 1.019 ms |
+
+At the 100K limit, `copy` kept most of the memory saving and had a much lower
+p99 than in-place decompression. With no limit, in-place decompression gave more
+throughput, but it lost almost all of the memory saving while the workload was
+active. The current design therefore uses `copy`.
 
 ## Architecture
 
@@ -66,11 +134,16 @@ Both the number of jobs and their total owned bytes are bounded. Candidate
 selection also has per-cycle key and byte budgets, so one event-loop cycle
 cannot copy an unbounded amount of data.
 
+Compression workers create frames for stored values. I/O threads only
+decompress temporary read replies and never modify the keyspace.
+
 ## Candidate Selection
 
 A cursor scan visits each database and eventually examines every key. The scan
-keeps its position between cron calls and pauses after a pass that finds little
-eligible work. It does not perform normal key lookups or update access metadata.
+keeps its position between cron calls. If a full pass finds no compression
+candidates, the sweeper waits for the configured backoff period before starting
+another pass. This avoids repeatedly scanning a stable dataset. The scan does
+not update access metadata.
 
 A background candidate must be:
 
@@ -119,46 +192,41 @@ eligibility and safety checks.
 Incremental replication installs the logical value as plain data, just like a
 normal client write. It does not create a priority compression job or pause the
 primary connection for compression. The normal sweeper may compress the value
-after it becomes cold.
+after it becomes cold. This keeps compression work from adding replication lag
+and keeps the replica's memory profile roughly aligned with the primary.
 
 ## Reads, Writes, and Modules
 
 ### Client reads
 
-The `compression-read-policy` setting applies to normal client reads that need
-the value bytes:
-
-- **`copy`** - The read uses a temporary copy and leaves the stored value
-  compressed, so memory use is the most predictable.
-- **`hot`** - The read decompresses the stored value only when the key is hot.
-  With LRU tracking, including noeviction mode, the key is hot when its previous
-  access was within the configured time window. With LFU, the key is hot when
-  its frequency after the read reaches the compression threshold plus a
-  configurable margin.
+Normal client reads that need the value bytes use `copy`: the stored value stays
+compressed and the read uses a temporary plain copy. When a command supports
+the I/O-thread path, an active I/O thread decompresses the temporary reply. In
+the first version, this includes `GET` and `MGET`. If no I/O thread is available,
+or the client cannot use this path, the main thread decompresses the copy
+instead.
 
 Commands that only inspect key existence, type, expiry, or logical length can
-read frame metadata without decompressing the value. The read policy does not
-apply to them.
+read frame metadata without decompressing the value.
 
 ### Reads during a save
 
-While a forked child is running, reads that need the value bytes use temporary
-copies regardless of the read policy. This avoids copy-on-write memory growth.
-During a forkless save, such a read uses a temporary copy while the save is
-using that value.
+Normal reads already use temporary copies, so forked and forkless saves do not
+change the read behavior. The temporary copy also avoids copy-on-write memory
+growth while a forked child is running.
 
 ### Writes
 
-When a write runs, it always decompresses the stored value, regardless of the
-read policy. The command then applies its normal change. The raw result becomes
-eligible for later background compression.
+A write that replaces the whole value, such as `SET`, does not decompress the old
+value. It installs the new value as plain data. A write that needs the existing
+bytes, such as `APPEND` or `SETRANGE`, decompresses the stored value first. The
+raw result becomes eligible for later background compression.
 
 ### Modules
 
 A module key opened for reading receives a handle-owned raw copy when the stored
-value is compressed. This behavior does not depend on the read policy. All read
-APIs, including `ValkeyModule_StringDMA`, operate on that copy, which remains
-valid until `ValkeyModule_CloseKey`.
+value is compressed. All read APIs, including `ValkeyModule_StringDMA`, operate
+on that copy, which remains valid until `ValkeyModule_CloseKey`.
 
 A module key opened for writing follows the normal write path and decompresses
 the stored value. A module therefore observes the same logical string regardless
@@ -166,8 +234,9 @@ of its physical encoding.
 
 ## Stored Frame
 
-Compressed strings use `OBJ_ENCODING_COMPRESSED`. The SDS payload is an
-immutable frame containing:
+`OBJ_ENCODING_COMPRESSED` marks a compressed object, while the object type
+remains unchanged. In the first version, only string objects use this encoding.
+The SDS payload is an immutable frame containing:
 
 - the uncompressed length;
 - the compression algorithm identifier;
@@ -186,7 +255,7 @@ The stored representation is preserved only by RDB-based persistence and full
 synchronization. Outgoing logical command streams and locally generated
 single-value transfer payloads use plain bytes. When an outgoing path needs a
 plain value, it uses a temporary copy and leaves the stored value compressed.
-The read policy does not apply to persistence or data movement.
+Client read behavior does not apply to persistence or data movement.
 
 | Path | Representation |
 |---|---|
@@ -233,11 +302,11 @@ main thread checks each result and decides whether to store it.
 Normal client writes do not wait for compression. A slot import may pause when
 the compression queue is full. During a forked save, Valkey stops starting new
 compression jobs and waits until the child exits before storing completed
-results.
+results. This avoids copy-on-write for values that were written before the fork
+and would otherwise remain shared with the child.
 
-The compression mode and worker count are selected at startup. The read policy
-and other limits can be changed while Valkey is running. The configuration
-documentation lists their names, ranges, and defaults.
+The compression mode and worker count are selected at startup. Other limits can
+be changed while Valkey is running.
 
 ## Observability
 
@@ -252,7 +321,8 @@ documentation lists their names, ranges, and defaults.
 - successful results and results discarded because they were stale or did not
   save memory;
 - compression and decompression time; and
-- coldness rejections, temporary read copies, and in-place decompressions.
+- coldness rejections, temporary read copies, I/O-thread reply decompressions,
+  main-thread fallbacks, and write decompressions.
 
 ## Failure Handling
 
@@ -268,14 +338,14 @@ than returning incorrect data.
 
 ## Testing
 
-Unit tests will cover frame validation, memory-saving decisions, job limits,
-and safe handling of results for values that changed while compression was
-running.
+Unit tests will cover frame validation, memory savings, job limits, and stale
+results.
 
-Integration tests will cover both read policies with LRU and LFU, writes,
-modules, RDB and AOF reload, full and incremental replication, slot migration,
-forked and forkless saves, and reading stored compressed values when new
-compression is disabled. They will also verify that `DUMP` and legacy `MIGRATE`
-of compressed strings emit plain string payloads and that `RESTORE` rejects
-compressed-string payloads. Specific edge cases will be covered by the tests
-rather than this document.
+The full Tcl suite will run twice: once with compression off, and once with LZ4
+and a test-only mode that compresses eligible values immediately after writes.
+This ensures that normal command tests exercise compressed values. Tests that
+check physical encoding or exact memory use will be adjusted or skipped.
+
+Focused integration tests will cover `GET` and `MGET` with and without active
+I/O threads, persistence, replication, migration, modules, forked and forkless
+saves, and the `DUMP`, `MIGRATE`, and `RESTORE` rules.

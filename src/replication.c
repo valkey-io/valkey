@@ -847,6 +847,22 @@ static void replicationFeedSelectDb(int dictid) {
     server.replicas_eldb = dictid;
 }
 
+/* Commands that may appear in the replication stream without modifying the
+ * dataset. Anything not listed here is treated as a data command, so omissions
+ * only fall back to a full resync instead of risking data divergence. */
+int isNonDataReplCommand(struct serverCommand *cmd) {
+    if (!cmd) return 0;
+    if (cmd->proc == pingCommand || cmd->proc == replconfCommand || cmd->proc == publishCommand ||
+        cmd->proc == spublishCommand || cmd->proc == selectCommand) {
+        return 1;
+    }
+    if (cmd->proc == clusterCommand &&
+        (!strcmp(cmd->fullname, "cluster|setslot") || !strcmp(cmd->fullname, "cluster|failover"))) {
+        return 1;
+    }
+    return 0;
+}
+
 /* Propagate write commands to replication stream.
  *
  * This function is used if the instance is a primary: we use the commands
@@ -1007,6 +1023,7 @@ void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf
         replicationFeedSelectDb(start_dbid);
         feedReplicationBuffer(buf, buflen);
         server.replicas_eldb = end_dbid;
+        server.primary_data_repl_offset = server.primary_repl_offset;
     }
 }
 
@@ -1182,27 +1199,47 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
      *
      * Note that there are two potentially valid replication IDs: the ID1
      * and the ID2. The ID2 however is only valid up to a specific offset. */
-    if (strcasecmp(primary_replid, server.replid) &&
-        (strcasecmp(primary_replid, server.replid2) || psync_offset > server.second_replid_offset)) {
-        /* Replid "?" is used by replicas that want to force a full resync. */
-        if (primary_replid[0] != '?') {
-            if (strcasecmp(primary_replid, server.replid) && strcasecmp(primary_replid, server.replid2)) {
+    int rewind_offset = 0;
+    long long orig_psync_offset = psync_offset;
+    /* Consume replica_data_reploff so a reused connection (e.g. dual-channel
+     * second-stage PSYNC or a retried PSYNC) cannot reuse a stale value. */
+    long long replica_data_reploff = c->repl_data->replica_data_reploff;
+    c->repl_data->replica_data_reploff = -1;
+    if (strcasecmp(primary_replid, server.replid)) {
+        if (strcasecmp(primary_replid, server.replid2)) {
+            /* Replid "?" is used by replicas that want to force a full resync. */
+            if (primary_replid[0] != '?') {
                 serverLog(LL_NOTICE,
                           "Partial resynchronization not accepted: "
                           "Replication ID mismatch (Replica asked for '%s', my "
                           "replication IDs are '%s' and '%s')",
                           primary_replid, server.replid, server.replid2);
             } else {
+                serverLog(LL_NOTICE, "Full resync requested by replica %s", replicationGetReplicaName(c));
+            }
+            goto need_full_resync;
+        }
+        if (psync_offset > server.second_replid_offset) {
+            /* If the replica only applied non-data commands (e.g. PING,
+             * REPLCONF GETACK, PUBLISH) past second_replid_offset, its dataset
+             * matches ours at second_replid_offset and we can resume from there
+             * by rewinding its offset. Never rewind a dual-channel second-stage
+             * PSYNC (associated_rdb_client_id != 0), which must match the exact
+             * RDB snapshot end-offset. */
+            if ((c->repl_data->replica_capa & REPLICA_CAPA_PSYNC2) &&
+                c->repl_data->associated_rdb_client_id == 0 && server.second_replid_offset > 0 &&
+                replica_data_reploff >= 0 && replica_data_reploff < server.second_replid_offset) {
+                psync_offset = server.second_replid_offset;
+                rewind_offset = 1;
+            } else {
                 serverLog(LL_NOTICE,
                           "Partial resynchronization not accepted: "
                           "Requested offset for second ID was %lld, but I can reply "
                           "up to %lld",
                           psync_offset, server.second_replid_offset);
+                goto need_full_resync;
             }
-        } else {
-            serverLog(LL_NOTICE, "Full resync requested by replica %s", replicationGetReplicaName(c));
         }
-        goto need_full_resync;
     }
 
     /* We still have the data our replica is asking for? */
@@ -1211,12 +1248,12 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         if (!server.repl_backlog) {
             serverLog(LL_NOTICE,
                       "Unable to partial resync with replica %s for lack of backlog (Replica request was: %s:%lld).",
-                      replicationGetReplicaName(c), primary_replid, psync_offset);
+                      replicationGetReplicaName(c), primary_replid, orig_psync_offset);
         } else {
             serverLog(LL_NOTICE,
                       "Unable to partial resync with replica %s for lack of backlog (Replica request was %s:%lld, "
                       "and I can only reply with the range [%lld, %lld]).",
-                      replicationGetReplicaName(c), primary_replid, psync_offset, server.repl_backlog->offset,
+                      replicationGetReplicaName(c), primary_replid, orig_psync_offset, server.repl_backlog->offset,
                       server.repl_backlog->offset + server.repl_backlog->histlen);
         }
         if (psync_offset > server.primary_repl_offset) {
@@ -1250,7 +1287,9 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     /* We can't use the connection buffers since they are used to accumulate
      * new commands at this stage. But we are sure the socket send buffer is
      * empty so this write will never fail actually. */
-    if (c->repl_data->replica_capa & REPLICA_CAPA_PSYNC2) {
+    if (rewind_offset) {
+        buflen = snprintf(buf, sizeof(buf), "+CONTINUE %s %lld\r\n", server.replid, psync_offset - 1);
+    } else if (c->repl_data->replica_capa & REPLICA_CAPA_PSYNC2) {
         buflen = snprintf(buf, sizeof(buf), "+CONTINUE %s\r\n", server.replid);
     } else {
         buflen = snprintf(buf, sizeof(buf), "+CONTINUE\r\n");
@@ -1271,13 +1310,22 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
     }
 
     psync_len = addReplyReplicationBacklog(c, psync_offset);
-    serverLog(
-        LL_NOTICE,
-        "Partial resynchronization request from %s accepted. Sending %lld bytes of backlog starting from offset %lld.",
-        replicationGetReplicaName(c), psync_len, psync_offset);
+    if (rewind_offset) {
+        serverLog(LL_NOTICE,
+                  "Partial resynchronization request from %s accepted using data-offset %lld (rewinding to %lld). "
+                  "Sending %lld bytes of backlog starting from offset %lld.",
+                  replicationGetReplicaName(c), replica_data_reploff, psync_offset - 1, psync_len, psync_offset);
+    } else {
+        serverLog(
+            LL_NOTICE,
+            "Partial resynchronization request from %s accepted. Sending %lld bytes of backlog starting from offset %lld.",
+            replicationGetReplicaName(c), psync_len, psync_offset);
+    }
     /* Note that we don't need to set the selected DB at server.replicas_eldb
-     * to -1 to force the primary to emit SELECT, since the replica already
-     * has this state from the previous connection with the primary. */
+     * to -1 to force the primary to emit SELECT: for a same-replid resume the
+     * replica already has the right DB, and for a replid2 / rewind_offset
+     * match, server.replicas_eldb was already reset to -1 when the replid
+     * changed so the first write under the new replid emitted SELECT. */
 
     refreshGoodReplicasCount();
 
@@ -1725,6 +1773,7 @@ int anyOtherReplicaWaitRdb(client *except_me) {
 void initClientReplicationData(client *c) {
     if (c->repl_data) return;
     c->repl_data = (ClientReplicationData *)zcalloc(sizeof(ClientReplicationData));
+    c->repl_data->replica_data_reploff = -1;
 }
 
 void freeClientReplicationData(client *c) {
@@ -1836,6 +1885,11 @@ void freeClientReplicationData(client *c) {
  *
  * - set-cluster-node-id <node-id>
  * Used to inform the primary of the node-id of the replica in cluster mode.
+ *
+ * - data-offset <offset>
+ * Used by a replica before PSYNC to report the replication offset of its last
+ * data-modifying command, allowing the primary to accept a partial resync by
+ * rewinding past trailing non-data commands on a replication ID change.
  * */
 void replconfCommand(client *c) {
     int j;
@@ -2015,6 +2069,15 @@ void replconfCommand(client *c) {
 
             if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
             c->repl_data->replica_nodeid = sdsdup(objectGetVal(c->argv[j + 1]));
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "data-offset")) {
+            /* REPLCONF data-offset <offset> */
+            long long offset;
+            if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &offset, NULL) != C_OK) return;
+            if (offset < 0) {
+                addReplyError(c, "Invalid data-offset value");
+                return;
+            }
+            c->repl_data->replica_data_reploff = offset;
         } else {
             addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
             return;
@@ -2554,6 +2617,7 @@ void updateReplicasWaitingBgsave(int bgsaveerr, int type) {
 void changeReplicationId(void) {
     getRandomHexChars(server.replid, CONFIG_RUN_ID_SIZE);
     server.replid[CONFIG_RUN_ID_SIZE] = '\0';
+    server.primary_data_repl_offset = server.primary_repl_offset;
 }
 
 /* Clear (invalidate) the secondary replication ID. This happens, for
@@ -2645,6 +2709,7 @@ void replicationCreatePrimaryClientWithHandler(connection *conn, int dbid, Conne
     initClientReplicationData(server.primary);
     server.primary->repl_data->reploff = server.primary_initial_offset;
     server.primary->repl_data->read_reploff = server.primary->repl_data->reploff;
+    server.primary->repl_data->data_reploff = server.primary->repl_data->reploff;
     server.primary->user = NULL; /* This client can do everything. */
     memcpy(server.primary->repl_data->replid, server.primary_replid, sizeof(server.primary_replid));
     /* If primary offset is set to -1, this primary is old and is not
@@ -2882,6 +2947,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
          * we are starting a new history. */
         memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.replid));
         server.primary_repl_offset = server.primary->repl_data->reploff;
+        server.primary_data_repl_offset = server.primary->repl_data->data_reploff;
     }
     clearReplicationId2();
 
@@ -4153,6 +4219,80 @@ int replicaSendPsyncCommand(connection *conn) {
     return PSYNC_WAIT_REPLY;
 }
 
+/* Disconnect all sub-replicas and ensure none remain attached to
+ * server.replicas or referencing server.repl_buffer_blocks before
+ * freeReplicationBacklog(). Replicas with in-flight I/O thread jobs are
+ * deferred by freeClient() via freeClientAsync(); wait for their worker to
+ * finish touching the buffer blocks and detach their replication state here,
+ * matching retireForklessManagedReplica(). */
+static void disconnectAndDetachReplicas(void) {
+    disconnectReplicas();
+    listNode *ln;
+    while ((ln = listFirst(server.replicas)) != NULL) {
+        client *replica = (client *)ln->value;
+        serverAssert(replica->flag.close_asap);
+        waitForClientIO(replica);
+        replica->io_last_reply_block = NULL;
+        if (replica->flag.forkless_managed) {
+            retireForklessManagedReplica(replica);
+            atomic_store_explicit(&replica->repl_data->forkless_pending_close, 1, memory_order_relaxed);
+            continue;
+        }
+        if (getClientType(replica) == CLIENT_TYPE_REPLICA) {
+            if (replica->flag.repl_rdb_channel)
+                dualChannelServerLog(LL_NOTICE, "Replica %s rdb channel disconnected.",
+                                     replicationGetReplicaName(replica));
+            else
+                serverLog(LL_NOTICE, "Connection with replica %s lost.", replicationGetReplicaName(replica));
+        }
+        if (replica->repl_data) {
+            if (replica->conn && server.rdb_pipe_conns &&
+                replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END) {
+                int still_alive = 0;
+                for (int i = 0; i < server.rdb_pipe_numconns; i++) {
+                    if (server.rdb_pipe_conns[i] == replica->conn) {
+                        rdbPipeWriteHandlerConnRemoved(replica->conn);
+                        server.rdb_pipe_conns[i] = NULL;
+                    }
+                    if (server.rdb_pipe_conns[i]) still_alive++;
+                }
+                if (still_alive == 0) {
+                    serverLog(LL_NOTICE, "Diskless rdb transfer, last replica dropped, killing fork child.");
+                    killRDBChild();
+                }
+            }
+            if (server.saveparamslen == 0 && replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END &&
+                server.child_type == CHILD_TYPE_RDB && server.rdb_write_target == RDB_WRITE_TARGET_DISK &&
+                anyOtherReplicaWaitRdb(replica) == 0) {
+                serverLog(LL_NOTICE, "Background saving, persistence disabled, last replica dropped, killing fork child.");
+                killRDBChild();
+            }
+            if (replica->repl_data->repl_state == REPLICA_STATE_SEND_BULK) {
+                if (replica->conn) connSetWriteHandler(replica->conn, NULL);
+                if (replica->repl_data->repldbfd != -1) {
+                    close(replica->repl_data->repldbfd);
+                    replica->repl_data->repldbfd = -1;
+                }
+                if (replica->repl_data->replpreamble) {
+                    sdsfree(replica->repl_data->replpreamble);
+                    replica->repl_data->replpreamble = NULL;
+                }
+            }
+            freeReplicaReferencedReplBuffer(replica);
+        }
+        listDelNode(server.replicas, ln);
+        bool was_online = replica->repl_data && replica->repl_data->repl_state == REPLICA_STATE_ONLINE;
+        replica->flag.replica = 0;
+        if (replica->repl_data) replica->repl_data->repl_state = REPL_STATE_NONE;
+        if (listLength(server.replicas) == 0) server.repl_no_replicas_since = server.unixtime;
+        refreshGoodReplicasCount();
+        if (was_online) {
+            moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICA_CHANGE, VALKEYMODULE_SUBEVENT_REPLICA_CHANGE_OFFLINE,
+                                  NULL);
+        }
+    }
+}
+
 /* Processes the reply from the primary server following a PSYNC command that
  * was sent with replicaSendPsyncCommand().
  * This function interprets the reply to determine if partial resynchronization
@@ -4238,35 +4378,83 @@ int replicaProcessPsyncReply(connection *conn) {
         /* Partial resync was accepted. */
         serverLog(LL_NOTICE, "Successful partial resynchronization with primary.");
 
-        /* Check the new replication ID advertised by the primary. If it
-         * changed, we need to set the new ID as primary ID, and set
-         * secondary ID as the old primary ID up to the current offset, so
-         * that our sub-replicas will be able to PSYNC with us after a
-         * disconnection. */
-        char *start = reply + 10;
-        char *end = reply + 9;
-        while (end[0] != '\r' && end[0] != '\n' && end[0] != '\0') end++;
-        if (end - start == CONFIG_RUN_ID_SIZE) {
-            char new[CONFIG_RUN_ID_SIZE + 1];
-            memcpy(new, start, CONFIG_RUN_ID_SIZE);
-            new[CONFIG_RUN_ID_SIZE] = '\0';
-
-            if (strcmp(new, server.cached_primary->repl_data->replid)) {
-                /* Primary ID changed. */
-                serverLog(LL_NOTICE, "Primary replication ID changed to %s", new);
-
-                /* Set the old ID as our ID2, up to the current offset+1. */
-                memcpy(server.replid2, server.cached_primary->repl_data->replid, sizeof(server.replid2));
-                server.second_replid_offset = server.primary_repl_offset + 1;
-
-                /* Update the cached primary ID and our own primary ID to the
-                 * new one. */
-                memcpy(server.replid, new, sizeof(server.replid));
-                memcpy(server.cached_primary->repl_data->replid, new, sizeof(server.replid));
-
-                /* Disconnect all the sub-replicas: they need to be notified. */
-                disconnectReplicas();
+        /* Check the new replication ID advertised by the primary, and an
+         * optional rewound offset if the primary accepted PSYNC using our
+         * data-offset. If the ID changed, set the old ID as our secondary ID
+         * up to the (possibly rewound) offset, so sub-replicas can PSYNC. */
+        int has_new_replid = 0, has_new_offset = 0;
+        long long new_offset = -1;
+        char new[CONFIG_RUN_ID_SIZE + 1] = {0};
+        if (reply[9] == ' ') {
+            char *start = reply + 10;
+            char *end = start;
+            while (end[0] != ' ' && end[0] != '\r' && end[0] != '\n' && end[0] != '\0') end++;
+            if (end - start == CONFIG_RUN_ID_SIZE) {
+                memcpy(new, start, CONFIG_RUN_ID_SIZE);
+                new[CONFIG_RUN_ID_SIZE] = '\0';
+                has_new_replid = 1;
+                if (end[0] == ' ') {
+                    char *off_start = end + 1;
+                    char *off_end = off_start;
+                    while (off_end[0] != '\r' && off_end[0] != '\n' && off_end[0] != '\0') off_end++;
+                    if (!server.repl_handshake_sent_data_offset ||
+                        !string2ll(off_start, off_end - off_start, &new_offset) || new_offset < 0 ||
+                        new_offset < server.cached_primary->repl_data->data_reploff ||
+                        new_offset >= server.cached_primary->repl_data->reploff ||
+                        !strcmp(new, server.cached_primary->repl_data->replid)) {
+                        serverLog(LL_WARNING, "Primary replied +CONTINUE with invalid offset: %s", reply);
+                        sdsfree(reply);
+                        return PSYNC_TRY_LATER;
+                    }
+                    has_new_offset = 1;
+                }
             }
+        }
+        if (has_new_replid && strcmp(new, server.cached_primary->repl_data->replid)) {
+            int disconnected_replicas = 0;
+            if (has_new_offset) {
+                serverLog(LL_NOTICE, "Rewinding replication offset from %lld to %lld after partial resynchronization",
+                          server.cached_primary->repl_data->reploff, new_offset);
+                /* Disconnect and detach sub-replicas and drop the old backlog
+                 * before rewinding: the tail past new_offset belongs to the old
+                 * ID and would collide with the new stream starting at
+                 * new_offset + 1. Sub-replicas at or past new_offset still PSYNC
+                 * via data-offset; sub-replicas strictly behind new_offset fall
+                 * back to a full resync. */
+                disconnectAndDetachReplicas();
+                disconnected_replicas = 1;
+                freeReplicationBacklog();
+                /* Drain any in-flight AOF fsync or close-with-fsync jobs on the
+                 * bio_aof worker so neither can move fsynced_reploff_pending
+                 * back past new_offset, then clamp. */
+                bioDrainWorker(BIO_AOF_FSYNC);
+                bioDrainWorker(BIO_CLOSE_AOF);
+                if (atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed) > new_offset) {
+                    atomic_store_explicit(&server.fsynced_reploff_pending, new_offset, memory_order_relaxed);
+                }
+                if (server.fsynced_reploff > new_offset) {
+                    server.fsynced_reploff = new_offset;
+                }
+                server.cached_primary->repl_data->reploff = new_offset;
+                server.cached_primary->repl_data->read_reploff = new_offset;
+                server.primary_repl_offset = new_offset;
+            }
+            /* Primary ID changed. */
+            serverLog(LL_NOTICE, "Primary replication ID changed to %s", new);
+
+            /* Set the old ID as our ID2, up to the current offset+1. */
+            memcpy(server.replid2, server.cached_primary->repl_data->replid, sizeof(server.replid2));
+            server.second_replid_offset = server.primary_repl_offset + 1;
+
+            /* Update the cached primary ID and our own primary ID to the
+             * new one. Reset data_reploff so it never predates the new ID. */
+            memcpy(server.replid, new, sizeof(server.replid));
+            memcpy(server.cached_primary->repl_data->replid, new, sizeof(server.replid));
+            server.cached_primary->repl_data->data_reploff = server.cached_primary->repl_data->reploff;
+            server.primary_data_repl_offset = server.primary_repl_offset;
+
+            /* Disconnect all the sub-replicas: they need to be notified. */
+            if (!disconnected_replicas) disconnectReplicas();
         }
 
         /* Set up the replication to continue. */
@@ -4555,6 +4743,18 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         if (err) goto err;
     }
 
+    /* Inform the primary of the offset of the last data command we applied,
+     * if trailing non-data commands moved our offset past it. */
+    server.repl_handshake_sent_data_offset = 0;
+    if (server.cached_primary && server.cached_primary->repl_data->data_reploff >= 0 &&
+        server.cached_primary->repl_data->data_reploff < server.cached_primary->repl_data->reploff) {
+        char offset_str[LONG_STR_SIZE];
+        ll2string(offset_str, sizeof(offset_str), server.cached_primary->repl_data->data_reploff);
+        err = sendCommand(conn, "REPLCONF", "data-offset", offset_str, NULL);
+        if (err) goto err;
+        server.repl_handshake_sent_data_offset = 1;
+    }
+
     return C_OK;
 
 err:
@@ -4652,6 +4852,21 @@ int syncWithPrimaryHandleReceiveNodeIDReplyState(connection *conn) {
     return C_OK;
 }
 
+int syncWithPrimaryHandleReceiveDataOffsetReplyState(connection *conn) {
+    sds err = receiveSynchronousResponse(conn);
+    if (err == NULL) return C_ERR;
+    /* Ignore the error if any: older primaries don't support REPLCONF data-offset. */
+    if (err[0] == '-') {
+        server.repl_handshake_sent_data_offset = 0;
+        serverLog(LL_NOTICE,
+                  "(Non critical) Primary does not understand "
+                  "REPLCONF data-offset: %s",
+                  err);
+    }
+    sdsfree(err);
+    return C_OK;
+}
+
 int syncWithPrimaryHandleSendPsyncState(connection *conn) {
     /* Debug hook: pause the replica right before it sends PSYNC to its
      * primary, so a test can put the primary into a transient (e.g. BUSY)
@@ -4742,7 +4957,8 @@ void syncWithPrimaryHandleError(connection **conn) {
  * ┌────────▼─────────────┐     │ │          │Done loading                     │                 │
  * │RECEIVE_VERSION_REPLY │     │ │  ┌───────▼───────────────┐                 │                 │
  * └────────┬─────────────┘     │ │  │DUAL_CHANNEL_RDB_LOADED│                 │                 │
- *          │+OK                │ │  └───────┬───────────────┘                 │                 │
+ *          │+OK (opt. NODEID,  │ │  └───────┬───────────────┘                 │                 │
+ *          │  DATA_OFFSET)     │ │          │                                 │                 │
  * ┌────────▼───┐               │ │          │                                 │                 │
  * │SEND_PSYNC  │               │ │          │Replica loads local replication  │                 │
  * └─┬──────────┘               │ │          │buffer into memory               │                 │
@@ -4846,6 +5062,9 @@ void syncWithPrimary(connection *conn) {
         if (server.cluster_enabled) {
             server.repl_state = REPL_STATE_RECEIVE_NODEID_REPLY;
             return;
+        } else if (server.repl_handshake_sent_data_offset) {
+            server.repl_state = REPL_STATE_RECEIVE_DATA_OFFSET_REPLY;
+            return;
         } else {
             server.repl_state = REPL_STATE_SEND_PSYNC;
             goto case_send_psync;
@@ -4853,6 +5072,18 @@ void syncWithPrimary(connection *conn) {
     /* Receive REPLCONF SET-CLUSTER-NODE-ID reply. */
     case REPL_STATE_RECEIVE_NODEID_REPLY:
         if (syncWithPrimaryHandleReceiveNodeIDReplyState(conn) == C_ERR) {
+            syncWithPrimaryHandleError(&conn);
+            return;
+        }
+        if (server.repl_handshake_sent_data_offset) {
+            server.repl_state = REPL_STATE_RECEIVE_DATA_OFFSET_REPLY;
+            return;
+        }
+        server.repl_state = REPL_STATE_SEND_PSYNC;
+        goto case_send_psync;
+    /* Receive REPLCONF data-offset reply. */
+    case REPL_STATE_RECEIVE_DATA_OFFSET_REPLY:
+        if (syncWithPrimaryHandleReceiveDataOffsetReplyState(conn) == C_ERR) {
             syncWithPrimaryHandleError(&conn);
             return;
         }
@@ -4885,6 +5116,7 @@ void syncWithPrimary(connection *conn) {
 
     psync_result = replicaProcessPsyncReply(conn);
     if (psync_result == PSYNC_WAIT_REPLY) return; /* Try again later... */
+    server.repl_handshake_sent_data_offset = 0;
 
     /* Check the status of the planned failover. We expect PSYNC_CONTINUE,
      * but there is nothing technically wrong with a full resync which
@@ -5072,6 +5304,7 @@ void undoConnectWithPrimary(void) {
     connClose(server.repl_transfer_s);
     server.repl_transfer_s = NULL;
     server.repl_full_sync_start_time = 0;
+    server.repl_handshake_sent_data_offset = 0;
 }
 
 /* Abort the async download of the bulk dataset while SYNC-ing with primary.
@@ -5081,6 +5314,7 @@ void replicationAbortSyncTransfer(void) {
     undoConnectWithPrimary();
     cleanupTransferResources();
     server.repl_full_sync_start_time = 0;
+    server.repl_handshake_sent_data_offset = 0;
 }
 
 /* This function aborts a non blocking replication attempt if there is one
@@ -5479,6 +5713,13 @@ void replicationCachePrimary(client *c) {
     server.primary->qb_applied = 0;
     server.primary->repl_data->repl_applied = 0;
     server.primary->repl_data->read_reploff = server.primary->repl_data->reploff;
+    if (server.primary->repl_data->repl_unblocked_has_data) {
+        server.primary->repl_data->data_reploff = server.primary->repl_data->reploff;
+        if (server.primary->repl_data->data_reploff > server.primary_data_repl_offset)
+            server.primary_data_repl_offset = server.primary->repl_data->data_reploff;
+    }
+    server.primary->repl_data->repl_multi_has_data = false;
+    server.primary->repl_data->repl_unblocked_has_data = false;
     if (c->flag.multi) discardTransaction(c);
     releaseReplyReferences(c);
     resetLastWrittenBuf(c);
@@ -5539,6 +5780,7 @@ void replicationCachePrimaryUsingMyself(void) {
 
     /* Use our own ID / offset. */
     memcpy(server.primary->repl_data->replid, server.replid, sizeof(server.replid));
+    server.primary->repl_data->data_reploff = server.primary_data_repl_offset;
 
     /* Set as cached primary. */
     unlinkClient(server.primary);
@@ -5622,7 +5864,9 @@ void replicationResurrectProvisionalPrimary(void) {
     memcpy(server.primary->repl_data->replid, server.repl_provisional_primary.replid, sizeof(server.repl_provisional_primary.replid));
     server.primary->repl_data->reploff = server.repl_provisional_primary.reploff;
     server.primary->repl_data->read_reploff = server.repl_provisional_primary.read_reploff;
+    server.primary->repl_data->data_reploff = server.repl_provisional_primary.reploff;
     server.primary_repl_offset = server.primary->repl_data->reploff;
+    server.primary_data_repl_offset = server.primary->repl_data->data_reploff;
     memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.primary->repl_data->replid));
     establishPrimaryConnection();
 }

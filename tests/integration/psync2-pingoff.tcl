@@ -1,9 +1,7 @@
-# These tests were added together with the meaningful offset implementation
-# in valkey OSS 6.0.0, which was later abandoned in 6.0.4, they used to test that
-# servers are able to PSYNC with replicas even if the replication stream has
-# PINGs at the end which present in one sever and missing on another.
-# We keep these tests just because they reproduce edge cases in the replication
-# logic in hope they'll be able to spot some problem in the future.
+# Tests that servers can partially resynchronize using REPLCONF data-offset
+# even when trailing PINGs appear on one server and not another, without
+# trimming the backlog or disconnecting chained replicas on a transient
+# disconnect from the same primary.
 
 start_server {tags {"psync2 external:skip"}} {
 start_server {} {
@@ -59,6 +57,7 @@ start_server {} {
         $R(1) CONFIG SET repl-ping-replica-period 1000
 
         assert_equal [status $R(1) sync_full] 0
+        assert {[status $R(0) master_repl_offset] > [status $R(1) master_repl_offset]}
         $R(0) REPLICAOF $R_host(1) $R_port(1)
 
         wait_for_condition 50 1000 {
@@ -66,6 +65,8 @@ start_server {} {
         } else {
             fail "The new master was not able to sync"
         }
+        assert_equal [status $R(1) sync_full] 0
+        assert_equal [status $R(1) sync_partial_ok] 1
 
         # make sure replication is still alive and kicking
         $R(1) incr x
@@ -94,6 +95,7 @@ start_server {} {
         set replica3 [srv -1 client]
         set replica4 [srv -0 client]
 
+        $master config set repl-ping-replica-period 3600
         $replica1 replicaof $master_host $master_port
         $replica2 replicaof $master_host $master_port
         $replica3 replicaof $master_host $master_port
@@ -111,6 +113,10 @@ start_server {} {
         } else {
             fail "replicas didn't get incr"
         }
+        wait_for_ofs_sync $master $replica1
+        wait_for_ofs_sync $master $replica2
+        wait_for_ofs_sync $master $replica3
+        wait_for_ofs_sync $master $replica4
 
         # disconnect replica1 and replica2
         # and wait for the master to send a ping to replica3 and replica4
@@ -153,9 +159,9 @@ start_server {} {
             fail "replicas didn't get incr"
         }
 
-        # make sure we have the right amount of full syncs
-        assert_equal [status $master sync_full] 6
-        assert_equal [status $replica1 sync_full] 2
+        # make sure there are no full syncs other than the 4 initial ones
+        assert_equal [status $master sync_full] 4
+        assert_equal [status $replica1 sync_full] 0
         assert_equal [status $replica2 sync_full] 0
         assert_equal [status $replica3 sync_full] 0
         assert_equal [status $replica4 sync_full] 0
@@ -177,9 +183,9 @@ start_server {} {
             fail "replicas didn't get incr"
         }
 
-        # make sure we have the right amount of full syncs
-        assert_equal [status $master sync_full] 6
-        assert_equal [status $replica1 sync_full] 2
+        # make sure there are no full syncs other than the 4 initial ones
+        assert_equal [status $master sync_full] 4
+        assert_equal [status $replica1 sync_full] 0
         assert_equal [status $replica2 sync_full] 0
         assert_equal [status $replica3 sync_full] 0
         assert_equal [status $replica4 sync_full] 0
@@ -198,7 +204,7 @@ start_server {} {
         $R($j) config set repl-timeout 300
     }
 
-    test "Chained replicas disconnect when replica re-connect with the same master" {
+    test "Chained replicas do not disconnect when replica reconnects with the same primary" {
         # Add a second replica as a chained replica of the current replica
         $R(1) replicaof $R_host(0) $R_port(0)
         $R(2) replicaof $R_host(1) $R_port(1)
@@ -233,8 +239,7 @@ start_server {} {
             fail "Disconnected replica failed to PSYNC with master"
         }
 
-        # Verify that the replica and its replica's meaningful and real
-        # offsets match with the master
+        # Verify that the replica and its sub-replica offsets match the primary
         assert_equal [status $R(0) master_repl_offset] [status $R(1) master_repl_offset]
         assert_equal [status $R(0) master_repl_offset] [status $R(2) master_repl_offset]
 

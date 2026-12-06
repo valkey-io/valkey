@@ -2466,6 +2466,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     argv[1] = &keyobj;
                     argv[2] = &fieldobj;
                     replicationFeedReplicas(dbid, argv, 3);
+                    if (server.primary_host == NULL) server.primary_data_repl_offset = server.primary_repl_offset;
                 }
                 sdsfree(field);
                 sdsfree(value);
@@ -2584,6 +2585,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     argv[1] = &keyobj;
                     argv[2] = &fieldobj;
                     replicationFeedReplicas(dbid, argv, 3);
+                    if (server.primary_host == NULL) server.primary_data_repl_offset = server.primary_repl_offset;
                 }
                 sdsfree(field);
                 sdsfree(value);
@@ -4169,6 +4171,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 argv[0] = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
                 argv[1] = &keyobj;
                 replicationFeedReplicas(dbid, argv, 2);
+                if (server.primary_host == NULL) server.primary_data_repl_offset = server.primary_repl_offset;
             }
             sdsfree(key);
             decrRefCount(val);

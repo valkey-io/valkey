@@ -111,4 +111,20 @@ test "Raft persistence: incomplete last log line (short write) is discarded" {
         verify_log_message 0 "*Discarding incomplete last log line*" 0
     }
 }
+
+test "Raft persistence: singleton slot changes survive a crash" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # Before the first MEET the log is empty and slot changes are applied
+        # locally, so nodes.conf is the only copy.
+        assert_equal OK [R 0 CLUSTER ADDSLOTSRANGE 0 31]
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        assert_equal 32 [CI 0 cluster_slots_assigned]
+
+        assert_equal OK [R 0 CLUSTER DELSLOTSRANGE 0 15]
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        assert_equal 16 [CI 0 cluster_slots_assigned]
+    }
+}
 } ;# tags

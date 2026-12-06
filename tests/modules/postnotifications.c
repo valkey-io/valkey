@@ -244,6 +244,82 @@ static void KeySpace_ServerEventCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent
     if (res == VALKEYMODULE_ERR) KeySpace_ServerEventPostNotificationFree(pn_ctx);
 }
 
+/* No-writes jobs: a module that defers work for keys written inside a
+ * transaction or script registers one job when the first such write arrives,
+ * and the job finishes that work once the execution unit ends. */
+static long long nowrite_deferred = 0;   /* writes seen inside MULTI or Lua */
+static long long nowrite_jobs_added = 0;
+static long long nowrite_jobs_failed = 0;
+static long long nowrite_jobs_run = 0;
+static long long nowrite_jobs_mid_unit = 0; /* job ran with the MULTI/Lua flag set */
+static long long nowrite_writes_refused = 0;
+static int nowrite_job_pending = 0;
+
+static void KeySpace_NoWritesJob(ValkeyModuleCtx *ctx, void *pd) {
+    VALKEYMODULE_NOT_USED(pd);
+    nowrite_job_pending = 0;
+    nowrite_jobs_run++;
+    if (ValkeyModule_GetContextFlags(ctx) & (VALKEYMODULE_CTX_FLAGS_MULTI | VALKEYMODULE_CTX_FLAGS_LUA)) {
+        nowrite_jobs_mid_unit++;
+    }
+    /* Every way to write is refused: VM_Call, VM_OpenKey for writing, VM_Replicate. */
+    int refused = 0;
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, "INCR", "Ec", "nowrite_job_write");
+    if (ValkeyModule_CallReplyType(rep) == VALKEYMODULE_REPLY_ERROR &&
+        strstr(ValkeyModule_CallReplyStringPtr(rep, NULL), "write is not allowed")) {
+        refused++;
+    }
+    ValkeyModule_FreeCallReply(rep);
+    ValkeyModuleString *keyname = ValkeyModule_CreateString(ctx, "nowrite_job_write", 17);
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, keyname, VALKEYMODULE_WRITE);
+    if (key == NULL) {
+        refused++;
+    } else {
+        ValkeyModule_CloseKey(key);
+    }
+    ValkeyModule_FreeString(ctx, keyname);
+    if (ValkeyModule_Replicate(ctx, "INCR", "c", "nowrite_job_write") == VALKEYMODULE_ERR) refused++;
+    if (refused == 3) nowrite_writes_refused++;
+}
+
+static int KeySpace_NoWritesNotification(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
+    VALKEYMODULE_NOT_USED(type);
+    VALKEYMODULE_NOT_USED(event);
+    VALKEYMODULE_NOT_USED(key);
+    if (!(ValkeyModule_GetContextFlags(ctx) & (VALKEYMODULE_CTX_FLAGS_MULTI | VALKEYMODULE_CTX_FLAGS_LUA))) {
+        return VALKEYMODULE_OK;
+    }
+    nowrite_deferred++;
+    if (nowrite_job_pending) return VALKEYMODULE_OK;
+    if (ValkeyModule_AddPostNotificationJobWithFlags(ctx, KeySpace_NoWritesJob, NULL, NULL,
+                                                     VALKEYMODULE_POST_NOTIFICATION_JOB_NO_WRITES) == VALKEYMODULE_OK) {
+        nowrite_job_pending = 1;
+        nowrite_jobs_added++;
+    } else {
+        nowrite_jobs_failed++;
+    }
+    return VALKEYMODULE_OK;
+}
+
+static int KeySpace_NoWritesStats(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    ValkeyModule_ReplyWithMap(ctx, 6);
+    ValkeyModule_ReplyWithCString(ctx, "deferred");
+    ValkeyModule_ReplyWithLongLong(ctx, nowrite_deferred);
+    ValkeyModule_ReplyWithCString(ctx, "added");
+    ValkeyModule_ReplyWithLongLong(ctx, nowrite_jobs_added);
+    ValkeyModule_ReplyWithCString(ctx, "failed");
+    ValkeyModule_ReplyWithLongLong(ctx, nowrite_jobs_failed);
+    ValkeyModule_ReplyWithCString(ctx, "run");
+    ValkeyModule_ReplyWithLongLong(ctx, nowrite_jobs_run);
+    ValkeyModule_ReplyWithCString(ctx, "mid_unit");
+    ValkeyModule_ReplyWithLongLong(ctx, nowrite_jobs_mid_unit);
+    ValkeyModule_ReplyWithCString(ctx, "refused");
+    ValkeyModule_ReplyWithLongLong(ctx, nowrite_writes_refused);
+    return VALKEYMODULE_OK;
+}
+
 /* This function must be present on each module. It is used in order to
  * register the commands into the server. */
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -258,11 +334,13 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
-    int with_key_events = 0;
-    if (argc >= 1) {
-        const char *arg = ValkeyModule_StringPtrLen(argv[0], 0);
+    int with_key_events = 0, with_nowrite_jobs = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = ValkeyModule_StringPtrLen(argv[i], 0);
         if (strcmp(arg, "with_key_events") == 0) {
             with_key_events = 1;
+        } else if (strcmp(arg, "with_nowrite_jobs") == 0) {
+            with_nowrite_jobs = 1;
         }
     }
 
@@ -290,6 +368,15 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (with_key_events) {
         if(ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Key, KeySpace_ServerEventCallback) != VALKEYMODULE_OK){
+            return VALKEYMODULE_ERR;
+        }
+    }
+
+    if (with_nowrite_jobs) {
+        if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_ALL, KeySpace_NoWritesNotification) != VALKEYMODULE_OK) {
+            return VALKEYMODULE_ERR;
+        }
+        if (ValkeyModule_CreateCommand(ctx, "postnotification.nowrite_stats", KeySpace_NoWritesStats, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) {
             return VALKEYMODULE_ERR;
         }
     }

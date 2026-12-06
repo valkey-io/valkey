@@ -120,6 +120,9 @@ typedef long long ustime_t;
 #define VALKEYMODULE_POSTPONED_ARRAY_LEN -1 /* Deprecated, please use VALKEYMODULE_POSTPONED_LEN */
 #define VALKEYMODULE_POSTPONED_LEN -1
 
+/* Flags for ValkeyModule_AddPostNotificationJobWithFlags(). */
+#define VALKEYMODULE_POST_NOTIFICATION_JOB_NO_WRITES (1 << 0)
+
 /* Expire */
 #define VALKEYMODULE_NO_EXPIRE -1
 
@@ -2118,6 +2121,11 @@ VALKEYMODULE_API int (*ValkeyModule_AddPostNotificationJob)(ValkeyModuleCtx *ctx
                                                             ValkeyModulePostNotificationJobFunc callback,
                                                             void *pd,
                                                             void (*free_pd)(void *)) VALKEYMODULE_ATTR;
+VALKEYMODULE_API int (*ValkeyModule_AddPostNotificationJobWithFlags)(ValkeyModuleCtx *ctx,
+                                                                     ValkeyModulePostNotificationJobFunc callback,
+                                                                     void *pd,
+                                                                     void (*free_pd)(void *),
+                                                                     int flags) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_NotifyKeyspaceEvent)(ValkeyModuleCtx *ctx,
                                                          int type,
                                                          const char *event,
@@ -2657,6 +2665,7 @@ static int ValkeyModule_Init(ValkeyModuleCtx *ctx, const char *name, int ver, in
     VALKEYMODULE_GET_API(SetDisconnectCallback);
     VALKEYMODULE_GET_API(SubscribeToKeyspaceEvents);
     VALKEYMODULE_GET_API(AddPostNotificationJob);
+    VALKEYMODULE_GET_API(AddPostNotificationJobWithFlags);
     VALKEYMODULE_GET_API(NotifyKeyspaceEvent);
     VALKEYMODULE_GET_API(GetNotifyKeyspaceEvents);
     VALKEYMODULE_GET_API(BlockedClientDisconnected);

@@ -112,10 +112,26 @@ start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval
         R 8 CONFIG SET cluster-replica-no-failover no
         wait_for_log_messages -8 {"*Starting a failover election for epoch*"} 0 1000 50
 
-        # R 8 now sees that R 7 has claimed the epoch, and must win a new
-        # election before its failover timeout.
+        # R 8 now sees that R 7 has claimed the epoch. Each packet it dropped
+        # closed a link, and a vote is requested and granted only over the links
+        # that are up at that moment, so R 8 is held back from its new election
+        # until its links with the voters are up in both directions.
+        R 8 CONFIG SET cluster-replica-no-failover yes
         R 8 DEBUG DROP-CLUSTER-PACKET-FILTER $CLUSTER_PACKET_TYPE_NONE
         R 8 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0
+        set R8_id [R 8 cluster myid]
+        foreach j {3 4 5 6 7} {
+            set voter_id [R $j cluster myid]
+            wait_for_condition 1000 50 {
+                [dict get [cluster_get_node_by_id 8 $voter_id] linkstate] eq "connected" &&
+                [dict get [cluster_get_node_by_id $j $R8_id] linkstate] eq "connected"
+            } else {
+                fail "R 8 link to R $j: [dict get [cluster_get_node_by_id 8 $voter_id] linkstate], R $j link to R 8: [dict get [cluster_get_node_by_id $j $R8_id] linkstate]"
+            }
+        }
+
+        # R 8 must win a new election before its failover timeout.
+        R 8 CONFIG SET cluster-replica-no-failover no
         wait_for_condition 1000 50 {
             [s -8 role] == "master"
         } else {

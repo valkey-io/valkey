@@ -1356,6 +1356,7 @@ typedef struct ClientReplicationData {
                                             should use. */
     char replid[CONFIG_RUN_ID_SIZE + 1]; /* primary replication ID (if primary). */
     int replica_listening_port;          /* As configured with: REPLCONF listening-port */
+    int replica_rdma_port;               /* As advertised with REPLCONF rdma-port. */
     char *replica_addr;                  /* Optionally given by REPLCONF ip-address */
     int replica_version;                 /* Version on the form 0xMMmmpp. */
     short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
@@ -1547,7 +1548,7 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
     int mask = 0;
     if (c->io_read_state != CLIENT_IDLE) mask |= CONN_POSTPONE_READ;
     if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
-    if (c->flag.forkless_managed) mask |= CONN_POSTPONE_WRITE;
+    if (c->flag.forkless_managed) mask |= CONN_POSTPONE_WRITE | connWorkerTransferPostponeMask(c->conn);
     return mask;
 }
 
@@ -2364,6 +2365,7 @@ struct valkeyServer {
     int repl_replica_ignore_maxmemory;    /* If true replicas do not evict. */
     time_t repl_down_since;               /* Unix time at which link with primary went down */
     int repl_disable_tcp_nodelay;         /* Disable TCP_NODELAY after SYNC? */
+    int rdma_replication;                 /* Use RDMA for the outgoing standalone replication link. */
     int repl_mptcp;                       /* Use Multipath TCP for replica on client side */
     int replica_priority;                 /* Reported in INFO and used by Sentinel. */
     int replica_announced;                /* If true, replica is announced by Sentinel */
@@ -2582,7 +2584,8 @@ struct valkeyServer {
                                               * deadline; otherwise, failover is aborted. */
     char *target_replica_host;               /* Failover target host. If null during a
                                               * failover then any replica can be used. */
-    int target_replica_port;                 /* Failover target port */
+    int target_replica_port;                 /* Failover target's advertised listening port. */
+    int target_replica_sync_port;            /* Port to use for the reverse replication connection. */
     int failover_state;                      /* Failover state */
     int cluster_allow_pubsubshard_when_down; /* Is pubsubshard allowed when the cluster
                                                 is down, doesn't affect pubsub global. */
@@ -3488,6 +3491,7 @@ void freeReplicaReferencedReplBuffer(client *replica);
 void replicationFeedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc);
 void updateReplicasWaitingBgsave(int bgsaveerr, int type);
 void replicationCron(void);
+void replicationSendAck(void);
 void replicationStartPendingFork(void);
 void replicationHandlePrimaryDisconnection(void);
 void replicationCachePrimary(client *c);

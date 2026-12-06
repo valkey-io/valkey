@@ -101,7 +101,9 @@ void geoPolygonPointsFree(GeoShape *shape) {
 /* ====================================================================
  * Helpers
  * ==================================================================== */
+/* Reject a score outside [0, 2^64) (NaN included): the cast below is undefined otherwise. */
 int decodeGeohash(double bits, double *xy) {
+    if (!(bits >= 0 && bits < 18446744073709551616.0)) return 0;
     GeoHashBits hash = {.bits = (uint64_t)bits, .step = GEO_STEP_MAX};
     return geohashDecodeToLongLatWGS84(hash, xy);
 }

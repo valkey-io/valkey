@@ -1982,6 +1982,14 @@ robj *rdbLoadCheckModuleValue(rio *rdb, char *modulename) {
             if (rdbLoadBinaryDoubleValue(rdb, &val) == -1) {
                 rdbReportCorruptRDB("Error reading double from module %s value", modulename);
             }
+        } else if (opcode == RDB_LENERR) {
+            /* Without this, a file that ends where the next opcode should be
+             * makes the loop read RDB_LENERR forever. */
+            rdbReportReadError("Short read in module %s value", modulename);
+            break;
+        } else {
+            rdbReportCorruptRDB("Unknown opcode %llu in module %s value", (unsigned long long)opcode, modulename);
+            break;
         }
     }
     return createStringObject("module-dummy-value", 18);
@@ -3719,13 +3727,13 @@ done:
 }
 
 /* Adapts rioRead to the read_fn signature used by parseRespCommandFromReader. */
-static size_t rdbRioReader(void *ctx, void *buf, size_t len) {
+size_t rdbRioReader(void *ctx, void *buf, size_t len) {
     return rioRead((rio *)ctx, buf, len);
 }
 
 /* Adapts rioRead to the readline_fn signature used by parseRespCommandFromReader:
  * like fgets, reads up to and including '\n', one byte at a time. */
-static char *rdbRioReadLine(void *ctx, char *buf, int size) {
+char *rdbRioReadLine(void *ctx, char *buf, int size) {
     int pos = 0;
     while (pos < size - 1) {
         if (rioRead((rio *)ctx, buf + pos, 1) == 0) break;
@@ -3919,7 +3927,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             }
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
-            if (clusterRDBLoadSlotImport(rdb) == C_ERR) goto eoferr;
+            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB

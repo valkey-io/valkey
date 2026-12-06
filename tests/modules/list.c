@@ -30,6 +30,10 @@ int list_getall(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
         }
     }
 
+    /* ListSet must reject a read-only handle, even with a cached iterator. */
+    assert(ValkeyModule_ListSet(key, 0, argv[1]) == VALKEYMODULE_ERR);
+    assert(errno == EBADF);
+
     /* Test error condition: index out of bounds */
     assert(ValkeyModule_ListGet(key, n) == NULL);
     assert(errno == EDOM); /* no more elements in list */

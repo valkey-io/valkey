@@ -42,6 +42,16 @@ test "Master reboot in very short time" {
     
     R $master_id debug populate 10000
     R $master_id bgsave
+    # The instances run with save "", so if the SIGTERM below comes while the
+    # BGSAVE child is still writing, shutdown kills the child and no RDB is
+    # written. The rebooted primary then starts empty and answers PONG at
+    # once, so Sentinel never sees a long reboot and does not fail over.
+    wait_for_condition 1000 50 {
+        [RI $master_id rdb_bgsave_in_progress] == 0
+    } else {
+        fail "BGSAVE did not finish"
+    }
+    assert_equal ok [RI $master_id rdb_last_bgsave_status]
     R $master_id config set key-load-delay 1500
     R $master_id config set loading-process-events-interval-bytes 1024
     R $master_id config rewrite
@@ -52,6 +62,7 @@ test "Master reboot in very short time" {
         S $id sentinel debug ask-period 500 
     }
 
+    set old_id $master_id
     kill_instance redis $master_id
     reboot_instance redis $master_id
     
@@ -66,15 +77,11 @@ test "Master reboot in very short time" {
     set addr [S 0 SENTINEL GET-MASTER-ADDR-BY-NAME mymaster]
     set master_id [get_instance_id_by_port redis [lindex $addr 1]]
 
-    # Make sure the instance load all the dataset
-    while 1 {
-        catch {[$link ping]} retval
-        if {[string match {*LOADING*} $retval]} {
-            after 100
-            continue
-        } else {
-            break
-        }
+    # Make sure the old primary loads the whole dataset
+    wait_for_condition 1000 100 {
+        [catch {R $old_id ping} reply] == 0 || ![string match {*LOADING*} $reply]
+    } else {
+        fail "Old primary did not finish loading"
     }
 }
 

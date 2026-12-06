@@ -4750,6 +4750,16 @@ rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
         rsi->repl_stream_db = server.cached_primary->db->id;
         return rsi;
     }
+
+    /* During dual-channel replication, the RDB may finish loading before the
+     * main channel establishes PSYNC. The replica has already adopted the
+     * provisional primary's replication ID and offset, and its stream DB is
+     * stored in repl_provisional_primary. */
+    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOADED) {
+        int dbid = server.repl_provisional_primary.dbid;
+        rsi->repl_stream_db = (dbid >= 0 && dbid < server.dbnum) ? dbid : 0;
+        return rsi;
+    }
     return NULL;
 }
 

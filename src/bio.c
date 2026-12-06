@@ -355,6 +355,14 @@ unsigned long bioPendingJobsOfType(int type) {
     return atomic_load(&bio_jobs_counter[type]);
 }
 
+/* True if an AOF fsync or an AOF close (which also fsyncs) is still queued
+ * or running in the BIO thread. A closing fsync belongs to an older
+ * descriptor but still publishes a replication offset. */
+int bioHasPendingAofFsyncJobs(void) {
+    return bioPendingJobsOfType(BIO_AOF_FSYNC) != 0 ||
+           bioPendingJobsOfType(BIO_CLOSE_AOF) != 0;
+}
+
 /* Wait for the job queue of the worker for jobs of specified type to become empty. */
 void bioDrainWorker(int type) {
     while (bioPendingJobsOfType(type) > 0) {

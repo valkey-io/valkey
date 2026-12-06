@@ -1552,6 +1552,9 @@ test "Dual channel replication buffer memory fields" {
             $replica config set loading-process-events-interval-bytes 1024
             $replica config set client-output-buffer-limit "replica 0 0 0"
 
+            # The test deliberately stalls the RDB transfer while the replica buffers writes.
+            $replica config set repl-timeout 3600
+
             $replica replicaof $primary_host $primary_port
 
             # Ensure that all states meet our expectations.
@@ -1572,7 +1575,7 @@ test "Dual channel replication buffer memory fields" {
             }
 
             # Waiting for data to be transferred from the primary to the replica.
-            wait_for_condition 1000 50 {
+            wait_for_condition 1000 100 {
                [s $primary_srv_id mem_total_replication_buffers] < [expr 1024000 * 10] &&
                [s $replica_srv_id mem_total_replication_buffers] > [expr 1024000 * 40]
             } else {

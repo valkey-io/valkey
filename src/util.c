@@ -990,6 +990,108 @@ int trimDoubleString(char *buf, size_t len) {
     return len;
 }
 
+/* Exact "%.17Lf".
+ *
+ * QNX libc prints a long double with "%Lf" correctly only up to about 21
+ * significant digits and pads the rest with zeroes, so "%.17Lf" loses the low
+ * digits of anything at or above 100000. INCRBYFLOAT and HINCRBYFLOAT replies
+ * are produced with that format and must be the exact decimal expansion.
+ *
+ * The value is mantissa * 2^shift with an integer mantissa. Multiply the
+ * mantissa by 10^17, apply the shift (rounding half to even when it is a right
+ * shift, as "%.17Lf" does in the default rounding mode), and print the
+ * resulting integer with a decimal point before its last 17 digits. Works for
+ * any binary long double format (64, 80 and 128 bits).
+ *
+ * Returns the length written, or -1 if buf is too small. */
+#define LD_FIXED17_WORDS ((LDBL_MAX_EXP + LDBL_MANT_DIG + 64) / 32 + 4)
+int ld2stringFixed17(char *buf, size_t len, long double value) {
+    uint32_t big[LD_FIXED17_WORDS]; /* Little endian, base 2^32. */
+    char digits[LD_FIXED17_WORDS * 10 + 20];
+    int words = (LDBL_MANT_DIG + 31) / 32, n = words, nd = 0, shift, i, e;
+    int neg = signbit(value) != 0;
+    long double m = frexpl(neg ? -value : value, &e);
+    uint64_t carry;
+
+    memset(big, 0, sizeof(big));
+    for (i = words - 1; i >= 0; i--) {
+        m = ldexpl(m, 32);
+        big[i] = (uint32_t)m;
+        m -= big[i];
+    }
+    shift = e - 32 * words;
+
+    /* Times 10^17, as 10^9 * 10^8 so each factor fits in 32 bits. */
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t f = pass ? 100000000U : 1000000000U;
+        carry = 0;
+        for (i = 0; i < n; i++) {
+            carry += (uint64_t)big[i] * f;
+            big[i] = (uint32_t)carry;
+            carry >>= 32;
+        }
+        if (carry) big[n++] = (uint32_t)carry;
+    }
+
+    if (shift >= 0) {
+        int ws = shift / 32, bs = shift % 32;
+        for (i = n - 1; i >= 0; i--) {
+            uint64_t v = (uint64_t)big[i] << bs;
+            big[i] = 0;
+            big[i + ws + 1] |= (uint32_t)(v >> 32);
+            big[i + ws] |= (uint32_t)v;
+        }
+        n += ws + 1;
+    } else {
+        int r = -shift, ws = r / 32, bs = r % 32, half = 0, sticky = 0;
+        if (r > 32 * n) {
+            memset(big, 0, sizeof(big)); /* Less than half a unit: rounds to 0. */
+        } else {
+            int hb = r - 1; /* Index of the first bit shifted out. */
+            half = (big[hb / 32] >> (hb % 32)) & 1;
+            for (i = 0; i < hb / 32; i++) sticky |= big[i] != 0;
+            sticky |= (big[hb / 32] & ((1U << (hb % 32)) - 1)) != 0;
+            for (i = 0; i < n; i++) {
+                uint64_t v = i + ws < n ? big[i + ws] : 0;
+                if (i + ws + 1 < n) v |= (uint64_t)big[i + ws + 1] << 32;
+                big[i] = (uint32_t)(v >> bs);
+            }
+            if (half && (sticky || (big[0] & 1))) {
+                for (i = 0; i < n && ++big[i] == 0; i++);
+                if (i == n) big[n++] = 1;
+            }
+        }
+    }
+    while (n > 0 && big[n - 1] == 0) n--;
+
+    /* To decimal, least significant digit first, nine digits per division. */
+    while (n > 0) {
+        uint32_t chunk;
+        carry = 0;
+        for (i = n - 1; i >= 0; i--) {
+            carry = (carry << 32) | big[i];
+            big[i] = (uint32_t)(carry / 1000000000U);
+            carry %= 1000000000U;
+        }
+        chunk = (uint32_t)carry;
+        while (n > 0 && big[n - 1] == 0) n--;
+        for (i = 0; i < 9 && (n > 0 || chunk != 0); i++) {
+            digits[nd++] = '0' + chunk % 10;
+            chunk /= 10;
+        }
+    }
+    while (nd < 18) digits[nd++] = '0'; /* At least "0." and 17 decimals. */
+
+    if ((size_t)(neg + nd + 1) + 1 > len) return -1;
+    i = 0;
+    if (neg) buf[i++] = '-';
+    while (nd > 17) buf[i++] = digits[--nd];
+    buf[i++] = '.';
+    while (nd > 0) buf[i++] = digits[--nd];
+    buf[i] = '\0';
+    return i;
+}
+
 /* Create a string object from a long double.
  * If mode is humanfriendly it does not use exponential format and trims trailing
  * zeroes at the end (may result in loss of precision).
@@ -1037,8 +1139,16 @@ int ld2string(char *buf, size_t len, long double value, ld2string_mode mode) {
              * way that is "non surprising" for the user (that is, most small
              * decimal numbers will be represented in a way that when converted
              * back into a string are exactly the same as what the user typed.) */
+#if defined(__QNX__) || defined(LD2STRING_EXACT_FIXED)
+        {
+            int fixed_len = ld2stringFixed17(buf, len, value);
+            if (fixed_len < 0) goto err; /* No room. */
+            l = fixed_len;
+        }
+#else
             l = snprintf(buf, len, "%.17Lf", value);
             if (l + 1 > len) goto err; /* No room. */
+#endif
             /* Now remove trailing zeroes after the '.' */
             if (strchr(buf, '.') != NULL) {
                 char *p = buf + l - 1;
@@ -1323,7 +1433,7 @@ sds getAbsolutePath(char *filename) {
  * i.e timezone variables are linux specific.
  */
 long getTimeZone(void) {
-#if defined(__linux__) || defined(__sun)
+#if defined(__linux__) || defined(__sun) || defined(__QNX__)
     return timezone;
 #else
     struct timezone tz;

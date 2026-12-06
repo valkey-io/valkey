@@ -1757,6 +1757,10 @@ typedef struct rdbSaveInfo {
 
 #define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1}
 
+#ifdef __QNX__
+/* QNX's <malloc.h>, which its <stdlib.h> includes, has a struct of this name. */
+#define malloc_stats valkey_malloc_stats
+#endif
 struct malloc_stats {
     size_t zmalloc_used;
     size_t process_rss;

@@ -457,7 +457,7 @@ static inline const char *connGetInfo(connection *conn, char *buf, size_t buf_le
 }
 
 /* anet-style wrappers to conns */
-int connSetTransferTimeout(connection *conn, long long timeout, bool writing);
+int connSetTransferTimeout(connection *conn, long long timeout, bool writing, char *err);
 int connBlock(connection *conn);
 int connNonBlock(connection *conn);
 int connKeepAlive(connection *conn, int interval);

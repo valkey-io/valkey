@@ -2981,7 +2981,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
 
     /* Put the socket in blocking mode to simplify RDB transfer.
      * We'll restore it when the RDB is received. */
-    connSetTransferTimeout(conn, server.repl_timeout * 1000LL, false);
+    connSetTransferTimeout(conn, server.repl_timeout * 1000LL, false, NULL);
 
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
     startLoading(server.repl_transfer_size, RDBFLAGS_REPLICATION, asyncLoading);
@@ -3063,7 +3063,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     /* Cleanup and restore the socket to the original state to continue
      * with the normal replication. */
     rioFreeConn(&rdb, NULL);
-    connSetTransferTimeout(conn, 0, false);
+    connSetTransferTimeout(conn, 0, false, NULL);
     return C_OK;
 }
 
@@ -3298,7 +3298,7 @@ void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, c
      * replication reads do), not the large repl-timeout: the abort flag is only
      * checked between reads, so on a silent primary this stalls the main thread
      * in cancelReplicationHandshake() for at most repl_syncio_timeout. */
-    connSetTransferTimeout(conn, server.repl_syncio_timeout * 1000LL, false);
+    connSetTransferTimeout(conn, server.repl_syncio_timeout * 1000LL, false, NULL);
 
     atomic_store_explicit(&server.replica_bio_disk_save_state, REPL_BIO_DISK_SAVE_STATE_IN_PROGRESS, memory_order_release);
     /* Loop until we can read the sync metadata or fail */
@@ -3411,7 +3411,7 @@ done:
     rdbTranscoderFree(&transcoder);
     /* Restore the socket to the original state to continue
      * with normal replication. */
-    connSetTransferTimeout(conn, 0, false);
+    connSetTransferTimeout(conn, 0, false, NULL);
 
     /* We will not use the primary's connection any more, it is now safe to restore the main thread's access to it */
     if (is_dual_channel) {

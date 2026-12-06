@@ -64,8 +64,12 @@ static int forklessSaveShouldAbort(rio *r) {
 
 
 static int connSetBlocking(connection *conn, bool blocking) {
-    int rc = connSetTransferTimeout(conn, blocking ? server.repl_timeout * 1000LL : 0, true);
-    if (rc == C_ERR) serverLog(LL_WARNING, "forkless-save: error setting connection blocking(%d)", blocking);
+    char err[ANET_ERR_LEN];
+    int rc = connSetTransferTimeout(conn, blocking ? server.repl_timeout * 1000LL : 0, true, err);
+    if (rc == C_ERR) {
+        serverLog(LL_WARNING, "forkless-save: failed to configure %s I/O: %s",
+                  blocking ? "blocking" : "non-blocking", err);
+    }
     return rc;
 }
 

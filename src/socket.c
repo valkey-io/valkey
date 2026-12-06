@@ -508,15 +508,16 @@ static ConnectionType CT_Socket = {
 };
 
 /* RDB transfers use blocking stream IO. A completion-channel fd requires
- * transport-level waits instead of socket timeouts. Zero restores async IO. */
-int connSetTransferTimeout(connection *conn, long long timeout, bool writing) {
+ * transport-level waits instead of socket timeouts. Zero restores async IO.
+ * If supplied, err must have room for ANET_ERR_LEN bytes. */
+int connSetTransferTimeout(connection *conn, long long timeout, bool writing, char *err) {
     if (conn->type->set_transfer_timeout) {
         conn->type->set_transfer_timeout(conn, timeout);
         return C_OK;
     }
-    if ((timeout ? connBlock(conn) : connNonBlock(conn)) == C_ERR) return C_ERR;
-    if (writing && timeout && connSendTimeout(conn, timeout) == C_ERR) return C_ERR;
-    return (!writing || timeout) ? connRecvTimeout(conn, timeout) : C_OK;
+    if ((timeout ? anetBlock(err, conn->fd) : anetNonBlock(err, conn->fd)) == ANET_ERR) return C_ERR;
+    if (writing && timeout && anetSendTimeout(err, conn->fd, timeout) == ANET_ERR) return C_ERR;
+    return (!writing || timeout) ? anetRecvTimeout(err, conn->fd, timeout) : C_OK;
 }
 
 int connBlock(connection *conn) {

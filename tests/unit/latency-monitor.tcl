@@ -197,14 +197,26 @@ tags {"needs:debug"} {
     }
 }
 
-start_cluster 1 1 {tags {"latency-monitor cluster external:skip needs:latency"} overrides {latency-monitor-threshold 1}} {
-    test "Cluster config file latency" {
-        # This test just a sanity test so that we can make sure the code path is cover.
-        # We don't assert anything since we can't be sure whether it will be counted.
-        R 0 cluster saveconfig
-        R 1 cluster saveconfig
-        R 1 cluster failover takeover
-        R 0 latency latest
-        R 1 latency latest
+foreach protocol {gossip raft} {
+    start_cluster 1 1 [list tags {latency-monitor cluster external:skip needs:latency} overrides [list cluster-protocol $protocol latency-monitor-threshold 1]] {
+        set cluster_protocol [lindex [R 0 CONFIG GET cluster-protocol] 1]
+        test "Cluster config file latency ($cluster_protocol)" {
+            set event cluster-config-append-fsync
+            foreach node {0 1} {
+                R $node CLUSTER SAVECONFIG
+                R $node LATENCY RESET $event
+            }
+
+            # Raft logs the failover before applying it.
+            assert_equal OK [R 1 CLUSTER FAILOVER TAKEOVER]
+
+            foreach node {0 1} {
+                # An append fsync can take less than the 1 ms threshold.
+                set sample [lsearch -inline -index 0 [R $node LATENCY LATEST] $event]
+                if {$sample ne {}} {
+                    assert_morethan_equal [lindex $sample 2] 1
+                }
+            }
+        }
     }
 }

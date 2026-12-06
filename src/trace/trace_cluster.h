@@ -77,6 +77,16 @@ LTTNG_UST_TRACEPOINT_EVENT_INSTANCE(
 
 LTTNG_UST_TRACEPOINT_EVENT_INSTANCE(
     /* Name of the tracepoint class provider */
+    valkey_cluster, valkey_cluster_class, valkey_cluster, cluster_config_append_fsync,
+
+    /* List of tracepoint arguments (input) */
+    LTTNG_UST_TP_ARGS(
+      uint64_t, duration
+    )
+)
+
+LTTNG_UST_TRACEPOINT_EVENT_INSTANCE(
+    /* Name of the tracepoint class provider */
     valkey_cluster, valkey_cluster_class, valkey_cluster, cluster_config_rename,
 
     /* List of tracepoint arguments (input) */

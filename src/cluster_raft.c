@@ -4547,8 +4547,14 @@ static int clusterRaftPersistNewLogEntries(uint64_t from) {
         }
         offset += written;
     }
-    if (valkey_fsync(fd) == -1) {
-        serverLog(LL_WARNING, "Could not sync cluster config log append: %s", strerror(errno));
+    mstime_t latency;
+    latencyStartMonitor(latency);
+    int fsync_errno = valkey_fsync(fd) == -1 ? errno : 0;
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-append-fsync", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_append_fsync, latency);
+    if (fsync_errno) {
+        serverLog(LL_WARNING, "Could not sync cluster config log append: %s", strerror(fsync_errno));
         close(fd);
         sdsfree(buf);
         return C_ERR;

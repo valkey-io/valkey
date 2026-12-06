@@ -104,6 +104,7 @@ Generally valkey-server would not run in full utilization, the overhead is accep
 | cluster_config_open      | valkey_cluster  |
 | cluster_config_write     | valkey_cluster  |
 | cluster_config_fsync     | valkey_cluster  |
+| cluster_config_append_fsync | valkey_cluster  |
 | cluster_config_rename    | valkey_cluster  |
 | cluster_config_dir_fsync | valkey_cluster  |
 | cluster_config_close     | valkey_cluster  |

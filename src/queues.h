@@ -114,9 +114,13 @@ typedef struct spscQueue {
     _Alignas(CACHE_LINE_SIZE) _Atomic(size_t) head;
     size_t tail_cache;
 
-    /* Producer cache line */
+    /* Producer cache line, published to the consumer */
     _Alignas(CACHE_LINE_SIZE) _Atomic(size_t) tail;
-    size_t tail_local; /* Private write index */
+
+    /* Producer private cache line. Kept apart from tail: the consumer polls tail,
+     * and if these shared its line, every batched enqueue would have to take the
+     * line back from the consumer's core. */
+    _Alignas(CACHE_LINE_SIZE) size_t tail_local; /* Private write index */
     size_t head_cache;
 
     /* Dynamic buffer */

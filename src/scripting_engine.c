@@ -640,7 +640,7 @@ void scriptingEngineDebuggerFlushLogs(void) {
  * to continue, or when fork returned an error).
  *
  * The caller should call scriptingEngineDebuggerEndSession() only if
- * scriptDebugStartSession() returned 1. */
+ * scriptingEngineDebuggerStartSession() returned 1. */
 int scriptingEngineDebuggerStartSession(client *c) {
     /* The session talks to the client running this script, not to the last
      * client that ran SCRIPT DEBUG. Another client's session, or SCRIPT DEBUG NO

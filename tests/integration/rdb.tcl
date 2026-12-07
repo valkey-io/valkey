@@ -225,19 +225,18 @@ start_server_and_kill_it [list "dir" $server_path] {
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "Test FLUSHALL aborts bgsave $bgsave_type" {
             # 5000 keys with 1ms sleep per key should take 5 second
             r config set rdb-key-save-delay 1000
             populate 5000
             assert_lessthan 999 [s rdb_changes_since_last_save]
-            r config set bgsave-default-method $bgsave_type
+            r config set forkless-policy $policy
             r bgsave
             assert_equal [s rdb_bgsave_in_progress] 1
             
             # Verify we're testing the right save type while it's running
-            set expected_type [expr {$bgsave_type eq "forkless" ? "forkless" : "fork"}]
-            assert_equal [s rdb_current_bgsave_type] $expected_type
+            assert_equal [s rdb_current_bgsave_type] $bgsave_type
 
             # Use this opportunity to also test the "bad arg" reply.
             assert_error {ERR*} {r flushall bad_arg}
@@ -257,10 +256,10 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
     }
 
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave $bgsave_type resets the change counter" {
             r config set rdb-key-save-delay 0
-            r config set bgsave-default-method $bgsave_type
+            r config set forkless-policy $policy
             r bgsave
             wait_for_condition 50 100 {
                 [s rdb_bgsave_in_progress] == 0
@@ -270,16 +269,15 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             assert_equal [s rdb_changes_since_last_save] 0
             
             # Verify we tested the right save type
-            set expected_type [expr {$bgsave_type eq "forkless" ? "forkless" : "fork"}]
-            assert_equal [s rdb_last_bgsave_type] $expected_type
+            assert_equal [s rdb_last_bgsave_type] $bgsave_type
         }
     }
 
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave $bgsave_type metrics are correct after success" {
             set saves_before [s rdb_saves]
             populate 100 "" 16
-            r config set bgsave-default-method $bgsave_type
+            r config set forkless-policy $policy
             r bgsave
             waitForBgsave r
             assert {[s rdb_saves] == $saves_before + 1}
@@ -293,11 +291,11 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
     }
 
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave $bgsave_type metrics are correct after failure" {
             set saves_before [s rdb_saves]
             populate 1000 "" 16
-            r config set bgsave-default-method $bgsave_type
+            r config set forkless-policy $policy
             r config set rdb-key-save-delay 10000000
             if {$bgsave_type eq "forkless"} {
                 # Inject a failure to make the save fail: a directory whose name
@@ -335,13 +333,13 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
     }
 
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave cancel aborts $bgsave_type save" {
             # Generating RDB will take some 100 seconds
             r config set rdb-key-save-delay 1000000
             populate 100 "" 16
 
-            r config set bgsave-default-method $bgsave_type
+            r config set forkless-policy $policy
             r bgsave
             wait_for_condition 50 100 {
                 [s rdb_bgsave_in_progress] == 1
@@ -350,8 +348,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             }
             
             # Verify we're testing the right save type
-            set expected_type [expr {$bgsave_type eq "forkless" ? "forkless" : "fork"}]
-            assert_equal [s rdb_current_bgsave_type] $expected_type
+            assert_equal [s rdb_current_bgsave_type] $bgsave_type
             
             if {$bgsave_type ne "forkless"} {
                 set fork_child_pid [get_child_pid 0]
@@ -380,6 +377,98 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     }
 }
 
+start_server {overrides {forkless-infrastructure-enabled yes save "" enable-protected-configs yes}} {
+    foreach bgsave_type {"fork" "forkless"} {
+        test "bgsave $bgsave_type writes to the dir it started in when dir changes mid-save" {
+            set old_dir [lindex [r config get dir] 1]
+            set new_dir [file normalize [tmpdir "server.rdb-dir-change"]]
+            set rdb_name [lindex [r config get dbfilename] 1]
+            file delete [file join $old_dir $rdb_name]
+            foreach f [glob -nocomplain -directory $old_dir temp-*.rdb] {file delete $f}
+
+            r flushall
+            populate 100 "" 16
+            r config set rdb-key-save-delay 20000
+            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            set loglines [count_log_lines 0]
+            r bgsave
+            wait_for_condition 50 100 {
+                [s rdb_bgsave_in_progress] == 1
+            } else {
+                fail "$bgsave_type bgsave did not start"
+            }
+
+            r config set dir $new_dir
+            r debug log "dir changed mid-save"
+            r config set rdb-key-save-delay 0
+            waitForBgsave r
+
+            # The forkless rename is queued by the completion proc, so the dir
+            # change must be logged first or the test proves nothing.
+            if {$bgsave_type eq "forkless"} {
+                set first [wait_for_log_messages 0 {"*DEBUG LOG: dir changed mid-save*" "*forkless-save: completion proc*"} $loglines 1 0]
+                assert_match "*DEBUG LOG: dir changed mid-save*" [lindex $first 0]
+            }
+
+            assert_equal [s rdb_last_bgsave_status] "ok"
+            assert {[file exists [file join $old_dir $rdb_name]]}
+            assert_equal {} [glob -nocomplain -directory $old_dir temp-*.rdb]
+            assert_equal {} [glob -nocomplain -directory $new_dir *]
+
+            r config set dir $old_dir
+        }
+    }
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
+        foreach scenario {"new key MOVE" "recreated key MOVE" "recreated key COPY"} {
+            test "bgsave $bgsave_type snapshot ignores $scenario done during the save" {
+                r flushall
+                r config set rdb-key-save-delay 0
+                r config set forkless-policy $policy
+                populate 2000 "" 16
+                r set k before-save
+                r config set rdb-key-save-delay 1000
+                r bgsave
+                assert_equal [s rdb_bgsave_in_progress] 1
+
+                switch $scenario {
+                    "new key MOVE" {
+                        r set n created-after-bgsave
+                        assert_equal 1 [r move n 1]
+                    }
+                    "recreated key MOVE" {
+                        r del k
+                        r set k recreated
+                        assert_equal 1 [r move k 1]
+                    }
+                    "recreated key COPY" {
+                        r del k
+                        r set k recreated
+                        assert_equal 1 [r copy k k2]
+                    }
+                }
+                assert_equal [s rdb_bgsave_in_progress] 1
+
+                r config set rdb-key-save-delay 0
+                waitForBgsave r
+                assert_equal [s rdb_last_bgsave_status] "ok"
+
+                # The snapshot holds the dataset as of the start of the save.
+                r debug reload nosave
+                assert_equal 2001 [r dbsize]
+                assert_equal 0 [r exists n]
+                assert_equal 0 [r exists k2]
+                assert_equal before-save [r get k]
+                r select 1
+                assert_equal 0 [r dbsize]
+                r select 9
+            } {OK} {needs:debug}
+        }
+    }
+}
+
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     test "forkless bgsave contains expired keys from when save started" {
         
@@ -392,7 +481,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start slow forkless save
         r config set rdb-key-save-delay 10000000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -429,7 +518,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     # unaffected, so the tests target forkless only.
     test "forkless save survives RENAME over an existing key" {
         r flushall
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r config set rdb-key-save-delay 0
 
         # Populate keys that are part of the snapshot.  The iterator has not yet reached them when
@@ -460,7 +549,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
 
     test "forkless save survives PEXPIRE after a collection key is emptied" {
         r flushall
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r config set rdb-key-save-delay 0
         r debug populate 100000
         # 22-char key: the set's dbEntry is 48 bytes, the same jemalloc bin as a
@@ -490,6 +579,78 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         waitForBgsave r
         assert_equal [r ping] "PONG"
     } {} {needs:debug}
+
+    test "forkless save survives PHGET on a path hash payload that is rehashing" {
+        r flushall
+        r config set forkless-policy prefer-forkless
+        r config set rdb-key-save-delay 0
+        # Just past a growth threshold (buckets * entries per bucket: 7 * 2^15 on 64-bit,
+        # 12 * 2^14 on 32-bit), the payload hashtable is partway through a resize, and
+        # each PHGET on it does an incremental rehash step unless rehashing is paused.
+        # The small path keeps a listpack payload in the same key.
+        set fields [expr {[s arch_bits] == 64 ? 230000 : 200000}]
+        r eval {for i = 1, tonumber(ARGV[1]) do
+            redis.call('phset', KEYS[1], 'p', 'FIELDS', 1, 'f' .. i, 'v')
+        end} 1 ph $fields
+        r phset ph small FIELDS 1 f v
+
+        r bgsave
+        set deadline [expr {[clock seconds] + 120}]
+        while {[s rdb_bgsave_in_progress]} {
+            r phget ph p f1
+            if {[clock seconds] > $deadline} { fail "forkless bgsave did not finish" }
+        }
+        assert_equal [s rdb_last_bgsave_status] ok
+    }
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
+    # EXEC expedites the keys it expects the queued commands to write, but it cannot foresee a
+    # database remapped by a queued SWAPDB or by a script.  Lists are used because they are never
+    # cloned, so the writer has to wait.
+    test "forkless save survives MULTI writes to keys EXEC could not foresee" {
+        r config set forkless-policy prefer-forkless
+        r select 0
+        r debug populate 1000
+        r rpush L0 x
+        r select 2
+        r rpush L1 a
+        r select 3
+        r rpush L2 a
+        r select 0
+
+        r config set rdb-key-save-delay 10000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+
+        r multi
+        r swapdb 1 2
+        r copy L0 L1 db 1 replace
+        assert_equal {OK 1} [r exec]
+
+        r multi
+        r eval {server.call('swapdb', 0, 3)} 0
+        r rpush L2 b
+        assert_equal {{} 2} [r exec]
+
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+
+        # The snapshot holds every key as it was when the save started.
+        assert_equal OK [r debug reload nosave]
+        r select 0
+        assert_equal {x} [r lrange L0 0 -1]
+        r select 1
+        assert_equal 0 [r dbsize]
+        r select 2
+        assert_equal {a} [r lrange L1 0 -1]
+        r select 3
+        assert_equal {a} [r lrange L2 0 -1]
+    } {} {needs:debug}
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
@@ -504,7 +665,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start forkless save with very slow save (high delay per key)
         r config set rdb-key-save-delay 100000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -547,7 +708,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start slow forkless save
         r config set rdb-key-save-delay 100000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -579,6 +740,42 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     } {} {needs:debug}
 }
 
+start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless save ""}} {
+    test "ZINTERCARD on a set source during forkless bgsave does not corrupt the snapshot" {
+        # A zset lookup marks its key by rewriting the sds header, which makes
+        # an SDS_TYPE_5 (under 32 bytes) member read as empty. Members over 20
+        # bytes are LZF compressed on save, which keeps the saver slower than
+        # ZINTERCARD so the two pass each other on the same member. The extra
+        # zset member makes s the smaller source, which ZINTERCARD iterates.
+        r eval {
+            for i = 1, 50000 do
+                local m = string.format('member-padding-%010d', i)
+                redis.call('sadd', 's', m)
+                redis.call('zadd', 'z', 0, m)
+            end
+            redis.call('zadd', 'z', 0, 'extra')
+        } 0
+        assert_encoding hashtable s
+        assert_encoding btree z
+        set digest [r debug digest-value s]
+
+        # The race is timing dependent, so give it several saves to show up.
+        for {set i 0} {$i < 10} {incr i} {
+            r bgsave
+            set rounds 0
+            while {[s rdb_bgsave_in_progress]} {
+                if {[incr rounds] > 1000} { fail "forkless bgsave did not finish" }
+                for {set j 0} {$j < 10} {incr j} { r zintercard 2 s z }
+            }
+            assert_equal ok [s rdb_last_bgsave_status]
+            # Two corrupted members load as duplicates, so the reload fails.
+            catch {r debug reload nosave} err
+            assert_equal OK $err
+            assert_equal $digest [r debug digest-value s]
+        }
+    } {} {needs:debug}
+}
+
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     test "multiple databases modifications during forkless bgsave" {
         
@@ -591,7 +788,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start slow forkless save
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -680,7 +877,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start forkless save with very slow save (high delay per key)
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -768,7 +965,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start slow forkless save
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -835,7 +1032,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start slow forkless save
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -884,6 +1081,43 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     } {} {needs:debug}
 }
 
+foreach repl {REPL_ALL REPL_AOF REPL_NONE} {
+    # A fresh server per case keeps the iterator's adaptive queue small, so
+    # the iterator is still in db0 when the swap runs.
+    start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
+        test "SWAPDB from a script with $repl during forkless bgsave" {
+            r select 1
+            r debug populate 500 db1
+            r select 0
+            r debug populate 500 db0
+
+            r config set rdb-key-save-delay 10000
+            r config set forkless-policy prefer-forkless
+            r bgsave
+            wait_for_condition 50 100 {
+                [s rdb_bgsave_in_progress] == 1
+            } else {
+                fail "forkless bgsave did not start"
+            }
+
+            r eval "server.set_repl(server.$repl); return server.call('swapdb', '0', '1')" 0
+
+            r config set rdb-key-save-delay 0
+            waitForBgsave r
+            assert_equal [s rdb_last_bgsave_status] ok
+
+            # The snapshot is point-in-time, so each DB holds its own keys from
+            # before the swap.
+            r debug reload nosave
+            for {set db 0} {$db < 2} {incr db} {
+                r select $db
+                assert_equal 500 [r dbsize]
+                assert_equal 500 [llength [r keys db$db:*]]
+            }
+        } {} {needs:debug}
+    }
+}
+
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     test "deleting keys during forkless bgsave" {
         
@@ -899,7 +1133,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start forkless save with very slow save (high delay per key)
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -973,7 +1207,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start save with slow speed
         r config set rdb-key-save-delay 100000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {
@@ -1128,7 +1362,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         # num_keys * 12 keys at 10 ms each would take about 12 seconds, well
         # over that stretch; the delay is cleared once the window is covered.
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         set expired_before [s expired_keys]
         
         # Nothing has expired yet: the earliest deadline is still 2 s out. This
@@ -1232,7 +1466,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start save with stopped speed
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {
@@ -1289,7 +1523,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start save with slow speed to keep it running during modifications
         r config set rdb-key-save-delay 1000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave        
         wait_for_condition 50 100 {
             [s rdb_bgsave_in_progress] == 1
@@ -1368,7 +1602,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start save with stopped speed
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {
@@ -1432,7 +1666,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         
         # Start save with slow speed
         r config set rdb-key-save-delay 10000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {
@@ -1530,13 +1764,13 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    foreach first_type {fork forkless} {
-        foreach second_type {fork forkless} {
+    foreach {first_policy first_type} {require-fork fork prefer-forkless forkless} {
+        foreach {second_policy second_type} {require-fork fork prefer-forkless forkless} {
             test "$first_type bgsave blocks $second_type bgsave" {
                 r config set rdb-key-save-delay 1000000
                 populate 100 "" 16
 
-                r config set bgsave-default-method $first_type
+                r config set forkless-policy $first_policy
                 r bgsave
                 wait_for_condition 50 100 {
                     [s rdb_bgsave_in_progress] == 1
@@ -1545,7 +1779,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
                 }
                 assert_equal [s rdb_current_bgsave_type] $first_type
 
-                r config set bgsave-default-method $second_type
+                r config set forkless-policy $second_policy
                 assert_error "ERR Background save already in progress" {r bgsave}
 
                 r bgsave cancel
@@ -1753,7 +1987,7 @@ start_server [list overrides [list "dir" $server_path "dbfilename" "scriptbackup
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "failed bgsave $bgsave_type prevents writes" {
             # Make sure the server saves an RDB on shutdown
             r config set save "900 1"
@@ -1761,7 +1995,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             r config set rdb-key-save-delay 10000000
             populate 1000
             r set x x
-            r config set bgsave-default-method $bgsave_type
+            r config set forkless-policy $policy
             if {$bgsave_type eq "forkless"} {
                 # Inject a failure to make the save fail: a directory whose name
                 # collides with the RDB file makes the final rename fail. We
@@ -1815,7 +2049,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
                 # Remove the blocking directory so the recovery save can succeed.
                 file delete [file join [lindex [r config get dir] 1] [lindex [r config get dbfilename] 1]]
             }
-            r config set bgsave-default-method $bgsave_type
+            r config set forkless-policy $policy
             r bgsave
             waitForBgsave r
 
@@ -1855,14 +2089,14 @@ start_server {} {
 
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    test {bgsave-default-method can be set to forkless with forkless-infrastructure-enabled} {
-        r config set bgsave-default-method forkless
-        assert_equal [lindex [r config get bgsave-default-method] 1] "forkless"
+    test {forkless-policy can be set to prefer-forkless with forkless-infrastructure-enabled} {
+        r config set forkless-policy prefer-forkless
+        assert_equal [lindex [r config get forkless-policy] 1] "prefer-forkless"
     }
 }
 
-start_server {overrides {forkless-infrastructure-enabled yes bgsave-default-method forkless}} {
-    test {BGSAVE uses forkless when bgsave-default-method is forkless} {
+start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless}} {
+    test {BGSAVE uses forkless when forkless-policy is prefer-forkless} {
         r set key value
         set result [r bgsave]
         assert_match "*Background saving started*" $result
@@ -1871,8 +2105,8 @@ start_server {overrides {forkless-infrastructure-enabled yes bgsave-default-meth
     }
 }
 
-start_server {overrides {bgsave-default-method fork}} {
-    test {BGSAVE uses fork when bgsave-default-method is fork} {
+start_server {overrides {forkless-policy require-fork}} {
+    test {BGSAVE uses fork when forkless-policy is require-fork} {
         r set key value
         set result [r bgsave]
         assert_match "*Background saving started*" $result
@@ -1882,24 +2116,118 @@ start_server {overrides {bgsave-default-method fork}} {
 }
 
 start_server {overrides {save ""}} {
-    test {bgsave-default-method forkless is rejected without forkless-infrastructure-enabled} {
+    test {forkless-policy prefer-forkless is rejected without forkless-infrastructure-enabled} {
         # forkless-infrastructure-enabled defaults to no here.
         assert_error "*forkless-infrastructure-enabled yes*" {
-            r config set bgsave-default-method forkless
+            r config set forkless-policy prefer-forkless
         }
-        # The value is unchanged and remains fork.
-        assert_equal [lindex [r config get bgsave-default-method] 1] "fork"
+        # The value is unchanged and remains require-fork.
+        assert_equal [lindex [r config get forkless-policy] 1] "require-fork"
     }
 }
 
-test {Server refuses to start with bgsave-default-method forkless and no forkless-infrastructure-enabled} {
-    catch {exec $::VALKEY_SERVER_BIN --bgsave-default-method forkless} err
+test {Server refuses to start with forkless-policy prefer-forkless and no forkless-infrastructure-enabled} {
+    catch {exec $::VALKEY_SERVER_BIN --forkless-policy prefer-forkless} err
     assert_match {*forkless-infrastructure-enabled yes*} $err
 }
 
-test {Server starts with bgsave-default-method before forkless-infrastructure-enabled yes} {
-    start_server {overrides {bgsave-default-method forkless forkless-infrastructure-enabled yes save ""}} {
-        assert_equal [lindex [r config get bgsave-default-method] 1] "forkless"
+test {Server starts with forkless-policy before forkless-infrastructure-enabled yes} {
+    start_server {overrides {forkless-policy prefer-forkless forkless-infrastructure-enabled yes save ""}} {
+        assert_equal [lindex [r config get forkless-policy] 1] "prefer-forkless"
+    }
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless save ""}} {
+    test {forkless-policy accepts require-fork and prefer-forkless} {
+        foreach v {require-fork prefer-forkless} {
+            r config set forkless-policy $v
+            assert_equal [lindex [r config get forkless-policy] 1] $v
+        }
+        assert_error "*argument*" {r config set forkless-policy require-forkless}
+    }
+}
+
+# The inline-replication opcode runs the command it carries through a fake
+# client with ACL checks bypassed, so a command that is neither a write nor
+# may-replicate (here an admin CONFIG SET) must be rejected, not executed.
+set inband_path [tmpdir "server.rdb-inband-opcode"]
+start_server [list overrides [list "dir" $inband_path] keep_persistence true] {
+    r set somekey someval
+    r save
+}
+set inband_dump [file join $inband_path dump.rdb]
+
+# Drop the trailing EOF opcode + CRC, append 0xF2 (RDB_OPCODE_UPDATE) + the RESP
+# command + a fresh EOF + an all-zero checksum (cksum==0 disables CRC validation).
+set fd [open $inband_dump rb]
+fconfigure $fd -translation binary
+set data [read $fd]
+close $fd
+binary scan [string index $data end-8] c eof_byte
+if {[expr {$eof_byte & 0xff}] != 0xff} {
+    error "Expected RDB EOF opcode 0xFF before checksum"
+}
+set prefix [string range $data 0 end-9]
+set inline "\xF2*4\r\n\$6\r\nCONFIG\r\n\$3\r\nSET\r\n\$3\r\ndir\r\n\$4\r\n/tmp\r\n"
+set tail "\xFF\x00\x00\x00\x00\x00\x00\x00\x00"
+set fd [open $inband_dump wb]
+fconfigure $fd -translation binary
+puts -nonewline $fd $prefix$inline$tail
+close $fd
+
+start_server_and_kill_it [list "dir" $inband_path "rdb-version-check" "relaxed"] {
+    test {Server rejects an on-disk RDB whose inline opcode carries a non-replicable command} {
+        wait_for_condition 50 100 {
+            [string match {*inline command*not a replicable write*} \
+                [exec tail -20 < [dict get $srv stdout]]]
+        } else {
+            fail "Server loaded an RDB whose inline opcode carried a non-replicable command"
+        }
+    }
+}
+
+set foreign_update_path [tmpdir "server.rdb-foreign-update-opcode"]
+start_server [list overrides [list dir $foreign_update_path] keep_persistence true] {
+    r set existing value
+    r save
+}
+set foreign_update_dump [file join $foreign_update_path dump.rdb]
+set fd [open $foreign_update_dump rb]
+fconfigure $fd -translation binary
+set data [read $fd]
+close $fd
+set prefix "REDIS0011[string range $data 9 end-9]"
+set inline "\xF2*3\r\n\$3\r\nSET\r\n\$8\r\ninjected\r\n\$3\r\nyes\r\n"
+set tail "\xFF\x00\x00\x00\x00\x00\x00\x00\x00"
+set fd [open $foreign_update_dump wb]
+fconfigure $fd -translation binary
+puts -nonewline $fd $prefix$inline$tail
+close $fd
+
+start_server_and_kill_it [list dir $foreign_update_path rdb-version-check relaxed] {
+    test "Server rejects opcode 242 in a REDIS-magic RDB" {
+        wait_for_condition 50 100 {
+            [string match {*foreign type or opcode 242*} [exec tail -20 < [dict get $srv stdout]]]
+        } else {
+            fail "Server accepted opcode 242 in a REDIS-magic RDB"
+        }
+    }
+}
+
+set old_update_path [tmpdir "server.rdb-old-update-opcode"]
+set old_update_dump [file join $old_update_path dump.rdb]
+set fd [open $old_update_dump wb]
+fconfigure $fd -translation binary
+puts -nonewline $fd "VALKEY080[string range $data 9 end-9]$inline$tail"
+close $fd
+
+start_server_and_kill_it [list dir $old_update_path rdb-version-check relaxed] {
+    test "Server rejects opcode 242 in an RDB older than version 81" {
+        wait_for_condition 50 100 {
+            [string match {*Opcode 242 requires RDB version 81 or newer*} [exec tail -20 < [dict get $srv stdout]]]
+        } else {
+            fail "Server accepted opcode 242 in an old RDB version"
+        }
     }
 }
 
@@ -1909,7 +2237,7 @@ start_server {overrides {save ""}} {
     set primary_port [srv 0 port]
 
     start_server {overrides {
-        bgsave-default-method forkless
+        forkless-policy prefer-forkless
         forkless-infrastructure-enabled yes
         repl-diskless-load swapdb
     }} {

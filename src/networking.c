@@ -305,6 +305,9 @@ static int shouldDeferPushMessage(client *c) {
  * Copy avoidance can be allowed only for regular Valkey clients
  * that use _writeToClient handler to write replies to client connection */
 static int isCopyAvoidPreferred(client *c, robj *obj) {
+    /* Without an object only the I/O threads threshold can make copy avoidance preferred, so skip the
+     * per-client checks below (this runs for every appended reply piece) when it can't apply. */
+    if (!obj && !(server.min_io_threads_copy_avoid && server.io_threads_num >= server.min_io_threads_copy_avoid)) return 0;
     if (c->flag.fake || isDeferredReplyEnabled(c)) return 0;
     /* Skip copy avoidance when push bytes would be deferred into pending_push_messages. */
     if (shouldDeferPushMessage(c)) return 0;
@@ -762,7 +765,10 @@ static void _addBulkStrRefToToList(client *c, const void *payload, size_t len) {
 }
 
 void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
-    if (c->flag.close_after_reply) return;
+    /* An earlier append of the same reply may have scheduled the client to
+     * close (output buffer limit, or a replica generating a reply), so stop
+     * buffering the remaining pieces. */
+    if (c->flag.close_after_reply || c->flag.close_asap) return;
 
     /* Replicas should normally not cause any writes to the reply buffer. In case a rogue replica sent a command on the
      * replication link that caused a reply to be generated we'll simply disconnect it.
@@ -1127,6 +1133,13 @@ void addReplyStatusFormat(client *c, const char *fmt, ...) {
     sdsfree(s);
 }
 
+/* Reply blocks may be reallocated or merged only in CLIENT_IDLE. In PENDING_IO an
+ * IO thread walks the reply list; in COMPLETED_IO its io_last_written stores are
+ * not known to be visible until the completion is dequeued. */
+static inline bool canMutateReplyBlocks(client *c) {
+    return c->io_write_state == CLIENT_IDLE;
+}
+
 /* Sometimes we are forced to create a new reply node, and we can't append to
  * the previous one, when that happens, we wanna try to trim the unused space
  * at the end of the last reply node which we won't use anymore. */
@@ -1145,10 +1158,9 @@ void trimReplyUnusedTailSpace(client *c) {
      * that if the used part is small.
      *
      * Two conditions gate the realloc, for two distinct reasons:
-     *  - io_write_state != CLIENT_PENDING_IO: while an IO thread is writing it
-     *    concurrently walks the whole reply list, so mutating any block races
-     *    with it. This is a thread-safety requirement, independent of which
-     *    block we touch.
+     *  - canMutateReplyBlocks(c): see its comment. A pending IO write walks the
+     *    whole reply list, and a completed but not yet processed one may not
+     *    have its bookmark visible here yet.
      *  - tail->buf != io_last_written.buf: never free/move the block the write
      *    bookmark points at. If we did, the allocator could hand the same
      *    address back for a new reply block; the bookmark would then match an
@@ -1157,9 +1169,10 @@ void trimReplyUnusedTailSpace(client *c) {
      *    reply's leading bytes. A pointer check is NOT enough at the consumer
      *    side because that recycle reuses the same address (ABA); the only
      *    robust fix is to not free the bookmarked block in the first place.
-     * See https://github.com/valkey-io/valkey/pull/4060 */
+     * See https://github.com/valkey-io/valkey/pull/4060 and
+     * https://github.com/valkey-io/valkey/pull/5669 */
     if (tail->size - tail->used > tail->size / 4 && tail->used < PROTO_REPLY_CHUNK_BYTES &&
-        c->io_write_state != CLIENT_PENDING_IO && tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
+        canMutateReplyBlocks(c) && tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
         size_t usable_size;
         size_t old_size = tail->size;
         tail = zrealloc_usable(tail, tail->used + sizeof(clientReplyBlock), &usable_size);
@@ -1230,13 +1243,13 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * - The next node is non-NULL,
      * - It has enough room already allocated
      * - And not too large (avoid large memmove)
-     * - And it is safe to mutate the target node: the client is not
-     *   CLIENT_PENDING_IO (an IO thread is not concurrently walking the reply
-     *   list) AND the target node is not the one io_last_written references
+     * - And it is safe to mutate the target node: canMutateReplyBlocks(c)
+     *   AND the target node is not the one io_last_written references
      *   (mutating the bookmarked block desyncs the write bookmark).
-     *   See https://github.com/valkey-io/valkey/pull/4060 */
+     *   See https://github.com/valkey-io/valkey/pull/4060 and
+     *   https://github.com/valkey-io/valkey/pull/5669 */
     if (ln->prev != NULL && (prev = listNodeValue(ln->prev)) && prev->size > prev->used &&
-        c->io_write_state != CLIENT_PENDING_IO && prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
+        canMutateReplyBlocks(c) && prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
         size_t len_to_copy = prev->size - prev->used;
         if (len_to_copy > length) len_to_copy = length;
         memcpy(prev->buf + prev->used, s, len_to_copy);
@@ -1251,7 +1264,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
     }
 
     if (ln->next != NULL && (next = listNodeValue(ln->next)) && next->size - next->used >= length &&
-        next->used < PROTO_REPLY_CHUNK_BYTES * 4 && c->io_write_state != CLIENT_PENDING_IO &&
+        next->used < PROTO_REPLY_CHUNK_BYTES * 4 && canMutateReplyBlocks(c) &&
         next->buf != c->io_last_written.buf && !next->flag.buf_encoded) {
         memmove(next->buf + length, next->buf, next->used);
         memcpy(next->buf, s, length);
@@ -1523,11 +1536,37 @@ void addReplyNullArray(client *c) {
     }
 }
 
-/* Create the length prefix of a bulk reply, example: $2234 */
-void addReplyBulkLen(client *c, robj *obj) {
-    size_t len = stringObjectLen(obj);
-    if (prepareClientToWrite(c) != C_OK) return;
+/* Append "$<len>\r\n<p>\r\n" to an already prepared client. Small bulk replies
+ * are fused into one append to avoid repeating reply-routing bookkeeping per
+ * piece; the limit bounds the additional copy and stack usage. */
+#define BULK_REPLY_FUSE_LIMIT 512
+
+static void _addReplyBulkCBufferFused(client *c, const void *p, size_t len) {
+    if (len <= BULK_REPLY_FUSE_LIMIT) {
+        /* Keep reply routing and accounting in _addReplyToBufferOrList(). */
+        char buf[LONG_STR_SIZE + 3 + BULK_REPLY_FUSE_LIMIT + 2];
+        char *dst = buf;
+        if (len < OBJ_SHARED_BULKHDR_LEN) {
+            /* Reuse the shared "$<len>\r\n" strings for small lengths. */
+            size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
+            memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdr_len);
+            dst += hdr_len;
+        } else {
+            *dst++ = '$';
+            dst += ll2string(dst, LONG_STR_SIZE, (long long)len);
+            *dst++ = '\r';
+            *dst++ = '\n';
+        }
+        memcpy(dst, p, len);
+        dst += len;
+        *dst++ = '\r';
+        *dst++ = '\n';
+        _addReplyToBufferOrList(c, buf, (size_t)(dst - buf));
+        return;
+    }
     _addReplyLongLongWithPrefix(c, len, '$');
+    _addReplyToBufferOrList(c, p, len);
+    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 /* Try to avoid whole bulk string copy to a reply buffer
@@ -1557,70 +1596,36 @@ void addReplyBulk(client *c, robj *obj) {
         }
         return;
     }
-    addReplyBulkLen(c, obj);
-    addReply(c, obj);
-    addReplyProto(c, "\r\n", 2);
+    if (prepareClientToWrite(c) != C_OK) return;
+    if (sdsEncodedObject(obj)) {
+        _addReplyBulkCBufferFused(c, objectGetVal(obj), sdslen(objectGetVal(obj)));
+    } else {
+        serverAssert(obj->encoding == OBJ_ENCODING_INT);
+        char buf[LONG_STR_SIZE];
+        size_t len = ll2string(buf, sizeof(buf), (long)objectGetVal(obj));
+        _addReplyBulkCBufferFused(c, buf, len);
+    }
 }
 
 /* Add a C buffer as bulk reply */
 void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
     if (prepareClientToWrite(c) != C_OK) return;
-    _addReplyLongLongWithPrefix(c, len, '$');
-    _addReplyToBufferOrList(c, p, len);
-    _addReplyToBufferOrList(c, "\r\n", 2);
+    _addReplyBulkCBufferFused(c, p, len);
 }
 
-/* Fuse small bulk replies into one append to avoid repeating reply-routing
- * bookkeeping. The limit bounds the additional copy and stack usage. */
-#define BULK_REPLY_FUSE_LIMIT 512
-
 void addWritePreparedReplyBulkCBuffer(writePreparedClient *wpc, const void *p, size_t len) {
-    client *c = (client *)wpc;
-    if (len <= BULK_REPLY_FUSE_LIMIT) {
-        /* Keep reply routing and accounting in _addReplyToBufferOrList(). */
-        char buf[LONG_STR_SIZE + 3 + BULK_REPLY_FUSE_LIMIT + 2];
-        char *dst = buf;
-        if (len < OBJ_SHARED_BULKHDR_LEN) {
-            /* Reuse the shared "$<len>\r\n" strings for small lengths. */
-            size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
-            memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdr_len);
-            dst += hdr_len;
-        } else {
-            *dst++ = '$';
-            dst += ll2string(dst, LONG_STR_SIZE, (long long)len);
-            *dst++ = '\r';
-            *dst++ = '\n';
-        }
-        memcpy(dst, p, len);
-        dst += len;
-        *dst++ = '\r';
-        *dst++ = '\n';
-        _addReplyToBufferOrList(c, buf, (size_t)(dst - buf));
-        return;
-    }
-    _addReplyLongLongWithPrefix(c, len, '$');
-    _addReplyToBufferOrList(c, p, len);
-    _addReplyToBufferOrList(c, "\r\n", 2);
+    _addReplyBulkCBufferFused((client *)wpc, p, len);
 }
 
 /* Add sds to reply (takes ownership of sds and frees it) */
 void addReplyBulkSds(client *c, sds s) {
-    if (prepareClientToWrite(c) != C_OK) {
-        sdsfree(s);
-        return;
-    }
-    _addReplyLongLongWithPrefix(c, sdslen(s), '$');
-    _addReplyToBufferOrList(c, s, sdslen(s));
+    if (prepareClientToWrite(c) == C_OK) _addReplyBulkCBufferFused(c, s, sdslen(s));
     sdsfree(s);
-    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 void addWritePreparedReplyBulkSds(writePreparedClient *wpc, sds s) {
-    client *c = (client *)wpc;
-    _addReplyLongLongWithPrefix(c, sdslen(s), '$');
-    _addReplyToBufferOrList(c, s, sdslen(s));
+    _addReplyBulkCBufferFused((client *)wpc, s, sdslen(s));
     sdsfree(s);
-    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 /* Set sds to a deferred reply (for symmetry with addReplyBulkSds it also frees the sds) */
@@ -1871,10 +1876,10 @@ int clientHasPendingReplies(client *c) {
          * private output buffer. */
         serverAssert(c->bufpos == 0 && listLength(c->reply) == 0);
 
-        /* Unsent compressed data counts as pending. Skip while CLIENT_PENDING_IO:
-         * the IO thread owns the compression state; postWriteToReplica re-checks
-         * when the job completes. */
-        if (c->repl_data->repl_compression && c->io_write_state != CLIENT_PENDING_IO &&
+        /* Unsent compressed data counts as pending. Read it only when CLIENT_IDLE:
+         * the IO thread's writes are visible once the completion is dequeued,
+         * and processClientIOWriteDone re-checks then. */
+        if (c->repl_data->repl_compression && c->io_write_state == CLIENT_IDLE &&
             c->repl_data->repl_compression->out_buf_pos < sdslen(c->repl_data->repl_compression->out_buf)) {
             return 1;
         }
@@ -6734,8 +6739,10 @@ size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage) {
     mem += zmalloc_size(c);
     mem += c->buf_usable_size;
     /* Compression staging capacity is retained for reuse, so account it as
-     * client memory rather than pending output. Skip while an IO thread may
-     * reallocate the buffer. */
+     * client memory rather than pending output. Skip while CLIENT_PENDING_IO:
+     * the IO thread may reallocate the buffer. Callers that see
+     * CLIENT_COMPLETED_IO come through waitForClientIO(), whose acquire fence
+     * pairs with the release before that store. */
     if (getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_compression &&
         c->io_write_state != CLIENT_PENDING_IO) {
         replicaCompressionState *compression = c->repl_data->repl_compression;
@@ -7332,8 +7339,10 @@ done:
         trimClientQueryBuffer(c);
     }
 
-    c->io_read_state = CLIENT_COMPLETED_IO;
     c->cur_tid = getCurTid();
+    /* waitForClientIO() reads client fields without going through the outbox. */
+    atomic_thread_fence(memory_order_release);
+    c->io_read_state = CLIENT_COMPLETED_IO;
     sendToMainThread(c, JOB_RES_READ_CLIENT);
 }
 
@@ -7346,6 +7355,8 @@ void ioThreadWriteToClient(client *c) {
         _writeToClient(c);
     }
 
+    /* waitForClientIO() reads client fields without going through the outbox. */
+    atomic_thread_fence(memory_order_release);
     c->io_write_state = CLIENT_COMPLETED_IO;
     sendToMainThread(c, JOB_RES_WRITE_CLIENT);
 }
@@ -7420,4 +7431,8 @@ void testOnlySaveLastWrittenBuf(client *c, bufWriteMetadata *metadata, int bufcn
 
 void testOnlyTrimReplyUnusedTailSpace(client *c) {
     trimReplyUnusedTailSpace(c);
+}
+
+void testOnlyPostWriteToClient(client *c) {
+    _postWriteToClient(c);
 }

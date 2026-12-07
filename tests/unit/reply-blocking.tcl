@@ -1803,8 +1803,9 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly no ap
         assert_equal "" [read $fd]
         fconfigure $fd -blocking 1
 
-        # The child keeps the delay it forked with (~2s for 1000 keys).
-        wait_for_condition 100 100 {
+        # The child keeps the delay it forked with (~2s for 1000 keys, but
+        # sleeps run much longer on a loaded macOS runner, up to ~16s seen).
+        wait_for_condition 300 100 {
             [getInfoProperty [r info persistence] aof_rewrite_in_progress] == 0
         } else {
             fail "AOF rewrite did not finish"

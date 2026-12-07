@@ -438,6 +438,11 @@ void trackingHandlePendingKeyInvalidations(void) {
      * So the messages are not interleaved with transaction response. */
     if (server.execution_nesting) return;
 
+    trackingFlushPendingKeyInvalidations();
+}
+
+/* Send the pending invalidations to the current client, regardless of nesting. */
+void trackingFlushPendingKeyInvalidations(void) {
     listNode *ln;
     listIter li;
 

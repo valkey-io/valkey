@@ -4435,13 +4435,15 @@ int processCommandAndResetClient(client *c) {
     int deadclient = 0;
     client *old_client = server.current_client;
     /* While a busy script or module yields, the yielding client's deferred
-     * pushes are only flushed when its command ends, so keep c's apart and
-     * flush them after c's command. */
-    list *yielding_pushes = NULL;
+     * pushes and invalidations are only flushed when its command ends, so keep
+     * c's apart and flush them after c's command. */
+    list *yielding_pushes = NULL, *yielding_tracking_keys = NULL;
     if (ProcessingEventsWhileBlocked && isInsideYieldingLongCommand()) {
         yielding_pushes = server.pending_push_messages;
         server.pending_push_messages = listCreate();
         listSetFreeMethod(server.pending_push_messages, freeClientReplyValue);
+        yielding_tracking_keys = server.tracking_pending_keys;
+        server.tracking_pending_keys = listCreate();
     }
     server.current_client = c;
     if (processCommand(c) == C_OK) {
@@ -4452,6 +4454,11 @@ int processCommandAndResetClient(client *c) {
     }
 
     if (server.current_client == NULL) deadclient = 1;
+    if (yielding_tracking_keys) {
+        trackingFlushPendingKeyInvalidations();
+        listRelease(server.tracking_pending_keys);
+        server.tracking_pending_keys = yielding_tracking_keys;
+    }
     /*
      * Restore the old client, this is needed because when a script
      * times out, we will get into this code from processEventsWhileBlocked.

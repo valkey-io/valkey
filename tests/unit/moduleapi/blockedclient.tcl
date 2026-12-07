@@ -215,6 +215,41 @@ foreach call_type {nested normal} {
         r flushall
     }
 
+    test {Tracking invalidations from an allow-busy command during a busy script go to its own client} {
+        set rd [valkey_deferring_client]
+        set rd_script [valkey_deferring_client]
+        test_defer {$rd close}
+        test_defer {$rd_script close}
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on
+        $rd read
+        $rd get busytrack
+        $rd read
+        test_config_set r busy-reply-threshold 10
+
+        $rd_script eval {while true do end} 0
+        test_defer {catch {r script kill}}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+
+        # The invalidation for the key this client writes follows its own reply.
+        $rd do_rm_call_allow_busy set busytrack 1
+        $rd ping
+        assert_equal {OK} [$rd read]
+        assert_equal {invalidate busytrack} [$rd read]
+        assert_error {BUSY*} {$rd read}
+
+        r script kill
+        assert_error {*killed*} {$rd_script read}
+        $rd_script ping
+        assert_equal {PONG} [$rd_script read]
+        r del busytrack
+    }
+
     test {RM_Call from blocked client} {
         set busy_time_limit 5
         set old_time_limit [lindex [r config get busy-reply-threshold] 1]

@@ -219,8 +219,9 @@ growth while a forked child is running.
 
 A write that replaces the whole value, such as `SET`, does not decompress the old
 value. It installs the new value as plain data. A write that needs the existing
-bytes, such as `APPEND` or `SETRANGE`, decompresses the stored value first. The
-raw result becomes eligible for later background compression.
+bytes, such as `APPEND` or `SETRANGE`, synchronously decompresses the stored
+value on the main thread before applying the change. The raw result becomes
+eligible for later background compression.
 
 ### Modules
 

@@ -164,8 +164,27 @@ not update access metadata.
 A background candidate must be:
 
 - a raw string with a single owner;
-- inside the configured size range; and
-- cold under the active LRU or LFU policy.
+- inside the configured size range;
+- cold under the active LRU or LFU policy; and
+- allowed by the configured `compressible-keys` patterns.
+
+### Key pattern filter
+
+`compressible-keys` controls which keys may be compressed. Its value is a
+comma-separated list of glob patterns. The default is `*`.
+
+Positive patterns include keys. An unescaped leading `-` marks an exclusion,
+and exclusions take priority. If the list contains only exclusions, all other
+keys are included.
+
+```text
+compressible-keys "users:*,sessions:*,-users:bitmap:*"
+```
+
+Unescaped commas separate patterns. A backslash escapes the next character, so
+`\,`, `\\`, and `\-` represent a literal comma, backslash, or leading dash.
+The filter applies to the sweeper and slot-import compression. Changes affect
+future compression only; existing compressed values remain compressed.
 
 Candidate selection is bounded to limit memory use and event-loop work.
 

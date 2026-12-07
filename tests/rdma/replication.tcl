@@ -159,6 +159,43 @@ start_server [list overrides $options] {
     }
 }
 
+# Each node has a TCP listener on loopback and an RDMA listener on the fabric.
+foreach transport {tcp rdma} {
+    set p_port [find_available_port $::baseport $::portcount]
+    set r_port [find_available_port $::baseport $::portcount]
+    set use_rdma [expr {$transport eq "rdma" ? "yes" : "no"}]
+    start_server [list overrides [concat $options [list bind $::host rdma-port $p_port]]] {
+        set primary [srv 0 client]
+        set tcp_port [srv 0 port]
+        start_server [list overrides [concat $options [list rdma-port $r_port rdma-replication $use_rdma]]] {
+            if {$transport eq "rdma"} {
+                r replicaof $ip $p_port
+            } else {
+                r replicaof $::host $tcp_port
+            }
+            wait_for_sync r
+            r client capa redirect
+            test "Standalone redirect selects the client transport with $transport replication" {
+                assert_error "REDIRECT $::host:$tcp_port" {r set redirect-test 1}
+                set cli [list $::VALKEY_CLI_BIN --rdma --raw -h $ip -p $r_port]
+                set reply [exec {*}$cli << "CLIENT CAPA REDIRECT\nSET redirect-test 1\n"]
+                assert_equal [list OK "REDIRECT $ip:$p_port"] [split [string trim $reply] "\n"]
+            }
+            if {$transport eq "rdma"} {
+                test "An RDMA replica drops the old TCP redirect when the primary stops advertising it" {
+                    $primary config set port 0
+                    set partial [status $primary sync_partial_ok]
+                    assert_equal 1 [$primary client kill type replica]
+                    wait_for_condition 100 50 {
+                        [status $primary sync_partial_ok] > $partial
+                    } else {fail "Expected a partial resync"}
+                    assert_error {MASTERDOWN *} {r set redirect-test 1}
+                }
+            }
+        }
+    }
+}
+
 foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
     set primary_rdma_port [find_available_port $::baseport $::portcount]
     set replica_rdma_port 0
@@ -186,7 +223,14 @@ foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
                 } else {
                     switch $mode {
                         automatic { $primary failover timeout 5000 }
-                        explicit { $primary failover to $ip $replica_tcp_port timeout 5000 }
+                        explicit {
+                            set blocked [valkey_deferring_client -1]
+                            $blocked client capa redirect
+                            $blocked read
+                            $blocked blpop absent 0
+                            wait_for_blocked_clients_count 1 100 10 -1
+                            $primary failover to $ip $replica_tcp_port timeout 5000
+                        }
                         changed-rdma-port {
                             set partial [status $primary sync_partial_ok]
                             set replica_rdma_port [find_available_port $::baseport $::portcount]
@@ -218,6 +262,10 @@ foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
                     } else {fail "RDMA failover did not finish"}
                     wait_for_sync $primary
                     assert_equal $replica_rdma_port [status $primary master_port]
+                    if {$mode eq "explicit"} {
+                        assert_error "REDIRECT $::host:$replica_tcp_port" {$blocked read}
+                        $blocked close
+                    }
                     $replica set after-failover confirmed
                     assert_equal 1 [$replica wait 1 5000]
                     assert_equal confirmed [$primary get after-failover]

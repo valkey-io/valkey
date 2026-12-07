@@ -1786,6 +1786,71 @@ void freeClientReplicationData(client *c) {
     c->repl_data = NULL;
 }
 
+/* Wire order for REPLCONF capa redirect. A missing listener is "-", and
+ * "*:port" uses the hostname supplied to REPLICAOF (which may be a DNS name). */
+static const ConnectionTypeId redirectTypes[] = {CONN_TYPE_SOCKET, CONN_TYPE_TLS, CONN_TYPE_RDMA};
+static sds primaryRedirects[CONN_TYPE_MAX];
+
+static void clearPrimaryRedirects(void) {
+    for (int type = 0; type < CONN_TYPE_MAX; type++) {
+        sdsfree(primaryRedirects[type]);
+        primaryRedirects[type] = NULL;
+    }
+}
+
+static const char *redirectListenerHost(const connListener *listener, const char *local) {
+    const char *host = NULL;
+    int candidates = 0;
+    for (int i = 0; i < listener->bindaddr_count; i++) {
+        const char *addr = listener->bindaddr[i];
+        bool optional = *addr == '-';
+        if (optional) addr++;
+        bool any4 = !strcmp(addr, "*") || !strcmp(addr, "0.0.0.0");
+        bool any6 = !strcmp(addr, "::*") || !strcmp(addr, "::");
+        if (local[0] && (!strcmp(addr, local) || (strchr(local, ':') ? any6 : any4))) return "*";
+        if (!any4 && !any6 && (!optional || listener->count == listener->bindaddr_count)) {
+            host = addr;
+            candidates++;
+        }
+    }
+    /* RDMA listens on all interfaces when no bind addresses are configured. */
+    if (!listener->bindaddr_count) return "*";
+    return candidates == 1 ? host : NULL;
+}
+
+static void replyWithRedirectEndpoints(client *c) {
+    char local[NET_IP_STR_LEN] = "";
+    connAddrSockName(c->conn, local, sizeof(local), NULL);
+    sds reply = sdsnew("ENDPOINTS");
+    for (size_t i = 0; i < numElements(redirectTypes); i++) {
+        int type = redirectTypes[i];
+        const connListener *listener = &server.listeners[type];
+        const char *host = listener->count ? redirectListenerHost(listener, local) : NULL;
+        if (host) {
+            reply = sdscatfmt(reply, " %s:%i", host, listener->port);
+        } else {
+            reply = sdscatlen(reply, " -", 2);
+        }
+    }
+    addReplyStatus(c, reply);
+    sdsfree(reply);
+}
+
+const char *addReplyStandaloneRedirect(client *c) {
+    int type = connGetType(c->conn);
+    ConnectionType *upstream = server.primary && server.primary->conn ? server.primary->conn->type : connTypeOfReplication();
+    if (type == CONN_TYPE_UNIX || (c->conn && c->conn->type == upstream)) {
+        addReplyErrorFormat(c, "-REDIRECT %s:%d", server.primary_host, server.primary_port);
+        return "-REDIRECT";
+    }
+    if (type != CONN_TYPE_INVALID && primaryRedirects[type]) {
+        addReplyErrorFormat(c, "-REDIRECT %s", primaryRedirects[type]);
+        return "-REDIRECT";
+    }
+    addReplyError(c, "-MASTERDOWN No primary endpoint known for this client transport");
+    return "-MASTERDOWN";
+}
+
 /* REPLCONF <option> <value> <option> <value> ...
  * This command is used by a replica in order to configure the replication
  * process before starting it with the SYNC command.
@@ -1812,6 +1877,8 @@ void freeClientReplicationData(client *c) {
  * inband-repl: supports RDB_OPCODE_UPDATE for inline replication during forkless sync;
  *              replicas configured for swapdb loading or with a module that does not
  *              handle forkless operations do not advertise it.
+ *
+ * - capa redirect requests the primary's TCP, TLS and RDMA endpoints for client redirects.
  *
  * - ack <offset> [fack <aofofs>] [rdma-port <port>]
  * Replica informs the primary the amount of replication stream that it
@@ -1847,6 +1914,7 @@ void freeClientReplicationData(client *c) {
  * */
 void replconfCommand(client *c) {
     int j;
+    bool redirect = false;
 
     if ((c->argc % 2) == 0) {
         /* Number of arguments must be odd to make sure that every
@@ -1882,7 +1950,9 @@ void replconfCommand(client *c) {
             }
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "capa")) {
             /* Ignore capabilities not understood by this primary. */
-            if (!strcasecmp(objectGetVal(c->argv[j + 1]), "eof"))
+            if (!strcasecmp(objectGetVal(c->argv[j + 1]), "redirect"))
+                redirect = true;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "eof"))
                 c->repl_data->replica_capa |= REPLICA_CAPA_EOF;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "psync2"))
                 c->repl_data->replica_capa |= REPLICA_CAPA_PSYNC2;
@@ -2045,7 +2115,10 @@ void replconfCommand(client *c) {
             return;
         }
     }
-    addReply(c, shared.ok);
+    if (redirect && !server.cluster_enabled)
+        replyWithRedirectEndpoints(c);
+    else
+        addReply(c, shared.ok);
 }
 
 /* This function puts a replica in the online state, and should be called just
@@ -3431,7 +3504,7 @@ done:
 }
 
 sds receiveSynchronousResponse(connection *conn) {
-    char buf[256];
+    char buf[sizeof("+ENDPOINTS ") + numElements(redirectTypes) * NET_HOST_PORT_STR_LEN];
     /* Read the reply from the server. */
     if (connSyncReadLine(conn, buf, sizeof(buf), server.repl_syncio_timeout * 1000) == -1) {
         serverLog(LL_WARNING, "Failed to read response from the server: %s", connGetLastError(conn));
@@ -4543,9 +4616,9 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[15] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    size_t lens[15] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    int argc = 5;
+    char *argv[17] = {"REPLCONF", "capa", "eof", "capa", "psync2", "capa", "redirect"};
+    size_t lens[17] = {8, 4, 3, 4, 6, 4, 8};
+    int argc = server.cluster_enabled ? 5 : 7;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
@@ -4654,6 +4727,25 @@ int syncWithPrimaryHandleReceiveCapaReplyState(connection *conn) {
                   "(Non critical) Primary does not understand "
                   "REPLCONF capa: %s",
                   err);
+    }
+    clearPrimaryRedirects();
+    if (!strncmp(err, "+ENDPOINTS ", 11)) {
+        int count = 0;
+        sds *fields = sdssplitlen(err + 11, sdslen(err) - 11, " ", 1, &count);
+        if (count == (int)numElements(redirectTypes)) {
+            for (int i = 0; i < count; i++) {
+                char *port = strrchr(fields[i], ':');
+                long value;
+                if (!port || port == fields[i] || port - fields[i] >= NET_HOST_STR_LEN ||
+                    !string2l(port + 1, strlen(port + 1), &value) || value <= 0 || value > 65535)
+                    continue;
+                if (!strncmp(fields[i], "*:", 2))
+                    primaryRedirects[redirectTypes[i]] = sdscat(sdsnew(server.primary_host), port);
+                else
+                    primaryRedirects[redirectTypes[i]] = sdsdup(fields[i]);
+            }
+        }
+        sdsfreesplitres(fields, count);
     }
     sdsfree(err);
     return C_OK;
@@ -5186,6 +5278,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
      * directly from within that call. */
     server.primary_host = sdsnew(ip);
     server.primary_port = port;
+    clearPrimaryRedirects();
 
     /* Clients blocked in primary, now replica.
      * Note that we need to set the new primary first
@@ -5238,6 +5331,7 @@ void replicationUnsetPrimary(void) {
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
     sdsfree(server.primary_host);
     server.primary_host = NULL;
+    clearPrimaryRedirects();
     if (server.primary && server.primary == server.current_client) {
         /* The primary is running this command, so it is still in use until the
          * command returns. Free it then instead of caching it. */

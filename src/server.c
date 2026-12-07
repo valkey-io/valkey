@@ -4914,8 +4914,8 @@ int processCommand(client *c) {
             }
             c->duration = 0;
             c->cmd->rejected_calls++;
-            moduleFireCommandRejectedEvent(c, "-REDIRECT");
-            addReplyErrorSds(c, sdscatprintf(sdsempty(), "-REDIRECT %s:%d", server.primary_host, server.primary_port));
+            const char *error = addReplyStandaloneRedirect(c);
+            moduleFireCommandRejectedEvent(c, error);
         }
         return C_OK;
     }

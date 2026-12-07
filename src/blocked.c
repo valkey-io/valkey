@@ -377,7 +377,7 @@ void disconnectOrRedirectAllBlockedClients(void) {
                                                            c->bstate->btype == BLOCKED_STREAM || c->bstate->btype == BLOCKED_MODULE)) {
                     if (c->bstate->btype == BLOCKED_MODULE && !moduleClientIsBlockedOnKeys(c)) continue;
                     /* Client has redirect capability and blocked on keys */
-                    addReplyErrorSds(c, sdscatprintf(sdsempty(), "-REDIRECT %s:%d", server.primary_host, server.primary_port));
+                    addReplyStandaloneRedirect(c);
                     unblockClientOnError(c, NULL);
                 } else {
                     unblockClientOnError(c, "-UNBLOCKED force unblock from blocking operation, "

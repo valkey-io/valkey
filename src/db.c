@@ -2177,12 +2177,42 @@ void propagateStoreAsEffects(client *c, robj *dstkey, robj *dst) {
             char *str;
             size_t len;
             int64_t llval;
+            bool has_volatile = setTypeHasVolatileMembers(dst);
             setTypeIterator *si = setTypeInitIterator(dst);
             while (setTypeNext(si, &str, &len, &llval) != -1) {
+                if (has_volatile && setTypeCurrentExpiry(si, str) != EXPIRY_NONE) continue;
                 argv[n++] = str ? createStringObject(str, len) : createStringObjectFromLongLong(llval);
                 if (n == 2 + (int)EXPIRE_BULK_LIMIT) propagateStoreFlush(c, argv, &n);
             }
             setTypeReleaseIterator(si);
+            if (n > 2) propagateStoreFlush(c, argv, &n);
+
+            /* A volatile member goes as SADDEX dst PXAT <ms> MEMBERS 1 <member>, the form AOF
+             * rewrite uses.
+             * shortcut: one SADDEX per member, group members with equal expiries if the effects
+             * size ever matters. */
+            if (has_volatile) {
+                robj *vargv[7];
+                vargv[0] = createStringObject("SADDEX", 6);
+                vargv[1] = dstkey;
+                vargv[2] = shared.pxat;
+                vargv[4] = createStringObject("MEMBERS", 7);
+                vargv[5] = createStringObjectFromLongLong(1);
+                si = setTypeInitIterator(dst);
+                while (setTypeNext(si, &str, &len, &llval) != -1) {
+                    mstime_t expiry = setTypeCurrentExpiry(si, str);
+                    if (expiry == EXPIRY_NONE) continue;
+                    vargv[3] = createStringObjectFromLongLong(expiry);
+                    vargv[6] = str ? createStringObject(str, len) : createStringObjectFromLongLong(llval);
+                    alsoPropagate(c->db->id, vargv, 7, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+                    decrRefCount(vargv[3]);
+                    decrRefCount(vargv[6]);
+                }
+                setTypeReleaseIterator(si);
+                decrRefCount(vargv[0]);
+                decrRefCount(vargv[4]);
+                decrRefCount(vargv[5]);
+            }
         } else if (dst->type == OBJ_ZSET) {
             argv[0] = shared.zadd;
             if (dst->encoding == OBJ_ENCODING_LISTPACK) {

@@ -750,15 +750,14 @@ int setTypeAddAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sd
 /* Add a member taken from another set, as setTypeAddAux() takes it. A member
  * without an expiry is inserted raw, which needs no sds of its own, as long as
  * no earlier member brought a TTL into 'set': setTypeAddAux() does not maintain
- * the volatile member index. */
-static void setTypeAddMovedMember(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, mstime_t expiry) {
-    if (expiry == EXPIRY_NONE && !setTypeHasVolatileMembers(set)) {
-        setTypeAddAux(set, str, len, llval, str_is_sds);
-        return;
-    }
-    sds member = str_is_sds ? (sds)str : (str ? sdsnewlen(str, len) : sdsfromlonglong(llval));
-    setTypeAddWithExpiry(set, member, expiry, 0, NULL, NULL);
+ * the volatile member index. A member already in 'set' gets 'expiry'. Returns 1
+ * if the member was added. */
+static int setTypeAddMovedMember(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, mstime_t expiry) {
+    if (expiry == EXPIRY_NONE && !setTypeHasVolatileMembers(set)) return setTypeAddAux(set, str, len, llval, str_is_sds);
+    sds member = str ? (str_is_sds ? (sds)str : sdsnewlen(str, len)) : sdsfromlonglong(llval);
+    int added = setTypeAddWithExpiry(set, member, expiry, 0, NULL, NULL);
     if (member != str) sdsfree(member);
+    return added;
 }
 
 /* Deletes a value provided as an sds string from the set. Returns 1 if the
@@ -862,6 +861,40 @@ int setTypeIsMemberAux(robj *set, char *str, size_t len, int64_t llval, int str_
     } else {
         serverPanic("Unknown set encoding");
     }
+}
+
+/* As setTypeIsMemberAux(), and also stores the member's expiry, or EXPIRY_NONE,
+ * in '*expiry'. */
+static int setTypeIsMemberWithExpiry(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, mstime_t *expiry) {
+    *expiry = EXPIRY_NONE;
+    if (!setTypeHasVolatileMembers(set)) return setTypeIsMemberAux(set, str, len, llval, str_is_sds);
+
+    char tmpbuf[LONG_STR_SIZE];
+    if (!str) {
+        len = ll2string(tmpbuf, sizeof tmpbuf, llval);
+        str = tmpbuf;
+        str_is_sds = 0;
+    }
+
+    if (set->encoding == OBJ_ENCODING_LISTPACK) {
+        unsigned char *lp = objectGetVal(set);
+        unsigned char *p = lpFirst(lp);
+        if (p == NULL) return 0;
+        p = lpFind(lp, p, (unsigned char *)str, len, 0);
+        if (p == NULL) return 0;
+        mstime_t member_expiry = setTypeListpackGetExpiry(lp, p);
+        if (!listpackObjectItemIsValid(member_expiry)) return 0;
+        *expiry = member_expiry;
+        return 1;
+    }
+
+    serverAssert(set->encoding == OBJ_ENCODING_HASHTABLE);
+    sds sdsval = str_is_sds ? (sds)str : sdsnewlen(str, len);
+    void *found = NULL;
+    int result = hashtableFind(objectGetVal(set), sdsval, &found);
+    if (result) *expiry = smemberGetExpiry(found);
+    if (sdsval != str) sdsfree(sdsval);
+    return result;
 }
 
 setTypeIterator *setTypeInitIterator(robj *subject) {
@@ -2535,6 +2568,8 @@ void sinterGenericCommand(client *c,
     unsigned long j, cardinality = 0;
     int encoding, empty = 0;
     int volatile_source = 0;
+    /* A stored member keeps the nearest TTL it has in any source. */
+    int carry_ttl = 0;
 
     for (j = 0; j < setnum; j++) {
         robj *setobj = lookupKeyRead(c->db, setkeys[j]);
@@ -2550,6 +2585,7 @@ void sinterGenericCommand(client *c,
         }
         sets[j] = setobj;
         if (dstkey && setTypeHasExpiredMembers(setobj)) volatile_source = 1;
+        if (dstkey && setTypeHasVolatileMembers(setobj)) carry_ttl = 1;
     }
 
     /* Set intersection with an empty set always results in an empty set.
@@ -2611,9 +2647,17 @@ void sinterGenericCommand(client *c,
     int only_integers = 1;
     si = setTypeInitIterator(sets[0]);
     while ((encoding = setTypeNext(si, &str, &len, &intobj)) != -1) {
+        mstime_t expiry = carry_ttl ? setTypeCurrentExpiry(si, str) : EXPIRY_NONE;
         for (j = 1; j < setnum; j++) {
             if (sets[j] == sets[0]) continue;
-            if (!setTypeIsMemberAux(sets[j], str, len, intobj, encoding == OBJ_ENCODING_HASHTABLE)) break;
+            if (carry_ttl) {
+                mstime_t other;
+                if (!setTypeIsMemberWithExpiry(sets[j], str, len, intobj, encoding == OBJ_ENCODING_HASHTABLE, &other))
+                    break;
+                expiry = expiryMin(expiry, other);
+            } else if (!setTypeIsMemberAux(sets[j], str, len, intobj, encoding == OBJ_ENCODING_HASHTABLE)) {
+                break;
+            }
         }
 
         /* Only take action when all sets contain the member */
@@ -2642,7 +2686,7 @@ void sinterGenericCommand(client *c,
                         only_integers = 0;
                     }
                 }
-                setTypeAddAux(dstset, str, len, intobj, encoding == OBJ_ENCODING_HASHTABLE);
+                setTypeAddMovedMember(dstset, str, len, intobj, encoding == OBJ_ENCODING_HASHTABLE, expiry);
             }
         }
     }
@@ -2654,7 +2698,8 @@ void sinterGenericCommand(client *c,
         /* Store the resulting set into the target, if the intersection
          * is not an empty set. */
         if (setTypeSize(dstset) > 0) {
-            if (only_integers) maybeConvertToIntset(dstset);
+            /* An intset cannot hold member TTLs. */
+            if (only_integers && !setTypeHasVolatileMembers(dstset)) maybeConvertToIntset(dstset);
             if (dstset->encoding == OBJ_ENCODING_LISTPACK) {
                 /* We allocated too much memory when we created it to avoid
                  * frequent reallocs. Therefore, we shrink it now. */
@@ -2735,6 +2780,9 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
     int diff_algo = 1;
     int sameset = 0;
     int volatile_source = 0;
+    /* A stored member keeps its TTL: the farthest one for a union, where no TTL
+     * counts as farthest, and the first set's one for a diff. */
+    int carry_ttl = 0;
 
     for (j = 0; j < setnum; j++) {
         robj *setobj = lookupKeyRead(c->db, setkeys[j]);
@@ -2765,6 +2813,7 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
         }
         sets[j] = setobj;
         if (dstkey && setTypeHasExpiredMembers(setobj)) volatile_source = 1;
+        if (dstkey && setTypeHasVolatileMembers(setobj)) carry_ttl = 1;
         if (j > 0 && sets[0] == sets[j]) {
             sameset = 1;
         }
@@ -2819,7 +2868,18 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
 
             si = setTypeInitIterator(sets[j]);
             while ((encoding = setTypeNext(si, &str, &len, &llval)) != -1) {
-                cardinality += setTypeAddAux(dstset, str, len, llval, encoding == OBJ_ENCODING_HASHTABLE);
+                int str_is_sds = encoding == OBJ_ENCODING_HASHTABLE;
+                if (!carry_ttl) {
+                    cardinality += setTypeAddAux(dstset, str, len, llval, str_is_sds);
+                    continue;
+                }
+                mstime_t expiry = setTypeCurrentExpiry(si, str);
+                mstime_t current;
+                if (!setTypeIsMemberWithExpiry(dstset, str, len, llval, str_is_sds, &current)) {
+                    cardinality += setTypeAddMovedMember(dstset, str, len, llval, str_is_sds, expiry);
+                } else if (expiryMax(current, expiry) != current) {
+                    setTypeAddMovedMember(dstset, str, len, llval, str_is_sds, expiry);
+                }
             }
             setTypeReleaseIterator(si);
         }
@@ -2843,7 +2903,9 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
             }
             if (j == setnum) {
                 /* There is no other set with this element. Add it. */
-                cardinality += setTypeAddAux(dstset, str, len, llval, encoding == OBJ_ENCODING_HASHTABLE);
+                mstime_t expiry = carry_ttl ? setTypeCurrentExpiry(si, str) : EXPIRY_NONE;
+                cardinality +=
+                    setTypeAddMovedMember(dstset, str, len, llval, encoding == OBJ_ENCODING_HASHTABLE, expiry);
             }
         }
         setTypeReleaseIterator(si);
@@ -2861,7 +2923,9 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
             si = setTypeInitIterator(sets[j]);
             while ((encoding = setTypeNext(si, &str, &len, &llval)) != -1) {
                 if (j == 0) {
-                    cardinality += setTypeAddAux(dstset, str, len, llval, encoding == OBJ_ENCODING_HASHTABLE);
+                    mstime_t expiry = carry_ttl ? setTypeCurrentExpiry(si, str) : EXPIRY_NONE;
+                    cardinality +=
+                        setTypeAddMovedMember(dstset, str, len, llval, encoding == OBJ_ENCODING_HASHTABLE, expiry);
                 } else {
                     cardinality -= setTypeRemoveAux(dstset, str, len, llval, encoding == OBJ_ENCODING_HASHTABLE);
                 }

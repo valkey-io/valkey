@@ -93,6 +93,20 @@ class SetVolatileTest : public ::testing::Test {
     }
 };
 
+/* STORE commands merge member TTLs with these, counting no TTL as never. */
+TEST_F(SetVolatileTest, expiryMinMaxTreatNoExpiryAsNever) {
+    EXPECT_EQ(expiryMin(NOW, NOW + 1), NOW);
+    EXPECT_EQ(expiryMin(NOW + 1, NOW), NOW);
+    EXPECT_EQ(expiryMin(EXPIRY_NONE, NOW), NOW);
+    EXPECT_EQ(expiryMin(NOW, EXPIRY_NONE), NOW);
+    EXPECT_EQ(expiryMin(EXPIRY_NONE, EXPIRY_NONE), EXPIRY_NONE);
+    EXPECT_EQ(expiryMax(NOW, NOW + 1), NOW + 1);
+    EXPECT_EQ(expiryMax(NOW + 1, NOW), NOW + 1);
+    EXPECT_EQ(expiryMax(EXPIRY_NONE, NOW), EXPIRY_NONE);
+    EXPECT_EQ(expiryMax(NOW, EXPIRY_NONE), EXPIRY_NONE);
+    EXPECT_EQ(expiryMax(EXPIRY_NONE, EXPIRY_NONE), EXPIRY_NONE);
+}
+
 /* The aggregate header exists exactly while at least one member has a TTL. */
 TEST_F(SetVolatileTest, volatileCountHeaderLifecycle) {
     const char *members[] = {"a", "b", "c"};

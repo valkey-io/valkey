@@ -12,6 +12,18 @@
 /* Special Expiry values */
 #define EXPIRY_NONE -1
 
+/* The nearer and the farther of two item expiries. EXPIRY_NONE counts as never. */
+static inline mstime_t expiryMin(mstime_t a, mstime_t b) {
+    if (a == EXPIRY_NONE) return b;
+    if (b == EXPIRY_NONE) return a;
+    return a < b ? a : b;
+}
+
+static inline mstime_t expiryMax(mstime_t a, mstime_t b) {
+    if (a == EXPIRY_NONE || b == EXPIRY_NONE) return EXPIRY_NONE;
+    return a > b ? a : b;
+}
+
 /* Flags for expireIfNeeded */
 #define EXPIRE_FORCE_DELETE_EXPIRED 1
 #define EXPIRE_AVOID_DELETE_EXPIRED 2

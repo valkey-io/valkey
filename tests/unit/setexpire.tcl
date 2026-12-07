@@ -687,17 +687,200 @@ start_server {tags {"setexpire"}} {
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
 
-    test "SUNIONSTORE writes a plain set when a source is volatile" {
+    test "SUNIONSTORE keeps member TTLs and skips an expired member" {
         flush_and_disable_active_expiry
         r SADD s1{t} a b c
         r SADD s2{t} d e
         make_members_expired r s1{t} {c}
         assert_equal {1} [r SEXPIRE s1{t} $::live_member_ttl MEMBERS 1 a]
+        set expiry [set_member_pexpiretime r s1{t} a]
         assert_equal 4 [r SUNIONSTORE dst{t} s1{t} s2{t}]
         assert_equal {a b d e} [lsort [r SMEMBERS dst{t}]]
-        assert_equal {-1 -1 -1 -1} [r STTL dst{t} MEMBERS 4 a b d e]
+        assert_equal [list $expiry -1 -1 -1 -2] [r SPEXPIRETIME dst{t} MEMBERS 5 a b d e c]
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
+
+    # The STORE rules: farthest TTL for a union, nearest for an intersection, the
+    # first set's for a diff. No TTL counts as never.
+    foreach encoding {listpack hashtable} {
+        test "SUNIONSTORE keeps the farthest member TTL and no TTL wins - $encoding" {
+            r FLUSHALL
+            use_set_encoding $encoding
+            set near [expr {[clock milliseconds] + 100000}]
+            set far [expr {$near + 100000}]
+            r SADDEX s1{t} PXAT $far MEMBERS 1 a
+            r SADDEX s1{t} PXAT $near MEMBERS 1 b
+            r SADD s1{t} c
+            r SADDEX s2{t} PXAT $near MEMBERS 2 a c
+            r SADDEX s2{t} PXAT $far MEMBERS 1 b
+            r SADD s2{t} d
+            r SADDEX s2{t} PXAT $near MEMBERS 1 e
+            foreach order {{s1{t} s2{t}} {s2{t} s1{t}}} {
+                assert_equal 5 [r SUNIONSTORE dst{t} {*}$order]
+                assert_encoding $encoding dst{t}
+                assert_equal [list $far $far -1 -1 $near] [r SPEXPIRETIME dst{t} MEMBERS 5 a b c d e]
+            }
+            assert_equal 3 [get_keys_with_volatile_items r]
+            use_set_encoding listpack
+        } {OK}
+
+        test "SINTERSTORE keeps the nearest member TTL - $encoding" {
+            r FLUSHALL
+            use_set_encoding $encoding
+            set near [expr {[clock milliseconds] + 100000}]
+            set far [expr {$near + 100000}]
+            r SADDEX s1{t} PXAT $far MEMBERS 1 a
+            r SADDEX s1{t} PXAT $near MEMBERS 1 c
+            r SADD s1{t} b d x
+            r SADDEX s2{t} PXAT $near MEMBERS 1 a
+            r SADDEX s2{t} PXAT $far MEMBERS 2 c d
+            r SADD s2{t} b y
+            r SADD s3{t} a b c d
+            assert_equal 4 [r SINTERSTORE dst{t} s1{t} s2{t} s3{t}]
+            assert_encoding $encoding dst{t}
+            assert_equal [list $near -1 $near $far] [r SPEXPIRETIME dst{t} MEMBERS 4 a b c d]
+            assert_equal 3 [get_keys_with_volatile_items r]
+            use_set_encoding listpack
+        } {OK}
+
+        # An intset holds no TTLs, so the result takes the other set's TTLs and a TTL-capable encoding.
+        test "SINTERSTORE of an intset and a volatile set keeps the TTLs - $encoding" {
+            r FLUSHALL
+            use_set_encoding $encoding
+            set at_ms [expr {[clock milliseconds] + 100000}]
+            r SADD s1{t} 1 2 3
+            assert_encoding intset s1{t}
+            r SADDEX s2{t} PXAT $at_ms MEMBERS 1 1
+            r SADD s2{t} 2 4
+            assert_equal 2 [r SINTERSTORE dst{t} s1{t} s2{t}]
+            assert_encoding $encoding dst{t}
+            assert_equal [list $at_ms -1] [r SPEXPIRETIME dst{t} MEMBERS 2 1 2]
+            use_set_encoding listpack
+        } {OK}
+
+        test "SDIFFSTORE keeps the first set's member TTL - $encoding" {
+            r FLUSHALL
+            use_set_encoding $encoding
+            set near [expr {[clock milliseconds] + 100000}]
+            set far [expr {$near + 100000}]
+            r SADDEX s1{t} PXAT $far MEMBERS 1 a
+            r SADDEX s1{t} PXAT $near MEMBERS 2 c d
+            r SADD s1{t} b e
+            r SADDEX s2{t} PXAT $near MEMBERS 1 a
+            r SADD s2{t} c
+            # Two sets take diff algorithm 1. Four sets, the later ones small, take algorithm 2.
+            assert_equal 3 [r SDIFFSTORE dst{t} s1{t} s2{t}]
+            assert_equal {b d e} [lsort [r SMEMBERS dst{t}]]
+            assert_equal [list -1 $near -1] [r SPEXPIRETIME dst{t} MEMBERS 3 b d e]
+            r SREM s2{t} a
+            r SADD s3{t} zz
+            r SADD s4{t} yy
+            assert_equal 4 [r SDIFFSTORE dst{t} s1{t} s2{t} s3{t} s4{t}]
+            assert_encoding $encoding dst{t}
+            assert_equal [list $far -1 $near -1] [r SPEXPIRETIME dst{t} MEMBERS 4 a b d e]
+            use_set_encoding listpack
+        } {OK}
+    }
+
+    test "SINTERSTORE of an intset and a volatile set over 128 members is a hashtable with TTLs" {
+        r FLUSHALL
+        set at_ms [expr {[clock milliseconds] + 100000}]
+        set members {}
+        for {set i 0} {$i < 200} {incr i} { lappend members $i }
+        r SADD s1{t} {*}$members
+        assert_encoding intset s1{t}
+        r SADDEX s2{t} PXAT $at_ms MEMBERS 200 {*}$members
+        assert_equal 200 [r SINTERSTORE dst{t} s1{t} s2{t}]
+        assert_encoding hashtable dst{t}
+        assert_equal $at_ms [set_member_pexpiretime r dst{t} 0]
+        assert_equal $at_ms [set_member_pexpiretime r dst{t} 199]
+    }
+
+    test "STORE commands treat an expired member as absent in every source" {
+        flush_and_disable_active_expiry
+        set at_ms [expr {[clock milliseconds] + 100000}]
+        r SADDEX s1{t} PXAT $at_ms MEMBERS 1 a
+        r SADD s1{t} b h
+        make_members_expired r s1{t} {h}
+        r SADDEX s2{t} PXAT $at_ms MEMBERS 1 h
+        r SADD s2{t} a
+        r SADD s3{t} b
+        make_members_expired r s3{t} {b}
+
+        # h is only live in s2, so it is not in the intersection.
+        assert_equal 1 [r SINTERSTORE dst{t} s1{t} s2{t}]
+        assert_equal [list $at_ms -2] [r SPEXPIRETIME dst{t} MEMBERS 2 a h]
+        # The union takes h with s2's TTL only, and a has no TTL in s2.
+        assert_equal 3 [r SUNIONSTORE dst{t} s1{t} s2{t}]
+        assert_equal [list -1 -1 $at_ms] [r SPEXPIRETIME dst{t} MEMBERS 3 a b h]
+        # An expired b in s3 excludes nothing.
+        assert_equal 2 [r SDIFFSTORE dst{t} s1{t} s3{t}]
+        assert_equal [list $at_ms -1 -2] [r SPEXPIRETIME dst{t} MEMBERS 3 a b h]
+        r DEBUG SET-ACTIVE-EXPIRE 1
+    } {OK} {needs:debug}
+
+    test "SUNIONSTORE and SDIFFSTORE with the destination as a source" {
+        r FLUSHALL
+        set near [expr {[clock milliseconds] + 100000}]
+        set far [expr {$near + 100000}]
+        r SADDEX k{t} PXAT $far MEMBERS 1 a
+        r SADD k{t} c
+        r SADDEX j{t} PXAT $near MEMBERS 2 a b
+        assert_equal 3 [r SUNIONSTORE k{t} k{t} j{t}]
+        assert_equal [list $far $near -1] [r SPEXPIRETIME k{t} MEMBERS 3 a b c]
+        # A single source is copied with its TTLs, a repeated one empties the result.
+        assert_equal 3 [r SDIFFSTORE k{t} k{t}]
+        assert_equal [list $far $near -1] [r SPEXPIRETIME k{t} MEMBERS 3 a b c]
+        assert_equal 0 [r SDIFFSTORE k{t} k{t} k{t}]
+        assert_equal 0 [r EXISTS k{t}]
+    }
+
+    test "STORE commands emit only their own event on the destination" {
+        r FLUSHALL
+        r SADDEX s1{t} EX $::live_member_ttl MEMBERS 1 a
+        r SADD s2{t} a b
+        set rd [setup_single_keyspace_notification r]
+        r SUNIONSTORE dst{t} s1{t} s2{t}
+        r SINTERSTORE dst{t} s1{t} s2{t}
+        r SDIFFSTORE dst{t} s2{t} s1{t} nokey{t}
+        assert_keyevent_patterns $rd dst{t} sunionstore sinterstore sdiffstore
+        r SADD dummy dummy
+        assert_keyevent_patterns $rd dummy sadd
+        $rd close
+    }
+
+    test "A stored member TTL expires like any other" {
+        r FLUSHALL
+        r config resetstat
+        r SADDEX s1{t} PX 100 MEMBERS 1 a
+        r SADD s1{t} b
+        assert_equal 2 [r SUNIONSTORE dst{t} s1{t}]
+        # Only dst may fire sexpired below.
+        r SREM s1{t} a
+        assert_equal 1 [get_keys_with_volatile_items r]
+        set rd [setup_single_keyspace_notification r]
+        wait_for_condition 50 100 {
+            [r SCARD dst{t}] == 1
+        } else {
+            fail "the stored member did not expire"
+        }
+        assert_equal {b} [r SMEMBERS dst{t}]
+        assert_keyevent_patterns $rd dst{t} sexpired
+        assert_morethan_equal [status r expired_set_members] 1
+        $rd close
+    }
+
+    test "DEBUG RELOAD and DUMP/RESTORE keep a stored member TTL" {
+        r FLUSHALL
+        set at_ms [expr {[clock milliseconds] + 100000}]
+        r SADDEX s1{t} PXAT $at_ms MEMBERS 1 a
+        r SADD s2{t} a b
+        r SINTERSTORE dst{t} s1{t} s2{t}
+        r DEBUG RELOAD
+        assert_equal $at_ms [set_member_pexpiretime r dst{t} a]
+        r RESTORE copy{t} 0 [r DUMP dst{t}]
+        assert_equal $at_ms [set_member_pexpiretime r copy{t} a]
+    } {} {needs:debug}
 
     test "SMOVE carries the member TTL to the destination" {
         r FLUSHALL
@@ -707,6 +890,16 @@ start_server {tags {"setexpire"}} {
         set expiry [set_member_pexpiretime r src{t} a]
         assert_equal 1 [r SMOVE src{t} dst{t} a]
         assert_equal $expiry [set_member_pexpiretime r dst{t} a]
+    }
+
+    test "SMOVE onto a live member keeps the destination's TTL" {
+        r FLUSHALL
+        set at_ms [expr {[clock milliseconds] + 100000}]
+        r SADDEX src{t} PXAT [expr {$at_ms + 1000}] MEMBERS 1 a
+        r SADDEX dst{t} PXAT $at_ms MEMBERS 1 a
+        assert_equal 1 [r SMOVE src{t} dst{t} a]
+        assert_equal $at_ms [set_member_pexpiretime r dst{t} a]
+        assert_equal 0 [r EXISTS src{t}]
     }
 
     test "SMOVE of a plain member into a volatile destination keeps it plain" {
@@ -1401,15 +1594,17 @@ start_server {tags {"setexpire"}} {
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
 
-    test "SINTERSTORE with the destination equal to a volatile source" {
+    test "SINTERSTORE with the destination equal to a volatile source keeps its TTLs" {
         flush_and_disable_active_expiry
         r SADD k{t} a b c
         make_members_expired r k{t} {c}
         assert_equal {1} [r SEXPIRE k{t} $::live_member_ttl MEMBERS 1 a]
+        set expiry [set_member_pexpiretime r k{t} a]
         assert_equal 2 [r SINTERSTORE k{t} k{t}]
         assert_equal {a b} [lsort [r SMEMBERS k{t}]]
-        assert_equal {-1 -1} [r STTL k{t} MEMBERS 2 a b]
-        assert_equal 0 [get_keys_with_volatile_items r]
+        assert_equal [list $expiry -1] [r SPEXPIRETIME k{t} MEMBERS 2 a b]
+        assert_equal 2 [r SCARD k{t}]
+        assert_equal 1 [get_keys_with_volatile_items r]
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
 
@@ -2082,6 +2277,61 @@ start_server {tags {"setexpire external:skip"}} {
             {sort s1{t} ALPHA STORE l{t}}
         }
         close_replication_stream $repl
+        # The command replays to the same TTLs.
+        assert_equal [r SPEXPIRETIME s1{t} MEMBERS 2 live0 live1] [r SPEXPIRETIME dst{t} MEMBERS 2 live0 live1]
+    }
+
+    test {A STORE with an expired source member propagates SADDEX PXAT per volatile member} {
+        flush_and_disable_active_expiry
+        set t1 [expr {[clock milliseconds] + 100000}]
+        set t2 [expr {$t1 + 1000}]
+        r SADDEX s1{t} PXAT $t1 MEMBERS 1 a
+        r SADD s1{t} b hidden
+        make_members_expired r s1{t} {hidden}
+        r SADDEX s2{t} PXAT $t2 MEMBERS 1 a
+        r SADD s2{t} c
+
+        set repl [attach_to_replication_stream]
+        assert_equal 3 [r SUNIONSTORE dst{t} s1{t} s2{t}]
+        assert_equal 1 [r SINTERSTORE i{t} s1{t} s2{t}]
+
+        assert_equal {multi} [read_from_replication_stream $repl]
+        assert_match {select *} [read_from_replication_stream $repl]
+        assert_equal [list unlink dst{t}] [read_from_replication_stream $repl]
+        set line [read_from_replication_stream $repl]
+        assert_equal {sadd dst{t}} [lrange $line 0 1]
+        assert_equal {b c} [lsort [lrange $line 2 end]]
+        assert_equal [list saddex dst{t} PXAT $t2 MEMBERS 1 a] [read_from_replication_stream $repl]
+        assert_equal {exec} [read_from_replication_stream $repl]
+        # Every stored member is volatile, so no SADD.
+        assert_equal {multi} [read_from_replication_stream $repl]
+        assert_equal [list unlink i{t}] [read_from_replication_stream $repl]
+        assert_equal [list saddex i{t} PXAT $t1 MEMBERS 1 a] [read_from_replication_stream $repl]
+        assert_equal {exec} [read_from_replication_stream $repl]
+        close_replication_stream $repl
+        r DEBUG SET-ACTIVE-EXPIRE 1
+    } {OK} {needs:debug}
+
+    test {A stored member TTL that passes propagates SREM} {
+        r FLUSHALL
+        r SADDEX s1{t} PX 300 MEMBERS 1 a
+        r SADD s1{t} b
+        r SUNIONSTORE dst{t} s1{t}
+        r SREM s1{t} a
+        set repl [attach_to_replication_stream]
+        wait_for_condition 100 100 {
+            [r SCARD dst{t}] == 1
+        } else {
+            fail "active expiry did not reclaim the stored member"
+        }
+        r SADD marker x
+
+        assert_replication_stream $repl {
+            {select *}
+            {srem dst{t} a}
+            {sadd marker x}
+        }
+        close_replication_stream $repl
     }
     test {SORT STORE with a volatile source propagates UNLINK plus RPUSH} {
         flush_and_disable_active_expiry
@@ -2519,6 +2769,30 @@ tags {"aof external:skip"} {
                     assert_equal {persistent} [r SMEMBERS myset]
                     assert_equal $key_expire [r PEXPIRETIME myset]
                 } {} {needs:debug}
+            }
+
+            foreach hidden {0 1} {
+                test "STORE member TTLs survive AOF replay, preamble $rdb_preamble - hidden $hidden" {
+                    flush_and_disable_active_expiry
+                    waitForBgrewriteaof r
+                    r BGREWRITEAOF
+                    waitForBgrewriteaof r
+                    set near [expr {[clock milliseconds] + 100000}]
+                    set far [expr {$near + 100000}]
+                    r SADDEX s1{t} PXAT $far MEMBERS 1 a
+                    r SADD s1{t} b
+                    r SADDEX s2{t} PXAT $near MEMBERS 2 a b
+                    if {$hidden} {
+                        r SADD s1{t} gone
+                        make_members_expired r s1{t} {gone}
+                    }
+                    r SUNIONSTORE u{t} s1{t} s2{t}
+                    r SINTERSTORE i{t} s1{t} s2{t}
+                    r DEBUG LOADAOF
+                    assert_equal [list $far -1] [r SPEXPIRETIME u{t} MEMBERS 2 a b]
+                    assert_equal [list $near $near] [r SPEXPIRETIME i{t} MEMBERS 2 a b]
+                    r DEBUG SET-ACTIVE-EXPIRE 1
+                } {OK} {needs:debug}
             }
 
             # Loading skips checkAlreadyExpired, so a SADDEX whose PXAT passed before the
@@ -3321,5 +3595,48 @@ start_server {tags {"setexpire needs:repl external:skip"}} {
 
             $primary DEBUG SET-ACTIVE-EXPIRE 1
         } {OK} {needs:debug}
+
+        # Verbatim when nothing is hidden, effects when a source hides a member.
+        foreach hidden {0 1} {
+            test "STORE commands keep the same member TTLs on the replica - hidden $hidden" {
+                $primary FLUSHALL
+                disable_active_expiry $primary
+                set near [expr {[clock milliseconds] + 100000}]
+                set far [expr {$near + 100000}]
+                $primary SADDEX s1{t} PXAT $far MEMBERS 1 a
+                $primary SADDEX s1{t} PXAT $near MEMBERS 1 b
+                $primary SADD s1{t} c d
+                $primary SADDEX s2{t} PXAT $near MEMBERS 2 a c
+                $primary SADD s2{t} b e
+                if {$hidden} {
+                    $primary SADD s1{t} gone
+                    make_members_expired $primary s1{t} {gone}
+                }
+                $primary SUNIONSTORE u{t} s1{t} s2{t}
+                $primary SINTERSTORE i{t} s1{t} s2{t}
+                $primary SDIFFSTORE d{t} s1{t} s2{t}
+                wait_for_ofs_sync $primary $replica
+                foreach {key members} {u{t} {a b c d e} i{t} {a b c} d{t} {d}} {
+                    set n [llength $members]
+                    assert_equal [lsort [$primary SMEMBERS $key]] [lsort [$replica SMEMBERS $key]]
+                    assert_equal [$primary SPEXPIRETIME $key MEMBERS $n {*}$members] \
+                        [$replica SPEXPIRETIME $key MEMBERS $n {*}$members]
+                }
+                assert_equal [list $far -1 -1 -1 -1] [$replica SPEXPIRETIME u{t} MEMBERS 5 a b c d e]
+                assert_equal [list $near $near $near] [$replica SPEXPIRETIME i{t} MEMBERS 3 a b c]
+                $primary DEBUG SET-ACTIVE-EXPIRE 1
+            } {OK} {needs:debug}
+        }
+
+        test "A full sync keeps stored member TTLs on the replica" {
+            $primary FLUSHALL
+            set at_ms [expr {[clock milliseconds] + 100000}]
+            $primary SADDEX s1{t} PXAT $at_ms MEMBERS 1 a
+            $primary SADD s2{t} b
+            $primary SUNIONSTORE dst{t} s1{t} s2{t}
+            $replica replicaof no one
+            attach_replica $primary $replica $primary_host $primary_port
+            assert_equal [list $at_ms -1] [$replica SPEXPIRETIME dst{t} MEMBERS 2 a b]
+        }
     }
 }

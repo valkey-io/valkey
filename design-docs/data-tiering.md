@@ -498,7 +498,7 @@ flowchart LR
 | below 100% | Nothing. No spill, no throttle, no cost. |
 | 100% to 105% | Spill the coldest values. The throttle measures the rate of commands that can grow memory but does not slow them. |
 | 105% to 120% | Spill, and slow commands that can grow memory, reads that fetch included. Their allowed rate falls in a straight line from the measured rate at 105% to zero at 120%. Once memory is back under 105% the rate rises again, step by step. |
-| above 120% | Writes are refused with OOM. A read that needs a fetch is not refused. Its client stays blocked until memory is back under 120%, as long as a spill can still free memory. If a spill round finds nothing to spill, the read is served. Spilling continues. |
+| above 120% | Writes are refused with OOM. A read that needs a fetch is not refused. Its client stays blocked until memory is back under 120%, as long as a spill can still free memory. If a spill round finds nothing to spill, one waiting client is served at a time. Every value its command or transaction needs is fetched, it runs, and spilling is tried again before the next client. Fetches already in flight land as usual. Spilling continues. |
 
 The thresholds are configurable. The throttle is on by default.
 
@@ -562,7 +562,7 @@ flowchart TB
 
 **Spill ranks by one policy, eviction keeps `maxmemory-policy`.** Spill is not deletion, so it needs no policy of its own beyond LRU or LFU, and it runs under every `maxmemory-policy`, including `noeviction`. Eviction from memory, when it runs, means exactly what it means today. Eviction by the storage engine has one exception under `volatile-*`, below. The two share one pool and one access field per key, which is why `ext-storage-spill-policy` must agree with an LRU or LFU `maxmemory-policy`, see [Spilling](#2-spilling).
 
-**The storage engine owns reclaim of its own space.** When it is full it drops records of its own choosing and tells the valkey server, which deletes the key. The valkey server does not rank records in the storage engine and does not keep a second pool. The storage engine is told, through an eviction mode, whether it may drop at all. The mode is set at open. It is updated through the storage engine's config call when `maxmemory-policy` changes or the node changes role. The update is synchronous. No drop starts after it returns, and a drop reported before that is still applied. The modes:
+**The storage engine owns reclaim of its own space.** When it is full it drops records of its own choosing and tells the valkey server, which deletes the key. The valkey server does not rank records in the storage engine and does not keep a second pool. The storage engine is told, through an eviction mode, whether it may drop at all. The mode is set at open. It is updated through the storage engine's config call when `maxmemory-policy` changes or the node changes role. The update is synchronous. No drop starts after it returns, and a drop reported before that is still applied. A change that turns drops off updates the storage engine first. A change that turns them on updates it last. The modes:
 
 | Eviction mode | Set under | Storage engine when full |
 | :---- | :---- | :---- |
@@ -630,8 +630,8 @@ A snapshot is any path that writes the dataset to a file: `BGSAVE`, `SAVE`, fork
 |  |  |
 | :---- | :---- |
 | **Portability** | One plain RDB, no new opcode. A record from the storage engine is written as a standard entry, the same bytes the memory side writes. Any Valkey loads it, tiered or not. Every RDB tool reads it. |
-| **Point in time** | The file shows the dataset as it was when `BGSAVE` was issued. |
-| **`BGSAVE` as today** | Replies at once, and starts as soon as requests in flight complete. No spill pause before it. |
+| **Point in time** | The file shows the dataset as it was at the cut, which falls inside `BGSAVE`. |
+| **`BGSAVE` as today** | Replies once requests in flight complete, about one device read. No spill pause before it. |
 | **Fork and forkless** | One design runs in a fork child or on the background iteration thread. |
 | **Extensibility** | The two producers write to a sink, not to a file. Point the sink at a replica socket and full sync uses the same design, fork or forkless, with nothing new on the wire. |
 | **Performance** | Values in the storage engine are read in log order, sequentially, in large batches. Memory values and values in the storage engine are written in parallel. |
@@ -789,7 +789,7 @@ What a client, an operator and a replica can rely on.
 | **Same logical dataset everywhere.** A snapshot, a replica and a non-tiered node loading the RDB hold the same keys and values. | Records in the storage engine are written as plain RDB entries. Placement is not part of the dataset. |
 | **The storage engine is not durable state.** A restart starts from the RDB or AOF, never from the storage engine's data. | The storage engine starts empty on open. Nothing reads an old log. |
 | **Keyspace semantics unchanged.** `SCAN`, `KEYS`, `DBSIZE`, `RANDOMKEY`, `TYPE`, `TTL`, active expiry and LRU/LFU see every key. | Every key stays in the hashtable with its header. |
-| **Bounded memory over `maxmemory`.** Used memory exceeds `maxmemory` by at most the throttle band, the spills and fetches in flight, and the allocation of one command. | Spill rounds stop when in-flight bytes cover the shortfall. Fetches count when submitted. Writes slow from 105% and stop at 120%. Reads that fetch wait above 120%. |
+| **Bounded memory over `maxmemory`.** Used memory exceeds `maxmemory` by at most the throttle band, the spills and fetches in flight, and the allocation of one command. | Spill rounds stop when in-flight bytes cover the shortfall. Fetches count when submitted. Writes slow from 105% and stop at 120%. Reads that need a fetch wait above 120%. When no spill can free memory, they are served one client at a time. |
 | **Off means off.** A build without tiering is upstream. A build with it and tiering disabled pays a header bit test. | Every hook is behind the build flag and one enabled check. Verified by the three-binary benchmark in Verification. |
 
 What is not promised:

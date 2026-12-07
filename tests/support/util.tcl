@@ -245,11 +245,11 @@ proc wait_replica_acked_ofs {primary replica replica_host replica_port} {
     $replica config set hz 10
 }
 
-proc wait_for_ofs_sync {r1 r2} {
-    wait_for_condition 50 100 {
+proc wait_for_ofs_sync {r1 r2 {maxtries 50} {delay 100}} {
+    wait_for_condition $maxtries $delay {
         [status $r1 master_repl_offset] eq [status $r2 master_repl_offset]
     } else {
-        fail "replica offset didn't match in time"
+        fail "replica offset didn't match in time ([status $r1 master_repl_offset] vs [status $r2 master_repl_offset])"
     }
 }
 
@@ -1168,7 +1168,11 @@ proc wait_for_watched_clients_count {count {maxtries 100} {delay 10} {idx 0}} {
 
 proc read_from_aof {fp} {
     # Input fp is a blocking binary file descriptor of an opened AOF file.
-    if {[gets $fp count] == -1} return ""
+    # Annotations, such as integrity headers, are skipped.
+    while {1} {
+        if {[gets $fp count] == -1} return ""
+        if {[string index $count 0] ne "#"} break
+    }
     set count [string range $count 1 end]
 
     # Return a list of arguments for the command.

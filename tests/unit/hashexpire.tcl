@@ -801,6 +801,11 @@ start_server {tags {"hashexpire"}} {
         r HSETEX myhash2 xx PXAT $exp FIELDS 1 f1 v1
         r HSETEX myhash2 fnx PXAT $exp FIELDS 1 f2 v2
         r HSETEX myhash2 fxx PXAT $exp FIELDS 1 f2 v2
+        # Keys named like the validation arguments are kept.
+        r HSETEX nx NX PXAT $exp FIELDS 1 f1 v1
+        r HSETEX XX NX PXAT $exp FIELDS 1 f1 v1
+        r HSETEX fnx FNX PXAT $exp FIELDS 1 f1 v1
+        r HSETEX Fxx NX PXAT $exp FIELDS 1 f1 v1
 
         assert_replication_stream $repl [subst {
             {select *}
@@ -812,6 +817,10 @@ start_server {tags {"hashexpire"}} {
             {hsetex myhash2 PXAT $exp FIELDS 1 f1 v1}
             {hsetex myhash2 PXAT $exp FIELDS 1 f2 v2}
             {hsetex myhash2 PXAT $exp FIELDS 1 f2 v2}
+            {hsetex nx PXAT $exp FIELDS 1 f1 v1}
+            {hsetex XX PXAT $exp FIELDS 1 f1 v1}
+            {hsetex fnx PXAT $exp FIELDS 1 f1 v1}
+            {hsetex Fxx PXAT $exp FIELDS 1 f1 v1}
         }]
         close_replication_stream $repl
     }
@@ -1061,6 +1070,55 @@ start_server {tags {"hashexpire"}} {
             assert_error "*value is not an integer or out of range" {r $cmd myhash FIELDS a b c}
         }
     }
+
+    test {Hash TTL batch lookup handles live, expired, persistent and missing fields} {
+        set original_max [lindex [r config get hash-max-listpack-entries] 1]
+        r config set hash-max-listpack-entries 0
+        test_defer {r config set hash-max-listpack-entries $original_max}
+
+        # Keep expired entries to test lookup filtering.
+        r DEBUG SET-ACTIVE-EXPIRE 0
+        test_defer {r DEBUG SET-ACTIVE-EXPIRE 1}
+        r del ttlbatchtest
+        set live_fields {}
+        set expired_fields {}
+        set query_fields {}
+
+        for {set i 1} {$i <= 6} {incr i} {
+            r hset ttlbatchtest live$i value expired$i stale persistent$i value
+            lappend live_fields live$i
+            lappend expired_fields expired$i
+            lappend query_fields live$i expired$i persistent$i
+        }
+        lappend query_fields missing
+        set expire_at_sec [expr {[clock seconds] + 60}]
+        set expire_at_ms [expr {$expire_at_sec * 1000}]
+        r hpexpireat ttlbatchtest $expire_at_ms FIELDS 6 {*}$live_fields
+        r hpexpire ttlbatchtest 1 FIELDS 6 {*}$expired_fields
+        assert_encoding hashtable ttlbatchtest
+        wait_for_condition 100 10 {
+            [r hpttl ttlbatchtest FIELDS 6 {*}$expired_fields] eq {-2 -2 -2 -2 -2 -2}
+        } else {
+            fail "Hash fields did not expire"
+        }
+
+        foreach {cmd min max} [list \
+            HTTL 50 60 \
+            HPTTL 50000 60000 \
+            HEXPIRETIME $expire_at_sec $expire_at_sec \
+            HPEXPIRETIME $expire_at_ms $expire_at_ms] {
+            set result [r $cmd ttlbatchtest FIELDS 19 {*}$query_fields]
+            assert_equal 19 [llength $result]
+
+            # Groups: live, expired, persistent; missing is last.
+            foreach {ttl expired persistent} [lrange $result 0 end-1] {
+                assert_range $ttl $min $max
+                assert_equal -2 $expired
+                assert_equal -1 $persistent
+            }
+            assert_equal -2 [lindex $result end]
+        }
+    } {} {needs:debug}
 
     ##### EXPIRETIME ######
 
@@ -4455,8 +4513,9 @@ start_server {tags {"hashexpire external:skip"}} {
             while {$i < $read_amount} {
                 set curr_read [$rd_replica read]
                 
-                # Skip lines with INFO commands
-                if {[regexp {\"info\"} $curr_read] || [regexp {\"SELECT\"} $curr_read]} {
+                # Skip lines with INFO and SELECT commands, and the pings the
+                # primary sends at regular intervals in the replication stream.
+                if {[regexp {\"info\"} $curr_read] || [regexp {\"SELECT\"} $curr_read] || [regexp {\"ping\"} $curr_read]} {
                     continue
                 }
                 lappend res $curr_read
@@ -5655,5 +5714,22 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
             assert_equal 0 [r hexists myhash live]
             assert_equal 1 [r exists myhash]
         }
+    }
+}
+
+start_server {tags {hashexpire aof external:skip} overrides {appendonly yes appendfsync always auto-aof-rewrite-percentage 0}} {
+    test {HINCRBY preserves large integers after AOF restart} {
+        set expiry [expr {[clock milliseconds] + 600000}]
+        r hset myhash expiring 9007199254740992 persistent 9007199254740992
+        r hpexpireat myhash $expiry FIELDS 1 expiring
+
+        # Exercise both the HSETEX and HSET propagation paths.
+        assert_equal 9007199254740993 [r hincrby myhash expiring 1]
+        assert_equal 9007199254740993 [r hincrby myhash persistent 1]
+
+        restart_server 0 true false
+
+        assert_equal {9007199254740993 9007199254740993} [r hmget myhash expiring persistent]
+        assert_equal [list $expiry -1] [r hpexpiretime myhash FIELDS 2 expiring persistent]
     }
 }

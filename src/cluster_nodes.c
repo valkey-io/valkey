@@ -411,7 +411,7 @@ sds clusterNodeAppendAddressStringNoShardId(sds s, clusterNode *node, int tls_pr
 /* Parse an address+aux string onto a node. The string format is:
  * ip:port@cport[,hostname][,aux=val]*
  * Returns C_OK on success, C_ERR on parse error. The input string is modified. */
-int clusterNodeParseAddressString(clusterNode *n, char *str) {
+static int clusterNodeParseAddressStringSkip(clusterNode *n, char *str, unsigned int skip_aux) {
     int aux_argc;
     sds *aux_argv = sdssplitlen(str, strlen(str), ",", 1, &aux_argc);
     if (aux_argv == NULL) return C_ERR;
@@ -443,6 +443,7 @@ int clusterNodeParseAddressString(clusterNode *n, char *str) {
                 memcmp(field_argv[0], auxFieldHandlers[j].field, sdslen(field_argv[0])) != 0)
                 continue;
             found = 1;
+            if (skip_aux & (1u << i)) continue;
             aux_tcp_port |= j == af_tcp_port;
             aux_tls_port |= j == af_tls_port;
             if (auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1])) != C_OK) {
@@ -483,6 +484,16 @@ int clusterNodeParseAddressString(clusterNode *n, char *str) {
 err:
     sdsfreesplitres(aux_argv, aux_argc);
     return C_ERR;
+}
+
+int clusterNodeParseAddressString(clusterNode *n, char *str) {
+    return clusterNodeParseAddressStringSkip(n, str, 0);
+}
+
+/* Like clusterNodeParseAddressString but leaves the node's shard-id alone,
+ * which is managed by dedicated raft log entries (NODE_JOIN, SET_REPLICA_OF). */
+int clusterNodeParseAddressStringNoShardId(clusterNode *n, char *str) {
+    return clusterNodeParseAddressStringSkip(n, str, 1u << af_shard_id);
 }
 
 /* Generate a csv-alike representation of the specified cluster node.

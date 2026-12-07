@@ -1,5 +1,7 @@
 # Test CLUSTER MEET scenarios for the Raft cluster protocol.
 
+source tests/support/cluster_raft.tcl
+
 tags {external:skip cluster singledb} {
 
 start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}} {
@@ -8,6 +10,7 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
 
         $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
         wait_for_raft_cluster_size 2
+        raft_assert_same_cluster_id {0 1}
     }
 }
 
@@ -19,6 +22,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
             $r0 CLUSTER MEET [srv -$i host] [srv -$i port]
         }
         wait_for_raft_cluster_size 5
+        raft_assert_same_cluster_id {0 1 2 3 4}
     }
 }
 
@@ -28,6 +32,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
             [srv -$i client] CLUSTER MEET [srv 0 host] [srv 0 port]
         }
         wait_for_raft_cluster_size 5
+        raft_assert_same_cluster_id {0 1 2 3 4}
     }
 }
 
@@ -39,6 +44,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
             [srv -$i client] CLUSTER MEET [srv -[expr {$i+1}] host] [srv -[expr {$i+1}] port]
         }
         wait_for_raft_cluster_size 5
+        raft_assert_same_cluster_id {0 1 2 3 4}
     }
 }
 
@@ -94,10 +100,12 @@ foreach reset_both {no yes} {
             if {$reset_both} {$r1 CLUSTER RESET}
             $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
             wait_for_raft_cluster_size 2
+            raft_assert_same_cluster_id {0 1}
 
             # The saved term must be valid, so that the node can start again.
             restart_server 0 true false
             assert_equal 2 [CI 0 cluster_size]
+            raft_assert_same_cluster_id {0 1}
         }
     }
 }
@@ -109,10 +117,15 @@ start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}}
         [srv -2 client] CLUSTER MEET [srv -3 host] [srv -3 port]
 
         wait_for_raft_cluster_size 2
+        raft_assert_same_cluster_id {0 1}
+        raft_assert_same_cluster_id {2 3}
+        assert_not_equal [CI 0 cluster_raft_cluster_id] [CI 2 cluster_raft_cluster_id]
 
         # Attempting to merge them should fail.
         catch {[srv 0 client] CLUSTER MEET [srv -2 host] [srv -2 port]} err
         assert_match "ERR Cannot merge*" $err
+        raft_assert_same_cluster_id {0 1}
+        raft_assert_same_cluster_id {2 3}
     }
 }
 

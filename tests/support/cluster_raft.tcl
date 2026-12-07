@@ -4,6 +4,14 @@ proc raft_set_voter {node policy} {
     R $node CONFIG SET cluster-voter $policy
 }
 
+# Check that the nodes with the given indexes are in the same cluster.
+proc raft_assert_same_cluster_id {indexes} {
+    set cid [CI [lindex $indexes 0] cluster_raft_cluster_id]
+    foreach idx $indexes {
+        assert_equal $cid [CI $idx cluster_raft_cluster_id]
+    }
+}
+
 proc raft_add_voter {leader node} {
     set node_id [R $node CLUSTER MYID]
     # Wait until NODE_JOIN finished: learner, or already a voting member.

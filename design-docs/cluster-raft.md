@@ -47,18 +47,19 @@ MEET_REJECTED
     Merging clusters is not supported. The CLUSTER MEET client
     receives an error.
 
-AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count>
+AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count> [<join-id>]
     AppendEntries. Carries log entries from leader to followers.
     Followed by <count> entry lines: <term> <type> <data>.
     With zero entries, serves as a heartbeat. <round> counts the leader's
-    AE broadcasts, for ReadIndex (see UNCHANGED).
+    AE broadcasts, for ReadIndex (see UNCHANGED). <join-id> is sent to a
+    node that hasn't joined yet (see Cluster ID).
 
 AE_ACK <term> <success> <verified-log-index> <round> <repl-offset>
     Response to AE. Reports whether entries were accepted, the
     follower's last verified log index for matchIndex tracking, the last
     AE round it got from this leader, and the node's replication offset.
 
-INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term>
+INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     Sent by the leader instead of AE to a follower that needs entries
     the leader has trimmed. Followed by the node lines of the leader's
     state. See InstallSnapshot below.
@@ -179,10 +180,11 @@ Each log entry has a type and a text data field. The entry types and
 their data formats:
 
 ```
-NODE_JOIN <node-id> <address> <learner|voter>
+NODE_JOIN <node-id> <address> <learner|voter> [<join-id>]
     Add a node to the cluster. Applied when a new node is discovered
     via MEET. New peers join as learners, so this entry does not change
-    quorum. The local singleton self-join uses voter mode.
+    quorum. The local singleton self-join uses voter mode. <join-id> is
+    the node's cluster ID when it asked to join (see Cluster ID).
 
 ADD_VOTER <node-id>
     Promote a learner to a voting follower after it has caught up with
@@ -389,6 +391,31 @@ reset has forgotten all nodes.
   It only changes when the node is added to another cluster.
 - The cluster ID is saved as `clusterId` in the vars line, and is shown as
   `cluster_raft_cluster_id` in CLUSTER INFO.
+
+A node takes the cluster ID of the cluster that adds it. Only a node that
+asked to join knows which cluster that is, so the cluster tells it:
+
+- The node that receives the MEET or ADD_ME of a node that isn't in its
+  cluster yet puts the cluster ID in that message's header into the node's
+  `NODE_JOIN`, as its join ID.
+- When a `NODE_JOIN` is applied, all nodes remember the join ID. The leader
+  sends it in AE and INSTALL_SNAPSHOT to the node, until the node sends a
+  message with the leader's cluster ID. The join IDs that are still sent
+  are saved as `joinIds` in the vars line, since the log may be trimmed.
+- A joiner, or a singleton leader whose WELCOME was lost, that receives AE
+  or INSTALL_SNAPSHOT with its own cluster ID as join ID takes the cluster
+  ID in its header. The singleton leader steps down first. It also takes
+  the leader's term, which may be lower than its own, since terms are
+  counted per cluster. This is checked before the message is processed.
+- A member never takes another cluster ID, so another cluster can't take a
+  node that MEETs it while in a cluster.
+
+The node's own cluster ID is the join ID, not its node ID, since a reset
+node keeps its node ID (soft reset), but gets a new cluster ID. So the
+NODE_JOIN for a reset node isn't a duplicate of its earlier one, and it is
+added again. A reset node is a new node, like a new member in etcd or a
+new directory ID in KRaft: a reset voter can only be added again while the
+other voters have a quorum.
 
 ### Two singletons meeting
 
@@ -863,7 +890,7 @@ an entry it has trimmed, it sends a snapshot instead.
 When a follower needs entries that the leader has trimmed, the leader
 sends `INSTALL_SNAPSHOT` instead of AE. The message contains:
 
-    INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term>
+    INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     <node line 1>
     <node line 2>
     ...

@@ -5293,6 +5293,7 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
                 filter->ids = intsetNew();
             }
             index++; /* Move to the first ID after "ID" */
+            int first_id_index = index;
 
             /* Process all IDs until a non-numeric argument or end of args */
             while (index < c->argc) {
@@ -5309,12 +5310,18 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
                 filter->ids = intsetAdd(filter->ids, id, &added);
                 index++; /* Move to the next argument */
             }
+            /* ID takes at least one client ID. */
+            if (index == first_id_index) {
+                addReplyErrorObject(c, shared.syntaxerr);
+                return C_ERR;
+            }
         } else if (!strcasecmp(objectGetVal(c->argv[index]), "not-id")) {
             if (filter->not_ids == NULL) {
                 /* Initialize the intset for NOT-IDs */
                 filter->not_ids = intsetNew();
             }
             index++; /* Move to the first ID after "NOT-ID" */
+            int first_id_index = index;
 
             /* Process all NOT-IDs until a non-numeric argument or end of args */
             while (index < c->argc) {
@@ -5330,6 +5337,11 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
                 uint8_t added;
                 filter->not_ids = intsetAdd(filter->not_ids, not_id, &added);
                 index++; /* Move to the next argument */
+            }
+            /* NOT-ID takes at least one client ID. */
+            if (index == first_id_index) {
+                addReplyErrorObject(c, shared.syntaxerr);
+                return C_ERR;
             }
         } else if (!strcasecmp(objectGetVal(c->argv[index]), "maxage") && moreargs) {
             long long maxage;

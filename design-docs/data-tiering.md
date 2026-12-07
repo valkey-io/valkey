@@ -1,5 +1,19 @@
 # Valkey Data Tiering: Design
 
+# Status
+
+This design is a work in progress. Nothing is implemented in upstream Valkey yet. This section is removed by the pull request that completes the implementation.
+
+Open questions:
+
+| Question | Section |
+| :---- | :---- |
+| Full sync to a replica on an older RDB version. Records are copied as bytes, so they need re-encoding. | Upgrade and Downgrade |
+| A per-pass budget for the save stream, so client fetches do not wait behind a save. | Snapshotting |
+| Tiered shards in cluster mode, and slot migration. | Replication |
+| When the storage engine module API becomes public. | Built-in and module storage engines |
+| A `VOLATILE_ONLY` eviction mode for the storage engine. | Eviction and expiry |
+
 # Summary
 
 Valkey keeps every byte of data in memory. Data tiering lets the dataset grow past memory. Cold values move out to a storage engine, usually backed by a local SSD, and come back on access. Clients see no change. Existing applications run unmodified.
@@ -25,7 +39,7 @@ The design rests on four ideas:
 
 Tiering is a compile-time option (`BUILD_EXT_STORAGE=yes`), off by default at runtime, and configured by a handful of `ext-storage-*` configs. A build without it behaves as upstream, verified by the three-binary benchmark in [Verification](#verification).
 
-The rest of this document gives the motivation, the requirements, the building blocks, how tiering interacts with the rest of the server, what is still open, and the alternatives we considered. An interactive version of the flows is at [dt-flows.html](https://dubey02.github.io/valkey-data-tiering/design-docs/data-tiering/dt-flows.html).
+The rest of this document gives the motivation, the requirements, the building blocks, how tiering interacts with the rest of the server, and the alternatives we considered. An interactive version of the flows is at [dt-flows.html](https://dubey02.github.io/valkey-data-tiering/design-docs/data-tiering/dt-flows.html).
 
 # Background and Motivation
 
@@ -43,7 +57,7 @@ Operators whose dataset has outgrown the RAM they want to pay for, where a small
 
 Valkey assumes every value is in memory when a command runs. Moving values out raises four problems:
 
-- **Transparency.** Every command must behave the same whether the value is in memory or not, and the main thread cannot wait for IO. The value has to be fetched asynchronously, the one client blocked, and the command re-executed.&#x20;
+- **Transparency.** Every command must behave the same whether the value is in memory or not, and the main thread cannot wait for IO. The value has to be fetched asynchronously, the one client blocked, and the command re-executed.
 - **Bounded memory.** Memory must stay near `maxmemory` while values move out slower than clients write them in. The server decides what to move and when, replaces eviction without fighting it, and has a defined response when the storage engine is slow or full.
 - **One consistent dataset.** A value is in memory, in the storage engine, or in motion between them. Writes, deletes, expiry, snapshots, replication and failover must each see exactly one copy and agree on it.
 - **Performance and fit.** A build without tiering must match upstream. A command on a value in memory must run at upstream speed. A miss must cost about one device read. The storage engine must serve a cache's mix of random reads and a steady write stream without write amplification consuming the device's bandwidth.
@@ -161,7 +175,7 @@ See [Appendix B](#appendix-b-storage-engine-comparison).
 ```mermaid
 flowchart TB
     subgraph MAIN["Main thread (Valkey core)"]
-        CALL["call()<br/>fetch check: block the client if a key is in the storage engine"]
+        CALL["processCommand()<br/>fetch check: block the client if a key is in the storage engine"]
         EVICT["performEvictions()<br/>over maxmemory: spill instead of evict"]
         SLEEP["beforeSleep()<br/>poll completions, free spilled values,<br/>attach fetched values, unblock clients"]
         EXT["ext_storage.c<br/>state machine, candidate selection,<br/>spill accounting, throttle, INFO"]
@@ -265,7 +279,7 @@ flowchart TB
     I3 -.-> S6
 ```
 
-**Trigger.** When used memory passes `maxmemory`, `performEvictions()` calls `extStorageSpillOverMaxmemory(mem_tofree)` instead of evicting. Replicas, which never evict, spill from `beforeSleep()`.
+**Trigger.** When used memory passes `maxmemory`, `performEvictions()` calls `extStorageSpillOverMaxmemory(mem_tofree)` instead of evicting. Replicas spill from `beforeSleep()`, whatever `replica-ignore-maxmemory` says.
 
 **Candidate selection.** Spill reuses the eviction pool and sampler in `evict.c`. The only addition is a filter that admits spillable keys. A key is spillable when its state is `ONLY_MEMORY`, its value has its own allocation (not an embedded string, not `INT`), and its refcount is 1, so nothing else holds it.
 
@@ -303,7 +317,7 @@ A command on an `ONLY_FLASH` value must see the real value, so the server fetche
 flowchart TB
     subgraph MAIN["Main thread"]
         A1["client sends GET k"]
-        A2["call(): fetch check reads the state of k"]
+        A2["processCommand(): fetch check reads the state of k"]
         A3["ONLY_FLASH: submit get_async(k)<br/>mark COPYING_TO_MEMORY<br/>block this client on k"]
         A4["other clients keep running"]
         A5["beforeSleep(): poll_completions()<br/>attach the value, state ONLY_MEMORY<br/>unblock clients waiting on k"]
@@ -328,6 +342,7 @@ Following details matter:
 
 - **A get consumes the record in the storage engine.** After a fetch the value lives only in memory. This is the always-promote policy. It keeps the two tiers from ever holding two copies of one value.
 - **One fetch per key.** A second client arriving while the key is `COPYING_TO_MEMORY` blocks on the same key and submits nothing. Both wake on the one completion.
+- **A fetch has no timeout.** A client blocked on a fetch waits until the fetch completes, or until the client library times out and closes the connection. The idle `timeout` config skips blocked clients, as today.
 - **A busy storage engine defers the fetch, it does not stall the server.** A storage engine that cannot take a request right now refuses it with `WOULDBLOCK`. The fetch then goes on a deferred list and the client stays blocked. Each event loop iteration retries the list after handling completions and before submitting new spills, so reads get first claim on the room completions free up.
 
 **A fetch grows memory.** A fetched value lands in memory while the server is at `maxmemory`, so the next spill round moves another cold value out. That is the normal churn of a cache: a read pulls a value in, a later spill pushes a colder one out. The throttle covers reads the same way as writes. Any command on a key whose value is not in memory counts against the throttle band, so once memory passes 105% of `maxmemory`, reads that fetch slow down alongside writes until spilling catches up. A read is never refused. Refusing a write leaves the client's data intact, refusing a read would return no value for a key that exists.
@@ -495,10 +510,10 @@ The thresholds are configurable. The throttle is on by default.
 
 | Pressure | What happens | How it is bounded |
 | :---- | :---- | :---- |
-| **Memory over **`**maxmemory**` | Spill, then throttle, then refuse, as in the zone table above. When a spill round finds nothing left to spill, the valkey server evicts from memory under `maxmemory-policy` instead, [Eviction and expiry](#7-eviction-and-expiry). | The OOM cap. |
-| **Storage engine slow** | Spills land late, so memory climbs into the throttle band and writers slow down. Fetches land late, so each blocked client waits, and fetches the storage engine refuses are deferred and retried each loop. | A fetch has no deadline of its own. A blocked client waits until the fetch lands or its own client timeout fires, as for any blocking command. A refused spill leaves the key in memory and the round ends. |
+| **Memory over `maxmemory`** | Spill, then throttle, then refuse, as in the zone table above. When a spill round finds nothing left to spill, the valkey server evicts from memory under `maxmemory-policy` instead, [Eviction and expiry](#7-eviction-and-expiry). | The OOM cap. |
+| **Storage engine slow** | Spills land late, so memory climbs into the throttle band and writers slow down. Fetches land late, so each blocked client waits, and fetches the storage engine refuses are deferred and retried each loop. | A fetch has no deadline. A blocked client waits until the fetch lands, or until the client library times out and closes the connection. The idle `timeout` config skips blocked clients, as today. A refused spill leaves the key in memory and the round ends. |
 | **Storage engine full** | Puts are refused, so spilling stops freeing memory. The storage engine makes room by dropping records of its own choosing and reports each one, and the valkey server deletes the key, [Eviction and expiry](#7-eviction-and-expiry). Until room is freed, the throttle slows writers, and memory can reach the OOM cap. | `ext-storage-capacity`, sized per [FlashCache](#5-flashcache-the-default-storage-engine). |
-| **Storage engine failing** | A storage engine that stops responding looks like a slow one: blocked clients wait until their own timeouts fire. A storage engine that returns an IO error has broken its contract, and the valkey server crashes. | [Failure modes](#failure-modes). |
+| **Storage engine failing** | A storage engine that stops responding looks like a slow one: blocked clients wait until it recovers, or until their client library closes the connection. A storage engine that returns an IO error has broken its contract, and the valkey server crashes. | [Failure modes](#failure-modes). |
 
 ## 7. Eviction and expiry
 
@@ -539,7 +554,7 @@ flowchart TB
 
 **Spill first, always.** A key leaves the dataset only when nothing can move. Spilling is what frees memory. Evicting a key whose value is already in the storage engine frees only its metadata, so it is the last resort, not the first.
 
-**A floor on what stays in memory.** Spilling everything is a trap. Once every value is in the storage engine, memory holds only key metadata, every read is a fetch, and every fetch pushes another spill out to make room. The valkey server is then a slow proxy for the device. To stay out of that state, a configurable floor names the share of spillable values that must stay in memory, measured as values in memory over values in memory plus records in the storage engine. Above the floor, pressure is answered by spilling. At the floor, spilling stops and the valkey server evicts under `maxmemory-policy`, exactly as it does when nothing is left to spill. Under `noeviction` that means writes are refused above the cap. The floor is a runtime config.&#x20;
+**A floor on what stays in memory.** Spilling everything is a trap. Once every value is in the storage engine, memory holds only key metadata, every read is a fetch, and every fetch pushes another spill out to make room. The valkey server is then a slow proxy for the device. To stay out of that state, a configurable floor names the share of spillable values that must stay in memory, measured as values in memory over values in memory plus records in the storage engine. Above the floor, pressure is answered by spilling. At the floor, spilling stops and the valkey server evicts under `maxmemory-policy`, exactly as it does when nothing is left to spill. Under `noeviction` that means writes are refused above the cap. The floor is a runtime config.
 
 **Spill ranks by one policy, eviction keeps `maxmemory-policy`.** Spill is not deletion, so it needs no policy of its own beyond LRU or LFU, and it runs under every `maxmemory-policy`, including `noeviction`. Eviction, when it runs, means exactly what it means today. The two share one pool and one access field per key, which is why `ext-storage-spill-policy` must agree with an LRU or LFU `maxmemory-policy`, see [Spilling](#2-spilling).
 
@@ -552,7 +567,7 @@ flowchart TB
 
 Under a `volatile-*` policy this means the storage engine may drop a key that has no TTL, which the policy would keep in memory. That is a documented limitation of the first release. A `VOLATILE_ONLY` mode is future work: it needs a TTL flag in the record, kept current by `EXPIRE` and `PERSIST`, and a storage engine that can skip a block it may not drop from.
 
-**Replicas spill and never evict.** A replica follows the primary's deletes. Evicting on its own would make it diverge. A replica whose storage engine is smaller than its primary's, or full, is a misconfiguration: the primary can hold data the replica cannot. Size the replica's storage engine like the primary's. A replica whose storage engine is slow falls behind, its replication link times out as today, and a full sync follows.
+**Replicas spill, and by default never evict.** A replica spills under its own `maxmemory`, whatever `replica-ignore-maxmemory` says. Spilling changes no key, so it cannot make the replica diverge. Eviction follows that config, as upstream. With `yes`, the default, the replica deletes only what its primary deletes. With `no`, it evicts under `maxmemory-policy` and may diverge. A replica whose storage engine is smaller than its primary's, or full, is a misconfiguration: the primary can hold data the replica cannot. Size the replica's storage engine like the primary's. A replica whose storage engine is slow falls behind, its replication link times out as today, and a full sync follows.
 
 **In-flight keys are skipped** by every picker. A key whose value is moving is neither spilled again nor evicted, see [Tiering state](#1-tiering-state-in-the-object-header).
 
@@ -604,7 +619,7 @@ A snapshot is any path that writes the dataset to a file: `BGSAVE`, `SAVE`, fork
 | :---- | :---- |
 | **Portability** | One plain RDB, no new opcode. A record from the storage engine is written as a standard entry, the same bytes the memory side writes. Any Valkey loads it, tiered or not. Every RDB tool reads it. |
 | **Point in time** | The file shows the dataset as it was when `BGSAVE` was issued. |
-| `**BGSAVE**`** as today** | Replies at once, starts at once. No delayed fork, no spill pause before it. |
+| **`BGSAVE` as today** | Replies at once, starts at once. No delayed fork, no spill pause before it. |
 | **Fork and forkless** | One design runs in a fork child or on the background iteration thread. |
 | **Extensibility** | The two producers write to a sink, not to a file. Point the sink at a replica socket and full sync uses the same design, fork or forkless, with nothing new on the wire. |
 | **Performance** | Values in the storage engine are read in log order, sequentially, in large batches. Memory values and values in the storage engine are written in parallel. |
@@ -643,7 +658,7 @@ BGSAVE
 
 **Spilling during a save** continues. Spills during a forkless save slow it, since each spilled value is written by the background iteration thread first, and holding them instead costs memory.
 
-**No new RDB opcode.** A record in the storage engine is a DUMP payload, type byte first. The producer writes it as `[expire time] type key value`, the same entry the memory side writes. Each key appears once: in-flight requests drain before the cut, a value is in one place at the cut, and expedite sends a record before a write can change it. The loader needs no duplicate handling.
+**No new RDB opcode.** A record in the storage engine is a DUMP payload: the type byte, the value, a 2-byte RDB version and an 8-byte CRC64. The producer drops the version and the CRC and writes it as `[expire time] type key value`, the same entry the memory side writes. Each key appears once: in-flight requests drain before the cut, a value is in one place at the cut, and expedite sends a record before a write can change it. The loader needs no duplicate handling.
 
 **AOF rewrite** uses the same path. The AOF stream itself records commands only. Spill and fetch never appear in it.
 
@@ -666,7 +681,7 @@ How it works, in four steps:
 | :---- | :---- |
 | **No new protocol** | Full sync is the snapshot above. The stream carries commands only. Spill and fetch never appear in it. |
 | **A replica of any shape** | Tiered or not, more memory or less, the same stream loads. |
-| **One source of truth for what exists** | The replica never evicts. It deletes what the primary deletes, and spills under its own `maxmemory`. Primary and replica always agree on the key set. |
+| **One source of truth for what exists** | With `replica-ignore-maxmemory yes`, the default, the replica never evicts. It deletes what the primary deletes, and spills under its own `maxmemory`. Primary and replica always agree on the key set. |
 | **Forkless full sync** | Records in the storage engine join upstream's one ordered stream, so its rule holds: each key once, then writes inline. |
 
 **What we traded.**
@@ -704,11 +719,11 @@ Keys stay in memory, so most commands need no tiering awareness. One rule covers
 | **Scripts** `EVAL`, `FCALL` | Declared keys are fetched before the script runs, as a prefetch. A key the script reaches that is not in memory, undeclared or moved by `SELECT`, is read synchronously, once. The main thread waits for it. |
 | **Module key access** `VM_OpenKey`, `VM_Call` | A module that opens a key directly, or runs a command through `VM_Call` with blocking off, cannot be parked the way a client can. In V1 it takes the same synchronous read a script takes, one device read per key, and the main thread waits for it. Module commands that reach the valkey server as a normal client command pass the fetch check like any other command. |
 | **Expiry** active, lazy | An expired key in the storage engine is deleted, no fetch. [Eviction and expiry](#7-eviction-and-expiry). |
-| `**WATCH**` | A spill or fetch is not a modification. The watch is not broken. |
-| **Keyspace notifications, **`**CLIENT TRACKING**` | A spill or fetch emits nothing and invalidates nothing. A command on a fetched key behaves as it always did. |
-| `**FLUSHDB**`**, **`**FLUSHALL**` | Wait for requests in flight, drop the keyspace, and tell the storage engine to drop the database's records. |
-| `**SWAPDB**` | Records are addressed by database id, so the valkey server keeps a logical to physical id map and swaps that. Records do not move. |
-| `**MIGRATE**` | A keyed command. It fetches, then `DUMP` runs. |
+| **`WATCH`** | A spill or fetch is not a modification. The watch is not broken. |
+| **Keyspace notifications, `CLIENT TRACKING`** | A spill or fetch emits nothing and invalidates nothing. A command on a fetched key behaves as it always did. |
+| **`FLUSHDB`, `FLUSHALL`** | Wait for requests in flight, drop the keyspace, and tell the storage engine to drop the database's records. |
+| **`SWAPDB`** | Records are addressed by database id, so the valkey server keeps a logical to physical id map and swaps that. Records do not move. |
+| **`MIGRATE`** | A keyed command. It fetches, then `DUMP` runs. |
 
 Three things a reader may expect that are not there:
 
@@ -736,12 +751,12 @@ Three things a reader may expect that are not there:
 | **Throttling infrastructure and replication throttling** ([#4356](https://github.com/valkey-io/valkey/issues/4356)) | Merged | The memory band throttle of [Memory pressure](#6-memory-pressure-throttling-and-oom) registers as one more throttler in that infrastructure. It pauses a writer's read handler and releases it at a rate. No second mechanism. |
 | **Streaming compression for replication** ([#3853](https://github.com/valkey-io/valkey/issues/3853)) | Merged | The full sync stream from the dual producer is compressed like any other. Tiering adds no codec of its own. |
 | **Hash field expiration** ([#3212](https://github.com/valkey-io/valkey/issues/3212)) | Merged | A hash with field TTLs stays in memory. Expiring a field would mean fetch, change and re-spill. Future work. |
-| **Conditional **`**EXEC**` ([#4019](https://github.com/valkey-io/valkey/issues/4019)) | Merged | A transaction fetches its keys as they are queued and holds them in memory until `EXEC` completes. The condition is checked on values in memory. No special handling. |
+| **Conditional `EXEC`** ([#4019](https://github.com/valkey-io/valkey/issues/4019)) | Merged | A transaction fetches its keys as they are queued and holds them in memory until `EXEC` completes. The condition is checked on values in memory. No special handling. |
 | **Synchronous replication and durability** ([#3037](https://github.com/valkey-io/valkey/issues/3037)) | In progress | Uncommitted key tracking works by key name, so where the value lives does not matter. A fetch delays execution and the commit delays the reply, and the two compose. Every committed write also exists on the sync replicas, so a durable shard can tier to local storage that is not durable itself. |
 | **Read commands on I/O threads** ([#2022](https://github.com/valkey-io/valkey/issues/2022)) | Proposed | The fetch check runs before a read is served, wherever it executes. A read offloaded to an I/O thread whose key is in the storage engine falls back to the main thread, which fetches. |
 | **Full sync from replica** ([#2767](https://github.com/valkey-io/valkey/issues/2767)) | Proposed | A replica serving a full sync runs the dual producer over its own memory and storage engine. Nothing changes. |
 | **Active-active replication** ([#512](https://github.com/valkey-io/valkey/issues/512)) | Proposed | Placement is per node and never replicated. Peers exchange commands, as today. No interaction. |
-| **Module data types and the Search module** ([#81](https://github.com/dubey02/valkey-data-tiering/issues/81)) | In progress | A module value spills once its module registers a serializer. A module that opens a key directly, from a command, a timer or a background thread, gets the synchronous read of Module key access. A module that needs many keys resident at once, Search being the case, needs a residency call: give it N keys, the valkey server fetches the missing ones in parallel, holds them, and signals when ready. The internal version of that call is what transactions and scripts use today. The module entry point with a callback is planned, not V1. |
+| **Module data types and the Search module** | In progress | A module value spills once its module registers a serializer. A module that opens a key directly, from a command, a timer or a background thread, gets the synchronous read of Module key access. A module that needs many keys resident at once, Search being the case, needs a residency call: give it N keys, the valkey server fetches the missing ones in parallel, holds them, and signals when ready. The internal version of that call is what transactions and scripts use today. The module entry point with a callback is planned, not V1. |
 
 # Properties and Guarantees
 
@@ -754,13 +769,13 @@ What a client, an operator and a replica can rely on.
 | **Same logical dataset everywhere.** A snapshot, a replica and a non-tiered node loading the RDB hold the same keys and values. | Records in the storage engine are written as plain RDB entries. Placement is not part of the dataset. |
 | **The storage engine is not durable state.** A restart starts from the RDB or AOF, never from the storage engine's data. | The storage engine starts empty on open. Nothing reads an old log. |
 | **Keyspace semantics unchanged.** `SCAN`, `KEYS`, `DBSIZE`, `RANDOMKEY`, `TYPE`, `TTL`, active expiry and LRU/LFU see every key. | Every key stays in the hashtable with its header. |
-| **Bounded memory over **`**maxmemory**`**.** Used memory exceeds `maxmemory` by at most the in-flight spill bytes plus the throttle band. | Rounds stop when in-flight bytes cover the shortfall. Writes slow from 105% and stop at 120%. |
+| **Bounded memory over `maxmemory`.** Used memory exceeds `maxmemory` by at most the in-flight spill bytes plus the throttle band. | Rounds stop when in-flight bytes cover the shortfall. Writes slow from 105% and stop at 120%. |
 | **Off means off.** A build without tiering is upstream. A build with it and tiering disabled pays a header bit test. | Every hook is behind the build flag and one enabled check. Verified by the three-binary benchmark in Verification. |
 
 What is not promised:
 
 - Primary and replica do not hold the same values in memory. Only the logical dataset matches.
-- A fetch has no latency bound. A client on a stalled storage engine waits like a client on any blocking command, until the fetch lands or the client's own timeout fires. Tiering adds no timeout of its own.
+- A fetch has no latency bound. A client on a stalled storage engine waits until the fetch lands, or until its client library times out and closes the connection. Tiering adds no timeout of its own, and the idle `timeout` config skips blocked clients.
 - A value's position in the storage engine is not LRU order. The storage engine moves records as it reclaims space.
 
 # Failure Modes
@@ -770,7 +785,7 @@ What is not promised:
 | A read or write returns an IO error, a checksum mismatch, or not found | The valkey server crashes. A storage engine that cannot return a value it accepted has broken its contract, and the valkey server does not continue on a dataset it can no longer trust. |
 | Storage engine queue full | A spill is refused and the key stays in memory. A fetch is deferred and retried each loop. The client waits, the main thread does not. |
 | Storage engine full | Under eviction mode `ALL` the storage engine drops records of its own choosing and reports each, and the valkey server deletes the key, [Eviction and expiry](#7-eviction-and-expiry). Under `OFF` puts are refused and the throttle holds writers until room frees. |
-| Storage engine thread dies or hangs | Blocked clients wait. Their own timeouts end the wait, and the key stays where it is. Spills in flight hold their memory, so memory climbs into the throttle band and then to the OOM cap, and writes are refused until the storage engine recovers or the valkey server is restarted. The valkey server does not detect a stall itself. Detection is the operator's, through the INFO counters for requests in flight and blocked clients, which stop moving. |
+| Storage engine thread dies or hangs | Blocked clients wait until the storage engine recovers, the valkey server restarts, or the client library closes the connection. The key stays where it is. Spills in flight hold their memory, so memory climbs into the throttle band and then to the OOM cap, and writes are refused until the storage engine recovers or the valkey server is restarted. The valkey server does not detect a stall itself. Detection is the operator's, through the INFO counters for requests in flight and blocked clients, which stop moving. |
 | Host disk full | FlashCache preallocates its file at open to the configured capacity, so a later disk-full elsewhere does not reach it. |
 | Crash with requests in flight | Process state is gone with the process. On restart nothing is read from the storage engine. No partial record is ever visible. |
 | Tiering enabled on a build without it, bad path, bad capacity | The valkey server exits at startup with an error naming the cause. |
@@ -782,7 +797,7 @@ One rule holds across the table. A failure on a spill never loses data, because 
 | Move | Steps | Risk |
 | :---- | :---- | :---- |
 | Non-tiered to tiered | Install a build with tiering. Enable it, name the storage engine, give it a path and a capacity. Restart. The RDB loads into memory, and the loader spills once over `maxmemory`. | None to the data. The hot set rebuilds by access after the load. |
-| Tiered to non-tiered | Take a snapshot. It is a standard RDB with every value in it. Remove the tiering configs. Restart on any build. | The dataset must fit in memory. A build without tiering exits at startup if tiering is still enabled in the config, so the downgrade cannot run by accident. |
+| Tiered to non-tiered | Remove the tiering configs from the config file. Run `SHUTDOWN SAVE`. It writes a standard RDB with every value in it, and no write lands after it. Restart on any build. | The dataset must fit in memory. A build without tiering exits at startup if tiering is still enabled in the config, so the downgrade cannot run by accident. |
 | Tiered RDB into an older Valkey | Load it. | None beyond the usual RDB version rule. The file has no new opcode. |
 | Replica mix | A tiered primary can have non-tiered replicas and the reverse. Full sync is a standard RDB. | A non-tiered replica must fit the dataset in memory. A tiered replica spills under its own `maxmemory`. A replica on an older RDB version needs records re-encoded for it, since records are copied as bytes. Open question. |
 
@@ -800,15 +815,15 @@ A fetch of a 512 B value adds about 1.1 ms at idle on this hardware, and 2 to 4 
 
 # Roadmap
 
-| Milestone | Capability | Key work | Tracking |
-| :---- | :---- | :---- | :---- |
-| **I. Foundation, spilling and fetching** | A tiered node that spills over `maxmemory` and fetches on access. A build without tiering is upstream. | Build flag, storage engine interface, FlashCache and mock engines, header state, IO executor, spill path and completions, fetch check with client blocking, memory band throttle, INFO sections, benchmark tooling. | [#22](https://github.com/dubey02/valkey-data-tiering/issues/22) to [#44](https://github.com/dubey02/valkey-data-tiering/issues/44) except #35 and #43, [#80](https://github.com/dubey02/valkey-data-tiering/issues/80), [#81](https://github.com/dubey02/valkey-data-tiering/issues/81) |
-| **II. Commands** | Every command is correct on a key whose value is in the storage engine. | `MULTI`/`EXEC`, scripts, blocking commands, multi-key commands, `DEL`/`UNLINK`, `FLUSHDB`/`FLUSHALL`, `SWAPDB` id map, metadata-only commands without a fetch, size gate for large values, module-issued commands, a correctness pass over the full command table. | [#45](https://github.com/dubey02/valkey-data-tiering/issues/45) to [#55](https://github.com/dubey02/valkey-data-tiering/issues/55), [#125](https://github.com/dubey02/valkey-data-tiering/issues/125), [#167](https://github.com/dubey02/valkey-data-tiering/issues/167) |
-| **III. Eviction and expiry** | A node that stays correct and bounded under every `maxmemory-policy`. | Expiry of keys in the storage engine without a fetch, passive and active, propagated to replicas. Storage engine owned reclaim with a drop notice and the eviction mode. Eviction from memory when nothing can spill. Defrag and `used_memory` accounting. | [#56](https://github.com/dubey02/valkey-data-tiering/issues/56) to [#63](https://github.com/dubey02/valkey-data-tiering/issues/63), [#163](https://github.com/dubey02/valkey-data-tiering/issues/163) |
-| **IV. Snapshot and replication** | One plain RDB from a tiered node. Full sync to a replica of any shape, fork and forkless. | Dual producer, point in time proof under load, GC-safe snapshot, load bigger than memory by spilling, AOF. Full sync in both modes, steady state replication through fake clients, failover and partial resync, RDB portability verification. | [#64](https://github.com/dubey02/valkey-data-tiering/issues/64) to [#76](https://github.com/dubey02/valkey-data-tiering/issues/76), [#84](https://github.com/dubey02/valkey-data-tiering/issues/84) |
-| **V. Cluster mode and slot migration** | Tiered shards in cluster mode. | Designed separately. That design is in progress. | [#77](https://github.com/dubey02/valkey-data-tiering/issues/77) |
+| Milestone | Capability | Key work |
+| :---- | :---- | :---- |
+| **I. Foundation, spilling and fetching** | A tiered node that spills over `maxmemory` and fetches on access. A build without tiering is upstream. | Build flag, storage engine interface, FlashCache and mock engines, header state, IO executor, spill path and completions, fetch check with client blocking, memory band throttle, INFO sections, benchmark tooling. |
+| **II. Commands** | Every command is correct on a key whose value is in the storage engine. | `MULTI`/`EXEC`, scripts, blocking commands, multi-key commands, `DEL`/`UNLINK`, `FLUSHDB`/`FLUSHALL`, `SWAPDB` id map, metadata-only commands without a fetch, size gate for large values, module-issued commands, a correctness pass over the full command table. |
+| **III. Eviction and expiry** | A node that stays correct and bounded under every `maxmemory-policy`. | Expiry of keys in the storage engine without a fetch, passive and active, propagated to replicas. Storage engine owned reclaim with a drop notice and the eviction mode. Eviction from memory when nothing can spill. Defrag and `used_memory` accounting. |
+| **IV. Snapshot and replication** | One plain RDB from a tiered node. Full sync to a replica of any shape, fork and forkless. | Dual producer, point in time proof under load, GC-safe snapshot, load bigger than memory by spilling, AOF. Full sync in both modes, steady state replication through fake clients, failover and partial resync, RDB portability verification. |
+| **V. Cluster mode and slot migration** | Tiered shards in cluster mode. | Designed separately. That design is in progress. |
 
-Related work: a data tiering fuzzer ([#43](https://github.com/dubey02/valkey-data-tiering/issues/43)), operational readiness ([#79](https://github.com/dubey02/valkey-data-tiering/issues/79)), a compatibility pass over other features ([#78](https://github.com/dubey02/valkey-data-tiering/issues/78)), and documentation ([#83](https://github.com/dubey02/valkey-data-tiering/issues/83)).
+Related work: a data tiering fuzzer, operational readiness, a compatibility pass over other features, and documentation.
 
 # Verification
 

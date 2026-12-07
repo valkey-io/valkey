@@ -1033,6 +1033,42 @@ test "Raft proto: leader sends REPL_OFFSETS after follower offset changes" {
     }
 }
 
+test "Raft proto: leader sends known offsets to a follower that starts replicating" {
+    # A restarted or joining node knows no offsets, and CLUSTER SLOTS hides
+    # replicas with offset 0. The periodic broadcast comes 10s after the
+    # leader starts, so a REPL_OFFSETS before that must be sent because the
+    # follower started replicating.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set a_id [string repeat "a" 40]
+        set b_id [string repeat "c" 40]
+        set a [raft_join_fake_follower $a_id [string repeat "b" 40]]
+        raft_reply_ae_ack $a [raft_recv_until $a "AE *"] 5000
+        raft_recv_until $a "REPL_OFFSETS *$a_id 5000*"
+
+        # Offsets the leader doesn't know yet must not overwrite known ones, so
+        # look for one without zeros. A periodic broadcast always has one: b's.
+        set b [raft_join_fake_follower $b_id [string repeat "d" 40]]
+        set deadline [expr {[clock milliseconds] + 3000}]
+        set found 0
+        while {!$found && [clock milliseconds] < $deadline} {
+            if {[catch {raft_recv $b [expr {max(1, $deadline - [clock milliseconds])}]} msg]} break
+            if {[string match "AE *" $msg]} {
+                raft_reply_ae_ack $b $msg 0
+            } elseif {[string match "REPL_OFFSETS *$a_id 5000*" $msg]} {
+                set zeros 0
+                foreach {id offset} [lrange [split $msg " "] 1 end] {
+                    if {$offset == 0} {incr zeros}
+                }
+                if {$zeros == 0} {set found 1}
+            }
+        }
+        assert_equal $found 1 "leader should send b the non-zero offsets it knows"
+
+        close $a
+        close $b
+    }
+}
+
 # Split the header line of an AE message into its fields.
 proc raft_ae_header {msg} {
     return [split [lindex [split $msg "\n"] 0] " "]

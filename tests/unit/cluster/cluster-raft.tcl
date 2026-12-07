@@ -272,4 +272,38 @@ test "Raft: a proposal that changes nothing is answered without a log entry" {
     }
 }
 
+# Count the replicas other than itself that node j lists in CLUSTER SLOTS.
+proc raft_slots_other_replicas {j} {
+    set myid [R $j CLUSTER MYID]
+    set n 0
+    foreach range [R $j CLUSTER SLOTS] {
+        foreach replica [lrange $range 3 end] {
+            if {[lindex $replica 2] ne $myid} {incr n}
+        }
+    }
+    return $n
+}
+
+start_cluster 3 3 {overrides {cluster-protocol raft cluster-node-timeout 5000}} {
+    test "Raft: a restarted replica lists the other replicas in CLUSTER SLOTS" {
+        wait_for_condition 150 100 {
+            [raft_slots_other_replicas 5] == 2
+        } else {
+            fail "replicas not listed before the restart"
+        }
+
+        # Offsets aren't saved in nodes.conf, and CLUSTER SLOTS hides replicas
+        # with offset 0. The leader broadcasts all offsets every 10s, so restart
+        # twice in a row: a periodic broadcast can't come soon after both.
+        foreach round {1 2} {
+            restart_server -5 true false
+            wait_for_condition 50 100 {
+                [raft_slots_other_replicas 5] == 2
+            } else {
+                fail "replicas not listed after restart $round: [raft_slots_other_replicas 5]"
+            }
+        }
+    }
+}
+
 } ;# tags

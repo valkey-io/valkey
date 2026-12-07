@@ -227,6 +227,7 @@ typedef struct {
     unsigned int todo_update_slot_coverage : 1;
     unsigned int todo_connect_nodes : 1;
     unsigned int todo_broadcast_ae : 1;
+    unsigned int todo_send_offsets : 1;
     unsigned int todo_retry_proposals : 1;
     unsigned int todo_retry_deferred : 1; /* For proposals that need rebasing of new epoch */
     unsigned int todo_retry_after : 1;    /* A pending proposal has reached its retry_after index. */
@@ -311,6 +312,7 @@ typedef struct {
     uint64_t acked_round;                 /* Highest AE round this peer acked, for ReadIndex */
     unsigned int pending_fail_change : 1; /* NODE_FAIL or NODE_RECOVER in flight */
     unsigned int replicating : 1;         /* Acked an AE: pipeline the next ones */
+    unsigned int send_offsets : 1;        /* Leader: send it the known offsets in beforeSleep */
 } clusterNodeRaftData;
 
 #define RAFT_NODE(n) ((clusterNodeRaftData *)(n)->protocol_data)
@@ -412,10 +414,12 @@ static long long clusterRaftMyReplicationOffset(void) {
     return getNodeReplicationOffset(myself);
 }
 
-/* Build a REPL_OFFSETS message containing all known non-zero offsets.
+/* Build a REPL_OFFSETS message containing the offsets of all nodes. With
+ * skip_zero, leave out the zero ones: they may be offsets we don't know yet,
+ * such as after a restart, and the receiver would overwrite its own.
  * Returns a refcounted send block, or NULL if there's nothing to send.
  * Caller must call clusterMsgSendBlockDecrRefCount when done. */
-static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
+static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(bool skip_zero) {
     sds msg = wireNewMsg("REPL_OFFSETS");
     int count = 0;
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
@@ -424,6 +428,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
         clusterNode *n = dictGetVal(de);
         if (n->flags & CLUSTER_NODE_JOINING) continue;
         long long off = (n == myself) ? clusterRaftMyReplicationOffset() : n->repl_offset;
+        if (skip_zero && off == 0) continue;
         msg = sdscatlen(msg, " ", 1);
         msg = sdscatlen(msg, n->name, CLUSTER_NAMELEN);
         msg = sdscatfmt(msg, " %I", off);
@@ -440,6 +445,29 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
     memcpy(block->data, msg, msg_len);
     sdsfree(msg);
     return block;
+}
+
+/* Send the known offsets to the nodes that started replicating our log. A
+ * restarted or new node knows no offsets, and CLUSTER SLOTS hides replicas
+ * with offset 0, so don't let it wait for the periodic broadcast. */
+static void clusterRaftSendOffsetsToNewFollowers(void) {
+    bool leader = RAFT_STATE()->role == RAFT_ROLE_LEADER;
+    clusterMsgSendBlock *block = leader ? clusterRaftBuildAllOffsetsMsg(true) : NULL;
+    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        clusterNode *n = dictGetVal(de);
+        clusterNodeRaftData *rd = RAFT_NODE(n);
+        if (n == myself || !rd->send_offsets) continue;
+        /* The ACK came on its link to us while ours is down. Keep the flag and
+         * send on a later ACK: if it restarts before we reconnect, replicating
+         * stays set and nothing else would send them. */
+        if (leader && !n->link) continue;
+        rd->send_offsets = 0;
+        if (block) clusterLinkSendBlock(n->link, block);
+    }
+    dictReleaseIterator(di);
+    if (block) clusterMsgSendBlockDecrRefCount(block);
 }
 
 /* --------------------------------------------------------------------------
@@ -2714,6 +2742,11 @@ static int clusterRaftProcessAppendEntriesResponse(clusterLink *link, int argc, 
         rd->match_index = follower_last_index;
         if (!rd->replicating || rd->next_index < follower_last_index + 1)
             rd->next_index = follower_last_index + 1;
+        /* It may have restarted or joined, and then it knows no offsets. It has
+         * our log now, so it knows the nodes, except ones it hasn't applied
+         * yet: those get theirs in the periodic broadcast. */
+        if (!rd->replicating) rd->send_offsets = 1;
+        if (rd->send_offsets) rs->todo_send_offsets = 1;
         rd->replicating = 1;
         /* Installed: a newer snapshot needn't wait for the resend timeout. */
         if (follower_last_index >= rd->last_snapshot_index) rd->last_snapshot_time = 0;
@@ -3841,7 +3874,9 @@ static void clusterRaftCron(void) {
             long long my_offset = clusterRaftMyReplicationOffset();
             if (now - rs->last_repl_offsets_broadcast > REPL_OFFSETS_BROADCAST_PERIOD_MS) {
                 rs->last_repl_offsets_broadcast = now;
-                clusterMsgSendBlock *block = clusterRaftBuildAllOffsetsMsg();
+                /* Include zeros, so a node that missed a replica's transition
+                 * to zero, such as at the start of a full sync, hides it. */
+                clusterMsgSendBlock *block = clusterRaftBuildAllOffsetsMsg(false);
                 if (block) {
                     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
                     dictEntry *de;
@@ -4038,6 +4073,10 @@ static void clusterRaftBeforeSleep(bool blocked) {
     if (rs->todo_broadcast_ae) {
         rs->todo_broadcast_ae = 0;
         if (rs->role == RAFT_ROLE_LEADER) clusterRaftBroadcastAppendEntries();
+    }
+    if (rs->todo_send_offsets) {
+        rs->todo_send_offsets = 0;
+        clusterRaftSendOffsetsToNewFollowers();
     }
     clusterRaftProcessPendingReads();
 

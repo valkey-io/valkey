@@ -50,9 +50,10 @@ start_server {tags {"modules"}} {
             fail "Can't wait for script to start running"
         }
 
+        # The push follows the reply, as it does outside a busy script.
         $rd publish.busy foo hello
-        assert_equal {message foo hello} [$rd read]
         assert_equal 1 [$rd read]
+        assert_equal {message foo hello} [$rd read]
         r script kill
         assert_error {*killed*} {$rd_script read}
         $rd_script ping

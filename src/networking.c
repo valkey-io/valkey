@@ -295,13 +295,9 @@ int cmdHasPushAsReply(struct serverCommand *cmd) {
            cmd->proc == punsubscribeCommand || cmd->proc == ssubscribeCommand || cmd->proc == sunsubscribeCommand;
 }
 
-/* Publish-to-self push must wait until after the command reply. While a busy
- * script or module yields, a client served by the yield only waits once its
- * reply has started, since the reply may be an open aggregate. */
+/* Publish-to-self push must wait until after the command reply. */
 static int shouldDeferPushMessage(client *c) {
     return c->flag.pushing && c == server.current_client && server.executing_client &&
-           !(ProcessingEventsWhileBlocked && isInsideYieldingLongCommand() && c != server.yielding_client &&
-             !c->flag.buffered_reply) &&
            !cmdHasPushAsReply(server.executing_client->cmd);
 }
 
@@ -529,7 +525,7 @@ int prepareClientToWrite(client *c) {
      * it should already be setup to do so (it has already pending data). */
     if (!clientHasPendingReplies(c)) putClientInPendingWriteQueue(c);
 
-    if (!isDeferredReplyEnabled(c) && !c->flag.pushing) c->flag.buffered_reply = 1;
+    if (!isDeferredReplyEnabled(c)) c->flag.buffered_reply = 1;
     /* Authorize the caller to queue in the output buffer of this client. */
     return C_OK;
 }

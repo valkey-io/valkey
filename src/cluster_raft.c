@@ -354,6 +354,12 @@ static sds wireFinishMsg(sds buf) {
     return buf;
 }
 
+/* Count the bytes for each link, even when a block is shared across peers. */
+static void clusterRaftSendBlock(clusterLink *link, clusterMsgSendBlock *block) {
+    clusterLinkSendBlock(link, block);
+    RAFT_STATE()->stats_bytes_sent += block->len;
+}
+
 /* Send an sds message on a link. Frees the sds. */
 static void clusterRaftSendMsg(clusterLink *link, sds msg) {
     if (!link || !link->conn) {
@@ -364,9 +370,8 @@ static void clusterRaftSendMsg(clusterLink *link, sds msg) {
     clusterMsgSendBlock *block = clusterAllocMsgSendBlock(len);
     memcpy(block->data, msg, len);
     sdsfree(msg);
-    clusterLinkSendBlock(link, block);
+    clusterRaftSendBlock(link, block);
     clusterMsgSendBlockDecrRefCount(block);
-    RAFT_STATE()->stats_bytes_sent += len;
 }
 
 /* Broadcast to all connected peers, or to our shard's connected peers. */
@@ -385,7 +390,7 @@ static int clusterRaftBroadcast(sds msg, bool sharded) {
     clusterNode *node;
     while ((node = clusterNodeIterNext(&iter)) != NULL) {
         if (node == myself || !node->link) continue;
-        clusterLinkSendBlock(node->link, block);
+        clusterRaftSendBlock(node->link, block);
         sent++;
     }
     clusterNodeIterReset(&iter);
@@ -3417,7 +3422,7 @@ static void clusterRaftProposeNodeFail(clusterNode *node) {
             if (replica == myself) continue;
             clusterLink *link = replica->link;
             if (link) {
-                clusterLinkSendBlock(link, block);
+                clusterRaftSendBlock(link, block);
             } else {
                 serverLog(LL_WARNING, "No outbound link to replica %.40s for REPL_OFFSETS.",
                           replica->name);
@@ -3863,7 +3868,7 @@ static void clusterRaftCron(void) {
                     while ((de = dictNext(di)) != NULL) {
                         clusterNode *n = dictGetVal(de);
                         if (n == myself || !n->link) continue;
-                        clusterLinkSendBlock(n->link, block);
+                        clusterRaftSendBlock(n->link, block);
                     }
                     dictReleaseIterator(di);
                     clusterMsgSendBlockDecrRefCount(block);

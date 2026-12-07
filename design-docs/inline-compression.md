@@ -297,12 +297,14 @@ reject them after the version bump even though the string data is plain.
 Malformed or unsupported compressed data fails RDB loading before the keyspace
 becomes available.
 
-For full synchronization, a replica that does not support compressed RDB
-strings receives them as ordinary plain strings. If the selected full-sync
-transport cannot produce a compatible RDB format, the source rejects the sync
-before starting the snapshot instead of sending an unreadable RDB file.
-Commands received after the snapshot follow the incremental replication rule
-and remain plain until the normal sweeper selects them.
+For an explicit downgrade save, or a full sync to an older replica, Valkey
+writes the target RDB version. Replicas report their version during the
+replication handshake. If the target version does not support compressed
+strings, the save process writes them as ordinary strings without changing the
+in-memory values. If the target version cannot represent the dataset, or the
+sync transport cannot produce it, the operation fails before the snapshot
+starts. Commands received after a full-sync snapshot remain plain until the
+normal sweeper selects them.
 
 An RDB-format AOF base follows the RDB rules. A command-format base and all
 incremental AOF files remain independent of the compressed frame format.

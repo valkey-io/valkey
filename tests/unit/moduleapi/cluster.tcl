@@ -289,6 +289,15 @@ start_cluster 3 0 [list config_lines $modules] {
     set node2 [srv -1 client]
     set node3 [srv -2 client]
 
+    test "VM_SendClusterMessage rejects oversized payloads before reading them" {
+        R 0 CONFIG RESETSTAT
+        assert_equal {REJECTED} [$node1 test.send_oversized_msg]
+        set module_sent 0
+        regexp {cluster_stats_messages_module_sent:([0-9]+)} [$node1 CLUSTER INFO] -> module_sent
+        assert_equal {0} $module_sent
+        assert_equal {PONG} [$node1 PING]
+    }
+
     test "VM_CALL with cluster slots" {
         assert_equal [lsort [$node1 cluster slots]] [lsort [$node1 test.cluster_slots]]
         assert_equal [lsort [$node2 cluster slots]] [lsort [$node2 test.cluster_slots]]
@@ -492,6 +501,41 @@ start_cluster 2 0 {overrides {cluster-node-timeout 1000}} {
         assert_equal {OK} [R 0 MODULE UNLOAD cluster]
     }
 
+}
+
+set testmodule [file normalize tests/modules/blockonkeys.so]
+set modules [list loadmodule $testmodule]
+start_cluster 1 0 [list config_lines $modules] {
+    test "Module blocking on keys from different slots is rejected" {
+        set k1 "{a}declared"
+        set k2 "{b}blocked1"
+        set k3 "{c}blocked2"
+        assert_error "ERR *outside the command slot*" {r blockonkeys.block_multi_slot $k1 $k2 $k3}
+        assert_equal [r ping] "PONG"
+        assert_equal [s blocked_clients] 0
+    }
+
+    test "Module blocking on keys without declared keys is rejected" {
+        assert_error "ERR *outside the command slot*" {r blockonkeys.block_undeclared_key "{a}key"}
+        assert_equal [r ping] "PONG"
+        assert_equal [s blocked_clients] 0
+    }
+
+    test "Module blocking across slots is allowed with NO_REDIRECTION" {
+        set k1 "{a}declared"
+        set k2 "{b}blocked1"
+        set k3 "{c}blocked2"
+        r blockonkeys.set_no_redirection
+        set rd [valkey_deferring_client]
+
+        # Reading waits until the module timeout unblocks the client.
+        $rd blockonkeys.block_multi_slot_wait $k1 $k2 $k3
+        assert_equal {TIMEOUT} [$rd read]
+        assert_equal [r ping] "PONG"
+        assert_equal [s blocked_clients] 0
+
+        $rd close
+    }
 }
 
 } ;# end tag

@@ -309,11 +309,10 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_tty_cli "Escape character in JSON mode" {
-        # reverse solidus
-        r hset solidus \/ \/
-        assert_equal \/ \/ [run_cli hgetall solidus]
-        set escaped_reverse_solidus \"\\"
-        assert_equal $escaped_reverse_solidus $escaped_reverse_solidus [run_cli --json hgetall \/]
+        # backslash and double quote
+        r hset escapes "\\" "\""
+        assert_equal "1) \"\\\\\"\n2) \"\\\"\"" [run_cli hgetall escapes]
+        assert_equal {{"\\":"\""}} [run_cli --json hgetall escapes]
         # non printable (0xF0 in ISO-8859-1, not UTF-8(0xC3 0xB0))
         set eth "\u00f0\u0065"
         r hset eth test $eth
@@ -353,6 +352,13 @@ start_server {tags {"cli logreqres:skip"}} {
         r rpush list bar
         assert_equal "foo\nbar" [run_cli lrange list 0 -1]
     }
+
+    test "Non-interactive non-TTY CLI: RESP3 attribute is skipped" {
+        set reply "Some real reply following the attribute"
+        assert_equal $reply [run_cli -3 debug protocol attrib]
+        assert_equal "\"$reply\"" [run_cli -3 --csv debug protocol attrib]
+        assert_equal "\"$reply\"" [run_cli -3 --json debug protocol attrib]
+    } {} {needs:debug}
 
     test_nontty_cli "--eval should not crash valkey-cli" {
         set scriptfile [write_tmpfile "return { 1 }"]
@@ -614,6 +620,10 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         assert_error "*tag not match*" {run_cli_with_input_pipe X "echo foo" set key wrong_tag}
     }
 
+    test "Option --hotkeys-count rejects a negative count" {
+        assert_error "*Invalid hotkeys count*" {run_cli --hotkeys-count -1}
+    }
+
     test "DUMP RESTORE with -x option" {
         set cmdline [valkeycli [srv host] [srv port]]
 
@@ -869,6 +879,7 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
     test "valkey-cli make sure selected db survives connection drops" {    
         set fd [open_cli]
+        test_defer [list close_cli $fd]
                 
         # Select the database        
         assert_equal "OK" [run_command $fd "select $::dbnum"]

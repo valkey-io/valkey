@@ -260,7 +260,10 @@ proc ::valkey::valkey_writenl {fd buf} {
 
 proc ::valkey::valkey_readnl {fd len} {
     set buf [valkey_safe_read $fd $len]
-    valkey_safe_read $fd 2 ; # discard CR LF
+    set crlf [valkey_safe_read $fd 2]
+    if {$crlf ne "\r\n"} {
+        return -code error "Bad protocol, expected CRLF after $len byte bulk, got '$crlf'"
+    }
     return $buf
 }
 

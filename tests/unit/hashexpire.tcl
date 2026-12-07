@@ -729,6 +729,9 @@ start_server {tags {"hashexpire"}} {
         r HSETEX myhash FXX PXAT $exp FIELDS 1 f2 v2
         r HSETEX myhash2 fnx PXAT $exp FIELDS 1 f2 v2
         r HSETEX myhash2 fxx PXAT $exp FIELDS 1 f2 v2
+        # Keys named like the validation arguments are kept.
+        r HSETEX fnx FNX PXAT $exp FIELDS 1 f1 v1
+        r HSETEX Fxx FNX PXAT $exp FIELDS 1 f1 v1
 
         assert_replication_stream $repl [subst {
             {select *}
@@ -736,6 +739,8 @@ start_server {tags {"hashexpire"}} {
             {hsetex myhash PXAT $exp FIELDS 1 f2 v2}
             {hsetex myhash2 PXAT $exp FIELDS 1 f2 v2}
             {hsetex myhash2 PXAT $exp FIELDS 1 f2 v2}
+            {hsetex fnx PXAT $exp FIELDS 1 f1 v1}
+            {hsetex Fxx PXAT $exp FIELDS 1 f1 v1}
         }]
         close_replication_stream $repl
     }

@@ -49,6 +49,7 @@ void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime
 int rdbCheckMode = 0;
 int rdbCheckStats = 0;
 int rdbCheckOutput = 0;
+int rdbCheckRequireChecksum = 0; /* Set by valkey-check-aof for a base written with integrity. */
 long long now;
 
 #define LOW_TRACKE_VALUE 1
@@ -123,6 +124,7 @@ static void rdbCheckPrintOffset(const char *msg) {
 #define RDB_CHECK_DOING_READ_AUX 7
 #define RDB_CHECK_DOING_READ_MODULE_AUX 8
 #define RDB_CHECK_DOING_READ_FUNCTIONS 9
+#define RDB_CHECK_DOING_READ_INLINE_COMMAND 10
 
 #define OUTPUT_FORMAT_INFO 0
 #define OUTPUT_FORMAT_TABLE 1
@@ -139,6 +141,7 @@ char *rdb_check_doing_string[] = {
     "read-aux",
     "read-module-aux",
     "read-functions",
+    "read-inline-command",
 };
 
 char *rdb_type_string[] = {
@@ -639,7 +642,7 @@ void rdbCheckSetupSignals(void) {
  * otherwise the already open file 'fp' is checked. */
 int redis_check_rdb(char *rdbfilename, FILE *fp) {
     uint64_t dbid;
-    int selected_dbid = -1;
+    int selected_dbid = 0; /* Like the server, keys before any SELECT go to DB 0. */
     int type, rdbver;
     char buf[1024];
     long long expiretime;
@@ -740,6 +743,17 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             rdbstate.doing = RDB_CHECK_DOING_READ_LEN;
             if ((dbid = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             rdbCheckInfo("Selecting DB ID %llu", (unsigned long long)dbid);
+            /* The DB ID is kept in an int, and with --stats it also indexes the
+             * stats array, sized (dbid + 1) * OBJ_TYPE_MAX as an int. */
+            if (dbid > INT_MAX) {
+                rdbCheckError("Invalid DB ID %llu in RDB", (unsigned long long)dbid);
+                goto err;
+            }
+            if (rdbCheckStats && dbid >= INT_MAX / OBJ_TYPE_MAX) {
+                rdbCheckError("DB ID %llu is too large for --stats (max %d)", (unsigned long long)dbid,
+                              INT_MAX / OBJ_TYPE_MAX - 1);
+                goto err;
+            }
             selected_dbid = dbid;
             if (selected_dbid > rdbstate.databases) {
                 rdbstate.databases = dbid;
@@ -780,8 +794,14 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             uint64_t num_slot_ranges;
             if ((num_slot_ranges = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             for (uint64_t i = 0; i < num_slot_ranges; i++) {
-                if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
-                if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
+                uint64_t start_slot, end_slot;
+                if ((start_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+                if ((end_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+                if (start_slot >= CLUSTER_SLOTS || end_slot >= CLUSTER_SLOTS || start_slot > end_slot) {
+                    rdbCheckError("Invalid slot import range in RDB: start=%llu end=%llu",
+                                  (unsigned long long)start_slot, (unsigned long long)end_slot);
+                    goto err;
+                }
             }
             continue; /* Read type again. */
         } else if (type == RDB_OPCODE_AUX) {
@@ -837,6 +857,25 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             }
             rdbstate.functions_num++;
             continue;
+        } else if (type == RDB_OPCODE_UPDATE && rdbver >= 81) {
+            /* Inline replication command saved during a forkless sync. Parse it
+             * the same way rdbLoad does and skip it. */
+            robj **argv = NULL;
+            int argc = 0;
+            rdbstate.doing = RDB_CHECK_DOING_READ_INLINE_COMMAND;
+            respParseResult pr = parseRespCommandFromReader(rdbRioReader, rdbRioReadLine, rdb, &argc, &argv);
+            if (pr == RESP_PARSE_EOF) goto eoferr;
+            if (pr == RESP_PARSE_OOM) {
+                rdbCheckError("Out of memory reading inline replication command in RDB");
+                goto err;
+            }
+            if (pr != RESP_PARSE_OK) {
+                rdbCheckError("Malformed inline replication command in RDB");
+                goto err;
+            }
+            for (int j = 0; j < argc; j++) decrRefCount(argv[j]);
+            zfree(argv);
+            continue; /* Read type again. */
         } else if (rdbIsForeignVersion(rdbver) &&
                    type >= RDB_FOREIGN_TYPE_MIN &&
                    type <= RDB_FOREIGN_TYPE_MAX) {
@@ -860,14 +899,17 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
         rdbstate.keys++;
         /* Read value */
         rdbstate.doing = RDB_CHECK_DOING_READ_OBJECT_VALUE;
-        if ((val = rdbLoadObject(type, rdb, objectGetVal(key), selected_dbid, NULL, RDBFLAGS_NONE, 0)) == NULL) goto eoferr;
-        if (rdbCheckStats) computeDatasetProfile(selected_dbid, key, val, expiretime);
+        int error = 0;
+        val = rdbLoadObject(type, rdb, objectGetVal(key), selected_dbid, &error, RDBFLAGS_NONE, 0);
+        /* Match the server when loading legacy empty containers. */
+        if (val == NULL && error != RDB_LOAD_ERR_EMPTY_KEY) goto eoferr;
+        if (val && rdbCheckStats) computeDatasetProfile(selected_dbid, key, val, expiretime);
         /* Check if the key already expired. */
         if (expiretime != -1 && expiretime < now) rdbstate.already_expired++;
         if (expiretime != -1) rdbstate.expires++;
         rdbstate.key = NULL;
         decrRefCount(key);
-        decrRefCount(val);
+        if (val) decrRefCount(val);
         rdbstate.key_type = -1;
         expiretime = -1;
     }
@@ -884,7 +926,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             memrev64ifbe(&cksum);
             if (rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) {
                 rdbCheckInfo("RDB file was saved with checksum disabled: skipped checksum for this transfer.");
-            } else if (cksum == 0) {
+            } else if (cksum == 0 && !rdbCheckRequireChecksum) {
                 rdbCheckInfo("RDB file was saved with checksum disabled: no check performed.");
             } else if (cksum != expected) {
                 rdbCheckError("RDB CRC error");

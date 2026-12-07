@@ -8,11 +8,7 @@ Open questions:
 
 | Question | Section |
 | :---- | :---- |
-| Full sync to a replica on an older RDB version. Records are copied as bytes, so they need re-encoding. | Upgrade and Downgrade |
-| A per-pass budget for the save stream, so client fetches do not wait behind a save. | Snapshotting |
-| Tiered shards in cluster mode, and slot migration. | Replication |
-| When the storage engine module API becomes public. | Built-in and module storage engines |
-| A `VOLATILE_ONLY` eviction mode for the storage engine. | Eviction and expiry |
+|  |  |
 
 # Summary
 
@@ -756,7 +752,7 @@ Three things a reader may expect that are not there:
 | **Read commands on I/O threads** ([#2022](https://github.com/valkey-io/valkey/issues/2022)) | Proposed | The fetch check runs before a read is served, wherever it executes. A read offloaded to an I/O thread whose key is in the storage engine falls back to the main thread, which fetches. |
 | **Full sync from replica** ([#2767](https://github.com/valkey-io/valkey/issues/2767)) | Proposed | A replica serving a full sync runs the dual producer over its own memory and storage engine. Nothing changes. |
 | **Active-active replication** ([#512](https://github.com/valkey-io/valkey/issues/512)) | Proposed | Placement is per node and never replicated. Peers exchange commands, as today. No interaction. |
-| **Module data types and the Search module** | In progress | A module value spills once its module registers a serializer. A module that opens a key directly, from a command, a timer or a background thread, gets the synchronous read of Module key access. A module that needs many keys resident at once, Search being the case, needs a residency call: give it N keys, the valkey server fetches the missing ones in parallel, holds them, and signals when ready. The internal version of that call is what transactions and scripts use today. The module entry point with a callback is planned, not V1. |
+| **Module data types and the Search module** ([#81](https://github.com/dubey02/valkey-data-tiering/issues/81)) | In progress | A module value spills once its module registers a serializer. A module that opens a key directly, from a command, a timer or a background thread, gets the synchronous read of Module key access. A module that needs many keys resident at once, Search being the case, needs a residency call: give it N keys, the valkey server fetches the missing ones in parallel, holds them, and signals when ready. The internal version of that call is what transactions and scripts use today. The module entry point with a callback is planned, not V1. |
 
 # Properties and Guarantees
 
@@ -815,15 +811,15 @@ A fetch of a 512 B value adds about 1.1 ms at idle on this hardware, and 2 to 4 
 
 # Roadmap
 
-| Milestone | Capability | Key work |
-| :---- | :---- | :---- |
-| **I. Foundation, spilling and fetching** | A tiered node that spills over `maxmemory` and fetches on access. A build without tiering is upstream. | Build flag, storage engine interface, FlashCache and mock engines, header state, IO executor, spill path and completions, fetch check with client blocking, memory band throttle, INFO sections, benchmark tooling. |
-| **II. Commands** | Every command is correct on a key whose value is in the storage engine. | `MULTI`/`EXEC`, scripts, blocking commands, multi-key commands, `DEL`/`UNLINK`, `FLUSHDB`/`FLUSHALL`, `SWAPDB` id map, metadata-only commands without a fetch, size gate for large values, module-issued commands, a correctness pass over the full command table. |
-| **III. Eviction and expiry** | A node that stays correct and bounded under every `maxmemory-policy`. | Expiry of keys in the storage engine without a fetch, passive and active, propagated to replicas. Storage engine owned reclaim with a drop notice and the eviction mode. Eviction from memory when nothing can spill. Defrag and `used_memory` accounting. |
-| **IV. Snapshot and replication** | One plain RDB from a tiered node. Full sync to a replica of any shape, fork and forkless. | Dual producer, point in time proof under load, GC-safe snapshot, load bigger than memory by spilling, AOF. Full sync in both modes, steady state replication through fake clients, failover and partial resync, RDB portability verification. |
-| **V. Cluster mode and slot migration** | Tiered shards in cluster mode. | Designed separately. That design is in progress. |
+| Milestone | Capability | Key work | Tracking |
+| :---- | :---- | :---- | :---- |
+| **I. Foundation, spilling and fetching** | A tiered node that spills over `maxmemory` and fetches on access. A build without tiering is upstream. | Build flag, storage engine interface, FlashCache and mock engines, header state, IO executor, spill path and completions, fetch check with client blocking, memory band throttle, INFO sections, benchmark tooling. | [#22](https://github.com/dubey02/valkey-data-tiering/issues/22) to [#44](https://github.com/dubey02/valkey-data-tiering/issues/44) except #35 and #43, [#80](https://github.com/dubey02/valkey-data-tiering/issues/80), [#81](https://github.com/dubey02/valkey-data-tiering/issues/81) |
+| **II. Commands** | Every command is correct on a key whose value is in the storage engine. | `MULTI`/`EXEC`, scripts, blocking commands, multi-key commands, `DEL`/`UNLINK`, `FLUSHDB`/`FLUSHALL`, `SWAPDB` id map, metadata-only commands without a fetch, size gate for large values, module-issued commands, a correctness pass over the full command table. | [#45](https://github.com/dubey02/valkey-data-tiering/issues/45) to [#55](https://github.com/dubey02/valkey-data-tiering/issues/55), [#125](https://github.com/dubey02/valkey-data-tiering/issues/125), [#167](https://github.com/dubey02/valkey-data-tiering/issues/167) |
+| **III. Eviction and expiry** | A node that stays correct and bounded under every `maxmemory-policy`. | Expiry of keys in the storage engine without a fetch, passive and active, propagated to replicas. Storage engine owned reclaim with a drop notice and the eviction mode. Eviction from memory when nothing can spill. Defrag and `used_memory` accounting. | [#56](https://github.com/dubey02/valkey-data-tiering/issues/56) to [#63](https://github.com/dubey02/valkey-data-tiering/issues/63), [#163](https://github.com/dubey02/valkey-data-tiering/issues/163) |
+| **IV. Snapshot and replication** | One plain RDB from a tiered node. Full sync to a replica of any shape, fork and forkless. | Dual producer, point in time proof under load, GC-safe snapshot, load bigger than memory by spilling, AOF. Full sync in both modes, steady state replication through fake clients, failover and partial resync, RDB portability verification. | [#64](https://github.com/dubey02/valkey-data-tiering/issues/64) to [#76](https://github.com/dubey02/valkey-data-tiering/issues/76), [#84](https://github.com/dubey02/valkey-data-tiering/issues/84) |
+| **V. Cluster mode and slot migration** | Tiered shards in cluster mode. | Designed separately. That design is in progress. | [#77](https://github.com/dubey02/valkey-data-tiering/issues/77) |
 
-Related work: a data tiering fuzzer, operational readiness, a compatibility pass over other features, and documentation.
+Related work: a data tiering fuzzer ([#43](https://github.com/dubey02/valkey-data-tiering/issues/43)), operational readiness ([#79](https://github.com/dubey02/valkey-data-tiering/issues/79)), a compatibility pass over other features ([#78](https://github.com/dubey02/valkey-data-tiering/issues/78)), and documentation ([#83](https://github.com/dubey02/valkey-data-tiering/issues/83)).
 
 # Verification
 

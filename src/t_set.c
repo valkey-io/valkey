@@ -3236,7 +3236,7 @@ void saddexCommand(client *c) {
     for (; members_index < c->argc - 1; members_index++) {
         if (!strcasecmp(objectGetVal(c->argv[members_index]), "members")) {
             if (parseExtendedCommandArgumentsOrReply(c, COMMAND_SADDEX, 2, members_index++, &flags, &unit, NULL,
-                                                     &expire, NULL, NULL, NULL, NULL) != C_OK)
+                                                     &expire, NULL, NULL, NULL, NULL, NULL) != C_OK)
                 return;
             if (getLongLongFromObjectOrReply(c, c->argv[members_index++], &num_members, NULL) != C_OK) return;
             break;

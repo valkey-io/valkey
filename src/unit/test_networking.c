@@ -1051,8 +1051,9 @@ int test_setDeferredReplyPrevMergeRefusedUnlessIdle(int argc, char **argv, int f
     /* Reported with a failed assertion, to tell which state it failed in. */
     const char *failed[2] = {"failed in CLIENT_PENDING_IO", "failed in CLIENT_COMPLETED_IO"};
 
-    /* Mock ACL for closeClientOnOutputBufferLimitReached */
-    user u;
+    /* Mock ACL for closeClientOnOutputBufferLimitReached. Static, so that
+     * DefaultUser does not dangle after return (-Wdangling-pointer). */
+    static user u;
     DefaultUser = &u;
     DefaultUser->flags = USER_FLAG_NOPASS;
 
@@ -1096,8 +1097,9 @@ int test_setDeferredReplyNextMergeRefusedUnlessIdle(int argc, char **argv, int f
     /* Reported with a failed assertion, to tell which state it failed in. */
     const char *failed[2] = {"failed in CLIENT_PENDING_IO", "failed in CLIENT_COMPLETED_IO"};
 
-    /* Mock ACL for closeClientOnOutputBufferLimitReached */
-    user u;
+    /* Mock ACL for closeClientOnOutputBufferLimitReached. Static, so that
+     * DefaultUser does not dangle after return (-Wdangling-pointer). */
+    static user u;
     DefaultUser = &u;
     DefaultUser->flags = USER_FLAG_NOPASS;
 

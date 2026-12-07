@@ -413,7 +413,13 @@ start_server {overrides {forkless-infrastructure-enabled yes save "" enable-prot
             assert_equal [s rdb_last_bgsave_status] "ok"
             assert {[file exists [file join $old_dir $rdb_name]]}
             assert_equal {} [glob -nocomplain -directory $old_dir temp-*.rdb]
-            assert_equal {} [glob -nocomplain -directory $new_dir *]
+            # The req-res log path is relative to the server's working dir, so
+            # commands sent after the dir change are logged in the new dir.
+            set new_dir_files [glob -nocomplain -tails -directory $new_dir *]
+            if {$::log_req_res} {
+                set new_dir_files [lsearch -all -inline -not -exact $new_dir_files stdout.reqres]
+            }
+            assert_equal {} $new_dir_files
 
             r config set dir $old_dir
         }

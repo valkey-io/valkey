@@ -678,11 +678,19 @@ int string2ull(const char *s, size_t slen, unsigned long long *value) {
         *value = ll;
         return 1;
     }
+    /* strtoull() negates the result when the number has a leading '-'
+     * (after optional whitespace), so a negative value below LLONG_MIN
+     * would wrap to a large positive one. Reject it here. */
+    size_t i = 0;
+    while (i < slen && isspace((unsigned char)s[i])) i++;
+    if (i < slen && s[i] == '-') return 0;
     errno = 0;
     char *endptr = NULL;
     *value = strtoull(s, &endptr, 10);
-    if (errno == EINVAL || errno == ERANGE || !(*s != '\0' && *endptr == '\0')) return 0; /* strtoull() failed. */
-    return 1;                                                                             /* Conversion done! */
+    /* Require strtoull() to consume exactly slen bytes, so that the result
+     * does not depend on bytes after an embedded NUL. */
+    if (errno == EINVAL || errno == ERANGE || slen == 0 || endptr != s + slen) return 0; /* strtoull() failed. */
+    return 1;                                                                            /* Conversion done! */
 }
 
 /* Convert a string into a long. Returns 1 if the string could be parsed into a

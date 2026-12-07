@@ -1241,8 +1241,11 @@ typedef struct ValkeyModuleScriptingEngineDebuggerCommand {
         .handler = HANDLER,                                                                                                      \
         .context = CTX}
 
-/* The callback function called when `SCRIPT DEBUG (YES|SYNC)` command is called
- * to enable the remote debugger when executing a compiled function.
+/* The callback function called when `SCRIPT DEBUG (YES|SYNC)` command is called,
+ * and again at the start of each debugging session, to enable the remote
+ * debugger when executing a compiled function. It can be called more than once
+ * without a call to the `debugger_disable` callback in between, so it must be
+ * safe to call again.
  *
  * - `module_ctx`: the module runtime context.
  *

@@ -39,11 +39,11 @@
         "reply_schema": {
             "oneOf": [
                 {
-                    "description": "None of the provided members or their expiration time was set.",
+                    "description": "A condition failed, or no member or expiration time changed.",
                     "const": 0
                 },
                 {
-                    "description": "All the provided members and their expiration time were set.",
+                    "description": "All the provided members and their expiration time were set, and at least one of them changed.",
                     "const": 1
                 }
             ]

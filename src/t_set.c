@@ -3282,9 +3282,12 @@ void saddexCommand(client *c) {
     }
 
     if (o == NULL) {
-        /* As HSETEX does, a past expiration still creates the key, so the call notifies like any
-         * other and the empty-set check below deletes it again. */
-        o = set_expired ? createSetListpackObject() : setTypeCreate(objectGetVal(c->argv[members_index]), num_members);
+        /* A past expiration over a missing key changes nothing, so no key is created. */
+        if (set_expired) {
+            addReply(c, shared.czero);
+            return;
+        }
+        o = setTypeCreate(objectGetVal(c->argv[members_index]), num_members);
         dbAdd(c->db, c->argv[1], &o);
     }
 
@@ -3364,9 +3367,16 @@ void saddexCommand(client *c) {
         }
     }
 
-    /* As for HSETEX, a call that passed its checks notifies whether or not it changed the set:
-     * sadd always, sexpire when it carries an expiration time and sexpired when that time has
-     * passed. No spersist: HSETEX emits no hpersist when it clears a TTL. */
+    /* Only an actual change replies 1 and notifies, as HGETDEL does. A call whose members are
+     * all present with the TTL they already have is not propagated either, since dirty is
+     * untouched. */
+    if (!changes) {
+        addReply(c, shared.czero);
+        return;
+    }
+
+    /* sadd, then sexpire when the call carries an expiration time and sexpired when that time
+     * has passed. No spersist: HSETEX emits no hpersist when it clears a TTL. */
     notifyKeyspaceEvent(NOTIFY_SET, "sadd", c->argv[1], c->db->id);
     if (expire) notifyKeyspaceEvent(NOTIFY_SET, "sexpire", c->argv[1], c->db->id);
     if (set_expired) notifyKeyspaceEvent(NOTIFY_SET, "sexpired", c->argv[1], c->db->id);
@@ -3375,7 +3385,5 @@ void saddexCommand(client *c) {
         dbDelete(c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
     }
-    /* As for HSETEX: 1 once the conditions held and every member was applied, even when
-     * nothing changed; only a failed NX, XX, MNX or MXX condition replies 0. */
     addReply(c, shared.cone);
 }

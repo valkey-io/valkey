@@ -511,14 +511,42 @@ start_server {tags {"setexpire"}} {
         assert_morethan [set_member_ttl r myset 1] 0
     }
 
-    # HSETEX also replies 1 here, including over a missing key.
-    test {SADDEX EX - a past expiration removes existing members, adds none and replies 1} {
+    test {SADDEX EX - a past expiration removes existing members and adds none} {
         r FLUSHALL
-        assert_equal 1 [r SADDEX myset EX 0 MEMBERS 1 a]
+        assert_equal 0 [r SADDEX myset EX 0 MEMBERS 1 a]
         assert_equal 0 [r EXISTS myset]
         r SADD myset a
+        assert_equal 0 [r SADDEX myset EX 0 MEMBERS 1 b]
+        assert_equal {a} [r SMEMBERS myset]
         assert_equal 1 [r SADDEX myset EX 0 MEMBERS 2 a b]
         assert_equal 0 [r EXISTS myset]
+    }
+
+    # An intset only holds integers, so the listpack case uses a prefix to stay a listpack.
+    foreach {encoding config prefix} {intset listpack "" listpack listpack m hashtable hashtable m} {
+        test "SADDEX replies 0 when no member or TTL changes - $encoding" {
+            r FLUSHALL
+            use_set_encoding $config
+            set at_ms [expr {[clock milliseconds] + 100000}]
+            set a ${prefix}1
+            set b ${prefix}2
+            set c ${prefix}3
+            r SADD myset $a $b
+            assert_encoding $encoding myset
+            assert_equal 0 [r SADDEX myset MEMBERS 2 $a $b]
+            assert_equal 1 [r SADDEX myset PXAT $at_ms MEMBERS 1 $a]
+            assert_equal 0 [r SADDEX myset PXAT $at_ms MEMBERS 1 $a]
+            assert_equal 0 [r SADDEX myset KEEPTTL MEMBERS 2 $a $b]
+            assert_equal 0 [r SADDEX myset XX MXX PXAT $at_ms MEMBERS 2 $a $a]
+            assert_equal 0 [r SADDEX myset MEMBERS 1 $b]
+            assert_equal $at_ms [set_member_pexpiretime r myset $a]
+            assert_equal -1 [set_member_ttl r myset $b]
+            # One new or changed member makes the whole call a change.
+            assert_equal 1 [r SADDEX myset PXAT $at_ms MEMBERS 2 $a $c]
+            assert_equal 1 [r SADDEX myset PXAT [expr {$at_ms + 1}] MEMBERS 2 $a $c]
+            assert_equal [expr {$at_ms + 1}] [set_member_pexpiretime r myset $a]
+            use_set_encoding listpack
+        } {OK}
     }
 
     foreach {expiration value reader} [list PX 100000000 SPTTL \
@@ -902,17 +930,21 @@ start_server {tags {"setexpire"}} {
         $rd close
     }
 
-    # As HSETEX emits hset, a call that passed its checks emits sadd even when it changes nothing.
-    test {SADDEX that changes nothing still emits sadd} {
+    test {SADDEX that changes nothing emits nothing} {
         r FLUSHALL
+        set at_ms [expr {[clock milliseconds] + 100000}]
         r SADD myset a
+        r SADDEX myset PXAT $at_ms MEMBERS 1 b
         set rd [setup_single_keyspace_notification r]
-        assert_equal 1 [r SADDEX myset MEMBERS 1 a]
-        assert_equal 1 [r SADDEX myset KEEPTTL MEMBERS 1 a]
-        assert_keyevent_patterns $rd myset sadd sadd
+        assert_equal 0 [r SADDEX myset MEMBERS 1 a]
+        assert_equal 0 [r SADDEX myset KEEPTTL MEMBERS 2 a b]
+        assert_equal 0 [r SADDEX myset PXAT $at_ms MEMBERS 1 b]
+        assert_equal 0 [r SADDEX myset EX 0 MEMBERS 1 nomember]
+        assert_equal 0 [r SADDEX nokey PXAT 1 MEMBERS 1 a]
         r SADD dummy dummy
         assert_keyevent_patterns $rd dummy sadd
         $rd close
+        assert_equal 0 [r EXISTS nokey]
     }
 
     test {SADDEX whose condition fails emits nothing} {
@@ -944,16 +976,15 @@ start_server {tags {"setexpire"}} {
         }
     }
 
-    # HSETEX creates the key and deletes it again, emitting the same sequence.
-    test {SADDEX with a past time over a missing key emits sadd, sexpire, sexpired and del} {
+    test {SADDEX with a past time over a missing key emits nothing and creates no key} {
         r FLUSHALL
         set rd [setup_single_keyspace_notification r]
-        assert_equal 1 [r SADDEX myset PXAT 1 MEMBERS 1 a]
-        assert_keyevent_patterns $rd myset sadd sexpire sexpired del
+        assert_equal 0 [r SADDEX myset PXAT 1 MEMBERS 1 a]
         r SADD dummy dummy
         assert_keyevent_patterns $rd dummy sadd
         $rd close
         assert_equal 0 [r EXISTS myset]
+        assert_equal 0 [get_keys_with_volatile_items r]
     }
 
     # HSETEX emits hexpired first when it overwrites an expired field.
@@ -1586,6 +1617,29 @@ start_server {tags {"setexpire external:skip"}} {
             {srem myset m1}
             {srem myset m2}
         }
+        close_replication_stream $repl
+    }
+
+    test {SADDEX that changes nothing is not propagated} {
+        r FLUSHALL
+        set at_ms [expr {[clock milliseconds] + 100000}]
+        r SADD myset m1
+        r SADDEX myset PXAT $at_ms MEMBERS 1 m2
+        set repl [attach_to_replication_stream]
+
+        r SADDEX myset MEMBERS 1 m1
+        r SADDEX myset KEEPTTL MEMBERS 2 m1 m2
+        r SADDEX myset EX 100 MEMBERS 1 m1
+        r SADDEX myset PXAT $at_ms MEMBERS 1 m2
+        r SADDEX myset EX 0 MEMBERS 1 nomember
+        r SADDEX nokey PXAT 1 MEMBERS 1 m1
+        r SADD marker x
+
+        assert_replication_stream $repl [subst {
+            {select *}
+            {saddex myset PXAT * MEMBERS 1 m1}
+            {sadd marker x}
+        }]
         close_replication_stream $repl
     }
 
@@ -2466,6 +2520,29 @@ tags {"aof external:skip"} {
                     assert_equal $key_expire [r PEXPIRETIME myset]
                 } {} {needs:debug}
             }
+
+            # Loading skips checkAlreadyExpired, so a SADDEX whose PXAT passed before the
+            # replay still stores the member, as the primary did, until its SREM arrives.
+            test "A SADDEX PXAT that passed before AOF replay still stores the member, preamble $rdb_preamble" {
+                flush_and_disable_active_expiry
+                waitForBgrewriteaof r
+                r BGREWRITEAOF
+                waitForBgrewriteaof r
+                set at_ms [expr {[clock milliseconds] + 200}]
+                assert_equal 1 [r SADDEX myset PXAT $at_ms MEMBERS 1 m1]
+                r SADD myset keep
+                after 300
+                r DEBUG LOADAOF
+                assert_equal 2 [r SCARD myset]
+                assert_equal 0 [r SISMEMBER myset m1]
+                assert_equal {keep} [r SMEMBERS myset]
+                r DEBUG SET-ACTIVE-EXPIRE 1
+                wait_for_condition 50 100 {
+                    [r SCARD myset] == 1
+                } else {
+                    fail "the expired member was not reclaimed"
+                }
+            } {} {needs:debug}
         }
     }
 }

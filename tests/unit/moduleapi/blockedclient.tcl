@@ -178,6 +178,43 @@ foreach call_type {nested normal} {
     }
 }
 
+    test {Tracking invalidations don't leak into a busy module command's reply} {
+        set rd [valkey_deferring_client]
+        set rd_busy [valkey_deferring_client]
+        test_defer {$rd close}
+        test_defer {$rd_busy close}
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on
+        $rd read
+        set keys {}
+        for {set i 0} {$i < 10000} {incr i} {lappend keys key$i{t}}
+        $rd mget {*}$keys
+        $rd read
+        test_config_set r busy-reply-threshold 10
+        test_config_set r tracking-table-max-keys 1
+
+        $rd_busy slow_fg_command 0
+        $rd_busy flush
+        test_defer {catch {r stop_slow_fg_command}}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for module command to start running"
+        }
+
+        # The tracking table is over the limit while the module command yields.
+        $rd ping
+        while {![catch {$rd read} e]} {}
+        assert_match {BUSY*} $e
+
+        r stop_slow_fg_command
+        assert_equal 1 [$rd_busy read]
+        $rd_busy ping
+        assert_equal {PONG} [$rd_busy read]
+        r flushall
+    }
+
     test {RM_Call from blocked client} {
         set busy_time_limit 5
         set old_time_limit [lindex [r config get busy-reply-threshold] 1]

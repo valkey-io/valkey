@@ -5024,6 +5024,9 @@ static RaftProposalResult clusterRaftApplySlotChange(sds data, int validate_only
         goto reject;
     }
 
+    /* Replica validation, a replica cannot own slots */
+    if (info.target_node && nodeIsReplica(info.target_node)) goto reject;
+
     /* Range fields are argv[range_start_arg] through argv[argc-1]: "0-5460"
      * or "5461". Check them all before changing anything, also when applying,
      * so that every node rejects a malformed entry. */

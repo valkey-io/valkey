@@ -125,45 +125,33 @@ start_server {tags {"tls"}} {
             if {!$::tls_groups} {
                 skip "TLS named groups are not supported by this build"
             }
-            assert_equal {OK} [r CONFIG SET tls-groups "prime256v1"]
+            test_config_set r tls-groups prime256v1
 
             catch {r CONFIG SET tls-groups "invalid-group"} e
             assert_match {*Unable to update TLS configuration*} $e
-
-            r CONFIG SET tls-groups ""
         }
 
         test {TLS: Verify tls-groups with a common group} {
             if {!$::tls_groups} {
                 skip "TLS named groups are not supported by this build"
             }
-            set ecdhe_ciphers ECDHE-RSA-AES128-GCM-SHA256
-            r CONFIG SET tls-protocols TLSv1.2
-            r CONFIG SET tls-ciphers $ecdhe_ciphers
-            r CONFIG SET tls-groups prime256v1
+            test_config_set r tls-protocols TLSv1.2
+            test_config_set r tls-ciphers ECDHE-RSA-AES128-GCM-SHA256
+            test_config_set r tls-groups prime256v1
 
             assert_equal {PONG} [tls_valkey_cli [srv 0 host] [srv 0 port] prime256v1]
-
-            r CONFIG SET tls-groups ""
-            r CONFIG SET tls-protocols ""
-            r CONFIG SET tls-ciphers DEFAULT
         }
 
         test {TLS: Verify tls-groups with disjoint groups} {
             if {!$::tls_groups} {
                 skip "TLS named groups are not supported by this build"
             }
-            set ecdhe_ciphers ECDHE-RSA-AES128-GCM-SHA256
-            r CONFIG SET tls-protocols TLSv1.2
-            r CONFIG SET tls-ciphers $ecdhe_ciphers
-            r CONFIG SET tls-groups prime256v1
+            test_config_set r tls-protocols TLSv1.2
+            test_config_set r tls-ciphers ECDHE-RSA-AES128-GCM-SHA256
+            test_config_set r tls-groups prime256v1
 
             assert_equal 1 [catch {tls_valkey_cli [srv 0 host] [srv 0 port] secp384r1} e]
             assert_no_match {*PONG*} $e
-
-            r CONFIG SET tls-groups ""
-            r CONFIG SET tls-protocols ""
-            r CONFIG SET tls-ciphers DEFAULT
         }
 
         test {TLS: Verify tls-cert-file is also used as a client cert if none specified} {

@@ -1929,6 +1929,7 @@ struct valkeyServer {
     int in_call;                                      /* Nesting level within the call() function. */
     int busy_module_yield_flags;                      /* Are we inside a busy module? (triggered by RM_Yield). see BUSY_MODULE_YIELD_ flags. */
     const char *busy_module_yield_reply;              /* When non-null, we are inside RM_Yield. */
+    client *yielding_client;                          /* Client of the outermost busy script or module yield. */
     char *ignore_warnings;                            /* Config: warnings that should be ignored. */
     int client_pause_in_transaction;                  /* Was a client pause executed during this Exec? */
     int server_del_keys_in_slot;                      /* The server is deleting the keys in the dirty slot. */

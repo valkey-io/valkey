@@ -923,6 +923,7 @@ void modulePostExecutionUnitOperations(void) {
     if (server.busy_module_yield_flags) {
         blockingOperationEnds();
         server.busy_module_yield_flags = BUSY_MODULE_YIELD_NONE;
+        server.yielding_client = NULL;
         if (server.current_client) unprotectClient(server.current_client);
         unblockPostponedClients();
     }
@@ -2614,6 +2615,8 @@ void VM_Yield(ValkeyModuleCtx *ctx, int flags, const char *busy_reply) {
             if (!server.busy_module_yield_flags) {
                 server.busy_module_yield_flags = BUSY_MODULE_YIELD_EVENTS;
                 blockingOperationStarts();
+                /* Keep the outermost yielder, e.g. a busy script whose allow-busy module command yields. */
+                if (!server.yielding_client) server.yielding_client = server.current_client;
                 if (server.current_client) protectClient(server.current_client);
             }
             if (flags & VALKEYMODULE_YIELD_FLAG_CLIENTS) server.busy_module_yield_flags |= BUSY_MODULE_YIELD_CLIENTS;

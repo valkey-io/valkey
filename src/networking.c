@@ -291,9 +291,13 @@ int cmdHasPushAsReply(struct serverCommand *cmd) {
            cmd->proc == punsubscribeCommand || cmd->proc == ssubscribeCommand || cmd->proc == sunsubscribeCommand;
 }
 
-/* Publish-to-self push must wait until after the command reply. */
+/* Publish-to-self push must wait until after the command reply. While a busy
+ * script or module yields, a client served by the yield only waits once its
+ * reply has started, since the reply may be an open aggregate. */
 static int shouldDeferPushMessage(client *c) {
     return c->flag.pushing && c == server.current_client && server.executing_client &&
+           !(ProcessingEventsWhileBlocked && isInsideYieldingLongCommand() && c != server.yielding_client &&
+             !c->flag.buffered_reply) &&
            !cmdHasPushAsReply(server.executing_client->cmd);
 }
 
@@ -524,7 +528,7 @@ int prepareClientToWrite(client *c) {
      * it should already be setup to do so (it has already pending data). */
     if (!clientHasPendingReplies(c)) putClientInPendingWriteQueue(c);
 
-    if (!isDeferredReplyEnabled(c)) c->flag.buffered_reply = 1;
+    if (!isDeferredReplyEnabled(c) && !c->flag.pushing) c->flag.buffered_reply = 1;
     /* Authorize the caller to queue in the output buffer of this client. */
     return C_OK;
 }
@@ -4433,6 +4437,15 @@ void commandProcessed(client *c) {
 int processCommandAndResetClient(client *c) {
     int deadclient = 0;
     client *old_client = server.current_client;
+    /* While a busy script or module yields, the yielding client's deferred
+     * pushes are only flushed when its command ends, so keep c's apart and
+     * flush them after c's command. */
+    list *yielding_pushes = NULL;
+    if (ProcessingEventsWhileBlocked && isInsideYieldingLongCommand()) {
+        yielding_pushes = server.pending_push_messages;
+        server.pending_push_messages = listCreate();
+        listSetFreeMethod(server.pending_push_messages, freeClientReplyValue);
+    }
     server.current_client = c;
     /* Commands of blocked clients served after this command can evict clients. Mark this
      * client so evictClients() skips it while it is still up the call stack. A client is
@@ -4462,6 +4475,11 @@ int processCommandAndResetClient(client *c) {
      * is dead and will stop reading from its buffer.
      */
     server.current_client = old_client;
+    if (yielding_pushes) {
+        if (!deadclient) listJoin(c->reply, server.pending_push_messages);
+        listRelease(server.pending_push_messages);
+        server.pending_push_messages = yielding_pushes;
+    }
     /* performEvictions may flush replica output buffers. This may
      * result in a replica, that may be the active client, to be
      * freed. */

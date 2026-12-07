@@ -5487,8 +5487,6 @@ error:
  * DISK_ERROR_TYPE_NONE:    No problems, we can accept writes.
  * DISK_ERROR_TYPE_AOF:     Don't accept writes: AOF errors.
  * DISK_ERROR_TYPE_RDB:     Don't accept writes: RDB errors.
- * DISK_ERROR_TYPE_AOF_STUCK: Don't accept writes: an offloaded AOF write has
- *                          been in flight past aof-offload-failover-timeout.
  */
 int writeCommandsDeniedByDiskError(void) {
     if (server.stop_writes_on_bgsave_err && server.saveparamslen > 0 && server.lastbgsave_status == C_ERR) {
@@ -5497,7 +5495,6 @@ int writeCommandsDeniedByDiskError(void) {
         if (server.aof_last_write_status == C_ERR) {
             return DISK_ERROR_TYPE_AOF;
         }
-        if (aofOffloadFlushIsStuck()) return DISK_ERROR_TYPE_AOF_STUCK;
         /* AOF fsync error. */
         int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
         if (aof_bio_fsync_status == C_ERR) {
@@ -5513,11 +5510,6 @@ sds writeCommandsGetDiskErrorMessage(int error_code) {
     sds ret = NULL;
     if (error_code == DISK_ERROR_TYPE_RDB) {
         ret = sdsdup(objectGetVal(shared.bgsaveerr));
-    } else if (error_code == DISK_ERROR_TYPE_AOF_STUCK) {
-        ret = sdscatfmt(sdsempty(),
-                        "-MISCONF The AOF write has been in flight for %I ms, longer than aof-offload-failover-timeout "
-                        "(%I ms). Writes are rejected until it completes.\r\n",
-                        aofOffloadFlushInFlightMs(), server.aof_offload_failover_timeout);
     } else {
         ret = sdscatfmt(sdsempty(), "-MISCONF Errors writing to the AOF file: %s\r\n",
                         strerror(server.aof_last_write_errno));

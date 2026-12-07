@@ -3207,47 +3207,16 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
-    test "A stuck offloaded AOF write drops held clients and rejects writes after aof-offload-failover-timeout" {
-        r set hang:clean v
+    test "An offloaded AOF write hung past aof-offload-failover-timeout exits the server" {
         r config set aof-offload-flush-timeout 100
         r config set aof-offload-failover-timeout 1000
-        # The next offloaded write takes 3s, like a hung disk.
-        r debug aof-flush-sleep 3000000
-        set w1 [valkey_deferring_client]
-        $w1 set hang:k1 v
-        after 300
-        # Before the failover timeout, writes are accepted and held.
-        set w2 [valkey_deferring_client]
-        $w2 set hang:k2 v
-        wait_for_condition 50 20 {
-            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 2
-        } else {
-            fail "writes were not held"
-        }
-        assert_morethan [getInfoProperty [r info persistence] aof_offload_flush_in_flight_ms] 100
-        # After it, the held clients are dropped and new writes are rejected.
-        # (A SET sent earlier would itself be held, and then dropped.)
-        wait_for_log_messages 0 {"*dropping clients waiting for it and rejecting writes until it completes*"} 0 100 20
-        assert_error {MISCONF*aof-offload-failover-timeout*} {r set hang:k3 v}
-        assert_error {*I/O error*} {$w1 read}
-        assert_error {*I/O error*} {$w2 read}
-        # Reads of keys that are durable are still served.
-        assert_equal v [r get hang:clean]
-        r debug aof-flush-sleep 0
-        # Once the write completes, writes are accepted again.
-        wait_for_condition 200 50 {
-            [catch {r set hang:k4 v}] == 0
-        } else {
-            fail "writes were not accepted again"
-        }
-        assert_equal 0 [getInfoProperty [r info persistence] aof_offload_flush_in_flight_ms]
-        assert_morethan [getInfoProperty [r info persistence] aof_offload_flush_timeouts] 0
-        verify_log_message 0 "*Offloaded AOF write has been in flight for * ms (disk is busy?)*" 0
-        verify_log_message 0 "*Offloaded AOF write completed after * ms, accepting writes again*" 0
-        $w1 close
-        $w2 close
-        r config set aof-offload-flush-timeout 2000
-        r config set aof-offload-failover-timeout 10000
+        # The next offloaded write takes 10s, like a hung disk.
+        r debug aof-flush-sleep 10000000
+        set w [valkey_deferring_client]
+        $w set hang:k v
+        wait_for_log_messages 0 {"*Can't persist AOF for fsync policy 'always': the offloaded write has been hung for * ms*Exiting*"} 0 100 50
+        assert_equal 0 [process_is_alive [srv 0 pid]]
+        catch {$w close}
     }
 }
 
@@ -3257,44 +3226,23 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
     set primary_port [srv 0 port]
     start_server {overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
         set replica [srv 0 client]
-        test "A full sync that starts while the primary's offloaded AOF write is stuck does not wait for the disk" {
-            # A replica that is already past the handshake waits for the sync
-            # delay, so its BGSAVE starts from replicationCron while the write
-            # is stuck. (A new handshake is refused with MISCONF in that state.)
-            $primary config set repl-diskless-sync yes
-            $primary config set repl-diskless-sync-delay 3
-            $primary config set aof-offload-flush-timeout 100
-            $primary config set aof-offload-failover-timeout 500
+        test "A replica writes its AOF synchronously instead of offloading it" {
             $replica replicaof $primary_host $primary_port
-            wait_for_condition 100 20 {
-                [string match {*state=wait_bgsave*} [$primary info replication]]
-            } else {
-                fail "the replica did not reach wait_bgsave"
-            }
-            # The next offloaded write takes 10s, like a hung disk.
-            $primary debug aof-flush-sleep 10000000
-            set w [valkey_deferring_client -1]
-            $w set stuck:sync:k v
-            wait_for_log_messages -1 {"*dropping clients waiting for it and rejecting writes until it completes*"} 0 100 20
-            set start [clock milliseconds]
-            # The sync must not drain the stuck write on the main thread: the
-            # primary keeps answering, and the replica syncs before the disk
-            # comes back.
-            wait_for_condition 150 50 {
+            wait_for_condition 100 50 {
                 [s 0 master_link_status] eq {up}
             } else {
-                fail "the replica did not sync while the write was stuck"
+                fail "the replica did not sync"
             }
-            assert_morethan 7000 [expr {[clock milliseconds] - $start}]
-            assert_equal v [$replica get stuck:sync:k]
-            assert_equal alive [$primary echo alive]
-            $primary debug aof-flush-sleep 0
-            assert_error {*I/O error*} {$w read}
-            $w close
-            wait_for_condition 300 50 {
-                [catch {$primary set stuck:sync:k2 v}] == 0
+            # A hung write on the replica blocks it (synchronous path), it is not offloaded.
+            $replica debug aof-flush-sleep 500000
+            $primary set rep:k v
+            after 100
+            assert_equal 0 [getInfoProperty [$replica info persistence] aof_offload_flush_in_flight_ms]
+            $replica debug aof-flush-sleep 0
+            wait_for_condition 100 50 {
+                [$replica get rep:k] eq {v}
             } else {
-                fail "writes were not accepted again"
+                fail "the replica did not apply the write"
             }
         }
     }

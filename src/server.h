@@ -674,7 +674,6 @@ typedef enum {
     PAUSE_DURING_SHUTDOWN,
     PAUSE_DURING_FAILOVER,
     PAUSE_DURING_SLOT_MIGRATION,
-    PAUSE_DURING_AOF_STUCK,
     NUM_PAUSE_PURPOSES /* This value is the number of purposes above. */
 } pause_purpose;
 
@@ -2239,10 +2238,8 @@ struct valkeyServer {
     _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */
     int bio_aof_offload_enabled;               /* Hidden feature flag to enable/disable BIO AOF offload
                                                 * and dirty key tracking. */
-    long long aof_offload_failover_timeout;    /* ms an offloaded AOF write may take before held
-                                                * clients are dropped and writes rejected; 0 = never. */
-    int aof_bio_flush_stuck;                   /* Gave up on the in-flight offloaded write. */
-    int aof_stuck_failover_sent;               /* Sent the failover request for it. */
+    long long aof_offload_failover_timeout;    /* ms an offloaded AOF write may hang before
+                                                * the server exits; 0 = never. */
     long long aof_offload_flush_timeout;       /* ms an offloaded AOF write may take before it is logged
                                                 * rejected; 0 = never. */
     size_t debug_aof_offload_short_write;      /* DEBUG aof-offload-short-write: write only this many
@@ -3599,7 +3596,6 @@ int allPersistenceDisabled(void);
 
 #define DISK_ERROR_TYPE_AOF 1       /* Don't accept writes: AOF errors. */
 #define DISK_ERROR_TYPE_RDB 2       /* Don't accept writes: RDB errors. */
-#define DISK_ERROR_TYPE_AOF_STUCK 3 /* Don't accept writes: an offloaded AOF write is stuck. */
 #define DISK_ERROR_TYPE_NONE 0      /* No problems, we can accept writes. */
 int writeCommandsDeniedByDiskError(void);
 sds writeCommandsGetDiskErrorMessage(int);
@@ -3634,11 +3630,9 @@ int aofRewriteLimited(void);
 int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count);
 int aofIOFlushInProgress(void);
 long long aofOffloadFlushInFlightMs(void);
-int aofOffloadFlushIsStuck(void);
 void aofSyncNextFlush(void);
 int clusterAutoFailoverToSyncedReplica(bool log_unable);
 void aofOffloadFlushCheckStuck(void);
-void aofOffloadFlushStuckEnd(void);
 void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);
 

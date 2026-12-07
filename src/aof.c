@@ -1461,16 +1461,14 @@ long long aofOffloadFlushInFlightMs(void) {
     return aofIOFlushInProgress() ? (long long)(mstime() - server.aof_bio_flush_start) : 0;
 }
 
-/* Without the offload a hung disk blocks the main thread, so the node stops
- * answering and fails over. With it the node keeps answering and holds the
- * replies of writes that are not durable. Called from serverCron():
+/* Called from serverCron(). A hung disk used to block the main thread, so the
+ * node stopped answering and failed over. With the offload the node keeps
+ * answering, so a write that does not complete is treated as a disk error:
  * - past aof-offload-flush-timeout, log it once (and count it);
- * - past aof-offload-failover-timeout, give up on the writes in flight: drop
- *   the clients whose replies are held (they never got an answer, so they can
- *   retry), and reject writes until the write completes. Reads of keys that
- *   are not durable stay held. */
+ * - past aof-offload-failover-timeout (10 seconds by default), exit, like the
+ *   error path of an offloaded 'appendfsync always' write. A coordinated
+ *   failover to a replica instead of exiting is left for a follow-up. */
 void aofOffloadFlushCheckStuck(void) {
-    if (!isPrimaryReplyBlockingEnabled()) return;
     long long ms = aofOffloadFlushInFlightMs();
     if (ms == 0) return;
     if (!server.aof_bio_flush_timed_out && server.aof_offload_flush_timeout > 0 &&
@@ -1479,44 +1477,13 @@ void aofOffloadFlushCheckStuck(void) {
         server.stat_aof_offload_flush_timeouts++;
         serverLog(LL_WARNING, "Offloaded AOF write has been in flight for %lld ms (disk is busy?).", ms);
     }
-    if (!server.aof_bio_flush_stuck && server.aof_offload_failover_timeout > 0 &&
-        ms > server.aof_offload_failover_timeout) {
-        server.aof_bio_flush_stuck = 1;
-        server.aof_stuck_failover_sent = 0;
+    if (server.aof_offload_failover_timeout > 0 && ms > server.aof_offload_failover_timeout) {
         serverLog(LL_WARNING,
-                  "Offloaded AOF write has been in flight for %lld ms (aof-offload-failover-timeout is %lld ms): "
-                  "dropping clients waiting for it and rejecting writes until it completes%s.",
-                  ms, server.aof_offload_failover_timeout,
-                  server.cluster_enabled ? ", and failing over to a replica" : "");
-        replyBlockingDropHeldClients();
-        /* None of the writes past the durable offset was acknowledged or
-         * observed, so they may reach the replicas: a replica that gets them
-         * all can take over. Stop new writes, expiry and eviction so nothing
-         * lands after the failover request, and lift the replica cap (see
-         * getReplicationSendLimit()). */
-        if (server.cluster_enabled)
-            pauseActions(PAUSE_DURING_AOF_STUCK, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET & ~PAUSE_ACTION_REPLICA);
-        wakeReplicasForDurableProgress();
-        /* A forkless save waiting for durability stops waiting. */
-        replyBlockingPublishDurableOffset();
+                  "Can't persist AOF for fsync policy 'always': the offloaded write has been hung for %lld ms "
+                  "(aof-offload-failover-timeout is %lld ms). Exiting...",
+                  ms, server.aof_offload_failover_timeout);
+        exit(1);
     }
-    /* In cluster mode, hand over once a replica has caught up. */
-    if (server.aof_bio_flush_stuck && server.cluster_enabled && !server.aof_stuck_failover_sent) {
-        if (clusterAutoFailoverToSyncedReplica(false)) {
-            server.aof_stuck_failover_sent = 1;
-        } else {
-            replicationRequestAckFromReplicas();
-        }
-    }
-}
-
-/* The stuck write completed, or the node is no longer a primary: undo what
- * aofOffloadFlushCheckStuck() did. */
-void aofOffloadFlushStuckEnd(void) {
-    if (!server.aof_bio_flush_stuck) return;
-    server.aof_bio_flush_stuck = 0;
-    server.aof_stuck_failover_sent = 0;
-    unpauseActions(PAUSE_DURING_AOF_STUCK);
 }
 
 /* Make the next flushAppendOnlyFile() write and fsync on the main thread, as
@@ -1526,23 +1493,12 @@ void aofSyncNextFlush(void) {
     aof_sync_next_flush = 1;
 }
 
-/* Writes are rejected while aofOffloadFlushCheckStuck() gave up. */
-int aofOffloadFlushIsStuck(void) {
-    return server.aof_bio_flush_stuck && aofIOFlushInProgress() && iAmPrimary();
-}
-
 static void processAofBioFlushResult(void) {
     int state = atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire);
-    /* The give-up does not need the warning first: with
-     * aof-offload-flush-timeout 0 or >= aof-offload-failover-timeout the write
-     * is stuck without having timed out, and must be ended all the same. */
-    if ((state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) &&
-        (server.aof_bio_flush_timed_out || server.aof_bio_flush_stuck)) {
-        serverLog(LL_WARNING, "Offloaded AOF write completed after %lld ms%s.",
-                  (long long)(mstime() - server.aof_bio_flush_start),
-                  server.aof_bio_flush_stuck ? ", accepting writes again" : "");
+    if ((state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) && server.aof_bio_flush_timed_out) {
+        serverLog(LL_WARNING, "Offloaded AOF write completed after %lld ms.",
+                  (long long)(mstime() - server.aof_bio_flush_start));
         server.aof_bio_flush_timed_out = 0;
-        aofOffloadFlushStuckEnd();
     }
     if (state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) server.aof_bio_flush_buf_alloc = 0;
     switch (state) {
@@ -1617,9 +1573,6 @@ static int tryOffloadAofFlushToBio(void) {
     atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, memory_order_release);
     server.aof_bio_flush_start = mstime();
     server.aof_bio_flush_timed_out = 0;
-    /* The reap of a stuck job already ends the stuck state; kept as a guard,
-     * since clearing the flag alone would leave the stuck pause set. */
-    aofOffloadFlushStuckEnd();
 
     /* The buffer still uses memory until the write completes; like aof_buf,
      * it is not counted against maxmemory (freeMemoryGetNotCountedMemory()). */
@@ -1734,6 +1687,10 @@ void flushAppendOnlyFile(int force) {
     if (aof_sync_next_flush) {
         aof_sync_next_flush = 0;
     } else if (server.bio_aof_offload_enabled && server.aof_fsync == AOF_FSYNC_ALWAYS && !force &&
+               /* Replicas write synchronously: offloading there needs dirty key tracking on replicas,
+                * which is deferred to the sync replication work. A pending offloaded write is always
+                * completed above before the synchronous path runs, so a role change loses nothing. */
+               iAmPrimary() &&
                /* shortcut: the offloaded write has no integrity header/checksum, so skip it while
                 * aof-integrity-check is active; add block framing to the bio job to lift this. */
                !server.aof_integrity_active &&

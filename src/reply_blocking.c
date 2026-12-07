@@ -725,10 +725,7 @@ static _Atomic long long durable_offset_for_threads = LLONG_MAX;
 
 /* Publish the current durably committed offset for other threads. */
 void replyBlockingPublishDurableOffset(void) {
-    /* While the offloaded write is stuck the send limit is lifted, so a forkless
-     * save must not wait for durability either (see forkless.c). */
-    long long offset =
-        (isPrimaryReplyBlockingEnabled() && !aofOffloadFlushIsStuck()) ? getDurablyCommittedOffset() : LLONG_MAX;
+    long long offset = isPrimaryReplyBlockingEnabled() ? getDurablyCommittedOffset() : LLONG_MAX;
     atomic_store_explicit(&durable_offset_for_threads, offset, memory_order_release);
 }
 
@@ -1242,31 +1239,8 @@ static void dropUndurableTailOnDemotion(void) {
     }
 }
 
-/* Drop the clients whose replies wait for writes that will not become durable
- * soon (the AOF write is stuck): those on clients_waiting_ack, and those whose
- * reply is parked in the deferred buffer. They never got an answer, so they
- * can retry. */
-void replyBlockingDropHeldClients(void) {
-    if (!isPrimaryReplyBlockingEnabled()) return;
-    long long durable = getDurablyCommittedOffset();
-    listIter li;
-    listNode *ln;
-    listRewind(server.clients, &li);
-    while ((ln = listNext(&li))) {
-        client *c = listNodeValue(ln);
-        if (c->reply_blocking_state.deferred_block_offset > durable) {
-            c->reply_blocking_state.deferred_block_offset = -1;
-            server.reply_blocking.clients_disconnected_before_unblocking++;
-            freeClientAsync(c);
-        }
-    }
-    freeClientsWaitingAck(&server.reply_blocking);
-}
-
 void replyBlockingClearPrimaryState(bool was_primary) {
     if (!isReplyBlockingEnabled()) return;
-    /* A stuck-disk handover ends with this demotion. */
-    if (was_primary) aofOffloadFlushStuckEnd();
     if (was_primary) {
         /* Keep tracking only what is not durable, so that
          * replyBlockingDeniesStaleReads() refuses exactly those reads. */

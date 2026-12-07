@@ -621,18 +621,7 @@ int getReplicationSendLimit(listNode **last_node, size_t *last_pos) {
     if (ln == NULL) return 0;
     replBufBlock *block = listNodeValue(ln);
 
-    /* Also uncapped while an offloaded AOF write is stuck: replicas then get
-     * everything, so one can take over (see aofOffloadFlushCheckStuck()).
-     * Only while it is still in flight: once the worker is done, writes are
-     * accepted again (aofOffloadFlushIsStuck()) before the main thread reaps
-     * the job and clears aof_bio_flush_stuck, and those must stay capped.
-     *
-     * Lifting the cap is only acceptable because async replicas do not
-     * promise prefix consistency with the durable log: a replica may hold
-     * bytes the primary has not made durable. Once synchronous replication
-     * exists, keep async replicas capped here and hand over to an in-sync
-     * replica instead. */
-    if (!isPrimaryReplyBlockingEnabled() || aofOffloadFlushIsStuck()) {
+    if (!isPrimaryReplyBlockingEnabled()) {
         *last_node = ln;
         *last_pos = block->used;
         return 1;
@@ -1514,12 +1503,8 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * replication stream. Drain any offloaded AOF flush first so everything
      * in the snapshot is fsynced before it can reach a replica. A forkless
      * socket sync also carries writes made during the sync; it holds back
-     * the RDB EOF marker until those are durable (see forkless.c).
-     * Not while the offloaded write is stuck: the drain would block the main
-     * thread until the disk comes back, which is the hang the stuck handling
-     * avoids. The send limit is lifted in that state too (see
-     * getReplicationSendLimit()), so the snapshot may carry everything. */
-    if (isPrimaryReplyBlockingEnabled() && !aofOffloadFlushIsStuck()) {
+     * the RDB EOF marker until those are durable (see forkless.c). */
+    if (isPrimaryReplyBlockingEnabled()) {
         flushAppendOnlyFile(1);
         debugServerAssert(atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed) ==
                           server.primary_repl_offset);

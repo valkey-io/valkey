@@ -1905,6 +1905,7 @@ int rewriteConfig(char *path, int force_write) {
         standardConfig *config = dictGetVal(de);
         /* Only rewrite the primary names */
         if (config->flags & ALIAS_CONFIG) continue;
+        if ((config->flags & AUTH_CONFIG) && !rewriteConfigAuthOptionAllowed()) continue;
         if (config->interface.rewrite) config->interface.rewrite(config, dictGetKey(de), state);
     }
     dictReleaseIterator(di);
@@ -2028,7 +2029,6 @@ static sds stringConfigGet(standardConfig *config) {
 }
 
 static void stringConfigRewrite(standardConfig *config, const char *name, struct rewriteConfigState *state) {
-    if ((config->flags & AUTH_CONFIG) && !rewriteConfigAuthOptionAllowed()) return;
     rewriteConfigStringOption(state, name, *(config->data.string.config), config->data.string.default_value);
 }
 
@@ -2074,8 +2074,7 @@ static sds sdsConfigGet(standardConfig *config) {
 
 static void sdsConfigRewrite(standardConfig *config, const char *name, struct rewriteConfigState *state) {
     sds val = config->flags & MODULE_CONFIG ? getModuleStringConfig(config->privdata) : *config->data.sds.config;
-    if (!(config->flags & AUTH_CONFIG) || rewriteConfigAuthOptionAllowed())
-        rewriteConfigSdsOption(state, name, val, config->data.sds.default_value);
+    rewriteConfigSdsOption(state, name, val, config->data.sds.default_value);
     if ((val) && (config->flags & MODULE_CONFIG)) sdsfree(val);
 }
 

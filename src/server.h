@@ -548,6 +548,10 @@ typedef enum {
 #define PROTECTED_ACTION_ALLOWED_YES 1
 #define PROTECTED_ACTION_ALLOWED_LOCAL 2
 
+/* Whether CONFIG REWRITE writes AUTH_CONFIG values, see persist-auth-configs */
+#define PERSIST_AUTH_CONFIGS_YES 0
+#define PERSIST_AUTH_CONFIGS_NO 1
+
 /* Sets operations codes */
 #define SET_OP_UNION 0
 #define SET_OP_DIFF 1
@@ -1982,6 +1986,7 @@ struct valkeyServer {
     int prefetch_batch_max_size;              /* Maximum number of keys to prefetch in a single batch */
     long long events_processed_while_blocked; /* processEventsWhileBlocked() */
     int enable_protected_configs;             /* Enable the modification of protected configs, see PROTECTED_ACTION_ALLOWED_* */
+    int persist_auth_configs;                 /* Whether CONFIG REWRITE writes AUTH_CONFIG values, see PERSIST_AUTH_CONFIGS_* */
     int enable_debug_cmd;                     /* Enable DEBUG commands, see PROTECTED_ACTION_ALLOWED_* */
     int enable_module_cmd;                    /* Enable MODULE commands, see PROTECTED_ACTION_ALLOWED_* */
     int enable_debug_assert;                  /* Enable debug asserts */
@@ -3944,6 +3949,7 @@ sds keyspaceEventsFlagsToString(int flags);
                                          * a file name containing more configuration like a tls key). In this case we want  \
                                          * to apply the configuration change even if the new config value is the same as    \
                                          * the old. */
+#define AUTH_CONFIG (1ULL << 10)        /* Holds a credential. CONFIG REWRITE follows persist-auth-configs for it. */
 
 /* Numeric Flags */
 #define INTEGER_CONFIG 0              /* No flags means a simple integer configuration */
@@ -3975,6 +3981,7 @@ void resetServerSaveParams(void);
 struct rewriteConfigState; /* Forward declaration to export API. */
 int rewriteConfigRewriteLine(struct rewriteConfigState *state, const char *option, sds line, int force);
 void rewriteConfigMarkAsProcessed(struct rewriteConfigState *state, const char *option);
+int rewriteConfigAuthOptionAllowed(void);
 int rewriteConfig(char *path, int force_write);
 void initConfigValues(void);
 void removeConfig(sds name);

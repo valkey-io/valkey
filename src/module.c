@@ -14383,7 +14383,8 @@ int isModuleConfigNameRegistered(ValkeyModule *module, const char *name) {
 int moduleVerifyConfigFlags(unsigned int flags, configType type) {
     if ((flags & ~(VALKEYMODULE_CONFIG_DEFAULT | VALKEYMODULE_CONFIG_IMMUTABLE | VALKEYMODULE_CONFIG_SENSITIVE |
                    VALKEYMODULE_CONFIG_HIDDEN | VALKEYMODULE_CONFIG_PROTECTED | VALKEYMODULE_CONFIG_DENY_LOADING |
-                   VALKEYMODULE_CONFIG_BITFLAGS | VALKEYMODULE_CONFIG_MEMORY | VALKEYMODULE_CONFIG_UNSIGNED))) {
+                   VALKEYMODULE_CONFIG_BITFLAGS | VALKEYMODULE_CONFIG_MEMORY | VALKEYMODULE_CONFIG_UNSIGNED |
+                   VALKEYMODULE_CONFIG_AUTH))) {
         serverLogRaw(LL_WARNING, "Invalid flag(s) for configuration");
         return VALKEYMODULE_ERR;
     }
@@ -14603,6 +14604,7 @@ unsigned int maskModuleConfigFlags(unsigned int flags) {
     if (flags & VALKEYMODULE_CONFIG_HIDDEN) new_flags |= HIDDEN_CONFIG;
     if (flags & VALKEYMODULE_CONFIG_PROTECTED) new_flags |= PROTECTED_CONFIG;
     if (flags & VALKEYMODULE_CONFIG_DENY_LOADING) new_flags |= DENY_LOADING_CONFIG;
+    if (flags & VALKEYMODULE_CONFIG_AUTH) new_flags |= AUTH_CONFIG;
     return new_flags;
 }
 
@@ -14659,6 +14661,7 @@ unsigned int maskModuleEnumConfigFlags(unsigned int flags) {
  * * VALKEYMODULE_CONFIG_PROTECTED: This config will be only be modifiable based off the value of
  * enable-protected-configs.
  * * VALKEYMODULE_CONFIG_DENY_LOADING: This config is not modifiable while the server is loading data.
+ * * VALKEYMODULE_CONFIG_AUTH: This config holds a credential. CONFIG REWRITE follows persist-auth-configs for it.
  * * VALKEYMODULE_CONFIG_MEMORY: For numeric configs, this config will convert data unit notations into their byte
  * equivalent.
  * * VALKEYMODULE_CONFIG_BITFLAGS: For enum configs, this config will allow multiple entries to be combined as bit

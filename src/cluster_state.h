@@ -20,7 +20,7 @@ extern dictType clusterSlotDictType;
 #define CLUSTER_NODE_MYSELF (1 << 4)     /* This node is myself */
 #define CLUSTER_NODE_HANDSHAKE (1 << 5)  /* We have still to exchange the first ping */
 #define CLUSTER_NODE_NOADDR (1 << 6)     /* We don't know the address of this node */
-#define CLUSTER_NODE_MEET (1 << 7)       /* Send a MEET message to this node */
+#define CLUSTER_NODE_MEET (1 << 7)       /* Send a MEET message to this node. Raft: MEET sent, not answered yet. */
 #define CLUSTER_NODE_MIGRATE_TO (1 << 8) /* Primary eligible for replica migration. */
 #define CLUSTER_NODE_NOFAILOVER (1 << 9) /* Replica will not try to failover. */
 #define CLUSTER_NODE_LEARNER (1 << 16)   /* Raft non-voting member. */

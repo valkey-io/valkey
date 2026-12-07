@@ -2,6 +2,8 @@
 # A single valkey-server is started and we connect to its cluster bus port,
 # speaking the raft wire protocol directly.
 
+source tests/support/cluster_raft.tcl
+
 # Build a raft wire message: "RAFT" + 4-byte big-endian length + payload.
 proc raft_msg {payload} {
     set len [expr {8 + [string length $payload]}]
@@ -26,7 +28,6 @@ proc raft_send {fd payload} {
 
 # Read a raft message from a cluster bus connection. Returns the payload.
 proc raft_recv {fd {timeout 5000}} {
-    # Read 8-byte header
     fconfigure $fd -blocking 0
     set deadline [expr {[clock milliseconds] + $timeout}]
     set hdr ""
@@ -70,11 +71,11 @@ tags {tls:skip external:skip cluster singledb} {
 
 # Listen on a random port for one connection. Sets the listen port in the
 # upvar port_var and returns the listening fd, to be passed to raft_accept.
-proc raft_listen {port_var} {
+proc raft_listen {port_var {port 0}} {
     upvar $port_var listen_port
     set key [incr ::_raft_listen_seq]
     set ::_raft_accepted($key) ""
-    set listen_fd [socket -server [list _raft_on_accept $key] -myaddr 127.0.0.1 0]
+    set listen_fd [socket -server [list _raft_on_accept $key] -myaddr 127.0.0.1 $port]
     set ::_raft_listen_key($listen_fd) $key
     set listen_port [lindex [fconfigure $listen_fd -sockname] 2]
     return $listen_fd
@@ -126,20 +127,21 @@ proc raft_connect_fake_node {host cport fake_id fake_addr} {
 }
 
 # Parse an AE message and reply with AE_ACK.
-# Returns the last log index after applying the entries.
-proc raft_reply_ae_ack {fd ae_msg repl_offset} {
+# last_index defaults to the AE's prev-log-idx plus its entry count; pass
+# it explicitly to simulate a lagging follower.
+proc raft_reply_ae_ack {fd ae_msg repl_offset {last_index ""}} {
     set lines [split $ae_msg "\n"]
     set fields [split [lindex $lines 0] " "]
     # AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count>
     set term [lindex $fields 2]
     set prev_idx [lindex $fields 3]
     set count [lindex $fields 7]
-    set last_index [expr {$prev_idx + $count}]
+    if {$last_index eq ""} {
+        set last_index [expr {$prev_idx + $count}]
+    }
     raft_send $fd "AE_ACK $term 1 $last_index [lindex $fields 6] $repl_offset"
     return $last_index
 }
-
-source tests/support/cluster_raft.tcl
 
 test "Raft proto: connect to cluster bus and exchange HELLO" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
@@ -162,6 +164,112 @@ test "Raft proto: connect to cluster bus and exchange HELLO" {
         assert_match "HI *" $reply
 
         close $fd
+    }
+}
+
+test "Raft proto: no outbound link to a node only known from its HELLO" {
+    # A node that's not in the log and that we didn't MEET, e.g. a forgotten
+    # node that reconnects before it resets, is only known from its HELLO. If
+    # we connected back to it, it would learn us from our HELLO in the same
+    # way, and the two would keep each other's leftover nodes alive.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set listen [raft_listen fake_cport]
+        set fake_id [string repeat "a" 40]
+        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+        assert_equal 2 [CI 0 cluster_known_nodes]
+
+        # The node doesn't connect to the fake node.
+        assert_error "*timeout*" {raft_accept $listen 1000}
+
+        # Once the fake node disconnects, it's forgotten.
+        close $fd
+        wait_for_condition 50 100 {
+            [CI 0 cluster_known_nodes] == 1
+        } else {
+            fail "The node didn't drop the fake node"
+        }
+    }
+}
+
+test "Raft proto: reconnect to a node until it answers our MEET" {
+    # A joiner defers our MEET and answers later on the link from us. If that
+    # link drops after the HI, we must reconnect, or the MEET never returns.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set listen [raft_listen fake_cport]
+        set fake_id [string repeat "a" 40]
+        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set meet [valkey_deferring_client]
+        $meet CLUSTER MEET 127.0.0.1 [expr {$fake_cport - 10000}]
+
+        set fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd]
+        assert_match "MEET *" [raft_recv $fd]
+        set listen [raft_listen port $fake_cport]
+        raft_send $fd "HI $fake_id $fake_addr"
+        wait_for_condition 50 100 {
+            [cluster_get_node_by_id 0 $fake_id] ne {}
+        } else {
+            fail "The node didn't complete the handshake"
+        }
+        # The link drops after the node timeout, when a node only known from
+        # its HELLO would be dropped right away.
+        after 1500
+        close $fd
+
+        # The node reconnects, and the MEET returns once it's answered.
+        set fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd]
+        raft_send $fd "ADD_ME"
+        assert_equal OK [$meet read]
+        $meet close
+        close $fd
+    }
+}
+
+test "Raft proto: a new MEET to a node with an old unanswered MEET is kept until answered" {
+    # The handshake of the second MEET merges into the node left by the first
+    # one. That node must not be reaped for being older than an unanswered
+    # MEET may be, counting from the first MEET.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set fake_id [string repeat "a" 40]
+        set listen [raft_listen fake_cport]
+        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set meet1 [valkey_deferring_client]
+        $meet1 CLUSTER MEET 127.0.0.1 [expr {$fake_cport - 10000}]
+        set fd1 [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd1]
+        assert_match "MEET *" [raft_recv $fd1]
+        raft_send $fd1 "HI $fake_id $fake_addr"
+
+        # Leave the first MEET unanswered for longer than 4 node timeouts.
+        after 4500
+
+        set listen [raft_listen port $fake_cport]
+        set meet2 [valkey_deferring_client]
+        $meet2 CLUSTER MEET 127.0.0.1 [expr {$fake_cport - 10000}]
+        set fd2 [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd2]
+        assert_match "MEET *" [raft_recv $fd2]
+        set listen [raft_listen port $fake_cport]
+        raft_send $fd2 "HI $fake_id $fake_addr"
+        # The merge drops the link of the first MEET.
+        fconfigure $fd1 -blocking 0
+        wait_for_condition 50 100 {
+            [read $fd1] eq "" && [eof $fd1]
+        } else {
+            fail "The handshake didn't merge into the known node"
+        }
+        close $fd2
+
+        # The node reconnects, and the MEET returns once it's answered.
+        set fd3 [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd3]
+        raft_send $fd3 "ADD_ME"
+        assert_equal OK [$meet2 read]
+        foreach c [list $meet1 $meet2] { $c close }
+        foreach f [list $fd1 $fd3] { close $f }
     }
 }
 
@@ -266,7 +374,7 @@ test "Raft proto: learner join, voter promotion, demotion, and forget" {
         set reply [raft_recv $fd]
         assert_match "AE_ACK 1 1 2 *" $reply
         assert_equal 1 [CI 0 cluster_size]
-        assert_match "*learner*" [raft_cluster_nodes_line [srv 0 client] $learner_id]
+        assert {[cluster_has_flag [cluster_get_node_by_id 0 $learner_id] learner]}
         R 0 CLUSTER SAVECONFIG
         set nodes_conf "[lindex [R 0 CONFIG GET dir] 1]/nodes.conf"
         set fp [open $nodes_conf r]
@@ -280,7 +388,7 @@ test "Raft proto: learner join, voter promotion, demotion, and forget" {
         set reply [raft_recv $fd]
         assert_match "AE_ACK 1 1 3 *" $reply
         assert_equal 2 [CI 0 cluster_size]
-        assert {![string match "*learner*" [raft_cluster_nodes_line [srv 0 client] $learner_id]]}
+        assert {![cluster_has_flag [cluster_get_node_by_id 0 $learner_id] learner]}
 
         set ae "AE $leader_id 1 3 1 4 0 1\n"
         append ae "1 DEL_VOTER $learner_id"
@@ -288,7 +396,7 @@ test "Raft proto: learner join, voter promotion, demotion, and forget" {
         set reply [raft_recv $fd]
         assert_match "AE_ACK 1 1 4 *" $reply
         assert_equal 1 [CI 0 cluster_size]
-        assert_match "*learner*" [raft_cluster_nodes_line [srv 0 client] $learner_id]
+        assert {[cluster_has_flag [cluster_get_node_by_id 0 $learner_id] learner]}
 
         set ae "AE $leader_id 1 4 1 5 0 1\n"
         append ae "1 NODE_FORGET $learner_id 0"
@@ -296,7 +404,7 @@ test "Raft proto: learner join, voter promotion, demotion, and forget" {
         set reply [raft_recv $fd]
         assert_match "AE_ACK 1 1 5 *" $reply
         assert_equal 1 [CI 0 cluster_size]
-        assert_equal "" [raft_cluster_nodes_line [srv 0 client] $learner_id]
+        assert_equal {} [cluster_get_node_by_id 0 $learner_id]
 
         close $fd
     }
@@ -577,9 +685,9 @@ test "Raft proto: INSTALL_SNAPSHOT validation and node removal" {
             fail "cluster state not updated after the install"
         }
         assert_equal 2 [llength [R 0 CLUSTER SLOTS]]
-        set myself_line [raft_cluster_nodes_line [srv 0 client] $node_id]
-        assert_match "*,mynode.example.com *" $myself_line
-        assert_match "*nofailover*" [lindex $myself_line 2]
+        set myself [cluster_get_node_by_id 0 $node_id]
+        assert_match "*,mynode.example.com*" [dict get $myself addr]
+        assert {[cluster_has_flag $myself nofailover]}
 
         assert_match "*10.0.0.1*" [R 0 CLUSTER SLOTS]
 
@@ -673,10 +781,18 @@ test "Raft proto: entries are persisted before they are trimmed" {
             while {![string match "AE_ACK 1 1 $last *" [set reply [raft_recv $fd]]]} {}
         }
         assert_equal $last [CI 0 cluster_raft_last_applied]
+
+        # After trimming, persist two uncommitted entries in separate batches.
+        # The second append must skip the first entry, which is already on disk.
+        set committed $last
+        for {set i 0} {$i < 2} {incr i} {
+            raft_send $fd "AE $leader_id 1 $last 1 $committed 0 1\n1 NODE_INFO $leader_id $leader_addr noflags"
+            incr last
+            while {![string match "AE_ACK 1 1 $last *" [set reply [raft_recv $fd]]]} {}
+        }
         close $fd
 
-        # All committed entries must be in nodes.conf, so the node starts
-        # after a crash.
+        # Recover through the last acknowledged index after a crash.
         exec kill -9 [srv 0 pid]
         restart_server 0 true false
         assert_equal $last [expr {[CI 0 cluster_raft_last_applied] + [CI 0 cluster_raft_log_entries]}]
@@ -956,17 +1072,16 @@ test "Raft proto: REPL_OFFSETS updates node replication offset" {
     }
 }
 
-# Have the server under test MEET a fake node, which joins as a follower.
-# Returns the leader's connection to the fake node after the first AE_ACK.
-proc raft_join_fake_follower {fake_id fake_shard} {
+# Have the server under test MEET a fake learner and return its connection.
+# Leave the first AE queued if the test needs to control when it catches up.
+proc raft_join_fake_follower {fake_id fake_shard {voter_policy no} {ack_first_ae 1}} {
     # Start listening before MEET so the leader can connect.
     set cport 0
     set fd [raft_listen_and_accept cport 5000 {
         set fake_port [expr {$cport - 10000}]
-        set fake_addr "127.0.0.1:${fake_port}@${cport},,tls-port=0,shard-id=$fake_shard"
+        set fake_addr "127.0.0.1:${fake_port}@${cport},,tls-port=0,shard-id=$fake_shard,voter=$voter_policy"
 
-        # Send CLUSTER MEET without waiting for reply (it blocks until
-        # NODE_JOIN commits, which needs our AE_ACK).
+        # Start the handshake before waiting for the MEET reply.
         set meet_client [valkey_deferring_client]
         $meet_client CLUSTER MEET 127.0.0.1 $fake_port
     }]
@@ -981,11 +1096,11 @@ proc raft_join_fake_follower {fake_id fake_shard} {
     raft_send $fd "HI $fake_id $fake_addr"
     raft_send $fd "ADD_ME"
 
-    # Leader receives ADD_ME, invites us, commits NODE_JOIN, sends AE.
-    # Reply with offset=0.
-    set reply [raft_recv $fd 5000]
-    assert_match "AE *" $reply
-    raft_reply_ae_ack $fd $reply 0
+    if {$ack_first_ae} {
+        set reply [raft_recv $fd 5000]
+        assert_match "AE *" $reply
+        raft_reply_ae_ack $fd $reply 0
+    }
 
     # MEET should now complete. Consume the deferred reply.
     assert_match {OK} [$meet_client read]
@@ -1056,6 +1171,48 @@ proc raft_ack_until_idle {fd} {
         }
     }
     return $last
+}
+
+# ACK on every fake peer's link until the leader reaches the expected voter count.
+proc raft_wait_for_fake_voters {fds voters} {
+    set deadline [expr {[clock milliseconds] + 5000}]
+    while {[CI 0 cluster_size] != $voters} {
+        foreach fd $fds {
+            set remaining [expr {$deadline - [clock milliseconds]}]
+            if {$remaining <= 0} {fail "Raft cluster did not reach $voters voters"}
+            raft_reply_ae_ack $fd [raft_recv_until $fd "AE *" $remaining] 0
+        }
+    }
+    # Drain the promotion AEs before the test inspects later proposals.
+    foreach fd $fds {raft_ack_until_idle $fd}
+    return [CI 0 cluster_raft_last_applied]
+}
+
+test "Raft proto: FORGET skips a voter whose policy changes to no during catch-up" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set target [string repeat a 40]
+        set fd [raft_join_fake_follower $target [string repeat b 40] auto]
+        raft_wait_for_fake_voters $fd 2
+        set cport [lindex [fconfigure $fd -sockname] 2]
+        set addr "127.0.0.1:[expr {$cport - 10000}]@$cport,,voter=no"
+        set forget "NODE_FORGET [R 0 CLUSTER MYID] [dict get [cluster_get_myself 0] config_epoch]"
+        set loglines [count_log_lines 0]
+
+        # Hold the ACK so the leader still sees an eligible voter when FORGET arrives.
+        raft_send $fd "PROPOSE NODE_INFO $target $addr -"
+        set ae [raft_recv_until $fd "*NODE_INFO $target *voter=no*"]
+        raft_send $fd "PROPOSE $forget"
+        assert_match "REJECT transfer * $forget" [raft_recv_until $fd "REJECT *"]
+
+        # The catch-up ACK also commits the target's new policy.
+        set index [raft_reply_ae_ack $fd $ae 0]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_last_applied] >= $index
+        } else {fail "The target's policy change did not commit"}
+        verify_log_message 0 "*target $target is no longer eligible*" $loglines
+        verify_no_log_message 0 "*sent TIMEOUT_NOW to $target*" $loglines
+        close $fd
+    }
 }
 
 test "Raft proto: leader backs off next_index to the follower's last index on rejection" {
@@ -1161,50 +1318,17 @@ proc raft_ack_until {fd index} {
     }
 }
 
-# Send CLUSTER ADDVOTER on rd until the leader appends it. The learner's last
-# ACK and the command are on different connections, so the leader may get the
-# command first and reject it because the learner doesn't have the whole log.
-proc raft_propose_add_voter {rd id} {
-    for {set i 0} {$i < 50} {incr i} {
-        set appended [count_log_message 0 "Leader appended ADD_VOTER"]
-        set rejected [count_log_message 0 "rejecting ADD_VOTER"]
-        $rd CLUSTER ADDVOTER $id
-        wait_for_condition 100 10 {
-            [count_log_message 0 "Leader appended ADD_VOTER"] > $appended ||
-            [count_log_message 0 "rejecting ADD_VOTER"] > $rejected
-        } else {
-            fail "ADDVOTER was neither appended nor rejected"
-        }
-        if {[count_log_message 0 "Leader appended ADD_VOTER"] > $appended} return
-        assert_error "*rejected*" {$rd read}
-        after 10
-    }
-    fail "ADDVOTER kept being rejected"
-}
-
 test "Raft proto: an entry commits on a quorum of voters, learners don't count" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
-        # Join all first: with two voters, a join needs a voter's ACK.
-        set learner_fd [raft_join_fake_follower [string repeat "a" 40] [string repeat "b" 40]]
+        # Hold the auto learners' first ACKs so all peers join before the quorum changes.
+        set learner_id [string repeat "a" 40]
+        set peer_fds [list [raft_join_fake_follower $learner_id [string repeat "b" 40] no]]
         foreach c {c d e} {
-            lappend voter_ids [string repeat $c 40]
-            lappend voter_fds [raft_join_fake_follower [lindex $voter_ids end] [string repeat "f" 40]]
+            lappend peer_fds [raft_join_fake_follower [string repeat $c 40] [string repeat "f" 40] auto 0]
         }
-        lassign $voter_fds a_fd b_fd c_fd
-
-        # ADDVOTER needs the learner to have the whole log. All voters ack it.
-        set added {}
-        foreach id $voter_ids fd $voter_fds {
-            raft_ack_until $fd [CI 0 cluster_raft_last_applied]
-            set target [expr {[CI 0 cluster_raft_commit_index] + 1}]
-            set rd [valkey_deferring_client]
-            raft_propose_add_voter $rd $id
-            foreach v $added { raft_ack_until $v $target }
-            assert_equal OK [$rd read]
-            $rd close
-            lappend added $fd
-        }
-        assert_equal 4 [CI 0 cluster_size]
+        raft_wait_for_fake_voters $peer_fds 4
+        assert {[cluster_has_flag [cluster_get_node_by_id 0 $learner_id] learner]}
+        lassign $peer_fds learner_fd a_fd b_fd
 
         # 4 voters, quorum 3: the leader and voter A aren't enough.
         set target [expr {[CI 0 cluster_raft_commit_index] + 1}]
@@ -1222,7 +1346,7 @@ test "Raft proto: an entry commits on a quorum of voters, learners don't count" 
             fail "entry not committed on a quorum of voters"
         }
         $rd close
-        foreach fd [list $learner_fd $a_fd $b_fd $c_fd] { close $fd }
+        foreach fd $peer_fds {close $fd}
     }
 }
 
@@ -1325,7 +1449,7 @@ test "Raft proto: a new leader doesn't treat the old leader as failed if it vote
     }
 }
 
-test "Raft proto: proposal waits for a new leader instead of expiring" {
+test "Raft proto: proposal waits for a new leader and ignores the old leader's REJECT" {
     # The leader goes silent after receiving a proposal, and a new leader
     # shows up more than 2x node-timeout later. The proposal is resent to the
     # new leader, which restarts its expiry, so it commits more than 3x
@@ -1340,7 +1464,7 @@ test "Raft proto: proposal waits for a new leader instead of expiring" {
         # Listeners for the node's outbound links to the fake nodes A and B.
         set listen_a [raft_listen a_cport]
         set listen_b [raft_listen b_cport]
-        set a_addr "127.0.0.1:[expr {$a_cport - 10000}]@$a_cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set a_addr "127.0.0.1:[expr {$a_cport - 10000}]@$a_cport,,tls-port=0,shard-id=[string repeat b 40],voter=no"
         set b_addr "127.0.0.1:[expr {$b_cport - 10000}]@$b_cport,,tls-port=0,shard-id=[string repeat c 40]"
 
         # A forms a cluster of three voters (A, B and the node) and leads it.
@@ -1356,23 +1480,37 @@ test "Raft proto: proposal waits for a new leader instead of expiring" {
         assert_match "HELLO *" [raft_recv $out_b]
         raft_send $out_b "HI $b_id $b_addr"
 
-        # The node proposes a slot change to A, which never replies.
+        # The node asks to forget A. A's reply is delayed.
         set rd [valkey_deferring_client]
         set start [clock milliseconds]
-        $rd cluster addslots 0
-        set propose [raft_recv_until $out_a "PROPOSE SLOT_CHANGE *"]
+        $rd cluster forget $a_id
+        set propose [raft_recv_until $out_a "PROPOSE NODE_FORGET *"]
         set entry [string range $propose [string length "PROPOSE "] end]
 
         # B becomes leader in term 2, more than 2x node-timeout later. The node
         # resends the proposal to B.
         after 2500
         set fd_b [raft_connect_fake_node 127.0.0.1 $cport $b_id $b_addr]
-        raft_send $fd_b "AE $b_id 2 3 1 3 0 0"
+        raft_send $fd_b "AE $b_id 2 3 1 4 0 2\n2 NOOP \n2 DEL_VOTER $a_id"
         assert_equal $propose [raft_recv_until $out_b "PROPOSE *"]
 
-        # B commits it more than 3x node-timeout after it was first proposed.
+        # B asks the follower to retry after applying index 5. A's late reply
+        # refers to index 7 in its old log. Deliver the replies in that order.
+        foreach {fd index} [list $out_b 5 $out_a 7] {
+            set received [CI 0 cluster_stats_bytes_received]
+            raft_send $fd "REJECT retry-after $index $entry"
+            wait_for_condition 50 10 {
+                [CI 0 cluster_stats_bytes_received] > $received
+            } else {
+                fail "follower didn't receive the REJECT for index $index"
+            }
+        }
+
+        # Applying B's demotion must wake the proposal even after A's reply.
         after 1000
-        raft_send $fd_b "AE $b_id 2 3 1 4 0 1\n2 $entry"
+        raft_send $fd_b "AE $b_id 2 5 2 5 0 0"
+        assert_equal $propose [raft_recv_until $out_b "PROPOSE NODE_FORGET *" 1000]
+        raft_send $fd_b "AE $b_id 2 5 2 6 0 1\n2 $entry"
         assert_equal {OK} [$rd read]
         assert_morethan [expr {[clock milliseconds] - $start}] 3000
 
@@ -1632,17 +1770,10 @@ test "Raft proto: the leader answers UNCHANGED only after a quorum acks a later 
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 20000}} {
         set node_id [R 0 CLUSTER MYID]
         set f_id [string repeat "f" 40]
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
-        R 0 cluster addslots 0
-        raft_ack_until_idle $fd
-
-        # Make F a voter, so the quorum is both of us.
-        set rd [valkey_deferring_client]
-        $rd cluster addvoter $f_id
-        assert_equal OK [$rd read]
-        $rd close
-        assert_equal 2 [CI 0 cluster_size]
-        set last [raft_ack_until_idle $fd]
+        R 0 cluster addslots 0 1
+        set learner [raft_join_fake_follower [string repeat "c" 40] [string repeat "8" 40] no]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto]
+        set last [raft_wait_for_fake_voters $fd 2]
         set commit [CI 0 cluster_raft_commit_index]
         set term [CI 0 cluster_raft_current_term]
 
@@ -1652,20 +1783,74 @@ test "Raft proto: the leader answers UNCHANGED only after a quorum acks a later 
         raft_send $fd "PROPOSE $entry"
         set round [lindex [raft_ae_header [raft_recv_until $fd "AE *"]] 6]
 
+        # Queue a second request in a later round. Even an ACK of that round
+        # from the learner leaves both requests pending.
+        set next_entry "SLOT_CHANGE $node_id 1 $node_id 1 1"
+        raft_send $fd "PROPOSE $next_entry"
+        set next_round [lindex [raft_ae_header [raft_recv_until $fd "AE *"]] 6]
+        assert {$next_round > $round}
+        set invalid "PROPOSE SLOT_CHANGE $node_id 1 $node_id 1 16384"
+        raft_send $learner "AE_ACK $term 1 $last $next_round 0"
+        raft_send $learner $invalid
+        raft_recv_until $learner "REJECT *"
+
         # An ACK of an older round doesn't confirm it. A malformed proposal
         # follows, which gets REJECT right away. If the ACK had confirmed
         # the read, UNCHANGED would come first on the same link.
         raft_send $fd "AE_ACK $term 1 $last [expr {$round - 1}] 0"
-        raft_send $fd "PROPOSE SLOT_CHANGE $node_id 1 $node_id 1 16384"
+        raft_send $fd $invalid
         while {![string match "REJECT *" [set msg [raft_recv $fd]]]} {
             assert_no_match "UNCHANGED *" $msg
         }
 
-        # An ACK of that round confirms it, with nothing appended for it.
+        # Each voter ACK releases only the requests up to its round.
         raft_send $fd "AE_ACK $term 1 $last $round 0"
         assert_equal "UNCHANGED $commit $entry" [raft_recv_until $fd "UNCHANGED *"]
+        raft_send $fd $invalid
+        while {![string match "REJECT *" [set msg [raft_recv $fd]]]} {
+            assert_no_match "UNCHANGED *" $msg
+        }
+        raft_send $fd "AE_ACK $term 1 $last $next_round 0"
+        assert_equal "UNCHANGED $commit $next_entry" [raft_recv_until $fd "UNCHANGED *"]
         assert_equal $commit [CI 0 cluster_raft_commit_index]
+        close $learner
         close $fd
+    }
+}
+
+test "Raft proto: one voter ACK confirms two reads in order while another voter lags" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 20000}} {
+        set leader [R 0 CLUSTER MYID]
+        R 0 cluster addslots 0 1
+        # Hold the lagging peer's ACK until the other peer becomes a voter.
+        set lagging [raft_join_fake_follower [string repeat "b" 40] [string repeat "9" 40] auto 0]
+        set voter [raft_join_fake_follower [string repeat "a" 40] [string repeat "8" 40] auto]
+        set last [raft_wait_for_fake_voters $voter 2]
+        raft_ack_until $lagging $last
+        set commit [raft_wait_for_fake_voters $voter 3]
+
+        # The REJECT marks when the leader has received each read. Wait for
+        # a broadcast after it before proposing the next read.
+        set invalid "PROPOSE SLOT_CHANGE $leader 1 $leader 1 16384"
+        set expected {}
+        foreach slot {0 1} {
+            set entry "SLOT_CHANGE $leader 1 $leader 1 $slot"
+            lappend expected "UNCHANGED $commit $entry"
+            puts -nonewline $voter "[raft_msg "PROPOSE $entry"][raft_msg $invalid]"
+            flush $voter
+            while {![string match "REJECT *" [set msg [raft_recv $voter]]]} {
+                assert_no_match "UNCHANGED *" $msg
+            }
+            set ae [raft_recv_until $voter "AE *"]
+        }
+
+        # Only the up-to-date voter ACKs, and only once, for the later round.
+        raft_reply_ae_ack $voter $ae 0
+        foreach reply $expected {
+            assert_equal $reply [raft_recv_until $voter "UNCHANGED *"]
+        }
+        close $voter
+        close $lagging
     }
 }
 
@@ -1676,16 +1861,9 @@ test "Raft proto: a read confirmed by the ACK that commits a change isn't unchan
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 20000}} {
         set node_id [R 0 CLUSTER MYID]
         set f_id [string repeat "f" 40]
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
         R 0 cluster addslots 0
-        raft_ack_until_idle $fd
-
-        # Make F a voter, so the quorum is both of us.
-        set rd [valkey_deferring_client]
-        $rd cluster addvoter $f_id
-        assert_equal OK [$rd read]
-        $rd close
-        set last [raft_ack_until_idle $fd]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto]
+        set last [raft_wait_for_fake_voters $fd 2]
         set term [CI 0 cluster_raft_current_term]
 
         # F forwards a SETSLOT NODE for the current owner, then a change of
@@ -1717,16 +1895,9 @@ test "Raft proto: the leader completes its proposal only with its own entry" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 20000}} {
         set node_id [R 0 CLUSTER MYID]
         set f_id [string repeat "f" 40]
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
         R 0 cluster addslots 0
-        raft_ack_until_idle $fd
-
-        # Make F a voter, so nothing commits without its ACK.
-        set rd [valkey_deferring_client]
-        $rd cluster addvoter $f_id
-        assert_equal OK [$rd read]
-        $rd close
-        set last [raft_ack_until_idle $fd]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto]
+        set last [raft_wait_for_fake_voters $fd 2]
         set term [CI 0 cluster_raft_current_term]
 
         # F proposes slot 1 to the node, then to F. Then a client proposes
@@ -1765,16 +1936,9 @@ test "Raft proto: a proposal completes after its leader's log tail is replaced" 
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 20000}} {
         set node_id [R 0 CLUSTER MYID]
         set f_id [string repeat "f" 40]
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
         R 0 cluster addslots 0
-        raft_ack_until_idle $fd
-
-        # Make F a voter, so nothing commits without its ACK.
-        set rd [valkey_deferring_client]
-        $rd cluster addvoter $f_id
-        assert_equal OK [$rd read]
-        $rd close
-        set last [raft_ack_until_idle $fd]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto]
+        set last [raft_wait_for_fake_voters $fd 2]
         set term [CI 0 cluster_raft_current_term]
 
         # Slots 1 and 2 are appended, but not committed.
@@ -1828,7 +1992,7 @@ test "Raft proto: the leader doesn't append a slot change that changes nothing" 
         foreach ranges {16384 {0 16384}} {
             set entry "SLOT_CHANGE $node_id 1 $node_id 1 $ranges"
             raft_send $fd "PROPOSE $entry"
-            assert_equal "REJECT rejected $entry" [raft_recv_until $fd "REJECT *"]
+            assert_equal "REJECT rejected $last $entry" [raft_recv_until $fd "REJECT *"]
         }
         after 100
         assert_equal $last [CI 0 cluster_raft_commit_index]
@@ -1842,34 +2006,9 @@ test "Raft proto: the leader doesn't append a slot change that changes nothing" 
 # to the raft log (commit index unchanged, cluster state unchanged).
 # --------------------------------------------------------------------------
 
-start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 2000 loglevel debug}} {
-    # Shared setup: form cluster and assign slots.
-    R 0 CLUSTER MEET [srv -1 host] [srv -1 port]
-    raft_add_voter [srv 0 client] [R 1 CLUSTER MYID]
-
-    wait_for_condition 50 100 {
-        [CI 0 cluster_size] == 2 &&
-        [CI 1 cluster_size] == 2
-    } else {
-        fail "Cluster did not form"
-    }
-
-    R 0 CLUSTER ADDSLOTSRANGE 0 16383
-
-    wait_for_condition 50 100 {
-        [CI 0 cluster_slots_assigned] == 16384 &&
-        [CI 1 cluster_slots_assigned] == 16384
-    } else {
-        fail "Slots not assigned"
-    }
-
+start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 loglevel debug}} {
     set node_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
-
-    # Make r1 a replica of r0. This commits a SET_REPLICA_OF entry
-    # which bumps the shard epoch from 0 to 1.
-    R 1 CLUSTER REPLICATE $node_id
-
     set port [srv 0 port]
     set cport [expr {$port + 10000}]
 
@@ -1962,6 +2101,38 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft c
             # Verify log index unchanged (rejected at pre-validation, epoch not bumped).
             set commit_after [CI 0 cluster_raft_commit_index]
             assert_equal $commit_before $commit_after
+
+            close $fd
+        }
+    }
+
+    # An invalid shard-id is rejected before it's used as a shard-id. A short
+    # one used to be read past its end, and a promoting SET_REPLICA_OF with a
+    # non-hex one was committed into the node's shard-id.
+    set invalid_shard_proposals [list \
+        [list "FAILOVER with a short shard-id" "PROPOSE FAILOVER $node1_id $node_id x 0"] \
+        [list "SET_REPLICA_OF with a short shard-id" "PROPOSE SET_REPLICA_OF $node1_id x 0 - y 0"] \
+        [list "SET_REPLICA_OF with a non-hex shard-id" \
+            "PROPOSE SET_REPLICA_OF $node1_id [string repeat a 40] 0 - [string repeat X 40] 0"] \
+    ]
+
+    foreach case $invalid_shard_proposals {
+        lassign $case desc propose_msg
+
+        test "Raft shard epoch: $desc is rejected at pre-validation" {
+            set commit_before [CI 0 cluster_raft_commit_index]
+            set loglines [count_log_lines 0]
+
+            set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+            raft_send $fd $propose_msg
+            if {[catch {raft_recv $fd 2000} reply]} {
+                fail "$desc wasn't rejected: $reply"
+            }
+            assert_match "REJECT *" $reply
+            wait_for_log_messages 0 {"*Leader pre-validation: rejecting*"} $loglines 1000 10
+
+            assert_equal $commit_before [CI 0 cluster_raft_commit_index]
+            assert_match "*$node1_id*slave $node_id*" [R 0 CLUSTER NODES]
 
             close $fd
         }
@@ -2104,6 +2275,368 @@ test "Raft proto: NODE_FORGET resets tracking from AE_ACK" {
  
         close $fd0
         close $fd1
+    }
+}
+
+test "Raft proto: lagged learner is not auto-promoted" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set fake_id [string repeat "9" 40]
+        set fake_shard [string repeat "8" 40]
+
+        # MEET commits NODE_JOIN(learner) under quorum=1. Lag the AE ACK so
+        # match_index stays 0 and auto-promote must not pick us.
+        set fake_cport 0
+        set fd [raft_listen_and_accept fake_cport 5000 {
+            set fake_port [expr {$fake_cport - 10000}]
+            set fake_addr "127.0.0.1:${fake_port}@${fake_cport},,tls-port=0,shard-id=$fake_shard"
+            set meet_client [valkey_deferring_client]
+            $meet_client CLUSTER MEET 127.0.0.1 $fake_port
+        }]
+
+        set reply [raft_recv $fd 5000]
+        assert_match "HELLO *" $reply
+        set reply [raft_recv $fd 5000]
+        assert_match "MEET *" $reply
+        raft_send $fd "HI $fake_id $fake_addr"
+        raft_send $fd "ADD_ME"
+
+        set reply [raft_recv $fd 5000]
+        assert_match "AE *" $reply
+        raft_reply_ae_ack $fd $reply 0 0
+
+        wait_for_condition 50 100 {
+            [cluster_has_flag [cluster_get_node_by_id 0 $fake_id] learner]
+        } else {
+            fail "learner did not join"
+        }
+
+        after 2000
+        assert {[cluster_has_flag [cluster_get_node_by_id 0 $fake_id] learner]}
+
+        close $fd
+        $meet_client close
+    }
+}
+
+# Leave the replacement connected without ACKing the old voter's policy change.
+proc raft_join_lagging_replacement {policy} {
+    set voters [CI 0 cluster_size]
+    set old_id [R 1 CLUSTER MYID]
+    set fd [raft_join_fake_follower [string repeat a 40] [string repeat b 40] $policy 0]
+    set loglines [count_log_lines 0]
+    raft_set_voter 1 no
+    set ae [raft_recv_until $fd "* NODE_INFO $old_id *voter=no*"]
+    wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+    after 300
+    assert_equal $voters [CI 0 cluster_size]
+    return [list $fd $ae]
+}
+
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+    test "Raft proto: keep the old voter until its yes replacement catches up" {
+        set loglines [count_log_lines 0]
+        lassign [raft_join_lagging_replacement yes] fd ae
+        raft_reply_ae_ack $fd $ae 0
+        wait_for_condition 100 50 {
+            [CI 1 cluster_raft_role] eq "learner"
+        } else {fail "Old voter was not demoted"}
+        verify_log_message 0 "*Leader appended ADD_VOTER*Leader appended DEL_VOTER*" $loglines
+        assert_equal 2 [CI 0 cluster_size]
+        close $fd
+    }
+}
+
+start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+    test "Raft proto: keep the old voter until its lagging auto replacement disconnects" {
+        lassign [raft_join_lagging_replacement auto] fd
+        close $fd
+        wait_for_raft_cluster_size 4
+        assert {![cluster_has_flag [cluster_get_node_by_id 0 [string repeat a 40]] fail]}
+    }
+}
+
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}} {
+    test "Raft proto: at most one distinct membership transition in flight" {
+        # Pause followers so the leader can append but not commit (quorum 2/3).
+        pause_process [srv -1 pid]
+        pause_process [srv -2 pid]
+
+        set cport [expr {[srv 0 port] + 10000}]
+        set f1 [string repeat "a" 40]
+        set f2 [string repeat "b" 40]
+        set a1 "127.0.0.1:9001@19001,,tls-port=0,shard-id=[string repeat "c" 40]"
+        set a2 "127.0.0.1:9002@19002,,tls-port=0,shard-id=[string repeat "d" 40]"
+
+        set fd1 [raft_connect_fake_node 127.0.0.1 $cport $f1 $a1]
+        raft_send $fd1 "PROPOSE NODE_JOIN $f1 $a1 voter"
+        after 500
+        set idx [expr {[CI 0 cluster_raft_last_applied] + 1}]
+
+        set fd2 [raft_connect_fake_node 127.0.0.1 $cport $f2 $a2]
+        raft_send $fd2 "PROPOSE NODE_JOIN $f2 $a2 voter"
+        set reply [raft_recv $fd2 2000]
+        assert_match "REJECT retry-after $idx NODE_JOIN *" $reply
+
+        # Same node, different payload is CONFLICT, not SAME.
+        raft_send $fd1 "PROPOSE NODE_JOIN $f1 $a2 voter"
+        set reply [raft_recv $fd1 2000]
+        assert_match "REJECT retry-after $idx NODE_JOIN *" $reply
+        assert_equal 1 [raft_inflight_count [srv 0 client] NODE_JOIN]
+
+        # Re-proposing the in-flight NODE_JOIN is SAME, not a second entry.
+        raft_send $fd1 "PROPOSE NODE_JOIN $f1 $a1 voter"
+        set got [catch {raft_recv $fd1 400} reply]
+        if {!$got} {
+            assert_no_match "REJECT *" $reply
+        }
+        assert_equal 1 [raft_inflight_count [srv 0 client] NODE_JOIN]
+
+        close $fd1
+        close $fd2
+        resume_process [srv -1 pid]
+        resume_process [srv -2 pid]
+    }
+}
+
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}} {
+    test "Raft proto: duplicate FORGET shares an entry and a conflicting FORGET retries after apply" {
+        # The leader retries the second quorum change once it applies the first.
+        # Pause followers so the first cannot commit until we resume them.
+        set id1 [R 1 CLUSTER MYID]
+        set id2 [R 2 CLUSTER MYID]
+        assert_equal OK [R 1 CLUSTER FLUSHSLOTS]
+        assert_equal OK [R 2 CLUSTER FLUSHSLOTS]
+
+        pause_process [srv -1 pid]
+        pause_process [srv -2 pid]
+        set c1 [valkey_deferring_client]
+        $c1 CLUSTER FORGET $id1
+        wait_for_blocked_client
+        assert_equal 1 [raft_inflight_count [srv 0 client] NODE_FORGET]
+
+        # Put a NODE_INFO after the FORGET so the duplicate must match an entry before the log tail.
+        R 0 CONFIG SET cluster-announce-hostname after-forget.example
+        assert {[raft_inflight_count [srv 0 client] NODE_INFO] > 0}
+        set duplicate [valkey_deferring_client]
+        $duplicate CLUSTER FORGET $id1
+
+        set c2 [valkey_deferring_client]
+        $c2 CLUSTER FORGET $id2
+        wait_for_blocked_clients_count 3
+        assert_equal 1 [raft_inflight_count [srv 0 client] NODE_FORGET]
+
+        resume_process [srv -1 pid]
+        resume_process [srv -2 pid]
+        wait_for_condition 100 50 {
+            [CI 0 cluster_size] == 1
+        } else {
+            fail "second FORGET did not retry after the first was applied: size=[CI 0 cluster_size]"
+        }
+        wait_for_blocked_clients_count 0
+        assert_equal OK [$c1 read]
+        assert_equal OK [$duplicate read]
+        assert_equal OK [$c2 read]
+        $c1 close
+        $duplicate close
+        $c2 close
+        pause_process [srv -1 pid]
+        pause_process [srv -2 pid]
+    }
+}
+
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}} {
+    test "Raft proto: second DEL_VOTER waits on the in-flight entry" {
+        set id [R 1 CLUSTER MYID]
+        pause_process [srv -1 pid]
+        pause_process [srv -2 pid]
+
+        set cport [expr {[srv 0 port] + 10000}]
+        set fd [raft_connect_fake_node 127.0.0.1 $cport [string repeat "e" 40] \
+            "127.0.0.1:9001@19001,,tls-port=0,shard-id=[string repeat "f" 40]"]
+        raft_send $fd "PROPOSE DEL_VOTER $id"
+        after 300
+        raft_send $fd "PROPOSE DEL_VOTER $id"
+        after 300
+        assert_equal 1 [raft_inflight_count [srv 0 client] DEL_VOTER]
+
+        close $fd
+        resume_process [srv -1 pid]
+        resume_process [srv -2 pid]
+        wait_for_condition 100 50 {
+            [raft_inflight_count [srv 0 client] DEL_VOTER] == 0
+        } else {
+            fail "DEL_VOTER did not apply"
+        }
+    }
+}
+
+test "Raft proto: partially processed AE should not commit past what's verified" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        
+        set l0_id [string repeat "c" 40]
+        set l0_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=[string repeat f 40]"
+        set l1_id [string repeat "d" 40]
+        set l1_addr "127.0.0.1:9995@19995,,tls-port=0,shard-id=[string repeat e 40]"
+ 
+        # Leader in term 2 sends two noop entries and commit 0
+        # Follower responds acknowledging term, success=1, last index=2
+        set fd0 [raft_connect_fake_node 127.0.0.1 $cport $l0_id $l0_addr]
+        raft_send $fd0 "AE $l0_id 2 0 0 0 0 2\n2 NOOP -\n2 NOOP -"
+        assert_match "AE_ACK 2 1 2 *" [raft_recv_until $fd0 "AE_ACK *"]
+
+        # Leader in term 3 sends a noop, then a new entry type, with commit 2
+        # If follower doesn't have this entry type, we can't have it committed
+        set fd1 [raft_connect_fake_node 127.0.0.1 $cport $l1_id $l1_addr]
+        raft_send $fd1 "AE $l1_id 3 0 0 2 0 2\n2 NOOP -\n3 FUTURE_ENTRY_TYPE -"
+        raft_recv_until $fd1 "AE_ACK *"
+        assert_equal 1 [CI 0 cluster_raft_commit_index]
+
+        close $fd0
+        close $fd1
+    }
+}
+
+test "Raft proto: commit index never moves backwards on an incompatible entry" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set l0_id [string repeat "c" 40]
+        set l0_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=[string repeat f 40]"
+        set l1_id [string repeat "d" 40]
+        set l1_addr "127.0.0.1:9995@19995,,tls-port=0,shard-id=[string repeat e 40]"
+
+        # First we commit two entries
+        set fd0 [raft_connect_fake_node 127.0.0.1 $cport $l0_id $l0_addr]
+        raft_send $fd0 "AE $l0_id 2 0 0 0 0 2\n2 NOOP -\n2 NOOP -"
+        assert_match "AE_ACK 2 1 2 *" [raft_recv_until $fd0 "AE_ACK *"]
+        raft_send $fd0 "AE $l0_id 2 2 2 2 0 0"
+        raft_recv_until $fd0 "AE_ACK *"
+        assert_equal 2 [CI 0 cluster_raft_commit_index]
+
+        # Then, we get the new entry to try with an incompatible entry
+        set fd1 [raft_connect_fake_node 127.0.0.1 $cport $l1_id $l1_addr]
+        raft_send $fd1 "AE $l1_id 3 0 0 3 0 1\n3 FUTURE_ENTRY_TYPE -"
+        raft_recv_until $fd1 "AE_ACK *"
+
+        assert_equal 2 [CI 0 cluster_raft_commit_index]
+        assert_equal 2 [CI 0 cluster_raft_last_applied]
+
+        close $fd0
+        close $fd1
+    }
+}
+
+test "Raft proto: another node at a member's address doesn't count as the member" {
+    # A member is replaced by a new node that reuses its address without its
+    # nodes.conf, e.g. a new pod with the same IP. The leader reconnects, and
+    # the new node answers HI with its own ID. Its ACK must not count as the
+    # old member's.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set f_id [string repeat "f" 40]
+        # Hold F's first ACK so the slot assignment commits before promotion.
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto 0]
+        R 0 cluster addslots 0
+        set last [raft_wait_for_fake_voters $fd 2]
+        set commit [CI 0 cluster_raft_commit_index]
+        set term [CI 0 cluster_raft_current_term]
+        set f_addr [dict get [cluster_get_node_by_id 0 $f_id] addr]
+        set f_cport [lindex [split [lindex [split $f_addr "@"] 1] ","] 0]
+
+        # F is gone, and an entry is appended that needs its ACK.
+        set listen [raft_listen port $f_cport]
+        close $fd
+        set rd [valkey_deferring_client]
+        $rd cluster addslots 1
+
+        # A new node answers on F's address with its own ID, and acks.
+        set fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd]
+        set listen [raft_listen port $f_cport]
+        set y_id [string repeat "e" 40]
+        set y_addr "127.0.0.1:[expr {$f_cport - 10000}]@$f_cport,,tls-port=0,shard-id=[string repeat 8 40]"
+        raft_send $fd "HI $y_id $y_addr"
+        raft_send $fd "AE_ACK $term 1 [expr {$last + 1}] 0 0"
+
+        # The leader drops that link before the ACK and connects again, and
+        # the entry isn't committed. It proposes NODE_FAIL for F, but only
+        # once, though the same happens on every reconnect.
+        set fd2 [raft_accept $listen]
+        assert_equal $commit [CI 0 cluster_raft_commit_index]
+        assert_equal 1 [s blocked_clients]
+        assert_match "HELLO *" [raft_recv $fd2]
+        set listen [raft_listen port $f_cport]
+        raft_send $fd2 "HI $y_id $y_addr"
+        set fd3 [raft_accept $listen]
+        assert_equal 2 [count_log_message 0 "answered on the link to $f_id"]
+        assert_equal 1 [count_log_message 0 "answers at the address of $f_id, proposing NODE_FAIL"]
+
+        $rd close
+        foreach f [list $fd $fd2 $fd3] { close $f }
+    }
+}
+
+test "Raft proto: the link to a member's old address is dropped when the address changes" {
+    # The leader connects to F's address, then learns F's new address before
+    # the HI. It drops the link to the old address, like gossip, so a node
+    # that now has the old address can't answer on it as F.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set f_id [string repeat "f" 40]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
+        R 0 cluster addslots 0
+        raft_ack_until_idle $fd
+        set f_addr [dict get [cluster_get_node_by_id 0 $f_id] addr]
+        set f_cport [lindex [split [lindex [split $f_addr "@"] 1] ","] 0]
+
+        # The leader reconnects to F's old address and sends HELLO.
+        set listen [raft_listen port $f_cport]
+        close $fd
+        set fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd]
+
+        # F says HELLO from its new address before the HI.
+        set new_listen [raft_listen new_cport]
+        set new_addr "127.0.0.1:[expr {$new_cport - 10000}]@$new_cport,,tls-port=0"
+        set in_fd [raft_connect 127.0.0.1 [expr {[srv 0 port] + 10000}]]
+        raft_send $in_fd "HELLO $f_id $new_addr"
+        assert_match "HI *" [raft_recv $in_fd]
+        assert_match "*@$new_cport*" [dict get [cluster_get_node_by_id 0 $f_id] addr]
+
+        # The link to the old address is closed right away, before the cron
+        # would drop it for not getting a HI, and the leader connects to the
+        # new address.
+        fconfigure $fd -blocking 0
+        wait_for_condition 10 100 {
+            [read $fd] eq "" && [eof $fd]
+        } else {
+            fail "the leader didn't drop the link to the old address"
+        }
+        assert_equal 1 [count_log_message 0 "Address of node $f_id changed to 127.0.0.1:$new_cport"]
+        set fd2 [raft_accept $new_listen]
+        assert_match "HELLO *" [raft_recv $fd2]
+        foreach f [list $fd $fd2 $in_fd] { close $f }
+    }
+}
+
+test "Raft proto: a HELLO from myself is dropped" {
+    # A node that took over another node's address connects to that node,
+    # i.e. to itself, and gets its own HELLO.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0"
+        set fd [raft_connect 127.0.0.1 $cport]
+        raft_send $fd "HELLO $node_id $node_addr"
+
+        # The node closes the link instead of answering HI.
+        fconfigure $fd -blocking 0
+        wait_for_condition 50 100 {
+            [read $fd] eq "" && [eof $fd]
+        } else {
+            fail "the node didn't close the link"
+        }
+        assert_equal 1 [count_log_message 0 "Received HELLO from myself"]
+        assert_equal 1 [llength [get_cluster_nodes 0]]
+        close $fd
     }
 }
 

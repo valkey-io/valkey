@@ -7,6 +7,34 @@ start_cluster 3 3 {tags {external:skip cluster}} {
 
 set cluster [valkey_cluster 127.0.0.1:[srv 0 port]]
 
+test "SPUBLISH is only sent to nodes in the same shard" {
+    for {set j 0} {$j < 6} {incr j} {
+        R $j CONFIG RESETSTAT
+    }
+
+    # Slot 866 is served by node 0.
+    R 0 SPUBLISH hello world
+    set sent [CI 0 cluster_stats_pubsub_bytes_sent]
+    assert_morethan $sent 0
+
+    set shard [R 0 CLUSTER MYSHARDID]
+    set others {}
+    for {set j 1} {$j < 6} {incr j} {
+        if {[R $j CLUSTER MYSHARDID] ne $shard} {
+            lappend others $j
+            continue
+        }
+        wait_for_condition 50 100 {
+            [CI $j cluster_stats_pubsub_bytes_received] == $sent
+        } else {
+            fail "node $j in the same shard didn't receive the SPUBLISH"
+        }
+    }
+    foreach j $others {
+        assert_equal 0 [CI $j cluster_stats_pubsub_bytes_received]
+    }
+}
+
 test "Pub/Sub shard basics" {
     set slot [$cluster cluster keyslot "channel.0"]
     array set publishnode [$cluster masternode_for_slot $slot]

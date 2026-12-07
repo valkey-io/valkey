@@ -2,7 +2,6 @@
 
 source tests/support/cli.tcl
 source tests/support/cluster.tcl
-source tests/support/cluster_raft.tcl
 
 proc config_set_all_nodes {keyword value} {
     for {set j 0} {$j < [llength $::servers]} {incr j} {
@@ -146,6 +145,27 @@ proc wait_for_cluster_size {cluster_size} {
     }
 }
 
+# CLUSTER INFO cluster_size is the Raft voter count, not cluster_known_nodes.
+# Target is 5 (RAFT_TARGET_VOTERS in src/cluster_raft.c).
+proc raft_cluster_size_consistent {size} {
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        if {![process_is_alive [srv -$j pid]]} continue
+        if {[process_is_paused [srv -$j pid]]} continue
+        if {[CI $j cluster_size] != $size} {
+            return 0
+        }
+    }
+    return 1
+}
+
+proc wait_for_raft_cluster_size {size} {
+    wait_for_condition 1000 50 {
+        [raft_cluster_size_consistent $size] eq 1
+    } else {
+        fail "raft cluster_size did not reach $size"
+    }
+}
+
 # Check that cluster nodes agree about "state", or raise an error.
 proc wait_for_cluster_state {state} {
     for {set j 0} {$j < [llength $::servers]} {incr j} {
@@ -250,11 +270,6 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
         }
     }
 
-    # See raft_promote_start_cluster_voters: test-only multi-voter restore.
-    if {$::cluster_raft} {
-        raft_promote_start_cluster_voters $node_count
-    }
-
     $slot_allocator $masters $replicas
 
     wait_for_cluster_propagation
@@ -273,6 +288,17 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
 
     wait_for_cluster_propagation
     wait_for_cluster_state "ok"
+
+    # Wait for voter promotion. Some tests pause nodes as soon as setup
+    # returns. The leader is always a voter, even with "cluster-voter no".
+    if {$node_count > 1 && [lindex [R 0 CONFIG GET cluster-protocol] 1] eq "raft"} {
+        switch [lindex [R 0 CONFIG GET cluster-voter] 1] {
+            auto {set voters [expr {min($node_count, 5)}]}
+            yes  {set voters $node_count}
+            no   {set voters 1}
+        }
+        wait_for_raft_cluster_size $voters
+    }
 }
 
 # Start a cluster with the given number of masters and replicas. Replicas

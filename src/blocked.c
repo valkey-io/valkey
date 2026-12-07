@@ -254,9 +254,12 @@ void unblockClient(client *c, int queue_for_reprocessing) {
         unlinkBlockInUseClient(c);
         break;
     case BLOCKED_ASYNC:
-        /* The async handle is owned by the caller. When the operation
-         * completes, the callback will look up the client by ID and
-         * find it gone. No cleanup needed here. */
+        /* A completed operation may still have the client queued for unblocking.
+         * Before completion, the caller owns the handle and looks up the client by ID. */
+        if (c->bstate->async_unblock_list_node) {
+            listDelNode(server.clients_pending_async_unblock, c->bstate->async_unblock_list_node);
+            c->bstate->async_unblock_list_node = NULL;
+        }
         break;
     default:
         serverPanic("Unknown btype in unblockClient().");
@@ -807,7 +810,9 @@ void unblockClientAsync(client *c) {
         server.blocked_clients_by_type[BLOCKED_ASYNC]--;
     } else {
         /* Async completion — defer to blockedBeforeSleep. */
+        serverAssert(c->bstate->async_unblock_list_node == NULL);
         listAddNodeTail(server.clients_pending_async_unblock, c);
+        c->bstate->async_unblock_list_node = listLast(server.clients_pending_async_unblock);
     }
 }
 
@@ -1123,9 +1128,7 @@ void blockedBeforeSleep(void) {
 
     /* Unblock clients pending async completion (e.g. Raft commits). */
     while (listLength(server.clients_pending_async_unblock)) {
-        listNode *ln = listFirst(server.clients_pending_async_unblock);
-        client *c = ln->value;
-        listDelNode(server.clients_pending_async_unblock, ln);
+        client *c = listNodeValue(listFirst(server.clients_pending_async_unblock));
         commitDeferredReplyBuffer(c, 0);
         updateStatsOnUnblock(c, 0, 0, 0);
         unblockClient(c, 1);

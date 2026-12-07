@@ -3,14 +3,18 @@
 
 source tests/support/cluster_raft.tcl
 
-# Form a cluster led by node 0, with nodes 1..num_voters-1 as voters and the
-# rest as learners.
+# MEET everyone and let auto-promotion form the voting set. start_cluster is
+# not used: it assigns slots, and NODE_FORGET rejects a primary that still
+# owns them. Extra nodes (num_voters..num_nodes-1) keep cluster-voter no so
+# they stay learners.
 proc raft_form_cluster {num_voters num_nodes} {
+    # Pin extra nodes before MEET so NODE_JOIN carries voter=no and auto-promote
+    # never makes them voters.
+    for {set i $num_voters} {$i < $num_nodes} {incr i} {
+        raft_set_voter $i no
+    }
     for {set i 1} {$i < $num_nodes} {incr i} {
         R 0 CLUSTER MEET [srv -$i host] [srv -$i port]
-    }
-    for {set i 1} {$i < $num_voters} {incr i} {
-        raft_add_voter [srv 0 client] [R $i CLUSTER MYID]
     }
     wait_for_condition 100 100 {
         [raft_cluster_formed $num_voters $num_nodes]
@@ -30,44 +34,23 @@ proc raft_cluster_formed {num_voters num_nodes} {
 
 tags {external:skip cluster singledb} {
 
-test "Raft: leader steps down after losing quorum freshness" {
-    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
-        set r0 [srv 0 client]
-        $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-        $r0 CLUSTER MEET [srv -2 host] [srv -2 port]
-        raft_add_voter $r0 [[srv -1 client] CLUSTER MYID]
-        raft_add_voter $r0 [[srv -2 client] CLUSTER MYID]
-
-        wait_for_condition 50 100 {
-            [CI 0 cluster_size] == 3 &&
-            [CI 1 cluster_size] == 3 &&
-            [CI 2 cluster_size] == 3
-        } else {
-            fail "Cluster did not form: sizes=[CI 0 cluster_size],[CI 1 cluster_size],[CI 2 cluster_size]"
-        }
-
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
+    test "Raft: leader steps down after losing quorum freshness" {
         assert_equal [CI 0 cluster_raft_role] "leader"
-        set leader_idx 0
 
-        set paused [list]
-        foreach idx {0 1 2} {
-            if {$idx == $leader_idx} continue
-            pause_process [srv [expr {-$idx}] pid]
-            lappend paused $idx
-        }
+        pause_process [srv -1 pid]
+        pause_process [srv -2 pid]
 
         wait_for_condition 100 50 {
-            [CI $leader_idx cluster_raft_role] eq "follower"
+            [CI 0 cluster_raft_role] eq "follower"
         } else {
-            foreach idx $paused {
-                resume_process [srv [expr {-$idx}] pid]
-            }
-            fail "Leader did not step down after losing quorum freshness: role=[CI $leader_idx cluster_raft_role] leader=[CI $leader_idx cluster_raft_leader]"
+            resume_process [srv -1 pid]
+            resume_process [srv -2 pid]
+            fail "Leader did not step down after losing quorum freshness: role=[CI 0 cluster_raft_role] leader=[CI 0 cluster_raft_leader]"
         }
 
-        foreach idx $paused {
-            resume_process [srv [expr {-$idx}] pid]
-        }
+        resume_process [srv -1 pid]
+        resume_process [srv -2 pid]
     }
 }
 
@@ -100,6 +83,7 @@ test "Raft: leader transfer waits for the target to catch up" {
 
         # The leader appends an entry the paused target doesn't get
         pause_process [srv -1 pid]
+        set target_loglines [count_log_lines -1]
         R 0 CONFIG SET cluster-announce-hostname lagging-target.example.com
         set rd [valkey_deferring_client -2]
         $rd CLUSTER FORGET $leader_id
@@ -119,6 +103,8 @@ test "Raft: leader transfer waits for the target to catch up" {
         } else {
             fail "Leadership was not transferred to the caught-up voter"
         }
+        # The target must learn the commit index before it starts the election.
+        verify_log_message -1 "*Applied NODE_INFO*Received TIMEOUT_NOW*" $target_loglines
     }
 }
 
@@ -155,6 +141,38 @@ test "Raft: leader doesn't append after sending TIMEOUT_NOW" {
     }
 }
 
+test "Raft: CLUSTER RESET cancels a leader transfer" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        raft_form_cluster 2 3
+        set leader_id [R 0 CLUSTER MYID]
+        set target_id [R 1 CLUSTER MYID]
+        set loglines [count_log_lines 0]
+
+        # The paused target gets TIMEOUT_NOW but can't start the election yet
+        pause_process [srv -1 pid]
+        set rd [valkey_deferring_client -2]
+        $rd CLUSTER FORGET $leader_id
+        wait_for_log_messages 0 [list "*sent TIMEOUT_NOW to $target_id*"] $loglines 50 100
+
+        # The other old node must not disturb the new cluster either
+        pause_process [srv -2 pid]
+        R 0 CLUSTER RESET HARD
+        R 0 CLUSTER MEET 127.0.0.1 [srv -3 port]
+
+        # The new cluster has a voter. Node 3 may also be promoted.
+        wait_for_condition 50 100 {
+            [CI 0 cluster_size] >= 1 &&
+            [CI 3 cluster_size] >= 1
+        } else {
+            fail "The new cluster has no voter: [CI 0 cluster_size] [CI 3 cluster_size]"
+        }
+
+        $rd close
+        resume_process [srv -1 pid]
+        resume_process [srv -2 pid]
+    }
+}
+
 test "Raft: CLUSTER FORGET rejects leader transfer without another voter" {
     start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         raft_form_cluster 1 2
@@ -186,30 +204,17 @@ test "Raft: CLUSTER FORGET of a leader with slots fails without a leader transfe
 # the other follower's ACK; the commit AE must still be delivered.
 test "Raft: CLUSTER FORGET of a live node must not reappear via HELLO" {
     start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 3
         set r0 [srv 0 client]
-        $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-        $r0 CLUSTER MEET [srv -2 host] [srv -2 port]
-        raft_add_voter $r0 [[srv -1 client] CLUSTER MYID]
-        raft_add_voter $r0 [[srv -2 client] CLUSTER MYID]
-
-        wait_for_condition 50 100 {
-            [CI 0 cluster_size] == 3 &&
-            [CI 1 cluster_size] == 3 &&
-            [CI 2 cluster_size] == 3
-        } else {
-            fail "Cluster did not form: sizes=[CI 0 cluster_size],[CI 1 cluster_size],[CI 2 cluster_size]"
-        }
-
-        assert_equal [CI 0 cluster_raft_role] "leader"
         set forgotten_id [R 1 CLUSTER MYID]
         pause_process [srv -1 pid]
         if {[catch {
             assert_equal "OK" [$r0 CLUSTER FORGET $forgotten_id]
             wait_for_condition 50 100 {
-                ![raft_node_visible $r0 $forgotten_id] &&
+                [cluster_get_node_by_id 0 $forgotten_id] eq {} &&
                 [CI 0 cluster_size] == 2
             } else {
-                fail "NODE_FORGET did not drop the paused node on the leader: visible=[raft_node_visible $r0 $forgotten_id] size=[CI 0 cluster_size] nodes={[R 0 CLUSTER NODES]}"
+                fail "NODE_FORGET did not drop the paused node on the leader: size=[CI 0 cluster_size] nodes={[R 0 CLUSTER NODES]}"
             }
         } err]} {
             resume_process [srv -1 pid]
@@ -226,7 +231,7 @@ test "Raft: CLUSTER FORGET of a live node must not reappear via HELLO" {
             fail "forgotten node still a voter size=[CI 1 cluster_size] role=[CI 1 cluster_raft_role]"
         }
         wait_for_condition 100 100 {
-            ![raft_node_visible $r0 $forgotten_id] &&
+            [cluster_get_node_by_id 0 $forgotten_id] eq {} &&
             [CI 0 cluster_known_nodes] == 2
         } else {
             fail "reappeared via HELLO known_nodes=[CI 0 cluster_known_nodes] nodes={[R 0 CLUSTER NODES]}"
@@ -266,5 +271,108 @@ test "Raft: a proposal that changes nothing is answered without a log entry" {
         assert_equal $applied [CI 0 cluster_raft_last_applied]
     }
 }
+
+# Setting cluster-replica-no-failover to yes after the failover was scheduled
+# must hold it back, and setting it back to no must let it go ahead.
+start_cluster 3 3 {tags {needs:debug} overrides {cluster-protocol raft}} {
+    test "Raft: no-failover set after scheduling holds the failover back" {
+        # Leave enough time to change the config before the failover fires.
+        R 3 DEBUG cluster-failover-delay 3000
+        wait_for_condition 1000 50 {
+            [s -3 master_link_status] eq {up}
+        } else {
+            fail "Instance #3 master link status is not up"
+        }
+
+        set loglines [count_log_lines -3]
+        pause_process [srv 0 pid]
+        wait_for_log_messages -3 {"*scheduling failover in 3000 milliseconds*"} $loglines 1000 10
+        R 3 CONFIG SET cluster-replica-no-failover yes
+
+        # Wait past the scheduled time.
+        after 4000
+        assert_equal {slave} [s -3 role]
+
+        R 3 CONFIG SET cluster-replica-no-failover no
+        wait_for_condition 1000 50 {
+            [s -3 role] eq {master}
+        } else {
+            fail "Instance #3 did not fail over after no-failover was turned off"
+        }
+
+        resume_process [srv 0 pid]
+    }
+} ;# start_cluster
+
+# Setting cluster-replica-no-failover to no after our primary has failed must
+# let the failover go ahead, as when it is turned off after scheduling.
+start_cluster 3 3 {overrides {cluster-protocol raft}} {
+    test "Raft: no-failover turned off after the primary failed lets the failover go ahead" {
+        set R0_nodeid [R 0 CLUSTER MYID]
+        R 3 CONFIG SET cluster-replica-no-failover yes
+        wait_for_condition 1000 50 {
+            [s -3 master_link_status] eq {up}
+        } else {
+            fail "Instance #3 master link status is not up"
+        }
+
+        pause_process [srv 0 pid]
+        wait_for_condition 1000 50 {
+            [cluster_has_flag [cluster_get_node_by_id 3 $R0_nodeid] fail]
+        } else {
+            fail "Instance #3 doesn't see R0 as failed"
+        }
+
+        # Wait past the time an immediate failover would have fired.
+        after 2000
+        assert_equal {slave} [s -3 role]
+
+        R 3 CONFIG SET cluster-replica-no-failover no
+        wait_for_condition 1000 50 {
+            [s -3 role] eq {master}
+        } else {
+            fail "Instance #3 did not fail over after no-failover was turned off"
+        }
+
+        resume_process [srv 0 pid]
+    }
+} ;# start_cluster
+
+# A failover scheduled for our old primary must not fire for a new primary.
+# When we move to a primary that has already failed, a new failover must be
+# scheduled with the offset and rank we have in the new shard.
+start_cluster 5 5 {tags {needs:debug} overrides {cluster-protocol raft}} {
+    test "Raft: moving to a failed primary schedules a new failover" {
+        set R1_nodeid [R 1 CLUSTER MYID]
+        # Keep the shard of R1 down, so that R5 is the only one to fail over.
+        R 6 CONFIG SET cluster-replica-no-failover yes
+        R 5 DEBUG cluster-failover-delay 5000
+        wait_for_condition 1000 50 {
+            [s -5 master_link_status] eq {up}
+        } else {
+            fail "Instance #5 master link status is not up"
+        }
+
+        pause_process [srv -1 pid]
+        wait_for_condition 1000 50 {
+            [cluster_has_flag [cluster_get_node_by_id 5 $R1_nodeid] fail]
+        } else {
+            fail "Instance #5 doesn't see R1 as failed"
+        }
+
+        set loglines [count_log_lines -5]
+        pause_process [srv 0 pid]
+        wait_for_log_messages -5 {"*scheduling failover in 5000 milliseconds*"} $loglines 1000 10
+
+        # Move R5 to the failed R1 while the failover for R0 is pending.
+        set loglines [count_log_lines -5]
+        R 5 CLUSTER REPLICATE $R1_nodeid
+        wait_for_log_messages -5 [list "*Primary $R1_nodeid failed, scheduling failover*offset 0*"] $loglines 1000 10
+
+        resume_process [srv 0 pid]
+        resume_process [srv -1 pid]
+    }
+} ;# start_cluster
+
 
 } ;# tags

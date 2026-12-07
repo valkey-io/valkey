@@ -276,8 +276,12 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     foreach command {FLUSHALL {DEBUG RELOAD} {DEBUG LOADAOF}} {
       foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "$command after bgsave $bgsave_type finished keeps the change counter correct" {
-            # With save points, FLUSHALL saves the dataset synchronously.
-            test_config_set r save "900 1"
+            # With save points, FLUSHALL saves the dataset synchronously. Keep
+            # them off for DEBUG LOADAOF: the AOF holds the FLUSHALL below, and
+            # replaying it would run the same synchronous save.
+            if {$command ne "DEBUG LOADAOF"} {
+                test_config_set r save "900 1"
+            }
             test_config_set r lua-time-limit 10
             r config set rdb-key-save-delay 0
             r config set forkless-policy $policy

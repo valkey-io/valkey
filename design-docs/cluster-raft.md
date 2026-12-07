@@ -417,6 +417,16 @@ added again. A reset node is a new node, like a new member in etcd or a
 new directory ID in KRaft: a reset voter can only be added again while the
 other voters have a quorum.
 
+A message with another cluster ID is dropped, except for the join handshake
+(HELLO, HI, MEET, ADD_ME, WELCOME, MEET_REJECTED), which is how nodes of
+different clusters meet, and AE or INSTALL_SNAPSHOT that makes the node take
+the sender's cluster ID. So a node that left a cluster with CLUSTER RESET
+doesn't follow the old leader, which may still send it AE, votes and
+proposals until it forgets the node, also while the node joins another
+cluster. A member that is added again after a soft reset doesn't follow the
+leader before its new NODE_JOIN is committed either, since only that gives
+the leader its new join ID.
+
 ### Two singletons meeting
 
 ```

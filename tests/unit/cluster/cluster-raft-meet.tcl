@@ -110,6 +110,24 @@ foreach reset_both {no yes} {
     }
 }
 
+start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft}} {
+    test "Raft MEET: a member that is reset can join its cluster again" {
+        R 0 CLUSTER MEET [srv -1 host] [srv -1 port]
+        R 0 CLUSTER MEET [srv -2 host] [srv -2 port]
+        wait_for_raft_cluster_size 3
+        set cid [CI 0 cluster_raft_cluster_id]
+
+        # A soft reset keeps the node ID, so the cluster still has the node
+        # as a member, but the node is in a new cluster. A MEET adds it again.
+        R 2 CLUSTER RESET SOFT
+        assert {[CI 2 cluster_raft_cluster_id] ne $cid}
+        R 0 CLUSTER MEET [srv -2 host] [srv -2 port]
+        wait_for_raft_cluster_size 3
+        raft_assert_same_cluster_id {0 1 2}
+        assert_equal $cid [CI 2 cluster_raft_cluster_id]
+    }
+}
+
 start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}} {
     test "Raft MEET: merging two clusters is rejected" {
         # Form two separate 2-node clusters.

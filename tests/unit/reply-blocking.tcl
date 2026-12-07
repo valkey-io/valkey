@@ -2835,6 +2835,12 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         $rd close
     }
 
+    # The redirect client gets a pubsub message on RESP2 and a push on RESP3 (--force-resp3).
+    proc rb_invalidate_msg {key} {
+        if {$::force_resp3} { return [list invalidate $key] }
+        return [list message __redis__:invalidate $key]
+    }
+
     test "REDIRECT: a read after a write stays tracked when the write's invalidation is delivered" {
         set rd_inv [valkey_deferring_client]
         $rd_inv client id
@@ -2870,13 +2876,13 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         # The first write is durable: its invalidation goes out.
         r DEBUG reply-blocking-ack aof $off_a
         assert_equal OK [$w1 read]
-        assert_equal {message __redis__:invalidate rd:k} [$rd_inv read]
+        assert_equal [rb_invalidate_msg {rd:k}] [$rd_inv read]
         r DEBUG reply-blocking-resume aof
         assert_equal {v2 x} [$rd_reader read]
 
         # The reader's second read is still tracked.
         r set rd:k v3
-        assert_equal {message __redis__:invalidate rd:k} [$rd_inv read]
+        assert_equal [rb_invalidate_msg {rd:k}] [$rd_inv read]
         foreach c [list $w1 $w2 $rd_reader $rd_inv] { $c close }
     }
 
@@ -2902,9 +2908,9 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         assert_equal OK [$w2 read]
         $w2 close
         assert_equal v [$rd_reader read]
-        assert_equal {message __redis__:invalidate {}} [$rd_inv read]
+        assert_equal [rb_invalidate_msg {}] [$rd_inv read]
         r set fl:k v2
-        assert_equal {message __redis__:invalidate fl:k} [$rd_inv read]
+        assert_equal [rb_invalidate_msg {fl:k}] [$rd_inv read]
         foreach c [list $w $rd_reader $rd_inv] { $c close }
     }
 }
@@ -3215,7 +3221,12 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         set w [valkey_deferring_client]
         $w set hang:k v
         wait_for_log_messages 0 {"*Can't persist AOF for fsync policy 'always': the offloaded write has been hung for * ms*Exiting*"} 0 100 50
-        assert_equal 0 [process_is_alive [srv 0 pid]]
+        # The log line comes before exit(); sanitizer builds take a while to exit.
+        wait_for_condition 100 50 {
+            ![process_is_alive [srv 0 pid]]
+        } else {
+            fail "the server did not exit"
+        }
         catch {$w close}
     }
 }

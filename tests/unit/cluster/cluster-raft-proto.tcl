@@ -228,6 +228,51 @@ test "Raft proto: reconnect to a node until it answers our MEET" {
     }
 }
 
+test "Raft proto: a new MEET to a node with an old unanswered MEET is kept until answered" {
+    # The handshake of the second MEET merges into the node left by the first
+    # one. That node must not be reaped for being older than an unanswered
+    # MEET may be, counting from the first MEET.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set fake_id [string repeat "a" 40]
+        set listen [raft_listen fake_cport]
+        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set meet1 [valkey_deferring_client]
+        $meet1 CLUSTER MEET 127.0.0.1 [expr {$fake_cport - 10000}]
+        set fd1 [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd1]
+        assert_match "MEET *" [raft_recv $fd1]
+        raft_send $fd1 "HI $fake_id $fake_addr"
+
+        # Leave the first MEET unanswered for longer than 4 node timeouts.
+        after 4500
+
+        set listen [raft_listen port $fake_cport]
+        set meet2 [valkey_deferring_client]
+        $meet2 CLUSTER MEET 127.0.0.1 [expr {$fake_cport - 10000}]
+        set fd2 [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd2]
+        assert_match "MEET *" [raft_recv $fd2]
+        set listen [raft_listen port $fake_cport]
+        raft_send $fd2 "HI $fake_id $fake_addr"
+        # The merge drops the link of the first MEET.
+        fconfigure $fd1 -blocking 0
+        wait_for_condition 50 100 {
+            [read $fd1] eq "" && [eof $fd1]
+        } else {
+            fail "The handshake didn't merge into the known node"
+        }
+        close $fd2
+
+        # The node reconnects, and the MEET returns once it's answered.
+        set fd3 [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd3]
+        raft_send $fd3 "ADD_ME"
+        assert_equal OK [$meet2 read]
+        foreach c [list $meet1 $meet2] { $c close }
+        foreach f [list $fd1 $fd3] { close $f }
+    }
+}
+
 test "Raft proto: singleton steps down on MEET from singleton" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
         set port [srv 0 port]

@@ -854,7 +854,11 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
             link->node = sender;
             if (sender->link) freeClusterLink(sender->link);
             sender->link = link;
-            if (sender->flags & CLUSTER_NODE_JOINING) sender->flags |= handshake->flags & CLUSTER_NODE_MEET;
+            if ((sender->flags & CLUSTER_NODE_JOINING) && (handshake->flags & CLUSTER_NODE_MEET)) {
+                /* The node is reaped by age, which must count from this MEET. */
+                sender->flags |= CLUSTER_NODE_MEET;
+                sender->ctime = handshake->ctime;
+            }
             handshake->link = NULL;
             clusterDelNode(handshake);
         }
@@ -3589,7 +3593,8 @@ static void clusterRaftAssertLearnerRole(void) {
  * enough for the node to go idle. A node still waiting on MEET or NODE_JOIN
  * keeps a young link. MEET after HI only has outbound. A node that hasn't
  * answered our MEET is kept as long as a joiner may defer it, so that we
- * reconnect if the link drops. */
+ * reconnect if the link drops. This assumes that the joiner has the same
+ * node timeout as we do. */
 static void clusterRaftReapJoiningStubs(void) {
     mstime_t now = mstime();
     mstime_t timeout = max(server.cluster_node_timeout, 1000);

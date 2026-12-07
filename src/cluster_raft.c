@@ -196,6 +196,7 @@ typedef struct {
     uint64_t last_applied;
     uint64_t snapshot_term;          /* Term of the entry at last_applied */
     char voted_for[CLUSTER_NAMELEN]; /* All zeros = none */
+    uint64_t cluster_id;             /* Random ID of the cluster we are in, sent in every message. 0 = none */
 
     /* Volatile Raft state */
     enum raftRole role;
@@ -322,11 +323,29 @@ static bool nodeIsVoter(clusterNode *n) {
     return !(n->flags & (CLUSTER_NODE_JOINING | CLUSTER_NODE_LEARNER));
 }
 
+/* Set our cluster ID, when we create a cluster or join one. */
+static void clusterRaftSetClusterId(uint64_t cluster_id) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (rs->cluster_id == cluster_id) return;
+    rs->cluster_id = cluster_id;
+    rs->todo_save_config = 1;
+    serverLog(LL_NOTICE, "Cluster ID set to %016llx.", (unsigned long long)cluster_id);
+}
+
+/* Set a new random cluster ID. Zero means none, so it is never picked. */
+static void clusterRaftNewClusterId(void) {
+    uint64_t cluster_id;
+    do {
+        getRandomBytes((unsigned char *)&cluster_id, sizeof(cluster_id));
+    } while (cluster_id == 0);
+    clusterRaftSetClusterId(cluster_id);
+}
+
 /* --------------------------------------------------------------------------
  * Wire format helpers
  * -------------------------------------------------------------------------- */
 
-#define RAFT_HDR_SIZE 8
+#define RAFT_HDR_SIZE 16 /* "RAFT", total length (32 bits), cluster ID (64 bits) */
 #define REPL_OFFSETS_BROADCAST_PERIOD_MS 10000
 #define RAFT_LOG_REWRITE_THRESHOLD 100
 #define PROPOSAL_MAX_RETRIES 10
@@ -344,6 +363,8 @@ static sds wireNewMsg(const char *type) {
     sds buf = sdsnewlen(NULL, RAFT_HDR_SIZE);
     memcpy(buf, "RAFT", 4);
     /* totlen patched by wireFinishMsg */
+    uint64_t cluster_id = htonu64(RAFT_STATE()->cluster_id);
+    memcpy(buf + 8, &cluster_id, 8);
     return sdscatfmt(buf, "%s", type);
 }
 
@@ -3370,6 +3391,14 @@ static void clusterRaftInitLast(void) {
      * nodes were forgotten, keeps its state and elects itself, since the
      * election timeout only runs when there are other nodes. */
     clusterRaftState *rs = RAFT_STATE();
+    if (rs->cluster_id == 0) {
+        if (rs->last_applied > 0) {
+            serverLog(LL_WARNING, "No cluster ID in the cluster config file. "
+                                  "Upgrading a Raft cluster from a version without cluster IDs is not supported.");
+        } else {
+            clusterRaftNewClusterId(); /* A new node. A restart keeps the ID, also as a singleton. */
+        }
+    }
     if (dictSize(server.cluster->nodes) <= 1 && rs->last_applied == 0) {
         myself->flags |= CLUSTER_NODE_JOINING;
         server.cluster->size = 0;
@@ -4483,6 +4512,7 @@ static sds clusterRaftAppendVarsLine(sds config) {
         config = sdscat(config, " raftLeader ");
         config = sdscatlen(config, rs->leader, CLUSTER_NAMELEN);
     }
+    if (rs->cluster_id) config = sdscatprintf(config, " clusterId %016llx", (unsigned long long)rs->cluster_id);
     if (rs->reset_until_meet) config = sdscat(config, " resetUntilMeet 1");
     config = sdscatlen(config, "\n", 1);
     return config;
@@ -4505,6 +4535,9 @@ static int clusterRaftParseVarsLine(const char *name, const char *value) {
         return 1;
     } else if (!strcasecmp(name, "raftLeader")) {
         memcpy(rs->leader, value, CLUSTER_NAMELEN);
+        return 1;
+    } else if (!strcasecmp(name, "clusterId")) {
+        rs->cluster_id = strtoull(value, NULL, 16);
         return 1;
     } else if (!strcasecmp(name, "resetUntilMeet")) {
         rs->reset_until_meet = atoi(value) != 0;
@@ -4805,6 +4838,7 @@ static sds clusterRaftAppendInfoFields(sds info) {
                         "cluster_raft_last_applied:%llu\r\n"
                         "cluster_raft_log_entries:%llu\r\n"
                         "cluster_raft_leader:%.40s\r\n"
+                        "cluster_raft_cluster_id:%016llx\r\n"
                         "cluster_stats_messages_module_sent:%lld\r\n"
                         "cluster_stats_messages_module_received:%lld\r\n"
                         "cluster_stats_messages_publish_sent:%lld\r\n"
@@ -4825,6 +4859,7 @@ static sds clusterRaftAppendInfoFields(sds info) {
                         role_str, (unsigned long long)rs->current_term,
                         (unsigned long long)rs->commit_index, (unsigned long long)rs->last_applied,
                         (unsigned long long)rs->log_count, rs->leader,
+                        (unsigned long long)rs->cluster_id,
                         rs->stats_module_messages_sent, rs->stats_module_messages_received,
                         rs->stats_publish_messages_sent, rs->stats_publish_messages_received,
                         (unsigned long long)rs->stats_bytes_sent,
@@ -5775,6 +5810,9 @@ static void clusterRaftResetCluster(int hard) {
         replicationUnsetPrimary();
         flushAllDataAndResetRDB(server.lazyfree_lazy_user_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
     }
+
+    /* Also for a soft reset, which keeps our node ID: we are a new cluster. */
+    clusterRaftNewClusterId();
 
     clearCachedClusterSlotsResponse();
     rs->todo_save_config = 1;

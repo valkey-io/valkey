@@ -10,7 +10,9 @@ Enabled via `cluster-protocol raft` (mutually exclusive with gossip).
 
 ## Wire Format
 
-Binary header (8 bytes): `"RAFT" + uint32 BE totlen`.
+Binary header (16 bytes): `"RAFT" + uint32 BE totlen + uint64 BE cluster ID`.
+The cluster ID is a random non-zero value that the sender's cluster got
+when it was created. See [Cluster ID](#cluster-id).
 Payload: space-separated text. First token is the message type.
 Multi-line messages use `\n` to separate the header line from entry lines.
 
@@ -371,6 +373,22 @@ multiple nodes MEET the same target), the MEET is deferred until the
 joiner promotes to follower (applies its own NODE_JOIN). At that
 point, the node has size > 1 and processes deferred meets by sending
 WELCOME and inviting the sender.
+
+### Cluster ID
+
+Every cluster has a random 64-bit cluster ID, sent in the header of every
+message. It tells a node which cluster a message comes from: terms can't,
+since each cluster counts its own, and node IDs can't, since a node that was
+reset has forgotten all nodes.
+
+- A new node creates a cluster ID, as the singleton cluster it starts as.
+  CLUSTER RESET (soft or hard) creates a new one, since the node leaves its
+  cluster.
+- Otherwise the cluster ID is kept, also by a singleton that steps down to
+  join another cluster, by a joiner that times out, and across restarts.
+  It only changes when the node is added to another cluster.
+- The cluster ID is saved as `clusterId` in the vars line, and is shown as
+  `cluster_raft_cluster_id` in CLUSTER INFO.
 
 ### Two singletons meeting
 

@@ -1163,6 +1163,16 @@ start_server {overrides {appendonly {yes} appendfilename {appendonly.aof} append
         }
         r get foo
     } {}
+
+    test {MULTI in AOF is loaded when the default user requires a password} {
+        test_config_set r requirepass foobar
+        r multi
+        r set foo bar
+        r set foo2 bar2
+        r exec
+        r debug loadaof
+        r mget foo foo2
+    } {bar bar2}
 }
 
 start_cluster 1 0 {tags {"external:skip cluster"}} {

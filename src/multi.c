@@ -378,7 +378,12 @@ void execCommand(client *c) {
          * they were changed after the commands were queued. */
         int acl_errpos;
         int acl_retval = ACLCheckAllPerm(c, &acl_errpos);
-        if (acl_retval != ACL_OK) {
+        /* An earlier command may have logged the client out, e.g. ACL DELUSER of
+         * its own user, so check authentication as processCommand() does.
+         * Clients without a user, like the AOF client, skip this. */
+        if (c->user && authRequired(c) && !(c->cmd->flags & CMD_NO_AUTH)) {
+            addReplyErrorObject(c, shared.noautherr);
+        } else if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {
             case ACL_DENIED_CMD: reason = "no permission to execute the command or subcommand"; break;

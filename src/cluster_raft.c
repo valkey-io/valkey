@@ -4696,7 +4696,8 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
     /* The primary, or "-" to promote. If it has become a replica since this
      * was proposed, follow it to its primary, so that a replica's primary is
      * always a primary. Both must be in the target shard, so a node doesn't
-     * implicitly switch to another shard. */
+     * implicitly switch to another shard. We also avoid creating a replica
+     * with slots, which will crash the node. */
     clusterNode *primary = NULL;
     if (sdslen(argv[3]) != 1 || argv[3][0] != '-') {
         clusterNode *requested = clusterLookupNode(argv[3], sdslen(argv[3]));
@@ -4704,6 +4705,7 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
         if (memcmp(requested->shard_id, target_shard, CLUSTER_NAMELEN) != 0) goto reject;
         primary = clusterNodeGetPrimary(requested);
         if (primary == replica) goto reject;
+        if (replica->numslots > 0) goto reject;
         if (!validate_only && primary != requested && replica == myself) {
             serverLog(LL_NOTICE, "Node %.40s (%s) became a replica. Replicating its primary %.40s (%s) instead.",
                       requested->name, humanNodename(requested), primary->name, humanNodename(primary));

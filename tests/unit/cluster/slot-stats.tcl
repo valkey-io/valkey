@@ -315,6 +315,23 @@ start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-slot-stats-en
     R 0 CONFIG RESETSTAT
     R 0 FLUSHALL
 
+    test "CLUSTER SLOT-STATS cpu-usec for keyless transactions ending in a cross-slot script." {
+        set r1 [valkey_client]
+        test_defer {$r1 close}
+        $r1 MULTI
+        $r1 EVAL [format "#!lua\nreturn redis.call('set', '%s', 'value')" $key] 0
+        $r1 EVAL [format "#!lua flags=allow-cross-slot-keys
+            redis.call('set', '%s', 'bar'); redis.call('get', '%s');
+        " $key $key_secondary] 0
+        $r1 EXEC
+
+        # The cross-slot script is not charged to any slot, and neither is EXEC.
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        assert_empty_slot_stats $slot_stats $metrics_to_assert
+    }
+    R 0 CONFIG RESETSTAT
+    R 0 FLUSHALL
+
     test "CLUSTER SLOT-STATS cpu-usec for lua-scripts, without cross-slot keys." {
         r eval [format "#!lua
             redis.call('set', '%s', 'bar'); redis.call('get', '%s')" $key $key] 0

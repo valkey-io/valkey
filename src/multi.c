@@ -310,6 +310,11 @@ static int checkExecConditions(client *c) {
     return 1;
 }
 
+static bool isScriptCommand(struct serverCommand *cmd) {
+    return cmd->proc == evalCommand || cmd->proc == evalRoCommand || cmd->proc == evalShaCommand ||
+           cmd->proc == evalShaRoCommand || cmd->proc == fcallCommand || cmd->proc == fcallroCommand;
+}
+
 void execCommand(client *c) {
     int j;
     robj **orig_argv;
@@ -410,7 +415,9 @@ void execCommand(client *c) {
 
             serverAssert(c->flag.blocked == 0);
         }
-        if (c->slot != -1) last_slot = c->slot;
+        /* A script ends at -1 when it is not charged to any slot, such as when it
+         * crossed slots, so an earlier script's slot does not carry past it. */
+        if (c->slot != -1 || isScriptCommand(c->realcmd)) last_slot = c->slot;
 
         /* Commands may alter argc/argv, restore mstate. */
         c->mstate->commands[j].argc = c->argc;

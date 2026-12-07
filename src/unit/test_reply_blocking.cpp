@@ -1383,6 +1383,7 @@ static int runAofReapRaceAttempt(unsigned long spins) {
         server.cluster_enabled = 0;
         server.reply_blocking.aof_paused = false;
         server.aof_buf = sdsempty();
+        server.aof_retry_buf = sdsempty();
         server.aof_last_incr_size = 0;
         server.aof_last_incr_fsync_offset = 0;
         server.aof_no_fsync_on_rewrite = 0;
@@ -1436,6 +1437,7 @@ class ReplyBlockingEnableFlushTest : public FullReplyBlockingTest {
   protected:
     int old_aof_fd;
     sds old_aof_buf;
+    sds old_aof_retry_buf;
     int old_aof_pipe[2];
     off_t old_last_incr_size;
     off_t old_last_incr_fsync_offset;
@@ -1456,6 +1458,7 @@ class ReplyBlockingEnableFlushTest : public FullReplyBlockingTest {
         }
         old_aof_fd = server.aof_fd;
         old_aof_buf = server.aof_buf;
+        old_aof_retry_buf = server.aof_retry_buf;
         old_aof_pipe[0] = server.aof_pipe[0];
         old_aof_pipe[1] = server.aof_pipe[1];
         old_last_incr_size = server.aof_last_incr_size;
@@ -1475,6 +1478,7 @@ class ReplyBlockingEnableFlushTest : public FullReplyBlockingTest {
         server.aof_pipe[0] = pipefds[0];
         server.aof_pipe[1] = pipefds[1];
         server.aof_buf = sdsempty();
+        server.aof_retry_buf = sdsempty();
         server.aof_last_incr_size = 0;
         server.aof_last_incr_fsync_offset = 0;
         server.aof_current_size = 0;
@@ -1496,6 +1500,8 @@ class ReplyBlockingEnableFlushTest : public FullReplyBlockingTest {
         server.aof_bio_flush_buf_alloc = 0;
         server.aof_flush_sleep = 0;
         sdsfree(server.aof_buf);
+        sdsfree(server.aof_retry_buf);
+        server.aof_retry_buf = old_aof_retry_buf;
         close(fd);
         unlink(path);
         close(pipefds[0]);

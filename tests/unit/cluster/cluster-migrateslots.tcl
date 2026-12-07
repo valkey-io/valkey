@@ -162,6 +162,11 @@ proc set_debug_prevent_pause {value} {
     for {set i 0} {$i < [llength $::servers]} {incr i} {
         assert_match "OK" [R $i DEBUG SLOTMIGRATION PREVENT-PAUSE $value]
     }
+
+    # Inside a test, reset if the test fails. Outside a test nothing is registered
+    if {$value && $::cur_test ne ""} {
+        test_defer_fail { set_debug_prevent_pause 0 }
+    }
 }
 
 proc set_debug_prevent_failover {value} {
@@ -181,6 +186,122 @@ proc do_node_restart {idx} {
         [check_server_response $idx] eq 1
     } else {
         fail "Node didn't come back online in time"
+    }
+}
+
+# Retain three cancelled slot-0 exports on a fresh three-primary cluster,
+# checking that cancellation releases both the export and import guards.
+proc create_cancelled_migration_history {key} {
+    set target1 [R 1 CLUSTER MYID]
+    set target2 [R 2 CLUSTER MYID]
+    assert_equal OK [R 0 SET $key before]
+    set_debug_prevent_pause 1
+    for {set i 0} {$i < 3} {incr i} {
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target1]
+        set job [get_job_name 0 0]
+        wait_for_migration_field 0 $job state waiting-to-pause
+        assert_error {*I am already migrating slot 0*} {
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target2
+        }
+        assert_error {*Slot export in progress*} {R 0 CLUSTER SETSLOT 1 STABLE}
+        assert_error {*Slot import in progress*} {R 1 CLUSTER SETSLOT 1 STABLE}
+        assert_equal OK [R 0 CLUSTER CANCELSLOTMIGRATIONS]
+        wait_for_migration_field 0 $job state cancelled
+        wait_for_migration_field 1 $job state failed
+        wait_for_countkeysinslot 1 0 0
+        assert_equal OK [R 0 CLUSTER SETSLOT 1 STABLE]
+        assert_equal OK [R 1 CLUSTER SETSLOT 1 STABLE]
+    }
+    assert_equal 3 [llength [R 0 CLUSTER GETSLOTMIGRATIONS]]
+    assert_equal before [R 0 GET $key]
+    set_debug_prevent_pause 0
+}
+
+# Each history test uses a fresh cluster and creates its own prerequisites so
+# it also exercises retained history when selected individually with --only.
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
+    test "Migration history: cancelled jobs release their slots" {
+        create_cancelled_migration_history "{06S}:history"
+    }
+}
+
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
+    test "Migration history: concurrent exports propagate writes after cancellation" {
+        set target1 [R 1 CLUSTER MYID]
+        set target2 [R 2 CLUSTER MYID]
+        set key0 "{06S}:history"
+        set key1 "{Qi}:history"
+        create_cancelled_migration_history $key0
+        set_debug_prevent_pause 1
+        assert_equal OK [R 0 SET $key1 before]
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target1 SLOTSRANGE 1 1 NODE $target2]
+        set job0 [get_job_name 0 0]
+        set job1 [get_job_name 0 1]
+        wait_for_migration_field 0 $job0 state waiting-to-pause
+        wait_for_migration_field 0 $job1 state waiting-to-pause
+
+        # Both snapshots have finished. These changes must use the live export
+        # streams even though the job list also contains cancelled exports.
+        assert_equal OK [R 0 SET $key0 after]
+        assert_equal 1 [R 0 DEL $key1]
+        assert_equal OK [R 0 SET "{Qi}:new" new]
+        assert_equal OK [R 0 SET "{06S}:deleted" transient]
+        assert_equal 1 [R 0 DEL "{06S}:deleted"]
+        set_debug_prevent_pause 0
+        wait_for_migration 1 0
+        wait_for_migration 2 1
+        wait_for_migration_field 0 $job0 state success
+        wait_for_migration_field 0 $job1 state success
+        wait_for_migration_field 1 $job0 state success
+        wait_for_migration_field 2 $job1 state success
+        assert_equal after [R 1 GET $key0]
+        assert_equal 0 [R 1 EXISTS "{06S}:deleted"]
+        assert_equal 0 [R 2 EXISTS $key1]
+        assert_equal new [R 2 GET "{Qi}:new"]
+        assert_equal 5 [llength [R 0 CLUSTER GETSLOTMIGRATIONS]]
+        assert_equal OK [R 0 CLUSTER SETSLOT 2 STABLE]
+        assert_equal OK [R 1 CLUSTER SETSLOT 2 STABLE]
+        assert_equal OK [R 2 CLUSTER SETSLOT 2 STABLE]
+    }
+}
+
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
+    test "Migration history: pruning finished jobs allows new exports" {
+        set source [R 0 CLUSTER MYID]
+        set target [R 1 CLUSTER MYID]
+        set key0 "{06S}:history"
+
+        # Establish slot ownership and non-empty history before pruning it.
+        assert_equal OK [R 0 SET $key0 before]
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target]
+        set job [get_job_name 0 0]
+        wait_for_migration 1 0
+        wait_for_migration_field 0 $job state success
+        wait_for_migration_field 1 $job state success
+        assert_equal before [R 1 GET $key0]
+        foreach node {0 1} {
+            assert_equal 1 [llength [R $node CLUSTER GETSLOTMIGRATIONS]]
+        }
+
+        foreach node {0 1 2} {
+            R $node CONFIG SET cluster-slot-migration-log-max-len 0
+            wait_for_condition 100 50 {
+                [llength [R $node CLUSTER GETSLOTMIGRATIONS]] == 0
+            } else {
+                fail "Finished migrations were not pruned on node $node"
+            }
+            R $node CONFIG SET cluster-slot-migration-log-max-len 1000
+        }
+        set_debug_prevent_pause 1
+        assert_equal OK [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $source]
+        set job [get_job_name 1 0]
+        wait_for_migration_field 1 $job state waiting-to-pause
+        assert_equal OK [R 1 SET $key0 returned]
+        set_debug_prevent_pause 0
+        wait_for_migration 0 0
+        wait_for_migration_field 1 $job state success
+        wait_for_migration_field 0 $job state success
+        assert_equal returned [R 0 GET $key0]
     }
 }
 
@@ -708,9 +829,8 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
 
     test "Import with hz set to 1" {
         assert_does_not_resync {
-            set old_hz [lindex [R 0 CONFIG GET hz] 1]
-            R 0 CONFIG SET hz 1
-            R 2 CONFIG SET hz 1
+            test_config_set {R 0} hz 1
+            test_config_set {R 2} hz 1
 
             # Populate data before migration
             populate 1000 "$16383_slot_tag:" 1000 -2
@@ -736,8 +856,6 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_equal "OK" [R 0 FLUSHDB SYNC]
             assert_equal "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
             wait_for_migration 2 16383
-            R 0 CONFIG SET hz $old_hz
-            R 2 CONFIG SET hz $old_hz
         }
     }
 
@@ -798,6 +916,56 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             # Migration log shows success on both ends
             assert {[dict get [get_migration_by_name 0 $jobname] state] eq "success"}
             assert {[dict get [get_migration_by_name 2 $jobname] state] eq "success"}
+
+            # Cleanup for the next test
+            assert_match "OK" [R 0 FLUSHALL SYNC]
+            assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+            wait_for_migration 2 16383
+        }
+    }
+
+    test "Single source import - write during snapshot is applied to the right database" {
+        assert_does_not_resync {
+            set_debug_prevent_pause 1
+
+            # A key in db 15 makes the snapshot end in db 15 on the target.
+            assert_match "OK" [R 2 SET $16383_slot_tag:balance 100]
+            for {set i 0} {$i < 5} {incr i} {
+                assert_match "OK" [R 2 SET $16383_slot_tag:pad$i p]
+            }
+            assert_match "OK" [R 2 SELECT 15]
+            assert_match "OK" [R 2 SET $16383_slot_tag:balance 500]
+            assert_match "OK" [R 2 SELECT 0]
+
+            # 7 keys * 200ms/key keeps the snapshot running during the write below.
+            R 2 CONFIG SET rdb-key-save-delay 200000
+            set errcode [catch {
+                assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+                set jobname [get_job_name 2 16383]
+                wait_for_migration_field 2 $jobname state snapshotting
+                assert_equal 101 [R 2 INCRBY $16383_slot_tag:balance 1]
+            } errmsg options]
+
+            # Restore even on failure, a leaked delay slows every later test.
+            R 2 CONFIG SET rdb-key-save-delay 0
+            if {$errcode} {
+                catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+                set_debug_prevent_pause 0
+                R 2 SELECT 15
+                R 2 DEL $16383_slot_tag:balance
+                R 2 SELECT 0
+                R 2 DEL $16383_slot_tag:balance $16383_slot_tag:pad0 $16383_slot_tag:pad1 $16383_slot_tag:pad2 $16383_slot_tag:pad3 $16383_slot_tag:pad4
+                return -options $options $errmsg
+            }
+
+            set_debug_prevent_pause 0
+            wait_for_migration 0 16383
+
+            # The db 0 write must not run in db 15 on the target.
+            assert_equal 101 [R 0 GET $16383_slot_tag:balance]
+            assert_match "OK" [R 0 SELECT 15]
+            assert_equal 500 [R 0 GET $16383_slot_tag:balance]
+            assert_match "OK" [R 0 SELECT 0]
 
             # Cleanup for the next test
             assert_match "OK" [R 0 FLUSHALL SYNC]
@@ -1243,6 +1411,21 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
         }
     }
 
+    test "Import cancelled while target writes are paused" {
+        set_debug_prevent_pause 1
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 2 16383]
+        wait_for_migration_field 2 $jobname state waiting-to-pause
+
+        R 0 CLIENT PAUSE 100000 WRITE
+        assert_match "OK" [R 2 CLUSTER CANCELSLOTMIGRATIONS]
+        wait_for_migration_field 0 $jobname state failed
+        assert_equal "PONG" [R 0 PING]
+
+        R 0 CLIENT UNPAUSE
+        set_debug_prevent_pause 0
+    }
+
     test "OOM on target aborts migration" {
         assert_does_not_resync {
             # Load some data before the snapshot
@@ -1279,6 +1462,38 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
         }
     }
 
+    foreach mode {swapdb on-empty-db disabled} {
+        foreach keys {500 0} {
+            test "Full sync ($mode) of a replica during import with $keys keys in the slot keeps the import" {
+                populate $keys "$16383_slot_tag:1:" 1000 -2
+                set_debug_prevent_pause 1
+                assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+                set jobname [get_job_name 2 16383]
+                wait_for_migration_field 2 $jobname state waiting-to-pause
+                wait_for_countkeysinslot 3 16383 $keys
+
+                test_config_set {R 3} repl-diskless-load $mode
+                set syncs [status [Rn 0] sync_full]
+                R 0 DEBUG CHANGE-REPL-ID
+                R 0 CLIENT KILL TYPE replica
+                wait_for_condition 100 100 {
+                    [status [Rn 0] sync_full] > $syncs && [status [Rn 3] master_link_status] eq "up"
+                } else {
+                    fail "Replica did not full sync"
+                }
+                assert_equal "occurring-on-primary" [dict get [get_migration_by_name 3 $jobname] state]
+
+                set_debug_prevent_pause 0
+                wait_for_migration 0 16383
+                wait_for_migration_field 3 $jobname state success
+                wait_for_countkeysinslot 3 16383 $keys
+                assert_match "OK" [R 0 FLUSHDB SYNC]
+                assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+                wait_for_migration 2 16383
+            }
+        }
+    }
+
     test "Partial data in replica removed on failover" {
         # Load some data before the snapshot
         populate 500 "$16383_slot_tag:1:" 1000 -2
@@ -1294,8 +1509,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
 
         # Trigger failover. Give a large repl backlog to ensure PSYNC will
         # succeed even after the new primary cleans up the importing keys.
-        set old_repl_backlog [lindex [R 3 CONFIG GET repl-backlog-size] 1]
-        R 3 CONFIG SET repl-backlog-size 100mb
+        test_config_set {R 3} repl-backlog-size 100mb
         assert_match "OK" [R 3 CLUSTER FAILOVER]
 
         # Jobs should be dropped on both ends
@@ -1322,7 +1536,6 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
 
         # Cleanup for the next test
         assert_match "OK" [R 2 FLUSHDB SYNC]
-        assert_equal "OK" [R 3 CONFIG SET repl-backlog-size $old_repl_backlog]
         set_debug_prevent_pause 0
     }
 
@@ -1410,8 +1623,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
     test "Export unpauses itself even if slot failover doesn't occur" {
         assert_does_not_resync {
             # Lower manual failover timeout for this test
-            set mf_timeout_old [lindex [R 0 CONFIG GET cluster-manual-failover-timeout] 1]
-            R 0 CONFIG SET cluster-manual-failover-timeout 100
+            test_config_set {R 0} cluster-manual-failover-timeout 100
 
             # Use debug command to prevent failover
             set_debug_prevent_failover 1
@@ -1432,9 +1644,6 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             # Validate no longer paused
             assert_match "none" [s -0 paused_reason]
 
-            # Reset manual failover timeout
-            R 0 CONFIG SET cluster-manual-failover-timeout $mf_timeout_old
-
             # Cleanup for the next test
             set_debug_prevent_failover 0
             assert_match "OK" [R 0 FLUSHDB SYNC]
@@ -1444,8 +1653,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
     test "Export unpauses when cancelled" {
         assert_does_not_resync {
             # Lower manual failover timeout for this test
-            set mf_timeout_old [lindex [R 0 CONFIG GET cluster-manual-failover-timeout] 1]
-            R 0 CONFIG SET cluster-manual-failover-timeout 100
+            test_config_set {R 0} cluster-manual-failover-timeout 100
 
             # Use debug command to prevent failover
             set_debug_prevent_failover 1
@@ -1463,12 +1671,90 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
 
             assert_match "none" [s -0 paused_reason]
 
-            # Reset manual failover timeout
-            R 0 CONFIG SET cluster-manual-failover-timeout $mf_timeout_old
-
             # Cleanup for the next test
             set_debug_prevent_failover 0
             assert_match "OK" [R 0 FLUSHDB SYNC]
+        }
+    }
+
+    test "Export in failover-granted only accepts the slot claim of the target" {
+        assert_does_not_resync {
+            # Keep the export in failover-granted long enough for node 1 to
+            # ping node 0.
+            test_config_set {R 0} cluster-manual-failover-timeout 10000
+            assert_match "OK" [R 0 SET $0_slot_tag:key value]
+
+            # Make sure node 1 has a lower epoch than node 0
+            R 0 CLUSTER BUMPEPOCH
+            wait_for_cluster_propagation
+            assert_morethan [CI 0 cluster_my_epoch] [CI 1 cluster_my_epoch]
+
+            # Use debug command to prevent failover
+            test_defer_fail { set_debug_prevent_failover 0 }
+            test_defer_fail {
+                for {set i 1} {$i < [llength $::servers]} {incr i} {
+                    R $i DEBUG DROP-CLUSTER-PACKET-FILTER -1
+                    R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0
+                }
+            }
+            test_defer_fail { R 2 CLUSTER CANCELSLOTMIGRATIONS }
+            test_defer_fail { R 0 CLUSTER CANCELSLOTMIGRATIONS }
+            set_debug_prevent_failover 1
+            assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $node2_id]
+            set jobname [get_job_name 0 0]
+            wait_for_migration_field 0 $jobname state failover-granted
+
+            # Node 1 is not the target and claims the slot with a lower epoch.
+            # Node 0 rejects the claim and node 1 gives up on the slot.
+            set loglines [count_log_lines 0]
+            assert_match "OK" [R 1 CLUSTER SETSLOT 0 NODE $node1_id]
+            wait_for_log_messages 0 [list "*Mismatch in topology information for sender node $node1_id*"] $loglines 100 100
+            wait_for_condition 100 100 {
+                ![is_slot_migrated 1 0]
+            } else {
+                fail "Node 1 still claims slot 0"
+            }
+            assert_equal 1 [is_slot_migrated 0 0]
+            assert_match "1" [R 0 CLUSTER COUNTKEYSINSLOT 0]
+            assert_match "failover-granted" [dict get [get_migration_by_name 0 $jobname] state]
+
+            # Give the source a higher epoch that only the source knows about.
+            # The target will bump its epoch once when it takes over the slot.
+            # The other nodes must not learn the source's new epoch while they
+            # still see it as the owner of the slot, or they would answer the
+            # target's claim with an UPDATE that hands the slot back.
+            wait_for_migration_field 2 $jobname state failover-granted
+            for {set i 1} {$i < [llength $::servers]} {incr i} {
+                assert_match "OK" [R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]
+                assert_match "OK" [R $i DEBUG DROP-CLUSTER-PACKET-FILTER -2]
+            }
+            set target_epoch [CI 2 cluster_current_epoch]
+            R 1 CLUSTER BUMPEPOCH
+            wait_for_condition 100 100 {
+                [CI 0 cluster_current_epoch] > $target_epoch
+            } else {
+                fail "Node 0 did not learn the higher epoch"
+            }
+            R 0 CLUSTER BUMPEPOCH
+            assert_morethan [CI 0 cluster_my_epoch] [expr {$target_epoch + 1}]
+
+            # The source must accept the target's claim despite its lower epoch.
+            set_debug_prevent_failover 0
+            wait_for_migration_field 0 $jobname state success
+            wait_for_migration_field 2 $jobname state success
+            assert_equal [expr {$target_epoch + 1}] [CI 2 cluster_my_epoch]
+            assert_morethan [CI 0 cluster_my_epoch] [CI 2 cluster_my_epoch]
+            for {set i 1} {$i < [llength $::servers]} {incr i} {
+                assert_match "OK" [R $i DEBUG DROP-CLUSTER-PACKET-FILTER -1]
+                assert_match "OK" [R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0]
+            }
+            wait_for_migration 2 0
+            assert_match "1" [R 2 CLUSTER COUNTKEYSINSLOT 0]
+
+            # Cleanup for the next test
+            assert_match "OK" [R 2 FLUSHDB SYNC]
+            assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $node0_id]
+            wait_for_migration 0 0
         }
     }
 
@@ -1556,6 +1842,16 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
                 $client CLUSTER SYNCSLOTS ESTABLISH SOURCE $node2_id NAME $fake_jobname SLOTSRANGE 16383 16383
                 $client CLUSTER SYNCSLOTS ESTABLISH SOURCE $node2_id NAME $fake_jobname SLOTSRANGE 10923 10923
             }
+        }
+    }
+
+    test "RESET is rejected on a slot migration client" {
+        assert_does_not_resync {
+            assert_causes_conn_drop 0 {
+                $client CLUSTER SYNCSLOTS ESTABLISH SOURCE $node2_id NAME $fake_jobname SLOTSRANGE 16383 16383
+                $client RESET
+            }
+            assert_equal PONG [R 0 PING]
         }
     }
 
@@ -2047,8 +2343,13 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
             set jobname [get_job_name 2 16383]
             wait_for_migration_field 2 $jobname state waiting-to-pause
-            set old_cob [lindex [R 2 config get client-output-buffer-limit] 1]
-            R 2 config set client-output-buffer-limit "replica 10k 0 0"
+            test_config_set {R 2} client-output-buffer-limit "replica 10k 0 0"
+
+            # Filling the source's output buffer can take longer than the node
+            # timeout on a slow machine. Keep the paused target from being marked
+            # as failed meanwhile, which would take the cluster down and let its
+            # replica fail over.
+            for {set j 0} {$j < 6} {incr j} {test_config_set [list R $j] cluster-node-timeout 120000}
 
             # Pause the target
             set node0_pid [srv -0 pid]
@@ -2077,7 +2378,6 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
 
             # Cleanup for the next test
             assert_match "OK" [R 2 FLUSHDB SYNC]
-            R 2 config set client-output-buffer-limit "$old_cob"
             set_debug_prevent_pause 0
         }
     }
@@ -2167,6 +2467,12 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
                         break
                     }
                 }
+
+                # Filling the source's output buffer can take longer than the node
+                # timeout on a slow machine. Keep the paused target from being marked
+                # as failed meanwhile, which would take the cluster down and let its
+                # replica fail over.
+                for {set j 0} {$j < 6} {incr j} {test_config_set [list R $j] cluster-node-timeout 120000}
 
                 # Pause the target
                 set node0_pid [srv -0 pid]
@@ -2425,6 +2731,66 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             wait_for_cluster_state ok
         }
     }
+
+    # Writes during snapshot and during incremental forwarding must reach the
+    # target. MSETEX is invisible to that path unless its keys are discovered.
+    test "MSETEX writes survive atomic slot migration" {
+        assert_does_not_resync {
+            set slot 16383
+            set tag $16383_slot_tag
+            ensure_slot_on_node 2 $slot
+            assert_match "OK" [R 2 FLUSHDB SYNC]
+            assert_match "OK" [R 0 FLUSHDB SYNC]
+
+            assert_equal "OK" [R 2 SET $tag:oldkey old]
+            # 30 keys * 100ms keeps the child in snapshotting while we write.
+            populate 30 "$tag:fill:" 100 -2
+
+            set old_delay [lindex [R 2 CONFIG GET rdb-key-save-delay] 1]
+            R 2 CONFIG SET rdb-key-save-delay 100000
+            assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $node0_id]
+            set jobname [get_job_name 2 $slot]
+            wait_for_migration_field 2 $jobname state snapshotting
+
+            assert_equal 1 [R 2 MSETEX 1 $tag:oldkey new]
+            assert_equal 1 [R 2 MSETEX 1 $tag:newkey created EX 1000]
+            assert_equal "OK" [R 2 SET $tag:control control]
+            R 2 CONFIG SET rdb-key-save-delay $old_delay
+
+            wait_for_migration 0 $slot 300
+            assert_equal new [R 0 GET $tag:oldkey]
+            assert_equal created [R 0 GET $tag:newkey]
+            assert_morethan [R 0 PTTL $tag:newkey] 0
+            assert_equal control [R 0 GET $tag:control]
+            assert_equal 0 [R 2 CLUSTER COUNTKEYSINSLOT $slot]
+            assert_equal 33 [R 0 CLUSTER COUNTKEYSINSLOT $slot]
+            assert_equal "success" [dict get [get_migration_by_name 0 $jobname] state]
+            assert_equal "success" [dict get [get_migration_by_name 2 $jobname] state]
+
+            set_debug_prevent_pause 1
+            assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $node2_id]
+            set jobname [get_job_name 0 $slot]
+            wait_for_migration_field 0 $jobname state waiting-to-pause
+
+            assert_equal 1 [R 0 MSETEX 1 $tag:oldkey newer]
+            assert_equal 1 [R 0 MSETEX 1 $tag:incrkey forwarded EX 1000]
+            assert_equal "OK" [R 0 SET $tag:control2 control2]
+            set_debug_prevent_pause 0
+
+            wait_for_migration 2 $slot 300
+            assert_equal newer [R 2 GET $tag:oldkey]
+            assert_equal forwarded [R 2 GET $tag:incrkey]
+            assert_morethan [R 2 PTTL $tag:incrkey] 0
+            assert_equal control2 [R 2 GET $tag:control2]
+            assert_equal 0 [R 0 CLUSTER COUNTKEYSINSLOT $slot]
+            assert_equal 35 [R 2 CLUSTER COUNTKEYSINSLOT $slot]
+            assert_equal "success" [dict get [get_migration_by_name 2 $jobname] state]
+            assert_equal "success" [dict get [get_migration_by_name 0 $jobname] state]
+
+            assert_match "OK" [R 2 FLUSHDB SYNC]
+            assert_match "OK" [R 0 FLUSHDB SYNC]
+        }
+    }
 }
 
 start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
@@ -2486,8 +2852,7 @@ start_cluster 3 6 {tags {logreqres:skip external:skip cluster network}} {
 
         # Trigger failover. Give a large repl backlog to ensure PSYNC will
         # succeed even after the new primary cleans up the importing keys.
-        set old_repl_backlog [lindex [R 3 CONFIG GET repl-backlog-size] 1]
-        R 3 CONFIG SET repl-backlog-size 100mb
+        test_config_set {R 3} repl-backlog-size 100mb
         assert_match "OK" [R 3 CLUSTER FAILOVER]
 
         # Jobs should be dropped on both ends
@@ -2515,7 +2880,6 @@ start_cluster 3 6 {tags {logreqres:skip external:skip cluster network}} {
         # Cleanup for the next test
         assert_match "OK" [R 2 FLUSHDB SYNC]
         set_debug_prevent_pause 0
-        assert_equal "OK" [R 3 CONFIG SET repl-backlog-size $old_repl_backlog]
     }
 }
 
@@ -2820,5 +3184,348 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network} overrides
         # Resume R0 and wait for R0 to finish the migration.
         resume_process [srv 0 pid]
         wait_for_migration 0 16383
+    }
+}
+
+# Configure node idx to start evicting once about $headroom bytes of keys are
+# stored, with evictions done inline in processCommand(). Unlike
+# setup_eviction_test, this keeps the default replica output buffer limit, so
+# replicas stay connected: a resync would hide a primary/replica divergence.
+# Only keys with a TTL are evicted, so that the keys written by
+# fill_until_evicting can be evicted, but not the imported ones.
+proc setup_import_eviction {idx headroom} {
+    set saved [dict create]
+    foreach config {maxmemory maxmemory-policy lazyfree-lazy-eviction maxmemory-eviction-tenacity repl-backlog-size} {
+        dict set saved $config [lindex [R $idx CONFIG GET $config] 1]
+    }
+    R $idx CONFIG SET maxmemory-policy volatile-random
+    R $idx CONFIG SET lazyfree-lazy-eviction no
+    R $idx CONFIG SET maxmemory-eviction-tenacity 100
+    R $idx CONFIG SET repl-backlog-size 1mb
+    # limit = current used + repl backlog max size + headroom for keys
+    R $idx CONFIG SET maxmemory [expr {[s -$idx used_memory] + 1024*1024 + $headroom}]
+    return $saved
+}
+
+proc teardown_import_eviction {idx saved} {
+    R $idx CONFIG SET maxmemory 0
+    dict for {config value} $saved {
+        R $idx CONFIG SET $config $value
+    }
+}
+
+# Write keys with a TTL to node idx through a normal client until it starts
+# evicting.
+proc fill_until_evicting {idx prefix} {
+    set start [s -$idx evicted_keys]
+    for {set batch 0} {[s -$idx evicted_keys] == $start} {incr batch} {
+        if {$batch > 200} {
+            fail "Node $idx did not start evicting"
+        }
+        populate 100 "$prefix:$batch:" 1000 -$idx false 100000
+    }
+}
+
+# Wait for the replica to catch up with its primary, then assert that both
+# hold the same data in each of the given dbs. A primary at maxmemory can
+# evict on any command, including the ones checking it, so it must not evict
+# until the check is done.
+proc assert_in_sync {primary replica dbs} {
+    set policy [lindex [R $primary CONFIG GET maxmemory-policy] 1]
+    R $primary CONFIG SET maxmemory-policy noeviction
+    wait_for_ofs_sync [Rn $primary] [Rn $replica]
+    foreach db $dbs {
+        R $primary SELECT $db
+        R $replica SELECT $db
+        assert_equal [R $primary DBSIZE] [R $replica DBSIZE] "DBSIZE of db $db"
+    }
+    R $primary SELECT 0
+    R $replica SELECT 0
+    assert_equal [R $primary DEBUG DIGEST] [R $replica DEBUG DIGEST]
+    R $primary CONFIG SET maxmemory-policy $policy
+}
+
+# The import target evicts keys of the slots it owns to make room for the
+# imported ones. Those evictions are not part of the import stream that is
+# proxied to its replicas, so they must be replicated like any other eviction.
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 1}} {
+    set node0_id [R 0 CLUSTER MYID]
+    set node2_id [R 2 CLUSTER MYID]
+
+    set 0_slot_tag "{06S}"
+    set 16383_slot_tag "{6ZJ}"
+
+    # Node 0 is the import target, node 3 its replica and node 2 the source.
+    test "Evictions on a full import target are replicated" {
+        assert_does_not_resync {
+            set saved [setup_import_eviction 0 [expr {300*1024}]]
+            fill_until_evicting 0 "$0_slot_tag:own"
+            assert_in_sync 0 3 {0}
+
+            populate 100 "$16383_slot_tag:imported:" 1000 -2
+            set evicted_before [s -0 evicted_keys]
+            assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+            set jobname [get_job_name 2 16383]
+            wait_for_migration 0 16383
+            wait_for_migration_field 0 $jobname state success
+            wait_for_migration_field 2 $jobname state success
+
+            # The target made room by evicting keys of the slots it owns
+            assert_morethan [s -0 evicted_keys] $evicted_before
+            assert_equal 100 [R 0 CLUSTER COUNTKEYSINSLOT 16383]
+
+            # And its replica must have dropped the same keys
+            assert_in_sync 0 3 {0}
+
+            teardown_import_eviction 0 $saved
+        }
+
+        # Cleanup for the next test
+        assert_match "OK" [R 0 FLUSHALL SYNC]
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+    }
+
+    test "Evictions on an import target that runs out of memory are replicated" {
+        assert_does_not_resync {
+            set saved [setup_import_eviction 0 [expr {200*1024}]]
+            fill_until_evicting 0 "$0_slot_tag:own"
+            assert_in_sync 0 3 {0}
+
+            # More than the target can make room for: it evicts all the keys it
+            # owns and then fails the import, dropping the imported keys.
+            populate 2000 "$16383_slot_tag:imported:" 1000 -2
+            assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+            set jobname [get_job_name 2 16383]
+            wait_for_migration_field 0 $jobname state failed
+            assert_match {*OOM*} [dict get [get_migration_by_name 0 $jobname] message]
+            wait_for_countkeysinslot 0 16383 0
+            wait_for_countkeysinslot 3 16383 0
+
+            # The replica must not keep the keys its primary evicted
+            assert_in_sync 0 3 {0}
+
+            teardown_import_eviction 0 $saved
+            wait_for_migration_field 2 $jobname state failed
+        }
+
+        # Cleanup for the next test
+        assert_match "OK" [R 0 FLUSHALL SYNC]
+        assert_match "OK" [R 2 FLUSHALL SYNC]
+    }
+}
+
+# The import stream proxied to the target's replicas can select a db (e.g. the
+# snapshot of keys in db 2), and the target also propagates its own writes and
+# evictions to the same replicas. Both must leave the replicas in the db that
+# the next command is meant for.
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 16}} {
+    set node0_id [R 0 CLUSTER MYID]
+    set node2_id [R 2 CLUSTER MYID]
+
+    set 0_slot_tag "{06S}"
+    set 16383_slot_tag "{6ZJ}"
+
+    # Node 0 is the import target, node 3 its replica and node 2 the source.
+    test "Writes in other DBs during a slot import are replicated to the right DB" {
+        assert_does_not_resync {
+            # The target last replicated a write in db 1
+            R 0 SELECT 1
+            assert_match "OK" [R 0 SET $0_slot_tag:pre value]
+            R 0 SELECT 0
+
+            # Snapshot of keys in db 2
+            R 2 SELECT 2
+            populate 10 "$16383_slot_tag:snapshot:" 100 -2
+            R 2 SELECT 0
+            set_debug_prevent_pause 1
+            assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+            set jobname [get_job_name 2 16383]
+            wait_for_migration_field 2 $jobname state waiting-to-pause
+
+            # Incremental write in db 2, proxied after the snapshot
+            R 2 SELECT 2
+            assert_match "OK" [R 2 SET $16383_slot_tag:incremental1 value]
+            R 0 SELECT 2
+            wait_for_countkeysinslot 0 16383 11
+
+            # The target's own writes, while the proxied stream is in db 2
+            R 0 SELECT 1
+            assert_match "OK" [R 0 SET $0_slot_tag:a value]
+            R 0 SELECT 0
+            assert_match "OK" [R 0 SET $0_slot_tag:b value]
+
+            # Proxied again, after the target selected db 0 for its replicas
+            assert_match "OK" [R 2 SET $16383_slot_tag:incremental2 value]
+            R 2 SELECT 0
+            R 0 SELECT 2
+            wait_for_countkeysinslot 0 16383 12
+            R 0 SELECT 0
+
+            set_debug_prevent_pause 0
+            wait_for_migration 0 16383
+            wait_for_migration_field 0 $jobname state success
+
+            assert_in_sync 0 3 {0 1 2}
+            foreach {db slot count} {0 0 1 0 16383 0 1 0 2 2 16383 12} {
+                R 3 SELECT $db
+                assert_equal $count [R 3 CLUSTER COUNTKEYSINSLOT $slot] "replica db $db slot $slot"
+            }
+            R 3 SELECT 0
+        }
+
+        # Cleanup for the next test
+        assert_match "OK" [R 0 FLUSHALL SYNC]
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+    }
+
+    test "Evictions in another DB than the imported keys are replicated to the right DB" {
+        assert_does_not_resync {
+            # Dbs are created on first use, create them before sizing maxmemory
+            R 0 SELECT 2
+            R 0 SELECT 1
+            set saved [setup_import_eviction 0 [expr {300*1024}]]
+            fill_until_evicting 0 "$0_slot_tag:own"
+            R 0 SELECT 0
+            assert_in_sync 0 3 {0 1 2}
+
+            R 2 SELECT 2
+            populate 100 "$16383_slot_tag:imported:" 1000 -2
+            R 2 SELECT 0
+            set evicted_before [s -0 evicted_keys]
+            assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+            set jobname [get_job_name 2 16383]
+            wait_for_migration 0 16383
+            wait_for_migration_field 0 $jobname state success
+            assert_morethan [s -0 evicted_keys] $evicted_before
+
+            assert_in_sync 0 3 {0 1 2}
+            R 3 SELECT 2
+            assert_equal 100 [R 3 CLUSTER COUNTKEYSINSLOT 16383]
+            R 3 SELECT 0
+
+            teardown_import_eviction 0 $saved
+        }
+
+        # Cleanup for the next test
+        assert_match "OK" [R 0 FLUSHALL SYNC]
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+    }
+}
+
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster} overrides {repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+    test "Replica takes the primary's FINISH after a swapdb full sync during an import" {
+        set key "{6ZJ}:full-sync-import"
+        assert_equal 16383 [R 2 CLUSTER KEYSLOT $key]
+        R 3 config set repl-diskless-load swapdb
+        set_debug_prevent_pause 1
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE [R 0 CLUSTER MYID]]
+        set job_name [get_job_name 2 16383]
+        wait_for_migration_field 3 $job_name state occurring-on-primary
+        wait_for_migration_field 0 $job_name state waiting-for-paused
+
+        # The replica keeps tracking the import across the full sync, while the
+        # primary's import is still waiting for the source to pause.
+        set syncs [status [Rn 0] sync_full]
+        R 0 debug change-repl-id
+        R 0 client kill type replica
+        wait_for_condition 100 100 {
+            [status [Rn 0] sync_full] > $syncs && [status [Rn 3] master_link_status] eq "up"
+        } else {
+            fail "Replica did not full sync"
+        }
+        assert_equal occurring-on-primary [dict get [get_migration_by_name 3 $job_name] state]
+
+        # Verify writes made after the full sync survive FINISH reconciliation.
+        assert_equal OK [R 2 SET $key value]
+        set_debug_prevent_pause 0
+        wait_for_migration_field 0 $job_name state success
+        wait_for_ofs_sync [Rn 0] [Rn 3]
+        assert_equal success [dict get [get_migration_by_name 3 $job_name] state]
+        assert_equal value [R 0 GET $key]
+        assert_equal [R 0 DEBUG DIGEST] [R 3 DEBUG DIGEST]
+        wait_for_countkeysinslot 2 16383 0
+    }
+}
+
+start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluster-require-full-coverage no forkless-infrastructure-enabled yes forkless-policy prefer-forkless save "" repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+    set node0_id [R 0 CLUSTER MYID]
+
+    test "Forkless BGSAVE falls back to fork while a slot import is in progress" {
+        set_debug_prevent_pause 1
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 1 16383]
+        wait_for_migration_registered 0 $jobname
+        R 0 bgsave
+        waitForBgsave [Rn 0]
+        assert_equal fork [getInfoProperty [R 0 info persistence] rdb_last_bgsave_type]
+        assert_equal 1 [getInfoProperty [R 0 info debug] forkless_fallbacks_slot_import]
+        R 1 CLUSTER CANCELSLOTMIGRATIONS
+        wait_for_migration_field 0 $jobname state failed
+        set_debug_prevent_pause 0
+    }
+
+    test "Forkless sync to a replica falls back to fork when a slot migration starts during the scan" {
+        R 0 debug populate 2000 {b}
+        test_config_set {R 0} rdb-key-save-delay 1000
+        set loglines [count_log_lines 0]
+        R 0 debug change-repl-id
+        R 0 client kill type replica
+        wait_for_log_messages 0 {"*Starting BGSAVE for SYNC*method: forkless*"} $loglines 50 100
+        # Keep the replica paused until the key delay is reset. Otherwise its
+        # reconnect after the cancel can fork before the reset, and the fork
+        # child inherits rdb-key-save-delay and runs far past the wait below.
+        set_debug_prevent_pause 1
+        set replica_pid [srv -2 pid]
+        pause_process $replica_pid
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        test_defer_fail {catch {R 1 CLUSTER CANCELSLOTMIGRATIONS}}
+        set jobname [get_job_name 1 16383]
+        wait_for_log_messages 0 {"*forkless save cancelled*"} $loglines 50 100
+        R 0 config set rdb-key-save-delay 0
+        resume_process $replica_pid
+        wait_for_log_messages 0 {"*Starting BGSAVE for SYNC*method: fork"} $loglines 100 100
+        wait_for_condition 100 100 {
+            [getInfoProperty [R 2 info replication] master_link_status] eq "up"
+        } else {
+            fail "Replica didn't resync"
+        }
+        R 1 CLUSTER CANCELSLOTMIGRATIONS
+        wait_for_migration_field 0 $jobname state failed
+        set_debug_prevent_pause 0
+        R 0 flushall
+    }
+
+    test "Slot export snapshot that cannot fork during a forkless BGSAVE leaves the source able to migrate again" {
+        # A forkless BGSAVE has no child process, so the export does not wait
+        # for it, but serverFork() still refuses to fork while it runs. The
+        # export then takes its fork-failure path.
+        R 1 debug populate 100 {fk} 10
+        # Hold 'bgsave' (1s * 100 = 100s) until the fork fails.
+        # It is released after fork failure us confirmed.
+        R 1 config set rdb-key-save-delay 1000000
+        R 1 bgsave
+        assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
+        assert_equal forkless [getInfoProperty [R 1 info persistence] rdb_current_bgsave_type]
+
+        set loglines [count_log_lines -1]
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 1 16383]
+        wait_for_log_messages -1 {"*Can't begin slot migration snapshot in background: fork: Operation already in progress*"} $loglines 100 100
+        wait_for_migration_field 1 $jobname state failed
+        assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
+
+        # Release the save.
+        R 1 config set rdb-key-save-delay 0
+        waitForBgsave [Rn 1]
+
+        # The failed attempt must not leave snapshot pipe state behind: the
+        # next export asserts that none is set when it starts.
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        wait_for_migration 0 16383
+        assert_equal PONG [R 1 ping]
+        R 1 flushall
     }
 }

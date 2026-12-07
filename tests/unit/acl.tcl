@@ -1781,6 +1781,25 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl" "requ
         assert_equal {topsecret 0} [list [r GET secret] [r EXISTS app:out]]
     }
 
+    test {Command queued after ACL DELUSER of the calling user is refused with NOAUTH} {
+        r AUTH default defpass
+        r CONFIG RESETSTAT
+        r ACL SETUSER app on >pw ~app:* +@all
+        test_defer {r DEL app:k}
+
+        set rr [valkey [srv "host"] [srv "port"] 0 $::tls]
+        test_defer {$rr close}
+        $rr AUTH app pw
+        $rr MULTI
+        $rr ACL DELUSER app
+        $rr SET app:k v
+        # The client is closed after the ACL DELUSER reply, so EXEC reads EOF.
+        catch {$rr EXEC}
+
+        assert_equal 0 [r EXISTS app:k]
+        assert_match {*count=1*} [errorrstat NOAUTH r]
+    }
+
     test {AUTH queued after ACL DELUSER of the calling user still runs} {
         r AUTH default defpass
         r ACL SETUSER app on >pw ~other:* +@all
@@ -1823,5 +1842,40 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl" "requ
         catch {$rr EXEC}
 
         assert_equal topsecret [r GET secret]
+    }
+
+    test {Commands queued after an unauthenticated client sets requirepass are refused with NOAUTH} {
+        r AUTH default defpass
+        set rr [valkey [srv "host"] [srv "port"] 0 $::tls]
+        test_defer {$rr close}
+        assert_error {NOAUTH*} {$rr PING}
+        # With default nopass, the client runs commands without authenticating.
+        test_config_set r requirepass ""
+        test_defer {r DEL pc:k}
+        assert_equal PONG [$rr PING]
+
+        $rr MULTI
+        $rr CONFIG SET requirepass newpw
+        $rr SET pc:k v
+        assert_error {NOAUTH*} {$rr EXEC}
+        assert_equal 0 [r EXISTS pc:k]
+    }
+}
+
+start_server {tags {"acl external:skip"}} {
+    test {Commands queued after ACL DELUSER of the calling user still run when default is nopass} {
+        r ACL SETUSER app on >pw ~app:* +@all
+        test_defer {r DEL app:k}
+
+        set rr [valkey_client]
+        test_defer {$rr close}
+        $rr AUTH app pw
+        $rr MULTI
+        $rr ACL DELUSER app
+        $rr SET app:k changed
+        # The client is closed after the ACL DELUSER reply, so EXEC reads EOF.
+        catch {$rr EXEC}
+
+        assert_equal changed [r GET app:k]
     }
 }

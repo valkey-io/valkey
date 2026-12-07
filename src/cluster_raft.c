@@ -4922,7 +4922,8 @@ static void clusterRaftSlotChange(slotRange *ranges, int numranges, clusterNode 
     }
 
     /* Singleton with empty log: apply locally without proposing.
-     * The entries will be proposed when the first node joins. */
+     * The entries will be proposed when the first node joins. Until then
+     * nodes.conf is the only copy, so save it before replying. */
     if (rs->role == RAFT_ROLE_LEADER && server.cluster->size <= 1 &&
         raftLogLastIndex() == 0) {
         for (int i = 0; i < numranges; i++) {
@@ -4936,6 +4937,7 @@ static void clusterRaftSlotChange(slotRange *ranges, int numranges, clusterNode 
             }
         }
         rs->todo_update_slot_coverage = 1;
+        rs->todo_save_config = 1;
         clearCachedClusterSlotsResponse();
         if (callback) callback(ctx, NULL);
         zfree(filtered);

@@ -357,6 +357,15 @@ start_server {tags {"regression needs:debug external:skip"} overrides {io-thread
         flush $fd
         read $fd 7 ;# consume +PONG\r\n
 
+        # The reply can arrive before the main thread has handled the IO
+        # thread's write. A client marked for closure is closed when that
+        # write is handled, so wait until no reply is pending.
+        wait_for_condition 50 100 {
+            [get_field_in_client_list $cid [r client list id $cid] "obl"] == 0
+        } else {
+            fail "PING reply is still pending: [r client list id $cid]"
+        }
+
         # Simulate an event that marks the client for closure.
         r DEBUG SET-CLOSE-AFTER-REPLY $cid
         set net_in [get_field_in_client_list $cid [r client list id $cid] "tot-net-in"]

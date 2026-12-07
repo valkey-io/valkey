@@ -99,6 +99,35 @@ start_server {tags {"protocol network"}} {
         assert_error "*unbalanced*" {r read}
     }
 
+    test "Inline command with an embedded NUL byte is rejected" {
+        reconnect
+        # A raw NUL byte is not valid in the inline protocol. The server must
+        # fail explicitly instead of silently truncating the command at the
+        # NUL (sdssplitargs() treats it as end of input), and close the
+        # connection like it does for other inline protocol errors.
+        r write "set foo bar\x00 ex 100\r\n"
+        r flush
+        assert_error "*NUL*" {r read}
+        wait_for_condition 100 10 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Connection not closed after embedded NUL protocol error"
+        }
+        # The truncated command must not have been executed.
+        reconnect
+        assert_equal 0 [r exists foo]
+    }
+
+    test {Inline command with a quoted \x00 escape still works} {
+        reconnect
+        # The quoted hex escape is the supported way to embed binary data in
+        # the inline protocol and must not be affected by the NUL rejection.
+        r write "set foo \"bar\\x00baz\"\r\n"
+        r flush
+        assert_equal "OK" [r read]
+        assert_equal 7 [r strlen foo]
+    }
+
     test "Check CRLF when parsing the querybuf" {
         # Command) SET key value
         # RESP) *3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n
@@ -226,6 +255,51 @@ start_server {tags {"protocol network"}} {
     # check the connection still works
     assert_equal [r ping] {PONG}
 
+    # Send a command followed by PING on a deferring client and return the
+    # command's reply. If a bulk reply is short, the client reads into the PING
+    # reply and fails its CRLF check instead of blocking.
+    proc command_and_ping {rd args} {
+        $rd {*}$args
+        $rd ping
+        set reply [$rd read]
+        assert_equal PONG [$rd read]
+        return $reply
+    }
+
+    foreach proto {2 3} {
+        test "Bulk string replies have exact framing at size boundaries - RESP$proto" {
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd hello $proto
+            $rd read
+
+            # Lengths around the shared "$<len>\r\n" headers (< 32), the
+            # header digit count change and the fused-append limit (512).
+            foreach len {1 9 10 31 32 33 99 100 511 512 513 1000} {
+                set v [string range [string repeat 0123456789abcdef [expr {$len / 16 + 1}]] 0 [expr {$len - 1}]]
+                r set mykey $v
+                r del myhash
+                r hset myhash f $v
+                assert_equal $v [command_and_ping $rd GET mykey]
+                assert_equal $v [command_and_ping $rd GETRANGE mykey 0 -1]
+                assert_equal [list f $v] [command_and_ping $rd HGETALL myhash]
+            }
+
+            # INT encoded string values. INT encoding holds a long, so the
+            # bounds depend on the build (32-bit vs 64-bit).
+            set long_max [expr {(1 << ([s arch_bits] - 1)) - 1}]
+            set long_min [expr {-$long_max - 1}]
+            foreach v [list 0 9 10 -1 123456789 $long_min $long_max] {
+                r set mykey $v
+                assert_encoding int mykey
+                assert_equal $v [command_and_ping $rd GET mykey]
+            }
+
+            r del mykey
+            r del myhash
+        }
+    }
+
     test {RESP3 attributes} {
         r hello 3
         assert_equal {Some real reply following the attribute} [r debug protocol attrib]
@@ -314,9 +388,31 @@ start_server {tags {"protocol network"}} {
         assert_equal [r exec] 2
     }
 
+    test "Partial command after blocking command is completed on unblock" {
+        reconnect
+        set rd [valkey_deferring_client]
+        $rd client id
+        set cid [$rd read]
+        $rd write "*3\r\n\$5\r\nBLPOP\r\n\$6\r\nmylist\r\n\$1\r\n0\r\n*3\r\n\$3\r\nSET\r\n\$3\r\n"
+        $rd flush
+        wait_for_blocked_client
+        $rd write "key\r\n\$5\r\nvalue\r\n"
+        $rd flush
+        wait_for_condition 50 100 {
+            [regexp {qbuf=([1-9][0-9]*)} [r client list id $cid]]
+        } else {
+            fail "completion bytes never reached the query buffer"
+        }
+        r rpush mylist item
+        assert_equal {mylist item} [$rd read]
+        assert_equal "OK" [$rd read]
+        assert_equal "value" [r get key]
+        $rd close
+    }
+
 }
 
-start_server {tags {"protocol hello logreqres:skip"}} {
+start_server {tags {"protocol hello"}} {
     test {HELLO without protover} {
         set reply [r HELLO 3]
         assert_equal [dict get $reply proto] 3
@@ -325,10 +421,10 @@ start_server {tags {"protocol hello logreqres:skip"}} {
         assert_equal [dict get $reply proto] 3
 
         set reply [r HELLO 2]
-        assert_equal [dict get $reply proto] 2
+        assert_equal [dict get $reply proto] [expr $::force_resp3 ? 3 : 2]
 
         set reply [r HELLO]
-        assert_equal [dict get $reply proto] 2
+        assert_equal [dict get $reply proto] [expr $::force_resp3 ? 3 : 2]
     }
 
     test {HELLO and availability-zone} {
@@ -351,6 +447,13 @@ start_server {tags {"protocol hello logreqres:skip"}} {
 }
 
 start_server {tags {"regression"}} {
+    test "Regression for a crash on zero-length multibulk" {
+        reconnect
+        r write "*0\r\nPING\r\n"
+        r flush
+        assert_equal "PONG" [r ping]
+    }
+
     test "Regression for a crash with blocking ops and pipelining" {
         set rd [valkey_deferring_client]
         set fd [r channel]
@@ -364,5 +467,46 @@ start_server {tags {"regression"}} {
         $rd rpush nolist a
         $rd read
         $rd close
+    }
+}
+
+start_server {tags {"regression needs:debug"} overrides {io-threads 2 io-threads-always-active yes}} {
+
+    test "Stale argc with DONT_PARSE should not crash" {
+        if {$::tls} {
+            set fd [::tls::socket [srv 0 host] [srv 0 port]]
+        } else {
+            set fd [socket [srv 0 host] [srv 0 port]]
+        }
+        fconfigure $fd -translation binary -buffering full
+
+        # Get client ID.
+        puts -nonewline $fd "CLIENT ID\r\n"
+        flush $fd
+        set cid [string trim [string range [gets $fd] 1 end]]
+
+        # Send PING + incomplete SET.
+        # IO thread parses PING, SET is incomplete → stale argc after consumeCommandQueue.
+        puts -nonewline $fd "PING\r\n*3\r\n\$3\r\nSET\r\n\$1\r\na\r\n\$10\r\nhello"
+        flush $fd
+        read $fd 7 ;# consume +PONG\r\n
+
+        # Simulate an event that marks the client for closure.
+        r DEBUG SET-CLOSE-AFTER-REPLY $cid
+        set net_in [get_field_in_client_list $cid [r client list id $cid] "tot-net-in"]
+
+        # Send more data → DONT_PARSE → stale argc > 0 → pending_command → crash.
+        puts -nonewline $fd "world\r\n"
+        flush $fd
+
+        # Wait until the server has read the 7 bytes above. The read is counted
+        # in the same main-thread pass that would hit the crash.
+        wait_for_condition 50 100 {
+            [get_field_in_client_list $cid [r client list id $cid] "tot-net-in"] == $net_in + 7
+        } else {
+            fail "server did not read the remaining bytes"
+        }
+        assert_equal [r PING] PONG
+        catch {close $fd}
     }
 }

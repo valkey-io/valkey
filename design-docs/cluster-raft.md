@@ -42,10 +42,11 @@ WELCOME
     cluster member that received MEET from a singleton. The receiver
     steps down to joiner on receiving WELCOME.
 
-MEET_REJECTED
+MEET_REJECTED [forgotten]
     Reply to MEET: both sides are already in a non-singleton cluster.
     Merging clusters is not supported. The CLUSTER MEET client
-    receives an error.
+    receives an error. With "forgotten", the receiver was removed from
+    its cluster and needs CLUSTER RESET first (see Cluster ID).
 
 AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count> [<join-id>]
     AppendEntries. Carries log entries from leader to followers.
@@ -426,6 +427,14 @@ proposals until it forgets the node, also while the node joins another
 cluster. A member that is added again after a soft reset doesn't follow the
 leader before its new NODE_JOIN is committed either, since only that gives
 the leader its new join ID.
+
+A node removed from its cluster with `NODE_FORGET` is a learner without peers,
+and still has that cluster's ID and log. Since only a joiner or a singleton
+leader takes another cluster ID, it can't join a cluster until CLUSTER RESET,
+also the one it was removed from. So its CLUSTER MEET fails, and a MEET from
+another node is answered with `MEET_REJECTED forgotten`, which makes that
+node's CLUSTER MEET fail with a hint to use CLUSTER RESET. A CLUSTER MEET
+still pending when the node is removed fails the same way.
 
 ### Two singletons meeting
 

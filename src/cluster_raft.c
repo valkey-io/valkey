@@ -609,6 +609,13 @@ static bool clusterRaftIsSingleton(void) {
     return server.cluster->size <= 1 && !clusterRaftHasPeerMembers();
 }
 
+/* Removed from our cluster with NODE_FORGET. We still have its cluster ID and
+ * log, so we can't join a cluster before CLUSTER RESET: we would never take
+ * its cluster ID, since only a joiner or a singleton leader does. */
+static bool clusterRaftIsForgotten(void) {
+    return RAFT_STATE()->role == RAFT_ROLE_LEARNER && clusterRaftIsSingleton();
+}
+
 /* True between sending TIMEOUT_NOW and stepping down or giving up. The
  * leader must not append then, or the target may lose the election. */
 static bool clusterRaftTransferSent(void) {
@@ -956,7 +963,11 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
 
     clusterRaftState *rs = RAFT_STATE();
 
-    if (!clusterRaftIsSingleton() && !sender_is_singleton) {
+    if (clusterRaftIsForgotten()) {
+        serverLog(LL_WARNING, "Rejecting MEET from %.40s: we were removed from our cluster, CLUSTER RESET first.",
+                  sender->name);
+        clusterRaftSendBare(link, "MEET_REJECTED forgotten");
+    } else if (!clusterRaftIsSingleton() && !sender_is_singleton) {
         /* Both sides are in a cluster — reject. Merging non-singleton
          * clusters is not supported. */
         serverLog(LL_WARNING, "Rejecting MEET from %.40s: both sides are in a cluster.", sender->name);
@@ -1077,15 +1088,21 @@ static void clusterRaftMaybeTakeClusterId(clusterLink *link, int argc, sds *argv
     raftSetVerifiedIndex(rs->current_term, 0, true);
 }
 
-/* MEET_REJECTED: the peer refused to merge because both sides are
- * already in a cluster. Unblock CLUSTER MEET with an error. */
+/* MEET_REJECTED [forgotten]: the peer refused to join us, because both sides
+ * are already in a cluster, or because it was removed from its cluster.
+ * Unblock CLUSTER MEET with an error. */
 static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv) {
-    UNUSED(argc);
-    UNUSED(argv);
     if (!link->node) return 1;
 
     clusterNode *sender = link->node;
-    serverLog(LL_WARNING, "MEET rejected by %.40s: cannot merge two clusters.", sender->name);
+    const char *error;
+    if (argc >= 2 && !strcasecmp(argv[1], "forgotten")) {
+        serverLog(LL_WARNING, "MEET rejected by %.40s: it was removed from its cluster.", sender->name);
+        error = "The node was removed from its cluster, use CLUSTER RESET on it first";
+    } else {
+        serverLog(LL_WARNING, "MEET rejected by %.40s: cannot merge two clusters.", sender->name);
+        error = "Cannot merge two existing clusters";
+    }
     sender->flags &= ~CLUSTER_NODE_MEET;
 
     clusterRaftState *rs = RAFT_STATE();
@@ -1100,7 +1117,7 @@ static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv
         if (!sdscmp(pm->addr, addr)) {
             sdsfree(addr);
             listDelNode(rs->pending_meets, ln);
-            pm->callback(pm->ctx, "Cannot merge two existing clusters");
+            pm->callback(pm->ctx, error);
             sdsfree(pm->addr);
             zfree(pm);
             return 1;
@@ -5512,6 +5529,19 @@ static void clusterRaftForgetMyself(void) {
     memset(rs->voted_for, 0, CLUSTER_NAMELEN);
     server.cluster->size = 0;
 
+    /* A MEET sent before we were removed can't join us to any cluster now. */
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_meets, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        raftPendingMeet *pm = listNodeValue(ln);
+        listDelNode(rs->pending_meets, ln);
+        pm->callback(pm->ctx, "This node was removed from its cluster, use CLUSTER RESET first");
+        sdsfree(pm->addr);
+        zfree(pm);
+    }
+    listEmpty(rs->deferred_meets);
+
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -5742,6 +5772,11 @@ static void clusterRaftFailover(int force, int takeover, void *ctx, void (*callb
 static void clusterRaftMeet(const char *ip, int port, int cport, void *ctx, void (*callback)(void *ctx, const char *error)) {
     char norm_ip[NET_IP_STR_LEN];
     struct sockaddr_storage sa;
+
+    if (clusterRaftIsForgotten()) {
+        if (callback) callback(ctx, "This node was removed from its cluster, use CLUSTER RESET first");
+        return;
+    }
 
     /* IP validation and normalization. */
     if (inet_pton(AF_INET, ip, &(((struct sockaddr_in *)&sa)->sin_addr))) {

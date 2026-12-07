@@ -1331,7 +1331,7 @@ typedef struct replicaCompressionState {
     size_t frame_max_bytes;            /* Close a frame at this raw-byte threshold, or 0 to keep it open. */
     long long compressed_bytes;        /* Completed batches, for INFO replication. */
     long long uncompressed_bytes;      /* Completed batches, for INFO replication. */
-    long long bypassed_batches;        /* Completed batches sent uncompressed, for INFO replication. */
+    long long bypassed_bytes;          /* Raw bytes of completed batches sent uncompressed, for INFO replication. */
     bool is_compression_skipped;       /* Feed batches uncompressed until the next probe batch. */
     uint8_t compression_probe_counter; /* Uncompressed batches left before the next probe batch. */
 } replicaCompressionState;

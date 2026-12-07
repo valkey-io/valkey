@@ -13,9 +13,9 @@ proc replica_line_uncompressed_bytes {primary} {
     return [lindex [replica_line_compression_bytes $primary] 1]
 }
 
-# repl_bypassed_batches= from the replica line of the primary's INFO replication.
-proc replica_line_bypassed_batches {primary} {
-    assert {[regexp {repl_bypassed_batches=([0-9]+)} [$primary info replication] -> bypassed]}
+# repl_bypassed_bytes= from the replica line of the primary's INFO replication.
+proc replica_line_bypassed_bytes {primary} {
+    assert {[regexp {repl_bypassed_bytes=([0-9]+)} [$primary info replication] -> bypassed]}
     return $bypassed
 }
 
@@ -1412,34 +1412,40 @@ start_server {tags {"repl" "valgrind:skip"} overrides {save "" repl-compression 
             } else {
                 fail "Compression not active on the replica link"
             }
-            assert_equal 0 [replica_line_bypassed_batches $primary]
+            assert_equal 0 [replica_line_bypassed_bytes $primary]
 
-            # Random 16 KiB values: every batch is well above the minimum
-            # judged size and cannot shrink.
+            # 4 random 4 MiB values make 16 raw batches that are far above the
+            # minimum judged size and cannot shrink. A few large values instead
+            # of many small ones keep the command count low: on Linux every SET
+            # that spans several packets costs ~40 ms of TCP delayed-ACK latency.
             set urandom [open /dev/urandom rb]
-            for {set i 0} {$i < 200} {incr i} {
-                $primary set "bypass:random:$i" [read $urandom 16384]
+            for {set i 0} {$i < 4} {incr i} {
+                $primary set "bypass:random:$i" [read $urandom [expr {4 * 1024 * 1024}]]
             }
             close $urandom
             wait_for_ofs_sync $primary $replica
             assert_equal [$primary debug digest] [$replica debug digest]
-            assert_morethan [replica_line_bypassed_batches $primary] 0
+            # One batch is judged, then the next 8 are bypassed, one is a probe
+            # and the rest are bypassed again: most of the 16 MiB skipped compression.
+            assert_morethan [replica_line_bypassed_bytes $primary] [expr {8 * 1024 * 1024}]
 
-            # Enough compressible writes to finish any pending bypass and probe.
-            for {set i 0} {$i < 400} {incr i} {
-                $primary set "bypass:text:$i" [string repeat "valkey-compressible-$i " 700]
+            # 2 compressible 8 MiB values are 16 batches, enough to finish any
+            # pending bypass (at most 8 batches) and run the probe.
+            set compressible [string repeat "abcdefghij0123456789" 419430]
+            for {set i 0} {$i < 2} {incr i} {
+                $primary set "bypass:text:$i" $compressible
             }
             wait_for_ofs_sync $primary $replica
 
             # From here on every batch is compressed again.
-            set bypassed_before [replica_line_bypassed_batches $primary]
+            set bypassed_before [replica_line_bypassed_bytes $primary]
             lassign [replica_line_compression_bytes $primary] compressed_before uncompressed_before
-            for {set i 400} {$i < 600} {incr i} {
-                $primary set "bypass:text:$i" [string repeat "valkey-compressible-$i " 700]
+            for {set i 2} {$i < 4} {incr i} {
+                $primary set "bypass:text:$i" $compressible
             }
             wait_for_ofs_sync $primary $replica
             assert_equal [$primary debug digest] [$replica debug digest]
-            assert_equal $bypassed_before [replica_line_bypassed_batches $primary]
+            assert_equal $bypassed_before [replica_line_bypassed_bytes $primary]
             lassign [replica_line_compression_bytes $primary] compressed_after uncompressed_after
             set ratio [expr {double($compressed_after - $compressed_before) / ($uncompressed_after - $uncompressed_before)}]
             assert_lessthan $ratio 0.5

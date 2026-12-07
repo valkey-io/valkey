@@ -2794,8 +2794,11 @@ static void postWriteToReplica(client *c) {
             compression->compressed_bytes += sdslen(compression->out_buf);
 
             /* feed_uncompressed still holds the mode this batch was sent with. */
-            if (compression->compressor.feed_uncompressed) compression->bypassed_batches++;
-            updateReplicaCompressionBypass(compression, batch_uncompressed_bytes, sdslen(compression->out_buf));
+            if (compression->compressor.feed_uncompressed) compression->bypassed_bytes += batch_uncompressed_bytes;
+            /* Codecs that cannot store input uncompressed have no mode to switch to. */
+            if (streamCodecSupportsUncompressedBlocks(compression->compressor.algo)) {
+                updateReplicaCompressionBypass(compression, batch_uncompressed_bytes, sdslen(compression->out_buf));
+            }
 
             /* Start the next batch. One batch's compressed output is bounded
              * by REPL_COMPRESSION_BATCH_SIZE plus the codec's small

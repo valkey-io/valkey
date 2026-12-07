@@ -370,3 +370,69 @@ start_server {tags {logreqres:skip}} {
         }
     }
 }
+
+start_server {tags {"network external:skip"}} {
+
+    # Sends n * 5ms sleep commands at once without reading the response
+    proc run_slow_pipeline {rd n} {
+        set buf ""
+        for {set i 0} {$i < $n} {incr i} {
+            append buf [format_command debug sleep 0.005]
+        }
+        $rd write $buf
+        $rd flush
+    }
+
+    # Set sample key
+    r set test.key1 1
+
+    foreach {pipelined_limit_us test_name} {
+        0      {Slow pipelined commands without time limit starve other clients}
+        5000   {Slow pipelined commands with time limit do not starve other clients}
+    } {
+        set deferrals_before [status r total_deferred_pipeline_clients]
+
+        test $test_name {
+            r config set pipelined-limit-us $pipelined_limit_us
+
+            # Send 400 * 5ms = 2000ms (~2s) worth of long pipelined commands
+            set rd [valkey_deferring_client]
+            set n 400
+            run_slow_pipeline $rd $n
+
+            set max_latency 0
+
+            # Send GET commands via another client
+            for {set i 0} {$i < 40} {incr i} {
+                set start_time [clock milliseconds]
+                assert_equal {1} [r get test.key1]
+                set elapsed [expr {[clock milliseconds] - $start_time}]
+                if {$elapsed > $max_latency} {
+                    set max_latency $elapsed
+                }
+            }
+
+            if {$pipelined_limit_us == 0} {
+                # Without a pipeline time limit, the concurrent client waits for at least 200 commands (1000ms)
+                # depending on the amount of data read from socket.
+                assert_morethan_equal $max_latency 1000
+                assert_equal $deferrals_before [status r total_deferred_pipeline_clients]
+            } else {
+                # The GET can wait for one pipeline command before it is processed and another
+                # before its reply is written, and some milliseconds for other timing jitters.
+                assert_lessthan $max_latency 50
+                assert_morethan [status r total_deferred_pipeline_clients] $deferrals_before
+            }
+
+            # Read every reply from the pipelined commands.
+            for {set i 0} {$i < $n} {incr i} {
+                $rd read
+            }
+            $rd close
+
+            # Without a pipeline time limit, the count stays at zero. With a
+            # pipeline time limit, it returns to zero after the pipeline drains.
+            assert_equal 0 [status r deferred_pipeline_clients]
+        }
+    }
+}

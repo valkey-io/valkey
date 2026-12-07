@@ -165,6 +165,8 @@ struct ValkeyModule;
 #define LOG_MAX_LEN 1024                                      /* Default maximum length of syslog messages.*/
 #define AOF_REWRITE_ITEMS_PER_CMD 64
 #define AOF_ANNOTATION_LINE_MAX_LEN 1024
+#define AOF_CRC "#CRC:"       /* CRC64 of the preceding bytes of a RESP base file written with integrity. */
+#define AOF_HDR_V1 "#HDR:v1;" /* Start of a v1 AOF header. A header of another version is skipped. */
 #define CONFIG_RUN_ID_SIZE 40
 #define RDB_EOF_MARK_SIZE 40
 #define CONFIG_REPL_BACKLOG_MIN_SIZE (1024 * 16) /* 16k */
@@ -1855,6 +1857,10 @@ typedef struct {
     sds file_name;           /* file name */
     long long file_seq;      /* file sequence */
     aof_file_type file_type; /* file type */
+    int integrity;           /* Written with integrity headers. */
+    int has_checksum;        /* Whether last_checksum is known. */
+    uint64_t last_checksum;  /* For a base, the running checksum when it was created, where the
+                                first INCR file's chain starts. */
 } aofInfo;
 
 typedef struct {
@@ -1868,6 +1874,15 @@ typedef struct {
     int dirty;                    /* 1 Indicates that the aofManifest in the memory is inconsistent with
                                      disk, we need to persist it immediately. */
 } aofManifest;
+
+/* A parsed AOF integrity header, see aofParseHeader(). */
+typedef struct {
+    long long len;     /* Length of the block that follows the header. */
+    uint64_t checksum; /* Running checksum at the end of the block. */
+    int has_checksum;
+    size_t checksum_start; /* Offset of the checksum value in the header line. */
+    size_t checksum_end;   /* Offset right after the checksum value. */
+} aofHeader;
 
 /*-----------------------------------------------------------------------------
  * Global server state
@@ -2174,47 +2189,54 @@ struct valkeyServer {
                                                     invocation of the event loop. */
     int priority_preemptive_poll_interval_us; /* Priority event loop preemptive poll interval in microseconds */
     /* AOF persistence */
-    int aof_enabled;                           /* AOF configuration */
-    int aof_state;                             /* AOF_(ON|OFF|WAIT_REWRITE) */
-    int aof_fsync;                             /* Kind of fsync() policy */
-    char *aof_filename;                        /* Basename of the AOF file and manifest file */
-    char *aof_dirname;                         /* Name of the AOF directory */
-    int aof_no_fsync_on_rewrite;               /* Don't fsync if a rewrite is in prog. */
-    int aof_rewrite_perc;                      /* Rewrite AOF if % growth is > M and... */
-    off_t aof_rewrite_min_size;                /* the AOF file is at least N bytes. */
-    off_t aof_rewrite_base_size;               /* AOF size on latest startup or rewrite. */
-    off_t aof_current_size;                    /* AOF current size (Including BASE + INCRs). */
-    off_t aof_last_incr_size;                  /* The size of the latest incr AOF. */
-    off_t aof_last_incr_fsync_offset;          /* AOF offset which is already requested to be synced to disk.
-                                                * Compare with the aof_last_incr_size. */
-    int aof_flush_sleep;                       /* Micros to sleep before flush. (used by tests) */
-    int aof_rewrite_scheduled;                 /* Rewrite once BGSAVE terminates. */
-    sds aof_buf;                               /* AOF buffer, written before entering the event loop */
-    int aof_fd;                                /* File descriptor of currently selected AOF file */
-    int aof_selected_db;                       /* Currently selected DB in AOF */
-    mstime_t aof_flush_postponed_start;        /* mstime of postponed AOF flush */
-    mstime_t aof_last_fsync;                   /* mstime of last fsync() */
-    time_t aof_rewrite_time_last;              /* Time used by last AOF rewrite run. */
-    time_t aof_rewrite_time_start;             /* Current AOF rewrite start time. */
-    time_t aof_cur_timestamp;                  /* Current record timestamp in AOF */
-    int aof_timestamp_enabled;                 /* Enable record timestamp in AOF */
-    int aof_lastbgrewrite_status;              /* C_OK or C_ERR */
-    unsigned long aof_delayed_fsync;           /* delayed AOF fsync() counter */
-    int aof_rewrite_incremental_fsync;         /* fsync incrementally while aof rewriting? */
-    int rdb_save_incremental_fsync;            /* fsync incrementally while rdb saving? */
-    int aof_last_write_status;                 /* C_OK or C_ERR */
-    int aof_last_write_errno;                  /* Valid if aof write/fsync status is ERR */
-    int aof_load_truncated;                    /* Don't stop on unexpected AOF EOF. */
-    int aof_use_rdb_preamble;                  /* Specify base AOF to use RDB encoding on AOF rewrites. */
-    int aof_rewrite_use_rdb_preamble;          /* Base AOF to use RDB encoding on AOF rewrites start. */
+    int aof_enabled;                    /* AOF configuration */
+    int aof_state;                      /* AOF_(ON|OFF|WAIT_REWRITE) */
+    int aof_fsync;                      /* Kind of fsync() policy */
+    char *aof_filename;                 /* Basename of the AOF file and manifest file */
+    char *aof_dirname;                  /* Name of the AOF directory */
+    int aof_no_fsync_on_rewrite;        /* Don't fsync if a rewrite is in prog. */
+    int aof_rewrite_perc;               /* Rewrite AOF if % growth is > M and... */
+    off_t aof_rewrite_min_size;         /* the AOF file is at least N bytes. */
+    off_t aof_rewrite_base_size;        /* AOF size on latest startup or rewrite. */
+    off_t aof_current_size;             /* AOF current size (Including BASE + INCRs). */
+    off_t aof_last_incr_size;           /* The size of the latest incr AOF. */
+    off_t aof_last_incr_fsync_offset;   /* AOF offset which is already requested to be synced to disk.
+                                         * Compare with the aof_last_incr_size. */
+    int aof_flush_sleep;                /* Micros to sleep before flush. (used by tests) */
+    int aof_rewrite_scheduled;          /* Rewrite once BGSAVE terminates. */
+    sds aof_buf;                        /* AOF buffer, written before entering the event loop */
+    int aof_fd;                         /* File descriptor of currently selected AOF file */
+    int aof_selected_db;                /* Currently selected DB in AOF */
+    mstime_t aof_flush_postponed_start; /* mstime of postponed AOF flush */
+    mstime_t aof_last_fsync;            /* mstime of last fsync() */
+    time_t aof_rewrite_time_last;       /* Time used by last AOF rewrite run. */
+    time_t aof_rewrite_time_start;      /* Current AOF rewrite start time. */
+    time_t aof_cur_timestamp;           /* Current record timestamp in AOF */
+    int aof_timestamp_enabled;          /* Enable record timestamp in AOF */
+    int aof_integrity_check;            /* Enable metadata integrity check in AOF */
+    int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
+    uint64_t aof_running_checksum;      /* Current AOF running checksum */
+    uint64_t aof_rewrite_base_checksum; /* AOF running checksum at the start of rewrite */
+    int aof_rewrite_integrity;          /* The INCR file opened at the start of rewrite has integrity headers. */
+    sds aof_retry_buf;                  /* Unwritten remainder of a partially written AOF block (header + commands),
+                                           used when integrity is enabled. It must be written before anything else. */
+    int aof_lastbgrewrite_status;       /* C_OK or C_ERR */
+    unsigned long aof_delayed_fsync;    /* delayed AOF fsync() counter */
+    int aof_rewrite_incremental_fsync;  /* fsync incrementally while aof rewriting? */
+    int rdb_save_incremental_fsync;     /* fsync incrementally while rdb saving? */
+    int aof_last_write_status;          /* C_OK or C_ERR */
+    int aof_last_write_errno;           /* Valid if aof write/fsync status is ERR */
+    int aof_load_truncated;             /* Don't stop on unexpected AOF EOF. */
+    int aof_use_rdb_preamble;           /* Specify base AOF to use RDB encoding on AOF rewrites. */
+    int aof_rewrite_use_rdb_preamble;   /* Base AOF to use RDB encoding on AOF rewrites start. */
+    _Atomic(int) aof_bio_fsync_status;  /* Status of AOF fsync in bio job. */
+    _Atomic(int) aof_bio_fsync_errno;   /* Errno of AOF fsync in bio job. */
+    aofManifest *aof_manifest;          /* Used to track AOFs. */
+    int aof_disable_auto_gc;            /* If disable automatically deleting HISTORY type AOFs?
+                                           default no. (for testings). */
     _Atomic(int) aof_bio_flush_state;          /* AOF always-fsync BIO-thread flush state. */
     _Atomic(int) aof_bio_flush_errno;          /* Errno of AOF always-fsync BIO-thread flush. */
     _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */
-    _Atomic(int) aof_bio_fsync_status;         /* Status of AOF fsync in bio job. */
-    _Atomic(int) aof_bio_fsync_errno;          /* Errno of AOF fsync in bio job. */
-    aofManifest *aof_manifest;                 /* Used to track AOFs. */
-    int aof_disable_auto_gc;                   /* If disable automatically deleting HISTORY type AOFs?
-                                                  default no. (for testings). */
     int bio_aof_offload_enabled;               /* Hidden feature flag to enable/disable BIO AOF offload
                                                 * and dirty key tracking. */
     long long aof_offload_failover_timeout;    /* ms an offloaded AOF write may take before held
@@ -3603,6 +3625,10 @@ void restartAOFAfterSYNC(void);
 void aofLoadManifestFromDisk(void);
 void aofOpenIfNeededOnServerStart(void);
 void aofManifestFree(aofManifest *am);
+int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char **err);
+int aofParseUint64(const char *s, size_t len, uint64_t *out);
+uint64_t aofChecksumHeader(uint64_t crc, const char *line, size_t linelen, const aofHeader *hdr);
+int aofChecksumBlock(FILE *fp, long long len, char *buf, uint64_t *crc);
 int aofDelHistoryFiles(void);
 int aofRewriteLimited(void);
 int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count);

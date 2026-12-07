@@ -230,7 +230,7 @@ size_t freeMemoryGetNotCountedMemory(void) {
     }
 
     if (server.aof_state != AOF_OFF) {
-        overhead += sdsAllocSize(server.aof_buf);
+        overhead += sdsAllocSize(server.aof_buf) + sdsAllocSize(server.aof_retry_buf);
     }
     /* An AOF buffer handed to an offloaded write, until the write completes. */
     overhead += server.aof_bio_flush_buf_alloc;

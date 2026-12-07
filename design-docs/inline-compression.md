@@ -38,6 +38,22 @@ The first version supports:
 - RDB, AOF, replication, slot migration, and module access; and
 - resource and performance metrics.
 
+## Client-visible Changes
+
+Creating new compressed values is opt-in. Command replies and semantics remain
+unchanged whether compression is enabled or disabled.
+
+The following changes are visible:
+
+- New configuration settings enable compression and control its workers and
+  limits.
+- `OBJECT ENCODING` may report `compressed`.
+- `MEMORY USAGE` reflects the smaller stored representation.
+- `INFO compression` reports memory savings, work queues, CPU time,
+  decompression activity, and slot-import throttling.
+- `DUMP` and legacy `MIGRATE` emit plain string data. `RESTORE` rejects the
+  compressed-string RDB type.
+
 ## Read-path Design Rationale
 
 The measurements below led to two design choices: reads use `copy`, and

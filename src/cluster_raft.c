@@ -3688,7 +3688,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
             healthy_voters++;
         }
         /* Election initializes last_ack_time even for silent peers. Require an
-         * actual replication ACK on the current link before counting a vote. */
+         * actual replication ACK on the current link before counting the voter as responsive. */
         clusterNodeRaftData *rd = RAFT_NODE(n);
         bool responsive = !nodeFailed(n) && n->link && rd->replicating &&
                           now - rd->last_ack_time <= server.cluster_node_timeout;

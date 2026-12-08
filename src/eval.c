@@ -783,6 +783,11 @@ void ldbSendLogs(void) {
  * The caller should call ldbEndSession() only if ldbStartSession()
  * returned 1. */
 int ldbStartSession(client *c) {
+    /* The session talks to the client running this script, not to the last
+     * client that ran SCRIPT DEBUG. Another client's session may have changed
+     * the shared debugger state since this client enabled it, so set it up
+     * again. */
+    ldbEnable(c);
     ldb.forked = (c->flags & CLIENT_LUA_DEBUG_SYNC) == 0;
     if (ldb.forked) {
         pid_t cp = redisFork(CHILD_TYPE_LDB);

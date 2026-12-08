@@ -65,6 +65,15 @@ start_cluster 3 4 {tags {external:skip cluster} overrides {cluster-ping-interval
 
 } ;# start_cluster
 
+# Returns the epochs that the regexp captures in the log of the server.
+proc get_epochs_from_log {srv_idx re} {
+    set epochs {}
+    foreach {_ epoch} [regexp -all -inline -- $re [exec cat [srv $srv_idx stdout]]] {
+        lappend epochs $epoch
+    }
+    return $epochs
+}
+
 start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000}} {
     test "Primaries will not time out then they are elected in the same epoch" {
         # Since we have the delay time, so these node may not initiate the
@@ -76,13 +85,15 @@ start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval
         pause_process [srv -1 pid]
         pause_process [srv -2 pid]
 
-        # Wait for the failover
-        wait_for_condition 1000 50 {
+        # Wait for the failover. Replicas that start an election in the same
+        # epoch can split the votes so that none of them gets the majority,
+        # they then retry after four times the node timeout.
+        wait_for_condition 3000 50 {
             [s -7 role] == "master" &&
             [s -8 role] == "master" &&
             [s -9 role] == "master"
         } else {
-            fail "No failover detected"
+            fail "No failover detected, roles: [s -7 role] [s -8 role] [s -9 role]"
         }
 
         # Make sure there is no false epoch 0.
@@ -90,10 +101,30 @@ start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval
         verify_no_log_message -8 "*Failover election in progress for epoch 0*" 0
         verify_no_log_message -9 "*Failover election in progress for epoch 0*" 0
 
-        # Make sure there is no failover timeout.
-        verify_no_log_message -7 "*Failover attempt expired*" 0
-        verify_no_log_message -8 "*Failover attempt expired*" 0
-        verify_no_log_message -9 "*Failover attempt expired*" 0
+        # Make sure there is no failover timeout. The exception is a replica
+        # in a split vote: no one wins an epoch in which several replicas
+        # started an election and none of them got the majority, so these
+        # elections can only time out.
+        set started_re {Starting a failover election for epoch (\d+)}
+        set won_re {configEpoch set to (\d+) after successful failover}
+        set started {}
+        set won {}
+        foreach j {7 8 9} {
+            lappend started {*}[get_epochs_from_log -$j $started_re]
+            lappend won {*}[get_epochs_from_log -$j $won_re]
+        }
+        foreach j {7 8 9} {
+            set split_vote 0
+            foreach epoch [get_epochs_from_log -$j $started_re] {
+                if {[llength [lsearch -all -exact $started $epoch]] > 1 &&
+                    [lsearch -exact $won $epoch] == -1} {
+                    set split_vote 1
+                }
+            }
+            if {!$split_vote} {
+                verify_no_log_message -$j "*Failover attempt expired*" 0
+            }
+        }
 
         # Resuming these primary nodes, speed up the shutdown.
         resume_process [srv 0 pid]

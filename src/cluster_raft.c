@@ -3704,7 +3704,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     bool surplus = server.cluster->size > target;
     int new_quorum = (server.cluster->size - 1) / 2 + 1;
     if (surplus && failed_voter) {
-        /* Use an existing extra vote before promoting another learner. */
+        /* Demote a surplus failed voter before promoting another learner. */
         demote = failed_voter;
     } else if (learner && (learner->voter_policy == CLUSTER_VOTER_YES || healthy_voters < target)) {
         clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, learner);

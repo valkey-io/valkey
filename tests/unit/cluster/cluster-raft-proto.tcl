@@ -2334,7 +2334,7 @@ start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 2500 lo
         set loglines [count_log_lines 0]
         raft_ack_until $fd [CI 0 cluster_raft_last_applied]
 
-        # ACK the promotion, then withhold the fourth vote for the demotion.
+        # ACK the promotion, then withhold the fourth ACK needed to commit the demotion.
         raft_reply_ae_ack $fd [raft_recv_until $fd "* ADD_VOTER $learner*"] 0
         set demotion [raft_recv_until $fd "* DEL_VOTER *"]
         set header [raft_ae_header $demotion]

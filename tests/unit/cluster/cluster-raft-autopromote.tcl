@@ -320,7 +320,7 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-node-timeout 1500}} 
 }
 
 start_cluster 8 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 1500}} {
-    test "Raft autopromote: three failed voters use existing votes before promoting a learner" {
+    test "Raft autopromote: two surplus failed voters are demoted before a learner is promoted" {
         raft_set_voter 7 no
         wait_for_raft_cluster_size 7
         set failed_ids {}
@@ -330,7 +330,7 @@ start_cluster 8 0 {overrides {cluster-protocol raft cluster-voter yes cluster-no
         }
         wait_for_condition 200 50 {
             [cluster_all_see_flag {0} $failed_ids fail] && [CI 0 cluster_size] == 5
-        } else {fail "Leader did not use the two surplus votes"}
+        } else {fail "Leader did not demote the two surplus failed voters"}
         set failed_voters 0
         foreach id $failed_ids {
             if {![cluster_has_flag [cluster_get_node_by_id 0 $id] learner]} {incr failed_voters}

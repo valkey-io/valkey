@@ -284,8 +284,13 @@ void aofLoadManifestFromDisk(void) {
     server.aof_manifest = aofManifestCreate();
     int dir_res = aofCheckPathExists(server.aof_dirname, 1, NULL);
     if (dir_res == -1) {
-        serverLog(LL_WARNING, "Fatal error: can't stat the AOF directory %s: %s", server.aof_dirname, strerror(errno));
-        exit(1);
+        if (server.aof_state == AOF_ON) {
+            serverLog(LL_WARNING, "Fatal error: can't stat the AOF directory %s: %s", server.aof_dirname,
+                      strerror(errno));
+            exit(1);
+        }
+        serverLog(LL_WARNING, "Can't stat the AOF directory %s: %s", server.aof_dirname, strerror(errno));
+        return;
     }
     if (dir_res == 0) {
         serverLog(LL_DEBUG, "The AOF directory %s doesn't exist", server.aof_dirname);
@@ -297,16 +302,28 @@ void aofLoadManifestFromDisk(void) {
     int wrong_type = 0;
     int file_res = aofCheckPathExists(am_filepath, 0, &wrong_type);
     if (file_res == -1) {
-        serverLog(LL_WARNING, "Fatal error: can't stat the AOF manifest file %s: %s", am_filepath, strerror(errno));
+        if (server.aof_state == AOF_ON) {
+            serverLog(LL_WARNING, "Fatal error: can't stat the AOF manifest file %s: %s", am_filepath, strerror(errno));
+            sdsfree(am_name);
+            sdsfree(am_filepath);
+            exit(1);
+        }
+        serverLog(LL_WARNING, "Can't stat the AOF manifest file %s: %s", am_filepath, strerror(errno));
         sdsfree(am_name);
         sdsfree(am_filepath);
-        exit(1);
+        return;
     }
     if (wrong_type) {
-        serverLog(LL_WARNING, "Fatal error: the AOF manifest file %s is not a regular file", am_filepath);
+        if (server.aof_state == AOF_ON) {
+            serverLog(LL_WARNING, "Fatal error: the AOF manifest file %s is not a regular file", am_filepath);
+            sdsfree(am_name);
+            sdsfree(am_filepath);
+            exit(1);
+        }
+        serverLog(LL_WARNING, "The AOF manifest file %s is not a regular file", am_filepath);
         sdsfree(am_name);
         sdsfree(am_filepath);
-        exit(1);
+        return;
     }
     if (file_res == 0) {
         serverLog(LL_DEBUG, "The AOF manifest file %s doesn't exist", am_name);

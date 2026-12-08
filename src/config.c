@@ -859,19 +859,19 @@ static void restoreBackupConfig(standardConfig **set_configs,
             serverLog(LL_WARNING, "Failed restoring failed CONFIG SET command. Error setting %s to '%s': %s",
                       set_configs[i]->name, old_values[i], errstr);
     }
-    /* Re-run the applies that ran. Infallible ones never ran on failure, so
-     * they are re-run only to reconcile: they are idempotent and only act if a
-     * nested command changed their state. */
+    /* Re-run the fallible applies that ran. */
     if (apply_fns) {
-        for (i = 0; i < count && apply_fns[i] != NULL; i++) {
-            int infallible = set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG;
-            if (infallible ? !configSetReconciles(apply_fns[i], marks) : i >= apply_count) continue;
+        for (i = 0; i < apply_count; i++) {
+            if (set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG) continue;
             if (!apply_fns[i](&errstr))
                 serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
         }
-    } else if (marks) {
-        /* Set-phase failure: no apply ran, but a CONFIG SET nested in a set
-         * callback may have applied a flagged config, so reconcile those. */
+    }
+    /* Infallible applies never ran on failure, but a CONFIG SET nested in a set
+     * callback or an apply may have applied one. Reconcile each restored flagged
+     * config, even one that queued no apply because a nested command had already
+     * set its new value. They are idempotent, so they only act on a change. */
+    if (marks) {
         for (i = 0; i < count; i++) {
             apply_fn fn = set_configs[i]->interface.apply;
             if (!(set_configs[i]->flags & INFALLIBLE_APPLY_CONFIG) || !fn || !configSetReconciles(fn, marks)) continue;

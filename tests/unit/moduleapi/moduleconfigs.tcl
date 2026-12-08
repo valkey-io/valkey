@@ -580,6 +580,34 @@ start_server {tags {"modules acl"}} {
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
 
+    test {Failed module config apply reconciles lua-enable-insecure-api that a set callback already set} {
+        test_defer {r config set lua-enable-insecure-api no}
+        # numeric's set callback runs CONFIG SET lua-enable-insecure-api yes, so the
+        # outer command's own yes is unchanged and queues no apply.
+        r moduleconfigs.nested_config_set 5
+        test_defer {r moduleconfigs.nested_config_set 0}
+        catch {r config set moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000 lua-enable-insecure-api yes} err
+        assert_match {*cannot equal*} $err
+        assert_equal 1 [r moduleconfigs.nested_config_set 0]
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
+    }
+
+    test {Failed module config apply reconciles requirepass that a set callback already set} {
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        # numeric's set callback runs CONFIG SET requirepass bar, so the outer
+        # command's own requirepass bar is unchanged and queues no apply.
+        r moduleconfigs.nested_config_set 3
+        test_defer {r moduleconfigs.nested_config_set 0}
+        catch {r config set moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000 requirepass bar} err
+        assert_match {*cannot equal*} $err
+        assert_equal 1 [r moduleconfigs.nested_config_set 0]
+        # The default user follows the restored, empty requirepass.
+        assert_equal {requirepass {}} [r config get requirepass]
+        assert_equal {} [dict get [r acl getuser default] passwords]
+    }
+
     test {Set-phase failure on lua-enable-insecure-api after a nested CONFIG SET of it reconciles the Lua engine} {
         test_defer {r config set lua-enable-insecure-api no}
         # numeric's set callback runs CONFIG SET lua-enable-insecure-api yes, which succeeds.

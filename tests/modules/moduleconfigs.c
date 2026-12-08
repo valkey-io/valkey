@@ -10,6 +10,7 @@ unsigned long long immutable_ull_val;
 ValkeyModuleString *strval = NULL;
 int enumval;
 int flagsval;
+int nested_set_on_fail = 0;
 
 /* Series of get and set callbacks for each type of config, these rely on the privdata ptr
  * to point to the config, and they register the configs as such. Note that one could also just
@@ -109,9 +110,34 @@ int boolApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString **err
 }
 
 int longlongApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString **err) {
-    VALKEYMODULE_NOT_USED(ctx);
     VALKEYMODULE_NOT_USED(privdata);
     if (longval == memval) {
+        if (nested_set_on_fail) {
+            /* Run a CONFIG SET nested in this apply before failing it. */
+            ValkeyModuleCtx *dctx = ValkeyModule_GetDetachedThreadSafeContext(ctx);
+            ValkeyModuleCallReply *rep;
+            if (nested_set_on_fail == 2) {
+                /* Leave the Lua engine reset to insecure, then fail the outer command. */
+                rep = ValkeyModule_Call(dctx, "CONFIG", "ccc", "SET", "lua-enable-insecure-api", "no");
+                if (rep) ValkeyModule_FreeCallReply(rep);
+                rep = ValkeyModule_Call(dctx, "CONFIG", "ccc", "SET", "lua-enable-insecure-api", "yes");
+            } else if (nested_set_on_fail == 3) {
+                /* Reset the Lua engine while the new config value is set but not committed. */
+                rep = ValkeyModule_Call(dctx, "SCRIPT", "c", "FLUSH");
+            } else {
+                rep = ValkeyModule_Call(dctx, "CONFIG", "ccc", "SET", "maxmemory-clients", "0");
+            }
+            if (rep) ValkeyModule_FreeCallReply(rep);
+            ValkeyModule_FreeThreadSafeContext(dctx);
+        }
+        /* Build the default user's cached ACL string inside the apply, as ACL LIST would. */
+        ValkeyModuleString *name = ValkeyModule_CreateString(NULL, "default", 7);
+        ValkeyModuleUser *user = ValkeyModule_GetModuleUserFromUserName(name);
+        if (user) {
+            ValkeyModule_FreeString(NULL, ValkeyModule_GetModuleUserACLString(user));
+            ValkeyModule_FreeModuleUser(user);
+        }
+        ValkeyModule_FreeString(NULL, name);
         *err = ValkeyModule_CreateString(NULL, "These configs cannot equal each other.", 38);
         return VALKEYMODULE_ERR;
     }
@@ -126,6 +152,14 @@ int unsignedlonglongApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModule
         return VALKEYMODULE_ERR;
     }
     return VALKEYMODULE_OK;
+}
+
+int setNestedOnFail(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    long long v;
+    if (ValkeyModule_StringToLongLong(argv[1], &v) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR invalid value");
+    nested_set_on_fail = (int)v;
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 int registerBlockCheck(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -211,6 +245,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     }
     /* Creates a command which registers configs outside OnLoad() function. */
     if (ValkeyModule_CreateCommand(ctx,"block.register.configs.outside.onload", registerBlockCheck, "write", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "moduleconfigs.nested_set_on_fail", setNestedOnFail, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
   
     return VALKEYMODULE_OK;

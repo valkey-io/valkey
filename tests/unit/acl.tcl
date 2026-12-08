@@ -1837,3 +1837,58 @@ start_server {tags {"acl external:skip"}} {
         assert_match {*NOAUTH*} $e
     }
 }
+
+# CONFIG SET requirepass with the default user: the undo must touch only the passwords.
+start_server {tags {"acl external:skip"}} {
+    # SHA-256 of "secret".
+    set h 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+    # SHA-256 of "foo".
+    set hfoo 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+
+    test "Failed CONFIG SET requirepass + busy port leaves the default user's roles, keys and channels unchanged" {
+        test_defer {r acl setuser default on nopass ~* &* +@all}
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        r acl setrole proberole ~role:* +get
+        r acl setuser default on #$h resetkeys resetchannels ~key:* &chan:* -@all +get role=proberole
+        set before [r acl getuser default]
+        lassign [acl_busy_port_listener] lsock busy
+        catch {r config set requirepass foo port $busy} err
+        close $lsock
+        assert_match {*Unable to listen on this port*} $err
+
+        set after [r acl getuser default]
+        foreach field {commands keys channels selectors roles flags} {
+            assert_equal [dict get $before $field] [dict get $after $field]
+        }
+    }
+
+    test "Failed CONFIG SET requirepass + busy port does not disconnect a client authed as default" {
+        test_defer {r acl setuser default on nopass ~* &* +@all}
+        r acl setuser default on #$h
+        set rd [acl_raw_client]
+        test_defer { $rd close }
+        assert_equal OK [$rd auth default secret]
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        lassign [acl_busy_port_listener] lsock busy
+        catch {r config set requirepass foo port $busy} err
+        close $lsock
+        assert_match {*Unable to listen on this port*} $err
+        assert_equal PONG [$rd ping]
+    }
+
+    test "Successful CONFIG SET requirepass gives the default user only the new password" {
+        test_defer {
+            r config set requirepass ""
+            r acl setuser default on nopass
+        }
+        r acl setuser default on #$h
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        assert_equal OK [r config set requirepass foo]
+        set u [r acl getuser default]
+        assert_equal [list $hfoo] [dict get $u passwords]
+        assert_equal -1 [lsearch [dict get $u flags] nopass]
+    }
+}

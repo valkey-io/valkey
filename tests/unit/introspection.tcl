@@ -1579,6 +1579,22 @@ start_server {tags {"introspection"}} {
         $r1 close
     }
 
+    test {CONFIG SET rollback on apply error keeps the script cache} {
+        proc dummy_accept {chan addr port} {}
+        set sha [r script load {return 1}]
+        set used_port [find_available_port $::baseport $::portcount]
+        set sock [socket -server dummy_accept -myaddr 127.0.0.1 $used_port]
+        test_defer {close $sock}
+        assert_error "*port*" {r config set lua-enable-insecure-api yes port $used_port}
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_equal {1} [r script exists $sha]
+
+        # A successful change still resets the scripting engine.
+        test_config_set r lua-enable-insecure-api yes
+        assert_equal {0} [r script exists $sha]
+        r config set lua-enable-insecure-api no
+    } {OK} {external:skip}
+
     test {CONFIG SET duplicate configs} {
         assert_error "ERR *duplicate*" {r config set maxmemory 10000001 maxmemory 10000002}
     }

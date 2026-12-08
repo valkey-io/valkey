@@ -218,6 +218,8 @@ void evalRemoveScriptsFromEngine(scriptingEngine *engine) {
 void evalReset(int async) {
     evalRelease(async);
     evalInit();
+    /* The new engine picked up the current config; record it so CONFIG SET can tell. */
+    server.lua_insecure_api_current = server.lua_enable_insecure_api;
 }
 
 /* ---------------------------------------------------------------------------

@@ -2548,6 +2548,7 @@ struct valkeyServer {
     sds requirepass;              /* Remember the cleartext password set with
                                      the old "requirepass" directive for
                                      backward compatibility with Redis <= 5. */
+    sds requirepass_applied;      /* requirepass last given to the default user, so re-applying it is a no-op. */
     int acl_pubsub_default;       /* Default ACL pub/sub channels flag */
     aclInfo acl_info;             /* ACL info */
     /* Assert & bug reporting */
@@ -3665,9 +3666,6 @@ void ACLFreeUserAndKillClients(user *u);
 void addACLLogEntry(client *c, int reason, int context, int argpos, sds username, sds object);
 sds getAclErrorMessage(int acl_res, user *user, struct serverCommand *cmd, sds errored_val, int verbose);
 void ACLUpdateDefaultUserPassword(sds password);
-user *ACLSnapshotDefaultUser(void);
-void ACLRestoreDefaultUser(user *snapshot);
-void ACLFreeUser(user *u);
 sds genValkeyInfoStringACLStats(sds info);
 void ACLRecomputeCommandBitsFromCommandRulesAllUsers(void);
 user *ACLGetRoleByName(const char *name, size_t namelen);
@@ -3974,6 +3972,8 @@ sds keyspaceEventsFlagsToString(int flags);
                                          * a file name containing more configuration like a tls key). In this case we want  \
                                          * to apply the configuration change even if the new config value is the same as    \
                                          * the old. */
+/* Apply can't fail and is idempotent: it runs after all other applies, and a rollback re-runs it. */
+#define INFALLIBLE_APPLY_CONFIG (1ULL << 10)
 
 /* Numeric Flags */
 #define INTEGER_CONFIG 0              /* No flags means a simple integer configuration */

@@ -213,6 +213,36 @@ start_server {tags {"pubsub network"}} {
         r pubsub numsub abc def
     } {abc 0 def 0}
 
+    test "NUMSUB and SHARDNUMSUB stay exact while a channel's subscriber set resizes" {
+        # Each channel keeps its subscribers in a hashtable that grows and shrinks (rehashing
+        # incrementally) as clients subscribe and unsubscribe. The count must be exact at every
+        # size, including while a rehash is in progress.
+        set n 40
+        set clients {}
+        set sclients {}
+        for {set k 1} {$k <= $n} {incr k} {
+            set rd [valkey_deferring_client]
+            lappend clients $rd
+            assert_equal {1} [subscribe $rd {numsub-resize}]
+            assert_equal [list numsub-resize $k] [r pubsub numsub numsub-resize]
+            set rd [valkey_deferring_client]
+            lappend sclients $rd
+            assert_equal {1} [ssubscribe $rd {shardnumsub-resize}]
+            assert_equal [list shardnumsub-resize $k] [r pubsub shardnumsub shardnumsub-resize]
+        }
+        for {set k [expr {$n - 1}]} {$k >= 0} {incr k -1} {
+            set rd [lindex $clients $k]
+            assert_equal {0} [unsubscribe $rd {numsub-resize}]
+            assert_equal [list numsub-resize $k] [r pubsub numsub numsub-resize]
+            set rd [lindex $sclients $k]
+            assert_equal {0} [sunsubscribe $rd {shardnumsub-resize}]
+            assert_equal [list shardnumsub-resize $k] [r pubsub shardnumsub shardnumsub-resize]
+        }
+        foreach rd [concat $clients $sclients] {
+            $rd close
+        }
+    }
+
     test "NUMPATs returns the number of unique patterns" {
         set rd1 [valkey_deferring_client]
         set rd2 [valkey_deferring_client]

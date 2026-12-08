@@ -3631,7 +3631,6 @@ int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *k
 int aofIOFlushInProgress(void);
 long long aofOffloadFlushInFlightMs(void);
 void aofSyncNextFlush(void);
-int clusterAutoFailoverToSyncedReplica(bool log_unable);
 void aofOffloadFlushCheckStuck(void);
 void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);

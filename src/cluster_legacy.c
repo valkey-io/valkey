@@ -1748,14 +1748,6 @@ void clusterInitLast(void) {
  * The caller must flush replica output buffers before exiting. */
 void clusterAutoFailoverOnShutdown(void) {
     if (!nodeIsPrimary(myself)) return;
-    clusterAutoFailoverToSyncedReplica(true);
-}
-
-/* Send CLUSTER FAILOVER FORCE to a fully synchronized replica without
- * NOFAILOVER, through the replication stream. Returns 1 if it was sent.
- * Logs when no replica qualifies only if log_unable is set. */
-int clusterAutoFailoverToSyncedReplica(bool log_unable) {
-    if (!nodeIsPrimary(myself)) return 0;
 
     /* Find a fully synchronized replica without NOFAILOVER. */
     int legacy_replica = 0;
@@ -1782,13 +1774,12 @@ int clusterAutoFailoverToSyncedReplica(bool log_unable) {
 
     /* We are not able to find the replica to do the auto failover. */
     if (best_replica == NULL) {
-        if (!log_unable) return 0;
         if (legacy_replica) {
             serverLog(LL_NOTICE, "Unable to perform auto failover on shutdown since there are legacy replicas.");
         } else {
             serverLog(LL_NOTICE, "Unable to find a replica to perform the auto failover on shutdown.");
         }
-        return 0;
+        return;
     }
 
     /* Send the CLUSTER FAILOVER FORCE REPLICAID node-id to all replicas since
@@ -1810,9 +1801,7 @@ int clusterAutoFailoverToSyncedReplica(bool log_unable) {
      * replication stream. */
     prepareReplicasToWrite();
     feedReplicationBuffer(buf, buflen);
-    serverLog(LL_NOTICE, "Perform auto failover to replica %s%s.", best_replica->repl_data->replica_nodeid,
-              log_unable ? " on shutdown" : "");
-    return 1;
+    serverLog(LL_NOTICE, "Perform auto failover to replica %s on shutdown.", best_replica->repl_data->replica_nodeid);
 }
 
 /* Called when a cluster node receives SHUTDOWN. */

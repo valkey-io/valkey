@@ -3022,6 +3022,47 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         wait_for_migration 2 16383
     }
 
+    test "Restart after RESP BGREWRITEAOF does not claim unassigned importing slot" {
+        assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble no]
+        test_defer {R 0 CONFIG SET aof-use-rdb-preamble yes}
+        test_defer {
+            set_debug_prevent_pause 0
+            catch {R 2 CLUSTER ADDSLOTS 16383}
+            catch {wait_for_migration 2 16383}
+            catch {wait_for_cluster_state ok}
+            catch {R 2 FLUSHDB SYNC}
+        }
+
+        # Populate slot 16383 on node 2 and start importing into node 0.
+        populate 500 "$16383_slot_tag:1:" 1000 -2
+        set_debug_prevent_pause 1
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 2 16383]
+        wait_for_migration_field 2 $jobname state waiting-to-pause
+        wait_for_countkeysinslot 0 16383 500
+
+        # Rewrite node 0's AOF in RESP format while importing so ESTABLISH and
+        # the partial keys are persisted without FINISH.
+        R 0 BGREWRITEAOF
+        waitForBgrewriteaof [srv 0 client]
+
+        # Unassign slot 16383 on both source and target so node 0 persists
+        # nodes.conf with slot 16383 unassigned, then restart node 0 before FINISH.
+        assert_match "OK" [R 2 CLUSTER DELSLOTS 16383]
+        assert_match "OK" [R 0 CLUSTER DELSLOTS 16383]
+        assert_match "PONG" [R 0 PING]
+
+        do_node_restart 0
+        wait_for_migration_field 2 $jobname state failed
+
+        # Node 0 must not claim the unassigned slot or expose the partial keys.
+        wait_for_countkeysinslot 0 16383 0
+        assert_match "0" [R 0 DBSIZE]
+        assert_equal 0 [is_slot_migrated 0 16383]
+        wait_for_sync [srv -3 client] 50 1000
+        wait_for_countkeysinslot 3 16383 0
+    }
+
     test "AOF maintains consistency through many migrations" {
         # Load some data before the migration
         populate 500 "$16383_slot_tag:1:" 1 -2

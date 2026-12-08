@@ -14019,7 +14019,11 @@ static int moduleInitPostOnLoadResolved(ModuleLoadFunc onload,
     }
 
     if (post_load_err) {
-        moduleUnload(ctx.module->name, NULL);
+        const char *unload_errmsg = NULL;
+        if (moduleUnload(ctx.module->name, &unload_errmsg) == C_ERR) {
+            serverLog(LL_WARNING, "Failed to unload module %s: %s", ctx.module->name,
+                      unload_errmsg ? unload_errmsg : "operation not possible");
+        }
         moduleFreeContext(&ctx);
         return C_ERR;
     }
@@ -14173,20 +14177,24 @@ int moduleLoadStatic(const char *module_name, void **module_argv, int module_arg
 
 static int moduleUnloadInternal(struct ValkeyModule *module, const char **errmsg) {
     if (listLength(module->types)) {
-        *errmsg = "the module exports one or more module-side data "
-                  "types, can't unload";
+        if (errmsg)
+            *errmsg = "the module exports one or more module-side data "
+                      "types, can't unload";
         return C_ERR;
     } else if (listLength(module->usedby)) {
-        *errmsg = "the module exports APIs used by other modules. "
-                  "Please unload them first and try again";
+        if (errmsg)
+            *errmsg = "the module exports APIs used by other modules. "
+                      "Please unload them first and try again";
         return C_ERR;
     } else if (module->blocked_clients) {
-        *errmsg = "the module has blocked clients. "
-                  "Please wait for them to be unblocked and try again";
+        if (errmsg)
+            *errmsg = "the module has blocked clients. "
+                      "Please wait for them to be unblocked and try again";
         return C_ERR;
     } else if (moduleHoldsTimer(module)) {
-        *errmsg = "the module holds timer that is not fired. "
-                  "Please stop the timer or wait until it fires.";
+        if (errmsg)
+            *errmsg = "the module holds timer that is not fired. "
+                      "Please stop the timer or wait until it fires.";
         return C_ERR;
     }
 
@@ -14197,8 +14205,9 @@ static int moduleUnloadInternal(struct ValkeyModule *module, const char **errmsg
                   module->name,
                   acl_rule ? acl_rule : "unknown");
         if (acl_rule) sdsfree(acl_rule);
-        *errmsg = "one or more ACL users reference commands from this module. "
-                  "Remove those ACL rules before unloading";
+        if (errmsg)
+            *errmsg = "one or more ACL users reference commands from this module. "
+                      "Remove those ACL rules before unloading";
         return C_ERR;
     }
 
@@ -14267,7 +14276,7 @@ int moduleUnload(sds name, const char **errmsg) {
     struct ValkeyModule *module = moduleLookupByName(name);
 
     if (module == NULL) {
-        *errmsg = "no such module with that name";
+        if (errmsg) *errmsg = "no such module with that name";
         return C_ERR;
     }
 

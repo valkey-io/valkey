@@ -276,4 +276,13 @@ start_server {tags {"modules"}} {
         assert_equal OK [r testmoduleparameter.update.parameter 40 50 60 70]
         assert_equal {40 50 60 70} [module_get_args moduleparameter]
     }
+    test {LOADEX with unconsumed config on module exporting data type does not crash} {
+        set datatypemodule [file normalize tests/modules/datatype.so]
+        start_server {tags {"modules"}} {
+            assert_error {*loadex configurations were not applied*} {
+                r module loadex $datatypemodule CONFIG unused.key value
+            }
+            assert_equal PONG [r ping]
+        }
+    }
 }

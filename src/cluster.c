@@ -2827,6 +2827,20 @@ static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) {
     return sender;
 }
 
+/* Returns 1 if `target` is on the slaveof chain starting at `node`. Making
+ * `target` the replica of `node` would then close a cycle in our view. The
+ * walk is bounded by the node count because the chain may already contain a
+ * cycle that does not include `target`. */
+static int clusterReplicaChainReaches(clusterNode *node, clusterNode *target) {
+    unsigned long hops = dictSize(server.cluster->nodes);
+    clusterNode *n = node;
+    while (n != NULL && hops-- > 0) {
+        if (n == target) return 1;
+        n = n->slaveof;
+    }
+    return 0;
+}
+
 /* When this function is called, there is a packet to process starting
  * at link->rcvbuf. Releasing the buffer is up to the caller, so this
  * function should just handle the higher level stuff of processing the
@@ -3202,8 +3216,21 @@ int clusterProcessPacket(clusterLink *link) {
                                          CLUSTER_TODO_UPDATE_STATE);
                 }
 
-                /* Master node changed for this slave? */
-                if (master && sender->slaveof != master) {
+                /* Master node changed for this slave?
+                 *
+                 * Skip the update if the claimed master is still a replica of
+                 * `sender` in our view. That view is stale, because `sender` now
+                 * claims it as its master. Adopting the claim would close a
+                 * slaveof cycle. We keep the current link and let the claimed
+                 * master's own packet, which announces its master role, correct
+                 * our view. */
+                int master_changed = master && sender->slaveof != master;
+                if (master_changed && clusterReplicaChainReaches(master, sender)) {
+                    serverLog(LL_NOTICE,
+                              "Ignoring claim of node %.40s (%s) that it replicates node %.40s (%s): in our view the claimed "
+                              "master replicates it, directly or through a chain, so adopting the claim would close a slaveof cycle",
+                              sender->name, sender->human_nodename, master->name, master->human_nodename);
+                } else if (master_changed) {
                     if (sender->slaveof)
                         clusterNodeRemoveSlave(sender->slaveof,sender);
                     clusterNodeAddSlave(master,sender);

@@ -2928,7 +2928,8 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
     test "RESP BGREWRITEAOF during slot import preserves keys and import state" {
         # Disable RDB preamble so BGREWRITEAOF uses rewriteAppendOnlyFileRio()
         assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble no]
-        assert_match "OK" [R 3 CONFIG SET aof-use-rdb-preamble no]
+        test_defer {R 0 CONFIG SET aof-use-rdb-preamble yes}
+        test_config_set {R 3} aof-use-rdb-preamble no
 
         # Load data into slot 16383 on source node 2
         populate 500 "$16383_slot_tag:1:" 1000 -2

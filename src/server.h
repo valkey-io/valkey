@@ -2240,9 +2240,7 @@ struct valkeyServer {
     int bio_aof_offload_enabled;               /* Hidden feature flag to enable/disable BIO AOF offload
                                                 * and dirty key tracking. */
     long long aof_offload_failover_timeout;    /* ms an offloaded AOF write may hang before the
-                                                * server exits; 0 = never, -1 (the default) =
-                                                * cluster-node-timeout in cluster mode, else
-                                                * 15000. See aofOffloadFailoverTimeout(). */
+                                                * server exits; 0 = never. */
     long long aof_offload_flush_timeout;       /* ms an offloaded AOF write may take before it is logged
                                                 * rejected; 0 = never. */
     size_t debug_aof_offload_short_write;      /* DEBUG aof-offload-short-write: write only this many

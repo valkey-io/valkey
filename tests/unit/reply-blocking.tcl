@@ -3387,9 +3387,8 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
-    test "aof-offload-failover-timeout defaults to automatic (-1) and a short stall does not exit" {
-        # -1 means cluster-node-timeout in cluster mode, else 15 seconds.
-        assert_equal -1 [lindex [r config get aof-offload-failover-timeout] 1]
+    test "aof-offload-failover-timeout defaults to 15 seconds and a short stall does not exit" {
+        assert_equal 15000 [lindex [r config get aof-offload-failover-timeout] 1]
         r config set aof-offload-flush-timeout 100
         r debug aof-flush-sleep 500000
         r set stall:k v

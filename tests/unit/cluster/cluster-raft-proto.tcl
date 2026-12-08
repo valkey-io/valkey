@@ -2755,7 +2755,7 @@ test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
         #   - First, slot 100 moves to us
         #   - Second, we become a replica of P
         # This is allowed under the leader's pre-validation checks but should fail
-        # on apply. If we become a replica that owns a slot, and we crash on an 
+        # on apply. If we become a replica that owns a slot, we will crash on an 
         # assertion in clusterSetPrimary that our number of slots is 0
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
@@ -2804,7 +2804,7 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
         #   - First, we become a replica of P
         #   - Second, slot 100 moves to us
         # This is allowed under the leader's pre-validation checks but should fail
-        # on apply. If we become a replica that owns a slot, and we crash on an 
+        # on apply. If we become a replica that owns a slot, we will crash on an 
         # assertion in clusterSetPrimary that our number of slots is 0
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
@@ -2832,6 +2832,7 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
             "1 NODE_JOIN $p_id $p_addr learner" \
             "1 SET_REPLICA_OF $self_id $self_shard 0 $p_id $p_shard 0" \
             "1 SLOT_CHANGE - 0 $self_id 1 100"]
+
         set n [llength $entries]
         raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
         assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
@@ -2840,6 +2841,50 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
         assert_equal $p_id [dict get $me slaveof] ; # We're still a replica
         assert_equal {} [dict get $me slots] ;      # We own no slots
         assert_equal {} [R 0 CLUSTER SLOTS] ;       # Slot 100 is unassigned
+
+        close $fd
+    }
+}
+
+test "Raft proto: SLOT_CHANGE to a forgotten node is rejected" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # Cluster setup: self (voter), L (leader), T (learner)
+        # Assign ownership of slot 5 to the node
+        # Then, L forgets T, then attempts to move slot 5 to T
+        # This movement should be a no-op
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+
+        set l_id [string repeat "1" 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+
+        set t_id [string repeat "4" 40]
+        set t_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=[string repeat f 40]"
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+
+        # We move the slot, forget T, and then try to move the slot to T
+        set entries [list \
+            "1 NODE_JOIN $l_id $l_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter" \
+            "1 NODE_JOIN $t_id $t_addr learner" \
+            "1 SLOT_CHANGE - 0 $self_id 0 5" \
+            "1 NODE_FORGET $t_id 0" \
+            "1 SLOT_CHANGE $self_id 0 $t_id 0 5"]
+        set n [llength $entries]
+
+        raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
+
+        assert_equal {} [cluster_get_node_by_id 0 $t_id]            ; # T is forgotten
+        assert_equal {5} [dict get [get_myself 0] slots]            ; # We own slot 5 (locally)
 
         close $fd
     }

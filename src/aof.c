@@ -1463,26 +1463,26 @@ long long aofOffloadFlushInFlightMs(void) {
 
 /* Called from serverCron(). The node keeps answering while an offloaded write
  * hangs, so a write that does not complete is treated as a disk error:
- * - past aof-offload-flush-timeout, log it once (and count it);
- * - past aof-offload-failover-timeout (15 seconds by default, to match
+ * - past the soft timeout of aof-offload-write-timeout, log it once (and count it);
+ * - past the hard timeout (15 seconds by default, to match
  *   cluster-node-timeout; below that a stock node would only stall and recover
  *   without a failover), exit, like the error path of an offloaded
  *   'appendfsync always' write. */
 void aofOffloadFlushCheckStuck(void) {
     long long ms = aofOffloadFlushInFlightMs();
     if (ms == 0) return;
-    if (!server.aof_bio_flush_timed_out && server.aof_offload_flush_timeout > 0 &&
-        ms > server.aof_offload_flush_timeout) {
+    if (!server.aof_bio_flush_timed_out && server.aof_offload_soft_timeout > 0 &&
+        ms > server.aof_offload_soft_timeout) {
         server.aof_bio_flush_timed_out = 1;
         server.stat_aof_offload_flush_timeouts++;
         serverLog(LL_WARNING, "Offloaded AOF write has been in flight for %lld ms (disk is busy?).", ms);
     }
-    long long failover_timeout = server.aof_offload_failover_timeout;
-    if (failover_timeout > 0 && ms > failover_timeout) {
+    long long hard_timeout = server.aof_offload_hard_timeout;
+    if (hard_timeout > 0 && ms > hard_timeout) {
         serverLog(LL_WARNING,
                   "Can't persist AOF for fsync policy 'always': the offloaded write has been hung for %lld ms "
-                  "(aof-offload-failover-timeout is %lld ms). Exiting...",
-                  ms, failover_timeout);
+                  "(aof-offload-write-timeout hard limit is %lld ms). Exiting...",
+                  ms, hard_timeout);
         exit(1);
     }
 }

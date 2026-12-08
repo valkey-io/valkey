@@ -2237,12 +2237,12 @@ struct valkeyServer {
     _Atomic(int) aof_bio_flush_state;          /* AOF always-fsync BIO-thread flush state. */
     _Atomic(int) aof_bio_flush_errno;          /* Errno of AOF always-fsync BIO-thread flush. */
     _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */
-    int bio_aof_offload_enabled;               /* Hidden feature flag to enable/disable BIO AOF offload
+    int bio_aof_offload_enabled;               /* Enable/disable BIO AOF offload
                                                 * and dirty key tracking. */
-    long long aof_offload_failover_timeout;    /* ms an offloaded AOF write may hang before the
-                                                * server exits; 0 = never. */
-    long long aof_offload_flush_timeout;       /* ms an offloaded AOF write may take before it is logged
+    long long aof_offload_soft_timeout;        /* ms an offloaded AOF write may take before it is logged
                                                 * and counted; 0 = never. */
+    long long aof_offload_hard_timeout;        /* ms an offloaded AOF write may hang before the
+                                                * server exits; 0 = never. */
     size_t debug_aof_offload_short_write;      /* DEBUG aof-offload-short-write: write only this many
                                                 * bytes of the next offloaded AOF write; 0 = off. */
     size_t aof_bio_flush_buf_alloc;            /* Allocation size of the AOF buffer an offloaded write

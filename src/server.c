@@ -2478,6 +2478,8 @@ void initServerConfig(void) {
     server.aof_integrity_active = 0;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
     server.bio_aof_offload_enabled = 0;
+    server.aof_offload_soft_timeout = 2000;
+    server.aof_offload_hard_timeout = 15000;
     server.aof_rewrite_time_last = -1;
     server.aof_rewrite_time_start = -1;
     server.aof_lastbgrewrite_status = C_OK;

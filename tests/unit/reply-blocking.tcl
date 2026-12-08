@@ -3385,9 +3385,9 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
-    test "aof-offload-failover-timeout defaults to 15 seconds and a short stall does not exit" {
-        assert_equal 15000 [lindex [r config get aof-offload-failover-timeout] 1]
-        r config set aof-offload-flush-timeout 100
+    test "aof-offload-write-timeout defaults to 2s soft and 15s hard and a short stall does not exit" {
+        assert_equal {2000 15000} [lindex [r config get aof-offload-write-timeout] 1]
+        r config set aof-offload-write-timeout {100 15000}
         r debug aof-flush-sleep 500000
         r set stall:k v
         assert_equal v [r get stall:k]
@@ -3395,9 +3395,28 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         r debug aof-flush-sleep 0
     }
 
-    test "An offloaded AOF write hung past aof-offload-failover-timeout exits the server" {
-        r config set aof-offload-flush-timeout 100
-        r config set aof-offload-failover-timeout 1000
+    test "aof-offload-write-timeout CONFIG SET/GET/REWRITE and invalid values" {
+        set orig [lindex [r config get aof-offload-write-timeout] 1]
+        r config set aof-offload-write-timeout {300 4000}
+        assert_equal {300 4000} [lindex [r config get aof-offload-write-timeout] 1]
+        r config set aof-offload-write-timeout {0 4000}
+        r config set aof-offload-write-timeout {300 0}
+        r config set aof-offload-write-timeout {0 0}
+        r config set aof-offload-write-timeout {500 500}
+        assert_error {*soft timeout must not be greater*} {r config set aof-offload-write-timeout {5000 4000}}
+        assert_error {*requires two arguments*} {r config set aof-offload-write-timeout {100}}
+        assert_error {*non-negative integers*} {r config set aof-offload-write-timeout {-1 100}}
+        assert_error {*non-negative integers*} {r config set aof-offload-write-timeout {abc 100}}
+        assert_equal {500 500} [lindex [r config get aof-offload-write-timeout] 1]
+        r config set aof-offload-write-timeout {321 6543}
+        r config rewrite
+        restart_server 0 true false
+        assert_equal {321 6543} [lindex [r config get aof-offload-write-timeout] 1]
+        r config set aof-offload-write-timeout $orig
+    }
+
+    test "An offloaded AOF write hung past the hard aof-offload-write-timeout exits the server" {
+        r config set aof-offload-write-timeout {100 1000}
         # The next offloaded write takes 10s, like a hung disk.
         r debug aof-flush-sleep 10000000
         set w [valkey_deferring_client]

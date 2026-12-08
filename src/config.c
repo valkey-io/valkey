@@ -3434,6 +3434,43 @@ void rewriteConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *con
     rewriteConfigRewriteLine(state, name, line, 1);
 }
 
+/* aof-offload-write-timeout <soft-ms> <hard-ms>: the soft limit logs a warning
+ * once for an offloaded AOF write that is still in flight, the hard limit logs
+ * and exits. 0 disables the respective limit. */
+static int setConfigAofOffloadWriteTimeoutOption(standardConfig *config, sds *argv, int argc, const char **err) {
+    UNUSED(config);
+    long long soft, hard;
+    if (argc != 2) {
+        *err = "aof-offload-write-timeout requires two arguments: <soft-ms> <hard-ms>";
+        return 0;
+    }
+    if (!string2ll(argv[0], sdslen(argv[0]), &soft) || !string2ll(argv[1], sdslen(argv[1]), &hard) || soft < 0 ||
+        hard < 0) {
+        *err = "aof-offload-write-timeout arguments must be non-negative integers";
+        return 0;
+    }
+    if (soft != 0 && hard != 0 && soft > hard) {
+        *err = "aof-offload-write-timeout soft timeout must not be greater than the hard timeout";
+        return 0;
+    }
+    server.aof_offload_soft_timeout = soft;
+    server.aof_offload_hard_timeout = hard;
+    return 1;
+}
+
+static sds getConfigAofOffloadWriteTimeoutOption(standardConfig *config) {
+    UNUSED(config);
+    return sdscatprintf(sdsempty(), "%lld %lld", server.aof_offload_soft_timeout, server.aof_offload_hard_timeout);
+}
+
+static void
+rewriteConfigAofOffloadWriteTimeoutOption(standardConfig *config, const char *name, struct rewriteConfigState *state) {
+    UNUSED(config);
+    sds line = sdscatprintf(sdsnew(name), " %lld %lld", server.aof_offload_soft_timeout, server.aof_offload_hard_timeout);
+    int is_default = server.aof_offload_soft_timeout == 2000 && server.aof_offload_hard_timeout == 15000;
+    rewriteConfigRewriteLine(state, name, line, !is_default);
+}
+
 static int applyClientMaxMemoryUsage(const char **err) {
     UNUSED(err);
     listIter li;
@@ -3678,9 +3715,7 @@ standardConfig static_configs[] = {
     createULongConfig("cluster-slot-migration-log-max-len", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.cluster_slot_migration_log_max_len, 1000, INTEGER_CONFIG, NULL, NULL),
 
     /* Long Long configs */
-    createLongLongConfig("aof-offload-failover-timeout", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, LLONG_MAX, server.aof_offload_failover_timeout, 15000, INTEGER_CONFIG, NULL, NULL), /* milliseconds */
-    createLongLongConfig("aof-offload-flush-timeout", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, LLONG_MAX, server.aof_offload_flush_timeout, 2000, INTEGER_CONFIG, NULL, NULL),        /* milliseconds */
-    createLongLongConfig("busy-reply-threshold", "lua-time-limit", MODIFIABLE_CONFIG, 0, LONG_MAX, server.busy_reply_threshold, 5000, INTEGER_CONFIG, NULL, NULL),                       /* milliseconds */
+    createLongLongConfig("busy-reply-threshold", "lua-time-limit", MODIFIABLE_CONFIG, 0, LONG_MAX, server.busy_reply_threshold, 5000, INTEGER_CONFIG, NULL, NULL), /* milliseconds */
     createLongLongConfig("cluster-node-timeout", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.cluster_node_timeout, 15000, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("cluster-ping-interval", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, 0, LLONG_MAX, server.cluster_ping_interval, 0, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("commandlog-execution-slower-than", "slowlog-log-slower-than", MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_SLOW].threshold, 10000, INTEGER_CONFIG, NULL, NULL),
@@ -3757,6 +3792,7 @@ standardConfig static_configs[] = {
     createSpecialConfig("bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigSocketBindOption, getConfigBindOption, rewriteConfigSocketBindOption, applyBind),
     createSpecialConfig("rdma-bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigRdmaBindOption, getConfigRdmaBindOption, rewriteConfigRdmaBindOption, applyRdmaBind),
     createSpecialConfig("replicaof", "slaveof", IMMUTABLE_CONFIG | MULTI_ARG_CONFIG, setConfigReplicaOfOption, getConfigReplicaOfOption, rewriteConfigReplicaOfOption, NULL),
+    createSpecialConfig("aof-offload-write-timeout", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigAofOffloadWriteTimeoutOption, getConfigAofOffloadWriteTimeoutOption, rewriteConfigAofOffloadWriteTimeoutOption, NULL),
     createSpecialConfig("latency-tracking-info-percentiles", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigLatencyTrackingInfoPercentilesOutputOption, getConfigLatencyTrackingInfoPercentilesOutputOption, rewriteConfigLatencyTrackingInfoPercentilesOutputOption, NULL),
 
     /* NULL Terminator, this is dropped when we convert to the runtime array. */

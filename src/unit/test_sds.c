@@ -1,7 +1,9 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <limits.h>
 #include <string.h>
 #include "test_help.h"
+#include "../config.h"
 
 #include "../sds.h"
 #include "../sdsalloc.h"
@@ -411,5 +413,30 @@ int test_sdssplitargs(int argc, char **argv, int flags) {
     TEST_ASSERT(0 == len);
     TEST_ASSERT(sargv == NULL);
 
+    return 0;
+}
+
+int test_sdssplitargsLargerThanUINT32MAX(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+
+    if (!(flags & UNIT_TEST_LARGE_MEMORY)) return 0;
+
+#if (LONG_MAX == LLONG_MAX) && !defined(VALKEY_ADDRESS_SANITIZER)
+    /* One byte past 2^32, so a 32-bit length wraps to 1. Skipped under ASAN,
+     * where the 4GB input and the 4GB argument exceed the runner limits. */
+    size_t arg_len = (1ull << 32) + 1;
+    char *line = malloc(arg_len + 1);
+    TEST_ASSERT(line != NULL);
+    memset(line, 'a', arg_len);
+    line[arg_len] = '\0';
+    int len;
+    sds *sargv = sdssplitargs(line, &len);
+    TEST_ASSERT(sargv != NULL);
+    TEST_ASSERT(1 == len);
+    TEST_ASSERT(arg_len == sdslen(sargv[0]));
+    sdsfreesplitres(sargv, len);
+    free(line);
+#endif
     return 0;
 }

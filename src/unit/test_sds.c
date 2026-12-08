@@ -333,6 +333,7 @@ int test_sdsHeaderSizes(int argc, char **argv, int flags) {
 int test_sdssplitargs(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
+    UNUSED(flags);
 
     int len;
     sds *sargv;

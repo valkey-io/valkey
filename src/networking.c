@@ -633,7 +633,7 @@ static size_t upsertPayloadHeader(char *buf,
     (*last_header)->slot = slot;
     (*last_header)->reply_len = 0;
     (*last_header)->track_bytes = track_bytes;
-    (*last_header)->tracked_for_cob = 0;
+    atomic_store_explicit(&(*last_header)->tracked_for_cob, 0, memory_order_relaxed);
     (*last_header)->reserved = 0;
 
     *bufpos += sizeof(payloadHeader);

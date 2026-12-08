@@ -38,6 +38,7 @@
 #include "functions.h"
 #include "module.h"
 #include "util.h"
+#include "cluster_migrateslots.h"
 
 #include <signal.h>
 #include <fcntl.h>
@@ -2630,14 +2631,17 @@ int rewriteAppendOnlyFileRio(rio *aof) {
 
     if (rewriteFunctions(aof) == C_ERR) goto werr;
 
+    if (clusterAOFSaveSlotImports(aof) == C_ERR) goto werr;
+
     for (j = 0; j < server.dbnum; j++) {
-        if (dbHasNoKeys(j)) continue;
         serverDb *db = server.db[j];
+        if (db == NULL) continue;
+        if (kvstoreSize(db->keys) + kvstoreImportingSize(db->keys) == 0) continue;
 
         /* SELECT the new DB */
         if (rewriteSelectDbRio(aof, j) == C_ERR) goto werr;
 
-        kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
+        kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES | HASHTABLE_ITER_INCLUDE_IMPORTING);
         /* Iterate this DB writing every entry */
         void *next;
         while (kvstoreIteratorNext(kvs_it, &next)) {

@@ -483,10 +483,13 @@ Each node's `cluster-voter` policy can be set at startup or changed with
 `CONFIG SET`. The leader learns the policy through the address string
 in `NODE_JOIN` and `NODE_INFO` (`voter=yes`, `voter=no`, or neither
 for the default `auto`). It reconciles the voting set by appending
-`ADD_VOTER` and `DEL_VOTER` entries.
+`ADD_VOTER` and `DEL_VOTER` entries. Members with policy `auto` or `yes`
+count toward the automatic target even when marked `FAIL`. The target is one
+voter for 1–2 eligible members, three for 3–4, and five for 5 or more. If all
+members opt out, the last voter keeps its vote.
 
-- **auto.** Promote a caught-up learner while the number of non-FAIL voters
-  is below `RAFT_TARGET_VOTERS` (5). Demote surplus auto voters above the target.
+- **auto.** Promote a caught-up learner while the number of healthy, willing
+  voters is below the target. Demote surplus auto voters above the target.
 - **yes.** Promote a caught-up learner even above the target. A failed yes
   voter can be demoted and will be eligible for promotion again after recovery.
 - **no.** Do not promote. If the node is already a voter, demote it and
@@ -497,12 +500,10 @@ for the default `auto`). It reconciles the voting set by appending
   Once a transfer starts, it continues even if the leader changes its
   policy to `yes` or `auto`.
 
-At or below the target, a failed `auto` or `yes` voter keeps its vote until an
-eligible learner can be promoted. A leader that observed the promotion can
-then demote one voter that was already marked `FAIL` and is still failed.
-A leader that lost this history keeps the vote. Above the target, the leader
-demotes a voter that is still marked `FAIL` before promoting another learner.
-After each change is applied, the leader checks the current membership again.
+At or below the target, a failed `auto` or `yes` voter keeps its vote.
+Above the target, the leader demotes a voter still marked `FAIL` before
+promoting another learner. Each change is applied before the leader checks
+the current membership again.
 
 The leader defers a policy-requested demotion of a `no` voter while an eligible
 learner is catching up. Every automatic demotion requires a responsive majority
@@ -996,7 +997,6 @@ reconnect, which starts a new transfer. Otherwise it times out.
 
 ## Future Work
 
-- Configurable voter target (currently `RAFT_TARGET_VOTERS`).
 - Chained learner replication.
 - Balancing voters over availability zones: the leader can use the
   per-node availability-zone info to add/remove voters so that voters

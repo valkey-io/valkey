@@ -310,7 +310,6 @@ typedef struct {
     uint64_t last_snapshot_index;         /* Last index of that snapshot */
     uint64_t acked_round;                 /* Highest AE round this peer acked, for ReadIndex */
     unsigned int pending_fail_change : 1; /* NODE_FAIL or NODE_RECOVER in flight */
-    unsigned int replaced : 1;            /* A voter was promoted while this voter was FAIL. */
     unsigned int replicating : 1;         /* Acked an AE: pipeline the next ones */
 } clusterNodeRaftData;
 
@@ -2092,18 +2091,6 @@ static void clusterRaftCompletePendingProposal(int type, sds data, RaftProposalR
     }
 }
 
-/* Below the target, only an applied promotion makes a failed vote surplus.
- * Removing one voter consumes that promotion. */
-static void raftUpdateReplacedVoters(bool promoted) {
-    dictIterator *di = dictGetIterator(server.cluster->nodes);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        clusterNode *node = dictGetVal(de);
-        RAFT_NODE(node)->replaced = promoted && nodeIsVoter(node) && nodeFailed(node);
-    }
-    dictReleaseIterator(di);
-}
-
 /* Apply a committed log entry. */
 static void raftLogApply(raftLogEntry *e) {
     clusterRaftState *rs = RAFT_STATE();
@@ -2309,7 +2296,6 @@ static void raftLogApply(raftLogEntry *e) {
         clusterNode *node = clusterLookupNode(e->data, sdslen(e->data));
         if (node) {
             node->flags &= ~CLUSTER_NODE_FAIL;
-            RAFT_NODE(node)->replaced = 0;
             RAFT_NODE(node)->pending_fail_change = 0;
             rs->todo_update_slot_coverage = 1;
             clearCachedClusterSlotsResponse();
@@ -2919,7 +2905,6 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
             int keep = CLUSTER_NODE_MYSELF;
             if (node == myself && rs->role == RAFT_ROLE_JOINER) keep |= CLUSTER_NODE_JOINING;
             node->flags &= keep;
-            RAFT_NODE(node)->replaced = 0;
             if (node != myself) clusterRaftClearOptionalNodeInfo(node);
             node->replicaof = NULL;
             zfree(node->replicas);
@@ -3645,8 +3630,8 @@ static void clusterRaftAppendMembershipChange(int type, clusterNode *node) {
 static void clusterRaftReconcileVoters(mstime_t now) {
     if (RAFT_STATE()->role != RAFT_ROLE_LEADER || clusterRaftTransferSent() || raftInFlightVoterChangeIndex(true)) return;
 
-    int healthy_voters = 1, responsive_voters = 1; /* The leader has its own vote. */
-    bool surplus = server.cluster->size > RAFT_TARGET_VOTERS;
+    int eligible = myself->voter_policy != CLUSTER_VOTER_NO;
+    int healthy_voters = eligible, responsive_voters = 1; /* The leader has its own vote. */
     uint64_t last = raftLogLastIndex();
     bool learner_catching_up = false;
     clusterNode *learner = NULL, *failed_voter = NULL;
@@ -3656,8 +3641,10 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     while ((de = dictNext(di)) != NULL) {
         clusterNode *n = dictGetVal(de);
         if (n == myself || (n->flags & CLUSTER_NODE_JOINING)) continue;
+        bool willing = n->voter_policy != CLUSTER_VOTER_NO;
+        if (willing) eligible++;
         if (nodeIsLearner(n)) {
-            if (n->voter_policy == CLUSTER_VOTER_NO || nodeFailed(n) || (n->flags & CLUSTER_NODE_MEET) ||
+            if (!willing || nodeFailed(n) || (n->flags & CLUSTER_NODE_MEET) ||
                 !n->link || connGetState(n->link->conn) != CONN_STATE_CONNECTED) continue;
             if (RAFT_NODE(n)->match_index < last) {
                 learner_catching_up = true;
@@ -3668,8 +3655,8 @@ static void clusterRaftReconcileVoters(mstime_t now) {
         }
 
         if (nodeFailed(n)) {
-            if (surplus || RAFT_NODE(n)->replaced) failed_voter = n;
-        } else {
+            failed_voter = n;
+        } else if (willing) {
             healthy_voters++;
         }
         /* Election initializes last_ack_time even for silent peers. Require an
@@ -3679,21 +3666,26 @@ static void clusterRaftReconcileVoters(mstime_t now) {
                           now - rd->last_ack_time <= server.cluster_node_timeout;
         if (responsive) responsive_voters++;
 
-        if (n->voter_policy != CLUSTER_VOTER_NO && !(surplus && n->voter_policy == CLUSTER_VOTER_AUTO)) continue;
+        if (n->voter_policy == CLUSTER_VOTER_YES) continue;
         if (!demote || n->voter_policy == CLUSTER_VOTER_NO) demote = n;
         if (!responsive && (!unresponsive_candidate || n->voter_policy == CLUSTER_VOTER_NO)) unresponsive_candidate = n;
     }
     dictReleaseIterator(di);
 
+    /* Use an odd target. A failure alone must not lower it. */
+    int target = max(1, min(eligible, RAFT_TARGET_VOTERS));
+    if (target % 2 == 0) target--;
+    bool surplus = server.cluster->size > target;
     int new_quorum = (server.cluster->size - 1) / 2 + 1;
-    if (failed_voter) {
+    if (surplus && failed_voter) {
         /* Use an existing extra vote before promoting another learner. */
         demote = failed_voter;
-    } else if (learner && (learner->voter_policy == CLUSTER_VOTER_YES || healthy_voters < RAFT_TARGET_VOTERS)) {
+    } else if (learner && (learner->voter_policy == CLUSTER_VOTER_YES || healthy_voters < target)) {
         clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, learner);
         return;
     } else {
         if (responsive_voters == new_quorum) demote = unresponsive_candidate;
+        if (demote && demote->voter_policy == CLUSTER_VOTER_AUTO && !surplus) demote = NULL;
         if (demote && demote->voter_policy == CLUSTER_VOTER_NO && learner_catching_up) demote = NULL;
     }
 
@@ -5298,7 +5290,6 @@ static RaftProposalResult clusterRaftApplyAddVoter(sds data, int validate_only) 
         return RAFT_RESULT_OK;
     }
 
-    if (server.cluster->size < RAFT_TARGET_VOTERS) raftUpdateReplacedVoters(true);
     node->flags &= ~CLUSTER_NODE_LEARNER;
     if (node == myself) rs->role = RAFT_ROLE_FOLLOWER;
     server.cluster->size++;
@@ -5341,7 +5332,6 @@ static RaftProposalResult clusterRaftApplyDelVoter(sds data, int validate_only) 
         rs->role = RAFT_ROLE_LEARNER;
     }
     server.cluster->size--;
-    raftUpdateReplacedVoters(false);
     rs->todo_save_config = 1;
     sdsfreesplitres(argv, argc);
     return RAFT_RESULT_OK;
@@ -5454,10 +5444,7 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, int validate_only
         link->node = NULL;
     }
     clusterDelNode(node);
-    if (was_voter && server.cluster->size > 0) {
-        server.cluster->size--;
-        raftUpdateReplacedVoters(false);
-    }
+    if (was_voter && server.cluster->size > 0) server.cluster->size--;
     rs->todo_update_slot_coverage = 1;
     clearCachedClusterSlotsResponse();
     rs->todo_save_config = 1;

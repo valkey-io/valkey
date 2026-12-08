@@ -26,7 +26,7 @@ proc raft_find_voter {leader n {exclude -1}} {
 
 tags {external:skip cluster singledb} {
 
-start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 10000}} {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-voter no}} {
         test "Raft autopromote: a voter policy change during admission takes effect" {
             # R 1 is the leader. Pause its only follower to keep R 0's NODE_JOIN
@@ -65,7 +65,7 @@ start_cluster 2 0 {overrides {cluster-protocol raft}} {
         assert_equal leader [CI 0 cluster_raft_role]
         assert_equal 1 [CI 0 cluster_size]
 
-        raft_set_voter 1 yes
+        raft_set_voter 1 auto
         wait_for_condition 100 50 {
             [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "learner"
         } else {fail "The promoted voter did not take over and demote the old leader"}
@@ -73,7 +73,7 @@ start_cluster 2 0 {overrides {cluster-protocol raft}} {
     }
 }
 
-start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 5000 loglevel debug}} {
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 5000 loglevel debug}} {
     test "Raft autopromote: a newly promoted voter takes over on the first TIMEOUT_NOW" {
         set target [R 1 CLUSTER MYID]
         raft_set_voter 1 no
@@ -119,13 +119,12 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1200}} 
             [cluster_all_see_flag {0 1} [list $target] fail]
         } else {fail "The paused voter was not marked failed"}
 
-        # R1 must keep its vote while R2 is down to preserve a responsive majority.
+        # Neither the failed voter nor the unwilling voter can take over.
         set loglines [count_log_lines 0]
         raft_set_voter 1 no
         wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
         raft_set_voter 0 no
-        after 300
-        assert_equal 3 [CI 0 cluster_size]
+        wait_for_raft_cluster_size 1
         assert_equal leader [CI 0 cluster_raft_role]
         assert_equal $term [CI 0 cluster_raft_current_term]
         verify_no_log_message 0 "*sent TIMEOUT_NOW*" $loglines
@@ -138,7 +137,7 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1200}} 
     }
 }
 
-start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 10000}} {
     test "Raft autopromote: transfer completes if the leader returns to auto during catch-up" {
         set target [R 1 CLUSTER MYID]
         set loglines [count_log_lines 0]
@@ -149,7 +148,7 @@ start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}}
         resume_process [srv -1 pid]
 
         wait_for_condition 100 50 {
-            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "follower"
+            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "learner"
         } else {fail "The target did not take over after the old leader returned to auto"}
         verify_log_message 0 "*sent TIMEOUT_NOW to $target*" $loglines
     }
@@ -204,13 +203,13 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-node-timeout 30000}}
 }
 
 start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
-    test "Raft autopromote: DELVOTER below target is applied, then the learner is promoted" {
+    test "Raft autopromote: opting one of five voters out and back in changes the target" {
         set target [raft_find_voter 0 5]
         assert {$target > 0}
         set target_id [R $target CLUSTER MYID]
         raft_set_voter $target no
         wait_for_condition 100 50 {
-            [cluster_has_flag [cluster_get_node_by_id 0 $target_id] learner]
+            [CI 0 cluster_size] == 3 && [cluster_has_flag [cluster_get_node_by_id 0 $target_id] learner]
         } else {
             fail "demotion was not applied: size=[CI 0 cluster_size]"
         }
@@ -262,23 +261,22 @@ start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
 }
 
 start_cluster 4 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
-    test "Raft autopromote: replace a failed voter below the target" {
-        raft_set_voter 3 no
-        wait_for_raft_cluster_size 3
-        set failed [R 2 CLUSTER MYID]
-        pause_process [srv -2 pid]
-        wait_for_condition 100 50 {[cluster_all_see_flag {0} [list $failed] fail]} else {fail "Missing FAIL"}
-        assert {![cluster_has_flag [cluster_get_node_by_id 0 $failed] learner]}
+    test "Raft autopromote: four auto members keep three voters and replace a failed one" {
+        set learner [raft_find_learner 0 4]
+        set old [raft_find_voter 0 4]
+        set other [raft_find_voter 0 4 $old]
+        assert {$learner > 0 && $old > 0 && $other > 0}
+        set failed [R $old CLUSTER MYID]
         set loglines [count_log_lines 0]
-        raft_set_voter 3 auto
+        pause_process [srv -$old pid]
         wait_for_condition 100 50 {
-            [CI 3 cluster_raft_role] eq "follower" && [CI 0 cluster_size] == 3 &&
+            [CI $learner cluster_raft_role] eq "follower" && [CI 0 cluster_size] == 3 &&
             [cluster_has_flag [cluster_get_node_by_id 0 $failed] learner]
         } else {fail "Failed voter was not replaced in the three-voter cluster"}
         verify_log_message 0 "*Applied ADD_VOTER*Applied DEL_VOTER*" $loglines
 
         # The leader and the replacement can still commit with another voter down.
-        pause_process [srv -1 pid]
+        pause_process [srv -$other pid]
         assert_equal OK [R 0 CLUSTER DELSLOTS 0]
     }
 }
@@ -416,7 +414,7 @@ start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
     }
 }
 
-start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 1000}} {
     test "Raft autopromote: FORGET can shrink the voter set to one node" {
         assert_equal OK [R 2 CLUSTER FLUSHSLOTS]
         assert_equal OK [R 0 CLUSTER FORGET [R 2 CLUSTER MYID]]

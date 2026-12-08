@@ -2930,6 +2930,14 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble no]
         test_defer {R 0 CONFIG SET aof-use-rdb-preamble yes}
         test_config_set {R 3} aof-use-rdb-preamble no
+        test_defer_fail {
+            set_debug_prevent_pause 0
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 0 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {ensure_slot_on_node 2 16383}
+            catch {R 0 FLUSHDB SYNC}
+            catch {R 2 FLUSHDB SYNC}
+        }
 
         # Load data into slot 16383 on source node 2
         populate 500 "$16383_slot_tag:1:" 1000 -2
@@ -2947,8 +2955,10 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         assert_match "0" [R 3 DBSIZE]
         R 0 BGREWRITEAOF
         waitForBgrewriteaof [srv 0 client]
+        assert_equal ok [status [srv 0 client] aof_last_bgrewrite_status]
         R 3 BGREWRITEAOF
         waitForBgrewriteaof [srv -3 client]
+        assert_equal ok [status [srv -3 client] aof_last_bgrewrite_status]
 
         # Allow migration to complete and verify keys survive AOF reload
         set_debug_prevent_pause 0
@@ -2979,6 +2989,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         # Rewrite AOF in RESP format on target primary while importing, then restart mid-import
         R 0 BGREWRITEAOF
         waitForBgrewriteaof [srv 0 client]
+        assert_equal ok [status [srv 0 client] aof_last_bgrewrite_status]
         do_node_restart 0
         wait_for_cluster_state ok
         wait_for_migration_field 2 $jobname state failed
@@ -2991,12 +3002,24 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
 
         # Restore defaults and clean up
         set_debug_prevent_pause 0
-        assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble yes]
-        assert_match "OK" [R 3 CONFIG SET aof-use-rdb-preamble yes]
         assert_match "OK" [R 2 FLUSHDB SYNC]
     }
 
     test "AOF reload tolerates SYNCSLOTS ESTABLISH whose ranges now span multiple shards" {
+        test_defer_fail {
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 0 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 1 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {
+                if {[is_slot_migrated 0 16200]} {
+                    R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16200 16300 16350 16382 NODE $node2_id
+                    wait_for_migration 2 16200
+                    wait_for_migration 2 16382
+                }
+            }
+            catch {ensure_slot_on_node 2 16383}
+        }
+
         # Import a two-range job into node 0 from node 2; ESTABLISH is persisted
         # to node 0's AOF with both ranges.
         assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16200 16300 16350 16383 NODE $node0_id]
@@ -3045,6 +3068,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         # the partial keys are persisted without FINISH.
         R 0 BGREWRITEAOF
         waitForBgrewriteaof [srv 0 client]
+        assert_equal ok [status [srv 0 client] aof_last_bgrewrite_status]
 
         # Unassign slot 16383 on both source and target so node 0 persists
         # nodes.conf with slot 16383 unassigned, then restart node 0 before FINISH.

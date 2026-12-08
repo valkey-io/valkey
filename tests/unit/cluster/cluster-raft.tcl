@@ -316,12 +316,27 @@ start_cluster 3 3 {overrides {cluster-protocol raft}} {
             fail "Instance #3 master link status is not up"
         }
 
+        set expected_failed 0
+        foreach range [R 3 CLUSTER SLOTS] {
+            lassign $range first last primary
+            if {[lindex $primary 2] eq $R0_nodeid} {
+                incr expected_failed [expr {$last - $first + 1}]
+            }
+        }
+        assert {$expected_failed > 0}
+
         pause_process [srv 0 pid]
         wait_for_condition 1000 50 {
             [cluster_has_flag [cluster_get_node_by_id 3 $R0_nodeid] fail]
         } else {
             fail "Instance #3 doesn't see R0 as failed"
         }
+
+        set info [R 3 CLUSTER INFO]
+        assert_equal 16384 [getInfoProperty $info cluster_slots_assigned]
+        assert_equal $expected_failed [getInfoProperty $info cluster_slots_fail]
+        assert_equal [expr {16384 - $expected_failed}] [getInfoProperty $info cluster_slots_ok]
+        assert_equal 0 [getInfoProperty $info cluster_slots_pfail]
 
         # Wait past the time an immediate failover would have fired.
         after 2000
@@ -333,6 +348,15 @@ start_cluster 3 3 {overrides {cluster-protocol raft}} {
         } else {
             fail "Instance #3 did not fail over after no-failover was turned off"
         }
+
+        wait_for_condition 1000 50 {
+            [CI 3 cluster_slots_ok] == 16384 && [CI 3 cluster_slots_fail] == 0
+        } else {
+            fail "Instance #3 did not report all slots as healthy after failover"
+        }
+        set info [R 3 CLUSTER INFO]
+        assert_equal 16384 [getInfoProperty $info cluster_slots_ok]
+        assert_equal 0 [getInfoProperty $info cluster_slots_fail]
 
         resume_process [srv 0 pid]
     }

@@ -1693,8 +1693,8 @@ void flushAppendOnlyFile(int force) {
                 * dirty key tracking. A pending offloaded write is always
                 * completed above before the synchronous path runs, so a role change loses nothing. */
                iAmPrimary() &&
-               /* shortcut: the offloaded write has no integrity header/checksum, so skip it while
-                * aof-integrity-check is active; add block framing to the bio job to lift this. */
+               /* aof-integrity-check is not supported with the offloaded write, which writes no
+                * integrity header or checksum, so it is skipped while that is active. */
                !server.aof_integrity_active &&
                tryOffloadAofFlushToBio() == C_OK) {
         /* The offloaded job always fsyncs, even with no-appendfsync-on-rewrite

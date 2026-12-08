@@ -1969,7 +1969,8 @@ static sds sentinelCatAnnounceAddr(sds line, const sentinelAddr *a) {
     const char *addr = announceSentinelAddr(a);
     size_t len = strlen(addr);
 
-    if (len == 0 || sdsneedsrepr(addr) || memchr(addr, '\'', len)) return sdscatrepr(line, addr, len);
+    /* sdsneedsrepr() takes an sds: both address fields are allocated by sdsnew(). */
+    if (len == 0 || sdsneedsrepr((sds)addr) || memchr(addr, '\'', len)) return sdscatrepr(line, addr, len);
     return sdscatlen(line, addr, len);
 }
 

@@ -131,26 +131,15 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
             c->flag.keyspace_notified = 1;
             commitDeferredReplyBuffer(c, 1);
         }
-
-        if (isPrimaryReplyBlockingEnabled()) {
-            /* Defer only the client (pub/sub) notification until the write is acknowledged.
-             * The deferred task re-enters this function while
-             * in_post_commit_task_execution is set, so modules are not notified again. */
-            /* Like the checks below: nothing to publish when the class is
-             * off, neither K nor E is on, or nobody is subscribed. */
-            if ((server.notify_keyspace_events & type) &&
-                (server.notify_keyspace_events & (NOTIFY_KEYSPACE | NOTIFY_KEYEVENT)) &&
-                serverPubsubSubscriptionCount() > 0) {
-                replyBlockingRegisterPostCommitTask(
-                    POST_COMMIT_KEYSPACE_NOTIFY_TASK,
-                    (void *)(long)type,
-                    (void *)event,
-                    (void *)key,
-                    (void *)(long)dbid);
-            }
-            return;
-        }
     }
+
+    /* Under reply blocking the pub/sub messages are written to the subscribers
+     * now, as stock does, and held in their output until the write is durable
+     * (see pubsubAddMessage()). The event belongs to a write of the current
+     * execution unit, so it is held at the unit's placeholder. */
+    long long hold = isPrimaryReplyBlockingEnabled() && !server.reply_blocking.in_post_commit_task_execution
+                         ? LLONG_MAX
+                         : -1;
 
     /* If notifications for this class of events are off, return ASAP. */
     if (!(server.notify_keyspace_events & type)) return;
@@ -174,7 +163,7 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
         chan = sdscatsds(chan, objectGetVal(key));
         chanobj = createObject(OBJ_STRING, chan);
         eventobj = createStringObject(event, eventlen);
-        pubsubPublishMessage(chanobj, eventobj, 0);
+        pubsubPublishMessageHeld(chanobj, eventobj, 0, hold);
         decrRefCount(chanobj);
         decrRefCount(eventobj);
     }
@@ -188,7 +177,7 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
         chan = sdscatlen(chan, "__:", 3);
         chan = sdscatlen(chan, event, eventlen);
         chanobj = createObject(OBJ_STRING, chan);
-        pubsubPublishMessage(chanobj, key, 0);
+        pubsubPublishMessageHeld(chanobj, key, 0, hold);
         decrRefCount(chanobj);
     }
 }

@@ -29,6 +29,8 @@
 
 #define REPLY_BLOCKING_CLIENT_LAST_CMD_WRITE (1ULL << 0)
 #define REPLY_BLOCKING_CLIENT_LAST_CMD_READONLY (1ULL << 1)
+/* The command published a message to its own client: hold its output. */
+#define REPLY_BLOCKING_CLIENT_HOLDS_OWN_PUSH (1ULL << 2)
 
 struct client;
 struct serverObject;
@@ -209,9 +211,10 @@ void unblockResponsesWithAckOffset(const reply_blocking_t *rb_state, long long c
 void replyBlockingSnapshotBeforeDeferredReplyCommit(struct client *c);
 void replyBlockingApplyDeferredReplyBoundary(struct client *c);
 
-/* Client-side caching invalidations held like replies (tracking.c). */
-void replyBlockingBeforeTrackingPush(struct client *c, preExecutionOffsetPosition *pos);
-void replyBlockingHoldTrackingPush(struct client *c, preExecutionOffsetPosition *pos, long long offset);
+/* Push messages (invalidations, pub/sub) held like replies. */
+void replyBlockingBeforePush(struct client *c, preExecutionOffsetPosition *pos);
+void replyBlockingHoldPush(struct client *c, preExecutionOffsetPosition *pos, long long offset);
+void replyBlockingHoldCurrentCommandAt(struct client *c, long long offset);
 
 /* Utils */
 int isPrimaryReplyBlockingEnabled(void);

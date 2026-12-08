@@ -1,4 +1,5 @@
 #include "server.h"
+#include "cluster.h"
 #include "zmalloc.h"
 #include <stdarg.h>
 
@@ -76,9 +77,9 @@ static void executeKeyspaceNotifyTask(const taskWaitingAck *task) {
 
 /*================================= Publish Task ============================= */
 
-/* A PUBLISH/SPUBLISH message, delivered once the writes before it are durable.
- * Its tasks go to the keyspace notify lists, so messages and keyspace events
- * reach subscribers in the order they were produced. */
+/* The forward of a PUBLISH/SPUBLISH message to the other cluster nodes, sent
+ * once the writes before it are durable. The local subscribers got the message
+ * at publish time, held in their output (see pubsubAddMessage()). */
 static taskWaitingAck *createPublishTask(va_list ap) {
     /* Arguments: channel, message, sharded. */
     taskWaitingAck *task = zcalloc(sizeof(taskWaitingAck));
@@ -98,7 +99,7 @@ static void destroyPublishTask(void *ptr) {
 }
 
 static void executePublishTask(const taskWaitingAck *task) {
-    pubsubDeliverAndPropagateToCluster((robj *)task->argv[0], (robj *)task->argv[1], (int)(intptr_t)task->argv[2]);
+    clusterPropagatePublish((robj *)task->argv[0], (robj *)task->argv[1], (int)(intptr_t)task->argv[2]);
 }
 
 /*================================= Task Type Registry ======================= */
@@ -180,24 +181,29 @@ bool replyBlockingSignalFlushedDb(int async) {
     return true;
 }
 
-/* A message published while nothing is pending is delivered at once. It waits
- * while any write is not durable yet: one in the current execution unit (not
- * stamped yet), one whose ack is not processed yet (a script may publish a
- * value it read), or while earlier messages still wait, to keep their order. */
-bool replyBlockingShouldDeferPublish(void) {
-    if (!isPrimaryReplyBlockingEnabled() || server.reply_blocking.in_post_commit_task_execution) return false;
-    const int ks = POST_COMMIT_KEYSPACE_NOTIFY_TASK;
-    return server.also_propagate.numops > 0 || hasPendingUncommittedData() ||
-           server.reply_blocking.previous_acked_offset < server.primary_repl_offset ||
-           listLength(server.reply_blocking.pending_tasks_waiting_ack[ks]) > 0 ||
-           listLength(server.reply_blocking.tasks_waiting_ack[ks]) > 0;
+/* The offset a message published now must wait for before its subscribers
+ * see it, or -1 when everything before it is durable: LLONG_MAX (the
+ * placeholder) while the current execution unit has writes that are not
+ * stamped yet, else the current offset while it is not acknowledged (a
+ * script may publish a value it read). */
+long long replyBlockingPublishHoldOffset(void) {
+    if (!isPrimaryReplyBlockingEnabled() || server.reply_blocking.in_post_commit_task_execution) return -1;
+    if (server.also_propagate.numops > 0 || hasPendingUncommittedData()) return LLONG_MAX;
+    if (server.reply_blocking.previous_acked_offset < server.primary_repl_offset) return server.primary_repl_offset;
+    return -1;
 }
 
-void replyBlockingDeferPublish(robj *channel, robj *message, int sharded) {
-    bool queued = replyBlockingRegisterPostCommitTask(POST_COMMIT_PUBLISH_TASK, (void *)channel, (void *)message,
-                                                      (void *)(intptr_t)sharded);
-    debugServerAssert(queued);
-    UNUSED(queued);
+/* Queue the cluster forward of a message held at hold (see above), or of any
+ * message while earlier forwards still wait, to keep their order. Returns
+ * false when the caller must forward it now. */
+bool replyBlockingDeferClusterPublish(robj *channel, robj *message, int sharded, long long hold) {
+    if (!isPrimaryReplyBlockingEnabled() || server.reply_blocking.in_post_commit_task_execution) return false;
+    const int ks = POST_COMMIT_KEYSPACE_NOTIFY_TASK;
+    if (hold == -1 && listLength(server.reply_blocking.pending_tasks_waiting_ack[ks]) == 0 &&
+        listLength(server.reply_blocking.tasks_waiting_ack[ks]) == 0)
+        return false;
+    return replyBlockingRegisterPostCommitTask(POST_COMMIT_PUBLISH_TASK, (void *)channel, (void *)message,
+                                               (void *)(intptr_t)sharded);
 }
 
 /*================================= Task Execution =========================== */

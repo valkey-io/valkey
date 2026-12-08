@@ -1837,15 +1837,16 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         r DEBUG reply-blocking-pause aof
         set writer [valkey_deferring_client]
         $writer set $key modified
-        # The writer's reply and the tracker's invalidation are both held.
+        # The writer's reply, the tracker's invalidation and the subscriber's
+        # event are all held.
         wait_for_condition 50 100 {
-            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 2
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 3
         } else {
             fail "write was not held"
         }
         $writer close
         wait_for_condition 50 100 {
-            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 2
         } else {
             fail "writer was not freed"
         }
@@ -1885,7 +1886,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         }
     }
 
-    test "Demotion disconnects a tracker whose invalidation is held and drops events for writes not known durable" {
+    test "Demotion disconnects a tracker and a subscriber whose messages are held for writes not known durable" {
         lassign [setup_deferred_tasks rb:task:demote] tracker sub
 
         r replicaof 127.0.0.1 1
@@ -1900,13 +1901,22 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         } else {
             fail "the tracker was not disconnected"
         }
-        # The write may not survive, so its event is not published.
-        assert_equal 0 [received $sub *message*rb:task:demote*set*]
+        # The write may not survive: its event, held in the subscriber's
+        # output, is never sent, and the subscriber is disconnected too.
+        set fd [$sub channel]
+        fconfigure $fd -blocking 0
+        set got ""
+        wait_for_condition 50 100 {
+            [catch {append got [read $fd]}] || [eof $fd]
+        } else {
+            fail "the subscriber was not disconnected"
+        }
+        assert_no_match *rb:task:demote*set* $got
 
         r replicaof no one
         r DEBUG reply-blocking-resume aof
         catch {$tracker close}
-        $sub close
+        catch {$sub close}
     }
 }
 
@@ -3289,6 +3299,90 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         assert_equal {pmessage __keyspace@9__:pb:ordk __keyspace@9__:pb:ordk set} [$s read]
         $w close
         $s close
+    }
+
+    test "The receivers of a held publish are the clients subscribed when it runs" {
+        set early [valkey_deferring_client]
+        $early subscribe pb:rcv
+        $early read
+        r DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client]
+        $w set pb:rcvk v
+        assert_equal 1 [r publish pb:rcv m]
+        # A client that subscribes after the publish does not get it.
+        set late [valkey_deferring_client]
+        $late subscribe pb:rcv
+        assert_equal {subscribe pb:rcv 1} [$late read]
+        # One that unsubscribes after it still gets it, before its reply.
+        $early unsubscribe pb:rcv
+        assert_equal "" [rb_drain $early 200]
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {message pb:rcv m} [$early read]
+        assert_equal {unsubscribe pb:rcv 0} [$early read]
+        assert_equal "" [rb_drain $late 200]
+        foreach c [list $early $late $w] { $c close }
+    }
+
+    # A RESP3 client subscribed to a channel runs a command that publishes to
+    # it. Its reply comes first and the message after it, as in stock, and
+    # neither leaves before the write in front of them is durable.
+    foreach {name sub cmd reply msg} {
+        PUBLISH subscribe {publish pb:self m} 1 {message pb:self m}
+        SPUBLISH ssubscribe {spublish pb:self m} 1 {smessage pb:self m}
+        MULTI {subscribe} {multi_publish} {OK v 1} {message pb:self m}
+        EVAL {subscribe} {eval {redis.call('set', 'pb:selfk', 'v') return redis.call('publish', 'pb:self', 'm')} 0} 1 {message pb:self m}
+    } {
+        test "A RESP3 subscriber that runs $name to its own channel gets the reply, then the message, once durable" {
+            set c [valkey_deferring_client]
+            $c hello 3
+            $c read
+            $c $sub pb:self
+            $c read
+            r DEBUG reply-blocking-pause aof
+            set w [valkey_deferring_client]
+            $w set pb:before v
+            wait_for_condition 50 20 {
+                [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+            } else {
+                fail "the write was not held"
+            }
+            if {$cmd eq "multi_publish"} {
+                $c multi
+                $c read
+                $c set pb:selfk v
+                $c read
+                $c get pb:selfk
+                $c read
+                $c publish pb:self m
+                $c read
+                $c exec
+            } else {
+                $c {*}$cmd
+            }
+            assert_equal "" [rb_drain $c 200]
+            r DEBUG reply-blocking-resume aof
+            assert_equal OK [$w read]
+            assert_equal $reply [$c read]
+            assert_equal $msg [$c read]
+            $w close
+            $c close
+        }
+    }
+
+    test "A RESP3 client subscribed to its own keyspace events gets the reply, then the event, once durable" {
+        set c [valkey_deferring_client]
+        $c hello 3
+        $c read
+        $c subscribe __keyspace@9__:pb:own
+        $c read
+        r DEBUG reply-blocking-pause aof
+        $c set pb:own v
+        assert_equal "" [rb_drain $c 200]
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$c read]
+        assert_equal {message __keyspace@9__:pb:own set} [$c read]
+        $c close
     }
 }
 

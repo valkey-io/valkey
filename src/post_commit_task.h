@@ -54,10 +54,13 @@ bool replyBlockingSignalModifiedKey(struct client *c, struct serverDb *db, struc
  * as some async tasks are created which need some time to finish, false otherwise. */
 bool replyBlockingSignalFlushedDb(int async);
 
-/* PUBLISH/SPUBLISH under reply blocking: whether the message must wait, and
- * queue it to be delivered once the writes before it are durable. */
-bool replyBlockingShouldDeferPublish(void);
-void replyBlockingDeferPublish(struct serverObject *channel, struct serverObject *message, int sharded);
+/* PUBLISH/SPUBLISH and keyspace events under reply blocking: the offset the
+ * subscribers' copies are held at, and the deferred cluster forward. */
+long long replyBlockingPublishHoldOffset(void);
+bool replyBlockingDeferClusterPublish(struct serverObject *channel,
+                                      struct serverObject *message,
+                                      int sharded,
+                                      long long hold);
 
 /* Initialize the task lists in the reply-blocking structure.
  * Called from replyBlockingInit(). */

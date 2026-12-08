@@ -279,7 +279,7 @@ void trackingRememberKeys(client *tracking, client *executing) {
 /* Under reply blocking, the replication offset of the write the messages
  * sent now are about (LLONG_MAX: the current execution unit, not stamped
  * yet), else -1. The message is held at it in the receiving client's output
- * like a reply, see replyBlockingHoldTrackingPush(). */
+ * like a reply, see replyBlockingHoldPush(). */
 static long long tracking_push_hold_offset = -1;
 
 void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
@@ -314,7 +314,7 @@ void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
      * in Pub/Sub mode, we can support the feature with RESP 2 as well,
      * by sending Pub/Sub messages in the __redis__:invalidate channel. */
     preExecutionOffsetPosition hold_pos = {0};
-    if (tracking_push_hold_offset != -1) replyBlockingBeforeTrackingPush(c, &hold_pos);
+    if (tracking_push_hold_offset != -1) replyBlockingBeforePush(c, &hold_pos);
     if (c->resp > 2) {
         addReplyPushLen(c, 2);
         addReplyBulkCBuffer(c, "invalidate", 10);
@@ -338,7 +338,7 @@ void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
         addReplyArrayLen(c, 1);
         addReplyBulkCBuffer(c, keyname, keylen);
     }
-    replyBlockingHoldTrackingPush(c, &hold_pos, tracking_push_hold_offset);
+    replyBlockingHoldPush(c, &hold_pos, tracking_push_hold_offset);
     updateClientMemUsageAndBucket(c);
     if (!old_flags.pushing) c->flag.pushing = 0;
 }

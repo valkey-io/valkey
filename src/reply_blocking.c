@@ -664,20 +664,37 @@ void replyBlockingHoldModuleReply(client *c) {
     blockClientOnReplOffset(c, offset);
 }
 
-/* A client-side caching invalidation about a write that is not durable yet
- * (see trackingInvalidateKeyHeld()): record the end of the receiving client's
- * output before the message, then hold what was added at offset, like a
- * reply. LLONG_MAX is the placeholder of the current execution unit. */
-void replyBlockingBeforeTrackingPush(client *c, preExecutionOffsetPosition *pos) {
+/* A push message (client-side caching invalidation, see
+ * trackingInvalidateKeyHeld(), or a pub/sub message, see pubsubAddMessage())
+ * about a write that is not durable yet: record the end of the receiving
+ * client's output before the message, then hold what was added at offset,
+ * like a reply. LLONG_MAX is the placeholder of the current execution unit. */
+void replyBlockingBeforePush(client *c, preExecutionOffsetPosition *pos) {
     if (!isPrimaryReplyBlockingEnabled() || c->flag.fake) return;
     recordReplyPosition(c, pos);
 }
 
-void replyBlockingHoldTrackingPush(client *c, preExecutionOffsetPosition *pos, long long offset) {
+void replyBlockingHoldPush(client *c, preExecutionOffsetPosition *pos, long long offset) {
     if (!pos->recorded) return;
     if (offset == LLONG_MAX) server.reply_blocking.has_placeholder_responses = true;
     blockClientAtPosition(c, pos, offset);
     resetPosition(pos);
+}
+
+/* A message for the client running the command is added inside the command's
+ * own output (after its reply, see shouldDeferPushMessage()), so the
+ * command's boundary holds it: raise that boundary to offset. PUBLISH and
+ * SPUBLISH are not tracked, so they have no boundary yet; they add nothing to
+ * the output before they publish, so their start position is recorded here. */
+void replyBlockingHoldCurrentCommandAt(client *c, long long offset) {
+    if (!isPrimaryReplyBlockingEnabled() || c->flag.fake) return;
+    if (!c->reply_blocking_state.offset.recorded) {
+        trackCommandPreExecutionPosition(c);
+        c->reply_blocking_state.reply_blocking_flags |= REPLY_BLOCKING_CLIENT_HOLDS_OWN_PUSH;
+    }
+    if (offset > c->reply_blocking_state.current_command_repl_offset) {
+        c->reply_blocking_state.current_command_repl_offset = offset;
+    }
 }
 
 /*================================= Unblocking ============================== */
@@ -1023,7 +1040,8 @@ void finalizeCommandReplyBlocking(client *c) {
 
     /* A command that is not tracked is never held, even if the offset moved
      * while it ran (a REPLCONF ACK can finish a diskless sync). */
-    const bool tracked = clientEligibleForResponseTracking(c);
+    const bool tracked = clientEligibleForResponseTracking(c) ||
+                         (c->reply_blocking_state.reply_blocking_flags & REPLY_BLOCKING_CLIENT_HOLDS_OWN_PUSH);
     long long blocking_repl_offset = tracked ? c->reply_blocking_state.current_command_repl_offset : -1;
 
     /* A tracked command that propagated is held at the post-propagation offset,

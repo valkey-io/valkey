@@ -219,7 +219,7 @@ foreach transport {tcp rdma} {
     }
 }
 
-foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
+foreach mode {automatic explicit force no-rdma-port changed-rdma-port tcp-source unknown-rdma-address} {
     set primary_rdma_port [find_available_port $::baseport $::portcount]
     set replica_rdma_port 0
     if {$mode ne "no-rdma-port"} {
@@ -228,31 +228,48 @@ foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
     set failover_opts [concat $options {rdma-replication yes}]
     start_server [list overrides [concat $failover_opts [list rdma-port $primary_rdma_port]]] {
         set primary [srv 0 client]
-        start_server [list overrides [concat $failover_opts [list rdma-port $replica_rdma_port]]] {
+        set wildcard [expr {[string first : $ip] < 0 ? "*" : "::*"}]
+        set target_opts [list rdma-port $replica_rdma_port replica-announce-ip $::host]
+        if {$mode eq "automatic"} {lappend target_opts rdma-bind $wildcard}
+        if {$mode in {tcp-source unknown-rdma-address}} {
+            lappend target_opts rdma-replication no
+        }
+        start_server [list overrides [concat $failover_opts $target_opts]] {
             set replica [srv 0 client]
             set replica_tcp_port [srv 0 port]
-            test "RDMA FAILOVER preserves the advertised client port ($mode)" {
+            test "RDMA FAILOVER uses the target RDMA endpoint ($mode)" {
                 $primary set before-failover initial
-                $replica replicaof $ip $primary_rdma_port
+                if {$mode in {tcp-source unknown-rdma-address}} {
+                    $replica replicaof $::host [srv -1 port]
+                } else {
+                    $replica replicaof $ip $primary_rdma_port
+                }
                 wait_for_sync $replica
                 assert_equal 1 [$primary wait 1 5000]
                 assert_match "*port=$replica_tcp_port,state=online,*" [status $primary slave0]
 
-                if {$mode eq "no-rdma-port"} {
-                    assert_error {*advertise*compatible replication port*} {$primary failover}
-                    assert_error {*advertise*compatible replication port*} {$primary failover to $ip $replica_tcp_port}
+                if {$mode eq "unknown-rdma-address"} {
+                    # The TCP link no longer identifies a concrete RDMA listener address.
+                    $replica config set rdma-bind $wildcard
+                    $primary incr after-rebind
+                    assert_equal 1 [$primary wait 1 5000]
+                }
+                if {$mode in {no-rdma-port unknown-rdma-address}} {
+                    assert_error {*advertise*compatible replication endpoint*} {$primary failover}
+                    assert_error {*advertise*compatible replication endpoint*} {$primary failover to $::host $replica_tcp_port}
                     assert_equal no-failover [status $primary master_failover_state]
                     assert_equal OK [$primary set after-rejection writable]
                 } else {
                     switch $mode {
                         automatic { $primary failover timeout 5000 }
+                        tcp-source { $primary failover to $::host $replica_tcp_port timeout 5000 }
                         explicit {
                             set blocked [valkey_deferring_client -1]
                             $blocked client capa redirect
                             $blocked read
                             $blocked blpop absent 0
                             wait_for_blocked_clients_count 1 100 10 -1
-                            $primary failover to $ip $replica_tcp_port timeout 5000
+                            $primary failover to $::host $replica_tcp_port timeout 5000
                         }
                         changed-rdma-port {
                             set partial [status $primary sync_partial_ok]
@@ -261,15 +278,15 @@ foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
                             $primary set after-port-change updated
                             assert_equal 1 [$primary wait 1 5000]
                             assert_equal $partial [status $primary sync_partial_ok]
-                            $primary failover to $ip $replica_tcp_port timeout 5000
+                            $primary failover to $::host $replica_tcp_port timeout 5000
                         }
                         force {
                             # Queue one more write with periodic ACKs disabled, so FORCE
-                            # takes the timeout path and uses the saved reverse port.
+                            # takes the timeout path and uses the saved reverse endpoint.
                             $replica debug pause-cron 1
                             $primary set before-force unacknowledged
                             set loglines [count_log_lines -1]
-                            $primary failover to $ip $replica_tcp_port timeout 4000 force
+                            $primary failover to $::host $replica_tcp_port timeout 4000 force
                             assert_equal 1 [$primary client kill type replica]
                             # The replacement connection advertises its new port before PSYNC is rejected.
                             set replica_rdma_port [find_available_port $::baseport $::portcount]
@@ -284,6 +301,7 @@ foreach mode {automatic explicit force no-rdma-port changed-rdma-port} {
                         [lindex [$replica role] 0] eq "master"
                     } else {fail "RDMA failover did not finish"}
                     wait_for_sync $primary
+                    assert_equal $ip [status $primary master_host]
                     assert_equal $replica_rdma_port [status $primary master_port]
                     if {$mode eq "explicit"} {
                         assert_error "REDIRECT $::host:$replica_tcp_port" {$blocked read}

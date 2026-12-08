@@ -62,8 +62,8 @@ void replicationAbortSyncTransfer(void);
 void replicationDiscardCachedPrimary(void);
 void replicationResurrectCachedPrimary(connection *conn);
 void replicationResurrectProvisionalPrimary(void);
-static void setReplicaRdmaPort(client *replica, int port);
-static void updateFailoverTargetPort(client *replica);
+static int readReplicaRdmaEndpoint(client *replica, int *opt, bool ack);
+static void updateFailoverTargetEndpoint(client *replica);
 static int replicaPutOnline(client *replica);
 static void replicaStartCommandStream(client *replica);
 int cancelReplicationHandshake(int reconnect);
@@ -77,7 +77,7 @@ void syncWithPrimary(connection *conn);
  * because of replication, so that we can remove the RDB file in case
  * the instance is configured to have no persistence. */
 int RDBGeneratedByReplication = 0;
-static int advertised_rdma_port; /* Last port sent on the current upstream link. */
+static bool rdma_listener_changed; /* Include the new endpoint in the next ACK. */
 
 /* Bumped by every cancelReplicationHandshake() that cancels a sync. Loading
  * a primary RDB from disk processes events, and one of them (e.g. a cluster
@@ -1524,7 +1524,7 @@ void syncCommand(client *c) {
     if (server.failover_state != NO_FAILOVER) {
         /* A reconnecting FORCE target has advertised its endpoint by the time it requests PSYNC. */
         if (server.force_failover && c->argc == 3 && !strcasecmp(objectGetVal(c->argv[1]), server.replid))
-            updateFailoverTargetPort(c);
+            updateFailoverTargetEndpoint(c);
         addReplyError(c, "-NOMASTERLINK Can't SYNC while failing over");
         return;
     }
@@ -1781,6 +1781,7 @@ void freeClientReplicationData(client *c) {
     }
     if (c->flag.primary) replicationHandlePrimaryDisconnection();
     sdsfree(c->repl_data->replica_addr);
+    sdsfree(c->repl_data->replica_rdma_addr);
     sdsfree(c->repl_data->replica_nodeid);
     zfree(c->repl_data);
     c->repl_data = NULL;
@@ -1798,7 +1799,7 @@ static void clearPrimaryRedirects(void) {
     }
 }
 
-static const char *redirectListenerHost(const connListener *listener, const char *local) {
+static const char *replicationListenerHost(const connListener *listener, const char *local) {
     const char *host = NULL;
     int candidates = 0;
     for (int i = 0; i < listener->bindaddr_count; i++) {
@@ -1818,6 +1819,19 @@ static const char *redirectListenerHost(const connListener *listener, const char
     return candidates == 1 ? host : NULL;
 }
 
+/* A wildcard RDMA listener can reuse the source address of an RDMA link.
+ * On other transports only advertise an unambiguous explicit RDMA bind. */
+static const char *replicaRdmaListenerHost(connection *conn, char local[NET_IP_STR_LEN]) {
+    const connListener *listener = &server.listeners[CONN_TYPE_RDMA];
+    if (!listener->count) return NULL;
+    local[0] = '\0';
+    if (connGetType(conn) == CONN_TYPE_RDMA && connAddrSockName(conn, local, NET_IP_STR_LEN, NULL) == C_ERR)
+        local[0] = '\0';
+    const char *host = replicationListenerHost(listener, local);
+    if (host && !strcmp(host, "*")) return local[0] ? local : NULL;
+    return host;
+}
+
 static void replyWithRedirectEndpoints(client *c) {
     char local[NET_IP_STR_LEN] = "";
     connAddrSockName(c->conn, local, sizeof(local), NULL);
@@ -1825,7 +1839,7 @@ static void replyWithRedirectEndpoints(client *c) {
     for (size_t i = 0; i < numElements(redirectTypes); i++) {
         int type = redirectTypes[i];
         const connListener *listener = &server.listeners[type];
-        const char *host = listener->count ? redirectListenerHost(listener, local) : NULL;
+        const char *host = listener->count ? replicationListenerHost(listener, local) : NULL;
         if (host) {
             reply = sdscatfmt(reply, " %s:%i", host, listener->port);
         } else {
@@ -1880,10 +1894,10 @@ const char *addReplyStandaloneRedirect(client *c) {
  *
  * - capa redirect requests the primary's TCP, TLS and RDMA endpoints for client redirects.
  *
- * - ack <offset> [fack <aofofs>] [rdma-port <port>]
+ * - ack <offset> [fack <aofofs>] [rdma-port <port> [rdma-address <host>]]
  * Replica informs the primary the amount of replication stream that it
  * processed so far, and optionally the replication offset fsynced to the AOF file.
- * A changed RDMA listening port is included here, with zero withdrawing it.
+ * A changed RDMA listener is included here, with port zero withdrawing it.
  * This special pattern doesn't reply to the caller.
  *
  * - getack <dummy>
@@ -1933,9 +1947,10 @@ void replconfCommand(client *c) {
             if ((getLongFromObjectOrReply(c, c->argv[j + 1], &port, NULL) != C_OK)) return;
             c->repl_data->replica_listening_port = port;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "rdma-port")) {
-            long port;
-            if (getRangeLongFromObjectOrReply(c, c->argv[j + 1], 1, 65535, &port, "Invalid RDMA port") != C_OK) return;
-            setReplicaRdmaPort(c, port);
+            if (readReplicaRdmaEndpoint(c, &j, false) == C_ERR) {
+                addReplyError(c, "Invalid RDMA replication endpoint");
+                return;
+            }
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ip-address")) {
             sds addr = objectGetVal(c->argv[j + 1]);
             if (sdslen(addr) < NET_HOST_STR_LEN) {
@@ -1993,9 +2008,7 @@ void replconfCommand(client *c) {
                 opt += 2;
             }
             if (opt < c->argc && !strcasecmp(objectGetVal(c->argv[opt]), "rdma-port")) {
-                long long port;
-                if (getLongLongFromObject(c->argv[opt + 1], &port) != C_OK || port < 0 || port > 65535) return;
-                setReplicaRdmaPort(c, port);
+                if (readReplicaRdmaEndpoint(c, &opt, true) == C_ERR) return;
             }
             c->repl_data->repl_ack_time = server.unixtime;
             /* In diskless replication the first ACK confirms that the replica
@@ -4582,16 +4595,18 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
      * replica listening port correctly. */
     {
         sds portstr = getReplicaPortString();
-        if (server.rdma_ctx_config.port) {
+        char local[NET_IP_STR_LEN];
+        const char *rdma_host = replicaRdmaListenerHost(conn, local);
+        if (rdma_host) {
             sds rdma_portstr = sdsfromlonglong(server.rdma_ctx_config.port);
-            err = sendCommand(conn, "REPLCONF", "listening-port", portstr, "rdma-port", rdma_portstr, NULL);
+            err = sendCommand(conn, "REPLCONF", "listening-port", portstr, "rdma-port", rdma_portstr, "rdma-address", rdma_host, NULL);
             sdsfree(rdma_portstr);
         } else {
             err = sendCommand(conn, "REPLCONF", "listening-port", portstr, NULL);
         }
         sdsfree(portstr);
         if (err) goto err;
-        advertised_rdma_port = server.rdma_ctx_config.port;
+        rdma_listener_changed = false;
     }
 
     /* Set the replica ip, so that primary's INFO command can list the
@@ -5547,6 +5562,11 @@ void roleCommand(client *c) {
     }
 }
 
+void replicationRdmaListenerChanged(void) {
+    rdma_listener_changed = true;
+    if (server.repl_state == REPL_STATE_CONNECTED && !server.primary->flag.pre_psync) replicationSendAck();
+}
+
 /* Send a REPLCONF ACK command to the primary to inform it about the current
  * processed offset. If we are not connected with a primary, the command has
  * no effects. */
@@ -5555,9 +5575,10 @@ void replicationSendAck(void) {
 
     if (c != NULL) {
         int send_fack = server.fsynced_reploff != -1;
-        bool send_rdma_port = advertised_rdma_port != server.rdma_ctx_config.port;
+        char local[NET_IP_STR_LEN];
+        const char *rdma_host = rdma_listener_changed ? replicaRdmaListenerHost(c->conn, local) : NULL;
         c->flag.primary_force_reply = 1;
-        addReplyArrayLen(c, 3 + (send_fack ? 2 : 0) + (send_rdma_port ? 2 : 0));
+        addReplyArrayLen(c, 3 + (send_fack ? 2 : 0) + (rdma_listener_changed ? 2 : 0) + (rdma_host ? 2 : 0));
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, c->repl_data->reploff);
@@ -5566,10 +5587,14 @@ void replicationSendAck(void) {
             addReplyBulkLongLong(c, server.fsynced_reploff);
         }
         /* Older primaries ignore extra options after ACK and FACK. */
-        if (send_rdma_port) {
+        if (rdma_listener_changed) {
             addReplyBulkCString(c, "rdma-port");
-            addReplyBulkLongLong(c, server.rdma_ctx_config.port);
-            advertised_rdma_port = server.rdma_ctx_config.port;
+            addReplyBulkLongLong(c, rdma_host ? server.rdma_ctx_config.port : 0);
+            if (rdma_host) {
+                addReplyBulkCString(c, "rdma-address");
+                addReplyBulkCString(c, rdma_host);
+            }
+            rdma_listener_changed = false;
         }
         c->flag.primary_force_reply = 0;
 
@@ -6401,7 +6426,7 @@ static int getReplicaFailoverPort(const client *replica) {
     return port > 0 && port <= 65535 ? port : 0;
 }
 
-static void updateFailoverTargetPort(client *replica) {
+static void updateFailoverTargetEndpoint(client *replica) {
     if (!server.rdma_replication || server.failover_state != FAILOVER_WAIT_FOR_SYNC || !server.target_replica_host)
         return;
     client *target = findReplica(server.target_replica_host, server.target_replica_port);
@@ -6411,16 +6436,31 @@ static void updateFailoverTargetPort(client *replica) {
         return;
     }
 
-    int port = replica->repl_data->replica_rdma_port;
-    if (port)
+    int port = getReplicaFailoverPort(replica);
+    if (port) {
         server.target_replica_sync_port = port;
-    else
-        abortFailover("Target replica withdrew its RDMA port");
+        valkey_strlcpy(server.target_replica_rdma_host, replica->repl_data->replica_rdma_addr, NET_HOST_STR_LEN);
+    } else {
+        abortFailover("Target replica withdrew its RDMA endpoint");
+    }
 }
 
-static void setReplicaRdmaPort(client *replica, int port) {
-    replica->repl_data->replica_rdma_port = port;
-    if (replica->flag.replica) updateFailoverTargetPort(replica);
+/* A port-only announcement from an older replica cannot identify its RDMA listener. */
+static int readReplicaRdmaEndpoint(client *replica, int *opt, bool ack) {
+    long long port;
+    if (getLongLongFromObject(replica->argv[*opt + 1], &port) != C_OK || port < (ack ? 0 : 1) || port > 65535)
+        return C_ERR;
+    sds host = NULL;
+    if (*opt + 3 < replica->argc && !strcasecmp(objectGetVal(replica->argv[*opt + 2]), "rdma-address")) {
+        host = objectGetVal(replica->argv[*opt + 3]);
+        if (!sdslen(host) || sdslen(host) >= NET_HOST_STR_LEN || strlen(host) != sdslen(host)) return C_ERR;
+        *opt += 2;
+    }
+    sdsfree(replica->repl_data->replica_rdma_addr);
+    replica->repl_data->replica_rdma_addr = host && port ? sdsdup(host) : NULL;
+    replica->repl_data->replica_rdma_port = host ? port : 0;
+    if (replica->flag.replica) updateFailoverTargetEndpoint(replica);
+    return C_OK;
 }
 
 const char *getFailoverStateString(void) {
@@ -6572,10 +6612,12 @@ void failoverCommand(client *c) {
 
         server.target_replica_sync_port = getReplicaFailoverPort(replica);
         if (!server.target_replica_sync_port) {
-            addReplyError(c, "FAILOVER target replica did not advertise a compatible replication port.");
+            addReplyError(c, "FAILOVER target replica did not advertise a compatible replication endpoint.");
             return;
         }
 
+        if (server.rdma_replication)
+            valkey_strlcpy(server.target_replica_rdma_host, replica->repl_data->replica_rdma_addr, NET_HOST_STR_LEN);
         server.target_replica_host = zstrdup(host);
         server.target_replica_port = port;
         serverLog(LL_NOTICE, "FAILOVER requested to %s:%ld.", host, port);
@@ -6587,7 +6629,7 @@ void failoverCommand(client *c) {
             if (getReplicaFailoverPort(listNodeValue(ln))) break;
         }
         if (!ln) {
-            addReplyError(c, "FAILOVER requires a replica that advertises a compatible replication port.");
+            addReplyError(c, "FAILOVER requires a replica that advertises a compatible replication endpoint.");
             return;
         }
         serverLog(LL_NOTICE, "FAILOVER requested to any replica.");
@@ -6622,7 +6664,8 @@ void updateFailoverStatus(void) {
                       server.target_replica_port);
             server.failover_state = FAILOVER_IN_PROGRESS;
             /* If timeout has expired force a failover if requested. */
-            replicationSetPrimary(server.target_replica_host, server.target_replica_sync_port, 0, false);
+            char *host = server.rdma_replication ? server.target_replica_rdma_host : server.target_replica_host;
+            replicationSetPrimary(host, server.target_replica_sync_port, 0, false);
             return;
         } else {
             /* Force was not requested, so timeout. */
@@ -6665,13 +6708,14 @@ void updateFailoverStatus(void) {
     if (replica && (replica->repl_data->repl_ack_off == server.primary_repl_offset)) {
         int sync_port = getReplicaFailoverPort(replica);
         if (!sync_port) {
-            abortFailover("Target replica did not advertise a compatible replication port");
+            abortFailover("Target replica did not advertise a compatible replication endpoint");
             return;
         }
         server.failover_state = FAILOVER_IN_PROGRESS;
         serverLog(LL_NOTICE, "Failover target %s:%d is synced, failing over.", server.target_replica_host,
                   server.target_replica_port);
         /* Designated replica is caught up, failover to it. */
-        replicationSetPrimary(server.target_replica_host, sync_port, 0, false);
+        char *host = server.rdma_replication ? replica->repl_data->replica_rdma_addr : server.target_replica_host;
+        replicationSetPrimary(host, sync_port, 0, false);
     }
 }

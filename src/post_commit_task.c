@@ -3,14 +3,10 @@
 #include "zmalloc.h"
 #include <stdarg.h>
 
-/* Forward declarations from module.h to avoid pulling in full module internals
- * which has header dependency issues when included before server.h */
-void moduleNotifyKeyspaceEvent(int type, const char *event, robj *key, int dbid);
-
 /*================================= Internal Data structures ======================== */
 
-/* Internal structure used to track replication offset and arguments needed in
- * executing the task once the offset is durably committed. */
+/* Internal structure used to track the replication offset and arguments needed
+ * to execute a task once that offset is durably committed. */
 typedef struct taskWaitingAck {
     int type; /* Task type */
     int64_t offset;
@@ -28,7 +24,6 @@ static taskWaitingAckType taskTypes[POST_COMMIT_TASK_TYPE_MAX];
 
 /*================================= Keyspace Notify Task ===================== */
 
-// Create the keyspace notify task.
 static taskWaitingAck *createKeyspaceNotifyTask(va_list ap) {
     int argc = 4; /* 4 arguments for notify function: type, event, key, dbid */
     taskWaitingAck *task = zcalloc(sizeof(taskWaitingAck));
@@ -52,10 +47,8 @@ static taskWaitingAck *createKeyspaceNotifyTask(va_list ap) {
     return task;
 }
 
-// Destroy the keyspace notify task.
 static void destroyKeyspaceNotifyTask(void *ptr) {
     taskWaitingAck *task = (taskWaitingAck *)ptr;
-    // Free the copied event string (argv[1])
     if (task->argv[1]) {
         zfree(task->argv[1]);
     }
@@ -67,7 +60,6 @@ static void destroyKeyspaceNotifyTask(void *ptr) {
     zfree(task);
 }
 
-// Execute the keyspace notify task.
 static void executeKeyspaceNotifyTask(const taskWaitingAck *task) {
     notifyKeyspaceEvent((int)(intptr_t)task->argv[0],
                         (char *)task->argv[1],
@@ -138,7 +130,6 @@ static void destroyTask(void *ptr) {
  * the task waits on a pending list, and certifyPendingDeferredTasks() sets the
  * offset and moves it to the official list once the unit has propagated. */
 bool replyBlockingRegisterPostCommitTask(int type, ...) {
-    // Check reply-blocking is active and the type is valid
     if (!isPrimaryReplyBlockingEnabled() || type < 0 || type >= POST_COMMIT_TASK_TYPE_MAX) {
         return false;
     }
@@ -214,11 +205,11 @@ void executeDeferredTasksForAck(const long long consensus_ack_offset) {
     listNode *ln;
     struct reply_blocking_t *rb_state = &server.reply_blocking;
 
-    /* Mark that we are re-firing deferred tasks. A keyspace-notify task
-     * re-enters notifyKeyspaceEvent(), which checks this flag to skip the
-     * first-pass work (inline module notify + re-registration) and go straight
-     * to publishing the client pub/sub message. Save/restore rather than a bare
-     * false so a nested run does not clear it prematurely. */
+    /* Mark that we are re-firing deferred tasks. notifyKeyspaceEvent() checks
+     * this flag to skip the inline module notification and publish unheld, and
+     * replyBlockingPublishHoldOffset() / replyBlockingDeferClusterPublish()
+     * check it so a task is not held or deferred again. Save/restore rather
+     * than a bare false so a nested run does not clear it prematurely. */
     bool prev_in_post_commit_task_execution = rb_state->in_post_commit_task_execution;
     rb_state->in_post_commit_task_execution = true;
 
@@ -240,7 +231,8 @@ void executeDeferredTasksForAck(const long long consensus_ack_offset) {
 
 /* Run every deferred task now, pending ones included, then drop the rest.
  * Used when reply blocking stops tracking durability for this node, so no ack
- * would ever run them. Keyspace events are only published when
+ * would ever run them. Keyspace events and the deferred cluster forwards of
+ * PUBLISH (they share the keyspace-notify list) only run when
  * include_keyspace_events is set: on demotion the writes may not survive. */
 void executeAllDeferredTasks(bool include_keyspace_events) {
     certifyPendingDeferredTasks();
@@ -263,8 +255,6 @@ void certifyPendingDeferredTasks(void) {
     listIter li;
     listNode *ln;
     for (int i = 0; i < POST_COMMIT_TASK_TYPE_MAX; i++) {
-        /* Splice pending tasks into a local list so module callbacks that
-         * register new deferred tasks don't corrupt our iteration. */
         list *pending = server.reply_blocking.pending_tasks_waiting_ack[i];
         if (listLength(pending) == 0) continue;
         list local;

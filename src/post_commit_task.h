@@ -17,7 +17,7 @@ struct list;
  * after the write they depend on has been durably committed. */
 typedef enum {
     POST_COMMIT_KEYSPACE_NOTIFY_TASK = 0, /* KEYSPACE NOTIFY task */
-    POST_COMMIT_PUBLISH_TASK,             /* PUBLISH/SPUBLISH message; queued in the keyspace notify list */
+    POST_COMMIT_PUBLISH_TASK,             /* PUBLISH/SPUBLISH cluster forward; queued in the keyspace notify list */
     POST_COMMIT_TASK_TYPE_MAX             /* Max task type */
 } postCommitTaskType;
 
@@ -35,27 +35,32 @@ bool replyBlockingRegisterPostCommitTask(int type, ...);
 // Find and execute all deferred tasks whose offset <= consensus_ack_offset.
 void executeDeferredTasksForAck(long long consensus_ack_offset);
 
+void executeAllDeferredTasks(bool include_keyspace_events);
+bool hasPendingDeferredTasks(void);
+
 /* Move pending tasks (registered during command execution before the
  * replication offset was known) to the official tasks list, setting
  * their offset to server.primary_repl_offset. */
-void executeAllDeferredTasks(bool include_keyspace_events);
-bool hasPendingDeferredTasks(void);
 void certifyPendingDeferredTasks(void);
 
 /* Custom processing whenever a key gets modified. Invoked from signalModifiedKey().
  *
- * Return true if no further processing are required in signalModifiedKey() such
- * as some async tasks are created which need some time to finish, false otherwise. */
+ * When primary reply blocking is enabled, tracks the dirty key and writes the
+ * tracking invalidations into the receiving clients' output, held until the
+ * write is durable, and returns true so signalModifiedKey() skips its unheld
+ * invalidation. Returns false otherwise. */
 bool replyBlockingSignalModifiedKey(struct client *c, struct serverDb *db, struct serverObject *key);
 
 /* Custom processing whenever a FLUSH happens. Invoked from signalFlushedDb().
  *
- * Return true if no further processing are required in signalFlushedDb() such
- * as some async tasks are created which need some time to finish, false otherwise. */
+ * When primary reply blocking is enabled, writes the flush invalidations into
+ * the receiving clients' output, held until the write is durable, and returns
+ * true so signalFlushedDb() skips its unheld invalidation. Returns false
+ * otherwise. */
 bool replyBlockingSignalFlushedDb(int async);
 
-/* PUBLISH/SPUBLISH and keyspace events under reply blocking: the offset the
- * subscribers' copies are held at, and the deferred cluster forward. */
+/* PUBLISH/SPUBLISH under reply blocking: the offset the subscribers' copies
+ * are held at, and the deferred cluster forward. */
 long long replyBlockingPublishHoldOffset(void);
 bool replyBlockingDeferClusterPublish(struct serverObject *channel,
                                       struct serverObject *message,

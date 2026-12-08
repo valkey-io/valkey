@@ -267,7 +267,6 @@ void replyBlockingInitDatabase(serverDb *db) {
     db->dirty_repl_offset = -1;
 }
 
-// Clear all uncommitted keys for each database.
 void clearAllUncommittedKeys(void) {
     serverLog(LL_DEBUG, "Clearing all uncommitted keys");
     /* Clear pending list first — entries hold raw pointers to db->uncommitted_keys
@@ -289,7 +288,6 @@ void clearAllUncommittedKeys(void) {
 
 /*================================= Access Validation ======================== */
 
-// Determine if there are uncommitted keys in the server.
 int hasUncommittedKeys(void) {
     for (int i = 0; i < server.dbnum; i++) {
         if (server.db[i] && (hashtableSize(server.db[i]->uncommitted_keys) > 0))
@@ -343,7 +341,6 @@ void stampPendingUncommittedData(long long blocking_repl_offset) {
             // Update the placeholder offset to the real one
             uncommittedKeyEntry *entry = NULL;
             if (hashtableFind(uk->uncommitted_keys, keystr, (void **)&entry)) {
-                // Only update if still at placeholder or our offset is newer
                 if (entry->offset == LLONG_MAX || entry->offset < blocking_repl_offset) {
                     entry->offset = blocking_repl_offset;
                 }

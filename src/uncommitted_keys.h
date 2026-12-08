@@ -14,7 +14,6 @@ struct serverCommand;
 
 /*================================= Uncommitted Key Tracking ================= */
 
-// Initialize reply-blocking-related fields for a database.
 void replyBlockingInitDatabase(struct serverDb *db);
 
 /* Record a key modified by any writer, fed from signalModifiedKey(). The key is
@@ -40,10 +39,8 @@ long long getUncommittedKeyOffset(sds key, struct serverDb *db, long long previo
  * Called from beforeSleep / notifyReplyBlockingProgress. */
 void drainCommittedKeys(long long committed_offset);
 
-// Clear all uncommitted keys for each database.
 void clearAllUncommittedKeys(void);
 
-// Get the number of uncommitted keys across all databases.
 unsigned long long getNumberOfUncommittedKeys(void);
 
 /*================================= Database Modification Tracking =========== */
@@ -56,14 +53,11 @@ void handleDatabaseModification(struct client *c);
  * is final. */
 void stampPendingUncommittedData(long long blocking_repl_offset);
 
-// Initialize the pending uncommitted data structures.
 void uncommittedKeysInitPending(void);
 void uncommittedKeysMarkAllDbsDirtyInCurrentUnit(void);
 
-// Clean up the pending uncommitted data structures.
 void uncommittedKeysCleanupPending(void);
 
-// Determine if there are uncommitted keys in the server.
 int hasUncommittedKeys(void);
 
 #endif /* UNCOMMITTED_KEYS_H */

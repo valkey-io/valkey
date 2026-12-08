@@ -361,6 +361,64 @@ start_server {config "minimal.conf" tags {"external:skip"} overrides {enable-deb
     }
 }
 
+# Skipped under valgrind (this branch has no valgrind:skip tag).
+if {!$::valgrind} {
+    # events-per-io-thread 0 offloads all events to the I/O threads, so the
+    # commands sent while the server is paused are read by the I/O threads and
+    # go through the prefetch batch.
+    start_server {config "minimal.conf" tags {"scripting" "external:skip"} overrides {io-threads 5 events-per-io-thread 0 busy-reply-threshold 1}} {
+        # Use a long-running Lua script to reproduce the crash when disabling
+        # prefetching. See PR 4803 for other affected scenarios.
+        test {Disabling prefetching during reentrant batch processing does not free an active batch} {
+            set server_pid [s process_id]
+
+            set cfg [valkey_deferring_client]
+            set ev [valkey_deferring_client]
+            set rds {}
+            for {set i 0} {$i < 16} {incr i} {
+                lappend rds [valkey_deferring_client]
+            }
+
+            for {set round 0} {$round < 50} {incr round} {
+                if {[catch {r config set prefetch-batch-max-size 16} res]} {
+                    fail "server is gone at round $round: $res"
+                }
+                assert_equal {OK} $res
+
+                pause_process $server_pid
+
+                [lindex $rds 0] get a
+                $cfg config set prefetch-batch-max-size 0
+                $ev eval {local x = 0 for i=1,2000000 do x = x + i end return x} 0
+                foreach rd [lrange $rds 1 end] {
+                    $rd get a
+                }
+
+                resume_process $server_pid
+                assert_equal 2000001000000 [$ev read]
+
+                if {[catch {$cfg read} res]} {
+                    assert_match "BUSY*" $res
+                } else {
+                    assert_equal {OK} $res
+                }
+                foreach rd $rds {
+                    if {[catch {$rd read} res]} {
+                        assert_match "BUSY*" $res
+                    } else {
+                        assert_equal {} $res
+                    }
+                }
+            }
+
+            foreach rd [list $cfg $ev {*}$rds] {
+                $rd close
+            }
+            assert_equal {PONG} [r ping]
+        }
+    }
+}
+
 # logreqres:skip because the req-res logger cannot read replies built with copy avoidance.
 start_server {tags {"logreqres:skip"}} {
     test {MGET with 343+ empty RAW strings does not overflow the iov prefix buffer} {

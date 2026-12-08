@@ -1892,3 +1892,15 @@ start_server {tags {"acl external:skip"}} {
         assert_equal -1 [lsearch [dict get $u flags] nopass]
     }
 }
+
+start_server {tags {"acl external:skip"} overrides {requirepass foobar}} {
+    test "Clearing requirepass with CONFIG SET removes a password set in the config file" {
+        set rd [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rd close}
+        assert_error {NOAUTH*} {$rd ping}
+        r auth foobar
+        assert_equal OK [r config set requirepass ""]
+        assert {[lsearch [dict get [r acl getuser default] flags] nopass] >= 0}
+        assert_equal PONG [$rd ping]
+    }
+}

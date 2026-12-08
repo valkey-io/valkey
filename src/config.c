@@ -227,6 +227,7 @@ struct {
     {ALIAS_CONFIG, "alias"},
     {MODULE_CONFIG, "module"},
     {VOLATILE_CONFIG, "volatile"},
+    {INFALLIBLE_APPLY_CONFIG, "infallible-apply"},
 };
 
 /* Generic config infrastructure function pointers
@@ -1044,8 +1045,11 @@ void configSetCommand(client *c) {
     }
     for (i = 0; i < apply_count; i++) {
         if (!(set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG)) continue;
-        if (!apply_fns[i](&errstr))
+        if (!apply_fns[i](&errstr)) {
             serverLog(LL_WARNING, "Failed applying new %s setting: %s", set_configs[config_map_fns[i]]->name, errstr);
+            /* Too late to roll back: fallible work belongs in the set phase. */
+            debugServerAssert(0 && "infallible config apply failed");
+        }
     }
 
     ValkeyModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};

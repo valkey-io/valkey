@@ -350,4 +350,20 @@ start_server {tags {"modules acl"}} {
         assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
+
+    # Keep last: on failure the server may no longer listen on its port.
+    test {Failed module config apply rolls back a port change made by the same CONFIG SET} {
+        set old [srv 0 port]
+        set new [find_available_port $::baseport $::portcount]
+        catch {r config set port $new moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        assert_equal [list port $old] [r config get port]
+        if {![catch {socket 127.0.0.1 $new} sock]} {
+            close $sock
+            fail "still listening on port $new"
+        }
+        set c [valkey [srv 0 host] $old 0 $::tls]
+        test_defer {$c close}
+        assert_equal PONG [$c ping]
+    }
 }

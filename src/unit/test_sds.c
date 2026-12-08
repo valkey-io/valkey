@@ -333,7 +333,6 @@ int test_sdsHeaderSizes(int argc, char **argv, int flags) {
 int test_sdssplitargs(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);
-    UNUSED(flags);
 
     int len;
     sds *sargv;
@@ -367,6 +366,25 @@ int test_sdssplitargs(int argc, char **argv, int flags) {
     TEST_ASSERT(1 == len);
     TEST_ASSERT(22 == sdslen(sargv[0]));
     sdsfreesplitres(sargv, len);
+
+#if (LONG_MAX == LLONG_MAX)
+#ifndef VALKEY_ADDRESS_SANITIZER
+    /* Skip under ASAN: the 4GB input and the 4GB argument plus ASAN overhead
+     * exceed GitHub runner limits. */
+    if (flags & UNIT_TEST_LARGE_MEMORY) {
+        /* One byte past 2^32, so a 32-bit length wraps to 1. */
+        size_t arg_len = (1ull << 32) + 1;
+        sds line = sdsnewlen(NULL, arg_len);
+        memset(line, 'a', arg_len);
+        sargv = sdssplitargs(line, &len);
+        TEST_ASSERT(sargv != NULL);
+        TEST_ASSERT(1 == len);
+        TEST_ASSERT(arg_len == sdslen(sargv[0]));
+        sdsfreesplitres(sargv, len);
+        sdsfree(line);
+    }
+#endif
+#endif
 
     return 0;
 }

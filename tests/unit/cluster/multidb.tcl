@@ -3,9 +3,13 @@
 
 
 proc get_my_replica {cluster_nodes} {
-    assert {[llength $cluster_nodes] > 0}
+    if {[llength $cluster_nodes] == 0} {
+        assert_failed "No replica found!"
+    }
     set line [lindex $cluster_nodes 0]
-    assert {"slave" in [split [lindex $line 2] ,]}
+    if {"slave" ni [split [lindex $line 2] ,]} {
+        assert_failed "First node is not a replica!"
+    }
     set slave_info [split [lindex $line 1] ":@"]
     set ip [lindex $slave_info 0]
     set port [lindex $slave_info 1]

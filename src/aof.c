@@ -3039,15 +3039,12 @@ int rewriteHashObject(rio *r, robj *key, robj *o) {
     long long count = 0, non_volatile_items;
     sds field, value;
 
-    /* First serialize volatile items if exist. Replicas and servers in import
-     * mode must preserve expired-but-unreaped fields so they stay consistent
-     * with their primary/import source until an explicit HDEL/DEL arrives. */
+    /* First serialize volatile items if exist, including expired-but-unreaped
+     * fields (matching RDB / RDB-preamble AOF saves and top-level expired keys). */
     if (hashTypeHasVolatileFields(o)) {
-        bool preserve_expired = !iAmPrimary() || server.import_mode;
-        hashTypeInitVolatileIterator(o, &hi, preserve_expired);
+        hashTypeInitVolatileIterator(o, &hi);
         while (hashTypeNext(&hi) != C_ERR) {
             long long expiry = hashTypeCurrentExpiry(o, &hi);
-            if (!preserve_expired && expiry <= commandTimeSnapshot()) continue;
             field = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_FIELD);
             value = hashTypeCurrentObjectNewSds(&hi, OBJ_HASH_VALUE);
             if (rioWriteBulkCount(r, '*', 8) == 0) goto werr;

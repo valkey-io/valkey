@@ -3574,6 +3574,47 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    test "SORT ... STORE over a destination whose deletion is not durable is held, and the destination survives kill -9" {
+        assert_equal OK [r set sst:dst v]
+        # The next offloaded write takes 10s: the DEL is applied but not durable.
+        r debug aof-flush-sleep 10000000
+        set w [valkey_deferring_client]
+        $w del sst:dst
+        wait_for_condition 100 50 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+        } else {
+            fail "the DEL was not held"
+        }
+        # The source is missing, so SORT deletes the destination directly
+        # (it is already gone, nothing propagates) and replies 0.
+        set s [valkey_deferring_client]
+        $s sort sst:nosuch store sst:dst
+        wait_for_condition 100 50 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 2
+        } else {
+            fail "the SORT reply was not held"
+        }
+        set fd [$s channel]
+        fconfigure $fd -blocking 0
+        after 300
+        set early [read $fd]
+        fconfigure $fd -blocking 1
+        assert_equal "" $early
+
+        $w close
+        $s close
+        catch {exec kill -9 [srv 0 pid]}
+        wait_for_condition 100 50 {
+            ![process_is_alive [srv 0 pid]]
+        } else {
+            fail "the server did not die"
+        }
+        restart_server 0 true false
+        assert_equal 1 [r exists sst:dst]
+    }
+}
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
     test "A FLUSHALL that fails does not hold reads in other databases" {
         r select 10
         r set fa:clean v

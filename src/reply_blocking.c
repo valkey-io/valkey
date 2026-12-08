@@ -892,11 +892,13 @@ static long long getSingleCommandBlockingOffsetForNonReplicatingCommand(client *
          * lookupKey() (DEL and UNLINK delete directly, MEMORY USAGE uses
          * dbFind()), so replyBlockingTrackKeyRead() never sees them. With no
          * uncommitted key in the db there is nothing to find, so skip the
-         * key spec extraction, as replyBlockingTrackKeyRead() does. */
+         * key extraction, as replyBlockingTrackKeyRead() does. Commands with
+         * incomplete key specs (SORT ... STORE, MIGRATE) get their keys from
+         * the getkeys callback. */
         if (hashtableSize(c->db->uncommitted_keys) > 0) {
             getKeysResult result;
             initGetKeysResult(&result);
-            int numkeys = getKeysUsingKeySpecs(c->cmd, c->argv, c->argc, GET_KEYSPEC_DEFAULT, &result);
+            int numkeys = getKeysFromCommandWithSpecs(c->cmd, c->argv, c->argc, GET_KEYSPEC_DEFAULT, &result);
             keyReference *keys = result.keys;
 
             for (int i = 0; i < numkeys; i++) {

@@ -424,6 +424,7 @@ void clusterRedirectClient(client *c, clusterNode *n, int hashslot, int error_co
 void migrateCloseTimedoutSockets(void);
 int verifyClusterConfigWithData(void);
 unsigned long getClusterConnectionsCount(void);
+int clusterModuleMessageLengthValid(uint32_t len);
 int clusterSendModuleMessageToTarget(const char *target, uint64_t module_id, uint8_t type, const char *payload, uint32_t len);
 int clusterPublishMessageLengthValid(robj *channel, robj *message);
 void clusterSetPublishMessageLengthLimitForTesting(size_t limit);

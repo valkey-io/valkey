@@ -4087,6 +4087,14 @@ void clusterSendModule(clusterLink *link, uint64_t module_id, uint8_t type,
     clusterMsgSendBlockDecrRefCount(msgblock);
 }
 
+/* Return whether the payload fits in the cluster bus's 32-bit length field,
+ * including the message header and the in-memory send-block prefix. */
+int clusterModuleMessageLengthValid(uint32_t len) {
+    size_t overhead = offsetof(clusterMsgSendBlock, data) + CLUSTERMSG_MIN_LEN +
+                      sizeof(clusterMsgModule) - 3;
+    return (size_t)len <= (size_t)UINT32_MAX - overhead;
+}
+
 /* This function gets a cluster node ID string as target, the same way the nodes
  * addresses are represented in the modules side, resolves the node, and sends
  * the message. If the target is NULL the message is broadcasted.
@@ -4100,6 +4108,8 @@ int clusterSendModuleMessageToTarget(const char *target, uint64_t module_id, uin
         node = clusterLookupNode(target, strlen(target));
         if (node == NULL || node->link == NULL) return C_ERR;
     }
+
+    if (!clusterModuleMessageLengthValid(len)) return C_ERR;
 
     clusterSendModule(target ? node->link : NULL,
                       module_id, type, payload, len);

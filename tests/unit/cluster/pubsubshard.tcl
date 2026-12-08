@@ -35,6 +35,18 @@ test "SPUBLISH is only sent to nodes in the same shard" {
     }
 }
 
+test "SPUBLISH contributes to total cluster bytes sent" {
+    # Slot 866 is served by node 0.
+    R 0 MULTI
+    R 0 CONFIG RESETSTAT
+    R 0 SPUBLISH hello world
+    R 0 CLUSTER INFO
+    set info [lindex [R 0 EXEC] 2]
+    set sent [getInfoProperty $info cluster_stats_pubsub_bytes_sent]
+    assert_morethan $sent 0
+    assert_equal $sent [getInfoProperty $info cluster_stats_bytes_sent]
+}
+
 test "Pub/Sub shard basics" {
     set slot [$cluster cluster keyslot "channel.0"]
     array set publishnode [$cluster masternode_for_slot $slot]

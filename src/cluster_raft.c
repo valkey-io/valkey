@@ -354,6 +354,12 @@ static sds wireFinishMsg(sds buf) {
     return buf;
 }
 
+/* Count the bytes for each link, even when a block is shared across peers. */
+static void clusterRaftSendBlock(clusterLink *link, clusterMsgSendBlock *block) {
+    clusterLinkSendBlock(link, block);
+    RAFT_STATE()->stats_bytes_sent += block->len;
+}
+
 /* Send an sds message on a link. Frees the sds. */
 static void clusterRaftSendMsg(clusterLink *link, sds msg) {
     if (!link || !link->conn) {
@@ -364,9 +370,8 @@ static void clusterRaftSendMsg(clusterLink *link, sds msg) {
     clusterMsgSendBlock *block = clusterAllocMsgSendBlock(len);
     memcpy(block->data, msg, len);
     sdsfree(msg);
-    clusterLinkSendBlock(link, block);
+    clusterRaftSendBlock(link, block);
     clusterMsgSendBlockDecrRefCount(block);
-    RAFT_STATE()->stats_bytes_sent += len;
 }
 
 /* Broadcast to all connected peers, or to our shard's connected peers. */
@@ -385,7 +390,7 @@ static int clusterRaftBroadcast(sds msg, bool sharded) {
     clusterNode *node;
     while ((node = clusterNodeIterNext(&iter)) != NULL) {
         if (node == myself || !node->link) continue;
-        clusterLinkSendBlock(node->link, block);
+        clusterRaftSendBlock(node->link, block);
         sent++;
     }
     clusterNodeIterReset(&iter);
@@ -3417,7 +3422,7 @@ static void clusterRaftProposeNodeFail(clusterNode *node) {
             if (replica == myself) continue;
             clusterLink *link = replica->link;
             if (link) {
-                clusterLinkSendBlock(link, block);
+                clusterRaftSendBlock(link, block);
             } else {
                 serverLog(LL_WARNING, "No outbound link to replica %.40s for REPL_OFFSETS.",
                           replica->name);
@@ -3863,7 +3868,7 @@ static void clusterRaftCron(void) {
                     while ((de = dictNext(di)) != NULL) {
                         clusterNode *n = dictGetVal(de);
                         if (n == myself || !n->link) continue;
-                        clusterLinkSendBlock(n->link, block);
+                        clusterRaftSendBlock(n->link, block);
                     }
                     dictReleaseIterator(di);
                     clusterMsgSendBlockDecrRefCount(block);
@@ -4557,16 +4562,23 @@ static int clusterRaftPersistNewLogEntries(uint64_t from) {
     sds buf = sdsempty();
     size_t offset = 0, len;
     int fd;
+    mstime_t latency;
     for (uint64_t i = start; i < rs->log_count; i++) {
         buf = raftLogFormatLine(buf, rs->log[i]);
     }
     len = sdslen(buf);
+    /* Same latency events as a full rewrite in clusterSaveConfigImpl(). */
+    latencyStartMonitor(latency);
     fd = open(server.cluster_configfile, O_WRONLY | O_APPEND);
     if (fd == -1) {
         serverLog(LL_WARNING, "Could not open cluster config for log append: %s", strerror(errno));
         sdsfree(buf);
         return C_ERR;
     }
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-open", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_open, latency);
+    latencyStartMonitor(latency);
     while (offset < len) {
         ssize_t written = write(fd, buf + offset, len - offset);
         if (written <= 0) {
@@ -4578,13 +4590,24 @@ static int clusterRaftPersistNewLogEntries(uint64_t from) {
         }
         offset += written;
     }
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-write", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_write, latency);
+    latencyStartMonitor(latency);
     if (valkey_fsync(fd) == -1) {
         serverLog(LL_WARNING, "Could not sync cluster config log append: %s", strerror(errno));
         close(fd);
         sdsfree(buf);
         return C_ERR;
     }
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-fsync", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_fsync, latency);
+    latencyStartMonitor(latency);
     close(fd);
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-close", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_close, latency);
     sdsfree(buf);
     return C_OK;
 }
@@ -4922,7 +4945,8 @@ static void clusterRaftSlotChange(slotRange *ranges, int numranges, clusterNode 
     }
 
     /* Singleton with empty log: apply locally without proposing.
-     * The entries will be proposed when the first node joins. */
+     * The entries will be proposed when the first node joins. Until then
+     * nodes.conf is the only copy, so save it before replying. */
     if (rs->role == RAFT_ROLE_LEADER && server.cluster->size <= 1 &&
         raftLogLastIndex() == 0) {
         for (int i = 0; i < numranges; i++) {
@@ -4936,6 +4960,7 @@ static void clusterRaftSlotChange(slotRange *ranges, int numranges, clusterNode 
             }
         }
         rs->todo_update_slot_coverage = 1;
+        rs->todo_save_config = 1;
         clearCachedClusterSlotsResponse();
         if (callback) callback(ctx, NULL);
         zfree(filtered);

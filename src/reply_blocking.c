@@ -1208,10 +1208,11 @@ void replyBlockingOnPromotion(void) {
 
 /* Stop tracking durability on this primary. Turning the feature off releases
  * held replies and runs every deferred task once the AOF is synced. On
- * demotion the held writes may not survive: clients waiting for them are
- * disconnected and their keyspace events dropped, but invalidations are still
- * sent, since a spurious one is harmless and a missed one leaves a client's
- * cache stale. */
+ * demotion the held writes may not survive: every client with something held
+ * for them (a reply, a tracking invalidation, a pub/sub message or a MONITOR
+ * line) is disconnected, and the keyspace events still waiting are dropped. A
+ * client-side cache drops its keys when its connection is lost, so a
+ * disconnected tracking client is not left stale. */
 static void replyBlockingResetPrimaryState(bool is_free_clients_needed) {
     if (is_free_clients_needed) {
         executeAllDeferredTasks(false);

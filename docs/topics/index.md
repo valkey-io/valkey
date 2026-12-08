@@ -3,7 +3,7 @@ title: "Valkey Documentation"
 ---
 
 The Valkey documentation is managed in markdown files in the
-[valkey-doc repository](https://github.com/valkey-io/valkey-doc).
+[`docs` directory of the valkey repository](https://github.com/valkey-io/valkey/tree/unstable/docs).
 It's released under the
 [Creative Commons Attribution-ShareAlike 4.0 International license](https://creativecommons.org/licenses/by-sa/4.0/).
 

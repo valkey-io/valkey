@@ -4562,16 +4562,23 @@ static int clusterRaftPersistNewLogEntries(uint64_t from) {
     sds buf = sdsempty();
     size_t offset = 0, len;
     int fd;
+    mstime_t latency;
     for (uint64_t i = start; i < rs->log_count; i++) {
         buf = raftLogFormatLine(buf, rs->log[i]);
     }
     len = sdslen(buf);
+    /* Same latency events as a full rewrite in clusterSaveConfigImpl(). */
+    latencyStartMonitor(latency);
     fd = open(server.cluster_configfile, O_WRONLY | O_APPEND);
     if (fd == -1) {
         serverLog(LL_WARNING, "Could not open cluster config for log append: %s", strerror(errno));
         sdsfree(buf);
         return C_ERR;
     }
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-open", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_open, latency);
+    latencyStartMonitor(latency);
     while (offset < len) {
         ssize_t written = write(fd, buf + offset, len - offset);
         if (written <= 0) {
@@ -4583,13 +4590,24 @@ static int clusterRaftPersistNewLogEntries(uint64_t from) {
         }
         offset += written;
     }
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-write", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_write, latency);
+    latencyStartMonitor(latency);
     if (valkey_fsync(fd) == -1) {
         serverLog(LL_WARNING, "Could not sync cluster config log append: %s", strerror(errno));
         close(fd);
         sdsfree(buf);
         return C_ERR;
     }
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-fsync", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_fsync, latency);
+    latencyStartMonitor(latency);
     close(fd);
+    latencyEndMonitor(latency);
+    latencyAddSampleIfNeeded("cluster-config-close", latency);
+    latencyTraceIfNeeded(cluster, cluster_config_close, latency);
     sdsfree(buf);
     return C_OK;
 }

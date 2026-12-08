@@ -2796,6 +2796,65 @@ test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
     }
 }
 
+test "Raft proto: SET_REPLICA_OF doesn't move a primary away from its replicas" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # L leads a cluster of L and us (voters), and P and R (learners), applying:
+        # - R replicates P
+        # - P owns slot 100
+        # - FAILOVER R to primary
+        # - R runs CLUSTER REPLICATE NO ONE
+        # The last entry should not allow R and slot 100 to move to a new shard,
+        # this would leave its replica P behind. Of course, we set slot epochs correctly
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        
+        set l_id [string repeat "1" 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        
+        set p_id [string repeat "2" 40]
+        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
+        
+        set r_id [string repeat "3" 40]
+        set r_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=$r_shard"
+        
+        set p_shard [string repeat c 40]
+        set r_shard [string repeat d 40]
+        set new_shard [string repeat e 40]
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+
+        set entries [list \
+            "1 NODE_JOIN $l_id $l_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter" \
+            "1 NODE_JOIN $p_id $p_addr learner" \
+            "1 NODE_JOIN $r_id $r_addr learner" \
+            "1 SET_REPLICA_OF $r_id $r_shard 0 $p_id $p_shard 0" \
+            "1 SLOT_CHANGE - 0 $p_id 1 100" \
+            "1 FAILOVER $r_id $p_id $p_shard 1" \
+            "1 SET_REPLICA_OF $r_id $p_shard 2 - $new_shard 0"]
+        set n [llength $entries]
+
+        raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
+
+        set r [cluster_get_node_by_id 0 $r_id]
+        assert_equal - [dict get $r slaveof]                                    ; # R is primary
+        assert_equal {100} [dict get $r slots]                                  ; # R owns slot 100
+        assert_equal $r_id [dict get [cluster_get_node_by_id 0 $p_id] slaveof]  ; # P replicates R
+        assert_equal [shard_of 0 $r_id] [shard_of 0 $p_id]                      ; # P and R in same shard
+
+        close $fd
+    }
+}
+
+
 test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------

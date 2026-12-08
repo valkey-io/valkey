@@ -5163,26 +5163,29 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
         }
     }
 
+    /* Unchanged if the node already replicates the (resolved) primary, or
+     * is already a primary. */
     if (validate_only) {
-        /* Unchanged if the node already replicates the (resolved) primary, or
-         * is already a primary in the target shard. */
         bool unchanged = primary ? nodeIsReplica(replica) && replica->replicaof == primary
-                                 : nodeIsPrimary(replica) && !memcmp(replica->shard_id, target_shard, CLUSTER_NAMELEN);
+                                 : nodeIsPrimary(replica);
         if (unchanged) result = RAFT_RESULT_UNCHANGED;
         goto done;
     }
+
+    /* We do not promote a primary again, we only promote replicas. This
+     * ensures we never move a primary out of the same shard as its replicas */
+    if (!primary && !nodeIsReplica(replica)) goto done;
 
     if (replica == myself) rs->todo_save_config = 1;
 
     if (!primary) {
         /* Promote to primary with the target-shard from the entry. */
-        if (nodeIsReplica(replica)) {
-            if (replica->replicaof) clusterNodeRemoveReplica(replica->replicaof, replica);
-            replica->flags &= ~CLUSTER_NODE_REPLICA;
-            replica->flags |= CLUSTER_NODE_PRIMARY;
-            replica->replicaof = NULL;
-            if (replica == myself) rs->todo_update_replication = 1;
-        }
+        if (replica->replicaof) clusterNodeRemoveReplica(replica->replicaof, replica);
+        replica->flags &= ~CLUSTER_NODE_REPLICA;
+        replica->flags |= CLUSTER_NODE_PRIMARY;
+        replica->replicaof = NULL;
+        if (replica == myself) rs->todo_update_replication = 1;
+
         clusterRemoveNodeFromShard(replica);
         memcpy(replica->shard_id, target_shard, CLUSTER_NAMELEN);
         clusterAddNodeToShard(target_shard, replica);

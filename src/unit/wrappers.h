@@ -47,6 +47,7 @@ extern "C" {
 
 #include "ae.h"
 #include "compression.h"
+#include "scripting_engine.h"
 #include "server.h"
 #include "stat_calc.h"
 #include "throttle.h"
@@ -84,6 +85,9 @@ int __wrap_ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj *
 
 size_t __wrap_hashtableScan(hashtable *ht, size_t cursor, hashtableScanFunction fn, void *privdata);
 bool __wrap_hashtableScanHasPassedKey(hashtable *ht, const void *key, size_t cursor);
+
+/* Scripting engine manager mocks */
+void __wrap_scriptingEngineManagerForEachEngine(engineIterCallback callback, void *context);
 
 /* Throttler mocks */
 throttler *__wrap_throttle_register(throttleCriteriaProc *criteria_proc, void *priv_data, const char *metrics_name);

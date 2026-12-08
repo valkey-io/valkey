@@ -2533,6 +2533,7 @@ struct valkeyServer {
     int script_disable_deny_script; /* Allow running commands marked "noscript" inside a script. */
     int lua_enable_insecure_api;    /* Config to enable insecure api */
     int lua_insecure_api_current;   /* Current value of if insecure apis are enabled, used to determine if flush is needed. */
+    unsigned lua_insecure_api_gen;  /* Bumped on each applied change, so evalReset sees one undone within a pass. */
     /* Lazy free */
     int lazyfree_lazy_eviction;
     int lazyfree_lazy_expire;

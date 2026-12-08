@@ -2935,6 +2935,9 @@ void processMultibulkBuffer(client *c) {
                 c->read_flags |= READ_FLAGS_ERROR_UNAUTHENTICATED_BULK_LEN;
                 return;
             }
+            if (ll > LONG_MAX - 2) {
+                return READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
+            }
 
             c->qb_pos = newline - c->querybuf + 2;
             if (!(is_primary) && ll >= PROTO_MBULK_BIG_ARG) {

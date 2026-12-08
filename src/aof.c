@@ -2295,6 +2295,7 @@ int rewriteAppendOnlyFileRio(rio *aof) {
             if (server.rdb_key_save_delay) debugDelay(server.rdb_key_save_delay);
         }
         kvstoreIteratorRelease(kvs_it);
+        kvs_it = NULL;
     }
     return C_OK;
 

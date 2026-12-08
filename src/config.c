@@ -818,6 +818,8 @@ int performModuleConfigSetDefaultFromName(sds name, const char **err) {
 
 /* Set while module config applies run: a CONFIG SET they issue is nested. */
 static int config_set_nesting = 0;
+/* Bumped each time the default user's password is set from requirepass. */
+static long long requirepass_updates = 0;
 
 static int applyModuleConfigs(list *module_configs, const char **err, const char **err_arg_name) {
     config_set_nesting++;
@@ -832,7 +834,8 @@ static void restoreBackupConfig(standardConfig **set_configs,
                                 apply_fn *apply_fns,
                                 int *config_map_fns,
                                 int apply_count,
-                                list *module_configs) {
+                                list *module_configs,
+                                int reconcile) {
     int i;
     const char *errstr = "unknown error";
     /* Set all backup values */
@@ -841,12 +844,10 @@ static void restoreBackupConfig(standardConfig **set_configs,
             serverLog(LL_WARNING, "Failed restoring failed CONFIG SET command. Error setting %s to '%s': %s",
                       set_configs[i]->name, old_values[i], errstr);
     }
-    /* Re-run the applies that ran. Infallible ones never ran on failure, but
-     * the outermost CONFIG SET re-runs them anyway: they are idempotent, so they
-     * only act if a nested command changed their state. A nested CONFIG SET
-     * skips them, as re-running would apply the outer command's pending values. */
+    /* Re-run the applies that ran. Infallible ones never ran on failure, so
+     * they are re-run only to reconcile (see the callers): they are idempotent
+     * and only act if a nested command changed their state. */
     if (apply_fns) {
-        int reconcile = !config_set_nesting;
         for (i = 0; i < count && apply_fns[i] != NULL; i++) {
             int infallible = set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG;
             if (infallible ? !reconcile : i >= apply_count) continue;
@@ -1010,7 +1011,7 @@ void configSetCommand(client *c) {
     for (i = 0; i < config_count; i++) {
         int res = performInterfaceSet(set_configs[i], new_values[i], &errstr);
         if (!res) {
-            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL, 0, NULL);
+            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL, 0, NULL, 0);
             err_arg_name = set_configs[i]->name;
             goto err;
         } else if (res == 1) {
@@ -1044,17 +1045,25 @@ void configSetCommand(client *c) {
                 LL_WARNING,
                 "Failed applying new configuration. Possibly related to new %s setting. Restoring previous settings.",
                 set_configs[config_map_fns[i]]->name);
-            restoreBackupConfig(set_configs, old_values, config_count, apply_fns, config_map_fns, i + 1, NULL);
+            restoreBackupConfig(set_configs, old_values, config_count, apply_fns, config_map_fns, i + 1, NULL,
+                                !config_set_nesting);
             err_arg_name = set_configs[config_map_fns[i]]->name;
             goto err;
         }
     }
     apply_count = i;
+    long long requirepass_updates_before = requirepass_updates;
+    int lua_insecure_api_before = server.lua_insecure_api_current;
     /* Apply all module configs that were set. */
     if (!applyModuleConfigs(module_configs_apply, &errstr, &err_arg_name)) {
         serverLogRaw(LL_WARNING, "Failed applying new module configuration. Restoring previous settings.");
+        /* The outermost CONFIG SET always reconciles. A nested one does only if
+         * a deeper command changed a flagged config's state, since otherwise it
+         * would apply the outer command's pending values. */
+        int reconcile = !config_set_nesting || requirepass_updates != requirepass_updates_before ||
+                        server.lua_insecure_api_current != lua_insecure_api_before;
         restoreBackupConfig(set_configs, old_values, config_count, apply_fns, config_map_fns, apply_count,
-                            module_configs_apply);
+                            module_configs_apply, reconcile);
         goto err;
     }
     for (i = 0; i < apply_count; i++) {
@@ -2926,6 +2935,7 @@ int updateRequirePass(const char **err) {
      * resetting would drop passwords set with ACL SETUSER. */
     if ((!cur && !last) || (cur && last && !sdscmp(cur, last))) return 1;
     ACLUpdateDefaultUserPassword(cur);
+    requirepass_updates++;
     sdsfree(last);
     server.requirepass_applied = cur ? sdsdup(cur) : NULL;
     return 1;

@@ -376,9 +376,45 @@ start_server {tags {"modules acl"}} {
         assert_equal $calls [r moduleconfigs.bool_apply_calls]
     }
 
+    test {Failed nested CONFIG SET keeps requirepass and the default user in sync after a deeper CONFIG SET} {
+        test_defer {r acl setuser default on nopass}
+        # The failing apply runs CONFIG SET requirepass bar moduleconfigs.mutable_bool no;
+        # mutable_bool's apply runs CONFIG SET requirepass deeppass, which succeeds, then fails.
+        r moduleconfigs.nested_set_on_fail 6
+        test_defer {r moduleconfigs.nested_set_on_fail 0}
+        set bool_calls [r moduleconfigs.bool_apply_calls]
+        r config resetstat
+        catch {r config set moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        # The depth-2 apply ran, and of the three CONFIG SETs only the deepest one succeeded.
+        assert_morethan [r moduleconfigs.bool_apply_calls] $bool_calls
+        assert_match {calls=3,*,failed_calls=2} [cmdrstat config\\|set r]
+        assert_equal {moduleconfigs.mutable_bool yes} [r config get moduleconfigs.mutable_bool]
+        set rp [lindex [r config get requirepass] 1]
+        set c [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$c close}
+        if {$rp eq {}} {
+            # CONFIG GET says no password: a client without AUTH must get in.
+            catch {$c ping} res
+            assert_equal PONG $res
+        } else {
+            assert_error {NOAUTH*} {$c ping}
+            assert_equal OK [$c auth $rp]
+        }
+    }
+
+    test {Failed module config apply re-runs the failing apply on rollback} {
+        set calls [r moduleconfigs.longlong_apply_calls]
+        # numeric's apply fails forward, and is re-run once with the restored values.
+        catch {r config set moduleconfigs.numeric 7 moduleconfigs.memory_numeric 7} err
+        assert_match {*cannot equal*} $err
+        assert_equal [expr {$calls + 2}] [r moduleconfigs.longlong_apply_calls]
+    }
+
     # Keep last: on failure the server may no longer listen on its port.
     test {Failed module config apply rolls back a port change made by the same CONFIG SET} {
-        set old [srv 0 port]
+        # Under --tls, [srv 0 port] is the tls-port; this test changes the plain port.
+        set old [lindex [r config get port] 1]
         set new [find_available_port $::baseport $::portcount]
         catch {r config set port $new moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
         assert_match {*cannot equal*} $err
@@ -387,7 +423,7 @@ start_server {tags {"modules acl"}} {
             close $sock
             fail "still listening on port $new"
         }
-        set c [valkey [srv 0 host] $old 0 $::tls]
+        set c [valkey [srv 0 host] $old 0 0]
         test_defer {$c close}
         assert_equal PONG [$c ping]
     }

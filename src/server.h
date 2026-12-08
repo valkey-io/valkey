@@ -3972,7 +3972,8 @@ sds keyspaceEventsFlagsToString(int flags);
                                          * a file name containing more configuration like a tls key). In this case we want  \
                                          * to apply the configuration change even if the new config value is the same as    \
                                          * the old. */
-/* Apply can't fail and is idempotent: it runs after all other applies (module ones too), and a rollback re-runs it. */
+/* Apply can't fail and is idempotent: it runs after all other applies (module ones too), and a rollback re-runs it
+ * to reconcile (a nested CONFIG SET only if a deeper command changed its state). */
 #define INFALLIBLE_APPLY_CONFIG (1ULL << 10)
 
 /* Numeric Flags */

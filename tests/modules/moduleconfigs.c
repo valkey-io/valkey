@@ -102,8 +102,16 @@ int setFlagsConfigCommand(const char *name, int val, void *privdata, ValkeyModul
 static long long bool_apply_calls = 0;
 int boolApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString **err) {
     bool_apply_calls++;
-    VALKEYMODULE_NOT_USED(ctx);
     VALKEYMODULE_NOT_USED(privdata);
+    if (nested_set_on_fail == 6 && !mutable_bool_val) {
+        /* A deeper CONFIG SET requirepass that succeeds, then this apply fails. */
+        ValkeyModuleCtx *dctx = ValkeyModule_GetDetachedThreadSafeContext(ctx);
+        ValkeyModuleCallReply *rep = ValkeyModule_Call(dctx, "CONFIG", "ccc", "SET", "requirepass", "deeppass");
+        if (rep) ValkeyModule_FreeCallReply(rep);
+        ValkeyModule_FreeThreadSafeContext(dctx);
+        *err = ValkeyModule_CreateString(NULL, "Deep apply failed.", 18);
+        return VALKEYMODULE_ERR;
+    }
     if (mutable_bool_val && immutable_bool_val) {
         *err = ValkeyModule_CreateString(NULL, "Bool configs cannot both be yes.", 32);
         return VALKEYMODULE_ERR;
@@ -111,8 +119,10 @@ int boolApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString **err
     return VALKEYMODULE_OK;
 }
 
+static long long longlong_apply_calls = 0;
 int longlongApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString **err) {
     VALKEYMODULE_NOT_USED(privdata);
+    longlong_apply_calls++;
     if (longval == memval) {
         if (nested_set_on_fail) {
             /* Run a CONFIG SET nested in this apply before failing it. */
@@ -126,6 +136,9 @@ int longlongApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString *
             } else if (nested_set_on_fail == 3) {
                 /* Reset the Lua engine while the new config value is set but not committed. */
                 rep = ValkeyModule_Call(dctx, "SCRIPT", "c", "FLUSH");
+            } else if (nested_set_on_fail == 6) {
+                /* A nested CONFIG SET requirepass whose module apply runs a deeper CONFIG SET, then fails. */
+                rep = ValkeyModule_Call(dctx, "CONFIG", "ccccc", "SET", "requirepass", "bar", "moduleconfigs.mutable_bool", "no");
             } else if (nested_set_on_fail == 5) {
                 /* A nested CONFIG SET requirepass that fails in its apply phase. */
                 rep = ValkeyModule_Call(dctx, "CONFIG", "ccccc", "SET", "requirepass", "bar", "locale-collate", "__invalid_locale__");
@@ -207,6 +220,12 @@ int boolApplyCalls(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return ValkeyModule_ReplyWithLongLong(ctx, bool_apply_calls);
 }
 
+int longlongApplyCalls(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    return ValkeyModule_ReplyWithLongLong(ctx, longlong_apply_calls);
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -258,6 +277,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx,"block.register.configs.outside.onload", registerBlockCheck, "write", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "moduleconfigs.bool_apply_calls", boolApplyCalls, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "moduleconfigs.longlong_apply_calls", longlongApplyCalls, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "moduleconfigs.nested_set_on_fail", setNestedOnFail, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

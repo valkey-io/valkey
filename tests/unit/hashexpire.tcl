@@ -5029,38 +5029,36 @@ start_server {tags {"hashexpire"}} {
     } {OK} {needs:debug}
 
     test {RESTORE rejects a hash payload that repeats an expired field} {
-        test_config_set r hash-max-listpack-entries 128
-        test_config_set r hash-max-listpack-value 64
-        test_defer {r DEL src{t} dup{t}}
-        r HSETEX src{t} EX 1000 FIELDS 3 a x b yy c z
-        assert_encoding listpack src{t}
+        # On this branch a hash holding field expirations is always
+        # hashtable-encoded, so DUMP emits the fields in hashtable order and
+        # RESTORE loads them into a hashtable from the start.
+        r HSETEX src{t} EX 1000 FIELDS 3 a x b y c z
+        assert_encoding hashtable src{t}
 
         # After the type and length bytes, each pair is a field, a value and
-        # an 8-byte expiry. Expire the first 'a', which RESTORE loads but hides.
+        # an 8-byte expiry. Expire the first field, which RESTORE loads but hides.
         set payload [r DUMP src{t}]
-        assert_equal {a c} [list [string index $payload 3] [string index $payload 28]]
+        set first [string index $payload 3]
+        set second [string index $payload 15]
+        set third [string index $payload 27]
+        assert_equal {a b c} [lsort [list $first $second $third]]
         set payload [string replace $payload 6 13 [binary format w 1]]
         r DEBUG SET-SKIP-CHECKSUM-VALIDATION 1
-        test_defer {r DEBUG SET-SKIP-CHECKSUM-VALIDATION 0}
         r DEBUG SET-ACTIVE-EXPIRE 0
-        test_defer {r DEBUG SET-ACTIVE-EXPIRE 1}
-        test_config_set r hash-max-listpack-entries 1
         assert_equal OK [r RESTORE dup{t} 0 $payload]
         assert_encoding hashtable dup{t}
-        assert_equal {0 yy} [list [r HEXISTS dup{t} a] [r HGET dup{t} b]]
+        assert_equal [list 0 [r HGET src{t} $second]] [list [r HEXISTS dup{t} $first] [r HGET dup{t} $second]]
         r DEL dup{t}
 
-        # Rename 'c' to 'a' and load it as a listpack, a hashtable from the
-        # start, and a listpack that converts when 'b yy' exceeds
-        # hash-max-listpack-value.
-        set payload [string replace $payload 28 28 a]
-        foreach {entries value} {128 64 1 64 128 1} {
-            test_config_set r hash-max-listpack-entries $entries
-            test_config_set r hash-max-listpack-value $value
-            assert_error {*Bad data format*} {r RESTORE dup{t} 0 $payload}
-            assert_equal 0 [r EXISTS dup{t}]
-        }
-    } {} {needs:debug}
+        # Rename the last field to the expired first one.
+        set payload [string replace $payload 27 27 $first]
+        assert_error {*Bad data format*} {r RESTORE dup{t} 0 $payload}
+        assert_equal 0 [r EXISTS dup{t}]
+
+        r DEL src{t} dup{t}
+        r DEBUG SET-SKIP-CHECKSUM-VALIDATION 0
+        r DEBUG SET-ACTIVE-EXPIRE 1
+    } {OK} {needs:debug}
 }
 
 start_server {tags {"hashexpire"}} {

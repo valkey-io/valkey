@@ -766,6 +766,7 @@ void discardTempDb(serverDb **tempDb) {
 
 int selectDb(client *c, int id) {
     if (id < 0 || id >= server.dbnum) return C_ERR;
+    if (c == server.primary) server.aof_stream_db_changed = 1;
     c->db = createDatabaseIfNeeded(id);
     return C_OK;
 }

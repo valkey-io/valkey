@@ -845,6 +845,7 @@ static void replicationFeedSelectDb(int dictid) {
     decrRefCount(selectcmd);
 
     server.replicas_eldb = dictid;
+    server.aof_stream_db_changed = 1;
 }
 
 /* Propagate write commands to replication stream.
@@ -1006,6 +1007,7 @@ void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf
         prepareReplicasToWrite();
         replicationFeedSelectDb(start_dbid);
         feedReplicationBuffer(buf, buflen);
+        if (server.replicas_eldb != end_dbid) server.aof_stream_db_changed = 1;
         server.replicas_eldb = end_dbid;
     }
 }
@@ -1152,6 +1154,7 @@ int replicationSetupReplicaForFullResync(client *replica, long long offset) {
      * replica as well. Set replicas_eldb to -1 in order to force to re-emit
      * a SELECT statement in the replication stream. */
     server.replicas_eldb = -1;
+    server.aof_stream_db_changed = 1;
 
     /* Don't send this reply to replicas that approached us with
      * the old SYNC command. */
@@ -1449,6 +1452,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * into the save COB or served from the shared backlog) is DB-framed and the
      * replica does not desync. */
     server.replicas_eldb = -1;
+    server.aof_stream_db_changed = 1;
 
     /* Remember that dump.rdb was generated for replication so that we can later
      * delete the file if needed. Note that we don't set the flag if the feature is
@@ -4281,6 +4285,7 @@ int replicaProcessPsyncReply(connection *conn) {
                  * new one. */
                 memcpy(server.replid, new, sizeof(server.replid));
                 memcpy(server.cached_primary->repl_data->replid, new, sizeof(server.replid));
+                server.aof_stream_db_changed = 1;
 
                 /* Disconnect all the sub-replicas: they need to be notified. */
                 disconnectReplicas();
@@ -5260,6 +5265,7 @@ void replicationUnsetPrimary(void) {
      * with PSYNC version 2, there is no need for full resync after a
      * primary switch. */
     server.replicas_eldb = -1;
+    server.aof_stream_db_changed = 1;
 
     /* Update oom_score_adj */
     setOOMScoreAdj(-1);

@@ -913,6 +913,9 @@ void aofOpenIfNeededOnServerStart(void) {
 
     server.aof_last_incr_size = getAppendOnlyFileSize(aof_name, NULL);
     server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
+    server.aof_last_replid[0] = '\0';
+    server.aof_last_reploff = -1;
+    server.aof_stream_db_changed = 1;
 
     if (incr_aof_len) {
         serverLog(LL_NOTICE, "Opening AOF incr file %s on server start", aof_name);
@@ -1007,8 +1010,10 @@ int openNewIncrAofForAppend(void) {
     server.aof_last_incr_size = 0;
     /* Reset the aof_last_incr_fsync_offset. */
     server.aof_last_incr_fsync_offset = 0;
-    /* The first header of each INCR file records the replication ID. */
+    /* The first header of each INCR file records the replication ID and startoff. */
     server.aof_last_replid[0] = '\0';
+    server.aof_last_reploff = -1;
+    server.aof_stream_db_changed = 1;
     /* Update `server.aof_manifest`. */
     if (temp_am) aofManifestFreeAndUpdate(temp_am);
     return C_OK;
@@ -1079,6 +1084,60 @@ int aofRewriteLimited(void) {
  * AOF file implementation
  * ------------------------------------------------------------------------- */
 
+static int aofIsWriting(void) {
+    return server.aof_state == AOF_ON ||
+           (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF);
+}
+
+static void aofResetPendingBlocks(void) {
+    if (server.aof_blocks && server.aof_blocks != server.aof_blocks_inline) {
+        zfree(server.aof_blocks);
+        server.aof_blocks = server.aof_blocks_inline;
+        server.aof_blocks_capacity = AOF_PENDING_BLOCKS_INLINE;
+    }
+    server.aof_blocks_count = 0;
+    server.aof_buf_ts_bytes = 0;
+    server.aof_buf_epoch++;
+}
+
+static void aofResetBuf(int reuse_small) {
+    /* Re-use AOF buffer when it is small enough. The maximum comes from the
+     * arena size of 4k minus some overhead (but is otherwise arbitrary). */
+    if (reuse_small && (sdslen(server.aof_buf) + sdsavail(server.aof_buf)) < 4000) {
+        sdsclear(server.aof_buf);
+    } else {
+        sdsfree(server.aof_buf);
+        server.aof_buf = sdsempty();
+    }
+    aofResetPendingBlocks();
+}
+
+static void aofAppendPendingBlock(const aofPendingBlock *blk) {
+    if (server.aof_blocks == NULL) {
+        server.aof_blocks = server.aof_blocks_inline;
+        server.aof_blocks_capacity = AOF_PENDING_BLOCKS_INLINE;
+    }
+    if (server.aof_blocks_count == server.aof_blocks_capacity) {
+        size_t new_cap = server.aof_blocks_capacity * 2;
+        if (server.aof_blocks == server.aof_blocks_inline) {
+            server.aof_blocks = zmalloc(sizeof(aofPendingBlock) * new_cap);
+            memcpy(server.aof_blocks, server.aof_blocks_inline, sizeof(aofPendingBlock) * server.aof_blocks_count);
+        } else {
+            server.aof_blocks = zrealloc(server.aof_blocks, sizeof(aofPendingBlock) * new_cap);
+        }
+        server.aof_blocks_capacity = new_cap;
+    }
+    server.aof_blocks[server.aof_blocks_count++] = *blk;
+}
+
+size_t aofBufferMemUsage(void) {
+    size_t mem = sdsAllocSize(server.aof_buf) + sdsAllocSize(server.aof_retry_buf);
+    if (server.aof_blocks && server.aof_blocks != server.aof_blocks_inline) {
+        mem += zmalloc_size(server.aof_blocks);
+    }
+    return mem;
+}
+
 /* Return true if an AOf fsync is currently already in progress in a
  * BIO thread. */
 int aofFsyncInProgress(void) {
@@ -1140,12 +1199,14 @@ void stopAppendOnly(void) {
     server.fsynced_reploff = -1;
     atomic_store_explicit(&server.fsynced_reploff_pending, 0, memory_order_relaxed);
     killAppendOnlyChild();
-    sdsfree(server.aof_buf);
-    server.aof_buf = sdsempty();
+    aofResetBuf(0);
     /* Drop the rest of a partially written block. Writing it to a later AOF file
      * would corrupt that file. */
     aofResetRetryBuf();
     server.aof_integrity_active = 0;
+    server.aof_last_replid[0] = '\0';
+    server.aof_last_reploff = -1;
+    server.aof_stream_db_changed = 1;
 }
 
 /* Called when the user switches from "appendonly no" to "appendonly yes"
@@ -1310,6 +1371,8 @@ int restartAOFWithSyncRdb(void) {
     server.aof_running_checksum = 0;
     server.aof_integrity_active = server.aof_integrity_check;
     server.aof_last_replid[0] = '\0';
+    server.aof_last_reploff = -1;
+    server.aof_stream_db_changed = 1;
     server.aof_state = AOF_ON;
 
     serverLog(LL_NOTICE, "Reused RDB file from primary sync as AOF base file: %s", new_base_filename);
@@ -1348,36 +1411,57 @@ cleanup:
 }
 
 /*
- * Write the given iovec array to the AOF file descriptor.
- * Handles short writes by advancing the iovec array and retrying,
- * and handles EINTR by retrying the write.
+ * Write the given iovec array to the AOF file descriptor without mutating it.
+ * Caps each writev() call at IOV_MAX, handles short writes by advancing past
+ * written bytes and retrying, and handles EINTR by retrying the write.
  *
  * Returns the total number of bytes written, or -1 on error.
  */
-static ssize_t aofWritev(int fd, struct iovec *iov, int iovcnt) {
-    ssize_t nwritten = 0, totwritten = 0;
+#ifndef IOV_MAX
+#define IOV_MAX 1024
+#endif
 
-    while (iovcnt > 0) {
-        nwritten = writev(fd, iov, iovcnt);
+ssize_t aofWritev(int fd, const struct iovec *iov, size_t iovcnt) {
+    ssize_t totwritten = 0;
+    size_t idx = 0;
+    size_t skip = 0;
+
+    while (idx < iovcnt) {
+        while (idx < iovcnt && iov[idx].iov_len == 0) idx++;
+        if (idx == iovcnt) break;
+
+        ssize_t nwritten;
+        if (skip > 0) {
+            struct iovec head = {
+                .iov_base = (char *)iov[idx].iov_base + skip,
+                .iov_len = iov[idx].iov_len - skip,
+            };
+            nwritten = writev(fd, &head, 1);
+        } else {
+            size_t rem_iov = iovcnt - idx;
+            int n = rem_iov > IOV_MAX ? IOV_MAX : (int)rem_iov;
+            nwritten = writev(fd, iov + idx, n);
+        }
 
         if (nwritten < 0) {
             if (errno == EINTR) continue;
             return totwritten ? totwritten : -1;
         }
+        if (nwritten == 0) return totwritten;
 
         totwritten += nwritten;
 
-        /* Advance the iovec array to account for written bytes */
-        while (iovcnt > 0 && nwritten >= (ssize_t)iov[0].iov_len) {
-            nwritten -= iov[0].iov_len;
-            iov++;
-            iovcnt--;
-        }
-
-        /* If a short write happened in the middle of an iovec, adjust it */
-        if (nwritten > 0) {
-            iov[0].iov_base = (char *)iov[0].iov_base + nwritten;
-            iov[0].iov_len -= nwritten;
+        size_t rem = (size_t)nwritten;
+        while (idx < iovcnt && rem > 0) {
+            size_t avail = iov[idx].iov_len - skip;
+            if (rem >= avail) {
+                rem -= avail;
+                idx++;
+                skip = 0;
+            } else {
+                skip += rem;
+                rem = 0;
+            }
         }
     }
 
@@ -1448,7 +1532,12 @@ static void aofSelectDb(int dictid) {
 /* Populates rsi when aof-replication-offsets is enabled and the server has a
  * valid replication ID and offset to record in the AOF. */
 static rdbSaveInfo *aofPopulateReplSaveInfo(rdbSaveInfo *rsi) {
-    if (!server.aof_repl_offsets || !rdbPopulateSaveInfo(rsi)) return NULL;
+    /* While a replicated command (or its aborted unit) has not yet reached
+     * commandProcessed(), server.primary_repl_offset still reflects the
+     * position before that command and must not be recorded in the AOF. */
+    if (!server.aof_repl_offsets || server.aof_repl_unit.active || server.aof_repl_unit_aborted_client != NULL ||
+        !rdbPopulateSaveInfo(rsi))
+        return NULL;
     if ((server.primary && server.primary->flag.pre_psync) ||
         (server.cached_primary && server.cached_primary->flag.pre_psync))
         return NULL;
@@ -1456,38 +1545,208 @@ static rdbSaveInfo *aofPopulateReplSaveInfo(rdbSaveInfo *rsi) {
     return rsi;
 }
 
+/* Returns the current DB of the replication stream (preserving -1 when
+ * replicas_eldb is unset on a primary so the next write re-emits SELECT). */
+static int aofCurrentStreamDb(void) {
+    if (!server.primary_host) return server.replicas_eldb;
+    if (server.primary) return server.primary->db->id;
+    if (server.cached_primary) return server.cached_primary->db->id;
+    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOADED) {
+        int dbid = server.repl_provisional_primary.dbid;
+        return (dbid >= 0 && dbid < server.dbnum) ? dbid : 0;
+    }
+    return -1;
+}
+
+/* Snapshot replication and AOF buffer state before a command or MULTI/EXEC
+ * transaction propagates. Called around every propagation unit when
+ * aof-replication-offsets is enabled. */
+void aofAlignmentBeginUnit(aofUnitState *u) {
+    u->active = 0;
+    if (!server.aof_repl_offsets || !aofIsWriting()) return;
+
+    /* If a replicated client's command is still awaiting commandProcessed()
+     * (for example, handleClientsBlockedOnKeys() woke another client that
+     * propagates to AOF before commandProcessed() ran), close the outer unit
+     * as un-offset first so pending block slices can never overlap, and remember
+     * the aborted client so subsequent units started before commandProcessed()
+     * do not stamp the stale pre-command offset. */
+    if (server.aof_repl_unit.active && u != &server.aof_repl_unit) {
+        client *outer = server.aof_repl_unit_client;
+        aofAlignmentAbortReplicatedUnit(outer);
+        server.aof_repl_unit_aborted_client = outer;
+    }
+
+    rdbSaveInfo rsi;
+    u->has_repl = aofPopulateReplSaveInfo(&rsi) != NULL;
+    u->repl_before = server.primary_repl_offset;
+    u->aof_before = sdslen(server.aof_buf);
+    u->ts_before = server.aof_buf_ts_bytes;
+    u->buf_epoch = server.aof_buf_epoch;
+    if (u->has_repl) {
+        memcpy(u->replid, server.replid, sizeof(u->replid));
+        size_t tracked_len = server.aof_blocks_count > 0
+                                 ? server.aof_blocks[server.aof_blocks_count - 1].offset +
+                                       server.aof_blocks[server.aof_blocks_count - 1].len
+                                 : 0;
+        long long prev_endoff = server.aof_last_reploff;
+        const char *prev_replid = server.aof_last_replid;
+        int prev_has_repl = (tracked_len == u->aof_before) && (prev_endoff != -1);
+        if (server.aof_blocks_count > 0) {
+            aofPendingBlock *last = &server.aof_blocks[server.aof_blocks_count - 1];
+            prev_has_repl = (tracked_len == u->aof_before) && last->has_repl;
+            prev_endoff = last->endoff;
+            prev_replid = last->replid;
+        }
+        int gap = !prev_has_repl || u->repl_before != prev_endoff || strcmp(u->replid, prev_replid) != 0;
+        int stream_db = aofCurrentStreamDb();
+        /* If the replication stream's DB changed during a gap, or differs from
+         * the AOF's selected DB (including when replicas_eldb is -1), reset
+         * aof_selected_db so the AOF emits SELECT before the next DB-scoped
+         * command. */
+        if ((gap && server.aof_stream_db_changed) || server.aof_selected_db != stream_db) {
+            server.aof_selected_db = -1;
+        }
+    }
+    u->active = 1;
+}
+
+/* Finalize an AOF alignment unit, either merging it into the current aligned
+ * pending block or splitting into a new block on any gap, replid change, or
+ * byte-length divergence. */
+void aofAlignmentFinishUnit(aofUnitState *u) {
+    if (!u->active) return;
+    u->active = 0;
+
+    if (u->buf_epoch != server.aof_buf_epoch) return;
+    size_t aof_after = sdslen(server.aof_buf);
+    if (aof_after <= u->aof_before) return;
+
+    size_t aof_delta = aof_after - u->aof_before;
+    size_t ts_delta = server.aof_buf_ts_bytes - u->ts_before;
+    size_t aof_resp_delta = aof_delta - ts_delta;
+
+    /* Account for any untracked prefix bytes (for example if
+     * aof-replication-offsets was enabled after writes were already buffered). */
+    size_t tracked_len = server.aof_blocks_count > 0
+                             ? server.aof_blocks[server.aof_blocks_count - 1].offset +
+                                   server.aof_blocks[server.aof_blocks_count - 1].len
+                             : 0;
+    serverAssert(u->aof_before >= tracked_len);
+    if (u->aof_before > tracked_len) {
+        aofPendingBlock prefix;
+        memset(&prefix, 0, sizeof(prefix));
+        prefix.offset = tracked_len;
+        prefix.len = u->aof_before - tracked_len;
+        aofAppendPendingBlock(&prefix);
+    }
+
+    int has_repl =
+        u->has_repl && strcmp(u->replid, server.replid) == 0 && server.primary_repl_offset >= u->repl_before;
+    long long repl_after = server.primary_repl_offset;
+    long long repl_delta = has_repl ? (repl_after - u->repl_before) : 0;
+    int unit_aligned = has_repl && aof_resp_delta > 0 && repl_delta == (long long)aof_resp_delta;
+
+    if (server.aof_blocks_count > 0) {
+        aofPendingBlock *last = &server.aof_blocks[server.aof_blocks_count - 1];
+        if (!has_repl && !last->has_repl) {
+            last->len += aof_delta;
+            return;
+        }
+        if (has_repl && last->has_repl && last->aligned && unit_aligned && last->endoff == u->repl_before &&
+            strcmp(last->replid, u->replid) == 0) {
+            last->len += aof_delta;
+            last->endoff = repl_after;
+            if (server.aof_selected_db != -1 && server.aof_selected_db == aofCurrentStreamDb()) {
+                server.aof_stream_db_changed = 0;
+            }
+            return;
+        }
+    }
+
+    aofPendingBlock blk;
+    memset(&blk, 0, sizeof(blk));
+    blk.offset = u->aof_before;
+    blk.len = aof_delta;
+    blk.has_repl = has_repl;
+    if (has_repl) {
+        blk.startoff = u->repl_before;
+        blk.endoff = repl_after;
+        memcpy(blk.replid, u->replid, sizeof(blk.replid));
+        blk.aligned = unit_aligned;
+        if (server.aof_selected_db != -1 && server.aof_selected_db == aofCurrentStreamDb()) {
+            server.aof_stream_db_changed = 0;
+        }
+    }
+    aofAppendPendingBlock(&blk);
+}
+
+void aofAlignmentBeginReplicatedUnit(client *c) {
+    if (server.aof_repl_unit.active) {
+        if (server.aof_repl_unit_client == c) return;
+        aofAlignmentAbortReplicatedUnit(server.aof_repl_unit_client);
+    }
+    aofAlignmentBeginUnit(&server.aof_repl_unit);
+    if (server.aof_repl_unit.active) server.aof_repl_unit_client = c;
+}
+
+void aofAlignmentFinishReplicatedUnit(client *c) {
+    if (server.aof_repl_unit_aborted_client == c) server.aof_repl_unit_aborted_client = NULL;
+    if (!server.aof_repl_unit.active || server.aof_repl_unit_client != c) return;
+    server.aof_repl_unit_client = NULL;
+    aofAlignmentFinishUnit(&server.aof_repl_unit);
+}
+
+void aofAlignmentAbortReplicatedUnit(client *c) {
+    if (server.aof_repl_unit_aborted_client == c) server.aof_repl_unit_aborted_client = NULL;
+    if (!server.aof_repl_unit.active || server.aof_repl_unit_client != c) return;
+    server.aof_repl_unit_client = NULL;
+    /* commandProcessed() has not advanced primary_repl_offset for this command,
+     * so any bytes already written to aof_buf must not be stamped with the old
+     * offset; seal them as an un-offset block instead. */
+    server.aof_repl_unit.has_repl = 0;
+    aofAlignmentFinishUnit(&server.aof_repl_unit);
+}
+
 /* Formats a v1 AOF metadata header for the given payload into 'hdr' (which must
- * have room for the longest header, 256 bytes). Sets *replid_recorded if replid
- * was included, and *checksum_out to the running CRC64 if 'integrity' is set.
- * Returns the length of the formatted header. */
+ * have room for the longest header, 256 bytes). Sets *checksum_out to the
+ * running CRC64 if 'integrity' is set. Returns the length of the formatted
+ * header. */
 static int aofFormatHeader(char *hdr,
                            size_t hdr_size,
                            const char *payload,
                            size_t payload_len,
                            int record_repl,
+                           const char *replid,
+                           int record_replid,
+                           int record_startoff,
+                           long long startoff,
+                           long long reploff,
                            int integrity,
-                           int *replid_recorded,
+                           uint64_t running_checksum,
                            uint64_t *checksum_out) {
     char *p = hdr;
-    *replid_recorded = 0;
     memcpy(p, "#HDR:v1;len:", 12);
     p += 12;
     p += ull2string(p, hdr_size - (p - hdr), (unsigned long long)payload_len);
     *p++ = ';';
     if (record_repl) {
-        /* The replication ID is recorded in the first header of each INCR file,
-         * and whenever it changes. */
-        if (strcmp(server.replid, server.aof_last_replid)) {
+        if (record_replid) {
             memcpy(p, "replid:", 7);
             p += 7;
-            memcpy(p, server.replid, CONFIG_RUN_ID_SIZE);
+            memcpy(p, replid, CONFIG_RUN_ID_SIZE);
             p += CONFIG_RUN_ID_SIZE;
             *p++ = ';';
-            *replid_recorded = 1;
+        }
+        if (record_startoff) {
+            memcpy(p, "startoff:", 9);
+            p += 9;
+            p += ll2string(p, hdr_size - (p - hdr), startoff);
+            *p++ = ';';
         }
         memcpy(p, "reploff:", 8);
         p += 8;
-        p += ll2string(p, hdr_size - (p - hdr), server.primary_repl_offset);
+        p += ll2string(p, hdr_size - (p - hdr), reploff);
         *p++ = ';';
     }
     if (integrity) {
@@ -1495,9 +1754,9 @@ static int aofFormatHeader(char *hdr,
         p += 9;
         /* The checksum covers the whole block except its own value. The running
          * checksum is only updated once the block is on disk. */
-        uint64_t checksum = crc64(server.aof_running_checksum, (unsigned char *)hdr, p - hdr);
+        uint64_t checksum = crc64(running_checksum, (unsigned char *)hdr, p - hdr);
         checksum = crc64(checksum, (unsigned char *)";\r\n", 3);
-        checksum = crc64(checksum, (unsigned char *)payload, payload_len);
+        if (payload_len > 0) checksum = crc64(checksum, (unsigned char *)payload, payload_len);
         p += ull2string(p, hdr_size - (p - hdr), (unsigned long long)checksum);
         *p++ = ';';
         *checksum_out = checksum;
@@ -1525,9 +1784,13 @@ void aofRecordReplicationOffset(void) {
 
     char hdr[256];
     int integrity = server.aof_integrity_active;
-    int replid_recorded = 0;
+    int record_replid = strcmp(server.replid, server.aof_last_replid) != 0;
+    int record_startoff =
+        record_replid || server.aof_last_reploff == -1 || server.primary_repl_offset != server.aof_last_reploff;
     uint64_t checksum = 0;
-    int hdr_len = aofFormatHeader(hdr, sizeof(hdr), payload, payload_len, 1, integrity, &replid_recorded, &checksum);
+    int hdr_len = aofFormatHeader(hdr, sizeof(hdr), payload, payload_len, 1, server.replid, record_replid,
+                                  record_startoff, server.primary_repl_offset, server.primary_repl_offset, integrity,
+                                  server.aof_running_checksum, &checksum);
 
     struct iovec iov[2] = {
         {.iov_base = hdr, .iov_len = hdr_len},
@@ -1561,15 +1824,19 @@ void aofRecordReplicationOffset(void) {
             server.aof_retry_buf = sdscatlen(server.aof_retry_buf, payload + data_written, payload_len - data_written);
         }
         if (integrity) server.aof_running_checksum = checksum;
-        if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+        if (record_replid) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+        server.aof_last_reploff = server.primary_repl_offset;
         server.aof_selected_db = rsi.repl_stream_db;
+        if (server.aof_selected_db == aofCurrentStreamDb()) server.aof_stream_db_changed = 0;
         return;
     }
     server.aof_current_size += nwritten;
     server.aof_last_incr_size += nwritten;
     if (integrity) server.aof_running_checksum = checksum;
-    if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+    if (record_replid) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+    server.aof_last_reploff = server.primary_repl_offset;
     server.aof_selected_db = rsi.repl_stream_db;
+    if (server.aof_selected_db == aofCurrentStreamDb()) server.aof_stream_db_changed = 0;
 }
 
 /* Write the append only file buffer on disk.
@@ -1662,36 +1929,135 @@ void flushAppendOnlyFile(int force) {
         usleep(server.aof_flush_sleep);
     }
 
-    /* With aof-replication-offsets, the header also records the replication offset
-     * at the end of the block, whenever an RDB file would record it. */
+    /* With aof-replication-offsets, flush each aligned pending block with its
+     * own header in one aofWritev(). When disabled, flush aof_buf as one block. */
     rdbSaveInfo rsi;
     rdbSaveInfo *rsiptr = aofPopulateReplSaveInfo(&rsi);
-    /* Replication can select a DB without writing to the AOF, e.g. for PUBLISH. If
-     * the AOF has another DB selected, select the one of the replication stream at
-     * the end of the block, so that it's known at that offset. */
-    if (rsiptr) aofSelectDb(rsi.repl_stream_db);
-
-    size_t expected_len = sdslen(server.aof_buf);
     int integrity = server.aof_integrity_active;
-    int replid_recorded = 0;
-    uint64_t checksum = 0;
-    char hdr[256];
-    int hdr_len = 0;
-    struct iovec iov[2];
-    int iovcnt = 0;
 
-    if (integrity || rsiptr) {
-        hdr_len = aofFormatHeader(hdr, sizeof(hdr), server.aof_buf, sdslen(server.aof_buf), rsiptr != NULL, integrity,
-                                  &replid_recorded, &checksum);
-        expected_len += hdr_len;
+    size_t buf_len = sdslen(server.aof_buf);
+    aofPendingBlock single_block;
+    aofPendingBlock *blocks;
+    size_t nblocks;
+    int has_untracked_tail = 0;
+    aofPendingBlock untracked_tail;
 
-        iov[iovcnt].iov_base = hdr;
-        iov[iovcnt].iov_len = hdr_len;
-        iovcnt++;
+    if (!server.aof_repl_offsets) {
+        memset(&single_block, 0, sizeof(single_block));
+        single_block.offset = 0;
+        single_block.len = buf_len;
+        blocks = &single_block;
+        nblocks = 1;
+    } else {
+        blocks = server.aof_blocks;
+        nblocks = server.aof_blocks_count;
+        size_t tracked_len = nblocks > 0 ? blocks[nblocks - 1].offset + blocks[nblocks - 1].len : 0;
+        if (tracked_len < buf_len) {
+            memset(&untracked_tail, 0, sizeof(untracked_tail));
+            untracked_tail.offset = tracked_len;
+            untracked_tail.len = buf_len - tracked_len;
+            has_untracked_tail = 1;
+        }
     }
-    iov[iovcnt].iov_base = server.aof_buf;
-    iov[iovcnt].iov_len = sdslen(server.aof_buf);
-    iovcnt++;
+
+    size_t data_blocks = nblocks + (has_untracked_tail ? 1 : 0);
+    serverAssert(data_blocks > 0);
+    const aofPendingBlock *last_block = has_untracked_tail ? &untracked_tail : &blocks[nblocks - 1];
+
+    /* If replication offsets are active and non-AOF commands, a replid change,
+     * a stream DB mismatch, or an un-offset block occurred at the end of this
+     * flush, append a trailing sync block (startoff == reploff) so crash
+     * recovery still restores the latest offset and stream DB without breaking
+     * the preceding write block's alignment. */
+    int need_sync_block = 0;
+    char sync_payload[64];
+    size_t sync_payload_len = 0;
+    int sync_select_db = -1;
+    if (rsiptr) {
+        int db_mismatch = (server.aof_selected_db != rsi.repl_stream_db);
+        int offset_or_id_moved = !last_block->has_repl || last_block->endoff != server.primary_repl_offset ||
+                                 strcmp(last_block->replid, server.replid) != 0;
+        if (offset_or_id_moved || db_mismatch) {
+            need_sync_block = 1;
+            if (db_mismatch || server.aof_stream_db_changed) {
+                char seldb[32];
+                int seldb_len = ll2string(seldb, sizeof(seldb), rsi.repl_stream_db);
+                sync_payload_len =
+                    snprintf(sync_payload, sizeof(sync_payload), "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", seldb_len, seldb);
+                sync_select_db = rsi.repl_stream_db;
+            }
+        }
+    }
+
+    size_t total_blocks = data_blocks + (need_sync_block ? 1 : 0);
+#define AOF_FLUSH_STACK_BLOCKS (AOF_PENDING_BLOCKS_INLINE + 2)
+    char hdr_stack[AOF_FLUSH_STACK_BLOCKS][256];
+    struct iovec iov_stack[AOF_FLUSH_STACK_BLOCKS * 2];
+    char(*hdrs)[256] = total_blocks <= AOF_FLUSH_STACK_BLOCKS ? hdr_stack : zmalloc(total_blocks * 256);
+    struct iovec *iov = total_blocks <= AOF_FLUSH_STACK_BLOCKS ? iov_stack : zmalloc(total_blocks * 2 * sizeof(*iov));
+
+    uint64_t running_checksum = server.aof_running_checksum;
+    char last_replid[CONFIG_RUN_ID_SIZE + 1];
+    memcpy(last_replid, server.aof_last_replid, sizeof(last_replid));
+    long long last_reploff = server.aof_last_reploff;
+
+    size_t expected_len = 0;
+    size_t iovcnt = 0;
+
+    for (size_t i = 0; i < total_blocks; i++) {
+        const char *payload;
+        size_t payload_len;
+        int emit_repl;
+        const char *replid = NULL;
+        long long startoff = 0, endoff = 0;
+
+        if (i < nblocks) {
+            const aofPendingBlock *b = &blocks[i];
+            payload = server.aof_buf + b->offset;
+            payload_len = b->len;
+            emit_repl = server.aof_repl_offsets && b->has_repl;
+            replid = b->replid;
+            startoff = b->startoff;
+            endoff = b->endoff;
+        } else if (has_untracked_tail && i == nblocks) {
+            payload = server.aof_buf + untracked_tail.offset;
+            payload_len = untracked_tail.len;
+            emit_repl = 0;
+        } else {
+            payload = sync_payload;
+            payload_len = sync_payload_len;
+            emit_repl = 1;
+            replid = server.replid;
+            startoff = server.primary_repl_offset;
+            endoff = server.primary_repl_offset;
+        }
+
+        if (integrity || emit_repl) {
+            int emit_replid = emit_repl && strcmp(replid, last_replid) != 0;
+            int emit_startoff = emit_repl && (emit_replid || last_reploff == -1 || startoff != last_reploff);
+            uint64_t block_checksum = running_checksum;
+            int hdr_len = aofFormatHeader(hdrs[i], sizeof(hdrs[i]), payload, payload_len, emit_repl, replid,
+                                          emit_replid, emit_startoff, startoff, endoff, integrity, running_checksum,
+                                          &block_checksum);
+            if (integrity) running_checksum = block_checksum;
+            if (emit_replid) memcpy(last_replid, replid, sizeof(last_replid));
+            last_reploff = emit_repl ? endoff : -1;
+
+            iov[iovcnt].iov_base = hdrs[i];
+            iov[iovcnt].iov_len = hdr_len;
+            iovcnt++;
+            expected_len += hdr_len;
+        } else {
+            last_reploff = -1;
+        }
+
+        if (payload_len > 0) {
+            iov[iovcnt].iov_base = (void *)payload;
+            iov[iovcnt].iov_len = payload_len;
+            iovcnt++;
+            expected_len += payload_len;
+        }
+    }
 
     latencyStartMonitor(latency);
     nwritten = aofWritev(server.aof_fd, iov, iovcnt);
@@ -1781,22 +2147,31 @@ void flushAppendOnlyFile(int force) {
                 server.aof_current_size += nwritten;
                 server.aof_last_incr_size += nwritten;
 
-                /* Part of the block is on disk: keep the rest so that it's completed
-                 * before anything else, which may get a header, and chain the next
-                 * block from this one. */
-                if ((size_t)nwritten < (size_t)hdr_len) {
-                    /* Failed during header write. Save remaining header and all data. */
-                    server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr + nwritten, hdr_len - nwritten);
-                    server.aof_retry_buf = sdscatlen(server.aof_retry_buf, server.aof_buf, sdslen(server.aof_buf));
-                } else {
-                    /* Header fully written, failed during data write. */
-                    size_t data_written = nwritten - hdr_len;
-                    server.aof_retry_buf = sdscatlen(server.aof_retry_buf, server.aof_buf + data_written, sdslen(server.aof_buf) - data_written);
+                /* Part of the flush is on disk: keep the unwritten remainder in
+                 * aof_retry_buf so it's completed before anything else, and
+                 * advance the committed chain state past this flush. */
+                server.aof_retry_buf = sdsMakeRoomFor(server.aof_retry_buf, expected_len - (size_t)nwritten);
+                size_t skip = (size_t)nwritten;
+                for (size_t i = 0; i < iovcnt; i++) {
+                    if (skip >= iov[i].iov_len) {
+                        skip -= iov[i].iov_len;
+                    } else {
+                        server.aof_retry_buf =
+                            sdscatlen(server.aof_retry_buf, (char *)iov[i].iov_base + skip, iov[i].iov_len - skip);
+                        skip = 0;
+                    }
                 }
-                sdsclear(server.aof_buf);
-                if (integrity) server.aof_running_checksum = checksum;
-                if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+                aofResetBuf(1);
+                if (integrity) server.aof_running_checksum = running_checksum;
+                memcpy(server.aof_last_replid, last_replid, sizeof(server.aof_last_replid));
+                server.aof_last_reploff = last_reploff;
+                if (sync_select_db != -1) {
+                    server.aof_selected_db = sync_select_db;
+                    if (server.aof_selected_db == aofCurrentStreamDb()) server.aof_stream_db_changed = 0;
+                }
             }
+            if (hdrs != hdr_stack) zfree(hdrs);
+            if (iov != iov_stack) zfree(iov);
             return; /* We'll try again on the next call... */
         }
     } else {
@@ -1806,20 +2181,22 @@ void flushAppendOnlyFile(int force) {
             serverLog(LL_NOTICE, "AOF write error looks solved. The server can write again.");
             server.aof_last_write_status = C_OK;
         }
-        if (integrity) server.aof_running_checksum = checksum;
-        if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+        if (integrity) server.aof_running_checksum = running_checksum;
+        memcpy(server.aof_last_replid, last_replid, sizeof(server.aof_last_replid));
+        server.aof_last_reploff = last_reploff;
+        if (sync_select_db != -1) {
+            server.aof_selected_db = sync_select_db;
+            if (server.aof_selected_db == aofCurrentStreamDb()) server.aof_stream_db_changed = 0;
+        }
     }
+    if (hdrs != hdr_stack) zfree(hdrs);
+    if (iov != iov_stack) zfree(iov);
+#undef AOF_FLUSH_STACK_BLOCKS
+
     server.aof_current_size += nwritten;
     server.aof_last_incr_size += nwritten;
 
-    /* Re-use AOF buffer when it is small enough. The maximum comes from the
-     * arena size of 4k minus some overhead (but is otherwise arbitrary). */
-    if ((sdslen(server.aof_buf) + sdsavail(server.aof_buf)) < 4000) {
-        sdsclear(server.aof_buf);
-    } else {
-        sdsfree(server.aof_buf);
-        server.aof_buf = sdsempty();
-    }
+    aofResetBuf(1);
 
 try_fsync:
     /* Don't fsync if no-appendfsync-on-rewrite is set to yes and there are
@@ -1926,8 +2303,7 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
     /* The caller (propagateNow) only checks AOF_OFF. We additionally skip
      * AOF_WAIT_REWRITE without an active rewrite child, since aof_buf
      * data has nowhere to be merged from in that transient state. */
-    if (!(server.aof_state == AOF_ON ||
-          (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF))) {
+    if (!aofIsWriting()) {
         return;
     }
 
@@ -1935,6 +2311,7 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
     if (server.aof_timestamp_enabled) {
         sds ts = genAofTimestampAnnotationIfNeeded(0);
         if (ts != NULL) {
+            server.aof_buf_ts_bytes += sdslen(ts);
             server.aof_buf = sdscatsds(server.aof_buf, ts);
             sdsfree(ts);
         }
@@ -2311,6 +2688,16 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
             hdr->has_checksum = 1;
             hdr->checksum_start = val - line;
             hdr->checksum_end = hdr->checksum_start + vallen;
+        } else if (keylen == 8 && !memcmp(key, "startoff", 8)) {
+            if (hdr->has_startoff) {
+                *err = "duplicate startoff field";
+                return C_ERR;
+            }
+            if (!string2ll(val, vallen, &hdr->startoff) || hdr->startoff < 0) {
+                *err = "invalid startoff";
+                return C_ERR;
+            }
+            hdr->has_startoff = 1;
         } else if (keylen == 7 && !memcmp(key, "reploff", 7)) {
             if (hdr->has_reploff) {
                 *err = "duplicate reploff field";
@@ -2336,6 +2723,10 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
     }
     if (!seen_len) {
         *err = "missing len field";
+        return C_ERR;
+    }
+    if (hdr->has_startoff && hdr->has_reploff && hdr->startoff > hdr->reploff) {
+        *err = "startoff exceeds reploff";
         return C_ERR;
     }
     return C_OK;
@@ -4072,8 +4463,7 @@ cleanup:
     aofRemoveTempFile(server.child_pid, 0);
     /* Clear AOF buffer and delete temp incr aof for next rewrite. */
     if (server.aof_state == AOF_WAIT_REWRITE) {
-        sdsfree(server.aof_buf);
-        server.aof_buf = sdsempty();
+        aofResetBuf(0);
         aofResetRetryBuf();
         aofDelTempIncrAofFile();
     }

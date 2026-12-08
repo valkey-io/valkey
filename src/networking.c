@@ -4419,6 +4419,8 @@ void commandProcessed(client *c) {
             }
             c->repl_data->repl_applied += applied;
         }
+        if (unlikely(server.aof_repl_unit.active || server.aof_repl_unit_aborted_client != NULL))
+            aofAlignmentFinishReplicatedUnit(c);
     }
 }
 
@@ -4446,6 +4448,8 @@ int processCommandAndResetClient(client *c) {
         if (c->conn) updateClientMemUsageAndBucket(c);
         c->flag.processing_command = 0;
     }
+    if (unlikely(server.aof_repl_unit.active || server.aof_repl_unit_aborted_client != NULL))
+        aofAlignmentAbortReplicatedUnit(c);
 
     if (server.current_client == NULL) {
         deadclient = 1;

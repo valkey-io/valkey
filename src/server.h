@@ -1865,11 +1865,38 @@ typedef struct {
     int has_checksum;
     size_t checksum_start; /* Offset of the checksum value in the header line. */
     size_t checksum_end;   /* Offset right after the checksum value. */
-    long long reploff;     /* Replication offset at the end of the block. */
+    long long startoff;    /* Replication offset immediately before the block. */
+    int has_startoff;
+    long long reploff; /* Replication offset at the end of the block. */
     int has_reploff;
     char replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
     int has_replid;
 } aofHeader;
+
+#define AOF_PENDING_BLOCKS_INLINE 8
+
+/* Pending block metadata within server.aof_buf, used to split flushes into
+ * replication-aligned blocks without extra write syscalls. */
+typedef struct {
+    size_t offset;                       /* Byte offset in server.aof_buf. */
+    size_t len;                          /* Byte length in server.aof_buf. */
+    long long startoff;                  /* Replication offset before the block. */
+    long long endoff;                    /* Replication offset at the end of the block. */
+    char replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID for this block. */
+    uint8_t has_repl;                    /* 1 if startoff/endoff/replid are valid. */
+    uint8_t aligned;                     /* 1 if block is 1:1 aligned and open for merging. */
+} aofPendingBlock;
+
+/* Per-unit snapshot used to measure AOF vs replication stream byte deltas. */
+typedef struct {
+    int active;
+    int has_repl;
+    long long repl_before;
+    size_t aof_before;
+    size_t ts_before;
+    uint64_t buf_epoch;
+    char replid[CONFIG_RUN_ID_SIZE + 1];
+} aofUnitState;
 
 /*-----------------------------------------------------------------------------
  * Global server state
@@ -2203,26 +2230,37 @@ struct valkeyServer {
     int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
     uint64_t aof_running_checksum;      /* Current AOF running checksum */
     int aof_repl_offsets;               /* Record the replication offset in AOF headers. */
-    /* Replication ID last recorded in the current INCR file. */
+    /* Replication ID and end offset last recorded in the current INCR file. */
     char aof_last_replid[CONFIG_RUN_ID_SIZE + 1];
-    uint64_t aof_rewrite_base_checksum; /* AOF running checksum at the start of rewrite */
-    int aof_rewrite_integrity;          /* The INCR file opened at the start of rewrite has integrity headers. */
-    sds aof_retry_buf;                  /* Unwritten remainder of a partially written AOF block (header + commands).
-                                           It must be written before anything else. */
-    int aof_lastbgrewrite_status;       /* C_OK or C_ERR */
-    unsigned long aof_delayed_fsync;    /* delayed AOF fsync() counter */
-    int aof_rewrite_incremental_fsync;  /* fsync incrementally while aof rewriting? */
-    int rdb_save_incremental_fsync;     /* fsync incrementally while rdb saving? */
-    int aof_last_write_status;          /* C_OK or C_ERR */
-    int aof_last_write_errno;           /* Valid if aof write/fsync status is ERR */
-    int aof_load_truncated;             /* Don't stop on unexpected AOF EOF. */
-    int aof_use_rdb_preamble;           /* Specify base AOF to use RDB encoding on AOF rewrites. */
-    int aof_rewrite_use_rdb_preamble;   /* Base AOF to use RDB encoding on AOF rewrites start. */
-    _Atomic(int) aof_bio_fsync_status;  /* Status of AOF fsync in bio job. */
-    _Atomic(int) aof_bio_fsync_errno;   /* Errno of AOF fsync in bio job. */
-    aofManifest *aof_manifest;          /* Used to track AOFs. */
-    int aof_disable_auto_gc;            /* If disable automatically deleting HISTORY type AOFs?
-                                           default no. (for testings). */
+    long long aof_last_reploff; /* Last recorded reploff in current INCR file, or -1. */
+    int aof_stream_db_changed;  /* 1 if the replication stream DB changed since last synced AOF write. */
+    size_t aof_buf_ts_bytes;    /* Total #TS: annotation bytes currently in aof_buf. */
+    uint64_t aof_buf_epoch;     /* Monotonic counter bumped whenever aof_buf is reset. */
+    aofPendingBlock aof_blocks_inline[AOF_PENDING_BLOCKS_INLINE];
+    aofPendingBlock *aof_blocks; /* Points to aof_blocks_inline or heap array. */
+    size_t aof_blocks_count;
+    size_t aof_blocks_capacity;
+    aofUnitState aof_repl_unit;           /* Active unit state for a replicated client command. */
+    client *aof_repl_unit_client;         /* Client owning aof_repl_unit (pointer identity only). */
+    client *aof_repl_unit_aborted_client; /* Replicated client whose unit was aborted before commandProcessed(). */
+    uint64_t aof_rewrite_base_checksum;   /* AOF running checksum at the start of rewrite */
+    int aof_rewrite_integrity;            /* The INCR file opened at the start of rewrite has integrity headers. */
+    sds aof_retry_buf;                    /* Unwritten remainder of a partially written AOF block (header + commands).
+                                             It must be written before anything else. */
+    int aof_lastbgrewrite_status;         /* C_OK or C_ERR */
+    unsigned long aof_delayed_fsync;      /* delayed AOF fsync() counter */
+    int aof_rewrite_incremental_fsync;    /* fsync incrementally while aof rewriting? */
+    int rdb_save_incremental_fsync;       /* fsync incrementally while rdb saving? */
+    int aof_last_write_status;            /* C_OK or C_ERR */
+    int aof_last_write_errno;             /* Valid if aof write/fsync status is ERR */
+    int aof_load_truncated;               /* Don't stop on unexpected AOF EOF. */
+    int aof_use_rdb_preamble;             /* Specify base AOF to use RDB encoding on AOF rewrites. */
+    int aof_rewrite_use_rdb_preamble;     /* Base AOF to use RDB encoding on AOF rewrites start. */
+    _Atomic(int) aof_bio_fsync_status;    /* Status of AOF fsync in bio job. */
+    _Atomic(int) aof_bio_fsync_errno;     /* Errno of AOF fsync in bio job. */
+    aofManifest *aof_manifest;            /* Used to track AOFs. */
+    int aof_disable_auto_gc;              /* If disable automatically deleting HISTORY type AOFs?
+                                             default no. (for testings). */
 
     /* RDB persistence */
     long long dirty;                      /* Changes to DB from the last save */
@@ -3576,7 +3614,17 @@ sds catAppendOnlyGenericCommand(sds dst, int argc, robj **argv);
 void aofRemoveTempFile(pid_t childpid, int from_signal);
 int rewriteAppendOnlyFileBackground(void);
 int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi);
+ssize_t aofWritev(int fd, const struct iovec *iov, size_t iovcnt);
 void aofRecordReplicationOffset(void);
+void aofAlignmentBeginUnit(aofUnitState *u);
+void aofAlignmentFinishUnit(aofUnitState *u);
+void aofAlignmentBeginReplicatedUnit(client *c);
+void aofAlignmentFinishReplicatedUnit(client *c);
+void aofAlignmentAbortReplicatedUnit(client *c);
+static inline int aofAlignmentInReplicatedUnit(client *c) {
+    return server.aof_repl_unit.active && c != NULL && server.aof_repl_unit_client == c;
+}
+size_t aofBufferMemUsage(void);
 void stopAppendOnly(void);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);

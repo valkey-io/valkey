@@ -2465,6 +2465,16 @@ void initServerConfig(void) {
     server.aof_running_checksum = 0;
     server.aof_integrity_active = 0;
     server.aof_last_replid[0] = '\0';
+    server.aof_last_reploff = -1;
+    server.aof_stream_db_changed = 1;
+    server.aof_buf_ts_bytes = 0;
+    server.aof_buf_epoch = 0;
+    server.aof_blocks = server.aof_blocks_inline;
+    server.aof_blocks_count = 0;
+    server.aof_blocks_capacity = AOF_PENDING_BLOCKS_INLINE;
+    memset(&server.aof_repl_unit, 0, sizeof(server.aof_repl_unit));
+    server.aof_repl_unit_client = NULL;
+    server.aof_repl_unit_aborted_client = NULL;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
     server.aof_rewrite_time_last = -1;
     server.aof_rewrite_time_start = -1;
@@ -4076,21 +4086,33 @@ static void propagatePendingCommands(void) {
         transaction = 0;
     }
 
+    int track_alignment = unlikely(server.aof_repl_offsets) && !aofAlignmentInReplicatedUnit(server.current_client);
+
     if (transaction) {
+        aofUnitState unit;
+        if (track_alignment) aofAlignmentBeginUnit(&unit);
         /* We use dbid=-1 to indicate we do not want to replicate SELECT.
          * It'll be inserted together with the next command (inside the MULTI) */
         propagateNow(-1, &shared.multi, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
-    }
 
-    for (j = 0; j < server.also_propagate.numops; j++) {
-        rop = &server.also_propagate.ops[j];
-        serverAssert(rop->target);
-        propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
-    }
+        for (j = 0; j < server.also_propagate.numops; j++) {
+            rop = &server.also_propagate.ops[j];
+            serverAssert(rop->target);
+            propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+        }
 
-    if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate select */
         propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        if (track_alignment) aofAlignmentFinishUnit(&unit);
+    } else {
+        for (j = 0; j < server.also_propagate.numops; j++) {
+            aofUnitState unit;
+            rop = &server.also_propagate.ops[j];
+            serverAssert(rop->target);
+            if (track_alignment) aofAlignmentBeginUnit(&unit);
+            propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+            if (track_alignment) aofAlignmentFinishUnit(&unit);
+        }
     }
 
     serverOpArrayFree(&server.also_propagate);
@@ -4219,6 +4241,8 @@ void call(client *c, int flags) {
     if (bgIteration_blockClientIfRequired(c)) return;
 
     server.in_call++;
+    if (unlikely(server.aof_repl_offsets) && server.in_call == 1 && isReplicatedClient(c))
+        aofAlignmentBeginReplicatedUnit(c);
 
     long long dirty;
     struct ClientFlags client_old_flags = c->flag;

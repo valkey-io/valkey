@@ -311,20 +311,40 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                     set closed [get_last_incr_aof_path $primary]
                     set rd [valkey_deferring_client -1]
                     test_defer [list catch [list $rd close]]
+                    $rd client setname aof_bgrewrite_batch
+                    $rd read
                     $rd select 3
                     $rd read
                     $rd set k0 v0
                     $rd read
-                    wait_for_condition 50 100 {
+                    wait_for_condition [expr {$::valgrind ? 500 : 50}] 100 {
                         [s -1 aof_buffer_length] == 0
                     } else {
                         fail "AOF buffer wasn't flushed after k0"
                     }
-                    $rd write [format_command set k1 v1]
-                    $rd write [format_command select 5]
-                    $rd write [format_command publish ch hello]
-                    $rd write [format_command bgrewriteaof]
+                    # Hold the client paused while all four commands enter its querybuf
+                    # so they are guaranteed to execute in a single event-loop tick.
+                    set batch "[format_command set k1 v1][format_command select 5][format_command publish ch hello][format_command bgrewriteaof]"
+                    test_defer [list catch [list $primary client unpause]]
+                    $primary client pause 30000 write
+                    $rd write [format_command del __aof_pause_barrier__]
                     $rd flush
+                    wait_for_condition [expr {$::valgrind ? 500 : 50}] 50 {
+                        [regexp {name=aof_bgrewrite_batch[^\n]*flags=[^\s]*b} [$primary client list]]
+                    } else {
+                        fail "Batch client did not block under CLIENT PAUSE"
+                    }
+                    $rd write $batch
+                    $rd flush
+                    set batch_len [string length $batch]
+                    wait_for_condition [expr {$::valgrind ? 500 : 50}] 50 {
+                        [regexp {name=aof_bgrewrite_batch[^\n]*qbuf=(\d+)} [$primary client list] _ qbuf] &&
+                        $qbuf >= $batch_len
+                    } else {
+                        fail "Batch did not arrive in client querybuf before unpause"
+                    }
+                    $primary client unpause
+                    assert_equal 0 [$rd read]
                     for {set i 0} {$i < 4} {incr i} {
                         $rd read
                     }
@@ -332,12 +352,17 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                     $rd read
                     $rd close
                     wait_for_aof_on $primary
-                    # The INCR file the rewrite closed ends with a block that has both the
-                    # write and the SELECT. Had the write been flushed on its own before,
-                    # the rewrite would have had nothing to flush, and the new INCR file
-                    # would select its DB anyway.
-                    set block "[formatCommand set k1 v1][formatCommand SELECT 5]"
-                    assert_equal ";\r\n$block" [string range [read_binary_file $closed] end-[expr {[string length $block] + 2}] end]
+                    # The INCR file the rewrite closed ends with the flushed write block
+                    # followed by the trailing sync block selecting DB 5. Had the write
+                    # been flushed on its own before, the rewrite would have had nothing
+                    # to flush, and the new INCR file would select its DB anyway.
+                    set setk1 [formatCommand set k1 v1]
+                    set sel5 [formatCommand SELECT 5]
+                    set sel5_len [string length $sel5]
+                    regsub -all {([\\^$.|?*+()\[\]{}])} $setk1 {\\\1} setk1_re
+                    regsub -all {([\\^$.|?*+()\[\]{}])} $sel5 {\\\1} sel5_re
+                    set cksum_re [expr {$integrity eq "yes" ? "checksum:\\d+;" : ""}]
+                    assert {[regexp -- "${setk1_re}#HDR:v1;len:${sel5_len};startoff:(\\d+);reploff:\\1;${cksum_re}\r\n${sel5_re}\$" [read_binary_file $closed]]}
                     $primary config set aof-disable-auto-gc no
                     $primary debug loadaof
                     $primary select 5
@@ -367,7 +392,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                     # With appendfsync everysec, the write can come after the reply.
                     set aof [get_last_incr_aof_path $replica]
                     wait_for_condition 50 100 {
-                        [string match "*#HDR:v1;len:*;replid:$replid;reploff:*" [read_binary_file $aof]]
+                        [string match "*#HDR:v1;len:*;replid:$replid;startoff:*;reploff:*" [read_binary_file $aof]]
                     } else {
                         fail "The AOF doesn't have the new replication ID"
                     }
@@ -1059,6 +1084,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                     } elseif {$cmd eq "SYNC"} {
                         puts -nonewline $sock "\$[string length $rdb]\r\n$rdb"
                         puts -nonewline $sock "*3\r\n\$3\r\nSET\r\n\$7\r\nsync_k1\r\n\$2\r\nv1\r\n"
+                        puts -nonewline $sock "*3\r\n\$3\r\nSET\r\n\$7\r\nsync_k2\r\n\$2\r\nv2\r\n"
                         flush $sock
                         fconfigure $sock -blocking 0
                         fileevent $sock readable [list apply {{s} {
@@ -1090,24 +1116,27 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
             $replica select 0
             $replica replicaof 127.0.0.1 $fake_port
             wait_for_condition [expr {$::valgrind ? 500 : 100}] 100 {
-                [replica_value_matches_or_is_loading $replica sync_k1 v1]
+                [replica_value_matches_or_is_loading $replica sync_k2 v2]
             } else {
                 fail "Replica didn't receive write from pre-PSYNC primary"
             }
             wait_for_aof_on $replica
-            # Verify neither RESP base nor INCR file has any reploff/replid header fields.
+            # Verify neither RESP base nor INCR file has any reploff/replid/startoff header fields.
             set base_content [read_binary_file [get_base_aof_path $replica]]
             set incr_content [read_binary_file [get_last_incr_aof_path $replica]]
             assert_no_match "*reploff:*" $base_content
             assert_no_match "*replid:*" $base_content
+            assert_no_match "*startoff:*" $base_content
             assert_no_match "*reploff:*" $incr_content
             assert_no_match "*replid:*" $incr_content
+            assert_no_match "*startoff:*" $incr_content
             # Clean shutdown (exercises aofRecordReplicationOffset) and restart with aof-integrity-check yes.
             set manifest [aof_manifest_path $replica]
             restart_server 0 true false
             set replica [srv 0 client]
             $replica select 0
             assert_equal v1 [$replica get sync_k1]
+            assert_equal v2 [$replica get sync_k2]
             exec $::VALKEY_CHECK_AOF_BIN $manifest
         }
     } {} {tls:skip}

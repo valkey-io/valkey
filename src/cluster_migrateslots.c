@@ -1008,6 +1008,12 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->state = SLOT_IMPORT_WAIT_ACK;
     job->client = c;
     job->client->slot_migration_job = job;
+    /* This client just transitioned into a replicated slot-import client
+     * mid-command; open its replicated AOF alignment unit now so ESTABLISH
+     * is sealed after commandProcessed() proxies it to the replication stream. */
+    if (unlikely(server.aof_repl_offsets) && server.in_call == 1) {
+        aofAlignmentBeginReplicatedUnit(job->client);
+    }
     if (c && c->conn) {
         /* Upgrade connection to high priority */
         if (connSetPriority(c->conn, true) == C_ERR) {

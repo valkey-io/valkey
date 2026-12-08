@@ -2464,6 +2464,17 @@ void initServerConfig(void) {
     server.aof_cur_timestamp = 0;
     server.aof_running_checksum = 0;
     server.aof_integrity_active = 0;
+    server.aof_last_replid[0] = '\0';
+    server.aof_last_reploff = -1;
+    server.aof_stream_db_changed = 1;
+    server.aof_buf_ts_bytes = 0;
+    server.aof_buf_epoch = 0;
+    server.aof_blocks = server.aof_blocks_inline;
+    server.aof_blocks_count = 0;
+    server.aof_blocks_capacity = AOF_PENDING_BLOCKS_INLINE;
+    memset(&server.aof_repl_unit, 0, sizeof(server.aof_repl_unit));
+    server.aof_repl_unit_client = NULL;
+    server.aof_repl_unit_aborted_client = NULL;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
     server.aof_rewrite_time_last = -1;
     server.aof_rewrite_time_start = -1;
@@ -4075,21 +4086,33 @@ static void propagatePendingCommands(void) {
         transaction = 0;
     }
 
+    int track_alignment = unlikely(server.aof_repl_offsets) && !aofAlignmentInReplicatedUnit(server.current_client);
+
     if (transaction) {
+        aofUnitState unit;
+        if (track_alignment) aofAlignmentBeginUnit(&unit);
         /* We use dbid=-1 to indicate we do not want to replicate SELECT.
          * It'll be inserted together with the next command (inside the MULTI) */
         propagateNow(-1, &shared.multi, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
-    }
 
-    for (j = 0; j < server.also_propagate.numops; j++) {
-        rop = &server.also_propagate.ops[j];
-        serverAssert(rop->target);
-        propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
-    }
+        for (j = 0; j < server.also_propagate.numops; j++) {
+            rop = &server.also_propagate.ops[j];
+            serverAssert(rop->target);
+            propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+        }
 
-    if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate select */
         propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        if (track_alignment) aofAlignmentFinishUnit(&unit);
+    } else {
+        for (j = 0; j < server.also_propagate.numops; j++) {
+            aofUnitState unit;
+            rop = &server.also_propagate.ops[j];
+            serverAssert(rop->target);
+            if (track_alignment) aofAlignmentBeginUnit(&unit);
+            propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+            if (track_alignment) aofAlignmentFinishUnit(&unit);
+        }
     }
 
     serverOpArrayFree(&server.also_propagate);
@@ -4218,6 +4241,8 @@ void call(client *c, int flags) {
     if (bgIteration_blockClientIfRequired(c)) return;
 
     server.in_call++;
+    if (unlikely(server.aof_repl_offsets) && server.in_call == 1 && isReplicatedClient(c))
+        aofAlignmentBeginReplicatedUnit(c);
 
     long long dirty;
     struct ClientFlags client_old_flags = c->flag;
@@ -5340,6 +5365,7 @@ int finishShutdown(void) {
         /* Append only file: flush buffers and fsync() the AOF at exit */
         serverLog(LL_NOTICE, "Calling fsync() on the AOF file.");
         flushAppendOnlyFile(1);
+        aofRecordReplicationOffset();
         if (valkey_fsync(server.aof_fd) == -1) {
             serverLog(LL_WARNING, "Fail to fsync the AOF file: %s.", strerror(errno));
         }
@@ -7750,14 +7776,67 @@ int checkForSentinelMode(int argc, char **argv, char *exec_name) {
     return 0;
 }
 
+/* Restores the replication ID / offset that the loaded data corresponds to, to
+ * allow partial resynchronizations after a restart. Returns 1 if rsi has them. */
+static int restoreReplicationInfo(rdbSaveInfo *rsi) {
+    if (!rsi->repl_id_is_set || rsi->repl_offset < 0 ||
+        /* Leave room for the primary's offset increment and rebase. */
+        rsi->repl_offset == LLONG_MAX || server.primary_repl_offset > LLONG_MAX - rsi->repl_offset ||
+        /* Note that older implementations may save a repl_stream_db
+         * of -1 inside the RDB file in a wrong way, see more
+         * information in function rdbPopulateSaveInfo. */
+        rsi->repl_stream_db < 0 || rsi->repl_stream_db >= server.dbnum)
+        return 0;
+
+    if (!iAmPrimary()) {
+        memcpy(server.replid, rsi->repl_id, sizeof(server.replid));
+        server.primary_repl_offset = rsi->repl_offset;
+        /* If this is a replica, create a cached primary from this
+         * information, in order to allow partial resynchronizations
+         * with primaries. */
+        replicationCachePrimaryUsingMyself();
+        selectDb(server.cached_primary, rsi->repl_stream_db);
+    } else {
+        /* If this is a primary, we can save the replication info
+         * as secondary ID and offset, in order to allow replicas
+         * to partial resynchronizations with primaries. */
+        memcpy(server.replid2, rsi->repl_id, sizeof(server.replid));
+        server.second_replid_offset = rsi->repl_offset + 1;
+        /* Loading an RDB file creates the backlog first, to feed it the
+         * deletions of expired keys. */
+        if (!server.repl_backlog) createReplicationBacklog();
+        /* Rebase primary_repl_offset from rsi.repl_offset. */
+        server.primary_repl_offset += rsi->repl_offset;
+        server.repl_backlog->offset = server.primary_repl_offset - server.repl_backlog->histlen + 1;
+        rebaseReplicationBuffer(rsi->repl_offset);
+        server.repl_no_replicas_since = time(NULL);
+    }
+    return 1;
+}
+
 /* Function called at startup to load RDB or AOF file in memory. */
 void loadDataFromDisk(void) {
     ustime_t start = ustime();
     if (server.aof_state == AOF_ON) {
-        int ret = loadAppendOnlyFiles(server.aof_manifest);
+        rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
+        int ret = loadAppendOnlyFiles(server.aof_manifest, server.aof_repl_offsets ? &rsi : NULL);
         if (ret == AOF_FAILED || ret == AOF_OPEN_ERR) exit(1);
         if (ret != AOF_NOT_EXIST)
             serverLog(LL_NOTICE, "DB loaded from append only file: %.3f seconds", (float)(ustime() - start) / 1000000);
+
+        /* Restore the replication ID / offset recorded in the AOF. */
+        if (restoreReplicationInfo(&rsi)) {
+            if (iAmPrimary()) {
+                serverLog(LL_NOTICE, "Restored replication ID %s and offset %lld from the append only file",
+                          rsi.repl_id, rsi.repl_offset);
+            } else {
+                serverLog(LL_NOTICE, "Restored replication ID %s, offset %lld and DB %d from the append only file",
+                          rsi.repl_id, rsi.repl_offset, rsi.repl_stream_db);
+            }
+        } else if (server.aof_repl_offsets && !iAmPrimary() && (ret == AOF_OK || ret == AOF_TRUNCATED)) {
+            serverLog(LL_NOTICE, "The append only file doesn't end with a recorded replication offset, so this "
+                                 "replica will need a full sync");
+        }
     } else {
         rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
         int rsi_is_valid = 0;
@@ -7774,34 +7853,7 @@ void loadDataFromDisk(void) {
             serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
 
             /* Restore the replication ID / offset from the RDB file. */
-            if (rsi.repl_id_is_set && rsi.repl_offset != -1 &&
-                /* Note that older implementations may save a repl_stream_db
-                 * of -1 inside the RDB file in a wrong way, see more
-                 * information in function rdbPopulateSaveInfo. */
-                rsi.repl_stream_db != -1) {
-                rsi_is_valid = 1;
-                if (!iAmPrimary()) {
-                    memcpy(server.replid, rsi.repl_id, sizeof(server.replid));
-                    server.primary_repl_offset = rsi.repl_offset;
-                    /* If this is a replica, create a cached primary from this
-                     * information, in order to allow partial resynchronizations
-                     * with primaries. */
-                    replicationCachePrimaryUsingMyself();
-                    selectDb(server.cached_primary, rsi.repl_stream_db);
-                } else {
-                    /* If this is a primary, we can save the replication info
-                     * as secondary ID and offset, in order to allow replicas
-                     * to partial resynchronizations with primaries. */
-                    memcpy(server.replid2, rsi.repl_id, sizeof(server.replid));
-                    server.second_replid_offset = rsi.repl_offset + 1;
-                    /* Rebase primary_repl_offset from rsi.repl_offset. */
-                    server.primary_repl_offset += rsi.repl_offset;
-                    serverAssert(server.repl_backlog);
-                    server.repl_backlog->offset = server.primary_repl_offset - server.repl_backlog->histlen + 1;
-                    rebaseReplicationBuffer(rsi.repl_offset);
-                    server.repl_no_replicas_since = time(NULL);
-                }
-            }
+            rsi_is_valid = restoreReplicationInfo(&rsi);
         } else if (rdb_load_ret != RDB_NOT_EXIST) {
             serverLog(LL_WARNING, "Fatal error loading the DB, check server logs. Exiting.");
             exit(1);

@@ -3529,3 +3529,117 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         R 1 flushall
     }
 }
+
+start_cluster 2 2 {tags {logreqres:skip external:skip cluster aof network} overrides {appendonly yes aof-replication-offsets yes aof-integrity-check yes appendfsync always auto-aof-rewrite-percentage 0}} {
+    source tests/support/aofmanifest.tcl
+    set node0_id [R 0 CLUSTER MYID]
+    set node1_id [R 1 CLUSTER MYID]
+    set 16383_slot_tag "{6ZJ}"
+
+    test "Atomic slot import aligns CLUSTER SYNCSLOTS ESTABLISH and imported writes with startoff" {
+        set target_primary [srv 0 client]
+        set source_primary [srv -1 client]
+        set target_replica [srv -2 client]
+        set retries [expr {$::valgrind ? 500 : 100}]
+
+        wait_for_condition $retries 100 {
+            [status $target_replica master_link_status] eq "up"
+        } else {
+            fail "Target replica didn't sync"
+        }
+
+        # Write an initial key on target (slot 3300 belongs to node 0) so its INCR AOF
+        # has a baseline replid/offset and active replication backlog before the slot import begins.
+        $target_primary set "{b}base_key" 1
+        wait_for_ofs_sync $target_primary $target_replica
+        waitForBgrewriteaof $target_primary
+        waitForBgrewriteaof $target_replica
+
+        # Populate source slot 16383 and migrate it to target (node 0).
+        for {set i 0} {$i < 20} {incr i} {
+            $source_primary set "${16383_slot_tag}:k:$i" "val_$i"
+        }
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        wait_for_migration 0 16383
+        wait_for_countkeysinslot 0 16383 20
+        wait_for_countkeysinslot 2 16383 20
+        wait_for_ofs_sync $target_primary $target_replica
+
+        foreach level {0 -2} {
+            wait_for_condition $retries 100 {
+                [s $level aof_buffer_length] == 0
+            } else {
+                fail "AOF buffer wasn't flushed on level $level"
+            }
+        }
+
+        # Verify on both importing primary and its replica that ESTABLISH has a
+        # non-zero (startoff, reploff] interval (not mis-stamped as zero-width
+        # (R, R] with a phantom gap), and all INCR blocks satisfy startoff rules.
+        foreach {label node} [list primary $target_primary replica $target_replica] {
+            set data [read_binary_file [get_last_incr_aof_path $node]]
+            set pos 0
+            set total [string length $data]
+            set prev_reploff -1
+            set seen_establish 0
+            set seen_finish 0
+            while {$pos < $total} {
+                set nl [string first "\r\n" $data $pos]
+                assert {$nl != -1}
+                set line [string range $data $pos [expr {$nl - 1}]]
+                set pos [expr {$nl + 2}]
+                assert {[string match "#HDR:v1;*" $line]}
+                set fields [split [string range $line 8 end] ";"]
+                set len -1; set has_startoff 0; set startoff -1; set has_reploff 0; set reploff -1; set has_replid 0
+                foreach f $fields {
+                    if {$f eq ""} continue
+                    lassign [split $f ":"] k v
+                    if {$k eq "len"} { set len $v }
+                    if {$k eq "replid"} { set has_replid 1 }
+                    if {$k eq "startoff"} { set has_startoff 1; set startoff $v }
+                    if {$k eq "reploff"} { set has_reploff 1; set reploff $v }
+                }
+                assert {$len >= 0}
+                set payload [string range $data $pos [expr {$pos + $len - 1}]]
+                incr pos $len
+                assert_equal 1 $has_reploff
+                if {$has_startoff} {
+                    set eff_startoff $startoff
+                } else {
+                    assert {$prev_reploff != -1}
+                    set eff_startoff $prev_reploff
+                }
+                assert {$eff_startoff <= $reploff}
+                if {$prev_reploff != -1 && !$has_replid} {
+                    assert {$eff_startoff >= $prev_reploff}
+                    if {$eff_startoff == $prev_reploff} {
+                        assert_equal 0 $has_startoff
+                    } else {
+                        assert_equal 1 $has_startoff
+                    }
+                }
+                if {[string first "ESTABLISH" $payload] != -1} {
+                    set seen_establish 1
+                    # Regression check: ESTABLISH must consume replication bytes,
+                    # never be stamped as zero-width (R, R].
+                    assert {$reploff > $eff_startoff}
+                }
+                if {[string first "FINISH" $payload] != -1} {
+                    set seen_finish 1
+                    assert {$reploff > $eff_startoff}
+                }
+                set prev_reploff $reploff
+            }
+            assert_equal $total $pos
+            assert_equal 1 $seen_establish
+            assert_equal 1 $seen_finish
+
+            set dir [lindex [$node config get dir] 1]
+            set appenddirname [lindex [$node config get appenddirname] 1]
+            set appendfilename [lindex [$node config get appendfilename] 1]
+            set manifest [file join $dir $appenddirname $appendfilename$::manifest_suffix]
+            catch {exec $::VALKEY_CHECK_AOF_BIN $manifest} out
+            assert_match "*All AOF files and manifest are valid*" $out
+        }
+    }
+}

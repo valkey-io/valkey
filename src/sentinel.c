@@ -1515,6 +1515,24 @@ sentinelValkeyInstance *getSentinelValkeyInstanceByAddrAndRunID(dict *instances,
     sentinelAddr *ri_addr = NULL;
 
     serverAssert(addr || runid); /* User must pass at least one search param. */
+    if (addr != NULL && sentinel.resolve_hostnames) {
+        /* Try to match by hostname first. Resolving addr is a blocking DNS
+         * lookup, and Sentinels call this for every hello they receive: a
+         * known Sentinel announces the same hostname, so it needs none. */
+        di = dictGetIterator(instances);
+        while ((de = dictNext(di)) != NULL) {
+            sentinelValkeyInstance *ri = dictGetVal(de);
+
+            if (runid && !ri->runid) continue;
+            if ((runid == NULL || strcmp(ri->runid, runid) == 0) && ri->addr->port == port &&
+                !strcasecmp(ri->addr->hostname, addr)) {
+                instance = ri;
+                break;
+            }
+        }
+        dictReleaseIterator(di);
+        if (instance != NULL) return instance;
+    }
     if (addr != NULL) {
         /* Try to resolve addr. If hostnames are used, we're accepting an ri_addr
          * that contains a hostname only and can still be matched based on that.

@@ -585,7 +585,7 @@ start_server {tags {"modules external:skip"} overrides {enable-protected-configs
 
 # Valgrind will complain that the process terminated by a signal, skip it.
 tags {"valgrind:skip"} {
-    start_server {tags {"modules external:skip"} overrides {enable-protected-configs yes}} {
+    start_server {tags {"modules external:skip"} overrides {enable-protected-configs yes crash-memcheck-enabled no}} {
         r module load $testmodule
 
         test {CONFIG SET lua-enable-insecure-api panics when every engine reset toggles it} {

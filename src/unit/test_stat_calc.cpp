@@ -14,7 +14,7 @@ static monotime fakeGetMonotonicUs(void);
 static monotime (*origGetMonotonicUs)(void);
 }
 
-static const long ONE_SECOND_IN_MICROS = 1000000;
+static const int64_t ONE_SECOND_IN_MICROS = 1000000;
 
 static monotime fakeMonotimeUs;
 
@@ -167,7 +167,7 @@ TEST_F(StatCalcTest, TrendRising) {
      * Short-term: last two slots (420 -> 470) over 0.5s = 100.0 */
     for (int i = 0; i < 50; i++) {
         fakeMonotimeUs += ONE_SECOND_IN_MICROS / 10;
-        trendCalculator_recordMetric(trend, (long)(i * 10));
+        trendCalculator_recordMetric(trend, (int64_t)(i * 10));
     }
     EXPECT_DOUBLE_EQ(trendCalculator_changePerSecShortTerm(trend), 100.0);
 }
@@ -181,7 +181,27 @@ TEST_F(StatCalcTest, TrendFalling) {
      * Short-term: last two slots (80 -> 30) over 0.5s = -100.0 */
     for (int i = 0; i < 50; i++) {
         fakeMonotimeUs += ONE_SECOND_IN_MICROS / 10;
-        trendCalculator_recordMetric(trend, (long)(500 - i * 10));
+        trendCalculator_recordMetric(trend, (int64_t)(500 - i * 10));
     }
     EXPECT_DOUBLE_EQ(trendCalculator_changePerSecShortTerm(trend), -100.0);
+}
+
+TEST_F(StatCalcTest, TpsLargeTransactionCount) {
+    /* Verify 64-bit unsigned transaction counts above UINT32_MAX. */
+    uint64_t count_over_32bit = UINT64_C(1) << 33;
+    fakeMonotimeUs += ONE_SECOND_IN_MICROS;
+    tpsCalculator_record(tps, count_over_32bit);
+    EXPECT_DOUBLE_EQ(tpsCalculator_averageTps(tps), (double)count_over_32bit);
+}
+
+TEST_F(StatCalcTest, TrendLargeMetricValues) {
+    /* Verify 64-bit signed metric values (positive and negative) above INT32_MAX. */
+    int64_t step = INT64_C(1) << 40;
+    fakeMonotimeUs += TREND_INTERVAL;
+    trendCalculator_recordMetric(trend, step); /* Initial baseline across all 10 slots */
+
+    fakeMonotimeUs += TREND_INTERVAL;
+    trendCalculator_recordMetric(trend, -step); /* Drop by 2 * step over 0.5s */
+
+    EXPECT_DOUBLE_EQ(trendCalculator_changePerSecShortTerm(trend), -4.0 * (double)step);
 }

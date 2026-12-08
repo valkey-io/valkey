@@ -9,6 +9,9 @@
 #ifndef STAT_CALC_H
 #define STAT_CALC_H
 
+#include "fmacros.h"
+#include <stdint.h>
+
 /* =========================== TPS Calculator =============================== */
 
 /* A TPS calculator computes a rolling average TPS over a specified time window.
@@ -19,13 +22,13 @@
 
 typedef struct tpsCalculator tpsCalculator;
 
-tpsCalculator *tpsCalculator_create(int window_secs);
+tpsCalculator *tpsCalculator_create(int32_t window_secs);
 
 void tpsCalculator_free(tpsCalculator *calc);
 
 /* Add a datapoint of new transactions to the calculator. This should be called at minimum 10 times
  * over the window for smooth results. */
-void tpsCalculator_record(tpsCalculator *calc, unsigned long transactions);
+void tpsCalculator_record(tpsCalculator *calc, uint64_t transactions);
 
 /* Retrieve the average TPS over the calculator's window */
 double tpsCalculator_averageTps(tpsCalculator *calc);
@@ -43,14 +46,14 @@ double tpsCalculator_averageTps(tpsCalculator *calc);
  */
 typedef struct trendCalculator trendCalculator;
 
-trendCalculator *trendCalculator_create(int window_secs);
+trendCalculator *trendCalculator_create(int32_t window_secs);
 
 void trendCalculator_free(trendCalculator *calc);
 
 /* Add a datapoint to the calculator. Should be called at minimum 10 times
  * over the window for smooth results. If the metric is highly volatile,
  * calling more often reduces the impact of individual outliers. */
-void trendCalculator_recordMetric(trendCalculator *calc, long metric_value);
+void trendCalculator_recordMetric(trendCalculator *calc, int64_t metric_value);
 
 /* Get the rate of change using only the final 10% of the window.
  * More responsive to sudden changes but noisier than the full-window trend. */

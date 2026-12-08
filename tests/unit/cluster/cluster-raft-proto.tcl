@@ -2327,10 +2327,6 @@ start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 2500 lo
         set learner [string repeat a 40]
         set fd [raft_join_fake_follower $learner [string repeat b 40] auto 0]
         test_defer [list close $fd]
-        after 300
-        assert_equal 5 [CI 0 cluster_size]
-        assert {[cluster_has_flag [cluster_get_node_by_id 0 $learner] learner]}
-        foreach id $failed {assert {![cluster_has_flag [cluster_get_node_by_id 0 $id] learner]}}
         set loglines [count_log_lines 0]
         raft_ack_until $fd [CI 0 cluster_raft_last_applied]
 

@@ -300,7 +300,7 @@ Where eviction still runs in memory, it follows `maxmemory-policy`: by idle time
 
 **Accounting.** Spill IO takes time, and during that time the memory is still in use. The server keeps a running estimate of what the spills in flight will free: each spill is sized on the storage engine's thread at serialize time, and spills not yet sized count as the mean of recent ones. `extStorageSpillOverMaxmemory` submits only until that estimate covers the shortfall. Without this the server would spill far past `maxmemory` on every write burst.
 
-**Completion.** `beforeSleep()` polls the engine. For each finished put the memory value is freed, the state becomes `ONLY_FLASH`, and any client blocked on the key is unblocked.
+**Completion.** `beforeSleep()` polls the storage engine. For each finished put the memory value is freed, the state becomes `ONLY_FLASH`, and any client blocked on the key is unblocked. The free follows `lazyfree-lazy-eviction`, as eviction does, so a large value is freed on a background thread.
 
 The write that triggered the spill proceeds. What happens as memory climbs is [Memory pressure](#6-memory-pressure-throttling-and-oom).
 
@@ -354,9 +354,9 @@ Following details matter:
 - **Load replay.** AOF replay and the inline commands of a forkless full sync (`RDB_OPCODE_UPDATE`) call the command directly, not through `processCommand()`. A replayed command can name a key spilled earlier in the same load. It gets the synchronous read. No client is served while loading.
 - **Replicated commands on a replica.** The replication client cannot block. See [Replication](#10-replication).
 
-**The synchronous read.** The main thread submits a get and polls the storage engine in a loop until its completion arrives, about 100 to 150 µs on local NVMe. If the storage engine refuses the get as busy, the main thread polls completions and submits it again. If a get is already in flight, it waits for that one. If a put is in flight, it waits for the put, then gets. This is the one exception to tenet 2, and the one path on which a stalled storage engine stalls the main thread. A module thread that holds the module lock does this read itself.
+**The synchronous read.** The main thread submits a get and polls the storage engine in a loop until its completion arrives, about 100 to 150 µs on local NVMe. If the storage engine refuses the get as busy, the main thread polls completions and submits it again. If a get is already in flight, it waits for that one. If a put is in flight, it waits for the put, then gets. This is an exception to tenet 2, and a path on which a stalled storage engine stalls the main thread. A module thread that holds the module lock does this read itself.
 
-**Keeping a value in memory.** A key that was just fetched can be picked for spilling again before the command that needed it runs. A hold keeps it in memory for that window. The hold is a count per key in a small table in the tiering code, keyed by physical database id and key name. The object header and the core dict are not touched. Spill selection skips any key in the table. Whoever needs a set of keys at once takes one hold over all of them and releases it at one point it already has. A transaction holds every key its queued commands fetched, until `EXEC` completes. A script holds its declared keys, until it returns. `BRPOPLPUSH` and `BLMOVE` hold their destination key, until the client is served or stops waiting. Freeing the client releases its hold, so a disconnect never leaks one. A key held twice stays until both releases. Deleting a held key is allowed, since the hold only stops spill. The destination of `BLMOVE` is pushed to in the same step that serves the client, with no second pass through the fetch check, so it must already be in memory. A destination that does not exist yet is held on creation.
+**Keeping a value in memory.** A key that was just fetched can be picked for spilling again before the command that needed it runs. A hold keeps it in memory for that window. The hold is a count per key in a small table in the tiering code, keyed by physical database id and key name. The object header and the core dict are not touched. Spill selection skips any key in the table. Whoever needs a set of keys at once takes one hold over all of them and releases it at one point it already has. A transaction holds every key its queued commands fetched, until `EXEC` completes. A blocked multi-key command holds every key it names, until the command runs. A script holds its declared keys, until it returns. `BRPOPLPUSH` and `BLMOVE` hold their destination key, until the client is served or stops waiting. Freeing the client releases its hold, so a disconnect never leaks one. A key held twice stays until both releases. Deleting a held key is allowed, since the hold only stops spill. The destination of `BLMOVE` is pushed to in the same step that serves the client, with no second pass through the fetch check, so it must already be in memory. A destination that does not exist yet is held on creation.
 
 ## 4. The storage engine interface
 
@@ -392,6 +392,7 @@ A call returns `OK`, `NOT_FOUND`, `WOULDBLOCK` for busy and retry later, or one 
 
 - It stores bytes and returns bytes. It never sees the object layout.
 - A put reports the value's in-memory size in its completion, measured at serialize time, so spill accounting costs the main thread nothing.
+- It reports the memory it uses, its index included. The valkey server adds that to used memory, so `maxmemory` covers it, and spill, throttle and OOM all see it.
 - Requests on one key are applied in submission order, so a delete followed by a put of the same key leaves the put. Completions may still arrive in any order.
 - It owns its threads, its capacity and its reclaim. When it is out of room it says `ERR_FULL`, and when it cannot take a request it says `WOULDBLOCK`. Under eviction mode `ALL` it frees room by dropping records of its choosing. Each drop is reported as a completion. A drop is reported after the completion of the put that wrote the record, and before the completion of any later request on that key. Under `OFF` it drops nothing.
 
@@ -462,7 +463,7 @@ flowchart LR
 
 | Cost | Where | Size |
 | :---- | :---- | :---- |
-| Index | memory | 16 B per record, plus a bucket array that doubles as it grows. |
+| Index | memory | 16 B per record, plus a bucket array that doubles as it grows. It counts against `maxmemory`. |
 | Staging buffer | memory | Up to 1 MiB. |
 | Record header | disk | Lengths, database id, CRC32 of header, key and value. The key is stored with the value. |
 | Write amplification | device | 1.4 to 1.7x. |
@@ -611,7 +612,7 @@ The TTL lives on the key in memory. The storage engine stores no time and never 
 
 - Commands wait for the delete to complete. They then see no key, and no `SET` or new spill of that name can land before the delete.
 - Upstream's expiry policy decides whether to delete. Tiering only changes how.
-- `FLUSHDB`, `FLUSHALL` and `SWAPDB` drain deletes in flight first, because a completion finds its key by database id.
+- `FLUSHDB` and `FLUSHALL` drain deletes in flight first, because they drop the keys those completions look up. `SWAPDB` needs no drain: requests and completions carry the physical database id, which a swap does not change, and blocked clients are tracked by key name.
 
 ## 8. Built-in and module storage engines
 
@@ -668,6 +669,8 @@ BGSAVE
   one writer, one RDB
 ```
 
+**The one writer.** In a fork save the child is the writer. The storage engine's thread in the parent streams its records into a pipe. The child reads them and writes them, with its own memory entries, into the one RDB. It computes the checksum over everything it writes, so one checksum covers both sides. In a forkless save the background iteration thread is the writer, and no pipe is needed.
+
 **The cut.**
 
 - `BGSAVE` does not return to the event loop before the cut. From `BGSAVE` to the cut the main thread only polls completions. It runs no command and submits no spill, so no write lands in that window.
@@ -679,7 +682,7 @@ BGSAVE
 
 **No new RDB opcode.** A record in the storage engine is a DUMP payload: the type byte, the value, a 2-byte RDB version and an 8-byte CRC64. The producer drops the version and the CRC and writes it as `[expire time] type key value`, the same entry the memory side writes. Each key appears once, as it was at the cut. In-flight requests drain before the cut, and a value is in one place at the cut. The storage engine's stream holds every record as it was at the cut, even one that a later get or delete consumes. How it does that is the storage engine's choice. The loader needs no duplicate handling.
 
-**AOF rewrite** uses the same path. The AOF stream itself records commands only. Spill and fetch never appear in it.
+**AOF rewrite** uses the same path when the base file has an RDB preamble, which is the default. With tiering enabled, `aof-use-rdb-preamble no` is refused, at startup and on `CONFIG SET`. A command-only base file would need each record written as a `RESTORE`, which is future work. The AOF stream itself records commands only. Spill and fetch never appear in it.
 
 **Load.** An RDB loads into memory. Once over `maxmemory`, the loader spills as it goes, so a dataset larger than memory loads without exceeding the limit. A restart loads from the RDB or AOF, and the storage engine starts empty: nothing from a previous run is read.
 
@@ -713,11 +716,11 @@ How it works, in four steps:
 
 **Loading on the replica.** The replica loads into memory and spills under its own `maxmemory` as it goes. A replica with less memory than its primary holds more in the storage engine, so its storage engine is sized for that.
 
-**Steady state.** The replica applies the primary's commands in order. The replication client itself never blocks. Each command is handed to a fake client from a pool. A fake client whose key is in the replica's storage engine blocks on the fetch like any client, and a queue keeps the commands in stream order. A primary's expiry or eviction of a key whose value is in the storage engine arrives as `DEL`. The replica deletes its key and its record.
+**Steady state.** The replica applies the primary's commands in order. The replication client itself never blocks. Each command is handed to a fake client from a pool. A fake client whose key is in the replica's storage engine blocks on the fetch like any client, and a queue keeps the commands in stream order. Each fake client carries the offset of its command, and the replica's applied offset moves only when that command has run. So the offset never passes a command that waits on a fetch, and `WAIT` and synchronous replication count only writes the replica has applied. A primary's expiry or eviction of a key whose value is in the storage engine arrives as `DEL`. The replica deletes its key and its record.
 
 **Failover.** A promoted replica has every key. Values in its storage engine are served from there. Nothing reloads.
 
-**Slot migration** is designed separately. That design is in progress and is not part of this document.
+**Slot migration** is designed separately. That design is in progress and is not part of this document. Until it lands, `CLUSTER MIGRATESLOTS` is refused with an error while tiering is enabled. It forks a child that reads values from memory, so it would miss values in the storage engine. `MIGRATE` works, since it is a keyed command and fetches first.
 
 **Alternatives considered.** Replicating placement, so a replica spills what its primary spills: couples two nodes with possibly different memory, for no gain in correctness. Spill and fetch as replicated operations: neither changes the dataset, and both would double the stream.
 
@@ -728,11 +731,11 @@ Keys stay in memory, so most commands need no tiering awareness. One rule covers
 | Commands | Behavior on a key whose value is in the storage engine |
 | :---- | :---- |
 | **Reads** `GET`, `HGET`, `LRANGE`, `ZSCORE`, `SMEMBERS`, `DUMP`, `SORT`, `GETDEL`, ... | Fetched, then run. The value is promoted to memory. |
-| **Writes** `SET`, `HSET`, `LPUSH`, `INCR`, `APPEND`, `RESTORE`, ... | Fetched, then run. A write that replaces the whole value still fetches first. |
+| **Writes** `SET`, `HSET`, `LPUSH`, `INCR`, `APPEND`, `RESTORE`, ... | Fetched, then run. A write that replaces the whole value without reading it, such as a plain `SET`, does not fetch. It submits a delete and runs when the delete completes. The value is never read back or brought into memory. |
 | **Deletes** `DEL`, `UNLINK` | The record deleted and then the key is removed from memory layer, no fetch. |
 | **Metadata only** `EXISTS`, `TYPE`, `TTL`, `PTTL`, `EXPIRETIME`, `EXPIRE`, `PERSIST`, `TOUCH`, `OBJECT IDLETIME`, `OBJECT FREQ` | Run without a fetch. They read or write the key entry only, which is in memory. A command flag marks them, and the fetch check passes them. The list is exact: `OBJECT ENCODING`, `MEMORY USAGE`, `DEBUG OBJECT` and `DUMP` read the value, so they fetch. `TYPE` on a module type reads the type name from the value, so it fetches. A metadata command on a key in flight blocks until the completion, like `DEL`, since `EXPIRE` and `PERSIST` can replace the object. A cold key stays cold when a client only polls it. |
 | **Keyspace scans** `SCAN`, `KEYS`, `DBSIZE`, `RANDOMKEY` | See every key, since every key is in memory. They name no key, so nothing is fetched. |
-| **Multi-key** `MGET`, `SUNIONSTORE`, `RENAME`, `COPY`, `MOVE`, ... | Every value in the storage engine that the command names is fetched, and the client blocks once for all of them. |
+| **Multi-key** `MGET`, `SUNIONSTORE`, `RENAME`, `COPY`, `MOVE`, ... | Every value in the storage engine that the command names is fetched, and the client blocks once for all of them. The keys are held in memory until the command runs, so one that lands early is not spilled again. |
 | **Blocking** `BLPOP`, `BLMPOP`, `XREAD BLOCK`, `BRPOPLPUSH`, `BLMOVE` | Keys are fetched before the command blocks, and again when the client is served. `BRPOPLPUSH` and `BLMOVE` hold their destination key in memory while blocked, because the push to it happens as the client is served. |
 | **Transactions** `MULTI` / `EXEC` | At `EXEC`, the keys of every queued command are fetched in parallel, following queued `SELECT` and `SWAPDB`, and held until `EXEC` completes. A key a queued command reaches that is not in memory, such as one behind a `SWAPDB` run by a queued script, gets the synchronous read. |
 | **Scripts** `EVAL`, `FCALL` | Declared keys are fetched before the script runs, as a prefetch. A key the script reaches that is not in memory, undeclared or moved by `SELECT`, is read synchronously, once. The main thread waits for it. |
@@ -744,6 +747,7 @@ Keys stay in memory, so most commands need no tiering awareness. One rule covers
 | **`FLUSHDB`, `FLUSHALL`** | Wait for requests in flight, drop the keyspace, and tell the storage engine to drop the database's records. |
 | **`SWAPDB`** | Records are addressed by database id, so the valkey server keeps a logical to physical id map and swaps that. Records do not move. |
 | **`MIGRATE`** | A keyed command. It fetches, then `DUMP` runs. |
+| **`CLUSTER MIGRATESLOTS`** | Refused with an error while tiering is enabled, until the slot migration design lands. |
 
 Three things a reader may expect that are not there:
 
@@ -854,7 +858,7 @@ Related work: a data tiering fuzzer ([#43](https://github.com/dubey02/valkey-dat
 
 **Portability.** An RDB saved from a tiered node with most values in the storage engine is loaded on an upstream `valkey-server`, on a build without tiering, and on a tiered node. `DEBUG DIGEST` matches on all. `valkey-check-rdb` passes.
 
-**Zero overhead when off.** Three binaries are built from one commit: upstream, built without tiering, and built with tiering disabled. Each runs the same `valkey-benchmark` configs at least five times on a pinned, otherwise idle host. Medians and 95% confidence intervals are reported, not means. The build without tiering must match upstream within the interval on every config. The build with tiering disabled must match too, which is the cost of the header bit test. An ambiguous result is re-run, not rounded to a pass.
+**Zero overhead when off, and on memory hits.** Three binaries are built from one commit: upstream, built without tiering, and built with tiering. The last one runs twice: with tiering disabled, and with tiering enabled and `maxmemory` above the dataset so nothing spills. Each runs the same `valkey-benchmark` configs at least five times on a pinned, otherwise idle host. Medians and 95% confidence intervals are reported, not means. The build without tiering must match upstream within the interval on every config. The build with tiering disabled must match too, which is the cost of the header bit test. The run with tiering enabled must match as well, which shows a command on a value in memory runs at upstream speed. An ambiguous result is re-run, not rounded to a pass.
 
 # Future Work
 
@@ -877,7 +881,6 @@ Alternatives tied to one decision or one block are discussed there. These are th
 - **A hard memory cap above which the valkey server evicts instead of spilling.** The spill queue already bounds the lag, and evicting spilled keys frees only metadata. Throttle the writer, evict only when spill is stuck.
 - **Refuse writes with OOM whenever a spill round finds nothing to spill.** A round can find nothing while plenty is in flight, so this refuses writes a few bytes over `maxmemory`. Writes are refused only above the 120% cap, and the throttle covers the band below it.
 - **Spin the main thread when the storage engine queue is full on a fetch.** A stalled storage engine then stalls every client. A deferred list retried each loop blocks only the clients on the key.
-- **Store the storage engine's index in the valkey server's allocator so it counts against `maxmemory`.** The valkey server would spill to make room for its own index, a feedback loop. The index is reported separately and the operator sizes for it.
 - **Per-segment age tracking in the storage engine for LRU reclaim.** Segment headers, a second segment picker beside GC, 16 bytes per record. Random reclaim costs nothing and is good enough while the hot set is in memory.
 - **Runtime storage engine swap.** No safe story for in-flight data. Selection is immutable at startup.
 - **Deliberate compression in the tiering path.** Upstream's streaming compression ([#3853](https://github.com/valkey-io/valkey/issues/3853)) covers the replication stream. Tiering adds no codec of its own.

@@ -2903,6 +2903,11 @@ void sentinelProcessHelloMessage(char *hello, int hello_len) {
                 if (removed) sentinelUpdateSentinelAddressInAllPrimaries(si);
                 sentinelFlushConfig();
             }
+        } else if (sentinel.resolve_hostnames && strcasecmp(si->addr->hostname, token[0])) {
+            /* Matched by IP, for example after a restart loaded the Sentinel
+             * from a known-sentinel line saved with its IP. Keep the hostname
+             * it announces, so its next hello matches without a lookup. */
+            si->addr->hostname = sdscpy(si->addr->hostname, token[0]);
         }
 
         /* Update local current_epoch if received current_epoch is greater.*/

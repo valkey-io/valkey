@@ -3049,16 +3049,34 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble no]
         test_defer {R 0 CONFIG SET aof-use-rdb-preamble yes}
         test_defer {
-            set_debug_prevent_pause 0
-            catch {R 2 CLUSTER ADDSLOTS 16383}
-            catch {wait_for_migration 2 16383}
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 0 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 1 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {set_debug_prevent_pause 0}
+            set has_owner 0
+            foreach idx {0 1 2} {
+                if {![catch {is_slot_migrated $idx 16383} owned] && $owned} {
+                    set has_owner 1
+                    break
+                }
+            }
+            if {$has_owner} {
+                catch {ensure_slot_on_node 2 16383}
+            } else {
+                catch {R 2 CLUSTER ADDSLOTS 16383}
+                catch {wait_for_migration 2 16383}
+            }
             catch {wait_for_cluster_state ok}
+            catch {R 0 FLUSHDB SYNC}
             catch {R 2 FLUSHDB SYNC}
         }
 
         # Populate slot 16383 on node 2 and start importing into node 0.
         populate 500 "$16383_slot_tag:1:" 1000 -2
         set_debug_prevent_pause 1
+        test_defer_fail {
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+        }
         assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
         set jobname [get_job_name 2 16383]
         wait_for_migration_field 2 $jobname state waiting-to-pause

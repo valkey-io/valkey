@@ -118,7 +118,6 @@ test "A hello published on a monitored instance does not move a healthy primary 
     # This is also how the old primary looks to Sentinel after a failover,
     # until Sentinel converts it.
     R $replica_id REPLICAOF NO ONE
-    test_defer [list R $replica_id REPLICAOF [get_instance_attrib valkey $primary_id host] [lindex $addr 1]]
     wait_for_replica_role_reported $ip $port master
 
     publish_hello $primary_id [string repeat c 40] $epoch $ip $port
@@ -126,6 +125,10 @@ test "A hello published on a monitored instance does not move a healthy primary 
     foreach_sentinel_id id {
         assert_equal master [replica_role_reported $id $ip $port]
     }
+
+    # Make the replica follow the primary again. If the test fails before this
+    # point, the init tests of the next unit recreate the replication setup.
+    R $replica_id REPLICAOF [get_instance_attrib valkey $primary_id host] [lindex $addr 1]
 }
 
 test "A hello published on a monitored instance moves a down primary only to a replica reporting itself as primary" {
@@ -144,13 +147,12 @@ test "A hello published on a monitored instance moves a down primary only to a r
     set unknown_port [find_available_port $::valkey_base_port $::valkey_port_count]
 
     # Without a reachable quorum Sentinel does not fail the primary over itself.
+    set quorums {}
     foreach_sentinel_id id {
-        set quorum [dict get [S $id SENTINEL PRIMARY mymaster] quorum]
+        lappend quorums [dict get [S $id SENTINEL PRIMARY mymaster] quorum]
         S $id SENTINEL SET mymaster quorum [expr {[llength $::sentinel_instances] + 1}]
-        test_defer [list S $id SENTINEL SET mymaster quorum $quorum]
     }
     kill_instance valkey $primary_id
-    test_defer [list restart_instance valkey $primary_id]
     foreach_sentinel_id id {
         wait_for_condition 1000 50 {
             [string match "*s_down*" [dict get [S $id SENTINEL PRIMARY mymaster] flags]]
@@ -168,6 +170,14 @@ test "A hello published on a monitored instance moves a down primary only to a r
     wait_for_replica_role_reported $ip $port master
     publish_hello $replica_id [string repeat f 40] $epoch $ip $port
     assert_primary [list $ip $port] [lrepeat [llength $::sentinel_instances] $epoch]
+
+    # Restart the old primary and restore the quorum. If the test fails before
+    # this point, the init tests of the next unit restart the killed instance
+    # and monitor the primary again with the default quorum.
+    restart_instance valkey $primary_id
+    foreach_sentinel_id id {
+        S $id SENTINEL SET mymaster quorum [lindex $quorums $id]
+    }
 }
 
 test "(post-cleanup) Remove the hello publisher user and restore the publish period" {

@@ -2959,6 +2959,39 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         assert_equal x [$rd read]
         foreach c [list $w1 $w2 $rd] { $c close }
     }
+
+    test "SWAPDB: the tracking flush message is held until the swap is durable" {
+        set rd [valkey_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client tracking on
+        $rd read
+        $rd get swp:k
+        $rd read
+
+        r DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client]
+        $w swapdb 0 1
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] >= 1
+        } else {
+            fail "SWAPDB reply was not held"
+        }
+        set fd [$rd channel]
+        fconfigure $fd -blocking 0
+        after 300
+        set early [read $fd]
+        fconfigure $fd -blocking 1
+        assert_equal "" $early
+
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {invalidate {}} [$rd read]
+        $w close
+        $rd close
+        # Restore the databases for the tests that follow.
+        r swapdb 0 1
+    }
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes hz 1}} {

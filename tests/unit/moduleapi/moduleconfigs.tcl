@@ -423,6 +423,39 @@ start_server {tags {"modules acl"}} {
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
 
+    test {Failed CONFIG SET requirepass keeps the default user in sync after a successful nested CONFIG SET requirepass} {
+        test_defer {r acl setuser default on nopass}
+        # The failing apply runs CONFIG SET requirepass bar, which succeeds.
+        r moduleconfigs.nested_set_on_fail 9
+        test_defer {r moduleconfigs.nested_set_on_fail 0}
+        r config resetstat
+        catch {r config set requirepass outer moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        # Two CONFIG SET calls ran, and only the outer one failed.
+        assert_match {calls=2,*,failed_calls=1} [cmdrstat config\\|set r]
+        assert_equal {requirepass {}} [r config get requirepass]
+        set c [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$c close}
+        catch {$c ping} res
+        assert_equal PONG $res
+    }
+
+    test {Failed nested CONFIG SET of lua-enable-insecure-api keeps the script cache} {
+        test_defer {r config set lua-enable-insecure-api no}
+        set sha [r script load {return 1}]
+        # The failing apply runs CONFIG SET lua-enable-insecure-api no locale-collate <invalid>.
+        r moduleconfigs.nested_set_on_fail 8
+        test_defer {r moduleconfigs.nested_set_on_fail 0}
+        r config resetstat
+        catch {r config set lua-enable-insecure-api yes moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        # The nested CONFIG SET ran and failed too.
+        assert_match {calls=2,*,failed_calls=2} [cmdrstat config\\|set r]
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_equal {1} [r script exists $sha]
+        assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
+    }
+
     test {Failed module config apply re-runs the failing apply on rollback} {
         set calls [r moduleconfigs.longlong_apply_calls]
         # numeric's apply fails forward, and is re-run once with the restored values.
@@ -492,5 +525,38 @@ start_server {tags {"modules acl"}} {
         assert_equal 1 [r moduleconfigs.nested_config_set 0]
         assert_equal {appendonly no} [r config get appendonly]
         assert_default_password_kept $h
+    }
+
+    test {Set-phase failure after a nested CONFIG SET requirepass from a set callback reconciles the default user} {
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        # numeric's set callback runs CONFIG SET requirepass bar, which succeeds.
+        r moduleconfigs.nested_config_set 3
+        test_defer {r moduleconfigs.nested_config_set 0}
+        catch {r config set requirepass foo moduleconfigs.numeric 1000 maxmemory-policy bogus} err
+        assert_match {*maxmemory-policy*} $err
+        assert_equal 1 [r moduleconfigs.nested_config_set 0]
+        # The default user follows the restored, empty requirepass.
+        assert_equal {requirepass {}} [r config get requirepass]
+        assert_equal {} [dict get [r acl getuser default] passwords]
+        # A later CONFIG SET requirepass bar is applied.
+        r acl setuser default on resetpass >q
+        r config set requirepass bar
+        test_defer {r config set requirepass ""}
+        set rd [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        assert_equal OK [$rd auth bar]
+        $rd close
+    }
+
+    test {Set-phase failure after a nested SCRIPT FLUSH from a set callback reconciles the Lua engine} {
+        test_defer {r config set lua-enable-insecure-api no}
+        # numeric's set callback runs SCRIPT FLUSH, which rebuilds the engine with the pending value.
+        r moduleconfigs.nested_config_set 4
+        test_defer {r moduleconfigs.nested_config_set 0}
+        catch {r config set lua-enable-insecure-api yes moduleconfigs.numeric 1000 maxmemory-policy bogus} err
+        assert_match {*maxmemory-policy*} $err
+        assert_equal 1 [r moduleconfigs.nested_config_set 0]
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
 }

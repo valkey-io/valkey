@@ -1891,9 +1891,38 @@ start_server {tags {"acl external:skip"}} {
         assert_equal [list $hfoo] [dict get $u passwords]
         assert_equal -1 [lsearch [dict get $u flags] nopass]
     }
+
+    # lazyfree-lazy-eviction has no apply, so the apply list is offset from the argument list.
+    test "CONFIG SET requirepass after a config without an apply" {
+        test_defer {
+            r config set requirepass ""
+            r acl setuser default on nopass
+        }
+        test_config_set r lazyfree-lazy-eviction no
+        r acl setuser default on #$h
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        lassign [acl_busy_port_listener] lsock busy
+        catch {r config set lazyfree-lazy-eviction yes requirepass foo port $busy} err
+        close $lsock
+        assert_match {*Unable to listen on this port*} $err
+        assert_equal [list $h] [dict get [r acl getuser default] passwords]
+
+        assert_equal OK [r config set lazyfree-lazy-eviction yes requirepass foo]
+        assert_equal [list $hfoo] [dict get [r acl getuser default] passwords]
+    }
 }
 
 start_server {tags {"acl external:skip"} overrides {requirepass foobar}} {
+    test "Changing requirepass with CONFIG SET replaces the old password" {
+        r auth foobar
+        test_config_set r requirepass newpass
+        set rd [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rd close}
+        assert_error {WRONGPASS*} {$rd auth foobar}
+        assert_equal OK [$rd auth newpass]
+    }
+
     test "Clearing requirepass with CONFIG SET removes a password set in the config file" {
         set rd [valkey [srv 0 host] [srv 0 port] 0 $::tls]
         test_defer {$rd close}

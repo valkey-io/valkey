@@ -839,6 +839,8 @@ static int configSetReconciles(apply_fn fn, const configSetMarks *marks) {
     if (config_set_depth == 1) return 1;
     if (fn == updateRequirePass) return requirepass_updates != marks->requirepass_updates;
     if (fn == updateLuaEnableInsecureApi) return server.lua_insecure_api_current != marks->lua_insecure_api;
+    /* A new infallible config needs a mark in configSetMarks and a case here. */
+    debugServerAssert(0 && "infallible config apply without a reconcile mark");
     return 0;
 }
 
@@ -867,6 +869,14 @@ static void restoreBackupConfig(standardConfig **set_configs,
             if (infallible ? !configSetReconciles(apply_fns[i], marks) : i >= apply_count) continue;
             if (!apply_fns[i](&errstr))
                 serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
+        }
+    } else if (marks) {
+        /* Set-phase failure: no apply ran, but a CONFIG SET nested in a set
+         * callback may have applied a flagged config, so reconcile those. */
+        for (i = 0; i < count; i++) {
+            apply_fn fn = set_configs[i]->interface.apply;
+            if (!(set_configs[i]->flags & INFALLIBLE_APPLY_CONFIG) || !fn || !configSetReconciles(fn, marks)) continue;
+            if (!fn(&errstr)) serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
         }
     }
     if (module_configs) {
@@ -1028,7 +1038,7 @@ void configSetCommand(client *c) {
     for (i = 0; i < config_count; i++) {
         int res = performInterfaceSet(set_configs[i], new_values[i], &errstr);
         if (!res) {
-            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL, 0, NULL, NULL);
+            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL, 0, NULL, &marks);
             err_arg_name = set_configs[i]->name;
             goto err;
         } else if (res == 1) {

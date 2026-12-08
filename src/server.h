@@ -3973,7 +3973,8 @@ sds keyspaceEventsFlagsToString(int flags);
                                          * to apply the configuration change even if the new config value is the same as    \
                                          * the old. */
 /* Apply can't fail and is idempotent: it runs after all other applies (module ones too), and a rollback re-runs it
- * to reconcile (a nested CONFIG SET only if a deeper command changed its state). */
+ * to reconcile (a nested CONFIG SET only if a deeper command changed its state). A new one needs a mark in
+ * configSetMarks and a case in configSetReconciles. */
 #define INFALLIBLE_APPLY_CONFIG (1ULL << 10)
 
 /* Numeric Flags */

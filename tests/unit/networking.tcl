@@ -288,3 +288,55 @@ start_server {config "minimal.conf" tags {"external:skip"} overrides {enable-deb
         }
     }
 }
+
+# This test is skipped under valgrind (this branch has no valgrind:skip tag).
+if {!$::valgrind} {
+    start_server {config "minimal.conf" tags {"scripting" "external:skip"} overrides {io-threads 5 events-per-io-thread 0 busy-reply-threshold 1}} {
+        # Use a long-running Lua script to reproduce the crash when disabling
+        # prefetching. See PR 4803 for other affected scenarios.
+        test {Disabling prefetching during reentrant batch processing does not free an active batch} {
+            set server_pid [s process_id]
+
+            set ev [valkey_deferring_client]
+            set rds {}
+            for {set i 0} {$i < 16} {incr i} {
+                lappend rds [valkey_deferring_client]
+            }
+
+            # Create a batch of commands by suspending the server while the
+            # clients send their commands.
+            pause_process $server_pid
+
+            [lindex $rds 0] get a
+            # Once prefetching is disabled the batch is gone until the server
+            # restarts, so there is a single attempt. Send CONFIG SET and EVAL
+            # from the same connection in a single write, so that both are
+            # executed in this order by the same batch processing call. The
+            # script exceeds the busy reply threshold and the events processed
+            # meanwhile re-enter the batch processing with prefetching disabled.
+            $ev write [format_command config set prefetch-batch-max-size 0]
+            $ev write [format_command eval {local x = 0 for i=1,2000000 do x = x + i end return x} 0]
+            $ev flush
+            foreach rd [lrange $rds 1 end] {
+                $rd get a
+            }
+
+            resume_process $server_pid
+            assert_equal {OK} [$ev read]
+            assert_equal 2000001000000 [$ev read]
+
+            foreach rd $rds {
+                if {[catch {$rd read} res]} {
+                    assert_match "BUSY*" $res
+                } else {
+                    assert_equal {} $res
+                }
+            }
+
+            foreach rd [list $ev {*}$rds] {
+                $rd close
+            }
+            assert_equal {PONG} [r ping]
+        }
+    }
+}

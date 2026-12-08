@@ -870,6 +870,9 @@ start_server {tags {"expire"}} {
             # Wait for replication to sync
             wait_for_sync $replica
 
+            # FAILOVER TO is rejected until the primary sees the replica as online
+            wait_replica_online $primary
+
             # Enable writable replica mode
             $replica config set replica-read-only no
 

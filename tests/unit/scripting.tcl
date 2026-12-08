@@ -1879,9 +1879,7 @@ start_server {tags {"scripting external:skip tls:skip"}} {
 
     test {A forked debugging session works after the client that enabled debugging disconnects} {
         set rd1 [valkey_deferring_client]
-        test_defer [list $rd1 close]
         set rd2 [valkey_deferring_client]
-        test_defer [list catch [list $rd2 close]]
         $rd1 script debug yes
         assert_equal OK [$rd1 read]
         $rd2 script debug yes
@@ -1896,6 +1894,7 @@ start_server {tags {"scripting external:skip tls:skip"}} {
         $rd1 flush
         assert_equal {<endsession>} [$rd1 read]
         assert_equal hello [$rd1 read]
+        $rd1 close
     }
 
     test {A second debugging client gets a working session after the first session ends} {

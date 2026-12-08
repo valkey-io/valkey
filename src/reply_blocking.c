@@ -1189,10 +1189,11 @@ static void holdReadsUntilInitialRewriteDone(void) {
     }
 }
 
-/* A replica offloads its AOF writes too, but tracks no dirty keys, so once it
+/* A replica writes its AOF synchronously and tracks no dirty keys, so once it
  * is promoted its reads are served right away. Write and fsync what it
  * received from its primary first, so nothing it serves as a primary is
- * still in aof_buf or in an in-flight offloaded write. */
+ * still in aof_buf. A write offloaded before a demotion can still be in
+ * flight, and this waits for it too. */
 void replyBlockingOnPromotion(void) {
     demoted_with_undurable_writes = false; /* a primary holds such reads again */
     if (!isReplyBlockingEnabled()) {

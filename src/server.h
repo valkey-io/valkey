@@ -2242,7 +2242,7 @@ struct valkeyServer {
     long long aof_offload_failover_timeout;    /* ms an offloaded AOF write may hang before the
                                                 * server exits; 0 = never. */
     long long aof_offload_flush_timeout;       /* ms an offloaded AOF write may take before it is logged
-                                                * rejected; 0 = never. */
+                                                * and counted; 0 = never. */
     size_t debug_aof_offload_short_write;      /* DEBUG aof-offload-short-write: write only this many
                                                 * bytes of the next offloaded AOF write; 0 = off. */
     size_t aof_bio_flush_buf_alloc;            /* Allocation size of the AOF buffer an offloaded write

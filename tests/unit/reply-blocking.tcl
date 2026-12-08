@@ -1837,14 +1837,15 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         r DEBUG reply-blocking-pause aof
         set writer [valkey_deferring_client]
         $writer set $key modified
+        # The writer's reply and the tracker's invalidation are both held.
         wait_for_condition 50 100 {
-            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 2
         } else {
             fail "write was not held"
         }
         $writer close
         wait_for_condition 50 100 {
-            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 0
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
         } else {
             fail "writer was not freed"
         }
@@ -1884,18 +1885,27 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         }
     }
 
-    test "Demotion delivers deferred invalidations and drops events for writes not known durable" {
+    test "Demotion disconnects a tracker whose invalidation is held and drops events for writes not known durable" {
         lassign [setup_deferred_tasks rb:task:demote] tracker sub
 
         r replicaof 127.0.0.1 1
-        # A spurious invalidation is harmless; a stale cache is not.
-        assert_equal 1 [received $tracker *invalidate*rb:task:demote*]
+        # The invalidation is held in the tracker's output like a reply, so the
+        # tracker is disconnected with the other held clients. A client-side
+        # cache must drop its keys when the connection is lost, so it is not
+        # left stale.
+        set fd [$tracker channel]
+        fconfigure $fd -blocking 0
+        wait_for_condition 50 100 {
+            [catch {read $fd} data] || [eof $fd]
+        } else {
+            fail "the tracker was not disconnected"
+        }
         # The write may not survive, so its event is not published.
         assert_equal 0 [received $sub *message*rb:task:demote*set*]
 
         r replicaof no one
         r DEBUG reply-blocking-resume aof
-        $tracker close
+        catch {$tracker close}
         $sub close
     }
 }
@@ -1948,8 +1958,7 @@ start_server {tags {"repl durability external:skip"}} {
             $replica replicaof no one
 
             # FLUSHDB registers no task for this client, so nothing else sets up
-            # its reply-blocking state before the reply is held (a SET would,
-            # through the key invalidation task).
+            # its reply-blocking state before the reply is held.
             $rc flushdb sync
             set fd [$rc channel]
             fconfigure $fd -blocking 0
@@ -2022,8 +2031,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly no}} 
             fail "AOF rewrite did not finish"
         }
 
-        # The next script write reuses the pooled client and defers a key
-        # invalidation task tracked on that client.
+        # The next script write reuses the pooled client.
         assert_equal 1 [r eval {redis.call('set', 'k2', 'v') return 1} 0]
         assert_equal v [r get k2]
         assert_equal 1 [r eval {redis.call('hset', 'h', 'f', 'v') return 1} 0]
@@ -2913,6 +2921,77 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         r set fl:k v2
         assert_equal [rb_invalidate_msg {fl:k}] [$rd_inv read]
         foreach c [list $w $rd_reader $rd_inv] { $c close }
+    }
+
+    test "A tracking client that reads a key while its write is held gets the invalidation before the new value" {
+        set rd [valkey_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client tracking on
+        $rd read
+        r set ord:k old
+        $rd get ord:k
+        assert_equal old [$rd read]
+
+        r DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client]
+        $w set ord:k new
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 2
+        } else {
+            fail "the write and the invalidation were not held"
+        }
+        # The read sees the new value; its reply waits for the write too.
+        $rd get ord:k
+        set fd [$rd channel]
+        fconfigure $fd -blocking 0
+        after 100
+        assert_equal "" [read $fd]
+        fconfigure $fd -blocking 1
+
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        # Stock order: the invalidation first, then the new value.
+        assert_equal {invalidate ord:k} [$rd read]
+        assert_equal new [$rd read]
+        # The read tracked the key again.
+        r set ord:k newer
+        assert_equal {invalidate ord:k} [$rd read]
+        $w close
+        $rd close
+    }
+
+    test "An invalidation is released with its write, not behind a later held reply of the tracking client" {
+        set rd [valkey_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client tracking on
+        $rd read
+        r set ord2:k v1
+        $rd get ord2:k
+        assert_equal v1 [$rd read]
+
+        r DEBUG reply-blocking-pause aof
+        set off0 [s master_repl_offset]
+        set w1 [valkey_deferring_client]
+        $w1 set ord2:k v2
+        wait_for_condition 50 20 {[s master_repl_offset] > $off0} else {fail "write not applied"}
+        set off_a [s master_repl_offset]
+        set w2 [valkey_deferring_client]
+        $w2 set ord2:other x
+        wait_for_condition 50 20 {[s master_repl_offset] > $off_a} else {fail "write not applied"}
+        # The tracking client reads the key of the later write: that reply is
+        # held after the invalidation in its output.
+        $rd get ord2:other
+
+        # Only the first write is durable: its invalidation goes out now.
+        r DEBUG reply-blocking-ack aof $off_a
+        assert_equal OK [$w1 read]
+        assert_equal {invalidate ord2:k} [$rd read]
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w2 read]
+        assert_equal x [$rd read]
+        foreach c [list $w1 $w2 $rd] { $c close }
     }
 }
 

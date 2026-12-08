@@ -21,7 +21,6 @@ typedef struct taskWaitingAckType {
     taskWaitingAck *(*create_task)(va_list);
     void (*destroy_task)(void *);
     void (*execute_task)(const taskWaitingAck *);
-    void (*on_client_destroy)(void *);
 } taskWaitingAckType;
 
 static taskWaitingAckType taskTypes[POST_COMMIT_TASK_TYPE_MAX];
@@ -102,135 +101,17 @@ static void executePublishTask(const taskWaitingAck *task) {
     pubsubDeliverAndPropagateToCluster((robj *)task->argv[0], (robj *)task->argv[1], (int)(intptr_t)task->argv[2]);
 }
 
-/*================================= Key Invalidation Task ==================== */
-
-// Create the key invalidation task.
-static taskWaitingAck *createKeyInvalidationTask(va_list ap) {
-    /* A key invalidation task has 4 arguments:
-     * 1. client* which generated the modification on the key
-     * 2. serverObject* that is modified
-     * 3. uint64_t* ids of the clients to notify (from trackingDetachKeyClients)
-     * 4. the number of ids */
-    int argc = 4;
-    taskWaitingAck *task = zcalloc(sizeof(taskWaitingAck));
-    task->argv = zmalloc(argc * sizeof(void *));
-    for (int i = 0; i < argc; i++) {
-        task->argv[i] = va_arg(ap, void *);
-    }
-
-    // Track the pending notification task in the referenced client
-    client *c = (client *)task->argv[0];
-    if (c != NULL) {
-        /* A fake client (module temp client, Lua) created while reply blocking
-         * was off has no per-client state yet: enabling the feature at runtime
-         * only initializes the clients on server.clients. */
-        if (c->reply_blocking_state.pending_notify_tasks == NULL) replyBlockingClientInit(c);
-        listAddNodeTail(c->reply_blocking_state.pending_notify_tasks, task);
-    }
-
-    // Increase reference count to avoid the key from being deleted
-    robj *key = (robj *)task->argv[1];
-    if (key) {
-        incrRefCount(key);
-    }
-    return task;
-}
-
-// Destroy the key invalidation task.
-static void destroyKeyInvalidationTask(void *ptr) {
-    taskWaitingAck *task = (taskWaitingAck *)ptr;
-    /* Remove the current task from the list of pending tasks for the client.
-     * The tasks are tracked in FIFO order so we only need to look at the first one. */
-    client *c = (client *)task->argv[0];
-    if (c != NULL) {
-        serverAssert(listLength(c->reply_blocking_state.pending_notify_tasks) > 0);
-        listNode *first = listFirst(c->reply_blocking_state.pending_notify_tasks);
-        serverAssert(task == (taskWaitingAck *)listNodeValue(first));
-        listDelNode(c->reply_blocking_state.pending_notify_tasks, first);
-    }
-
-    // Decrement the refcount for the key
-    if (task->argv[1]) {
-        robj *key = (robj *)task->argv[1];
-        decrRefCount(key);
-    }
-    zfree(task->argv[2]);
-    zfree(task->argv);
-    zfree(task);
-}
-
-// De-reference the client argument from the key invalidation task
-static void destroyClientForKeyInvalidationTask(void *task_ptr) {
-    taskWaitingAck *task = (taskWaitingAck *)task_ptr;
-    // The first argument is the client pointer
-    task->argv[0] = NULL;
-}
-
-// Execute the key invalidation task.
-static void executeKeyInvalidationTask(const taskWaitingAck *task) {
-    trackingDeliverKeyInvalidation((client *)task->argv[0], (robj *)task->argv[1], (const uint64_t *)task->argv[2],
-                                   (size_t)(uintptr_t)task->argv[3]);
-}
-
-/*================================= Flush Invalidation Task ================== */
-
-// Create the flush invalidation task.
-static taskWaitingAck *createFlushInvalidationTask(va_list ap) {
-    /* A flush invalidation task has 2 arguments: the ids of the tracking
-     * clients to notify (from trackingDetachAllClients) and their number. */
-    int argc = 2;
-    taskWaitingAck *task = zcalloc(sizeof(taskWaitingAck));
-    task->argv = zmalloc(argc * sizeof(void *));
-    for (int i = 0; i < argc; i++) {
-        task->argv[i] = va_arg(ap, void *);
-    }
-    return task;
-}
-
-// Destroy the flush invalidation task.
-static void destroyFlushInvalidationTask(void *ptr) {
-    taskWaitingAck *task = (taskWaitingAck *)ptr;
-    zfree(task->argv[0]);
-    zfree(task->argv);
-    zfree(task);
-}
-
-// Execute the flush invalidation task.
-static void executeFlushInvalidationTask(const taskWaitingAck *task) {
-    trackingDeliverFlushInvalidation((const uint64_t *)task->argv[0], (size_t)(uintptr_t)task->argv[1]);
-}
-
-/*================================= Default callback ========================= */
-
-// Default callback on client destroy doing no-op
-static void destroyClientDefaultCallback(void *task) {
-    UNUSED(task);
-    return;
-}
-
 /*================================= Task Type Registry ======================= */
 
 void initTaskTypes(void) {
     taskTypes[POST_COMMIT_KEYSPACE_NOTIFY_TASK] = (taskWaitingAckType){
         createKeyspaceNotifyTask,
         destroyKeyspaceNotifyTask,
-        executeKeyspaceNotifyTask,
-        destroyClientDefaultCallback};
-    taskTypes[POST_COMMIT_KEY_INVALIDATION_TASK] = (taskWaitingAckType){
-        createKeyInvalidationTask,
-        destroyKeyInvalidationTask,
-        executeKeyInvalidationTask,
-        destroyClientForKeyInvalidationTask};
-    taskTypes[POST_COMMIT_FLUSH_INVALIDATION_TASK] = (taskWaitingAckType){
-        createFlushInvalidationTask,
-        destroyFlushInvalidationTask,
-        executeFlushInvalidationTask,
-        destroyClientDefaultCallback};
+        executeKeyspaceNotifyTask};
     taskTypes[POST_COMMIT_PUBLISH_TASK] = (taskWaitingAckType){
         createPublishTask,
         destroyPublishTask,
-        executePublishTask,
-        destroyClientDefaultCallback};
+        executePublishTask};
 }
 
 /* The list a task of this type is queued on. Publish tasks share the keyspace
@@ -285,32 +166,17 @@ bool replyBlockingSignalModifiedKey(struct client *c, struct serverDb *db, struc
      * declare and writes that have no command at all. */
     trackModifiedKey(db, key);
 
-    /* Update the tracking table now, so a client that reads the key after
-     * this write stays tracked, and defer only the messages until the
-     * reply-blocking providers acknowledge the write. */
-    size_t count;
-    uint64_t *ids = trackingDetachKeyClients(key, &count);
-    /* Nothing to deliver: no client tracked the key and none is in BCAST mode.
-     * Skip the task, which would allocate and pin the key for a no-op. */
-    if (ids == NULL && !trackingHasBroadcastPrefixes()) return true;
-    if (!replyBlockingRegisterPostCommitTask(POST_COMMIT_KEY_INVALIDATION_TASK, (void *)c, (void *)key, (void *)ids,
-                                             (void *)(uintptr_t)count)) {
-        zfree(ids);
-    }
+    /* Write the invalidation messages now, as stock does, but hold them in
+     * each receiving client's output at this write's offset, like a reply. */
+    trackingInvalidateKeyHeld(c, key);
     return true;
 }
 
-
 bool replyBlockingSignalFlushedDb(int async) {
     if (!isPrimaryReplyBlockingEnabled()) return false;
-    /* Clear the tracking table now and defer only the messages until the
-     * reply-blocking providers acknowledge the flush. */
-    size_t count;
-    uint64_t *ids = trackingDetachAllClients(async, &count);
-    if (!replyBlockingRegisterPostCommitTask(POST_COMMIT_FLUSH_INVALIDATION_TASK, (void *)ids,
-                                             (void *)(uintptr_t)count)) {
-        zfree(ids);
-    }
+    /* As for a key: the messages are written now and held at the flush's
+     * offset in each receiving client's output. */
+    trackingInvalidateKeysOnFlushHeld(async);
     return true;
 }
 
@@ -405,22 +271,6 @@ void certifyPendingDeferredTasks(void) {
             task->offset = server.primary_repl_offset;
         }
         listJoin(server.reply_blocking.tasks_waiting_ack[i], &local);
-    }
-}
-
-/*================================= Client Lifecycle ========================= */
-
-/* Notify the task system that a client is being destroyed so that
- * any tasks referencing it can de-reference the client pointer. */
-void postCommitTaskNotifyClientDestroy(struct list *pending_notify_tasks) {
-    listIter li;
-    listNode *ln;
-    listRewind(pending_notify_tasks, &li);
-    while ((ln = listNext(&li))) {
-        taskWaitingAck *task = (taskWaitingAck *)listNodeValue(ln);
-        if (task) {
-            taskTypes[task->type].on_client_destroy(task);
-        }
     }
 }
 

@@ -174,9 +174,6 @@ typedef struct clientReplyBlockingState {
      * committed into the COB. -1 when not deferred. */
     long long deferred_block_offset;
 
-    /* The list of async notification tasks that reference this struct client */
-    struct list *pending_notify_tasks;
-
     /* This client's node in clients_waiting_ack while it waits for a write to
      * be acknowledged before its response can be sent, else NULL. Kept so the
      * client leaves the list in O(1). */
@@ -211,6 +208,10 @@ void unblockResponsesWithAckOffset(const reply_blocking_t *rb_state, long long c
  * commitDeferredReplyBuffer around the move of a parked reply into the COB. */
 void replyBlockingSnapshotBeforeDeferredReplyCommit(struct client *c);
 void replyBlockingApplyDeferredReplyBoundary(struct client *c);
+
+/* Client-side caching invalidations held like replies (tracking.c). */
+void replyBlockingBeforeTrackingPush(struct client *c, preExecutionOffsetPosition *pos);
+void replyBlockingHoldTrackingPush(struct client *c, preExecutionOffsetPosition *pos, long long offset);
 
 /* Utils */
 int isPrimaryReplyBlockingEnabled(void);

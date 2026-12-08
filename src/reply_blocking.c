@@ -37,6 +37,10 @@ static client *monitor_snapshot_owner = NULL;
  * and on promotion. See replyBlockingDeniesStaleReads(). */
 static bool demoted_with_undurable_writes = false;
 
+/* Set when a placeholder was stamped at an offset that is already durable, so
+ * no later ack would release it. See notifyReplyBlockingProgress(). */
+static bool placeholder_stamped_durable = false;
+
 static bool anyDatabaseDirty(void) {
     for (int i = 0; i < server.dbnum; i++) {
         if (server.db[i] != NULL && server.db[i]->dirty_repl_offset != -1) return true;
@@ -224,7 +228,6 @@ void replyBlockingClientInit(client *c) {
         resetPreExecutionOffset(c);
         c->reply_blocking_state.current_command_repl_offset = -1;
         c->reply_blocking_state.deferred_block_offset = -1;
-        c->reply_blocking_state.pending_notify_tasks = listCreate();
     }
 }
 
@@ -240,12 +243,6 @@ void replyBlockingClientReset(client *c) {
     if (c->reply_blocking_state.blocked_responses != NULL) {
         listRelease(c->reply_blocking_state.blocked_responses);
         c->reply_blocking_state.blocked_responses = NULL;
-    }
-
-    if (c->reply_blocking_state.pending_notify_tasks != NULL) {
-        postCommitTaskNotifyClientDestroy(c->reply_blocking_state.pending_notify_tasks);
-        listRelease(c->reply_blocking_state.pending_notify_tasks);
-        c->reply_blocking_state.pending_notify_tasks = NULL;
     }
 
     if (monitor_snapshot_owner == c) finalizeMonitors(c, -1);
@@ -536,6 +533,7 @@ void replyBlockingStampSlotImport(void) {
 void replyBlockingStampPlaceholderResponses(long long offset) {
     if (!server.reply_blocking.has_placeholder_responses) return;
     server.reply_blocking.has_placeholder_responses = false;
+    if (offset <= server.reply_blocking.previous_acked_offset) placeholder_stamped_durable = true;
     listIter li;
     listNode *ln;
     listRewind(server.reply_blocking.clients_waiting_ack, &li);
@@ -666,17 +664,28 @@ void replyBlockingHoldModuleReply(client *c) {
     blockClientOnReplOffset(c, offset);
 }
 
+/* A client-side caching invalidation about a write that is not durable yet
+ * (see trackingInvalidateKeyHeld()): record the end of the receiving client's
+ * output before the message, then hold what was added at offset, like a
+ * reply. LLONG_MAX is the placeholder of the current execution unit. */
+void replyBlockingBeforeTrackingPush(client *c, preExecutionOffsetPosition *pos) {
+    if (!isPrimaryReplyBlockingEnabled() || c->flag.fake) return;
+    recordReplyPosition(c, pos);
+}
+
+void replyBlockingHoldTrackingPush(client *c, preExecutionOffsetPosition *pos, long long offset) {
+    if (!pos->recorded) return;
+    if (offset == LLONG_MAX) server.reply_blocking.has_placeholder_responses = true;
+    blockClientAtPosition(c, pos, offset);
+    resetPosition(pos);
+}
+
 /*================================= Unblocking ============================== */
 
 // Unblock responses and tasks of all blocked clients with a given consensus acked offset.
-/* Run the deferred tasks (pub/sub messages, invalidations) covered by ack. */
+/* Run the deferred tasks (pub/sub messages, keyspace events) covered by ack. */
 static void runDeferredTasksForAck(long long ack) {
     executeDeferredTasksForAck(ack);
-    /* Deferred key invalidations queue keys for BCAST clients, and the
-     * writers' replies were just released: send the BCAST messages now, not
-     * at the next beforeSleep(). Inside a command (e.g. DEBUG
-     * reply-blocking-resume) they wait for beforeSleep(), as usual. */
-    if (server.execution_nesting == 0) trackingBroadcastInvalidationMessages();
 }
 
 void unblockResponsesWithAckOffset(const reply_blocking_t *rb_state, const long long consensus_ack_offset) {
@@ -772,6 +781,12 @@ void notifyReplyBlockingProgress(void) {
          * keyspace event that follows no write) waits for no ack: run it now
          * instead of at the next write's ack, which may never come. */
         runDeferredTasksForAck(rb_state->previous_acked_offset);
+        /* Likewise a placeholder stamped at an offset that is already durable
+         * (an invalidation for a write that propagated nothing). */
+        if (placeholder_stamped_durable) {
+            placeholder_stamped_durable = false;
+            unblockResponsesWithAckOffset(rb_state, rb_state->previous_acked_offset);
+        }
         return;
     }
 

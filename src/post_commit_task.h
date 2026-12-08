@@ -17,8 +17,6 @@ struct list;
  * after the write they depend on has been durably committed. */
 typedef enum {
     POST_COMMIT_KEYSPACE_NOTIFY_TASK = 0, /* KEYSPACE NOTIFY task */
-    POST_COMMIT_KEY_INVALIDATION_TASK,    /* Key invalidation task for client side caching */
-    POST_COMMIT_FLUSH_INVALIDATION_TASK,  /* FLUSH invalidation task for client side caching */
     POST_COMMIT_PUBLISH_TASK,             /* PUBLISH/SPUBLISH message; queued in the keyspace notify list */
     POST_COMMIT_TASK_TYPE_MAX             /* Max task type */
 } postCommitTaskType;
@@ -43,11 +41,6 @@ void executeDeferredTasksForAck(long long consensus_ack_offset);
 void executeAllDeferredTasks(bool include_keyspace_events);
 bool hasPendingDeferredTasks(void);
 void certifyPendingDeferredTasks(void);
-
-/* Notify the task system that a client is being destroyed so that
- * any tasks referencing it can de-reference the client pointer.
- * Iterates all tasks in the given pending_notify_tasks list. */
-void postCommitTaskNotifyClientDestroy(struct list *pending_notify_tasks);
 
 /* Custom processing whenever a key gets modified. Invoked from signalModifiedKey().
  *

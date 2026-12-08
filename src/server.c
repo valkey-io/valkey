@@ -4135,7 +4135,8 @@ static void propagatePendingCommands(void) {
 static inline int hasPostExecutionUnitPendingWork(void) {
     return moduleHasPostExecUnitJobs() || server.also_propagate.numops || server.busy_module_yield_flags ||
            bgIteration_iterationActive() ||
-           (server.bio_aof_offload_enabled && (hasPendingUncommittedData() || hasPendingDeferredTasks()));
+           (server.bio_aof_offload_enabled && (hasPendingUncommittedData() || hasPendingDeferredTasks() ||
+                                               server.reply_blocking.has_placeholder_responses));
 }
 
 /* Performs operations that should be performed after an execution unit ends.

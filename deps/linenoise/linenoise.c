@@ -490,17 +490,43 @@ static void abFree(struct abuf *ab) {
     free(ab->b);
 }
 
+static size_t utf8DisplayWidth(const char *s, size_t len) {
+    size_t i, width = 0;
+
+    for (i = 0; i < len; i++) {
+        if (((unsigned char)s[i] & 0xc0) != 0x80) width++;
+    }
+    return width;
+}
+
+static size_t bufDisplayWidth(const char *s, size_t len) {
+    if (maskmode == 1) return len;
+    return utf8DisplayWidth(s,len);
+}
+
 /* Helper of refreshSingleLine() and refreshMultiLine() to show hints
  * to the right of the prompt. */
 void refreshShowHints(struct abuf *ab, struct linenoiseState *l, int plen) {
     char seq[64];
-    if (hintsCallback && plen+l->len < l->cols) {
+    size_t bufwidth = bufDisplayWidth(l->buf,l->len);
+
+    if (hintsCallback && plen+bufwidth < l->cols) {
         int color = -1, bold = 0;
         char *hint = hintsCallback(l->buf,&color,&bold);
         if (hint) {
             int hintlen = strlen(hint);
-            int hintmaxlen = l->cols-(plen+l->len);
-            if (hintlen > hintmaxlen) hintlen = hintmaxlen;
+            int hintmaxwidth = l->cols-(plen+bufwidth);
+            if (utf8DisplayWidth(hint,hintlen) > (size_t)hintmaxwidth) {
+                int width = 0;
+
+                hintlen = 0;
+                while (hint[hintlen] != '\0' && width < hintmaxwidth) {
+                    hintlen++;
+                    while (((unsigned char)hint[hintlen] & 0xc0) == 0x80)
+                        hintlen++;
+                    width++;
+                }
+            }
             if (bold == 1 && color == -1) color = 37;
             if (color != -1 || bold != 0)
                 snprintf(seq,64,"\033[%d;%d;49m",bold,color);
@@ -522,20 +548,30 @@ void refreshShowHints(struct abuf *ab, struct linenoiseState *l, int plen) {
  * cursor position, and number of columns of the terminal. */
 static void refreshSingleLine(struct linenoiseState *l) {
     char seq[64];
-    size_t plen = strlen(l->prompt);
+    size_t plen = utf8DisplayWidth(l->prompt,strlen(l->prompt));
     int fd = l->ofd;
     char *buf = l->buf;
     size_t len = l->len;
     size_t pos = l->pos;
     struct abuf ab;
 
-    while((plen+pos) >= l->cols) {
-        buf++;
-        len--;
-        pos--;
+    while((plen+bufDisplayWidth(buf,pos)) >= l->cols) {
+        size_t step = 1;
+
+        if (maskmode != 1) {
+            while (step < len &&
+                   ((unsigned char)buf[step] & 0xc0) == 0x80) step++;
+        }
+        buf += step;
+        len -= step;
+        pos = (pos >= step) ? pos-step : 0;
     }
-    while (plen+len > l->cols) {
+    while (plen+bufDisplayWidth(buf,len) > l->cols) {
         len--;
+        if (maskmode != 1) {
+            while (len > 0 && ((unsigned char)buf[len] & 0xc0) == 0x80)
+                len--;
+        }
     }
 
     abInit(&ab);
@@ -555,7 +591,7 @@ static void refreshSingleLine(struct linenoiseState *l) {
     snprintf(seq,64,"\x1b[0K");
     abAppend(&ab,seq,strlen(seq));
     /* Move cursor to original position. */
-    snprintf(seq,64,"\r\x1b[%dC", (int)(pos+plen));
+    snprintf(seq,64,"\r\x1b[%dC", (int)(bufDisplayWidth(buf,pos)+plen));
     abAppend(&ab,seq,strlen(seq));
     if (write(fd,ab.b,ab.len) == -1) {} /* Can't recover from write error. */
     abFree(&ab);
@@ -567,8 +603,10 @@ static void refreshSingleLine(struct linenoiseState *l) {
  * cursor position, and number of columns of the terminal. */
 static void refreshMultiLine(struct linenoiseState *l) {
     char seq[64];
-    int plen = strlen(l->prompt);
-    int rows = (plen+l->len+l->cols-1)/l->cols; /* rows used by current buf. */
+    int plen = utf8DisplayWidth(l->prompt,strlen(l->prompt));
+    size_t lenwidth = bufDisplayWidth(l->buf,l->len);
+    size_t poswidth = bufDisplayWidth(l->buf,l->pos);
+    int rows = (plen+lenwidth+l->cols-1)/l->cols; /* rows used by current buf. */
     int rpos = (plen+l->oldpos+l->cols)/l->cols; /* cursor relative row. */
     int rpos2; /* rpos after refresh. */
     int col; /* colum position, zero-based. */
@@ -616,7 +654,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
      * emit a newline and move the prompt to the first column. */
     if (l->pos &&
         l->pos == l->len &&
-        (l->pos+plen) % l->cols == 0)
+        (poswidth+plen) % l->cols == 0)
     {
         lndebug("<newline>");
         abAppend(&ab,"\n",1);
@@ -627,7 +665,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
     }
 
     /* Move cursor to right position. */
-    rpos2 = (plen+l->pos+l->cols)/l->cols; /* current cursor relative row. */
+    rpos2 = (plen+poswidth+l->cols)/l->cols; /* current cursor relative row. */
     lndebug("rpos2 %d", rpos2);
 
     /* Go up till we reach the expected position. */
@@ -638,7 +676,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
     }
 
     /* Set column. */
-    col = (plen+(int)l->pos) % (int)l->cols;
+    col = (plen+(int)poswidth) % (int)l->cols;
     lndebug("set col %d", 1+col);
     if (col)
         snprintf(seq,64,"\r\x1b[%dC", col);
@@ -647,7 +685,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
     abAppend(&ab,seq,strlen(seq));
 
     lndebug("\n");
-    l->oldpos = l->pos;
+    l->oldpos = poswidth;
 
     if (write(fd,ab.b,ab.len) == -1) {} /* Can't recover from write error. */
     abFree(&ab);

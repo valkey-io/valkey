@@ -37,11 +37,44 @@ unsigned long long getUnsignedNumericConfigCommand(const char *name, void *privd
     return (*(unsigned long long *) privdata);
 }
 
+/* Nested CONFIG SET trigger: 1 = from the set callback of "numeric",
+ * 2 = from a FORK_CHILD_BORN event handler. */
+static int nested_config_set_mode = 0;
+static long long nested_config_set_calls = 0;
+static ValkeyModuleCtx *detached_ctx = NULL;
+
+/* A CONFIG SET of requirepass whose apply phase fails (invalid locale). */
+static void nestedFailingConfigSet(ValkeyModuleCtx *ctx) {
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, "CONFIG", "ccccc", "SET", "requirepass", "bar",
+                                                   "locale-collate", "__invalid_locale__");
+    if (rep && ValkeyModule_CallReplyType(rep) == VALKEYMODULE_REPLY_ERROR) nested_config_set_calls++;
+    if (rep) ValkeyModule_FreeCallReply(rep);
+}
+
 int setNumericConfigCommand(const char *name, long long new, void *privdata, ValkeyModuleString **err) {
     VALKEYMODULE_NOT_USED(name);
     VALKEYMODULE_NOT_USED(err);
     *(long long *)privdata = new;
+    if (nested_config_set_mode == 1 && privdata == &longval && new == 1000 && detached_ctx)
+        nestedFailingConfigSet(detached_ctx);
     return VALKEYMODULE_OK;
+}
+
+static void forkChildCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data) {
+    VALKEYMODULE_NOT_USED(e);
+    VALKEYMODULE_NOT_USED(data);
+    if (nested_config_set_mode == 2 && sub == VALKEYMODULE_SUBEVENT_FORK_CHILD_BORN) nestedFailingConfigSet(ctx);
+}
+
+int nestedConfigSetCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    long long mode;
+    if (ValkeyModule_StringToLongLong(argv[1], &mode) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR bad mode");
+    nested_config_set_mode = (int)mode;
+    long long calls = nested_config_set_calls;
+    nested_config_set_calls = 0;
+    /* Reply with the number of failed nested CONFIG SETs since the last call. */
+    return ValkeyModule_ReplyWithLongLong(ctx, calls);
 }
 
 int setUnsignedNumericConfigCommand(const char *name, unsigned long long new, void *privdata, ValkeyModuleString **err) {
@@ -112,6 +145,15 @@ int boolApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString **err
         *err = ValkeyModule_CreateString(NULL, "Deep apply failed.", 18);
         return VALKEYMODULE_ERR;
     }
+    if (nested_set_on_fail == 7 && !mutable_bool_val) {
+        /* Rebuild the Lua engine with the pending value, then fail. */
+        ValkeyModuleCtx *dctx = ValkeyModule_GetDetachedThreadSafeContext(ctx);
+        ValkeyModuleCallReply *rep = ValkeyModule_Call(dctx, "SCRIPT", "c", "FLUSH");
+        if (rep) ValkeyModule_FreeCallReply(rep);
+        ValkeyModule_FreeThreadSafeContext(dctx);
+        *err = ValkeyModule_CreateString(NULL, "Deep apply failed.", 18);
+        return VALKEYMODULE_ERR;
+    }
     if (mutable_bool_val && immutable_bool_val) {
         *err = ValkeyModule_CreateString(NULL, "Bool configs cannot both be yes.", 32);
         return VALKEYMODULE_ERR;
@@ -139,6 +181,10 @@ int longlongApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString *
             } else if (nested_set_on_fail == 6) {
                 /* A nested CONFIG SET requirepass whose module apply runs a deeper CONFIG SET, then fails. */
                 rep = ValkeyModule_Call(dctx, "CONFIG", "ccccc", "SET", "requirepass", "bar", "moduleconfigs.mutable_bool", "no");
+            } else if (nested_set_on_fail == 7) {
+                /* A nested CONFIG SET of requirepass and the Lua API whose module apply only changes the Lua state. */
+                rep = ValkeyModule_Call(dctx, "CONFIG", "ccccccc", "SET", "requirepass", "inner",
+                                        "lua-enable-insecure-api", "yes", "moduleconfigs.mutable_bool", "no");
             } else if (nested_set_on_fail == 5) {
                 /* A nested CONFIG SET requirepass that fails in its apply phase. */
                 rep = ValkeyModule_Call(dctx, "CONFIG", "ccccc", "SET", "requirepass", "bar", "locale-collate", "__invalid_locale__");
@@ -282,12 +328,21 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "moduleconfigs.nested_set_on_fail", setNestedOnFail, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "moduleconfigs.nested_config_set", nestedConfigSetCommand, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_ForkChild, forkChildCallback) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    detached_ctx = ValkeyModule_GetDetachedThreadSafeContext(ctx);
   
     return VALKEYMODULE_OK;
 }
 
 int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
     VALKEYMODULE_NOT_USED(ctx);
+    if (detached_ctx) {
+        ValkeyModule_FreeThreadSafeContext(detached_ctx);
+        detached_ctx = NULL;
+    }
     if (strval) {
         ValkeyModule_FreeString(ctx, strval);
         strval = NULL;

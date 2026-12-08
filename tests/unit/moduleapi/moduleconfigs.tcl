@@ -403,6 +403,26 @@ start_server {tags {"modules acl"}} {
         }
     }
 
+    test {Failed nested CONFIG SET reconciles only the flagged config a deeper command changed} {
+        # SHA-256 of "secret".
+        set h 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        test_defer {r config set lua-enable-insecure-api no}
+        # The failing apply runs CONFIG SET requirepass inner lua-enable-insecure-api yes
+        # moduleconfigs.mutable_bool no; mutable_bool's apply runs SCRIPT FLUSH, then fails.
+        r moduleconfigs.nested_set_on_fail 7
+        test_defer {r moduleconfigs.nested_set_on_fail 0}
+        catch {r config set requirepass outer moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        assert_equal {requirepass {}} [r config get requirepass]
+        set u [r acl getuser default]
+        assert_equal [list $h] [dict get $u passwords]
+        assert_equal -1 [lsearch [dict get $u flags] nopass]
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
+    }
+
     test {Failed module config apply re-runs the failing apply on rollback} {
         set calls [r moduleconfigs.longlong_apply_calls]
         # numeric's apply fails forward, and is re-run once with the restored values.
@@ -426,5 +446,51 @@ start_server {tags {"modules acl"}} {
         set c [valkey [srv 0 host] $old 0 0]
         test_defer {$c close}
         assert_equal PONG [$c ping]
+    }
+}
+
+start_server {tags {"modules acl"}} {
+    r module load $testmodule
+    # SHA-256 of "secret".
+    set h 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+
+    # The default user still has only the password set with ACL SETUSER, and a
+    # new connection without AUTH is refused.
+    proc assert_default_password_kept {h} {
+        assert_equal {requirepass {}} [r config get requirepass]
+        set u [r acl getuser default]
+        assert_equal [list $h] [dict get $u passwords]
+        assert_equal -1 [lsearch [dict get $u flags] nopass]
+        set rd [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        catch {$rd ping} e
+        $rd close
+        assert_match {NOAUTH*} $e
+    }
+
+    test {Failed CONFIG SET requirepass keeps the ACL password when a module set callback runs a failing CONFIG SET} {
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        # numeric's set callback runs CONFIG SET requirepass bar locale-collate <invalid>.
+        r moduleconfigs.nested_config_set 1
+        test_defer {r moduleconfigs.nested_config_set 0}
+        catch {r config set requirepass foo moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        # The nested CONFIG SET ran once, and failed.
+        assert_equal 1 [r moduleconfigs.nested_config_set 0]
+        assert_default_password_kept $h
+    }
+
+    test {Failed CONFIG SET requirepass keeps the ACL password when a FORK_CHILD_BORN handler runs a failing CONFIG SET} {
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        # The appendonly apply forks the AOF rewrite; the module's fork-born
+        # handler runs CONFIG SET requirepass bar locale-collate <invalid>.
+        r moduleconfigs.nested_config_set 2
+        test_defer {r moduleconfigs.nested_config_set 0}
+        catch {r config set requirepass foo appendonly yes moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        assert_equal 1 [r moduleconfigs.nested_config_set 0]
+        assert_equal {appendonly no} [r config get appendonly]
+        assert_default_password_kept $h
     }
 }

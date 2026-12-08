@@ -816,16 +816,30 @@ int performModuleConfigSetDefaultFromName(sds name, const char **err) {
     return 0;
 }
 
-/* Set while module config applies run: a CONFIG SET they issue is nested. */
-static int config_set_nesting = 0;
+/* CONFIG SET calls in progress: one issued from inside another (by a module
+ * callback or an event handler) is nested. */
+static int config_set_depth = 0;
 /* Bumped each time the default user's password is set from requirepass. */
 static long long requirepass_updates = 0;
 
-static int applyModuleConfigs(list *module_configs, const char **err, const char **err_arg_name) {
-    config_set_nesting++;
-    int ok = moduleConfigApplyConfig(module_configs, err, err_arg_name);
-    config_set_nesting--;
-    return ok;
+/* State of the flagged configs when a CONFIG SET started. */
+typedef struct configSetMarks {
+    long long requirepass_updates;
+    int lua_insecure_api;
+} configSetMarks;
+
+static int updateLuaEnableInsecureApi(const char **err);
+int updateRequirePass(const char **err);
+
+/* Whether a failed CONFIG SET re-runs an infallible apply to reconcile. The
+ * outermost one always does. A nested one does only if a deeper command changed
+ * that config's state, since otherwise it would apply the outer command's
+ * pending value. */
+static int configSetReconciles(apply_fn fn, const configSetMarks *marks) {
+    if (config_set_depth == 1) return 1;
+    if (fn == updateRequirePass) return requirepass_updates != marks->requirepass_updates;
+    if (fn == updateLuaEnableInsecureApi) return server.lua_insecure_api_current != marks->lua_insecure_api;
+    return 0;
 }
 
 static void restoreBackupConfig(standardConfig **set_configs,
@@ -835,7 +849,7 @@ static void restoreBackupConfig(standardConfig **set_configs,
                                 int *config_map_fns,
                                 int apply_count,
                                 list *module_configs,
-                                int reconcile) {
+                                const configSetMarks *marks) {
     int i;
     const char *errstr = "unknown error";
     /* Set all backup values */
@@ -845,18 +859,18 @@ static void restoreBackupConfig(standardConfig **set_configs,
                       set_configs[i]->name, old_values[i], errstr);
     }
     /* Re-run the applies that ran. Infallible ones never ran on failure, so
-     * they are re-run only to reconcile (see the callers): they are idempotent
-     * and only act if a nested command changed their state. */
+     * they are re-run only to reconcile: they are idempotent and only act if a
+     * nested command changed their state. */
     if (apply_fns) {
         for (i = 0; i < count && apply_fns[i] != NULL; i++) {
             int infallible = set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG;
-            if (infallible ? !reconcile : i >= apply_count) continue;
+            if (infallible ? !configSetReconciles(apply_fns[i], marks) : i >= apply_count) continue;
             if (!apply_fns[i](&errstr))
                 serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
         }
     }
     if (module_configs) {
-        if (!applyModuleConfigs(module_configs, &errstr, NULL))
+        if (!moduleConfigApplyConfig(module_configs, &errstr, NULL))
             serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
     }
 }
@@ -940,6 +954,9 @@ void configSetCommand(client *c) {
     }
     config_count = (c->argc - 2) / 2;
 
+    config_set_depth++;
+    configSetMarks marks = {requirepass_updates, server.lua_insecure_api_current};
+
     module_configs_apply = listCreate();
     set_configs = zcalloc(sizeof(standardConfig *) * config_count);
     config_names = zcalloc(sizeof(char *) * config_count);
@@ -1011,7 +1028,7 @@ void configSetCommand(client *c) {
     for (i = 0; i < config_count; i++) {
         int res = performInterfaceSet(set_configs[i], new_values[i], &errstr);
         if (!res) {
-            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL, 0, NULL, 0);
+            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL, 0, NULL, NULL);
             err_arg_name = set_configs[i]->name;
             goto err;
         } else if (res == 1) {
@@ -1046,24 +1063,17 @@ void configSetCommand(client *c) {
                 "Failed applying new configuration. Possibly related to new %s setting. Restoring previous settings.",
                 set_configs[config_map_fns[i]]->name);
             restoreBackupConfig(set_configs, old_values, config_count, apply_fns, config_map_fns, i + 1, NULL,
-                                !config_set_nesting);
+                                &marks);
             err_arg_name = set_configs[config_map_fns[i]]->name;
             goto err;
         }
     }
     apply_count = i;
-    long long requirepass_updates_before = requirepass_updates;
-    int lua_insecure_api_before = server.lua_insecure_api_current;
     /* Apply all module configs that were set. */
-    if (!applyModuleConfigs(module_configs_apply, &errstr, &err_arg_name)) {
+    if (!moduleConfigApplyConfig(module_configs_apply, &errstr, &err_arg_name)) {
         serverLogRaw(LL_WARNING, "Failed applying new module configuration. Restoring previous settings.");
-        /* The outermost CONFIG SET always reconciles. A nested one does only if
-         * a deeper command changed a flagged config's state, since otherwise it
-         * would apply the outer command's pending values. */
-        int reconcile = !config_set_nesting || requirepass_updates != requirepass_updates_before ||
-                        server.lua_insecure_api_current != lua_insecure_api_before;
         restoreBackupConfig(set_configs, old_values, config_count, apply_fns, config_map_fns, apply_count,
-                            module_configs_apply, reconcile);
+                            module_configs_apply, &marks);
         goto err;
     }
     for (i = 0; i < apply_count; i++) {
@@ -1100,6 +1110,7 @@ end:
     zfree(apply_fns);
     zfree(config_map_fns);
     listRelease(module_configs_apply);
+    config_set_depth--;
 }
 
 /* Used by configGetCommand */

@@ -216,10 +216,16 @@ void evalRemoveScriptsFromEngine(scriptingEngine *engine) {
 }
 
 void evalReset(int async) {
-    evalRelease(async);
-    evalInit();
-    /* The new engine picked up the current config; record it so CONFIG SET can tell. */
-    server.lua_insecure_api_current = server.lua_enable_insecure_api;
+    int built;
+    /* An engine's reset callback can change lua-enable-insecure-api (a nested
+     * CONFIG SET), after another engine already read it: reset again until every
+     * engine was built with the same value, and record it so CONFIG SET can tell. */
+    do {
+        built = server.lua_enable_insecure_api;
+        evalRelease(async);
+        evalInit();
+    } while (built != server.lua_enable_insecure_api);
+    server.lua_insecure_api_current = built;
 }
 
 /* ---------------------------------------------------------------------------

@@ -729,15 +729,33 @@ static ValkeyModuleScriptingEngineCallableLazyEnvReset *helloResetEvalEnv(Valkey
     return NULL;
 }
 
+/* When set to "yes" or "no", the next EVAL reset runs CONFIG SET
+ * lua-enable-insecure-api with that value, once. */
+static const char *reset_sets_lua_api = NULL;
+
 static ValkeyModuleScriptingEngineCallableLazyEnvReset *helloResetEnv(ValkeyModuleCtx *module_ctx,
                                                                       ValkeyModuleScriptingEngineCtx *engine_ctx,
                                                                       ValkeyModuleScriptingEngineSubsystemType type,
                                                                       int async) {
-    VALKEYMODULE_NOT_USED(module_ctx);
     VALKEYMODULE_NOT_USED(engine_ctx);
-    VALKEYMODULE_NOT_USED(type);
     VALKEYMODULE_NOT_USED(async);
+    if (reset_sets_lua_api && type == VMSE_EVAL) {
+        const char *val = reset_sets_lua_api;
+        reset_sets_lua_api = NULL;
+        ValkeyModuleCtx *dctx = ValkeyModule_GetDetachedThreadSafeContext(module_ctx);
+        ValkeyModuleCallReply *rep = ValkeyModule_Call(dctx, "CONFIG", "ccc", "SET", "lua-enable-insecure-api", val);
+        if (rep) ValkeyModule_FreeCallReply(rep);
+        ValkeyModule_FreeThreadSafeContext(dctx);
+    }
     return NULL;
+}
+
+/* HELLO.RESET_SETS_LUA_API <yes|no>: arms the reset hook above. */
+static int helloResetSetsLuaApiCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    const char *val = ValkeyModule_StringPtrLen(argv[1], NULL);
+    reset_sets_lua_api = !strcasecmp(val, "yes") ? "yes" : "no";
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
 static int helloDebuggerStepCommand(ValkeyModuleString **argv, size_t argc, void *context) {
@@ -993,7 +1011,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx,
                                          methods);
 
     if (ValkeyModule_CreateCommand(ctx, "hello.debugflush", helloDebugFlushCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR ||
-        ValkeyModule_CreateCommand(ctx, "hello.debugread", helloDebugReadCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR) {
+        ValkeyModule_CreateCommand(ctx, "hello.debugread", helloDebugReadCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "hello.reset_sets_lua_api", helloResetSetsLuaApiCommand, "", 0, 0, 0) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }
 

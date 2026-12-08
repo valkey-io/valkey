@@ -554,3 +554,17 @@ start_server {tags {"modules external:skip tls:skip"}} {
         assert_equal 1 [r hello.debugread]
     }
 }
+
+start_server {tags {"modules external:skip"} overrides {enable-protected-configs yes}} {
+    r module load $testmodule
+
+    test {CONFIG SET lua-enable-insecure-api changed by an engine reset leaves Lua built with the final value} {
+        test_defer {r config set lua-enable-insecure-api no}
+        # The hello engine's reset callback sets the config back to no while
+        # the outer CONFIG SET yes resets the engines.
+        r hello.reset_sets_lua_api no
+        r config set lua-enable-insecure-api yes
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
+    }
+}

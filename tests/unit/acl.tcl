@@ -1922,7 +1922,10 @@ start_server {tags {"acl external:skip"} overrides {requirepass foobar}} {
         assert_error {WRONGPASS*} {$rd auth foobar}
         assert_equal OK [$rd auth newpass]
     }
+}
 
+# A fresh server: an earlier CONFIG SET requirepass would hide a missing startup seed.
+start_server {tags {"acl external:skip"} overrides {requirepass foobar}} {
     test "Clearing requirepass with CONFIG SET removes a password set in the config file" {
         set rd [valkey [srv 0 host] [srv 0 port] 0 $::tls]
         test_defer {$rd close}

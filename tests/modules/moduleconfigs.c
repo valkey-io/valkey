@@ -39,7 +39,8 @@ unsigned long long getUnsignedNumericConfigCommand(const char *name, void *privd
 
 /* Nested CONFIG SET trigger: 1 = from the set callback of "numeric",
  * 2 = from a FORK_CHILD_BORN event handler, 3 = a CONFIG SET requirepass that
- * succeeds from the set callback, 4 = a SCRIPT FLUSH from the set callback. */
+ * succeeds from the set callback, 4 = a SCRIPT FLUSH from the set callback, 5 = a CONFIG SET
+ * lua-enable-insecure-api yes that succeeds from the set callback. */
 static int nested_config_set_mode = 0;
 static long long nested_config_set_calls = 0;
 static ValkeyModuleCtx *detached_ctx = NULL;
@@ -58,10 +59,12 @@ int setNumericConfigCommand(const char *name, long long new, void *privdata, Val
     *(long long *)privdata = new;
     if (nested_config_set_mode == 1 && privdata == &longval && new == 1000 && detached_ctx)
         nestedFailingConfigSet(detached_ctx);
-    if ((nested_config_set_mode == 3 || nested_config_set_mode == 4) && privdata == &longval && new == 1000 && detached_ctx) {
+    if ((nested_config_set_mode == 3 || nested_config_set_mode == 4 || nested_config_set_mode == 5) && privdata == &longval && new == 1000 && detached_ctx) {
         ValkeyModuleCallReply *rep = nested_config_set_mode == 3
             ? ValkeyModule_Call(detached_ctx, "CONFIG", "ccc", "SET", "requirepass", "bar")
-            : ValkeyModule_Call(detached_ctx, "SCRIPT", "c", "FLUSH");
+            : nested_config_set_mode == 4
+            ? ValkeyModule_Call(detached_ctx, "SCRIPT", "c", "FLUSH")
+            : ValkeyModule_Call(detached_ctx, "CONFIG", "ccc", "SET", "lua-enable-insecure-api", "yes");
         if (rep && ValkeyModule_CallReplyType(rep) != VALKEYMODULE_REPLY_ERROR) nested_config_set_calls++;
         if (rep) ValkeyModule_FreeCallReply(rep);
     }
@@ -202,6 +205,9 @@ int longlongApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString *
             } else if (nested_set_on_fail == 9) {
                 /* A nested CONFIG SET requirepass that succeeds. */
                 rep = ValkeyModule_Call(dctx, "CONFIG", "ccc", "SET", "requirepass", "bar");
+            } else if (nested_set_on_fail == 10) {
+                /* A nested CONFIG SET requirepass that fails in its set phase. */
+                rep = ValkeyModule_Call(dctx, "CONFIG", "ccccc", "SET", "requirepass", "bar", "maxmemory-policy", "bogus");
             } else {
                 rep = ValkeyModule_Call(dctx, "CONFIG", "ccc", "SET", "maxmemory-clients", "0");
             }

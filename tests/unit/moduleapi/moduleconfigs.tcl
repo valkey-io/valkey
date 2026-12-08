@@ -367,6 +367,25 @@ start_server {tags {"modules acl"}} {
         assert_equal -1 [lsearch [dict get $u flags] nopass]
     }
 
+    test {Failed module config apply after a nested CONFIG SET requirepass fails its set phase keeps the ACL password} {
+        # SHA-256 of "secret".
+        set h 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        # The failing apply runs CONFIG SET requirepass bar maxmemory-policy bogus.
+        r moduleconfigs.nested_set_on_fail 10
+        test_defer {r moduleconfigs.nested_set_on_fail 0}
+        r config resetstat
+        catch {r config set requirepass foo moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        # Both the outer and the nested CONFIG SET ran and failed.
+        assert_match {calls=2,*,failed_calls=2} [cmdrstat config\\|set r]
+        assert_equal {requirepass {}} [r config get requirepass]
+        set u [r acl getuser default]
+        assert_equal [list $h] [dict get $u passwords]
+        assert_equal -1 [lsearch [dict get $u flags] nopass]
+    }
+
     test {Failed module config apply does not re-run module applies that never ran} {
         set calls [r moduleconfigs.bool_apply_calls]
         # numeric's apply fails, so mutable_bool's apply never runs.
@@ -555,6 +574,18 @@ start_server {tags {"modules acl"}} {
         test_defer {r moduleconfigs.nested_config_set 0}
         catch {r config set lua-enable-insecure-api yes moduleconfigs.numeric 1000 maxmemory-policy bogus} err
         assert_match {*maxmemory-policy*} $err
+        assert_equal 1 [r moduleconfigs.nested_config_set 0]
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
+    }
+
+    test {Set-phase failure on lua-enable-insecure-api after a nested CONFIG SET of it reconciles the Lua engine} {
+        test_defer {r config set lua-enable-insecure-api no}
+        # numeric's set callback runs CONFIG SET lua-enable-insecure-api yes, which succeeds.
+        r moduleconfigs.nested_config_set 5
+        test_defer {r moduleconfigs.nested_config_set 0}
+        catch {r config set moduleconfigs.numeric 1000 lua-enable-insecure-api bogus} err
+        assert_match {*lua-enable-insecure-api*} $err
         assert_equal 1 [r moduleconfigs.nested_config_set 0]
         assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}

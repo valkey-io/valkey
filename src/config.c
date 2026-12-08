@@ -840,8 +840,7 @@ static int configSetReconciles(apply_fn fn, const configSetMarks *marks) {
     if (fn == updateRequirePass) return requirepass_updates != marks->requirepass_updates;
     if (fn == updateLuaEnableInsecureApi) return server.lua_insecure_api_current != marks->lua_insecure_api;
     /* A new infallible config needs a mark in configSetMarks and a case here. */
-    debugServerAssert(0 && "infallible config apply without a reconcile mark");
-    return 0;
+    serverPanic("Infallible config apply without a reconcile mark");
 }
 
 static void restoreBackupConfig(standardConfig **set_configs,
@@ -1088,11 +1087,10 @@ void configSetCommand(client *c) {
     }
     for (i = 0; i < apply_count; i++) {
         if (!(set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG)) continue;
-        if (!apply_fns[i](&errstr)) {
-            serverLog(LL_WARNING, "Failed applying new %s setting: %s", set_configs[config_map_fns[i]]->name, errstr);
-            /* Too late to roll back: fallible work belongs in the set phase. */
-            debugServerAssert(0 && "infallible config apply failed");
-        }
+        /* Too late to roll back, so the server would run with the config and
+         * its state out of sync: fallible work belongs in the set phase. */
+        if (!apply_fns[i](&errstr))
+            serverPanic("Failed applying new %s setting: %s", set_configs[config_map_fns[i]]->name, errstr);
     }
 
     ValkeyModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};

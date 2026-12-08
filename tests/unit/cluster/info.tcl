@@ -1,5 +1,35 @@
 # Check cluster info stats
 
+proc cluster_has_no_failure_state {} {
+    set node_count [llength $::servers]
+    for {set i 0} {$i < $node_count} {incr i} {
+        if {[CI $i cluster_nodes_pfail] != 0 || [CI $i cluster_nodes_fail] != 0} {
+            return 0
+        }
+        for {set j 0} {$j < $node_count} {incr j} {
+            if {$i == $j} continue
+            if {[R $i cluster count-failure-reports [R $j cluster myid]] != 0} {
+                return 0
+            }
+        }
+    }
+    return 1
+}
+
+# On a slow host a node can be flagged as PFAIL during the cluster setup or by
+# an earlier test. Wait until no failure flags or failure reports are left, else
+# a stale report counts towards the quorum and a node is marked as FAIL too early.
+proc wait_for_no_failure_state {} {
+    wait_for_condition 1000 50 {
+        [cluster_has_no_failure_state]
+    } else {
+        for {set i 0} {$i < [llength $::servers]} {incr i} {
+            puts "R $i cluster nodes:\n[R $i cluster nodes]"
+        }
+        fail "Cluster still has failure flags or failure reports"
+    }
+}
+
 start_cluster 2 0 {tags {external:skip cluster}} {
 
 test "Cluster should start ok" {
@@ -125,11 +155,14 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
 }
 
 start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 1000}} {
-    # Kill two primaries to observe partial failure on the remaining one.
-    pause_process [srv 0 pid]
-    pause_process [srv -1 pid]
-
     test "count - node partial failure" {
+        wait_for_no_failure_state
+
+        # Kill two primaries to observe partial failure on the remaining one.
+        # The test cleanup resumes them.
+        pause_process [srv 0 pid]
+        pause_process [srv -1 pid]
+
         wait_for_condition 500 10 {
             [CI 2 cluster_nodes_pfail] eq 2 &&
             [CI 2 cluster_nodes_fail] eq 0 &&
@@ -141,12 +174,13 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         }
     }
 
-    # Enable one more primary to reach quorum about node 0 failure
-    resume_process [srv -1 pid]
-
     test "count - node complete failure" {
-        # After reaching quorum about failure,
-        # node 0 should be marked as FAIL across all nodes in the cluster
+        wait_for_no_failure_state
+
+        # Kill one primary. The two remaining primaries reach quorum about its
+        # failure, so node 0 should be marked as FAIL on both of them.
+        pause_process [srv 0 pid]
+
         wait_for_condition 100 100 {
             [CI 1 cluster_nodes_fail] eq 1 &&
             [CI 2 cluster_nodes_fail] eq 1 &&

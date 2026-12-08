@@ -3273,33 +3273,59 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes auto-aof-rewrite-percentage 0}} {
     foreach cmd {bgrewriteaof {config set appendonly no}} {
-        test "$cmd while an offloaded AOF write is in flight keeps the held write in the AOF" {
+        test "Every write acknowledged around $cmd with an offloaded AOF write in flight survives kill -9" {
             r config set appendonly yes
             waitForBgrewriteaof r
+            r flushall
+            set acked {}
+            for {set i 0} {$i < 20} {incr i} {
+                assert_equal OK [r set "before:$i" v]
+                lappend acked "before:$i"
+            }
             # The next offloaded write takes 1s, so it is still in flight when
             # the command below forces a flush: that drains the bio worker and,
             # for BGREWRITEAOF, switches to a new INCR file.
             r debug aof-flush-sleep 1000000
             set w [valkey_deferring_client]
-            $w set "inflight:$cmd" v
-            wait_for_condition 50 20 {
+            $w set inflight v
+            wait_for_condition 100 50 {
                 [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
             } else {
                 fail "the write was not held"
             }
             r {*}$cmd
-            r debug aof-flush-sleep 0
             assert_equal OK [$w read]
-            $w close
+            lappend acked inflight
+            r debug aof-flush-sleep 0
             if {$cmd eq "bgrewriteaof"} {
                 waitForBgrewriteaof r
-            } else {
-                r config set appendonly yes
-                waitForBgrewriteaof r
+                # Writes that go to the new INCR file.
+                for {set i 0} {$i < 20} {incr i} {
+                    assert_equal OK [r set "after:$i" v]
+                    lappend acked "after:$i"
+                }
+                # One more write, still in flight (10s) when the server is
+                # killed: its reply was never sent, so it may be lost.
+                r debug aof-flush-sleep 10000000
+                $w set notacked v
+                wait_for_condition 100 50 {
+                    [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+                } else {
+                    fail "the last write was not held"
+                }
             }
-            # Reload from the files on disk: the write must be there.
-            r debug loadaof
-            assert_equal v [r get "inflight:$cmd"]
+            $w close
+            # Crash, then start again from the files on disk.
+            catch {exec kill -9 [srv 0 pid]}
+            wait_for_condition 100 50 {
+                ![process_is_alive [srv 0 pid]]
+            } else {
+                fail "the server did not die"
+            }
+            restart_server 0 true false
+            foreach key $acked {
+                assert_equal v [r get $key]
+            }
         }
     }
 }

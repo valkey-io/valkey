@@ -2099,7 +2099,8 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             # timeout on a slow machine. Keep the paused target from being marked
             # as failed meanwhile, which would take the cluster down and let its
             # replica fail over.
-            for {set j 0} {$j < 6} {incr j} {test_config_set [list R $j] cluster-node-timeout 120000}
+            set old_node_timeout [lindex [R 0 config get cluster-node-timeout] 1]
+            for {set j 0} {$j < 6} {incr j} {R $j config set cluster-node-timeout 120000}
 
             # Pause the target
             set node0_pid [srv -0 pid]
@@ -2129,6 +2130,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             # Cleanup for the next test
             assert_match "OK" [R 2 FLUSHDB SYNC]
             R 2 config set client-output-buffer-limit "$old_cob"
+            for {set j 0} {$j < 6} {incr j} {R $j config set cluster-node-timeout $old_node_timeout}
             set_debug_prevent_pause 0
         }
     }
@@ -2223,7 +2225,8 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
                 # timeout on a slow machine. Keep the paused target from being marked
                 # as failed meanwhile, which would take the cluster down and let its
                 # replica fail over.
-                for {set j 0} {$j < 6} {incr j} {test_config_set [list R $j] cluster-node-timeout 120000}
+                set old_node_timeout [lindex [R 0 config get cluster-node-timeout] 1]
+                for {set j 0} {$j < 6} {incr j} {R $j config set cluster-node-timeout 120000}
 
                 # Pause the target
                 set node0_pid [srv -0 pid]
@@ -2262,6 +2265,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
 
                 # Cleanup for the next test
                 assert_match "OK" [R 2 FLUSHDB SYNC]
+                for {set j 0} {$j < 6} {incr j} {R $j config set cluster-node-timeout $old_node_timeout}
             }
             set_debug_prevent_pause 0
         }

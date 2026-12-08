@@ -6285,6 +6285,10 @@ NULL
         clusterReplyShards(c);
     } else if (!strcasecmp(c->argv[1]->ptr,"flushslots") && c->argc == 2) {
         /* CLUSTER FLUSHSLOTS */
+        if (nodeIsSlave(myself)) {
+            addReplyError(c,"Please use FLUSHSLOTS only with primaries.");
+            return;
+        }
         if (dictSize(server.db[0].dict) != 0) {
             addReplyError(c,"DB must be empty to perform CLUSTER FLUSHSLOTS.");
             return;
@@ -6297,6 +6301,10 @@ NULL
     {
         /* CLUSTER ADDSLOTS <slot> [slot] ... */
         /* CLUSTER DELSLOTS <slot> [slot] ... */
+        if (nodeIsSlave(myself)) {
+            addReplyError(c,"Please use ADDSLOTS/DELSLOTS only with primaries.");
+            return;
+        }
         int j, slot;
         unsigned char *slots = zmalloc(CLUSTER_SLOTS);
         int del = !strcasecmp(c->argv[1]->ptr,"delslots");
@@ -6329,6 +6337,10 @@ NULL
         }
         /* CLUSTER ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] */
         /* CLUSTER DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] */
+        if (nodeIsSlave(myself)) {
+            addReplyError(c,"Please use ADDSLOTSRANGE/DELSLOTSRANGE only with primaries.");
+            return;
+        }
         int j, startslot, endslot;
         unsigned char *slots = zmalloc(CLUSTER_SLOTS);
         int del = !strcasecmp(c->argv[1]->ptr,"delslotsrange");

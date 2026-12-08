@@ -86,9 +86,12 @@ test "Sentinel config rewrite keeps hello addresses as one argument" {
     set primary_port [get_instance_attrib valkey $master_id port]
     # Unresolved addresses compare equal by their empty ip, so each needs its
     # own port.
+    # The names are one DNS label longer than 63 characters, so musl rejects
+    # them without a DNS query. Sentinel resolves them on the main thread.
+    set pad [string repeat x 64]
     set cases [list \
-        "hello-addr\nnext-line" 25199 [string repeat 0 40] {"hello-addr\nnext-line"} \
-        "hello'addr" 25198 [string repeat 1 40] {"hello'addr"}]
+        "${pad}hello-addr\nnext-line" 25199 [string repeat 0 40] "\"${pad}hello-addr\\nnext-line\"" \
+        "${pad}hello'addr" 25198 [string repeat 1 40] "\"${pad}hello'addr\""]
     foreach {addr port runid quoted} $cases {
         R $master_id publish __sentinel__:hello "$addr,$port,$runid,0,mymaster,$::host,$primary_port,0"
         wait_for_condition 100 50 {
@@ -110,7 +113,8 @@ test "Sentinel config rewrite keeps hello addresses as one argument" {
 
 test "Sentinel config rewrite keeps a replica address as one argument" {
     set_sentinel_config announce-hostnames yes
-    set addr "replica-addr\nnext-line"
+    set pad [string repeat x 64]
+    set addr "${pad}replica-addr\nnext-line"
     set replica_id 1
     set replica_port [get_instance_attrib valkey $replica_id port]
     set old_announce_ip [lindex [R $replica_id config get replica-announce-ip] 1]
@@ -123,7 +127,7 @@ test "Sentinel config rewrite keeps a replica address as one argument" {
     }
 
     assert_equal [sentinel_0_config_line replica-addr] \
-        "sentinel known-replica mymaster \"replica-addr\\nnext-line\" $replica_port"
+        "sentinel known-replica mymaster \"${pad}replica-addr\\nnext-line\" $replica_port"
     kill_instance sentinel 0
     restart_instance sentinel 0
     assert_not_equal -1 [lsearch -exact [sentinel_0_known_addrs REPLICAS] $addr]
@@ -142,17 +146,18 @@ test "Sentinel config rewrite keeps a replica address as one argument" {
 
 test "Sentinel config rewrite keeps primary addresses as one argument" {
     set_sentinel_config announce-hostnames yes
-    set addr "primary-addr\nnext-line"
+    set pad [string repeat x 64]
+    set addr "${pad}primary-addr\nnext-line"
     # SENTINEL MONITOR rejects control characters, so load it from the file.
     kill_instance sentinel 0
     set fp [open [file join "sentinel_0" "sentinel.conf"] a]
-    puts $fp {sentinel monitor quoted-primary "primary-addr\nnext-line" 25199 2}
+    puts $fp "sentinel monitor quoted-primary \"${pad}primary-addr\\nnext-line\" 25199 2"
     close $fp
     restart_instance sentinel 0
     S 0 SENTINEL FLUSHCONFIG
 
     assert_equal [sentinel_0_config_line primary-addr] \
-        {sentinel monitor quoted-primary "primary-addr\nnext-line" 25199 2}
+        "sentinel monitor quoted-primary \"${pad}primary-addr\\nnext-line\" 25199 2"
     kill_instance sentinel 0
     restart_instance sentinel 0
     assert_equal [dict get [S 0 SENTINEL PRIMARY quoted-primary] ip] $addr

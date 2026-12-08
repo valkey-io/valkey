@@ -22,7 +22,10 @@ static size_t failOnSelectWrite(rio *r, const void *buf, size_t len) {
 }
 
 static int addStringKey(serverDb *db, const char *key, const char *val) {
-    dictEntry *de = kvstoreDictAddRaw(db->keys, 0, sdsnew(key), NULL);
+    /* The key is copied into the dict entry. */
+    sds keysds = sdsnew(key);
+    dictEntry *de = kvstoreDictAddRaw(db->keys, 0, keysds, NULL);
+    sdsfree(keysds);
     if (de == NULL) return 0;
     kvstoreDictSetVal(db->keys, 0, de, createStringObject(val, strlen(val)));
     return 1;

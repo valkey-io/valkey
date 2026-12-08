@@ -18,8 +18,8 @@ Therefore, the realistic choice is between **Structured Text** and **Base64-Enco
 To evaluate the size impact, we compare the overhead of storing metadata fields (length, checksum, replication ID, and replication offset) across different formats:
 
 1. **Text Format (Key-Value)**:
-   - Example: `#HDR:v1;len:123456;replid:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2;reploff:123456789012;checksum:12345678901234567890;\r\n`
-   - Estimated size: **~50 to 130 bytes** depending on which optional fields are present.
+   - Example: `#HDR:v1;len:123456;replid:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2;startoff:123456665556;reploff:123456789012;checksum:12345678901234567890;\r\n`
+   - Estimated size: **~50 to 160 bytes** depending on which optional fields are present.
 
 2. **Base64-Encoded Binary**:
    - Encoding the binary payload of size `N` bytes: `ceil(N / 3) * 4` characters.
@@ -29,7 +29,7 @@ To evaluate the size impact, we compare the overhead of storing metadata fields 
 
 | Metric | Text Format (Key-Value) | Base64-Encoded Binary |
 | :--- | :--- | :--- |
-| **Size Overhead** | High (~50B - 130B) | Medium (~26B - 66B) |
+| **Size Overhead** | High (~50B - 160B) | Medium (~26B - 66B) |
 | **Human Readable** | Yes | No |
 | **Extensibility** | Very High (Trivial to append fields) | Medium (Requires serialization like TLV) |
 
@@ -54,7 +54,7 @@ CHECKSUM-FIELD  = "checksum:" CHECKSUM ";"
 OTHER-FIELD     = FIELD-KEY ":" FIELD-VALUE ";"
 BLOCK-LEN       = "0" / (%x31-39 *DIGIT) ; Length of the following RESP command block in bytes, without leading zeros
 CHECKSUM        = 1*DIGIT ; CRC64 checksum represented as decimal
-FIELD-KEY       = "replid" / "reploff" / 1*KEY-CHAR
+FIELD-KEY       = "replid" / "startoff" / "reploff" / 1*KEY-CHAR
 FIELD-VALUE     = *VALUE-CHAR
 KEY-CHAR        = %x21-39 / %x3C-7E ; Printable, except ":" and ";"
 VALUE-CHAR      = %x21-3A / %x3C-7E ; Printable, except ";"
@@ -65,9 +65,9 @@ CRLF            = %x0D %x0A ; \r\n
 1. **Required `len`**: The `len` field is **required** and MUST appear exactly once.
 2. **Optional `checksum`**: The `checksum` field MUST appear at most once.
 3. **Field Order**: Fields MAY appear in any order.
-4. **Decimal Representation**: Values for `len`, `checksum`, and `reploff` MUST be represented as decimal integers without a sign. `len` and `reploff` MUST have no leading zeros and fit in a signed 64-bit integer; `checksum` MUST fit in an unsigned 64-bit integer.
+4. **Decimal Representation**: Values for `len`, `checksum`, `startoff`, and `reploff` MUST be represented as decimal integers without a sign. `len`, `startoff`, and `reploff` MUST have no leading zeros and fit in a signed 64-bit integer; `checksum` MUST fit in an unsigned 64-bit integer.
 5. **Maximum Length**: The header line, including its CRLF, MUST NOT exceed 1023 bytes.
-6. **Replication Fields**: `replid` and `reploff` MUST appear at most once, and `replid` MUST have 40 characters.
+6. **Replication Fields**: `replid`, `startoff`, and `reploff` MUST appear at most once, `replid` MUST have 40 characters, and when both `startoff` and `reploff` are present, `startoff` MUST NOT exceed `reploff`.
 
 ---
 
@@ -78,6 +78,7 @@ CRLF            = %x0D %x0A ; \r\n
 | `len` | Decimal Integer | **Required.** The number of bytes in the block, starting right after the header's CRLF. |
 | `checksum` | Decimal Integer | **Required in files written with integrity.** The running CRC64 at the end of the block, see section 4. |
 | `replid` | String (40 chars) | **Optional.** The replication ID, when it differs from the last one in the file, see section 6. |
+| `startoff` | Decimal Integer | **Optional.** The replication offset immediately before the block in INCR files, recorded when `replid` is recorded, after a block without `reploff`, or when it differs from the previous block's `reploff`, see section 6. |
 | `reploff` | Decimal Integer | **Optional.** The replication offset at the end of the block, see section 6. |
 
 ### Header Variants based on Server State:
@@ -89,9 +90,9 @@ CRLF            = %x0D %x0A ; \r\n
   ```
 
 - **Replication Offsets Enabled (`aof-replication-offsets yes`)**:
-  Adds `reploff`, and `replid` when needed, before `checksum` if there's one.
+  Adds `reploff`, and `replid` / `startoff` when needed, before `checksum` if there's one.
   ```text
-  #HDR:v1;len:45;replid:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2;reploff:100500;
+  #HDR:v1;len:45;replid:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2;startoff:100455;reploff:100500;
   #HDR:v1;len:45;reploff:100545;checksum:1234567890123456789;
   ```
 
@@ -127,9 +128,10 @@ Integrity is a property of each AOF file, recorded in the manifest.
 
 With `aof-replication-offsets yes`, the AOF records the replication ID and offset of its data, so that a restarted server can partially resynchronize, as with the ones an RDB file records.
 
-- **Headers**: A header has `reploff`, the replication offset at the end of its block, whenever an RDB file would record it: on a replica with a connected or cached primary (excluding pre-PSYNC `SYNC` primaries), or on a primary with a replication backlog. The first header with `reploff` of each file also has `replid`, the replication ID, and so does a header after the ID changes. Otherwise, the ID is the one of the last header of the file that has it. Such headers are written with or without integrity.
-- **Replication Stream DB**: The replication stream can select a DB without writing to the AOF, e.g. for `PUBLISH` from another DB. If the AOF has another DB selected, a block with `reploff` ends with a `SELECT` of the DB of the replication stream, so the DB selected at the end of the block is the one of the stream at that offset.
-- **Shutdown**: The offset also grows without writes, e.g. with `PUBLISH`. At shutdown, the server writes a block that only selects the DB of the stream, to record the last offset. It's best effort: a failure to write it doesn't stop the shutdown. A short write that can't be undone leaves a torn block, as for any other write.
+- **Headers**: A header has `reploff`, the replication offset at the end of its block, whenever an RDB file would record it: on a replica with a connected or cached primary (excluding pre-PSYNC `SYNC` primaries), or on a primary with a replication backlog. The first header with `reploff` of each file also has `replid`, the replication ID, and so does a header after the ID changes and the first header written after a server restart. Otherwise, the ID is the one of the last header of the file that has it. Such headers are written with or without integrity.
+- **Start-Point Alignment (`startoff`)**: Each INCR block with `reploff` covers the replication stream interval `(startoff, reploff]`. `startoff` is recorded on the first block with `reploff` of an INCR file, on the first block written after a server restart (alongside `replid`), when `replid` changes, after any block without `reploff`, and whenever `startoff` differs from the previous block's `reploff` (for example after replication-only commands such as `PING`, `PUBLISH`, or `REPLCONF GETACK`, or on a replica after a standalone `SELECT`). Otherwise `startoff` is omitted and equals the previous block's `reploff`; readers must also accept an explicit `startoff` equal to the previous block's `reploff`. To keep blocks aligned with the replication stream, the server splits pending buffered commands into separate blocks within the same flush on a non-AOF gap, a `replid` change, or a byte-length divergence between AOF RESP bytes and the replication stream. A single command or `MULTI`/`EXEC` transaction whose AOF RESP length differs from its replication length (for example due to an extra `SELECT`, or a transaction containing `PUBLISH`) is isolated into its own block; because replication never advances mid-command or mid-transaction, consumers never need to resume inside it. For every aligned block, `reploff - startoff` equals the sum of its RESP command bytes (excluding `#` annotations such as `#TS:`), allowing exact command-boundary resolution inside the block.
+- **Replication Stream DB**: The replication stream can select a DB without writing to the AOF, e.g. for `PUBLISH` from another DB. If the stream's DB changes during a non-AOF gap, the next block begins with a `SELECT` so a consumer resuming from any offset in the gap applies later commands to the right DB. If non-AOF commands, a `replid` change, or a stream DB change occurred after the last buffered write in a flush, a trailing sync block (`startoff == reploff`, with `len:0` or `SELECT` of the stream's DB) records the final offset and DB without altering the preceding write block.
+- **Shutdown**: The offset also grows without writes, e.g. with `PUBLISH`. At shutdown, the server writes a block (`startoff == reploff`) that only selects the DB of the stream, to record the last offset. It's best effort: a failure to write it doesn't stop the shutdown. A short write that can't be undone leaves a torn block, as for any other write.
 - **Base Files**: An RDB base has the `repl-id`, `repl-offset` and `repl-stream-db` aux fields. So does the RDB file that a replica reuses as its base after a full sync, which has those of its primary. A RESP base ends with a block like those of INCR files, with `replid` and `reploff`, that only selects the DB of the stream. The CRC of the base covers it.
 - **Writes Not in the AOF**: The offset assumes that the AOF gets every write that replicas get. A write sent only to replicas, e.g. with Lua's `server.set_repl()` or a module call with the `A` flag, isn't in the AOF: after a restart, the primary doesn't have it, while its replicas, which partially resynchronize, keep it.
 - **Loading**: The `reploff` of a header applies once the last byte of its block is loaded. The server restores the replication ID and offset only if the loaded data ends with such a block, and not, for example, if commands without a header follow it. In the last file, a block that ends past the end of the file was torn and is truncated as a whole, as with integrity, even if `aof-replication-offsets` is disabled. Without integrity, a header corrupted on disk can't be detected.

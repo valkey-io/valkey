@@ -541,7 +541,7 @@ start_server {tags {"introspection"}} {
         close_replication_stream $repl
 
         $rd close
-    }
+    } {0} {needs:repl}
 
     # Test CLIENT LIST with NOT-TYPE filter
     test {CLIENT LIST with NOT-TYPE filter} {

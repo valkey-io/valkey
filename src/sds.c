@@ -1049,7 +1049,7 @@ int hex_digit_to_int(char c) {
  * If the string is able to be parsed, this function returns the number of
  * characters that were parsed. If the argument can't be parsed, it
  * returns 0. */
-static int sdsparsearg(const char *arg, unsigned int *len, char *dst) {
+static size_t sdsparsearg(const char *arg, size_t *len, char *dst) {
     const char *p = arg;
     int inq = 0;  /* set to 1 if we are in "quotes" */
     int insq = 0; /* set to 1 if we are in 'single quotes' */
@@ -1154,10 +1154,11 @@ sds *sdssplitargs(const char *line, int *argc) {
         /* skip blanks */
         while (*p && isspace(*p)) p++;
         if (!(*p)) break;
-        unsigned int len = 0;
-        if (sdsparsearg(p, &len, NULL)) {
+        size_t len = 0;
+        /* Fail rather than let *argc overflow. */
+        if (*argc < INT_MAX && sdsparsearg(p, &len, NULL)) {
             sds current = sdsnewlen(SDS_NOINIT, len);
-            int parsedlen = sdsparsearg(p, NULL, current);
+            size_t parsedlen = sdsparsearg(p, NULL, current);
             assert(parsedlen > 0);
             p += parsedlen;
 

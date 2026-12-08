@@ -2273,6 +2273,9 @@ void unlinkClient(client *c) {
          * child process*/
         if (server.slot_migration_pipe_conn == c->conn) {
             server.slot_migration_pipe_conn = NULL;
+            if (server.slot_migration_pipe_read != -1) {
+                aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+            }
             serverLog(LL_NOTICE, "Slot migration target dropped, killing fork child.");
             killSlotMigrationChild();
         }

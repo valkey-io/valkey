@@ -62,7 +62,6 @@ sds getAofManifestAsString(aofManifest *am);
 static char error[1044];
 static off_t epos;
 static long long line = 1;
-static time_t to_timestamp = 0;
 static uint64_t expected_running_checksum = 0;
 static int integrity_chain_active = 0;
 static int rdb_tail_allowed = 1;
@@ -70,6 +69,30 @@ extern int rdbCheckRequireChecksum;
 static off_t integrity_block_start = 0;
 static off_t integrity_payload_start = 0;
 static off_t integrity_validated_until = 0;
+
+/* Truncate 'fp' to 'pos' bytes and fsync it so the new file size is durable
+ * before valkey-check-aof exits. Returns C_OK on success, C_ERR on failure. */
+static int truncateAndFsyncAof(FILE *fp, off_t pos, const char *filename) {
+    int fd = fileno(fp);
+    int res;
+    do {
+        res = ftruncate(fd, pos);
+    } while (res == -1 && errno == EINTR);
+    if (res == -1) {
+        printf("Failed to truncate AOF %s: %s\n", filename, strerror(errno));
+        return C_ERR;
+    }
+
+    do {
+        res = fsyncFile(fd);
+    } while (res == -1 && errno == EINTR);
+    if (res == -1) {
+        printf("Failed to fsync AOF %s: %s\n", filename, strerror(errno));
+        return C_ERR;
+    }
+
+    return C_OK;
+}
 
 int consumeNewline(char *buf) {
     if (buf[0] != '\r' || buf[1] != '\n') {
@@ -185,7 +208,7 @@ int processRESP(FILE *fp, char *filename, int *out_multi) {
  * Returns 1 to continue, 0 if the AOF was truncated to the timestamp, or -1 on an
  * error, with 'error' set.
  **/
-int processAnnotations(FILE *fp, char *filename, int last_file) {
+int processAnnotations(FILE *fp, char *filename, int last_file, time_t to_timestamp) {
     char buf[AOF_ANNOTATION_LINE_MAX_LEN];
 
     epos = ftello(fp);
@@ -263,17 +286,16 @@ int processAnnotations(FILE *fp, char *filename, int last_file) {
             exit(1);
         }
         /* Truncate remaining AOF if exceeding 'to_timestamp' */
-        if (ftruncate(fileno(fp), trunc_pos) == -1) {
-            printf("Failed to truncate AOF %s to timestamp %jd\n", filename, (intmax_t)to_timestamp);
+        if (truncateAndFsyncAof(fp, trunc_pos, filename) == C_ERR) {
+            fclose(fp);
             exit(1);
-        } else {
-            if (trunc_pos < epos && epos > integrity_payload_start) {
-                printf("The timestamp is inside an integrity block, so the %lld bytes of the block before it "
-                       "were truncated too\n",
-                       (long long)(epos - integrity_payload_start));
-            }
-            return 0;
         }
+        if (trunc_pos < epos && epos > integrity_payload_start) {
+            printf("The timestamp is inside an integrity block, so the %lld bytes of the block before it "
+                   "were truncated too\n",
+                   (long long)(epos - integrity_payload_start));
+        }
+        return 0;
     }
     return 1;
 }
@@ -283,10 +305,13 @@ int processAnnotations(FILE *fp, char *filename, int last_file) {
  * 2. Old-style RDB-preamble AOF
  * 3. BASE or INCR in Multi Part AOF
  * */
-int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fix, int preamble) {
+int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fix, int preamble, time_t to_timestamp) {
     off_t pos = 0, diff;
     int multi = 0;
     char buf[2];
+
+    error[0] = '\0';
+    line = 1;
 
     /* Block offsets are per file. The caller sets the chain state (integrity_chain_active
      * and the expected running checksum). */
@@ -346,9 +371,12 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
         }
 
         if (buf[0] == '#') {
-            int ret = processAnnotations(fp, aof_filepath, last_file);
+            int ret = processAnnotations(fp, aof_filepath, last_file, to_timestamp);
             if (ret == 0) {
-                fclose(fp);
+                if (fclose(fp) == EOF) {
+                    printf("Failed to close AOF %s: %s\n", aof_filename, strerror(errno));
+                    exit(1);
+                }
                 return AOF_CHECK_TIMESTAMP_TRUNCATED;
             }
             if (ret < 0) break;
@@ -404,13 +432,15 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
                 printf("Aborting...\n");
                 exit(1);
             }
-            if (ftruncate(fileno(fp), pos) == -1) {
-                printf("Failed to truncate AOF %s\n", aof_filename);
-                exit(1);
-            } else {
+            if (truncateAndFsyncAof(fp, pos, aof_filename) == C_ERR) {
                 fclose(fp);
-                return AOF_CHECK_TRUNCATED;
+                exit(1);
             }
+            if (fclose(fp) == EOF) {
+                printf("Failed to close AOF %s: %s\n", aof_filename, strerror(errno));
+                exit(1);
+            }
+            return AOF_CHECK_TRUNCATED;
         } else {
             printf("AOF %s is not valid. Use the --fix option to try fixing it.\n", aof_filename);
             if (integrity_chain_active)
@@ -526,7 +556,7 @@ input_file_type getInputFileType(char *filepath) {
     }
 }
 
-void printAofStyle(int ret, char *aofFileName, char *aofType) {
+void printAofStyle(int ret, char *aofFileName, char *aofType, time_t to_timestamp) {
     if (ret == AOF_CHECK_OK) {
         printf("%s %s is valid\n", aofType, aofFileName);
     } else if (ret == AOF_CHECK_EMPTY) {
@@ -619,7 +649,7 @@ static void fixManifestChecksum(char *manifest_filepath, aofManifest *am) {
  *
  * Note that in Multi Part AOF, we only allow truncation for the last AOF file.
  * */
-void checkMultiPartAof(char *dirpath, char *manifest_filepath, int fix) {
+void checkMultiPartAof(char *dirpath, char *manifest_filepath, int fix, time_t to_timestamp) {
     int total_num = 0, aof_num = 0, last_file;
     int ret;
 
@@ -643,10 +673,10 @@ void checkMultiPartAof(char *dirpath, char *manifest_filepath, int fix) {
         integrity_chain_active = 0;
         rdb_tail_allowed = !am->base_aof_info->integrity;
         rdbCheckRequireChecksum = am->base_aof_info->integrity;
-        ret = checkSingleAof(aof_filename, aof_filepath, last_file, fix, aof_preamble);
+        ret = checkSingleAof(aof_filename, aof_filepath, last_file, fix, aof_preamble, to_timestamp);
         /* The chain of the first INCR file starts where the base says. */
         if (am->base_aof_info->has_checksum) expected_running_checksum = am->base_aof_info->last_checksum;
-        printAofStyle(ret, aof_filename, (char *)"BASE AOF");
+        printAofStyle(ret, aof_filename, (char *)"BASE AOF", to_timestamp);
         sdsfree(aof_filepath);
     }
 
@@ -662,10 +692,10 @@ void checkMultiPartAof(char *dirpath, char *manifest_filepath, int fix) {
             sds aof_filepath = makePath(dirpath, aof_filename);
             last_file = ++aof_num == total_num;
             integrity_chain_active = ai->integrity;
-            ret = checkSingleAof(aof_filename, aof_filepath, last_file, fix, 0);
+            ret = checkSingleAof(aof_filename, aof_filepath, last_file, fix, 0, to_timestamp);
             /* The chain restarts after a file without integrity. */
             if (!ai->integrity) expected_running_checksum = 0;
-            printAofStyle(ret, aof_filename, (char *)"INCR AOF");
+            printAofStyle(ret, aof_filename, (char *)"INCR AOF", to_timestamp);
             sdsfree(aof_filepath);
         }
     }
@@ -678,10 +708,10 @@ void checkMultiPartAof(char *dirpath, char *manifest_filepath, int fix) {
 /* Check if old style AOF is valid. Internally, it will identify whether
  * the AOF is in RDB-preamble format, and will eventually call `checkSingleAof`
  * to do the check. */
-void checkOldStyleAof(char *filepath, int fix, int preamble) {
+void checkOldStyleAof(char *filepath, int fix, int preamble, time_t to_timestamp) {
     printf("Start checking Old-Style AOF\n");
-    int ret = checkSingleAof(filepath, filepath, 1, fix, preamble);
-    printAofStyle(ret, filepath, (char *)"AOF");
+    int ret = checkSingleAof(filepath, filepath, 1, fix, preamble, to_timestamp);
+    printAofStyle(ret, filepath, (char *)"AOF", to_timestamp);
 }
 
 int redis_check_aof_main(int argc, char **argv) {
@@ -689,6 +719,7 @@ int redis_check_aof_main(int argc, char **argv) {
     char temp_filepath[PATH_MAX + 1];
     char *dirpath;
     int fix = 0;
+    time_t to_timestamp = 0;
 
     /* Verify integrity metadata whatever the server configuration. */
     server.aof_integrity_check = 1;
@@ -741,9 +772,9 @@ int redis_check_aof_main(int argc, char **argv) {
     /* Select the corresponding verification method according to the input file type. */
     input_file_type type = getInputFileType(filepath);
     switch (type) {
-    case AOF_MULTI_PART: checkMultiPartAof(dirpath, filepath, fix); break;
-    case AOF_RESP: checkOldStyleAof(filepath, fix, 0); break;
-    case AOF_RDB_PREAMBLE: checkOldStyleAof(filepath, fix, 1); break;
+    case AOF_MULTI_PART: checkMultiPartAof(dirpath, filepath, fix, to_timestamp); break;
+    case AOF_RESP: checkOldStyleAof(filepath, fix, 0, to_timestamp); break;
+    case AOF_RDB_PREAMBLE: checkOldStyleAof(filepath, fix, 1, to_timestamp); break;
     }
 
     exit(0);

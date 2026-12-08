@@ -816,6 +816,16 @@ int performModuleConfigSetDefaultFromName(sds name, const char **err) {
     return 0;
 }
 
+/* Set while module config applies run: a CONFIG SET they issue is nested. */
+static int config_set_nesting = 0;
+
+static int applyModuleConfigs(list *module_configs, const char **err, const char **err_arg_name) {
+    config_set_nesting++;
+    int ok = moduleConfigApplyConfig(module_configs, err, err_arg_name);
+    config_set_nesting--;
+    return ok;
+}
+
 static void restoreBackupConfig(standardConfig **set_configs,
                                 sds *old_values,
                                 int count,
@@ -831,17 +841,21 @@ static void restoreBackupConfig(standardConfig **set_configs,
             serverLog(LL_WARNING, "Failed restoring failed CONFIG SET command. Error setting %s to '%s': %s",
                       set_configs[i]->name, old_values[i], errstr);
     }
-    /* Re-run the applies that ran, and every infallible one: those are
-     * idempotent, so they only act if something else changed their state. */
+    /* Re-run the applies that ran. Infallible ones never ran on failure, but
+     * the outermost CONFIG SET re-runs them anyway: they are idempotent, so they
+     * only act if a nested command changed their state. A nested CONFIG SET
+     * skips them, as re-running would apply the outer command's pending values. */
     if (apply_fns) {
+        int reconcile = !config_set_nesting;
         for (i = 0; i < count && apply_fns[i] != NULL; i++) {
-            if (i >= apply_count && !(set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG)) continue;
+            int infallible = set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG;
+            if (infallible ? !reconcile : i >= apply_count) continue;
             if (!apply_fns[i](&errstr))
                 serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
         }
     }
     if (module_configs) {
-        if (!moduleConfigApplyConfig(module_configs, &errstr, NULL))
+        if (!applyModuleConfigs(module_configs, &errstr, NULL))
             serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
     }
 }
@@ -1037,7 +1051,7 @@ void configSetCommand(client *c) {
     }
     apply_count = i;
     /* Apply all module configs that were set. */
-    if (!moduleConfigApplyConfig(module_configs_apply, &errstr, &err_arg_name)) {
+    if (!applyModuleConfigs(module_configs_apply, &errstr, &err_arg_name)) {
         serverLogRaw(LL_WARNING, "Failed applying new module configuration. Restoring previous settings.");
         restoreBackupConfig(set_configs, old_values, config_count, apply_fns, config_map_fns, apply_count,
                             module_configs_apply);

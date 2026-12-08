@@ -351,6 +351,31 @@ start_server {tags {"modules acl"}} {
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
 
+    test {Failed module config apply after a failed nested CONFIG SET requirepass keeps the ACL password} {
+        # SHA-256 of "secret".
+        set h 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        # The failing apply runs CONFIG SET requirepass bar with a config that fails to apply.
+        r moduleconfigs.nested_set_on_fail 5
+        test_defer {r moduleconfigs.nested_set_on_fail 0}
+        catch {r config set requirepass foo moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
+        assert_match {*cannot equal*} $err
+        assert_equal {requirepass {}} [r config get requirepass]
+        set u [r acl getuser default]
+        assert_equal [list $h] [dict get $u passwords]
+        assert_equal -1 [lsearch [dict get $u flags] nopass]
+    }
+
+    test {Failed module config apply does not re-run module applies that never ran} {
+        set calls [r moduleconfigs.bool_apply_calls]
+        # numeric's apply fails, so mutable_bool's apply never runs.
+        catch {r config set moduleconfigs.numeric 5 moduleconfigs.memory_numeric 5 moduleconfigs.mutable_bool no} err
+        assert_match {*cannot equal*} $err
+        assert_equal {moduleconfigs.mutable_bool yes} [r config get moduleconfigs.mutable_bool]
+        assert_equal $calls [r moduleconfigs.bool_apply_calls]
+    }
+
     # Keep last: on failure the server may no longer listen on its port.
     test {Failed module config apply rolls back a port change made by the same CONFIG SET} {
         set old [srv 0 port]

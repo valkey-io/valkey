@@ -99,7 +99,9 @@ int setFlagsConfigCommand(const char *name, int val, void *privdata, ValkeyModul
     return VALKEYMODULE_OK;
 }
 
+static long long bool_apply_calls = 0;
 int boolApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString **err) {
+    bool_apply_calls++;
     VALKEYMODULE_NOT_USED(ctx);
     VALKEYMODULE_NOT_USED(privdata);
     if (mutable_bool_val && immutable_bool_val) {
@@ -124,6 +126,9 @@ int longlongApplyFunc(ValkeyModuleCtx *ctx, void *privdata, ValkeyModuleString *
             } else if (nested_set_on_fail == 3) {
                 /* Reset the Lua engine while the new config value is set but not committed. */
                 rep = ValkeyModule_Call(dctx, "SCRIPT", "c", "FLUSH");
+            } else if (nested_set_on_fail == 5) {
+                /* A nested CONFIG SET requirepass that fails in its apply phase. */
+                rep = ValkeyModule_Call(dctx, "CONFIG", "ccccc", "SET", "requirepass", "bar", "locale-collate", "__invalid_locale__");
             } else {
                 rep = ValkeyModule_Call(dctx, "CONFIG", "ccc", "SET", "maxmemory-clients", "0");
             }
@@ -196,6 +201,12 @@ int registerBlockCheck(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc
     return VALKEYMODULE_OK;
 }
 
+int boolApplyCalls(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    return ValkeyModule_ReplyWithLongLong(ctx, bool_apply_calls);
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -245,6 +256,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     }
     /* Creates a command which registers configs outside OnLoad() function. */
     if (ValkeyModule_CreateCommand(ctx,"block.register.configs.outside.onload", registerBlockCheck, "write", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "moduleconfigs.bool_apply_calls", boolApplyCalls, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "moduleconfigs.nested_set_on_fail", setNestedOnFail, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

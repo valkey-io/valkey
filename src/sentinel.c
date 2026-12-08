@@ -1984,6 +1984,19 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
     return NULL;
 }
 
+/* Append the announced address to a config line, quoted only when the config
+ * parser would not read it back as one argument. An unresolved hostname from a
+ * remote instance can contain anything, and an unresolved instance announces an
+ * empty ip. sdsneedsrepr() does not flag single quotes, which sdssplitargs()
+ * also treats as quoting. */
+static sds sentinelCatAnnounceAddr(sds line, const sentinelAddr *a) {
+    const char *addr = announceSentinelAddr(a);
+    size_t len = strlen(addr);
+
+    if (len == 0 || sdsneedsrepr(addr) || memchr(addr, '\'', len)) return sdscatrepr(line, addr, len);
+    return sdscatlen(line, addr, len);
+}
+
 /* Implements CONFIG REWRITE for "sentinel" option.
  * This is used not just to rewrite the configuration given by the user
  * (the configured primaries) but also in order to retain the state of
@@ -2025,8 +2038,9 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
         /* sentinel monitor */
         primary = dictGetVal(de);
         primary_addr = sentinelGetCurrentPrimaryAddress(primary);
-        line = sdscatprintf(sdsempty(), "sentinel monitor %s %s %d %d", primary->name,
-                            announceSentinelAddr(primary_addr), primary_addr->port, primary->quorum);
+        line = sdscatprintf(sdsempty(), "sentinel monitor %s ", primary->name);
+        line = sentinelCatAnnounceAddr(line, primary_addr);
+        line = sdscatprintf(line, " %d %d", primary_addr->port, primary->quorum);
         rewriteConfigRewriteLine(state, "sentinel monitor", line, 1);
         /* rewriteConfigMarkAsProcessed is handled after the loop */
 
@@ -2119,8 +2133,9 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
              * already successfully promoted. So as the address of this replica
              * we use the old primary address instead. */
             if (sentinelAddrOrHostnameEqual(replica_addr, primary_addr)) replica_addr = primary->addr;
-            line = sdscatprintf(sdsempty(), "sentinel known-replica %s %s %d", primary->name,
-                                announceSentinelAddr(replica_addr), replica_addr->port);
+            line = sdscatprintf(sdsempty(), "sentinel known-replica %s ", primary->name);
+            line = sentinelCatAnnounceAddr(line, replica_addr);
+            line = sdscatprintf(line, " %d", replica_addr->port);
             /* try to replace any known-replica option first if found */
             if (rewriteConfigRewriteLine(state, "sentinel known-slave", sdsdup(line), 0) == 0) {
                 rewriteConfigRewriteLine(state, "sentinel known-replica", line, 1);
@@ -2136,8 +2151,9 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
         while ((de = dictNext(di2)) != NULL) {
             ri = dictGetVal(de);
             if (ri->runid == NULL) continue;
-            line = sdscatprintf(sdsempty(), "sentinel known-sentinel %s %s %d ", primary->name,
-                                announceSentinelAddr(ri->addr), ri->addr->port);
+            line = sdscatprintf(sdsempty(), "sentinel known-sentinel %s ", primary->name);
+            line = sentinelCatAnnounceAddr(line, ri->addr);
+            line = sdscatprintf(line, " %d ", ri->addr->port);
             line = sdscatrepr(line, ri->runid, sdslen(ri->runid));
             rewriteConfigRewriteLine(state, "sentinel known-sentinel", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */

@@ -334,8 +334,11 @@ start_server {tags {"modules acl"}} {
         # The failing apply runs CONFIG SET lua-enable-insecure-api no, then yes, before failing.
         r moduleconfigs.nested_set_on_fail 2
         test_defer {r moduleconfigs.nested_set_on_fail 0}
+        r config resetstat
         catch {r config set lua-enable-insecure-api yes moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
         assert_match {*cannot equal*} $err
+        # Both nested CONFIG SETs succeeded; only the outer one failed.
+        assert_match {calls=3,*,failed_calls=1} [cmdrstat config\\|set r]
         assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
@@ -345,8 +348,11 @@ start_server {tags {"modules acl"}} {
         # The failing apply runs SCRIPT FLUSH, which rebuilds the engine with the new value.
         r moduleconfigs.nested_set_on_fail 3
         test_defer {r moduleconfigs.nested_set_on_fail 0}
+        r config resetstat
         catch {r config set lua-enable-insecure-api yes moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
         assert_match {*cannot equal*} $err
+        # The nested SCRIPT FLUSH ran and succeeded.
+        assert_match {calls=1,*,failed_calls=0} [cmdrstat script\\|flush r]
         assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
@@ -409,17 +415,11 @@ start_server {tags {"modules acl"}} {
         assert_morethan [r moduleconfigs.bool_apply_calls] $bool_calls
         assert_match {calls=3,*,failed_calls=2} [cmdrstat config\\|set r]
         assert_equal {moduleconfigs.mutable_bool yes} [r config get moduleconfigs.mutable_bool]
-        set rp [lindex [r config get requirepass] 1]
+        # The middle command's rollback restored the empty requirepass and reconciled the default user.
+        assert_equal {requirepass {}} [r config get requirepass]
         set c [valkey [srv 0 host] [srv 0 port] 0 $::tls]
         test_defer {$c close}
-        if {$rp eq {}} {
-            # CONFIG GET says no password: a client without AUTH must get in.
-            catch {$c ping} res
-            assert_equal PONG $res
-        } else {
-            assert_error {NOAUTH*} {$c ping}
-            assert_equal OK [$c auth $rp]
-        }
+        assert_equal PONG [$c ping]
     }
 
     test {Failed nested CONFIG SET reconciles only the flagged config a deeper command changed} {
@@ -539,6 +539,7 @@ start_server {tags {"modules acl"}} {
         # handler runs CONFIG SET requirepass bar locale-collate <invalid>.
         r moduleconfigs.nested_config_set 2
         test_defer {r moduleconfigs.nested_config_set 0}
+        test_defer {r config set appendonly no}
         catch {r config set requirepass foo appendonly yes moduleconfigs.memory_numeric 1000 moduleconfigs.numeric 1000} err
         assert_match {*cannot equal*} $err
         assert_equal 1 [r moduleconfigs.nested_config_set 0]

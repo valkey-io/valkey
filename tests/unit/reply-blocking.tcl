@@ -3265,6 +3265,69 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         $s close
     }
 
+    foreach {cmd sub} {publish subscribe spublish ssubscribe} {
+        test "$cmd before a write in a transaction is delivered once the write is durable" {
+            set s [valkey_deferring_client]
+            $s $sub pb:ch4
+            $s read
+            r DEBUG reply-blocking-pause aof
+            set w [valkey_deferring_client]
+            $w multi
+            $w read
+            $w $cmd pb:ch4 v
+            $w read
+            $w set pb:k4 v
+            $w read
+            $w exec
+            wait_for_condition 50 20 {
+                [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] >= 1
+            } else {
+                fail "EXEC reply was not held"
+            }
+            assert_equal "" [rb_drain $s 300]
+            r DEBUG reply-blocking-resume aof
+            assert_equal {1 OK} [$w read]
+            assert_equal [list [string map {subscribe message ssubscribe smessage} $sub] pb:ch4 v] [$s read]
+            $w close
+            $s close
+        }
+    }
+
+    test "A publish before a write in a script is delivered once the write is durable" {
+        set s [valkey_deferring_client]
+        $s subscribe pb:ch5
+        $s read
+        r DEBUG reply-blocking-pause aof
+        set w [valkey_deferring_client]
+        $w eval {redis.call('publish', 'pb:ch5', 'v'); redis.call('set', 'pb:k5', 'v')} 0
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] >= 1
+        } else {
+            fail "EVAL reply was not held"
+        }
+        assert_equal "" [rb_drain $s 300]
+        r DEBUG reply-blocking-resume aof
+        assert_equal {} [$w read]
+        assert_equal {message pb:ch5 v} [$s read]
+        $w close
+        $s close
+    }
+
+    test "A publish in a transaction or script with no write is delivered at once" {
+        set s [valkey_deferring_client]
+        $s subscribe pb:ch6
+        $s read
+        r DEBUG reply-blocking-pause aof
+        r multi
+        r publish pb:ch6 m1
+        assert_equal {1} [r exec]
+        assert_equal {message pb:ch6 m1} [$s read]
+        assert_equal 1 [r eval {return redis.call('publish', 'pb:ch6', 'm2')} 0]
+        assert_equal {message pb:ch6 m2} [$s read]
+        r DEBUG reply-blocking-resume aof
+        $s close
+    }
+
     test "A deferred publish keeps its order with keyspace events" {
         set s [valkey_deferring_client]
         $s psubscribe pb:ord* __keyspace@9__:pb:ordk

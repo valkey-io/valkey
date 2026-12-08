@@ -175,11 +175,12 @@ bool replyBlockingSignalFlushedDb(int async) {
 /* The offset a message published now must wait for before its subscribers
  * see it, or -1 when everything before it is durable: LLONG_MAX (the
  * placeholder) while the current execution unit has writes that are not
- * stamped yet, else the current offset while it is not acknowledged (a
- * script may publish a value it read). */
+ * stamped yet or while it runs nested in a MULTI/EXEC, script or module call
+ * (a write may follow the publish), else the current offset while it is not
+ * acknowledged (a script may publish a value it read). */
 long long replyBlockingPublishHoldOffset(void) {
     if (!isPrimaryReplyBlockingEnabled() || server.reply_blocking.in_post_commit_task_execution) return -1;
-    if (server.also_propagate.numops > 0 || hasPendingUncommittedData()) return LLONG_MAX;
+    if (server.execution_nesting > 1 || server.also_propagate.numops > 0 || hasPendingUncommittedData()) return LLONG_MAX;
     if (server.reply_blocking.previous_acked_offset < server.primary_repl_offset) return server.primary_repl_offset;
     return -1;
 }

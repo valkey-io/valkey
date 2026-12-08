@@ -1689,8 +1689,8 @@ void flushAppendOnlyFile(int force) {
     if (aof_sync_next_flush) {
         aof_sync_next_flush = 0;
     } else if (server.bio_aof_offload_enabled && server.aof_fsync == AOF_FSYNC_ALWAYS && !force &&
-               /* Replicas write synchronously: offloading there needs dirty key tracking on replicas,
-                * which is deferred to the sync replication work. A pending offloaded write is always
+               /* Replicas write synchronously: offloading is not supported on replicas, which have no
+                * dirty key tracking. A pending offloaded write is always
                 * completed above before the synchronous path runs, so a role change loses nothing. */
                iAmPrimary() &&
                /* shortcut: the offloaded write has no integrity header/checksum, so skip it while

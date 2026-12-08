@@ -252,23 +252,23 @@ sds getAofManifestAsString(aofManifest *am) {
     return buf;
 }
 
+typedef enum {
+    AOF_PATH_STAT_ERR = -1,
+    AOF_PATH_NOT_FOUND = 0,
+    AOF_PATH_EXISTS = 1,
+    AOF_PATH_WRONG_TYPE = 2,
+} aofPathCheckResult;
+
 /* Check whether `path` exists as a directory (`expect_dir != 0`) or regular
- * file (`expect_dir == 0`).
- * Returns:
- *   1 if `path` exists and matches the expected type,
- *   0 if `path` does not exist (ENOENT) or has a different type (setting
- *     `*is_wrong_type = 1` when non-NULL),
- *  -1 on any stat() error other than ENOENT (errno is preserved). */
-static int aofCheckPathExists(const char *path, int expect_dir, int *is_wrong_type) {
+ * file (`expect_dir == 0`). On AOF_PATH_STAT_ERR, errno is preserved. */
+static aofPathCheckResult aofCheckPathExists(const char *path, int expect_dir) {
     struct valkey_stat sb;
-    if (is_wrong_type) *is_wrong_type = 0;
     if (valkey_stat(path, &sb) == -1) {
-        if (errno == ENOENT) return 0;
-        return -1;
+        if (errno == ENOENT) return AOF_PATH_NOT_FOUND;
+        return AOF_PATH_STAT_ERR;
     }
     int match = expect_dir ? S_ISDIR(sb.st_mode) : S_ISREG(sb.st_mode);
-    if (!match && is_wrong_type) *is_wrong_type = 1;
-    return match ? 1 : 0;
+    return match ? AOF_PATH_EXISTS : AOF_PATH_WRONG_TYPE;
 }
 
 /* Load the manifest information from the disk to `server.aof_manifest`
@@ -283,60 +283,49 @@ static int aofCheckPathExists(const char *path, int expect_dir, int *is_wrong_ty
  */
 void aofLoadManifestFromDisk(void) {
     server.aof_manifest = aofManifestCreate();
-    int dir_res = aofCheckPathExists(server.aof_dirname, 1, NULL);
-    if (dir_res == -1) {
-        if (server.aof_state == AOF_ON) {
-            serverLog(LL_WARNING, "Fatal error: can't stat the AOF directory %s: %s", server.aof_dirname,
-                      strerror(errno));
-            exit(1);
-        }
-        serverLog(LL_WARNING, "Can't stat the AOF directory %s: %s", server.aof_dirname, strerror(errno));
+    int fatal = (server.aof_state == AOF_ON);
+    const char *cant_prefix = fatal ? "Fatal error: can't" : "Can't";
+    const char *the_prefix = fatal ? "Fatal error: the" : "The";
+
+    aofPathCheckResult dir_res = aofCheckPathExists(server.aof_dirname, 1);
+    if (dir_res == AOF_PATH_STAT_ERR) {
+        serverLog(LL_WARNING, "%s stat the AOF directory %s: %s", cant_prefix, server.aof_dirname, strerror(errno));
+        if (fatal) exit(1);
         return;
     }
-    if (dir_res == 0) {
+    if (dir_res != AOF_PATH_EXISTS) {
         serverLog(LL_DEBUG, "The AOF directory %s doesn't exist", server.aof_dirname);
         return;
     }
 
     sds am_name = getAofManifestFileName();
     sds am_filepath = makePath(server.aof_dirname, am_name);
-    int wrong_type = 0;
-    int file_res = aofCheckPathExists(am_filepath, 0, &wrong_type);
-    if (file_res == -1) {
-        if (server.aof_state == AOF_ON) {
-            serverLog(LL_WARNING, "Fatal error: can't stat the AOF manifest file %s: %s", am_filepath, strerror(errno));
-            sdsfree(am_name);
-            sdsfree(am_filepath);
-            exit(1);
-        }
-        serverLog(LL_WARNING, "Can't stat the AOF manifest file %s: %s", am_filepath, strerror(errno));
-        sdsfree(am_name);
-        sdsfree(am_filepath);
-        return;
+    aofPathCheckResult file_res = aofCheckPathExists(am_filepath, 0);
+    if (file_res == AOF_PATH_STAT_ERR) {
+        serverLog(LL_WARNING, "%s stat the AOF manifest file %s: %s", cant_prefix, am_filepath, strerror(errno));
+        goto err;
     }
-    if (wrong_type) {
-        if (server.aof_state == AOF_ON) {
-            serverLog(LL_WARNING, "Fatal error: the AOF manifest file %s is not a regular file", am_filepath);
-            sdsfree(am_name);
-            sdsfree(am_filepath);
-            exit(1);
-        }
-        serverLog(LL_WARNING, "The AOF manifest file %s is not a regular file", am_filepath);
-        sdsfree(am_name);
-        sdsfree(am_filepath);
-        return;
+    if (file_res == AOF_PATH_WRONG_TYPE) {
+        serverLog(LL_WARNING, "%s AOF manifest file %s is not a regular file", the_prefix, am_filepath);
+        goto err;
     }
-    if (file_res == 0) {
+    if (file_res == AOF_PATH_NOT_FOUND) {
         serverLog(LL_DEBUG, "The AOF manifest file %s doesn't exist", am_name);
-        sdsfree(am_name);
-        sdsfree(am_filepath);
-        return;
+        goto cleanup;
     }
 
     aofManifest *am = aofLoadManifestFromFile(am_filepath, NULL);
     if (am) aofManifestFreeAndUpdate(am);
+
+cleanup:
     sdsfree(am_name);
     sdsfree(am_filepath);
+    return;
+
+err:
+    sdsfree(am_name);
+    sdsfree(am_filepath);
+    if (fatal) exit(1);
 }
 
 /* Parses exactly len decimal digits into a uint64_t. Returns 1 on success, or 0 if
@@ -807,14 +796,14 @@ int persistAofManifest(aofManifest *am) {
  */
 void aofUpgradePrepare(aofManifest *am) {
     sds migrated_path = makePath(server.aof_dirname, server.aof_filename);
-    int migrated_res = aofCheckPathExists(migrated_path, 0, NULL);
-    if (migrated_res == -1) {
+    aofPathCheckResult migrated_res = aofCheckPathExists(migrated_path, 0);
+    if (migrated_res == AOF_PATH_STAT_ERR) {
         serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", migrated_path, strerror(errno));
         sdsfree(migrated_path);
         exit(1);
     }
     sdsfree(migrated_path);
-    serverAssert(migrated_res == 0);
+    serverAssert(migrated_res != AOF_PATH_EXISTS);
 
     /* Create AOF directory use 'server.aof_dirname' as the name. */
     if (dirCreateIfMissing(server.aof_dirname) == -1) {
@@ -2700,30 +2689,31 @@ int loadAppendOnlyFiles(aofManifest *am) {
      *    has only one base AOF record, and the file name of this base AOF is 'server.aof_filename',
      *    and the 'server.aof_filename' file not exist in 'server.aof_dirname' directory
      * */
-    int old_aof_res = aofCheckPathExists(server.aof_filename, 0, NULL);
-    if (old_aof_res == -1) {
+    aofPathCheckResult old_aof_res = aofCheckPathExists(server.aof_filename, 0);
+    if (old_aof_res == AOF_PATH_STAT_ERR) {
         serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", server.aof_filename, strerror(errno));
         return AOF_OPEN_ERR;
     }
-    if (old_aof_res == 1) {
-        int dir_res = aofCheckPathExists(server.aof_dirname, 1, NULL);
-        if (dir_res == -1) {
+    if (old_aof_res == AOF_PATH_EXISTS) {
+        aofPathCheckResult dir_res = aofCheckPathExists(server.aof_dirname, 1);
+        if (dir_res == AOF_PATH_STAT_ERR) {
             serverLog(LL_WARNING, "Fatal error: can't stat the AOF directory %s: %s", server.aof_dirname,
                       strerror(errno));
             return AOF_OPEN_ERR;
         }
-        int need_upgrade = !dir_res || (am->base_aof_info == NULL && listLength(am->incr_aof_list) == 0);
+        int need_upgrade =
+            (dir_res != AOF_PATH_EXISTS) || (am->base_aof_info == NULL && listLength(am->incr_aof_list) == 0);
         if (!need_upgrade && am->base_aof_info != NULL && listLength(am->incr_aof_list) == 0 &&
             !strcmp(am->base_aof_info->file_name, server.aof_filename)) {
             sds migrated_path = makePath(server.aof_dirname, server.aof_filename);
-            int migrated_res = aofCheckPathExists(migrated_path, 0, NULL);
-            if (migrated_res == -1) {
+            aofPathCheckResult migrated_res = aofCheckPathExists(migrated_path, 0);
+            if (migrated_res == AOF_PATH_STAT_ERR) {
                 serverLog(LL_WARNING, "Fatal error: can't stat the AOF file %s: %s", migrated_path, strerror(errno));
                 sdsfree(migrated_path);
                 return AOF_OPEN_ERR;
             }
             sdsfree(migrated_path);
-            if (migrated_res == 0) need_upgrade = 1;
+            if (migrated_res != AOF_PATH_EXISTS) need_upgrade = 1;
         }
         if (need_upgrade) {
             aofUpgradePrepare(am);

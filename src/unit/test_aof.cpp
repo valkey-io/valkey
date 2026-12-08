@@ -211,34 +211,57 @@ static int runLoadSingleAof(char *aof_name, aof_file_type type, int integrity, i
     return ret;
 }
 
-/* Truncating a torn tail on the last AOF file must durably fsync the
- * truncated file via a writable fd after ftruncate() before returning. */
-TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
+static const char aof_valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+static const char aof_torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
+
+typedef struct {
+    char tmpdir[64];
+    char aof_name[32];
+    char filepath[256];
+    char content[128];
+    size_t content_len;
+    char *old_dirname;
+} aofLoadFixture;
+
+static void initAofLoadFixture(aofLoadFixture *f, const char *valid_cmd, size_t valid_len, const char *torn_tail, size_t torn_len) {
     setupAofLoadEnv();
 
-    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
-    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+    memcpy(f->tmpdir, "/tmp/valkey-aof-load-XXXXXX", sizeof("/tmp/valkey-aof-load-XXXXXX"));
+    ASSERT_NE(mkdtemp(f->tmpdir), (char *)NULL);
+    memcpy(f->aof_name, "appendonly.aof.1.incr.aof", sizeof("appendonly.aof.1.incr.aof"));
+    snprintf(f->filepath, sizeof(f->filepath), "%s/%s", f->tmpdir, f->aof_name);
 
-    char aof_name[] = "appendonly.aof.1.incr.aof";
-    char filepath[256];
-    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+    f->content_len = valid_len + torn_len;
+    ASSERT_LE(f->content_len, sizeof(f->content));
+    if (valid_len > 0) memcpy(f->content, valid_cmd, valid_len);
+    if (torn_len > 0) memcpy(f->content + valid_len, torn_tail, torn_len);
 
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
-    char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
-    ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
+    ASSERT_EQ(writeAllToFile(f->filepath, f->content, f->content_len), 0);
+    ASSERT_EQ(stat(f->filepath, &expected_aof_stat), 0);
     expected_fsync_size = (off_t)valid_len;
     fsync_check_passed = 0;
     last_fsync_fd = -1;
 
-    char *old_dirname = server.aof_dirname;
-    server.aof_dirname = tmpdir;
+    f->old_dirname = server.aof_dirname;
+    server.aof_dirname = f->tmpdir;
+}
+
+static void cleanupAofLoadFixture(aofLoadFixture *f) {
+    server.aof_dirname = f->old_dirname;
+    if (server.aof_fd != -1) {
+        close(server.aof_fd);
+        server.aof_fd = -1;
+    }
+    unlink(f->filepath);
+    rmdir(f->tmpdir);
+}
+
+/* Truncating a torn tail on the last AOF file must durably fsync the
+ * truncated file via a writable fd after ftruncate() before returning. */
+TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
+    size_t valid_len = sizeof(aof_valid_cmd) - 1;
+    aofLoadFixture f;
+    initAofLoadFixture(&f, aof_valid_cmd, valid_len, aof_torn_tail, sizeof(aof_torn_tail) - 1);
 
     {
         MockValkey mock;
@@ -246,11 +269,9 @@ TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
             .WillOnce(Invoke(failFsyncWithEintr))
             .WillOnce(Invoke(verifyTruncatedFsync));
 
-        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, valid_len + torn_len);
+        int ret = runLoadSingleAof(f.aof_name, AOF_FILE_TYPE_INCR, 0, 1, f.content_len);
         EXPECT_EQ(ret, AOF_TRUNCATED);
     }
-
-    server.aof_dirname = old_dirname;
 
     EXPECT_EQ(fsync_check_passed, 1);
     EXPECT_GE(last_fsync_fd, 0);
@@ -258,10 +279,10 @@ TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
     EXPECT_EQ(errno, EBADF);
 
     char after_buf[128];
-    ssize_t after_len = readAllFromFile(filepath, after_buf, sizeof(after_buf));
+    ssize_t after_len = readAllFromFile(f.filepath, after_buf, sizeof(after_buf));
     EXPECT_EQ(after_len, (ssize_t)valid_len);
     if (after_len == (ssize_t)valid_len) {
-        EXPECT_EQ(memcmp(after_buf, valid_cmd, valid_len), 0);
+        EXPECT_EQ(memcmp(after_buf, aof_valid_cmd, valid_len), 0);
     }
 
     robj *k1 = createStringObject("k1", 2);
@@ -276,85 +297,40 @@ TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
     EXPECT_EQ(lookupKeyRead(server.db[0], k2), (robj *)NULL);
     decrRefCount(k2);
 
-    unlink(filepath);
-    rmdir(tmpdir);
+    cleanupAofLoadFixture(&f);
 }
 
 /* If fsyncing the truncated last AOF file fails, loading must fail and close
  * the temporary fd instead of reporting AOF_TRUNCATED. */
 TEST(AofLoadTest, truncatedLastFileFailsWhenFsyncErrors) {
-    setupAofLoadEnv();
-
-    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
-    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
-
-    char aof_name[] = "appendonly.aof.1.incr.aof";
-    char filepath[256];
-    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
-
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
-    char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
-    last_fsync_fd = -1;
-
-    char *old_dirname = server.aof_dirname;
-    server.aof_dirname = tmpdir;
+    aofLoadFixture f;
+    initAofLoadFixture(&f, aof_valid_cmd, sizeof(aof_valid_cmd) - 1, aof_torn_tail, sizeof(aof_torn_tail) - 1);
 
     {
         MockValkey mock;
         EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(failFsyncWithEio));
 
-        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, valid_len + torn_len);
+        int ret = runLoadSingleAof(f.aof_name, AOF_FILE_TYPE_INCR, 0, 1, f.content_len);
         EXPECT_EQ(ret, AOF_FAILED);
     }
-
-    server.aof_dirname = old_dirname;
 
     EXPECT_GE(last_fsync_fd, 0);
     EXPECT_EQ(fcntl(last_fsync_fd, F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
 
-    unlink(filepath);
-    rmdir(tmpdir);
+    cleanupAofLoadFixture(&f);
 }
 
 /* When server.aof_fd is already open (e.g. DEBUG LOADAOF), truncating the last
  * file must still fsync it and seek server.aof_fd to the new EOF. */
 TEST(AofLoadTest, truncatedLastFileSeeksOpenAofFd) {
-    setupAofLoadEnv();
+    size_t valid_len = sizeof(aof_valid_cmd) - 1;
+    aofLoadFixture f;
+    initAofLoadFixture(&f, aof_valid_cmd, valid_len, aof_torn_tail, sizeof(aof_torn_tail) - 1);
 
-    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
-    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
-
-    char aof_name[] = "appendonly.aof.1.incr.aof";
-    char filepath[256];
-    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
-
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
-    char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
-    ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
-    expected_fsync_size = (off_t)valid_len;
-    fsync_check_passed = 0;
-
-    server.aof_fd = open(filepath, O_WRONLY);
+    server.aof_fd = open(f.filepath, O_WRONLY);
     ASSERT_NE(server.aof_fd, -1);
-    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)(valid_len + torn_len));
-
-    char *old_dirname = server.aof_dirname;
-    server.aof_dirname = tmpdir;
+    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)f.content_len);
 
     {
         MockValkey mock;
@@ -362,54 +338,30 @@ TEST(AofLoadTest, truncatedLastFileSeeksOpenAofFd) {
             .WillOnce(Invoke(failFsyncWithEintr))
             .WillOnce(Invoke(verifyTruncatedFsync));
 
-        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, valid_len + torn_len);
+        int ret = runLoadSingleAof(f.aof_name, AOF_FILE_TYPE_INCR, 0, 1, f.content_len);
         EXPECT_EQ(ret, AOF_TRUNCATED);
     }
-
-    server.aof_dirname = old_dirname;
 
     EXPECT_EQ(fsync_check_passed, 1);
     EXPECT_EQ(lseek(server.aof_fd, 0, SEEK_CUR), (off_t)valid_len);
 
-    close(server.aof_fd);
-    server.aof_fd = -1;
-    unlink(filepath);
-    rmdir(tmpdir);
+    cleanupAofLoadFixture(&f);
 }
 
 /* Truncating a last file whose very first command is torn shrinks it to offset
  * 0 and still fsyncs the truncated file. */
 TEST(AofLoadTest, truncatedLastFileAtOffsetZeroFsyncs) {
-    setupAofLoadEnv();
-
-    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
-    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
-
-    char aof_name[] = "appendonly.aof.1.incr.aof";
-    char filepath[256];
-    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
-
     const char torn_only[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv";
-    size_t torn_len = sizeof(torn_only) - 1;
-
-    ASSERT_EQ(writeAllToFile(filepath, torn_only, torn_len), 0);
-    ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
-    expected_fsync_size = 0;
-    fsync_check_passed = 0;
-    last_fsync_fd = -1;
-
-    char *old_dirname = server.aof_dirname;
-    server.aof_dirname = tmpdir;
+    aofLoadFixture f;
+    initAofLoadFixture(&f, NULL, 0, torn_only, sizeof(torn_only) - 1);
 
     {
         MockValkey mock;
         EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
 
-        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, torn_len);
+        int ret = runLoadSingleAof(f.aof_name, AOF_FILE_TYPE_INCR, 0, 1, f.content_len);
         EXPECT_EQ(ret, AOF_TRUNCATED);
     }
-
-    server.aof_dirname = old_dirname;
 
     EXPECT_EQ(fsync_check_passed, 1);
     EXPECT_GE(last_fsync_fd, 0);
@@ -417,56 +369,32 @@ TEST(AofLoadTest, truncatedLastFileAtOffsetZeroFsyncs) {
     EXPECT_EQ(errno, EBADF);
 
     struct stat st;
-    EXPECT_EQ(stat(filepath, &st), 0);
+    EXPECT_EQ(stat(f.filepath, &st), 0);
     EXPECT_EQ(st.st_size, (off_t)0);
 
-    unlink(filepath);
-    rmdir(tmpdir);
+    cleanupAofLoadFixture(&f);
 }
 
 /* A truncated non-final AOF file must fail to load without mutating the file
  * on disk, even when aof-integrity-check is off and aof-load-truncated is on. */
 TEST(AofLoadTest, truncatedNonFinalFileIsNotMutated) {
-    setupAofLoadEnv();
-
-    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
-    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
-
-    char aof_name[] = "appendonly.aof.1.incr.aof";
-    char filepath[256];
-    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
-
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
-    char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    size_t total_len = valid_len + torn_len;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, total_len), 0);
-
-    char *old_dirname = server.aof_dirname;
-    server.aof_dirname = tmpdir;
+    aofLoadFixture f;
+    initAofLoadFixture(&f, aof_valid_cmd, sizeof(aof_valid_cmd) - 1, aof_torn_tail, sizeof(aof_torn_tail) - 1);
 
     {
         MockValkey mock;
         EXPECT_CALL(mock, fsyncFile(_)).Times(0);
 
-        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 0, total_len);
+        int ret = runLoadSingleAof(f.aof_name, AOF_FILE_TYPE_INCR, 0, 0, f.content_len);
         EXPECT_EQ(ret, AOF_FAILED);
     }
 
-    server.aof_dirname = old_dirname;
-
     char after_buf[128];
-    ssize_t after_len = readAllFromFile(filepath, after_buf, sizeof(after_buf));
-    EXPECT_EQ(after_len, (ssize_t)total_len);
-    if (after_len == (ssize_t)total_len) {
-        EXPECT_EQ(memcmp(after_buf, combined, total_len), 0);
+    ssize_t after_len = readAllFromFile(f.filepath, after_buf, sizeof(after_buf));
+    EXPECT_EQ(after_len, (ssize_t)f.content_len);
+    if (after_len == (ssize_t)f.content_len) {
+        EXPECT_EQ(memcmp(after_buf, f.content, f.content_len), 0);
     }
 
-    unlink(filepath);
-    rmdir(tmpdir);
+    cleanupAofLoadFixture(&f);
 }

@@ -1461,13 +1461,26 @@ long long aofOffloadFlushInFlightMs(void) {
     return aofIOFlushInProgress() ? (long long)(mstime() - server.aof_bio_flush_start) : 0;
 }
 
+/* The time an offloaded AOF write may hang before the server exits. Below
+ * cluster-node-timeout a stock node would only stall and recover without a
+ * failover, so exiting earlier would turn a short stall into a restart and a
+ * full AOF reload. The default (-1) follows cluster-node-timeout in cluster
+ * mode and is 15 seconds otherwise; an explicit value, 0 (never) included,
+ * always wins. */
+#define AOF_OFFLOAD_FAILOVER_TIMEOUT_STANDALONE_MS 15000
+static long long aofOffloadFailoverTimeout(void) {
+    if (server.aof_offload_failover_timeout >= 0) return server.aof_offload_failover_timeout;
+    if (server.cluster_enabled && server.cluster_node_timeout > 0) return server.cluster_node_timeout;
+    return AOF_OFFLOAD_FAILOVER_TIMEOUT_STANDALONE_MS;
+}
+
 /* Called from serverCron(). A hung disk used to block the main thread, so the
  * node stopped answering and failed over. With the offload the node keeps
  * answering, so a write that does not complete is treated as a disk error:
  * - past aof-offload-flush-timeout, log it once (and count it);
- * - past aof-offload-failover-timeout (10 seconds by default), exit, like the
- *   error path of an offloaded 'appendfsync always' write. A coordinated
- *   failover to a replica instead of exiting is left for a follow-up. */
+ * - past aof-offload-failover-timeout, exit, like the error path of an
+ *   offloaded 'appendfsync always' write. A coordinated failover to a replica
+ *   instead of exiting is left for a follow-up. */
 void aofOffloadFlushCheckStuck(void) {
     long long ms = aofOffloadFlushInFlightMs();
     if (ms == 0) return;
@@ -1477,11 +1490,12 @@ void aofOffloadFlushCheckStuck(void) {
         server.stat_aof_offload_flush_timeouts++;
         serverLog(LL_WARNING, "Offloaded AOF write has been in flight for %lld ms (disk is busy?).", ms);
     }
-    if (server.aof_offload_failover_timeout > 0 && ms > server.aof_offload_failover_timeout) {
+    long long failover_timeout = aofOffloadFailoverTimeout();
+    if (failover_timeout > 0 && ms > failover_timeout) {
         serverLog(LL_WARNING,
                   "Can't persist AOF for fsync policy 'always': the offloaded write has been hung for %lld ms "
                   "(aof-offload-failover-timeout is %lld ms). Exiting...",
-                  ms, server.aof_offload_failover_timeout);
+                  ms, failover_timeout);
         exit(1);
     }
 }

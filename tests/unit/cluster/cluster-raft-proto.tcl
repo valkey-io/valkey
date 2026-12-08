@@ -2800,7 +2800,7 @@ test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
     }
 }
 
-test "Raft proto: SSLOT_CHANGE to move slots to a replica is rejected" {
+test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
         # L leads a cluster of L and us (voters) and P (learner, its own shard)
@@ -2829,7 +2829,7 @@ test "Raft proto: SSLOT_CHANGE to move slots to a replica is rejected" {
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
 
-        # L commits the cluster, slot 100 to us, then us as P's replica
+        # L commits the cluster, we become P's replica, then the slot change should fail
         set entries [list \
             "1 NODE_JOIN $l_id $l_addr voter" \
             "1 NODE_JOIN $self_id $self_addr voter" \

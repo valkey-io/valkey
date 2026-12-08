@@ -1058,6 +1058,7 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-slot-stats-en
     R 1 CONFIG RESETSTAT
 
     test "CLUSTER SLOT-STATS metrics replication for transactions" {
+        # MULTI 15 + SET 33 + APPEND 36 + EXEC 14 --> 98 bytes.
         R 0 MULTI
         R 0 SET $key VALUE
         R 0 APPEND $key VALUE
@@ -1069,6 +1070,12 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-slot-stats-en
             fail "Replica did not receive the command."
         }
         set slot_stats_master [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set expected_slot_stats [
+            dict create $key_slot [
+                dict create key-count 1 network-bytes-in 98
+            ]
+        ]
+        assert_empty_slot_stats_with_exception $slot_stats_master $expected_slot_stats $deterministic_metrics
         set slot_stats_replica [R 1 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
         assert_equal_slot_stats $slot_stats_master $slot_stats_replica $deterministic_metrics $non_deterministic_metrics
     }

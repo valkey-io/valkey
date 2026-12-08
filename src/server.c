@@ -4517,10 +4517,10 @@ void call(client *c, int flags) {
 
     /* Do some maintenance job and cleanup */
     afterCommand(c);
-    /* Track replication offset for reply-blocking. This must stay
-     * here rather than inside afterCommand() because afterCommand() is
-     * also invoked from nested call() contexts (e.g. propagatePendingCommands)
-     * where the client argv may no longer be valid. */
+    /* Track replication offset for reply-blocking. This must stay in call()
+     * rather than inside afterCommand() because blocked.c also calls
+     * afterCommand() outside call() (including after processCommandAndResetClient()
+     * has already reset c->argv). */
     if (server.bio_aof_offload_enabled) computeCommandBlockingOffset(c);
 
     /* Remember the replication offset of the client, right after its last

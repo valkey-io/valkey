@@ -644,8 +644,9 @@ int getReplicationSendLimit(listNode **last_node, size_t *last_pos) {
     }
     *last_node = ln;
     *last_pos = (size_t)(durable - block->repl_offset + 1);
-    /* Blocks are offset-contiguous and durable < primary_repl_offset here.
-     * Debug-only: a violation would cap short, never over-send. */
+    /* Blocks are offset-contiguous and durable < primary_repl_offset here, so
+     * durable - block->repl_offset + 1 lies in (0, block->used]. The assert is
+     * debug-only: the callers do not clamp last_pos to block->used. */
     debugServerAssert(*last_pos > 0 && *last_pos <= block->used);
     return 1;
 }

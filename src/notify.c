@@ -122,10 +122,10 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
                           getClientType(c) != CLIENT_TYPE_NORMAL);
 
         /* Notify modules inline, at the time the keyspace change occurs (bypassing
-         * notify-keyspace-events; the module engine filters by each subscriber's event mask).
-         * Doing it here rather than from the deferred task ensures subscribers are notified for
-         * every write regardless of config or origin, and lets a module that blocks the client
-         * from its callback engage the deferred-reply buffer before the reply is committed. */
+         * notify-keyspace-events; the module engine filters by each subscriber's event mask),
+         * so subscribers are notified for every write regardless of config or origin, and a
+         * module that blocks the client from its callback can engage the deferred-reply buffer
+         * before the reply is committed. */
         moduleNotifyKeyspaceEvent(type, event, key, dbid);
         if (c) {
             c->flag.keyspace_notified = 1;

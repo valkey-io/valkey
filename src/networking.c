@@ -1909,8 +1909,6 @@ int clientHasPendingReplies(client *c) {
                               c->io_last_written.buf == (n->disallowed_reply_block == NULL
                                                              ? c->buf
                                                              : ((clientReplyBlock *)listNodeValue(n->disallowed_reply_block))->buf));
-            /* Both positions are pointing both at the initial 16KB buffer or the
-             * first reply block, compare the sentlen with the last allowed byte offset. */
             return c->io_last_written.bufpos < n->disallowed_byte_offset;
         }
     }
@@ -3327,7 +3325,6 @@ static int writevToClient(client *c) {
              * that may not yet be visible to the current thread*/
             if (!inMainThread() && next == lastblock) used = c->io_last_bufpos;
 
-            /* Cap at disallowed_byte_offset if this is the disallowed block. */
             if (next == disallowed_block) {
                 if (disallowed_offset < used) used = disallowed_offset;
             }

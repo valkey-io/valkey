@@ -21,7 +21,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly no ap
         set prev [getInfoProperty [$node info debug] reply_blocking_previous_acked_offset]
         assert_equal 1 $rewriting
 
-        # A write is held (nothing is durable yet): the existing check.
+        # A write is held because nothing is durable yet.
         set wr [valkey_deferring_client]
         $wr set rb:new v
         after 300

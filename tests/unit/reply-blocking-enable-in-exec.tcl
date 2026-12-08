@@ -9,9 +9,8 @@
 # on (replyBlockingReset()). The EXEC reply must still not be sent before the
 # SET is written and fsynced, although later flushes are offloaded to BIO.
 #
-# DEBUG aof-flush-sleep makes the next AOF write take 3 s (both the stock and
-# the offloaded path), the same lever the PR's own tests use to keep a write in
-# flight, so the window is wide enough to observe deterministically.
+# DEBUG aof-flush-sleep delays the next AOF write (on both the stock and the
+# offloaded path), so the window is wide enough to observe deterministically.
 
 proc dwl4_in_aof {needle} {
     set dir [file join [lindex [r config get dir] 1] [lindex [r config get appenddirname] 1]]

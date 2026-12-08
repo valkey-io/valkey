@@ -17,7 +17,7 @@ set overrides {
     save ""
 }
 
-# Read the replica's socket without blocking; used to prove a held reply
+# Read a deferring client's socket without blocking; used to prove a held reply
 # has not been sent.
 proc read_early_reply {rd} {
     set fd [$rd channel]
@@ -264,7 +264,7 @@ foreach repl_compression {no yes} {
                 $primary set cap:aofoff v
                 wait_for_ofs_sync $primary $replica
 
-                # Re-enabling AOF resets the durable offset to 0 until the
+                # Re-enabling AOF resets the durable offset to -1 until the
                 # rewrite completes, so the send limit is briefly before every
                 # retained block. The rewrite is too fast here to observe the
                 # stall; this checks the path recovers and converges.

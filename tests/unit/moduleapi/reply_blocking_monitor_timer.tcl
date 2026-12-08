@@ -1,5 +1,5 @@
-# MONITOR output is held behind the same durability boundary as replies
-# (PR description). A write that a module runs through VM_Call from a timer,
+# MONITOR output is held behind the same durability boundary as replies. A
+# write that a module runs through VM_Call from a timer,
 # outside any client command, must not show up on a MONITOR client before it is
 # durable, the same way a GET of the key it wrote is held.
 

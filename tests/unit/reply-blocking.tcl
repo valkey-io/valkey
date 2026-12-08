@@ -147,9 +147,8 @@ foreach provider_mode {aof} {
             test "($provider_mode) Sync replication blocks only written keys in EXEC" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
-                # Pre-populate with durability off so the SET doesn't block
+                # Pre-populate before pausing the provider so the SET completes immediately
                 assert_equal "OK" [$primary set durable:multi-clean clean]
-                # Verify the pre-populated value is readable on the primary before EXEC
 
                 pause_provider
 
@@ -259,13 +258,10 @@ foreach provider_mode {aof} {
             }
 
             test "($provider_mode) Blocked reply stays withheld during re-entrant event processing (busy script)" {
-                # Regression test for the re-entrant beforeSleep branch guarded by
-                # ProcessingEventsWhileBlocked. A busy Lua script drives the server
-                # into processEventsWhileBlocked(), which re-enters beforeSleep and
-                # calls handleClientsWithPendingWrites(). This test proves a
-                # not-yet-durable write reply is NOT flushed on that path: durability
-                # is enforced solely by the per-client reply-blocking boundary, not by
-                # skipping the flush entirely.
+                # A busy Lua script drives the server into processEventsWhileBlocked(),
+                # which re-enters beforeSleep and calls handleClientsWithPendingWrites().
+                # A not-yet-durable write reply must not be flushed on that path:
+                # durability is enforced by the per-client reply-blocking boundary.
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
                 # Lower the busy threshold so the spinning script re-enters the event
@@ -412,9 +408,9 @@ foreach provider_mode {aof} {
             }
 
             test "($provider_mode) Key-targeting reads block per-key, not on the global dirty offset" {
-                # KEYSPACE_GLOBAL narrowing: commands that carry a key argument
-                # (EXISTS/TYPE/TTL/...) must block only on their own key's offset,
-                # not on the global offset just because some unrelated key is dirty.
+                # Commands that carry a key argument (EXISTS/TYPE/TTL/...) must block
+                # only on their own key's offset, not on the global offset just
+                # because some unrelated key is dirty.
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
                 # A committed, clean key to read later (written while blocking is off).
@@ -509,9 +505,9 @@ foreach provider_mode {aof} {
             }
 
             test "($provider_mode) Lazy-expired key deletion is tracked and blocks later reads until durable" {
-                # A key deleted by lazy expiry is a background write (signalModifiedKey
-                # with a NULL client). It must be tracked as uncommitted with no
-                # per-function hook, so a later read blocks until the deletion is durable.
+                # A key deleted by lazy expiry calls signalModifiedKey() with a NULL
+                # client, which tracks it as uncommitted so a later read blocks until
+                # the deletion is durable.
                 # The read that triggers the expiry propagates the DEL, so it is held
                 # at the post-propagation offset too.
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
@@ -963,8 +959,8 @@ foreach provider_mode {aof} {
             }
 
             test "($provider_mode) MOVE/COPY to out-of-range destination DB does not crash" {
-                # MOVE/COPY to an out-of-range DB is rejected but still reaches the
-                # reply-blocking offset path; dbnum and -1 hit ASan's server.db redzone.
+                # MOVE/COPY to an out-of-range DB is rejected cleanly even when it
+                # reaches the reply-blocking offset path.
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
                 set dbnum [lindex [$primary config get databases] 1]
@@ -1313,14 +1309,12 @@ foreach provider_mode {aof} {
 
             test "($provider_mode) Key invalidation is deferred until provider acks - signalModifiedKey" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
-                # Set up a RESP3 tracking client that will receive invalidation messages
                 set tracker [valkey_deferring_client -1]
                 $tracker HELLO 3
                 $tracker read ;# consume HELLO reply
                 $tracker CLIENT TRACKING on
                 $tracker read ;# consume TRACKING reply
 
-                # Populate a key and cache it via GET on the tracking client
                 $primary config set appendfsync everysec
                 $primary set durable:track-key original
                 $primary config set appendfsync always
@@ -1328,29 +1322,22 @@ foreach provider_mode {aof} {
                 $tracker GET durable:track-key
                 $tracker read ;# consume "original" — key is now tracked
 
-                # Pause the provider so the next write's invalidation is held
                 pause_provider
 
-                # Write to the tracked key from a different client (fire-and-forget)
                 set writer [valkey_deferring_client -1]
                 $writer client reply off
                 $writer set durable:track-key modified
 
-                # Give the server a moment to process the write
                 after 100
 
-                # The tracking client should NOT have received an invalidation yet
                 set tracker_fd [$tracker channel]
                 fconfigure $tracker_fd -blocking 0
                 set early_inval [read $tracker_fd]
                 fconfigure $tracker_fd -blocking 1
-                # No invalidation push should appear while provider is paused
                 assert_equal "" $early_inval
 
-                # Now unblock — this should release the held invalidation
                 unblock_with_provider
 
-                # Read the invalidation message from the tracking client
                 # RESP3 push: [invalidate [key1 key2 ...]]
                 set inval_msg [$tracker read]
                 assert_match "*durable:track-key*" $inval_msg
@@ -1364,14 +1351,12 @@ foreach provider_mode {aof} {
             test "($provider_mode) Flush invalidation is deferred until provider acks - signalFlushedDb" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
-                # Set up a RESP3 BCAST tracking client to catch FLUSHDB invalidations
                 set tracker [valkey_deferring_client -1]
                 $tracker HELLO 3
                 $tracker read ;# consume HELLO reply
                 $tracker CLIENT TRACKING on BCAST
                 $tracker read ;# consume TRACKING reply
 
-                # Populate some keys so there's something to flush
                 $primary config set appendfsync everysec
                 $primary set durable:flush-track-a val_a
                 $primary set durable:flush-track-b val_b
@@ -1393,18 +1378,14 @@ foreach provider_mode {aof} {
                 }
                 fconfigure $tracker_fd -blocking 1
 
-                # Pause the provider so the FLUSHDB invalidation is held
                 pause_provider
 
-                # Issue FLUSHDB from a fire-and-forget writer
                 set writer [valkey_deferring_client -1]
                 $writer client reply off
                 $writer flushdb
 
-                # Give the server time to process the command
                 after 100
 
-                # The tracking client should NOT have received flush invalidation yet
                 fconfigure $tracker_fd -blocking 0
                 set early_inval [read $tracker_fd]
                 fconfigure $tracker_fd -blocking 1
@@ -1444,36 +1425,27 @@ foreach provider_mode {aof} {
             test "($provider_mode) Keyspace notification is deferred until provider acks" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
-                # Enable keyspace notifications for all events
                 $primary config set notify-keyspace-events KA
 
-                # Subscribe to keyspace notifications
                 set rd1 [valkey_deferring_client -1]
                 assert_equal {1} [psubscribe $rd1 "__keyspace@*__:*"]
 
-                # Pause the provider so keyspace notifications are held
                 pause_provider
 
-                # Write to a key from a fire-and-forget writer
                 set writer [valkey_deferring_client -1]
                 $writer client reply off
                 $writer set durable:keyspace-deferred-key val
 
-                # Give the server time to process the command
                 after 100
 
-                # The subscriber should NOT have received the notification yet
                 set rd1_fd [$rd1 channel]
                 fconfigure $rd1_fd -blocking 0
                 set early_notif [read $rd1_fd]
                 fconfigure $rd1_fd -blocking 1
-                # No keyspace notification should appear while provider is paused
                 assert_equal "" $early_notif
 
-                # Now unblock — this should release the held keyspace notification
                 unblock_with_provider
 
-                # Read the keyspace notification
                 set notif_msg [$rd1 read]
                 assert_match "*set*" $notif_msg
 
@@ -1483,7 +1455,6 @@ foreach provider_mode {aof} {
             }
 
             test "($provider_mode) Keyspace notification fires immediately when sync replication disabled" {
-                # Verify that with reply blocking off, keyspace events are NOT held
                 $primary config set appendfsync everysec
                 $primary config set notify-keyspace-events KA
 
@@ -1497,10 +1468,9 @@ foreach provider_mode {aof} {
                 $primary config set appendfsync always
             }
 
-            # ==================== Client tracking invalidation (existing) ====================
+            # ==================== Client tracking invalidation (reply blocking off) ====================
 
             test "($provider_mode) Key invalidation fires immediately when sync replication disabled" {
-                # Verify that with reply blocking off, invalidations are NOT held
                 $primary config set appendfsync everysec
 
                 set tracker [valkey_deferring_client -1]
@@ -1514,10 +1484,8 @@ foreach provider_mode {aof} {
                 $tracker GET durable:track-nodefer
                 $tracker read ;# consume "original" — key is now tracked
 
-                # Write to the tracked key — invalidation should fire immediately
                 $primary set durable:track-nodefer changed
 
-                # Should get the invalidation right away (no provider pause needed)
                 set inval_msg [$tracker read]
                 assert_match "*durable:track-nodefer*" $inval_msg
 
@@ -1543,11 +1511,9 @@ foreach provider_mode {aof} {
             test "($provider_mode) Double pause is idempotent - writes still block" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
-                # Pause twice
                 $primary DEBUG reply-blocking-pause aof
                 $primary DEBUG reply-blocking-pause aof
 
-                # Write should still block
                 set rd [valkey_deferring_client -1]
                 $rd set durable:double-pause-key val
 
@@ -1557,7 +1523,6 @@ foreach provider_mode {aof} {
                 fconfigure $fd -blocking 1
                 assert_equal "" $early_reply
 
-                # Resume once should unblock
                 $primary DEBUG reply-blocking-resume aof
                 $primary ping
 
@@ -1568,10 +1533,8 @@ foreach provider_mode {aof} {
             test "($provider_mode) Resume while not paused is harmless" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
-                # Resume when not paused should succeed without issue
                 assert_equal "OK" [$primary DEBUG reply-blocking-resume aof]
 
-                # Writes should still work normally
                 set rd [valkey_deferring_client -1]
                 $rd set durable:resume-noop-key val
                 assert_equal "OK" [$rd read]
@@ -1596,20 +1559,15 @@ foreach provider_mode {aof} {
 
                 unblock_with_provider
 
-                # All three replies should come through
                 assert_equal "OK" [$rd read]
                 assert_equal "OK" [$rd read]
                 assert_equal "OK" [$rd read]
                 $rd close
             }
 
-            # ==================== Copy avoidance compatibility ====================
+            # ==================== Failover tests ====================
 
             test "($provider_mode) Failover disconnects clients waiting for ack" {
-                # Ensure replica is in clean state for deterministic failover behavior.
-                # In replica mode, earlier tests connected the replica and replicated data;
-                # we flush it here so the demoted primary's dirty key tracking is preserved
-                # correctly after failover (not overwritten by a full sync).
                 $replica flushall
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
@@ -1965,8 +1923,8 @@ start_server {tags {"repl durability external:skip"}} {
             }
             $replica replicaof no one
 
-            # FLUSHDB registers no task for this client, so nothing else sets up
-            # its reply-blocking state before the reply is held.
+            # The client's reply-blocking state must be initialized on demand
+            # before this reply is held.
             $rc flushdb sync
             set fd [$rc channel]
             fconfigure $fd -blocking 0
@@ -2660,8 +2618,8 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
     test "Shutdown with reply blocking enabled exits cleanly" {
-        # Module unload during shutdown runs post-execution-unit work after
-        # the reply-blocking state has been freed.
+        # Module unload during shutdown runs before the reply-blocking state is
+        # freed, and may trigger post-execution-unit work.
         r set k v
         catch {r shutdown nosave}
         wait_for_log_messages 0 {"*ready to exit, bye bye*"} 0 100 50

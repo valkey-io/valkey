@@ -1,10 +1,8 @@
 # Tests for reply blocking durability feature
-# This test suite covers the synchronous replication functionality
-# that blocks client responses until durability providers acknowledge writes.
+# This test suite covers holding client replies until the write is durable.
 #
 # Tests are parameterized over provider_mode:
-#   replica - TODO
-#   aof     - unblock via AOF appendfsync=always (automatic in beforeSleep)
+#   aof - unblock via AOF appendfsync=always (automatic in beforeSleep)
 
 foreach provider_mode {aof} {
 
@@ -182,7 +180,7 @@ foreach provider_mode {aof} {
             test "($provider_mode) Lua script write blocks replies until provider acks" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
-                # Pre-populate with sync-repl off so the SET doesn't block
+                # Pre-populate with reply blocking off so the SET doesn't block
                 assert_equal "OK" [$primary config set appendfsync everysec]
                 assert_equal "OK" [$primary set durable:lua-clean clean]
                 assert_equal "OK" [$primary config set appendfsync always]
@@ -640,7 +638,7 @@ foreach provider_mode {aof} {
             test "($provider_mode) EVAL_RO should not block replies" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
-                # Pre-populate with sync-repl off so the SET doesn't block
+                # Pre-populate with reply blocking off so the SET doesn't block
                 assert_equal "OK" [$primary config set appendfsync everysec]
                 assert_equal "OK" [$primary set durable:eval-ro-key hello]
                 assert_equal "OK" [$primary config set appendfsync always]
@@ -673,7 +671,7 @@ foreach provider_mode {aof} {
             test "($provider_mode) MULTI/EXEC with no writes does not block" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
 
-                # Pre-populate with sync-repl off so the SET doesn't block
+                # Pre-populate with reply blocking off so the SET doesn't block
                 assert_equal "OK" [$primary config set appendfsync everysec]
                 assert_equal "OK" [$primary set durable:nowrite-key existing]
                 assert_equal "OK" [$primary config set appendfsync always]
@@ -932,7 +930,7 @@ foreach provider_mode {aof} {
                 assert_equal "OK" [$rd read]
                 $rd close
 
-                # Swap back to restore state (with sync-repl off so it doesn't block)
+                # Swap back to restore state (with reply blocking off so it doesn't block)
                 $primary config set appendfsync everysec
                 $primary swapdb 0 1
                 $primary config set appendfsync always
@@ -1298,7 +1296,7 @@ foreach provider_mode {aof} {
                 assert_match "+OK*" $raw_reply
 
                 # Resume the provider so subsequent tests aren't affected
-                # (disabling sync-replication unblocked the client but didn't resume the provider)
+                # (disabling reply blocking unblocked the client but did not resume the provider)
                 $primary DEBUG reply-blocking-resume aof
 
                 assert_equal "OK" [$primary config set appendfsync always]
@@ -1311,7 +1309,7 @@ foreach provider_mode {aof} {
                 assert_match "*reply_blocking_previous_acked_offset:*" $info
             }
 
-            # ==================== Client tracking invalidation (deferred tasks) ====================
+            # ==================== Client tracking invalidation (held until durable) ====================
 
             test "($provider_mode) Key invalidation is deferred until provider acks - signalModifiedKey" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
@@ -1330,7 +1328,7 @@ foreach provider_mode {aof} {
                 $tracker GET durable:track-key
                 $tracker read ;# consume "original" — key is now tracked
 
-                # Pause the provider so the next write's invalidation is deferred
+                # Pause the provider so the next write's invalidation is held
                 pause_provider
 
                 # Write to the tracked key from a different client (fire-and-forget)
@@ -1349,7 +1347,7 @@ foreach provider_mode {aof} {
                 # No invalidation push should appear while provider is paused
                 assert_equal "" $early_inval
 
-                # Now unblock — this should trigger the deferred invalidation
+                # Now unblock — this should release the held invalidation
                 unblock_with_provider
 
                 # Read the invalidation message from the tracking client
@@ -1395,7 +1393,7 @@ foreach provider_mode {aof} {
                 }
                 fconfigure $tracker_fd -blocking 1
 
-                # Pause the provider so the FLUSHDB invalidation is deferred
+                # Pause the provider so the FLUSHDB invalidation is held
                 pause_provider
 
                 # Issue FLUSHDB from a fire-and-forget writer
@@ -1412,7 +1410,7 @@ foreach provider_mode {aof} {
                 fconfigure $tracker_fd -blocking 1
                 assert_equal "" $early_inval
 
-                # Unblock — this triggers the deferred flush invalidation
+                # Unblock — this releases the held flush invalidation
                 unblock_with_provider
 
                 # The tracking client should now receive an invalidation
@@ -1441,7 +1439,7 @@ foreach provider_mode {aof} {
                 $writer close
             }
 
-            # ==================== Keyspace notification deferral (deferred tasks) ====================
+            # ==================== Keyspace notifications (held until durable) ====================
 
             test "($provider_mode) Keyspace notification is deferred until provider acks" {
                 assert_equal "always" [lindex [$primary config get appendfsync] 1]
@@ -1453,7 +1451,7 @@ foreach provider_mode {aof} {
                 set rd1 [valkey_deferring_client -1]
                 assert_equal {1} [psubscribe $rd1 "__keyspace@*__:*"]
 
-                # Pause the provider so keyspace notifications are deferred
+                # Pause the provider so keyspace notifications are held
                 pause_provider
 
                 # Write to a key from a fire-and-forget writer
@@ -1472,7 +1470,7 @@ foreach provider_mode {aof} {
                 # No keyspace notification should appear while provider is paused
                 assert_equal "" $early_notif
 
-                # Now unblock — this should trigger the deferred keyspace notification
+                # Now unblock — this should release the held keyspace notification
                 unblock_with_provider
 
                 # Read the keyspace notification
@@ -1485,7 +1483,7 @@ foreach provider_mode {aof} {
             }
 
             test "($provider_mode) Keyspace notification fires immediately when sync replication disabled" {
-                # Verify that without sync replication, keyspace events are NOT deferred
+                # Verify that with reply blocking off, keyspace events are NOT held
                 $primary config set appendfsync everysec
                 $primary config set notify-keyspace-events KA
 
@@ -1502,7 +1500,7 @@ foreach provider_mode {aof} {
             # ==================== Client tracking invalidation (existing) ====================
 
             test "($provider_mode) Key invalidation fires immediately when sync replication disabled" {
-                # Verify that without sync replication, invalidations are NOT deferred
+                # Verify that with reply blocking off, invalidations are NOT held
                 $primary config set appendfsync everysec
 
                 set tracker [valkey_deferring_client -1]
@@ -1819,7 +1817,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly no ap
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes notify-keyspace-events KEA}} {
     # A tracking client caches the key, a subscriber listens for its events, and a
     # writer modifies it with the AOF paused and then disconnects, so nothing but
-    # the deferred tasks can deliver the invalidation and the event.
+    # the held messages can deliver the invalidation and the event.
     proc setup_deferred_tasks {key} {
         set tracker [valkey_deferring_client]
         $tracker HELLO 3
@@ -2061,7 +2059,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 
         # In-place writes to an existing key must reach the background
         # iterator's modification bookkeeping even though the tracking
-        # invalidation is deferred by reply blocking.
+        # invalidation is held by reply blocking.
         r hset h f 1
         r hset h f 2
         assert_equal 2 [r hget h f]
@@ -2175,7 +2173,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         set w [rb_client]
         $w set k2 dirty
         rb_assert_held $w 1
-        # Lazily expiring k1 propagates a DEL, which used to skip the read check.
+        # Lazily expiring k1 propagates a DEL, which must still run the read check.
         set rd [rb_client]
         $rd mget k1 k2
         rb_assert_held $rd 2
@@ -2789,7 +2787,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
     test "MONITOR clients with IO threads under write load do not crash" {
         # Each write records the monitors' positions while their IO writes are
         # in flight; completing those writes outside the IO response queue
-        # used to trip an assertion there.
+        # would trip an assertion.
         set host [srv 0 host]
         set port [srv 0 port]
         set pids {}
@@ -3126,7 +3124,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
             } else {
                 fail "replica did not sync"
             }
-            # The replica's offloaded AOF write now takes 2s.
+            # The replica's AOF write takes 2s.
             $replica debug aof-flush-sleep 2000000
             $primary set promo:k promoted-value
             wait_for_condition 100 20 {[$replica get promo:k] eq {promoted-value}} else {fail "write did not replicate"}

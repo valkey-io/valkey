@@ -1461,9 +1461,8 @@ long long aofOffloadFlushInFlightMs(void) {
     return aofIOFlushInProgress() ? (long long)(mstime() - server.aof_bio_flush_start) : 0;
 }
 
-/* Called from serverCron(). A hung disk used to block the main thread, so the
- * node stopped answering and failed over. With the offload the node keeps
- * answering, so a write that does not complete is treated as a disk error:
+/* Called from serverCron(). The node keeps answering while an offloaded write
+ * hangs, so a write that does not complete is treated as a disk error:
  * - past aof-offload-flush-timeout, log it once (and count it);
  * - past aof-offload-failover-timeout (15 seconds by default, to match
  *   cluster-node-timeout; below that a stock node would only stall and recover

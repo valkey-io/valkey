@@ -322,9 +322,8 @@ TEST_F(SyncReplicationTest, ClientHasPendingRepliesUsesBufposNotDataLen) {
      * is compact), but data_len is above it (e.g. 120, because decoded
      * RESP on the wire is larger than the encoded buffer).
      *
-     * With the old bug (using data_len), this would return false (no pending)
-     * causing the response to be released prematurely.
-     * With the fix (using bufpos), this correctly returns true (still pending). */
+     * Comparing data_len would return false (no pending) and release the response
+     * prematurely. Comparing bufpos correctly returns true (still pending). */
     c->io_last_written.bufpos = 80;
     c->io_last_written.data_len = 120;
     ASSERT_TRUE(clientHasPendingReplies(c));
@@ -933,12 +932,10 @@ TEST_F(FullReplyBlockingTest, UntrackedCommandIsNeverHeld) {
     zfree(c);
 }
 
-/* Note: test_exec_blocks_reply_and_tracks_dirty_keys from the C test suite
- * exercised the full end-to-end blocking/unblocking flow including
- * notifyReplyBlockingProgress with replica ack simulation. This requires
- * putClientInPendingWriteQueue which needs a fully event-loop-registered client.
- * The blocking path is covered by the MultiExecDefersDirtyKeys test above,
- * and the full integration flow is tested by tests/durability/reply_blocking.tcl. */
+/* The end-to-end blocking and unblocking flow needs putClientInPendingWriteQueue,
+ * which needs a client registered with the event loop, so it is not a unit test.
+ * The blocking path is covered by the MultiExecDefersDirtyKeys test above and
+ * the full flow by tests/unit/reply-blocking.tcl. */
 
 /* ========================= Additional Coverage Tests ========================= */
 
@@ -979,7 +976,7 @@ TEST_F(SyncReplicationTest, HandleUncommittedFunctionStoreInsideTransaction) {
     ASSERT_EQ(server.reply_blocking.func_store_blocking_offset, 400);
 }
 
-/* Test notifyReplyBlockingProgress when sync replication is disabled */
+/* Test notifyReplyBlockingProgress when reply blocking is disabled */
 TEST_F(SyncReplicationTest, NotifyReplyBlockingProgressNoOpWhenDisabled) {
     server.aof_state = AOF_OFF;
     server.aof_fsync = AOF_FSYNC_EVERYSEC;
@@ -1346,21 +1343,20 @@ TEST_F(FullReplyBlockingTest, DemotedPrimaryServesReadsWhenAllDurable) {
 
 /* ===================================== Offloaded AOF reap race ===================================== */
 
-/* flushAppendOnlyFile() reaps the offloaded job (processAofBioFlushResult(),
- * src/aof.c:1368), which sees PENDING and returns, and then reads the state a
- * second time (aofIOFlushInProgress(), src/aof.c:1369). If the BIO worker
- * publishes ERR between the two loads, the job is not in progress any more but
- * has not been reaped either, so flushAppendOnlyFile() goes on: with an empty
- * aof_buf it stores fsynced_reploff_pending = primary_repl_offset
- * (src/aof.c:1394-1406). The failed job's bytes now count as durable, and
- * beforeSleep() releases the replies and the replica bytes held for them
- * before the ERR is reaped and the server exits.
+/* flushAppendOnlyFile() reaps the offloaded job (processAofBioFlushResult()),
+ * which sees PENDING and returns, and then reads the state a second time
+ * (aofIOFlushInProgress()). If the BIO worker publishes ERR between the two
+ * loads, the job is not in progress any more but has not been reaped either,
+ * so flushAppendOnlyFile() goes on: with an empty aof_buf it stores
+ * fsynced_reploff_pending = primary_repl_offset. The failed job's bytes then
+ * count as durable, and beforeSleep() releases the replies and the replica
+ * bytes held for them before the ERR is reaped and the server exits.
  *
  * Each attempt runs in a child process, because the ERR reap calls exit(1).
  * The child sets up a PENDING job that covers offsets (50, 100], a helper
- * thread publishes ERR exactly the way bioProcessAofFlushOffload() does
- * (src/bio.c:305-312), and the main thread calls flushAppendOnlyFile(0) as
- * beforeSleep() does. Outcomes: exit 1 = the reap saw ERR (correct), exit 42 =
+ * thread publishes ERR exactly the way bioProcessAofFlushOffload() does, and
+ * the main thread calls flushAppendOnlyFile(0) as beforeSleep() does.
+ * Outcomes: exit 1 = the reap saw ERR (correct), exit 42 =
  * getAofDurableOffset() reached primary_repl_offset while the job had failed. */
 static void *publishAofFlushErrAfterSpin(void *arg) {
     volatile unsigned long spins = (unsigned long)(uintptr_t)arg;
@@ -1702,11 +1698,11 @@ TEST_F(FuncStoreModuleUnitTest, ModuleFunctionLoadHoldsNextFunctionRead) {
 /* ===================== Re-executed pop blocked by a module KSN ===================== */
 
 /* A blocked BLMPOP/BLPOP is re-executed by unblockClientOnKey() inside an
- * execution unit of its own (blocked.c:766-776): the pop reply is written while
+ * execution unit of its own: the pop reply is written while
  * execution_nesting > 0 and the LPOP is still only in server.also_propagate.
  * A module subscribed to the list event blocks the client from its KSN callback
  * (RM_BlockClient, module.c), so listPopRangeAndReplyWithKey() leaves the reply
- * in c->deferred_reply (t_list.c:640-650). The reply contains the popped
+ * in c->deferred_reply. The reply contains the popped
  * element, so it must not reach the client before the LPOP's offset is durable. */
 class CobDeferredReplyBoundaryTest : public FullReplyBlockingTest {
   protected:
@@ -1750,10 +1746,10 @@ static client *runReexecutedPop(struct serverCommand *cmd, robj *key, long long 
     server.execution_nesting = 1;
     server.also_propagate.numops = 0;
 
-    /* processCommand(): server.c:5135 */
+    /* processCommand() */
     beginCommandReplyBlocking(c);
     EXPECT_TRUE(c->reply_blocking_state.offset.recorded);
-    /* call(): server.c:4259 */
+    /* call() */
     recordReplOffsetBaseline(c);
 
     /* blmpopCommand -> listPopRangeAndReplyWithKey(): lookupKey of the ready key
@@ -1766,22 +1762,22 @@ static client *runReexecutedPop(struct serverCommand *cmd, robj *key, long long 
     server.also_propagate.numops = 1;
     if (!ksn_block) {
         /* Control: no module blocks the client, the reply lands in the COB
-         * before finalize (commitDeferredReplyBuffer(c, 1) at t_list.c:650). */
+         * before finalize (commitDeferredReplyBuffer(c, 1)). */
         listJoin(c->reply, c->deferred_reply);
         c->deferred_reply_bytes = ULLONG_MAX;
     }
-    /* call(): server.c:4520. Run here before the blocked flag is set, which only
-     * skips its isClientBlockedByModule() gate (needs a module handle); with
-     * execution_nesting > 0 a replicating command contributes -1 either way
-     * (reply_blocking.c:751-755). */
+    /* call() runs computeCommandBlockingOffset(). Run it here before the blocked
+     * flag is set, which only skips its isClientBlockedByModule() gate (needs a
+     * module handle); with execution_nesting > 0 a replicating command
+     * contributes -1 either way. */
     computeCommandBlockingOffset(c);
     if (ksn_block) {
         c->flag.blocked = 1;
-        commitDeferredReplyBuffer(c, 1); /* t_list.c:650: skipped, client is blocked */
+        commitDeferredReplyBuffer(c, 1); /* skipped: the client is blocked */
         EXPECT_EQ(listLength(c->reply), 0u);
     }
 
-    /* processCommand(): server.c:5138 */
+    /* processCommand() */
     finalizeCommandReplyBlocking(c);
 
     /* unblockClientOnKey(): exitExecutionUnit(); afterCommand() ->
@@ -1795,8 +1791,8 @@ static client *runReexecutedPop(struct serverCommand *cmd, robj *key, long long 
     if (!ksn_block) return c;
 
     /* The module's worker calls RM_UnblockClient(); moduleHandleBlockedClients()
-     * -> commitDeferredReplyBuffer(c, 0) (module.c:9314). Its body up to
-     * prepareClientToWrite(), which needs a connection (networking.c:1779-1793). */
+     * -> commitDeferredReplyBuffer(c, 0). Its body up to
+     * prepareClientToWrite(), which needs a connection. */
     c->flag.blocked = 0;
     replyBlockingSnapshotBeforeDeferredReplyCommit(c);
     listJoin(c->reply, c->deferred_reply);
@@ -1904,17 +1900,16 @@ TEST_F(CobDeferredReplyBoundaryTest, ControlReexecutedPopWithoutKsnBlockHeldAtPo
  *
  * A slot import client's write is tracked at the LLONG_MAX placeholder, and
  * postExecutionUnitOperations() skips the stamp while the import client is
- * server.current_client (server.c:4176-4179, reply_blocking.c:483-486), so
- * that commandProcessed() stamps it after the import stream has been fed and
- * primary_repl_offset covers the write (networking.c:4519-4526).
+ * server.current_client, so that commandProcessed() stamps it after the import
+ * stream has been fed and primary_repl_offset covers the write.
  *
  * Between call() and commandProcessed(), processCommand() runs
- * handleClientsBlockedOnKeys() (server.c:5139). unblockClientOnKey() and
+ * handleClientsBlockedOnKeys(). unblockClientOnKey() and
  * moduleUnblockClientOnKey() set server.current_client to the unblocked client
- * and call afterCommand() -> postExecutionUnitOperations() at nesting 0
- * (blocked.c:771-790, 803-816). The slot-import gate is now false, so the
- * import client's pending key must not be stamped at the pre-import offset,
- * which is already acknowledged. The test drives that sequence of engine calls. */
+ * and call afterCommand() -> postExecutionUnitOperations() at nesting 0. The
+ * slot-import gate is false then, so the import client's pending key must not
+ * be stamped at the pre-import offset, which is already acknowledged. The test
+ * drives that sequence of engine calls. */
 
 static void ensureModuleSystemForPostExecUnit(void) {
     /* postExecutionUnitOperations() reads the module post-exec job list,

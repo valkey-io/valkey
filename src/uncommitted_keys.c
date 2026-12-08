@@ -261,7 +261,7 @@ void drainCommittedKeys(long long committed_offset) {
     }
 }
 
-// Initialize sync replication related fields for a database.
+// Initialize the dirty key tracking fields of a database.
 void replyBlockingInitDatabase(serverDb *db) {
     db->uncommitted_keys = hashtableCreate(&uncommittedKeysHashtableType);
     db->dirty_repl_offset = -1;

@@ -798,8 +798,8 @@ long long dbTotalServerKeyCount(void) {
 void signalModifiedKey(client *c, serverDb *db, robj *key) {
     touchWatchedKey(db, key);
     bgIteration_keyModified(db->id, objectGetVal(key));
-    /* Under reply blocking the tracking invalidation is deferred until the
-     * write is durable; everything above must run right away. */
+    /* Under reply blocking the tracking invalidation is held until the write
+     * is durable; everything above must run right away. */
     if (replyBlockingSignalModifiedKey(c, db, key)) {
         return;
     }

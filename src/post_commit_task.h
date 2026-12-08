@@ -26,7 +26,7 @@ typedef enum {
 void initTaskTypes(void);
 
 /* Register a deferred task for execution after the current replication
- * offset is acknowledged by reply-blocking providers. The task is created
+ * offset is durably committed. The task is created
  * from the variadic arguments based on the given task type.
  *
  * Returns true if the task was successfully registered, false otherwise. */

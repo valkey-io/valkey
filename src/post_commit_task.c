@@ -10,7 +10,7 @@ void moduleNotifyKeyspaceEvent(int type, const char *event, robj *key, int dbid)
 /*================================= Internal Data structures ======================== */
 
 /* Internal structure used to track replication offset and arguments needed in
- * executing task when offset has been acked by required number of replicas. */
+ * executing the task once the offset is durably committed. */
 typedef struct taskWaitingAck {
     int type; /* Task type */
     int64_t offset;
@@ -218,7 +218,7 @@ void executeDeferredTasksForAck(const long long consensus_ack_offset) {
      * re-enters notifyKeyspaceEvent(), which checks this flag to skip the
      * first-pass work (inline module notify + re-registration) and go straight
      * to publishing the client pub/sub message. Save/restore rather than a bare
-     * false so a future re-entrant task type can't clear it prematurely. */
+     * false so a nested run does not clear it prematurely. */
     bool prev_in_post_commit_task_execution = rb_state->in_post_commit_task_execution;
     rb_state->in_post_commit_task_execution = true;
 

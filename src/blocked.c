@@ -243,7 +243,7 @@ void unblockClient(client *c, int queue_for_reprocessing) {
         unblockClientFromModule(c);
         /* A client a module blocked from its keyspace-notification callback
          * has its reply parked in the deferred buffer. On a timeout or CLIENT
-         * UNBLOCK the module's unblock path no longer reaches the client, and
+         * UNBLOCK the module's unblock path does not reach the client, and
          * resetClient() below skips the buffer while the client is still
          * flagged blocked. Commit it here, so the reply keeps its durability
          * boundary instead of going out with the next command. */

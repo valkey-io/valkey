@@ -97,8 +97,8 @@ long long getAofDurableOffset(void) {
     return aofAckedOffset();
 }
 
-/* Returns the consensus offset that client replies are held against. Today
- * the only provider is the local AOF. */
+/* Returns the consensus offset that client replies are held against. The
+ * only provider is the local AOF. */
 long long getDurablyCommittedOffset(void) {
     return getAofDurableOffset();
 }
@@ -115,9 +115,6 @@ void pauseAofReplyBlocking(void) {
               server.reply_blocking.aof_paused_offset);
 }
 
-/* Resume AOF reply-blocking progress (via DEBUG command).
- * After resuming, triggers a reply-blocking progress check to unblock any
- * clients that can now proceed. */
 /* While paused, acknowledge up to offset, so tests can release one write and
  * keep a later one held. getAofDurableOffset() still caps it at what is
  * really fsynced, so a write not yet on disk is released once it is. */
@@ -128,6 +125,9 @@ int ackPausedAofReplyBlocking(long long offset) {
     return C_OK;
 }
 
+/* Resume AOF reply-blocking progress (via DEBUG command).
+ * After resuming, triggers a reply-blocking progress check to unblock any
+ * clients that can now proceed. */
 void resumeAofReplyBlocking(void) {
     server.reply_blocking.aof_paused = false;
     // Trigger a reply-blocking check to unblock any clients that can now proceed
@@ -366,8 +366,8 @@ static inline void initCmdMetrics(const client *c, struct blockedResponse *br) {
 }
 
 
-// Block the last response if it exists in the client output buffer.
-/* Returns true if a response was added after *pos and is now held. */
+/* Block the last response if it exists in the client output buffer.
+ * Returns true if a response was added after *pos and is now held. */
 static bool blockLastResponseIfExist(const client *c, const preExecutionOffsetPosition *pos, const long long blocked_offset) {
     serverAssert(pos->recorded);
 
@@ -699,7 +699,6 @@ void replyBlockingHoldCurrentCommandAt(client *c, long long offset) {
 
 /*================================= Unblocking ============================== */
 
-// Unblock responses and tasks of all blocked clients with a given consensus acked offset.
 /* Run the deferred tasks (pub/sub messages, keyspace events) covered by ack. */
 static void runDeferredTasksForAck(long long ack) {
     executeDeferredTasksForAck(ack);
@@ -1165,7 +1164,6 @@ static void freeClientsWaitingAck(reply_blocking_t *rb_state) {
     listEmpty(rb_state->clients_waiting_ack);
 }
 
-// Reset primary state for the reply-blocking subsystem.
 /* Make everything written so far durable before it is released. A forced
  * flush waits for an in-flight BIO write+fsync and writes the rest of the AOF
  * buffer; the fsync covers modes that would otherwise defer it (everysec).
@@ -1240,8 +1238,6 @@ void replyBlockingClearDatasetState(void) {
     server.reply_blocking.processed_func_write_in_transaction = false;
 }
 
-/* Clear the reply-blocking attributes specific to the primary.
- * Invoked when a primary node becomes a replica. */
 /* On demotion, nothing past the durable offset may reach anyone: the new
  * primary does not have it, and a crash would lose it. Held replies are
  * dropped with their clients (replyBlockingResetPrimaryState()). The rest is
@@ -1274,6 +1270,8 @@ static void dropUndurableTailOnDemotion(void) {
     }
 }
 
+/* Clear the primary-only reply-blocking state when this node becomes a
+ * replica. was_primary is true when it was a primary just before. */
 void replyBlockingClearPrimaryState(bool was_primary) {
     if (!isReplyBlockingEnabled()) return;
     if (was_primary) {

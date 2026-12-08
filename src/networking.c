@@ -1903,7 +1903,7 @@ int clientHasPendingReplies(client *c) {
              * because: (a) the static buf only fills while c->reply is empty, (b)
              * _postWriteToClient zeroes bufpos once a write passes the static buf,
              * and (c) it frees every reply block before io_last_written.buf. Assert
-             * it so a future change that breaks these invariants fails tests rather
+             * it so a change that breaks these invariants fails tests rather
              * than silently comparing offsets across different buffers. */
             debugServerAssert(c->io_last_written.buf == NULL ||
                               c->io_last_written.buf == (n->disallowed_reply_block == NULL

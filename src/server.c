@@ -7359,9 +7359,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
 
         info = forkless_catDebugInfo(info);
         info = throttleRepl_sdscatInfoDebugMetrics(info);
-        /* Reply-blocking only exposes internal observability for now, so its
-         * fields are reported under the hidden Debug section instead of a
-         * customer-facing INFO section until the field set is finalized. */
+        /* The reply-blocking fields are reported under the hidden Debug section,
+         * not a customer-facing INFO section. */
         info = genReplyBlockingInfoString(info);
     }
 

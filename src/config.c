@@ -2935,8 +2935,13 @@ int invalidateClusterSlotsResp(const char **err) {
 }
 
 static int updateLuaEnableInsecureApi(const char **err) {
+    static int last_applied = -1;
     UNUSED(err);
-    server.lua_insecure_api_gen++;
+    /* Count only a real change: a rollback re-runs this apply with the value unchanged. */
+    if (server.lua_enable_insecure_api != last_applied) {
+        last_applied = server.lua_enable_insecure_api;
+        server.lua_insecure_api_gen++;
+    }
     if (server.lua_insecure_api_current != server.lua_enable_insecure_api) {
         evalReset(server.lazyfree_lazy_user_flush ? 1 : 0);
     }

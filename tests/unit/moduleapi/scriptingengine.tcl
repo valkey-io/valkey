@@ -568,6 +568,17 @@ start_server {tags {"modules external:skip"} overrides {enable-protected-configs
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
 
+    test {SCRIPT FLUSH with an engine reset that runs a failing no-op CONFIG SET of lua-enable-insecure-api} {
+        test_defer {r hello.reset_sets_lua_api off}
+        # Each reset's CONFIG SET lua-enable-insecure-api no maxmemory-policy bogus
+        # fails and rolls back; the unchanged setting must not count as a change.
+        r hello.reset_sets_lua_api failing-noop
+        r script flush sync
+        assert_equal PONG [r ping]
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
+    }
+
     foreach mode {sync async} {
         test "SCRIPT FLUSH $mode with an engine reset that changes lua-enable-insecure-api rebuilds Lua once more" {
             test_defer {r config set lua-enable-insecure-api no}

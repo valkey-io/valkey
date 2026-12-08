@@ -1766,13 +1766,56 @@ loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc,
     return res;
 }
 
+/* Truncate 'aof_filepath' to 'valid_up_to' bytes and fsync it so the new file
+ * size is durable before any later manifest update marks the file non-final.
+ * Returns C_OK on success, C_ERR on failure (logging the cause). */
+static int aofTruncateAndFsync(const char *aof_filepath, const char *filename, off_t valid_up_to) {
+    int fd;
+    do {
+        fd = open(aof_filepath, O_WRONLY);
+    } while (fd == -1 && errno == EINTR);
+    if (fd == -1) {
+        serverLog(LL_WARNING, "Error opening the AOF file %s for truncation: %s", filename, strerror(errno));
+        return C_ERR;
+    }
+
+    int res;
+    do {
+        res = ftruncate(fd, valid_up_to);
+    } while (res == -1 && errno == EINTR);
+    if (res == -1) {
+        serverLog(LL_WARNING, "Error truncating the AOF file %s: %s", filename, strerror(errno));
+        close(fd);
+        return C_ERR;
+    }
+
+    do {
+        res = fsyncFile(fd);
+    } while (res == -1 && errno == EINTR);
+    if (res == -1) {
+        serverLog(LL_WARNING, "Error fsyncing the truncated AOF file %s: %s", filename, strerror(errno));
+        close(fd);
+        return C_ERR;
+    }
+
+    if (close(fd) == -1) {
+        serverLog(LL_WARNING, "Error closing the truncated AOF file %s: %s", filename, strerror(errno));
+        return C_ERR;
+    }
+
+    return C_OK;
+}
+
 /* Replay an append log file. On success AOF_OK or AOF_TRUNCATED is returned,
  * otherwise, one of the following is returned:
  * AOF_OPEN_ERR: Failed to open the AOF file.
  * AOF_NOT_EXIST: AOF file doesn't exist.
  * AOF_EMPTY: The AOF file is empty (nothing to load).
- * AOF_FAILED: Failed to load the AOF file. */
-int loadSingleAppendOnlyFile(char *filename) {
+ * AOF_FAILED: Failed to load the AOF file.
+ *
+ * 'last_file' tells whether it's the last file of the AOF; only the last file
+ * may be truncated on an unexpected EOF. */
+int loadSingleAppendOnlyFile(char *filename, int last_file) {
     struct client *fakeClient;
     struct valkey_stat sb;
     int old_aof_state = server.aof_state;
@@ -1930,6 +1973,13 @@ readerr: /* Read error. If feof(fp) is true, fall through to unexpected EOF. */
     }
 
 uxeof: /* Unexpected AOF end of file. */
+    /* Only the last file may be truncated. Leave any earlier file untouched
+     * so a failed load does not mutate it on disk. */
+    if (!last_file) {
+        serverLog(LL_WARNING, "AOF file %s ends unexpectedly, but it isn't the last AOF file", filename);
+        ret = AOF_FAILED;
+        goto cleanup;
+    }
     if (fakeClient->flag.multi) {
         serverLog(LL_WARNING, "Revert incomplete MULTI/EXEC transaction in AOF file %s", filename);
         valid_up_to = valid_before_multi;
@@ -1938,13 +1988,9 @@ uxeof: /* Unexpected AOF end of file. */
         serverLog(LL_WARNING, "!!! Warning: short read while loading the AOF file %s!!!", filename);
         serverLog(LL_WARNING, "!!! Truncating the AOF %s at offset %llu !!!", filename,
                   (unsigned long long)valid_up_to);
-        if (valid_up_to == -1 || truncate(aof_filepath, valid_up_to) == -1) {
-            if (valid_up_to == -1) {
-                serverLog(LL_WARNING, "Last valid command offset is invalid");
-            } else {
-                serverLog(LL_WARNING, "Error truncating the AOF file %s: %s", filename, strerror(errno));
-            }
-        } else {
+        if (valid_up_to < 0) {
+            serverLog(LL_WARNING, "Last valid command offset is invalid");
+        } else if (aofTruncateAndFsync(aof_filepath, filename, valid_up_to) == C_OK) {
             /* Make sure the AOF file descriptor points to the end of the
              * file after the truncate call. */
             if (server.aof_fd != -1 && lseek(server.aof_fd, 0, SEEK_END) == -1) {
@@ -2068,16 +2114,11 @@ int loadAppendOnlyFiles(aofManifest *am) {
         }
         last_file = ++aof_num == total_num;
         start = ustime();
-        ret = loadSingleAppendOnlyFile(aof_name);
-        if (ret == AOF_OK || (ret == AOF_TRUNCATED && last_file)) {
+        ret = loadSingleAppendOnlyFile(aof_name, last_file);
+        serverAssert(ret != AOF_TRUNCATED || last_file);
+        if (ret == AOF_OK || ret == AOF_TRUNCATED) {
             serverLog(LL_NOTICE, "DB loaded from base file %s: %.3f seconds", aof_name,
                       (float)(ustime() - start) / 1000000);
-        }
-
-        /* If the truncated file is not the last file, we consider this to be a fatal error. */
-        if (ret == AOF_TRUNCATED && !last_file) {
-            ret = AOF_FAILED;
-            serverLog(LL_WARNING, "Fatal error: the truncated file is not the last file");
         }
 
         if (ret == AOF_OPEN_ERR || ret == AOF_FAILED) {
@@ -2098,8 +2139,9 @@ int loadAppendOnlyFiles(aofManifest *am) {
             updateLoadingFileName(aof_name);
             last_file = ++aof_num == total_num;
             start = ustime();
-            ret = loadSingleAppendOnlyFile(aof_name);
-            if (ret == AOF_OK || (ret == AOF_TRUNCATED && last_file)) {
+            ret = loadSingleAppendOnlyFile(aof_name, last_file);
+            serverAssert(ret != AOF_TRUNCATED || last_file);
+            if (ret == AOF_OK || ret == AOF_TRUNCATED) {
                 serverLog(LL_NOTICE, "DB loaded from incr file %s: %.3f seconds", aof_name,
                           (float)(ustime() - start) / 1000000);
             }
@@ -2107,12 +2149,6 @@ int loadAppendOnlyFiles(aofManifest *am) {
             /* We know that (at least) one of the AOF files has data (total_size > 0),
              * so empty incr AOF file doesn't count as a AOF_EMPTY result */
             if (ret == AOF_EMPTY) ret = AOF_OK;
-
-            /* If the truncated file is not the last file, we consider this to be a fatal error. */
-            if (ret == AOF_TRUNCATED && !last_file) {
-                ret = AOF_FAILED;
-                serverLog(LL_WARNING, "Fatal error: the truncated file is not the last file");
-            }
 
             if (ret == AOF_OPEN_ERR || ret == AOF_FAILED) {
                 goto cleanup;

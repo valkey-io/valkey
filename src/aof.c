@@ -2061,7 +2061,10 @@ static int rioWriteHashIteratorCursor(rio *r, hashTypeIterator *hi, int what) {
 int rewriteHashObject(rio *r, robj *key, robj *o) {
     hashTypeIterator hi;
     long long count = 0, volatile_items = 0, non_volatile_items;
-    /* First serialize volatile items if exist */
+    /* First serialize volatile items if exist. The volatile iterator returns
+     * expired fields too: replicas and servers in import mode must preserve
+     * expired-but-unreaped fields so they stay consistent with their
+     * primary/import source until an explicit HDEL/DEL arrives. */
     if (hashTypeHasVolatileFields(o)) {
         hashTypeInitVolatileIterator(o, &hi);
         while (hashTypeNext(&hi) != C_ERR) {

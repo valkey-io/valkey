@@ -373,10 +373,9 @@ struct bgIterator {
     /* Per-original-DB sets of dbEntry, compared by pointer.  Used to track items which have already
      * been iterated over by out-of-order expedited processing (or newly created ahead of the scan
      * cursor).  Indexed by original DB ID so SWAPDB requires no set movement and FLUSHDB drops only
-     * that DB's entries in O(size of that DB's set).  Allocated lazily per DB and freed as each DB
-     * finishes scanning.  Used only by main thread. */
+     * that DB's entries in O(size of that DB's set).  Allocated lazily per DB.  Used only by main
+     * thread. */
     hashtable **early_iterate_entries;
-    int early_iterate_cleared_db;
 
     mutexQueue *items_for_iterator; // Created/Destroyed in main thread, used in both (threadsafe)
 
@@ -945,7 +944,6 @@ static void earlyIterateAdd(bgIterator *it, int cur_dbid, dbEntry *de) {
 }
 
 static bool earlyIterateDeleteOrigDb(bgIterator *it, int orig_db, dbEntry *de) {
-    if (it->early_iterate_entries == NULL) return false;
     hashtable *ht = it->early_iterate_entries[orig_db];
     return (ht != NULL && hashtableDelete(ht, de));
 }
@@ -955,13 +953,11 @@ static bool earlyIterateDelete(bgIterator *it, int cur_dbid, dbEntry *de) {
 }
 
 static bool earlyIterateFind(bgIterator *it, int cur_dbid, dbEntry *de) {
-    if (it->early_iterate_entries == NULL) return false;
     hashtable *ht = it->early_iterate_entries[earlyIterateOrigDb(it, cur_dbid)];
     return (ht != NULL && hashtableFind(ht, de, NULL));
 }
 
 static void earlyIterateClearDb(bgIterator *it, int orig_db) {
-    if (it->early_iterate_entries == NULL) return;
     hashtable *ht = it->early_iterate_entries[orig_db];
     if (ht != NULL) {
         hashtableRelease(ht);
@@ -970,7 +966,6 @@ static void earlyIterateClearDb(bgIterator *it, int orig_db) {
 }
 
 static void earlyIterateClearAll(bgIterator *it) {
-    if (it->early_iterate_entries == NULL) return;
     for (int i = 0; i < server.dbnum; i++) {
         earlyIterateClearDb(it, i);
     }
@@ -1050,11 +1045,6 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
         fifo *dbEntryFifo = it->keyset_iter->getEntries(it->keyset_iter, &orig_dbid, &cur_dbid);
 
         if (dbEntryFifo == NULL) {
-            // Release any remaining per-DB early-iterate sets now that scanning is finished
-            while (it->early_iterate_cleared_db < server.dbnum) {
-                earlyIterateClearDb(it, it->early_iterate_cleared_db++);
-            }
-
             // Iteration of items is complete for this iterator
             serverAssert(it->dbentries_queued >= it->dbentries_processed);
             serverAssert(it->replication_queued >= it->replication_processed);
@@ -1095,11 +1085,6 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
             mutexQueueAdd(it->items_for_iterator, completionItem);
             it->completed = true;
             break;
-        }
-
-        // Release early-iterate sets for any original DBs that have finished scanning
-        while (it->early_iterate_cleared_db < orig_dbid) {
-            earlyIterateClearDb(it, it->early_iterate_cleared_db++);
         }
 
         int dbid = (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) ? orig_dbid : cur_dbid;
@@ -1920,16 +1905,12 @@ static void handleFlushdb(int dbid) {
 
         if (it->completed || it->terminated) continue;
 
-        // Drop early_iterate_entries for the flushed DB(s) before the flush frees them.
-        if (dbid == -1) {
-            earlyIterateClearAll(it);
-        } else {
-            earlyIterateClearDb(it, earlyIterateOrigDb(it, dbid));
-        }
-
         if (should_abort_iterators || it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) {
             bgIteratorTerminate(it);
         } else {
+            // Drop early_iterate_entries for the flushed DB before the flush frees them.
+            earlyIterateClearDb(it, earlyIterateOrigDb(it, dbid));
+
             /* In this (limited) case, we're only flushing a single DB that contains < half the
              * keys.  We don't want to kill a full-sync replication.  We will just continue with
              * iteration, knowing that a replication client will also receive the FLUSHDB on the
@@ -2124,7 +2105,6 @@ static bgIterator *bgIteratorCreate(const char *name,
     it->consistent_modification_id = bgIteration_epoch++;
     it->keyset_iter = keyset_iter;
     it->early_iterate_entries = zcalloc(sizeof(hashtable *) * server.dbnum);
-    it->early_iterate_cleared_db = 0;
     it->current_item = NULL;
     it->client_is_active = false;
     it->completed = false;
@@ -2623,10 +2603,7 @@ void bgIteration_handleCommandReplication(int dbid,
             // Handle the special case of a key moved to a different DB
             if (special_dbEntry != NULL) {
                 if (it->cur_cmd_may_replicate &&
-                    !it->keyset_iter->hasPassedItem(it->keyset_iter, special_key, special_dbid) &&
-                    !earlyIterateFind(it, special_dbid, special_dbEntry)) {
-                    /* MOVE ... REPLACE updates an existing target entry via setKey() ->
-                     * bgIteration_updateDbEntryPtr(), so special_dbEntry may already be present. */
+                    !iteratorHasPassedKey(it, special_dbid, special_key, special_dbEntry)) {
                     earlyIterateAdd(it, special_dbid, special_dbEntry);
                     if (BGITERATION_DEBUG) {
                         sds entryString = createEntryString(special_dbid, special_dbEntry);

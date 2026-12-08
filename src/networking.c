@@ -2500,8 +2500,11 @@ int processClientIOWriteDone(client *c, int allow_async_writes) {
              * able to write everything in one go. */
             installClientWriteHandler(c);
         } else {
-            /* If we can send the client to the I/O thread, let it handle the write. */
-            if (allow_async_writes && trySendWriteToIOThreads(c) == C_OK) return 1;
+            /* If we can send the client to the I/O thread, let it handle the write,
+             * unless aof_fsync is set to always in which case we must wait until
+             * beforeSleep() flushes and fsyncs the AOF buffer. */
+            if (allow_async_writes && server.aof_fsync != AOF_FSYNC_ALWAYS && trySendWriteToIOThreads(c) == C_OK)
+                return 1;
             /* Try again in the next eventloop */
             putClientInPendingWriteQueue(c);
         }

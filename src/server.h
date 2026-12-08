@@ -2919,6 +2919,11 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  * CMD_WRITE_FIRSTKEY_ONLY: The command must be CMD_WRITE.  It only modifies the first key.
  *                          Other keys are read-only.  Example: SUNIONSTORE
  *
+ * CMD_KEYSPACE_GLOBAL: The command reads or scans the entire keyspace with no
+ *                      key argument, so its result depends on any uncommitted
+ *                      write. Reply blocking holds its reply on the global
+ *                      replication offset. Examples: KEYS, SCAN, RANDOMKEY
+ *
  * The following additional flags are only used in order to put commands
  * in a specific ACL category. Commands can have multiple ACL categories.
  * See valkey.conf for the exact meaning of each.

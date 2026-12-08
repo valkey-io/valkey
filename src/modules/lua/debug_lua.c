@@ -47,9 +47,10 @@ int ldbIsEnabled(void) {
     return ldb.active && ldb.step;
 }
 
-/* Enable debug mode of Lua scripts for this client. */
+/* Enable debug mode of Lua scripts for this client. Do not set ldb.active
+ * here: ldbStart() sets it when this client's own session starts. Setting it
+ * here makes every other client's script run under the debugger. */
 void ldbEnable(void) {
-    ldb.active = 1;
     ldb.step = 1;
     ldb.bpcount = 0;
     ldb.luabp = 0;

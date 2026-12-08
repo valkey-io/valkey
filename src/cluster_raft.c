@@ -2009,23 +2009,20 @@ static raftQuorumChangeStatus clusterRaftQuorumChangeStatus(int type, sds data, 
     return RAFT_QC_SAME;
 }
 
-/* Reconciliation also waits for pending failure and recovery decisions. */
-static uint64_t raftInFlightVoterChangeIndex(bool include_health) {
+/* Latest unapplied quorum-changing log index, or 0 if none. */
+static uint64_t raftInFlightQuorumChangeIndex(void) {
     clusterRaftState *rs = RAFT_STATE();
     uint64_t last = 0;
     for (uint64_t idx = rs->last_applied + 1; idx <= raftLogLastIndex(); idx++) {
         raftLogEntry *e = raftLogGet(idx);
-        if (!e) continue;
-        if (raftEntryAffectsQuorum(e->type, e->data) ||
-            (include_health && (e->type == RAFT_ENTRY_NODE_FAIL || e->type == RAFT_ENTRY_NODE_RECOVER)))
-            last = e->index;
+        if (e && raftEntryAffectsQuorum(e->type, e->data)) last = e->index;
     }
     return last;
 }
 
 /* Fall back to last_applied, reserving zero for proposals with no retry_after. */
 static uint64_t raftQuorumChangeRetryIndex(void) {
-    uint64_t index = raftInFlightVoterChangeIndex(false);
+    uint64_t index = raftInFlightQuorumChangeIndex();
     if (index) return index;
     clusterRaftState *rs = RAFT_STATE();
     return rs->last_applied ? rs->last_applied : 1;
@@ -3628,11 +3625,20 @@ static void clusterRaftAppendMembershipChange(int type, clusterNode *node) {
 
 /* Recompute the next voting change from the applied membership on each pass. */
 static void clusterRaftReconcileVoters(mstime_t now) {
-    if (RAFT_STATE()->role != RAFT_ROLE_LEADER || clusterRaftTransferSent() || raftInFlightVoterChangeIndex(true)) return;
+    clusterRaftState *rs = RAFT_STATE();
+    if (rs->role != RAFT_ROLE_LEADER || clusterRaftTransferSent()) return;
+
+    /* A new leader may inherit unapplied health changes without pending_fail_change set. */
+    uint64_t last = raftLogLastIndex();
+    for (uint64_t idx = rs->last_applied + 1; idx <= last; idx++) {
+        raftLogEntry *e = raftLogGet(idx);
+        if (!e) continue;
+        if (e->type == RAFT_ENTRY_NODE_FAIL || e->type == RAFT_ENTRY_NODE_RECOVER) return;
+        if (raftEntryAffectsQuorum(e->type, e->data)) return;
+    }
 
     int eligible = myself->voter_policy != CLUSTER_VOTER_NO;
     int healthy_voters = eligible, responsive_voters = 1; /* The leader has its own vote. */
-    uint64_t last = raftLogLastIndex();
     bool learner_catching_up = false;
     clusterNode *learner = NULL, *failed_voter = NULL;
     clusterNode *demote = NULL, *unresponsive_candidate = NULL;

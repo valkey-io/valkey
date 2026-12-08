@@ -240,6 +240,10 @@ stream *streamNew(void) {
 
 /* Free a stream, including the listpacks stored inside the radix tree. */
 void freeStream(stream *s) {
+    /* Check the counters of every stream we free, not only the ones that
+     * MEMORY USAGE reads. */
+    debugServerAssert(s->tracked_memory_bytes == streamListpacksMemUsageDebug(s));
+    debugServerAssert(s->cgroups_memory_bytes == streamCGroupsMemUsageDebug(s));
     raxFreeWithCallback(s->rax, lpFreeVoid);
     if (s->cgroups) raxFreeWithCallback(s->cgroups, streamFreeCGVoid);
     zfree(s);

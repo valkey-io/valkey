@@ -1,7 +1,7 @@
 {
     "USAGE": {
         "summary": "Estimates the memory usage of a key.",
-        "complexity": "O(N) where N is the number of samples.",
+        "complexity": "O(N) where N is the number of samples. O(1) for streams, which are counted exactly and ignore SAMPLES.",
         "group": "server",
         "since": "4.0.0",
         "arity": -3,

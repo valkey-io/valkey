@@ -1104,6 +1104,24 @@ start_server {
         assert_error "*NOGROUP*" {r XGROUP CREATECONSUMER mystream mygroup consumer}
     }
 
+    test {MEMORY USAGE of a stream does not depend on SAMPLES} {
+        r DEL mystream
+        for {set j 1} {$j <= 3000} {incr j} {
+            r XADD mystream $j-0 f v
+        }
+        # Groups 1-5 have no pending entries and groups 6-12 have 300 each,
+        # so an estimate from the first few groups differs from the exact size.
+        for {set g 1} {$g <= 12} {incr g} {
+            r XGROUP CREATE mystream g$g 0
+            if {$g >= 6} {
+                r XREADGROUP GROUP g$g c1 COUNT 300 STREAMS mystream >
+            }
+        }
+        set size [r MEMORY USAGE mystream]
+        assert_equal $size [r MEMORY USAGE mystream SAMPLES 0]
+        assert_equal $size [r MEMORY USAGE mystream SAMPLES 1]
+    }
+
     # The tests below call MEMORY USAGE after each step. With
     # enable-debug-assert, MEMORY USAGE also checks that the consumer group
     # bytes counter matches a full walk of the groups.

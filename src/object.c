@@ -1864,6 +1864,7 @@ void memoryCommand(client *c) {
             "USAGE <key> [SAMPLES <count>]",
             "    Return memory in bytes used by <key> and its value. Nested values are",
             "    sampled up to <count> times (default: 5, 0 means sample all).",
+            "    Streams are counted exactly in O(1) and ignore <count>.",
             NULL,
         };
         addReplyHelp(c, help);

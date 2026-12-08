@@ -1725,7 +1725,13 @@ start_server {
         }
         assert_morethan [r MEMORY USAGE mystream] [expr {$empty + 100000}]
         r XTRIM mystream MAXLEN = 0
-        assert_equal $empty [r MEMORY USAGE mystream]
+        # Other allocators (for example libc) can give the new rax a bigger
+        # block, so check the exact value only with jemalloc.
+        if {[string match {*jemalloc*} [s mem_allocator]]} {
+            assert_equal $empty [r MEMORY USAGE mystream]
+        } else {
+            assert_range [r MEMORY USAGE mystream] $empty [expr {$empty + 64}]
+        }
     }
 
     test {XADD with LIMIT consecutive calls} {

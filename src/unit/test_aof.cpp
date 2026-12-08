@@ -261,7 +261,7 @@ static void cleanupAofLoadFixture(aofLoadFixture *f) {
 TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
     size_t valid_len = sizeof(aof_valid_cmd) - 1;
     aofLoadFixture f;
-    initAofLoadFixture(&f, aof_valid_cmd, valid_len, aof_torn_tail, sizeof(aof_torn_tail) - 1);
+    ASSERT_NO_FATAL_FAILURE(initAofLoadFixture(&f, aof_valid_cmd, valid_len, aof_torn_tail, sizeof(aof_torn_tail) - 1));
 
     {
         MockValkey mock;
@@ -304,7 +304,8 @@ TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
  * the temporary fd instead of reporting AOF_TRUNCATED. */
 TEST(AofLoadTest, truncatedLastFileFailsWhenFsyncErrors) {
     aofLoadFixture f;
-    initAofLoadFixture(&f, aof_valid_cmd, sizeof(aof_valid_cmd) - 1, aof_torn_tail, sizeof(aof_torn_tail) - 1);
+    ASSERT_NO_FATAL_FAILURE(
+        initAofLoadFixture(&f, aof_valid_cmd, sizeof(aof_valid_cmd) - 1, aof_torn_tail, sizeof(aof_torn_tail) - 1));
 
     {
         MockValkey mock;
@@ -326,7 +327,7 @@ TEST(AofLoadTest, truncatedLastFileFailsWhenFsyncErrors) {
 TEST(AofLoadTest, truncatedLastFileSeeksOpenAofFd) {
     size_t valid_len = sizeof(aof_valid_cmd) - 1;
     aofLoadFixture f;
-    initAofLoadFixture(&f, aof_valid_cmd, valid_len, aof_torn_tail, sizeof(aof_torn_tail) - 1);
+    ASSERT_NO_FATAL_FAILURE(initAofLoadFixture(&f, aof_valid_cmd, valid_len, aof_torn_tail, sizeof(aof_torn_tail) - 1));
 
     server.aof_fd = open(f.filepath, O_WRONLY);
     ASSERT_NE(server.aof_fd, -1);
@@ -353,7 +354,7 @@ TEST(AofLoadTest, truncatedLastFileSeeksOpenAofFd) {
 TEST(AofLoadTest, truncatedLastFileAtOffsetZeroFsyncs) {
     const char torn_only[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv";
     aofLoadFixture f;
-    initAofLoadFixture(&f, NULL, 0, torn_only, sizeof(torn_only) - 1);
+    ASSERT_NO_FATAL_FAILURE(initAofLoadFixture(&f, NULL, 0, torn_only, sizeof(torn_only) - 1));
 
     {
         MockValkey mock;
@@ -379,7 +380,8 @@ TEST(AofLoadTest, truncatedLastFileAtOffsetZeroFsyncs) {
  * on disk, even when aof-integrity-check is off and aof-load-truncated is on. */
 TEST(AofLoadTest, truncatedNonFinalFileIsNotMutated) {
     aofLoadFixture f;
-    initAofLoadFixture(&f, aof_valid_cmd, sizeof(aof_valid_cmd) - 1, aof_torn_tail, sizeof(aof_torn_tail) - 1);
+    ASSERT_NO_FATAL_FAILURE(
+        initAofLoadFixture(&f, aof_valid_cmd, sizeof(aof_valid_cmd) - 1, aof_torn_tail, sizeof(aof_torn_tail) - 1));
 
     {
         MockValkey mock;

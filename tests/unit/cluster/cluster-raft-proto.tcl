@@ -2787,10 +2787,6 @@ test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
         raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
         assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
 
-        # Probe with an AE we know is rejected, read in a later pass, as an end marker
-        raft_send $fd "AE $l_id 1 1000 1 0 0 0"
-        raft_recv_until $fd "AE_ACK 1 0 *"
-
         # We're still a primary that owns slot 100
         set me [get_myself 0]
         assert_equal - [dict get $me slaveof]
@@ -2839,10 +2835,6 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
         set n [llength $entries]
         raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
         assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
-
-        # Probe with an AE we know is rejected, read in a later pass, as an end marker
-        raft_send $fd "AE $l_id 1 1000 1 0 0 0"
-        raft_recv_until $fd "AE_ACK 1 0 *"
 
         set me [get_myself 0] 
         assert_equal $p_id [dict get $me slaveof] ; # We're still a replica

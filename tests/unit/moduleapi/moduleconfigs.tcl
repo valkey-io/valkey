@@ -619,4 +619,20 @@ start_server {tags {"modules acl"}} {
         assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
+
+    test {Failed core apply after a nested CONFIG SET lua-enable-insecure-api from a set callback reconciles the Lua engine} {
+        test_defer {r config set lua-enable-insecure-api no}
+        # Hold a port so the port apply fails after the set phase.
+        set busy [find_available_port $::baseport $::portcount]
+        set ln [socket -server dummy -myaddr 127.0.0.1 $busy]
+        test_defer {close $ln}
+        # numeric's set callback runs CONFIG SET lua-enable-insecure-api yes, which succeeds.
+        r moduleconfigs.nested_config_set 5
+        test_defer {r moduleconfigs.nested_config_set 0}
+        catch {r config set moduleconfigs.numeric 1000 lua-enable-insecure-api yes port $busy} err
+        assert_match {*port*} $err
+        assert_equal 1 [r moduleconfigs.nested_config_set 0]
+        assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
+        assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
+    }
 }

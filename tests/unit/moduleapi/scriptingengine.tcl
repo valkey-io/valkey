@@ -567,4 +567,32 @@ start_server {tags {"modules external:skip"} overrides {enable-protected-configs
         assert_equal {lua-enable-insecure-api no} [r config get lua-enable-insecure-api]
         assert_error {*nonexistent global variable 'getfenv'*} {r eval "return getfenv()" 0}
     }
+
+    foreach mode {sync async} {
+        test "SCRIPT FLUSH $mode with an engine reset that changes lua-enable-insecure-api rebuilds Lua once more" {
+            test_defer {r config set lua-enable-insecure-api no}
+            # The reset callback's CONFIG SET yes must not start a nested reset
+            # while the outer one is releasing the scripts (caught by ASan).
+            set sha [r script load {return 1}]
+            r hello.reset_sets_lua_api yes
+            r script flush $mode
+            assert_equal 0 [r script exists $sha]
+            assert_equal {lua-enable-insecure-api yes} [r config get lua-enable-insecure-api]
+            assert_equal function [r eval "return type(getfenv)" 0]
+        }
+    }
+}
+
+# Valgrind will complain that the process terminated by a signal, skip it.
+tags {"valgrind:skip"} {
+    start_server {tags {"modules external:skip"} overrides {enable-protected-configs yes}} {
+        r module load $testmodule
+
+        test {CONFIG SET lua-enable-insecure-api panics when every engine reset toggles it} {
+            # Each EVAL reset sets the opposite value, so the value never settles.
+            r hello.reset_sets_lua_api toggle
+            catch {r config set lua-enable-insecure-api yes}
+            wait_for_log_messages 0 {"*kept changing during a scripting engine reset*"} 0 10 1000
+        }
+    }
 }

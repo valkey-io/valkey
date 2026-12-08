@@ -733,12 +733,24 @@ static ValkeyModuleScriptingEngineCallableLazyEnvReset *helloResetEvalEnv(Valkey
  * lua-enable-insecure-api with that value, once. */
 static const char *reset_sets_lua_api = NULL;
 
+/* When armed with "toggle", each EVAL reset sets lua-enable-insecure-api to the
+ * opposite of its last value, for at most 100 resets so a test always ends. */
+static int toggle_left = 0, toggle_state = 0;
+
 static ValkeyModuleScriptingEngineCallableLazyEnvReset *helloResetEnv(ValkeyModuleCtx *module_ctx,
                                                                       ValkeyModuleScriptingEngineCtx *engine_ctx,
                                                                       ValkeyModuleScriptingEngineSubsystemType type,
                                                                       int async) {
     VALKEYMODULE_NOT_USED(engine_ctx);
     VALKEYMODULE_NOT_USED(async);
+    if (toggle_left > 0 && type == VMSE_EVAL) {
+        toggle_left--;
+        toggle_state = !toggle_state;
+        ValkeyModuleCtx *tctx = ValkeyModule_GetDetachedThreadSafeContext(module_ctx);
+        ValkeyModuleCallReply *rep = ValkeyModule_Call(tctx, "CONFIG", "ccc", "SET", "lua-enable-insecure-api", toggle_state ? "yes" : "no");
+        if (rep) ValkeyModule_FreeCallReply(rep);
+        ValkeyModule_FreeThreadSafeContext(tctx);
+    }
     if (reset_sets_lua_api && type == VMSE_EVAL) {
         const char *val = reset_sets_lua_api;
         reset_sets_lua_api = NULL;
@@ -750,10 +762,15 @@ static ValkeyModuleScriptingEngineCallableLazyEnvReset *helloResetEnv(ValkeyModu
     return NULL;
 }
 
-/* HELLO.RESET_SETS_LUA_API <yes|no>: arms the reset hook above. */
+/* HELLO.RESET_SETS_LUA_API <yes|no|toggle>: arms the reset hooks above. */
 static int helloResetSetsLuaApiCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     if (argc != 2) return ValkeyModule_WrongArity(ctx);
     const char *val = ValkeyModule_StringPtrLen(argv[1], NULL);
+    if (!strcasecmp(val, "toggle")) {
+        toggle_left = 100;
+        toggle_state = 1;
+        return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    }
     reset_sets_lua_api = !strcasecmp(val, "yes") ? "yes" : "no";
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }

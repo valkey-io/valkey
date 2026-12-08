@@ -2996,6 +2996,32 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         assert_match "OK" [R 2 FLUSHDB SYNC]
     }
 
+    test "AOF reload tolerates SYNCSLOTS ESTABLISH whose ranges now span multiple shards" {
+        # Import a two-range job into node 0 from node 2; ESTABLISH is persisted
+        # to node 0's AOF with both ranges.
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16200 16300 16350 16383 NODE $node0_id]
+        wait_for_migration 0 16200
+        wait_for_migration 0 16383
+
+        # Move one slot out to node 1 so the persisted ESTABLISH ranges now span
+        # multiple shards (node 0 and node 1).
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node1_id]
+        wait_for_migration 1 16383
+        assert_match "1 *" [R 0 WAITAOF 1 0 0]
+
+        # Replaying ESTABLISH during AOF reload must skip the single-shard
+        # ownership check rather than failing/panicking under
+        # propagation-error-behavior panic.
+        assert_match "OK" [R 0 DEBUG LOADAOF]
+
+        # Restore slot ownership to node 2 for subsequent tests.
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16200 16300 16350 16382 NODE $node2_id]
+        wait_for_migration 2 16200
+        wait_for_migration 2 16382
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+    }
+
     test "AOF maintains consistency through many migrations" {
         # Load some data before the migration
         populate 500 "$16383_slot_tag:1:" 1 -2

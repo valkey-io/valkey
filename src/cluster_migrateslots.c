@@ -265,9 +265,9 @@ void setSlotImportingStateInAllDbs(list *slot_ranges, int is_importing) {
  * be set). If parsing completes successfully, end_index_out will be set to the
  * index of the next argument needed to be parsed in c->argv.
  *
- * Note that all slots in the slot range should belong to a sole node in the
- * cluster topology. node_out will be set to the node that owns all the
- * slots. */
+ * If node_out is non-NULL, verifies that all slots in the slot ranges belong
+ * to a sole node in the cluster topology and sets *node_out to that node.
+ * Passing a NULL node_out skips the ownership check. */
 list *parseSlotRangesOrReply(client *c,
                              int start_index,
                              int *end_index_out,

@@ -14,9 +14,9 @@ links to open the corresponding Markdown page.
 
 Examples: `../commands/get.md` or `replication.md`.
 
-A few exceptions are links to the `topics/`, `commands/`, `clients/` and
-`modules/` directories, which end with a slash. These pages are generated (with
-the exception of `topics/` which is in `topics/index.md`).
+A few exceptions are links to the `topics/` and `commands/` directories, which
+end with a slash. The `commands/` page is generated, and `topics/` is in
+`topics/index.md`.
 
 Examples: `../commands/#sorted-set`, `../topics/`, `./`.
 

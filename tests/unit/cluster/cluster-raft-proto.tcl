@@ -2817,13 +2817,13 @@ test "Raft proto: SET_REPLICA_OF doesn't move a primary away from its replicas" 
         set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
         
         set p_id [string repeat "2" 40]
+        set p_shard [string repeat c 40]
         set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
         
         set r_id [string repeat "3" 40]
+        set r_shard [string repeat d 40]
         set r_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=$r_shard"
         
-        set p_shard [string repeat c 40]
-        set r_shard [string repeat d 40]
         set new_shard [string repeat e 40]
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]

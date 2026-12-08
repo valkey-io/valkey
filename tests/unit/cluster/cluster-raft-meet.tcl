@@ -7,7 +7,9 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
         set r0 [srv 0 client]
 
         $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-        wait_for_raft_cluster_size 2
+        wait_for_cluster_size 2
+        wait_for_raft_cluster_size 1
+        wait_for_condition 50 100 {[CI 1 cluster_raft_role] eq "learner"} else {fail "R1 did not join as a learner"}
     }
 }
 
@@ -47,7 +49,7 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
         set r0 [srv 0 client]
 
         $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-        wait_for_raft_cluster_size 2
+        wait_for_cluster_size 2
 
         $r0 CLUSTER ADDSLOTSRANGE 0 16383
 
@@ -73,7 +75,7 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
         # r0 adds r1 through its own MEET handshake, and r1 adds r0 from the
         # incoming HELLO. Both ways must end with the master flag.
         $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-        wait_for_raft_cluster_size 2
+        wait_for_cluster_size 2
 
         wait_for_condition 50 100 {
             [cluster_has_flag [cluster_get_node_by_id 0 $r1_id] master] &&
@@ -93,11 +95,12 @@ foreach reset_both {no yes} {
             $r0 CLUSTER RESET
             if {$reset_both} {$r1 CLUSTER RESET}
             $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-            wait_for_raft_cluster_size 2
+            wait_for_cluster_size 2
 
             # The saved term must be valid, so that the node can start again.
             restart_server 0 true false
-            assert_equal 2 [CI 0 cluster_size]
+            assert_equal 2 [CI 0 cluster_known_nodes]
+            assert_equal 1 [CI 0 cluster_size]
         }
     }
 }
@@ -108,7 +111,9 @@ start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}}
         [srv 0 client] CLUSTER MEET [srv -1 host] [srv -1 port]
         [srv -2 client] CLUSTER MEET [srv -3 host] [srv -3 port]
 
-        wait_for_raft_cluster_size 2
+        wait_for_condition 50 100 {
+            [CI 1 cluster_raft_role] eq "learner" && [CI 3 cluster_raft_role] eq "learner"
+        } else {fail "The two pairs did not finish joining"}
 
         # Attempting to merge them should fail.
         catch {[srv 0 client] CLUSTER MEET [srv -2 host] [srv -2 port]} err

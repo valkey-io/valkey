@@ -109,7 +109,7 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-protocol raft
     }
 }
 
-start_cluster 4 0 {tags {external:skip cluster} overrides {cluster-protocol raft cluster-node-timeout 60000 cluster-manual-failover-timeout 500}} {
+start_cluster 4 0 {tags {external:skip cluster} overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 60000 cluster-manual-failover-timeout 500}} {
     assert_equal leader [CI 0 cluster_raft_role]
 
     test "Raft: partitioned source does not ACK writes lost to SLOT_CHANGE" {

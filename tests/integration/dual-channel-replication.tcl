@@ -1813,7 +1813,8 @@ if {!$::tls} {
             set port [find_available_port $::baseport $::portcount]
             set pid [exec [info nameofexecutable] tests/helpers/fake_dual_channel_primary_reset.tcl $port &]
             # Kill the fake primary when the test ends, even if it fails.
-            try {
+            # Tcl 8.5 has no try, so use catch and rethrow.
+            if {[catch {
                 set replica [srv 0 client]
                 set replica_pid [srv 0 pid]
 
@@ -1836,9 +1837,11 @@ if {!$::tls} {
                 assert_equal $replica_pid [s 0 process_id]
                 assert_equal 0 [count_log_message 0 "crashed by signal"]
                 assert_equal 0 [count_log_message 0 "ASSERTION FAILED"]
-            } finally {
+            } err]} {
                 catch {exec kill -9 $pid}
+                error $err $::errorInfo
             }
+            catch {exec kill -9 $pid}
         }
     }
 }

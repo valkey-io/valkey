@@ -69,14 +69,11 @@ int ldbIsEnabled(void) {
 void ldbEnable(client *c) {
     c->flag.lua_debug = 1;
     ldbFlushLog(ldb.logs);
-    ldb.conn = c->conn;
     ldb.step = 1;
     ldb.bpcount = 0;
     ldb.luabp = 0;
     sdsfree(ldb.cbuf);
     ldb.cbuf = sdsempty();
-    ldb.maxlen = LDB_MAX_LEN_DEFAULT;
-    ldb.maxlen_hint_sent = 0;
 }
 
 /* Exit debugging mode from the POV of client. This function is not enough
@@ -145,6 +142,14 @@ void ldbSendLogs(void) {
  * The caller should call ldbEndSession() only if ldbStartSession()
  * returned 1. */
 int ldbStartSession(client *c) {
+    /* The session talks to the client running this script, not to the last
+     * client that ran SCRIPT DEBUG. Another client's session may have changed
+     * the shared debugger state since this client enabled it, so enable it
+     * again. */
+    ldbEnable(c);
+    ldb.conn = c->conn;
+    ldb.maxlen = LDB_MAX_LEN_DEFAULT;
+    ldb.maxlen_hint_sent = 0;
     ldb.forked = !c->flag.lua_debug_sync;
     if (ldb.forked) {
         pid_t cp = serverFork(CHILD_TYPE_LDB);

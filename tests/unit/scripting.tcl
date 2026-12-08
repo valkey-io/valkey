@@ -1886,6 +1886,27 @@ start_server {tags {"scripting external:skip tls:skip"}} {
         assert_equal PONG [$rd2 read]
     }
 
+    test {A forked debugging session works after the client that enabled debugging disconnects} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list $rd1 close]
+        set rd2 [valkey_deferring_client]
+        test_defer [list catch [list $rd2 close]]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Close the enabling client before the session starts.
+        $rd2 close
+
+        $rd1 eval {return 'hello'} 0
+        assert_match {*Stopped at*} [$rd1 read]
+        $rd1 write "*1\r\n\$8\r\ncontinue\r\n"
+        $rd1 flush
+        assert_equal {<endsession>} [$rd1 read]
+        assert_equal hello [$rd1 read]
+    }
+
     test {A second debugging client gets a working session after the first session ends} {
         set rd1 [valkey_deferring_client]
         test_defer [list catch [list $rd1 close]]

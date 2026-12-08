@@ -102,6 +102,7 @@ int pathIsBaseName(char *path);
 int dirCreateIfMissing(char *dname);
 int dirRemove(char *dname);
 sds makePath(char *path, char *filename);
+int fsyncFile(int fd);
 int fsyncFileDir(const char *filename);
 int reclaimFilePageCache(int fd, size_t offset, size_t length);
 char *fgets_async_signal_safe(char *dest, int buff_size, int fd);

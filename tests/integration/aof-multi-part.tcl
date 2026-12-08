@@ -972,6 +972,57 @@ tags {"external:skip"} {
         clean_aof_persistence $aof_dirpath
     }
 
+    test {Multi Part AOF does not mutate a truncated non-final file with aof-load-truncated yes} {
+        foreach {target_file manifest_lines} [list \
+            $aof_incr1_file [list \
+                "file appendonly.aof.1.base.aof seq 1 type b\n" \
+                "file appendonly.aof.1.incr.aof seq 1 type i\n" \
+                "file appendonly.aof.2.incr.aof seq 2 type i\n"] \
+            $aof_base1_file [list \
+                "file appendonly.aof.1.base.aof seq 1 type b\n" \
+                "file appendonly.aof.1.incr.aof seq 1 type i\n"]] {
+            create_aof $aof_dirpath $aof_base1_file {
+                append_to_aof [formatCommand set basek basev]
+            }
+            create_aof $aof_dirpath $aof_incr1_file {
+                append_to_aof [formatCommand set k1 v1]
+            }
+            create_aof $aof_dirpath $aof_incr2_file {
+                append_to_aof [formatCommand set k3 v3]
+            }
+            # Append a torn command to the non-final file under test.
+            append_binary_file $target_file [string range [formatCommand set torn val] 0 end-3]
+
+            create_aof_manifest $aof_dirpath $aof_manifest_file {
+                foreach line $manifest_lines {
+                    append_to_manifest $line
+                }
+            }
+
+            set orig_size [file size $target_file]
+            set orig_content [read_binary_file $target_file]
+            set target_name [file tail $target_file]
+
+            # Two consecutive startups must both fail and leave the non-final file untouched.
+            for {set attempt 1} {$attempt <= 2} {incr attempt} {
+                close [open $server_path/stdout "w"]
+                start_server_aof_ex [list dir $server_path aof-integrity-check no aof-load-truncated yes] [list wait_ready false] {
+                    wait_for_condition 100 50 {
+                        ! [is_alive [srv pid]]
+                    } else {
+                        fail "AOF loading didn't fail"
+                    }
+                }
+
+                assert_equal $orig_size [file size $target_file]
+                assert_equal $orig_content [read_binary_file $target_file]
+                assert_equal 1 [count_message_lines $server_path/stdout "$target_name ends unexpectedly, but it isn't the last AOF file"]
+            }
+
+            clean_aof_persistence $aof_dirpath
+        }
+    }
+
     # Test Part 2
     #
     # To test whether the AOFRW behaves as expected during the server run.

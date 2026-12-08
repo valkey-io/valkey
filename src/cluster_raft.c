@@ -2742,7 +2742,8 @@ static int clusterRaftProcessAppendEntriesResponse(clusterLink *link, int argc, 
             freeClusterLink(link);
             return 0;
         }
-        /* This ACK may have committed the target's new voter policy. */
+        /* This ACK may have committed the target's new voter policy. A change
+         * to the leader's own policy does not cancel a transfer in progress. */
         if (rs->transfer_deadline && memcmp(node->name, rs->transfer_target, CLUSTER_NAMELEN) == 0) {
             clusterRaftMaybeSendTimeoutNow();
         }
@@ -3670,6 +3671,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
         bool willing = n->voter_policy != CLUSTER_VOTER_NO;
         if (willing) eligible++;
         if (nodeIsLearner(n)) {
+            /* Wait for MEET to finish and the learner to catch up over a live link. */
             if (!willing || nodeFailed(n) || (n->flags & CLUSTER_NODE_MEET) ||
                 !n->link || connGetState(n->link->conn) != CONN_STATE_CONNECTED) continue;
             if (RAFT_NODE(n)->match_index < last) {
@@ -3698,7 +3700,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     }
     dictReleaseIterator(di);
 
-    /* Use an odd target. A failure alone must not lower it. */
+    /* Count failed members toward the odd target. Keep the last voter if all members opt out. */
     int target = max(1, min(eligible, RAFT_TARGET_VOTERS));
     if (target % 2 == 0) target--;
     bool surplus = server.cluster->size > target;
@@ -3710,8 +3712,11 @@ static void clusterRaftReconcileVoters(mstime_t now) {
         clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, learner);
         return;
     } else {
+        /* Keep a responsive majority of the remaining voters. If exactly that
+         * many are responsive, only an unresponsive voter can be demoted. */
         if (responsive_voters == new_quorum) demote = unresponsive_candidate;
         if (demote && demote->voter_policy == CLUSTER_VOTER_AUTO && !surplus) demote = NULL;
+        /* Give a replacement time to catch up before demoting a voter that opted out. */
         if (demote && demote->voter_policy == CLUSTER_VOTER_NO && learner_catching_up) demote = NULL;
     }
 

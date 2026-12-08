@@ -45,9 +45,8 @@ typedef struct reply_blocking_t {
     /* Clients waiting for the durably-committed offset to advance */
     struct list *clients_waiting_ack;
 
-    /* True when some held reply waits on the LLONG_MAX placeholder, because
-     * its command was finalized before its execution unit propagated (a
-     * blocked command re-executed by handleClientsBlockedOnKeys()). */
+    /* True when any held reply, push message or monitor output waits on the
+     * LLONG_MAX placeholder until the current execution unit propagates. */
     bool has_placeholder_responses;
 
     /* Deferred tasks waiting for the durably-committed offset to advance */
@@ -114,9 +113,9 @@ typedef struct reply_blocking_t {
     long long aof_paused_offset;
 
     /* True while executeDeferredTasksForAck is running deferred post-commit
-     * tasks. Used by notifyKeyspaceEvent to tell a first-pass notification
-     * (notify modules inline + defer the client pub/sub message) apart from the
-     * re-fired client notification driven by the deferred task at ack time. */
+     * tasks. Checked by notifyKeyspaceEvent() to skip the inline module
+     * notification and publish unheld, and by replyBlockingPublishHoldOffset() /
+     * replyBlockingDeferClusterPublish() so a task is not held or deferred again. */
     bool in_post_commit_task_execution;
 } reply_blocking_t;
 

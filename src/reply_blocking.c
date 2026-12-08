@@ -4,11 +4,10 @@
 #include "forkless.h"
 #include <stdatomic.h>
 
-/* Forward declarations from module.h to avoid pulling in full module internals
- * which has header dependency issues when included before server.h */
+/* Forward declaration from module.h to avoid pulling in full module internals. */
 int moduleClientIsBlockedOnKeys(client *c);
 
-/* Set while processEventsWhileBlocked() runs the event loop (server.c). */
+/* Set while processEventsWhileBlocked() runs the event loop (networking.c). */
 extern int ProcessingEventsWhileBlocked;
 
 /*============================ Internal prototypes ========================= */
@@ -130,7 +129,6 @@ int ackPausedAofReplyBlocking(long long offset) {
  * clients that can now proceed. */
 void resumeAofReplyBlocking(void) {
     server.reply_blocking.aof_paused = false;
-    // Trigger a reply-blocking check to unblock any clients that can now proceed
     notifyReplyBlockingProgress();
     serverLog(LL_NOTICE, "Resumed AOF reply-blocking");
 }
@@ -143,7 +141,6 @@ int isReplyBlockingEnabled(void) {
     return server.bio_aof_offload_enabled && isAofReplyBlockingEnabled();
 }
 
-// Utility function to determine whether reply-blocking is enabled on a primary node.
 int isPrimaryReplyBlockingEnabled(void) {
     return isReplyBlockingEnabled() && iAmPrimary();
 }
@@ -208,8 +205,7 @@ void replyBlockingBeforeWrittenOutputFreed(client *c, listNode *reply_block) {
     movePositionPastFreedOutput(&c->reply_blocking_state.monitor_hold, reply_block);
 }
 
-/* If the client is currently waiting for reply-blocking acknowledgement,
- * mark it unblocked and reset the client flags. */
+/* If the client is on clients_waiting_ack, remove it and clear waiting_ack_node. */
 static int unblockClientWaitingAck(struct client *c) {
     if (c->reply_blocking_state.waiting_ack_node == NULL) return 0;
     listDelNode(server.reply_blocking.clients_waiting_ack, c->reply_blocking_state.waiting_ack_node);
@@ -217,7 +213,7 @@ static int unblockClientWaitingAck(struct client *c) {
     return 1;
 }
 
-// Initialize the reply-blocking client attributes when client is created.
+/* Lazily initialize a client's reply-blocking state (idempotent). */
 void replyBlockingClientInit(client *c) {
     if (!isReplyBlockingEnabled()) {
         return;
@@ -231,7 +227,6 @@ void replyBlockingClientInit(client *c) {
     }
 }
 
-// Reset the client reply-blocking attributes during a client clean-up.
 void replyBlockingClientReset(client *c) {
     /* waiting_ack_node is set iff the client is on clients_waiting_ack. */
     debugServerAssert(c->reply_blocking_state.waiting_ack_node == NULL ||
@@ -250,12 +245,10 @@ void replyBlockingClientReset(client *c) {
     c->reply_blocking_state.current_command_repl_offset = -1;
 }
 
-// Determines if a client is doing a transaction or not.
 static bool isClientDoingTransaction(client *c) {
     return c->cmd->proc == execCommand || IS_SCRIPT_CALL_CMD(c->cmd);
 }
 
-// Returns true if the client is eligible for keyspace tracking on a primary node.
 static bool clientEligibleForResponseTracking(client *c) {
     serverAssert(iAmPrimary());
 
@@ -339,9 +332,7 @@ inline bool isClientReplyBufferLimited(client *c) {
 
 /*================================= Response blocking ======================= */
 
-/* Store the metrics for a command when blocking
- * @param c The client that issued the command.
- * @param br The Node at which commands are blocked. */
+/* Record metrics when blocking a response. */
 static inline void initCmdMetrics(const client *c, struct blockedResponse *br) {
     if (!c->cmd) {
         /* If client command is NULL, eg Monitor clients, we do not start the timer
@@ -351,7 +342,6 @@ static inline void initCmdMetrics(const client *c, struct blockedResponse *br) {
     }
 
     elapsedStart(&br->blocked_command_timer);
-    // For end-to-end latency measurement
 
     if (c->reply_blocking_state.reply_blocking_flags & REPLY_BLOCKING_CLIENT_LAST_CMD_WRITE) {
         server.reply_blocking.write_responses_blocked++;
@@ -406,8 +396,7 @@ static bool blockLastResponseIfExist(const client *c, const preExecutionOffsetPo
 }
 
 
-/* Process the metrics of all commands blocked at a BlockedResponse while unblocking
- * @param br The Node at which commands are blocked. */
+/* Update blocked-response count and wait-time metrics when unblocking br. */
 static inline void processCmdMetrics(struct blockedResponse *br) {
     if (br->blocked_command_timer == 0) return; /* Do not count the response if timer is not started */
 
@@ -424,7 +413,6 @@ static inline void processCmdMetrics(struct blockedResponse *br) {
         server.reply_blocking.other_responses_unblocked++;
     }
 }
-// Unblocks the first response in the client's blocked responses list.
 static void unblockFirstResponse(const client *c) {
     serverAssert(c->reply_blocking_state.blocked_responses != NULL);
     if (listLength(c->reply_blocking_state.blocked_responses) > 0) {
@@ -434,7 +422,6 @@ static void unblockFirstResponse(const client *c) {
     }
 }
 
-// Determines if we need to block on a given replication offset for a given client.
 static int isBlockingNeededForOffset(const client *c, const long long offset) {
     /* An offset at or below the last acknowledged one is already durable.
      * Holding at it would wait for the next ack to advance past it, i.e. for
@@ -478,7 +465,6 @@ void blockClientOnReplOffset(client *c, const long long blockingReplOffset) {
     resetPreExecutionOffset(c);
 }
 
-// Utility function to determine whether a command should be replicated to monitors.
 static inline int isCommandReplicatedToMonitors(void) {
     return listLength(server.monitors) && !server.loading;
 }
@@ -611,8 +597,8 @@ void replyBlockingApplyDeferredReplyBoundary(client *c) {
 
 /* A VM_Call outside any client command (a module timer, a thread-safe context,
  * a server event) feeds MONITOR from call() with no command hook to record the
- * monitors' positions, so its lines went out before the write was durable.
- * Inside a client command the command's own snapshot covers them. */
+ * monitors' positions, so its lines would otherwise go out before the write is
+ * durable. Inside a client command the command's own snapshot covers them. */
 void replyBlockingBeforeModuleCall(client *c) {
     if (!isPrimaryReplyBlockingEnabled()) return;
     snapshotMonitors(c); /* no-op when a client command already owns it */
@@ -632,9 +618,10 @@ void replyBlockingAfterModuleCall(client *c) {
 }
 
 /* A module writes the reply of a client it blocked (VM_BlockClientOnKeys reply
- * callback, VM_UnblockClient reply or thread-safe context replies) outside
- * processCommand, so no command hook records a boundary for it.
- * moduleHandleBlockedClients() glues those replies into the COB between these
+ * callback, VM_UnblockClient reply, timeout callback or thread-safe context
+ * replies) outside processCommand, so no command hook records a boundary for
+ * it. moduleTryServeClientBlockedOnKey(), moduleHandleBlockedClients() and
+ * moduleBlockedClientTimedOut() glue those replies into the COB between these
  * two calls. Which writes the reply depends on is not known, so, as for WAIT
  * (c->woff), assume all of them: hold it at the current offset. */
 void replyBlockingSnapshotBeforeModuleReply(client *c) {
@@ -649,7 +636,7 @@ void replyBlockingHoldModuleReply(client *c) {
         return;
     }
     /* The callback's own writes (the pop of a blocked pop) propagate when the
-     * unit ends; both callers end it with postExecutionUnitOperations(), which
+     * unit ends; the callers end it with postExecutionUnitOperations(), which
      * stamps the placeholder. */
     if (server.also_propagate.numops > 0) {
         server.reply_blocking.has_placeholder_responses = true;
@@ -748,7 +735,6 @@ void unblockResponsesWithAckOffset(const reply_blocking_t *rb_state, const long 
  * reply blocking is not in effect, so nothing waits. */
 static _Atomic long long durable_offset_for_threads = LLONG_MAX;
 
-/* Publish the current durably committed offset for other threads. */
 void replyBlockingPublishDurableOffset(void) {
     long long offset = isPrimaryReplyBlockingEnabled() ? getDurablyCommittedOffset() : LLONG_MAX;
     atomic_store_explicit(&durable_offset_for_threads, offset, memory_order_release);
@@ -780,9 +766,10 @@ void notifyReplyBlockingProgress(void) {
      * sendable bytes and no write handler. */
     wakeReplicasForDurableProgress();
 
-    /* Don't release replies or run deferred tasks (pub/sub publishes,
-     * invalidation pushes) while a busy script or a yielding module command is
-     * in the middle of its execution: other clients would observe effects
+    /* Don't release held output (replies, invalidation pushes, pub/sub
+     * messages) or run deferred tasks (keyspace events, cluster pub/sub
+     * forwards) while a busy script or a yielding module command is in the
+     * middle of its execution: other clients would observe effects
      * interleaved with it. The next regular beforeSleep catches up. */
     if (ProcessingEventsWhileBlocked || server.execution_nesting) return;
 
@@ -892,7 +879,6 @@ static long long getSingleCommandBlockingOffsetForReplicatingCommand(client *c) 
     return -1;
 }
 
-// Process a single non-replicating command for consistent write blocking.
 static long long getSingleCommandBlockingOffsetForNonReplicatingCommand(client *c) {
     long long blocking_repl_offset = -1;
 
@@ -928,7 +914,6 @@ static long long getSingleCommandBlockingOffsetForNonReplicatingCommand(client *
     return blocking_repl_offset;
 }
 
-// Process a single command for consistent write blocking.
 static long long getSingleCommandBlockingOffsetForConsistentWrites(struct client *c) {
     serverAssert(isPrimaryReplyBlockingEnabled());
 
@@ -970,7 +955,6 @@ static void replyBlockingSetClientCmdFlags(client *c) {
 
 /*=========================== Command hook functions ======================= */
 
-// Record the starting replication offset of the command about to be executed.
 void recordReplOffsetBaseline(struct client *c) {
     if (!isPrimaryReplyBlockingEnabled()) return;
 
@@ -1011,7 +995,6 @@ void computeCommandBlockingOffset(client *c) {
     }
 }
 
-// Perform pre-processing before command execution for a given client.
 void beginCommandReplyBlocking(client *c) {
     c->reply_blocking_state.reply_blocking_flags = 0;
     c->reply_blocking_state.current_command_repl_offset = -1;
@@ -1029,7 +1012,6 @@ void beginCommandReplyBlocking(client *c) {
     server.reply_blocking.pre_command_replication_offset = server.primary_repl_offset;
 }
 
-// Perform post-processing after command execution for a given client.
 void finalizeCommandReplyBlocking(client *c) {
     if (!isPrimaryReplyBlockingEnabled() || c->cmd == NULL || c->flag.multi) {
         resetPreExecutionOffset(c);
@@ -1044,8 +1026,9 @@ void finalizeCommandReplyBlocking(client *c) {
     long long blocking_repl_offset = tracked ? c->reply_blocking_state.current_command_repl_offset : -1;
 
     /* A tracked command that propagated is held at the post-propagation offset,
-     * not only CMD_WRITE ones: a read can propagate a lazy expiry DEL. Admin
-     * commands are never tracked, so they are never held. */
+     * not only CMD_WRITE ones: a read can propagate a lazy expiry DEL. Built-in
+     * admin commands that are neither writes nor keyspace-global are not
+     * tracked, so they are not held. */
     if (server.primary_repl_offset > server.reply_blocking.pre_command_replication_offset && tracked && c->cmd->proc != syncCommand && c->cmd->proc != clusterCommand && c->cmd->proc != shutdownCommand) {
         blocking_repl_offset = server.primary_repl_offset;
     }
@@ -1071,7 +1054,7 @@ void finalizeCommandReplyBlocking(client *c) {
          * deferred buffer, not the COB. Stash the offset and apply the boundary when the
          * reply is committed (commitDeferredReplyBuffer); block monitors now (not deferred). */
         resetPreExecutionOffset(c);
-        /* A re-executed pop has not propagated yet (see below), so its own
+        /* A re-executed pop has not propagated yet (see above), so its own
          * offset is not known: stash the placeholder, which the commit caps at
          * the offset reached by then. */
         c->reply_blocking_state.deferred_block_offset = placeholder ? LLONG_MAX : blocking_repl_offset;
@@ -1097,11 +1080,9 @@ void finalizeCommandReplyBlocking(client *c) {
 
 /*================================= Lifecycle =============================== */
 
-// Initialize the reply-blocking subsystem.
 void replyBlockingInit(void) {
     serverLog(LL_DEBUG, "Initializing reply-blocking subsystem");
 
-    // Initialize uncommitted keys pending data
     uncommittedKeysInitPending();
 
     // Have to init the handlers before using them.
@@ -1122,19 +1103,15 @@ void replyBlockingInit(void) {
     server.reply_blocking.write_responses_blocked_cumulative_time_us = 0;
     server.reply_blocking.other_responses_blocked_cumulative_time_us = 0;
 
-    // Initialize function store blocking state
     server.reply_blocking.func_store_blocking_offset = -1;
     server.reply_blocking.processed_func_write_in_transaction = false;
 
-    // Initialize AOF reply-blocking pause state (used by DEBUG for testing)
     server.reply_blocking.aof_paused = false;
     server.reply_blocking.aof_paused_offset = 0;
 
-    // Not executing deferred post-commit tasks at startup.
     server.reply_blocking.in_post_commit_task_execution = false;
 }
 
-// Clean up the reply-blocking subsystem on server shutdown.
 void replyBlockingCleanup(void) {
     if (server.reply_blocking.clients_waiting_ack != NULL) {
         listRelease(server.reply_blocking.clients_waiting_ack);
@@ -1143,7 +1120,6 @@ void replyBlockingCleanup(void) {
 
     uncommittedKeysCleanupPending();
 
-    // Cleanup deferred tasks waiting for reply-blocking ack
     postCommitTaskCleanupLists();
 
     clearAllUncommittedKeys();
@@ -1275,8 +1251,8 @@ static void dropUndurableTailOnDemotion(void) {
 void replyBlockingClearPrimaryState(bool was_primary) {
     if (!isReplyBlockingEnabled()) return;
     if (was_primary) {
-        /* Keep tracking only what is not durable, so that
-         * replyBlockingDeniesStaleReads() refuses exactly those reads. */
+        /* Drain already-durable tracking so demoted_with_undurable_writes is
+         * only set when undurable writes remain. */
         long long durable = getDurablyCommittedOffset();
         drainCommittedKeys(durable);
         if (server.reply_blocking.func_store_blocking_offset <= durable) server.reply_blocking.func_store_blocking_offset = -1;
@@ -1302,7 +1278,6 @@ bool replyBlockingDeniesStaleReads(void) {
     return demoted_with_undurable_writes && !iAmPrimary();
 }
 
-// Generate INFO string for reply-blocking stats.
 sds genReplyBlockingInfoString(sds info) {
     if (!isReplyBlockingEnabled()) {
         info = sdscatprintf(info, "reply_blocking_enabled:0\r\n");

@@ -51,6 +51,14 @@ proc test_migrated_replica {type} {
         R 3 config set cluster-allow-replica-migration yes
         R 7 config set cluster-allow-replica-migration yes
 
+        # Make server 4 (the freshest replica) win deterministically: servers 3/7
+        # drop the failover auth acks, so they can still start elections and
+        # report their zero offset, but they can never collect enough votes to win.
+        set CLUSTER_PACKET_TYPE_FAILOVER_AUTH_ACK 6
+        set CLUSTER_PACKET_TYPE_NONE -1
+        R 3 debug drop-cluster-packet-filter $CLUSTER_PACKET_TYPE_FAILOVER_AUTH_ACK
+        R 7 debug drop-cluster-packet-filter $CLUSTER_PACKET_TYPE_FAILOVER_AUTH_ACK
+
         if {$type == "shutdown"} {
             # Shutdown primary 0.
             catch {R 0 shutdown nosave}
@@ -99,6 +107,11 @@ proc test_migrated_replica {type} {
             puts "R 7: [R 7 cluster info]"
             fail "Cluster is down"
         }
+
+        # Servers 3/7 follow the new primary, so a late ack can no longer make
+        # them win an election they started before.
+        R 3 debug drop-cluster-packet-filter $CLUSTER_PACKET_TYPE_NONE
+        R 7 debug drop-cluster-packet-filter $CLUSTER_PACKET_TYPE_NONE
 
         # Make sure the key exists and is consistent.
         R 3 readonly

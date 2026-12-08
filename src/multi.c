@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "module.h"
 
 /* ================================ MULTI/EXEC ============================== */
 
@@ -384,6 +385,7 @@ void execCommand(client *c) {
          * does. Clients without a user, like the AOF client, skip this. */
         if (c->user && authRequired(c) && !(c->cmd->flags & CMD_NO_AUTH)) {
             addReplyErrorObject(c, shared.noautherr);
+            moduleFireCommandACLRejectedEvent(c, VALKEYMODULE_ACL_LOG_AUTH, -1);
         } else if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {

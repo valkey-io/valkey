@@ -1419,6 +1419,11 @@ sds makePath(char *path, char *filename) {
     return sdscatfmt(sdsempty(), "%s/%s", path, filename);
 }
 
+/* Sync file data (and essential metadata such as file size) to disk. */
+int fsyncFile(int fd) {
+    return valkey_fsync(fd);
+}
+
 /* Given the filename, sync the corresponding directory.
  *
  * Usually a portable and safe pattern to overwrite existing files would be like:

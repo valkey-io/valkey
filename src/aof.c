@@ -2192,6 +2192,46 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
     return C_OK;
 }
 
+/* Truncate 'aof_filepath' to 'valid_up_to' bytes and fsync it so the new file
+ * size is durable before any later manifest update marks the file non-final.
+ * Returns C_OK on success, C_ERR on failure (logging the cause). */
+static int aofTruncateAndFsync(const char *aof_filepath, const char *filename, off_t valid_up_to) {
+    int fd;
+    do {
+        fd = open(aof_filepath, O_WRONLY);
+    } while (fd == -1 && errno == EINTR);
+    if (fd == -1) {
+        serverLog(LL_WARNING, "Error opening the AOF file %s for truncation: %s", filename, strerror(errno));
+        return C_ERR;
+    }
+
+    int res;
+    do {
+        res = ftruncate(fd, valid_up_to);
+    } while (res == -1 && errno == EINTR);
+    if (res == -1) {
+        serverLog(LL_WARNING, "Error truncating the AOF file %s: %s", filename, strerror(errno));
+        close(fd);
+        return C_ERR;
+    }
+
+    do {
+        res = fsyncFile(fd);
+    } while (res == -1 && errno == EINTR);
+    if (res == -1) {
+        serverLog(LL_WARNING, "Error fsyncing the truncated AOF file %s: %s", filename, strerror(errno));
+        close(fd);
+        return C_ERR;
+    }
+
+    if (close(fd) == -1) {
+        serverLog(LL_WARNING, "Error closing the truncated AOF file %s: %s", filename, strerror(errno));
+        return C_ERR;
+    }
+
+    return C_OK;
+}
+
 /* Replay an append log file. On success AOF_OK or AOF_TRUNCATED is returned,
  * otherwise, one of the following is returned:
  * AOF_OPEN_ERR: Failed to open the AOF file.
@@ -2202,7 +2242,8 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
  * 'integrity' tells whether the file was written with integrity: an INCR file
  * then has integrity headers, and a RESP base file ends with its CRC. They are
  * verified only when aof-integrity-check is enabled. 'last_file' tells whether
- * it's the last file of the AOF. */
+ * it's the last file of the AOF; only the last file may be truncated on an
+ * unexpected EOF. */
 int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file) {
     struct client *fakeClient;
     struct valkey_stat sb;
@@ -2497,13 +2538,17 @@ uxeof: /* Unexpected AOF end of file. */
         serverLog(LL_WARNING, "AOF base file %s is incomplete", filename);
         goto fmterr;
     }
-    /* Only the last file may be truncated. A verified file that isn't the last one is
-     * left as is, so the failed load doesn't change it. */
-    if (verify && !last_file) {
-        serverLog(LL_WARNING,
-                  "AOF file %s ends unexpectedly, but it isn't the last AOF file. To load the AOF "
-                  "without integrity verification, set aof-integrity-check to no",
-                  filename);
+    /* Only the last file may be truncated. Leave any earlier file untouched
+     * so a failed load does not mutate it on disk. */
+    if (!last_file) {
+        if (verify) {
+            serverLog(LL_WARNING,
+                      "AOF file %s ends unexpectedly, but it isn't the last AOF file. To load the AOF "
+                      "without integrity verification, set aof-integrity-check to no",
+                      filename);
+        } else {
+            serverLog(LL_WARNING, "AOF file %s ends unexpectedly, but it isn't the last AOF file", filename);
+        }
         ret = AOF_FAILED;
         goto cleanup;
     }
@@ -2523,13 +2568,9 @@ uxeof: /* Unexpected AOF end of file. */
         serverLog(LL_WARNING, "!!! Warning: short read while loading the AOF file %s!!!", filename);
         serverLog(LL_WARNING, "!!! Truncating the AOF %s at offset %llu !!!", filename,
                   (unsigned long long)valid_up_to);
-        if (valid_up_to == -1 || truncate(aof_filepath, valid_up_to) == -1) {
-            if (valid_up_to == -1) {
-                serverLog(LL_WARNING, "Last valid command offset is invalid");
-            } else {
-                serverLog(LL_WARNING, "Error truncating the AOF file %s: %s", filename, strerror(errno));
-            }
-        } else {
+        if (valid_up_to < 0) {
+            serverLog(LL_WARNING, "Last valid command offset is invalid");
+        } else if (aofTruncateAndFsync(aof_filepath, filename, valid_up_to) == C_OK) {
             /* Make sure the AOF file descriptor points to the end of the
              * file after the truncate call. */
             if (server.aof_fd != -1 && lseek(server.aof_fd, 0, SEEK_END) == -1) {
@@ -2655,18 +2696,13 @@ int loadAppendOnlyFiles(aofManifest *am) {
         last_file = ++aof_num == total_num;
         start = ustime();
         ret = loadSingleAppendOnlyFile(aof_name, AOF_FILE_TYPE_BASE, am->base_aof_info->integrity, last_file);
-        if (ret == AOF_OK || (ret == AOF_TRUNCATED && last_file)) {
+        serverAssert(ret != AOF_TRUNCATED || last_file);
+        if (ret == AOF_OK || ret == AOF_TRUNCATED) {
             /* The chain of the first INCR file starts where the base says. */
             if (server.aof_integrity_check && am->base_aof_info->has_checksum)
                 server.aof_running_checksum = am->base_aof_info->last_checksum;
             serverLog(LL_NOTICE, "DB loaded from base file %s: %.3f seconds", aof_name,
                       (float)(ustime() - start) / 1000000);
-        }
-
-        /* If the truncated file is not the last file, we consider this to be a fatal error. */
-        if (ret == AOF_TRUNCATED && !last_file) {
-            ret = AOF_FAILED;
-            serverLog(LL_WARNING, "Fatal error: the truncated file is not the last file");
         }
 
         if (ret == AOF_OPEN_ERR || ret == AOF_FAILED) {
@@ -2688,7 +2724,8 @@ int loadAppendOnlyFiles(aofManifest *am) {
             last_file = ++aof_num == total_num;
             start = ustime();
             ret = loadSingleAppendOnlyFile(aof_name, AOF_FILE_TYPE_INCR, ai->integrity, last_file);
-            if (ret == AOF_OK || (ret == AOF_TRUNCATED && last_file)) {
+            serverAssert(ret != AOF_TRUNCATED || last_file);
+            if (ret == AOF_OK || ret == AOF_TRUNCATED) {
                 serverLog(LL_NOTICE, "DB loaded from incr file %s: %.3f seconds", aof_name,
                           (float)(ustime() - start) / 1000000);
             }
@@ -2696,12 +2733,6 @@ int loadAppendOnlyFiles(aofManifest *am) {
             /* We know that (at least) one of the AOF files has data (total_size > 0),
              * so empty incr AOF file doesn't count as a AOF_EMPTY result */
             if (ret == AOF_EMPTY) ret = AOF_OK;
-
-            /* If the truncated file is not the last file, we consider this to be a fatal error. */
-            if (ret == AOF_TRUNCATED && !last_file) {
-                ret = AOF_FAILED;
-                serverLog(LL_WARNING, "Fatal error: the truncated file is not the last file");
-            }
 
             if (ret == AOF_OPEN_ERR || ret == AOF_FAILED) {
                 goto cleanup;

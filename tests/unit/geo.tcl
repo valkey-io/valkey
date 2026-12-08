@@ -223,6 +223,22 @@ start_server {tags {"geo"}} {
         set err
     } {*valid*}
 
+    test {GEOADD out of range coordinates} {
+        r del range_check
+        # Valid longitudes are limited to [-180,+180]
+        assert_error "*invalid longitude,latitude pair*" {r geoadd range_check -190 40.747533 "out of range"}
+        assert_error "*invalid longitude,latitude pair*" {r geoadd range_check 190 40.747533 "out of range"}
+        # Valid latitudes are limited to [-85.05112878,+85.05112878]
+        assert_error "*invalid longitude,latitude pair*" {r geoadd range_check -73.9454966 -86 "out of range"}
+        assert_error "*invalid longitude,latitude pair*" {r geoadd range_check -73.9454966 86 "out of range"}
+        # The failing pair is reported even when it is not the first one.
+        assert_error "*invalid longitude,latitude pair 181.000000,38.000000*" {
+            r geoadd range_check -73.9454966 40.747533 "in range" 181 38 "out of range"
+        }
+        # GEOADD is all-or-nothing
+        assert_equal 0 [r exists range_check]
+    }
+
     test {GEOADD multi add} {
         r geoadd nyc -73.9733487 40.7648057 "central park n/q/r" -73.9903085 40.7362513 "union square" -74.0131604 40.7126674 "wtc one" -73.7858139 40.6428986 "jfk" -73.9375699 40.7498929 "q4" -73.9564142 40.7480973 4545
     } {6}
@@ -404,12 +420,51 @@ start_server {tags {"geo"}} {
         lindex [r geohash points test] 0
     } {ezs42e44yx0}
 
+    test {GEOHASH returns null for a missing member} {
+        r del points
+        r geoadd points -5.6 42.6 test
+        set protocols {2 3}
+        if {$::force_resp3} {
+            set protocols {3}
+        }
+        foreach resp $protocols {
+            set rd [valkey_client]
+            test_defer [list $rd close]
+            $rd hello $resp
+            $rd readraw 1
+            assert_equal {*1} [$rd geohash points missing]
+            assert_equal [expr {$resp == 2 ? {$-1} : {_}}] [$rd read]
+        }
+    }
+
     test {GEOHASH with only key as argument} {
         r del points
         r geoadd points 10 20 a 30 40 b
         set result [r geohash points]
         assert {$result eq {}}
     } 
+
+    set original_max [lindex [r config get zset-max-listpack-entries] 1]
+    r config set zset-max-listpack-entries 0
+    test {GEOHASH batch lookup handles existing, missing and repeated members} {
+        r del geohashbatchtest
+        set query_members {}
+        set expected {}
+        set i 1
+        # Geohashes for coordinates (1, 11) through (6, 16).
+        foreach geohash {s1bwwf2pts0 s41km883560 s461uq8d3p0 s46zeh8eyu0 s4et3f8vk60 s4u7089nf00} {
+            r geoadd geohashbatchtest $i [expr {$i + 10}] m$i
+            lappend query_members m$i missing$i m$i
+            lappend expected $geohash {} $geohash
+            incr i
+        }
+        lappend query_members missing
+        lappend expected {}
+        assert_encoding btree geohashbatchtest
+
+        assert_equal $expected [r geohash geohashbatchtest {*}$query_members]
+    }
+    r config set zset-max-listpack-entries $original_max
 
     test {GEOPOS simple} {
         r del points
@@ -435,6 +490,35 @@ start_server {tags {"geo"}} {
         assert {$result eq {}}
     }
 
+    set original_max [lindex [r config get zset-max-listpack-entries] 1]
+    r config set zset-max-listpack-entries 0
+    test {GEOPOS batch lookup handles existing, missing and repeated members} {
+        r del geoposbatchtest
+        set query_members {}
+        for {set i 1} {$i <= 6} {incr i} {
+            r geoadd geoposbatchtest $i [expr {$i + 10}] m$i
+            lappend query_members m$i missing$i m$i
+        }
+        lappend query_members missing
+        assert_encoding btree geoposbatchtest
+
+        set result [r geopos geoposbatchtest {*}$query_members]
+        assert_equal 19 [llength $result]
+        set i 1
+        foreach {position missing duplicate} [lrange $result 0 end-1] {
+            assert_equal 2 [llength $position]
+            lassign $position longitude latitude
+            # Geohash encoding quantizes coordinates.
+            assert {abs($longitude - $i) < 0.001}
+            assert {abs($latitude - ($i + 10)) < 0.001}
+            assert_equal {} $missing
+            assert_equal $position $duplicate
+            incr i
+        }
+        assert_equal {} [lindex $result end]
+    }
+    r config set zset-max-listpack-entries $original_max
+
     test {GEODIST simple & unit} {
         r del points
         r geoadd points 13.361389 38.115556 "Palermo" \
@@ -457,6 +541,20 @@ start_server {tags {"geo"}} {
         assert {$m eq {}}
         set m [r geodist empty_key Palermo Catania]
         assert {$m eq {}}
+    }
+
+    test {GEODIST invalid unit} {
+        r del points
+        r geoadd points 13.361389 38.115556 "Palermo" \
+                        15.087269 37.502669 "Catania"
+        assert_error "*unsupported unit*" {r geodist points Palermo Catania yards}
+    }
+
+    test {GEODIST too many arguments} {
+        r del points
+        r geoadd points 13.361389 38.115556 "Palermo" \
+                        15.087269 37.502669 "Catania"
+        assert_error "*syntax error*" {r geodist points Palermo Catania km extra}
     }
 
     test {GEORADIUS STORE option: syntax error} {
@@ -622,7 +720,31 @@ start_server {tags {"geo"}} {
         assert_lessthan [expr {[s used_memory] - $before}] 262144
     } {} {external:skip}
 
+    test {GEORADIUS/GEOSEARCH out of range coordinates} {
+        r del points
+        r geoadd points 13.361389 38.115556 "Palermo"
+
+        assert_error "*invalid longitude,latitude pair*" {r georadius points 181 38 100 km}
+        assert_error "*invalid longitude,latitude pair*" {r georadius_ro points 13 86 100 km}
+        assert_error "*invalid longitude,latitude pair*" {r geosearch points fromlonlat 181 38 byradius 100 km}
+        assert_error "*invalid longitude,latitude pair*" {r geosearch points fromlonlat 13 86 bybox 100 100 km}
+        # A bad vertex is reported wherever it appears in the polygon.
+        assert_error "*invalid longitude,latitude pair 181.000000,40.000000*" {
+            r geosearch points bypolygon 3 13 38 14 39 181 40
+        }
+    }
+
+    test {GEOSEARCHSTORE out of range coordinates} {
+        r del points{t} dest{t}
+        r geoadd points{t} 13.361389 38.115556 "Palermo"
+        assert_error "*invalid longitude,latitude pair*" {
+            r geosearchstore dest{t} points{t} fromlonlat 181 38 byradius 100 km
+        }
+        assert_equal 0 [r exists dest{t}]
+    }
+
     test {GEOSEARCH BYPOLYGON standard operations} {
+        r del points
         r geoadd points 151.20932132005692 -33.877723137822436 "146, Elizabeth Street, Koreatown, Sydney, Sydney CBD, Sydney, Council of the City of Sydney, New South Wales, 2000, Australia"
         r geoadd points 151.2119820713997 -33.87697539508043 "Connaught Centre, 187, Liverpool Street, Koreatown, Sydney, Sydney CBD, Sydney, Council of the City of Sydney, New South Wales, 2000, Australia"
         r geoadd points 151.2119820713997 -33.87156123068408 "St James, Archibald Fountain Plaza/Area, Koreatown, Sydney, Sydney CBD, Sydney, Council of the City of Sydney, New South Wales, 2000, Australia"

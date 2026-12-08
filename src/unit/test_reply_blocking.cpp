@@ -40,8 +40,7 @@ static void initTestEnv(void) {
     server.bio_aof_offload_enabled = 1;
 }
 
-/* Minimal reply-blocking initialization for tests — avoids calling initTaskTypes()
- * which is forward-declared but not yet defined. */
+/* Minimal reply-blocking initialization for tests. */
 static void initReplyBlockingForTest(void) {
     uncommittedKeysInitPending();
     initTaskTypes();
@@ -64,7 +63,6 @@ static void initReplyBlockingForTest(void) {
     server.reply_blocking.aof_paused_offset = 0;
 }
 
-/* Minimal reply-blocking cleanup for tests. */
 static void cleanupReplyBlockingForTest(void) {
     if (server.reply_blocking.clients_waiting_ack) {
         listRelease(server.reply_blocking.clients_waiting_ack);
@@ -170,8 +168,8 @@ class UncommittedKeysTest : public ::testing::Test {
 TEST_F(AofReplyBlockingTest, IsReplyBlockingEnabled) {
     initReplyBlockingForTest();
 
-    /* Reply-blocking delegates to isAofReplyBlockingEnabled().
-     * Enabled only when AOF is on AND appendfsync is set to always. */
+    /* Reply-blocking requires bio-aof-offload-enabled (set by initTestEnv())
+     * and isAofReplyBlockingEnabled() (AOF on and appendfsync set to always). */
     server.aof_state = AOF_OFF;
     server.aof_fsync = AOF_FSYNC_EVERYSEC;
     ASSERT_EQ(isReplyBlockingEnabled(), 0);
@@ -317,13 +315,11 @@ TEST_F(SyncReplicationTest, ClientHasPendingRepliesUsesBufposNotDataLen) {
     c->io_last_written.data_len = 100;
     ASSERT_FALSE(clientHasPendingReplies(c));
 
-    /* Case 3: The critical copy-avoidance scenario.
-     * bufpos is still below the boundary (e.g. 80, because encoded buffer
-     * is compact), but data_len is above it (e.g. 120, because decoded
-     * RESP on the wire is larger than the encoded buffer).
-     *
-     * Comparing data_len would return false (no pending) and release the response
-     * prematurely. Comparing bufpos correctly returns true (still pending). */
+    /* Case 3: copy-avoidance scenario. bufpos is still below the boundary
+     * (e.g. 80, because the encoded buffer is compact), while data_len is above
+     * it (e.g. 120, because the decoded RESP on the wire is larger).
+     * Comparing against bufpos keeps the reply pending instead of releasing it
+     * early. */
     c->io_last_written.bufpos = 80;
     c->io_last_written.data_len = 120;
     ASSERT_TRUE(clientHasPendingReplies(c));
@@ -668,7 +664,7 @@ TEST_F(SyncReplicationTest, GenInfoStringEnabled) {
     cleanupReplyBlockingForTest();
 }
 
-/* ========================= Migrated from C tests ========================= */
+/* ========================= Command Hook Tests ========================= */
 
 /* Fixture for tests that need full reply-blocking init (replyBlockingInit)
  * plus database and client setup. */
@@ -742,7 +738,6 @@ class FullReplyBlockingTest : public ::testing::Test {
     }
 };
 
-/* Migrated from test_replyBlockingInit */
 TEST_F(SyncReplicationTest, SyncReplicationInitSetsDefaults) {
     /* initReplyBlockingForTest() approximates replyBlockingInit(); verify fields */
     initReplyBlockingForTest();
@@ -760,7 +755,6 @@ TEST_F(SyncReplicationTest, SyncReplicationInitSetsDefaults) {
     cleanupReplyBlockingForTest();
 }
 
-/* Migrated from test_recordReplOffsetBaseline */
 TEST_F(FullReplyBlockingTest, BeforeCommandTrackReplOffset) {
     client *c = (client *)zcalloc(sizeof(client));
     replyBlockingClientInit(c);
@@ -781,14 +775,12 @@ TEST_F(FullReplyBlockingTest, BeforeCommandTrackReplOffset) {
     zfree(c);
 }
 
-/* Migrated from test_beginCommandReplyBlocking — Case 1: reply-blocking disabled */
 TEST_F(SyncReplicationTest, PreCommandExecReplyBlockingDisabled) {
     struct serverCommand readonly_cmd;
     memset(&readonly_cmd, 0, sizeof(readonly_cmd));
     readonly_cmd.declared_name = "get";
     readonly_cmd.flags = CMD_READONLY;
 
-    /* beginCommandReplyBlocking always accesses server.monitors via isCommandReplicatedToMonitors() */
     list *old_monitors = server.monitors;
     server.monitors = listCreate();
 
@@ -810,7 +802,6 @@ TEST_F(SyncReplicationTest, PreCommandExecReplyBlockingDisabled) {
     server.monitors = old_monitors;
 }
 
-/* Migrated from test_beginCommandReplyBlocking — Case 2: reply-blocking enabled on primary */
 TEST_F(FullReplyBlockingTest, PreCommandExecReplyBlockingEnabledOnPrimary) {
     struct serverCommand readonly_cmd;
     memset(&readonly_cmd, 0, sizeof(readonly_cmd));
@@ -939,7 +930,6 @@ TEST_F(FullReplyBlockingTest, UntrackedCommandIsNeverHeld) {
 
 /* ========================= Additional Coverage Tests ========================= */
 
-/* Test updateFuncStoreBlockingOffsetForWrite */
 TEST_F(SyncReplicationTest, UpdateFuncStoreBlockingOffsetForWrite) {
     server.reply_blocking.func_store_blocking_offset = -1;
     server.reply_blocking.processed_func_write_in_transaction = false;
@@ -987,7 +977,6 @@ TEST_F(SyncReplicationTest, NotifyReplyBlockingProgressNoOpWhenDisabled) {
     ASSERT_EQ(server.reply_blocking.previous_acked_offset, old_offset);
 }
 
-/* Test notifyReplyBlockingProgress when server is a replica */
 TEST_F(SyncReplicationTest, NotifyReplyBlockingProgressNoOpWhenReplica) {
     server.aof_state = AOF_ON;
     server.aof_fsync = AOF_FSYNC_ALWAYS;
@@ -1017,7 +1006,7 @@ TEST_F(FullReplyBlockingTest, KeyspaceNotifyTaskCopiesEventString) {
     server.primary_repl_offset = 100;
     bool registered = replyBlockingRegisterPostCommitTask(
         POST_COMMIT_KEYSPACE_NOTIFY_TASK,
-        (void *)(long long)NOTIFY_GENERIC, /* type; re-entry skip now comes from the execution flag */
+        (void *)(long long)NOTIFY_GENERIC, /* type */
         (void *)event,                     /* event string — will be freed below */
         (void *)key_obj,                   /* key */
         (void *)(long long)0               /* dbid */
@@ -1028,9 +1017,9 @@ TEST_F(FullReplyBlockingTest, KeyspaceNotifyTaskCopiesEventString) {
      * if the task didn't copy it */
     zfree(event);
 
-    /* The task should still be valid and executable without crash.
-     * Execute all tasks at offset 100 — the event string inside the task
-     * should be an independent copy that's still valid. */
+    /* The task should still be valid and executable without crash once it is
+     * certified and executed at offset 120: its event string is an independent
+     * copy. */
     /* A background task (active expiry, eviction) registers before its DEL is
      * propagated, so it must wait for the end of the unit like any other. */
     ASSERT_EQ(listLength(server.reply_blocking.tasks_waiting_ack[POST_COMMIT_KEYSPACE_NOTIFY_TASK]), 0u);
@@ -1047,21 +1036,16 @@ TEST_F(FullReplyBlockingTest, KeyspaceNotifyTaskCopiesEventString) {
     decrRefCount(key_obj);
 }
 
-/* Test that invalid task types are rejected by replyBlockingRegisterPostCommitTask */
 TEST_F(FullReplyBlockingTest, RegisterPostCommitTaskRejectsInvalidType) {
     server.primary_repl_offset = 100;
 
-    /* Negative type should be rejected */
     ASSERT_FALSE(replyBlockingRegisterPostCommitTask(-1, (void *)0));
 
-    /* Type == MAX should be rejected */
     ASSERT_FALSE(replyBlockingRegisterPostCommitTask(POST_COMMIT_TASK_TYPE_MAX, (void *)0));
 
-    /* Type > MAX should be rejected */
     ASSERT_FALSE(replyBlockingRegisterPostCommitTask(POST_COMMIT_TASK_TYPE_MAX + 1, (void *)0));
 }
 
-/* Test replyBlockingClientInit is idempotent */
 TEST_F(SyncReplicationTest, ClientInitIdempotent) {
     initReplyBlockingForTest();
     server.aof_state = AOF_ON;
@@ -1343,14 +1327,15 @@ TEST_F(FullReplyBlockingTest, DemotedPrimaryServesReadsWhenAllDurable) {
 
 /* ===================================== Offloaded AOF reap race ===================================== */
 
-/* flushAppendOnlyFile() reaps the offloaded job (processAofBioFlushResult()),
- * which sees PENDING and returns, and then reads the state a second time
- * (aofIOFlushInProgress()). If the BIO worker publishes ERR between the two
- * loads, the job is not in progress any more but has not been reaped either,
- * so flushAppendOnlyFile() goes on: with an empty aof_buf it stores
- * fsynced_reploff_pending = primary_repl_offset. The failed job's bytes then
- * count as durable, and beforeSleep() releases the replies and the replica
- * bytes held for them before the ERR is reaped and the server exits.
+/* Regression test for a reap race in flushAppendOnlyFile(). It reaps the
+ * offloaded job (processAofBioFlushResult()), which can see PENDING and return,
+ * and then reads the state a second time (aofIOFlushInProgress()). If the BIO
+ * worker publishes ERR between the two loads, the job is not in progress any
+ * more but has not been reaped either. Going on from there, with an empty
+ * aof_buf, would store fsynced_reploff_pending = primary_repl_offset: the
+ * failed job's bytes would count as durable, and beforeSleep() would release
+ * the replies and the replica bytes held for them before the ERR is reaped and
+ * the server exits. flushAppendOnlyFile() must reap the ERR before continuing.
  *
  * Each attempt runs in a child process, because the ERR reap calls exit(1).
  * The child sets up a PENDING job that covers offsets (50, 100], a helper
@@ -1594,9 +1579,10 @@ TEST_F(ReplyBlockingEnableFlushTest, EnablingAppendfsyncAlwaysSyncsEverysecData)
  * processed_func_write_in_transaction flag. The unit then ends in
  * moduleFreeContext() / moduleGILBeforeUnlock() -> postExecutionUnitOperations():
  * FUNCTION LOAD is propagated (primary_repl_offset grows) and the unit is
- * stamped, but no client command finalizes, so func_store_blocking_offset is
- * never set. A FUNCTION LIST (or FCALL) that follows must be held until the
- * library change is durable. */
+ * stamped, and no client command finalizes, so the stamp
+ * (replyBlockingStampExecutionUnit()) is what sets func_store_blocking_offset.
+ * A FUNCTION LIST (or FCALL) that follows must be held until the library
+ * change is durable. */
 class FuncStoreModuleUnitTest : public FullReplyBlockingTest {};
 
 TEST_F(FuncStoreModuleUnitTest, ModuleFunctionLoadHoldsNextFunctionRead) {
@@ -1809,9 +1795,10 @@ static void freeReexecClient(client *c) {
     zfree(c);
 }
 
-/* The cex: the key was made ready by a write that propagated nothing (or is
- * already durable), so nothing raises the command offset; the LPOP of the
- * re-execution propagates at 150 and is not durable (fsynced at 100). */
+/* When the key was made ready by a write that propagated nothing (or is
+ * already durable), nothing raises the command offset during call(); the LPOP
+ * of the re-execution propagates at 150 and is not durable (fsynced at 100),
+ * so the deferred pop reply must be held at 150. */
 TEST_F(CobDeferredReplyBoundaryTest, ReexecutedPopReplyHeldUntilPopIsDurable) {
     struct serverCommand blmpop_cmd = {};
     blmpop_cmd.declared_name = (char *)"blmpop";
@@ -1843,8 +1830,9 @@ TEST_F(CobDeferredReplyBoundaryTest, ReexecutedPopReplyHeldUntilPopIsDurable) {
 }
 
 /* Same path with the usual trigger, a replicated LPUSH at 120 that is not yet
- * durable: the read raises the offset to 120, so the reply is held at 120, not
- * at the LPOP's 150. An fsync covering 120 but not 150 releases it. */
+ * durable: the read raises the command offset to 120, but the reply must still
+ * be held at the LPOP's offset 150, so an fsync covering only 120 cannot
+ * release it. */
 TEST_F(CobDeferredReplyBoundaryTest, ReexecutedPopReplyNotReleasedByReadyKeyAck) {
     struct serverCommand blmpop_cmd = {};
     blmpop_cmd.declared_name = (char *)"blmpop";
@@ -1870,10 +1858,8 @@ TEST_F(CobDeferredReplyBoundaryTest, ReexecutedPopReplyNotReleasedByReadyKeyAck)
     decrRefCount(key);
 }
 
-/* Control (passes): the same re-execution without a module KSN block is held
- * at the LLONG_MAX placeholder and stamped with the LPOP's offset 150 when the
- * unit propagates. Only the KSN-deferred branch, which runs first in
- * finalizeCommandReplyBlocking(), loses that. */
+/* Without a module KSN block, the same re-execution is held at the LLONG_MAX
+ * placeholder and stamped with the LPOP's offset 150 when the unit propagates. */
 TEST_F(CobDeferredReplyBoundaryTest, ControlReexecutedPopWithoutKsnBlockHeldAtPopOffset) {
     struct serverCommand blmpop_cmd = {};
     blmpop_cmd.declared_name = (char *)"blmpop";

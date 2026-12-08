@@ -159,6 +159,29 @@ start_server [list overrides $options] {
     }
 }
 
+start_server [list overrides [concat $options {io-threads 4 io-threads-always-active yes}]] {
+    set primary [srv 0 client]
+    start_server {overrides {rdma-replication yes rdma-rx-size 65536 save {}}} {
+        test "Threaded RDMA replication preserves incremental data across window renewals" {
+            r replicaof $ip $rdma_port
+            wait_for_sync r
+            set full [status $primary sync_full]
+            set partial [status $primary sync_partial_ok]
+            set writer [valkey_deferring_client -1]
+            for {set i 0} {$i < 256} {incr i} {
+                $writer rpush updates [string repeat [format %04x $i] 1024]
+            }
+            $writer wait 1 5000
+            for {set i 1} {$i <= 256} {incr i} {assert_equal $i [$writer read]}
+            assert_equal 1 [$writer read]
+            $writer close
+            assert_equal [$primary debug digest] [r debug digest]
+            assert_equal $full [status $primary sync_full]
+            assert_equal $partial [status $primary sync_partial_ok]
+        }
+    }
+}
+
 # Each node has a TCP listener on loopback and an RDMA listener on the fabric.
 foreach transport {tcp rdma} {
     set p_port [find_available_port $::baseport $::portcount]

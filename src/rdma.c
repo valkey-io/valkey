@@ -89,6 +89,7 @@ typedef struct rdma_connection {
     int flags;
     int last_errno;
     int postpone_mask;
+    ValkeyRdmaMemory pending_tx_window; /* Registration received while an I/O thread owns TX. */
     listNode *pending_list_node;
     long long transfer_timeout;
     _Atomic bool disconnected;
@@ -567,7 +568,15 @@ static void rdmaHandleDisconnect(aeEventLoop *el, struct rdma_cm_event *ev) {
     if (!(rdma_conn->postpone_mask & CONN_POSTPONE_TRANSPORT)) rdmaMarkClosed(rdma_conn);
 }
 
-static int connRdmaHandleRecv(RdmaContext *ctx, struct rdma_cm_id *cm_id, ValkeyRdmaCmd *cmd, uint32_t byte_len) {
+static int rdmaSetTxWindow(RdmaContext *ctx, const ValkeyRdmaMemory *window) {
+    ctx->tx_addr = (char *)(uintptr_t)ntohu64(window->addr);
+    ctx->tx.length = ntohl(window->length);
+    ctx->tx_key = ntohl(window->key);
+    ctx->tx.offset = 0;
+    return rdmaAdjustSendbuf(ctx, ctx->tx.length);
+}
+
+static int connRdmaHandleRecv(RdmaContext *ctx, struct rdma_cm_id *cm_id, ValkeyRdmaCmd *cmd, uint32_t byte_len, ValkeyRdmaMemory *pending_tx_window) {
     if (unlikely(byte_len != sizeof(ValkeyRdmaCmd))) {
         serverLog(LL_WARNING, "RDMA: FATAL error, recv corrupted cmd");
         return C_ERR;
@@ -581,11 +590,12 @@ static int connRdmaHandleRecv(RdmaContext *ctx, struct rdma_cm_id *cm_id, Valkey
     case Keepalive: break;
 
     case RegisterXferMemory:
-        ctx->tx_addr = (char *)(uintptr_t)ntohu64(cmd->memory.addr);
-        ctx->tx.length = ntohl(cmd->memory.length);
-        ctx->tx_key = ntohl(cmd->memory.key);
-        ctx->tx.offset = 0;
-        if (rdmaAdjustSendbuf(ctx, ctx->tx.length) == C_ERR) return C_ERR;
+        /* The peer can renew the window before the writer accounts for its last send.
+         * It cannot consume another window until we apply this registration. */
+        if (pending_tx_window)
+            *pending_tx_window = cmd->memory;
+        else if (rdmaSetTxWindow(ctx, &cmd->memory) == C_ERR)
+            return C_ERR;
         break;
 
     default: serverLog(LL_WARNING, "RDMA: FATAL error, unknown cmd"); return C_ERR;
@@ -618,7 +628,7 @@ static int connRdmaHandleWrite(RdmaContext *ctx, uint32_t byte_len) {
 }
 
 
-static int connRdmaHandleCq(rdma_connection *rdma_conn) {
+static int connRdmaHandleCq(rdma_connection *rdma_conn, ValkeyRdmaMemory *pending_tx_window) {
     struct rdma_cm_id *cm_id = rdma_conn->cm_id;
     RdmaContext *ctx = cm_id->context;
     struct ibv_cq *ev_cq = NULL;
@@ -663,7 +673,7 @@ pollcq:
     switch (wc.opcode) {
     case IBV_WC_RECV:
         cmd = (ValkeyRdmaCmd *)(uintptr_t)wc.wr_id;
-        if (connRdmaHandleRecv(ctx, cm_id, cmd, wc.byte_len) == C_ERR) {
+        if (connRdmaHandleRecv(ctx, cm_id, cmd, wc.byte_len, pending_tx_window) == C_ERR) {
             return C_ERR;
         }
         break;
@@ -755,7 +765,7 @@ static void connRdmaEventHandler(struct aeEventLoop *el, int fd, void *clientDat
     UNUSED(mask);
 
     if (rdma_conn->postpone_mask & CONN_POSTPONE_TRANSPORT) return;
-    ret = connRdmaHandleCq(rdma_conn);
+    ret = connRdmaHandleCq(rdma_conn, (rdma_conn->postpone_mask & CONN_POSTPONE_WRITE) ? &rdma_conn->pending_tx_window : NULL);
     if (ret == C_ERR) {
         conn->state = CONN_STATE_ERROR;
         conn->last_errno = EIO;
@@ -1209,7 +1219,7 @@ static int connRdmaWait(connection *conn, long long deadline) {
         conn->last_errno = errno = ETIMEDOUT;
         return C_ERR;
     }
-    if (connRdmaHandleCq(rdma_conn) == C_ERR) {
+    if (connRdmaHandleCq(rdma_conn, NULL) == C_ERR) {
         conn->last_errno = errno = EIO;
         conn->state = CONN_STATE_ERROR;
         return C_ERR;
@@ -1755,6 +1765,16 @@ static void postPoneUpdateRdmaState(struct connection *conn, int postpone_mask) 
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     int previous = rdma_conn->postpone_mask;
     rdma_conn->postpone_mask = postpone_mask;
+    /* Apply the registration before the next writer, including an exclusive RDB worker. */
+    if (rdma_conn->pending_tx_window.opcode &&
+        (!(postpone_mask & CONN_POSTPONE_WRITE) || (postpone_mask & CONN_POSTPONE_TRANSPORT))) {
+        if (rdmaSetTxWindow(rdma_conn->cm_id->context, &rdma_conn->pending_tx_window) == C_ERR) {
+            conn->state = CONN_STATE_ERROR;
+            conn->last_errno = EIO;
+            rdmaSetPending(rdma_conn, true);
+        }
+        rdma_conn->pending_tx_window.opcode = 0;
+    }
     if ((previous ^ postpone_mask) & CONN_POSTPONE_TRANSPORT) {
         connRdmaSetRwHandler(conn);
         if (!(postpone_mask & CONN_POSTPONE_TRANSPORT) &&

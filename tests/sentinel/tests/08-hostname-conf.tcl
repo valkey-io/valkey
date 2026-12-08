@@ -84,7 +84,6 @@ proc reset_all_sentinels {} {
 test "Sentinel config rewrite keeps hello addresses as one argument" {
     set_sentinel_config announce-hostnames yes
     set primary_port [get_instance_attrib valkey $master_id port]
-    test_defer reset_all_sentinels
     # Unresolved addresses compare equal by their empty ip, so each needs its
     # own port.
     set cases [list \
@@ -106,6 +105,7 @@ test "Sentinel config rewrite keeps hello addresses as one argument" {
     foreach {addr port runid quoted} $cases {
         assert_not_equal -1 [lsearch -exact [sentinel_0_known_addrs SENTINELS] $addr]
     }
+    reset_all_sentinels
 }
 
 test "Sentinel config rewrite keeps a replica address as one argument" {
@@ -113,18 +113,8 @@ test "Sentinel config rewrite keeps a replica address as one argument" {
     set addr "replica-addr\nnext-line"
     set replica_id 1
     set replica_port [get_instance_attrib valkey $replica_id port]
-    test_defer reset_all_sentinels
-    # Deferred scripts run in reverse, so the address is restored before the
-    # replica reconnects.
-    test_defer {
-        R $replica_id client kill type master
-        wait_for_condition 100 50 {
-            ![string match "*replica-addr*" [R $master_id info replication]]
-        } else {
-            fail "The primary still reports the replica's test address"
-        }
-    }
-    test_config_set [list R $replica_id] replica-announce-ip $addr
+    set old_announce_ip [lindex [R $replica_id config get replica-announce-ip] 1]
+    R $replica_id config set replica-announce-ip $addr
     R $replica_id client kill type master
     wait_for_condition 1000 50 {
         [lsearch -exact [sentinel_0_known_addrs REPLICAS] $addr] != -1
@@ -137,6 +127,17 @@ test "Sentinel config rewrite keeps a replica address as one argument" {
     kill_instance sentinel 0
     restart_instance sentinel 0
     assert_not_equal -1 [lsearch -exact [sentinel_0_known_addrs REPLICAS] $addr]
+
+    # Restore the address before the replica reconnects, then make the
+    # sentinels forget the test address.
+    R $replica_id config set replica-announce-ip $old_announce_ip
+    R $replica_id client kill type master
+    wait_for_condition 100 50 {
+        ![string match "*replica-addr*" [R $master_id info replication]]
+    } else {
+        fail "The primary still reports the replica's test address"
+    }
+    reset_all_sentinels
 }
 
 test "Sentinel config rewrite keeps primary addresses as one argument" {
@@ -148,7 +149,6 @@ test "Sentinel config rewrite keeps primary addresses as one argument" {
     puts $fp {sentinel monitor quoted-primary "primary-addr\nnext-line" 25199 2}
     close $fp
     restart_instance sentinel 0
-    test_defer {S 0 SENTINEL REMOVE quoted-primary}
     S 0 SENTINEL FLUSHCONFIG
 
     assert_equal [sentinel_0_config_line primary-addr] \
@@ -164,6 +164,7 @@ test "Sentinel config rewrite keeps primary addresses as one argument" {
     kill_instance sentinel 0
     restart_instance sentinel 0
     assert_equal [dict get [S 0 SENTINEL PRIMARY quoted-primary] name] quoted-primary
+    S 0 SENTINEL REMOVE quoted-primary
 }
 
 # We need to revert any special configuration because all tests currently

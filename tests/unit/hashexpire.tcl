@@ -566,7 +566,7 @@ start_server {tags {"hashexpire"}} {
     test {HSETEX - negative numfields that wraps when doubled returns error} {
         r FLUSHALL
         # LLONG_MIN + k doubles to 2k, which matches k field/value pairs.
-        assert_error {ERR numfields should be greater than 0 and match the provided number of fields} {r HSETEX myhash NX EX 100 FIELDS -9223372036854775808}
+        assert_error {ERR numfields should be greater than 0 and match the provided number of fields} {r HSETEX myhash FNX EX 100 FIELDS -9223372036854775808}
         assert_error {ERR numfields should be greater than 0 and match the provided number of fields} {r HSETEX myhash FIELDS -9223372036854775807 field1 val1}
         assert_equal 0 [r EXISTS myhash]
     }

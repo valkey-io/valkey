@@ -2221,10 +2221,16 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error) {
                 }
             }
 
-            /* Add pair to hash table */
+            /* Add pair to hash table. RESTORE keeps expired fields, which
+             * lookups on a hash with volatile fields treat as absent, so check
+             * for a duplicate with TTLs ignored. */
             entry *entry = entryCreate(field, value, itemexpiry);
             sdsfree(field);
-            if (!hashtableAdd((hashtable *)o->ptr, entry)) {
+            hashtable *ht = o->ptr;
+            hashtableType *type = hashtableSetType(ht, &hashHashtableType);
+            bool added = hashtableAdd(ht, entry);
+            hashtableSetType(ht, type);
+            if (!added) {
                 rdbReportCorruptRDB("Duplicate hash fields detected");
                 entryFree(entry);
                 decrRefCount(o);

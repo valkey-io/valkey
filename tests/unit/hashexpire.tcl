@@ -4783,6 +4783,37 @@ start_server {tags {"hash"}} {
 }
 
 start_server {tags {"hashexpire"}} {
+    test {RESTORE rejects a hash payload that repeats an expired field} {
+        r HSETEX src{t} EX 1000 FIELDS 3 a x b yy c z
+        assert_encoding hashtable src{t}
+
+        # After the type and length bytes, each pair is a field, a value and
+        # an 8-byte expiry. The three fields fit in one hashtable bucket, so
+        # they are dumped in insertion order. Expire the first 'a', which
+        # RESTORE loads but hides.
+        set payload [r DUMP src{t}]
+        assert_equal {a c} [list [string index $payload 3] [string index $payload 28]]
+        set payload [string replace $payload 6 13 [binary format w 1]]
+        r DEBUG SET-SKIP-CHECKSUM-VALIDATION 1
+        r DEBUG SET-ACTIVE-EXPIRE 0
+        assert_equal OK [r RESTORE dup{t} 0 $payload]
+        assert_encoding hashtable dup{t}
+        assert_equal {0 yy} [list [r HEXISTS dup{t} a] [r HGET dup{t} b]]
+        r DEL dup{t}
+
+        # Rename 'c' to 'a'. A hash with field TTLs always loads as a
+        # hashtable, so the listpack thresholds do not change the load path.
+        set payload [string replace $payload 28 28 a]
+        assert_error {*Bad data format*} {r RESTORE dup{t} 0 $payload}
+        assert_equal 0 [r EXISTS dup{t}]
+
+        r DEL src{t} dup{t}
+        r DEBUG SET-SKIP-CHECKSUM-VALIDATION 0
+        r DEBUG SET-ACTIVE-EXPIRE 1
+    } {OK} {needs:debug}
+}
+
+start_server {tags {"hashexpire"}} {
     # Regression: HPEXPIREAT with timestamps at/near the top of the int64 range
     # used to crash the server via the vset bucket-timestamp math. Two flows:
     #   (1) a timestamp inside the top 8192ms window below 2^63 overflowed the

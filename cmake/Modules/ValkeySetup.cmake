@@ -356,8 +356,8 @@ file(MAKE_DIRECTORY "${VALKEY_GENERATED_DIR}")
 
 # release.h is found through the include path. A quoted include looks in the
 # including file's folder first, so a stale src/release.h (from the Makefile
-# build) would shadow the generated one. It is ignored by git.
-file(REMOVE "${CMAKE_SOURCE_DIR}/src/release.h")
+# build) would shadow the generated one, so release_header deletes it on every
+# build. It is ignored by git.
 include_directories("${VALKEY_GENERATED_DIR}")
 # release.h includes "version.h", which lives in src/.
 file(WRITE "${VALKEY_GENERATED_DIR}/version.h.in" "#include \"${CMAKE_SOURCE_DIR}/src/version.h\"\n")
@@ -398,6 +398,7 @@ endif ()
 # Generate release.h file (always)
 add_custom_target(
     release_header
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${CMAKE_SOURCE_DIR}/src/release.h"
     COMMAND sh -c 'RELEASE_H_DIR=${VALKEY_GENERATED_DIR} ${CMAKE_SOURCE_DIR}/src/mkreleasehdr.sh'
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
 

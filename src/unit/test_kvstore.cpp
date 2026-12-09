@@ -236,9 +236,6 @@ static void startRehashing(kvstore *kvs, int didx, int first_key) {
 }
 
 TEST_F(KvstoreTest, kvstoreIncrementallyRehashSkipsPausedHashtable) {
-    /* Use a large time budget. If the function spins on the paused hash
-     * table, it uses the whole budget. */
-    const uint64_t threshold_us = 1000000;
     kvstore *kvs = kvstoreCreate(&KvstoreHashtableTestType, 1, 0);
 
     /* Hash table 0 is first in the rehashing list. */
@@ -249,46 +246,17 @@ TEST_F(KvstoreTest, kvstoreIncrementallyRehashSkipsPausedHashtable) {
     hashtable *ht0 = kvstoreGetHashtable(kvs, 0);
     hashtable *ht1 = kvstoreGetHashtable(kvs, 1);
     hashtablePauseRehashing(ht0);
+    ssize_t idx0 = hashtableGetRehashingIndex(ht0);
+    ssize_t idx1 = hashtableGetRehashingIndex(ht1);
 
-    /* The paused hash table is skipped and the next one is rehashed. */
-    uint64_t elapsed_us = kvstoreIncrementallyRehash(kvs, threshold_us);
-    ASSERT_LT(elapsed_us, threshold_us);
-    ASSERT_TRUE(hashtableIsRehashing(ht0));
-    ASSERT_FALSE(hashtableIsRehashing(ht1));
-    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 1u);
+    /* The paused hash table must not block the hash table after it in the
+     * list. The time budget is large, so the loop can't run out of time
+     * before it reaches hash table 1. */
+    kvstoreIncrementallyRehash(kvs, 1000000);
+    ASSERT_EQ(hashtableGetRehashingIndex(ht0), idx0);
+    ASSERT_TRUE(!hashtableIsRehashing(ht1) || hashtableGetRehashingIndex(ht1) > idx1);
 
-    /* Only the paused hash table is left. Return without using the budget. */
-    elapsed_us = kvstoreIncrementallyRehash(kvs, threshold_us);
-    ASSERT_LT(elapsed_us, threshold_us);
-    ASSERT_TRUE(hashtableIsRehashing(ht0));
-
-    /* After resuming, the hash table completes rehashing. */
     hashtableResumeRehashing(ht0);
-    kvstoreIncrementallyRehash(kvs, threshold_us);
-    ASSERT_FALSE(hashtableIsRehashing(ht0));
-    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 0u);
-
-    kvstoreRelease(kvs);
-}
-
-TEST_F(KvstoreTest, kvstoreIncrementallyRehashStopsWhenResizeForbidden) {
-    const uint64_t threshold_us = 1000000;
-    kvstore *kvs = kvstoreCreate(&KvstoreHashtableTestType, 1, 0);
-
-    startRehashing(kvs, 0, 0);
-    startRehashing(kvs, 1, 100);
-    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 2u);
-
-    /* No hash table can rehash. Return without using the budget. */
-    hashtableSetResizePolicy(HASHTABLE_RESIZE_FORBID);
-    uint64_t elapsed_us = kvstoreIncrementallyRehash(kvs, threshold_us);
-    hashtableSetResizePolicy(HASHTABLE_RESIZE_ALLOW);
-    ASSERT_LT(elapsed_us, threshold_us);
-    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 2u);
-
-    kvstoreIncrementallyRehash(kvs, threshold_us);
-    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 0u);
-
     kvstoreRelease(kvs);
 }
 

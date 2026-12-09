@@ -409,16 +409,17 @@ typedef enum {
     REPL_STATE_CONNECT,    /* Must connect to primary */
     REPL_STATE_CONNECTING, /* Connecting to primary */
     /* --- Handshake states, must be ordered --- */
-    REPL_STATE_RECEIVE_PING_REPLY,    /* Wait for PING reply */
-    REPL_STATE_SEND_HANDSHAKE,        /* Send handshake sequence to primary */
-    REPL_STATE_RECEIVE_AUTH_REPLY,    /* Wait for AUTH reply */
-    REPL_STATE_RECEIVE_PORT_REPLY,    /* Wait for REPLCONF reply */
-    REPL_STATE_RECEIVE_IP_REPLY,      /* Wait for REPLCONF reply */
-    REPL_STATE_RECEIVE_CAPA_REPLY,    /* Wait for REPLCONF reply */
-    REPL_STATE_RECEIVE_VERSION_REPLY, /* Wait for REPLCONF reply */
-    REPL_STATE_RECEIVE_NODEID_REPLY,  /* Wait for REPLCONF reply */
-    REPL_STATE_SEND_PSYNC,            /* Send PSYNC */
-    REPL_STATE_RECEIVE_PSYNC_REPLY,   /* Wait for PSYNC reply */
+    REPL_STATE_RECEIVE_PING_REPLY,        /* Wait for PING reply */
+    REPL_STATE_SEND_HANDSHAKE,            /* Send handshake sequence to primary */
+    REPL_STATE_RECEIVE_AUTH_REPLY,        /* Wait for AUTH reply */
+    REPL_STATE_RECEIVE_PORT_REPLY,        /* Wait for REPLCONF reply */
+    REPL_STATE_RECEIVE_IP_REPLY,          /* Wait for REPLCONF reply */
+    REPL_STATE_RECEIVE_CAPA_REPLY,        /* Wait for REPLCONF reply */
+    REPL_STATE_RECEIVE_VERSION_REPLY,     /* Wait for REPLCONF reply */
+    REPL_STATE_RECEIVE_NODEID_REPLY,      /* Wait for REPLCONF reply */
+    REPL_STATE_RECEIVE_DATA_OFFSET_REPLY, /* Wait for REPLCONF data-offset reply */
+    REPL_STATE_SEND_PSYNC,                /* Send PSYNC */
+    REPL_STATE_RECEIVE_PSYNC_REPLY,       /* Wait for PSYNC reply */
     /* --- End of handshake states --- */
     REPL_STATE_TRANSFER,  /* Receiving .rdb from primary */
     REPL_STATE_CONNECTED, /* Connected to primary */
@@ -1344,6 +1345,10 @@ typedef struct ClientReplicationData {
     sds replpreamble;                    /* Replication DB preamble. */
     long long read_reploff;              /* Read replication offset if this is a primary. */
     long long reploff;                   /* Applied replication offset if this is a primary. */
+    long long data_reploff;              /* Applied replication offset of last data command if this is a primary. */
+    long long replica_data_reploff;      /* Last data offset reported via REPLCONF data-offset, or -1, if replica. */
+    bool repl_multi_has_data;            /* True if a queued command in primary's MULTI modifies data. */
+    bool repl_unblocked_has_data;        /* True if an unblocked primary command (e.g. BLOCKED_MODULE) is pending in querybuf. */
     long long repl_applied;              /* Applied replication data count in querybuf, if this is a replica. */
     int repl_applied_dbid;               /* DB selected at repl_applied in the stream, if this is a slot import. */
     long long repl_ack_off;              /* Replication ack offset, if this is a replica. */
@@ -1673,6 +1678,7 @@ extern clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUN
 typedef struct serverOp {
     robj **argv;
     int argc, dbid, target, slot;
+    bool is_data;
 } serverOp;
 
 /* Defines an array of Operations. There is an API to add to this
@@ -2287,6 +2293,7 @@ struct valkeyServer {
     char replid[CONFIG_RUN_ID_SIZE + 1];        /* My current replication ID. */
     char replid2[CONFIG_RUN_ID_SIZE + 1];       /* replid inherited from primary*/
     long long primary_repl_offset;              /* My current replication offset */
+    long long primary_data_repl_offset;         /* Replication offset of last data command */
     long long second_replid_offset;             /* Accept offsets up to this for replid2. */
     _Atomic(long long) fsynced_reploff_pending; /* Largest replication offset to
                                                  * potentially have been fsynced, applied to
@@ -2351,6 +2358,7 @@ struct valkeyServer {
     rio *loading_rio;                     /* Pointer to the rio object currently used for loading data. */
     int repl_syncio_timeout;              /* Timeout for synchronous I/O calls */
     int repl_state;                       /* Replication status if the instance is a replica */
+    int repl_handshake_sent_data_offset;  /* Non-zero if handshake sent REPLCONF data-offset */
     int repl_rdb_channel_state;           /* State of the replica's rdb channel during dual-channel-replication */
     off_t repl_transfer_size;             /* Size of RDB to read from primary during sync. */
     off_t repl_transfer_read;             /* Amount of RDB read from primary during sync. */
@@ -3481,6 +3489,7 @@ ssize_t syncReadLine(int fd, char *ptr, ssize_t size, long long timeout);
 
 /* Replication */
 int prepareReplicasToWrite(void);
+int isNonDataReplCommand(struct serverCommand *cmd);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen);

@@ -2531,6 +2531,8 @@ void initServerConfig(void) {
     server.repl_syncio_timeout = CONFIG_REPL_SYNCIO_TIMEOUT;
     server.repl_down_since = 0; /* Never connected, repl is down since EVER. */
     server.primary_repl_offset = 0;
+    server.primary_data_repl_offset = 0;
+    server.repl_handshake_sent_data_offset = 0;
     server.fsynced_reploff_pending = 0;
     server.rdb_client_id = -1;
     server.loading_process_events_interval_ms = LOADING_PROCESS_EVENTS_INTERVAL_DEFAULT;
@@ -3690,7 +3692,7 @@ void resetErrorTableStats(void) {
 
 /* ========================== OP Array API ============================ */
 
-int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int target, int slot) {
+int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int target, int slot, bool is_data) {
     serverOp *op;
     int prev_capacity = oa->capacity;
 
@@ -3707,6 +3709,7 @@ int serverOpArrayAppend(serverOpArray *oa, int dbid, robj **argv, int argc, int 
     op->argc = argc;
     op->target = target;
     op->slot = slot;
+    op->is_data = is_data;
     oa->numops++;
     return oa->numops;
 }
@@ -3866,8 +3869,8 @@ static int shouldPropagate(int target) {
  * dbid value of -1 is saved to indicate that the called do not want
  * to replicate SELECT for this command (used for database neutral commands).
  */
-static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) {
-    if (!shouldPropagate(target)) return;
+static int propagateNow(int dbid, robj **argv, int argc, int target, int slot) {
+    if (!shouldPropagate(target)) return 0;
 
     /* This needs to be unreachable since the dataset should be fixed during
      * replica pause (otherwise data may be lost during a failover).
@@ -3907,6 +3910,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
     if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
     if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
+    return propagate_to_repl && server.primary_host == NULL;
 }
 
 /* BgIteration requires that replication is sent after each command, however the
@@ -3972,7 +3976,7 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  * so it is up to the caller to release the passed argv (but it is usually
  * stack allocated).  The function automatically increments ref count of
  * passed objects, so the caller does not need to. */
-void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+static void alsoPropagateInternal(int dbid, robj **argv, int argc, int target, int slot, bool is_data) {
     propagateToBgIteration(dbid, argc, argv, target);
 
     robj **argvcopy;
@@ -4006,7 +4010,11 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
         argvcopy[j] = argv[j];
         incrRefCount(argv[j]);
     }
-    serverOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc, target, slot);
+    serverOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc, target, slot, is_data);
+}
+
+void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+    alsoPropagateInternal(dbid, argv, argc, target, slot, true);
 }
 
 /* It is possible to call the function forceCommandPropagation() inside a
@@ -4075,6 +4083,7 @@ static void propagatePendingCommands(void) {
         transaction = 0;
     }
 
+    bool tx_has_data = false;
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate SELECT.
          * It'll be inserted together with the next command (inside the MULTI) */
@@ -4084,12 +4093,22 @@ static void propagatePendingCommands(void) {
     for (j = 0; j < server.also_propagate.numops; j++) {
         rop = &server.also_propagate.ops[j];
         serverAssert(rop->target);
-        propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+        int fed_repl = propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+        if (fed_repl && rop->is_data) {
+            if (transaction) {
+                tx_has_data = true;
+            } else {
+                server.primary_data_repl_offset = server.primary_repl_offset;
+            }
+        }
     }
 
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate select */
-        propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        int fed_repl = propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        if (fed_repl && tx_has_data) {
+            server.primary_data_repl_offset = server.primary_repl_offset;
+        }
     }
 
     serverOpArrayFree(&server.also_propagate);
@@ -4438,9 +4457,12 @@ void call(client *c, int flags) {
         if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
             propagate_flags &= ~PROPAGATE_AOF;
 
-        /* Call alsoPropagate() only if at least one of AOF / replication
+        /* Call alsoPropagateInternal() only if at least one of AOF / replication
          * propagation is needed. */
-        if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
+        if (propagate_flags != PROPAGATE_NONE) {
+            alsoPropagateInternal(c->db->id, c->argv, c->argc, propagate_flags, c->slot,
+                                  dirty || !isNonDataReplCommand(real_cmd));
+        }
     }
 
     /* Restore the old replication flags, since call() can be executed
@@ -7783,6 +7805,7 @@ void loadDataFromDisk(void) {
                 if (!iAmPrimary()) {
                     memcpy(server.replid, rsi.repl_id, sizeof(server.replid));
                     server.primary_repl_offset = rsi.repl_offset;
+                    server.primary_data_repl_offset = rsi.repl_offset;
                     /* If this is a replica, create a cached primary from this
                      * information, in order to allow partial resynchronizations
                      * with primaries. */
@@ -7796,6 +7819,7 @@ void loadDataFromDisk(void) {
                     server.second_replid_offset = rsi.repl_offset + 1;
                     /* Rebase primary_repl_offset from rsi.repl_offset. */
                     server.primary_repl_offset += rsi.repl_offset;
+                    server.primary_data_repl_offset = server.primary_repl_offset;
                     serverAssert(server.repl_backlog);
                     server.repl_backlog->offset = server.primary_repl_offset - server.repl_backlog->histlen + 1;
                     rebaseReplicationBuffer(rsi.repl_offset);

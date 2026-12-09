@@ -4384,6 +4384,30 @@ void commandProcessed(client *c) {
      *    since we have not applied the command. */
     if (c->flag.blocked || c->flag.throttled) return;
 
+    int is_data_cmd = 0;
+    if (c->flag.primary && c->repl_data) {
+        if (c->flag.multi) {
+            if (c->cmd && c->cmd->proc == multiCommand) {
+                c->repl_data->repl_multi_has_data = false;
+            } else if (!isNonDataReplCommand(c->cmd)) {
+                c->repl_data->repl_multi_has_data = true;
+            }
+        } else {
+            if (c->cmd && c->cmd->proc == execCommand) {
+                is_data_cmd = c->repl_data->repl_multi_has_data;
+                c->repl_data->repl_multi_has_data = false;
+            } else if (c->cmd && c->cmd->proc == discardCommand) {
+                c->repl_data->repl_multi_has_data = false;
+            } else {
+                is_data_cmd = !isNonDataReplCommand(c->cmd);
+            }
+            if (c->repl_data->repl_unblocked_has_data) {
+                is_data_cmd = 1;
+                c->repl_data->repl_unblocked_has_data = false;
+            }
+        }
+    }
+
     c->flag.pending_command = 0;
     reqresAppendResponse(c);
     clusterSlotStatsAddNetworkBytesInForUserClient(c);
@@ -4403,6 +4427,9 @@ void commandProcessed(client *c) {
          * just processed (e.g. a command was backfilled into querybuf without
          * updating qb_applied). */
         serverAssert(c->repl_data->reploff > prev_offset);
+        if (c->flag.primary && is_data_cmd) {
+            c->repl_data->data_reploff = c->repl_data->reploff;
+        }
     }
 
     /* If the client is replicated we need to compute the difference
@@ -4422,6 +4449,7 @@ void commandProcessed(client *c) {
                 c->repl_data->repl_applied_dbid = c->db->id;
             } else {
                 replicationFeedStreamFromPrimaryStream(stream, applied);
+                if (c->flag.primary) server.primary_data_repl_offset = c->repl_data->data_reploff;
             }
             c->repl_data->repl_applied += applied;
         }

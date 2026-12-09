@@ -43,12 +43,17 @@ proc isolate_node_without_failure_state {idx} {
         return 0
     }
     R $idx DEBUG DROP-CLUSTER-PACKET-FILTER -2
-    set clean [expr {[CI $idx cluster_nodes_fail] == 0}]
+    # With the filter on, reports can only expire and FAIL flags can only be
+    # set. So read the reports first: once they are 0, no new FAIL can follow.
+    set clean 1
     for {set j 0} {$clean && $j < [llength $::servers]} {incr j} {
         if {$j == $idx} continue
         if {[R $idx cluster count-failure-reports [R $j cluster myid]] != 0} {
             set clean 0
         }
+    }
+    if {$clean && [CI $idx cluster_nodes_fail] != 0} {
+        set clean 0
     }
     if {!$clean} {
         R $idx DEBUG DROP-CLUSTER-PACKET-FILTER -1
@@ -182,17 +187,17 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
 start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 1000}} {
     test "count - node partial failure" {
-        # Node 2 must not get a failure report that was sent before the pause.
-        wait_for_condition 1000 50 {
-            [isolate_node_without_failure_state 2]
-        } else {
-            for {set i 0} {$i < [llength $::servers]} {incr i} {
-                puts "R $i cluster nodes:\n[R $i cluster nodes]"
-            }
-            fail "Cluster still has failure flags or failure reports"
-        }
-
         set status [catch {
+            # Node 2 must not get a failure report that was sent before the pause.
+            wait_for_condition 1000 50 {
+                [isolate_node_without_failure_state 2]
+            } else {
+                for {set i 0} {$i < [llength $::servers]} {incr i} {
+                    puts "R $i cluster nodes:\n[R $i cluster nodes]"
+                }
+                fail "Cluster still has failure flags or failure reports"
+            }
+
             # Kill two primaries to observe partial failure on the remaining one.
             # The test cleanup resumes them. Node 2 drops all messages, so it
             # also flags them as PFAIL by itself. The pauses keep nodes 0 and 1
@@ -211,8 +216,8 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
             }
         } err]
 
-        # Turn the filter off also when an assertion fails, so the next test
-        # starts with a working cluster.
+        # Turn the filter off also when the gate or an assertion fails, so the
+        # next test starts with a working cluster.
         R 2 DEBUG DROP-CLUSTER-PACKET-FILTER -1
         if {$status != 0} {
             error $err $::errorInfo

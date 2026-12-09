@@ -3,7 +3,8 @@
 proc cluster_has_no_failure_state {} {
     set node_count [llength $::servers]
     for {set i 0} {$i < $node_count} {incr i} {
-        if {[CI $i cluster_nodes_pfail] != 0 || [CI $i cluster_nodes_fail] != 0} {
+        set info [R $i cluster info]
+        if {[getInfoProperty $info cluster_nodes_pfail] != 0 || [getInfoProperty $info cluster_nodes_fail] != 0} {
             return 0
         }
         for {set j 0} {$j < $node_count} {incr j} {
@@ -28,6 +29,31 @@ proc wait_for_no_failure_state {} {
         }
         fail "Cluster still has failure flags or failure reports"
     }
+}
+
+# Make node "idx" drop all cluster bus messages, and return 1 if the cluster had
+# no failure state and node "idx" still has none. A gossip message that the node
+# did not read yet can add a failure report after cluster_has_no_failure_state,
+# so the node is checked again after the filter is set. The check must be fast:
+# the node does not wait for a report to expire, because it marks the other
+# nodes as PFAIL once the node timeout passes. On failure, the filter is off.
+proc isolate_node_without_failure_state {idx} {
+    R $idx DEBUG DROP-CLUSTER-PACKET-FILTER -1
+    if {![cluster_has_no_failure_state]} {
+        return 0
+    }
+    R $idx DEBUG DROP-CLUSTER-PACKET-FILTER -2
+    set clean [expr {[CI $idx cluster_nodes_fail] == 0}]
+    for {set j 0} {$clean && $j < [llength $::servers]} {incr j} {
+        if {$j == $idx} continue
+        if {[R $idx cluster count-failure-reports [R $j cluster myid]] != 0} {
+            set clean 0
+        }
+    }
+    if {!$clean} {
+        R $idx DEBUG DROP-CLUSTER-PACKET-FILTER -1
+    }
+    return $clean
 }
 
 start_cluster 2 0 {tags {external:skip cluster}} {
@@ -156,21 +182,35 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
 start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 1000}} {
     test "count - node partial failure" {
-        wait_for_no_failure_state
-
-        # Kill two primaries to observe partial failure on the remaining one.
-        # The test cleanup resumes them.
-        pause_process [srv 0 pid]
-        pause_process [srv -1 pid]
-
-        wait_for_condition 500 10 {
-            [CI 2 cluster_nodes_pfail] eq 2 &&
-            [CI 2 cluster_nodes_fail] eq 0 &&
-            [CI 2 cluster_voting_nodes_pfail] eq 2 &&
-            [CI 2 cluster_voting_nodes_fail] eq 0
+        # Node 2 must not get a failure report that was sent before the pause.
+        wait_for_condition 1000 50 {
+            [isolate_node_without_failure_state 2]
         } else {
-            puts [R 2 CLUSTER INFO]
-            fail "Node 0/1 never timed out"
+            fail "Cluster still has failure flags or failure reports"
+        }
+
+        set status [catch {
+            # Kill two primaries to observe partial failure on the remaining one.
+            # The test cleanup resumes them.
+            pause_process [srv 0 pid]
+            pause_process [srv -1 pid]
+
+            wait_for_condition 500 10 {
+                [CI 2 cluster_nodes_pfail] eq 2 &&
+                [CI 2 cluster_nodes_fail] eq 0 &&
+                [CI 2 cluster_voting_nodes_pfail] eq 2 &&
+                [CI 2 cluster_voting_nodes_fail] eq 0
+            } else {
+                puts [R 2 CLUSTER INFO]
+                fail "Node 0/1 never timed out"
+            }
+        } err]
+
+        # Turn the filter off also when an assertion fails, so the next test
+        # starts with a working cluster.
+        R 2 DEBUG DROP-CLUSTER-PACKET-FILTER -1
+        if {$status != 0} {
+            error $err $::errorInfo
         }
     }
 

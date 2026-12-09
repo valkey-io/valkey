@@ -173,6 +173,8 @@ static void conflatedRearmTimer(void);
 static void conflatedAccountPayload(client *c, size_t bytes, int add);
 static void conflatedAccountPatternEntry(client *c, int add);
 static size_t conflatedPayloadBytes(robj *payload);
+static void conflatedParkedIntervalAdd(ClientPubSubData *pd, int32_t interval, int add);
+static void conflatedRefreshParkedMin(ClientPubSubData *pd);
 
 static void conflatedSubDestructor(void *value) {
     conflatedSub *sub = value;
@@ -876,6 +878,7 @@ static void conflatedPark(conflatedSub *sub) {
     } else if (sub->interval_ms == pd->conflated_parked_min_interval) {
         pd->conflated_parked_min_count++;
     }
+    conflatedParkedIntervalAdd(pd, sub->interval_ms, 1);
 
     mstime_t when = pubsubConflatedNow() + conflatedBackpressureRetry(sub->interval_ms);
     if (pd->conflated_parked_heap_idx == SIZE_MAX) {
@@ -912,6 +915,7 @@ static void conflatedBackpressureUnlink(conflatedSub *sub) {
     sub->prev = sub->next = NULL;
     serverAssert(server.pubsub_conflated_parked > 0);
     server.pubsub_conflated_parked--;
+    conflatedParkedIntervalAdd(pd, sub->interval_ms, 0);
 
     if (pd->conflated_parked_head == NULL) {
         serverAssert(pd->conflated_parked_heap_idx != SIZE_MAX);
@@ -922,12 +926,10 @@ static void conflatedBackpressureUnlink(conflatedSub *sub) {
         conflatedParkedHeapRefreshWhen();
     } else {
         serverAssert(pd->conflated_parked_heap_idx != SIZE_MAX);
-        if (sub->interval_ms == pd->conflated_parked_min_interval &&
-            pd->conflated_parked_min_count > 0) {
+        if (sub->interval_ms == pd->conflated_parked_min_interval) {
+            serverAssert(pd->conflated_parked_min_count > 0);
             pd->conflated_parked_min_count--;
-            /* Keep the removed interval as a lower bound. The cron refresh
-             * recomputes the real minimum once per tick instead of rescanning
-             * the whole parked list after every delivery. */
+            if (pd->conflated_parked_min_count == 0) conflatedRefreshParkedMin(pd);
         }
     }
 }
@@ -984,20 +986,67 @@ static size_t conflatedOutputUsage(client *c) {
     return getClientOutputBufferMemoryUsage(c) + c->bufpos;
 }
 
-/* Recompute the smallest parked interval after deliveries removed the last
- * slot at the previous minimum. Called once per client per tick, so a burst of
- * distinct intervals costs one walk per tick instead of one per delivery. */
+static size_t conflatedSizeAdd(size_t a, size_t b) {
+    return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+}
+
+/* Also reserve the payload about to be queued: copy-avoid bulk references are
+ * not visible to getClientOutputBufferMemoryUsage() until the I/O thread tracks
+ * them. */
+static int conflatedOutputBlocked(client *c, size_t add_bytes, size_t threshold) {
+    if (threshold == 0) return 0;
+    size_t usage = conflatedOutputUsage(c);
+    return usage > threshold || add_bytes > threshold - usage;
+}
+
+/* Big-endian keys make the first rax element the smallest interval. */
+static void conflatedParkedIntervalKey(int32_t interval, unsigned char key[4]) {
+    uint32_t value = (uint32_t)interval;
+    key[0] = value >> 24;
+    key[1] = value >> 16;
+    key[2] = value >> 8;
+    key[3] = value;
+}
+
+/* Count parked slots per captured interval so the retry minimum is found
+ * without walking the parked list. */
+static void conflatedParkedIntervalAdd(ClientPubSubData *pd, int32_t interval, int add) {
+    if (pd->conflated_parked_intervals == NULL) {
+        if (!add) return;
+        pd->conflated_parked_intervals = raxNew();
+    }
+    unsigned char key[4];
+    conflatedParkedIntervalKey(interval, key);
+    void *value = NULL;
+    unsigned long long count = 0;
+    if (raxFind(pd->conflated_parked_intervals, key, sizeof(key), &value)) count = (uintptr_t)value;
+    if (add) {
+        count++;
+    } else {
+        serverAssert(count > 0);
+        count--;
+    }
+    if (count == 0) {
+        raxRemove(pd->conflated_parked_intervals, key, sizeof(key), NULL);
+    } else {
+        raxInsert(pd->conflated_parked_intervals, key, sizeof(key), (void *)(uintptr_t)count, NULL);
+    }
+}
+
+/* Recompute the smallest parked interval from the interval count index. */
 static void conflatedRefreshParkedMin(ClientPubSubData *pd) {
     pd->conflated_parked_min_interval = 0;
     pd->conflated_parked_min_count = 0;
-    for (conflatedSub *v = pd->conflated_parked_head; v; v = v->next) {
-        if (pd->conflated_parked_min_interval == 0 || v->interval_ms < pd->conflated_parked_min_interval) {
-            pd->conflated_parked_min_interval = v->interval_ms;
-            pd->conflated_parked_min_count = 1;
-        } else if (v->interval_ms == pd->conflated_parked_min_interval) {
-            pd->conflated_parked_min_count++;
-        }
-    }
+    if (pd->conflated_parked_intervals == NULL || raxSize(pd->conflated_parked_intervals) == 0) return;
+    raxIterator iter;
+    raxStart(&iter, pd->conflated_parked_intervals);
+    serverAssert(raxSeek(&iter, "^", NULL, 0));
+    serverAssert(iter.key_len == 4);
+    uint32_t value = ((uint32_t)iter.key[0] << 24) | ((uint32_t)iter.key[1] << 16) |
+                     ((uint32_t)iter.key[2] << 8) | (uint32_t)iter.key[3];
+    pd->conflated_parked_min_interval = (int32_t)value;
+    pd->conflated_parked_min_count = (uintptr_t)iter.data;
+    raxStop(&iter);
 }
 
 /* Check the parked clients whose retry deadline has passed. Per-client
@@ -1017,16 +1066,22 @@ static int conflatedBackpressureCron(mstime_t now, size_t *budget) {
         if (pd->conflated_parked_when > now) break;
 
         client *c = conflatedSubClient(pd->conflated_parked_head);
-        int blocked = threshold != 0 && conflatedOutputUsage(c) > threshold;
+        size_t delivered_bytes = 0;
+        int blocked = conflatedOutputBlocked(c, conflatedPayloadBytes(pd->conflated_parked_head->payload), threshold);
         while (!blocked && *budget > 0 && pd->conflated_parked_head != NULL) {
+            size_t bytes = conflatedPayloadBytes(pd->conflated_parked_head->payload);
             conflatedDeliverSub(c, pd->conflated_parked_head, 1);
+            delivered_bytes = conflatedSizeAdd(delivered_bytes, bytes);
             delivered++;
             (*budget)--;
-            blocked = threshold != 0 && conflatedOutputUsage(c) > threshold;
+            blocked = pd->conflated_parked_head != NULL &&
+                      conflatedOutputBlocked(c,
+                                             conflatedSizeAdd(delivered_bytes,
+                                                              conflatedPayloadBytes(pd->conflated_parked_head->payload)),
+                                             threshold);
         }
 
         if (pd->conflated_parked_head != NULL) {
-            if (pd->conflated_parked_min_count == 0) conflatedRefreshParkedMin(pd);
             /* A drained client continues on the next tick; a blocked one keeps
              * its captured interval (capped at one second). */
             pd->conflated_parked_when = now + ((!blocked && *budget == 0)
@@ -1183,6 +1238,7 @@ static void conflatedClientTrack(client *c) {
         return;
     listAddNodeTail(server.pubsub_conflated_clients, c);
     pd->conflated_clients_node = listLast(server.pubsub_conflated_clients);
+    server.pubsub_conflated_clients_generation++;
 }
 
 static void conflatedClientUntrack(client *c) {
@@ -1194,6 +1250,7 @@ static void conflatedClientUntrack(client *c) {
         return;
     listDelNode(server.pubsub_conflated_clients, pd->conflated_clients_node);
     pd->conflated_clients_node = NULL;
+    server.pubsub_conflated_clients_generation++;
 }
 
 /* Recycle a pattern channel entry that was already delivered. It costs no
@@ -1692,6 +1749,12 @@ typedef struct {
     int client_phase; /* 0 exact, 1 shard, 2 patterns */
     size_t client_cursor;
     int client_started;
+    /* Snapshot construction is resumable. The node cursor is only used while
+     * the list generation is unchanged. */
+    int snapshot_done;
+    size_t snapshot_index;
+    uint64_t snapshot_generation;
+    listIter snapshot_iter;
 } conflatedDefragState;
 
 static conflatedDefragState conflated_defrag;
@@ -1701,25 +1764,45 @@ void pubsubDefragConflatedReset(void) {
     memset(&conflated_defrag, 0, sizeof(conflated_defrag));
 }
 
-static void conflatedDefragBuildSnapshot(void) {
-    size_t count = listLength(server.pubsub_conflated_clients);
-    conflated_defrag.client_ids = count ? zmalloc(sizeof(uint64_t) * count) : NULL;
-    conflated_defrag.client_count = count;
-    listIter li;
-    listNode *ln;
-    size_t i = 0;
-    listRewind(server.pubsub_conflated_clients, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        conflated_defrag.client_ids[i++] = ((client *)listNodeValue(ln))->id;
+/* Copy client IDs within the remaining time slice. A list mutation invalidates
+ * the saved node cursor, so restart from the new generation. IDs keep the later
+ * phases safe from clients that disconnect between slices. */
+static int conflatedDefragSnapshotStep(monotime endtime) {
+    uint64_t generation = server.pubsub_conflated_clients_generation;
+    if (conflated_defrag.client_ids == NULL || conflated_defrag.snapshot_generation != generation) {
+        if (conflated_defrag.client_ids) zfree(conflated_defrag.client_ids);
+        size_t count = listLength(server.pubsub_conflated_clients);
+        conflated_defrag.client_ids = count ? zmalloc(sizeof(uint64_t) * count) : NULL;
+        conflated_defrag.client_count = count;
+        conflated_defrag.snapshot_index = 0;
+        conflated_defrag.snapshot_generation = generation;
+        conflated_defrag.initialized = 1;
+        listRewind(server.pubsub_conflated_clients, &conflated_defrag.snapshot_iter);
     }
-    serverAssert(i == count);
-    conflated_defrag.initialized = 1;
-    conflated_defrag.phase = 0;
-    conflated_defrag.cursor = 0;
-    conflated_defrag.client_pos = 0;
-    conflated_defrag.client_phase = 0;
-    conflated_defrag.client_cursor = 0;
-    conflated_defrag.client_started = 0;
+    while (conflated_defrag.snapshot_index < conflated_defrag.client_count &&
+           getMonotonicUs() < endtime) {
+        listNode *ln = listNext(&conflated_defrag.snapshot_iter);
+        if (ln == NULL) {
+            /* The list shrank without a generation change; rebuild next call. */
+            if (conflated_defrag.client_ids) zfree(conflated_defrag.client_ids);
+            conflated_defrag.client_ids = NULL;
+            conflated_defrag.client_count = 0;
+            conflated_defrag.snapshot_index = 0;
+            return 0;
+        }
+        conflated_defrag.client_ids[conflated_defrag.snapshot_index++] = ((client *)listNodeValue(ln))->id;
+    }
+    if (conflated_defrag.snapshot_index == conflated_defrag.client_count) {
+        conflated_defrag.snapshot_done = 1;
+        conflated_defrag.phase = 0;
+        conflated_defrag.cursor = 0;
+        conflated_defrag.client_pos = 0;
+        conflated_defrag.client_phase = 0;
+        conflated_defrag.client_cursor = 0;
+        conflated_defrag.client_started = 0;
+        return 1;
+    }
+    return 0;
 }
 
 /* Server-index callbacks. The dict entry stays in place; only the key SDS and
@@ -1859,7 +1942,7 @@ int pubsubDefragConflatedStep(monotime endtime) {
         return 1;
     }
     if (getMonotonicUs() >= endtime) return 0;
-    if (!conflated_defrag.initialized) conflatedDefragBuildSnapshot();
+    if (!conflated_defrag.snapshot_done && !conflatedDefragSnapshotStep(endtime)) return 0;
 
     while (getMonotonicUs() < endtime) {
         if (conflated_defrag.phase == 0) {
@@ -2002,6 +2085,7 @@ void initClientPubSubData(client *c) {
     c->pubsub_data->conflated_parked_when = 0;
     c->pubsub_data->conflated_parked_min_interval = 0;
     c->pubsub_data->conflated_parked_min_count = 0;
+    c->pubsub_data->conflated_parked_intervals = NULL;
     c->pubsub_data->conflated_clients_node = NULL;
     c->pubsub_data->pubsub_object_mem = 0;
     c->pubsub_data->client_tracking_redirection = 0;
@@ -2038,6 +2122,11 @@ void freeClientPubSubData(client *c) {
     serverAssert(c->pubsub_data->conflated_parked_when == 0);
     serverAssert(c->pubsub_data->conflated_parked_min_interval == 0);
     serverAssert(c->pubsub_data->conflated_parked_min_count == 0);
+    if (c->pubsub_data->conflated_parked_intervals) {
+        serverAssert(raxSize(c->pubsub_data->conflated_parked_intervals) == 0);
+        raxFree(c->pubsub_data->conflated_parked_intervals);
+        c->pubsub_data->conflated_parked_intervals = NULL;
+    }
     serverAssert(c->pubsub_data->conflated_clients_node == NULL);
     hashtableRelease(c->pubsub_data->pubsub_channels);
     c->pubsub_data->pubsub_channels = NULL;
@@ -2873,6 +2962,9 @@ void pubsubConflatedCron(void) {
     mstime_t now = pubsubConflatedNow();
 
     conflatedBackpressureCron(now, &budget);
+    size_t threshold = server.pubsub_conflated_backpressure_bytes;
+    client *gate_client = NULL;
+    size_t gate_bytes = 0;
     if (now >= server.pubsub_conflated_next_due) {
         while (budget > 0) {
             conflatedInterval *bi_min = server.pubsub_conflated_heap_len
@@ -2881,14 +2973,18 @@ void pubsubConflatedCron(void) {
             if (bi_min == NULL || bi_min->head->due > now) break;
             conflatedSub *sub = bi_min->head;
             client *c = conflatedSubClient(sub);
+            if (c != gate_client) {
+                gate_client = c;
+                gate_bytes = 0;
+            }
+            size_t bytes = conflatedPayloadBytes(sub->payload);
 
             /* A slow subscriber must not turn a due burst into an unbounded
              * output buffer. Keep the latest value and retry on the next
              * interval check. The gate is disabled when the configured
-             * threshold is 0. Use the full output buffer accounting, including
-             * inline bytes and encoded/tracked replies. */
-            if (server.pubsub_conflated_backpressure_bytes != 0 &&
-                conflatedOutputUsage(c) > server.pubsub_conflated_backpressure_bytes) {
+             * threshold is 0. Include the payload about to be queued because
+             * copy-avoid references are not visible in the output buffer yet. */
+            if (conflatedOutputBlocked(c, conflatedSizeAdd(gate_bytes, bytes), threshold)) {
                 server.pubsub_conflated_backpressure++;
                 conflatedPark(sub);
                 budget--;
@@ -2896,6 +2992,7 @@ void pubsubConflatedCron(void) {
             }
 
             conflatedDeliverSub(c, sub, 0);
+            gate_bytes = conflatedSizeAdd(gate_bytes, bytes);
             budget--;
         }
     }

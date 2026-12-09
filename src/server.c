@@ -3271,6 +3271,7 @@ void initServer(void) {
     server.pubsub_conflated_parked_heap_len = 0;
     server.pubsub_conflated_parked_heap_cap = 0;
     server.pubsub_conflated_clients = listCreate();
+    server.pubsub_conflated_clients_generation = 0;
     server.pubsub_conflated_backpressure_when = 0;
     server.pubsub_conflated_parked = 0;
     server.pubsub_conflated_next_due = LLONG_MAX;

@@ -2946,7 +2946,7 @@ test "Raft proto: SET_REPLICA_OF is rejected when attempting to promote an exist
         assert_equal OK [R 0 SET foo bar]               ; # We ack a write as a new primary
         raft_send $fd "AE $l_id 1 7 1 8 0 1\n1 $entry"  ; # L commits the entry
         assert_error "*rejected*" {$rd read}            ; # The command (promotion) fails
-        assert_equal acked [R 0 GET k]                  ; # Our data isn't flushed
+        assert_equal bar [R 0 GET foo]                  ; # Our data isn't flushed
 
         $rd close
         close $fd

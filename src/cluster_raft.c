@@ -5188,9 +5188,8 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
     }
 
     /* Only a replica can be promoted. We never promote a primary so that we
-     * never move a primary out of the same shard as its replicas. We also
-     * report unchanged, because reporting success would result in a data
-     * flush. */
+     * never move a primary out of the same shard as its replicas. We reject
+     * this change, because reporting success would result in a data flush. */
     if (!primary && !nodeIsReplica(replica)) goto reject;
     if (validate_only) {
         if (primary && nodeIsReplica(replica) && replica->replicaof == primary) result = RAFT_RESULT_UNCHANGED;

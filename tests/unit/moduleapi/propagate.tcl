@@ -769,4 +769,76 @@ tags "modules aof" {
     }
     }
     }
+
+    foreach mode {rm_call replicate} {
+        test "Module NO_AOF flag suspends AOF replication offsets until rewrite ($mode)" {
+            set overrides [list appendonly yes aof-replication-offsets yes appendfsync always repl-ping-replica-period 3600]
+            set primary_overrides [concat $overrides [list loadmodule "$miscmodule"]]
+            start_server [list overrides $primary_overrides] {
+                set primary [srv 0 client]
+                set primary_host [srv 0 host]
+                set primary_port [srv 0 port]
+
+                start_server [list overrides $overrides] {
+                    set replica [srv 0 client]
+                    $replica replicaof $primary_host $primary_port
+                    wait_for_sync $replica
+                    waitForBgrewriteaof $primary
+                    waitForBgrewriteaof $replica
+
+                    set loglines [count_log_lines -1]
+                    if {$mode eq "rm_call"} {
+                        assert_equal OK [$primary test.rm_call_flags !A set mod_no_aof_k 1]
+                    } else {
+                        assert_equal OK [$primary test.replicate_no_aof mod_no_aof_k 1]
+                    }
+                    wait_for_log_messages -1 {"*propagated to replicas without the AOF; suspending AOF replication offsets*"} $loglines 50 100
+                    wait_for_ofs_sync $primary $replica
+                    assert_equal 1 [$replica get mod_no_aof_k]
+
+                    $primary set mod_after_div 1
+                    wait_for_ofs_sync $primary $replica
+
+                    # Restarting before a rewrite falls back to full sync so primary and replica agree.
+                    restart_server -1 true false
+                    set primary [srv -1 client]
+                    wait_for_sync $replica
+                    wait_for_ofs_sync $primary $replica
+                    waitForBgrewriteaof $replica
+                    assert_equal 1 [status $primary sync_full]
+                    assert_equal 0 [status $primary sync_partial_ok]
+                    assert_equal {} [$primary get mod_no_aof_k]
+                    assert_equal {} [$replica get mod_no_aof_k]
+                    assert_equal 1 [$primary get mod_after_div]
+                    assert_equal 1 [$replica get mod_after_div]
+                    assert_equal [$primary debug digest] [$replica debug digest]
+
+                    # A rewrite captures the in-memory write and resumes offset recording.
+                    if {$mode eq "rm_call"} {
+                        assert_equal OK [$primary test.rm_call_flags !A set mod_recovered_k 2]
+                    } else {
+                        assert_equal OK [$primary test.replicate_no_aof mod_recovered_k 2]
+                    }
+                    wait_for_ofs_sync $primary $replica
+                    set loglines [count_log_lines -1]
+                    $primary bgrewriteaof
+                    waitForBgrewriteaof $primary
+                    wait_for_log_messages -1 {"*Resuming AOF replication offsets after AOF rewrite completed*"} $loglines 50 100
+
+                    $primary set mod_post_rw 1
+                    wait_for_ofs_sync $primary $replica
+                    restart_server -1 true false
+                    set primary [srv -1 client]
+                    wait_for_sync $replica
+                    wait_for_ofs_sync $primary $replica
+                    assert_equal 0 [status $primary sync_full]
+                    assert_equal 1 [status $primary sync_partial_ok]
+                    assert_equal 2 [$primary get mod_recovered_k]
+                    assert_equal 2 [$replica get mod_recovered_k]
+                    assert_equal 1 [$primary get mod_post_rw]
+                    assert_equal [$primary debug digest] [$replica debug digest]
+                }
+            }
+        }
+    }
 }

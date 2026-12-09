@@ -301,6 +301,61 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                     assert_equal [$primary debug digest] [$replica debug digest]
                 } {} {valgrind:skip}
 
+                test "Primary falls back to full sync when its AOF loses its tail (integrity $integrity)" {
+                    # Pause cron so replicationCron PING doesn't advance the offset
+                    # past the flushed AOF block before we record old_offset.
+                    test_defer_fail [list catch [list $primary debug pause-cron 0]]
+                    $primary debug pause-cron 1
+
+                    # Flush two separate blocks so we can truncate the last one after
+                    # killing the primary, leaving the restarted primary behind its replica.
+                    $primary incr lost_tail_counter
+                    wait_for_ofs_sync $primary $replica
+                    wait_for_condition 50 100 {
+                        [s -1 aof_buffer_length] == 0
+                    } else {
+                        fail "AOF buffer wasn't written"
+                    }
+                    set incr_path [get_last_incr_aof_path $primary]
+                    set truncated_size [file size $incr_path]
+                    set old_replid [status $primary master_replid]
+                    set old_offset [status $primary master_repl_offset]
+
+                    $primary incr lost_tail_counter
+                    wait_for_ofs_sync $primary $replica
+                    wait_for_condition 50 100 {
+                        [s -1 aof_buffer_length] == 0
+                    } else {
+                        fail "AOF buffer wasn't written"
+                    }
+                    assert {[file size $incr_path] > $truncated_size}
+                    assert_equal 2 [$replica get lost_tail_counter]
+
+                    catch {exec kill -9 [srv -1 pid]}
+                    wait_for_condition 50 100 {
+                        ![is_alive [srv -1 pid]]
+                    } else {
+                        fail "Killed primary did not exit"
+                    }
+                    set fh [open $incr_path r+]
+                    chan truncate $fh $truncated_size
+                    close $fh
+
+                    restart_server -1 true false
+                    set primary [srv -1 client]
+                    wait_for_sync $replica
+                    wait_for_ofs_sync $primary $replica
+                    wait_for_aof_on $replica
+                    assert_equal $old_replid [status $primary master_replid2]
+                    assert_equal [expr {$old_offset + 1}] [status $primary second_repl_offset]
+                    assert_equal 1 [status $primary sync_full]
+                    assert_equal 0 [status $primary sync_partial_ok]
+                    assert_equal 1 [status $primary sync_partial_err]
+                    assert_equal 1 [$primary get lost_tail_counter]
+                    assert_equal 1 [$replica get lost_tail_counter]
+                    assert_equal [$primary debug digest] [$replica debug digest]
+                } {} {valgrind:skip}
+
                 test "The first command of a new INCR file selects its DB (integrity $integrity)" {
                     # A write, a PUBLISH from another DB and BGREWRITEAOF in the same event
                     # loop iteration: the rewrite flushes the write, and selects the DB of
@@ -1111,4 +1166,209 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
             exec $::VALKEY_CHECK_AOF_BIN $manifest
         }
     } {} {tls:skip}
+
+    foreach preamble {yes no} {
+        foreach integrity {no yes} {
+            set overrides [list appendonly yes aof-replication-offsets yes aof-integrity-check $integrity aof-use-rdb-preamble $preamble appendfsync always repl-ping-replica-period 3600]
+            start_server [list overrides $overrides] {
+                set primary [srv 0 client]
+                set primary_host [srv 0 host]
+                set primary_port [srv 0 port]
+
+                start_server [list overrides $overrides] {
+                    set replica [srv 0 client]
+                    $replica replicaof $primary_host $primary_port
+                    $replica config rewrite
+                    wait_for_sync $replica
+                    wait_for_aof_on $primary
+                    wait_for_aof_on $replica
+
+                    test "Replica-only write suspends offsets until rewrite (preamble $preamble, integrity $integrity)" {
+                        # Non-dirty commands under REPL_REPLICA do not suspend offsets.
+                        $primary set base_k 1
+                        wait_for_ofs_sync $primary $replica
+                        set loglines [count_log_lines -1]
+                        $primary eval {
+                            server.set_repl(server.REPL_REPLICA)
+                            server.call('GET', 'base_k')
+                            server.call('DEL', 'missing_k')
+                            server.call('PUBLISH', 'ch', 'hi')
+                        } 0
+                        verify_no_log_message -1 "*suspending AOF replication offsets*" $loglines
+                        $primary set after_nodirty 1
+                        wait_for_ofs_sync $primary $replica
+                        assert_match "*#HDR:v1;len:*;reploff:*after_nodirty*" [read_binary_file [get_last_incr_aof_path $primary]]
+
+                        # A dirty write sent only to replicas logs a warning and suspends
+                        # reploff (including at clean shutdown), so a restart forces a full
+                        # sync instead of diverging primary and replica.
+                        set loglines [count_log_lines -1]
+                        $primary eval {
+                            server.set_repl(server.REPL_REPLICA)
+                            server.call('SET', 'no_aof_k', '1')
+                        } 0
+                        wait_for_log_messages -1 {"*propagated to replicas without the AOF; suspending AOF replication offsets*"} $loglines 50 100
+                        wait_for_ofs_sync $primary $replica
+                        assert_equal 1 [$replica get no_aof_k]
+
+                        set size_before [file size [get_last_incr_aof_path $primary]]
+                        $primary set after_div 1
+                        wait_for_ofs_sync $primary $replica
+                        set tail [string range [read_binary_file [get_last_incr_aof_path $primary]] $size_before end]
+                        assert_match "*after_div*" $tail
+                        assert_no_match "*reploff:*" $tail
+                        exec $::VALKEY_CHECK_AOF_BIN [aof_manifest_path $primary]
+
+                        restart_server -1 true false
+                        set primary [srv -1 client]
+                        wait_for_sync $replica
+                        wait_for_ofs_sync $primary $replica
+                        wait_for_aof_on $replica
+                        assert_equal 1 [status $primary sync_full]
+                        assert_equal 0 [status $primary sync_partial_ok]
+                        assert_equal {} [$primary get no_aof_k]
+                        assert_equal {} [$replica get no_aof_k]
+                        assert_equal 1 [$primary get after_div]
+                        assert_equal 1 [$replica get after_div]
+                        assert_equal [$primary debug digest] [$replica debug digest]
+
+                        # After a clean BGREWRITEAOF, the new base includes the write and
+                        # recording offsets resumes, so a restart allows partial resync.
+                        $primary eval {
+                            server.set_repl(server.REPL_REPLICA)
+                            server.call('SET', 'recovered_k', '42')
+                        } 0
+                        wait_for_ofs_sync $primary $replica
+                        set loglines [count_log_lines -1]
+                        $primary bgrewriteaof
+                        waitForBgrewriteaof $primary
+                        wait_for_log_messages -1 {"*Resuming AOF replication offsets after AOF rewrite completed*"} $loglines 50 100
+                        if {!$preamble} {
+                            assert_match "*#HDR:v1;len:*;replid:*;reploff:*" [read_binary_file [get_base_aof_path $primary]]
+                        }
+                        $primary set post_rw 1
+                        wait_for_ofs_sync $primary $replica
+                        assert_match "*#HDR:v1;len:*;replid:*;reploff:*post_rw*" [read_binary_file [get_last_incr_aof_path $primary]]
+                        exec $::VALKEY_CHECK_AOF_BIN [aof_manifest_path $primary]
+
+                        restart_server -1 true false
+                        set primary [srv -1 client]
+                        wait_for_sync $replica
+                        wait_for_ofs_sync $primary $replica
+                        assert_equal 0 [status $primary sync_full]
+                        assert_equal 1 [status $primary sync_partial_ok]
+                        assert_equal 42 [$primary get recovered_k]
+                        assert_equal 42 [$replica get recovered_k]
+                        assert_equal 1 [$primary get post_rw]
+                        assert_equal [$primary debug digest] [$replica debug digest]
+                    }
+
+                    if {$preamble eq "yes" && $integrity eq "no"} {
+                        test "Failed rewrite, write during rewrite, and pre-enable write keep offsets suspended" {
+                            # 1. A failed/killed BGREWRITEAOF must not resume offsets.
+                            $primary set pad1 1
+                            $primary set pad2 2
+                            $primary set pad3 3
+                            $primary eval {
+                                server.set_repl(server.REPL_REPLICA)
+                                server.call('SET', 'failed_rw_k', '1')
+                            } 0
+                            wait_for_ofs_sync $primary $replica
+
+                            test_defer_fail [list catch [list $primary config set rdb-key-save-delay 0]]
+                            $primary config set rdb-key-save-delay 10000000
+                            $primary bgrewriteaof
+                            wait_for_condition 50 100 {
+                                [s -1 aof_rewrite_in_progress] == 1
+                            } else {
+                                fail "AOF rewrite did not start"
+                            }
+                            catch {exec kill -9 [get_child_pid -1]}
+                            waitForBgrewriteaof $primary
+                            $primary config set rdb-key-save-delay 0
+
+                            $primary set after_failed_rw 1
+                            wait_for_ofs_sync $primary $replica
+                            assert_no_match "*reploff:*" [read_binary_file [get_last_incr_aof_path $primary]]
+
+                            restart_server -1 true false
+                            set primary [srv -1 client]
+                            wait_for_sync $replica
+                            wait_for_ofs_sync $primary $replica
+                            wait_for_aof_on $replica
+                            assert_equal 1 [status $primary sync_full]
+                            assert_equal 0 [status $primary sync_partial_ok]
+                            assert_equal {} [$primary get failed_rw_k]
+                            assert_equal {} [$replica get failed_rw_k]
+                            assert_equal [$primary debug digest] [$replica debug digest]
+
+                            # 2. A replica-only write occurring while BGREWRITEAOF is running
+                            # must keep offsets suspended even after that rewrite finishes.
+                            $primary config set rdb-key-save-delay 500000
+                            set loglines [count_log_lines -1]
+                            $primary bgrewriteaof
+                            wait_for_condition 50 100 {
+                                [s -1 aof_rewrite_in_progress] == 1
+                            } else {
+                                fail "Second AOF rewrite did not start"
+                            }
+                            $primary eval {
+                                server.set_repl(server.REPL_REPLICA)
+                                server.call('SET', 'during_rw_k', '1')
+                            } 0
+                            assert_equal 1 [s -1 aof_rewrite_in_progress]
+                            $primary config set rdb-key-save-delay 0
+                            waitForBgrewriteaof $primary
+                            verify_no_log_message -1 "*Resuming AOF replication offsets*" $loglines
+
+                            $primary set after_during_rw 1
+                            wait_for_ofs_sync $primary $replica
+                            assert_no_match "*reploff:*" [read_binary_file [get_last_incr_aof_path $primary]]
+
+                            restart_server -1 true false
+                            set primary [srv -1 client]
+                            wait_for_sync $replica
+                            wait_for_ofs_sync $primary $replica
+                            wait_for_aof_on $replica
+                            assert_equal 1 [status $primary sync_full]
+                            assert_equal 0 [status $primary sync_partial_ok]
+                            assert_equal {} [$primary get during_rw_k]
+                            assert_equal {} [$replica get during_rw_k]
+                            assert_equal [$primary debug digest] [$replica debug digest]
+
+                            # 3. A replica-only write while aof-replication-offsets is disabled
+                            # keeps offsets suspended once enabled at runtime until a rewrite.
+                            test_defer_fail [list catch [list $primary config set aof-replication-offsets yes]]
+                            $primary config set aof-replication-offsets no
+                            $primary eval {
+                                server.set_repl(server.REPL_REPLICA)
+                                server.call('SET', 'pre_enable_k', '1')
+                            } 0
+                            set loglines [count_log_lines -1]
+                            $primary config set aof-replication-offsets yes
+                            wait_for_log_messages -1 {"*AOF replication offsets are suspended until the next AOF rewrite completes*"} $loglines 50 100
+
+                            set size_before [file size [get_last_incr_aof_path $primary]]
+                            $primary set after_enable 1
+                            wait_for_ofs_sync $primary $replica
+                            set tail [string range [read_binary_file [get_last_incr_aof_path $primary]] $size_before end]
+                            assert_match "*after_enable*" $tail
+                            assert_no_match "*reploff:*" $tail
+
+                            restart_server -1 true false
+                            set primary [srv -1 client]
+                            wait_for_sync $replica
+                            wait_for_ofs_sync $primary $replica
+                            wait_for_aof_on $replica
+                            assert_equal 1 [status $primary sync_full]
+                            assert_equal 0 [status $primary sync_partial_ok]
+                            assert_equal {} [$primary get pre_enable_k]
+                            assert_equal {} [$replica get pre_enable_k]
+                            assert_equal [$primary debug digest] [$replica debug digest]
+                        } {} {valgrind:skip}
+                    }
+                }
+            }
+        }
+    }
 }

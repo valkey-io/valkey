@@ -2465,6 +2465,8 @@ void initServerConfig(void) {
     server.aof_running_checksum = 0;
     server.aof_integrity_active = 0;
     server.aof_last_replid[0] = '\0';
+    server.aof_repl_offsets_suspended = false;
+    server.aof_repl_diverged_during_rewrite = false;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
     server.aof_rewrite_time_last = -1;
     server.aof_rewrite_time_start = -1;
@@ -4438,6 +4440,10 @@ void call(client *c, int flags) {
             propagate_flags &= ~PROPAGATE_REPL;
         if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
             propagate_flags &= ~PROPAGATE_AOF;
+
+        if (dirty && (propagate_flags & PROPAGATE_REPL) && !(propagate_flags & PROPAGATE_AOF)) {
+            aofMarkReplOffsetDiverged();
+        }
 
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */

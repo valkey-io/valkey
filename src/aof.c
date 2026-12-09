@@ -1146,6 +1146,8 @@ void stopAppendOnly(void) {
      * would corrupt that file. */
     aofResetRetryBuf();
     server.aof_integrity_active = 0;
+    server.aof_repl_offsets_suspended = false;
+    server.aof_repl_diverged_during_rewrite = false;
 }
 
 /* Called when the user switches from "appendonly no" to "appendonly yes"
@@ -1310,6 +1312,8 @@ int restartAOFWithSyncRdb(void) {
     server.aof_running_checksum = 0;
     server.aof_integrity_active = server.aof_integrity_check;
     server.aof_last_replid[0] = '\0';
+    server.aof_repl_offsets_suspended = false;
+    server.aof_repl_diverged_during_rewrite = false;
     server.aof_state = AOF_ON;
 
     serverLog(LL_NOTICE, "Reused RDB file from primary sync as AOF base file: %s", new_base_filename);
@@ -1445,10 +1449,27 @@ static void aofSelectDb(int dictid) {
     server.aof_selected_db = dictid;
 }
 
+/* Called when a write is propagated to replicas without the AOF (e.g. via Lua
+ * server.set_repl(REPL_REPLICA) or module flag A). Suspends recording
+ * replication offsets until an AOF rewrite produces a base that includes it. */
+void aofMarkReplOffsetDiverged(void) {
+    if (server.aof_state == AOF_OFF || server.primary_host != NULL ||
+        !server.replication_allowed || server.loading)
+        return;
+    if (!server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
+        serverLog(LL_WARNING,
+                  "A write was propagated to replicas without the AOF; suspending AOF replication "
+                  "offsets until the next AOF rewrite completes.");
+    }
+    server.aof_repl_offsets_suspended = true;
+    server.aof_repl_diverged_during_rewrite = true;
+}
+
 /* Populates rsi when aof-replication-offsets is enabled and the server has a
  * valid replication ID and offset to record in the AOF. */
 static rdbSaveInfo *aofPopulateReplSaveInfo(rdbSaveInfo *rsi) {
-    if (!server.aof_repl_offsets || !rdbPopulateSaveInfo(rsi)) return NULL;
+    if (!server.aof_repl_offsets || server.aof_repl_offsets_suspended || !rdbPopulateSaveInfo(rsi))
+        return NULL;
     if ((server.primary && server.primary->flag.pre_psync) ||
         (server.cached_primary && server.cached_primary->flag.pre_psync))
         return NULL;
@@ -3777,6 +3798,7 @@ int rewriteAppendOnlyFileBackground(void) {
     /* The new base records where the chain of the INCR file opened above starts. */
     server.aof_rewrite_integrity = server.aof_integrity_active;
     server.aof_rewrite_base_checksum = server.aof_running_checksum;
+    server.aof_repl_diverged_during_rewrite = false;
 
     if ((childpid = serverFork(CHILD_TYPE_AOF)) == 0) {
         char tmpfile[256];
@@ -3788,6 +3810,10 @@ int rewriteAppendOnlyFileBackground(void) {
             serverSetProcTitle("valkey-aof-rewrite");
         }
         serverSetCpuAffinity(server.aof_rewrite_cpulist);
+        /* The rewritten base is a full snapshot of memory at fork time, so it
+         * includes any prior writes that bypassed the AOF and can record its
+         * replication ID and offset. */
+        server.aof_repl_offsets_suspended = false;
         snprintf(tmpfile, 256, "temp-rewriteaof-bg-%d.aof", (int)getpid());
         if (rewriteAppendOnlyFile(tmpfile) == C_OK) {
             serverLog(LL_NOTICE, "Successfully created the temporary AOF base file %s", tmpfile);
@@ -4037,6 +4063,12 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
+
+        bool was_suspended = server.aof_repl_offsets_suspended;
+        server.aof_repl_offsets_suspended = server.aof_repl_diverged_during_rewrite;
+        if (was_suspended && !server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
+            serverLog(LL_NOTICE, "Resuming AOF replication offsets after AOF rewrite completed.");
+        }
 
         serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
         /* Change state from WAIT_REWRITE to ON if needed */

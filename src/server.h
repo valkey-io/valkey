@@ -2205,6 +2205,9 @@ struct valkeyServer {
     int aof_repl_offsets;               /* Record the replication offset in AOF headers. */
     /* Replication ID last recorded in the current INCR file. */
     char aof_last_replid[CONFIG_RUN_ID_SIZE + 1];
+    /* Replica-only writes suspend reploff until a rewrite completes without another. */
+    bool aof_repl_offsets_suspended;
+    bool aof_repl_diverged_during_rewrite;
     uint64_t aof_rewrite_base_checksum; /* AOF running checksum at the start of rewrite */
     int aof_rewrite_integrity;          /* The INCR file opened at the start of rewrite has integrity headers. */
     sds aof_retry_buf;                  /* Unwritten remainder of a partially written AOF block (header + commands).
@@ -3577,6 +3580,7 @@ void aofRemoveTempFile(pid_t childpid, int from_signal);
 int rewriteAppendOnlyFileBackground(void);
 int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi);
 void aofRecordReplicationOffset(void);
+void aofMarkReplOffsetDiverged(void);
 void stopAppendOnly(void);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);

@@ -186,12 +186,17 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_condition 1000 50 {
             [isolate_node_without_failure_state 2]
         } else {
+            for {set i 0} {$i < [llength $::servers]} {incr i} {
+                puts "R $i cluster nodes:\n[R $i cluster nodes]"
+            }
             fail "Cluster still has failure flags or failure reports"
         }
 
         set status [catch {
             # Kill two primaries to observe partial failure on the remaining one.
-            # The test cleanup resumes them.
+            # The test cleanup resumes them. Node 2 drops all messages, so it
+            # also flags them as PFAIL by itself. The pauses keep nodes 0 and 1
+            # from marking node 2 as FAIL, like in a real partial failure.
             pause_process [srv 0 pid]
             pause_process [srv -1 pid]
 

@@ -750,16 +750,16 @@ uint64_t kvstoreIncrementallyRehash(kvstore *kvs, uint64_t threshold_us) {
         elapsed_us = elapsedUs(timer);
 
         if (steps == 0 && !hashtableIsRehashingPaused(ht)) {
-            /* The resize policy doesn't allow rehashing. This applies to all
-             * the hash tables, so there is nothing more we can do now. */
+            /* The (global) resize policy doesn't allow rehashing. This applies
+             * to all hash tables, so there is nothing more we can do now. */
             break;
         }
         if (elapsed_us >= threshold_us) {
             break; /* Reached the time limit. */
         }
-        /* If rehashing is paused for this hash table, it is still in the
-         * list. Move on to the next one instead of retrying the same one
-         * until the time limit is reached. */
+        /* If there's still time left, we've either finished the current hash
+         * table, or the current table has rehashing paused.  Move onto
+         * the next hash table. */
         node = next;
     }
     return elapsed_us;

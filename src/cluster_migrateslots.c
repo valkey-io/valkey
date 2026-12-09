@@ -217,11 +217,22 @@ static bool verifySlotMigrationIndex(void) {
 
 /* Rebuilds the index from server.cluster->slot_migration_jobs if a job was
  * added, freed, or moved between finished and unfinished states since the last
- * rebuild. Every lookup that reads the index calls this first. With debug
- * assertions enabled, check even a clean index to catch missed invalidation. */
+ * rebuild. Every lookup that reads the index calls this first.
+ *
+ * With debug assertions enabled, also check a clean index to catch a missed
+ * invalidation. Do this at most once per event loop iteration: lookups run on
+ * every write and once per slot in clusterUpdateSlotsConfigWith(), and each
+ * check zero-fills and compares two 16 KiB arrays. With a check on every
+ * lookup, one slot claim blocked the node for about a second on musl and
+ * valgrind. A missed invalidation leaves the index stale until the next
+ * rebuild, so the first lookup in a later iteration still catches it. */
 static void refreshSlotMigrationIndex(void) {
     if (slot_migration_index.clean) {
-        debugServerAssert(verifySlotMigrationIndex());
+        static monotime last_verified_el_start = 0;
+        if (server.enable_debug_assert && server.el_start != last_verified_el_start) {
+            last_verified_el_start = server.el_start;
+            serverAssert(verifySlotMigrationIndex());
+        }
         return;
     }
     slot_migration_index.clean = true;

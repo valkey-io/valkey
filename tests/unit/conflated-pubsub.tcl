@@ -514,7 +514,7 @@ start_server {tags {"pubsub external:skip"}} {
         } else {
             fail "pending state did not drain"
         }
-        test_config_set r conflated-pubsub-interval-ms 60000
+        test_config_set r conflated-pubsub-interval-ms 2147483647
         test_config_set r conflated-pubsub-max-pending-keys 20000
         test_config_set r conflated-pubsub-max-total-pending-keys 0
         test_config_set r conflated-pubsub-max-pending-bytes 0

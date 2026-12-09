@@ -3957,7 +3957,7 @@ standardConfig static_configs[] = {
     createIntConfig("conflated-pubsub-max-total-pending-keys", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_total_pending_keys, 1000000, INTEGER_CONFIG, NULL, NULL),
     createEnumConfig("conflated-pubsub-overflow-policy", NULL, MODIFIABLE_CONFIG, conflated_overflow_enum, server.pubsub_conflated_overflow_policy, PUBSUB_CONFLATED_DROP_NEWEST, NULL, NULL),
     createIntConfig("conflated-pubsub-flush-budget", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.pubsub_conflated_flush_budget, 4096, INTEGER_CONFIG, NULL, NULL),
-    createSizeTConfig("conflated-pubsub-backpressure-bytes", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.pubsub_conflated_backpressure_bytes, 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
+    createSizeTConfig("conflated-pubsub-backpressure-bytes", NULL, MODIFIABLE_CONFIG, 0, (long long)(SIZE_MAX > (size_t)LLONG_MAX ? (size_t)LLONG_MAX : SIZE_MAX), server.pubsub_conflated_backpressure_bytes, 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),

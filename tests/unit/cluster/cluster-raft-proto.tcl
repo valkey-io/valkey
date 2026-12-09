@@ -2839,7 +2839,7 @@ test "Raft proto: SET_REPLICA_OF doesn't move a primary away from its replicas" 
         # - FAILOVER R to primary
         # - R runs CLUSTER REPLICATE NO ONE
         # The last entry should not allow R and slot 100 to move to a new shard,
-        # this would leave its replica P behind. Of course, we set slot epochs correctly
+        # this would leave its replica P behind. Of course, we set shard epochs correctly
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
 

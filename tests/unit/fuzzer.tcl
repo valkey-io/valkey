@@ -3,7 +3,13 @@ tags {"slow"} {
         # Run the fuzzer against the current server and fail on a malformed reply.
         # A non-zero exit, for example from a client timeout, doesn't fail the test.
         proc run_fuzzer {args} {
-            set err [catch {exec $::VALKEY_BENCHMARK_BIN -p [srv 0 port] -c 20 -n 100000 --fuzz --fuzz-loglevel info {*}$args 2>@1} output]
+            # The daily sanitizer jobs set FUZZ_DURATION to fuzz for that many seconds.
+            if {[info exists ::env(FUZZ_DURATION)]} {
+                set limit [list --duration $::env(FUZZ_DURATION)]
+            } else {
+                set limit [list -n 100000]
+            }
+            set err [catch {exec $::VALKEY_BENCHMARK_BIN -p [srv 0 port] -c 20 {*}$limit --fuzz --fuzz-loglevel info {*}$args 2>@1} output]
             set malformed [regexp {Malformed replies: [1-9]} $output]
             if {$malformed || ($err && $::verbose)} {
                 puts $output

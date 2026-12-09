@@ -24,6 +24,26 @@ proc raft_find_voter {leader n {exclude -1}} {
     return -1
 }
 
+# Start from cluster-voter no so the test controls the initial placement.
+proc raft_set_initial_voter_zones {zones} {
+    set i 0
+    foreach zone $zones {
+        R $i CONFIG SET availability-zone $zone cluster-voter yes
+        incr i
+    }
+    wait_for_raft_cluster_size $i
+}
+
+# Let the leader reconcile across two heartbeats with the candidate caught up.
+proc raft_assert_no_voter_change {candidate loglines} {
+    set id [R $candidate CLUSTER MYID]
+    set line [count_log_lines 0]
+    for {set i 0} {$i < 2} {incr i} {
+        lassign [wait_for_log_messages 0 [list "*Sending AE to $id:*count=0*"] $line 100 50] _ line
+    }
+    verify_no_log_message 0 "*Leader appended *VOTER*" $loglines
+}
+
 tags {external:skip cluster singledb} {
 
 start_cluster 2 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 10000}} {
@@ -53,6 +73,102 @@ start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
         after 2000
         assert_equal 5 [CI 0 cluster_size]
         assert_equal 0 [raft_inflight_count [srv 0 client] ADD_VOTER]
+    }
+}
+
+start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel debug}} {
+    test "Raft autopromote: a third zone makes a 3/2 voting set tolerate a zone outage" {
+        raft_set_initial_voter_zones {B A A A B}
+        foreach i {1 2 3 4} {raft_set_voter $i auto}
+        set loglines [count_log_lines 0]
+        R 5 CONFIG SET availability-zone C cluster-voter auto
+        wait_for_condition 100 50 {
+            [CI 5 cluster_raft_role] eq "follower" && [CI 0 cluster_size] == 5
+        } else {fail "The third zone did not replace a voter in A"}
+        assert {![cluster_has_flag [cluster_get_node_by_id 0 [R 4 CLUSTER MYID]] learner]}
+        verify_log_message 0 "*Applied ADD_VOTER*Applied DEL_VOTER*" $loglines
+
+        set loglines [count_log_lines 0]
+        R 6 CONFIG SET availability-zone D cluster-voter auto
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        raft_assert_no_voter_change 6 $loglines
+
+        foreach i {1 2 3} {pause_process [srv -$i pid]}
+        assert_equal OK [R 0 CLUSTER DELSLOTS 0]
+    }
+}
+
+start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel debug}} {
+    test "Raft autopromote: reduce a majority zone one eligible follower at a time" {
+        raft_set_initial_voter_zones {A A A A B}
+        foreach i {0 1} {raft_set_voter $i auto}
+        set loglines [count_log_lines 0]
+        R 5 CONFIG SET availability-zone B cluster-voter auto
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        raft_assert_no_voter_change 5 $loglines
+
+        # A third zone is available, but the leader is the only auto voter in A.
+        set loglines [count_log_lines 0]
+        raft_set_voter 1 yes
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        R 6 CONFIG SET availability-zone C cluster-voter auto
+        raft_assert_no_voter_change 6 $loglines
+        assert_equal leader [CI 0 cluster_raft_role]
+
+        raft_set_voter 1 auto
+        wait_for_condition 100 50 {
+            [CI 1 cluster_raft_role] eq "learner" && [CI 6 cluster_raft_role] eq "follower"
+        } else {fail "4/1/0 did not move to 3/1/1"}
+        # Even with R4's zone unknown, A still holds three of five votes.
+        set loglines [count_log_lines 0]
+        R 4 CONFIG SET availability-zone ""
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        raft_set_voter 2 auto
+        wait_for_condition 100 50 {
+            [CI 2 cluster_raft_role] eq "learner" && [CI 5 cluster_raft_role] eq "follower"
+        } else {fail "The second eligible A voter did not move to B"}
+        assert_equal 5 [CI 0 cluster_size]
+    }
+}
+
+start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no cluster-node-timeout 1500}} {
+    test "Raft autopromote: fill vacancies from the least represented eligible zone" {
+        raft_set_initial_voter_zones {A A B}
+        foreach {i zone} {3 A 4 B 5 C 6 C} {
+            set loglines [count_log_lines 0]
+            R $i CONFIG SET availability-zone $zone
+            wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        }
+        # Make all three learners eligible before the leader chooses the next two voters.
+        R 0 DEBUG PAUSE-CRON 1
+        test_defer {R 0 DEBUG PAUSE-CRON 0}
+        set applied [CI 0 cluster_raft_last_applied]
+        set loglines [count_log_lines 0]
+        foreach i {3 4 5} {raft_set_voter $i auto}
+        wait_for_condition 100 50 {
+            [CI 3 cluster_raft_last_applied] >= $applied + 3 &&
+            [CI 4 cluster_raft_last_applied] >= $applied + 3 &&
+            [CI 5 cluster_raft_last_applied] >= $applied + 3
+        } else {fail "Learners did not catch up"}
+        R 0 DEBUG PAUSE-CRON 0
+        wait_for_raft_cluster_size 5
+        assert_equal follower [CI 4 cluster_raft_role]
+        assert_equal follower [CI 5 cluster_raft_role]
+        verify_no_log_message 0 "*Leader appended DEL_VOTER*" $loglines
+
+        # Losing C leaves two learners to choose from, one in A and one in C.
+        raft_set_voter 6 auto
+        pause_process [srv -5 pid]
+        wait_for_condition 200 50 {
+            [CI 6 cluster_raft_role] eq "follower" && [CI 0 cluster_size] == 5
+        } else {fail "The failed C voter was not replaced from C"}
+        assert_equal learner [CI 3 cluster_raft_role]
+
+        R 3 CONFIG SET availability-zone ""
+        pause_process [srv -4 pid]
+        wait_for_condition 200 50 {
+            [CI 3 cluster_raft_role] eq "follower" && [CI 0 cluster_size] == 5
+        } else {fail "An unknown zone blocked the only remaining replacement"}
     }
 }
 

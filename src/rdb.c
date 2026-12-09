@@ -4495,7 +4495,8 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
         client *replica = ln->value;
         if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END) {
             /* Check replica has the exact requirements */
-            if (!isReplicaInCohort(replica, req, rdbver, compr)) continue;
+            replCohortKey cohort_key = {req, rdbver, compr};
+            if (!isReplicaInCohort(replica, &cohort_key)) continue;
 
             conns[connsnum++] = replica->conn;
             if (dual_channel) {

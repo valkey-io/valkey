@@ -1,6 +1,6 @@
 #define SERVER_NAME "valkey"
-#define VALKEY_VERSION "7.2.16"
-#define VALKEY_VERSION_NUM 0x00070210
+#define VALKEY_VERSION "7.2.17"
+#define VALKEY_VERSION_NUM 0x00070211
 
 /* Redis compatibility version, should never
  * exceed 7.2.x. */

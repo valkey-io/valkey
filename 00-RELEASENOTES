@@ -11,6 +11,40 @@ Upgrade urgency levels:
 | CRITICAL | There is a critical bug affecting MOST USERS. Upgrade ASAP.         |
 | SECURITY | There are security fixes in the release.                            |
 
+Valkey 7.2.17  -  Released Wed 09 December 2026
+-----------------------------------------------
+
+Upgrade urgency SECURITY: This release includes security fixes we recommend you apply as soon as possible.
+
+### Security Fixes
+* CVE-2026-125939: Add a test for the script debugger use-after-free when the enabling client disconnects by @roshkhatri, @madolson (#5828)
+* CVE-2026-125944: Fix Sentinel hello messages disclosing the primary's password and redirecting monitoring to an attacker address by @roshkhatri, @madolson (#5826)
+* CVE-2026-125945: Fix Sentinel configuration injection through a newline in a hello hostname by @roshkhatri, @madolson (#5827)
+
+### Bug Fixes
+* Fix config rewrite producing negative values for unsigned memory configs by @enjoy-binbin (#3440)
+* Replicas now retry PSYNC when the primary replies -BUSY instead of downgrading to legacy SYNC, which broke WAIT, PSYNC and FAILOVER by @enjoy-binbin (#4140)
+* Reject module write commands while the server is paused for writes, preventing a crash from module timer callbacks during `CLIENT PAUSE WRITE` or `CLUSTER FAILOVER` by @smkher (#3645)
+* Fix `ValkeyModule_GetClusterNodeInfo` failing or reading out of bounds when given a node ID that is not null terminated, as returned by `ValkeyModule_GetClusterNodesList` by @deepakrn (#2933)
+* Reject CLUSTER ADDSLOTS/DELSLOTS/ADDSLOTSRANGE/DELSLOTSRANGE/FLUSHSLOTS on replicas, preventing an assertion failure on a later CLUSTER REPLICATE by @enjoy-binbin (#4020)
+* Fix `valkey-check-rdb` and server startup hanging at 100% CPU on an RDB file truncated or corrupted between fields inside a module value by @Baraa-Hasheesh (#5476)
+* Fix client-side caching clients keeping stale values after `SWAPDB` by sending tracking invalidations to all tracking clients by @cueon (#5690)
+* Fix `BITFIELD` not being propagated to replicas and the AOF when `OVERFLOW FAIL` rejects every write but the key is still created or grown by @xhon-pelushi (#5611)
+* Fix a memory leak when a writable replica is promoted to primary after keys with an expiration were written directly to it by @li-benson (#2953)
+* Fix `CLIENT TRACKING ON BCAST` with overlapping prefixes in the same command sending both an error and `OK` and still registering the prefixes by @beebs-systap (#3583)
+* `DEBUG RELOAD` and `DEBUG LOADAOF` now return a LOADING error while the dataset is loading, avoiding a possible panic by @enjoy-binbin (#4877)
+* CONFIG REWRITE now quotes the replicaof host, so hosts with spaces or newlines no longer corrupt the config file by @madolson (#5176)
+* Fix a crash from an out-of-bounds read in `PFADD` when an element is 2^31 bytes or larger by @madolson (#5132)
+* Automatic RDB snapshots and AOF rewrites are no longer postponed while a forked SCRIPT DEBUG session is open by @madolson (#5153)
+* Fix the crash report's fast memory test writing past its region list on Linux when the process has more anonymous memory mappings than the list can hold by @JimB123 (#5379)
+* Fix `FUNCTION LIST` echoing CR/LF from an unknown argument into its error reply, which could inject an extra reply and desynchronize the client by @tatikoma (#5369)
+* Fix AOF rewrite dropping consumer group pending entries (PEL) whose stream entry was deleted or trimmed by @quanyeyang (#4973)
+* Fix stopping AOF during a rewrite reaping an exited forked `SCRIPT DEBUG` session, which caused repeated `waitpid()` errors and a `SIGKILL` to a stale pid on shutdown by @sarthakaggarwal97 (#5529)
+* Fix a use-after-free that could crash a cluster node receiving a cluster bus forgotten-node extension in which the sender names itself by @roshkhatri (#4675)
+* Fix cluster nodes adopting stale replica claims that form a replication cycle in their cluster view, which could trigger an assertion crash in builds with debug assertions by @Baraa-Hasheesh (#5452)
+* Reject oversized cluster module messages whose length would overflow the 32-bit message size and cause an undersized buffer allocation by @shuvajyotikar13 (#5269)
+* Limit the Lua debugger to the client that runs the session, so `SCRIPT DEBUG YES/SYNC` no longer makes other clients' scripts run under the debugger by @yanamolo (#5596)
+
 Valkey 7.2.16  -  Released Wed 18 November 2026
 -----------------------------------------------
 
@@ -401,25 +435,31 @@ Bug fixes
 * Akanksha Trehun @magic-peach
 * Bany @9bany
 * Bara' Hasheesh @Baraa-Hasheesh
+* Benson-li @li-benson
 * Binbin @enjoy-binbin
 * Björn Svensson @bjosv
+* Brad Bebee @beebs-systap
 * charsyam @charsyam
 * chenshi @chenshi5012
 * Christopher Lim @christopherlim98
 * chzhoo @chzhoo
+* Deepak Nandihalli @deepakrn
 * eifrah-aws @eifrah-aws
 * Harkrishn Patro @hpatro
 * Himangshu Deka @KewangZhili
 * Jacob Murphy @murphyjacob4
 * Jerry Zhao @thweetkomputer
+* Jim Brunner @JimB123
 * Jinghao Lei @rayjinghaolei
 * jjuleslasarte @jjuleslasarte
 * KimHuiSu @Tarte12
+* Kyuwon Jeong @cueon
 * Leo Murillo @leomurillo
 * Luke Palmer @lukepalmer
 * Madelyn Olson @madolson
 * Nadav Levanoni @nadav-levanoni
 * Nikhil Manglore @Nikhil-Manglore
+* Oz Kaiser @tatikoma
 * Parth @parthpatel
 * Ping Xie @PingXie
 * pirate329 @pirate329
@@ -435,6 +475,7 @@ Bug fixes
 * Sarthak Aggarwal @sarthakaggarwal97
 * Sasidharan Gopal @Sasidharan3094
 * Saurabh K @smkher
+* SHUVA JYOTI KAR @shuvajyotikar13
 * skyfirelee @artikell
 * Sumit Sharma @sumitk163
 * Taeknology @Taeknology
@@ -444,7 +485,9 @@ Bug fixes
 * Viktor Söderqvist @zuiderkwast
 * Vitah Lin @vitahlin
 * Wen Hui @hwware
+* xhon-pelushi @xhon-pelushi
 * Yair Gottdenker @yairgott
+* Yana Molodetsky @yanamolo
 * Yang Zhao @yang-z-o
 * zhaozhao.zz @soloestoy
 * Ziyang Zeng (For creating the logo!)

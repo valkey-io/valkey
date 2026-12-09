@@ -2854,6 +2854,72 @@ test "Raft proto: SET_REPLICA_OF doesn't move a primary away from its replicas" 
     }
 }
 
+test "Raft proto: SET_REPLICA_OF is rejected when attempting to promote an existing primary" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # L leads a cluster of L and us (voters) and P (learner):
+        # - P owns every slot and we replicate P
+        # - We run CLUSTER REPLICATE NO ONE, proposing our promotion
+        # - L commits FAILOVER us to primary, then our proposal, now stale
+        # - We retry it, ack a write as the new primary, then L commits the retry
+        # The retry should be rejected: completing it would make the command flush
+        # the data we now serve
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_shard [string repeat a 40]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$self_shard"
+
+        set listen_l [raft_listen l_cport]
+        set l_id [string repeat "1" 40]
+        set l_addr "127.0.0.1:[expr {$l_cport - 10000}]@$l_cport,,tls-port=0,shard-id=[string repeat b 40]"
+
+        set p_id [string repeat "2" 40]
+        set p_shard [string repeat c 40]
+        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+
+        set entries [list \
+            "1 NODE_JOIN $l_id $l_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter" \
+            "1 NODE_JOIN $p_id $p_addr learner" \
+            "1 SLOT_CHANGE - 0 $p_id 0 0-16383" \
+            "1 SET_REPLICA_OF $self_id $self_shard 0 $p_id $p_shard 0" \
+            "1 FAILOVER $self_id $p_id $p_shard 1"]
+
+        # First, we commit up to us replicating P
+        raft_send $fd "AE $l_id 1 0 0 5 0 6\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 6 *" [raft_recv_until $fd "AE_ACK *"]
+        set out_l [raft_accept $listen_l]
+
+        # Then, we propose our promotion
+        set rd [valkey_deferring_client]
+        $rd cluster replicate no one
+        set propose [raft_recv_until $out_l "PROPOSE SET_REPLICA_OF *"]
+        set entry [string range $propose [string length "PROPOSE "] end]
+
+        # L commits the FAILOVER and our proposal
+        raft_send $fd "AE $l_id 1 6 1 7 0 1\n1 $entry"
+        assert_match "AE_ACK 1 1 7 *" [raft_recv_until $fd "AE_ACK *"]
+        set propose [raft_recv_until $out_l "PROPOSE SET_REPLICA_OF *"]
+        set entry [string range $propose [string length "PROPOSE "] end]
+
+        assert_equal OK [R 0 SET foo bar]               ; # We ack a write as a new primary
+        raft_send $fd "AE $l_id 1 7 1 8 0 1\n1 $entry"  ; # L commits the entry
+        assert_error "*rejected*" {$rd read}            ; # The command (promotion) fails
+        assert_equal acked [R 0 GET k]                  ; # Our data isn't flushed
+
+        $rd close
+        close $fd
+        close $out_l
+        close $listen_l
+    }
+}
 
 test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {

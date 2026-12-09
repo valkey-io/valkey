@@ -5132,6 +5132,13 @@ int cancelReplicationHandshake(int reconnect) {
     return 1;
 }
 
+/* Returns true if server.cached_primary already matches our current replication
+ * ID and offset. */
+static bool cachedPrimaryMatchesMyself(void) {
+    return server.cached_primary != NULL && server.cached_primary->repl_data->reploff == server.primary_repl_offset &&
+           memcmp(server.cached_primary->repl_data->replid, server.replid, CONFIG_RUN_ID_SIZE) == 0;
+}
+
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
     int was_primary = server.primary_host == NULL;
@@ -5178,7 +5185,9 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
 
     /* Before destroying our primary state, create a cached primary using
      * our own parameters, to later PSYNC with the new primary. */
-    if (was_primary && !full_sync_required) {
+    if (full_sync_required) {
+        replicationDiscardCachedPrimary();
+    } else if (was_primary && !cachedPrimaryMatchesMyself()) {
         /* In cluster mode a restarted replica also gets here, since
          * primary_host isn't set at startup. loadDataFromDisk() may already
          * have restored a cached primary with our replid and offset, in the
@@ -5187,11 +5196,8 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
          * primary with another replid or offset is from an earlier point of
          * our history, e.g. one cached late after REPLICAOF NO ONE, and must
          * not be used to PSYNC. */
-        if (!server.cached_primary || server.cached_primary->repl_data->reploff != server.primary_repl_offset ||
-            memcmp(server.cached_primary->repl_data->replid, server.replid, CONFIG_RUN_ID_SIZE)) {
-            replicationDiscardCachedPrimary();
-            replicationCachePrimaryUsingMyself();
-        }
+        replicationDiscardCachedPrimary();
+        replicationCachePrimaryUsingMyself();
     }
 
     /* Fire the role change modules event. */

@@ -2509,6 +2509,7 @@ struct valkeyServer {
     unsigned long long pubsub_conflated_defrag_scanned;      /* # of clients visited by the conflated defrag stage */
     unsigned long long pubsub_conflated_defrag_runs;         /* # of completed conflated defrag walks */
     struct conflatedInterval *pubsub_conflated_intervals;    /* interval -> due-ordered slots */
+    rax *pubsub_conflated_intervals_by_ms;                   /* int32 interval -> conflatedInterval */
     struct conflatedInterval **pubsub_conflated_heap;        /* min-heap of non-empty interval buckets */
     size_t pubsub_conflated_heap_len;
     size_t pubsub_conflated_heap_cap;
@@ -2525,7 +2526,7 @@ struct valkeyServer {
     int pubsub_conflated_max_pending_bytes;       /* per-client pending payload byte cap; 0 = unlimited */
     int pubsub_conflated_max_total_pending_bytes; /* global pending payload byte cap; 0 = unlimited */
     int pubsub_conflated_max_pending_keys;        /* per-client pattern entry cap; 0 = unlimited */
-    int pubsub_conflated_max_total_pending_keys;  /* global pending slot+entry cap; 0 = unlimited */
+    int pubsub_conflated_max_total_pending_keys;  /* global pending payload slot cap; 0 = unlimited */
     int pubsub_conflated_overflow_policy;         /* drop_newest (default) or drop_oldest */
     int pubsub_conflated_flush_budget;            /* max deliveries per timer tick */
     size_t pubsub_conflated_backpressure_bytes;   /* defer delivery above this output-buffer size; 0 = off */

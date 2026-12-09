@@ -3260,6 +3260,7 @@ void initServer(void) {
     server.pubsub_conflated_defrag_scanned = 0;
     server.pubsub_conflated_defrag_runs = 0;
     server.pubsub_conflated_intervals = NULL;
+    server.pubsub_conflated_intervals_by_ms = raxNew();
     server.pubsub_conflated_heap = NULL;
     server.pubsub_conflated_heap_len = 0;
     server.pubsub_conflated_heap_cap = 0;
@@ -5072,10 +5073,11 @@ int processCommand(client *c) {
         c->cmd->proc != sunsubscribeCommand && c->cmd->proc != psubscribeCommand &&
         c->cmd->proc != cpsubscribeCommand && c->cmd->proc != punsubscribeCommand && c->cmd->proc != cpunsubscribeCommand &&
         c->cmd->proc != quitCommand && c->cmd->proc != resetCommand) {
-        sds pubsub_err = sdscatprintf(sdsempty(),
-                                      "Can't execute '%s': only (P|S)SUBSCRIBE / "
-                                      "(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
-                                      c->cmd->fullname);
+        sds pubsub_err = sdscatprintf(
+            sdsempty(),
+            "Can't execute '%s': only SUBSCRIBE, PSUBSCRIBE, SSUBSCRIBE, CSUBSCRIBE, CPSUBSCRIBE, "
+            "CSSUBSCRIBE and their UNSUBSCRIBE forms, PING, QUIT and RESET are allowed in this context",
+            c->cmd->fullname);
         sdsmapchars(pubsub_err, "\r\n", "  ", 2);
         rejectCommandSds(c, pubsub_err, 1);
         return C_OK;

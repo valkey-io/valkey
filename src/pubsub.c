@@ -559,10 +559,12 @@ static void conflatedLocalQueueUnlink(conflatedSub *sub) {
 }
 
 static conflatedInterval *conflatedIntervalFind(int32_t interval, int create) {
-    conflatedInterval *bi = server.pubsub_conflated_intervals;
-    while (bi && bi->interval_ms != interval) bi = bi->next;
-    if (bi || !create) return bi;
-    bi = zmalloc(sizeof(*bi));
+    unsigned char key[sizeof(interval)];
+    memcpy(key, &interval, sizeof(key));
+    void *value = NULL;
+    if (raxFind(server.pubsub_conflated_intervals_by_ms, key, sizeof(key), &value)) return value;
+    if (!create) return NULL;
+    conflatedInterval *bi = zmalloc(sizeof(*bi));
     bi->interval_ms = interval;
     bi->index = 0;
     bi->pattern_only = 0;
@@ -572,6 +574,7 @@ static conflatedInterval *conflatedIntervalFind(int32_t interval, int create) {
     bi->heap_idx = SIZE_MAX;
     if (bi->next) bi->next->prev = bi;
     server.pubsub_conflated_intervals = bi;
+    raxInsert(server.pubsub_conflated_intervals_by_ms, key, sizeof(key), bi, NULL);
     return bi;
 }
 
@@ -728,6 +731,9 @@ static void conflatedGlobalQueueUnlink(conflatedSub *sub) {
         else
             server.pubsub_conflated_intervals = bi->next;
         if (bi->next) bi->next->prev = bi->prev;
+        unsigned char key[sizeof(bi->interval_ms)];
+        memcpy(key, &bi->interval_ms, sizeof(key));
+        raxRemove(server.pubsub_conflated_intervals_by_ms, key, sizeof(key), NULL);
         zfree(bi);
     } else if (was_head) {
         conflatedHeapUpdate(bi);

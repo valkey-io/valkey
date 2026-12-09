@@ -279,7 +279,7 @@ start_server {tags {"pubsub external:skip"}} {
         set listener [socket -server conflated_accept 0]
         test_defer [list catch [list close $listener]]
         set busy_port [lindex [fconfigure $listener -sockname] 2]
-        assert_error {*CONFIG SET failed*} {
+        assert_error {*CONFIG SET failed*Unable to listen on this port*} {
             r config set conflated-pubsub-interval-ms 0 port $busy_port
         }
         close $listener

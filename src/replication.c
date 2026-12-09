@@ -1396,6 +1396,15 @@ compressionAlgo replSelectFullSyncCompression(int replica_capa) {
     return replicaAcceptsCompressionAlgorithm(replica_capa, disk_algo) ? disk_algo : ALGO_NONE;
 }
 
+/* Why a forkless save can't serve a sync cohort, on top of the reasons in
+ * forklessSaveFallbackReason(). */
+static forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr) {
+    if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) return FORKLESS_FALLBACK_EXCLUDE_DATA;
+    if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) return FORKLESS_FALLBACK_MISSING_INBAND_REPL;
+    if (compr != ALGO_NONE) return FORKLESS_FALLBACK_COMPRESSION;
+    return FORKLESS_FALLBACK_NONE;
+}
+
 /* The cohort a replica waiting for a full sync belongs to. */
 static replCohortKey replicaCohortKey(client *replica) {
     replCohortKey key;
@@ -1476,20 +1485,23 @@ int startBgsaveForReplication(int mincapa, const replCohortKey *cohort_key) {
 
     int chosen_save_type = resolveBgsaveType();
 
-    /* Forkless output can only emit an uncompressed RDB, and on a socket also
-     * requires the replica to support inline replication.
-     * For any cohort it cannot serve, fall back to fork. */
+    /* For any cohort forkless cannot serve, fall back to fork. */
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
         const char *reason = NULL;
-        if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
+        switch (forklessSyncFallbackReason(socket_target, req, mincapa, sync_compression_algo)) {
+        case FORKLESS_FALLBACK_EXCLUDE_DATA:
             server.stat_forkless_fallbacks_exclude_data++;
             reason = "cohort requested an RDB without keyspace data";
-        } else if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) {
+            break;
+        case FORKLESS_FALLBACK_MISSING_INBAND_REPL:
             server.stat_forkless_fallbacks_missing_inband_repl++;
             reason = "replica does not support inline replication";
-        } else if (sync_compression_algo != ALGO_NONE) {
+            break;
+        case FORKLESS_FALLBACK_COMPRESSION:
             server.stat_forkless_fallbacks_compression++;
             reason = "cohort needs stream compression";
+            break;
+        default: break;
         }
         if (reason != NULL) {
             serverLog(LL_NOTICE, "Falling back to fork-based save for SYNC: %s", reason);

@@ -1857,10 +1857,10 @@ int isSaveInProgress(void) {
     return isForkBgsaveInProgress() || isForklessSaveInProgress();
 }
 
-/* Choose the background save method based on configuration. Returns forkless
- * only when it is configured, the infrastructure is enabled, and every loaded
- * module can handle a forkless save. Otherwise fall back to a fork-based save
- * and log why, so the fallback is not silent. */
+/* Choose the background save method. Returns forkless when it is configured and
+ * forklessSaveFallbackReason() finds nothing that prevents it. Otherwise falls
+ * back to a fork-based save and logs and counts why, so the fallback is not
+ * silent. */
 int resolveBgsaveType(void) {
     if (server.forkless_policy != FORKLESS_POLICY_PREFER_FORKLESS) return RDB_BGSAVE_TYPE_FORK;
 
@@ -1868,19 +1868,27 @@ int resolveBgsaveType(void) {
      * is enabled (enforced by config validation), so it must be enabled here. */
     serverAssert(server.forkless_infrastructure_enabled);
 
-    if (!moduleAllModulesHandleForkless()) {
+    switch (forklessSaveFallbackReason()) {
+    case FORKLESS_FALLBACK_MODULE:
         server.stat_forkless_fallbacks_module++;
         serverLog(LL_WARNING, "Falling back to fork-based save: forkless is configured but a loaded "
                               "module has not declared VALKEYMODULE_OPTIONS_HANDLE_FORKLESS");
         return RDB_BGSAVE_TYPE_FORK;
-    }
-    /* A forkless save currently doesn't include slot import state or importing keys. */
-    if (clusterIsAnySlotImporting()) {
+    case FORKLESS_FALLBACK_SLOT_IMPORT:
         server.stat_forkless_fallbacks_slot_import++;
         serverLog(LL_NOTICE, "Falling back to fork-based save: a slot import is in progress");
         return RDB_BGSAVE_TYPE_FORK;
+    default:
+        return RDB_BGSAVE_TYPE_FORKLESS;
     }
-    return RDB_BGSAVE_TYPE_FORKLESS;
+}
+
+/* Why a forkless save can't be used right now, for any save or sync. */
+forklessFallbackReason forklessSaveFallbackReason(void) {
+    if (!moduleAllModulesHandleForkless()) return FORKLESS_FALLBACK_MODULE;
+    /* A forkless save currently doesn't include slot import state or importing keys. */
+    if (clusterIsAnySlotImporting()) return FORKLESS_FALLBACK_SLOT_IMPORT;
+    return FORKLESS_FALLBACK_NONE;
 }
 
 /* Start a background save, choosing fork or forkless based on bgsave_type. */

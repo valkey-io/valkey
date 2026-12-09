@@ -1440,13 +1440,13 @@ static int aofWriteRetryBuf(void) {
 }
 
 /* Appends a SELECT to the AOF buffer if the AOF has another DB selected. */
-static void aofSelectDb(int dictid) {
-    if (dictid == -1 || dictid == server.aof_selected_db) return;
+static void aofSelectDb(int dbid) {
+    if (dbid == -1 || dbid == server.aof_selected_db) return;
     char seldb[64];
-    snprintf(seldb, sizeof(seldb), "%d", dictid);
+    snprintf(seldb, sizeof(seldb), "%d", dbid);
     server.aof_buf =
         sdscatprintf(server.aof_buf, "*2\r\n$6\r\nSELECT\r\n$%lu\r\n%s\r\n", (unsigned long)strlen(seldb), seldb);
-    server.aof_selected_db = dictid;
+    server.aof_selected_db = dbid;
 }
 
 /* Called when a write is propagated to replicas without the AOF (e.g. via Lua

@@ -2202,12 +2202,12 @@ struct valkeyServer {
     int aof_integrity_check;            /* Enable metadata integrity check in AOF */
     int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
     uint64_t aof_running_checksum;      /* Current AOF running checksum */
-    int aof_repl_offsets;               /* Record the replication offset in AOF headers. */
-    /* Replication ID last recorded in the current INCR file. */
-    char aof_last_replid[CONFIG_RUN_ID_SIZE + 1];
-    /* Replica-only writes suspend reploff until a rewrite completes without another. */
-    bool aof_repl_offsets_suspended;
-    bool aof_repl_diverged_during_rewrite;
+
+    int aof_repl_offsets;                         /* Record the replication offset in AOF headers. */
+    char aof_last_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID last recorded in the current INCR file. */
+    bool aof_repl_offsets_suspended;              /* Replica-only write bypassed AOF; suspend reploff until rewrite. */
+    bool aof_repl_diverged_during_rewrite;        /* Replica-only write occurred after the active rewrite forked. */
+
     uint64_t aof_rewrite_base_checksum; /* AOF running checksum at the start of rewrite */
     int aof_rewrite_integrity;          /* The INCR file opened at the start of rewrite has integrity headers. */
     sds aof_retry_buf;                  /* Unwritten remainder of a partially written AOF block (header + commands).

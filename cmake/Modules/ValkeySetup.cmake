@@ -371,7 +371,9 @@ if (PYTHON_EXE)
         DEPENDS ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py
         COMMAND sed '/Everything/,$$d' fmtargs.h > fmtargs.h.tmp
         COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py >> fmtargs.h.tmp
-        COMMAND mv fmtargs.h.tmp fmtargs.h
+        # Replace fmtargs.h only if it changed, so an unchanged file keeps its timestamp
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different fmtargs.h.tmp fmtargs.h
+        COMMAND ${CMAKE_COMMAND} -E remove fmtargs.h.tmp
         COMMAND touch ${CMAKE_BINARY_DIR}/fmtargs_generated
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
     add_custom_target(generate_fmtargs_h DEPENDS ${CMAKE_BINARY_DIR}/fmtargs_generated)

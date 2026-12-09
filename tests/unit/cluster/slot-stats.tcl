@@ -325,9 +325,45 @@ start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-slot-stats-en
         " $key $key_secondary] 0
         $r1 EXEC
 
-        # The cross-slot script is not charged to any slot, and neither is EXEC.
+        # The cross-slot script leaves no slot, so EXEC is charged to the first script's slot.
+        # The secondary slot is listed since it is charged the bytes of the GET reply.
         set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
-        assert_empty_slot_stats $slot_stats $metrics_to_assert
+        set exec_usec [get_cmdstat_usec exec r]
+        set expected_slot_stats [
+            dict create $key_slot [
+                dict create cpu-usec $exec_usec
+            ] $key_secondary_slot [
+                dict create cpu-usec 0
+            ]
+        ]
+        assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
+    }
+    R 0 CONFIG RESETSTAT
+    R 0 FLUSHALL
+
+    test "CLUSTER SLOT-STATS cpu-usec for keyless transactions with a script followed by a rejected script." {
+        R 0 ACL SETUSER slotstats on nopass +@all ~* &*
+        test_defer {R 0 ACL DELUSER slotstats}
+        set r1 [valkey_client]
+        test_defer {$r1 close}
+        $r1 AUTH slotstats pass
+        $r1 MULTI
+        $r1 EVAL [format "#!lua\nreturn redis.call('set', '%s', 'value')" $key] 0
+        $r1 EVAL_RO {return 1} 0
+        R 0 ACL SETUSER slotstats -eval_ro
+        assert_error {*NOPERM*} {$r1 EXEC}
+
+        # The rejected script never ran, so EXEC is charged to the first script's slot.
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        # EXEC counts as failed since one of its commands was rejected.
+        assert_match {*,failed_calls=1} [cmdrstat exec r]
+        regexp {usec=([0-9]+),} [cmdrstat exec r] -> exec_usec
+        set expected_slot_stats [
+            dict create $key_slot [
+                dict create cpu-usec $exec_usec
+            ]
+        ]
+        assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
     }
     R 0 CONFIG RESETSTAT
     R 0 FLUSHALL

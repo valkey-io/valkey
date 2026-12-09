@@ -369,11 +369,12 @@ if (PYTHON_EXE)
     add_custom_command(
         OUTPUT ${CMAKE_BINARY_DIR}/fmtargs_generated
         DEPENDS ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py
-        COMMAND sed '/Everything/,$$d' fmtargs.h > fmtargs.h.tmp
-        COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py >> fmtargs.h.tmp
+        # The temp file lives in the build folder, so two build folders never share it
+        COMMAND sed '/Everything/,$$d' fmtargs.h > ${CMAKE_BINARY_DIR}/fmtargs.h.tmp
+        COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py >> ${CMAKE_BINARY_DIR}/fmtargs.h.tmp
         # Replace fmtargs.h only if it changed, so an unchanged file keeps its timestamp
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different fmtargs.h.tmp fmtargs.h
-        COMMAND ${CMAKE_COMMAND} -E remove fmtargs.h.tmp
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_BINARY_DIR}/fmtargs.h.tmp fmtargs.h
+        COMMAND ${CMAKE_COMMAND} -E remove ${CMAKE_BINARY_DIR}/fmtargs.h.tmp
         COMMAND touch ${CMAKE_BINARY_DIR}/fmtargs_generated
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
     add_custom_target(generate_fmtargs_h DEPENDS ${CMAKE_BINARY_DIR}/fmtargs_generated)

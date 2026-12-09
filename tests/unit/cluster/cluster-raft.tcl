@@ -3,15 +3,13 @@
 
 source tests/support/cluster_raft.tcl
 
-# MEET everyone and let auto-promotion form the voting set. start_cluster is
+# MEET everyone with an explicit voting set. start_cluster is
 # not used: it assigns slots, and NODE_FORGET rejects a primary that still
 # owns them. Extra nodes (num_voters..num_nodes-1) keep cluster-voter no so
 # they stay learners.
 proc raft_form_cluster {num_voters num_nodes} {
-    # Pin extra nodes before MEET so NODE_JOIN carries voter=no and auto-promote
-    # never makes them voters.
-    for {set i $num_voters} {$i < $num_nodes} {incr i} {
-        raft_set_voter $i no
+    for {set i 0} {$i < $num_nodes} {incr i} {
+        raft_set_voter $i [expr {$i < $num_voters ? "yes" : "no"}]
     }
     for {set i 1} {$i < $num_nodes} {incr i} {
         R 0 CLUSTER MEET [srv -$i host] [srv -$i port]

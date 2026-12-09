@@ -1191,7 +1191,7 @@ proc raft_wait_for_fake_voters {fds voters} {
 test "Raft proto: FORGET skips a voter whose policy changes to no during catch-up" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set target [string repeat a 40]
-        set fd [raft_join_fake_follower $target [string repeat b 40] auto]
+        set fd [raft_join_fake_follower $target [string repeat b 40] yes]
         raft_wait_for_fake_voters $fd 2
         set cport [lindex [fconfigure $fd -sockname] 2]
         set addr "127.0.0.1:[expr {$cport - 10000}]@$cport,,voter=no"
@@ -1320,11 +1320,11 @@ proc raft_ack_until {fd index} {
 
 test "Raft proto: an entry commits on a quorum of voters, learners don't count" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
-        # Hold the auto learners' first ACKs so all peers join before the quorum changes.
+        # Hold the learners' first ACKs so all peers join before the quorum changes.
         set learner_id [string repeat "a" 40]
         set peer_fds [list [raft_join_fake_follower $learner_id [string repeat "b" 40] no]]
         foreach c {c d e} {
-            lappend peer_fds [raft_join_fake_follower [string repeat $c 40] [string repeat "f" 40] auto 0]
+            lappend peer_fds [raft_join_fake_follower [string repeat $c 40] [string repeat "f" 40] yes 0]
         }
         raft_wait_for_fake_voters $peer_fds 4
         assert {[cluster_has_flag [cluster_get_node_by_id 0 $learner_id] learner]}
@@ -1772,7 +1772,7 @@ test "Raft proto: the leader answers UNCHANGED only after a quorum acks a later 
         set f_id [string repeat "f" 40]
         R 0 cluster addslots 0 1
         set learner [raft_join_fake_follower [string repeat "c" 40] [string repeat "8" 40] no]
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] yes]
         set last [raft_wait_for_fake_voters $fd 2]
         set commit [CI 0 cluster_raft_commit_index]
         set term [CI 0 cluster_raft_current_term]
@@ -1862,7 +1862,7 @@ test "Raft proto: a read confirmed by the ACK that commits a change isn't unchan
         set node_id [R 0 CLUSTER MYID]
         set f_id [string repeat "f" 40]
         R 0 cluster addslots 0
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] yes]
         set last [raft_wait_for_fake_voters $fd 2]
         set term [CI 0 cluster_raft_current_term]
 
@@ -1896,7 +1896,7 @@ test "Raft proto: the leader completes its proposal only with its own entry" {
         set node_id [R 0 CLUSTER MYID]
         set f_id [string repeat "f" 40]
         R 0 cluster addslots 0
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] yes]
         set last [raft_wait_for_fake_voters $fd 2]
         set term [CI 0 cluster_raft_current_term]
 
@@ -1937,7 +1937,7 @@ test "Raft proto: a proposal completes after its leader's log tail is replaced" 
         set node_id [R 0 CLUSTER MYID]
         set f_id [string repeat "f" 40]
         R 0 cluster addslots 0
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] yes]
         set last [raft_wait_for_fake_voters $fd 2]
         set term [CI 0 cluster_raft_current_term]
 
@@ -2132,7 +2132,7 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 lo
             wait_for_log_messages 0 {"*Leader pre-validation: rejecting*"} $loglines 1000 10
 
             assert_equal $commit_before [CI 0 cluster_raft_commit_index]
-            assert_match "*$node1_id*slave $node_id*" [R 0 CLUSTER NODES]
+            assert {[cluster_node_is_replica_of 0 $node1_id $node_id]}
 
             close $fd
         }
@@ -2288,7 +2288,7 @@ test "Raft proto: lagged learner is not auto-promoted" {
         set fake_cport 0
         set fd [raft_listen_and_accept fake_cport 5000 {
             set fake_port [expr {$fake_cport - 10000}]
-            set fake_addr "127.0.0.1:${fake_port}@${fake_cport},,tls-port=0,shard-id=$fake_shard"
+            set fake_addr "127.0.0.1:${fake_port}@${fake_cport},,tls-port=0,shard-id=$fake_shard,voter=yes"
             set meet_client [valkey_deferring_client]
             $meet_client CLUSTER MEET 127.0.0.1 $fake_port
         }]
@@ -2318,6 +2318,40 @@ test "Raft proto: lagged learner is not auto-promoted" {
     }
 }
 
+start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 2500 loglevel debug}} {
+    test "Raft proto: a lagging learner replaces a failed voter only after catch-up" {
+        set failed [list [R 3 CLUSTER MYID] [R 4 CLUSTER MYID]]
+        pause_process [srv -3 pid]
+        pause_process [srv -4 pid]
+        wait_for_condition 100 50 {[cluster_all_see_flag {0} $failed fail]} else {fail "Missing FAIL"}
+        set learner [string repeat a 40]
+        set fd [raft_join_fake_follower $learner [string repeat b 40] auto 0]
+        test_defer [list close $fd]
+        set loglines [count_log_lines 0]
+        raft_ack_until $fd [CI 0 cluster_raft_last_applied]
+
+        # ACK the promotion, then withhold the fourth ACK needed to commit the demotion.
+        raft_reply_ae_ack $fd [raft_recv_until $fd "* ADD_VOTER $learner*"] 0
+        set demotion [raft_recv_until $fd "* DEL_VOTER *"]
+        set header [raft_ae_header $demotion]
+        set last [expr {[lindex $header 3] + [lindex $header 7]}]
+        foreach i {1 2} {
+            set id [R $i CLUSTER MYID]
+            wait_for_log_messages 0 [list "*Received AE_ACK: *success=1 last_index=$last from $id*"] $loglines 100 50
+        }
+        assert_equal 6 [CI 0 cluster_size]
+        regexp { DEL_VOTER (\S+)} $demotion -> old
+        assert {$old in $failed}
+        assert {![cluster_has_flag [cluster_get_node_by_id 0 $old] learner]}
+
+        raft_reply_ae_ack $fd $demotion 0
+        wait_for_condition 100 50 {
+            [cluster_all_see_flag {0} [list $old] learner] &&
+            ![cluster_has_flag [cluster_get_node_by_id 0 $learner] learner] && [CI 0 cluster_size] == 5
+        } else {fail "Caught-up learner did not replace the failed voter"}
+    }
+}
+
 # Leave the replacement connected without ACKing the old voter's policy change.
 proc raft_join_lagging_replacement {policy} {
     set voters [CI 0 cluster_size]
@@ -2332,7 +2366,7 @@ proc raft_join_lagging_replacement {policy} {
     return [list $fd $ae]
 }
 
-start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 10000}} {
     test "Raft proto: keep the old voter until its yes replacement catches up" {
         set loglines [count_log_lines 0]
         lassign [raft_join_lagging_replacement yes] fd ae
@@ -2534,7 +2568,7 @@ test "Raft proto: another node at a member's address doesn't count as the member
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set f_id [string repeat "f" 40]
         # Hold F's first ACK so the slot assignment commits before promotion.
-        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] auto 0]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] yes 0]
         R 0 cluster addslots 0
         set last [raft_wait_for_fake_voters $fd 2]
         set commit [CI 0 cluster_raft_commit_index]

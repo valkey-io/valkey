@@ -24,8 +24,8 @@ Upgrade urgency SECURITY: This release includes security fixes we recommend you 
 
 ### Bug Fixes
 * Fix replicas and the AOF diverging from the primary when `SET` with `GET` uses an `IFEQ` comparison value spelled `GET` by @madolson (#5090)
-* Redact user data when a module crashes for not handling I/O errors enabled by @YueTang-Vanessa (#2274)
-* Dual-channel-replication announces itself at replica-announce-ip if configured by @jdheyburn (#2846)
+* Redact user data from the crash log when `hide-user-data-from-log` is enabled and a module fails to handle an RDB load error by @YueTang-Vanessa (#2274)
+* Fix the dual channel replication RDB channel not announcing itself at `replica-announce-ip`, which left a stale replica entry for Sentinel by @jdheyburn (#2846)
 * Fix config rewrite producing negative values for unsigned memory configs by @enjoy-binbin (#3440)
 * Replicas now retry PSYNC when the primary replies -BUSY instead of downgrading to legacy SYNC, which broke WAIT, PSYNC and FAILOVER by @enjoy-binbin (#4140)
 * Fix wrong results or debug-build assertions in cluster mode when the server inspects keys outside the executing command's slot, such as WATCHed keys checked during EXEC by @nitaicaro (#4380)
@@ -52,7 +52,7 @@ Upgrade urgency SECURITY: This release includes security fixes we recommend you 
 * Fix an out-of-bounds read and crash in `PFADD` when an element is 2 GiB or larger by @madolson (#5132)
 * KEYS on a flushed database no longer leaks a rehashing pause that permanently stops rehashing and can eventually crash the server by @madolson (#5166)
 * Automatic RDB snapshots and AOF rewrites are no longer postponed while a forked SCRIPT DEBUG session is open by @madolson (#5153)
-* Fix an out-of-bounds write in the crash report's fast memory test when the process has more anonymous memory mappings than the test can track by @JimB123 (#5379)
+* Fix an out-of-bounds write in the crash report's fast memory test on Linux when the process has more anonymous memory mappings than the test can track by @JimB123 (#5379)
 * Refuse to start with a corrupted cluster config error when nodes.conf contains a replicaof cycle, which could otherwise make the node loop forever by @Baraa-Hasheesh (#5556)
 * Fix `used_memory_dataset` in `INFO memory` and `dataset.bytes` in `MEMORY STATS` wrapping around to a huge value when memory overhead exceeds used memory by @yxshee (#5644)
 * Fix a replica crash during dual channel replication when a write on the main link fails right after the primary's `$ENDOFF` reply by @eliblight (#5682)

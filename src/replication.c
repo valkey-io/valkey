@@ -77,6 +77,12 @@ void syncWithPrimary(connection *conn);
  * the instance is configured to have no persistence. */
 int RDBGeneratedByReplication = 0;
 
+/* Bumped by every cancelReplicationHandshake() that cancels a sync. Loading
+ * a primary RDB from disk processes events, and one of them (e.g. a cluster
+ * bus message that moves us to a new primary) can cancel the sync being
+ * loaded. */
+static unsigned long long repl_handshake_cancellations = 0;
+
 /* --------------------------- Utility functions ---------------------------- */
 ConnectionType *connTypeOfReplication(void) {
     if (server.tls_replication) {
@@ -538,6 +544,8 @@ void removeReplicaFromPsyncWait(client *replica_main_client) {
     replBufBlock *o;
     /* Get replBufBlock pointed by this replica */
     client *replica_rdb_client = lookupRdbClientByID(replica_main_client->repl_data->associated_rdb_client_id);
+    /* Callers must confirm the rdb client exists via lookupRdbClientByID() first. */
+    serverAssert(replica_rdb_client != NULL);
     ln = replica_rdb_client->repl_data->ref_repl_buf_node;
     o = ln ? listNodeValue(ln) : NULL;
     if (o != NULL) {
@@ -670,12 +678,15 @@ void incrementalTrimReplicationBacklog(size_t max_blocks) {
 
 /* Free replication buffer blocks that are referenced by this client. */
 void freeReplicaReferencedReplBuffer(client *replica) {
-    if (replica->flag.repl_rdb_channel) {
-        uint64_t rdb_cid = htonu64(replica->id);
-        if (raxRemove(server.replicas_waiting_psync, (unsigned char *)&rdb_cid, sizeof(rdb_cid), NULL)) {
-            dualChannelServerLog(LL_DEBUG, "Remove psync waiting replica %s with cid %llu from replicas rax.",
-                                 replicationGetReplicaName(replica), (long long unsigned int)replica->id);
-        }
+    /* Remove the client from the psync-wait set keyed on its own id. We do this
+     * unconditionally rather than gating on replica->flag.repl_rdb_channel, as the
+     * flag can be cleared while an entry is still tracked, and raxRemove() is a
+     * no-op when the key is absent. Gating on the flag could leave a freed client
+     * pointer in the rax that a later PSYNC would dereference. */
+    uint64_t rdb_cid = htonu64(replica->id);
+    if (raxRemove(server.replicas_waiting_psync, (unsigned char *)&rdb_cid, sizeof(rdb_cid), NULL)) {
+        dualChannelServerLog(LL_DEBUG, "Remove psync waiting replica %s with cid %llu from replicas rax.",
+                             replicationGetReplicaName(replica), (long long unsigned int)replica->id);
     }
     if (replica->repl_data->ref_repl_buf_node != NULL) {
         /* Decrease the start buffer node reference count. */
@@ -1378,9 +1389,6 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
         } else if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) {
             server.stat_forkless_fallbacks_missing_inband_repl++;
             reason = "replica does not support inline replication";
-        } else if (rdbver < 81) {
-            server.stat_forkless_fallbacks_old_rdb_version++;
-            reason = "cohort requires an RDB version older than 81";
         } else if (sync_compression_algo != ALGO_NONE) {
             server.stat_forkless_fallbacks_compression++;
             reason = "cohort needs stream compression";
@@ -2383,10 +2391,17 @@ void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *c
     UNUSED(mask);
     UNUSED(clientData);
     UNUSED(eventLoop);
-    if (!server.slot_migration_pipe_buff) server.slot_migration_pipe_buff = zmalloc(PROTO_IOBUF_LEN);
+    /* No work to do if our connection has been closed. Drop the read event
+     * because the pipe is level-triggered, and ensure the child is killed in
+     * case slot_migration_pipe_conn was cleared before unlinkClient() ran
+     * (e.g. if freeClient() went async in the error paths below). */
+    if (!server.slot_migration_pipe_conn) {
+        aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+        killSlotMigrationChild();
+        return;
+    }
 
-    /* No work to do if our connection has been closed. */
-    if (!server.slot_migration_pipe_conn) return;
+    if (!server.slot_migration_pipe_buff) server.slot_migration_pipe_buff = zmalloc(PROTO_IOBUF_LEN);
 
     while (1) {
         server.slot_migration_pipe_bufflen = read(fd, server.slot_migration_pipe_buff, PROTO_IOBUF_LEN);
@@ -2733,9 +2748,6 @@ void replicationAttachToNewPrimary(void) {
      * primary structure. */
     serverAssert(server.primary == NULL);
     replicationDiscardCachedPrimary();
-
-    /* Cancel any in progress imports (we will now use the primary's) */
-    clusterCleanSlotImportsOnFullSync();
 
     disconnectReplicas();     /* Force our replicas to resync with us as well. */
     freeReplicationBacklog(); /* Don't allow our chained replicas to PSYNC. */
@@ -3092,7 +3104,14 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
     /* We pass RDBFLAGS_EMPTY_DATA to call emptyData() after validating rdb compatibility
      * and before loading the data from the RDB */
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
+    unsigned long long cancellations = repl_handshake_cancellations;
     int retval = rdbLoad(server.rdb_filename, rsi, RDBFLAGS_REPLICATION | RDBFLAGS_EMPTY_DATA);
+    if (retval == RDB_OK && cancellations != repl_handshake_cancellations) {
+        /* The sync was cancelled during the load. Its transfer state is gone
+         * or belongs to a newer sync, so don't finalize it. */
+        serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while loading the DB");
+        retval = RDB_FAILED;
+    }
 
     if (retval != RDB_OK) {
         serverLog(LL_WARNING, "Failed trying to load the PRIMARY synchronization "
@@ -3109,7 +3128,7 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
             serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Skipping flush, no new data was loaded.");
         } else {
             /* If disk-based RDB loading fails, remove the half-loaded dataset. */
-            serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the half-loaded data");
+            serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Discarding the loaded data");
             emptyData(-1, empty_db_flags, replicationEmptyDbCallback);
         }
 
@@ -3748,6 +3767,10 @@ static int dualChannelReplHandleEndOffsetResponse(connection *conn, sds *err) {
     server.repl_state = REPL_STATE_SEND_HANDSHAKE;
     serverAssert(connSetReadHandler(server.repl_transfer_s, dualChannelSetupMainConnForPsync) != C_ERR);
     dualChannelSetupMainConnForPsync(server.repl_transfer_s);
+    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_STATE_NONE) {
+        /* The main channel setup already aborted the whole sync. C_ERR would abort it again and assert. */
+        return C_RETRY;
+    }
 
     /* As the next block we will receive using this connection is the rdb, we need to prepare
      * the connection accordingly */
@@ -3940,6 +3963,21 @@ void bufferReplData(connection *conn) {
 }
 
 /* Replication: Replica side.
+ * While the local buffer is streamed into the DB the primary client has no
+ * read handler, so a dropped connection is only noticed when the progress
+ * callback's write to it fails. When that happens the rest of the buffer is
+ * discarded and the sync is aborted, the same way the transfer is aborted when
+ * the main channel is lost while buffering (see readIntoReplDataBlock). The
+ * replica can't complete or acknowledge the sync without the link, and it
+ * resyncs once it reconnects. */
+static int primaryConnBrokenWhileStreaming(client *c) {
+    if (!c->conn || connGetState(c->conn) == CONN_STATE_CONNECTED) return 0;
+    dualChannelServerLog(LL_WARNING, "Primary connection lost while streaming local replication buffer: %s",
+                         connGetLastError(c->conn));
+    return 1;
+}
+
+/* Replication: Replica side.
  * Streams accumulated replication data into the database while freeing read nodes */
 int streamReplDataBufToDb(client *c) {
     serverAssert(c->flag.primary);
@@ -3973,7 +4011,7 @@ int streamReplDataBufToDb(client *c) {
                  * compressible streams still yield at the configured rate. */
                 replStreamProgressCallback(processed_bytes, (size_t)decoded, &last_progress_callback);
                 processed_bytes += (size_t)decoded;
-                if (!server.pending_repl_data.blocks) {
+                if (!server.pending_repl_data.blocks || primaryConnBrokenWhileStreaming(c)) {
                     blockingOperationEnds();
                     return C_ERR;
                 }
@@ -3984,7 +4022,7 @@ int streamReplDataBufToDb(client *c) {
             processInputBuffer(c);
             replStreamProgressCallback(processed_bytes, used, &last_progress_callback);
             processed_bytes += used;
-            if (!server.pending_repl_data.blocks) {
+            if (!server.pending_repl_data.blocks || primaryConnBrokenWhileStreaming(c)) {
                 blockingOperationEnds();
                 return C_ERR;
             }
@@ -5100,6 +5138,7 @@ int cancelReplicationHandshake(int reconnect) {
     } else {
         return 0;
     }
+    repl_handshake_cancellations++;
 
     if (!reconnect) return 1;
 

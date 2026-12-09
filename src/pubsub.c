@@ -695,9 +695,9 @@ void pubsubCommand(client *c) {
         for (j = 2; j < c->argc; j++) {
             void *found = NULL;
             kvstoreHashtableFind(server.pubsub_channels, 0, c->argv[j], &found);
-            dict *d = found;
+            hashtable *clients = found;
             addReplyBulk(c, c->argv[j]);
-            addReplyLongLong(c, d ? dictSize(d) : 0);
+            addReplyLongLong(c, clients ? hashtableSize(clients) : 0);
         }
     } else if (!strcasecmp(c->argv[1]->ptr, "numpat") && c->argc == 2) {
         /* PUBSUB NUMPAT */

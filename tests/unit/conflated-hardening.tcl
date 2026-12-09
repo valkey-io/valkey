@@ -706,6 +706,20 @@ start_server {tags {"pubsub external:skip"}} {
         assert_equal 0 [lindex [r config get conflated-pubsub-backpressure-bytes] 1]
     }
 
+    test "a payload above the threshold still enters an empty output buffer" {
+        test_config_set r conflated-pubsub-interval-ms 50
+        test_config_set r conflated-pubsub-backpressure-bytes 64
+        set rd [conflated_deferring_client]
+        $rd CSUBSCRIBE large
+        assert_equal {subscribe large 1} [$rd read]
+        set delivered0 [dict get [conflated_stats] delivered]
+        set payload [string repeat x 200]
+        assert_equal 1 [r publish large $payload]
+        conflated_wait_delivered $delivered0 1 "oversized value"
+        assert_equal [list message large $payload] [$rd read]
+        $rd close
+    }
+
     test "backpressure defers delivery and exposes the counter" {
         test_config_set r conflated-pubsub-interval-ms 20
         test_config_set r conflated-pubsub-backpressure-bytes 1mb

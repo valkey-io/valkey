@@ -1,7 +1,7 @@
 {
     "CSHARDCHANNELS": {
         "summary": "Returns the active shard channels with at least one conflated subscriber.",
-        "complexity": "O(N) where N is the number of active conflated shard channels, and assuming constant time pattern matching (relatively short shard channels).",
+        "complexity": "O(S + N) where S is the number of slots checked and N is the number of active conflated shard channels, and assuming constant time pattern matching (relatively short shard channels).",
         "group": "pubsub",
         "since": "9.2.2",
         "arity": -2,

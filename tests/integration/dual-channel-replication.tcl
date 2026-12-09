@@ -1955,3 +1955,59 @@ if {!$::tls} {
         }
     }
 }
+
+# A replica serving a dual-channel sync proxies its primary's stream without
+# re-emitting SELECT, so $ENDOFF must carry the DB the stream is in.
+foreach mdl {disabled swapdb} {
+    start_server {tags {"dual-channel-replication external:skip"}} {
+        set primary [srv 0 client]
+        set primary_host [srv 0 host]
+        set primary_port [srv 0 port]
+        start_server {} {
+            set replica1 [srv 0 client]
+            set replica1_host [srv 0 host]
+            set replica1_port [srv 0 port]
+            start_server {} {
+                set replica2 [srv 0 client]
+
+                $primary config set dual-channel-replication-enabled yes
+                $replica1 config set dual-channel-replication-enabled yes
+                $replica1 config set repl-diskless-sync yes
+                $replica1 config set repl-diskless-sync-delay 0
+                $replica2 config set dual-channel-replication-enabled yes
+                $replica2 config set repl-diskless-load $mdl
+
+                test "Chained dual-channel replica applies the stream in the right DB (diskless-load $mdl)" {
+                    $replica1 replicaof $primary_host $primary_port
+                    wait_for_condition 50 100 {
+                        [status $replica1 master_link_status] eq "up"
+                    } else {
+                        fail "replica1 didn't sync"
+                    }
+
+                    # Select DB 3 in the replication stream before replica2 syncs.
+                    $primary select 3
+                    $primary set k0 v0
+                    wait_for_ofs_sync $primary $replica1
+
+                    $replica2 replicaof $replica1_host $replica1_port
+                    wait_for_condition 50 100 {
+                        [status $replica2 master_link_status] eq "up"
+                    } else {
+                        fail "replica2 didn't sync"
+                    }
+
+                    # No new SELECT reaches replica2 for this write.
+                    $primary set k1 v1
+                    wait_for_ofs_sync $primary $replica2
+
+                    $replica2 select 0
+                    assert_equal 0 [$replica2 dbsize]
+                    $replica2 select 3
+                    assert_equal v0 [$replica2 get k0]
+                    assert_equal v1 [$replica2 get k1]
+                }
+            }
+        }
+    }
+}

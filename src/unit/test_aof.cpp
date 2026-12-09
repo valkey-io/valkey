@@ -472,6 +472,8 @@ TEST(AofLoadTest, truncatedNonFinalFileIsNotMutated) {
     rmdir(tmpdir);
 }
 
+#define CHECK_AOF_TEST_DIR_ENV "VALKEY_CHECK_AOF_TEST_DIR"
+
 typedef struct {
     char tmpdir[64];
     char aof_name[32];
@@ -479,16 +481,28 @@ typedef struct {
 } checkAofFixture;
 
 static void initCheckAofFixture(checkAofFixture *f, const char *prefix, size_t prefix_len, const char *suffix, size_t suffix_len) {
-    memcpy(f->tmpdir, "/tmp/valkey-check-aof-XXXXXX", sizeof("/tmp/valkey-check-aof-XXXXXX"));
-    ASSERT_NE(mkdtemp(f->tmpdir), (char *)NULL);
+    /* In threadsafe death-test mode (used under --valgrind), GoogleTest
+     * re-executes the test body from the top in the child. Reuse the parent's
+     * fixture directory so the child truncates the same file instead of
+     * creating and leaking a second temp directory. */
+    const char *existing_dir = getenv(CHECK_AOF_TEST_DIR_ENV);
     memcpy(f->aof_name, "appendonly.aof.1.incr.aof", sizeof("appendonly.aof.1.incr.aof"));
-    snprintf(f->filepath, sizeof(f->filepath), "%s/%s", f->tmpdir, f->aof_name);
+    if (existing_dir != NULL && existing_dir[0] != '\0') {
+        size_t dir_len = strlen(existing_dir);
+        ASSERT_LT(dir_len, sizeof(f->tmpdir));
+        memcpy(f->tmpdir, existing_dir, dir_len + 1);
+        snprintf(f->filepath, sizeof(f->filepath), "%s/%s", f->tmpdir, f->aof_name);
+    } else {
+        memcpy(f->tmpdir, "/tmp/valkey-check-aof-XXXXXX", sizeof("/tmp/valkey-check-aof-XXXXXX"));
+        ASSERT_NE(mkdtemp(f->tmpdir), (char *)NULL);
+        snprintf(f->filepath, sizeof(f->filepath), "%s/%s", f->tmpdir, f->aof_name);
 
-    char combined[256];
-    ASSERT_LE(prefix_len + suffix_len, sizeof(combined));
-    if (prefix_len > 0) memcpy(combined, prefix, prefix_len);
-    if (suffix_len > 0) memcpy(combined + prefix_len, suffix, suffix_len);
-    ASSERT_EQ(writeAllToFile(f->filepath, combined, prefix_len + suffix_len), 0);
+        char combined[256];
+        ASSERT_LE(prefix_len + suffix_len, sizeof(combined));
+        if (prefix_len > 0) memcpy(combined, prefix, prefix_len);
+        if (suffix_len > 0) memcpy(combined + prefix_len, suffix, suffix_len);
+        ASSERT_EQ(writeAllToFile(f->filepath, combined, prefix_len + suffix_len), 0);
+    }
     ASSERT_EQ(stat(f->filepath, &expected_aof_stat), 0);
     expected_fsync_size = (off_t)prefix_len;
     fsync_check_passed = 0;
@@ -563,6 +577,10 @@ TEST(CheckAofTest, fixExitsWhenFsyncFailsAndRetrySyncs) {
     checkAofFixture f;
     ASSERT_NO_FATAL_FAILURE(
         initCheckAofFixture(&f, valid_cmd, sizeof(valid_cmd) - 1, torn_tail, sizeof(torn_tail) - 1));
+    if (setenv(CHECK_AOF_TEST_DIR_ENV, f.tmpdir, 1) != 0) {
+        cleanupCheckAofFixture(&f);
+        FAIL();
+    }
     fflush(stdout);
 
     EXPECT_EXIT(
@@ -573,13 +591,20 @@ TEST(CheckAofTest, fixExitsWhenFsyncFailsAndRetrySyncs) {
             runCheckSingleAofWithConfirm(f.aof_name, f.filepath, 1, 1, 0, 0);
         },
         ::testing::ExitedWithCode(1), "Failed to fsync AOF");
+    unsetenv(CHECK_AOF_TEST_DIR_ENV);
 
-    {
-        MockValkey mock;
-        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+    struct stat st;
+    int stat_res = stat(f.filepath, &st);
+    EXPECT_EQ(stat_res, 0);
+    if (stat_res == 0) {
+        EXPECT_EQ(st.st_size, expected_fsync_size);
+        if (st.st_size == expected_fsync_size) {
+            MockValkey mock;
+            EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
 
-        int ret = checkSingleAof(f.aof_name, f.filepath, 1, 1, 0, 0);
-        EXPECT_EQ(ret, 0); /* AOF_CHECK_OK */
+            int ret = checkSingleAof(f.aof_name, f.filepath, 1, 1, 0, 0);
+            EXPECT_EQ(ret, 0); /* AOF_CHECK_OK */
+        }
     }
 
     EXPECT_EQ(fsync_check_passed, 1);
@@ -593,6 +618,10 @@ TEST(CheckAofTest, fixRetrySyncsEmptyFile) {
     const char torn_only[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv";
     checkAofFixture f;
     ASSERT_NO_FATAL_FAILURE(initCheckAofFixture(&f, NULL, 0, torn_only, sizeof(torn_only) - 1));
+    if (setenv(CHECK_AOF_TEST_DIR_ENV, f.tmpdir, 1) != 0) {
+        cleanupCheckAofFixture(&f);
+        FAIL();
+    }
     fflush(stdout);
 
     EXPECT_EXIT(
@@ -603,13 +632,20 @@ TEST(CheckAofTest, fixRetrySyncsEmptyFile) {
             runCheckSingleAofWithConfirm(f.aof_name, f.filepath, 1, 1, 0, 0);
         },
         ::testing::ExitedWithCode(1), "Failed to fsync AOF");
+    unsetenv(CHECK_AOF_TEST_DIR_ENV);
 
-    {
-        MockValkey mock;
-        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+    struct stat st;
+    int stat_res = stat(f.filepath, &st);
+    EXPECT_EQ(stat_res, 0);
+    if (stat_res == 0) {
+        EXPECT_EQ(st.st_size, expected_fsync_size);
+        if (st.st_size == expected_fsync_size) {
+            MockValkey mock;
+            EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
 
-        int ret = checkSingleAof(f.aof_name, f.filepath, 1, 1, 0, 0);
-        EXPECT_EQ(ret, 1); /* AOF_CHECK_EMPTY */
+            int ret = checkSingleAof(f.aof_name, f.filepath, 1, 1, 0, 0);
+            EXPECT_EQ(ret, 1); /* AOF_CHECK_EMPTY */
+        }
     }
 
     EXPECT_EQ(fsync_check_passed, 1);
@@ -654,6 +690,10 @@ TEST(CheckAofTest, truncateToTimestampExitsWhenFsyncFailsAndRetrySyncs) {
     const char suffix[] = "#TS:200\r\n*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv2\r\n";
     checkAofFixture f;
     ASSERT_NO_FATAL_FAILURE(initCheckAofFixture(&f, prefix, sizeof(prefix) - 1, suffix, sizeof(suffix) - 1));
+    if (setenv(CHECK_AOF_TEST_DIR_ENV, f.tmpdir, 1) != 0) {
+        cleanupCheckAofFixture(&f);
+        FAIL();
+    }
     fflush(stdout);
 
     EXPECT_EXIT(
@@ -664,13 +704,20 @@ TEST(CheckAofTest, truncateToTimestampExitsWhenFsyncFailsAndRetrySyncs) {
             checkSingleAof(f.aof_name, f.filepath, 1, 0, 0, 150);
         },
         ::testing::ExitedWithCode(1), "Failed to fsync AOF");
+    unsetenv(CHECK_AOF_TEST_DIR_ENV);
 
-    {
-        MockValkey mock;
-        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+    struct stat st;
+    int stat_res = stat(f.filepath, &st);
+    EXPECT_EQ(stat_res, 0);
+    if (stat_res == 0) {
+        EXPECT_EQ(st.st_size, expected_fsync_size);
+        if (st.st_size == expected_fsync_size) {
+            MockValkey mock;
+            EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
 
-        int ret = checkSingleAof(f.aof_name, f.filepath, 1, 0, 0, 150);
-        EXPECT_EQ(ret, 0); /* AOF_CHECK_OK */
+            int ret = checkSingleAof(f.aof_name, f.filepath, 1, 0, 0, 150);
+            EXPECT_EQ(ret, 0); /* AOF_CHECK_OK */
+        }
     }
 
     EXPECT_EQ(fsync_check_passed, 1);

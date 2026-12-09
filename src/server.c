@@ -3361,7 +3361,7 @@ void initServer(void) {
         serverPanic("Can't create conflated Pub/Sub timer.");
         exit(1);
     }
-    server.pubsub_conflated_timer_when = mstime() + 1;
+    server.pubsub_conflated_timer_when = pubsubConflatedNow() + 1;
 
     /* Register a readable event for the pipe used to awake the event loop
      * from module threads. */

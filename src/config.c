@@ -1764,8 +1764,7 @@ static sds getConfigConflatedAutoOption(standardConfig *config) {
     return buf;
 }
 
-static void rewriteConfigConflatedAutoOption(standardConfig *config, const char *name,
-                                             struct rewriteConfigState *state) {
+static void rewriteConfigConflatedAutoOption(standardConfig *config, const char *name, struct rewriteConfigState *state) {
     UNUSED(config);
     if (listLength(server.pubsub_conflated_auto_rules) == 0) {
         if (!conflated_auto_rules_from_include) {
@@ -3945,7 +3944,7 @@ standardConfig static_configs[] = {
     createLongLongConfig("commandlog-reply-larger-than", NULL, MODIFIABLE_CONFIG, -1, LLONG_MAX, server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold, 1024 * 1024, MEMORY_CONFIG | SIGNED_MEMORY_CONFIG, NULL, NULL),
     createLongLongConfig("latency-monitor-threshold", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.latency_monitor_threshold, 0, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("proto-max-bulk-len", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, 1024 * 1024, LONG_MAX, server.proto_max_bulk_len, 512ll * 1024 * 1024, MEMORY_CONFIG, NULL, NULL), /* Bulk request max size */
-    createIntConfig("conflated-pubsub-interval-ms", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_interval_ms, 0, INTEGER_CONFIG, NULL, updateConflatedIntervalConfig), /* Conflated delivery interval; 0 disables conflation. */
+    createIntConfig("conflated-pubsub-interval-ms", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_interval_ms, 0, INTEGER_CONFIG, NULL, updateConflatedIntervalConfig),    /* Conflated delivery interval; 0 disables conflation. */
     createIntConfig("conflated-pubsub-max-pending-bytes", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_pending_bytes, 64 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
     createIntConfig("conflated-pubsub-max-total-pending-bytes", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_total_pending_bytes, 256 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
     createIntConfig("conflated-pubsub-max-pending-keys", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.pubsub_conflated_max_pending_keys, 100000, INTEGER_CONFIG, NULL, NULL),

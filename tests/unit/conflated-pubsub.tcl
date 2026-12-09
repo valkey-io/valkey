@@ -457,7 +457,7 @@ start_server {tags {"pubsub external:skip"}} {
     }
 
     test "interval 0 drops pending payloads and keeps subscriptions" {
-        test_config_set r conflated-pubsub-interval-ms 500
+        test_config_set r conflated-pubsub-interval-ms 60000
         set rd [conflated_deferring_client]
         $rd CSUBSCRIBE itest
         assert_equal {subscribe itest 1} [$rd read]

@@ -108,9 +108,9 @@ pubsubtype pubSubType = {
  * The queues are ordered by `due`, which is monotonic for new values; clock
  * adjustment and interval rescheduling are handled by inserting in order. */
 #define CONFLATED_QUEUE_NONE 0
-#define CONFLATED_QUEUE_PENDING 1 /* in the owning client's pending queue */
-#define CONFLATED_QUEUE_NULL 2    /* delivered pattern entry, recyclable */
-#define CONFLATED_QUEUE_GLOBAL 4  /* in the server's pending queue */
+#define CONFLATED_QUEUE_PENDING 1      /* in the owning client's pending queue */
+#define CONFLATED_QUEUE_NULL 2         /* delivered pattern entry, recyclable */
+#define CONFLATED_QUEUE_GLOBAL 4       /* in the server's pending queue */
 #define CONFLATED_QUEUE_BACKPRESSURE 8 /* parked outside the due order */
 
 #define CONFLATED_KIND_EXACT 1
@@ -118,15 +118,15 @@ pubsubtype pubSubType = {
 #define CONFLATED_KIND_SHARD 3
 
 struct conflatedSub {
-    int32_t interval_ms;   /* Delivery interval in milliseconds (<= INT_MAX). */
-    unsigned char kind;    /* CONFLATED_KIND_* */
-    unsigned char queue;   /* CONFLATED_QUEUE_* bits */
-    uint16_t local_bucket; /* index in the client's interval index */
-    mstime_t due;          /* When the pending payload is due; 0 = nothing pending. */
-    robj *payload;         /* Latest payload not yet delivered, or NULL. */
-    robj *channel;         /* Concrete channel key (borrowed). */
-    robj *pattern;         /* Pattern key for pattern slots. */
-    void *owner_or_ps;     /* client* or conflatedPatternSub*, selected by kind. */
+    int32_t interval_ms;                /* Delivery interval in milliseconds (<= INT_MAX). */
+    unsigned char kind;                 /* CONFLATED_KIND_* */
+    unsigned char queue;                /* CONFLATED_QUEUE_* bits */
+    uint16_t local_bucket;              /* index in the client's interval index */
+    mstime_t due;                       /* Monotonic ms when the payload is due; 0 = nothing pending. */
+    robj *payload;                      /* Latest payload not yet delivered, or NULL. */
+    robj *channel;                      /* Concrete channel key (borrowed). */
+    robj *pattern;                      /* Pattern key for pattern slots. */
+    void *owner_or_ps;                  /* client* or conflatedPatternSub*, selected by kind. */
     struct conflatedSub *prev, *next;   /* Client pending or null queue. */
     struct conflatedSub *gprev, *gnext; /* Server pending queue. */
 };
@@ -135,14 +135,20 @@ typedef struct conflatedSub conflatedSub;
 
 typedef struct conflatedInterval {
     int32_t interval_ms;
-    uint16_t index;        /* slot in the owning client's interval index; UINT16_MAX = unindexed */
+    uint16_t index;             /* slot in the owning client's interval index; UINT16_MAX = unindexed */
     unsigned char pattern_only; /* 1 for the pattern-entry queue */
     conflatedSub *head, *tail;
     struct conflatedInterval *prev, *next;
-    size_t heap_idx;       /* position in the server min-heap; SIZE_MAX = absent */
+    size_t heap_idx; /* position in the server min-heap; SIZE_MAX = absent */
 } conflatedInterval;
 
 static client *conflatedSubClient(conflatedSub *sub);
+
+/* Conflated delivery deadlines use the monotonic clock: a wall-clock jump
+ * must not postpone an interval or a parked retry. */
+mstime_t pubsubConflatedNow(void) {
+    return (mstime_t)(getMonotonicUs() / 1000);
+}
 
 /* Account allocation overhead (structs, names, nested tables) in the client's
  * pubsub memory. Pending payload bytes have their own gauge. */
@@ -364,7 +370,7 @@ static int conflatedLocalIndexAlloc(client *c, conflatedInterval *bi) {
                               ? zmalloc_size(pd->conflated_interval_index)
                               : 0;
         pd->conflated_interval_index = zrealloc(pd->conflated_interval_index,
-                                                 sizeof(*pd->conflated_interval_index) * newcap);
+                                                sizeof(*pd->conflated_interval_index) * newcap);
         size_t new_size = zmalloc_size(pd->conflated_interval_index);
         if (new_size >= old_size)
             conflatedAccountMemory(c, new_size - old_size, 1);
@@ -860,7 +866,7 @@ static void conflatedPark(conflatedSub *sub) {
         pd->conflated_parked_min_count++;
     }
 
-    mstime_t when = mstime() + conflatedBackpressureRetry(sub->interval_ms);
+    mstime_t when = pubsubConflatedNow() + conflatedBackpressureRetry(sub->interval_ms);
     if (pd->conflated_parked_heap_idx == SIZE_MAX) {
         pd->conflated_parked_when = when;
         conflatedParkedHeapAdd(pd);
@@ -954,8 +960,8 @@ static void conflatedDeliverSub(client *c, conflatedSub *sub, int parked) {
                               kind == CONFLATED_KIND_SHARD ? shared.smessagebulk : shared.messagebulk);
         if (kind == CONFLATED_KIND_SHARD) {
             unsigned int slot = server.cluster_enabled
-                                     ? keyHashSlot(objectGetVal(channel), (int)sdslen(objectGetVal(channel)))
-                                     : 0;
+                                    ? keyHashSlot(objectGetVal(channel), (int)sdslen(objectGetVal(channel)))
+                                    : 0;
             size_t frame = c->net_output_bytes_curr_cmd - before;
             size_t saved = c->net_output_bytes_curr_cmd;
             c->net_output_bytes_curr_cmd = frame;
@@ -967,6 +973,13 @@ static void conflatedDeliverSub(client *c, conflatedSub *sub, int parked) {
     conflatedAccountPayload(c, bytes, 0);
     updateClientMemUsageAndBucket(c);
     server.pubsub_conflated_delivered++;
+}
+
+/* getClientOutputBufferMemoryUsage() only accounts for reply blocks. Include
+ * the occupied inline buffer too, so a threshold smaller than c->bufpos is
+ * still enforced. */
+static size_t conflatedOutputUsage(client *c) {
+    return getClientOutputBufferMemoryUsage(c) + c->bufpos;
 }
 
 /* Check the parked clients whose retry deadline has passed. Per-client
@@ -986,12 +999,12 @@ static int conflatedBackpressureCron(mstime_t now, size_t *budget) {
         if (pd->conflated_parked_when > now) break;
 
         client *c = conflatedSubClient(pd->conflated_parked_head);
-        int blocked = threshold != 0 && getClientOutputBufferMemoryUsage(c) > threshold;
+        int blocked = threshold != 0 && conflatedOutputUsage(c) > threshold;
         while (!blocked && *budget > 0 && pd->conflated_parked_head != NULL) {
             conflatedDeliverSub(c, pd->conflated_parked_head, 1);
             delivered++;
             (*budget)--;
-            blocked = threshold != 0 && getClientOutputBufferMemoryUsage(c) > threshold;
+            blocked = threshold != 0 && conflatedOutputUsage(c) > threshold;
         }
 
         if (pd->conflated_parked_head != NULL) {
@@ -1033,7 +1046,7 @@ static void conflatedRearmTimer(void) {
     if (server.pubsub_conflated_interval_ms <= 0) return;
     mstime_t next = server.pubsub_conflated_next_due;
     if (next == LLONG_MAX) return;
-    mstime_t now = mstime();
+    mstime_t now = pubsubConflatedNow();
     if (next <= now && server.pubsub_conflated_timer_when != 0 &&
         server.pubsub_conflated_timer_when <= now)
         return; /* the timer is already eligible; do not replace it */
@@ -1106,7 +1119,7 @@ void pubsubConflatedReschedule(void) {
         return;
     }
 
-    mstime_t now = mstime();
+    mstime_t now = pubsubConflatedNow();
     for (conflatedInterval *bi = server.pubsub_conflated_intervals; bi; bi = bi->next) {
         long long captured = bi->interval_ms > 0 ? bi->interval_ms : interval;
         mstime_t due = now + (captured < interval ? captured : interval);
@@ -1301,9 +1314,7 @@ static int conflatedSubExcluded(conflatedSub *sub, conflatedSub **exclude, size_
  * skipping `self` and the pattern victims already planned. Stored payload
  * bytes and pending slots; a pattern victim also frees its learned entry but
  * the global cap counts the pending slot once. */
-static void conflatedOldestWindow(client *c, conflatedSub *self,
-                                  conflatedSub **exclude, size_t exclude_count,
-                                  size_t limit, size_t *bytes, size_t *slots) {
+static void conflatedOldestWindow(client *c, conflatedSub *self, conflatedSub **exclude, size_t exclude_count, size_t limit, size_t *bytes, size_t *slots) {
     ClientPubSubData *pd = c->pubsub_data;
     size_t seen = 0;
     *bytes = *slots = 0;
@@ -1342,8 +1353,7 @@ static void conflatedOldestWindow(client *c, conflatedSub *self,
  * same 16-eviction budget. Pattern entries have no payload in the null queue,
  * so they cannot fix a byte deficit; the caller must reject before deleting
  * anything when the combined plan cannot fit. */
-static int conflatedPlanPatternEvictions(client *c, size_t new_bytes, size_t old_bytes,
-                                         int new_slot, int new_entry) {
+static int conflatedPlanPatternEvictions(client *c, size_t new_bytes, size_t old_bytes, int new_slot, int new_entry) {
     size_t key_cap = (size_t)server.pubsub_conflated_max_pending_keys;
     if (key_cap == 0) return 1;
     size_t entries = c->pubsub_data->conflated_pattern_entries + (size_t)new_entry;
@@ -1423,8 +1433,7 @@ static int conflatedPlanPatternEvictions(client *c, size_t new_bytes, size_t old
  * eviction keeps an impossible admission from destroying live values and then
  * being dropped anyway. The per-client pattern cap is repaired on its own
  * pattern victims and is not part of this window. */
-static int conflatedWindowCanFit(client *c, size_t new_bytes, size_t old_bytes,
-                                 int new_slot, conflatedSub *self) {
+static int conflatedWindowCanFit(client *c, size_t new_bytes, size_t old_bytes, int new_slot, conflatedSub *self) {
     size_t byte_need = conflatedByteCapDeficit(c, new_bytes, old_bytes);
     size_t key_need = conflatedTotalKeyDeficit(new_slot);
     size_t bytes, slots;
@@ -2180,6 +2189,7 @@ void pubsubConflatedShardUnsubscribeAllChannelsInSlot(unsigned int slot) {
                 addReplyPubsubUnsubscribed(c, channel, pubSubShardType);
                 if (clientTotalPubSubSubscriptionCount(c) == 0) unmarkClientAsPubSub(c);
             }
+            conflatedClientUntrack(c);
         }
         hashtableCleanupIterator(&client_iter);
         kvstoreHashtableDelete(server.pubsub_conflated_shard_channels, slot, channel);
@@ -2677,7 +2687,7 @@ int pubsubPublishConflatedChannel(robj *channel, robj *message) {
 
     hashtable *clients = dictGetVal(de);
     int receivers = 0;
-    mstime_t now = mstime();
+    mstime_t now = pubsubConflatedNow();
     hashtableIterator iter;
     hashtableInitIterator(&iter, clients, 0);
     void *entry;
@@ -2724,7 +2734,7 @@ int pubsubPublishConflatedShardedChannel(robj *channel, robj *message, int slot)
 
     hashtable *clients = found;
     int receivers = 0;
-    mstime_t now = mstime();
+    mstime_t now = pubsubConflatedNow();
     hashtableIterator iter;
     hashtableInitIterator(&iter, clients, 0);
     void *entry;
@@ -2767,7 +2777,7 @@ int pubsubPublishConflatedPatterns(robj *channel, robj *message) {
     if (server.pubsub_conflated_interval_ms <= 0) return 0;
     dictIterator *di = dictGetIterator(server.pubsub_conflated_patterns);
     dictEntry *de;
-    mstime_t now = mstime();
+    mstime_t now = pubsubConflatedNow();
     int receivers = 0;
     while ((de = dictNext(di)) != NULL) {
         robj *pattern = dictGetKey(de);
@@ -2841,7 +2851,7 @@ void pubsubConflatedCron(void) {
     if (server.pubsub_conflated_interval_ms <= 0) return;
     size_t budget = (size_t)server.pubsub_conflated_flush_budget;
     if (budget == 0) budget = 1;
-    mstime_t now = mstime();
+    mstime_t now = pubsubConflatedNow();
 
     conflatedBackpressureCron(now, &budget);
     if (now >= server.pubsub_conflated_next_due) {
@@ -2857,9 +2867,9 @@ void pubsubConflatedCron(void) {
              * output buffer. Keep the latest value and retry on the next
              * interval check. The gate is disabled when the configured
              * threshold is 0. Use the full output buffer accounting, including
-             * encoded/tracked replies. */
+             * inline bytes and encoded/tracked replies. */
             if (server.pubsub_conflated_backpressure_bytes != 0 &&
-                getClientOutputBufferMemoryUsage(c) > server.pubsub_conflated_backpressure_bytes) {
+                conflatedOutputUsage(c) > server.pubsub_conflated_backpressure_bytes) {
                 server.pubsub_conflated_backpressure++;
                 conflatedPark(sub);
                 budget--;
@@ -2887,7 +2897,7 @@ long long pubsubConflatedTimer(struct aeEventLoop *eventLoop, long long id, void
     UNUSED(id);
     UNUSED(clientData);
     pubsubConflatedCron();
-    mstime_t now = mstime();
+    mstime_t now = pubsubConflatedNow();
     mstime_t wake = server.pubsub_conflated_next_due;
     /* A dormant parked-clients list has no due time of its own; wake at its
      * retry deadline so the throttled check keeps firing. */

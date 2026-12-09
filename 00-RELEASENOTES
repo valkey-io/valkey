@@ -27,7 +27,7 @@ Upgrade urgency SECURITY: This release includes security fixes we recommend you 
 * CVE-2026-125947: Fix a use-after-free of the running Lua state when a function calls CLUSTER REPLICATE NO ONE by @roshkhatri, @madolson (#5824)
 
 ### Bug Fixes
-* Fix replicas and the AOF diverging from the primary when `SET ... GET` uses an `IFEQ`/`IFNE` comparison value spelled `GET` by @madolson (#5090)
+* Fix replicas and the AOF diverging from the primary when `SET` with `GET` uses an `IFEQ` comparison value spelled `GET` by @madolson (#5090)
 * Fix a replica crash with `repl-diskless-load swapdb` when it full syncs while its primary is importing a slot via `CLUSTER MIGRATESLOTS` by @madolson (#5143)
 * Replicas now retry PSYNC when the primary replies -BUSY instead of downgrading to legacy SYNC, which broke WAIT, PSYNC and FAILOVER by @enjoy-binbin (#4140)
 * Fix wrong results or debug-build assertions in cluster mode when the server inspects keys outside the executing command's slot, such as WATCHed keys checked during EXEC by @nitaicaro (#4380)
@@ -59,7 +59,7 @@ Upgrade urgency SECURITY: This release includes security fixes we recommend you 
 * Fix an out-of-bounds read and crash in `PFADD` when an element is 2 GiB or larger by @madolson (#5132)
 * KEYS on a flushed database no longer leaks a rehashing pause that permanently stops rehashing and can eventually crash the server by @madolson (#5166)
 * Automatic RDB snapshots and AOF rewrites are no longer postponed while a forked SCRIPT DEBUG session is open by @madolson (#5153)
-* Bound the number of memory regions the crash report's fast memory test records on Linux to avoid overflowing its region list by @JimB123 (#5379)
+* Fix an out-of-bounds write in the crash report's fast memory test on Linux when the process has more anonymous memory mappings than the test can track by @JimB123 (#5379)
 * Fix a source primary assertion on the next `CLUSTER MIGRATESLOTS` and a pipe descriptor leak after a slot migration snapshot fails to fork, such as during a forkless BGSAVE by @Baraa-Hasheesh (#5359)
 * Refuse to start with a `nodes.conf` that contains a replicaof cycle, which could otherwise make the node loop forever by @Baraa-Hasheesh (#5556)
 * Fix a double free in the AOF rewrite child on a write error when `aof-use-rdb-preamble` is `no` by @Baraa-Hasheesh (#5584)

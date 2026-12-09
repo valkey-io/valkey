@@ -2755,7 +2755,7 @@ test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
         #   - First, slot 100 moves to us
         #   - Second, we become a replica of P
         # This is allowed under the leader's pre-validation checks but should fail
-        # on apply. If we become a replica that owns a slot, we will crash on an 
+        # on apply. If we become a replica that owns a slot, we will crash on an
         # assertion in clusterSetPrimary that our number of slots is 0
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
@@ -2767,11 +2767,11 @@ test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
 
         set l_id [string repeat "1" 40]
         set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-        
+
         set p_id [string repeat "2" 40]
         set p_shard [string repeat c 40]
         set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
-        
+
         set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
@@ -2812,18 +2812,18 @@ test "Raft proto: SET_REPLICA_OF doesn't move a primary away from its replicas" 
         # Setup
         set self_id [R 0 CLUSTER MYID]
         set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
-        
+
         set l_id [string repeat "1" 40]
         set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-        
+
         set p_id [string repeat "2" 40]
         set p_shard [string repeat c 40]
         set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
-        
+
         set r_id [string repeat "3" 40]
         set r_shard [string repeat d 40]
         set r_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=$r_shard"
-        
+
         set new_shard [string repeat e 40]
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
@@ -2863,7 +2863,7 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
         #   - First, we become a replica of P
         #   - Second, slot 100 moves to us
         # This is allowed under the leader's pre-validation checks but should fail
-        # on apply. If we become a replica that owns a slot, we will crash on an 
+        # on apply. If we become a replica that owns a slot, we will crash on an
         # assertion in clusterSetPrimary that our number of slots is 0
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
@@ -2875,11 +2875,11 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
 
         set l_id [string repeat "1" 40]
         set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-        
+
         set p_id [string repeat "2" 40]
         set p_shard [string repeat c 40]
         set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
-        
+
         set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
@@ -2896,7 +2896,7 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
         raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
         assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
 
-        set me [get_myself 0] 
+        set me [get_myself 0]
         assert_equal $p_id [dict get $me slaveof] ; # We're still a replica
         assert_equal {} [dict get $me slots] ;      # We own no slots
         assert_equal {} [R 0 CLUSTER SLOTS] ;       # Slot 100 is unassigned

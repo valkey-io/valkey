@@ -393,17 +393,20 @@ start_server {tags {"pubsub external:skip"}} {
         return $value
     }
 
-    # The server may resize the reusable query buffer (rbs) at any time, and
-    # tot-mem includes it. Measure only the memory the subscriptions own.
+    # The server may resize the reusable reply buffer (rbs) or the query
+    # buffer at any time, and tot-mem includes both. Measure only the memory
+    # the subscriptions own.
     proc conflated_client_sub_mem {name} {
         set clients [split [string trim [r client list]] "\r\n"]
         set line [lsearch -inline $clients *name=$name*]
         if {$line eq ""} { error "client $name not found" }
         if {![regexp {tot-mem=([0-9]+)} $line - total] ||
-            ![regexp {rbs=([0-9]+)} $line - rbs]} {
+            ![regexp {rbs=([0-9]+)} $line - rbs] ||
+            ![regexp {qbuf=([0-9]+)} $line - qbuf] ||
+            ![regexp {qbuf-free=([0-9]+)} $line - qbuf_free]} {
             error "memory fields not found for $name"
         }
-        return [expr {$total - $rbs}]
+        return [expr {$total - $rbs - $qbuf - $qbuf_free}]
     }
 
     test "conflated memory is attributed to CLIENT LIST tot-mem" {

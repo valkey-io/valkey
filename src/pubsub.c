@@ -127,6 +127,7 @@ struct conflatedSub {
     robj *channel;                      /* Concrete channel key (borrowed). */
     robj *pattern;                      /* Pattern key for pattern slots. */
     void *owner_or_ps;                  /* client* or conflatedPatternSub*, selected by kind. */
+    struct conflatedInterval *gbi;      /* Server interval bucket while GLOBAL is set. */
     struct conflatedSub *prev, *next;   /* Client pending or null queue. */
     struct conflatedSub *gprev, *gnext; /* Server pending queue. */
 };
@@ -277,6 +278,7 @@ static conflatedSub *conflatedSubCreate(client *c, long long interval_ms, int ki
     sub->gprev = sub->gnext = NULL;
     sub->pattern = NULL;
     sub->channel = NULL;
+    sub->gbi = NULL;
     sub->kind = kind;
     sub->queue = CONFLATED_QUEUE_NONE;
     sub->local_bucket = UINT16_MAX;
@@ -676,7 +678,9 @@ static void conflatedGlobalRefreshNextDue(void) {
  * common append and a backwards clock at O(1). */
 static void conflatedGlobalQueueInsert(conflatedSub *sub) {
     serverAssert(!(sub->queue & CONFLATED_QUEUE_GLOBAL));
+    serverAssert(sub->gbi == NULL);
     conflatedInterval *bi = conflatedIntervalFind((int32_t)sub->interval_ms, 1);
+    sub->gbi = bi;
     int new_head = bi->head == NULL || sub->due < bi->head->due;
 
     conflatedSub *pos = bi->tail;
@@ -703,8 +707,8 @@ static void conflatedGlobalQueueInsert(conflatedSub *sub) {
 
 static void conflatedGlobalQueueUnlink(conflatedSub *sub) {
     if (!(sub->queue & CONFLATED_QUEUE_GLOBAL)) return;
-    conflatedInterval *bi = conflatedIntervalFind((int32_t)sub->interval_ms, 0);
-    serverAssert(bi != NULL);
+    conflatedInterval *bi = sub->gbi;
+    serverAssert(bi != NULL && bi->interval_ms == (int32_t)sub->interval_ms);
     int was_head = bi->head == sub;
     if (sub->gprev)
         sub->gprev->gnext = sub->gnext;
@@ -716,6 +720,7 @@ static void conflatedGlobalQueueUnlink(conflatedSub *sub) {
         bi->tail = sub->gprev;
     sub->queue &= ~CONFLATED_QUEUE_GLOBAL;
     sub->gprev = sub->gnext = NULL;
+    sub->gbi = NULL;
     if (bi->head == NULL) {
         conflatedHeapRemove(bi);
         if (bi->prev)
@@ -911,21 +916,12 @@ static void conflatedBackpressureUnlink(conflatedSub *sub) {
         conflatedParkedHeapRefreshWhen();
     } else {
         serverAssert(pd->conflated_parked_heap_idx != SIZE_MAX);
-        if (sub->interval_ms == pd->conflated_parked_min_interval) {
-            serverAssert(pd->conflated_parked_min_count > 0);
+        if (sub->interval_ms == pd->conflated_parked_min_interval &&
+            pd->conflated_parked_min_count > 0) {
             pd->conflated_parked_min_count--;
-            if (pd->conflated_parked_min_count == 0) {
-                pd->conflated_parked_min_interval = 0;
-                for (conflatedSub *v = pd->conflated_parked_head; v; v = v->next) {
-                    if (pd->conflated_parked_min_interval == 0 ||
-                        v->interval_ms < pd->conflated_parked_min_interval) {
-                        pd->conflated_parked_min_interval = v->interval_ms;
-                        pd->conflated_parked_min_count = 1;
-                    } else if (v->interval_ms == pd->conflated_parked_min_interval) {
-                        pd->conflated_parked_min_count++;
-                    }
-                }
-            }
+            /* Keep the removed interval as a lower bound. The cron refresh
+             * recomputes the real minimum once per tick instead of rescanning
+             * the whole parked list after every delivery. */
         }
     }
 }
@@ -982,6 +978,22 @@ static size_t conflatedOutputUsage(client *c) {
     return getClientOutputBufferMemoryUsage(c) + c->bufpos;
 }
 
+/* Recompute the smallest parked interval after deliveries removed the last
+ * slot at the previous minimum. Called once per client per tick, so a burst of
+ * distinct intervals costs one walk per tick instead of one per delivery. */
+static void conflatedRefreshParkedMin(ClientPubSubData *pd) {
+    pd->conflated_parked_min_interval = 0;
+    pd->conflated_parked_min_count = 0;
+    for (conflatedSub *v = pd->conflated_parked_head; v; v = v->next) {
+        if (pd->conflated_parked_min_interval == 0 || v->interval_ms < pd->conflated_parked_min_interval) {
+            pd->conflated_parked_min_interval = v->interval_ms;
+            pd->conflated_parked_min_count = 1;
+        } else if (v->interval_ms == pd->conflated_parked_min_interval) {
+            pd->conflated_parked_min_count++;
+        }
+    }
+}
+
 /* Check the parked clients whose retry deadline has passed. Per-client
  * deadlines and a bounded number of checks keep one fast interval from
  * forcing a full scan of every slow subscriber on every tick. */
@@ -1008,6 +1020,7 @@ static int conflatedBackpressureCron(mstime_t now, size_t *budget) {
         }
 
         if (pd->conflated_parked_head != NULL) {
+            if (pd->conflated_parked_min_count == 0) conflatedRefreshParkedMin(pd);
             /* A drained client continues on the next tick; a blocked one keeps
              * its captured interval (capped at one second). */
             pd->conflated_parked_when = now + ((!blocked && *budget == 0)
@@ -1765,8 +1778,8 @@ static void conflatedRelinkSub(conflatedSub *sub) {
             pd->conflated_parked_tail = sub;
     }
     if (sub->queue & CONFLATED_QUEUE_GLOBAL) {
-        conflatedInterval *bi = conflatedIntervalFind((int32_t)sub->interval_ms, 0);
-        serverAssert(bi != NULL);
+        conflatedInterval *bi = sub->gbi;
+        serverAssert(bi != NULL && bi->interval_ms == (int32_t)sub->interval_ms);
         if (sub->gprev)
             sub->gprev->gnext = sub;
         else

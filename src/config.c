@@ -577,6 +577,11 @@ void loadServerConfigFromString(sds config) {
                  * So that we can support something like --config "arg1 arg2 arg3". */
                 sds *new_argv;
                 int new_argc;
+                if ((config->flags & MULTI_ARG_QUOTED_CONFIG) &&
+                    memchr(argv[1], '\0', sdslen(argv[1])) != NULL) {
+                    err = "Invalid quoted argument(s)";
+                    goto loaderr;
+                }
                 new_argv = sdssplitargs(argv[1], &new_argc);
                 /* Only unbalanced quotes make this fail. A valid quoted value
                  * that splits to zero arguments (for example `bind " "`) must
@@ -1767,17 +1772,18 @@ static sds getConfigConflatedAutoOption(standardConfig *config) {
 static void rewriteConfigConflatedAutoOption(standardConfig *config, const char *name, struct rewriteConfigState *state) {
     UNUSED(config);
     if (listLength(server.pubsub_conflated_auto_rules) == 0) {
-        if (!conflated_auto_rules_from_include) {
+        int has_include = rewriteConfigPrepareOptionBlock(state, name);
+        if (!conflated_auto_rules_from_include && !has_include) {
             /* The default is the empty table; do not force an empty directive
              * into every config file. Marking it processed still drops stale
              * lines. */
             rewriteConfigMarkAsProcessed(state, name);
             return;
         }
-        /* An include supplied rules and they are gone from the table now.
-         * Without a reset the next start would load them from the include
-         * again, so record the reset after the include. */
-        rewriteConfigPrepareOptionBlock(state, name);
+        /* An include may supply rules now or after a wildcard starts matching,
+         * so record the reset after the include even when the live table is
+         * empty. Without it the next start could load rules the rewrite did
+         * not see. */
         rewriteConfigRewriteLine(state, name, sdscatprintf(sdsempty(), "%s \"\"", name), 1);
         return;
     }

@@ -209,10 +209,18 @@ start_server {tags {"pubsub external:skip"}} {
         set rd [conflated_deferring_client]
         $rd CSUBSCRIBE itest
         assert_equal {subscribe itest 1} [$rd read]
-        assert_equal 1 [r publish itest old]
-        assert {[dict get [conflated_stats] pending] >= 1}
 
+        # Publish, observe the pending value and disable delivery in one EXEC:
+        # the timer cannot deliver "old" between the publish and the CONFIG SET.
+        r multi
+        r publish itest old
+        r pubsub conflated
         r config set conflated-pubsub-interval-ms 0
+        set res [r exec]
+        assert_equal 1 [lindex $res 0]
+        assert {[dict get [dict create {*}[lindex $res 1]] pending] >= 1}
+        assert_equal OK [lindex $res 2]
+
         assert_equal 0 [dict get [conflated_stats] pending]
         assert_equal 0 [dict get [conflated_stats] pending_bytes]
         assert_equal 0 [r publish itest disabled]
@@ -234,11 +242,19 @@ start_server {tags {"pubsub external:skip"}} {
         set rd [conflated_deferring_client]
         $rd CPSUBSCRIBE ptest:*
         assert_equal {psubscribe ptest:* 1} [$rd read]
-        assert_equal 1 [r publish ptest:a old]
-        assert_equal 1 [dict get [conflated_stats] pending]
-        assert_equal 1 [dict get [conflated_stats] pattern_entries]
 
+        # Same as above: the publish and the disabling CONFIG SET run together.
+        r multi
+        r publish ptest:a old
+        r pubsub conflated
         r config set conflated-pubsub-interval-ms 0
+        set res [r exec]
+        assert_equal 1 [lindex $res 0]
+        set stats [dict create {*}[lindex $res 1]]
+        assert_equal 1 [dict get $stats pending]
+        assert_equal 1 [dict get $stats pattern_entries]
+        assert_equal OK [lindex $res 2]
+
         assert_equal 0 [dict get [conflated_stats] pending]
         assert_equal 0 [dict get [conflated_stats] pending_bytes]
         assert_equal 1 [dict get [conflated_stats] pattern_entries]
@@ -284,6 +300,22 @@ start_server {tags {"pubsub external:skip"}} {
         puts $f "save \"\""
         puts $f "appendonly no"
         puts $f {conflated-pubsub-auto "a \"b 10"}
+        close $f
+        set result [catch {exec $::VALKEY_SERVER_BIN $cfg 2>@1} output]
+        file delete -force $dir
+        assert_equal 1 $result
+        assert_match {*Invalid quoted argument*} $output
+    }
+
+    test "config file rejects an embedded NUL in a wrapped rule" {
+        set dir [tmpdir "conflated-hardening"]
+        set cfg [file join $dir "valkey.conf"]
+        set f [open $cfg w]
+        puts $f "port 0"
+        puts $f "dir $dir"
+        puts $f "save \"\""
+        puts $f "appendonly no"
+        puts $f {conflated-pubsub-auto "* feed:* 10\x00 ignored"}
         close $f
         set result [catch {exec $::VALKEY_SERVER_BIN $cfg 2>@1} output]
         file delete -force $dir
@@ -1163,6 +1195,32 @@ start_server {tags {"pubsub external:skip"}} {
                 if {[string match "conflated-pubsub-auto *" $line]} { incr count }
             }
             assert_equal 1 $count
+            assert_match {*conflated-pubsub-auto ""*} $content
+
+            restart_server 0 true false
+            assert_equal {} [lindex [r config get conflated-pubsub-auto] 1]
+        }
+        file delete -force $dir
+    }
+
+    test "config rewrite protects an empty table from a later include match" {
+        set dir [tmpdir "conflated-rewrite-empty"]
+        set inc [file normalize [file join $dir "added.conf"]]
+        # The wildcard matches nothing at startup, so no rules are recorded.
+        set lines [list "include" [file join $dir "*.conf"]]
+        start_server [list config_lines $lines] {
+            assert_equal {} [lindex [r config get conflated-pubsub-auto] 1]
+
+            # A file matching the include appears before CONFIG REWRITE. The
+            # rewrite must still write a reset after the include; otherwise the
+            # next start would load a rule the live table never had.
+            set f [open $inc w]
+            puts $f "conflated-pubsub-auto * fresh:* 25"
+            close $f
+            r config rewrite
+            set f [open [srv 0 config_file] r]
+            set content [read $f]
+            close $f
             assert_match {*conflated-pubsub-auto ""*} $content
 
             restart_server 0 true false

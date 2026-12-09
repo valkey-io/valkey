@@ -393,12 +393,25 @@ start_server {tags {"pubsub external:skip"}} {
         return $value
     }
 
+    # The server may resize the reusable query buffer (rbs) at any time, and
+    # tot-mem includes it. Measure only the memory the subscriptions own.
+    proc conflated_client_sub_mem {name} {
+        set clients [split [string trim [r client list]] "\r\n"]
+        set line [lsearch -inline $clients *name=$name*]
+        if {$line eq ""} { error "client $name not found" }
+        if {![regexp {tot-mem=([0-9]+)} $line - total] ||
+            ![regexp {rbs=([0-9]+)} $line - rbs]} {
+            error "memory fields not found for $name"
+        }
+        return [expr {$total - $rbs}]
+    }
+
     test "conflated memory is attributed to CLIENT LIST tot-mem" {
         test_config_set r conflated-pubsub-interval-ms 60000
         set rd [conflated_deferring_client]
         $rd client setname mem-client
         assert_equal OK [$rd read]
-        set base [conflated_client_field mem-client tot-mem]
+        set base [conflated_client_sub_mem mem-client]
 
         set channels {}
         for {set i 0} {$i < 100} {incr i} {
@@ -406,13 +419,13 @@ start_server {tags {"pubsub external:skip"}} {
         }
         $rd CSUBSCRIBE {*}$channels
         for {set i 0} {$i < 100} {incr i} { $rd read }
-        set exact_mem [conflated_client_field mem-client tot-mem]
+        set exact_mem [conflated_client_sub_mem mem-client]
         # Every channel name is 28 bytes; the struct/table overhead adds more.
         assert {$exact_mem - $base >= 100 * (28 + 64)}
 
         $rd CUNSUBSCRIBE {*}$channels
         for {set i 0} {$i < 100} {incr i} { $rd read }
-        set after_exact [conflated_client_field mem-client tot-mem]
+        set after_exact [conflated_client_sub_mem mem-client]
         assert {$after_exact <= $base + 32768}
 
         $rd CPSUBSCRIBE mempat:*
@@ -420,11 +433,11 @@ start_server {tags {"pubsub external:skip"}} {
         for {set i 0} {$i < 100} {incr i} {
             r publish "mempat:$i:0123456789abcdef" value
         }
-        set pattern_mem [conflated_client_field mem-client tot-mem]
+        set pattern_mem [conflated_client_sub_mem mem-client]
         assert {$pattern_mem - $after_exact >= 100 * (28 + 64)}
         $rd CPUNSUBSCRIBE mempat:*
         assert_match {punsubscribe mempat:* *} [$rd read]
-        set after_pattern [conflated_client_field mem-client tot-mem]
+        set after_pattern [conflated_client_sub_mem mem-client]
         assert {$after_pattern <= $base + 32768}
 
         set shard_channels {}
@@ -433,11 +446,11 @@ start_server {tags {"pubsub external:skip"}} {
         }
         $rd CSSUBSCRIBE {*}$shard_channels
         for {set i 0} {$i < 100} {incr i} { $rd read }
-        set shard_mem [conflated_client_field mem-client tot-mem]
+        set shard_mem [conflated_client_sub_mem mem-client]
         assert {$shard_mem - $after_pattern >= 100 * (28 + 64)}
         $rd CSUNSUBSCRIBE {*}$shard_channels
         for {set i 0} {$i < 100} {incr i} { $rd read }
-        set after_shard [conflated_client_field mem-client tot-mem]
+        set after_shard [conflated_client_sub_mem mem-client]
         assert {$after_shard <= $base + 65536}
 
         $rd close

@@ -31,14 +31,19 @@ start_server {tags {"pubsub external:skip"}} {
         fconfigure $fd -blocking 0 -translation binary
         set deadline [expr {[clock milliseconds] + $timeout_ms}]
         set data {}
+        set scanned 0
         while {[clock milliseconds] < $deadline} {
             set chunk {}
-            catch {$client rawread 65536} chunk
-            if {$chunk ne {}} {
+            # Read back-to-back while the socket has data: a fixed sleep per
+            # chunk throttles large backlogs enough to race the timeout.
+            if {[catch {$client rawread 262144} chunk] == 0 && $chunk ne {}} {
                 append data $chunk
-                if {[string first $needle $data] >= 0} { return $data }
+                if {[string first $needle $data $scanned] >= 0} { return $data }
+                set scanned [expr {[string length $data] - [string length $needle] + 1}]
+                if {$scanned < 0} { set scanned 0 }
+            } else {
+                after 5
             }
-            after 10
         }
         fail "timed out waiting for '$needle' from the subscriber"
     }

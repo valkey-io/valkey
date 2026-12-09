@@ -814,7 +814,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     int old_cport = sender->cport;
     int parsed;
     memcpy(old_ip, sender->ip, sizeof(old_ip));
-    if (sender-> flags & CLUSTER_NODE_JOINING) {
+    if (sender->flags & CLUSTER_NODE_JOINING) {
         parsed = clusterNodeParseAddressString(sender, argv[2]);
     } else {
         parsed = clusterNodeParseAddressStringNoShardId(sender, argv[2]);

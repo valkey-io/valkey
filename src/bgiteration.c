@@ -2446,27 +2446,26 @@ bool bgIteration_blockClientIfRequired(client *c) {
         if (numkeys > 0) {
             mustBlock = expediteKeysForWriteOnAllIterators(
                 c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
-            /* Keys of a command within a multi were expedited when the EXEC was processed, so we
-             * shouldn't need to block here.  Scripts don't declare all their keys, and neither does
-             * SORT with BY/GET patterns: its pattern keys depend on the source key, which an earlier
-             * command in the transaction may have changed. */
-            bool undeclaredKeys = c->flag.script || (c->flag.multi && c->cmd->proc == sortCommand);
-            serverAssert(!(mustBlock && c->flag.multi && !undeclaredKeys));
-
-            if (mustBlock && undeclaredKeys) {
+            /* Keys of a command within a multi were expedited when the EXEC was processed, but EXEC
+             * cannot foresee every key: a SWAPDB run by a queued script, or the pattern keys of a SORT
+             * with BY/GET, which depend on a source key an earlier command may have changed. */
+            if (mustBlock && (c->flag.script || c->flag.multi)) {
                 /* For scripts, we will block for keys declared in EVAL/EVALSHA/FCALL.
                  *  However, scripts are NOT required to declare keys.  Even if it declares keys,
                  *  it's not declaring the DB for the key.  After a SELECT or SWAPDB, we might be on
                  *  a key we haven't blocked for.  In this case, there is no option but to execute a
                  *  synchronous block and wait for the iterator(s) to be done with the key(s).
-                 *  (Yuck.)  */
+                 *  (Yuck.)
+                 *
+                 *  The same applies to MULTI/EXEC, since expediteKeysForMultiExec() cannot foresee
+                 *  a SWAPDB run by a queued script. */
                 static const mstime_t SYNC_BLOCKING_LOG_INTERVAL = 60000;
                 static mstime_t last_log = 0; // STATIC: persists to prevent log spamming
                 static int blocked_count = 0; // STATIC: persistent count since last log
                 blocked_count++;
                 if (server.mstime - last_log > SYNC_BLOCKING_LOG_INTERVAL) {
                     serverLog(LL_WARNING,
-                              "Forkless operation synchronously blocked %d times for scripts with undeclared keys",
+                              "Forkless operation synchronously blocked %d times for scripts or transactions with unforeseen keys",
                               blocked_count);
                     last_log = server.mstime;
                     blocked_count = 0;

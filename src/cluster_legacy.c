@@ -2901,6 +2901,12 @@ void markNodeAsFailingIfNeeded(clusterNode *node) {
     clusterSendFail(node->name);
 }
 
+/* The age of a FAIL flag after which a voting primary clears it, when it can
+ * reach the failed node again and nobody has taken over its slots. */
+static mstime_t clusterFailUndoTime(void) {
+    return server.cluster_node_timeout * CLUSTER_FAIL_UNDO_TIME_MULT;
+}
+
 /* This function is called only if a node is marked as FAIL, but we are able
  * to reach it again. It checks if there are the conditions to undo the FAIL
  * state. */
@@ -2926,8 +2932,7 @@ void clearNodeFailureIfNeeded(clusterNode *node) {
      * 1) The FAIL state is old enough.
      * 2) It is yet serving slots from our point of view (not failed over).
      * Apparently no one is going to fix these slots, clear the FAIL flag. */
-    if (clusterNodeIsVotingPrimary(node) &&
-        (now - node->fail_time) > (server.cluster_node_timeout * CLUSTER_FAIL_UNDO_TIME_MULT)) {
+    if (clusterNodeIsVotingPrimary(node) && (now - node->fail_time) > clusterFailUndoTime()) {
         serverLog(
             LL_NOTICE,
             "Clear FAIL state for node %.40s (%s): is reachable again and nobody is serving its slots after some time.",
@@ -5931,8 +5936,13 @@ void clusterRequestFailoverAuth(void) {
      * set the CLUSTERMSG_FLAG0_FORCEACK bit in the header as well.
      *
      * In this case, we hope that other primary nodes will not refuse to vote because
-     * they did not receive the FAIL message in time. */
-    if (server.cluster->mf_end == 0 && myselfIsBestRankedReplica()) {
+     * they did not receive the FAIL message in time. That is only a propagation delay,
+     * so we don't force the vote once our FAIL is older than the time after which a
+     * voting primary clears it when it can reach the failed primary again (see
+     * clearNodeFailureIfNeeded). A primary that does not see the failure by then
+     * knows more than we do, for example when only we lost contact with the primary. */
+    if (server.cluster->mf_end == 0 && myselfIsBestRankedReplica() &&
+        mstime() - myself->replicaof->fail_time <= clusterFailUndoTime()) {
         msgblock->data[0].msg.mflags[0] |= CLUSTERMSG_FLAG0_FORCEACK;
     }
 
@@ -7655,11 +7665,12 @@ int verifyClusterConfigWithData(void) {
      * entry in the cluster table. Otherwise, fix the table. */
     for (j = 0; j < CLUSTER_SLOTS; j++) {
         if (!countKeysInSlot(j)) continue; /* No keys in this slot. */
-        /* Check if we are assigned to this slot or if we are importing it.
-         * In both cases check the next slot as the configuration makes
-         * sense. */
+        /* Check if we are assigned to this slot or if we are importing it
+         * (including unfinished atomic imports scheduled for cleanup above).
+         * In those cases check the next slot so we neither claim an unassigned
+         * importing slot nor interfere with deferred import cleanup. */
         clusterNode *slot_owner = server.cluster->slots[j];
-        if (slot_owner == myself || getImportingSlotSource(j) != NULL) continue;
+        if (slot_owner == myself || getImportingSlotSource(j) != NULL || clusterIsSlotImporting(j)) continue;
 
         /* If we are here data and cluster config don't agree, and we have
          * slot 'j' populated even if we are not importing it, nor we are
@@ -9124,6 +9135,10 @@ int clusterCommandSpecial(client *c) {
          * If the instance is a replica, it had a totally different replication history.
          * In these both cases, myself as a replica has to do a full sync. */
         clusterSetPrimary(n, 1, 1);
+        sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
+        serverLog(LL_NOTICE, "Cluster replicate %.40s (%s) enabled (user request from '%s')", n->name,
+                  humanNodename(n), client);
+        sdsfree(client);
         clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "count-failure-reports") && c->argc == 3) {

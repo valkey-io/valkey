@@ -94,6 +94,15 @@ class NetworkingTest : public ::testing::Test {
         /* Initialize server fields that are accessed by networking functions */
         server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold = -1; /* Disable tracking */
         server.debug_client_enforce_reply_list = 0;
+        /* Freeing a replica client removes it from the psync-wait rax, which the
+         * server creates in initServer(). The fake clients here never go through
+         * that path, so create it here. */
+        server.replicas_waiting_psync = raxNew();
+    }
+
+    void TearDown() override {
+        raxFree(server.replicas_waiting_psync);
+        server.replicas_waiting_psync = NULL;
     }
 };
 
@@ -337,6 +346,38 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
     raxFree(server.repl_backlog->blocks_index);
     zfree(server.repl_backlog);
     listRelease(server.repl_buffer_blocks);
+    listRelease(c->reply);
+    zfree(c);
+}
+
+TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
+    client *c = (client *)(zcalloc(sizeof(client)));
+    initClientReplicationData(c);
+    c->flag.replica = 1;
+    c->reply = listCreate();
+    /* No backlog cursor, so the compression branch alone decides the result. */
+    replicaCompressionState *compression = (replicaCompressionState *)zcalloc(sizeof(*compression));
+    compression->out_buf = sdsnewlen("compressed", 10);
+    compression->out_buf_pos = 4;
+    c->repl_data->repl_compression = compression;
+    size_t staging =
+        zmalloc_size(compression) + sdsAllocSize(compression->out_buf) + compression->compressor.ctx_memory;
+
+    const int states[] = {CLIENT_PENDING_IO, CLIENT_COMPLETED_IO, CLIENT_IDLE};
+    size_t mem[3];
+    for (int s = 0; s < 3; s++) {
+        c->io_write_state = states[s];
+        ASSERT_EQ(clientHasPendingReplies(c), states[s] == CLIENT_IDLE) << "state " << states[s];
+        mem[s] = getClientMemoryUsage(c, NULL);
+    }
+    ASSERT_EQ(mem[1], mem[0] + staging);
+    ASSERT_EQ(mem[2], mem[1]);
+
+    c->repl_data->repl_compression = NULL;
+    sdsfree(compression->out_buf);
+    zfree(compression);
+    c->flag.replica = 0;
+    freeClientReplicationData(c);
     listRelease(c->reply);
     zfree(c);
 }

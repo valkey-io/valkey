@@ -2276,6 +2276,9 @@ void unlinkClient(client *c) {
          * child process*/
         if (server.slot_migration_pipe_conn == c->conn) {
             server.slot_migration_pipe_conn = NULL;
+            if (server.slot_migration_pipe_read != -1) {
+                aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+            }
             serverLog(LL_NOTICE, "Slot migration target dropped, killing fork child.");
             killSlotMigrationChild();
         }
@@ -3783,8 +3786,10 @@ void processClientIOWriteDone(client *c) {
          * able to write everything in one go. */
         installClientWriteHandler(c);
     } else {
-        /* If we can send the client to the I/O thread, let it handle the write. */
-        if (trySendWriteToIOThreads(c) == C_OK) return;
+        /* If we can send the client to the I/O thread, let it handle the write,
+         * unless aof_fsync is set to always in which case we must wait until
+         * beforeSleep() flushes and fsyncs the AOF buffer. */
+        if (server.aof_fsync != AOF_FSYNC_ALWAYS && trySendWriteToIOThreads(c) == C_OK) return;
         /* Try again in the next eventloop */
         putClientInPendingWriteQueue(c);
     }
@@ -4056,36 +4061,34 @@ void parseInlineBuffer(client *c) {
 /* Helper function. Record protocol error details in server log,
  * and set the client as CLIENT_CLOSE_AFTER_REPLY and
  * CLIENT_PROTOCOL_ERROR. */
-#define PROTO_DUMP_LEN 128
+/* sdscatrepr() can expand each byte to 4 chars ("\x00"), so keep the sample
+ * small enough for the log line to stay well within LOG_MAX_LEN. */
+#define PROTO_DUMP_LEN 64
 static void setProtocolError(const char *errstr, client *c) {
     if (server.verbosity <= LL_VERBOSE || isReplicatedClient(c)) {
         sds client = catClientInfoString(sdsempty(), c, server.hide_user_data_from_log);
 
-        /* Sample some protocol to given an idea about what was inside. */
-        char buf[256];
-        buf[0] = '\0';
+        /* Sample some protocol to give an idea about what was inside.
+         * Use sdscatrepr() so that binary data (e.g. null bytes) is escaped
+         * instead of truncating the sample. */
+        sds buf = sdsempty();
         if (server.hide_user_data_from_log) {
-            snprintf(buf, sizeof(buf), "*redacted*");
-        } else {
-            if (c->querybuf && sdslen(c->querybuf) - c->qb_pos < PROTO_DUMP_LEN) {
-                snprintf(buf, sizeof(buf), "'%s'", c->querybuf + c->qb_pos);
-            } else if (c->querybuf) {
-                snprintf(buf, sizeof(buf), "'%.*s' (... more %zu bytes ...) '%.*s'",
-                         PROTO_DUMP_LEN / 2, c->querybuf + c->qb_pos, sdslen(c->querybuf) - c->qb_pos - PROTO_DUMP_LEN,
-                         PROTO_DUMP_LEN / 2, c->querybuf + sdslen(c->querybuf) - PROTO_DUMP_LEN / 2);
-            }
-
-            /* Remove non printable chars. */
-            char *p = buf;
-            while (*p != '\0') {
-                if (!isprint(*p)) *p = '.';
-                p++;
+            buf = sdscat(buf, "*redacted*");
+        } else if (c->querybuf) {
+            size_t len = sdslen(c->querybuf) - c->qb_pos;
+            if (len <= PROTO_DUMP_LEN) {
+                buf = sdscatrepr(buf, c->querybuf + c->qb_pos, len);
+            } else {
+                buf = sdscatrepr(buf, c->querybuf + c->qb_pos, PROTO_DUMP_LEN / 2);
+                buf = sdscatprintf(buf, " (... more %zu bytes ...) ", len - PROTO_DUMP_LEN);
+                buf = sdscatrepr(buf, c->querybuf + sdslen(c->querybuf) - PROTO_DUMP_LEN / 2, PROTO_DUMP_LEN / 2);
             }
         }
         /* Log all the client and protocol info. */
         int loglevel = (isReplicatedClient(c)) ? LL_WARNING : LL_VERBOSE;
         serverLog(loglevel, "Protocol error (%s) from client: %s. Query buffer: %s", errstr, client, buf);
         sdsfree(client);
+        sdsfree(buf);
     }
     c->flag.close_after_reply = 1;
     c->flag.protocol_error = 1;
@@ -4278,6 +4281,9 @@ static int parseMultibulk(client *c,
                 return READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
             } else if (ll > 16384 && auth_required) {
                 return READ_FLAGS_ERROR_UNAUTHENTICATED_BULK_LEN;
+            }
+            if (ll > LONG_MAX - 2) {
+                return READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
             }
 
             c->qb_pos = newline - c->querybuf + 2;
@@ -4636,7 +4642,7 @@ void discardCommandQueue(client *c) {
     queue->off = queue->len = queue->cap = 0;
 }
 
-/* Returns the number of keys in the the incr_states array after adding keys. */
+/* Returns the number of keys in the incr_states array after adding keys. */
 static int addKeysToIncrFindBatch(client *c,
                                   struct serverCommand *cmd,
                                   robj **argv,
@@ -7038,7 +7044,7 @@ static void pauseClientsByClient(mstime_t endTime, int isPauseClientAll) {
  * This function is also internally used by Cluster for the manual
  * failover procedure implemented by CLUSTER FAILOVER.
  *
- * The function always succeed, even if there is already a pause in progress.
+ * The function always succeeds, even if there is already a pause in progress.
  * The new paused_actions of a given 'purpose' will override the old ones and
  * end time will be updated if new end time is bigger than currently configured */
 void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {

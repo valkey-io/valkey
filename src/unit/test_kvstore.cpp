@@ -8,6 +8,7 @@
 
 extern "C" {
 #include "kvstore.h"
+#include "monotonic.h"
 }
 
 uint64_t hashTestCallback(const void *key) {
@@ -46,6 +47,8 @@ char *stringFromInt(int value) {
 class KvstoreTest : public ::testing::Test {
   protected:
     static void SetUpTestSuite() {
+        monotonicInit();
+
         /* Initialize KvstoreHashtableTestType explicitly by field name to avoid
          * dependency on field order (designated initializers require C++20). */
         memset(&KvstoreHashtableTestType, 0, sizeof(KvstoreHashtableTestType));
@@ -215,6 +218,46 @@ TEST_F(KvstoreTest, kvstoreHashtableIteratorRemoveAllKeysDeleteEmptyHashtable) {
     ASSERT_EQ(kvstoreSize(kvs2), 0u);
 
     kvstoreRelease(kvs2);
+}
+
+/* Starts rehashing in the hash table at 'didx' by adding some keys and then
+ * expanding it. */
+static void startRehashing(kvstore *kvs, int didx, int first_key) {
+    for (int i = first_key; i < first_key + 100; i++) {
+        ASSERT_TRUE(kvstoreHashtableAdd(kvs, didx, stringFromInt(i)));
+    }
+    /* Adding the keys may have started an automatic resize that is not done
+     * yet (this depends on the bucket size, e.g. on 32-bit builds). Complete
+     * it, because a new resize can't start while rehashing. */
+    hashtable *ht = kvstoreGetHashtable(kvs, didx);
+    while (hashtableIsRehashing(ht)) hashtableRehashMicroseconds(ht, 1000);
+    ASSERT_TRUE(kvstoreHashtableExpand(kvs, didx, 10000));
+    ASSERT_TRUE(hashtableIsRehashing(kvstoreGetHashtable(kvs, didx)));
+}
+
+TEST_F(KvstoreTest, kvstoreIncrementallyRehashSkipsPausedHashtable) {
+    kvstore *kvs = kvstoreCreate(&KvstoreHashtableTestType, 1, 0);
+
+    /* Hash table 0 is first in the rehashing list. */
+    startRehashing(kvs, 0, 0);
+    startRehashing(kvs, 1, 100);
+    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 2u);
+
+    hashtable *ht0 = kvstoreGetHashtable(kvs, 0);
+    hashtable *ht1 = kvstoreGetHashtable(kvs, 1);
+    hashtablePauseRehashing(ht0);
+    ssize_t idx0 = hashtableGetRehashingIndex(ht0);
+    ssize_t idx1 = hashtableGetRehashingIndex(ht1);
+
+    /* The paused hash table must not block the hash table after it in the
+     * list. The time budget is large, so the loop can't run out of time
+     * before it reaches hash table 1. */
+    kvstoreIncrementallyRehash(kvs, 1000000);
+    ASSERT_EQ(hashtableGetRehashingIndex(ht0), idx0);
+    ASSERT_TRUE(!hashtableIsRehashing(ht1) || hashtableGetRehashingIndex(ht1) > idx1);
+
+    hashtableResumeRehashing(ht0);
+    kvstoreRelease(kvs);
 }
 
 TEST_F(KvstoreTest, kvstoreHashtableExpand) {

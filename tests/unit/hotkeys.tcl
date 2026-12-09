@@ -385,6 +385,33 @@ start_server {tags {"hotkey external:skip"}} {
         }
     }
 
+    test "SPOP with count >= set size counts as one key access" {
+        # SPOP looks the key up again after the spop notification, only as a
+        # safety check. That second lookup must not count as an access.
+        # Each round accesses both keys 3 times: SADD + the SPOP lookup + the
+        # delete of the emptied set, and SADD + 2 x SCARD.
+        hk_enable
+        r del "spop_key" "ref_key"
+        r hotkeys reset
+
+        r multi
+        for {set i 0} {$i < 300} {incr i} {
+            r sadd "spop_key" a b c
+            r spop "spop_key" 10
+            r sadd "ref_key" a
+            r scard "ref_key"
+            r scard "ref_key"
+        }
+        r exec
+
+        set hotkeys [hk_wait_hotkeys]
+        set spop_entry [hk_entry $hotkeys "spop_key"]
+        set ref_entry [hk_entry $hotkeys "ref_key"]
+        assert {$spop_entry ne ""}
+        assert {$ref_entry ne ""}
+        assert_equal [dict get $ref_entry qps] [dict get $spop_entry qps]
+    }
+
     test "OBJECT ENCODING is introspection and is not counted" {
         # OBJECT looks keys up with LOOKUP_NOHOTKEY. Drive it in a tight loop
         # alongside a real GET on another key in the SAME window: the real

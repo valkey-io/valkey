@@ -399,7 +399,7 @@ endif ()
 add_custom_target(
     release_header
     COMMAND ${CMAKE_COMMAND} -E rm -f "${CMAKE_SOURCE_DIR}/src/release.h"
-    COMMAND sh -c 'RELEASE_H_DIR=${VALKEY_GENERATED_DIR} ${CMAKE_SOURCE_DIR}/src/mkreleasehdr.sh'
+    COMMAND ${CMAKE_COMMAND} -E env "RELEASE_H_DIR=${VALKEY_GENERATED_DIR}" sh "${CMAKE_SOURCE_DIR}/src/mkreleasehdr.sh"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
 
 # -------------------------------------------------

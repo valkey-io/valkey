@@ -9826,11 +9826,10 @@ unsigned long moduleNotifyKeyspaceSubscribersCnt(void) {
     return listLength(moduleKeyspaceSubscribers);
 }
 
-/* Return 1 if some module needs to hear about every key when keys are dropped
- * in bulk, e.g. when the keys of a slot are deleted: a listener for key server
- * events, a keyspace subscriber for generic events, or a module data type with
- * an unlink callback. */
-int moduleNeedsPerKeyDeleteEvents(void) {
+/* Return 1 if some module needs moduleNotifyKeyUnlink() to be called for every
+ * key that is removed: a listener for key server events, or a module data type
+ * with an unlink callback. */
+int moduleNeedsKeyUnlinkEvents(void) {
     if (moduleTypesWithUnlinkCnt) return 1;
 
     listIter li;
@@ -9841,6 +9840,17 @@ int moduleNeedsPerKeyDeleteEvents(void) {
         ValkeyModuleEventListener *el = ln->value;
         if (el->event.id == VALKEYMODULE_EVENT_KEY) return 1;
     }
+    return 0;
+}
+
+/* Return 1 if some module needs to hear about every key when keys are dropped
+ * in bulk, e.g. when the keys of a slot are deleted: anything that needs the
+ * unlink events, or a keyspace subscriber for generic events. */
+int moduleNeedsPerKeyDeleteEvents(void) {
+    if (moduleNeedsKeyUnlinkEvents()) return 1;
+
+    listIter li;
+    listNode *ln;
 
     listRewind(moduleKeyspaceSubscribers, &li);
     while ((ln = listNext(&li))) {

@@ -860,6 +860,146 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
         wait_for_migration 2 16383
     }
 
+    test "Slot Migration cleanup unblocks clients blocked on a stream in the slot" {
+        R 2 xadd "$16383_slot_tag:stream" * field value
+        R 2 xgroup create "$16383_slot_tag:stream" group $
+
+        set rd [valkey_deferring_client_by_addr [srv -2 host] [srv -2 port]]
+        $rd xreadgroup group group consumer block 0 streams "$16383_slot_tag:stream" >
+        wait_for_blocked_clients_count 1 100 10 -2
+
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        wait_for_migration 0 16383
+        assert_match "0" [R 2 CLUSTER COUNTKEYSINSLOT 16383]
+
+        # The stream is gone from node 2, so the client must not stay blocked.
+        wait_for_blocked_clients_count 0 100 10 -2
+        catch {$rd read} err
+        assert {[string match "*MOVED*" $err] || [string match "*NOGROUP*" $err]}
+        $rd close
+
+        # Cleanup for next test
+        assert_match "OK" [R 0 FLUSHDB SYNC]
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+    }
+
+    test "Slot Migration cleanup propagates CLUSTER FLUSHSLOT SYNC without lazyfree-lazy-server-del" {
+        set orig_lazy [lindex [R 2 CONFIG GET lazyfree-lazy-server-del] 1]
+        R 2 CONFIG SET lazyfree-lazy-server-del no
+
+        populate 100 "$16383_slot_tag:" 1000 -2
+        # Also a key in another database: one FLUSHSLOT covers every database.
+        R 2 SELECT 1
+        R 2 SET "$16383_slot_tag:db1" value
+        R 2 SELECT 0
+        wait_for_countkeysinslot 5 16383 100
+        R 5 SELECT 1
+        wait_for_condition 50 100 {
+            [R 5 DBSIZE] eq 1
+        } else {
+            fail "Node 5 did not get the key in db 1"
+        }
+
+        set repl [attach_to_replication_stream_on_connection -2]
+
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        wait_for_migration 0 16383
+        assert_match "0" [R 2 CLUSTER COUNTKEYSINSLOT 16383]
+        wait_for_countkeysinslot 5 16383 0
+        wait_for_condition 50 100 {
+            [R 5 DBSIZE] eq 0
+        } else {
+            fail "Node 5 did not drop the key in db 1"
+        }
+        R 5 SELECT 0
+
+        # Node 2 has already cleaned up the slot, so use a FLUSHDB as an end
+        # marker in its replication stream.
+        assert_match "OK" [R 2 FLUSHDB SYNC]
+
+        set flushslots {}
+        set found_individual_dels 0
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq ""} {
+                fail "Timed out waiting for the FLUSHDB marker in the replication stream of node 2"
+            }
+            set cmdname [lindex $cmd 0]
+            if {$cmdname eq "flushdb"} break
+            if {$cmdname eq "cluster" && [string equal -nocase [lindex $cmd 1] "flushslot"]} {
+                lappend flushslots [lrange $cmd 2 end]
+            } elseif {$cmdname eq "del" || $cmdname eq "unlink"} {
+                incr found_individual_dels
+            }
+        }
+
+        # The replica must free the slot the same way as the primary did, so
+        # the FLUSHSLOT says SYNC instead of leaving it to the replica's config.
+        assert_equal {{16383 SYNC}} $flushslots
+        assert_equal 0 $found_individual_dels
+
+        close_replication_stream $repl
+
+        # Cleanup for next test. Attaching to the replication stream made node 2
+        # write an RDB file with the keys above, so save again without them.
+        R 2 CONFIG SET lazyfree-lazy-server-del $orig_lazy
+        assert_match "OK" [R 0 FLUSHALL SYNC]
+        assert_match "OK" [R 0 SAVE]
+        assert_match "OK" [R 2 SAVE]
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+    }
+
+    test "Cancelled slot import cleanup propagates CLUSTER FLUSHSLOT on the target" {
+        # 50 keys * 100ms/key = 5 sec snapshot time
+        R 2 CONFIG SET rdb-key-save-delay 100000
+        populate 50 "$16383_slot_tag:" 1000 -2
+
+        # Attach stream listener to Node 0 (the importing node)
+        set repl [attach_to_replication_stream_on_connection 0]
+
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 2 16383]
+        wait_for_migration_field 2 $jobname state snapshotting
+
+        # Let the target import some of the keys, then cancel on the source.
+        wait_for_condition 100 100 {
+            [R 0 CLUSTER COUNTKEYSINSLOT 16383] > 0
+        } else {
+            fail "Node 0 did not import any key"
+        }
+        assert_match "OK" [R 2 CLUSTER CANCELSLOTMIGRATIONS]
+        R 2 CONFIG SET rdb-key-save-delay 0
+        wait_for_migration_field 0 $jobname state failed
+
+        # The target drops what it imported with a single CLUSTER FLUSHSLOT.
+        set found_individual_dels 0
+        while 1 {
+            set cmd [read_from_replication_stream $repl]
+            if {$cmd eq ""} {
+                fail "Timed out waiting for CLUSTER FLUSHSLOT in the replication stream of node 0"
+            }
+            set cmdname [lindex $cmd 0]
+            if {$cmdname eq "cluster" && [string equal -nocase [lindex $cmd 1] "flushslot"]} {
+                assert_equal {16383 ASYNC} [lrange $cmd 2 end]
+                break
+            } elseif {$cmdname eq "del" || $cmdname eq "unlink"} {
+                incr found_individual_dels
+            }
+        }
+        assert_equal 0 $found_individual_dels
+        close_replication_stream $repl
+
+        wait_for_countkeysinslot 0 16383 0
+        wait_for_countkeysinslot 3 16383 0
+
+        # Cleanup for next test
+        assert_match "OK" [R 2 FLUSHDB SYNC]
+        assert_match "OK" [R 0 SAVE]
+        assert_match "OK" [R 2 SAVE]
+    }
+
     proc verify_client_flag {idx flag expected_count} {
         set clients [split [string trim [R $idx client list]] "\r\n"]
         set found 0

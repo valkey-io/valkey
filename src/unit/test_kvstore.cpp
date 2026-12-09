@@ -228,3 +228,160 @@ TEST_F(KvstoreTest, kvstoreHashtableExpand) {
 
     kvstoreRelease(kvs);
 }
+
+/* Sum of the buckets of every hashtable that is currently in the kvstore. */
+static unsigned long sumHashtableBuckets(kvstore *kvs) {
+    unsigned long buckets = 0;
+    for (int didx = 0; didx < kvstoreNumHashtables(kvs); didx++) {
+        if (kvstoreGetHashtable(kvs, didx)) buckets += kvstoreHashtableBuckets(kvs, didx);
+    }
+    return buckets;
+}
+
+TEST_F(KvstoreTest, kvstoreDetachHashtable) {
+    int flags[] = {0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES};
+
+    for (int f = 0; f < 2; f++) {
+        /* 4 hashtables. */
+        kvstore *kvs = kvstoreCreate(&KvstoreHashtableTestType, 2, flags[f]);
+        bool on_demand = flags[f] & KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND;
+
+        for (int i = 0; i < 16; i++) ASSERT_TRUE(kvstoreHashtableAdd(kvs, 0, stringFromInt(i)));
+        for (int i = 0; i < 8; i++) ASSERT_TRUE(kvstoreHashtableAdd(kvs, 1, stringFromInt(i)));
+        ASSERT_EQ(kvstoreSize(kvs), 24u);
+        ASSERT_EQ(kvstoreNumNonEmptyHashtables(kvs), 2);
+        int allocated_before = kvstoreNumAllocatedHashtables(kvs);
+
+        /* Nothing to detach: out of range, or (on demand) a table that was never created. */
+        ASSERT_EQ(kvstoreDetachHashtable(kvs, -1), nullptr);
+        ASSERT_EQ(kvstoreDetachHashtable(kvs, 4), nullptr);
+        if (on_demand) {
+            ASSERT_EQ(kvstoreDetachHashtable(kvs, 3), nullptr);
+        }
+
+        hashtable *detached = kvstoreDetachHashtable(kvs, 0);
+        ASSERT_NE(detached, nullptr);
+
+        /* The detached table still owns its entries. */
+        ASSERT_EQ(hashtableSize(detached), 16u);
+
+        /* The kvstore no longer accounts for it. */
+        ASSERT_EQ(kvstoreSize(kvs), 8u);
+        ASSERT_EQ(kvstoreHashtableSize(kvs, 0), 0u);
+        ASSERT_EQ(kvstoreNumNonEmptyHashtables(kvs), 1);
+        ASSERT_EQ(kvstoreGetFirstNonEmptyHashtableIndex(kvs), 1);
+        ASSERT_EQ(kvstoreBuckets(kvs), sumHashtableBuckets(kvs));
+        /* The key index only knows about the 8 keys of table 1. */
+        ASSERT_EQ(kvstoreFindHashtableIndexByKeyIndex(kvs, 1), 1);
+        ASSERT_EQ(kvstoreFindHashtableIndexByKeyIndex(kvs, 8), 1);
+
+        /* Its place is taken by a fresh table, or left empty when tables are
+         * created on demand. */
+        if (on_demand) {
+            ASSERT_EQ(kvstoreGetHashtable(kvs, 0), nullptr);
+            ASSERT_EQ(kvstoreNumAllocatedHashtables(kvs), allocated_before - 1);
+        } else {
+            ASSERT_NE(kvstoreGetHashtable(kvs, 0), nullptr);
+            ASSERT_NE(kvstoreGetHashtable(kvs, 0), detached);
+            ASSERT_EQ(kvstoreNumAllocatedHashtables(kvs), allocated_before);
+        }
+
+        /* New entries for that index go to the kvstore, not to the detached table. */
+        ASSERT_TRUE(kvstoreHashtableAdd(kvs, 0, stringFromInt(100)));
+        ASSERT_EQ(kvstoreHashtableSize(kvs, 0), 1u);
+        ASSERT_EQ(kvstoreSize(kvs), 9u);
+        ASSERT_EQ(kvstoreNumNonEmptyHashtables(kvs), 2);
+        ASSERT_EQ(hashtableSize(detached), 16u);
+        ASSERT_EQ(kvstoreBuckets(kvs), sumHashtableBuckets(kvs));
+
+        /* Releasing the detached table must not touch the kvstore. */
+        size_t lut_before = kvstoreOverheadHashtableLut(kvs);
+        hashtableRelease(detached);
+        ASSERT_EQ(kvstoreSize(kvs), 9u);
+        ASSERT_EQ(kvstoreBuckets(kvs), sumHashtableBuckets(kvs));
+        ASSERT_EQ(kvstoreOverheadHashtableLut(kvs), lut_before);
+
+        kvstoreRelease(kvs);
+    }
+}
+
+TEST_F(KvstoreTest, kvstoreDetachHashtableWhileRehashing) {
+    monotonicInit(); /* kvstoreIncrementallyRehash() needs the monotonic clock. */
+    kvstore *kvs = kvstoreCreate(&KvstoreHashtableTestType, 2, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+
+    /* A second table that stays in the kvstore. Let it finish its own rehash
+     * first, so that the only rehash in progress below is the one of table 0. */
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(kvstoreHashtableAdd(kvs, 1, stringFromInt(i)));
+    for (int i = 0; i < 1000 && kvstoreHashtableRehashingCount(kvs) > 0; i++) kvstoreIncrementallyRehash(kvs, 1000);
+    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 0u);
+
+    /* Add to table 0 until it is in the middle of a rehash. */
+    int added = 0;
+    while (kvstoreHashtableRehashingCount(kvs) == 0 && added < 100000) {
+        ASSERT_TRUE(kvstoreHashtableAdd(kvs, 0, stringFromInt(added)));
+        added++;
+    }
+    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 1u);
+    ASSERT_TRUE(hashtableIsRehashing(kvstoreGetHashtable(kvs, 0)));
+    ASSERT_GT(kvstoreOverheadHashtableRehashing(kvs), 0u);
+    ASSERT_EQ(kvstoreSize(kvs), (unsigned long long)added + 8);
+
+    hashtable *detached = kvstoreDetachHashtable(kvs, 0);
+    ASSERT_NE(detached, nullptr);
+    ASSERT_EQ(hashtableSize(detached), (size_t)added);
+
+    /* The kvstore forgot about the table and about its rehash. */
+    ASSERT_EQ(kvstoreSize(kvs), 8u);
+    ASSERT_EQ(kvstoreNumNonEmptyHashtables(kvs), 1);
+    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 0u);
+    ASSERT_EQ(kvstoreOverheadHashtableRehashing(kvs), 0u);
+    ASSERT_EQ(kvstoreBuckets(kvs), sumHashtableBuckets(kvs));
+
+    /* Rehashing the kvstore must not reach the detached table. */
+    kvstoreIncrementallyRehash(kvs, 1000);
+    ASSERT_EQ(hashtableSize(detached), (size_t)added);
+
+    /* Releasing the detached table, still mid-rehash, must not touch the kvstore. */
+    hashtableRelease(detached);
+    ASSERT_EQ(kvstoreSize(kvs), 8u);
+    ASSERT_EQ(kvstoreHashtableRehashingCount(kvs), 0u);
+    ASSERT_EQ(kvstoreOverheadHashtableRehashing(kvs), 0u);
+    ASSERT_EQ(kvstoreBuckets(kvs), sumHashtableBuckets(kvs));
+
+    kvstoreRelease(kvs);
+}
+
+TEST_F(KvstoreTest, kvstoreDetachImportingHashtable) {
+    kvstore *kvs = kvstoreCreate(&KvstoreHashtableTestType, 2, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+
+    /* Table 1 is importing: its keys are counted apart until the import is done. */
+    kvstoreSetIsImporting(kvs, 1, 1);
+    for (int i = 0; i < 5; i++) ASSERT_TRUE(kvstoreHashtableAdd(kvs, 0, stringFromInt(i)));
+    for (int i = 0; i < 10; i++) ASSERT_TRUE(kvstoreHashtableAdd(kvs, 1, stringFromInt(i)));
+    ASSERT_EQ(kvstoreSize(kvs), 5u);
+    ASSERT_EQ(kvstoreImportingSize(kvs), 10u);
+    ASSERT_EQ(kvstoreNumNonEmptyHashtables(kvs), 1);
+
+    hashtable *detached = kvstoreDetachHashtable(kvs, 1);
+    ASSERT_NE(detached, nullptr);
+    ASSERT_EQ(hashtableSize(detached), 10u);
+
+    /* Only the importing count changes. */
+    ASSERT_EQ(kvstoreImportingSize(kvs), 0u);
+    ASSERT_EQ(kvstoreSize(kvs), 5u);
+    ASSERT_EQ(kvstoreNumNonEmptyHashtables(kvs), 1);
+    ASSERT_EQ(kvstoreBuckets(kvs), sumHashtableBuckets(kvs));
+    hashtableRelease(detached);
+
+    /* The index is still marked as importing, so new keys are counted apart
+     * and are accounted for normally once the import is done. */
+    for (int i = 0; i < 3; i++) ASSERT_TRUE(kvstoreHashtableAdd(kvs, 1, stringFromInt(i)));
+    ASSERT_EQ(kvstoreImportingSize(kvs), 3u);
+    ASSERT_EQ(kvstoreSize(kvs), 5u);
+    kvstoreSetIsImporting(kvs, 1, 0);
+    ASSERT_EQ(kvstoreImportingSize(kvs), 0u);
+    ASSERT_EQ(kvstoreSize(kvs), 8u);
+    ASSERT_EQ(kvstoreNumNonEmptyHashtables(kvs), 2);
+
+    kvstoreRelease(kvs);
+}

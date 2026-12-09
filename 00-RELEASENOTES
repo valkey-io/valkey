@@ -36,7 +36,7 @@ Upgrade urgency SECURITY: This release includes security fixes we recommend you 
 * CONFIG REWRITE now quotes the replicaof host, so hosts with spaces or newlines no longer corrupt the config file by @madolson (#5176)
 * Fix a crash from an out-of-bounds read in `PFADD` when an element is 2^31 bytes or larger by @madolson (#5132)
 * Automatic RDB snapshots and AOF rewrites are no longer postponed while a forked SCRIPT DEBUG session is open by @madolson (#5153)
-* Fix the crash report's fast memory test writing past its region list when the process has more anonymous memory mappings than the list can hold by @JimB123 (#5379)
+* Fix the crash report's fast memory test writing past its region list on Linux when the process has more anonymous memory mappings than the list can hold by @JimB123 (#5379)
 * Fix `FUNCTION LIST` echoing CR/LF from an unknown argument into its error reply, which could inject an extra reply and desynchronize the client by @tatikoma (#5369)
 * Fix AOF rewrite and `CLUSTER MIGRATESLOTS` dropping stream consumer group pending entries whose stream entry was deleted or trimmed by @quanyeyang (#4973)
 * Fix stopping AOF during a rewrite reaping an exited forked `SCRIPT DEBUG` session, which caused repeated `waitpid()` errors and a `SIGKILL` to a stale pid on shutdown by @sarthakaggarwal97 (#5529)

@@ -417,10 +417,10 @@ tags {"repl external:skip"} {
 
                         # Keep RDB loading unfinished (30s for 1000 keys) until
                         # the writes below are buffered on the replica.
-                        set retries [expr {$::valgrind ? 1000 : 200}]
                         $replica config set key-load-delay 30000
+                        test_defer [list catch [list $replica config set key-load-delay 0]]
                         $replica replicaof $primary_host $primary_port
-                        wait_for_condition $retries 50 {
+                        wait_for_condition 200 50 {
                             [status $replica loading] == 1 &&
                             [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]]
                         } else {
@@ -433,14 +433,14 @@ tags {"repl external:skip"} {
                         for {set i 0} {$i < 50} {incr i} {
                             $primary set during$i $val-$i
                         }
-                        wait_for_condition $retries 50 {
+                        wait_for_condition 200 50 {
                             [status $replica loading] == 1 &&
                             [status $replica replicas_repl_buffer_size] >= $buf_before + 32768
                         } else {
                             fail "Replica didn't buffer the writes while loading the RDB"
                         }
                         $replica config set key-load-delay 0
-                        wait_for_condition [expr {$::valgrind ? 500 : 100}] 100 {
+                        wait_for_condition 100 100 {
                             [s -1 rdb_bgsave_in_progress] == 0 && [status $replica master_link_status] eq "up"
                         } else {
                             fail "Replica didn't sync"
@@ -463,7 +463,7 @@ tags {"repl external:skip"} {
                         assert_equal [$primary debug digest] [$replica debug digest]
                     }
                 }
-            } {} {needs:debug}
+            }
         }
     }
 }

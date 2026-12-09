@@ -2946,7 +2946,7 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save "" forkles
 # keeps a cached primary from its previous history. REPLICAOF must not PSYNC
 # with it: once the backlog is freed, writes don't move the offset, and only the
 # replication ID tells the two histories apart.
-start_server {tags {"repl external:skip needs:debug"}} {
+start_server {tags {"repl external:skip"}} {
     set primary [srv 0 client]
     set primary_host [srv 0 host]
     set primary_port [srv 0 port]

@@ -811,6 +811,7 @@ void hashTypeInitIterator(robj *subject, hashTypeIterator *hi) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_ALL;
+    hi->include_expired = false;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -822,10 +823,11 @@ void hashTypeInitIterator(robj *subject, hashTypeIterator *hi) {
     }
 }
 
-void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi) {
+void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi, bool include_expired) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_VOLATILE;
+    hi->include_expired = include_expired;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -841,6 +843,7 @@ void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_PERSISTENT;
+    hi->include_expired = false;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -907,7 +910,7 @@ int hashTypeNext(hashTypeIterator *hi) {
             /* Skip fields not visible in the current context (matches the
              * hashtable iterator, which filters expired entries via
              * validateEntry semantics). */
-            if (metadata_ptr != NULL) {
+            if (!hi->include_expired && metadata_ptr != NULL) {
                 int64_t expiry = lpGetMetadataValue(metadata_ptr);
                 if (!hashTypeListpackFieldIsValid(expiry)) continue;
             }
@@ -929,7 +932,7 @@ int hashTypeNext(hashTypeIterator *hi) {
                  * validateEntry callback (not raw entryIsExpired) so the skip
                  * honors the expiration policy, like hashtableNext does. */
                 if (!vsetNext(&hi->viter, &hi->next)) return C_ERR;
-            } while (!hashHashtableTypeValidate(NULL, hi->next));
+            } while (!hi->include_expired && !hashHashtableTypeValidate(NULL, hi->next));
         }
     } else {
         serverPanic("Unknown hash encoding");
@@ -1798,7 +1801,7 @@ void hsetexCommand(client *c) {
         }
     }
     /* Check that the parsed fields number matches the real provided number of fields */
-    if (!num_fields || num_fields > LLONG_MAX / 2 || (num_fields * 2) != (c->argc - fields_index)) {
+    if (num_fields <= 0 || num_fields > LLONG_MAX / 2 || (num_fields * 2) != (c->argc - fields_index)) {
         addReplyError(c, "numfields should be greater than 0 and match the provided number of fields");
         return;
     }
@@ -1864,7 +1867,7 @@ void hsetexCommand(client *c) {
 
     /* Prepare a new argv when rewriting the command. If set_expired is true,
      * all expired fields will be deleted. Otherwise, if rewriting is needed due to NX/XX/FNX/FXX flags,
-     * copy the command, key, and optional arguments, skipping the NX/XX/FNX/FXX flags. */
+     * copy the key and optional arguments, skipping the NX/XX/FNX/FXX flags. */
     if (set_expired) {
         new_argv = zmalloc(sizeof(robj *) * (num_fields + 2));
         new_argv[new_argc++] = shared.hdel;
@@ -1873,8 +1876,12 @@ void hsetexCommand(client *c) {
     } else if (need_rewrite_argv) {
         /* We use new_argv for rewrite */
         new_argv = zmalloc(sizeof(robj *) * c->argc);
+        /* Keep the key even when it is named like a flag. */
+        new_argv[new_argc++] = shared.hsetex;
+        new_argv[new_argc++] = c->argv[1];
+        incrRefCount(c->argv[1]);
         // Copy optional args (skip NX/XX/FNX/FXX)
-        for (int i = 0; i < fields_index; i++) {
+        for (int i = 2; i < fields_index; i++) {
             if (strcasecmp(objectGetVal(c->argv[i]), "NX") &&
                 strcasecmp(objectGetVal(c->argv[i]), "XX") &&
                 strcasecmp(objectGetVal(c->argv[i]), "FNX") &&
@@ -1882,8 +1889,8 @@ void hsetexCommand(client *c) {
                 /* Propagate as HSETEX Key Value PXAT millisecond-timestamp if there is
                  * EX/PX/EXAT flag. EX/PX/EXAT may be repeated and only the last one
                  * applies, so drop the earlier ones, which are a syntax error next to
-                 * PXAT. i > 1 skips the key, which may itself be named EX. */
-                if (expire && !(flags & ARGS_PXAT) && i > 1 &&
+                 * PXAT. The loop starts after the key. */
+                if (expire && !(flags & ARGS_PXAT) &&
                     (!strcasecmp(objectGetVal(c->argv[i]), "EX") ||
                      !strcasecmp(objectGetVal(c->argv[i]), "PX") ||
                      !strcasecmp(objectGetVal(c->argv[i]), "EXAT"))) {

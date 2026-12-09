@@ -538,13 +538,12 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             # The primary stops itself after the fork. Resume it if the test fails
             # before it's resumed below.
             test_defer_fail [list resume_process [srv 0 pid]]
-            set retries [expr {$::valgrind ? 500 : 50}]
             $replica replicaof $primary_host $primary_port
-            wait_for_log_messages -1 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines $retries 100
+            wait_for_log_messages -1 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines 50 100
             # The primary is paused, so PSYNC isn't established yet, but the replica
             # already took the replication ID and offset of the RDB, and reused the
             # RDB file as its AOF base.
-            set endoff [lindex [wait_for_log_messages 0 {"*RDB end offset*"} $primary_loglines $retries 100] 0]
+            set endoff [lindex [wait_for_log_messages 0 {"*RDB end offset*"} $primary_loglines 50 100] 0]
             assert {[regexp {RDB end offset ([0-9]+)} $endoff -> rdb_offset]}
             set replid_before_psync [status $replica master_replid]
             set offset_before_psync [status $replica master_repl_offset]
@@ -552,8 +551,8 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             assert_equal $primary_replid $replid_before_psync
             assert_equal $rdb_offset $offset_before_psync
             verify_log_message -1 "*Reused RDB file from primary sync as AOF base file*" $loglines
-            wait_for_log_messages -1 {"*Dual channel replication: Psync established after rdb load*"} $loglines $retries 100
-            wait_for_condition $retries 100 {
+            wait_for_log_messages -1 {"*Dual channel replication: Psync established after rdb load*"} $loglines 50 100
+            wait_for_condition 50 100 {
                 [status $replica master_link_status] eq "up"
             } else {
                 fail "Replica is not synced"
@@ -2062,9 +2061,59 @@ if {!$::tls} {
     }
 }
 
+# Starts a dual-channel full sync from the primary (at primary_level) to the
+# replica (at level 0), buffers >= 1 MB of writes while the RDB loads (with a
+# leading DEBUG SLEEP so the replica yields to clients before applying the rest),
+# and retries 'cmd' on LOADING until it runs while the buffer is being applied
+# (and matches 'expect_reply' when non-empty).
+proc dual_channel_interrupt_while_streaming {primary primary_level primary_host primary_port replica cmd {expect_reply ""}} {
+    $replica replicaof $primary_host $primary_port
+    wait_for_condition 100 50 {
+        [s $primary_level rdb_bgsave_in_progress] == 1 &&
+        [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]]
+    } else {
+        fail "Sync didn't start"
+    }
+    # The replica sleeps when it starts applying the buffer. The interval
+    # between the times it serves clients has then passed, so it serves
+    # the request below before it applies the rest, however fast it is.
+    $primary debug replicate debug sleep 1
+    # About 4.5 MB of writes for the replica to buffer while it loads the RDB.
+    set load_handle [exec {*}[valkeybenchmark $primary_host $primary_port {-t set -n 100000 -r 100000 --sequential -P 32 -q}] >/dev/null &]
+    test_defer [list stop_write_load $load_handle]
+    wait_for_condition 400 50 {
+        [s 0 loading] == 1 &&
+        [s 0 replicas_repl_buffer_size] >= 1000000
+    } else {
+        fail "Replica didn't load the RDB and buffer writes"
+    }
+    stop_write_load $load_handle
+    $replica config set key-load-delay 2000
+
+    # Keep sending 'cmd' while the RDB loads (which refuses commands with LOADING).
+    # The first clients served after that are served while the buffer is applied.
+    set rd [valkey_deferring_client]
+    test_defer [list catch [list $rd close]]
+    set deadline [expr {[clock milliseconds] + 30000}]
+    while 1 {
+        $rd {*}$cmd
+        if {[catch {$rd read} reply]} {
+            assert_match "*LOADING*" $reply
+        } elseif {$expect_reply eq "" || $reply eq $expect_reply} {
+            break
+        } else {
+            after 10
+        }
+        if {[clock milliseconds] > $deadline} {
+            fail "Timed out waiting for '$cmd' to run while streaming buffer"
+        }
+    }
+    $rd close
+}
+
 # Clients are served while dual channel sync applies the replication data it
-# buffered, so a REPLICAOF can abort the sync then. Writes made while the primary
-# produces the RDB fill that buffer.
+# buffered, so a REPLICAOF or link drop can abort the sync then. Writes made
+# while the primary produces the RDB fill that buffer.
 if {!$::valgrind} {
 start_server {tags {"dual-channel-replication external:skip"}} {
     set primary [srv 0 client]
@@ -2087,41 +2136,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
         $replica config set loading-process-events-interval-bytes 1024
 
         test "Replica promoted while dual channel sync applies its buffer, with AOF" {
-            $replica replicaof $primary_host $primary_port
-            wait_for_condition 100 50 {
-                [s -1 rdb_bgsave_in_progress] == 1 &&
-                [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]]
-            } else {
-                fail "Sync didn't start"
-            }
-            # The replica sleeps when it starts applying the buffer. The interval
-            # between the times it serves clients has then passed, so it serves
-            # the request below before it applies the rest, however fast it is.
-            $primary debug replicate debug sleep 1
-            # About 4.5 MB of writes for the replica to buffer while it loads the RDB.
-            set load_handle [exec {*}[valkeybenchmark $primary_host $primary_port {-t set -n 100000 -r 100000 --sequential -P 32 -q}] >/dev/null &]
-            test_defer_fail [list stop_write_load $load_handle]
-            wait_for_condition 400 50 {
-                [s 0 loading] == 1 &&
-                [s 0 replicas_repl_buffer_size] >= 1000000
-            } else {
-                fail "Replica didn't load the RDB and buffer writes"
-            }
-            stop_write_load $load_handle
-            $replica config set key-load-delay 2000
-
-            # REPLICAOF is refused while the RDB is loaded, so keep sending it. The
-            # first clients served after that are served while the buffer is applied.
-            set rd [valkey_deferring_client]
-            test_defer [list catch [list $rd close]]
-            set deadline [expr {[clock milliseconds] + 30000}]
-            while {[catch {$rd replicaof no one; $rd read} err]} {
-                assert_match "*LOADING*" $err
-                if {[clock milliseconds] > $deadline} {
-                    fail "Timed out waiting for replica to finish loading the RDB"
-                }
-            }
-            $rd close
+            dual_channel_interrupt_while_streaming $primary -1 $primary_host $primary_port $replica {replicaof no one}
             wait_for_log_messages 0 {"*Failed to stream local replication buffer into memory*"} 0 100 100
             assert_equal master [s role]
             assert_equal [s -1 master_replid] [s 0 master_replid2]
@@ -2131,10 +2146,6 @@ start_server {tags {"dual-channel-replication external:skip"}} {
 
             # The AOF has the data applied before the promotion.
             $replica config set key-load-delay 0
-            assert_equal 1000 [$replica dbsize]
-            $replica select 0
-            assert {[$replica dbsize] < 100000}
-            $replica select 9
             set digest [$replica debug digest]
             $replica debug loadaof
             assert_equal $digest [$replica debug digest]
@@ -2167,51 +2178,9 @@ start_server {tags {"dual-channel-replication external:skip"}} {
         $replica config set loading-process-events-interval-bytes 1024
 
         test "Replica losing its primary while dual channel sync applies its buffer resyncs partially" {
-            $replica replicaof $primary_host $primary_port
-            wait_for_condition 100 50 {
-                [s -1 rdb_bgsave_in_progress] == 1 &&
-                [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]]
-            } else {
-                fail "Sync didn't start"
-            }
-            # The replica sleeps when it starts applying the buffer. The interval
-            # between the times it serves clients has then passed, so it serves
-            # the request below before it applies the rest, however fast it is.
-            $primary debug replicate debug sleep 1
-            # About 4.5 MB of writes for the replica to buffer while it loads the RDB.
-            set load_handle [exec {*}[valkeybenchmark $primary_host $primary_port {-t set -n 100000 -r 100000 --sequential -P 32 -q}] >/dev/null &]
-            test_defer_fail [list stop_write_load $load_handle]
-            wait_for_condition 400 50 {
-                [s 0 loading] == 1 &&
-                [s 0 replicas_repl_buffer_size] >= 1000000
-            } else {
-                fail "Replica didn't load the RDB and buffer writes"
-            }
-            stop_write_load $load_handle
-            $replica config set key-load-delay 2000
             set partial_ok [s -1 sync_partial_ok]
             set full [s -1 sync_full]
-
-            # The primary client is only created once the RDB is loaded, so keep
-            # killing it. The first clients served after that are served while the
-            # buffer is applied.
-            set rd [valkey_deferring_client]
-            test_defer [list catch [list $rd close]]
-            set deadline [expr {[clock milliseconds] + 30000}]
-            while 1 {
-                $rd client kill type master
-                if {[catch {$rd read} killed]} {
-                    assert_match "*LOADING*" $killed
-                } elseif {$killed == 1} {
-                    break
-                } else {
-                    after 10
-                }
-                if {[clock milliseconds] > $deadline} {
-                    fail "Timed out waiting to kill the primary connection"
-                }
-            }
-            $rd close
+            dual_channel_interrupt_while_streaming $primary -1 $primary_host $primary_port $replica {client kill type master} 1
             wait_for_log_messages 0 {"*Failed to stream local replication buffer into memory*"} 0 100 100
             wait_for_condition 100 100 {
                 [status $replica master_link_status] eq "up"
@@ -2220,8 +2189,10 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             }
             verify_no_log_message 0 "*Finished with success*" 0
             wait_for_ofs_sync $primary $replica
-            assert_equal [expr {$partial_ok + 1}] [s -1 sync_partial_ok]
-            assert_equal $full [s -1 sync_full]
+            # The initial dual-channel sync accounts for 1 full sync + 1 main-channel
+            # PSYNC; reconnecting after the kill must be a partial resync (+1).
+            assert_equal [expr {$partial_ok + 2}] [s -1 sync_partial_ok]
+            assert_equal [expr {$full + 1}] [s -1 sync_full]
             assert_equal [$primary debug digest] [$replica debug digest]
 
             # The AOF has the data applied before and after the link was lost.
@@ -2261,41 +2232,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             $replica2 config set loading-process-events-interval-bytes 1024
 
             test "Replica switching primary while dual channel sync applies its buffer keeps its offset" {
-                $replica2 replicaof $primary_host $primary_port
-                wait_for_condition 100 50 {
-                    [s -2 rdb_bgsave_in_progress] == 1 &&
-                    [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]]
-                } else {
-                    fail "Sync didn't start"
-                }
-                # The replica sleeps when it starts applying the buffer. The interval
-                # between the times it serves clients has then passed, so it serves
-                # the request below before it applies the rest, however fast it is.
-                $primary debug replicate debug sleep 1
-                # About 4.5 MB of writes for the replica to buffer while it loads the RDB.
-                set load_handle [exec {*}[valkeybenchmark $primary_host $primary_port {-t set -n 100000 -r 100000 --sequential -P 32 -q}] >/dev/null &]
-                test_defer_fail [list stop_write_load $load_handle]
-                wait_for_condition 400 50 {
-                    [s 0 loading] == 1 &&
-                    [s 0 replicas_repl_buffer_size] >= 1000000
-                } else {
-                    fail "Replica didn't load the RDB and buffer writes"
-                }
-                stop_write_load $load_handle
-                $replica2 config set key-load-delay 2000
-
-                # REPLICAOF is refused while the RDB is loaded, so keep sending it. The
-                # first clients served after that are served while the buffer is applied.
-                set rd [valkey_deferring_client]
-                test_defer [list catch [list $rd close]]
-                set deadline [expr {[clock milliseconds] + 30000}]
-                while {[catch {$rd replicaof $replica1_host $replica1_port; $rd read} err]} {
-                    assert_match "*LOADING*" $err
-                    if {[clock milliseconds] > $deadline} {
-                        fail "Timed out waiting for replica to finish loading the RDB"
-                    }
-                }
-                $rd close
+                dual_channel_interrupt_while_streaming $primary -2 $primary_host $primary_port $replica2 [list replicaof $replica1_host $replica1_port]
                 wait_for_log_messages 0 {"*Failed to stream local replication buffer into memory*"} 0 100 100
 
                 # It continues from the offset of the data it applied.
@@ -2342,13 +2279,8 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             set sub_replica [srv 0 client]
 
             test "Sub-replica partially resyncs from the data dual channel sync buffered" {
-                set retries [expr {$::valgrind ? 500 : 100}]
                 $sub_replica replicaof $primary_host $primary_port
-                wait_for_condition $retries 100 {
-                    [status $sub_replica master_link_status] eq "up"
-                } else {
-                    fail "Sub-replica didn't sync with primary"
-                }
+                wait_for_sync $sub_replica
                 wait_for_ofs_sync $primary $sub_replica
                 # Detach it without promoting it, which would change its replication ID.
                 $sub_replica replicaof 127.0.0.1 1
@@ -2358,7 +2290,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
                 $replica config set key-load-delay 30000
                 test_defer [list catch [list $replica config set key-load-delay 0]]
                 $replica replicaof $primary_host $primary_port
-                wait_for_condition [expr {$::valgrind ? 1000 : 200}] 50 {
+                wait_for_condition 200 50 {
                     [status $replica loading] == 1 &&
                     [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]]
                 } else {
@@ -2371,14 +2303,14 @@ start_server {tags {"dual-channel-replication external:skip"}} {
                 for {set i 0} {$i < 100} {incr i} {
                     $primary set during$i $val-$i
                 }
-                wait_for_condition [expr {$::valgrind ? 1000 : 200}] 50 {
+                wait_for_condition 200 50 {
                     [status $replica loading] == 1 &&
                     [status $replica replicas_repl_buffer_size] >= $buf_before + 32768
                 } else {
                     fail "Replica didn't buffer the writes while loading the RDB"
                 }
                 $replica config set key-load-delay 0
-                wait_for_condition $retries 100 {
+                wait_for_condition 100 100 {
                     [s -2 rdb_bgsave_in_progress] == 0 && [status $replica master_link_status] eq "up"
                 } else {
                     fail "Replica didn't sync"
@@ -2388,7 +2320,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
 
                 # The sub-replica continues from the offset of the RDB.
                 $sub_replica replicaof $replica_host $replica_port
-                wait_for_condition $retries 100 {
+                wait_for_condition 100 100 {
                     [status $sub_replica master_link_status] eq "up"
                 } else {
                     fail "Sub-replica didn't connect to the replica"

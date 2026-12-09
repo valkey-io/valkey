@@ -11,6 +11,71 @@ Upgrade urgency levels:
 | CRITICAL | There is a critical bug affecting MOST USERS. Upgrade ASAP.         |
 | SECURITY | There are security fixes in the release.                            |
 
+Valkey 9.0.9  -  Released Wed 09 December 2026
+----------------------------------------------
+
+Upgrade urgency SECURITY: This release includes security fixes we recommend you apply as soon as possible.
+
+### Security Fixes
+* CVE-2026-125939: Add a test for the script debugger use-after-free when the enabling client disconnects by @roshkhatri, @madolson (#5828)
+* CVE-2026-125940: Fix a use-after-free when RESTORE loads a hash with a duplicate expired field by @roshkhatri, @madolson (#5822)
+* CVE-2026-125941: Fix a heap buffer overflow in the argument splitter on arguments over 4 GiB, reachable through FUNCTION RESTORE by @roshkhatri, @madolson (#5823)
+* CVE-2026-125944: Fix Sentinel hello messages disclosing the primary's password and redirecting monitoring to an attacker address by @roshkhatri, @madolson (#5826)
+* CVE-2026-125945: Fix Sentinel configuration injection through a newline in a hello hostname by @roshkhatri, @madolson (#5827)
+* CVE-2026-125946: Fix an integer overflow in the HSETEX field count that leaks memory and corrupts the propagation vector by @roshkhatri, @madolson (#5821)
+* CVE-2026-125947: Fix a use-after-free of the running Lua state when a function calls CLUSTER REPLICATE NO ONE by @roshkhatri, @madolson (#5824)
+
+### Bug Fixes
+* Fix replicas and the AOF diverging from the primary when `SET` with `GET` uses an `IFEQ` comparison value spelled `GET` by @madolson (#5090)
+* Fix a replica crash with `repl-diskless-load swapdb` when it full syncs while its primary is importing a slot via `CLUSTER MIGRATESLOTS` by @madolson (#5143)
+* Replicas now retry PSYNC when the primary replies -BUSY instead of downgrading to legacy SYNC, which broke WAIT, PSYNC and FAILOVER by @enjoy-binbin (#4140)
+* Fix wrong results or debug-build assertions in cluster mode when the server inspects keys outside the executing command's slot, such as WATCHed keys checked during EXEC by @nitaicaro (#4380)
+* Fix `ValkeyModule_GetClusterNodeInfo` failing the lookup or reading out of bounds when the node ID is not null terminated by @deepakrn (#2933)
+* Fix a server crash when a module blocks a client on keys outside the command's slot in cluster mode; the call is now rejected with an error by @enjoy-binbin (#4541)
+* Fix `HINCRBY` on hashes with expiring fields propagating rounded large integers on platforms with 53-bit `long double`, such as Apple ARM64 by @imasahiro (#5511)
+* Fix a replica keeping the old primary's dataset without resyncing when its primary changes while it loads a disk-based full sync by @madolson (#5144)
+* Reject CLUSTER ADDSLOTS/DELSLOTS/ADDSLOTSRANGE/DELSLOTSRANGE/FLUSHSLOTS on replicas, preventing an assertion failure on a later CLUSTER REPLICATE by @enjoy-binbin (#4020)
+* Fix a double mutex unlock, which is undefined behavior, when reducing the number of IO threads at runtime by @sarthakaggarwal97 (#5366)
+* Fix dual-channel replication so a replica aborts and resyncs when the primary link breaks while it applies its local buffer, instead of reporting a successful sync on a dead link by @shohamazon (#5417)
+* Fix an uninitialized memory read in `ValkeyModule_CloseKey` when a module changes the type of an open key through `ValkeyModule_Call` by @Baraa-Hasheesh (#5358)
+* Fix a use-after-free that could crash a cluster node receiving a cluster bus forgotten-node extension in which the sender names itself by @roshkhatri (#4675)
+* Fix cluster nodes adopting stale replica claims that form a replication cycle in their cluster view, which could trigger an assertion crash in builds with debug assertions by @Baraa-Hasheesh (#5452)
+* Fix a possible assertion crash with IO threads when more data arrives for a client that has a partially received command and is pending close by @aradz44 (#3245)
+* Fix an active defrag crash when a pending `SUBSCRIBE`/`UNSUBSCRIBE` reply references a pubsub channel, and restore defrag of channel names by @yechielmer2 (#4971)
+* Fix `valkey-check-rdb` and server startup hanging forever on an RDB file truncated inside a module value by @Baraa-Hasheesh (#5476)
+* Send client tracking invalidations on `SWAPDB` so tracking clients do not keep stale cached values by @cueon (#5690)
+* Propagate `BITFIELD` to replicas and the AOF when `OVERFLOW FAIL` rejects every write but the key is still created or grown by @xhon-pelushi (#5611)
+* Fix a memory leak when a writable replica is promoted to primary after keys with an expiration were written directly to it by @li-benson (#2953)
+* Fix `CLIENT TRACKING ON BCAST` sending a double reply and enabling tracking when later prefixes in the same command overlap each other by @beebs-systap (#3583)
+* `DEBUG RELOAD` and `DEBUG LOADAOF` now return a LOADING error while the dataset is loading, avoiding a possible panic by @enjoy-binbin (#4877)
+* Fix a primary abort when `CLUSTER SETSLOT` runs inside MULTI or a script on a primary with online replicas by @madolson (#5141)
+* CONFIG REWRITE now quotes the replicaof host, so hosts with spaces or newlines no longer corrupt the config file by @madolson (#5176)
+* Fix a valkey-check-rdb crash with `--stats` on RDB files whose highest selected database contains no keys by @madolson (#5177)
+* Fix `GEOSEARCH BYPOLYGON` missing matching members when the polygon's vertex centroid falls outside the valid latitude range by @madolson (#5174)
+* Ignore new nodes gossiped by a sender still in handshake so a forged MEET packet cannot fill the cluster node table by @madolson (#5145)
+* RESET on a slot migration connection now returns an error instead of crashing the server with an assertion failure by @madolson (#5140)
+* Fix an out-of-bounds read and crash in `PFADD` when an element is 2 GiB or larger by @madolson (#5132)
+* KEYS on a flushed database no longer leaks a rehashing pause that permanently stops rehashing and can eventually crash the server by @madolson (#5166)
+* Automatic RDB snapshots and AOF rewrites are no longer postponed while a forked SCRIPT DEBUG session is open by @madolson (#5153)
+* Fix an out-of-bounds write in the crash report's fast memory test on Linux when the process has more anonymous memory mappings than the test can track by @JimB123 (#5379)
+* Fix a source primary assertion on the next `CLUSTER MIGRATESLOTS` and a pipe descriptor leak after a slot migration snapshot fails to fork, such as during a forkless BGSAVE by @Baraa-Hasheesh (#5359)
+* Refuse to start with a `nodes.conf` that contains a replicaof cycle, which could otherwise make the node loop forever by @Baraa-Hasheesh (#5556)
+* Fix `used_memory_dataset` in `INFO memory` and `MEMORY STATS` wrapping to a huge value when memory overhead exceeds used memory by @yxshee (#5644)
+* Fix `valkey-check-rdb --stats` crashing on keys that precede any `SELECTDB` and on very large DB IDs by @Marti2203 (#5471)
+* Fix a replica crash when a main link write fails after `$ENDOFF` during dual channel sync by @eliblight (#5682)
+* Sanitize `FUNCTION LIST` unknown-argument errors so embedded CR/LF cannot inject an extra reply by @tatikoma (#5369)
+* Fix AOF rewrite and `CLUSTER MIGRATESLOTS` dropping consumer group pending entries whose stream entry was deleted or trimmed by @quanyeyang (#4973)
+* Fix a crash in `ValkeyModule_GetClientInfoById` when a module command asks about its caller from a script, function, or `ValkeyModule_Call` by @eliblight (#5713)
+* Fix stopping AOF during a rewrite reaping other exited children such as a forked `SCRIPT DEBUG` session, which caused repeated `waitpid()` errors and a stale pid being killed on shutdown by @sarthakaggarwal97 (#5529)
+* Fix a double free in the AOF rewrite child on a write error when `aof-use-rdb-preamble` is `no` by @Baraa-Hasheesh (#5584)
+* Avoid scanning finished atomic slot migration history on every write, and in eviction and `INFO memory` during active exports by @shanezx-sc (#5190)
+* Fix lost replies and client writes stalling forever with I/O threads on weakly ordered CPUs such as aarch64 by @liorm11 (#5669)
+* Fix a crash when setting `prefetch-batch-max-size` to 0 with I/O threads enabled while a long-running script, `DEBUG LOADAOF`, or `DEBUG RELOAD` processes events by @chzhoo (#4803)
+* Fix an atomic slot migration source in the `failover-granted` state accepting a lower-epoch slot claim from a node other than the target, giving away the slot and deleting its keys by @sarthakaggarwal97 (#5534)
+* Fix `SCRIPT DEBUG` putting every client's scripts under the Lua debugger, which let one client step through and run commands in another client's script by @yanamolo (#5596)
+* Reject module cluster messages whose payload length overflows the 32-bit message size, preventing an undersized buffer allocation by @shuvajyotikar13 (#5269)
+* Fix `PUBSUB NUMSUB` returning wrong counts and disclosing a heap address while a channel's subscriber set is rehashing by @carlos-leyva-guerrero (#5815)
+
 Valkey 9.0.8  -  Released Wed 18 November 2026
 ----------------------------------------------
 
@@ -521,6 +586,7 @@ as well as a whole host of new items as listed below.
 * Binbin @enjoy-binbin
 * Björn Svensson @bjosv
 * Bogdan Petre @bogdanp05
+* Brad Bebee @beebs-systap
 * carlosfu @carlosfu
 * charsyam @charsyam
 * chenshi @chenshi5012
@@ -532,6 +598,7 @@ as well as a whole host of new items as listed below.
 * Dante Knowles @xdk-amz
 * Deepak Nandihalli @deepakrn
 * eifrah-aws @eifrah-aws
+* Eran Liberty @eliblight
 * George Padron @DoozkuV
 * Hanxi Zhang @hanxizh9910
 * Harkrishn Patro @hpatro
@@ -552,14 +619,18 @@ as well as a whole host of new items as listed below.
 * KimHuiSu @Tarte12
 * kronwerk @kronwerk
 * kukey @kukey
+* Kyuwon Jeong @cueon
 * Leo Murillo @leomurillo
 * Linus Unnebäck @LinusU
+* liorm11 @liorm11
 * Lipeng Zhu @zhulipeng
 * lovelypiska @chx9
 * lucasyonge @lucasyonge
 * Luke Palmer @lukepalmer
 * Madelyn Olson @madolson
 * Marek Zoremba @zori-janea
+* Martin Mirchev @Marti2203
+* Masahiro Ide @imasahiro
 * Matthew @utdrmac
 * Meinhard Zhou @MeinhardZhou
 * muelstefamzn @muelstefamzn
@@ -571,6 +642,7 @@ as well as a whole host of new items as listed below.
 * Nikhil Manglore @Nikhil-Manglore
 * nitaicaro @nitaicaro
 * Omkar Mestry @omanges
+* Oz Kaiser @tatikoma
 * Ping Xie @PingXie
 * pirate329 @pirate329
 * pkhartsk @pkhartsk
@@ -592,6 +664,7 @@ as well as a whole host of new items as listed below.
 * Seungmin Lee @sungming2
 * Shai Zarka @zarkash-aws
 * shanezx-sc @shanezx-sc
+* Shoham Elias @shohamazon
 * SHUVA JYOTI KAR @shuvajyotikar13
 * Simon Baatz @gmbnomis
 * Simonas Rupšys @simonasr
@@ -616,10 +689,14 @@ as well as a whole host of new items as listed below.
 * Wen Hui @hwware
 * wuranxx @wuranxx
 * xbasel @xbasel
+* xhon-pelushi @xhon-pelushi
 * xiaocj @xiaocj
 * Yair Gottdenker @yairgott
 * Yakov Gusakov @gusakovy
+* Yana Molodetsky @yanamolo
 * Yang Zhao @yang-z-o
+* yash @yxshee
+* yechielmer2 @yechielmer2
 * youngmore1024 @youngmore1024
 * YueTang-Vanessa @YueTang-Vanessa
 * yulazariy @yulazariy

@@ -2951,7 +2951,6 @@ test "Raft proto: SET_REPLICA_OF is rejected when attempting to promote an exist
         $rd close
         close $fd
         close $out_l
-        close $listen_l
     }
 }
 

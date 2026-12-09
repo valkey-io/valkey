@@ -443,7 +443,7 @@ static int clusterNodeParseAddressStringSkip(clusterNode *n, char *str, unsigned
                 memcmp(field_argv[0], auxFieldHandlers[j].field, sdslen(field_argv[0])) != 0)
                 continue;
             found = 1;
-            if (skip_aux & (1u << i)) continue;
+            if (skip_aux & (1u << j)) continue;
             aux_tcp_port |= j == af_tcp_port;
             aux_tls_port |= j == af_tls_port;
             if (auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1])) != C_OK) {

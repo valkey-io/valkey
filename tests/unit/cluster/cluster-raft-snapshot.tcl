@@ -385,7 +385,9 @@ start_cluster 1 2 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
             fail "snapshotTerm was not reset: [exec grep vars $nodes_conf]"
         }
         R 0 cluster meet 127.0.0.1 [srv -1 port]
-        wait_for_raft_cluster_size 2
+        wait_for_condition 100 50 {[CI 1 cluster_raft_role] eq "learner" && [CI 1 cluster_known_nodes] == 2} else {
+            fail "Reset node did not rejoin as a learner"
+        }
     }
 }
 

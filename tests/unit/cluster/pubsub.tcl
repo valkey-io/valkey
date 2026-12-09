@@ -58,6 +58,17 @@ start_cluster 3 0 {tags {external:skip cluster}} {
         assert_morethan $sender_pubsub_bytes 0
         assert_equal $sender_pubsub_bytes $receiver_pubsub_bytes
     }
+
+    test "PUBLISH contributes to total cluster bytes sent" {
+        R 0 MULTI
+        R 0 CONFIG RESETSTAT
+        R 0 PUBLISH hello world
+        R 0 CLUSTER INFO
+        set info [lindex [R 0 EXEC] 2]
+        set sent [getInfoProperty $info cluster_stats_pubsub_bytes_sent]
+        assert_morethan $sent 0
+        assert_equal $sent [getInfoProperty $info cluster_stats_bytes_sent]
+    }
 }
 
 start_cluster 2 0 {tags {external:skip cluster}} {

@@ -62,7 +62,7 @@ Upgrade urgency SECURITY: This release includes security fixes we recommend you 
 * Avoid scanning finished atomic slot migration history on every write, and in eviction and `INFO memory` during active exports by @shanezx-sc (#5190)
 * Fix a crash when setting `prefetch-batch-max-size` to 0 with I/O threads enabled while a long-running script, `DEBUG LOADAOF`, or `DEBUG RELOAD` processes events by @chzhoo (#4803)
 * Fix a module user losing access to all databases when `ValkeyModule_SetModuleUserACL` rejects an invalid `db=` list by @Marti2203 (#5649)
-* Fix atomic slot migration export accepting a slot claim from a node other than the migration target by @roshkhatri (#5790)
+* Fix an atomic slot migration source in the `failover-granted` state accepting a lower-epoch slot claim from a node other than the target, giving away the slot and deleting its keys by @sarthakaggarwal97 (#5534)
 
 ### Configuration
 * Add the `tls-groups` config to control TLS key-exchange groups, with a matching `--tls-groups` option in `valkey-cli` and `valkey-benchmark` by @AliasJeff (#4502)

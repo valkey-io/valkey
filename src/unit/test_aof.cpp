@@ -486,8 +486,8 @@ static void initCheckAofFixture(checkAofFixture *f, const char *prefix, size_t p
 
     char combined[256];
     ASSERT_LE(prefix_len + suffix_len, sizeof(combined));
-    memcpy(combined, prefix, prefix_len);
-    memcpy(combined + prefix_len, suffix, suffix_len);
+    if (prefix_len > 0) memcpy(combined, prefix, prefix_len);
+    if (suffix_len > 0) memcpy(combined + prefix_len, suffix, suffix_len);
     ASSERT_EQ(writeAllToFile(f->filepath, combined, prefix_len + suffix_len), 0);
     ASSERT_EQ(stat(f->filepath, &expected_aof_stat), 0);
     expected_fsync_size = (off_t)prefix_len;
@@ -531,7 +531,7 @@ TEST(CheckAofTest, fixTruncatesAndFsyncs) {
     const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     size_t valid_len = sizeof(valid_cmd) - 1;
     checkAofFixture f;
-    initCheckAofFixture(&f, valid_cmd, valid_len, torn_tail, sizeof(torn_tail) - 1);
+    ASSERT_NO_FATAL_FAILURE(initCheckAofFixture(&f, valid_cmd, valid_len, torn_tail, sizeof(torn_tail) - 1));
 
     {
         MockValkey mock;
@@ -555,12 +555,14 @@ TEST(CheckAofTest, fixTruncatesAndFsyncs) {
     cleanupCheckAofFixture(&f);
 }
 
-/* valkey-check-aof --fix must fail with exit(1) when fsync fails. */
-TEST(CheckAofTest, fixExitsWhenFsyncFails) {
+/* valkey-check-aof --fix must fail with exit(1) when fsync fails, and retrying
+ * on the already-shortened file must still call fsyncFile(). */
+TEST(CheckAofTest, fixExitsWhenFsyncFailsAndRetrySyncs) {
     const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
     const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     checkAofFixture f;
-    initCheckAofFixture(&f, valid_cmd, sizeof(valid_cmd) - 1, torn_tail, sizeof(torn_tail) - 1);
+    ASSERT_NO_FATAL_FAILURE(
+        initCheckAofFixture(&f, valid_cmd, sizeof(valid_cmd) - 1, torn_tail, sizeof(torn_tail) - 1));
     fflush(stdout);
 
     EXPECT_EXIT(
@@ -572,6 +574,46 @@ TEST(CheckAofTest, fixExitsWhenFsyncFails) {
         },
         ::testing::ExitedWithCode(1), "Failed to fsync AOF");
 
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+
+        int ret = checkSingleAof(f.aof_name, f.filepath, 1, 1, 0, 0);
+        EXPECT_EQ(ret, 0); /* AOF_CHECK_OK */
+    }
+
+    EXPECT_EQ(fsync_check_passed, 1);
+
+    cleanupCheckAofFixture(&f);
+}
+
+/* Retrying --fix after a failed fsync that truncated the file to 0 bytes must
+ * still call fsyncFile() before returning AOF_CHECK_EMPTY. */
+TEST(CheckAofTest, fixRetrySyncsEmptyFile) {
+    const char torn_only[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv";
+    checkAofFixture f;
+    ASSERT_NO_FATAL_FAILURE(initCheckAofFixture(&f, NULL, 0, torn_only, sizeof(torn_only) - 1));
+    fflush(stdout);
+
+    EXPECT_EXIT(
+        {
+            dup2(STDERR_FILENO, STDOUT_FILENO);
+            MockValkey mock;
+            EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(failFsyncWithEio));
+            runCheckSingleAofWithConfirm(f.aof_name, f.filepath, 1, 1, 0, 0);
+        },
+        ::testing::ExitedWithCode(1), "Failed to fsync AOF");
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+
+        int ret = checkSingleAof(f.aof_name, f.filepath, 1, 1, 0, 0);
+        EXPECT_EQ(ret, 1); /* AOF_CHECK_EMPTY */
+    }
+
+    EXPECT_EQ(fsync_check_passed, 1);
+
     cleanupCheckAofFixture(&f);
 }
 
@@ -581,7 +623,7 @@ TEST(CheckAofTest, truncateToTimestampFsyncs) {
     const char suffix[] = "#TS:200\r\n*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv2\r\n";
     size_t prefix_len = sizeof(prefix) - 1;
     checkAofFixture f;
-    initCheckAofFixture(&f, prefix, prefix_len, suffix, sizeof(suffix) - 1);
+    ASSERT_NO_FATAL_FAILURE(initCheckAofFixture(&f, prefix, prefix_len, suffix, sizeof(suffix) - 1));
 
     {
         MockValkey mock;
@@ -605,12 +647,13 @@ TEST(CheckAofTest, truncateToTimestampFsyncs) {
     cleanupCheckAofFixture(&f);
 }
 
-/* valkey-check-aof --truncate-to-timestamp must fail with exit(1) when fsync fails. */
-TEST(CheckAofTest, truncateToTimestampExitsWhenFsyncFails) {
+/* valkey-check-aof --truncate-to-timestamp must fail with exit(1) when fsync
+ * fails, and retrying against the already-truncated file must still fsync. */
+TEST(CheckAofTest, truncateToTimestampExitsWhenFsyncFailsAndRetrySyncs) {
     const char prefix[] = "#TS:100\r\n*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
     const char suffix[] = "#TS:200\r\n*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv2\r\n";
     checkAofFixture f;
-    initCheckAofFixture(&f, prefix, sizeof(prefix) - 1, suffix, sizeof(suffix) - 1);
+    ASSERT_NO_FATAL_FAILURE(initCheckAofFixture(&f, prefix, sizeof(prefix) - 1, suffix, sizeof(suffix) - 1));
     fflush(stdout);
 
     EXPECT_EXIT(
@@ -621,6 +664,33 @@ TEST(CheckAofTest, truncateToTimestampExitsWhenFsyncFails) {
             checkSingleAof(f.aof_name, f.filepath, 1, 0, 0, 150);
         },
         ::testing::ExitedWithCode(1), "Failed to fsync AOF");
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+
+        int ret = checkSingleAof(f.aof_name, f.filepath, 1, 0, 0, 150);
+        EXPECT_EQ(ret, 0); /* AOF_CHECK_OK */
+    }
+
+    EXPECT_EQ(fsync_check_passed, 1);
+
+    cleanupCheckAofFixture(&f);
+}
+
+/* Read-only checks and non-final files must not call fsyncFile(). */
+TEST(CheckAofTest, readOnlyAndNonFinalDoNotFsync) {
+    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    checkAofFixture f;
+    ASSERT_NO_FATAL_FAILURE(initCheckAofFixture(&f, valid_cmd, sizeof(valid_cmd) - 1, NULL, 0));
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(0);
+
+        EXPECT_EQ(checkSingleAof(f.aof_name, f.filepath, 1, 0, 0, 0), 0); /* read-only last file */
+        EXPECT_EQ(checkSingleAof(f.aof_name, f.filepath, 0, 1, 0, 0), 0); /* --fix non-final file */
+    }
 
     cleanupCheckAofFixture(&f);
 }

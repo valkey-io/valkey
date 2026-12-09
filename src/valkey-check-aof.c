@@ -70,9 +70,9 @@ static off_t integrity_block_start = 0;
 static off_t integrity_payload_start = 0;
 static off_t integrity_validated_until = 0;
 
-/* Truncate 'fp' to 'pos' bytes and fsync it so the new file size is durable
- * before valkey-check-aof exits. Returns C_OK on success, C_ERR on failure. */
-static int truncateAndFsyncAof(FILE *fp, off_t pos, const char *filename) {
+/* Truncate 'fp' to 'pos' bytes, retrying on EINTR. Returns C_OK on success,
+ * C_ERR on failure. */
+static int truncateAof(FILE *fp, off_t pos, const char *filename) {
     int fd = fileno(fp);
     int res;
     do {
@@ -82,7 +82,14 @@ static int truncateAndFsyncAof(FILE *fp, off_t pos, const char *filename) {
         printf("Failed to truncate AOF %s: %s\n", filename, strerror(errno));
         return C_ERR;
     }
+    return C_OK;
+}
 
+/* Fsync 'fp' so any truncation is durable before valkey-check-aof exits,
+ * retrying on EINTR. Returns C_OK on success, C_ERR on failure. */
+static int syncAof(FILE *fp, const char *filename) {
+    int fd = fileno(fp);
+    int res;
     do {
         res = fsyncFile(fd);
     } while (res == -1 && errno == EINTR);
@@ -90,7 +97,6 @@ static int truncateAndFsyncAof(FILE *fp, off_t pos, const char *filename) {
         printf("Failed to fsync AOF %s: %s\n", filename, strerror(errno));
         return C_ERR;
     }
-
     return C_OK;
 }
 
@@ -286,7 +292,7 @@ int processAnnotations(FILE *fp, char *filename, int last_file, time_t to_timest
             exit(1);
         }
         /* Truncate remaining AOF if exceeding 'to_timestamp' */
-        if (truncateAndFsyncAof(fp, trunc_pos, filename) == C_ERR) {
+        if (truncateAof(fp, trunc_pos, filename) == C_ERR) {
             fclose(fp);
             exit(1);
         }
@@ -308,6 +314,8 @@ int processAnnotations(FILE *fp, char *filename, int last_file, time_t to_timest
 int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fix, int preamble, time_t to_timestamp) {
     off_t pos = 0, diff;
     int multi = 0;
+    int result = AOF_CHECK_OK;
+    int sync_on_success = last_file && (fix || to_timestamp != 0);
     char buf[2];
 
     error[0] = '\0';
@@ -334,8 +342,8 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
 
     off_t size = sb.st_size;
     if (size == 0) {
-        fclose(fp);
-        return AOF_CHECK_EMPTY;
+        result = AOF_CHECK_EMPTY;
+        goto done;
     }
 
     if (preamble) {
@@ -373,11 +381,8 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
         if (buf[0] == '#') {
             int ret = processAnnotations(fp, aof_filepath, last_file, to_timestamp);
             if (ret == 0) {
-                if (fclose(fp) == EOF) {
-                    printf("Failed to close AOF %s: %s\n", aof_filename, strerror(errno));
-                    exit(1);
-                }
-                return AOF_CHECK_TIMESTAMP_TRUNCATED;
+                result = AOF_CHECK_TIMESTAMP_TRUNCATED;
+                goto done;
             }
             if (ret < 0) break;
         } else if (buf[0] == '*') {
@@ -409,8 +414,7 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
     /* In truncate-to-timestamp mode, just exit if there is nothing to truncate. */
     if (diff == 0 && to_timestamp) {
         printf("Truncate nothing in AOF %s to timestamp %jd\n", aof_filename, (intmax_t)to_timestamp);
-        fclose(fp);
-        return AOF_CHECK_OK;
+        goto done;
     }
 
     printf("AOF analyzed: filename=%s, size=%lld, ok_up_to=%lld, ok_up_to_line=%lld, diff=%lld\n", aof_filename,
@@ -432,15 +436,12 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
                 printf("Aborting...\n");
                 exit(1);
             }
-            if (truncateAndFsyncAof(fp, pos, aof_filename) == C_ERR) {
+            if (truncateAof(fp, pos, aof_filename) == C_ERR) {
                 fclose(fp);
                 exit(1);
             }
-            if (fclose(fp) == EOF) {
-                printf("Failed to close AOF %s: %s\n", aof_filename, strerror(errno));
-                exit(1);
-            }
-            return AOF_CHECK_TRUNCATED;
+            result = AOF_CHECK_TRUNCATED;
+            goto done;
         } else {
             printf("AOF %s is not valid. Use the --fix option to try fixing it.\n", aof_filename);
             if (integrity_chain_active)
@@ -448,8 +449,17 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
             exit(1);
         }
     }
-    fclose(fp);
-    return AOF_CHECK_OK;
+
+done:
+    if (sync_on_success && syncAof(fp, aof_filename) == C_ERR) {
+        fclose(fp);
+        exit(1);
+    }
+    if (fclose(fp) == EOF && sync_on_success) {
+        printf("Failed to close AOF %s: %s\n", aof_filename, strerror(errno));
+        exit(1);
+    }
+    return result;
 }
 
 /* Used to determine whether the file is an RDB file. These two possibilities:

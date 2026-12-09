@@ -810,6 +810,32 @@ int persistAofManifest(aofManifest *am) {
     return ret;
 }
 
+/* Ensure the AOF directory exists and its entry is durably persisted in the
+ * parent directory.
+ *
+ * Returns C_OK on success, or C_ERR if creating/verifying the directory fails
+ * before fsync (allowing runtime callers like CONFIG SET appendonly yes to
+ * return an error without terminating the server).
+ *
+ * The parent directory is fsynced unconditionally, even when the AOF directory
+ * already exists, so an unsynced directory left behind by a previous process or
+ * crash before fsync cannot remain non-durable. If the parent-directory fsync
+ * fails, exit(1) immediately rather than returning C_ERR for callers to retry:
+ * on Linux, a subsequent fsync after an EIO/ENOSPC error can falsely return
+ * success without having persisted the directory entry. */
+int aofEnsureDir(void) {
+    if (dirCreateIfMissing(server.aof_dirname) == -1) {
+        serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
+        return C_ERR;
+    }
+    if (fsyncFileDir(server.aof_dirname) == -1) {
+        serverLog(LL_WARNING, "Can't persist AOF directory %s due to parent directory fsync error: %s. Exiting...",
+                  server.aof_dirname, strerror(errno));
+        exit(1);
+    }
+    return C_OK;
+}
+
 /* Called in `loadAppendOnlyFiles` when we upgrade from an old version of the server.
  *
  * 1) Create AOF directory use 'server.aof_dirname' as the name.
@@ -832,8 +858,7 @@ void aofUpgradePrepare(aofManifest *am) {
     serverAssert(migrated_res == 0);
 
     /* Create AOF directory use 'server.aof_dirname' as the name. */
-    if (dirCreateIfMissing(server.aof_dirname) == -1) {
-        serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
+    if (aofEnsureDir() == C_ERR) {
         exit(1);
     }
 
@@ -934,8 +959,7 @@ void aofOpenIfNeededOnServerStart(void) {
     serverAssert(server.aof_manifest != NULL);
     serverAssert(server.aof_fd == -1);
 
-    if (dirCreateIfMissing(server.aof_dirname) == -1) {
-        serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
+    if (aofEnsureDir() == C_ERR) {
         exit(1);
     }
 
@@ -1300,8 +1324,7 @@ int restartAOFWithSyncRdb(void) {
     sds new_incr_filepath = NULL;
     aofManifest *temp_am = NULL;
 
-    if (dirCreateIfMissing(server.aof_dirname) == -1) {
-        serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
+    if (aofEnsureDir() == C_ERR) {
         goto cleanup;
     }
 
@@ -3603,8 +3626,7 @@ int rewriteAppendOnlyFileBackground(void) {
 
     if (hasActiveSaveOrChild()) return C_ERR;
 
-    if (dirCreateIfMissing(server.aof_dirname) == -1) {
-        serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
+    if (aofEnsureDir() == C_ERR) {
         server.aof_lastbgrewrite_status = C_ERR;
         return C_ERR;
     }

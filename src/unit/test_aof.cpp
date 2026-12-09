@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@ extern "C" {
 void createSharedObjects(void);
 void initServerConfig(void);
 void moduleInitModulesSystem(void);
+int aofEnsureDir(void);
 int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file);
 int rewriteAppendOnlyFileRio(rio *aof);
 }
@@ -469,4 +471,452 @@ TEST(AofLoadTest, truncatedNonFinalFileIsNotMutated) {
 
     unlink(filepath);
     rmdir(tmpdir);
+}
+
+static char last_fsync_dir_path[PATH_MAX + 1];
+
+static int recordAndRealFsyncFileDir(const char *filename) {
+    snprintf(last_fsync_dir_path, sizeof(last_fsync_dir_path), "%s", filename);
+    return __real_fsyncFileDir(filename);
+}
+
+static int failFsyncFileDirWithEio(const char *filename) {
+    UNUSED(filename);
+    errno = EIO;
+    return -1;
+}
+
+static void runAofEnsureDirFailingFsyncEio(void) {
+    MockValkey mock;
+    Mock::AllowLeak(&mock);
+    EXPECT_CALL(mock, fsyncFileDir(_)).Times(1).WillOnce(Invoke(failFsyncFileDirWithEio));
+    aofEnsureDir();
+}
+
+static void runRestartAofWithSyncRdbFailingFsyncEio(void) {
+    MockValkey mock;
+    Mock::AllowLeak(&mock);
+    EXPECT_CALL(mock, fsyncFileDir(_)).Times(1).WillOnce(Invoke(failFsyncFileDirWithEio));
+    restartAOFWithSyncRdb();
+}
+
+static void runRewriteAofBackgroundFailingFsyncEio(void) {
+    MockValkey mock;
+    Mock::AllowLeak(&mock);
+    EXPECT_CALL(mock, fsyncFileDir(_)).Times(1).WillOnce(Invoke(failFsyncFileDirWithEio));
+    rewriteAppendOnlyFileBackground();
+}
+
+/* Creating a missing AOF directory must fsync its parent directory. */
+TEST(AofDirTest, ensureDirCreatesAndFsyncsParent) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-dir-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aofdir[128];
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", tmpdir);
+    last_fsync_dir_path[0] = '\0';
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = aofdir;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFileDir(_)).Times(1).WillOnce(Invoke(recordAndRealFsyncFileDir));
+
+        EXPECT_EQ(aofEnsureDir(), C_OK);
+    }
+
+    server.aof_dirname = old_dirname;
+
+    struct stat st;
+    EXPECT_EQ(stat(aofdir, &st), 0);
+    EXPECT_TRUE(S_ISDIR(st.st_mode));
+    EXPECT_STREQ(last_fsync_dir_path, aofdir);
+
+    rmdir(aofdir);
+    rmdir(tmpdir);
+}
+
+/* Even when the AOF directory already exists (EEXIST), aofEnsureDir() must
+ * still unconditionally fsync its parent directory so an unsynced directory
+ * left behind by a prior crash or external script cannot stay non-durable. */
+TEST(AofDirTest, ensureDirExistingStillFsyncsParent) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-dir-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aofdir[128];
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", tmpdir);
+    ASSERT_EQ(mkdir(aofdir, 0755), 0);
+    last_fsync_dir_path[0] = '\0';
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = aofdir;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFileDir(_)).Times(1).WillOnce(Invoke(recordAndRealFsyncFileDir));
+
+        EXPECT_EQ(aofEnsureDir(), C_OK);
+    }
+
+    server.aof_dirname = old_dirname;
+
+    EXPECT_STREQ(last_fsync_dir_path, aofdir);
+
+    rmdir(aofdir);
+    rmdir(tmpdir);
+}
+
+/* Pre-fsync directory creation/stat errors (such as ENOTDIR when a regular
+ * file occupies server.aof_dirname) must return C_ERR without calling
+ * fsyncFileDir() or terminating the server. */
+TEST(AofDirTest, ensureDirReturnsErrBeforeFsyncWhenPathIsFile) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-dir-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aofpath[128];
+    snprintf(aofpath, sizeof(aofpath), "%s/appendonlydir", tmpdir);
+    ASSERT_EQ(writeAllToFile(aofpath, "x", 1), 0);
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = aofpath;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFileDir(_)).Times(0);
+
+        EXPECT_EQ(aofEnsureDir(), C_ERR);
+    }
+
+    server.aof_dirname = old_dirname;
+
+    unlink(aofpath);
+    rmdir(tmpdir);
+}
+
+#define AOF_DEATH_TEST_DIR_ENV "VALKEY_AOF_DEATH_TEST_DIR"
+
+static int aofDeathTestGetOrCreateDir(char *tmpdir, size_t cap, int *is_child) {
+    const char *env_dir = getenv(AOF_DEATH_TEST_DIR_ENV);
+    if (env_dir != NULL && env_dir[0] != '\0') {
+        snprintf(tmpdir, cap, "%s", env_dir);
+        *is_child = 1;
+        return 0;
+    }
+    snprintf(tmpdir, cap, "/tmp/valkey-aof-dir-XXXXXX");
+    if (mkdtemp(tmpdir) == NULL) return -1;
+    *is_child = 0;
+    return 0;
+}
+
+static void verifyAofDirFsyncFatalLog(const char *logpath, const char *expected_dir, int expected_errno) {
+    char logbuf[1024];
+    ssize_t loglen = readAllFromFile(logpath, logbuf, sizeof(logbuf) - 1);
+    EXPECT_GT(loglen, (ssize_t)0);
+    if (loglen > 0) {
+        logbuf[loglen] = '\0';
+        EXPECT_NE(strstr(logbuf, "Can't persist AOF directory "), (char *)NULL);
+        EXPECT_NE(strstr(logbuf, expected_dir), (char *)NULL);
+        EXPECT_NE(strstr(logbuf, "due to parent directory fsync error"), (char *)NULL);
+        EXPECT_NE(strstr(logbuf, strerror(expected_errno)), (char *)NULL);
+        EXPECT_NE(strstr(logbuf, "Exiting..."), (char *)NULL);
+    }
+}
+
+/* Failing to fsync the parent directory after creating the AOF directory must
+ * log a fatal warning and exit(1) immediately without removing the directory. */
+TEST(AofDirDeathTest, ensureDirExitsOnFsyncErrorWhenCreating) {
+    setupAofLoadEnv();
+
+    char tmpdir[128];
+    int is_child = 0;
+    ASSERT_EQ(aofDeathTestGetOrCreateDir(tmpdir, sizeof(tmpdir), &is_child), 0);
+
+    char aofdir[256];
+    char logpath[256];
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", tmpdir);
+    snprintf(logpath, sizeof(logpath), "%s/server.log", tmpdir);
+
+    char *old_dirname = server.aof_dirname;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
+    server.aof_dirname = aofdir;
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
+
+    if (!is_child) setenv(AOF_DEATH_TEST_DIR_ENV, tmpdir, 1);
+    EXPECT_EXIT(runAofEnsureDirFailingFsyncEio(), ::testing::ExitedWithCode(1), "");
+    unsetenv(AOF_DEATH_TEST_DIR_ENV);
+
+    server.aof_dirname = old_dirname;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
+
+    struct stat st;
+    EXPECT_EQ(stat(aofdir, &st), 0);
+    EXPECT_TRUE(S_ISDIR(st.st_mode));
+    verifyAofDirFsyncFatalLog(logpath, aofdir, EIO);
+
+    unlink(logpath);
+    rmdir(aofdir);
+    rmdir(tmpdir);
+}
+
+/* Failing to fsync the parent directory for an already-existing AOF directory
+ * (EEXIST) must still log a fatal warning and exit(1) immediately. */
+TEST(AofDirDeathTest, ensureDirExitsOnFsyncErrorWhenExisting) {
+    setupAofLoadEnv();
+
+    char tmpdir[128];
+    int is_child = 0;
+    ASSERT_EQ(aofDeathTestGetOrCreateDir(tmpdir, sizeof(tmpdir), &is_child), 0);
+
+    char aofdir[256];
+    char logpath[256];
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", tmpdir);
+    snprintf(logpath, sizeof(logpath), "%s/server.log", tmpdir);
+    if (!is_child) {
+        ASSERT_EQ(mkdir(aofdir, 0755), 0);
+    }
+
+    char *old_dirname = server.aof_dirname;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
+    server.aof_dirname = aofdir;
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
+
+    if (!is_child) setenv(AOF_DEATH_TEST_DIR_ENV, tmpdir, 1);
+    EXPECT_EXIT(runAofEnsureDirFailingFsyncEio(), ::testing::ExitedWithCode(1), "");
+    unsetenv(AOF_DEATH_TEST_DIR_ENV);
+
+    server.aof_dirname = old_dirname;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
+
+    verifyAofDirFsyncFatalLog(logpath, aofdir, EIO);
+
+    unlink(logpath);
+    rmdir(aofdir);
+    rmdir(tmpdir);
+}
+
+/* restartAOFWithSyncRdb() must fail fast with exit(1) when the parent
+ * directory fsync fails rather than returning C_ERR for restartAOFAfterSYNC()
+ * to retry. */
+TEST(AofDirDeathTest, restartAofWithSyncRdbExitsFastOnFsyncError) {
+    setupAofLoadEnv();
+
+    char tmpdir[128];
+    int is_child = 0;
+    ASSERT_EQ(aofDeathTestGetOrCreateDir(tmpdir, sizeof(tmpdir), &is_child), 0);
+
+    char aofdir[256];
+    char logpath[256];
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", tmpdir);
+    snprintf(logpath, sizeof(logpath), "%s/server.log", tmpdir);
+
+    char *old_dirname = server.aof_dirname;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
+    int old_aof_state = server.aof_state;
+    server.aof_dirname = aofdir;
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
+    server.aof_state = AOF_OFF;
+
+    if (!is_child) setenv(AOF_DEATH_TEST_DIR_ENV, tmpdir, 1);
+    EXPECT_EXIT(runRestartAofWithSyncRdbFailingFsyncEio(), ::testing::ExitedWithCode(1), "");
+    unsetenv(AOF_DEATH_TEST_DIR_ENV);
+
+    server.aof_dirname = old_dirname;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
+    server.aof_state = old_aof_state;
+
+    struct stat st;
+    EXPECT_EQ(stat(aofdir, &st), 0);
+    EXPECT_TRUE(S_ISDIR(st.st_mode));
+    verifyAofDirFsyncFatalLog(logpath, aofdir, EIO);
+
+    unlink(logpath);
+    rmdir(aofdir);
+    rmdir(tmpdir);
+}
+
+/* rewriteAppendOnlyFileBackground() must fail fast with exit(1) on parent
+ * directory fsync error even when the AOF directory already exists (EEXIST),
+ * rather than returning C_ERR for serverCron() to retry. */
+TEST(AofDirDeathTest, rewriteAofBackgroundExitsFastOnFsyncError) {
+    setupAofLoadEnv();
+
+    char tmpdir[128];
+    int is_child = 0;
+    ASSERT_EQ(aofDeathTestGetOrCreateDir(tmpdir, sizeof(tmpdir), &is_child), 0);
+
+    char aofdir[256];
+    char logpath[256];
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", tmpdir);
+    snprintf(logpath, sizeof(logpath), "%s/server.log", tmpdir);
+    if (!is_child) {
+        ASSERT_EQ(mkdir(aofdir, 0755), 0);
+    }
+
+    char *old_dirname = server.aof_dirname;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
+    pid_t old_child_pid = server.child_pid;
+    int old_child_type = server.child_type;
+    rdbBgsaveType old_bgsave_type = server.cur_bgsave_type;
+    server.aof_dirname = aofdir;
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
+    server.child_pid = -1;
+    server.child_type = CHILD_TYPE_NONE;
+    server.cur_bgsave_type = RDB_BGSAVE_TYPE_NONE;
+
+    if (!is_child) setenv(AOF_DEATH_TEST_DIR_ENV, tmpdir, 1);
+    EXPECT_EXIT(runRewriteAofBackgroundFailingFsyncEio(), ::testing::ExitedWithCode(1), "");
+    unsetenv(AOF_DEATH_TEST_DIR_ENV);
+
+    server.aof_dirname = old_dirname;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
+    server.child_pid = old_child_pid;
+    server.child_type = old_child_type;
+    server.cur_bgsave_type = old_bgsave_type;
+
+    verifyAofDirFsyncFatalLog(logpath, aofdir, EIO);
+
+    unlink(logpath);
+    rmdir(aofdir);
+    rmdir(tmpdir);
+}
+
+/* Real-filesystem verification without mocks: a 0300 parent directory allows
+ * mkdir() of appendonlydir but fails open(parent, O_RDONLY) with EACCES in
+ * fsyncFileDir(), causing exit(1) without removing the directory. */
+TEST(AofDirDeathTest, ensureDirExitsOnUnreadableParentDirWhenCreating) {
+#ifdef _AIX
+    GTEST_SKIP() << "AIX does not support directory fsync";
+#else
+    if (geteuid() == 0) {
+        GTEST_SKIP() << "Skipping permission test when running as root";
+    }
+
+    setupAofLoadEnv();
+
+    char tmpdir[128];
+    int is_child = 0;
+    ASSERT_EQ(aofDeathTestGetOrCreateDir(tmpdir, sizeof(tmpdir), &is_child), 0);
+
+    char datadir[256];
+    char aofdir[512];
+    char logpath[256];
+    snprintf(datadir, sizeof(datadir), "%s/data", tmpdir);
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", datadir);
+    snprintf(logpath, sizeof(logpath), "%s/server.log", tmpdir);
+
+    int chmod_ok = 1;
+    if (!is_child) {
+        ASSERT_EQ(mkdir(datadir, 0755), 0);
+        chmod_ok = (chmod(datadir, 0300) == 0);
+    }
+
+    char *old_dirname = server.aof_dirname;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
+    server.aof_dirname = aofdir;
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
+
+    if (is_child || chmod_ok) {
+        if (!is_child) setenv(AOF_DEATH_TEST_DIR_ENV, tmpdir, 1);
+        EXPECT_EXIT(aofEnsureDir(), ::testing::ExitedWithCode(1), "");
+        unsetenv(AOF_DEATH_TEST_DIR_ENV);
+
+        struct stat st;
+        EXPECT_EQ(stat(aofdir, &st), 0);
+        EXPECT_TRUE(S_ISDIR(st.st_mode));
+        verifyAofDirFsyncFatalLog(logpath, aofdir, EACCES);
+    } else {
+        ADD_FAILURE() << "Failed to chmod parent directory to 0300";
+    }
+
+    server.aof_dirname = old_dirname;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
+
+    EXPECT_EQ(chmod(datadir, 0755), 0);
+    unlink(logpath);
+    rmdir(aofdir);
+    rmdir(datadir);
+    rmdir(tmpdir);
+#endif
+}
+
+/* Real-filesystem verification without mocks for the EEXIST case: even when
+ * appendonlydir already exists, a 0300 parent directory fails fsyncFileDir()
+ * with EACCES and causes exit(1). */
+TEST(AofDirDeathTest, ensureDirExitsOnUnreadableParentDirWhenExisting) {
+#ifdef _AIX
+    GTEST_SKIP() << "AIX does not support directory fsync";
+#else
+    if (geteuid() == 0) {
+        GTEST_SKIP() << "Skipping permission test when running as root";
+    }
+
+    setupAofLoadEnv();
+
+    char tmpdir[128];
+    int is_child = 0;
+    ASSERT_EQ(aofDeathTestGetOrCreateDir(tmpdir, sizeof(tmpdir), &is_child), 0);
+
+    char datadir[256];
+    char aofdir[512];
+    char logpath[256];
+    snprintf(datadir, sizeof(datadir), "%s/data", tmpdir);
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", datadir);
+    snprintf(logpath, sizeof(logpath), "%s/server.log", tmpdir);
+
+    int chmod_ok = 1;
+    if (!is_child) {
+        ASSERT_EQ(mkdir(datadir, 0755), 0);
+        ASSERT_EQ(mkdir(aofdir, 0755), 0);
+        chmod_ok = (chmod(datadir, 0300) == 0);
+    }
+
+    char *old_dirname = server.aof_dirname;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
+    server.aof_dirname = aofdir;
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
+
+    if (is_child || chmod_ok) {
+        if (!is_child) setenv(AOF_DEATH_TEST_DIR_ENV, tmpdir, 1);
+        EXPECT_EXIT(aofEnsureDir(), ::testing::ExitedWithCode(1), "");
+        unsetenv(AOF_DEATH_TEST_DIR_ENV);
+
+        verifyAofDirFsyncFatalLog(logpath, aofdir, EACCES);
+    } else {
+        ADD_FAILURE() << "Failed to chmod parent directory to 0300";
+    }
+
+    server.aof_dirname = old_dirname;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
+
+    EXPECT_EQ(chmod(datadir, 0755), 0);
+    unlink(logpath);
+    rmdir(aofdir);
+    rmdir(datadir);
+    rmdir(tmpdir);
+#endif
 }

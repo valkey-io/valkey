@@ -743,6 +743,7 @@ void hashTypeInitIterator(robj *subject, hashTypeIterator *hi) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_ALL;
+    hi->include_expired = false;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -754,10 +755,11 @@ void hashTypeInitIterator(robj *subject, hashTypeIterator *hi) {
     }
 }
 
-void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi) {
+void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi, bool include_expired) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_VOLATILE;
+    hi->include_expired = include_expired;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -773,6 +775,7 @@ void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_PERSISTENT;
+    hi->include_expired = false;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -839,7 +842,7 @@ int hashTypeNext(hashTypeIterator *hi) {
             /* Skip fields not visible in the current context (matches the
              * hashtable iterator, which filters expired entries via
              * validateEntry semantics). */
-            if (metadata_ptr != NULL) {
+            if (!hi->include_expired && metadata_ptr != NULL) {
                 int64_t expiry = lpGetMetadataValue(metadata_ptr);
                 if (!listpackObjectItemIsValid(expiry)) continue;
             }
@@ -861,7 +864,7 @@ int hashTypeNext(hashTypeIterator *hi) {
                  * validateEntry callback (not raw entryIsExpired) so the skip
                  * honors the expiration policy, like hashtableNext does. */
                 if (!vsetNext(&hi->viter, &hi->next)) return C_ERR;
-            } while (!hashHashtableTypeValidate(NULL, hi->next));
+            } while (!hi->include_expired && !hashHashtableTypeValidate(NULL, hi->next));
         }
     } else {
         serverPanic("Unknown hash encoding");
@@ -1717,7 +1720,7 @@ void hsetexCommand(client *c) {
         }
     }
     /* Check that the parsed fields number matches the real provided number of fields */
-    if (!num_fields || num_fields > LLONG_MAX / 2 || (num_fields * 2) != (c->argc - fields_index)) {
+    if (num_fields <= 0 || num_fields > LLONG_MAX / 2 || (num_fields * 2) != (c->argc - fields_index)) {
         addReplyError(c, "numfields should be greater than 0 and match the provided number of fields");
         return;
     }

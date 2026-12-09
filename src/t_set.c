@@ -851,7 +851,7 @@ void spopWithCountCommand(client *c) {
          * copy of it, because the set is deleted right after. A module may
          * change or delete the key from the spop notification above, so
          * look the key up again before using it. */
-        set = lookupKeyWrite(c->db, c->argv[1]);
+        set = lookupKeyWriteWithFlags(c->db, c->argv[1], LOOKUP_NOEFFECTS);
         if (set == NULL)
             addReply(c, shared.emptyset[c->resp]);
         else if (!checkType(c, set, OBJ_SET))

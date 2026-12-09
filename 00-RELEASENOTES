@@ -11,6 +11,52 @@ Upgrade urgency levels:
 | CRITICAL | There is a critical bug affecting MOST USERS. Upgrade ASAP.         |
 | SECURITY | There are security fixes in the release.                            |
 
+Valkey 8.0.14  -  Released Wed 09 December 2026
+-----------------------------------------------
+
+Upgrade urgency SECURITY: This release includes security fixes we recommend you apply as soon as possible.
+
+### Security Fixes
+* CVE-2026-125939: Add a test for the script debugger use-after-free when the enabling client disconnects by @roshkhatri, @madolson (#5828)
+* CVE-2026-125944: Fix Sentinel hello messages disclosing the primary's password and redirecting monitoring to an attacker address by @roshkhatri, @madolson (#5826)
+* CVE-2026-125945: Fix Sentinel configuration injection through a newline in a hello hostname by @roshkhatri, @madolson (#5827)
+
+### Bug Fixes
+* Redact user data when a module crashes for not handling I/O errors enabled by @YueTang-Vanessa (#2274)
+* Dual-channel-replication announces itself at replica-announce-ip if configured by @jdheyburn (#2846)
+* Fix config rewrite producing negative values for unsigned memory configs by @enjoy-binbin (#3440)
+* Fixes server crash when RDMA benchmark clients disconnect by @quanyeyang (#3448)
+* Replicas now retry PSYNC when the primary replies -BUSY instead of downgrading to legacy SYNC, which broke WAIT, PSYNC and FAILOVER by @enjoy-binbin (#4140)
+* Fix wrong results or debug-build assertions in cluster mode when the server inspects keys outside the executing command's slot, such as WATCHed keys checked during EXEC by @nitaicaro (#4380)
+* Fix `ValkeyModule_GetClusterNodeInfo` failing or reading out of bounds when given the non-null-terminated node IDs returned by `ValkeyModule_GetClusterNodesList` by @deepakrn (#2933)
+* Reject CLUSTER ADDSLOTS/DELSLOTS/ADDSLOTSRANGE/DELSLOTSRANGE/FLUSHSLOTS on replicas, preventing an assertion failure on a later CLUSTER REPLICATE by @enjoy-binbin (#4020)
+* Fix dual-channel replication so a replica aborts and resyncs when the primary link breaks while it applies its local buffer, instead of reporting a successful sync on a dead link by @shohamazon (#5417)
+* Fix a use-after-free that could crash a cluster node receiving a cluster bus forgotten-node extension in which the sender names itself by @roshkhatri (#4675)
+* Fix cluster nodes adopting stale replica claims that form a replication cycle in their cluster view, which could trigger an assertion crash in builds with debug assertions by @Baraa-Hasheesh (#5452)
+* Fix a possible assertion crash with IO threads when more data arrives for a client that has a partially received command and is pending close by @aradz44 (#3245)
+* Fix `valkey-check-rdb`, and server startup on a failed RDB load, hanging forever on an RDB file truncated inside a module value by @Baraa-Hasheesh (#5476)
+* Fix `SWAPDB` not sending client-side caching invalidations, which left tracking clients with stale cached values by @cueon (#5690)
+* Fix `BITFIELD` with `OVERFLOW FAIL` not being propagated to replicas and the AOF when it only creates or grows the key by @xhon-pelushi (#5611)
+* Fix XREAD returning error on empty stream with + ID by @diego-ciciani01 (#2742)
+* Fix a memory leak when a writable replica is promoted to primary after keys with expiration were written directly to it by @li-benson (#2953)
+* Fix `CLIENT TRACKING` with `BCAST` sending both an error and OK, and still enabling tracking, when a prefix other than the first overlaps another provided prefix by @beebs-systap (#3583)
+* `DEBUG RELOAD` and `DEBUG LOADAOF` now return a LOADING error while the dataset is loading, avoiding a possible panic by @enjoy-binbin (#4877)
+* Fix a primary abort when `CLUSTER SETSLOT` runs inside MULTI or a script on a primary with online replicas by @madolson (#5141)
+* CONFIG REWRITE now quotes the replicaof host, so hosts with spaces or newlines no longer corrupt the config file by @madolson (#5176)
+* Fix a crash from an out-of-bounds read in `PFADD` when an element is 2 GiB or larger by @madolson (#5132)
+* Automatic RDB snapshots and AOF rewrites are no longer postponed while a forked SCRIPT DEBUG session is open by @madolson (#5153)
+* Bound the number of memory regions the crash report's fast memory test records on Linux to avoid overflowing its region list by @JimB123 (#5379)
+* Refuse to start with a corrupted config error when nodes.conf contains a replicaof cycle, which could otherwise make a cluster node loop forever by @Baraa-Hasheesh (#5556)
+* Fix `used_memory_dataset` in `INFO memory` and `dataset.bytes` in `MEMORY STATS` underflowing to huge values when overhead exceeds used memory by @yxshee (#5644)
+* Fix a replica crash during dual channel replication when a write on the main link fails after the primary sends `$ENDOFF` by @eliblight (#5682)
+* Sanitize the `FUNCTION LIST` unknown argument error so embedded CR/LF cannot create an extra reply and shift later responses by @tatikoma (#5369)
+* Fix AOF rewrite and `CLUSTER MIGRATESLOTS` dropping stream consumer group pending entries whose stream entry was deleted or trimmed by @quanyeyang (#4973)
+* Fix stopping AOF during a rewrite reaping a finished forked `SCRIPT DEBUG` child, which caused repeated `waitpid()` errors and a `SIGKILL` to a stale pid on shutdown by @sarthakaggarwal97 (#5529)
+* Fix a crash with I/O threads enabled when `prefetch-batch-max-size` is set to 0 during a long-running script, `DEBUG LOADAOF` or `DEBUG RELOAD` by @chzhoo (#4803)
+* Fix a double free in the AOF rewrite child on a write error when `aof-use-rdb-preamble` is `no` by @Baraa-Hasheesh (#5584)
+* Reject oversized payloads in `ValkeyModule_SendClusterMessage` instead of overflowing the 32-bit message length and under-allocating the cluster bus buffer by @shuvajyotikar13 (#5269)
+* Limit `SCRIPT DEBUG` to the client that enabled it, so one client can no longer step through another client's script or run commands with its permissions by @yanamolo (#5596)
+
 Valkey 8.0.13  -  Released Wed 18 November 2026
 -----------------------------------------------
 
@@ -743,10 +789,13 @@ We appreciate the efforts of all who contributed code to this release!
 * abmathur-ie @abmathur-ie
 * Akanksha Trehun @magic-peach
 * Amit Nagler @naglera
+* aradz44 @aradz44
 * bandalgomsu @bandalgomsu
 * Bara' Hasheesh @Baraa-Hasheesh
+* Benson-li @li-benson
 * Binbin @enjoy-binbin
 * Björn Svensson @bjosv
+* Brad Bebee @beebs-systap
 * Brennan @BCathcart
 * charsyam @charsyam
 * Chen Tianjie @CharlesChen888
@@ -760,6 +809,7 @@ We appreciate the efforts of all who contributed code to this release!
 * David Carlier @devnexen
 * Debing Sun @sundb
 * Deepak Nandihalli @deepakrn
+* Diego Ciciani @diego-ciciani01
 * Dingrui @Bannirui
 * Dmitry Polyakovsky @dmitrypol
 * eifrah-aws @eifrah-aws
@@ -784,8 +834,10 @@ We appreciate the efforts of all who contributed code to this release!
 * Jason Elbaum @jhelbaum
 * Jeff Liu @LiuLiujie
 * Jerry Zhao @thweetkomputer
+* Jim Brunner @JimB123
 * Jinghao Lei @rayjinghaolei
 * jjuleslasarte @jjuleslasarte
+* Joe Heyburn @jdheyburn
 * Joe Hu @jowhuw
 * John Sully @JohnSully
 * John Vandenberg @jayvdb
@@ -802,6 +854,7 @@ We appreciate the efforts of all who contributed code to this release!
 * kell0gg @kell0gg
 * KimHuiSu @Tarte12
 * Kyle Kim @kyle-yh-kim
+* Kyuwon Jeong @cueon
 * Leibale Eidelman @leibale
 * Leo Murillo @leomurillo
 * LiiNen @LiiNen
@@ -828,6 +881,7 @@ We appreciate the efforts of all who contributed code to this release!
 * nitaicaro @nitaicaro
 * Oran Agra @oranagra
 * Ouri Half @ouriamzn
+* Oz Kaiser @tatikoma
 * Ozan Tezcan @tezc
 * Parth @parthpatel
 * PatrickJS @PatrickJS
@@ -854,6 +908,8 @@ We appreciate the efforts of all who contributed code to this release!
 * Sergey Fedorov @barracuda156
 * Sher_Sun @WM0323
 * Shivshankar @Shivshankar-Reddy
+* Shoham Elias @shohamazon
+* SHUVA JYOTI KAR @shuvajyotikar13
 * skyfirelee @artikell
 * Slava Koyfman @slavak
 * Subhi Al Hasan @jodevsa
@@ -870,6 +926,7 @@ We appreciate the efforts of all who contributed code to this release!
 * Tyler Bream @tbbream
 * uriyage @uriyage
 * Vadym Khoptynets @poiuj
+* VanessaTang @YueTang-Vanessa
 * Viktor Söderqvist @zuiderkwast
 * Vitah Lin @vitahlin
 * Vitaly @vitarb
@@ -879,11 +936,14 @@ We appreciate the efforts of all who contributed code to this release!
 * Wen Hui @hwware
 * Wenwen Chen @Wenwen-Chen
 * xbasel @xbasel
+* xhon-pelushi @xhon-pelushi
 * xiaocj @xiaocj
 * Yaacov Hazan @YaacovHazan
 * Yair Gottdenker @yairgott
+* Yana Molodetsky @yanamolo
 * Yang Zhao @yang-z-o
 * Yanqi Lv @lyq2333
+* yash @yxshee
 * Yehoshua Hershberg @jhershberg
 * Yves LeBras @yveslb
 * zackcam @zackcam

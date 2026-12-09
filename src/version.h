@@ -4,8 +4,8 @@
  * similar. */
 #define SERVER_NAME "valkey"
 #define SERVER_TITLE "Valkey"
-#define VALKEY_VERSION "8.0.13"
-#define VALKEY_VERSION_NUM 0x0008000d
+#define VALKEY_VERSION "8.0.14"
+#define VALKEY_VERSION_NUM 0x0008000e
 
 /* Redis OSS compatibility version, should never
  * exceed 7.2.x. */

@@ -189,6 +189,18 @@ static int KeySpace_NotificationModule(ValkeyModuleCtx *ctx, int type, const cha
     return VALKEYMODULE_OK;
 }
 
+/* Add two members that are already expired to the set SPOP is popping. Under
+ * import-mode they are kept, but hidden from readers. */
+static int KeySpace_NotificationSet(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
+    VALKEYMODULE_NOT_USED(type);
+    const char *key_str = ValkeyModule_StringPtrLen(key, NULL);
+    if (strncmp(key_str, "spop_hidden_", 12) != 0 || strcmp(event, "spop") != 0) return VALKEYMODULE_OK;
+
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, "SADDEX", "!scccccc", key, "PXAT", "1", "MEMBERS", "2", "hidden1", "hidden2");
+    ValkeyModule_FreeCallReply(rep);
+    return VALKEYMODULE_OK;
+}
+
 static int cmdNotify(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc){
     if(argc != 2){
         return ValkeyModule_WrongArity(ctx);
@@ -358,6 +370,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     }
 
     if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, KeySpace_NotificationModuleStringPostNotificationJob) != VALKEYMODULE_OK){
+        return VALKEYMODULE_ERR;
+    }
+
+    if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_SET, KeySpace_NotificationSet) != VALKEYMODULE_OK){
         return VALKEYMODULE_ERR;
     }
 

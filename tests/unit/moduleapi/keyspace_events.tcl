@@ -130,6 +130,29 @@ tags "modules" {
             assert_match {*db=0*} [r client info]
         } {} {singledb:skip}
 
+        test {SPOP count >= size replies with live members after module adds hidden ones} {
+            # The module adds two already expired members from the spop
+            # notification. Under import-mode they are kept but hidden, so
+            # the reply holds only the three live members.
+            r flushall
+            r config set import-mode yes
+            r sadd spop_hidden_k a b c
+            r readraw 1
+            r write [format_command spop spop_hidden_k 10]
+            r flush
+            assert_equal {*3} [r read]
+            set members {}
+            for {set i 0} {$i < 3} {incr i} {
+                assert_equal {$1} [r read]
+                lappend members [r read]
+            }
+            assert_equal {+PONG} [r ping]
+            r readraw 0
+            r config set import-mode no
+            assert_equal {a b c} [lsort $members]
+            assert_equal 0 [r exists spop_hidden_k]
+        }
+
         test "Unload the module - testkeyspace" {
             assert_equal {OK} [r module unload testkeyspace]
         }

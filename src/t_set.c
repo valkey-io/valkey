@@ -1688,21 +1688,30 @@ void scardCommand(client *c) {
     addReplyLongLong(c, setTypeSize(o));
 }
 
-/* Reply with all the members of the set, as a set reply. */
+/* Reply with all the members of the set, as a set reply. setTypeSize() counts
+ * hidden members but setTypeNext() skips them, so a set with volatile members
+ * counts what it sends. */
 static void addReplySetMembers(client *c, robj *set) {
     setTypeIterator *si = setTypeInitIterator(set);
     char *str;
     size_t len;
     int64_t llele;
+    void *replylen = NULL;
+    long sent = 0;
 
-    addReplySetLen(c, setTypeSize(set));
+    if (setTypeHasVolatileMembers(set))
+        replylen = addReplyDeferredLen(c);
+    else
+        addReplySetLen(c, setTypeSize(set));
     while (setTypeNext(si, &str, &len, &llele) != -1) {
         if (str)
             addReplyBulkCBuffer(c, str, len);
         else
             addReplyBulkLongLong(c, llele);
+        sent++;
     }
     setTypeReleaseIterator(si);
+    if (replylen) setDeferredSetLen(c, replylen, sent);
 }
 
 /* Handle the "SPOP key <count>" variant. The normal version of the

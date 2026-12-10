@@ -79,7 +79,7 @@ typedef ucontext_t sigcontext_t;
 #endif
 
 /* Globals */
-#define MAX_RECURSIVE_CRASHES 4
+#define MAX_RECURSIVE_CRASHES 2
 static volatile atomic_int bug_report_start = 0; /* True if bug report header was already logged. */
 static volatile _Atomic pthread_t signal_handler_thread = (pthread_t)0;
 static volatile atomic_int signal_handler_count = 0;
@@ -2445,7 +2445,7 @@ __attribute__((noinline)) static void sigsegvHandler(int sig, siginfo_t *info, v
     pthread_t initial_thread = (pthread_t)0;
 
     /* Crashed while we're already handling a different crash on a different thread. */
-    if (!atomic_compare_exchange_strong(&signal_handler_thread, &initial_thread, target_thread) && !pthread_equal(atomic_load(&signal_handler_thread), target_thread)) {
+    if (!atomic_compare_exchange_strong(&signal_handler_thread, &initial_thread, target_thread) && !pthread_equal(initial_thread, target_thread)) {
         /* Park thread forever, but keep it reachable by the stack trace collector so
          * its crash shows up in the report. sigsuspend() returns after each
          * THREADS_SIGNAL handler, so loop. */

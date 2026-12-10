@@ -419,12 +419,12 @@ static long long clusterRaftMyReplicationOffset(void) {
     return getNodeReplicationOffset(myself);
 }
 
-/* Build a REPL_OFFSETS message containing the offsets of all nodes. With
- * skip_zero, leave out the zero ones: they may be offsets we don't know yet,
- * such as after a restart, and the receiver would overwrite its own.
+/* Build a REPL_OFFSETS message containing the offsets of all nodes. Leave out
+ * the nodes that haven't acked an AE since we became leader: we don't know
+ * their offsets yet, and the receiver would overwrite its own.
  * Returns a refcounted send block, or NULL if there's nothing to send.
  * Caller must call clusterMsgSendBlockDecrRefCount when done. */
-static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(bool skip_zero) {
+static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
     sds msg = wireNewMsg("REPL_OFFSETS");
     int count = 0;
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
@@ -432,8 +432,8 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(bool skip_zero) {
     while ((de = dictNext(di)) != NULL) {
         clusterNode *n = dictGetVal(de);
         if (n->flags & CLUSTER_NODE_JOINING) continue;
+        if (n != myself && RAFT_NODE(n)->acked_round == 0) continue;
         long long off = (n == myself) ? clusterRaftMyReplicationOffset() : n->repl_offset;
-        if (skip_zero && off == 0) continue;
         msg = sdscatlen(msg, " ", 1);
         msg = sdscatlen(msg, n->name, CLUSTER_NAMELEN);
         msg = sdscatfmt(msg, " %I", off);
@@ -457,7 +457,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(bool skip_zero) {
  * with offset 0, so don't let it wait for the periodic broadcast. */
 static void clusterRaftSendOffsetsToNewFollowers(void) {
     bool leader = RAFT_STATE()->role == RAFT_ROLE_LEADER;
-    clusterMsgSendBlock *block = leader ? clusterRaftBuildAllOffsetsMsg(true) : NULL;
+    clusterMsgSendBlock *block = leader ? clusterRaftBuildAllOffsetsMsg() : NULL;
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -3893,9 +3893,7 @@ static void clusterRaftCron(void) {
             long long my_offset = clusterRaftMyReplicationOffset();
             if (now - rs->last_repl_offsets_broadcast > REPL_OFFSETS_BROADCAST_PERIOD_MS) {
                 rs->last_repl_offsets_broadcast = now;
-                /* Include zeros, so a node that missed a replica's transition
-                 * to zero, such as at the start of a full sync, hides it. */
-                clusterMsgSendBlock *block = clusterRaftBuildAllOffsetsMsg(false);
+                clusterMsgSendBlock *block = clusterRaftBuildAllOffsetsMsg();
                 if (block) {
                     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
                     dictEntry *de;

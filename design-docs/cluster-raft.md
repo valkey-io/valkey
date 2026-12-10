@@ -123,10 +123,11 @@ FAILOVER_PAUSED <offset>
 REPL_OFFSETS <node-id> <offset> [<node-id> <offset> ...]
     Sent by the leader to propagate replication offsets. Broadcast
     periodically (every 10s) and immediately when a replica's offset
-    changes between 0 and non-zero. Also sent, with the non-zero
-    offsets only, to a node when it starts replicating the leader's
-    log, and before NODE_FAIL to provide replicas with sibling offsets
-    for failover ranking.
+    changes between 0 and non-zero. Also sent to a node when it starts
+    replicating the leader's log. This message and the periodic one
+    leave out the nodes that haven't acked an AE since the leader was
+    elected. Also sent before NODE_FAIL to provide replicas with
+    sibling offsets for failover ranking.
     Recipients update node->repl_offset for CLUSTER SLOTS/SHARDS
     health reporting.
 
@@ -703,9 +704,10 @@ and health. On followers, remote replicas start with `repl_offset = 0`
 offset via REPL_OFFSETS. The broadcast is triggered immediately when
 a node's offset changes between 0 and non-zero, and periodically
 every 10 seconds. A node that starts replicating the leader's log,
-such as after a restart or when it joins, is sent the non-zero
-offsets the leader knows right away, so it doesn't wait for the
-periodic broadcast.
+such as after a restart or when it joins, is sent the offsets the
+leader knows right away, so it doesn't wait for the periodic
+broadcast. The leader knows the offset of a node once it has acked
+an AE since the leader was elected.
 
 ## Persistence
 

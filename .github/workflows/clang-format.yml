@@ -9,11 +9,13 @@ on:
       - '**/*.md'
       - '**/00-RELEASENOTES'
       - '**/COPYING'
+      - 'docs/**'
   pull_request:
     paths-ignore:
       - '**/*.md'
       - '**/00-RELEASENOTES'
       - '**/COPYING'
+      - 'docs/**'
 
 concurrency:
   group: clang-${{ github.head_ref || github.ref }}

@@ -129,6 +129,18 @@ tags "modules" {
             assert_equal 1 [r get testkeyspace:exec]
         }
 
+        test {Deferred EXEC replies respect the hard output buffer limit} {
+            set disconnected [s client_output_buffer_limit_disconnections]
+            set client [valkey_client]
+            test_defer [list $client close]
+            with_config client-output-buffer-limit {normal 4096 0 0} {
+                $client multi
+                assert_equal QUEUED [$client echo [string repeat x 8192]]
+                assert_error {I/O error reading reply} {$client exec}
+            }
+            assert_equal [expr {$disconnected + 1}] [s client_output_buffer_limit_disconnections]
+        } {} {logreqres:skip}
+
         test {DISCARD does not fire exec notification} {
             r del testkeyspace:exec
             r multi

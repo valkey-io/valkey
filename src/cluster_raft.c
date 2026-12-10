@@ -3751,8 +3751,11 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     if (target % 2 == 0) target--;
     bool surplus = server.cluster->size > target;
     int new_quorum = (server.cluster->size - 1) / 2 + 1;
-    /* If only a quorum would remain responsive, demote only an unresponsive voter. */
-    if (responsive_voters == new_quorum) {
+    /* Preserve a responsive quorum. When shrinking across zones, prefer an
+     * unresponsive auto voter before considering zone counts. */
+    if (responsive_voters == new_quorum ||
+        (surplus && zones && dictSize(zones) >= 3 && unresponsive_candidate &&
+         demote->voter_policy == CLUSTER_VOTER_AUTO)) {
         demote = unresponsive_candidate;
         unzoned = unresponsive_unzoned;
     }

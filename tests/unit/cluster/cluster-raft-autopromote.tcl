@@ -136,6 +136,28 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel de
     }
 }
 
+start_cluster 6 0 {overrides {cluster-protocol raft cluster-voter no cluster-node-timeout 30000}} {
+    test "Raft autopromote: demote a disconnected auto voter before a healthy voter in the majority zone" {
+        raft_set_initial_voter_zones {A A A B B C}
+        # Make A and C eligible for demotion before the leader shrinks back to five.
+        R 0 DEBUG PAUSE-CRON 1
+        test_defer {R 0 DEBUG PAUSE-CRON 0}
+        foreach i {1 5} {
+            set line [count_log_lines 0]
+            raft_set_voter $i auto
+            wait_for_log_messages 0 {"*Applied NODE_INFO*"} $line 100 50
+        }
+        set c [R 5 CLUSTER MYID]
+        pause_process [srv -5 pid]
+        R 0 DEBUG CLUSTERLINK KILL all $c
+        R 0 DEBUG PAUSE-CRON 0
+
+        wait_for_raft_cluster_size 5
+        set node [cluster_get_node_by_id 0 $c]
+        assert {![cluster_has_flag $node fail] && [cluster_has_flag $node learner]}
+    }
+}
+
 start_cluster 6 0 {overrides {cluster-protocol raft cluster-voter no}} {
     test "Raft autopromote: demote an unzoned voter to preserve a 2/2/1 split" {
         raft_set_initial_voter_zones {A A B}

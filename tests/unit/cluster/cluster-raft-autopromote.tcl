@@ -34,12 +34,14 @@ proc raft_set_initial_voter_zones {zones} {
     wait_for_raft_cluster_size $i
 }
 
-# Let the leader reconcile across two heartbeats with the candidate caught up.
+# An empty heartbeat's prev index is the leader's log tail. Wait for the candidate to ACK it.
 proc raft_assert_no_voter_change {candidate loglines} {
     set id [R $candidate CLUSTER MYID]
     set line [count_log_lines 0]
     for {set i 0} {$i < 2} {incr i} {
-        lassign [wait_for_log_messages 0 [list "*Sending AE to $id:*count=0*"] $line 100 50] _ line
+        lassign [wait_for_log_messages 0 [list "*Sending AE to $id:*count=0"] $line 100 50] ae line
+        regexp { prev=([0-9]+) } $ae -> tail
+        lassign [wait_for_log_messages 0 [list "*Received AE_ACK: *success=1 last_index=$tail from $id"] $line 100 50] _ line
     }
     verify_no_log_message 0 "*Leader appended *VOTER*" $loglines
 }
@@ -112,6 +114,9 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel de
         raft_set_voter 1 yes
         wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
         R 6 CONFIG SET availability-zone C cluster-voter auto
+        wait_for_condition 100 50 {
+            [string match "*availability-zone C*" [R 0 CLUSTER SHARDS]]
+        } else {fail "Leader did not see node 6 in zone C"}
         raft_assert_no_voter_change 6 $loglines
         assert_equal leader [CI 0 cluster_raft_role]
 

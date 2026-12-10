@@ -469,7 +469,7 @@ static void clusterRaftSendOffsetsToNewFollowers(void) {
          * stays set and nothing else would send them. */
         if (!n->link) continue;
         rd->send_offsets = 0;
-        clusterLinkSendBlock(n->link, block);
+        clusterRaftSendBlock(n->link, block);
     }
     dictReleaseIterator(di);
     clusterMsgSendBlockDecrRefCount(block);

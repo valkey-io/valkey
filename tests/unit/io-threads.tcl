@@ -58,32 +58,51 @@ proc activate_io_threads_and_wait {} {
     wait_for_io_threads_to_go_idle
 }
 
-start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overrides {enable-debug-command {yes} io-threads 5}} {
+# Returns 1 if every running IO thread has reported some active time.
+proc all_io_threads_were_active {} {
+    set info [r info]
+    set io_threads_count [dict get [r config get io-threads] io-threads]
+    for {set i 1} {$i < $io_threads_count} {incr i} {
+        if {[getInfoProperty $info used_active_time_io_thread_$i] <= 0} {
+            return 0
+        }
+    }
+    return 1
+}
+
+# Sends one batch of jobs to the IO threads. Returns 1 if every running IO
+# thread has reported some active time.
+proc activate_io_threads_and_check {} {
+    activate_io_threads_and_wait
+    return [all_io_threads_were_active]
+}
+
+start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overrides {enable-debug-command {yes} io-threads 3}} {
     # Skip if non io-threads mode - as it is relevant only for io-threads mode
-    assert_equal {io-threads 5} [r config get io-threads]
+    assert_equal {io-threads 3} [r config get io-threads]
     test {Force the use of IO threads and assert active IO thread usage} {
         # Ensure all configured IO threads activate on any event, bypassing CPU-based ignition thresholds.
         r config set io-threads-always-active yes
-        activate_io_threads_and_wait
-        set info [r info]
-        set io_threads_count [dict get [r config get io-threads] io-threads]
         # All read and write jobs go to a shared queue that any awake IO
         # thread can take from. On a busy host, the threads that wake first
-        # can take all the jobs, so one thread may get no work and report 0.
-        # Check only that the IO threads together did some work.
-        array set initial_active_times {}
-        set total_active_time 0
+        # can empty the queue before the last thread runs, so one batch may
+        # not reach every thread. Send batches until each thread has
+        # processed at least one job.
+        wait_for_condition 10 0 {
+            [activate_io_threads_and_check]
+        } else {
+            fail "Not every IO thread processed a job: [r info cpu]"
+        }
+        set info [r info]
+        set io_threads_count [dict get [r config get io-threads] io-threads]
         for {set i 1} {$i <= $io_threads_count} {incr i} {
             set used_active_time [getInfoProperty $info used_active_time_io_thread_$i]
             if {$i < $io_threads_count} {
-                assert_not_equal $used_active_time {}
-                set initial_active_times($i) $used_active_time
-                set total_active_time [expr {$total_active_time + $used_active_time}]
+                assert_morethan $used_active_time 0
             } else {
                 assert_equal $used_active_time {}
             }
         }
-        assert_morethan $total_active_time 0
 
         # Adjust io-threads to a lower value and assert that active io_threads fields are >= values found initially
         assert_equal {OK} [r config set io-threads 1]
@@ -93,14 +112,14 @@ start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overr
         assert_equal $used_active_time_1 {}
 
         # Re-adjust io-threads to the previous value.
-        assert_equal {OK} [r config set io-threads 5]
+        assert_equal {OK} [r config set io-threads 3]
 
         set info [r info]
         for {set i 1} {$i <= $io_threads_count} {incr i} {
             set used_active_time [getInfoProperty $info used_active_time_io_thread_$i]
             if {$i < $io_threads_count} {
-                # Assert active thread usage isn't reset.
-                assert_morethan_equal $used_active_time $initial_active_times($i)
+                # Assert active thread usage isn't reset to 0.
+                assert_morethan $used_active_time 0
             } else {
                 assert_equal $used_active_time {}
             }

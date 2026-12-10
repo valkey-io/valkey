@@ -1800,6 +1800,7 @@ typedef struct serverTLSContextConfig {
     char *protocols;
     char *ciphers;
     char *ciphersuites;
+    char *groups;
     int prefer_server_ciphers;
     int session_caching;
     int session_cache_size;
@@ -3029,6 +3030,7 @@ typedef struct {
     robj *subject;
     int encoding;
     hashIteratorType iterator_type;
+    bool include_expired;
     unsigned char *fptr, *vptr;
 
     hashtableIterator iter;
@@ -3884,7 +3886,7 @@ int hashTypeExists(robj *o, sds key);
 bool hashTypeDelete(robj *o, sds key);
 unsigned long hashTypeLength(const robj *o);
 void hashTypeInitIterator(robj *subject, hashTypeIterator *hi);
-void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi);
+void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi, bool include_expired);
 void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi);
 void hashTypeResetIterator(hashTypeIterator *hi);
 int hashTypeNext(hashTypeIterator *hi);

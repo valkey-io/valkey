@@ -7665,11 +7665,12 @@ int verifyClusterConfigWithData(void) {
      * entry in the cluster table. Otherwise, fix the table. */
     for (j = 0; j < CLUSTER_SLOTS; j++) {
         if (!countKeysInSlot(j)) continue; /* No keys in this slot. */
-        /* Check if we are assigned to this slot or if we are importing it.
-         * In both cases check the next slot as the configuration makes
-         * sense. */
+        /* Check if we are assigned to this slot or if we are importing it
+         * (including unfinished atomic imports scheduled for cleanup above).
+         * In those cases check the next slot so we neither claim an unassigned
+         * importing slot nor interfere with deferred import cleanup. */
         clusterNode *slot_owner = server.cluster->slots[j];
-        if (slot_owner == myself || getImportingSlotSource(j) != NULL) continue;
+        if (slot_owner == myself || getImportingSlotSource(j) != NULL || clusterIsSlotImporting(j)) continue;
 
         /* If we are here data and cluster config don't agree, and we have
          * slot 'j' populated even if we are not importing it, nor we are
@@ -9134,6 +9135,10 @@ int clusterCommandSpecial(client *c) {
          * If the instance is a replica, it had a totally different replication history.
          * In these both cases, myself as a replica has to do a full sync. */
         clusterSetPrimary(n, 1, 1);
+        sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
+        serverLog(LL_NOTICE, "Cluster replicate %.40s (%s) enabled (user request from '%s')", n->name,
+                  humanNodename(n), client);
+        sdsfree(client);
         clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "count-failure-reports") && c->argc == 3) {

@@ -3703,6 +3703,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     dict *zones = NULL;
     clusterNode *learner = NULL, *failed_voter = NULL;
     clusterNode *demote = NULL, *unresponsive_candidate = NULL;
+    clusterNode *unzoned = NULL, *unresponsive_unzoned = NULL;
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -3738,6 +3739,10 @@ static void clusterRaftReconcileVoters(mstime_t now) {
         if (n->voter_policy == CLUSTER_VOTER_YES) continue;
         if (clusterRaftPreferVoterCandidate(zones, n, demote)) demote = n;
         if (!responsive && clusterRaftPreferVoterCandidate(zones, n, unresponsive_candidate)) unresponsive_candidate = n;
+        if (n->voter_policy == CLUSTER_VOTER_AUTO && !sdslen(n->availability_zone)) {
+            if (!unzoned) unzoned = n;
+            if (!responsive && !unresponsive_unzoned) unresponsive_unzoned = n;
+        }
     }
     dictReleaseIterator(di);
 
@@ -3746,6 +3751,11 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     if (target % 2 == 0) target--;
     bool surplus = server.cluster->size > target;
     int new_quorum = (server.cluster->size - 1) / 2 + 1;
+    /* If only a quorum would remain responsive, demote only an unresponsive voter. */
+    if (responsive_voters == new_quorum) {
+        demote = unresponsive_candidate;
+        unzoned = unresponsive_unzoned;
+    }
     int source_voters = clusterRaftZoneVoters(zones, demote);
     int destination_voters = clusterRaftZoneVoters(zones, learner);
     if (zones) dictRelease(zones);
@@ -3760,10 +3770,13 @@ static void clusterRaftReconcileVoters(mstime_t now) {
         clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, learner);
         return;
     } else {
-        /* Keep a responsive majority of the remaining voters. If exactly that
-         * many are responsive, only an unresponsive voter can be demoted. */
-        if (responsive_voters == new_quorum) demote = unresponsive_candidate;
-        if (demote && demote->voter_policy == CLUSTER_VOTER_AUTO && !surplus) demote = NULL;
+        /* Prefer an unzoned auto voter unless demotion would shrink a majority zone. */
+        if (demote && demote->voter_policy == CLUSTER_VOTER_AUTO) {
+            if (!surplus)
+                demote = NULL;
+            else if (unzoned && source_voters >= 0 && source_voters <= target / 2)
+                demote = unzoned;
+        }
         /* Give a replacement time to catch up before demoting a voter that opted out. */
         if (demote && demote->voter_policy == CLUSTER_VOTER_NO && learner_catching_up) demote = NULL;
     }

@@ -131,6 +131,22 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel de
     }
 }
 
+start_cluster 6 0 {overrides {cluster-protocol raft cluster-voter no}} {
+    test "Raft autopromote: demote an unzoned voter to preserve a 2/2/1 split" {
+        raft_set_initial_voter_zones {A A B}
+        R 3 CONFIG SET availability-zone C cluster-voter auto
+        raft_set_voter 4 auto
+        wait_for_raft_cluster_size 5
+
+        R 5 CONFIG SET availability-zone B cluster-voter yes
+        wait_for_condition 100 50 {
+            [CI 5 cluster_raft_role] eq "follower" && [CI 4 cluster_raft_role] eq "learner"
+        } else {fail "The unzoned voter was not demoted"}
+        assert_equal follower [CI 3 cluster_raft_role]
+        wait_for_raft_cluster_size 5
+    }
+}
+
 start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no cluster-node-timeout 1500}} {
     test "Raft autopromote: fill vacancies from the least represented eligible zone" {
         raft_set_initial_voter_zones {A A B}

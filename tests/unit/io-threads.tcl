@@ -188,7 +188,7 @@ proc assert_io_threads_stay_idle {ms} {
     }
 }
 
-start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overrides {enable-debug-command {yes} io-threads 4}} {
+start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overrides {enable-debug-command {yes} io-threads 4 io-threads-always-active no}} {
     test {IO threads stay idle after scaling back to one thread} {
         ignite_io_threads_by_load
         wait_for_io_threads_to_go_idle

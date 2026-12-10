@@ -286,6 +286,7 @@ tags {"external:skip"} {
                     assert_equal "v1" [r get k1]
                     assert_equal "OK" [r set k2 v2]
                     assert_equal "v2" [r get k2]
+                    assert_equal 1 [count_log_message 0 "Unable to fsync parent directory of existing AOF dir $aof_dirname:"]
                     assert_equal 0 [count_log_message 0 "Can't persist AOF directory"]
                 }
             } finally {

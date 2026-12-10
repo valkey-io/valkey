@@ -811,9 +811,13 @@ int persistAofManifest(aofManifest *am) {
 }
 
 /* Ensure the AOF directory exists, fsyncing its parent directory when newly
- * created so the directory entry is durable on disk. Returns C_OK on success
- * or C_ERR on failure. */
-int aofEnsureDir(void) {
+ * created so the directory entry is durable on disk. When 'sync_existing' is
+ * non-zero (used on startup), also fsync the parent if the directory already
+ * exists so an unsynced directory left by an earlier crash before fsync is
+ * persisted; permission and read-only errors on an existing directory warn and
+ * continue, since the parent directory may be traverse-only or read-only.
+ * Returns C_OK on success or C_ERR on failure. */
+int aofEnsureDir(int sync_existing) {
     if (mkdir(server.aof_dirname, 0755) == 0) {
         if (fsyncFileDir(server.aof_dirname) == -1) {
             int saved_errno = errno;
@@ -832,6 +836,16 @@ int aofEnsureDir(void) {
         }
         if (!S_ISDIR(sb.st_mode)) {
             serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(ENOTDIR));
+            return C_ERR;
+        }
+        if (sync_existing && fsyncFileDir(server.aof_dirname) == -1) {
+            if (errno == EACCES || errno == EPERM || errno == EROFS) {
+                serverLog(LL_WARNING, "Unable to fsync parent directory of existing AOF dir %s: %s",
+                          server.aof_dirname, strerror(errno));
+                return C_OK;
+            }
+            serverLog(LL_WARNING, "Can't persist AOF directory %s due to parent directory fsync error: %s",
+                      server.aof_dirname, strerror(errno));
             return C_ERR;
         }
         return C_OK;
@@ -862,7 +876,7 @@ void aofUpgradePrepare(aofManifest *am) {
     serverAssert(migrated_res == 0);
 
     /* Create AOF directory use 'server.aof_dirname' as the name. */
-    if (aofEnsureDir() == C_ERR) {
+    if (aofEnsureDir(1) == C_ERR) {
         exit(1);
     }
 
@@ -963,7 +977,7 @@ void aofOpenIfNeededOnServerStart(void) {
     serverAssert(server.aof_manifest != NULL);
     serverAssert(server.aof_fd == -1);
 
-    if (aofEnsureDir() == C_ERR) {
+    if (aofEnsureDir(1) == C_ERR) {
         exit(1);
     }
 
@@ -1328,7 +1342,7 @@ int restartAOFWithSyncRdb(void) {
     sds new_incr_filepath = NULL;
     aofManifest *temp_am = NULL;
 
-    if (aofEnsureDir() == C_ERR) {
+    if (aofEnsureDir(0) == C_ERR) {
         goto cleanup;
     }
 
@@ -3630,7 +3644,7 @@ int rewriteAppendOnlyFileBackground(void) {
 
     if (hasActiveSaveOrChild()) return C_ERR;
 
-    if (aofEnsureDir() == C_ERR) {
+    if (aofEnsureDir(0) == C_ERR) {
         server.aof_lastbgrewrite_status = C_ERR;
         return C_ERR;
     }

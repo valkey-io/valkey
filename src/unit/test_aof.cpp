@@ -25,7 +25,7 @@ extern "C" {
 void createSharedObjects(void);
 void initServerConfig(void);
 void moduleInitModulesSystem(void);
-int aofEnsureDir(void);
+int aofEnsureDir(int sync_existing);
 int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file);
 int rewriteAppendOnlyFileRio(rio *aof);
 }
@@ -518,7 +518,7 @@ TEST(AofDirTest, ensureDirCreatesAndFsyncsParent) {
         MockValkey mock;
         EXPECT_CALL(mock, fsyncFileDir(_)).Times(1).WillOnce(Invoke(recordAndRealFsyncFileDir));
 
-        EXPECT_EQ(aofEnsureDir(), C_OK);
+        EXPECT_EQ(aofEnsureDir(0), C_OK);
     }
 
     server.aof_dirname = old_dirname;
@@ -532,10 +532,9 @@ TEST(AofDirTest, ensureDirCreatesAndFsyncsParent) {
     rmdir(tmpdir);
 }
 
-/* When the AOF directory already exists (EEXIST), aofEnsureDir() skips
- * fsyncing the parent directory so pre-existing mountpoints and traverse-only
- * parents continue working without regressions. */
-TEST(AofDirTest, ensureDirExistingSkipsParentFsync) {
+/* When the AOF directory already exists (EEXIST) and sync_existing is 0,
+ * aofEnsureDir() skips fsyncing the parent directory. */
+TEST(AofDirTest, ensureDirExistingSkipsParentFsyncWhenRuntime) {
     setupAofLoadEnv();
 
     char tmpdir[] = "/tmp/valkey-aof-dir-XXXXXX";
@@ -552,11 +551,84 @@ TEST(AofDirTest, ensureDirExistingSkipsParentFsync) {
         MockValkey mock;
         EXPECT_CALL(mock, fsyncFileDir(_)).Times(0);
 
-        EXPECT_EQ(aofEnsureDir(), C_OK);
+        EXPECT_EQ(aofEnsureDir(0), C_OK);
     }
 
     server.aof_dirname = old_dirname;
 
+    rmdir(aofdir);
+    rmdir(tmpdir);
+}
+
+/* When the AOF directory already exists (EEXIST) and sync_existing is 1
+ * (startup), aofEnsureDir() still fsyncs the parent directory. */
+TEST(AofDirTest, ensureDirExistingFsyncsParentOnStartup) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-dir-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aofdir[128];
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", tmpdir);
+    ASSERT_EQ(mkdir(aofdir, 0755), 0);
+    last_fsync_dir_path[0] = '\0';
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = aofdir;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFileDir(_)).Times(1).WillOnce(Invoke(recordAndRealFsyncFileDir));
+
+        EXPECT_EQ(aofEnsureDir(1), C_OK);
+    }
+
+    server.aof_dirname = old_dirname;
+
+    EXPECT_STREQ(last_fsync_dir_path, aofdir);
+
+    rmdir(aofdir);
+    rmdir(tmpdir);
+}
+
+/* On startup (sync_existing == 1), a real I/O error fsyncing the parent of an
+ * existing AOF directory must return C_ERR and preserve the directory. */
+TEST(AofDirTest, ensureDirExistingReturnsErrOnFsyncIoErrorOnStartup) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-dir-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aofdir[256];
+    char logpath[256];
+    snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", tmpdir);
+    snprintf(logpath, sizeof(logpath), "%s/server.log", tmpdir);
+    ASSERT_EQ(mkdir(aofdir, 0755), 0);
+
+    char *old_dirname = server.aof_dirname;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
+    server.aof_dirname = aofdir;
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFileDir(_)).Times(1).WillOnce(Invoke(failFsyncFileDirWithEio));
+
+        EXPECT_EQ(aofEnsureDir(1), C_ERR);
+    }
+
+    server.aof_dirname = old_dirname;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
+
+    struct stat st;
+    EXPECT_EQ(stat(aofdir, &st), 0);
+    EXPECT_TRUE(S_ISDIR(st.st_mode));
+    verifyAofDirFsyncErrorLog(logpath, aofdir, EIO);
+
+    unlink(logpath);
     rmdir(aofdir);
     rmdir(tmpdir);
 }
@@ -581,7 +653,7 @@ TEST(AofDirTest, ensureDirReturnsErrBeforeFsyncWhenPathIsFile) {
         MockValkey mock;
         EXPECT_CALL(mock, fsyncFileDir(_)).Times(0);
 
-        EXPECT_EQ(aofEnsureDir(), C_ERR);
+        EXPECT_EQ(aofEnsureDir(1), C_ERR);
     }
 
     server.aof_dirname = old_dirname;
@@ -618,13 +690,13 @@ TEST(AofDirTest, ensureDirRemovesDirAndReturnsErrOnFsyncFailure) {
             .WillOnce(Invoke(failFsyncFileDirWithEio))
             .WillOnce(Invoke(recordAndRealFsyncFileDir));
 
-        EXPECT_EQ(aofEnsureDir(), C_ERR);
+        EXPECT_EQ(aofEnsureDir(0), C_ERR);
 
         struct stat st;
         EXPECT_EQ(stat(aofdir, &st), -1);
         EXPECT_EQ(errno, ENOENT);
 
-        EXPECT_EQ(aofEnsureDir(), C_OK);
+        EXPECT_EQ(aofEnsureDir(0), C_OK);
     }
 
     server.aof_dirname = old_dirname;
@@ -676,7 +748,7 @@ TEST(AofDirTest, ensureDirFailsOnUnreadableParentWhenCreating) {
 
     if (chmod(datadir, 0300) == 0) {
         struct stat st;
-        EXPECT_EQ(aofEnsureDir(), C_ERR);
+        EXPECT_EQ(aofEnsureDir(1), C_ERR);
         EXPECT_EQ(stat(aofdir, &st), -1);
         EXPECT_EQ(errno, ENOENT);
     } else {
@@ -698,8 +770,9 @@ TEST(AofDirTest, ensureDirFailsOnUnreadableParentWhenCreating) {
 #endif
 }
 
-/* Backwards compatibility: a pre-existing AOF directory inside a traverse-only
- * non-writable parent (0111) returns C_OK without opening the parent dir. */
+/* A pre-existing AOF directory inside a traverse-only parent (0111) returns
+ * C_OK for both runtime (sync_existing == 0, skipping parent fsync) and
+ * startup (sync_existing == 1, logging a warning on EACCES and continuing). */
 TEST(AofDirTest, ensureDirToleratesPreexistingInTraverseOnlyParent) {
 #ifdef _AIX
     GTEST_SKIP() << "AIX does not support directory fsync";
@@ -715,17 +788,24 @@ TEST(AofDirTest, ensureDirToleratesPreexistingInTraverseOnlyParent) {
 
     char datadir[256];
     char aofdir[512];
+    char logpath[256];
     snprintf(datadir, sizeof(datadir), "%s/data", tmpdir);
     snprintf(aofdir, sizeof(aofdir), "%s/appendonlydir", datadir);
+    snprintf(logpath, sizeof(logpath), "%s/server.log", tmpdir);
 
     ASSERT_EQ(mkdir(datadir, 0755), 0);
     ASSERT_EQ(mkdir(aofdir, 0755), 0);
 
     char *old_dirname = server.aof_dirname;
+    char *old_logfile = server.logfile;
+    int old_verbosity = server.verbosity;
     server.aof_dirname = aofdir;
+    server.logfile = logpath;
+    server.verbosity = LL_WARNING;
 
     if (chmod(datadir, 0111) == 0) {
-        EXPECT_EQ(aofEnsureDir(), C_OK);
+        EXPECT_EQ(aofEnsureDir(0), C_OK);
+        EXPECT_EQ(aofEnsureDir(1), C_OK);
     } else {
         ADD_FAILURE() << "Failed to chmod parent directory to 0111";
     }
@@ -733,7 +813,19 @@ TEST(AofDirTest, ensureDirToleratesPreexistingInTraverseOnlyParent) {
     EXPECT_EQ(chmod(datadir, 0755), 0);
 
     server.aof_dirname = old_dirname;
+    server.logfile = old_logfile;
+    server.verbosity = old_verbosity;
 
+    char logbuf[2048];
+    ssize_t loglen = readAllFromFile(logpath, logbuf, sizeof(logbuf) - 1);
+    EXPECT_GT(loglen, (ssize_t)0);
+    if (loglen > 0) {
+        logbuf[loglen] = '\0';
+        EXPECT_NE(strstr(logbuf, "Unable to fsync parent directory of existing AOF dir "), (char *)NULL);
+        EXPECT_NE(strstr(logbuf, strerror(EACCES)), (char *)NULL);
+    }
+
+    unlink(logpath);
     rmdir(aofdir);
     rmdir(datadir);
     rmdir(tmpdir);

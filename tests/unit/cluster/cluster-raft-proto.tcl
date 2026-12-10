@@ -203,10 +203,12 @@ test "Raft proto: reconnect to a node until it answers our MEET" {
     # link drops after the HI, we must reconnect, or the MEET never returns.
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set listen [raft_listen fake_cport]
+        set fake_port [expr {$fake_cport - 10000}]
+        assert {$fake_port >= $::baseport && $fake_port < $::baseport + $::portcount}
         set fake_id [string repeat "a" 40]
-        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set fake_addr "127.0.0.1:$fake_port@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
         set meet [valkey_deferring_client]
-        $meet CLUSTER MEET 127.0.0.1 [expr {$fake_cport - 10000}]
+        $meet CLUSTER MEET 127.0.0.1 $fake_port
 
         set fd [raft_accept $listen]
         assert_match "HELLO *" [raft_recv $fd]

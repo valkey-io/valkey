@@ -713,6 +713,8 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
         defragHash(ob);
     } else if (ob->type == OBJ_STREAM) {
         defragStream(ob);
+    } else if (ob->type == OBJ_PATH_HASH) {
+        /* Path hash payload defragmentation is intentionally deferred. */
     } else if (ob->type == OBJ_MODULE) {
         defragModule(db, ob);
     } else {
@@ -738,9 +740,15 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
     hashtable *newclients, *clients = *clients_ref;
     robj *newchannel, *channel = *(robj **)hashtableMetadata(clients);
 
-    /* Try to defrag the channel name. */
-    serverAssert(channel->refcount == (int)hashtableSize(clients) + 1);
-    newchannel = activeDefragStringOb(channel);
+    /* Try to defrag the channel name. Besides the table and its subscribers, a
+     * queued reply can hold the channel when reply copy avoidance is in use, so
+     * only move it when nothing else holds it, and skip it this cycle otherwise. */
+    int expected_refcount = (int)hashtableSize(clients) + 1;
+    serverAssert(channel->refcount >= expected_refcount);
+    size_t allocation_size;
+    newchannel = NULL;
+    if (channel->refcount == expected_refcount)
+        newchannel = activeDefragStringObWithoutFree(channel, &allocation_size);
     if (newchannel) {
         *(robj **)hashtableMetadata(clients) = newchannel;
 
@@ -756,6 +764,8 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
             serverAssert(replaced);
         }
         hashtableCleanupIterator(&iter);
+        /* The loop above looks clients up by the old pointer. */
+        allocatorDefragFree(channel, allocation_size);
     }
 
     /* Try to defrag the dictionary of clients that is stored as the value part. */
@@ -923,6 +933,9 @@ static doneStatus defragStageDbKeys(monotime endtime, void *target, void *privda
     static defragKeysCtx ctx; // STATIC - this persists
     if (endtime == 0) {
         ctx.dbid = dbid;
+        /* Drop keys left over from a previous DbKeys stage that was aborted. */
+        if (defrag_later) listEmpty(defrag_later);
+        defrag_later_cursor = 0;
         // Don't return yet.  Call the helper with endtime==0 below.
     }
     serverAssert(ctx.dbid == dbid);
@@ -968,7 +981,7 @@ static doneStatus defragLuaScripts(monotime endtime, void *target, void *privdat
     /* In case we are in the process of eval some script we do not want to replace the script being run
      * so we just bail out without really defragging here. */
     if (scriptIsRunning()) return DEFRAG_DONE;
-    activeDefragSdsDict(evalScriptsDict(), DEFRAG_SDS_DICT_VAL_LUA_SCRIPT);
+    activeDefragSdsDict(evalCtxScriptsDict(), DEFRAG_SDS_DICT_VAL_LUA_SCRIPT);
     return DEFRAG_DONE;
 }
 
@@ -977,6 +990,15 @@ static doneStatus defragModuleGlobals(monotime endtime, void *target, void *priv
     UNUSED(target);
     UNUSED(privdata);
     return moduleDefragGlobals(endtime) ? DEFRAG_NOT_DONE : DEFRAG_DONE;
+}
+
+
+/* The tracking table's structure is private to tracking.c, which provides
+ * the actual incremental defrag walker; this stage just drives it. */
+static doneStatus defragStageTrackingTable(monotime endtime, void *target, void *privdata) {
+    UNUSED(target);
+    UNUSED(privdata);
+    return defragTrackingTable(endtime) ? DEFRAG_DONE : DEFRAG_NOT_DONE;
 }
 
 
@@ -1211,12 +1233,12 @@ static void beginDefragCycle(void) {
     serverAssert(defrag.remaining_stages == NULL);
     defrag.remaining_stages = listCreate();
 
-    for (int dbid = 0; dbid < server.dbnum; dbid++) {
-        /* Skip the non-existent dbs but not empty dbs since hashtableDefragTables
-         * still defrags the internal allocations of the hashtables structs if they
-         * exist. */
-        if (server.db[dbid] == NULL) continue;
-
+    /* Visit every existing db, including empty ones, since hashtableDefragTables
+     * still defrags the internal allocations of the hashtables structs if they
+     * exist. */
+    serverDb *db;
+    forEachCreatedDb(db) {
+        int dbid = db->id;
         addDefragStage(defragStageDbKeys, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageExpiresKvstore, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageKeysWithvolaItemsKvstore, (void *)(uintptr_t)dbid, NULL);
@@ -1229,6 +1251,7 @@ static void beginDefragCycle(void) {
 
     addDefragStage(defragLuaScripts, NULL, NULL);
     addDefragStage(defragModuleGlobals, NULL, NULL);
+    addDefragStage(defragStageTrackingTable, NULL, NULL);
 
     defrag.current_stage = NULL;
     defrag.start_cycle = getMonotonicUs();

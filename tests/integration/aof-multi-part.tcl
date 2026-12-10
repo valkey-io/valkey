@@ -51,6 +51,159 @@ tags {"external:skip"} {
         clean_aof_persistence $aof_dirpath
     }
 
+    test {Multi Part AOF fails closed when AOF directory stat fails with ELOOP} {
+        file delete -force $aof_dirpath
+        exec ln -s $aof_dirname $aof_dirpath
+        set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF directory"]
+        set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        try {
+            start_server_aof_ex [list dir $server_path] [list wait_ready false] {
+                wait_for_condition 100 50 {
+                    ! [is_alive [srv pid]]
+                } else {
+                    fail "Server did not fail closed on AOF directory stat ELOOP"
+                }
+            }
+            assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF directory"]
+            assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        } finally {
+            file delete -force $aof_dirpath
+        }
+    }
+
+    test {Multi Part AOF fails closed when manifest stat fails with ELOOP} {
+        create_aof $aof_dirpath $aof_base1_file {
+            append_to_aof [formatCommand set k1 v1]
+        }
+
+        exec ln -s "${aof_basename}$::manifest_suffix" $aof_manifest_file
+        set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF manifest file"]
+        set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        try {
+            start_server_aof_ex [list dir $server_path] [list wait_ready false] {
+                wait_for_condition 100 50 {
+                    ! [is_alive [srv pid]]
+                } else {
+                    fail "Server did not fail closed on manifest stat ELOOP"
+                }
+            }
+            assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF manifest file"]
+            assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        } finally {
+            file delete -force $aof_manifest_file
+            clean_aof_persistence $aof_dirpath
+        }
+    }
+
+    test {Multi Part AOF fails closed when manifest stat fails with EACCES} {
+        if {[exec id -u] != 0} {
+            create_aof $aof_dirpath $aof_base1_file {
+                append_to_aof [formatCommand set k1 v1]
+            }
+
+            create_aof_manifest $aof_dirpath $aof_manifest_file {
+                append_to_manifest "file appendonly.aof.1.base.aof seq 1 type b\n"
+            }
+
+            set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF manifest file"]
+            set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+            file attributes $aof_dirpath -permissions 0000
+            try {
+                start_server_aof_ex [list dir $server_path] [list wait_ready false] {
+                    wait_for_condition 100 50 {
+                        ! [is_alive [srv pid]]
+                    } else {
+                        fail "Server did not fail closed on manifest stat EACCES"
+                    }
+                }
+                assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF manifest file"]
+                assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+            } finally {
+                file attributes $aof_dirpath -permissions 0755
+                clean_aof_persistence $aof_dirpath
+            }
+        }
+    }
+
+    test {Multi Part AOF fails closed when manifest path is not a regular file} {
+        file mkdir $aof_manifest_file
+        set before_err [count_message_lines $server_path/stdout "Fatal error: the AOF manifest file .* is not a regular file"]
+        set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        try {
+            start_server_aof_ex [list dir $server_path] [list wait_ready false] {
+                wait_for_condition 100 50 {
+                    ! [is_alive [srv pid]]
+                } else {
+                    fail "Server did not fail closed when manifest is a directory"
+                }
+            }
+            assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: the AOF manifest file .* is not a regular file"]
+            assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        } finally {
+            file delete -force $aof_manifest_file
+            clean_aof_persistence $aof_dirpath
+        }
+    }
+
+    test {Multi Part AOF fails closed when legacy AOF stat fails with ELOOP} {
+        file delete -force $aof_dirpath
+        file delete -force $aof_old_name_old_path
+        exec ln -s $aof_basename $aof_old_name_old_path
+        set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF file"]
+        set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        try {
+            start_server_aof_ex [list dir $server_path] [list wait_ready false] {
+                wait_for_condition 100 50 {
+                    ! [is_alive [srv pid]]
+                } else {
+                    fail "Server did not fail closed on legacy AOF stat ELOOP"
+                }
+            }
+            assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF file"]
+            assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
+        } finally {
+            file delete -force $aof_old_name_old_path
+            clean_aof_persistence $aof_dirpath
+        }
+    }
+
+    test {AOF directory and manifest stat errors do not block startup when appendonly is no} {
+        # First create an RDB file in $server_path so we verify RDB-only startup
+        # still loads data even when leftover AOF paths cannot be stat()'d.
+        file delete -force $aof_dirpath
+        start_server [list overrides [list dir $server_path appendonly no save ""] keep_persistence true] {
+            r set rdbkey persisted
+            r save
+        }
+
+        try {
+            exec ln -s $aof_dirname $aof_dirpath
+            start_server [list overrides [list dir $server_path appendonly no appenddirname $aof_dirname appendfilename $aof_basename save ""] keep_persistence true] {
+                assert_equal persisted [r get rdbkey]
+                assert_equal 1 [count_log_message 0 "Can't stat the AOF directory"]
+            }
+            file delete -force $aof_dirpath
+
+            file mkdir $aof_dirpath
+            exec ln -s "${aof_basename}$::manifest_suffix" $aof_manifest_file
+            start_server [list overrides [list dir $server_path appendonly no appenddirname $aof_dirname appendfilename $aof_basename save ""] keep_persistence true] {
+                assert_equal persisted [r get rdbkey]
+                assert_equal 1 [count_log_message 0 "Can't stat the AOF manifest file"]
+            }
+            file delete -force $aof_manifest_file
+
+            file mkdir $aof_manifest_file
+            start_server [list overrides [list dir $server_path appendonly no appenddirname $aof_dirname appendfilename $aof_basename save ""] keep_persistence true] {
+                assert_equal persisted [r get rdbkey]
+                assert_equal 1 [count_log_message 0 "The AOF manifest file .* is not a regular file"]
+            }
+        } finally {
+            catch {file delete -force $aof_dirpath}
+            catch {file delete -force $server_path/dump.rdb}
+            catch {clean_aof_persistence $aof_dirpath}
+        }
+    }
+
     test {Multi Part AOF can't load data when the sequence not increase monotonically} {
         create_aof $aof_dirpath $aof_incr1_file {
             append_to_aof [formatCommand set k1 v1]
@@ -817,6 +970,152 @@ tags {"external:skip"} {
         }
 
         clean_aof_persistence $aof_dirpath
+    }
+
+    test {Multi Part AOF does not mutate a truncated non-final file with aof-load-truncated yes} {
+        foreach {target_file manifest_lines} [list \
+            $aof_incr1_file [list \
+                "file appendonly.aof.1.base.aof seq 1 type b\n" \
+                "file appendonly.aof.1.incr.aof seq 1 type i\n" \
+                "file appendonly.aof.2.incr.aof seq 2 type i\n"] \
+            $aof_base1_file [list \
+                "file appendonly.aof.1.base.aof seq 1 type b\n" \
+                "file appendonly.aof.1.incr.aof seq 1 type i\n"]] {
+            create_aof $aof_dirpath $aof_base1_file {
+                append_to_aof [formatCommand set basek basev]
+            }
+            create_aof $aof_dirpath $aof_incr1_file {
+                append_to_aof [formatCommand set k1 v1]
+            }
+            create_aof $aof_dirpath $aof_incr2_file {
+                append_to_aof [formatCommand set k3 v3]
+            }
+            # Append a torn command to the non-final file under test.
+            append_binary_file $target_file [string range [formatCommand set torn val] 0 end-3]
+
+            create_aof_manifest $aof_dirpath $aof_manifest_file {
+                foreach line $manifest_lines {
+                    append_to_manifest $line
+                }
+            }
+
+            set orig_size [file size $target_file]
+            set orig_content [read_binary_file $target_file]
+            set target_name [file tail $target_file]
+
+            # Two consecutive startups must both fail and leave the non-final file untouched.
+            for {set attempt 1} {$attempt <= 2} {incr attempt} {
+                close [open $server_path/stdout "w"]
+                start_server_aof_ex [list dir $server_path aof-integrity-check no aof-load-truncated yes] [list wait_ready false] {
+                    wait_for_condition 100 50 {
+                        ! [is_alive [srv pid]]
+                    } else {
+                        fail "AOF loading didn't fail"
+                    }
+                }
+
+                assert_equal $orig_size [file size $target_file]
+                assert_equal $orig_content [read_binary_file $target_file]
+                assert_equal 1 [count_message_lines $server_path/stdout "$target_name ends unexpectedly, but it isn't the last AOF file"]
+            }
+
+            clean_aof_persistence $aof_dirpath
+        }
+    }
+
+    test {Multi Part AOF truncates stale unreferenced incr file on startup when manifest has no incr entries} {
+        create_aof $aof_dirpath $aof_base2_file {
+            append_to_aof [formatCommand set k1 new]
+        }
+        create_aof $aof_dirpath $aof_incr1_file {
+            append_to_aof [formatCommand set k1 stale]
+        }
+        create_aof_manifest $aof_dirpath $aof_manifest_file {
+            append_to_manifest "file appendonly.aof.2.base.aof seq 2 type b\n"
+        }
+
+        try {
+            start_server_aof [list dir $server_path] {
+                set client [valkey [srv host] [srv port] 0 $::tls]
+                wait_done_loading $client
+                assert_equal "new" [$client get k1]
+                assert_equal OK [$client set k2 v2]
+                $client close
+
+                restart_server 0 true false
+
+                set client [valkey [srv host] [srv port] 0 $::tls]
+                wait_done_loading $client
+                assert_equal "new" [$client get k1]
+                assert_equal "v2" [$client get k2]
+                $client close
+            }
+        } finally {
+            clean_aof_persistence $aof_dirpath
+        }
+    }
+
+    test {Multi Part AOF advances incr seq past history incr entries on startup} {
+        try {
+            # Phase 1: create base seq 1 + incr seq 1, then disable AOF and run
+            # BGREWRITEAOF with auto-gc disabled so the manifest holds base seq 2
+            # and history 1.incr.aof / 1.base.rdb, with no active incr entries.
+            start_server_aof [list dir $server_path aof-use-rdb-preamble yes auto-aof-rewrite-percentage 0 aof-disable-auto-gc yes save ""] {
+                set client [valkey [srv host] [srv port] 0 $::tls]
+                wait_done_loading $client
+                $client set k1 old
+                $client config set appendonly no
+                $client set k1 new
+                $client bgrewriteaof
+                waitForBgrewriteaof $client
+                $client close
+            }
+
+            assert_aof_manifest_content $aof_manifest_file {
+                {file appendonly.aof.2.base.rdb seq 2 type b}
+                {file appendonly.aof.1.incr.aof seq 1 type h}
+                {file appendonly.aof.1.base.rdb seq 1 type h}
+            }
+
+            # Phase 2: start with appendonly yes and auto-gc enabled (default).
+            # Startup must allocate seq 2 for the new incr file so
+            # aofDelHistoryFiles() deletes 1.incr.aof without unlinking the
+            # active incr file.
+            start_server_aof [list dir $server_path aof-use-rdb-preamble yes auto-aof-rewrite-percentage 0 save ""] {
+                set aof_dir [file join [lindex [r config get dir] 1] [lindex [r config get appenddirname] 1]]
+                set manifest [file join $aof_dir "appendonly.aof$::manifest_suffix"]
+
+                wait_for_condition 1000 10 {
+                    [check_file_exist $aof_dir "appendonly.aof.1.incr.aof"] == 0 &&
+                    [check_file_exist $aof_dir "appendonly.aof.1.base.rdb"] == 0
+                } else {
+                    fail "Failed to delete history AOF files on startup"
+                }
+
+                assert_aof_manifest_content $manifest {
+                    {file appendonly.aof.2.base.rdb seq 2 type b}
+                    {file appendonly.aof.2.incr.aof seq 2 type i}
+                }
+                assert_equal 1 [check_file_exist $aof_dir "appendonly.aof.2.incr.aof"]
+
+                set client [valkey [srv host] [srv port] 0 $::tls]
+                wait_done_loading $client
+                assert_equal "new" [$client get k1]
+                assert_equal OK [$client set k2 v2]
+                $client close
+
+                # A subsequent restart must recover both k1 and k2 cleanly.
+                restart_server 0 true false
+
+                set client [valkey [srv host] [srv port] 0 $::tls]
+                wait_done_loading $client
+                assert_equal "new" [$client get k1]
+                assert_equal "v2" [$client get k2]
+                $client close
+            }
+        } finally {
+            clean_aof_persistence $aof_dirpath
+        }
     }
 
     # Test Part 2

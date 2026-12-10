@@ -105,8 +105,8 @@
 
 #define CLUSTER_MANAGER_INVALID_HOST_ARG                        \
     "[ERR] Invalid arguments: you need to pass either a valid " \
-    "address (ie. 120.0.0.1:7000) or space separated IP "       \
-    "and port (ie. 120.0.0.1 7000)\n"
+    "address (ie. 120.0.0.1:7000 or [::1]:7000) or space "      \
+    "separated IP and port (ie. 120.0.0.1 7000)\n"
 #define CLUSTER_MANAGER_MODE() (config.cluster_manager_command.name != NULL)
 #define CLUSTER_MANAGER_PRIMARIES_COUNT(nodes, replicas) ((nodes) / ((replicas) + 1))
 #define CLUSTER_MANAGER_COMMAND(n, ...) (valkeyCommand((n)->context, __VA_ARGS__))
@@ -911,7 +911,7 @@ static void cliInitHelp(void) {
     dict *groups;
 
     if (cliConnect(CC_QUIET) == VALKEY_ERR) {
-        /* Can not connect to the server, but we still want to provide
+        /* Cannot connect to the server, but we still want to provide
          * help, generate it only from the static cli_commands.c data instead. */
         groups = dictCreate(&groupsdt);
         cliLegacyInitHelp(groups);
@@ -1165,7 +1165,10 @@ static sds addHintForArgument(sds hint, cliCommandArg *arg) {
     }
 
     /* Surround an optional arg with brackets, unless it's partially matched. */
-    if ((arg->flags & CMD_ARG_OPTIONAL) && !arg->matched) {
+    /* We store this in a variable since arg->matched flag would be reset inside
+     * addHintForRepeatedArgument() which is being called in this codepath. */
+    int optional_unmatched = (arg->flags & CMD_ARG_OPTIONAL) && !arg->matched;
+    if (optional_unmatched) {
         hint = sdscat(hint, "[");
     }
 
@@ -1205,7 +1208,7 @@ static sds addHintForArgument(sds hint, cliCommandArg *arg) {
 
     hint = addHintForRepeatedArgument(hint, arg);
 
-    if ((arg->flags & CMD_ARG_OPTIONAL) && !arg->matched) {
+    if (optional_unmatched) {
         hint = sdscat(hint, "]");
     }
 
@@ -2169,13 +2172,20 @@ static int cliReadReply(int output_raw_strings) {
     valkeyReply *reply;
     sds out = NULL;
     int output = 1;
+    int status;
 
     if (config.last_reply) {
         freeReplyObject(config.last_reply);
         config.last_reply = NULL;
     }
 
-    if (valkeyGetReply(context, &_reply) != VALKEY_OK) {
+    /* libvalkey returns a RESP3 attribute as its own reply, ahead of the reply
+     * it describes. Attributes are not part of the reply, so skip them. */
+    while ((status = valkeyGetReply(context, &_reply)) == VALKEY_OK &&
+           ((valkeyReply *)_reply)->type == VALKEY_REPLY_ATTR) {
+        freeReplyObject(_reply);
+    }
+    if (status != VALKEY_OK) {
         if (config.blocking_state_aborted) {
             config.blocking_state_aborted = 0;
             config.monitor_mode = 0;
@@ -2427,7 +2437,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
             /* When a push callback is set, valkeyGetReply (libvalkey) loops until
              * an in-band message is received, but these commands are confirmed
              * using push replies only. There is one push reply per channel if
-             * channels are specified, otherwise at least one. */
+             * channels are specified; otherwise, at least one. */
             num_expected_pubsub_push = argc > 1 ? argc - 1 : 1;
             /* Unset our default PUSH handler so this works in RESP2/RESP3 */
             valkeySetPushCallback(context, NULL);
@@ -2438,7 +2448,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
             replicaMode(0);
             config.replica_mode = 0;
             zfree(argvlen);
-            return VALKEY_ERR; /* Error = replilcaMode lost connection to primary */
+            return VALKEY_ERR; /* Error = replicaMode lost connection to primary */
         }
 
         /* Read response, possibly skipping pubsub/push messages. */
@@ -2569,6 +2579,9 @@ static valkeyReply *reconnectingValkeyCommand(valkeyContext *c, const char *fmt,
 
 static int parseOptions(int argc, char **argv) {
     int i;
+    /* parseEnv() runs first, so auth may already hold VALKEYCLI_AUTH. Only a
+     * password set by -a or -u below should trigger the warning. */
+    char *env_auth = config.conn_info.auth;
 
     for (i = 1; i < argc; i++) {
         int lastarg = i == argc - 1;
@@ -2703,7 +2716,12 @@ static int parseOptions(int argc, char **argv) {
             config.hotkeys_count = HOTKEYS_COUNT;
         } else if (!strcmp(argv[i], "--hotkeys-count") && !lastarg) {
             config.hotkeys = 1;
-            config.hotkeys_count = atoi(argv[++i]);
+            int count = atoi(argv[++i]);
+            if (count <= 0) {
+                fprintf(stderr, "Invalid hotkeys count. Must be a positive integer.\n");
+                exit(1);
+            }
+            config.hotkeys_count = count;
         } else if (!strcmp(argv[i], "--eval") && !lastarg) {
             config.eval = argv[++i];
         } else if (!strcmp(argv[i], "--ldb")) {
@@ -2834,6 +2852,10 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--tls-ciphersuites") && !lastarg) {
             config.sslconfig.ciphersuites = argv[++i];
 #endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        } else if (!strcmp(argv[i], "--tls-groups") && !lastarg) {
+            config.sslconfig.groups = argv[++i];
+#endif
 #endif
 #ifdef USE_RDMA
         } else if (!strcmp(argv[i], "--rdma")) {
@@ -2903,7 +2925,7 @@ static int parseOptions(int argc, char **argv) {
         exit(1);
     }
 
-    if (!config.no_auth_warning && config.conn_info.auth != NULL) {
+    if (!config.no_auth_warning && config.conn_info.auth != env_auth) {
         fputs("Warning: Using a password with '-a' or '-u' option on the command"
               " line interface may not be safe.\n",
               stderr);
@@ -2987,6 +3009,10 @@ static void usage(int err) {
         "                     See the ciphers(1ssl) manpage for more information about the syntax of this string,\n"
         "                     and specifically for TLSv1.3 ciphersuites.\n"
 #endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        "  --tls-groups <list> Sets the list of preferred TLS groups\n"
+        "                     in order of preference from highest to lowest separated by colon (\":\").\n"
+#endif
 #endif
         "";
     const char *rdma_usage =
@@ -3065,6 +3091,7 @@ static void usage(int err) {
             "                     Default time interval is 15 sec. Change it using -i.\n"
             "  --latency-dist     Shows latency as a spectrum, requires xterm 256 colors.\n"
             "                     Default time interval is 1 sec. Change it using -i.\n"
+            "  --mono             Use a monochrome palette with --latency-dist.\n"
             "  --lru-test <keys>  Simulate a cache workload with an 80-20 distribution.\n"
             "  --replica          Simulate a replica showing commands received from the primaries.\n"
             "  --rdb <filename>   Transfer an RDB dump from remote server to local file.\n"
@@ -3286,17 +3313,13 @@ static int isSensitiveCommand(int argc, char **argv) {
         }
         return 0;
         /* HELLO [protover [AUTH username password] [SETNAME clientname]] */
-    } else if (argc > 4 && !strcasecmp(argv[0], "hello")) {
-        for (int j = 2; j < argc; j++) {
-            int moreargs = argc - 1 - j;
-            if (!strcasecmp(argv[j], "AUTH") && moreargs >= 2) {
-                return 1;
-            } else if (!strcasecmp(argv[j], "SETNAME") && moreargs) {
-                j++;
-            } else {
-                return 0;
-            }
+    } else if (argc > 2 && !strcasecmp(argv[0], "hello")) {
+        /* any AUTH with an argument after it carries credentials, same as
+         * the redaction helloCommand() does before validating */
+        for (int j = 1; j < argc - 1; j++) {
+            if (!strcasecmp(argv[j], "AUTH")) return 1;
         }
+        return 0;
         /* MIGRATE host port key|"" destination-db timeout [COPY] [REPLACE]
          * [AUTH password] [AUTH2 username password] [KEYS key [key ...]] */
     } else if (argc > 7 && !strcasecmp(argv[0], "migrate")) {
@@ -3767,13 +3790,14 @@ clusterManagerCommandDef clusterManagerCommands[] = {
      "search-multiple-owners,fix-with-unreachable-primaries"},
     {"reshard", clusterManagerCommandReshard, -1, "<host:port> or <host> <port> - separated by either colon or space",
      "from <arg>,to <arg>,slots <arg>,yes,timeout <arg>,pipeline <arg>,"
-     "replace"},
+     "replace,use-atomic-slot-migration"},
     {"rebalance", clusterManagerCommandRebalance, -1,
      "<host:port> or <host> <port> - separated by either colon or space",
      "weight <node1=w1...nodeN=wN>,use-empty-primaries,"
-     "timeout <arg>,simulate,pipeline <arg>,threshold <arg>,replace"},
+     "timeout <arg>,simulate,pipeline <arg>,threshold <arg>,replace,"
+     "use-atomic-slot-migration"},
     {"add-node", clusterManagerCommandAddNode, 2, "new_host:new_port existing_host:existing_port",
-     "replica,primaries-id <arg>"},
+     "replica,primary-id <arg>"},
     {"del-node", clusterManagerCommandDeleteNode, 2, "host:port node_id", NULL},
     {"call", clusterManagerCommandCall, -2, "host:port command arg arg ... arg", "only-primaries,only-replicas"},
     {"set-timeout", clusterManagerCommandSetTimeout, 2, "host:port milliseconds", NULL},
@@ -3854,13 +3878,21 @@ static int parseClusterNodeAddress(char *addr, char **ip_ptr, int *port_ptr, int
         *c = '\0';
         if (bus_port_ptr != NULL) *bus_port_ptr = atoi(c + 1);
     }
-    c = strrchr(addr, ':');
-    if (c != NULL) {
+
+    if (addr[0] == '[') {
+        /* [IPv6]:port */
+        c = strchr(addr, ']');
+        if (c == NULL || c[1] != ':') return 0;
+        *c = '\0';
+        *ip_ptr = addr + 1;
+        *port_ptr = atoi(c + 2);
+    } else {
+        c = strrchr(addr, ':');
+        if (c == NULL) return 0;
         *c = '\0';
         *ip_ptr = addr;
-        *port_ptr = atoi(++c);
-    } else
-        return 0;
+        *port_ptr = atoi(c + 1);
+    }
     return 1;
 }
 
@@ -5225,12 +5257,12 @@ static int clusterManagerMigrateKeysInSlot(clusterManagerNode *source,
         if (config.conn_info.input_dbnum == dbnum) {
             break;
         }
+        char *dots = NULL;
+        valkeyReply *reply = NULL, *migrate_reply = NULL;
         if (cliSelect(&config, source->context) == VALKEY_ERR) {
             success = 0;
             goto next;
         }
-        char *dots = NULL;
-        valkeyReply *reply = NULL, *migrate_reply = NULL;
         reply = CLUSTER_MANAGER_COMMAND(source,
                                         "CLUSTER "
                                         "GETKEYSINSLOT %d %d",
@@ -6234,7 +6266,7 @@ static clusterManagerNode *clusterManagerNodePrimaryRandom(void) {
             return n;
         }
     }
-    /* Can not be reached */
+    /* Cannot be reached */
     assert(0);
     /* Make compiler happy */
     return 0;
@@ -7921,7 +7953,7 @@ static int clusterManagerCommandReshard(int argc, char **argv) {
     int opts = CLUSTER_MANAGER_OPT_VERBOSE;
     if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_USE_ATOMIC_SLOT_MIGRATION)
         opts |= CLUSTER_MANAGER_OPT_USE_ATOMIC_SLOT_MIGRATION;
-    if (!clusterApplyReshardTable(table, target, opts)) {
+    if (!(result = clusterApplyReshardTable(table, target, opts))) {
         goto cleanup;
     }
 cleanup:
@@ -8076,7 +8108,7 @@ static int clusterManagerCommandRebalance(int argc, char **argv) {
                 if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_USE_ATOMIC_SLOT_MIGRATION) {
                     opts |= CLUSTER_MANAGER_OPT_USE_ATOMIC_SLOT_MIGRATION;
                 }
-                if (!clusterApplyReshardTable(table, dst, opts)) {
+                if (!(result = clusterApplyReshardTable(table, dst, opts))) {
                     goto end_move;
                 }
             }
@@ -9976,6 +10008,7 @@ void testHint(const char *input) {
 
     sds hint = getHintForInput(input);
     printf("%s\n", hint);
+    sdsfree(hint);
     exit(0);
 }
 

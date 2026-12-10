@@ -32,11 +32,14 @@
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
 #include "script.h"
+#include "forkless.h"
+#include "bgiteration.h"
 #include "intset.h"
 #include "sds.h"
 #include "fpconv_dtoa.h"
 #include "fmtargs.h"
 #include "io_threads.h"
+#include "compression_stream.h"
 #include "throttle.h"
 #include "throttle_repl.h"
 #include "stat_calc.h"
@@ -162,6 +165,12 @@ static int parseMultibulk(client *c,
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 _Thread_local sds thread_shared_qb = NULL;
 
+/* fork() only preserves the calling thread's TLS. Keep a process-wide reference
+ * to each thread's shared query buffer so allocations owned by vanished worker
+ * threads remain reachable in the child. The registry is otherwise used only
+ * to verify worker cleanup. */
+static _Atomic(sds) shared_querybuf_registry[IO_THREADS_MAX_NUM];
+
 typedef enum {
     PARSE_OK = 0,
     PARSE_ERR = -1,
@@ -236,12 +245,6 @@ void linkClient(client *c) {
     c->client_list_node = listLast(server.clients);
     uint64_t id = htonu64(c->id);
     raxInsert(server.clients_index, (unsigned char *)&id, sizeof(id), c, NULL);
-
-    /* Increment active client counters. These counters are paired with decrements
-     * in unlinkClient() and track connected clients in the global active clients list. */
-    if (connIsPriority(c->conn)) {
-        server.stat_num_active_priority_clients++;
-    }
 }
 
 /* Initialize client authentication state. */
@@ -299,6 +302,9 @@ static int shouldDeferPushMessage(client *c) {
  * Copy avoidance can be allowed only for regular Valkey clients
  * that use _writeToClient handler to write replies to client connection */
 static int isCopyAvoidPreferred(client *c, robj *obj) {
+    /* Without an object only the I/O threads threshold can make copy avoidance preferred, so skip the
+     * per-client checks below (this runs for every appended reply piece) when it can't apply. */
+    if (!obj && !(server.min_io_threads_copy_avoid && server.io_threads_num >= server.min_io_threads_copy_avoid)) return 0;
     if (c->flag.fake || isDeferredReplyEnabled(c)) return 0;
     /* Skip copy avoidance when push bytes would be deferred into pending_push_messages. */
     if (shouldDeferPushMessage(c)) return 0;
@@ -407,6 +413,7 @@ client *createClient(connection *conn) {
     c->client_list_node = NULL;
     c->io_read_state = CLIENT_IDLE;
     c->io_write_state = CLIENT_IDLE;
+    c->cur_tid = 0;
     c->nwritten = 0;
     c->last_memory_usage = 0;
     c->last_memory_type = CLIENT_TYPE_NORMAL;
@@ -755,7 +762,10 @@ static void _addBulkStrRefToToList(client *c, const void *payload, size_t len) {
 }
 
 void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
-    if (c->flag.close_after_reply) return;
+    /* An earlier append of the same reply may have scheduled the client to
+     * close (output buffer limit, or a replica generating a reply), so stop
+     * buffering the remaining pieces. */
+    if (c->flag.close_after_reply || c->flag.close_asap) return;
 
     /* Replicas should normally not cause any writes to the reply buffer. In case a rogue replica sent a command on the
      * replication link that caused a reply to be generated we'll simply disconnect it.
@@ -869,7 +879,7 @@ void addReplyProto(client *c, const char *s, size_t len) {
  * -ERRORCODE Error Message<CR><LF>
  *
  * If the error code is already passed in the string 's', the error
- * code provided is used, otherwise the string "-ERR " for the generic
+ * code provided is used; otherwise, the string "-ERR " for the generic
  * error code is automatically added.
  * Note that 's' must NOT end with \r\n. */
 void addReplyErrorLength(client *c, const char *s, size_t len) {
@@ -963,11 +973,18 @@ void afterErrorReply(client *c, const char *s, size_t len, int flags) {
 
         if (len > 4096) len = 4096;
         sds cmdname = c->lastcmd ? c->lastcmd->fullname : NULL;
+        /* The error text may echo command arguments, which can be user data. */
+        const char *err = s;
+        int err_len = (int)len;
+        if (server.hide_user_data_from_log) {
+            err = "*redacted*";
+            err_len = (int)strlen(err);
+        }
         serverLog(LL_WARNING,
                   "== CRITICAL == This %s is sending an error "
                   "to its %s: '%.*s' after processing the command "
                   "'%s'",
-                  from, to, (int)len, s, cmdname ? cmdname : "<unknown>");
+                  from, to, err_len, err, cmdname ? cmdname : "<unknown>");
         if (ctype == CLIENT_TYPE_PRIMARY && server.repl_backlog && server.repl_backlog->histlen > 0) {
             showLatestBacklog();
         }
@@ -1062,7 +1079,7 @@ void addReplyErrorFormatInternal(client *c, int flags, const char *fmt, va_list 
     va_end(copy);
     /* Trim any newlines at the end (ones will be added by addReplyErrorLength) */
     s = sdstrim(s, "\r\n");
-    /* Make sure there are no newlines in the middle of the string, otherwise
+    /* Make sure there are no newlines in the middle of the string; otherwise,
      * invalid protocol is emitted. */
     s = sdsmapchars(s, "\r\n", "  ", 2);
     addReplyErrorLength(c, s, sdslen(s));
@@ -1113,6 +1130,13 @@ void addReplyStatusFormat(client *c, const char *fmt, ...) {
     sdsfree(s);
 }
 
+/* Reply blocks may be reallocated or merged only in CLIENT_IDLE. In PENDING_IO an
+ * IO thread walks the reply list; in COMPLETED_IO its io_last_written stores are
+ * not known to be visible until the completion is dequeued. */
+static inline bool canMutateReplyBlocks(client *c) {
+    return c->io_write_state == CLIENT_IDLE;
+}
+
 /* Sometimes we are forced to create a new reply node, and we can't append to
  * the previous one, when that happens, we wanna try to trim the unused space
  * at the end of the last reply node which we won't use anymore. */
@@ -1126,15 +1150,14 @@ void trimReplyUnusedTailSpace(client *c) {
     if (!tail) return;
 
     /* We only try to trim the space is relatively high (more than a 1/4 of the
-     * allocation), otherwise there's a high chance realloc will NOP.
+     * allocation); otherwise, there's a high chance realloc will NOP.
      * Also, to avoid large memmove which happens as part of realloc, we only do
      * that if the used part is small.
      *
      * Two conditions gate the realloc, for two distinct reasons:
-     *  - io_write_state != CLIENT_PENDING_IO: while an IO thread is writing it
-     *    concurrently walks the whole reply list, so mutating any block races
-     *    with it. This is a thread-safety requirement, independent of which
-     *    block we touch.
+     *  - canMutateReplyBlocks(c): see its comment. A pending IO write walks the
+     *    whole reply list, and a completed but not yet processed one may not
+     *    have its bookmark visible here yet.
      *  - tail->buf != io_last_written.buf: never free/move the block the write
      *    bookmark points at. If we did, the allocator could hand the same
      *    address back for a new reply block; the bookmark would then match an
@@ -1143,9 +1166,10 @@ void trimReplyUnusedTailSpace(client *c) {
      *    reply's leading bytes. A pointer check is NOT enough at the consumer
      *    side because that recycle reuses the same address (ABA); the only
      *    robust fix is to not free the bookmarked block in the first place.
-     * See https://github.com/valkey-io/valkey/pull/4060 */
+     * See https://github.com/valkey-io/valkey/pull/4060 and
+     * https://github.com/valkey-io/valkey/pull/5669 */
     if (tail->size - tail->used > tail->size / 4 && tail->used < PROTO_REPLY_CHUNK_BYTES &&
-        c->io_write_state != CLIENT_PENDING_IO && tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
+        canMutateReplyBlocks(c) && tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
         size_t usable_size;
         size_t old_size = tail->size;
         tail = zrealloc_usable(tail, tail->used + sizeof(clientReplyBlock), &usable_size);
@@ -1216,13 +1240,13 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * - The next node is non-NULL,
      * - It has enough room already allocated
      * - And not too large (avoid large memmove)
-     * - And it is safe to mutate the target node: the client is not
-     *   CLIENT_PENDING_IO (an IO thread is not concurrently walking the reply
-     *   list) AND the target node is not the one io_last_written references
+     * - And it is safe to mutate the target node: canMutateReplyBlocks(c)
+     *   AND the target node is not the one io_last_written references
      *   (mutating the bookmarked block desyncs the write bookmark).
-     *   See https://github.com/valkey-io/valkey/pull/4060 */
+     *   See https://github.com/valkey-io/valkey/pull/4060 and
+     *   https://github.com/valkey-io/valkey/pull/5669 */
     if (ln->prev != NULL && (prev = listNodeValue(ln->prev)) && prev->size > prev->used &&
-        c->io_write_state != CLIENT_PENDING_IO && prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
+        canMutateReplyBlocks(c) && prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
         size_t len_to_copy = prev->size - prev->used;
         if (len_to_copy > length) len_to_copy = length;
         memcpy(prev->buf + prev->used, s, len_to_copy);
@@ -1237,7 +1261,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
     }
 
     if (ln->next != NULL && (next = listNodeValue(ln->next)) && next->size - next->used >= length &&
-        next->used < PROTO_REPLY_CHUNK_BYTES * 4 && c->io_write_state != CLIENT_PENDING_IO &&
+        next->used < PROTO_REPLY_CHUNK_BYTES * 4 && canMutateReplyBlocks(c) &&
         next->buf != c->io_last_written.buf && !next->flag.buf_encoded) {
         memmove(next->buf + length, next->buf, next->used);
         memcpy(next->buf, s, length);
@@ -1509,11 +1533,37 @@ void addReplyNullArray(client *c) {
     }
 }
 
-/* Create the length prefix of a bulk reply, example: $2234 */
-void addReplyBulkLen(client *c, robj *obj) {
-    size_t len = stringObjectLen(obj);
-    if (prepareClientToWrite(c) != C_OK) return;
+/* Append "$<len>\r\n<p>\r\n" to an already prepared client. Small bulk replies
+ * are fused into one append to avoid repeating reply-routing bookkeeping per
+ * piece; the limit bounds the additional copy and stack usage. */
+#define BULK_REPLY_FUSE_LIMIT 512
+
+static void _addReplyBulkCBufferFused(client *c, const void *p, size_t len) {
+    if (len <= BULK_REPLY_FUSE_LIMIT) {
+        /* Keep reply routing and accounting in _addReplyToBufferOrList(). */
+        char buf[LONG_STR_SIZE + 3 + BULK_REPLY_FUSE_LIMIT + 2];
+        char *dst = buf;
+        if (len < OBJ_SHARED_BULKHDR_LEN) {
+            /* Reuse the shared "$<len>\r\n" strings for small lengths. */
+            size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
+            memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdr_len);
+            dst += hdr_len;
+        } else {
+            *dst++ = '$';
+            dst += ll2string(dst, LONG_STR_SIZE, (long long)len);
+            *dst++ = '\r';
+            *dst++ = '\n';
+        }
+        memcpy(dst, p, len);
+        dst += len;
+        *dst++ = '\r';
+        *dst++ = '\n';
+        _addReplyToBufferOrList(c, buf, (size_t)(dst - buf));
+        return;
+    }
     _addReplyLongLongWithPrefix(c, len, '$');
+    _addReplyToBufferOrList(c, p, len);
+    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 /* Try to avoid whole bulk string copy to a reply buffer
@@ -1543,44 +1593,36 @@ void addReplyBulk(client *c, robj *obj) {
         }
         return;
     }
-    addReplyBulkLen(c, obj);
-    addReply(c, obj);
-    addReplyProto(c, "\r\n", 2);
+    if (prepareClientToWrite(c) != C_OK) return;
+    if (sdsEncodedObject(obj)) {
+        _addReplyBulkCBufferFused(c, objectGetVal(obj), sdslen(objectGetVal(obj)));
+    } else {
+        serverAssert(obj->encoding == OBJ_ENCODING_INT);
+        char buf[LONG_STR_SIZE];
+        size_t len = ll2string(buf, sizeof(buf), (long)objectGetVal(obj));
+        _addReplyBulkCBufferFused(c, buf, len);
+    }
 }
 
 /* Add a C buffer as bulk reply */
 void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
     if (prepareClientToWrite(c) != C_OK) return;
-    _addReplyLongLongWithPrefix(c, len, '$');
-    _addReplyToBufferOrList(c, p, len);
-    _addReplyToBufferOrList(c, "\r\n", 2);
+    _addReplyBulkCBufferFused(c, p, len);
 }
 
 void addWritePreparedReplyBulkCBuffer(writePreparedClient *wpc, const void *p, size_t len) {
-    client *c = (client *)wpc;
-    _addReplyLongLongWithPrefix(c, len, '$');
-    _addReplyToBufferOrList(c, p, len);
-    _addReplyToBufferOrList(c, "\r\n", 2);
+    _addReplyBulkCBufferFused((client *)wpc, p, len);
 }
 
 /* Add sds to reply (takes ownership of sds and frees it) */
 void addReplyBulkSds(client *c, sds s) {
-    if (prepareClientToWrite(c) != C_OK) {
-        sdsfree(s);
-        return;
-    }
-    _addReplyLongLongWithPrefix(c, sdslen(s), '$');
-    _addReplyToBufferOrList(c, s, sdslen(s));
+    if (prepareClientToWrite(c) == C_OK) _addReplyBulkCBufferFused(c, s, sdslen(s));
     sdsfree(s);
-    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 void addWritePreparedReplyBulkSds(writePreparedClient *wpc, sds s) {
-    client *c = (client *)wpc;
-    _addReplyLongLongWithPrefix(c, sdslen(s), '$');
-    _addReplyToBufferOrList(c, s, sdslen(s));
+    _addReplyBulkCBufferFused((client *)wpc, s, sdslen(s));
     sdsfree(s);
-    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 /* Set sds to a deferred reply (for symmetry with addReplyBulkSds it also frees the sds) */
@@ -1600,21 +1642,35 @@ void addReplyBulkCString(client *c, const char *s) {
     }
 }
 
+static void _addReplyBulkLongLong(client *c, long long ll) {
+    char buf[64];
+    const int number_offset = 5; /* strlen("$20\r\n") */
+    char *number = buf + number_offset;
+    int len = ll2string(number, sizeof(buf) - number_offset, ll);
+    int start = len < 10 ? 1 : 0;
+    number[len] = '\r';
+    number[len + 1] = '\n';
+
+    buf[start] = '$';
+    if (len < 10) {
+        buf[2] = '0' + len;
+    } else {
+        buf[1] = '0' + len / 10;
+        buf[2] = '0' + len % 10;
+    }
+    buf[3] = '\r';
+    buf[4] = '\n';
+    _addReplyToBufferOrList(c, buf + start, number_offset + len + 2 - start);
+}
+
 /* Add a long long as a bulk reply */
 void addReplyBulkLongLong(client *c, long long ll) {
-    char buf[64];
-    int len;
-
-    len = ll2string(buf, 64, ll);
-    addReplyBulkCBuffer(c, buf, len);
+    if (prepareClientToWrite(c) != C_OK) return;
+    _addReplyBulkLongLong(c, ll);
 }
 
 void addWritePreparedReplyBulkLongLong(writePreparedClient *wpc, long long ll) {
-    char buf[64];
-    int len;
-
-    len = ll2string(buf, 64, ll);
-    addWritePreparedReplyBulkCBuffer(wpc, buf, len);
+    _addReplyBulkLongLong((client *)wpc, ll);
 }
 
 /* Reply with a verbatim type having the specified extension.
@@ -1818,6 +1874,15 @@ int clientHasPendingReplies(client *c) {
         /* Replicas use global shared replication buffer instead of
          * private output buffer. */
         serverAssert(c->bufpos == 0 && listLength(c->reply) == 0);
+
+        /* Unsent compressed data counts as pending. Read it only when CLIENT_IDLE:
+         * the IO thread's writes are visible once the completion is dequeued,
+         * and processClientIOWriteDone re-checks then. */
+        if (c->repl_data->repl_compression && c->io_write_state == CLIENT_IDLE &&
+            c->repl_data->repl_compression->out_buf_pos < sdslen(c->repl_data->repl_compression->out_buf)) {
+            return 1;
+        }
+
         if (c->repl_data->ref_repl_buf_node == NULL) return 0;
 
         /* If the last replication buffer block content is totally sent,
@@ -1956,48 +2021,6 @@ static int parseSubnetList(const char *raw_sources, anetSubnet **subnets, int *c
     return C_OK;
 }
 
-/* Re-evaluate connection priority for all currently connected clients when
- * priority-subnets is updated dynamically at runtime via CONFIG SET.
- *
- * 1. Immediate dynamic reclassification: Existing clients connecting before a
- *    subnet update that match the new configuration are immediately promoted
- *    to priority status without requiring a reconnect. Similarly, clients that
- *    no longer match are demoted to normal priority.
- * 2. Strict counter reconciliation: Accurately recomputes
- *    server.stat_num_active_priority_clients to reflect the exact
- *    ground truth of active priority connections, preventing telemetry drift
- *    or underflow/overflow desync across dynamic config changes.
- * 3. Safe transport handling: Fake clients (c->conn == NULL) and non-IP
- *    connections (such as UNIX domain sockets or unresolved peers) are safely
- *    classified as normal (non-priority) connections. */
-static void reclassifyClientsPriority(void) {
-    if (!server.clients) return;
-
-    long long count = 0;
-    listIter li;
-    listNode *ln;
-    listRewind(server.clients, &li);
-
-    while ((ln = listNext(&li)) != NULL) {
-        client *c = listNodeValue(ln);
-        if (!c->conn) continue;
-
-        char ip[CONN_ADDR_STR_LEN];
-        int port = 0;
-        if (connAddrPeerName(c->conn, ip, sizeof(ip), &port) != C_OK) {
-            connSetPriority(c->conn, false);
-            continue;
-        }
-
-        bool is_prio = (server.priority_subnets_count > 0 &&
-                        anetMatchIpSubnet(ip, server.priority_subnets_array, server.priority_subnets_count));
-        connSetPriority(c->conn, is_prio);
-        if (is_prio) count++;
-    }
-
-    server.stat_num_active_priority_clients = count;
-}
-
 /* Validate priority-subnets configuration string.
  * Returns C_OK if valid, C_ERR otherwise and sets *err if provided. */
 int validatePrioritySubnets(const char *subnets_str, const char **err) {
@@ -2011,7 +2034,7 @@ int validatePrioritySubnets(const char *subnets_str, const char **err) {
     return C_OK;
 }
 
-/* Update compiled priority-subnets from configuration string and reclassify clients.
+/* Update compiled priority-subnets from configuration string.
  * Returns C_OK on success, C_ERR on parsing failure. */
 int updatePrioritySubnets(const char *subnets_str) {
     anetSubnet *new_subnets = NULL;
@@ -2022,7 +2045,6 @@ int updatePrioritySubnets(const char *subnets_str) {
     zfree(server.priority_subnets_array);
     server.priority_subnets_array = new_subnets;
     server.priority_subnets_count = new_count;
-    reclassifyClientsPriority();
     return C_OK;
 }
 
@@ -2109,6 +2131,14 @@ void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip) {
         return;
     }
 
+    /* Record priority status for connections admitted via priority-subnets.
+     * This flag ensures exact 1:1 symmetry for stat_num_active_priority_clients
+     * on disconnection in unlinkClient(). */
+    if (is_prioritized) {
+        c->flag.priority_source = 1;
+        server.stat_num_active_priority_clients++;
+    }
+
     /* Last chance to keep flags */
     if (flags.unix_socket) c->flag.unix_socket = 1;
 
@@ -2181,7 +2211,11 @@ void disconnectReplicas(void) {
         client *replica = (client *)ln->value;
         /* If we are going to disconnect all replicas, there is no need to protect the rdb channel. */
         replica->flag.protected_rdb_channel = 0;
-        freeClient(replica);
+        /* The replica may be the client running this command. */
+        if (replica == server.current_client)
+            freeClientAsync(replica);
+        else
+            freeClient(replica);
     }
 }
 
@@ -2205,10 +2239,8 @@ void unlinkClient(client *c) {
             listDelNode(server.clients, c->client_list_node);
             c->client_list_node = NULL;
 
-            /* Decrement active client counters. Fake clients (where c->conn is NULL)
-             * and unlinked clients (c->client_list_node is NULL) do not increment these
-             * counters on creation, so we only decrement here for linked, active connections. */
-            if (connIsPriority(c->conn)) {
+            /* Decrement active priority client counter if admitted via priority-subnets. */
+            if (c->flag.priority_source) {
                 if (server.stat_num_active_priority_clients > 0) {
                     server.stat_num_active_priority_clients--;
                 }
@@ -2243,6 +2275,9 @@ void unlinkClient(client *c) {
          * child process*/
         if (server.slot_migration_pipe_conn == c->conn) {
             server.slot_migration_pipe_conn = NULL;
+            if (server.slot_migration_pipe_read != -1) {
+                aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+            }
             serverLog(LL_NOTICE, "Slot migration target dropped, killing fork child.");
             killSlotMigrationChild();
         }
@@ -2351,6 +2386,18 @@ int freeClient(client *c) {
     if (server.debug_force_free_primary_async && c->flag.primary) {
         server.debug_force_free_primary_async = 0;
         freeClientAsync(c);
+        return 0;
+    }
+
+    /* The forkless save's background thread may still be using this replica's
+     * connection, so we must not free it here. Instead, remove it from the
+     * replica tracking now and mark it for close; the forkless save owns the
+     * client and frees it when it is safe to do so. */
+    if (c->flag.forkless_managed) {
+        if (atomic_load_explicit(&c->repl_data->forkless_pending_close, memory_order_relaxed))
+            return 0; /* Already marked, don't double-process. */
+        retireForklessManagedReplica(c);
+        atomic_store_explicit(&c->repl_data->forkless_pending_close, 1, memory_order_relaxed);
         return 0;
     }
 
@@ -2660,61 +2707,238 @@ client *lookupClientByID(uint64_t id) {
     return c;
 }
 
+/* Advance the replica's replication-buffer cursor (ref_repl_buf_node /
+ * ref_block_pos) past consumed raw bytes, releasing the reference on each
+ * fully-sent block. Shared by the compressed and plaintext post-write paths. */
+static void advanceReplicaReplBufferCursor(client *c, size_t consumed) {
+    listNode *node = c->repl_data->ref_repl_buf_node;
+    listNode *next_node = NULL;
+    size_t remaining = consumed + c->repl_data->ref_block_pos;
+    replBufBlock *block = listNodeValue(node);
+
+    while (remaining >= block->used) {
+        next_node = listNextNode(node);
+        if (!next_node) break; /* End of list */
+
+        remaining -= block->used;
+        block->refcount--;
+
+        node = next_node;
+        block = listNodeValue(node);
+        block->refcount++;
+    }
+
+    serverAssert(remaining <= block->used);
+    c->repl_data->ref_repl_buf_node = node;
+    c->repl_data->ref_block_pos = remaining;
+}
+
 static void postWriteToReplica(client *c) {
+    replicaCompressionState *compression = c->repl_data->repl_compression;
+    if (c->write_flags & WRITE_FLAGS_COMPRESSION_ERROR) {
+        serverAssert(compression != NULL);
+        serverLog(LL_WARNING, "Compression error on replica %s (algo=%s, batch_uncompressed_bytes=%zu), disconnecting",
+                  replicationGetReplicaName(c), compressionAlgoName(compression->compressor.algo),
+                  compression->batch_uncompressed_bytes);
+        freeClientAsync(c);
+        return;
+    }
+
     if (c->nwritten <= 0) return;
 
     server.stat_net_repl_output_bytes += c->nwritten;
 
-    /* Locate the last node which has leftover data and
-     * decrement reference counts of all nodes in front of it.
-     * Set c->ref_repl_buf_node to point to the last node and
-     * c->ref_block_pos to the offset within that node  */
-    listNode *curr = c->repl_data->ref_repl_buf_node;
-    listNode *next = NULL;
-    size_t nwritten = c->nwritten + c->repl_data->ref_block_pos;
-    replBufBlock *o = listNodeValue(curr);
+    if (compression) {
+        /* An IO thread may send the batch but cannot update replication block
+         * refcounts while the main thread appends and trims them. Advance the
+         * cursor here only after the whole compressed batch has been sent. */
+        if (compression->out_buf_pos == sdslen(compression->out_buf)) {
+            size_t batch_uncompressed_bytes = compression->batch_uncompressed_bytes;
 
-    while (nwritten >= o->used) {
-        next = listNextNode(curr);
-        if (!next) break; /* End of list */
+            advanceReplicaReplBufferCursor(c, batch_uncompressed_bytes);
 
-        nwritten -= o->used;
-        o->refcount--;
+            compression->uncompressed_bytes += batch_uncompressed_bytes;
+            compression->compressed_bytes += sdslen(compression->out_buf);
 
-        curr = next;
-        o = listNodeValue(curr);
-        o->refcount++;
+            /* Start the next batch. One batch's compressed output is bounded
+             * by REPL_COMPRESSION_BATCH_SIZE plus the codec's small
+             * worst-case expansion margin, so the allocation is retained. */
+            sdsclear(compression->out_buf);
+            compression->out_buf_pos = 0;
+            compression->batch_uncompressed_bytes = 0;
+
+            incrementalTrimReplicationBacklog(REPL_BACKLOG_TRIM_BLOCKS_PER_CALL);
+        }
+        return;
     }
 
-    serverAssert(nwritten <= o->used);
-    c->repl_data->ref_repl_buf_node = curr;
-    c->repl_data->ref_block_pos = nwritten;
+    advanceReplicaReplBufferCursor(c, c->nwritten);
 
     incrementalTrimReplicationBacklog(REPL_BACKLOG_TRIM_BLOCKS_PER_CALL);
 }
 
-static void writeToReplica(client *c) {
-    listNode *last_node;
-    size_t bufpos;
-
-    serverAssert(c->bufpos == 0 && listLength(c->reply) == 0);
-    /* Determine the last block and buffer position based on thread context */
+/* Resolve the replication-buffer range available to replica c: the
+ * last block to send and the end position within it (the start is the
+ * replica's own cursor, ref_repl_buf_node/ref_block_pos). The main thread
+ * reads the live buffer tail; an IO thread uses the snapshot taken when the
+ * write job was dispatched. Returns false only when the buffer has no blocks.
+ * Shared by the plaintext and compressed write paths. */
+static bool getReplicaWriteRange(client *c, listNode **last_node, size_t *last_pos) {
     if (inMainThread()) {
-        last_node = listLast(server.repl_buffer_blocks);
-        if (!last_node) return;
-        bufpos = ((replBufBlock *)listNodeValue(last_node))->used;
+        *last_node = listLast(server.repl_buffer_blocks);
+        if (!*last_node) return false;
+        *last_pos = ((replBufBlock *)listNodeValue(*last_node))->used;
     } else {
-        last_node = c->io_last_reply_block;
-        serverAssert(last_node != NULL);
-        bufpos = c->io_last_bufpos;
+        *last_node = c->io_last_reply_block;
+        serverAssert(*last_node != NULL);
+        *last_pos = c->io_last_bufpos;
     }
+    return true;
+}
+
+/* Append compressed input to the link's staging buffer. The first call emits
+ * the replication envelope. Frames may span multiple socket-write batches;
+ * later frames start without repeating the envelope. */
+static int compressReplicaDataToOutputBuffer(replicaCompressionState *compression,
+                                             const uint8_t *input,
+                                             size_t input_len,
+                                             compressFlushMode flush_mode) {
+    if (!compression->envelope_written) {
+        uint8_t envelope[VCS_ENVELOPE_SIZE];
+        if (vcsBuildEnvelope(envelope, compression->compressor.algo, VCS_STREAM_REPL) == C_ERR) return C_ERR;
+        compression->out_buf = sdscatlen(compression->out_buf, envelope, sizeof(envelope));
+        compression->envelope_written = true;
+    }
+    size_t bound = streamCompressorOutputBound(&compression->compressor, input_len);
+    serverAssert(bound > 0);
+    compression->out_buf = sdsMakeRoomFor(compression->out_buf, bound);
+    ssize_t compressed =
+        streamCompressorFeed(&compression->compressor, (uint8_t *)compression->out_buf + sdslen(compression->out_buf),
+                             sdsavail(compression->out_buf), input, input_len, flush_mode);
+    if (compressed < 0) return C_ERR;
+    sdsIncrLen(compression->out_buf, (size_t)compressed);
+    return C_OK;
+}
+
+/* Compressed write path for replicas on either the IO thread or the main thread. */
+static void writeToReplicaCompressed(client *c) {
+    replicaCompressionState *compression = c->repl_data->repl_compression;
+
+    /* Finish sending the previous batch's leftover first; compressed bytes
+     * must reach the socket in order. */
+    if (compression->out_buf_pos < sdslen(compression->out_buf)) {
+        size_t avail = sdslen(compression->out_buf) - compression->out_buf_pos;
+        c->nwritten = connWrite(c->conn,
+                                compression->out_buf + compression->out_buf_pos,
+                                avail);
+        if (c->nwritten <= 0) {
+            c->write_flags |= WRITE_FLAGS_WRITE_ERROR;
+            return;
+        }
+        compression->out_buf_pos += c->nwritten;
+        /* Skip trim here; postWriteToReplica trims only after the batch fully
+         * drains. Worst-case trim delay is one batch (REPL_COMPRESSION_BATCH_SIZE). */
+        return;
+    }
+
+    /* postWriteToReplica resets the batch once it fully drains, so a fresh
+     * batch always starts from an empty buffer. */
+    serverAssert(sdslen(compression->out_buf) == 0 && compression->out_buf_pos == 0 &&
+                 compression->batch_uncompressed_bytes == 0);
+
+    listNode *last_node;
+    size_t last_pos;
+    if (!getReplicaWriteRange(c, &last_node, &last_pos)) return;
+    listNode *first_node = c->repl_data->ref_repl_buf_node;
+
+    /* Compress new replication-backlog bytes, capped at
+     * REPL_COMPRESSION_BATCH_SIZE raw bytes per cycle to bound per-batch
+     * latency and keep out_buf size predictable. */
+    size_t batch_uncompressed_bytes = 0;
+    for (listNode *cur = first_node; cur != NULL; cur = listNextNode(cur)) {
+        replBufBlock *block = listNodeValue(cur);
+        size_t start = (cur == first_node) ? c->repl_data->ref_block_pos : 0;
+        size_t end = (cur == last_node) ? last_pos : block->used;
+
+        serverAssert(end >= start);
+        if (end == start) {
+            if (cur == last_node) break;
+            continue;
+        }
+
+        size_t len = end - start;
+        /* Cap this write at the remaining batch budget; the cursor resumes mid-block next cycle. */
+        size_t remaining = REPL_COMPRESSION_BATCH_SIZE - batch_uncompressed_bytes;
+        if (len > remaining) len = remaining;
+        if (compressReplicaDataToOutputBuffer(compression, (const uint8_t *)block->buf + start, len,
+                                              COMPRESS_FLUSH_CONTINUE) == C_ERR) {
+            c->write_flags |= WRITE_FLAGS_COMPRESSION_ERROR | WRITE_FLAGS_WRITE_ERROR;
+            return;
+        }
+        batch_uncompressed_bytes += len;
+        if (batch_uncompressed_bytes >= REPL_COMPRESSION_BATCH_SIZE) break;
+        if (cur == last_node) break;
+    }
+
+    if (batch_uncompressed_bytes == 0) return;
+
+    /* Drain codec-buffered bytes so the whole batch lands in out_buf. Codecs
+     * that need bounded frames for integrity retain history across small write
+     * batches and close after reaching the configured raw-byte threshold. */
+    compressFlushMode flush_mode = COMPRESS_FLUSH_SYNC;
+    if (compression->frame_max_bytes &&
+        compression->frame_uncompressed_bytes + batch_uncompressed_bytes >= compression->frame_max_bytes) {
+        flush_mode = COMPRESS_FLUSH_END;
+    }
+    if (compressReplicaDataToOutputBuffer(compression, NULL, 0, flush_mode) != C_OK) {
+        c->write_flags |= WRITE_FLAGS_COMPRESSION_ERROR | WRITE_FLAGS_WRITE_ERROR;
+        return;
+    }
+
+    if (compression->frame_max_bytes) {
+        if (flush_mode == COMPRESS_FLUSH_END) {
+            compression->frame_uncompressed_bytes = 0;
+        } else {
+            compression->frame_uncompressed_bytes += batch_uncompressed_bytes;
+        }
+    }
+    compression->batch_uncompressed_bytes = batch_uncompressed_bytes;
+
+    /* Send out_buf. The backlog cursor advances only after a full send
+     * (postWriteToReplica), so a partial send keeps it pinned to the start of
+     * the batch. */
+    size_t avail = sdslen(compression->out_buf);
+    serverAssert(avail > 0);
+
+    c->nwritten = connWrite(c->conn, compression->out_buf, avail);
+    if (c->nwritten <= 0) {
+        c->write_flags |= WRITE_FLAGS_WRITE_ERROR;
+        return;
+    }
+    compression->out_buf_pos = c->nwritten;
+}
+
+static void writeToReplica(client *c) {
+    serverAssert(c->bufpos == 0 && listLength(c->reply) == 0);
+
+    /* Compressed replicas use the framed write path; the decision lives here so
+     * callers do not branch on the per-replica compression state. */
+    if (c->repl_data->repl_compression != NULL) {
+        writeToReplicaCompressed(c);
+        return;
+    }
+
+    listNode *last_node;
+    size_t last_pos;
+
+    if (!getReplicaWriteRange(c, &last_node, &last_pos)) return;
 
     listNode *first_node = c->repl_data->ref_repl_buf_node;
 
     /* Handle the single block case */
     if (first_node == last_node) {
         replBufBlock *b = listNodeValue(first_node);
-        c->nwritten = connWrite(c->conn, b->buf + c->repl_data->ref_block_pos, bufpos - c->repl_data->ref_block_pos);
+        c->nwritten = connWrite(c->conn, b->buf + c->repl_data->ref_block_pos, last_pos - c->repl_data->ref_block_pos);
         if (c->nwritten <= 0) {
             c->write_flags |= WRITE_FLAGS_WRITE_ERROR;
         }
@@ -2731,7 +2955,7 @@ static void writeToReplica(client *c) {
     for (listNode *cur_node = first_node; cur_node != NULL && iovcnt < iovmax; cur_node = listNextNode(cur_node)) {
         replBufBlock *cur_block = listNodeValue(cur_node);
         size_t start = (cur_node == first_node) ? c->repl_data->ref_block_pos : 0;
-        size_t len = (cur_node == last_node) ? bufpos : cur_block->used;
+        size_t len = (cur_node == last_node) ? last_pos : cur_block->used;
         len -= start;
 
         /* For TLS, we should not call SSL_write() with num=0 */
@@ -2962,15 +3186,20 @@ static void proceedToUnwritten(replyIOV *reply, int nwritten) {
 
 /* This function should be called from _writeToClient when the reply list is not empty,
  * it gathers the scattered buffers from reply list and sends them away with connWritev.
- * If we write successfully, it returns C_OK, otherwise, C_ERR is returned.
+ * If we write successfully, it returns C_OK; otherwise, C_ERR is returned.
  * Sets the c->nwritten to the number of bytes the server wrote to the client.
  * Can be called from the main thread or an I/O thread */
 static int writevToClient(client *c) {
     int iovmax = min(IOV_MAX, c->conn->iovcnt);
     struct iovec iov_arr[iovmax];
-    /* iov_arr can accommodate iovmax / NUM_OF_IOV_PER_BULK_STR full bulk string replies
-     * and one partial bulk reply */
-    char prefixes[iovmax / NUM_OF_IOV_PER_BULK_STR + 1][BULK_STR_LEN_PREFIX_MAX_SIZE];
+    /* Each referenced bulk string needs a $<length>\r\n prefix slot.
+     * A non-empty string costs NUM_OF_IOV_PER_BULK_STR (3) iov entries;
+     * an empty string costs only 2 because addPlainBufferToReplyIOV skips
+     * the zero-length data iov. The worst-case prefix count is therefore
+     * iovmax/2. The +1 is needed because when iovmax is even the last CRLF
+     * fills iov_arr before limit_reached is set, so the loop writes one more
+     * prefix entry before discovering the array is full. */
+    char prefixes[iovmax / 2 + 1][BULK_STR_LEN_PREFIX_MAX_SIZE];
     char crlf[2] = {'\r', '\n'};
     size_t bufcnt = 0;
 
@@ -3074,7 +3303,7 @@ static int writevToClient(client *c) {
 }
 
 /* This function does actual writing output buffers to non-replica client, it is called by writeToClient.
- * If we write successfully, it returns C_OK, otherwise, C_ERR is returned,
+ * If we write successfully, it returns C_OK; otherwise, C_ERR is returned,
  * and 'c->nwritten' is set to the number of bytes the server wrote to the client. */
 int _writeToClient(client *c) {
     listNode *lastblock;
@@ -3283,7 +3512,7 @@ static void _postWriteToClient(client *c) {
 
 /* Updates the client's memory usage and bucket and server stats after writing.
  * If a write handler is installed , it will attempt to clear the write event.
- * If the client is no longer valid, it will return C_ERR, otherwise C_OK. */
+ * If the client is no longer valid, it will return C_ERR; otherwise, C_OK. */
 int postWriteToClient(client *c) {
     c->io_last_reply_block = NULL;
     c->io_last_bufpos = 0;
@@ -3401,7 +3630,9 @@ int handleReadResult(client *c) {
     c->last_interaction = server.unixtime;
     c->net_input_bytes += c->nread;
     if (isReplicatedClient(c)) {
-        c->repl_data->read_reploff += c->nread;
+        /* A reader-active primary link advances read_reploff with decoded
+         * bytes (replDecodeToQueryBuf); c->nread counts wire bytes here. */
+        if (!(c->flag.primary && server.repl_stream_reader)) c->repl_data->read_reploff += c->nread;
         if (getClientType(c) == CLIENT_TYPE_PRIMARY) {
             server.stat_net_repl_input_bytes += c->nread;
         } else {
@@ -3449,6 +3680,9 @@ void handleParseError(client *c) {
     } else if (flags & READ_FLAGS_ERROR_UNBALANCED_QUOTES) {
         addReplyError(c, "Protocol error: unbalanced quotes in request");
         setProtocolError("unbalanced quotes in inline request", c);
+    } else if (flags & READ_FLAGS_ERROR_NUL_IN_INLINE_PROTOCOL) {
+        addReplyError(c, "Protocol error: embedded NUL byte in inline request");
+        setProtocolError("embedded NUL byte in inline request", c);
     } else if (flags & READ_FLAGS_ERROR_INVALID_CRLF) {
         addReplyError(c, "Protocol error: invalid CRLF in request");
         setProtocolError("invalid CRLF in request", c);
@@ -3473,12 +3707,12 @@ int isParsingError(client *c) {
                             READ_FLAGS_ERROR_UNAUTHENTICATED_BULK_LEN | READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN |
                             READ_FLAGS_ERROR_BIG_BULK_COUNT | READ_FLAGS_ERROR_MBULK_UNEXPECTED_CHARACTER |
                             READ_FLAGS_ERROR_UNEXPECTED_INLINE_FROM_REPLICATED_CLIENT | READ_FLAGS_ERROR_UNBALANCED_QUOTES |
-                            READ_FLAGS_ERROR_INVALID_CRLF);
+                            READ_FLAGS_ERROR_NUL_IN_INLINE_PROTOCOL | READ_FLAGS_ERROR_INVALID_CRLF);
 }
 
 /* This function is called after the query-buffer was parsed.
  * It is used to handle parsing errors and to update the client state.
- * The function returns C_OK if a command can be executed, otherwise C_ERR. */
+ * The function returns C_OK if a command can be executed; otherwise, C_ERR. */
 parseResult handleParseResults(client *c) {
     if (isParsingError(c)) {
         handleParseError(c);
@@ -3520,14 +3754,18 @@ void processClientIOWriteDone(client *c) {
     serverAssert(c->io_write_state == CLIENT_COMPLETED_IO);
     c->io_write_state = CLIENT_IDLE;
 
-    /* Don't post-process-writes to clients that are going to be closed anyway. */
-    if (c->flag.close_asap) return;
-
     int mask = 0;
     if (c->io_read_state == CLIENT_PENDING_IO || c->io_read_state == CLIENT_COMPLETED_IO)
         mask |= CONN_POSTPONE_READ;
 
     connSetPostponeUpdateState(c->conn, mask);
+
+    /* Closing client: skip post-write, but drop the write handler or it resends from a stale cursor. Must follow the postpone reset for TLS. */
+    if (c->flag.close_asap) {
+        connSetWriteHandler(c->conn, NULL);
+        return;
+    }
+
     if (postWriteToClient(c) == C_ERR) return;
 
     /* connUpdateState may sync-invoke handlers for some transports (e.g. RDMA)
@@ -3547,8 +3785,10 @@ void processClientIOWriteDone(client *c) {
          * able to write everything in one go. */
         installClientWriteHandler(c);
     } else {
-        /* If we can send the client to the I/O thread, let it handle the write. */
-        if (trySendWriteToIOThreads(c) == C_OK) return;
+        /* If we can send the client to the I/O thread, let it handle the write,
+         * unless aof_fsync is set to always in which case we must wait until
+         * beforeSleep() flushes and fsyncs the AOF buffer. */
+        if (server.aof_fsync != AOF_FSYNC_ALWAYS && trySendWriteToIOThreads(c) == C_OK) return;
         /* Try again in the next eventloop */
         putClientInPendingWriteQueue(c);
     }
@@ -3669,13 +3909,20 @@ void resetClientIOState(client *c) {
 /* Initializes the shared query buffer to a new sds with the default capacity.
  * Need to ensure the initlen is not less than readlen in readToQueryBuf. */
 void initSharedQueryBuf(void) {
-    thread_shared_qb = sdsnewlen(NULL, PROTO_IOBUF_LEN);
-    sdsclear(thread_shared_qb);
+    sds querybuf = sdsnewlen(NULL, PROTO_IOBUF_LEN);
+    sdsclear(querybuf);
+    atomic_store_explicit(&shared_querybuf_registry[getCurTid()], querybuf, memory_order_relaxed);
+    thread_shared_qb = querybuf;
 }
 
 void freeSharedQueryBuf(void) {
     sdsfree(thread_shared_qb);
     thread_shared_qb = NULL;
+    atomic_store_explicit(&shared_querybuf_registry[getCurTid()], NULL, memory_order_relaxed);
+}
+
+int isSharedQueryBufRegistered(int tid) {
+    return atomic_load_explicit(&shared_querybuf_registry[tid], memory_order_relaxed) != NULL;
 }
 
 /* This function is used when we want to re-enter the event loop but there
@@ -3723,7 +3970,7 @@ void parseInlineBuffer(client *c) {
     int is_replicated = c->read_flags & READ_FLAGS_REPLICATED;
 
     /* Search for end of line */
-    newline = strchr(c->querybuf + c->qb_pos, '\n');
+    newline = memchr(c->querybuf + c->qb_pos, '\n', sdslen(c->querybuf) - c->qb_pos);
 
     /* Nothing to do without a \r\n */
     if (newline == NULL) {
@@ -3738,6 +3985,14 @@ void parseInlineBuffer(client *c) {
 
     /* Split the input buffer up to the \r\n */
     querylen = newline - (c->querybuf + c->qb_pos);
+
+    /* Reject a raw NUL byte in the line, because sdssplitargs() doesn't
+     * handle it. Binary payloads must use the quoted \x00 escape form. */
+    if (memchr(c->querybuf + c->qb_pos, '\0', querylen)) {
+        c->read_flags |= READ_FLAGS_ERROR_NUL_IN_INLINE_PROTOCOL;
+        return;
+    }
+
     argv = sdsnsplitargs(c->querybuf + c->qb_pos, querylen, &argc);
     if (argv == NULL) {
         c->read_flags |= READ_FLAGS_ERROR_UNBALANCED_QUOTES;
@@ -3805,36 +4060,34 @@ void parseInlineBuffer(client *c) {
 /* Helper function. Record protocol error details in server log,
  * and set the client as CLIENT_CLOSE_AFTER_REPLY and
  * CLIENT_PROTOCOL_ERROR. */
-#define PROTO_DUMP_LEN 128
+/* sdscatrepr() can expand each byte to 4 chars ("\x00"), so keep the sample
+ * small enough for the log line to stay well within LOG_MAX_LEN. */
+#define PROTO_DUMP_LEN 64
 static void setProtocolError(const char *errstr, client *c) {
     if (server.verbosity <= LL_VERBOSE || isReplicatedClient(c)) {
         sds client = catClientInfoString(sdsempty(), c, server.hide_user_data_from_log);
 
-        /* Sample some protocol to given an idea about what was inside. */
-        char buf[256];
-        buf[0] = '\0';
+        /* Sample some protocol to give an idea about what was inside.
+         * Use sdscatrepr() so that binary data (e.g. null bytes) is escaped
+         * instead of truncating the sample. */
+        sds buf = sdsempty();
         if (server.hide_user_data_from_log) {
-            snprintf(buf, sizeof(buf), "*redacted*");
-        } else {
-            if (c->querybuf && sdslen(c->querybuf) - c->qb_pos < PROTO_DUMP_LEN) {
-                snprintf(buf, sizeof(buf), "'%s'", c->querybuf + c->qb_pos);
-            } else if (c->querybuf) {
-                snprintf(buf, sizeof(buf), "'%.*s' (... more %zu bytes ...) '%.*s'",
-                         PROTO_DUMP_LEN / 2, c->querybuf + c->qb_pos, sdslen(c->querybuf) - c->qb_pos - PROTO_DUMP_LEN,
-                         PROTO_DUMP_LEN / 2, c->querybuf + sdslen(c->querybuf) - PROTO_DUMP_LEN / 2);
-            }
-
-            /* Remove non printable chars. */
-            char *p = buf;
-            while (*p != '\0') {
-                if (!isprint(*p)) *p = '.';
-                p++;
+            buf = sdscat(buf, "*redacted*");
+        } else if (c->querybuf) {
+            size_t len = sdslen(c->querybuf) - c->qb_pos;
+            if (len <= PROTO_DUMP_LEN) {
+                buf = sdscatrepr(buf, c->querybuf + c->qb_pos, len);
+            } else {
+                buf = sdscatrepr(buf, c->querybuf + c->qb_pos, PROTO_DUMP_LEN / 2);
+                buf = sdscatprintf(buf, " (... more %zu bytes ...) ", len - PROTO_DUMP_LEN);
+                buf = sdscatrepr(buf, c->querybuf + sdslen(c->querybuf) - PROTO_DUMP_LEN / 2, PROTO_DUMP_LEN / 2);
             }
         }
         /* Log all the client and protocol info. */
         int loglevel = (isReplicatedClient(c)) ? LL_WARNING : LL_VERBOSE;
         serverLog(loglevel, "Protocol error (%s) from client: %s. Query buffer: %s", errstr, client, buf);
         sdsfree(client);
+        sdsfree(buf);
     }
     c->flag.close_after_reply = 1;
     c->flag.protocol_error = 1;
@@ -4028,6 +4281,9 @@ static int parseMultibulk(client *c,
             } else if (ll > 16384 && auth_required) {
                 return READ_FLAGS_ERROR_UNAUTHENTICATED_BULK_LEN;
             }
+            if (ll > LONG_MAX - 2) {
+                return READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
+            }
 
             c->qb_pos = newline - c->querybuf + 2;
             if (!(is_replicated) && ll >= PROTO_MBULK_BIG_ARG) {
@@ -4160,7 +4416,15 @@ void commandProcessed(client *c) {
     if (isReplicatedClient(c)) {
         long long applied = c->repl_data->reploff - prev_offset;
         if (applied) {
-            replicationFeedStreamFromPrimaryStream(c->querybuf + c->repl_data->repl_applied, applied);
+            char *stream = c->querybuf + c->repl_data->repl_applied;
+            if (c->slot_migration_job) {
+                /* What was applied ends with a command (or EXEC), so the db
+                 * of the client is the one the proxied stream ends in. */
+                replicationFeedStreamFromSlotImport(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
+                c->repl_data->repl_applied_dbid = c->db->id;
+            } else {
+                replicationFeedStreamFromPrimaryStream(stream, applied);
+            }
             c->repl_data->repl_applied += applied;
         }
     }
@@ -4173,19 +4437,31 @@ void commandProcessed(client *c) {
  * 2. calls commandProcessed() if the command was handled.
  *
  * The function returns C_ERR in case the client was freed as a side effect
- * of processing the command, otherwise C_OK is returned. */
+ * of processing the command; otherwise, C_OK is returned. */
 int processCommandAndResetClient(client *c) {
     int deadclient = 0;
     client *old_client = server.current_client;
     server.current_client = c;
+    /* Commands of blocked clients served after this command can evict clients. Mark this
+     * client so evictClients() skips it while it is still up the call stack. A client is
+     * never processed again while it is already processing a command. */
+    serverAssert(!c->flag.processing_command);
+    c->flag.processing_command = 1;
     if (processCommand(c) == C_OK) {
         commandProcessed(c);
         /* Update the client's memory to include output buffer growth following the
          * processed command. */
         if (c->conn) updateClientMemUsageAndBucket(c);
+        c->flag.processing_command = 0;
     }
 
-    if (server.current_client == NULL) deadclient = 1;
+    if (server.current_client == NULL) {
+        deadclient = 1;
+    } else {
+        /* processCommand() may return C_ERR with the client only scheduled for an
+         * async close, so clear the flag while it is still allocated. */
+        c->flag.processing_command = 0;
+    }
     /*
      * Restore the old client, this is needed because when a script
      * times out, we will get into this code from processEventsWhileBlocked.
@@ -4205,9 +4481,12 @@ int processCommandAndResetClient(client *c) {
  * the client. Returns C_ERR if the client is no longer valid after executing
  * the command, and C_OK for all other cases. */
 int processPendingCommandAndInputBuffer(client *c) {
-    /* Blocked clients are resumed via processUnblockedClients(); skip them here
-     * to avoid re-entering processCommand() while pending_command is intentionally left set. */
-    if (c->flag.blocked) return C_OK;
+    /* Blocked, throttled and unblocked clients are resumed via processUnblockedClients(); skip
+     * them here to avoid re-entering processCommand() while pending_command is intentionally left
+     * set. A throttled client has already passed its throttle check, so re-entry would execute it.
+     * An unblocked client is still queued in server.unblocked_clients, for example a postponed
+     * client released by CLIENT UNPAUSE earlier in the same IO read batch. */
+    if (c->flag.blocked || c->flag.unblocked || c->flag.throttled) return C_OK;
 
     /* Notice, this code is also called from 'processUnblockedClients'.
      * But in case of a module blocked client (see RM_Call 'K' flag) we do not reach this code path.
@@ -4362,7 +4641,7 @@ void discardCommandQueue(client *c) {
     queue->off = queue->len = queue->cap = 0;
 }
 
-/* Returns the number of keys in the the incr_states array after adding keys. */
+/* Returns the number of keys in the incr_states array after adding keys. */
 static int addKeysToIncrFindBatch(client *c,
                                   struct serverCommand *cmd,
                                   robj **argv,
@@ -4608,6 +4887,26 @@ static bool readToQueryBuf(client *c) {
 }
 
 #define REPL_MAX_READS_PER_IO_EVENT 25
+
+/* Keep the wire scratch buffer off the stack of ordinary client reads. */
+__attribute__((noinline)) static bool readAndDecodePrimaryStream(client *primary,
+                                                                 size_t output_budget,
+                                                                 ssize_t *decoded_bytes,
+                                                                 bool *full_read) {
+    uint8_t wire_buf[PROTO_IOBUF_LEN];
+    if (primary->flag.close_asap) {
+        primary->nread = 0;
+        *full_read = false;
+    } else {
+        primary->nread = connRead(primary->conn, wire_buf, sizeof(wire_buf));
+        *full_read = primary->nread == (int)sizeof(wire_buf);
+    }
+    if (handleReadResult(primary) != C_OK) return false;
+
+    *decoded_bytes = replDecodeToQueryBuf(primary, wire_buf, (size_t)primary->nread, output_budget);
+    return true;
+}
+
 void readQueryFromClient(connection *conn) {
     client *c = connGetPrivateData(conn);
     /* Check if we can send the client to be handled by the IO-thread */
@@ -4617,15 +4916,38 @@ void readQueryFromClient(connection *conn) {
 
     bool repeat = false;
     int iter = 0;
+    size_t decoded_bytes = 0;
     do {
-        bool full_read = readToQueryBuf(c);
-        if (handleReadResult(c) == C_OK) {
+        ssize_t decoded_this_iteration = 0;
+        bool full_read;
+        bool read_ok = true;
+        bool decode_repl_stream = c->flag.primary && server.repl_stream_reader;
+        bool resume_decode = decode_repl_stream && replStreamHasPendingDecode();
+        size_t decode_budget = REPL_DECODE_EVENT_BUDGET - decoded_bytes;
+        if (resume_decode) {
+            decoded_this_iteration = replDecodeToQueryBuf(c, NULL, 0, decode_budget);
+            full_read = !replStreamHasPendingDecode();
+        } else if (decode_repl_stream) {
+            read_ok = readAndDecodePrimaryStream(c, decode_budget, &decoded_this_iteration, &full_read);
+        } else {
+            full_read = readToQueryBuf(c);
+            read_ok = handleReadResult(c) == C_OK;
+        }
+        if (read_ok) {
+            if (decoded_this_iteration < 0) {
+                serverLog(LL_WARNING, "Disconnecting primary due to replication stream decompression failure");
+                freeClientAsync(c);
+                return;
+            }
+            decoded_bytes += (size_t)decoded_this_iteration;
             if (processInputBuffer(c) == C_ERR) return;
             trimCommandQueue(c);
+            if (decode_repl_stream && replStreamHasPendingDecode()) full_read = false;
         }
         repeat = (c->flag.primary &&
                   !c->flag.close_asap &&
                   ++iter < REPL_MAX_READS_PER_IO_EVENT &&
+                  decoded_bytes < REPL_DECODE_EVENT_BUDGET &&
                   full_read);
         beforeNextClient(c);
     } while (repeat);
@@ -4647,7 +4969,7 @@ void genClientAddrString(client *client, char *addr, size_t addr_len, int remote
 }
 
 /* This function returns the client peer id, by creating and caching it
- * if client->peerid is NULL, otherwise returning the cached value.
+ * if client->peerid is NULL; otherwise, returning the cached value.
  * The Peer ID never changes during the life of the client, however it
  * is expensive to compute. */
 char *getClientPeerId(client *c) {
@@ -4661,7 +4983,7 @@ char *getClientPeerId(client *c) {
 }
 
 /* This function returns the client bound socket name, by creating and caching
- * it if client->sockname is NULL, otherwise returning the cached value.
+ * it if client->sockname is NULL; otherwise, returning the cached value.
  * The Socket Name never changes during the life of the client, however it
  * is expensive to compute. */
 char *getClientSockname(client *c) {
@@ -4692,6 +5014,11 @@ int isClientConnIpV6(client *c) {
     return getClientPeerId(c)[0] == '[';
 }
 
+static int clientIsClosing(client *c) {
+    return c->flag.close_asap ||
+           (c->repl_data && atomic_load_explicit(&c->repl_data->forkless_pending_close, memory_order_relaxed));
+}
+
 /* Concatenate a string representing the state of a client in a human
  * readable format, into the sds string 's'. */
 sds catClientInfoString(sds s, client *client, int hide_user_data) {
@@ -4716,7 +5043,7 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
     if (client->flag.dirty_cas) *p++ = 'd';
     if (client->flag.close_after_reply) *p++ = 'c';
     if (client->flag.unblocked) *p++ = 'u';
-    if (client->flag.close_asap) *p++ = 'A';
+    if (clientIsClosing(client)) *p++ = 'A';
     if (client->flag.unix_socket) *p++ = 'U';
     if (client->flag.readonly) *p++ = 'r';
     if (client->flag.no_evict) *p++ = 'e';
@@ -4949,7 +5276,7 @@ void resetCommand(client *c) {
         flags.replica = 0;
     }
 
-    if (flags.replica || flags.primary || flags.module) {
+    if (flags.replica || flags.primary || flags.module || c->slot_migration_job) {
         addReplyError(c, "can only reset normal client connections");
         return;
     }
@@ -5391,7 +5718,7 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
             if (!c->flag.unblocked) return 0;
             break;
         case 'A': /* Close ASAP */
-            if (!c->flag.close_asap) return 0;
+            if (!clientIsClosing(c)) return 0;
             break;
         case 'U': /* client is connected via a Unix domain socket */
             if (!c->flag.unix_socket) return 0;
@@ -5425,7 +5752,7 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
                 c->flag.multi || c->flag.blocked || c->flag.tracking ||
                 c->flag.tracking_broken_redir || c->flag.tracking_bcast ||
                 c->flag.dirty_cas || c->flag.close_after_reply ||
-                c->flag.unblocked || c->flag.close_asap ||
+                c->flag.unblocked || clientIsClosing(c) ||
                 c->flag.unix_socket || c->flag.readonly ||
                 c->flag.no_evict || c->flag.no_touch || c->flag.throttled ||
                 c->flag.import_source || c->slot_migration_job ||
@@ -5767,7 +6094,7 @@ void clientUnblockCommand(client *c) {
     /* Note that we never try to unblock a client blocked on a module command,
      * or a client blocked by CLIENT PAUSE or some other blocking type which
      * doesn't have a timeout callback (even in the case of UNBLOCK ERROR).
-     * The reason is that we assume that if a command doesn't expect to be timedout,
+     * The reason is that we assume that if a command doesn't expect to be timed out,
      * it also doesn't expect to be unblocked by CLIENT UNBLOCK */
     if (target && target->flag.blocked && blockedClientMayTimeout(target)) {
         if (unblock_error)
@@ -6088,6 +6415,15 @@ void helloCommand(client *c) {
     long long ver = 0;
     int next_arg = 1;
 
+    /* Redact credentials before any validation, since a rejected command is
+     * still shown in MONITOR and the commandlog. */
+    for (int j = 1; j < c->argc; j++) {
+        if (strcasecmp(objectGetVal(c->argv[j]), "AUTH")) continue;
+        if (j + 1 < c->argc) redactClientCommandArgument(c, j + 1);
+        if (j + 2 < c->argc) redactClientCommandArgument(c, j + 2);
+        j += 2;
+    }
+
     if (c->argc >= 2) {
         if (getLongLongFromObjectOrReply(c, c->argv[next_arg++], &ver,
                                          "Protocol version is not an integer or out of range") != C_OK) {
@@ -6107,8 +6443,6 @@ void helloCommand(client *c) {
         int moreargs = (c->argc - 1) - j;
         const char *opt = objectGetVal(c->argv[j]);
         if (!strcasecmp(opt, "AUTH") && moreargs >= 2) {
-            redactClientCommandArgument(c, j + 1);
-            redactClientCommandArgument(c, j + 2);
             username = c->argv[j + 1];
             password = c->argv[j + 2];
             j += 2;
@@ -6374,7 +6708,14 @@ size_t getClientOutputBufferMemoryUsage(client *c) {
             repl_buf_size = last->repl_offset + last->size - cur->repl_offset;
             repl_node_num = last->id - cur->id + 1;
         }
-        return repl_buf_size + (repl_node_size * repl_node_num);
+        /* A compressed batch keeps this cursor pinned until the staged output
+         * drains, so repl_buf_size already represents all unsent data. */
+        size_t usage = repl_buf_size + (repl_node_size * repl_node_num);
+        /* While a forkless sync scans, its queued inline writes are shared by
+         * all its replicas, like the backlog, so each replica is charged all. */
+        if (c->flag.forkless_managed && forklessIteratorOwnsIncomingReplication())
+            usage += bgIteration_memoryInuseForReplication();
+        return usage;
     }
 
     size_t list_item_size = sizeof(listNode) + sizeof(clientReplyBlock);
@@ -6399,6 +6740,25 @@ size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage) {
     mem += c->querybuf ? sdsAllocSize(c->querybuf) : 0;
     mem += zmalloc_size(c);
     mem += c->buf_usable_size;
+    /* Compression staging capacity is retained for reuse, so account it as
+     * client memory rather than pending output. Skip while CLIENT_PENDING_IO:
+     * the IO thread may reallocate the buffer. Callers that see
+     * CLIENT_COMPLETED_IO come through waitForClientIO(), whose acquire fence
+     * pairs with the release before that store. */
+    if (getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_compression &&
+        c->io_write_state != CLIENT_PENDING_IO) {
+        replicaCompressionState *compression = c->repl_data->repl_compression;
+        mem += zmalloc_size(compression) + sdsAllocSize(compression->out_buf) + compression->compressor.ctx_memory;
+    }
+    /* The stream decoder for a compressed upstream link hangs off the server
+     * struct, but it exists for exactly this link, so attribute it to the
+     * primary client. Reads are not offloaded to IO threads while the decoder
+     * is active, so its buffers are stable here. */
+    if (c->flag.primary && server.repl_stream_reader) {
+        streamPushReader *reader = server.repl_stream_reader;
+        mem += zmalloc_size(reader) + reader->decompressor.ctx_memory;
+        mem += reader->pending_input ? sdsAllocSize(reader->pending_input) : 0;
+    }
     /* For efficiency (less work keeping track of the argv memory), it doesn't include the used memory
      * i.e. unused sds space and internal fragmentation, just the string length. but this is enough to
      * spot problematic clients. */
@@ -6680,7 +7040,7 @@ static void pauseClientsByClient(mstime_t endTime, int isPauseClientAll) {
  * This function is also internally used by Cluster for the manual
  * failover procedure implemented by CLUSTER FAILOVER.
  *
- * The function always succeed, even if there is already a pause in progress.
+ * The function always succeeds, even if there is already a pause in progress.
  * The new paused_actions of a given 'purpose' will override the old ones and
  * end time will be updated if new end time is bigger than currently configured */
 void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {
@@ -6815,9 +7175,10 @@ int processClientIOReadsDone(client *c) {
         int mask = 0;
         if (!in_accept_state && connUpdateStateMayInvokeHandlers(c->conn)) {
             mask = CONN_POSTPONE_READ;
-            if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
             needs_post_read_update = 1;
         }
+        /* An IO thread may still be writing, keep WRITE postponed until processClientIOWriteDone. */
+        if (c->io_write_state != CLIENT_IDLE) mask |= CONN_POSTPONE_WRITE;
         connSetPostponeUpdateState(c->conn, mask);
         connUpdateState(c->conn);
     }
@@ -6841,7 +7202,10 @@ int processClientIOReadsDone(client *c) {
         }
     }
 
-    if (c->argc > 0) {
+    /* With READ_FLAGS_DONT_PARSE nothing was parsed, so argc may belong to a
+     * partial command left over from an earlier read. Only a completed parse
+     * may mark a command as pending. */
+    if (c->argc > 0 && !(c->read_flags & READ_FLAGS_DONT_PARSE)) {
         c->flag.pending_command = 1;
     }
 
@@ -6896,6 +7260,12 @@ void evictClients(void) {
             client *c = ln->value;
             if (c->flag.close_asap) {
                 /* Already scheduled to close. Count memory as freed and skip. */
+                pending_freed += c->last_memory_usage;
+                continue;
+            }
+            if (c->flag.processing_command && c != server.current_client) {
+                /* This client is further up the call stack and its caller still uses it, so it can't be
+                 * freed here. Count its memory as pending so others are not evicted in its place. */
                 pending_freed += c->last_memory_usage;
                 continue;
             }
@@ -6971,8 +7341,10 @@ done:
         trimClientQueryBuffer(c);
     }
 
-    c->io_read_state = CLIENT_COMPLETED_IO;
     c->cur_tid = getCurTid();
+    /* waitForClientIO() reads client fields without going through the outbox. */
+    atomic_thread_fence(memory_order_release);
+    c->io_read_state = CLIENT_COMPLETED_IO;
     sendToMainThread(c, JOB_RES_READ_CLIENT);
 }
 
@@ -6985,6 +7357,8 @@ void ioThreadWriteToClient(client *c) {
         _writeToClient(c);
     }
 
+    /* waitForClientIO() reads client fields without going through the outbox. */
+    atomic_thread_fence(memory_order_release);
     c->io_write_state = CLIENT_COMPLETED_IO;
     sendToMainThread(c, JOB_RES_WRITE_CLIENT);
 }
@@ -7059,4 +7433,8 @@ void testOnlySaveLastWrittenBuf(client *c, bufWriteMetadata *metadata, int bufcn
 
 void testOnlyTrimReplyUnusedTailSpace(client *c) {
     trimReplyUnusedTailSpace(c);
+}
+
+void testOnlyPostWriteToClient(client *c) {
+    _postWriteToClient(c);
 }

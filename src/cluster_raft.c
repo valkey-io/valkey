@@ -455,7 +455,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
 /* Send the known offsets to the nodes that started replicating our log. A
  * restarted or new node knows no offsets, and CLUSTER SLOTS hides replicas
  * with offset 0, so don't let it wait for the periodic broadcast. */
-static void clusterRaftSendOffsetsToNewFollowers(void) {
+static void clusterRaftSendNeededOffsets(void) {
     clusterMsgSendBlock *block = clusterRaftBuildAllOffsetsMsg();
     if (!block) return;
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
@@ -4109,7 +4109,7 @@ static void clusterRaftBeforeSleep(bool blocked) {
     }
     if (rs->todo_send_needed_offsets) {
         rs->todo_send_needed_offsets = 0;
-        if (rs->role == RAFT_ROLE_LEADER) clusterRaftSendOffsetsToNewFollowers();
+        if (rs->role == RAFT_ROLE_LEADER) clusterRaftSendNeededOffsets();
     }
     clusterRaftProcessPendingReads();
 

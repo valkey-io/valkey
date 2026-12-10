@@ -79,7 +79,7 @@ typedef ucontext_t sigcontext_t;
 #endif
 
 /* Globals */
-#define MAX_RECURSIVE_CRASHES 2
+#define MAX_RECURSIVE_CRASHES 1
 static volatile atomic_int bug_report_start = 0; /* True if bug report header was already logged. */
 static volatile _Atomic pthread_t signal_handler_thread = (pthread_t)0;
 static volatile atomic_int signal_handler_count = 0;
@@ -2457,7 +2457,7 @@ __attribute__((noinline)) static void sigsegvHandler(int sig, siginfo_t *info, v
 
     int current_crash = atomic_fetch_add(&signal_handler_count, 1);
     /* Too many recursive crashes, stop processing new crashes. */
-    if (current_crash >= MAX_RECURSIVE_CRASHES) {
+    if (current_crash > MAX_RECURSIVE_CRASHES) {
         serverLogRawFromHandler(LL_WARNING, "Recursive crashing limit reached.");
         /* Returning would re-run a synchronously faulting instruction and loop forever. */
         bugReportEnd(1, sig);

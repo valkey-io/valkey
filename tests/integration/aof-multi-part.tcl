@@ -315,10 +315,15 @@ tags {"external:skip"} {
                 }
                 assert_equal "OK" [r config set appendonly yes]
                 wait_for_condition [expr {$::valgrind ? 1000 : 100}] 50 {
-                    [s aof_rewrite_in_progress] eq 0 && [s aof_enabled] eq 1
+                    [set info [r info persistence]] ne "" &&
+                    [getInfoProperty $info aof_enabled] eq 1 &&
+                    [getInfoProperty $info aof_rewrite_in_progress] eq 0 &&
+                    [getInfoProperty $info aof_rewrite_scheduled] eq 0 &&
+                    [getInfoProperty $info aof_last_bgrewrite_status] eq "ok"
                 } else {
                     fail "CONFIG SET appendonly yes did not recover after restoring parent permissions"
                 }
+                assert_equal 1 [file isdirectory "$dir/$aof_dirname"]
                 assert_equal "v1" [r get k1]
             }
         }

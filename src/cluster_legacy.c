@@ -7665,11 +7665,12 @@ int verifyClusterConfigWithData(void) {
      * entry in the cluster table. Otherwise, fix the table. */
     for (j = 0; j < CLUSTER_SLOTS; j++) {
         if (!countKeysInSlot(j)) continue; /* No keys in this slot. */
-        /* Check if we are assigned to this slot or if we are importing it.
-         * In both cases check the next slot as the configuration makes
-         * sense. */
+        /* Check if we are assigned to this slot or if we are importing it
+         * (including unfinished atomic imports scheduled for cleanup above).
+         * In those cases check the next slot so we neither claim an unassigned
+         * importing slot nor interfere with deferred import cleanup. */
         clusterNode *slot_owner = server.cluster->slots[j];
-        if (slot_owner == myself || getImportingSlotSource(j) != NULL) continue;
+        if (slot_owner == myself || getImportingSlotSource(j) != NULL || clusterIsSlotImporting(j)) continue;
 
         /* If we are here data and cluster config don't agree, and we have
          * slot 'j' populated even if we are not importing it, nor we are
@@ -9311,7 +9312,7 @@ const char **clusterCommandExtendedHelp(void) {
     static const char *help[] = {
         "ADDSLOTS <slot> [<slot> ...]",
         "    Assign slots to current node.",
-        "ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
+        "ADDSLOTSRANGE <start-slot> <end-slot> [<start-slot> <end-slot> ...]",
         "    Assign slots which are between <start-slot> and <end-slot> to current node.",
         "BUMPEPOCH",
         "    Advance the cluster config epoch.",
@@ -9319,32 +9320,34 @@ const char **clusterCommandExtendedHelp(void) {
         "    Return number of failure reports for <node-id>.",
         "DELSLOTS <slot> [<slot> ...]",
         "    Delete slots information from current node.",
-        "DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
+        "DELSLOTSRANGE <start-slot> <end-slot> [<start-slot> <end-slot> ...]",
         "    Delete slots information which are between <start-slot> and <end-slot> from current node.",
         "FAILOVER [FORCE|TAKEOVER]",
-        "    Promote current replica node to being a master.",
+        "    Promote current replica node to being a primary.",
         "FORGET <node-id>",
         "    Remove a node from the cluster.",
         "FLUSHSLOTS",
         "    Delete current node own slots information.",
+        "FLUSHSLOT <slot> [ASYNC|SYNC]",
+        "    Delete all keys in <slot> from the current node.",
         "MEET <ip> <port> [<bus-port>]",
         "    Connect nodes into a working cluster.",
-        "REPLICATE <node-id>",
-        "    Configure current node as replica to <node-id>.",
+        "REPLICATE (<node-id>|NO ONE)",
+        "    Configure current node as replica to <node-id>. NO ONE stops replication and deletes the replica's data, making it an empty primary in a new shard.",
         "RESET [HARD|SOFT]",
         "    Reset current node (default: soft).",
         "SET-CONFIG-EPOCH <epoch>",
         "    Set config epoch of current node.",
-        "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)",
+        "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>) [TIMEOUT <timeout-milliseconds>]",
         "    Set slot state.",
         "SAVECONFIG",
         "    Force saving cluster configuration on disk.",
         "LINKS",
         "    Return information about all network links between this node and its peers.",
         "    Output format is an array where each array element is a map containing attributes of a link",
-        "MIGRATESLOTS SLOTSRANGE start-slot end-slot [start-slot end-slot ...] NODE node-id [AUTH username password] [SLOTSRANGE start-slot end-slot [start-slot end-slot ...] NODE node-id [AUTH username password] ...]",
+        "MIGRATESLOTS SLOTSRANGE <start-slot> <end-slot> [<start-slot> <end-slot> ...] NODE <node-id> [AUTH <username> <password>] [SLOTSRANGE <start-slot> <end-slot> [<start-slot> <end-slot> ...] NODE <node-id> [AUTH <username> <password>] ...]",
         "    Migrate the specified slot ranges from this node to the specified node.",
-        "CANCELSLOTMIGRATIONS ALL",
+        "CANCELSLOTMIGRATIONS",
         "    Cancel all migrations.",
         "GETSLOTMIGRATIONS",
         "    Get information about ongoing and recently finished slot imports and exports.",

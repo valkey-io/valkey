@@ -64,7 +64,6 @@ size_t streamReplyWithRangeFromConsumerPEL(client *c,
                                            streamConsumer *consumer);
 int streamParseStrictIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq, int *seq_given);
 int streamParseIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq);
-int streamParseNumIDSOrReply(client *c, int argi, int arg_endi, size_t *id_count);
 
 /* -----------------------------------------------------------------------
  * Low level stream encoding: a radix tree of listpacks.
@@ -3192,7 +3191,7 @@ void xpendingCommand(client *c) {
  * NUMIDS must be a positive integer. argi is the offset in command argv of the
  * IDS token and arg_endi is the end of id array / start of trailing options.
  */
-int streamParseNumIDSOrReply(client *c, int argi, int arg_endi, size_t *id_count) {
+static int streamParseNumIDSOrReply(client *c, int argi, int arg_endi, size_t *id_count) {
     /* Assert IDS token. */
     if (strcasecmp(objectGetVal(c->argv[argi]), "IDS") != 0) {
         addReplyErrorObject(c, shared.syntaxerr);
@@ -3279,9 +3278,8 @@ void xnackCommand(client *c) {
         return;
     }
 
-    /* Consume trailing arguments. For compatibility, only the latest option
-     * is used when multiple are present. ex. RETRYCOUNT 1 RETRYCOUNT 2 results
-     * in 2 being used and 1 is ignored. */
+    /* Consume trailing options, in any order. Repeated options are a syntax
+     * error. */
     bool force_mode = false;
     long long retrycount = -1;
     size_t arg_endi = c->argc - 1;
@@ -4435,7 +4433,6 @@ void xinfoReplyWithStreamInfo(client *c, stream *s) {
                 raxSeek(&ri_consumers, "^", NULL, 0);
                 while (raxNext(&ri_consumers)) {
                     streamConsumer *consumer = ri_consumers.data;
-
                     addReplyMapLen(c, 5);
 
                     /* Consumer name */
@@ -4534,7 +4531,6 @@ void xinfoCommand(client *c) {
             return;
         }
 
-        /* Return list of consumers */
         addReplyArrayLen(c, raxSize(cg->consumers));
         raxIterator ri;
         raxStart(&ri, cg->consumers);
@@ -4542,7 +4538,6 @@ void xinfoCommand(client *c) {
         mstime_t now = commandTimeSnapshot();
         while (raxNext(&ri)) {
             streamConsumer *consumer = ri.data;
-
             mstime_t inactive = consumer->active_time != -1 ? now - consumer->active_time : consumer->active_time;
             mstime_t idle = now - consumer->seen_time;
             if (idle < 0) idle = 0;

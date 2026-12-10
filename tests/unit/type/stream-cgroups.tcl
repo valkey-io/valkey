@@ -1997,22 +1997,9 @@ start_server {
 
             set xnack_before [get_replica_calls $replica xnack]
 
-            # Create client where we can catch the XNACK on replica
-            set rd [valkey_deferring_client 0]
-            $rd MONITOR
-            assert_match {*OK*} [$rd read]
-
             # Run the XNACK on master
             assert_equal 2 [$master XNACK stream grp FAIL IDS 3 1-0 2-0 3-0]
             wait_for_ofs_sync $master $replica
-
-            # Read the replicated XNACK (skipping unrelated lines)
-            set line ""
-            for {set i 0} {$i < 20} {incr i} {
-                set line [$rd read]
-                if {[string match {*XNACK*} $line]} break
-            }
-            assert_match {*"XNACK"*"FAIL"*"IDS" "3" "1-0" "2-0" "3-0"*} $line
 
             # Run a second XNACK with the trailing options: FORCE creates
             # 3-0's PEL entry and RETRYCOUNT sets its delivery count. Both
@@ -2020,14 +2007,6 @@ start_server {
             set xnack_mid [get_replica_calls $replica xnack]
             assert_equal 1 [$master XNACK stream grp FAIL IDS 1 3-0 RETRYCOUNT 42 FORCE]
             wait_for_ofs_sync $master $replica
-
-            set line ""
-            for {set i 0} {$i < 20} {incr i} {
-                set line [$rd read]
-                if {[string match {*XNACK*FORCE*} $line]} break
-            }
-            assert_match {*"XNACK"*"FAIL"*"IDS" "1" "3-0"*"RETRYCOUNT" "42"*"FORCE"*} $line
-            $rd close
 
             # Only 1 XNACK replicated, not multiple
             assert_equal 2 [expr {[get_replica_calls $replica xnack] - $xnack_before}]

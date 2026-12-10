@@ -392,7 +392,8 @@ void *bioProcessBackgroundJobs(void *arg) {
                         atomic_store_explicit(&server.aof_bio_fsync_status, C_ERR, memory_order_release);
                         serverLog(LL_WARNING,
                                   "Fail to fsync the AOF file: %s. Writes will be rejected until a covering "
-                                  "background AOF rewrite (BGREWRITEAOF) succeeds or AOF is reopened.",
+                                  "background AOF rewrite succeeds (scheduled automatically or via BGREWRITEAOF) "
+                                  "or AOF is reopened.",
                                   strerror(errno));
                     } else {
                         atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset,

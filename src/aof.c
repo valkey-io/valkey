@@ -1680,6 +1680,12 @@ static int tryOffloadAofFlushToBio(void) {
     return C_OK;
 }
 
+/* Return 1 if a rewrite base opened at base_gen covers a BIO fsync error from
+ * err_gen and no later incremental rotation has occurred since base_gen. */
+static int aofBaseCoversFsyncError(uint64_t base_gen, uint64_t err_gen) {
+    return base_gen != 0 && base_gen == server.aof_fd_gen && err_gen < base_gen;
+}
+
 /* Clear a latched BIO fsync error once its generation is covered by a
  * committed rewrite base and BIO_CLOSE_AOF is empty. BIO_AOF_FSYNC and
  * BIO_CLOSE_AOF share FIFO worker 1, so BIO_CLOSE_AOF == 0 guarantees all
@@ -1690,16 +1696,37 @@ static int tryOffloadAofFlushToBio(void) {
  * fsynced_reploff_pending advances. */
 void aofClearCoveredFsyncError(void) {
     if (server.aof_state == AOF_OFF || server.aof_committed_base_fd_gen == 0) return;
-    if (server.aof_committed_base_fd_gen != server.aof_fd_gen) return;
     if (atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire) != C_ERR) return;
     if (bioPendingJobsOfType(BIO_CLOSE_AOF) != 0) return;
-    if (atomic_load_explicit(&server.aof_bio_fsync_error_gen, memory_order_relaxed) <
-        server.aof_committed_base_fd_gen) {
+    uint64_t err_gen = atomic_load_explicit(&server.aof_bio_fsync_error_gen, memory_order_relaxed);
+    if (aofBaseCoversFsyncError(server.aof_committed_base_fd_gen, err_gen)) {
         server.aof_last_incr_fsync_offset = 0;
         aofResetBioFsyncError();
         serverLog(LL_NOTICE, "Background AOF rewrite succeeded; cleared previous AOF fsync error state");
     }
 }
+
+/* Schedule a background AOF rewrite to recover from a latched BIO fsync error
+ * when no committed or in-flight rewrite base already covers the failed
+ * incremental generation. Repeated failures are bounded by aofRewriteLimited()
+ * in serverCron(). */
+void aofScheduleFsyncErrorRecovery(void) {
+    aofClearCoveredFsyncError();
+    if (server.aof_state != AOF_ON) return;
+    if (atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire) != C_ERR) return;
+
+    uint64_t err_gen = atomic_load_explicit(&server.aof_bio_fsync_error_gen, memory_order_relaxed);
+    if (aofBaseCoversFsyncError(server.aof_committed_base_fd_gen, err_gen)) return;
+    if (server.child_type == CHILD_TYPE_AOF && aofBaseCoversFsyncError(server.aof_rewrite_base_fd_gen, err_gen)) {
+        return;
+    }
+
+    if (!server.aof_rewrite_scheduled) {
+        serverLog(LL_NOTICE, "Scheduling background AOF rewrite to recover from previous AOF fsync error");
+        server.aof_rewrite_scheduled = 1;
+    }
+}
+
 /* Write the append only file buffer on disk.
  *
  * Since we are required to write the AOF before replying to the client,
@@ -3849,6 +3876,7 @@ int rewriteAppendOnlyFileBackground(void) {
     if (dirCreateIfMissing(server.aof_dirname) == -1) {
         serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
         server.aof_lastbgrewrite_status = C_ERR;
+        server.stat_aofrw_consecutive_failures++;
         return C_ERR;
     }
 
@@ -3864,6 +3892,7 @@ int rewriteAppendOnlyFileBackground(void) {
     }
     if (openNewIncrAofForAppend() != C_OK) {
         server.aof_lastbgrewrite_status = C_ERR;
+        server.stat_aofrw_consecutive_failures++;
         return C_ERR;
     }
 
@@ -3910,6 +3939,7 @@ int rewriteAppendOnlyFileBackground(void) {
         /* Parent */
         if (childpid == -1) {
             server.aof_lastbgrewrite_status = C_ERR;
+            server.stat_aofrw_consecutive_failures++;
             serverLog(LL_WARNING, "Can't rewrite append only file in background: fork: %s", strerror(errno));
             return C_ERR;
         }

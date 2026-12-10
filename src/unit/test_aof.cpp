@@ -709,6 +709,9 @@ class AofBioRecoveryTest : public ::testing::Test {
         server.aof_rewrite_base_size = 0;
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
+        aofRewriteLimited();
+        server.aof_rewrite_scheduled = 0;
+        server.child_type = CHILD_TYPE_NONE;
         server.child_pid = -1;
         server.aof_last_fsync = 1000;
         server.mstime = 1500;
@@ -719,6 +722,8 @@ class AofBioRecoveryTest : public ::testing::Test {
 
     void TearDown() override {
         cleanupBioFsyncGate();
+        server.stat_aofrw_consecutive_failures = 0;
+        aofRewriteLimited();
         bioDrainWorker(BIO_AOF_FSYNC);
         bioDrainWorker(BIO_CLOSE_AOF);
         bioDrainWorker(BIO_CLOSE_FILE);
@@ -1348,4 +1353,137 @@ TEST_F(AofBioRecoveryTest, BioCloseAofEioLatchesGenerationAndSuppressesSubsequen
         EXPECT_EQ(server.aof_bio_fsync_error_gen, 9ULL);
         EXPECT_EQ(server.fsynced_reploff_pending, 300);
     }
+}
+
+TEST_F(AofBioRecoveryTest, FsyncErrorRecoverySchedulesRewriteWhenAutoRewriteDisabled) {
+    server.aof_state = AOF_ON;
+    server.aof_rewrite_perc = 0;
+    server.aof_rewrite_scheduled = 0;
+    server.aof_fd_gen = 3;
+    server.aof_bio_fsync_status = C_ERR;
+    server.aof_bio_fsync_errno = EIO;
+    server.aof_bio_fsync_error_gen = 3;
+
+    aofScheduleFsyncErrorRecovery();
+    EXPECT_EQ(server.aof_rewrite_scheduled, 1);
+
+    server.aof_rewrite_scheduled = 0;
+    server.aof_state = AOF_OFF;
+    aofScheduleFsyncErrorRecovery();
+    EXPECT_EQ(server.aof_rewrite_scheduled, 0);
+
+    server.aof_state = AOF_ON;
+    server.aof_bio_fsync_status = C_OK;
+    aofScheduleFsyncErrorRecovery();
+    EXPECT_EQ(server.aof_rewrite_scheduled, 0);
+}
+
+TEST_F(AofBioRecoveryTest, FsyncErrorRecoverySkipsWhenCommittedBaseAwaitsBioClose) {
+    server.aof_state = AOF_ON;
+    server.aof_rewrite_scheduled = 0;
+    server.aof_fd_gen = 4;
+    server.aof_committed_base_fd_gen = 4;
+    server.aof_bio_fsync_status = C_ERR;
+    server.aof_bio_fsync_errno = EIO;
+    server.aof_bio_fsync_error_gen = 3;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, bioPendingJobsOfType(BIO_CLOSE_AOF)).WillOnce(Return(1UL));
+        aofScheduleFsyncErrorRecovery();
+    }
+    EXPECT_EQ(server.aof_bio_fsync_status, C_ERR);
+    EXPECT_EQ(server.aof_rewrite_scheduled, 0);
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, bioPendingJobsOfType(BIO_CLOSE_AOF)).WillOnce(Return(0UL));
+        aofScheduleFsyncErrorRecovery();
+    }
+    EXPECT_EQ(server.aof_bio_fsync_status, C_OK);
+    EXPECT_EQ(server.aof_rewrite_scheduled, 0);
+}
+
+TEST_F(AofBioRecoveryTest, FsyncErrorRecoverySkipsWhenInFlightRewriteCoversError) {
+    server.aof_state = AOF_ON;
+    server.aof_rewrite_scheduled = 0;
+    server.aof_fd_gen = 5;
+    server.child_type = CHILD_TYPE_AOF;
+    server.aof_rewrite_base_fd_gen = 5;
+    server.aof_bio_fsync_status = C_ERR;
+    server.aof_bio_fsync_errno = EIO;
+    server.aof_bio_fsync_error_gen = 4;
+
+    aofScheduleFsyncErrorRecovery();
+    EXPECT_EQ(server.aof_rewrite_scheduled, 0);
+
+    /* An error on the new incremental file opened for the in-flight rewrite is
+     * not covered by its base and must schedule another rewrite. */
+    server.aof_bio_fsync_error_gen = 5;
+    aofScheduleFsyncErrorRecovery();
+    EXPECT_EQ(server.aof_rewrite_scheduled, 1);
+
+    /* If the covering in-flight rewrite exits without committing, the next cron
+     * tick must schedule recovery. */
+    server.aof_rewrite_scheduled = 0;
+    server.aof_bio_fsync_error_gen = 4;
+    server.child_type = CHILD_TYPE_NONE;
+    aofScheduleFsyncErrorRecovery();
+    EXPECT_EQ(server.aof_rewrite_scheduled, 1);
+}
+
+static int failServerForkWithEnomem(int purpose) {
+    (void)purpose;
+    errno = ENOMEM;
+    return -1;
+}
+
+TEST_F(AofBioRecoveryTest, RewriteStartupFailuresCountAndEngageBackoff) {
+    server.unixtime = 1000;
+
+    /* 1. dirCreateIfMissing failure increments consecutive failures. */
+    int blocker = createTempFile("dir_blocker");
+    ASSERT_GE(blocker, 0);
+    close(blocker);
+    sdsfree(server.aof_dirname);
+    server.aof_dirname = sdsnew("dir_blocker/sub");
+
+    EXPECT_EQ(rewriteAppendOnlyFileBackground(), C_ERR);
+    EXPECT_EQ(server.stat_aofrw_consecutive_failures, 1);
+    EXPECT_EQ(aofRewriteLimited(), 0);
+
+    /* 2. openNewIncrAofForAppend failure increments consecutive failures. */
+    sdsfree(server.aof_dirname);
+    server.aof_dirname = sdsnew("appendonlydir");
+    initAofDirAndOpen();
+    sdsfree(server.aof_filename);
+    server.aof_filename = sdsnew("missing_subdir/appendonly.aof");
+
+    EXPECT_EQ(rewriteAppendOnlyFileBackground(), C_ERR);
+    EXPECT_EQ(server.stat_aofrw_consecutive_failures, 2);
+    EXPECT_EQ(aofRewriteLimited(), 0);
+
+    /* 3. serverFork failure increments consecutive failures and triggers backoff. */
+    sdsfree(server.aof_filename);
+    server.aof_filename = sdsnew("appendonly.aof");
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, serverFork(CHILD_TYPE_AOF)).WillOnce(::testing::Invoke(failServerForkWithEnomem));
+        EXPECT_EQ(rewriteAppendOnlyFileBackground(), C_ERR);
+    }
+    bioDrainWorker(BIO_CLOSE_AOF);
+    EXPECT_EQ(server.stat_aofrw_consecutive_failures, 3);
+
+    EXPECT_EQ(aofRewriteLimited(), 1);
+    server.unixtime = 1059;
+    EXPECT_EQ(aofRewriteLimited(), 1);
+    server.unixtime = 1060;
+    EXPECT_EQ(aofRewriteLimited(), 0);
+
+    /* Next failure doubles the backoff window from 1 minute to 2 minutes. */
+    EXPECT_EQ(aofRewriteLimited(), 1);
+    server.unixtime = 1179;
+    EXPECT_EQ(aofRewriteLimited(), 1);
+    server.unixtime = 1180;
+    EXPECT_EQ(aofRewriteLimited(), 0);
 }

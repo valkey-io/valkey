@@ -146,7 +146,6 @@ proc wait_for_cluster_size {cluster_size} {
 }
 
 # CLUSTER INFO cluster_size is the Raft voter count, not cluster_known_nodes.
-# Target is 5 (RAFT_TARGET_VOTERS in src/cluster_raft.c).
 proc raft_cluster_size_consistent {size} {
     for {set j 0} {$j < [llength $::servers]} {incr j} {
         if {![process_is_alive [srv -$j pid]]} continue
@@ -293,7 +292,10 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
     # returns. The leader is always a voter, even with "cluster-voter no".
     if {$node_count > 1 && [lindex [R 0 CONFIG GET cluster-protocol] 1] eq "raft"} {
         switch [lindex [R 0 CONFIG GET cluster-voter] 1] {
-            auto {set voters [expr {min($node_count, 5)}]}
+            auto {
+                set voters [expr {min($node_count, 5)}]
+                if {$voters % 2 == 0} {incr voters -1}
+            }
             yes  {set voters $node_count}
             no   {set voters 1}
         }

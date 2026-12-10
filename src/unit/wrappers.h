@@ -70,6 +70,7 @@ extern "C" {
  */
 unsigned long __wrap_bioPendingJobsOfType(int type);
 int __wrap_aofFsync(int fd);
+int __wrap_serverFork(int purpose);
 long long __wrap_aeCreateTimeEvent(aeEventLoop *eventLoop, long long milliseconds, aeTimeProc *proc, void *clientData, aeEventFinalizerProc *finalizerProc);
 int __wrap_aeDeleteTimeEvent(aeEventLoop *eventLoop, long long id);
 int __wrap_aeWait(int fd, int mask, long long milliseconds);

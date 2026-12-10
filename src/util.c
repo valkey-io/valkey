@@ -1342,19 +1342,22 @@ int pathIsBaseName(char *path) {
     return strchr(path, '/') == NULL && strchr(path, '\\') == NULL;
 }
 
+/* Create directory if it does not exist. Returns 1 if the directory was
+ * created, 0 if it already existed, or -1 on error (with errno set). */
 int dirCreateIfMissing(char *dname) {
-    if (mkdir(dname, 0755) != 0) {
-        if (errno != EEXIST) {
-            return -1;
-        }
-        struct stat statbuf;
-        if (stat(dname, &statbuf) != 0) {
-            return -1;
-        }
-        if (!S_ISDIR(statbuf.st_mode)) {
-            errno = ENOTDIR;
-            return -1;
-        }
+    if (mkdir(dname, 0755) == 0) {
+        return 1;
+    }
+    if (errno != EEXIST) {
+        return -1;
+    }
+    struct stat statbuf;
+    if (stat(dname, &statbuf) != 0) {
+        return -1;
+    }
+    if (!S_ISDIR(statbuf.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
     }
     return 0;
 }

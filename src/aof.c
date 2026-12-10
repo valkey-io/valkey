@@ -818,7 +818,12 @@ int persistAofManifest(aofManifest *am) {
  * continue, since the parent directory may be traverse-only or read-only.
  * Returns C_OK on success or C_ERR on failure. */
 int aofEnsureDir(int sync_existing) {
-    if (mkdir(server.aof_dirname, 0755) == 0) {
+    int created = dirCreateIfMissing(server.aof_dirname);
+    if (created == -1) {
+        serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
+        return C_ERR;
+    }
+    if (created) {
         if (fsyncFileDir(server.aof_dirname) == -1) {
             int saved_errno = errno;
             rmdir(server.aof_dirname);
@@ -826,32 +831,17 @@ int aofEnsureDir(int sync_existing) {
                       server.aof_dirname, strerror(saved_errno));
             return C_ERR;
         }
-        return C_OK;
-    }
-    if (errno == EEXIST) {
-        struct stat sb;
-        if (stat(server.aof_dirname, &sb) != 0) {
-            serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
-            return C_ERR;
-        }
-        if (!S_ISDIR(sb.st_mode)) {
-            serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(ENOTDIR));
-            return C_ERR;
-        }
-        if (sync_existing && fsyncFileDir(server.aof_dirname) == -1) {
-            if (errno == EACCES || errno == EPERM || errno == EROFS) {
-                serverLog(LL_WARNING, "Unable to fsync parent directory of existing AOF dir %s: %s",
-                          server.aof_dirname, strerror(errno));
-                return C_OK;
-            }
-            serverLog(LL_WARNING, "Can't persist AOF directory %s due to parent directory fsync error: %s",
+    } else if (sync_existing && fsyncFileDir(server.aof_dirname) == -1) {
+        if (errno == EACCES || errno == EPERM || errno == EROFS) {
+            serverLog(LL_WARNING, "Unable to fsync parent directory of existing AOF dir %s: %s",
                       server.aof_dirname, strerror(errno));
-            return C_ERR;
+            return C_OK;
         }
-        return C_OK;
+        serverLog(LL_WARNING, "Can't persist AOF directory %s due to parent directory fsync error: %s",
+                  server.aof_dirname, strerror(errno));
+        return C_ERR;
     }
-    serverLog(LL_WARNING, "Can't open or create append-only dir %s: %s", server.aof_dirname, strerror(errno));
-    return C_ERR;
+    return C_OK;
 }
 
 /* Called in `loadAppendOnlyFiles` when we upgrade from an old version of the server.

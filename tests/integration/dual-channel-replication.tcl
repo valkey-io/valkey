@@ -1790,13 +1790,18 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             after 3000
             set sync_full [s -1 sync_full]
 
+            # Keep the primary from accepting a new sync until the failed sync is checked.
+            pause_process [srv -1 pid]
+
             # Release the load; the replica now streams its local buffer on a dead link.
             $replica config set key-load-delay 0
 
             # The replica notices the broken link while streaming its local buffer.
             wait_for_log_messages 0 {"*Primary connection lost while streaming local replication buffer*"} $loglines 1000 10
+            assert_equal -1 [status $replica last_successful_sync_duration_ms]
 
             # Relax the limits and let the replica resync.
+            resume_process [srv -1 pid]
             $replica config set client-output-buffer-limit "replica 0 0 0"
             $primary config set client-output-buffer-limit "replica 0 0 0"
             wait_for_condition 500 100 {
@@ -1807,6 +1812,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             # The replica reconnected and did a new full sync.
             assert_morethan [s -1 sync_full] $sync_full
             wait_for_ofs_sync $primary $replica
+            assert {[status $replica last_successful_sync_duration_ms] >= 0}
             assert_equal [$primary debug digest] [$replica debug digest]
         }
     }

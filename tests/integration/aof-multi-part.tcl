@@ -204,7 +204,7 @@ tags {"external:skip"} {
         }
     }
 
-    test {Multi Part AOF exits fast on startup when parent dir fsync fails after creating AOF dir} {
+    test {Multi Part AOF exits on startup when parent dir fsync fails after creating AOF dir} {
         if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
             set dir [tmpdir server.aof.dir.fsync.create]
             test_defer [list catch [list file attributes $dir -permissions 0755]]
@@ -221,46 +221,14 @@ tags {"external:skip"} {
             } finally {
                 file attributes $dir -permissions 0755
             }
-            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error: .* Exiting"]
+            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error:"]
             assert_equal 0 [count_message_lines $dir/stdout "Creating AOF base file"]
             assert_equal 0 [count_message_lines $dir/stdout "Ready to accept"]
-            assert_equal 1 [file isdirectory "$dir/$aof_dirname"]
+            assert_equal 0 [file exists "$dir/$aof_dirname"]
         }
     }
 
-    test {Multi Part AOF exits fast on startup when parent dir fsync fails for existing AOF dir (EEXIST)} {
-        if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
-            set dir [tmpdir server.aof.dir.fsync.eexist]
-            set dir_aof "$dir/$aof_dirname"
-            set dir_base "$dir_aof/${aof_basename}.1$::base_aof_suffix$::aof_format_suffix"
-            set dir_manifest "$dir_aof/${aof_basename}$::manifest_suffix"
-            test_defer [list catch [list file attributes $dir -permissions 0755]]
-
-            create_aof $dir_aof $dir_base {
-                append_to_aof [formatCommand set k1 v1]
-            }
-            create_aof_manifest $dir_aof $dir_manifest {
-                append_to_manifest "file appendonly.aof.1.base.aof seq 1 type b\n"
-            }
-
-            file attributes $dir -permissions 0300
-            try {
-                start_server_aof_ex [list dir $dir] [list wait_ready false] {
-                    wait_for_condition [expr {$::valgrind ? 1000 : 100}] 50 {
-                        ! [is_alive [srv pid]]
-                    } else {
-                        fail "Server did not exit when parent dir fsync failed for existing AOF dir"
-                    }
-                }
-            } finally {
-                file attributes $dir -permissions 0755
-            }
-            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error: .* Exiting"]
-            assert_equal 0 [count_message_lines $dir/stdout "Ready to accept"]
-        }
-    }
-
-    test {Multi Part AOF exits fast during legacy AOF upgrade when parent dir fsync fails} {
+    test {Multi Part AOF exits during legacy AOF upgrade when parent dir fsync fails} {
         if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
             set dir [tmpdir server.aof.dir.fsync.upgrade]
             set legacy_aof "$dir/$aof_basename"
@@ -282,13 +250,51 @@ tags {"external:skip"} {
             } finally {
                 file attributes $dir -permissions 0755
             }
-            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error: .* Exiting"]
+            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error:"]
             assert_equal 1 [file exists $legacy_aof]
+            assert_equal 0 [file exists "$dir/$aof_dirname"]
             assert_equal 0 [count_message_lines $dir/stdout "Ready to accept"]
         }
     }
 
-    test {CONFIG SET appendonly yes exits fast when parent dir fsync fails} {
+    test {Multi Part AOF tolerates pre-existing AOF dir in traverse-only non-writable parent} {
+        if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
+            set outer_dir [tmpdir server.aof.dir.fsync.traverse]
+            set data_dir "$outer_dir/data"
+            set dir_aof "$data_dir/$aof_dirname"
+            set dir_base "$dir_aof/${aof_basename}.1$::base_aof_suffix$::aof_format_suffix"
+            set dir_manifest "$dir_aof/${aof_basename}$::manifest_suffix"
+            test_defer [list catch [list file attributes $data_dir -permissions 0755]]
+
+            create_aof $dir_aof $dir_base {
+                append_to_aof [formatCommand set k1 v1]
+            }
+            create_aof_manifest $dir_aof $dir_manifest {
+                append_to_manifest "file appendonly.aof.1.base.aof seq 1 type b\n"
+            }
+            # Pre-create log files so start_server can append to them when data_dir is 0111.
+            close [open "$data_dir/stdout" w]
+            close [open "$data_dir/stderr" w]
+            if {$::log_req_res} {
+                close [open "$data_dir/stdout.reqres" w]
+            }
+
+            file attributes $data_dir -permissions 0111
+            try {
+                start_server [list overrides [list dir $data_dir appendonly yes appenddirname $aof_dirname appendfilename $aof_basename auto-aof-rewrite-percentage 0 save ""] keep_persistence true] {
+                    r select 0
+                    assert_equal "v1" [r get k1]
+                    assert_equal "OK" [r set k2 v2]
+                    assert_equal "v2" [r get k2]
+                    assert_equal 0 [count_log_message 0 "Can't persist AOF directory"]
+                }
+            } finally {
+                file attributes $data_dir -permissions 0755
+            }
+        }
+    }
+
+    test {CONFIG SET appendonly yes returns error without exiting when parent dir fsync fails} {
         if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
             set dir [tmpdir server.aof.dir.fsync.configset]
             test_defer [list catch [list file attributes $dir -permissions 0755]]
@@ -297,43 +303,23 @@ tags {"external:skip"} {
                 r set k1 v1
                 file attributes $dir -permissions 0300
                 try {
-                    catch {r config set appendonly yes}
-                    wait_for_condition [expr {$::valgrind ? 1000 : 100}] 50 {
-                        ! [is_alive [srv pid]]
-                    } else {
-                        fail "Server did not exit when parent dir fsync failed on CONFIG SET appendonly yes"
-                    }
+                    assert_error "*ERR*" {r config set appendonly yes}
+                    assert_equal "PONG" [r ping]
+                    assert_equal "v1" [r get k1]
+                    assert_equal "no" [lindex [r config get appendonly] 1]
+                    assert_equal 0 [file exists "$dir/$aof_dirname"]
+                    assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error:"]
                 } finally {
                     file attributes $dir -permissions 0755
                 }
-            }
-            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error: .* Exiting"]
-            assert_equal 1 [file isdirectory "$dir/$aof_dirname"]
-        }
-    }
-
-    test {BGREWRITEAOF exits fast when parent dir fsync fails for existing AOF dir} {
-        if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
-            set dir [tmpdir server.aof.dir.fsync.bgrewrite]
-            test_defer [list catch [list file attributes $dir -permissions 0755]]
-
-            start_server [list overrides [list dir $dir appendonly yes appenddirname $aof_dirname appendfilename $aof_basename auto-aof-rewrite-percentage 0 save ""] keep_persistence true] {
-                r set k1 v1
-                assert_equal 1 [file isdirectory "$dir/$aof_dirname"]
-                file attributes $dir -permissions 0300
-                try {
-                    catch {r bgrewriteaof}
-                    wait_for_condition [expr {$::valgrind ? 1000 : 100}] 50 {
-                        ! [is_alive [srv pid]]
-                    } else {
-                        fail "Server did not exit when parent dir fsync failed on BGREWRITEAOF"
-                    }
-                } finally {
-                    file attributes $dir -permissions 0755
+                assert_equal "OK" [r config set appendonly yes]
+                wait_for_condition [expr {$::valgrind ? 1000 : 100}] 50 {
+                    [s aof_rewrite_in_progress] eq 0 && [s aof_enabled] eq 1
+                } else {
+                    fail "CONFIG SET appendonly yes did not recover after restoring parent permissions"
                 }
+                assert_equal "v1" [r get k1]
             }
-            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error: .* Exiting"]
-            assert_equal 0 [count_message_lines $dir/stdout "Background append only file rewriting started"]
         }
     }
 

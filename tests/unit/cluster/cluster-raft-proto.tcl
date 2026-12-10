@@ -1155,14 +1155,19 @@ test "Raft proto: leader sends known offsets to a node that starts replicating" 
         set b_id [string repeat "c" 40]
         set c_id [string repeat "e" 40]
         set a [raft_join_fake_follower $a_id [string repeat "b" 40]]
+        test_defer [list close $a]
         raft_reply_ae_ack $a [raft_recv_until $a "AE *"] 5000
         raft_recv_until $a "REPL_OFFSETS *$a_id 5000*"
 
         # c never acks, so the leader doesn't know its offset. b acks its first
         # AE with offset 0 when it joins.
         set c [raft_join_fake_follower $c_id [string repeat "f" 40] no 0]
+        test_defer [list close $c]
         set b [raft_join_fake_follower $b_id [string repeat "d" 40]]
-        if {[catch {raft_recv_until $b "REPL_OFFSETS *" 3000} msg]} {
+        test_defer [list close $b]
+        # On a slow runner, a periodic broadcast can come while b joins, without
+        # b's offset. Wait for one with it.
+        if {[catch {raft_recv_until $b "REPL_OFFSETS *$b_id *" 3000} msg]} {
             fail "leader should send b the offsets it knows: $msg"
         }
 
@@ -1171,10 +1176,6 @@ test "Raft proto: leader sends known offsets to a node that starts replicating" 
         assert_match "* $a_id 5000 *" "$msg "
         assert_match "* $b_id 0 *" "$msg "
         assert_no_match "*$c_id*" $msg
-
-        close $a
-        close $b
-        close $c
     }
 }
 

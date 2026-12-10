@@ -456,8 +456,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
  * restarted or new node knows no offsets, and CLUSTER SLOTS hides replicas
  * with offset 0, so don't let it wait for the periodic broadcast. */
 static void clusterRaftSendOffsetsToNewFollowers(void) {
-    bool leader = RAFT_STATE()->role == RAFT_ROLE_LEADER;
-    clusterMsgSendBlock *block = leader ? clusterRaftBuildAllOffsetsMsg() : NULL;
+    clusterMsgSendBlock *block = clusterRaftBuildAllOffsetsMsg();
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -467,7 +466,7 @@ static void clusterRaftSendOffsetsToNewFollowers(void) {
         /* The ACK came on its link to us while ours is down. Keep the flag and
          * send on a later ACK: if it restarts before we reconnect, replicating
          * stays set and nothing else would send them. */
-        if (leader && !n->link) continue;
+        if (!n->link) continue;
         rd->send_offsets = 0;
         if (block) clusterLinkSendBlock(n->link, block);
     }
@@ -4109,7 +4108,7 @@ static void clusterRaftBeforeSleep(bool blocked) {
     }
     if (rs->todo_send_offsets) {
         rs->todo_send_offsets = 0;
-        clusterRaftSendOffsetsToNewFollowers();
+        if (rs->role == RAFT_ROLE_LEADER) clusterRaftSendOffsetsToNewFollowers();
     }
     clusterRaftProcessPendingReads();
 

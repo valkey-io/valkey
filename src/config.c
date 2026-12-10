@@ -34,6 +34,7 @@
 #include "hotkeys.h"
 #include "cluster.h"
 #include "connection.h"
+#include "tls.h"
 #include "bio.h"
 #include "module.h"
 #include "cluster_migrateslots.h"
@@ -1235,7 +1236,9 @@ struct rewriteConfigState *rewriteConfigReadOldFile(char *path) {
 
     /* Load the file content */
     sds config = sdsnewlen(SDS_NOINIT, sb.st_size);
-    if (fread(config, 1, sb.st_size, fp) == 0) {
+    if (fread(config, 1, sb.st_size, fp) != (size_t)sb.st_size) {
+        /* A short read at EOF leaves errno untouched. */
+        if (!ferror(fp)) errno = EIO;
         sdsfree(config);
         rewriteConfigReleaseState(state);
         fclose(fp);
@@ -2807,7 +2810,18 @@ static int updateAofAutoGCEnabled(const char **err) {
     if (!server.aof_disable_auto_gc) {
         aofDelHistoryFiles();
     }
+    return 1;
+}
 
+/* Applies a runtime change of aof-integrity-check. */
+static int updateAofIntegrityCheck(const char **err) {
+    UNUSED(err);
+    /* The new setting applies from the next INCR file, which an AOF rewrite opens. */
+    if (server.aof_state != AOF_OFF && server.aof_integrity_check != server.aof_integrity_active) {
+        serverLog(LL_NOTICE, "AOF integrity check %s, scheduling an AOF rewrite to apply it",
+                  server.aof_integrity_check ? "enabled" : "disabled");
+        server.aof_rewrite_scheduled = 1;
+    }
     return 1;
 }
 
@@ -3478,6 +3492,7 @@ standardConfig static_configs[] = {
     createBoolConfig("aof-load-truncated", NULL, MODIFIABLE_CONFIG, server.aof_load_truncated, 1, NULL, NULL),
     createBoolConfig("aof-use-rdb-preamble", NULL, MODIFIABLE_CONFIG, server.aof_use_rdb_preamble, 1, NULL, NULL),
     createBoolConfig("aof-timestamp-enabled", NULL, MODIFIABLE_CONFIG, server.aof_timestamp_enabled, 0, NULL, NULL),
+    createBoolConfig("aof-integrity-check", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_integrity_check, 0, NULL, updateAofIntegrityCheck),
     createBoolConfig("replica-lazy-flush", "slave-lazy-flush", MODIFIABLE_CONFIG, server.repl_replica_lazy_flush, 1, NULL, NULL),
     createBoolConfig("replica-serve-stale-data", "slave-serve-stale-data", MODIFIABLE_CONFIG, server.repl_serve_stale_data, 1, NULL, NULL),
     createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, NULL),
@@ -3714,6 +3729,9 @@ standardConfig static_configs[] = {
     createStringConfig("tls-protocols", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.protocols, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-ciphers", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphers, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-ciphersuites", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphersuites, NULL, NULL, applyTlsCfg),
+#if VALKEY_TLS_SUPPORTS_GROUPS
+    createStringConfig("tls-groups", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.groups, NULL, NULL, applyTlsCfg),
+#endif
 
     /* Special configs */
     createSpecialConfig("dir", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG | DENY_LOADING_CONFIG, setConfigDirOption, getConfigDirOption, rewriteConfigDirOption, NULL),

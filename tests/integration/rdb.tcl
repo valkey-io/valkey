@@ -225,19 +225,18 @@ start_server_and_kill_it [list "dir" $server_path] {
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "Test FLUSHALL aborts bgsave $bgsave_type" {
             # 5000 keys with 1ms sleep per key should take 5 second
             r config set rdb-key-save-delay 1000
             populate 5000
             assert_lessthan 999 [s rdb_changes_since_last_save]
-            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            r config set forkless-policy $policy
             r bgsave
             assert_equal [s rdb_bgsave_in_progress] 1
             
             # Verify we're testing the right save type while it's running
-            set expected_type [expr {$bgsave_type eq "forkless" ? "forkless" : "fork"}]
-            assert_equal [s rdb_current_bgsave_type] $expected_type
+            assert_equal [s rdb_current_bgsave_type] $bgsave_type
 
             # Use this opportunity to also test the "bad arg" reply.
             assert_error {ERR*} {r flushall bad_arg}
@@ -257,10 +256,10 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
     }
 
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave $bgsave_type resets the change counter" {
             r config set rdb-key-save-delay 0
-            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            r config set forkless-policy $policy
             r bgsave
             wait_for_condition 50 100 {
                 [s rdb_bgsave_in_progress] == 0
@@ -270,16 +269,15 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             assert_equal [s rdb_changes_since_last_save] 0
             
             # Verify we tested the right save type
-            set expected_type [expr {$bgsave_type eq "forkless" ? "forkless" : "fork"}]
-            assert_equal [s rdb_last_bgsave_type] $expected_type
+            assert_equal [s rdb_last_bgsave_type] $bgsave_type
         }
     }
 
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave $bgsave_type metrics are correct after success" {
             set saves_before [s rdb_saves]
             populate 100 "" 16
-            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            r config set forkless-policy $policy
             r bgsave
             waitForBgsave r
             assert {[s rdb_saves] == $saves_before + 1}
@@ -293,11 +291,11 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
     }
 
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave $bgsave_type metrics are correct after failure" {
             set saves_before [s rdb_saves]
             populate 1000 "" 16
-            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            r config set forkless-policy $policy
             r config set rdb-key-save-delay 10000000
             if {$bgsave_type eq "forkless"} {
                 # Inject a failure to make the save fail: a directory whose name
@@ -335,13 +333,13 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
     }
 
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave cancel aborts $bgsave_type save" {
             # Generating RDB will take some 100 seconds
             r config set rdb-key-save-delay 1000000
             populate 100 "" 16
 
-            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            r config set forkless-policy $policy
             r bgsave
             wait_for_condition 50 100 {
                 [s rdb_bgsave_in_progress] == 1
@@ -350,8 +348,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             }
             
             # Verify we're testing the right save type
-            set expected_type [expr {$bgsave_type eq "forkless" ? "forkless" : "fork"}]
-            assert_equal [s rdb_current_bgsave_type] $expected_type
+            assert_equal [s rdb_current_bgsave_type] $bgsave_type
             
             if {$bgsave_type ne "forkless"} {
                 set fork_child_pid [get_child_pid 0]
@@ -376,6 +373,98 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
                 fail "bgsave is currently running"
             }
             assert_error "ERR Background saving is currently not in progress or scheduled" {r bgsave cancel}
+        }
+    }
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes save "" enable-protected-configs yes}} {
+    foreach bgsave_type {"fork" "forkless"} {
+        test "bgsave $bgsave_type writes to the dir it started in when dir changes mid-save" {
+            set old_dir [lindex [r config get dir] 1]
+            set new_dir [file normalize [tmpdir "server.rdb-dir-change"]]
+            set rdb_name [lindex [r config get dbfilename] 1]
+            file delete [file join $old_dir $rdb_name]
+            foreach f [glob -nocomplain -directory $old_dir temp-*.rdb] {file delete $f}
+
+            r flushall
+            populate 100 "" 16
+            r config set rdb-key-save-delay 20000
+            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            set loglines [count_log_lines 0]
+            r bgsave
+            wait_for_condition 50 100 {
+                [s rdb_bgsave_in_progress] == 1
+            } else {
+                fail "$bgsave_type bgsave did not start"
+            }
+
+            r config set dir $new_dir
+            r debug log "dir changed mid-save"
+            r config set rdb-key-save-delay 0
+            waitForBgsave r
+
+            # The forkless rename is queued by the completion proc, so the dir
+            # change must be logged first or the test proves nothing.
+            if {$bgsave_type eq "forkless"} {
+                set first [wait_for_log_messages 0 {"*DEBUG LOG: dir changed mid-save*" "*forkless-save: completion proc*"} $loglines 1 0]
+                assert_match "*DEBUG LOG: dir changed mid-save*" [lindex $first 0]
+            }
+
+            assert_equal [s rdb_last_bgsave_status] "ok"
+            assert {[file exists [file join $old_dir $rdb_name]]}
+            assert_equal {} [glob -nocomplain -directory $old_dir temp-*.rdb]
+            assert_equal {} [glob -nocomplain -directory $new_dir *]
+
+            r config set dir $old_dir
+        }
+    }
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
+        foreach scenario {"new key MOVE" "recreated key MOVE" "recreated key COPY"} {
+            test "bgsave $bgsave_type snapshot ignores $scenario done during the save" {
+                r flushall
+                r config set rdb-key-save-delay 0
+                r config set forkless-policy $policy
+                populate 2000 "" 16
+                r set k before-save
+                r config set rdb-key-save-delay 1000
+                r bgsave
+                assert_equal [s rdb_bgsave_in_progress] 1
+
+                switch $scenario {
+                    "new key MOVE" {
+                        r set n created-after-bgsave
+                        assert_equal 1 [r move n 1]
+                    }
+                    "recreated key MOVE" {
+                        r del k
+                        r set k recreated
+                        assert_equal 1 [r move k 1]
+                    }
+                    "recreated key COPY" {
+                        r del k
+                        r set k recreated
+                        assert_equal 1 [r copy k k2]
+                    }
+                }
+                assert_equal [s rdb_bgsave_in_progress] 1
+
+                r config set rdb-key-save-delay 0
+                waitForBgsave r
+                assert_equal [s rdb_last_bgsave_status] "ok"
+
+                # The snapshot holds the dataset as of the start of the save.
+                r debug reload nosave
+                assert_equal 2001 [r dbsize]
+                assert_equal 0 [r exists n]
+                assert_equal 0 [r exists k2]
+                assert_equal before-save [r get k]
+                r select 1
+                assert_equal 0 [r dbsize]
+                r select 9
+            } {OK} {needs:debug}
         }
     }
 }
@@ -490,6 +579,78 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         waitForBgsave r
         assert_equal [r ping] "PONG"
     } {} {needs:debug}
+
+    test "forkless save survives PHGET on a path hash payload that is rehashing" {
+        r flushall
+        r config set forkless-policy prefer-forkless
+        r config set rdb-key-save-delay 0
+        # Just past a growth threshold (buckets * entries per bucket: 7 * 2^15 on 64-bit,
+        # 12 * 2^14 on 32-bit), the payload hashtable is partway through a resize, and
+        # each PHGET on it does an incremental rehash step unless rehashing is paused.
+        # The small path keeps a listpack payload in the same key.
+        set fields [expr {[s arch_bits] == 64 ? 230000 : 200000}]
+        r eval {for i = 1, tonumber(ARGV[1]) do
+            redis.call('phset', KEYS[1], 'p', 'FIELDS', 1, 'f' .. i, 'v')
+        end} 1 ph $fields
+        r phset ph small FIELDS 1 f v
+
+        r bgsave
+        set deadline [expr {[clock seconds] + 120}]
+        while {[s rdb_bgsave_in_progress]} {
+            r phget ph p f1
+            if {[clock seconds] > $deadline} { fail "forkless bgsave did not finish" }
+        }
+        assert_equal [s rdb_last_bgsave_status] ok
+    }
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
+    # EXEC expedites the keys it expects the queued commands to write, but it cannot foresee a
+    # database remapped by a queued SWAPDB or by a script.  Lists are used because they are never
+    # cloned, so the writer has to wait.
+    test "forkless save survives MULTI writes to keys EXEC could not foresee" {
+        r config set forkless-policy prefer-forkless
+        r select 0
+        r debug populate 1000
+        r rpush L0 x
+        r select 2
+        r rpush L1 a
+        r select 3
+        r rpush L2 a
+        r select 0
+
+        r config set rdb-key-save-delay 10000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+
+        r multi
+        r swapdb 1 2
+        r copy L0 L1 db 1 replace
+        assert_equal {OK 1} [r exec]
+
+        r multi
+        r eval {server.call('swapdb', 0, 3)} 0
+        r rpush L2 b
+        assert_equal {{} 2} [r exec]
+
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+
+        # The snapshot holds every key as it was when the save started.
+        assert_equal OK [r debug reload nosave]
+        r select 0
+        assert_equal {x} [r lrange L0 0 -1]
+        r select 1
+        assert_equal 0 [r dbsize]
+        r select 2
+        assert_equal {a} [r lrange L1 0 -1]
+        r select 3
+        assert_equal {a} [r lrange L2 0 -1]
+    } {} {needs:debug}
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
@@ -576,6 +737,42 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         assert {[s rdb_last_bgsave_status] ne "err"}
         r set k v
         assert_equal [r get k] v
+    } {} {needs:debug}
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless save ""}} {
+    test "ZINTERCARD on a set source during forkless bgsave does not corrupt the snapshot" {
+        # A zset lookup marks its key by rewriting the sds header, which makes
+        # an SDS_TYPE_5 (under 32 bytes) member read as empty. Members over 20
+        # bytes are LZF compressed on save, which keeps the saver slower than
+        # ZINTERCARD so the two pass each other on the same member. The extra
+        # zset member makes s the smaller source, which ZINTERCARD iterates.
+        r eval {
+            for i = 1, 50000 do
+                local m = string.format('member-padding-%010d', i)
+                redis.call('sadd', 's', m)
+                redis.call('zadd', 'z', 0, m)
+            end
+            redis.call('zadd', 'z', 0, 'extra')
+        } 0
+        assert_encoding hashtable s
+        assert_encoding btree z
+        set digest [r debug digest-value s]
+
+        # The race is timing dependent, so give it several saves to show up.
+        for {set i 0} {$i < 10} {incr i} {
+            r bgsave
+            set rounds 0
+            while {[s rdb_bgsave_in_progress]} {
+                if {[incr rounds] > 1000} { fail "forkless bgsave did not finish" }
+                for {set j 0} {$j < 10} {incr j} { r zintercard 2 s z }
+            }
+            assert_equal ok [s rdb_last_bgsave_status]
+            # Two corrupted members load as duplicates, so the reload fails.
+            catch {r debug reload nosave} err
+            assert_equal OK $err
+            assert_equal $digest [r debug digest-value s]
+        }
     } {} {needs:debug}
 }
 
@@ -1567,13 +1764,13 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    foreach first_type {fork forkless} {
-        foreach second_type {fork forkless} {
+    foreach {first_policy first_type} {require-fork fork prefer-forkless forkless} {
+        foreach {second_policy second_type} {require-fork fork prefer-forkless forkless} {
             test "$first_type bgsave blocks $second_type bgsave" {
                 r config set rdb-key-save-delay 1000000
                 populate 100 "" 16
 
-                r config set forkless-policy [expr {$first_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+                r config set forkless-policy $first_policy
                 r bgsave
                 wait_for_condition 50 100 {
                     [s rdb_bgsave_in_progress] == 1
@@ -1582,7 +1779,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
                 }
                 assert_equal [s rdb_current_bgsave_type] $first_type
 
-                r config set forkless-policy [expr {$second_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+                r config set forkless-policy $second_policy
                 assert_error "ERR Background save already in progress" {r bgsave}
 
                 r bgsave cancel
@@ -1790,7 +1987,7 @@ start_server [list overrides [list "dir" $server_path "dbfilename" "scriptbackup
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
-    foreach bgsave_type {"fork" "forkless"} {
+    foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "failed bgsave $bgsave_type prevents writes" {
             # Make sure the server saves an RDB on shutdown
             r config set save "900 1"
@@ -1798,7 +1995,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             r config set rdb-key-save-delay 10000000
             populate 1000
             r set x x
-            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            r config set forkless-policy $policy
             if {$bgsave_type eq "forkless"} {
                 # Inject a failure to make the save fail: a directory whose name
                 # collides with the RDB file makes the final rename fail. We
@@ -1852,7 +2049,7 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
                 # Remove the blocking directory so the recovery save can succeed.
                 file delete [file join [lindex [r config get dir] 1] [lindex [r config get dbfilename] 1]]
             }
-            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            r config set forkless-policy $policy
             r bgsave
             waitForBgsave r
 

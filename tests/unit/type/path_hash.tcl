@@ -1,3 +1,12 @@
+# macOS ships Tcl 8.5, where lsort does not support -stride.
+proc sort_path_hash_field_pairs {pairs} {
+    set pair_list {}
+    foreach {field value} $pairs {
+        lappend pair_list [list $field $value]
+    }
+    return [concat {*}[lsort -index 0 $pair_list]]
+}
+
 start_server {tags {pathhash}} {
     test {PHSET creates a native path hash object and exact reads are binary safe} {
         set path [binary format H* 0001ff]
@@ -122,7 +131,7 @@ start_server {tags {pathhash}} {
             [r phprefixes tree abczzz fields 3 f1 missing f2 count 1]
         set match [lindex [r phprefixes tree abczzz withvalues count 1] 0]
         assert_equal abc [lindex $match 0]
-        assert_equal {f1 v1 f2 v2} [lsort -stride 2 [lindex $match 1]]
+        assert_equal {f1 v1 f2 v2} [sort_path_hash_field_pairs [lindex $match 1]]
         assert_equal [list {}] [r phprefixes tree zzz count 1]
         assert_equal {0} [r phprefixes tree zzz lengths count 1]
         assert_equal {} [r phprefixes missing anything count 1]
@@ -402,7 +411,7 @@ start_server {tags {pathhash}} {
             if {$cursor eq "0"} break
             assert {[incr pages] < 1000}
         }
-        assert_equal {user:1 Alice user:2 Bob} [lsort -stride 2 $values]
+        assert_equal {user:1 Alice user:2 Bob} [sort_path_hash_field_pairs $values]
         assert_equal {0 {}} [r phscan scan-tree a 0 match Alice]
         assert_equal {0 {}} [r phscan scan-tree missing 0]
         assert_equal {0 {}} [r phscan missing a 0]
@@ -453,7 +462,7 @@ start_server {tags {pathhash}} {
         # Compact payloads finish in one call, even with COUNT 1.
         lassign [r phscan scan-tree p 0 count 1] cursor entries
         assert_equal 0 $cursor
-        assert_equal {f0 v0 f1 v1} [lsort -stride 2 $entries]
+        assert_equal {f0 v0 f1 v1} [sort_path_hash_field_pairs $entries]
         for {set i 2} {$i < 100} {incr i} {
             r phset scan-tree p fields 1 f$i v$i
         }
@@ -1003,6 +1012,78 @@ start_server {tags {pathhash needs:debug} overrides {appendonly yes aof-use-rdb-
         assert_equal none [r type empty-tree]
         assert_equal 0 [r phpathcount empty-tree]
     }
+
+    test {AOF rewrite batches Path Hash fields and restart restores every payload} {
+        r flushall
+        set old_limit [lindex [r config get hash-max-listpack-entries] 1]
+        test_defer {r config set hash-max-listpack-entries $old_limit}
+        # Keep the smaller payloads listpack-encoded and promote only the
+        # 600-field payload, regardless of the server's global configuration.
+        r config set hash-max-listpack-entries 512
+        set expected [dict create]
+        set expected_batches [dict create]
+        set promoted_path {}
+        foreach count {1 63 64 65 600} {
+            set path "[binary format H* 007061ff]${count}[binary format H* 00]"
+            if {$count == 600} {set promoted_path $path}
+            for {set i 0} {$i < $count} {incr i} {
+                set field "[binary format H* 0066ff]${count}:${i}[binary format H* 00]"
+                set value "[binary format H* 0076ff]${count}:${i}[binary format H* fe]"
+                r phset tree $path fields 1 $field $value
+                dict set expected $path $field $value
+            }
+            switch $count {
+                1 - 63 - 64 {dict set expected_batches $path $count}
+                65 {dict set expected_batches $path {64 1}}
+                600 {dict set expected_batches $path [linsert [lrepeat 9 64] end 24]}
+            }
+        }
+        set digest_before [r debug digest-value tree]
+        r bgrewriteaof
+        waitForBgrewriteaof r
+
+        set fp [open [get_base_aof_path r] r]
+        fconfigure $fp -translation binary
+        fconfigure $fp -blocking 1
+        set actual_batches [dict create]
+        set command_count 0
+        set saw_batched_command 0
+        while {![eof $fp]} {
+            set command [read_from_aof $fp]
+            if {[llength $command] == 0 || [lindex $command 0] ne {phset}} continue
+            assert_equal tree [lindex $command 1]
+            assert_equal fields [string tolower [lindex $command 3]]
+            set numfields [lindex $command 4]
+            assert_equal [expr {5 + $numfields * 2}] [llength $command]
+            assert {$numfields >= 1 && $numfields <= 64}
+            if {$numfields > 1} {set saw_batched_command 1}
+            dict lappend actual_batches [lindex $command 2] $numfields
+            incr command_count
+        }
+        close $fp
+        assert_equal 15 $command_count
+        assert_equal 1 $saw_batched_command
+        assert_equal [dict size $expected_batches] [dict size $actual_batches]
+        dict for {path batches} $expected_batches {
+            assert_equal $batches [dict get $actual_batches $path]
+        }
+
+        restart_server 0 true false
+        assert_equal $digest_before [r debug digest-value tree]
+        assert_equal [dict size $expected] [r phpathcount tree]
+        dict for {path payload} $expected {
+            set expected_pairs {}
+            dict for {field value} $payload {
+                lappend expected_pairs [list $field $value]
+            }
+            set actual_pairs {}
+            foreach {field value} [r phgetall tree $path] {
+                lappend actual_pairs [list $field $value]
+            }
+            assert_equal [lsort -index 0 $expected_pairs] [lsort -index 0 $actual_pairs]
+        }
+        assert_equal 600 [expr {[llength [r phgetall tree $promoted_path]] / 2}]
+    } {} {external:skip}
 }
 
 start_server {tags {pathhash external:skip}} {

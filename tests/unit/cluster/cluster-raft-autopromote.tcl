@@ -1,4 +1,4 @@
-# Automatic learner promotion up to RAFT_TARGET_VOTERS (5).
+# Automatic voter management.
 
 source tests/support/cluster_raft.tcl
 
@@ -26,7 +26,7 @@ proc raft_find_voter {leader n {exclude -1}} {
 
 tags {external:skip cluster singledb} {
 
-start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 10000}} {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-voter no}} {
         test "Raft autopromote: a voter policy change during admission takes effect" {
             # R 1 is the leader. Pause its only follower to keep R 0's NODE_JOIN
@@ -65,7 +65,7 @@ start_cluster 2 0 {overrides {cluster-protocol raft}} {
         assert_equal leader [CI 0 cluster_raft_role]
         assert_equal 1 [CI 0 cluster_size]
 
-        raft_set_voter 1 yes
+        raft_set_voter 1 auto
         wait_for_condition 100 50 {
             [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "learner"
         } else {fail "The promoted voter did not take over and demote the old leader"}
@@ -73,7 +73,7 @@ start_cluster 2 0 {overrides {cluster-protocol raft}} {
     }
 }
 
-start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 5000 loglevel debug}} {
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 5000 loglevel debug}} {
     test "Raft autopromote: a newly promoted voter takes over on the first TIMEOUT_NOW" {
         set target [R 1 CLUSTER MYID]
         raft_set_voter 1 no
@@ -119,13 +119,12 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1200}} 
             [cluster_all_see_flag {0 1} [list $target] fail]
         } else {fail "The paused voter was not marked failed"}
 
-        # R1 must keep its vote while R2 is down to preserve a responsive majority.
+        # Neither the failed voter nor the unwilling voter can take over.
         set loglines [count_log_lines 0]
         raft_set_voter 1 no
         wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
         raft_set_voter 0 no
-        after 300
-        assert_equal 3 [CI 0 cluster_size]
+        wait_for_raft_cluster_size 1
         assert_equal leader [CI 0 cluster_raft_role]
         assert_equal $term [CI 0 cluster_raft_current_term]
         verify_no_log_message 0 "*sent TIMEOUT_NOW*" $loglines
@@ -138,7 +137,7 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1200}} 
     }
 }
 
-start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}} {
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 10000}} {
     test "Raft autopromote: transfer completes if the leader returns to auto during catch-up" {
         set target [R 1 CLUSTER MYID]
         set loglines [count_log_lines 0]
@@ -149,7 +148,7 @@ start_cluster 2 0 {overrides {cluster-protocol raft cluster-node-timeout 10000}}
         resume_process [srv -1 pid]
 
         wait_for_condition 100 50 {
-            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "follower"
+            [CI 1 cluster_raft_role] eq "leader" && [CI 0 cluster_raft_role] eq "learner"
         } else {fail "The target did not take over after the old leader returned to auto"}
         verify_log_message 0 "*sent TIMEOUT_NOW to $target*" $loglines
     }
@@ -170,45 +169,47 @@ start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
     }
 }
 
-start_cluster 7 0 {overrides {cluster-protocol raft cluster-node-timeout 1200}} {
+start_cluster 7 0 {overrides {cluster-protocol raft cluster-node-timeout 30000}} {
     foreach policy {auto no} {
         test "Raft autopromote: cluster-voter $policy waits for a quorum of remaining voters" {
             for {set i 0} {$i < 7} {incr i} {raft_set_voter $i yes}
             wait_for_raft_cluster_size 7
-            set failed_ids {}
+            # Make three voters unresponsive without marking them FAIL, so the
+            # controller considers R1 for demotion while only four can vote.
+            R 0 DEBUG DISABLE-CLUSTER-RECONNECTION 1
+            test_defer {R 0 DEBUG DISABLE-CLUSTER-RECONNECTION 0}
             foreach i {4 5 6} {
-                lappend failed_ids [R $i CLUSTER MYID]
+                set id [R $i CLUSTER MYID]
                 pause_process [srv -$i pid]
+                R 0 DEBUG CLUSTERLINK KILL all $id
             }
-            wait_for_condition 100 50 {
-                [cluster_all_see_flag {0} $failed_ids fail]
-            } else {fail "Leader did not mark the three paused voters as failed"}
 
             set loglines [count_log_lines 0]
             raft_set_voter 1 $policy
             wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
-            # Give the controller several cron ticks to act on the policy.
             after 300
             assert_equal OK [R 0 CLUSTER DELSLOTS 0]
             assert_equal 7 [CI 0 cluster_size]
 
             # One recovery leaves four responsive voters even after the demotion.
             resume_process [srv -4 pid]
+            R 0 DEBUG DISABLE-CLUSTER-RECONNECTION 0
             wait_for_raft_cluster_size 6
             assert_equal learner [CI 1 cluster_raft_role]
             assert_equal OK [R 0 CLUSTER ADDSLOTS 0]
+            foreach i {5 6} {resume_process [srv -$i pid]}
         }
     }
 }
 
 start_cluster 5 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
-    test "Raft autopromote: DELVOTER below target is applied, then the learner is promoted" {
+    test "Raft autopromote: opting one of five voters out and back in changes the target" {
         set target [raft_find_voter 0 5]
         assert {$target > 0}
         set target_id [R $target CLUSTER MYID]
         raft_set_voter $target no
         wait_for_condition 100 50 {
-            [cluster_has_flag [cluster_get_node_by_id 0 $target_id] learner]
+            [CI 0 cluster_size] == 3 && [cluster_has_flag [cluster_get_node_by_id 0 $target_id] learner]
         } else {
             fail "demotion was not applied: size=[CI 0 cluster_size]"
         }
@@ -235,16 +236,114 @@ start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
 }
 
 start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
-    test "Raft autopromote: paused voter does not cause promotion beyond target" {
-        set remaining [raft_find_learner 0 6]
-        set pause_i [raft_find_voter 0 6]
-        assert {$remaining > 0 && $pause_i > 0}
-        set remaining_id [R $remaining CLUSTER MYID]
-        pause_process [srv -$pause_i pid]
-        after 2000
+    test "Raft autopromote: replace a failed yes voter and promote it again on recovery" {
+        set learner [raft_find_learner 0 6]
+        set old [raft_find_voter 0 6]
+        set old_id [R $old CLUSTER MYID]
+        set new_id [R $learner CLUSTER MYID]
+        set loglines [count_log_lines 0]
+        raft_set_voter $old yes
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        pause_process [srv -$old pid]
+        wait_for_condition 200 50 {
+            [cluster_all_see_flag {0} [list $old_id] fail] &&
+            [cluster_all_see_flag {0} [list $old_id] learner] &&
+            ![cluster_has_flag [cluster_get_node_by_id 0 $new_id] learner] &&
+            [CI 0 cluster_size] == 5
+        } else {fail "Failed voter was not replaced"}
+        verify_log_message 0 "*Applied ADD_VOTER*Applied DEL_VOTER*" $loglines
+        resume_process [srv -$old pid]
+        wait_for_condition 200 50 {
+            ![cluster_has_flag [cluster_get_node_by_id 0 $old_id] learner] &&
+            ![cluster_has_flag [cluster_get_node_by_id 0 $old_id] fail] && [CI 0 cluster_size] == 5
+        } else {fail "Recovered yes voter did not regain its vote"}
+    }
+}
+
+start_cluster 4 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
+    test "Raft autopromote: four auto members keep three voters and replace a failed one" {
+        set learner [raft_find_learner 0 4]
+        set old [raft_find_voter 0 4]
+        set other [raft_find_voter 0 4 $old]
+        assert {$learner > 0 && $old > 0 && $other > 0}
+        set failed [R $old CLUSTER MYID]
+        set loglines [count_log_lines 0]
+        pause_process [srv -$old pid]
+        wait_for_condition 100 50 {
+            [CI $learner cluster_raft_role] eq "follower" && [CI 0 cluster_size] == 3 &&
+            [cluster_has_flag [cluster_get_node_by_id 0 $failed] learner]
+        } else {fail "Failed voter was not replaced in the three-voter cluster"}
+        verify_log_message 0 "*Applied ADD_VOTER*Applied DEL_VOTER*" $loglines
+
+        # The leader and the replacement can still commit with another voter down.
+        pause_process [srv -$other pid]
+        assert_equal OK [R 0 CLUSTER DELSLOTS 0]
+    }
+}
+
+start_cluster 7 0 {overrides {cluster-protocol raft cluster-node-timeout 1500}} {
+    test "Raft autopromote: replace two failed voters one at a time" {
+        set learners {}
+        set failed_ids {}
+        for {set i 1} {$i < 7} {incr i} {
+            set id [R $i CLUSTER MYID]
+            if {[cluster_has_flag [cluster_get_node_by_id 0 $id] learner]} {
+                lappend learners $i
+                raft_set_voter $i no
+            }
+        }
+        assert_equal 2 [llength $learners]
+        set loglines [count_log_lines 0]
+        for {set i 1} {[llength $failed_ids] < 2} {incr i} {
+            if {$i in $learners} continue
+            lappend failed_ids [R $i CLUSTER MYID]
+            pause_process [srv -$i pid]
+        }
+        wait_for_condition 100 50 {[cluster_all_see_flag {0} $failed_ids fail]} else {fail "Missing FAIL flags"}
         assert_equal 5 [CI 0 cluster_size]
-        assert {[cluster_has_flag [cluster_get_node_by_id 0 $remaining_id] learner]}
-        resume_process [srv -$pause_i pid]
+        verify_no_log_message 0 "*Leader appended DEL_VOTER*" $loglines
+        R 0 DEBUG PAUSE-CRON 1
+        set index [CI 0 cluster_raft_last_applied]
+        foreach i $learners {raft_set_voter $i auto}
+        wait_for_condition 100 50 {
+            [CI 0 cluster_raft_last_applied] >= $index + 2
+        } else {fail "Learner policies did not apply"}
+        R 0 DEBUG PAUSE-CRON 0
+        wait_for_condition 200 50 {
+            [cluster_all_see_flag {0} $failed_ids learner] && [CI 0 cluster_size] == 5
+        } else {fail "Both failed voters were not replaced"}
+        foreach i $learners {assert_equal follower [CI $i cluster_raft_role]}
+        set log [exec tail -n +[expr {$loglines + 1}] < [srv 0 stdout]]
+        assert_equal {{Applied ADD_VOTER} {Applied DEL_VOTER} {Applied ADD_VOTER} {Applied DEL_VOTER}} \
+            [regexp -all -inline {Applied (?:ADD|DEL)_VOTER} $log]
+    }
+}
+
+start_cluster 8 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 1500}} {
+    test "Raft autopromote: two surplus failed voters are demoted before a learner is promoted" {
+        raft_set_voter 7 no
+        wait_for_raft_cluster_size 7
+        set failed_ids {}
+        foreach i {4 5 6} {
+            lappend failed_ids [R $i CLUSTER MYID]
+            pause_process [srv -$i pid]
+        }
+        wait_for_condition 200 50 {
+            [cluster_all_see_flag {0} $failed_ids fail] && [CI 0 cluster_size] == 5
+        } else {fail "Leader did not demote the two surplus failed voters"}
+        set failed_voters 0
+        foreach id $failed_ids {
+            if {![cluster_has_flag [cluster_get_node_by_id 0 $id] learner]} {incr failed_voters}
+        }
+        assert_equal 1 $failed_voters
+        assert_equal learner [CI 7 cluster_raft_role]
+
+        raft_set_voter 7 auto
+        wait_for_condition 200 50 {
+            [cluster_all_see_flag {0} $failed_ids learner] && [CI 7 cluster_raft_role] eq "follower" &&
+            [CI 0 cluster_size] == 5
+        } else {fail "The last failed voter was not replaced"}
+        foreach i {4 5 6} {resume_process [srv -$i pid]}
     }
 }
 
@@ -277,7 +376,14 @@ start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 500}} {
         assert {$new_leader_idx > 0}
 
         set remaining_id [R $remaining CLUSTER MYID]
-        raft_add_voter $new_leader_idx $remaining
+        raft_set_voter $remaining yes
+        set config [cluster_nodes_conf_path $new_leader_idx]
+        set policy [format {(?m)^%s \S*,voter=yes(?:,| )} $remaining_id]
+        wait_for_condition 100 50 {
+            [R $new_leader_idx CLUSTER SAVECONFIG] eq "OK" &&
+            [file_has_pattern $config $policy] &&
+            ![cluster_has_flag [cluster_get_node_by_id $new_leader_idx $remaining_id] learner]
+        } else {fail "New leader did not apply the yes policy and promote the voter"}
         resume_process [srv 0 pid]
         wait_for_raft_cluster_size 5
         assert {![cluster_has_flag [cluster_get_node_by_id $new_leader_idx $remaining_id] learner]}
@@ -308,7 +414,7 @@ start_cluster 6 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} 
     }
 }
 
-start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 1000}} {
+start_cluster 3 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 1000}} {
     test "Raft autopromote: FORGET can shrink the voter set to one node" {
         assert_equal OK [R 2 CLUSTER FLUSHSLOTS]
         assert_equal OK [R 0 CLUSTER FORGET [R 2 CLUSTER MYID]]

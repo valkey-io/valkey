@@ -1539,7 +1539,7 @@ test "Raft proto: a new leader uses its no-op as the retry index for inherited c
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set self [R 0 CLUSTER MYID]
         set peer [string repeat a 40]
-        set fd [raft_join_fake_follower $peer [string repeat b 40] auto]
+        set fd [raft_join_fake_follower $peer [string repeat b 40] yes]
         set last [raft_wait_for_fake_voters $fd 2]
         set epoch [dict get [cluster_get_node_by_id 0 $self] config_epoch]
 
@@ -2093,7 +2093,7 @@ test "Raft proto: the leader doesn't append a slot change that changes nothing" 
 # to the raft log (commit index unchanged, cluster state unchanged).
 # --------------------------------------------------------------------------
 
-start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 loglevel debug}} {
+start_cluster 1 1 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 2000 loglevel debug}} {
     set node_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
     set port [srv 0 port]

@@ -457,6 +457,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
  * with offset 0, so don't let it wait for the periodic broadcast. */
 static void clusterRaftSendOffsetsToNewFollowers(void) {
     clusterMsgSendBlock *block = clusterRaftBuildAllOffsetsMsg();
+    if (!block) return;
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -468,10 +469,10 @@ static void clusterRaftSendOffsetsToNewFollowers(void) {
          * stays set and nothing else would send them. */
         if (!n->link) continue;
         rd->send_offsets = 0;
-        if (block) clusterLinkSendBlock(n->link, block);
+        clusterLinkSendBlock(n->link, block);
     }
     dictReleaseIterator(di);
-    if (block) clusterMsgSendBlockDecrRefCount(block);
+    clusterMsgSendBlockDecrRefCount(block);
 }
 
 /* --------------------------------------------------------------------------

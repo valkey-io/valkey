@@ -309,11 +309,10 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_tty_cli "Escape character in JSON mode" {
-        # reverse solidus
-        r hset solidus \/ \/
-        assert_equal \/ \/ [run_cli hgetall solidus]
-        set escaped_reverse_solidus \"\\"
-        assert_equal $escaped_reverse_solidus $escaped_reverse_solidus [run_cli --json hgetall \/]
+        # backslash and double quote
+        r hset escapes "\\" "\""
+        assert_equal "1) \"\\\\\"\n2) \"\\\"\"" [run_cli hgetall escapes]
+        assert_equal {{"\\":"\""}} [run_cli --json hgetall escapes]
         # non printable (0xF0 in ISO-8859-1, not UTF-8(0xC3 0xB0))
         set eth "\u00f0\u0065"
         r hset eth test $eth
@@ -880,6 +879,7 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
     test "valkey-cli make sure selected db survives connection drops" {    
         set fd [open_cli]
+        test_defer [list close_cli $fd]
                 
         # Select the database        
         assert_equal "OK" [run_command $fd "select $::dbnum"]

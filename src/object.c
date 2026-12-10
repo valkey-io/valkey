@@ -1519,7 +1519,6 @@ void freeMemoryOverheadData(struct serverMemOverhead *mh) {
  * information used for the MEMORY OVERHEAD and INFO command. The returned
  * structure pointer should be freed calling freeMemoryOverheadData(). */
 struct serverMemOverhead *getMemoryOverheadData(void) {
-    int j;
     size_t mem_total = 0;
     size_t mem = 0;
     size_t zmalloc_used = zmalloc_used_memory();
@@ -1579,7 +1578,7 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
 
     mem = 0;
     if (server.aof_state != AOF_OFF) {
-        mem += sdsAllocSize(server.aof_buf);
+        mem += sdsAllocSize(server.aof_buf) + sdsAllocSize(server.aof_retry_buf);
     }
     mh->aof_buffer = mem;
     mem_total += mem;
@@ -1590,15 +1589,13 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
     mh->functions_caches = functionsMemoryOverhead();
     mem_total += mh->functions_caches;
 
-    for (j = 0; j < server.dbnum; j++) {
-        serverDb *db = server.db[j];
-        if (db == NULL) continue;
-
+    serverDb *db;
+    forEachCreatedDb(db) {
         unsigned long long keyscount = kvstoreSize(db->keys);
 
         mh->total_keys += keyscount;
         mh->db = zrealloc(mh->db, sizeof(mh->db[0]) * (mh->num_dbs + 1));
-        mh->db[mh->num_dbs].dbid = j;
+        mh->db[mh->num_dbs].dbid = db->id;
 
         mem = kvstoreMemUsage(db->keys) + keyscount * sizeof(robj);
         mh->db[mh->num_dbs].overhead_ht_main = mem;
@@ -1619,8 +1616,12 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
     }
 
     mh->overhead_total = mem_total;
-    mh->dataset = zmalloc_used - mem_total;
-    mh->peak_perc = (float)zmalloc_used * 100 / mh->peak_allocated;
+    /* Overhead estimates (e.g. incremental client memory tracking, shared
+     * objects attributed per client, or non-atomic cross-thread zmalloc reads)
+     * can transiently or structurally exceed zmalloc_used; clamp to 0 to avoid
+     * unsigned size_t underflow in dataset, dataset_perc, and bytes_per_key. */
+    mh->dataset = zmalloc_used > mem_total ? zmalloc_used - mem_total : 0;
+    mh->peak_perc = mh->peak_allocated ? (float)zmalloc_used * 100 / mh->peak_allocated : 0;
 
     /* Metrics computed after subtracting the startup memory from
      * the total memory. */
@@ -1802,6 +1803,18 @@ uint8_t objectGetLFUFrequency(robj *o) {
     objectSetLRU(o, lfu_getFrequency(objectGetLRU(o), &freq));
     return freq;
 }
+
+/* Return the LFU frequency WITHOUT maintaining the value.
+ * In most cases, every time the LFU is read, the value should be maintained
+ * with the decay applied (objectGetLFUFrequency).  However in special cases
+ * where we want to avoid changing the memory (like a background thread or a
+ * forked save) use this instead. */
+uint8_t objectGetLFUFrequencyReadOnly(const robj *o) {
+    uint8_t freq;
+    lfu_getFrequency(objectGetLRU(o), &freq);
+    return freq;
+}
+
 
 /* Return the LRU idle time for an object. */
 uint32_t objectGetLRUIdleSecs(robj *o) {

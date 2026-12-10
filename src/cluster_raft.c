@@ -227,7 +227,7 @@ typedef struct {
     unsigned int todo_update_slot_coverage : 1;
     unsigned int todo_connect_nodes : 1;
     unsigned int todo_broadcast_ae : 1;
-    unsigned int todo_send_offsets : 1;
+    unsigned int todo_send_needed_offsets : 1;
     unsigned int todo_retry_proposals : 1;
     unsigned int todo_retry_deferred : 1; /* For proposals that need rebasing of new epoch */
     unsigned int todo_retry_after : 1;    /* A pending proposal has reached its retry_after index. */
@@ -2758,7 +2758,7 @@ static int clusterRaftProcessAppendEntriesResponse(clusterLink *link, int argc, 
          * our log now, so it knows the nodes, except ones it hasn't applied
          * yet: those get theirs in the periodic broadcast. */
         if (!rd->replicating) rd->needs_offsets = 1;
-        if (rd->needs_offsets) rs->todo_send_offsets = 1;
+        if (rd->needs_offsets) rs->todo_send_needed_offsets = 1;
         rd->replicating = 1;
         /* Installed: a newer snapshot needn't wait for the resend timeout. */
         if (follower_last_index >= rd->last_snapshot_index) rd->last_snapshot_time = 0;
@@ -4107,8 +4107,8 @@ static void clusterRaftBeforeSleep(bool blocked) {
         rs->todo_broadcast_ae = 0;
         if (rs->role == RAFT_ROLE_LEADER) clusterRaftBroadcastAppendEntries();
     }
-    if (rs->todo_send_offsets) {
-        rs->todo_send_offsets = 0;
+    if (rs->todo_send_needed_offsets) {
+        rs->todo_send_needed_offsets = 0;
         if (rs->role == RAFT_ROLE_LEADER) clusterRaftSendOffsetsToNewFollowers();
     }
     clusterRaftProcessPendingReads();

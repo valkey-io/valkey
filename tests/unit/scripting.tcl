@@ -1887,6 +1887,27 @@ start_server {tags {"scripting external:skip tls:skip"}} {
         assert_equal PONG [$rd2 read]
     }
 
+    test {A forked debugging session works after the client that enabled debugging disconnects} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list $rd1 close]
+        set rd2 [valkey_deferring_client]
+        test_defer [list catch [list $rd2 close]]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Close the enabling client before the session starts.
+        $rd2 close
+
+        $rd1 eval {return 'hello'} 0
+        assert_match {*Stopped at*} [$rd1 read]
+        $rd1 write "*1\r\n\$8\r\ncontinue\r\n"
+        $rd1 flush
+        assert_equal {<endsession>} [$rd1 read]
+        assert_equal hello [$rd1 read]
+    }
+
     test {A second debugging client gets a working session after the first session ends} {
         set rd1 [valkey_deferring_client]
         test_defer [list catch [list $rd1 close]]
@@ -2066,6 +2087,35 @@ start_server {tags {"scripting needs:debug external:skip"}} {
         assert_match {*PONG*} $ret
         reconnect
         assert_equal [r ping] {PONG}
+    }
+
+    test {Test scripting debug eval compile error does not leak Lua stack slots} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # lua_checkstack() refuses to reserve past 8000 slots, so leaking one per
+        # failed eval would make the server command below fail its stack check.
+        set cmd "*2\r\n\$4\r\neval\r\n\$3\r\n1 +\r\n"
+        for {set j 0} {$j < 8000} {incr j} {
+            r write $cmd
+            r flush
+            assert_match {*Error compiling code*} [r read]
+        }
+        r write "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
+        r flush
+        assert_match {*PONG*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug eval prints a table at the max nesting depth} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # At this depth the printer needs more stack than the line hook reserves.
+        set code "[string repeat \{ 10]1[string repeat \} 10]"
+        r write "*2\r\n\$4\r\neval\r\n\$[string length $code]\r\n$code\r\n"
+        r flush
+        set expected "<retval> [string repeat \{ 10]<max recursion level reached! Nested table?>[string repeat "; \}" 10]"
+        assert_equal $expected [lindex [r read] 0]
+        reconnect
     }
 
     test {Test scripting debug session survives SCRIPT FLUSH ASYNC that recreates the Lua state} {

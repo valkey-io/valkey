@@ -1779,9 +1779,7 @@ static void resetDeferredReplyBuffer(client *c) {
 /* Move the client deferred reply buffer into the client reply buffer and put the client
  * in the pending write queue. */
 void commitDeferredReplyBuffer(client *c, int skip_if_blocked) {
-    if (skip_if_blocked && c->flag.blocked) return;
-    /* Only the EXEC client's reply must wait for the EXEC-end notification. */
-    if (skip_if_blocked && server.in_exec && c == server.current_client) return;
+    if (c->flag.defer_exec_reply || (skip_if_blocked && c->flag.blocked)) return;
 
     if (!isDeferredReplyEnabled(c) || (c->deferred_reply && listLength(c->deferred_reply) == 0)) {
         resetDeferredReplyBuffer(c);

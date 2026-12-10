@@ -356,6 +356,7 @@ void execCommand(client *c) {
 
     /* Defer EXEC replies so the EXEC-end notification can still BlockClient. */
     initDeferredReplyBuffer(c);
+    c->flag.defer_exec_reply = 1;
 
     /* we do not want to allow blocking commands inside multi */
     c->flag.deny_blocking = 1;
@@ -430,6 +431,7 @@ void execCommand(client *c) {
 
     server.in_exec = 0;
     notifyModulesExecEnded(c);
+    c->flag.defer_exec_reply = 0;
     commitDeferredReplyBuffer(c, 1);
 }
 

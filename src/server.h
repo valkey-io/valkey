@@ -1287,6 +1287,7 @@ typedef struct ClientFlags {
     uint64_t import_source : 1;            /* This client is importing data to server and can visit expired key. */
     uint64_t buffered_reply : 1;           /* Indicates the reply for the current command was buffered, either in client::reply
                                               or client::buf. */
+    uint64_t defer_exec_reply : 1;         /* Hold the EXEC reply until all EXEC-end callbacks return. */
     uint64_t keyspace_notified : 1;        /* Indicates that a keyspace notification was triggered during the execution of the
                                               current command. */
     uint64_t argv_borrowed : 1;            /* The argv array and its elements are borrowed from the caller (VM_CallArgv) and must not be freed. */

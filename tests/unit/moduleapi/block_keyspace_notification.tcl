@@ -85,7 +85,7 @@ start_server {tags {"modules"}} {
         }
         $rd1 close
     }
-    test {Blocking EXEC-end notification holds pipelined commands} {
+    test {Blocking after a nested notification holds the EXEC reply and pipelined commands} {
         wait_for_blocked_clients_count 0
         r b_keyspace.clear
         set rd1 [valkey_deferring_client]
@@ -96,10 +96,10 @@ start_server {tags {"modules"}} {
         $rd1 ping
         resume_process [srv 0 pid]
         wait_for_blocked_clients_count 1
-        wait_for_blocked_clients_count 0 300 10
         assert_equal {OK} [$rd1 read]
         assert_equal {QUEUED} [$rd1 read]
         assert_equal {1} [$rd1 read]
+        assert_equal 0 [s 0 blocked_clients]
         assert_equal {PONG} [$rd1 read]
         $rd1 close
     }

@@ -131,6 +131,26 @@ tags "modules" {
             r DEBUG SET-ACTIVE-EXPIRE 1
         } {OK} {needs:debug}
 
+        test {Test post notification job after CLIENT PAUSE inside a transaction} {
+            r flushall
+            set repl [attach_to_replication_stream]
+
+            # 'read_x' triggers a post notification job that reads 'x'. Its nested
+            # call() must not end the transaction's pause exemption before the
+            # transaction is propagated.
+            r multi
+            r client pause 10000 write
+            r set read_x 1
+            assert_equal {OK OK} [r exec]
+            r client unpause
+
+            assert_replication_stream $repl {
+                {select *}
+                {set read_x 1}
+            }
+            close_replication_stream $repl
+        }
+
         test {Test nested keyspace notification} {
             r flushall
             set repl [attach_to_replication_stream]

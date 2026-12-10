@@ -312,7 +312,7 @@ typedef struct {
     uint64_t acked_round;                 /* Highest AE round this peer acked, for ReadIndex */
     unsigned int pending_fail_change : 1; /* NODE_FAIL or NODE_RECOVER in flight */
     unsigned int replicating : 1;         /* Acked an AE: pipeline the next ones */
-    unsigned int send_offsets : 1;        /* Leader: send it the known offsets in beforeSleep */
+    unsigned int needs_offsets : 1;       /* Leader: send it the known offsets in beforeSleep */
 } clusterNodeRaftData;
 
 #define RAFT_NODE(n) ((clusterNodeRaftData *)(n)->protocol_data)
@@ -463,12 +463,12 @@ static void clusterRaftSendOffsetsToNewFollowers(void) {
     while ((de = dictNext(di)) != NULL) {
         clusterNode *n = dictGetVal(de);
         clusterNodeRaftData *rd = RAFT_NODE(n);
-        if (n == myself || !rd->send_offsets) continue;
+        if (n == myself || !rd->needs_offsets) continue;
         /* The ACK came on its link to us while ours is down. Keep the flag and
          * send on a later ACK: if it restarts before we reconnect, replicating
          * stays set and nothing else would send them. */
         if (!n->link) continue;
-        rd->send_offsets = 0;
+        rd->needs_offsets = 0;
         clusterRaftSendBlock(n->link, block);
     }
     dictReleaseIterator(di);
@@ -2757,8 +2757,8 @@ static int clusterRaftProcessAppendEntriesResponse(clusterLink *link, int argc, 
         /* It may have restarted or joined, and then it knows no offsets. It has
          * our log now, so it knows the nodes, except ones it hasn't applied
          * yet: those get theirs in the periodic broadcast. */
-        if (!rd->replicating) rd->send_offsets = 1;
-        if (rd->send_offsets) rs->todo_send_offsets = 1;
+        if (!rd->replicating) rd->needs_offsets = 1;
+        if (rd->needs_offsets) rs->todo_send_offsets = 1;
         rd->replicating = 1;
         /* Installed: a newer snapshot needn't wait for the resend timeout. */
         if (follower_last_index >= rd->last_snapshot_index) rd->last_snapshot_time = 0;

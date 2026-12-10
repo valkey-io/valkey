@@ -187,34 +187,20 @@ tags {"benchmark network external:skip logreqres:skip"} {
         }
 
         test {benchmark: a write to a closed connection exits instead of spinning} {
-            r config resetstat
             r flushall
-            set cmd [valkeybenchmark $master_host $master_port "-c 2 -P 1000 -d 100000 -n 20000 -r 1000 -t set"]
+            set old_bulk [lindex [r config get proto-max-bulk-len] 1]
+            # The server rejects the first bulk header and closes the connection
+            # while each client is still writing its 12 MB pipeline.
+            r config set proto-max-bulk-len 1mb
+            set cmd [valkeybenchmark $master_host $master_port "-c 2 -P 8 -d 1500000 -n 100 -t set"]
             set out [tmpfile bench_out]
             set rcfile [tmpfile bench_rc]
             set pid [exec sh -c {o=$1; r=$2; shift 2; "$@" >"$o" 2>&1; echo $? >"$r"} sh $out $rcfile {*}$cmd &]
             try {
-                wait_for_condition 300 10 {
-                    [string length [cmdstat set]]
-                } else {
-                    fail "valkey-benchmark did not start sending"
-                }
-                set me [r client id]
-                set victim {}
-                foreach line [split [r client list] "\n"] {
-                    if {[regexp {^id=(\d+) } $line -> id] && $id != $me} { set victim $id; break }
-                }
-                # A 100 MB batch per client keeps it writing past the pause on a fast
-                # host. Stop the server so it backs up, then kill one of the two
-                # clients right after resuming; freeing it would leave -n unreachable.
-                pause_process [srv 0 pid]
-                after 200
-                resume_process [srv 0 pid]
-                r client kill id $victim
                 wait_for_condition 100 100 {
                     [file exists $rcfile] && [file size $rcfile] > 0
                 } else {
-                    fail "valkey-benchmark still running 10s after its client was killed"
+                    fail "valkey-benchmark still running 10s after the server closed its connection"
                 }
                 set fd [open $rcfile]
                 set rc [string trim [read $fd]]
@@ -229,6 +215,8 @@ tags {"benchmark network external:skip logreqres:skip"} {
                     catch {exec pkill -P $pid}
                     catch {exec kill -9 $pid}
                 }
+                file delete $out $rcfile
+                r config set proto-max-bulk-len $old_bulk
                 r flushall
             }
         }

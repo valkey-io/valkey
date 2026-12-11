@@ -144,7 +144,7 @@ noobj:
  * pass sorting parameters via the global 'server' structure */
 int sortCompare(const void *s1, const void *s2) {
     const serverSortObject *so1 = s1, *so2 = s2;
-    int cmp;
+    int cmp = 0;
 
     if (!server.sort_alpha) {
         /* Numeric sorting. Here it's trivial as we precomputed scores */
@@ -160,7 +160,6 @@ int sortCompare(const void *s1, const void *s2) {
         }
     } else {
         /* Alphanumeric sorting */
-        cmp = 0;
         if (server.sort_bypattern) {
             if (!so1->u.cmpobj || !so2->u.cmpobj) {
                 /* At least one compare object is NULL. A missing value sorts

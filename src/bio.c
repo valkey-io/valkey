@@ -275,6 +275,7 @@ void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
     job->fd_args.offset = reploff;
+    job->fd_args.aof_fd_gen = server.aof_fd_gen;
     job->fd_args.buf = buf;
     job->fd_args.need_reclaim_cache = 0;
     /* Read on the main thread, which DEBUG aof-flush-sleep writes. */
@@ -301,7 +302,7 @@ static void bioProcessAofFlushOffload(bio_job *job) {
     ssize_t nwritten = aofWrite(job->fd_args.fd, buf, to_write);
     if (nwritten != (ssize_t)len) {
         err = (nwritten == -1) ? errno : ENOSPC;
-    } else if (valkey_fsync(job->fd_args.fd) == -1) {
+    } else if (aofFsync(job->fd_args.fd) == -1) {
         err = errno;
     }
 
@@ -314,7 +315,9 @@ static void bioProcessAofFlushOffload(bio_job *job) {
         atomic_store_explicit(&server.aof_bio_flush_errno, err, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_ERR, memory_order_release);
     } else {
-        atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
+        if (atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire) == C_OK) {
+            atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
+        }
         atomic_store_explicit(&server.aof_bio_flush_size, len, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_DONE, memory_order_release);
     }

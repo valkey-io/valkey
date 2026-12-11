@@ -62,8 +62,9 @@ AE_ACK <term> <success> <verified-log-index> <round> <repl-offset>
 
 INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     Sent by the leader instead of AE to a follower that needs entries
-    the leader has trimmed. Followed by the node lines of the leader's
-    state. See InstallSnapshot below.
+    the leader has trimmed, or entries that removed it from the cluster
+    before it was added again. Followed by the node lines of the
+    leader's state. See InstallSnapshot below.
 
 VOTE_REQ <candidate-id> <term> <last-log-index> <last-log-term>
     RequestVote. Sent by candidates during elections.
@@ -446,7 +447,9 @@ leader takes another cluster ID, it can't join a cluster until CLUSTER RESET,
 also the one it was removed from. So its CLUSTER MEET fails, and a MEET from
 another node is answered with `MEET_REJECTED forgotten`, which makes that
 node's CLUSTER MEET fail with a hint to use CLUSTER RESET. A CLUSTER MEET
-still pending when the node is removed fails the same way.
+still pending when the node is removed fails the same way. After CLUSTER
+RESET SOFT, the node keeps its node ID, so when it's added again, the leader
+sends it a snapshot instead of its old NODE_FORGET (see InstallSnapshot).
 
 ### Two singletons meeting
 
@@ -914,7 +917,11 @@ an entry it has trimmed, it sends a snapshot instead.
 ### InstallSnapshot
 
 When a follower needs entries that the leader has trimmed, the leader
-sends `INSTALL_SNAPSHOT` instead of AE. The message contains:
+sends `INSTALL_SNAPSHOT` instead of AE. It also does for a node that was
+removed and added again with the same node ID, e.g. after CLUSTER RESET
+SOFT, if the entries it needs include its NODE_FORGET. The node must not
+apply it: it would forget its peers, and the later entries don't add
+them back. The message contains:
 
     INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     <node line 1>

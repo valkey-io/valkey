@@ -131,6 +131,36 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft}}
     }
 }
 
+start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft}} {
+    test "Raft MEET: a member that is removed can join its cluster again after a soft reset" {
+        R 0 CLUSTER MEET [srv -1 host] [srv -1 port]
+        R 0 CLUSTER MEET [srv -2 host] [srv -2 port]
+        wait_for_raft_cluster_size 3
+        R 0 CLUSTER ADDSLOTSRANGE 0 100
+
+        R 0 CLUSTER FORGET [R 2 CLUSTER MYID]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_known_nodes] == 2 && [CI 2 cluster_known_nodes] == 1
+        } else {
+            fail "Node 2 wasn't removed"
+        }
+
+        # A soft reset keeps the node ID, so the log has the node's NODE_FORGET
+        # before its new NODE_JOIN. It must not forget its peers again.
+        R 2 CLUSTER RESET SOFT
+        R 2 CLUSTER MEET [srv 0 host] [srv 0 port]
+        wait_for_condition 50 100 {
+            [CI 2 cluster_known_nodes] == 3 &&
+            [CI 2 cluster_size] == [CI 0 cluster_size] &&
+            [CI 2 cluster_slots_assigned] == 101
+        } else {
+            fail "Node 2 has [CI 2 cluster_known_nodes] nodes, [CI 2 cluster_size] voters and\
+                  [CI 2 cluster_slots_assigned] slots, the leader [CI 0 cluster_size] voters"
+        }
+        raft_wait_for_same_cluster_id {0 1 2}
+    }
+}
+
 start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}} {
     test "Raft MEET: merging two clusters is rejected" {
         # Form two separate 2-node clusters.

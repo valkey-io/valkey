@@ -695,6 +695,14 @@ class AofBioRecoveryTest : public ::testing::Test {
         server.aof_buf = sdsempty();
         server.aof_retry_buf = sdsempty();
         server.aof_fd = -1;
+        server.aof_pipe[0] = -1;
+        server.aof_pipe[1] = -1;
+        server.bio_aof_offload_enabled = 0;
+        server.aof_bio_flush_state = AOF_BIO_FLUSH_IDLE;
+        server.aof_bio_flush_errno = 0;
+        server.aof_bio_flush_size = 0;
+        server.aof_bio_flush_buf_alloc = 0;
+        server.aof_bio_flush_timed_out = 0;
         server.aof_last_write_status = C_OK;
         server.aof_last_write_errno = 0;
         server.aof_bio_fsync_status = C_OK;
@@ -731,6 +739,14 @@ class AofBioRecoveryTest : public ::testing::Test {
             close(open_fds[i]);
         }
         num_open_fds = 0;
+        server.bio_aof_offload_enabled = 0;
+        server.aof_pipe[0] = -1;
+        server.aof_pipe[1] = -1;
+        server.aof_bio_flush_state = AOF_BIO_FLUSH_IDLE;
+        server.aof_bio_flush_errno = 0;
+        server.aof_bio_flush_size = 0;
+        server.aof_bio_flush_buf_alloc = 0;
+        server.aof_bio_flush_timed_out = 0;
         if (server.aof_fd != -1) {
             close(server.aof_fd);
             server.aof_fd = -1;
@@ -1486,4 +1502,60 @@ TEST_F(AofBioRecoveryTest, RewriteStartupFailuresCountAndEngageBackoff) {
     EXPECT_EQ(aofRewriteLimited(), 1);
     server.unixtime = 1180;
     EXPECT_EQ(aofRewriteLimited(), 0);
+}
+
+TEST_F(AofBioRecoveryTest, BioAofOffloadDoesNotAdvanceOffsetWhileFsyncErrorLatched) {
+    initAofDirAndOpen();
+    ASSERT_EQ(pipe(server.aof_pipe), 0);
+    trackFd(server.aof_pipe[0]);
+    trackFd(server.aof_pipe[1]);
+    server.replicas = listCreate();
+    replyBlockingInit();
+
+    server.aof_state = AOF_ON;
+    server.aof_fsync = AOF_FSYNC_ALWAYS;
+    server.bio_aof_offload_enabled = 1;
+    server.aof_bio_fsync_status = C_ERR;
+    server.aof_bio_fsync_errno = EIO;
+    server.aof_bio_fsync_error_gen = server.aof_fd_gen;
+    server.fsynced_reploff = 100;
+    server.fsynced_reploff_pending = 100;
+    server.primary_repl_offset = 300;
+    server.aof_buf = sdscat(server.aof_buf, "*1\r\n$4\r\nPING\r\n");
+
+    flushAppendOnlyFile(0);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    EXPECT_EQ(server.aof_bio_flush_state, AOF_BIO_FLUSH_DONE);
+    EXPECT_EQ(server.fsynced_reploff_pending, 100);
+    EXPECT_EQ(server.aof_bio_fsync_status, C_ERR);
+    EXPECT_EQ(getDurablyCommittedOffset(), 100);
+
+    /* Reaping the completed offload job must not advance fsynced_reploff_pending
+     * or durable reply-blocking progress while C_ERR remains latched. */
+    flushAppendOnlyFile(0);
+    EXPECT_EQ(server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE);
+    EXPECT_EQ(server.fsynced_reploff_pending, 100);
+    EXPECT_EQ(getDurablyCommittedOffset(), 100);
+
+    /* Once the latched error is cleared, subsequent offloaded flushes advance normally. */
+    server.aof_bio_fsync_status = C_OK;
+    server.aof_bio_fsync_errno = 0;
+    server.aof_bio_fsync_error_gen = 0;
+    server.primary_repl_offset = 350;
+    server.aof_buf = sdscat(server.aof_buf, "*1\r\n$4\r\nPING\r\n");
+
+    flushAppendOnlyFile(0);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    EXPECT_EQ(server.aof_bio_flush_state, AOF_BIO_FLUSH_DONE);
+    EXPECT_EQ(server.fsynced_reploff_pending, 350);
+    EXPECT_EQ(getDurablyCommittedOffset(), 350);
+
+    flushAppendOnlyFile(0);
+    EXPECT_EQ(server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE);
+
+    server.bio_aof_offload_enabled = 0;
+    replyBlockingPublishDurableOffset();
+    replyBlockingCleanup();
+    listRelease(server.replicas);
+    server.replicas = NULL;
 }

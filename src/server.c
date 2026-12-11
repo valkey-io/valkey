@@ -1743,6 +1743,9 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      * call this function when needed. */
     updateDictResizePolicy();
 
+    /* A stuck offloaded AOF write: log it, then give up on it. */
+    aofOffloadFlushCheckStuck();
+
     /* AOF postponed flush: Try at every cron cycle if the slow fsync
      * completed. */
     if ((server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) && server.aof_flush_postponed_start) {
@@ -1965,6 +1968,11 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
          * command yields to the event loop. */
         processed += processPendingReplStreamDecode();
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);
+        /* Durability of not-yet-fsynced replies is enforced per-client by the
+         * reply-blocking boundary (disallowed_byte_offset) and the write cap in
+         * _writeToClient()/writevToClient(), so we can flush unconditionally here
+         * just like the main beforeSleep path: durable/clean replies go out now
+         * while blocked bytes stay capped until the fsync completes. */
         processed += handleClientsWithPendingWrites();
         int last_processed = 0;
         do {
@@ -2078,6 +2086,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
          * wake them up ASAP. */
         if (listLength(server.clients_waiting_acks) && prev_fsynced_reploff != server.fsynced_reploff) dont_sleep = 1;
     }
+    notifyReplyBlockingProgress();
 
     /* Handle writes with pending output buffers. */
     int client_writes = handleClientsWithPendingWrites();
@@ -2462,9 +2471,15 @@ void initServerConfig(void) {
     server.aof_flush_sleep = 0;
     server.aof_last_fsync = time(NULL) * 1000;
     server.aof_cur_timestamp = 0;
+    atomic_store_explicit(&server.aof_bio_flush_state, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
     server.aof_running_checksum = 0;
     server.aof_integrity_active = 0;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
+    server.bio_aof_offload_enabled = 0;
+    server.aof_offload_soft_timeout = 2000;
+    server.aof_offload_hard_timeout = 15000;
     server.aof_rewrite_time_last = -1;
     server.aof_rewrite_time_start = -1;
     server.aof_lastbgrewrite_status = C_OK;
@@ -2987,6 +3002,7 @@ void resetServerStats(void) {
         memset(server.inst_metric[j].samples, 0, sizeof(server.inst_metric[j].samples));
     }
     server.stat_aof_rewrites = 0;
+    server.stat_aof_offload_flush_timeouts = 0;
     server.stat_rdb_saves = 0;
     server.stat_aofrw_consecutive_failures = 0;
     server.stat_net_input_bytes = 0;
@@ -3064,6 +3080,8 @@ serverDb *createDatabase(int id) {
     db->ready_keys = dictCreate(&objectKeyPointerValueDictType);
     db->watched_keys = dictCreate(&keylistDictType);
     db->id = id;
+
+    replyBlockingInitDatabase(db);
     resetDbExpiryState(db);
     return db;
 }
@@ -3311,6 +3329,14 @@ void initServer(void) {
         serverPanic("Error registering the readable event for the module pipe.");
     }
 
+    /* Create pipe for BIO AOF flush completion wakeup. */
+    if (anetPipe(server.aof_pipe, O_CLOEXEC | O_NONBLOCK, O_CLOEXEC | O_NONBLOCK) == -1) {
+        serverPanic("Error creating the AOF pipe: %s", strerror(errno));
+    }
+    if (aeCreateFileEvent(server.el, server.aof_pipe[0], AE_READABLE, aofPipeReadable, NULL) == AE_ERR) {
+        serverPanic("Error registering the readable event for the AOF pipe.");
+    }
+
     /* Register before and after sleep handlers (note this needs to be done
      * before loading persistence since it is used by processEventsWhileBlocked. */
     aeSetBeforeSleepProc(server.el, beforeSleep);
@@ -3351,6 +3377,8 @@ void initServer(void) {
 
     /* Initialize the EVAL scripting component. */
     evalInit();
+
+    replyBlockingInit();
 
     applyWatchdogPeriod();
 
@@ -4108,7 +4136,9 @@ static void propagatePendingCommands(void) {
  * optimization, since that would silently skip real pending work. */
 static inline int hasPostExecutionUnitPendingWork(void) {
     return moduleHasPostExecUnitJobs() || server.also_propagate.numops || server.busy_module_yield_flags ||
-           bgIteration_iterationActive();
+           bgIteration_iterationActive() ||
+           (server.bio_aof_offload_enabled && (hasPendingUncommittedData() || hasPendingDeferredTasks() ||
+                                               server.reply_blocking.has_placeholder_responses));
 }
 
 /* Performs operations that should be performed after an execution unit ends.
@@ -4145,6 +4175,13 @@ void postExecutionUnitOperations(void) {
         /* If we are at the top-most call() and not inside an active module
          * context (e.g. within a module timer) we can propagate what we accumulated. */
         propagatePendingCommands();
+
+        /* Apply the final offset to the keys, databases and deferred tasks
+         * (keyspace events, invalidations) from this unit. Must run after
+         * propagatePendingCommands() so the offset is final.
+         * hasPostExecutionUnitPendingWork() accounts for them, so this is never
+         * skipped by the gate above. */
+        if (server.bio_aof_offload_enabled) replyBlockingStampOrDeferExecutionUnit();
 
         /* Module subsystem post-execution-unit logic */
         modulePostExecutionUnitOperations();
@@ -4223,6 +4260,7 @@ void call(client *c, int flags) {
     struct ClientFlags client_old_flags = c->flag;
 
     struct serverCommand *real_cmd = c->realcmd;
+    if (server.bio_aof_offload_enabled) recordReplOffsetBaseline(c);
     client *prev_client = server.executing_client;
     server.executing_client = c;
 
@@ -4479,6 +4517,11 @@ void call(client *c, int flags) {
 
     /* Do some maintenance job and cleanup */
     afterCommand(c);
+    /* Track replication offset for reply-blocking. This must stay in call()
+     * rather than inside afterCommand() because blocked.c also calls
+     * afterCommand() outside call() (including after processCommandAndResetClient()
+     * has already reset c->argv). */
+    if (server.bio_aof_offload_enabled) computeCommandBlockingOffset(c);
 
     /* Remember the replication offset of the client, right after its last
      * command that resulted in propagation. */
@@ -5029,6 +5072,14 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    /* A demoted primary must not serve its own writes that are not durable. */
+    if (server.primary_host && is_denystale_command && !obey_client && replyBlockingDeniesStaleReads()) {
+        rejectCommandFormat(c, 1,
+                            "-MASTERDOWN Demoted with writes that are not durable; commands are refused until the "
+                            "resync with the new primary");
+        return C_OK;
+    }
+
     /* Loading DB? Return an error if the command has not the
      * CMD_LOADING flag. */
     if (server.loading && !server.async_loading && is_denyloading_command) {
@@ -5090,8 +5141,13 @@ int processCommand(client *c) {
         queueMultiCommand(c, cmd_flags);
         addReply(c, shared.queued);
     } else {
+        /* Finalize only what was begun: the command itself may toggle the
+         * feature (CONFIG SET bio-aof-offload-enabled). */
+        int reply_blocking = server.bio_aof_offload_enabled;
+        if (reply_blocking) beginCommandReplyBlocking(c);
         int flags = CMD_CALL_FULL;
         call(c, flags);
+        if (reply_blocking) finalizeCommandReplyBlocking(c);
         if (listLength(server.ready_keys) && !isInsideYieldingLongCommand()) handleClientsBlockedOnKeys();
     }
     return C_OK;
@@ -5391,6 +5447,12 @@ int finishShutdown(void) {
     /* Handle cluster-related matters when shutdown. */
     if (server.cluster_enabled) clusterHandleServerShutdown(failover);
 
+    /* The auto failover above feeds CLUSTER FAILOVER to the replicas but not
+     * to the AOF, which was fsynced already. With the AOF buffer empty this
+     * marks everything propagated as fsynced, so reply blocking's replica
+     * send limit does not hold the failover request back. */
+    if (server.aof_state != AOF_OFF) flushAppendOnlyFile(1);
+
     /* Best effort flush of replica output buffers, so that we hopefully
      * send them pending writes. */
     flushReplicasOutputBuffers();
@@ -5399,6 +5461,10 @@ int finishShutdown(void) {
     closeListeningSockets(1);
 
     moduleUnloadAllModules();
+
+    /* Cleanup reply-blocking tracking resources, after modules are unloaded:
+     * a module's OnUnload may write keys, which reach trackModifiedKey(). */
+    replyBlockingCleanup();
 
     /* Module unloading may drain IO queues, so stop workers afterward. */
     killIOThreads();
@@ -5536,6 +5602,7 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   {CMD_MOVABLE_KEYS, "movablekeys"},
                                   {CMD_ALLOW_BUSY, "allow_busy"},
                                   /* {CMD_TOUCHES_ARBITRARY_KEYS,  "TOUCHES_ARBITRARY_KEYS"}, Hidden on purpose */
+                                  /* {CMD_KEYSPACE_GLOBAL,  "KEYSPACE_GLOBAL"}, Hidden on purpose */
                                   {0, NULL}};
     addReplyCommandFlags(c, cmd->flags, flagNames);
 }
@@ -6866,7 +6933,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     "aof_pending_rewrite:%d\r\n", server.aof_rewrite_scheduled,
                     "aof_buffer_length:%zu\r\n", sdslen(server.aof_buf) + sdslen(server.aof_retry_buf),
                     "aof_pending_bio_fsync:%lu\r\n", bioPendingJobsOfType(BIO_AOF_FSYNC),
-                    "aof_delayed_fsync:%lu\r\n", server.aof_delayed_fsync));
+                    "aof_delayed_fsync:%lu\r\n", server.aof_delayed_fsync,
+                    "aof_offload_flush_in_flight_ms:%lld\r\n", aofOffloadFlushInFlightMs(),
+                    "aof_offload_flush_timeouts:%lld\r\n", server.stat_aof_offload_flush_timeouts));
         }
 
         if (server.loading) {
@@ -7292,6 +7361,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
 
         info = forkless_catDebugInfo(info);
         info = throttleRepl_sdscatInfoDebugMetrics(info);
+        /* The reply-blocking fields are reported under the hidden Debug section,
+         * not a customer-facing INFO section. */
+        info = genReplyBlockingInfoString(info);
     }
 
     return info;

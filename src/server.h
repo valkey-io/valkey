@@ -37,7 +37,9 @@
 #include "rio.h"
 #include "commands.h"
 #include "allocator_defrag.h"
+#include "reply_blocking.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -529,6 +531,13 @@ typedef enum {
 #define AOF_FSYNC_ALWAYS 1
 #define AOF_FSYNC_EVERYSEC 2
 
+enum {
+    AOF_BIO_FLUSH_IDLE = 0,
+    AOF_BIO_FLUSH_PENDING,
+    AOF_BIO_FLUSH_DONE,
+    AOF_BIO_FLUSH_ERR,
+};
+
 /* Replication diskless load defines */
 #define REPL_DISKLESS_LOAD_DISABLED 0
 #define REPL_DISKLESS_LOAD_WHEN_DB_EMPTY 1
@@ -993,6 +1002,11 @@ typedef struct serverDb {
         long long avg_ttl;    /* Average TTL, just for stats */
         unsigned long cursor; /* Cursor of the active expire cycle. */
     } expiry[ACTIVE_EXPIRY_TYPE_COUNT];
+
+    /* fields related to dirty key tracking
+     * for consistent writes with reply-blocking */
+    hashtable *uncommitted_keys; /* Map of dirty keys to the offset that must be durably committed */
+    long long dirty_repl_offset; /* Replication offset for a dirty DB */
 } serverDb;
 
 /* forward declaration for functions ctx */
@@ -1537,6 +1551,7 @@ typedef struct client {
 #ifdef LOG_REQ_RES
     clientReqResInfo reqres;
 #endif
+    struct clientReplyBlockingState reply_blocking_state;
 } client;
 
 /* Forward declaration */
@@ -1569,6 +1584,7 @@ static inline int getClientType(client *c) {
     if (unlikely(c->slot_migration_job)) return isImportSlotMigrationJob(c->slot_migration_job) ? CLIENT_TYPE_SLOT_IMPORT : CLIENT_TYPE_SLOT_EXPORT;
     return CLIENT_TYPE_NORMAL;
 }
+
 
 /* When a command generates a lot of discrete elements to the client output buffer, it is much faster to
  * skip certain types of initialization. This type is used to indicate a client that has been initialized
@@ -1943,6 +1959,7 @@ struct valkeyServer {
                                           during startup or arguments to loadex. */
     list *loadmodule_queue;            /* List of modules to load at startup. */
     int module_pipe[2];                /* Pipe used to awake the event loop by module threads. */
+    int aof_pipe[2];                   /* Pipe used by BIO to wake event loop after AOF flush. */
     pid_t child_pid;                   /* PID of current child */
     int child_type;                    /* Type of current child */
     _Atomic(int) module_gil_acquiring; /* Indicates whether the GIL is being acquiring by the main thread. */
@@ -2172,51 +2189,68 @@ struct valkeyServer {
                                                     invocation of the event loop. */
     int priority_preemptive_poll_interval_us; /* Priority event loop preemptive poll interval in microseconds */
     /* AOF persistence */
-    int aof_enabled;                    /* AOF configuration */
-    int aof_state;                      /* AOF_(ON|OFF|WAIT_REWRITE) */
-    int aof_fsync;                      /* Kind of fsync() policy */
-    char *aof_filename;                 /* Basename of the AOF file and manifest file */
-    char *aof_dirname;                  /* Name of the AOF directory */
-    int aof_no_fsync_on_rewrite;        /* Don't fsync if a rewrite is in prog. */
-    int aof_rewrite_perc;               /* Rewrite AOF if % growth is > M and... */
-    off_t aof_rewrite_min_size;         /* the AOF file is at least N bytes. */
-    off_t aof_rewrite_base_size;        /* AOF size on latest startup or rewrite. */
-    off_t aof_current_size;             /* AOF current size (Including BASE + INCRs). */
-    off_t aof_last_incr_size;           /* The size of the latest incr AOF. */
-    off_t aof_last_incr_fsync_offset;   /* AOF offset which is already requested to be synced to disk.
-                                         * Compare with the aof_last_incr_size. */
-    int aof_flush_sleep;                /* Micros to sleep before flush. (used by tests) */
-    int aof_rewrite_scheduled;          /* Rewrite once BGSAVE terminates. */
-    sds aof_buf;                        /* AOF buffer, written before entering the event loop */
-    int aof_fd;                         /* File descriptor of currently selected AOF file */
-    int aof_selected_db;                /* Currently selected DB in AOF */
-    mstime_t aof_flush_postponed_start; /* mstime of postponed AOF flush */
-    mstime_t aof_last_fsync;            /* mstime of last fsync() */
-    time_t aof_rewrite_time_last;       /* Time used by last AOF rewrite run. */
-    time_t aof_rewrite_time_start;      /* Current AOF rewrite start time. */
-    time_t aof_cur_timestamp;           /* Current record timestamp in AOF */
-    int aof_timestamp_enabled;          /* Enable record timestamp in AOF */
-    int aof_integrity_check;            /* Enable metadata integrity check in AOF */
-    int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
-    uint64_t aof_running_checksum;      /* Current AOF running checksum */
-    uint64_t aof_rewrite_base_checksum; /* AOF running checksum at the start of rewrite */
-    int aof_rewrite_integrity;          /* The INCR file opened at the start of rewrite has integrity headers. */
-    sds aof_retry_buf;                  /* Unwritten remainder of a partially written AOF block (header + commands),
-                                           used when integrity is enabled. It must be written before anything else. */
-    int aof_lastbgrewrite_status;       /* C_OK or C_ERR */
-    unsigned long aof_delayed_fsync;    /* delayed AOF fsync() counter */
-    int aof_rewrite_incremental_fsync;  /* fsync incrementally while aof rewriting? */
-    int rdb_save_incremental_fsync;     /* fsync incrementally while rdb saving? */
-    int aof_last_write_status;          /* C_OK or C_ERR */
-    int aof_last_write_errno;           /* Valid if aof write/fsync status is ERR */
-    int aof_load_truncated;             /* Don't stop on unexpected AOF EOF. */
-    int aof_use_rdb_preamble;           /* Specify base AOF to use RDB encoding on AOF rewrites. */
-    int aof_rewrite_use_rdb_preamble;   /* Base AOF to use RDB encoding on AOF rewrites start. */
-    _Atomic(int) aof_bio_fsync_status;  /* Status of AOF fsync in bio job. */
-    _Atomic(int) aof_bio_fsync_errno;   /* Errno of AOF fsync in bio job. */
-    aofManifest *aof_manifest;          /* Used to track AOFs. */
-    int aof_disable_auto_gc;            /* If disable automatically deleting HISTORY type AOFs?
-                                           default no. (for testings). */
+    int aof_enabled;                           /* AOF configuration */
+    int aof_state;                             /* AOF_(ON|OFF|WAIT_REWRITE) */
+    int aof_fsync;                             /* Kind of fsync() policy */
+    char *aof_filename;                        /* Basename of the AOF file and manifest file */
+    char *aof_dirname;                         /* Name of the AOF directory */
+    int aof_no_fsync_on_rewrite;               /* Don't fsync if a rewrite is in prog. */
+    int aof_rewrite_perc;                      /* Rewrite AOF if % growth is > M and... */
+    off_t aof_rewrite_min_size;                /* the AOF file is at least N bytes. */
+    off_t aof_rewrite_base_size;               /* AOF size on latest startup or rewrite. */
+    off_t aof_current_size;                    /* AOF current size (Including BASE + INCRs). */
+    off_t aof_last_incr_size;                  /* The size of the latest incr AOF. */
+    off_t aof_last_incr_fsync_offset;          /* AOF offset which is already requested to be synced to disk.
+                                                * Compare with the aof_last_incr_size. */
+    int aof_flush_sleep;                       /* Micros to sleep before flush. (used by tests) */
+    int aof_rewrite_scheduled;                 /* Rewrite once BGSAVE terminates. */
+    sds aof_buf;                               /* AOF buffer, written before entering the event loop */
+    int aof_fd;                                /* File descriptor of currently selected AOF file */
+    int aof_selected_db;                       /* Currently selected DB in AOF */
+    mstime_t aof_flush_postponed_start;        /* mstime of postponed AOF flush */
+    mstime_t aof_last_fsync;                   /* mstime of last fsync() */
+    time_t aof_rewrite_time_last;              /* Time used by last AOF rewrite run. */
+    time_t aof_rewrite_time_start;             /* Current AOF rewrite start time. */
+    time_t aof_cur_timestamp;                  /* Current record timestamp in AOF */
+    int aof_timestamp_enabled;                 /* Enable record timestamp in AOF */
+    int aof_integrity_check;                   /* Enable metadata integrity check in AOF */
+    int aof_integrity_active;                  /* The current INCR file is written with integrity headers. */
+    uint64_t aof_running_checksum;             /* Current AOF running checksum */
+    uint64_t aof_rewrite_base_checksum;        /* AOF running checksum at the start of rewrite */
+    int aof_rewrite_integrity;                 /* The INCR file opened at the start of rewrite has integrity headers. */
+    sds aof_retry_buf;                         /* Unwritten remainder of a partially written AOF block (header + commands),
+                                                  used when integrity is enabled. It must be written before anything else. */
+    int aof_lastbgrewrite_status;              /* C_OK or C_ERR */
+    unsigned long aof_delayed_fsync;           /* delayed AOF fsync() counter */
+    int aof_rewrite_incremental_fsync;         /* fsync incrementally while aof rewriting? */
+    int rdb_save_incremental_fsync;            /* fsync incrementally while rdb saving? */
+    int aof_last_write_status;                 /* C_OK or C_ERR */
+    int aof_last_write_errno;                  /* Valid if aof write/fsync status is ERR */
+    int aof_load_truncated;                    /* Don't stop on unexpected AOF EOF. */
+    int aof_use_rdb_preamble;                  /* Specify base AOF to use RDB encoding on AOF rewrites. */
+    int aof_rewrite_use_rdb_preamble;          /* Base AOF to use RDB encoding on AOF rewrites start. */
+    _Atomic(int) aof_bio_fsync_status;         /* Status of AOF fsync in bio job. */
+    _Atomic(int) aof_bio_fsync_errno;          /* Errno of AOF fsync in bio job. */
+    aofManifest *aof_manifest;                 /* Used to track AOFs. */
+    int aof_disable_auto_gc;                   /* If disable automatically deleting HISTORY type AOFs?
+                                                  default no. (for testings). */
+    _Atomic(int) aof_bio_flush_state;          /* AOF always-fsync BIO-thread flush state. */
+    _Atomic(int) aof_bio_flush_errno;          /* Errno of AOF always-fsync BIO-thread flush. */
+    _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */
+    int bio_aof_offload_enabled;               /* Enable/disable BIO AOF offload
+                                                * and dirty key tracking. */
+    long long aof_offload_soft_timeout;        /* ms an offloaded AOF write may take before it is logged
+                                                * and counted; 0 = never. */
+    long long aof_offload_hard_timeout;        /* ms an offloaded AOF write may hang before the
+                                                * server exits; 0 = never. */
+    size_t debug_aof_offload_short_write;      /* DEBUG aof-offload-short-write: write only this many
+                                                * bytes of the next offloaded AOF write; 0 = off. */
+    size_t aof_bio_flush_buf_alloc;            /* Allocation size of the AOF buffer an offloaded write
+                                                * is writing; 0 when none is in flight. */
+    mstime_t aof_bio_flush_start;              /* When the in-flight offloaded AOF write was submitted. */
+    int aof_bio_flush_timed_out;               /* The in-flight offloaded write passed the timeout. */
+    long long stat_aof_offload_flush_timeouts; /* Offloaded writes that passed the timeout. */
+    reply_blocking_t reply_blocking;           /* Reply-blocking state container. */
 
     /* RDB persistence */
     long long dirty;                      /* Changes to DB from the last save */
@@ -2885,6 +2919,13 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  * CMD_WRITE_FIRSTKEY_ONLY: The command must be CMD_WRITE.  It only modifies the first key.
  *                          Other keys are read-only.  Example: SUNIONSTORE
  *
+ * CMD_KEYSPACE_GLOBAL: The command reads or scans the entire keyspace with no
+ *                      key argument, so its result depends on any uncommitted
+ *                      write. Reply blocking holds its reply on the global
+ *                      replication offset. Examples: KEYS, SCAN, RANDOMKEY
+ *                      Commands that only count keys (DBSIZE, INFO) are not flagged
+ *                      on purpose: a count is not authoritative.
+ *
  * The following additional flags are only used in order to put commands
  * in a specific ACL category. Commands can have multiple ACL categories.
  * See valkey.conf for the exact meaning of each.
@@ -3256,7 +3297,6 @@ size_t getClientOutputBufferMemoryUsage(client *c);
 size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage);
 int freeClientsInAsyncFreeQueue(void);
 int closeClientOnOutputBufferLimitReached(client *c, int async);
-int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
 void flushReplicasOutputBuffers(void);
@@ -3279,6 +3319,7 @@ void blockingOperationEnds(void);
 int handleClientsWithPendingWrites(void);
 void adjustThreadedIOIfNeeded(void);
 int clientHasPendingReplies(client *c);
+int clientHasUnsentOutput(client *c);
 int updateClientMemUsageAndBucket(client *c);
 void removeClientFromMemUsageBucket(client *c, int allow_eviction);
 void unlinkClient(client *c);
@@ -3333,6 +3374,8 @@ void trackingScheduleKeyInvalidation(uint64_t client_id, robj *keyobj);
 void trackingHandlePendingKeyInvalidations(void);
 bool trackingHasPendingKeyInvalidations(void);
 void trackingInvalidateKeysOnFlush(int async);
+void trackingInvalidateKeyHeld(client *c, robj *keyobj);
+void trackingInvalidateKeysOnFlushHeld(int async);
 void freeTrackingRadixTree(rax *rt);
 void freeTrackingRadixTreeAsync(rax *rt);
 void freeErrorsRadixTreeAsync(rax *errors);
@@ -3481,6 +3524,10 @@ ssize_t syncReadLine(int fd, char *ptr, ssize_t size, long long timeout);
 
 /* Replication */
 int prepareReplicasToWrite(void);
+int getReplicationSendLimit(listNode **last_node, size_t *last_pos);
+int replicaCursorBeforeSendLimit(client *c, listNode *limit_node, size_t limit_pos);
+void wakeReplicasForDurableProgress(void);
+int replicationWaitsForAofRewrite(void);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen);
@@ -3587,6 +3634,11 @@ int aofChecksumBlock(FILE *fp, long long len, char *buf, uint64_t *crc);
 int aofDelHistoryFiles(void);
 int aofRewriteLimited(void);
 int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count);
+int aofIOFlushInProgress(void);
+long long aofOffloadFlushInFlightMs(void);
+void aofSyncNextFlush(void);
+void aofOffloadFlushCheckStuck(void);
+void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);
 
 /* Child info */
@@ -3939,6 +3991,7 @@ void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot);
 int pubsubUnsubscribeAllPatterns(client *c, int notify);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
+int pubsubPublishMessageHeld(robj *channel, robj *message, int sharded, long long offset);
 void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk);
 int serverPubsubSubscriptionCount(void);
 int serverPubsubShardSubscriptionCount(void);
@@ -4143,6 +4196,7 @@ int getKeysFromCommandWithSpecs(struct serverCommand *cmd,
                                 getKeysResult *result);
 keyReference *getKeysPrepareResult(getKeysResult *result, int numkeys);
 int getKeysFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
+int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int search_flags, getKeysResult *result);
 int doesCommandHaveKeys(struct serverCommand *cmd);
 int getChannelsFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int doesCommandHaveChannelsWithFlags(struct serverCommand *cmd, int flags);

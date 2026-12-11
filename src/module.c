@@ -7066,7 +7066,9 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             }
         }
 
-        if (server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
+        if (server.primary_host &&
+            ((server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0) ||
+             replyBlockingDeniesStaleReads()) &&
             !(cmd_flags & CMD_STALE)) {
             errno = ESPIPE;
             if (error_as_call_replies) {
@@ -7115,10 +7117,21 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_AOF)) call_flags |= CMD_CALL_PROPAGATE_AOF;
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS)) call_flags |= CMD_CALL_PROPAGATE_REPL;
     }
+
+    /* Module commands may observe dirty (not-yet-durably-committed) reads.
+     * When reply-blocking is enabled we withhold user-facing replies in the
+     * COB until the write is acked, but a module consumes a VM_Call reply
+     * synchronously here in C, so there is nothing left to hold once call()
+     * returns. This matches stock Valkey under `appendfsync always`, where a
+     * module's VM_Call reply is likewise returned before the fsync, so we
+     * neither reject nor block here. */
+
     /* Mirror processInputBuffer: set pending_command so that if the command
      * blocks on keys, unblockClientOnKey will reprocess it on unblock. */
     c->flag.pending_command = 1;
+    replyBlockingBeforeModuleCall(c);
     call(c, call_flags);
+    replyBlockingAfterModuleCall(c);
 
     /* Propagate database changes from the temporary client back to the context client
      * when running in script mode to make next commands execute in the correct db */
@@ -8971,8 +8984,10 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
     ctx.blocked_privdata = bc->privdata;
     ctx.client = bc->client;
     ctx.blocked_client = bc;
+    replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->reply_callback(&ctx, (void **)c->argv, c->argc) == VALKEYMODULE_OK) served = 1;
     moduleFreeContext(&ctx);
+    replyBlockingHoldModuleReply(c);
     return served;
 }
 
@@ -9327,9 +9342,11 @@ void moduleHandleBlockedClients(void) {
             ctx.blocked_client = bc;
             monotime replyTimer;
             elapsedStart(&replyTimer);
+            replyBlockingSnapshotBeforeModuleReply(c);
             bc->reply_callback(&ctx, (void **)c->argv, c->argc);
             reply_us = elapsedUs(replyTimer);
             moduleFreeContext(&ctx);
+            replyBlockingHoldModuleReply(c);
         }
         /* Hold onto the blocked client if module auth is in progress. The reply callback is invoked
          * when the client is reprocessed. */
@@ -9357,7 +9374,9 @@ void moduleHandleBlockedClients(void) {
                  * reply once it unblocked the client. */
                 if (!listNodeValue(reply_ln)) setDeferredArrayLen(bc->reply_client, reply_ln, 0);
             }
+            replyBlockingSnapshotBeforeModuleReply(c);
             AddReplyFromClient(c, bc->reply_client);
+            replyBlockingHoldModuleReply(c);
         }
         moduleReleaseTempClient(bc->reply_client);
         moduleReleaseTempClient(bc->thread_safe_ctx_client);
@@ -9446,6 +9465,10 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     long long prev_error_replies;
     if (!from_module) prev_error_replies = server.stat_total_error_replies;
 
+    /* From a module thread (VM_UnblockClient on a keys-blocked client) the
+     * reply goes to bc->reply_client and is held when moduleHandleBlockedClients()
+     * glues it; reply-blocking state is main-thread only. */
+    if (!from_module) replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->timeout_callback) {
         /* In theory, the user should always pass the timeout handler as an
          * argument, but better to be safe than sorry. */
@@ -9453,6 +9476,7 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     }
 
     moduleFreeContext(&ctx);
+    if (!from_module) replyBlockingHoldModuleReply(c);
 
     if (!from_module) {
         updateStatsOnUnblock(c, bc->background_duration, 0,

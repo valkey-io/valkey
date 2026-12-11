@@ -170,8 +170,8 @@ tags "modules" {
         }
 
         test {AOF load does not fire exec notification} {
-            r config set appendonly yes
-            r config set auto-aof-rewrite-percentage 0
+            test_config_set r appendonly yes
+            test_config_set r auto-aof-rewrite-percentage 0
             waitForBgrewriteaof r
 
             r del testkeyspace:exec

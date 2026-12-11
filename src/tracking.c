@@ -264,6 +264,12 @@ void trackingRememberKeys(client *tracking, client *executing) {
     getKeysFreeResult(&result);
 }
 
+/* Under reply blocking, the replication offset of the write the messages
+ * sent now are about (LLONG_MAX: the current execution unit, not stamped
+ * yet), else -1. The message is held at it in the receiving client's output
+ * like a reply, see replyBlockingHoldPush(). */
+static long long tracking_push_hold_offset = -1;
+
 /* Given a key name, this function sends an invalidation message in the
  * proper channel (depending on RESP version: PubSub or Push message) and
  * to the proper client (in case of redirection), in the context of the
@@ -276,12 +282,6 @@ void trackingRememberKeys(client *tracking, client *executing) {
  *   applicable clients
  * - Following a flush command, to send a single RESP NULL to indicate
  *   that all keys are now invalid. */
-/* Under reply blocking, the replication offset of the write the messages
- * sent now are about (LLONG_MAX: the current execution unit, not stamped
- * yet), else -1. The message is held at it in the receiving client's output
- * like a reply, see replyBlockingHoldPush(). */
-static long long tracking_push_hold_offset = -1;
-
 void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
     struct ClientFlags old_flags = c->flag;
     c->flag.pushing = 1;

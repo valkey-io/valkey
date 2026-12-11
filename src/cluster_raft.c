@@ -58,6 +58,11 @@ typedef enum {
     RAFT_RESULT_RETRY_AFTER,     /* Retry once the index in REJECT is applied, e.g. after an in-flight voter change. */
 } RaftProposalResult;
 
+/* Filled in when validating a proposal before appending it. Apply passes NULL. */
+typedef struct {
+    uint64_t retry_after; /* On STALE_EPOCH or RETRY_AFTER, apply this index before retrying. */
+} raftPreValidationInfo;
+
 /* Human-readable error messages returned to clients via callbacks. */
 #define GENERIC_PROPOSAL_REJECTION_MSG "proposal rejected by raft leader"
 #define STALE_SHARD_EPOCH_REJECTION_MSG "proposal rejected due to stale shard epoch"
@@ -495,7 +500,7 @@ static bool clusterRaftLeaderStateIsCurrent(void);
 static void clusterRaftAddPendingRead(int type, sds data, clusterNode *proposer);
 static void clusterRaftProcessPendingReads(void);
 static void raftPendingReadFree(void *ptr);
-static RaftProposalResult clusterRaftPreValidate(int type, sds data, uint64_t *retry_after);
+static RaftProposalResult clusterRaftPreValidate(int type, sds data, raftPreValidationInfo *prevalidation);
 static void clusterRaftAutoFailoverCallback(void *ctx, const char *error);
 static void clusterRaftSlotChange(slotRange *ranges, int numranges, clusterNode *target, void *ctx, void (*callback)(void *ctx, const char *error));
 static void clusterRaftUpdateMyself(int old_flags);
@@ -505,12 +510,12 @@ static void clusterRaftBroadcastAppendEntries(void);
 static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node);
 static void clusterRaftSendPreVoteRequest(clusterLink *link, uint64_t term);
 static void clusterRaftUnblockMeet(clusterNode *node);
-static RaftProposalResult clusterRaftApplySlotChange(sds data, uint64_t *retry_after);
+static RaftProposalResult clusterRaftApplySlotChange(sds data, raftPreValidationInfo *prevalidation);
 static void clusterRaftProcessDeferredMeets(void);
 static void clusterRaftUpdateLocalSlotState(int slot, clusterNode *old_owner, clusterNode *new_owner);
-static RaftProposalResult clusterRaftApplySetReplica(sds data, uint64_t *retry_after);
-static RaftProposalResult clusterRaftApplyFailover(sds data, uint64_t *retry_after);
-static RaftProposalResult clusterRaftApplyNodeForget(sds data, uint64_t *retry_after);
+static RaftProposalResult clusterRaftApplySetReplica(sds data, raftPreValidationInfo *prevalidation);
+static RaftProposalResult clusterRaftApplyFailover(sds data, raftPreValidationInfo *prevalidation);
+static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidationInfo *prevalidation);
 static RaftProposalResult clusterRaftApplyAddVoter(sds data, int validate_only);
 static RaftProposalResult clusterRaftApplyDelVoter(sds data, int validate_only);
 static void raftLogApply(raftLogEntry *e);
@@ -1143,12 +1148,12 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
     sds data = sp ? sdsnew(sp + 1) : sdsempty();
 
     uint64_t same_index = 0;
-    uint64_t retry_after = 0;
+    raftPreValidationInfo prevalidation = {0};
     RaftProposalResult pre_result = RAFT_RESULT_OK;
     if (rs->role == RAFT_ROLE_LEADER && clusterRaftQuorumChangeStatus(type, data, &same_index) != RAFT_QC_SAME) {
         /* Pre-validate on the leader to reject obviously stale/invalid proposals. */
-        pre_result = clusterRaftPreValidate(type, data, &retry_after);
-        if (!retry_after && pre_result != RAFT_RESULT_OK && pre_result != RAFT_RESULT_UNCHANGED) {
+        pre_result = clusterRaftPreValidate(type, data, &prevalidation);
+        if (!prevalidation.retry_after && pre_result != RAFT_RESULT_OK && pre_result != RAFT_RESULT_UNCHANGED) {
             if (callback) callback(ctx, raftProposalResultMsg(pre_result));
             sdsfree(data);
             return;
@@ -1165,7 +1170,7 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
         pp->ctime = monotonicMs();
         pp->propose_time = pp->ctime;
         pp->wait_index = 0;
-        pp->retry_after = retry_after;
+        pp->retry_after = prevalidation.retry_after;
         pp->stale_epoch = pre_result == RAFT_RESULT_STALE_EPOCH;
         pp->retries = PROPOSAL_MAX_RETRIES;
         /* The leader can reuse an in-flight quorum change. New entries follow
@@ -1177,7 +1182,7 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
             pp->min_index = (rs->commit_index > rs->max_unchanged_index ? rs->commit_index : rs->max_unchanged_index) + 1;
         }
         listAddNodeTail(rs->pending_proposals, pp);
-        if (retry_after) clusterRaftScheduleRetryAfter();
+        if (pp->retry_after) clusterRaftScheduleRetryAfter();
     }
 
     if (rs->role == RAFT_ROLE_LEADER && clusterRaftTransferSent()) {
@@ -1188,7 +1193,7 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
         clusterRaftAddPendingRead(type, data, NULL);
         sdsfree(data);
     } else if (rs->role == RAFT_ROLE_LEADER) {
-        if (same_index || retry_after) {
+        if (same_index || prevalidation.retry_after) {
             sdsfree(data);
         } else {
             /* If we're a singleton leader with an empty log that hasn't committed
@@ -1295,12 +1300,12 @@ static uint64_t raftEntryBumpEpochForShard(raftLogEntry *e, const char *shard_id
 
 /* On apply, validate only against applied state. On pre-validation, also
  * account for unapplied bumps and report the index that supplied the shard epoch. */
-static bool clusterValidateShardEpoch(const char *shard_id, uint64_t epoch, uint64_t *retry_after) {
+static bool clusterValidateShardEpoch(const char *shard_id, uint64_t epoch, raftPreValidationInfo *prevalidation) {
     if (!shard_id) return true;
     clusterRaftState *rs = RAFT_STATE();
     uint64_t current = clusterGetShardEpoch(shard_id);
     uint64_t index = rs->last_applied;
-    if (retry_after) {
+    if (prevalidation) {
         uint64_t last = raftLogLastIndex();
         for (uint64_t i = rs->last_applied + 1; i <= last; i++) {
             raftLogEntry *e = raftLogGet(i);
@@ -1313,7 +1318,7 @@ static bool clusterValidateShardEpoch(const char *shard_id, uint64_t epoch, uint
         }
     }
     if (!current || current == epoch) return true;
-    if (retry_after) *retry_after = index;
+    if (prevalidation) prevalidation->retry_after = index;
     return false;
 }
 
@@ -1458,30 +1463,29 @@ static bool clusterRaftLeaderStateIsCurrent(void) {
 
 /* Pre-validate a proposal on the leader before appending to the log.
  * Returns RAFT_RESULT_UNCHANGED for SLOT_CHANGE, SET_REPLICA_OF and
- * NODE_FORGET that wouldn't change anything, if our state is current.
- * On a retryable conflict, retry_after identifies the state to apply before retrying. */
-static RaftProposalResult clusterRaftPreValidate(int type, sds data, uint64_t *retry_after) {
+ * NODE_FORGET that wouldn't change anything, if our state is current. */
+static RaftProposalResult clusterRaftPreValidate(int type, sds data, raftPreValidationInfo *prevalidation) {
     RaftProposalResult result = RAFT_RESULT_OK;
-    *retry_after = 0;
+    prevalidation->retry_after = 0;
     /* Enforce at most one quorum-changing transition in flight. A different
      * membership transition already in the log is rejected here so it never
      * consumes log space. */
     if (clusterRaftQuorumChangeStatus(type, data, NULL) == RAFT_QC_CONFLICT) {
-        *retry_after = raftQuorumChangeRetryIndex();
+        prevalidation->retry_after = raftQuorumChangeRetryIndex();
         return RAFT_RESULT_RETRY_AFTER;
     }
     switch (type) {
     case RAFT_ENTRY_FAILOVER:
-        result = clusterRaftApplyFailover(data, retry_after);
+        result = clusterRaftApplyFailover(data, prevalidation);
         break;
     case RAFT_ENTRY_SET_REPLICA_OF:
-        result = clusterRaftApplySetReplica(data, retry_after);
+        result = clusterRaftApplySetReplica(data, prevalidation);
         break;
     case RAFT_ENTRY_SLOT_CHANGE:
-        result = clusterRaftApplySlotChange(data, retry_after);
+        result = clusterRaftApplySlotChange(data, prevalidation);
         break;
     case RAFT_ENTRY_NODE_FORGET:
-        result = clusterRaftApplyNodeForget(data, retry_after);
+        result = clusterRaftApplyNodeForget(data, prevalidation);
         break;
     case RAFT_ENTRY_ADD_VOTER:
         result = clusterRaftApplyAddVoter(data, 1);
@@ -1548,8 +1552,8 @@ static int clusterRaftProcessPropose(clusterLink *link, int argc, sds *argv) {
     }
 
     /* Pre-validate on the leader to reject stale/invalid proposals. */
-    uint64_t retry_after = 0;
-    RaftProposalResult pre_result = clusterRaftPreValidate(type, data, &retry_after);
+    raftPreValidationInfo prevalidation;
+    RaftProposalResult pre_result = clusterRaftPreValidate(type, data, &prevalidation);
 
     /* Nothing to append, once a quorum confirms our leadership. */
     if (pre_result == RAFT_RESULT_UNCHANGED && link && link->node) {
@@ -1567,7 +1571,7 @@ static int clusterRaftProcessPropose(clusterLink *link, int argc, sds *argv) {
     if (pre_result != RAFT_RESULT_OK) {
         /* Include the state against which the leader validated the proposal. */
         if (link) {
-            uint64_t reject_index = clusterRaftRejectIndex(retry_after);
+            uint64_t reject_index = clusterRaftRejectIndex(prevalidation.retry_after);
             sds msg = wireNewMsg("REJECT");
             msg = sdscatfmt(msg, " %s %U ", raftProposalResultWireReason(pre_result),
                             (unsigned long long)reject_index);
@@ -1643,8 +1647,8 @@ static void clusterRaftReplyProposer(const char *proposer, sds msg) {
 static void clusterRaftResolvePendingRead(raftPendingRead *r) {
     clusterRaftState *rs = RAFT_STATE();
     bool local = r->proposer[0] == '\0';
-    uint64_t retry_after = 0;
-    RaftProposalResult result = clusterRaftPreValidate(r->type, r->data, &retry_after);
+    raftPreValidationInfo prevalidation;
+    RaftProposalResult result = clusterRaftPreValidate(r->type, r->data, &prevalidation);
     if (result == RAFT_RESULT_OK) {
         /* Changed since, so append it after all. */
         uint64_t idx = raftLogLastIndex() + 1;
@@ -1654,13 +1658,13 @@ static void clusterRaftResolvePendingRead(raftPendingRead *r) {
         if (clusterRaftHasPeerMembers()) rs->todo_broadcast_ae = 1;
     } else if (local) {
         if (result == RAFT_RESULT_UNCHANGED) result = RAFT_RESULT_OK;
-        clusterRaftCompletePendingProposal(r->type, r->data, result, retry_after, false);
+        clusterRaftCompletePendingProposal(r->type, r->data, result, prevalidation.retry_after, false);
     } else if (result == RAFT_RESULT_UNCHANGED) {
         sds msg = wireNewMsg("UNCHANGED");
         msg = sdscatfmt(msg, " %U %s %S", (unsigned long long)rs->last_applied, raftEntryTypeName(r->type), r->data);
         clusterRaftReplyProposer(r->proposer, wireFinishMsg(msg));
     } else {
-        uint64_t reject_index = clusterRaftRejectIndex(retry_after);
+        uint64_t reject_index = clusterRaftRejectIndex(prevalidation.retry_after);
         sds msg = wireNewMsg("REJECT");
         msg = sdscatfmt(msg, " %s %U %s %S", raftProposalResultWireReason(result),
                         (unsigned long long)reject_index, raftEntryTypeName(r->type), r->data);
@@ -3612,7 +3616,9 @@ static void clusterRaftRetryProposals(int include_pending) {
             }
 
             /* Revalidate against the current log before appending. */
-            RaftProposalResult pre_result = clusterRaftPreValidate(pp->type, pp->data, &pp->retry_after);
+            raftPreValidationInfo prevalidation;
+            RaftProposalResult pre_result = clusterRaftPreValidate(pp->type, pp->data, &prevalidation);
+            pp->retry_after = prevalidation.retry_after;
             if (pre_result == RAFT_RESULT_UNCHANGED) {
                 clusterRaftAddPendingRead(pp->type, pp->data, NULL);
                 continue;
@@ -3669,8 +3675,8 @@ static void clusterRaftAppendMembershipChange(int type, clusterNode *node) {
     if (rs->role != RAFT_ROLE_LEADER || clusterRaftTransferSent()) return;
 
     sds data = sdsnewlen(node->name, CLUSTER_NAMELEN);
-    uint64_t retry_after = 0;
-    if (clusterRaftPreValidate(type, data, &retry_after) != RAFT_RESULT_OK) {
+    raftPreValidationInfo prevalidation;
+    if (clusterRaftPreValidate(type, data, &prevalidation) != RAFT_RESULT_OK) {
         sdsfree(data);
         return;
     }
@@ -5069,10 +5075,9 @@ static void clusterRaftUpdateLocalSlotState(int slot, clusterNode *old_owner, cl
 /* Apply (or validate) a SLOT_CHANGE entry.
  * Format: "<source-id-or-dash> <source-epoch> <target-id-or-dash> <target-epoch> <ranges...>"
  * Ranges use the same format as nodes.conf: "0-5460" or "5461".
- * With retry_after set, only validate and return a retry index on a shard epoch conflict.
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
-static RaftProposalResult clusterRaftApplySlotChange(sds data, uint64_t *retry_after) {
+static RaftProposalResult clusterRaftApplySlotChange(sds data, raftPreValidationInfo *prevalidation) {
     RaftProposalResult result = RAFT_RESULT_OK;
     int argc;
     sds *argv = sdssplitlen(data, sdslen(data), " ", 1, &argc);
@@ -5083,8 +5088,8 @@ static RaftProposalResult clusterRaftApplySlotChange(sds data, uint64_t *retry_a
     if (!parseSlotChangeEpochs(argv, argc, &info)) goto reject;
 
     /* Validate the source and target shard epochs. */
-    if (!clusterValidateShardEpoch(info.source_shard_id, info.source_epoch, retry_after) ||
-        !clusterValidateShardEpoch(info.target_shard_id, info.target_epoch, retry_after)) {
+    if (!clusterValidateShardEpoch(info.source_shard_id, info.source_epoch, prevalidation) ||
+        !clusterValidateShardEpoch(info.target_shard_id, info.target_epoch, prevalidation)) {
         result = RAFT_RESULT_STALE_EPOCH;
         goto reject;
     }
@@ -5099,7 +5104,7 @@ static RaftProposalResult clusterRaftApplySlotChange(sds data, uint64_t *retry_a
         if (start < 0 || end >= CLUSTER_SLOTS || start > end) goto reject;
     }
 
-    if (retry_after) {
+    if (prevalidation) {
         /* Unchanged if every slot already has the target as owner, e.g. when
          * valkey-cli sends CLUSTER SETSLOT NODE to every node. */
         bool unchanged = info.target_node || !strcmp(argv[2], "-");
@@ -5174,10 +5179,9 @@ static void clusterRaftSetNodePrimary(clusterNode *node, clusterNode *primary) {
 
 /* Apply (or validate) a SET_REPLICA_OF entry.
  * Format: "<replica-id> <source-shard> <source-epoch> <primary-id-or-dash> <target-shard> <target-epoch>"
- * With retry_after set, only validate and return a retry index on a shard epoch conflict.
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
-static RaftProposalResult clusterRaftApplySetReplica(sds data, uint64_t *retry_after) {
+static RaftProposalResult clusterRaftApplySetReplica(sds data, raftPreValidationInfo *prevalidation) {
     clusterRaftState *rs = RAFT_STATE();
     RaftProposalResult result = RAFT_RESULT_OK;
     int argc;
@@ -5197,8 +5201,8 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, uint64_t *retry_a
     uint64_t target_epoch = strtoull(argv[5], NULL, 10);
 
     /* Validate both shard epochs without bumping. */
-    if (!clusterValidateShardEpoch(source_shard, source_epoch, retry_after) ||
-        !clusterValidateShardEpoch(target_shard, target_epoch, retry_after)) {
+    if (!clusterValidateShardEpoch(source_shard, source_epoch, prevalidation) ||
+        !clusterValidateShardEpoch(target_shard, target_epoch, prevalidation)) {
         result = RAFT_RESULT_STALE_EPOCH;
         goto reject;
     }
@@ -5214,13 +5218,13 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, uint64_t *retry_a
         if (memcmp(requested->shard_id, target_shard, CLUSTER_NAMELEN) != 0) goto reject;
         primary = clusterNodeGetPrimary(requested);
         if (primary == replica) goto reject;
-        if (!retry_after && primary != requested && replica == myself) {
+        if (!prevalidation && primary != requested && replica == myself) {
             serverLog(LL_NOTICE, "Node %.40s (%s) became a replica. Replicating its primary %.40s (%s) instead.",
                       requested->name, humanNodename(requested), primary->name, humanNodename(primary));
         }
     }
 
-    if (retry_after) {
+    if (prevalidation) {
         /* Unchanged if the node already replicates the (resolved) primary, or
          * is already a primary in the target shard. */
         bool unchanged = primary ? nodeIsReplica(replica) && replica->replicaof == primary
@@ -5277,10 +5281,9 @@ done:
  * Format: "<replica-id> <primary-id> <shard-id> <shard-epoch>"
  * The replica takes over the primary's slots and becomes primary.
  * The old primary becomes a replica of the new primary.
- * With retry_after set, only validate and return a retry index on a shard epoch conflict.
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
-static RaftProposalResult clusterRaftApplyFailover(sds data, uint64_t *retry_after) {
+static RaftProposalResult clusterRaftApplyFailover(sds data, raftPreValidationInfo *prevalidation) {
     clusterRaftState *rs = RAFT_STATE();
     RaftProposalResult result = RAFT_RESULT_OK;
     int argc;
@@ -5301,14 +5304,14 @@ static RaftProposalResult clusterRaftApplyFailover(sds data, uint64_t *retry_aft
 
     /* Validate the shard epoch for the shard ID in the entry without bumping it. */
     uint64_t shard_epoch = strtoull(argv[3], NULL, 10);
-    if (!clusterValidateShardEpoch(argv[2], shard_epoch, retry_after)) {
+    if (!clusterValidateShardEpoch(argv[2], shard_epoch, prevalidation)) {
         result = RAFT_RESULT_STALE_EPOCH;
         goto reject;
     }
 
     if (!nodeIsReplica(replica) || nodeIsReplica(primary) || replica->replicaof != primary) goto reject;
 
-    if (retry_after) goto done;
+    if (prevalidation) goto done;
 
     /* Transfer slots, and migrating/importing markers that point at the old
      * primary, to the new primary. */
@@ -5490,10 +5493,9 @@ static void clusterRaftForgetMyself(void) {
 }
 
 /* Apply (or validate) a NODE_FORGET entry. Format: "<node-id> <shard-epoch>"
- * With retry_after set, only validate and return a retry index on a shard epoch conflict.
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
-static RaftProposalResult clusterRaftApplyNodeForget(sds data, uint64_t *retry_after) {
+static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidationInfo *prevalidation) {
     clusterRaftState *rs = RAFT_STATE();
     RaftProposalResult result = RAFT_RESULT_OK;
     int argc;
@@ -5503,12 +5505,12 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, uint64_t *retry_a
     clusterNode *node = clusterLookupNode(argv[0], sdslen(argv[0]));
     /* Already forgotten: success (idempotent; may be a no-op log entry). */
     if (!node) {
-        if (retry_after) result = RAFT_RESULT_UNCHANGED;
+        if (prevalidation) result = RAFT_RESULT_UNCHANGED;
         goto done;
     }
 
     uint64_t epoch = strtoull(argv[1], NULL, 10);
-    if (!clusterValidateShardEpoch(node->shard_id, epoch, retry_after)) {
+    if (!clusterValidateShardEpoch(node->shard_id, epoch, prevalidation)) {
         result = RAFT_RESULT_STALE_EPOCH;
         goto reject;
     }
@@ -5518,7 +5520,7 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, uint64_t *retry_a
         goto reject;
     }
 
-    if (retry_after) {
+    if (prevalidation) {
         if (node == myself) result = RAFT_RESULT_LEADER_TRANSFER;
         goto done;
     }

@@ -785,629 +785,87 @@ static void bitopScalarRange(unsigned char *dst, unsigned char **src, unsigned l
     }
 }
 
-#if HAVE_X86_SIMD
-/* SDS strings are not vector-aligned, so the SSE2 helpers intentionally use
- * unaligned loads/stores and only read bytes covered by minlen/maxlen. */
-#define BITOP_SSE2_LOAD(p) _mm_loadu_si128((const __m128i *)(p))
-#define BITOP_SSE2_STORE(p, v) _mm_storeu_si128((__m128i *)(p), (v))
-
-/* Vectorize AND over the common source prefix with unaligned SSE2 loads. The
- * suffix is zero-filled because BITOP zero-extends shorter sources. */
-ATTRIBUTE_TARGET_SSE2
-void bitopAndSSE2(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 16 <= minlen) {
-        __m128i r0 = BITOP_SSE2_LOAD(src[0] + j);
-        __m128i r1 = BITOP_SSE2_LOAD(src[0] + j + 16);
-        __m128i r2 = BITOP_SSE2_LOAD(src[0] + j + 2 * 16);
-        __m128i r3 = BITOP_SSE2_LOAD(src[0] + j + 3 * 16);
-        __m128i r4 = BITOP_SSE2_LOAD(src[0] + j + 4 * 16);
-        __m128i r5 = BITOP_SSE2_LOAD(src[0] + j + 5 * 16);
-        __m128i r6 = BITOP_SSE2_LOAD(src[0] + j + 6 * 16);
-        __m128i r7 = BITOP_SSE2_LOAD(src[0] + j + 7 * 16);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = _mm_and_si128(r0, BITOP_SSE2_LOAD(src[i] + j));
-            r1 = _mm_and_si128(r1, BITOP_SSE2_LOAD(src[i] + j + 16));
-            r2 = _mm_and_si128(r2, BITOP_SSE2_LOAD(src[i] + j + 2 * 16));
-            r3 = _mm_and_si128(r3, BITOP_SSE2_LOAD(src[i] + j + 3 * 16));
-            r4 = _mm_and_si128(r4, BITOP_SSE2_LOAD(src[i] + j + 4 * 16));
-            r5 = _mm_and_si128(r5, BITOP_SSE2_LOAD(src[i] + j + 5 * 16));
-            r6 = _mm_and_si128(r6, BITOP_SSE2_LOAD(src[i] + j + 6 * 16));
-            r7 = _mm_and_si128(r7, BITOP_SSE2_LOAD(src[i] + j + 7 * 16));
-        }
-
-        BITOP_SSE2_STORE(dst + j, r0);
-        BITOP_SSE2_STORE(dst + j + 16, r1);
-        BITOP_SSE2_STORE(dst + j + 2 * 16, r2);
-        BITOP_SSE2_STORE(dst + j + 3 * 16, r3);
-        BITOP_SSE2_STORE(dst + j + 4 * 16, r4);
-        BITOP_SSE2_STORE(dst + j + 5 * 16, r5);
-        BITOP_SSE2_STORE(dst + j + 6 * 16, r6);
-        BITOP_SSE2_STORE(dst + j + 7 * 16, r7);
-        j += 8 * 16;
-    }
-
-    while (j + 16 <= minlen) {
-        __m128i r = BITOP_SSE2_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = _mm_and_si128(r, BITOP_SSE2_LOAD(src[i] + j));
-        }
-
-        BITOP_SSE2_STORE(dst + j, r);
-        j += 16;
-    }
-
-    bitopScalarRange(dst, src, len, numkeys, j, minlen, BITOP_AND);
-    if (minlen < maxlen) memset(dst + minlen, 0, maxlen - minlen);
-}
-
-/* Vectorize OR over the common source prefix with unaligned SSE2 loads. The
- * scalar tail handles mixed source lengths after the vectorized range. */
-ATTRIBUTE_TARGET_SSE2
-void bitopOrSSE2(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 16 <= minlen) {
-        __m128i r0 = BITOP_SSE2_LOAD(src[0] + j);
-        __m128i r1 = BITOP_SSE2_LOAD(src[0] + j + 16);
-        __m128i r2 = BITOP_SSE2_LOAD(src[0] + j + 2 * 16);
-        __m128i r3 = BITOP_SSE2_LOAD(src[0] + j + 3 * 16);
-        __m128i r4 = BITOP_SSE2_LOAD(src[0] + j + 4 * 16);
-        __m128i r5 = BITOP_SSE2_LOAD(src[0] + j + 5 * 16);
-        __m128i r6 = BITOP_SSE2_LOAD(src[0] + j + 6 * 16);
-        __m128i r7 = BITOP_SSE2_LOAD(src[0] + j + 7 * 16);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = _mm_or_si128(r0, BITOP_SSE2_LOAD(src[i] + j));
-            r1 = _mm_or_si128(r1, BITOP_SSE2_LOAD(src[i] + j + 16));
-            r2 = _mm_or_si128(r2, BITOP_SSE2_LOAD(src[i] + j + 2 * 16));
-            r3 = _mm_or_si128(r3, BITOP_SSE2_LOAD(src[i] + j + 3 * 16));
-            r4 = _mm_or_si128(r4, BITOP_SSE2_LOAD(src[i] + j + 4 * 16));
-            r5 = _mm_or_si128(r5, BITOP_SSE2_LOAD(src[i] + j + 5 * 16));
-            r6 = _mm_or_si128(r6, BITOP_SSE2_LOAD(src[i] + j + 6 * 16));
-            r7 = _mm_or_si128(r7, BITOP_SSE2_LOAD(src[i] + j + 7 * 16));
-        }
-
-        BITOP_SSE2_STORE(dst + j, r0);
-        BITOP_SSE2_STORE(dst + j + 16, r1);
-        BITOP_SSE2_STORE(dst + j + 2 * 16, r2);
-        BITOP_SSE2_STORE(dst + j + 3 * 16, r3);
-        BITOP_SSE2_STORE(dst + j + 4 * 16, r4);
-        BITOP_SSE2_STORE(dst + j + 5 * 16, r5);
-        BITOP_SSE2_STORE(dst + j + 6 * 16, r6);
-        BITOP_SSE2_STORE(dst + j + 7 * 16, r7);
-        j += 8 * 16;
-    }
-
-    while (j + 16 <= minlen) {
-        __m128i r = BITOP_SSE2_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = _mm_or_si128(r, BITOP_SSE2_LOAD(src[i] + j));
-        }
-
-        BITOP_SSE2_STORE(dst + j, r);
-        j += 16;
-    }
-
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_OR);
-}
-
-/* Vectorize XOR over the common source prefix with unaligned SSE2 loads. The
- * scalar tail preserves zero-extension when source lengths differ. */
-ATTRIBUTE_TARGET_SSE2
-void bitopXorSSE2(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 16 <= minlen) {
-        __m128i r0 = BITOP_SSE2_LOAD(src[0] + j);
-        __m128i r1 = BITOP_SSE2_LOAD(src[0] + j + 16);
-        __m128i r2 = BITOP_SSE2_LOAD(src[0] + j + 2 * 16);
-        __m128i r3 = BITOP_SSE2_LOAD(src[0] + j + 3 * 16);
-        __m128i r4 = BITOP_SSE2_LOAD(src[0] + j + 4 * 16);
-        __m128i r5 = BITOP_SSE2_LOAD(src[0] + j + 5 * 16);
-        __m128i r6 = BITOP_SSE2_LOAD(src[0] + j + 6 * 16);
-        __m128i r7 = BITOP_SSE2_LOAD(src[0] + j + 7 * 16);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = _mm_xor_si128(r0, BITOP_SSE2_LOAD(src[i] + j));
-            r1 = _mm_xor_si128(r1, BITOP_SSE2_LOAD(src[i] + j + 16));
-            r2 = _mm_xor_si128(r2, BITOP_SSE2_LOAD(src[i] + j + 2 * 16));
-            r3 = _mm_xor_si128(r3, BITOP_SSE2_LOAD(src[i] + j + 3 * 16));
-            r4 = _mm_xor_si128(r4, BITOP_SSE2_LOAD(src[i] + j + 4 * 16));
-            r5 = _mm_xor_si128(r5, BITOP_SSE2_LOAD(src[i] + j + 5 * 16));
-            r6 = _mm_xor_si128(r6, BITOP_SSE2_LOAD(src[i] + j + 6 * 16));
-            r7 = _mm_xor_si128(r7, BITOP_SSE2_LOAD(src[i] + j + 7 * 16));
-        }
-
-        BITOP_SSE2_STORE(dst + j, r0);
-        BITOP_SSE2_STORE(dst + j + 16, r1);
-        BITOP_SSE2_STORE(dst + j + 2 * 16, r2);
-        BITOP_SSE2_STORE(dst + j + 3 * 16, r3);
-        BITOP_SSE2_STORE(dst + j + 4 * 16, r4);
-        BITOP_SSE2_STORE(dst + j + 5 * 16, r5);
-        BITOP_SSE2_STORE(dst + j + 6 * 16, r6);
-        BITOP_SSE2_STORE(dst + j + 7 * 16, r7);
-        j += 8 * 16;
-    }
-
-    while (j + 16 <= minlen) {
-        __m128i r = BITOP_SSE2_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = _mm_xor_si128(r, BITOP_SSE2_LOAD(src[i] + j));
-        }
-
-        BITOP_SSE2_STORE(dst + j, r);
-        j += 16;
-    }
-
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_XOR);
-}
-
-/* Vectorize NOT across maxlen because the single input length defines the full
- * destination. Unaligned loads are safe for SDS-backed strings. */
-ATTRIBUTE_TARGET_SSE2
-void bitopNotSSE2(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    const __m128i ones = _mm_set1_epi8((char)0xff);
-    unsigned long j = 0;
-
-    UNUSED(minlen);
-
-    while (j + 8 * 16 <= maxlen) {
-        __m128i r0 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j), ones);
-        __m128i r1 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j + 16), ones);
-        __m128i r2 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j + 2 * 16), ones);
-        __m128i r3 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j + 3 * 16), ones);
-        __m128i r4 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j + 4 * 16), ones);
-        __m128i r5 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j + 5 * 16), ones);
-        __m128i r6 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j + 6 * 16), ones);
-        __m128i r7 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j + 7 * 16), ones);
-
-        BITOP_SSE2_STORE(dst + j, r0);
-        BITOP_SSE2_STORE(dst + j + 16, r1);
-        BITOP_SSE2_STORE(dst + j + 2 * 16, r2);
-        BITOP_SSE2_STORE(dst + j + 3 * 16, r3);
-        BITOP_SSE2_STORE(dst + j + 4 * 16, r4);
-        BITOP_SSE2_STORE(dst + j + 5 * 16, r5);
-        BITOP_SSE2_STORE(dst + j + 6 * 16, r6);
-        BITOP_SSE2_STORE(dst + j + 7 * 16, r7);
-        j += 8 * 16;
-    }
-
-    while (j + 16 <= maxlen) {
-        __m128i r = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j), ones);
-
-        BITOP_SSE2_STORE(dst + j, r);
-        j += 16;
-    }
-
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_NOT);
-}
-
-#undef BITOP_SSE2_LOAD
-#undef BITOP_SSE2_STORE
-
-/* SDS strings are not vector-aligned, so the AVX2 helpers intentionally use
- * unaligned loads/stores and only read bytes covered by minlen/maxlen. */
-#define BITOP_AVX2_LOAD(p) _mm256_loadu_si256((const __m256i *)(p))
-#define BITOP_AVX2_STORE(p, v) _mm256_storeu_si256((__m256i *)(p), (v))
-
-/* Vectorize AND over the common source prefix with unaligned AVX2 loads. The
- * suffix is zero-filled because BITOP zero-extends shorter sources. */
-ATTRIBUTE_TARGET_AVX2
-void bitopAndAVX2(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 32 <= minlen) {
-        __m256i r0 = BITOP_AVX2_LOAD(src[0] + j);
-        __m256i r1 = BITOP_AVX2_LOAD(src[0] + j + 32);
-        __m256i r2 = BITOP_AVX2_LOAD(src[0] + j + 2 * 32);
-        __m256i r3 = BITOP_AVX2_LOAD(src[0] + j + 3 * 32);
-        __m256i r4 = BITOP_AVX2_LOAD(src[0] + j + 4 * 32);
-        __m256i r5 = BITOP_AVX2_LOAD(src[0] + j + 5 * 32);
-        __m256i r6 = BITOP_AVX2_LOAD(src[0] + j + 6 * 32);
-        __m256i r7 = BITOP_AVX2_LOAD(src[0] + j + 7 * 32);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = _mm256_and_si256(r0, BITOP_AVX2_LOAD(src[i] + j));
-            r1 = _mm256_and_si256(r1, BITOP_AVX2_LOAD(src[i] + j + 32));
-            r2 = _mm256_and_si256(r2, BITOP_AVX2_LOAD(src[i] + j + 2 * 32));
-            r3 = _mm256_and_si256(r3, BITOP_AVX2_LOAD(src[i] + j + 3 * 32));
-            r4 = _mm256_and_si256(r4, BITOP_AVX2_LOAD(src[i] + j + 4 * 32));
-            r5 = _mm256_and_si256(r5, BITOP_AVX2_LOAD(src[i] + j + 5 * 32));
-            r6 = _mm256_and_si256(r6, BITOP_AVX2_LOAD(src[i] + j + 6 * 32));
-            r7 = _mm256_and_si256(r7, BITOP_AVX2_LOAD(src[i] + j + 7 * 32));
-        }
-
-        BITOP_AVX2_STORE(dst + j, r0);
-        BITOP_AVX2_STORE(dst + j + 32, r1);
-        BITOP_AVX2_STORE(dst + j + 2 * 32, r2);
-        BITOP_AVX2_STORE(dst + j + 3 * 32, r3);
-        BITOP_AVX2_STORE(dst + j + 4 * 32, r4);
-        BITOP_AVX2_STORE(dst + j + 5 * 32, r5);
-        BITOP_AVX2_STORE(dst + j + 6 * 32, r6);
-        BITOP_AVX2_STORE(dst + j + 7 * 32, r7);
-        j += 8 * 32;
-    }
-
-    while (j + 32 <= minlen) {
-        __m256i r = BITOP_AVX2_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = _mm256_and_si256(r, BITOP_AVX2_LOAD(src[i] + j));
-        }
-
-        BITOP_AVX2_STORE(dst + j, r);
-        j += 32;
-    }
-
-    /* Avoid AVX-to-SSE transition penalties before returning to scalar code. */
-    _mm256_zeroupper();
-    bitopScalarRange(dst, src, len, numkeys, j, minlen, BITOP_AND);
-    if (minlen < maxlen) memset(dst + minlen, 0, maxlen - minlen);
-}
-
-/* Vectorize OR over the common source prefix with unaligned AVX2 loads. The
- * scalar tail handles mixed source lengths after the vectorized range. */
-ATTRIBUTE_TARGET_AVX2
-void bitopOrAVX2(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 32 <= minlen) {
-        __m256i r0 = BITOP_AVX2_LOAD(src[0] + j);
-        __m256i r1 = BITOP_AVX2_LOAD(src[0] + j + 32);
-        __m256i r2 = BITOP_AVX2_LOAD(src[0] + j + 2 * 32);
-        __m256i r3 = BITOP_AVX2_LOAD(src[0] + j + 3 * 32);
-        __m256i r4 = BITOP_AVX2_LOAD(src[0] + j + 4 * 32);
-        __m256i r5 = BITOP_AVX2_LOAD(src[0] + j + 5 * 32);
-        __m256i r6 = BITOP_AVX2_LOAD(src[0] + j + 6 * 32);
-        __m256i r7 = BITOP_AVX2_LOAD(src[0] + j + 7 * 32);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = _mm256_or_si256(r0, BITOP_AVX2_LOAD(src[i] + j));
-            r1 = _mm256_or_si256(r1, BITOP_AVX2_LOAD(src[i] + j + 32));
-            r2 = _mm256_or_si256(r2, BITOP_AVX2_LOAD(src[i] + j + 2 * 32));
-            r3 = _mm256_or_si256(r3, BITOP_AVX2_LOAD(src[i] + j + 3 * 32));
-            r4 = _mm256_or_si256(r4, BITOP_AVX2_LOAD(src[i] + j + 4 * 32));
-            r5 = _mm256_or_si256(r5, BITOP_AVX2_LOAD(src[i] + j + 5 * 32));
-            r6 = _mm256_or_si256(r6, BITOP_AVX2_LOAD(src[i] + j + 6 * 32));
-            r7 = _mm256_or_si256(r7, BITOP_AVX2_LOAD(src[i] + j + 7 * 32));
-        }
-
-        BITOP_AVX2_STORE(dst + j, r0);
-        BITOP_AVX2_STORE(dst + j + 32, r1);
-        BITOP_AVX2_STORE(dst + j + 2 * 32, r2);
-        BITOP_AVX2_STORE(dst + j + 3 * 32, r3);
-        BITOP_AVX2_STORE(dst + j + 4 * 32, r4);
-        BITOP_AVX2_STORE(dst + j + 5 * 32, r5);
-        BITOP_AVX2_STORE(dst + j + 6 * 32, r6);
-        BITOP_AVX2_STORE(dst + j + 7 * 32, r7);
-        j += 8 * 32;
-    }
-
-    while (j + 32 <= minlen) {
-        __m256i r = BITOP_AVX2_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = _mm256_or_si256(r, BITOP_AVX2_LOAD(src[i] + j));
-        }
-
-        BITOP_AVX2_STORE(dst + j, r);
-        j += 32;
-    }
-
-    /* Avoid AVX-to-SSE transition penalties before returning to scalar code. */
-    _mm256_zeroupper();
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_OR);
-}
-
-/* Vectorize XOR over the common source prefix with unaligned AVX2 loads. The
- * scalar tail preserves zero-extension when source lengths differ. */
-ATTRIBUTE_TARGET_AVX2
-void bitopXorAVX2(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 32 <= minlen) {
-        __m256i r0 = BITOP_AVX2_LOAD(src[0] + j);
-        __m256i r1 = BITOP_AVX2_LOAD(src[0] + j + 32);
-        __m256i r2 = BITOP_AVX2_LOAD(src[0] + j + 2 * 32);
-        __m256i r3 = BITOP_AVX2_LOAD(src[0] + j + 3 * 32);
-        __m256i r4 = BITOP_AVX2_LOAD(src[0] + j + 4 * 32);
-        __m256i r5 = BITOP_AVX2_LOAD(src[0] + j + 5 * 32);
-        __m256i r6 = BITOP_AVX2_LOAD(src[0] + j + 6 * 32);
-        __m256i r7 = BITOP_AVX2_LOAD(src[0] + j + 7 * 32);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = _mm256_xor_si256(r0, BITOP_AVX2_LOAD(src[i] + j));
-            r1 = _mm256_xor_si256(r1, BITOP_AVX2_LOAD(src[i] + j + 32));
-            r2 = _mm256_xor_si256(r2, BITOP_AVX2_LOAD(src[i] + j + 2 * 32));
-            r3 = _mm256_xor_si256(r3, BITOP_AVX2_LOAD(src[i] + j + 3 * 32));
-            r4 = _mm256_xor_si256(r4, BITOP_AVX2_LOAD(src[i] + j + 4 * 32));
-            r5 = _mm256_xor_si256(r5, BITOP_AVX2_LOAD(src[i] + j + 5 * 32));
-            r6 = _mm256_xor_si256(r6, BITOP_AVX2_LOAD(src[i] + j + 6 * 32));
-            r7 = _mm256_xor_si256(r7, BITOP_AVX2_LOAD(src[i] + j + 7 * 32));
-        }
-
-        BITOP_AVX2_STORE(dst + j, r0);
-        BITOP_AVX2_STORE(dst + j + 32, r1);
-        BITOP_AVX2_STORE(dst + j + 2 * 32, r2);
-        BITOP_AVX2_STORE(dst + j + 3 * 32, r3);
-        BITOP_AVX2_STORE(dst + j + 4 * 32, r4);
-        BITOP_AVX2_STORE(dst + j + 5 * 32, r5);
-        BITOP_AVX2_STORE(dst + j + 6 * 32, r6);
-        BITOP_AVX2_STORE(dst + j + 7 * 32, r7);
-        j += 8 * 32;
-    }
-
-    while (j + 32 <= minlen) {
-        __m256i r = BITOP_AVX2_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = _mm256_xor_si256(r, BITOP_AVX2_LOAD(src[i] + j));
-        }
-
-        BITOP_AVX2_STORE(dst + j, r);
-        j += 32;
-    }
-
-    /* Avoid AVX-to-SSE transition penalties before returning to scalar code. */
-    _mm256_zeroupper();
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_XOR);
-}
-
-/* Vectorize NOT across maxlen because the single input length defines the full
- * destination. Unaligned loads are safe for SDS-backed strings. */
-ATTRIBUTE_TARGET_AVX2
-void bitopNotAVX2(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    const __m256i ones = _mm256_set1_epi8((char)0xff);
-    unsigned long j = 0;
-
-    UNUSED(minlen);
-
-    while (j + 8 * 32 <= maxlen) {
-        __m256i r0 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j), ones);
-        __m256i r1 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j + 32), ones);
-        __m256i r2 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j + 2 * 32), ones);
-        __m256i r3 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j + 3 * 32), ones);
-        __m256i r4 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j + 4 * 32), ones);
-        __m256i r5 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j + 5 * 32), ones);
-        __m256i r6 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j + 6 * 32), ones);
-        __m256i r7 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j + 7 * 32), ones);
-
-        BITOP_AVX2_STORE(dst + j, r0);
-        BITOP_AVX2_STORE(dst + j + 32, r1);
-        BITOP_AVX2_STORE(dst + j + 2 * 32, r2);
-        BITOP_AVX2_STORE(dst + j + 3 * 32, r3);
-        BITOP_AVX2_STORE(dst + j + 4 * 32, r4);
-        BITOP_AVX2_STORE(dst + j + 5 * 32, r5);
-        BITOP_AVX2_STORE(dst + j + 6 * 32, r6);
-        BITOP_AVX2_STORE(dst + j + 7 * 32, r7);
-        j += 8 * 32;
-    }
-
-    while (j + 32 <= maxlen) {
-        __m256i r = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j), ones);
-
-        BITOP_AVX2_STORE(dst + j, r);
-        j += 32;
-    }
-
-    /* Avoid AVX-to-SSE transition penalties before returning to scalar code. */
-    _mm256_zeroupper();
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_NOT);
-}
-
-#undef BITOP_AVX2_LOAD
-#undef BITOP_AVX2_STORE
-#endif
-
-#if HAVE_ARM_NEON
-/* NEON helpers also use unaligned SDS-backed accesses and delegate all
- * mixed-length tails to bitopScalarRange. */
-#define BITOP_NEON_LOAD(p) vld1q_u8((p))
-#define BITOP_NEON_STORE(p, v) vst1q_u8((p), (v))
-
-/* Vectorize AND over the NEON-width common prefix. The suffix is zero-filled
- * because missing bytes are treated as zero. */
-void bitopAndNEON(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 16 <= minlen) {
-        uint8x16_t r0 = BITOP_NEON_LOAD(src[0] + j);
-        uint8x16_t r1 = BITOP_NEON_LOAD(src[0] + j + 16);
-        uint8x16_t r2 = BITOP_NEON_LOAD(src[0] + j + 2 * 16);
-        uint8x16_t r3 = BITOP_NEON_LOAD(src[0] + j + 3 * 16);
-        uint8x16_t r4 = BITOP_NEON_LOAD(src[0] + j + 4 * 16);
-        uint8x16_t r5 = BITOP_NEON_LOAD(src[0] + j + 5 * 16);
-        uint8x16_t r6 = BITOP_NEON_LOAD(src[0] + j + 6 * 16);
-        uint8x16_t r7 = BITOP_NEON_LOAD(src[0] + j + 7 * 16);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = vandq_u8(r0, BITOP_NEON_LOAD(src[i] + j));
-            r1 = vandq_u8(r1, BITOP_NEON_LOAD(src[i] + j + 16));
-            r2 = vandq_u8(r2, BITOP_NEON_LOAD(src[i] + j + 2 * 16));
-            r3 = vandq_u8(r3, BITOP_NEON_LOAD(src[i] + j + 3 * 16));
-            r4 = vandq_u8(r4, BITOP_NEON_LOAD(src[i] + j + 4 * 16));
-            r5 = vandq_u8(r5, BITOP_NEON_LOAD(src[i] + j + 5 * 16));
-            r6 = vandq_u8(r6, BITOP_NEON_LOAD(src[i] + j + 6 * 16));
-            r7 = vandq_u8(r7, BITOP_NEON_LOAD(src[i] + j + 7 * 16));
-        }
-
-        BITOP_NEON_STORE(dst + j, r0);
-        BITOP_NEON_STORE(dst + j + 16, r1);
-        BITOP_NEON_STORE(dst + j + 2 * 16, r2);
-        BITOP_NEON_STORE(dst + j + 3 * 16, r3);
-        BITOP_NEON_STORE(dst + j + 4 * 16, r4);
-        BITOP_NEON_STORE(dst + j + 5 * 16, r5);
-        BITOP_NEON_STORE(dst + j + 6 * 16, r6);
-        BITOP_NEON_STORE(dst + j + 7 * 16, r7);
-        j += 8 * 16;
-    }
-
-    while (j + 16 <= minlen) {
-        uint8x16_t r = BITOP_NEON_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = vandq_u8(r, BITOP_NEON_LOAD(src[i] + j));
-        }
-
-        BITOP_NEON_STORE(dst + j, r);
-        j += 16;
-    }
-
-    bitopScalarRange(dst, src, len, numkeys, j, minlen, BITOP_AND);
-    if (minlen < maxlen) memset(dst + minlen, 0, maxlen - minlen);
-}
-
-/* Vectorize OR over the common prefix; scalar fallback handles any suffix where
- * input lengths differ. */
-void bitopOrNEON(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 16 <= minlen) {
-        uint8x16_t r0 = BITOP_NEON_LOAD(src[0] + j);
-        uint8x16_t r1 = BITOP_NEON_LOAD(src[0] + j + 16);
-        uint8x16_t r2 = BITOP_NEON_LOAD(src[0] + j + 2 * 16);
-        uint8x16_t r3 = BITOP_NEON_LOAD(src[0] + j + 3 * 16);
-        uint8x16_t r4 = BITOP_NEON_LOAD(src[0] + j + 4 * 16);
-        uint8x16_t r5 = BITOP_NEON_LOAD(src[0] + j + 5 * 16);
-        uint8x16_t r6 = BITOP_NEON_LOAD(src[0] + j + 6 * 16);
-        uint8x16_t r7 = BITOP_NEON_LOAD(src[0] + j + 7 * 16);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = vorrq_u8(r0, BITOP_NEON_LOAD(src[i] + j));
-            r1 = vorrq_u8(r1, BITOP_NEON_LOAD(src[i] + j + 16));
-            r2 = vorrq_u8(r2, BITOP_NEON_LOAD(src[i] + j + 2 * 16));
-            r3 = vorrq_u8(r3, BITOP_NEON_LOAD(src[i] + j + 3 * 16));
-            r4 = vorrq_u8(r4, BITOP_NEON_LOAD(src[i] + j + 4 * 16));
-            r5 = vorrq_u8(r5, BITOP_NEON_LOAD(src[i] + j + 5 * 16));
-            r6 = vorrq_u8(r6, BITOP_NEON_LOAD(src[i] + j + 6 * 16));
-            r7 = vorrq_u8(r7, BITOP_NEON_LOAD(src[i] + j + 7 * 16));
-        }
-
-        BITOP_NEON_STORE(dst + j, r0);
-        BITOP_NEON_STORE(dst + j + 16, r1);
-        BITOP_NEON_STORE(dst + j + 2 * 16, r2);
-        BITOP_NEON_STORE(dst + j + 3 * 16, r3);
-        BITOP_NEON_STORE(dst + j + 4 * 16, r4);
-        BITOP_NEON_STORE(dst + j + 5 * 16, r5);
-        BITOP_NEON_STORE(dst + j + 6 * 16, r6);
-        BITOP_NEON_STORE(dst + j + 7 * 16, r7);
-        j += 8 * 16;
-    }
-
-    while (j + 16 <= minlen) {
-        uint8x16_t r = BITOP_NEON_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = vorrq_u8(r, BITOP_NEON_LOAD(src[i] + j));
-        }
-
-        BITOP_NEON_STORE(dst + j, r);
-        j += 16;
-    }
-
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_OR);
-}
-
-/* Vectorize XOR over the common prefix; scalar fallback preserves zero-extended
- * mixed-length behavior after the vectorized range. */
-void bitopXorNEON(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long i, j = 0;
-
-    while (j + 8 * 16 <= minlen) {
-        uint8x16_t r0 = BITOP_NEON_LOAD(src[0] + j);
-        uint8x16_t r1 = BITOP_NEON_LOAD(src[0] + j + 16);
-        uint8x16_t r2 = BITOP_NEON_LOAD(src[0] + j + 2 * 16);
-        uint8x16_t r3 = BITOP_NEON_LOAD(src[0] + j + 3 * 16);
-        uint8x16_t r4 = BITOP_NEON_LOAD(src[0] + j + 4 * 16);
-        uint8x16_t r5 = BITOP_NEON_LOAD(src[0] + j + 5 * 16);
-        uint8x16_t r6 = BITOP_NEON_LOAD(src[0] + j + 6 * 16);
-        uint8x16_t r7 = BITOP_NEON_LOAD(src[0] + j + 7 * 16);
-
-        for (i = 1; i < numkeys; i++) {
-            r0 = veorq_u8(r0, BITOP_NEON_LOAD(src[i] + j));
-            r1 = veorq_u8(r1, BITOP_NEON_LOAD(src[i] + j + 16));
-            r2 = veorq_u8(r2, BITOP_NEON_LOAD(src[i] + j + 2 * 16));
-            r3 = veorq_u8(r3, BITOP_NEON_LOAD(src[i] + j + 3 * 16));
-            r4 = veorq_u8(r4, BITOP_NEON_LOAD(src[i] + j + 4 * 16));
-            r5 = veorq_u8(r5, BITOP_NEON_LOAD(src[i] + j + 5 * 16));
-            r6 = veorq_u8(r6, BITOP_NEON_LOAD(src[i] + j + 6 * 16));
-            r7 = veorq_u8(r7, BITOP_NEON_LOAD(src[i] + j + 7 * 16));
-        }
-
-        BITOP_NEON_STORE(dst + j, r0);
-        BITOP_NEON_STORE(dst + j + 16, r1);
-        BITOP_NEON_STORE(dst + j + 2 * 16, r2);
-        BITOP_NEON_STORE(dst + j + 3 * 16, r3);
-        BITOP_NEON_STORE(dst + j + 4 * 16, r4);
-        BITOP_NEON_STORE(dst + j + 5 * 16, r5);
-        BITOP_NEON_STORE(dst + j + 6 * 16, r6);
-        BITOP_NEON_STORE(dst + j + 7 * 16, r7);
-        j += 8 * 16;
-    }
-
-    while (j + 16 <= minlen) {
-        uint8x16_t r = BITOP_NEON_LOAD(src[0] + j);
-
-        for (i = 1; i < numkeys; i++) {
-            r = veorq_u8(r, BITOP_NEON_LOAD(src[i] + j));
-        }
-
-        BITOP_NEON_STORE(dst + j, r);
-        j += 16;
-    }
-
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_XOR);
-}
-
-/* Vectorize NOT across maxlen because BITOP NOT has one input and no
- * zero-extended multi-source suffix to merge. */
-void bitopNotNEON(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
-    unsigned long j = 0;
-
-    UNUSED(minlen);
-
-    while (j + 8 * 16 <= maxlen) {
-        uint8x16_t r0 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j));
-        uint8x16_t r1 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j + 16));
-        uint8x16_t r2 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j + 2 * 16));
-        uint8x16_t r3 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j + 3 * 16));
-        uint8x16_t r4 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j + 4 * 16));
-        uint8x16_t r5 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j + 5 * 16));
-        uint8x16_t r6 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j + 6 * 16));
-        uint8x16_t r7 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j + 7 * 16));
-
-        BITOP_NEON_STORE(dst + j, r0);
-        BITOP_NEON_STORE(dst + j + 16, r1);
-        BITOP_NEON_STORE(dst + j + 2 * 16, r2);
-        BITOP_NEON_STORE(dst + j + 3 * 16, r3);
-        BITOP_NEON_STORE(dst + j + 4 * 16, r4);
-        BITOP_NEON_STORE(dst + j + 5 * 16, r5);
-        BITOP_NEON_STORE(dst + j + 6 * 16, r6);
-        BITOP_NEON_STORE(dst + j + 7 * 16, r7);
-        j += 8 * 16;
-    }
-
-    while (j + 16 <= maxlen) {
-        uint8x16_t r = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j));
-
-        BITOP_NEON_STORE(dst + j, r);
-        j += 16;
-    }
-
-    bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_NOT);
-}
-
-#undef BITOP_NEON_LOAD
-#undef BITOP_NEON_STORE
-#endif
-
 #if HAVE_X86_SIMD || HAVE_ARM_NEON
+/* SDS payloads can start at any byte and are also accessed as character data. */
+typedef unsigned char bitopVec16 __attribute__((vector_size(16), aligned(1), may_alias));
+
+/* At -O2 GCC otherwise spills the eight accumulators to the stack between sources. */
+#if defined(__GNUC__) && __GNUC__ >= 8
+#define BITOP_UNROLL_8 _Pragma("GCC unroll 8")
+#else
+#define BITOP_UNROLL_8
+#endif
+
+/* Reduce eight vectors together so each source pointer is loaded once per
+ * block. An AND result is zero beyond the shortest source; OR and XOR still
+ * need to combine any remaining bytes from longer sources. */
+#define BITOP_VEC_BINARY(name, vec, op, combine, attr)                                                 \
+    attr void name(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, \
+                   unsigned long minlen, unsigned long maxlen) {                                       \
+        unsigned long j = 0;                                                                           \
+        vec block[8];                                                                                  \
+        for (; minlen - j >= sizeof(block); j += sizeof(block)) {                                      \
+            memcpy(block, src[0] + j, sizeof(block));                                                  \
+            for (unsigned long i = 1; i < numkeys; i++) {                                              \
+                vec input[8];                                                                          \
+                memcpy(input, src[i] + j, sizeof(input));                                              \
+                BITOP_UNROLL_8                                                                         \
+                for (unsigned k = 0; k < 8; k++) block[k] combine input[k];                            \
+            }                                                                                          \
+            memcpy(dst + j, block, sizeof(block));                                                     \
+        }                                                                                              \
+        for (; minlen - j >= sizeof(vec); j += sizeof(vec)) {                                          \
+            vec result = *(const vec *)(src[0] + j);                                                   \
+            for (unsigned long i = 1; i < numkeys; i++) result combine *(const vec *)(src[i] + j);     \
+            *(vec *)(dst + j) = result;                                                                \
+        }                                                                                              \
+        unsigned long end = op == BITOP_AND ? minlen : maxlen;                                         \
+        bitopScalarRange(dst, src, len, numkeys, j, end, op);                                          \
+        if (end < maxlen) memset(dst + end, 0, maxlen - end);                                          \
+    }
+
+#define BITOP_VEC_NOT(name, vec, attr)                                                                 \
+    attr void name(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, \
+                   unsigned long minlen, unsigned long maxlen) {                                       \
+        unsigned long j = 0;                                                                           \
+        const unsigned char *input = src[0];                                                           \
+        UNUSED(minlen);                                                                                \
+        vec block[8];                                                                                  \
+        for (; maxlen - j >= sizeof(block); j += sizeof(block)) {                                      \
+            memcpy(block, input + j, sizeof(block));                                                   \
+            BITOP_UNROLL_8                                                                             \
+            for (unsigned k = 0; k < 8; k++) block[k] = ~block[k];                                     \
+            memcpy(dst + j, block, sizeof(block));                                                     \
+        }                                                                                              \
+        for (; maxlen - j >= sizeof(vec); j += sizeof(vec))                                            \
+            *(vec *)(dst + j) = ~*(const vec *)(input + j);                                            \
+        bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_NOT);                                \
+    }
+
+#if HAVE_X86_SIMD
+typedef unsigned char bitopVec32 __attribute__((vector_size(32), aligned(1), may_alias));
+
+BITOP_VEC_BINARY(bitopAndSSE2, bitopVec16, BITOP_AND, &=, ATTRIBUTE_TARGET_SSE2)
+BITOP_VEC_BINARY(bitopOrSSE2, bitopVec16, BITOP_OR, |=, ATTRIBUTE_TARGET_SSE2)
+BITOP_VEC_BINARY(bitopXorSSE2, bitopVec16, BITOP_XOR, ^=, ATTRIBUTE_TARGET_SSE2)
+BITOP_VEC_NOT(bitopNotSSE2, bitopVec16, ATTRIBUTE_TARGET_SSE2)
+
+BITOP_VEC_BINARY(bitopAndAVX2, bitopVec32, BITOP_AND, &=, ATTRIBUTE_TARGET_AVX2)
+BITOP_VEC_BINARY(bitopOrAVX2, bitopVec32, BITOP_OR, |=, ATTRIBUTE_TARGET_AVX2)
+BITOP_VEC_BINARY(bitopXorAVX2, bitopVec32, BITOP_XOR, ^=, ATTRIBUTE_TARGET_AVX2)
+BITOP_VEC_NOT(bitopNotAVX2, bitopVec32, ATTRIBUTE_TARGET_AVX2)
+#endif
+#if HAVE_ARM_NEON
+BITOP_VEC_BINARY(bitopAndNEON, bitopVec16, BITOP_AND, &=, )
+BITOP_VEC_BINARY(bitopOrNEON, bitopVec16, BITOP_OR, |=, )
+BITOP_VEC_BINARY(bitopXorNEON, bitopVec16, BITOP_XOR, ^=, )
+BITOP_VEC_NOT(bitopNotNEON, bitopVec16, )
+#endif
+
+#undef BITOP_UNROLL_8
+#undef BITOP_VEC_BINARY
+#undef BITOP_VEC_NOT
+
 /* NOT uses maxlen; other ops use minlen. Many-source AND/OR stay scalar.
  * Guarded so 32-bit builds, which have no SIMD caller, do not warn. */
 static int bitopUseSimd(int op, unsigned long numkeys, unsigned long minlen, unsigned long maxlen, unsigned long threshold) {

@@ -331,7 +331,7 @@ static bool nodeIsVoter(clusterNode *n) {
 #define RAFT_LOG_REWRITE_THRESHOLD 100
 #define PROPOSAL_MAX_RETRIES 10
 #define RAFT_TARGET_VOTERS 5
-#define RAFT_MAX_VOTER_ZONES 8
+#define RAFT_MAX_VOTER_ZONES 64
 
 /* Monotonic millisecond clock for timeouts and failure detection.
  * Unlike gettimeofday(), this is not affected by system clock adjustments. */

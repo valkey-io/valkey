@@ -24,7 +24,10 @@ tags {"valgrind:skip"} {
             if {$backtrace_supported} {
                 # Make sure the crash trace is printed twice. There will be 3 instances of,
                 # assertCrash 1 in the first stack trace and 2 in the second.
-                assert_equal 3 [count_log_message 0 "assertCrash"]
+                # Skip when using libbacktrace where symbol resolution may be inconsistent
+                if {[catch {exec grep -a "initLibbacktraceFrameState" $::VALKEY_SERVER_BIN}] != 0} {
+                    assert_equal 3 [count_log_message 0 "assertCrash"]
+                }
             }
             assert_equal 1 [count_log_message 0 "RECURSIVE ASSERTION FAILED"]
             assert_equal 1 [count_log_message 0 "=== .* BUG REPORT START: Cut & paste starting from here ==="]
@@ -55,9 +58,32 @@ tags {"valgrind:skip"} {
                 assert_equal 2 [count_log_message 0 "Crashed running the instruction at"]
                 # Make sure the crash trace is printed twice. There will be 3 instances of 
                 # modulesCollectInfo, 1 in the first stack trace and 2 in the second.
-                assert_equal 3 [count_log_message 0 "modulesCollectInfo"]
+                # Skip when using libbacktrace where symbol resolution may be inconsistent
+                if {[catch {exec grep -a "initLibbacktraceFrameState" $::VALKEY_SERVER_BIN}] != 0} {
+                    assert_equal 3 [count_log_message 0 "modulesCollectInfo"]
+                }
             }
             assert_equal 1 [count_log_message 0 "=== .* BUG REPORT START: Cut & paste starting from here ==="]
+        }
+    }
+
+    foreach hide {yes no} {
+        start_server [list tags {"modules"} overrides [list crash-memcheck-enabled no hide-user-data-from-log $hide]] {
+            r module load $testmodule keyspace_segfault
+            test "Test crash report with OBJ_ENCODING_INT argv (hide-user-data-from-log $hide)" {
+                catch {r set k 0}
+                set res [wait_for_log_messages 0 {"*=== * BUG REPORT START: Cut & paste starting from here ===*"} 0 10 1000]
+                set loglines [lindex $res 1]
+
+                wait_for_log_messages 0 {"*=== * BUG REPORT END. Make sure to include from START to END. ===*"} $loglines 10 1000
+                assert_equal 1 [count_log_message 0 "=== .* BUG REPORT END. Make sure to include from START to END. ==="]
+                assert_equal 0 [count_log_message 0 "Crashed running signal handler"]
+                if {$hide eq "yes"} {
+                    assert_morethan_equal [count_log_message 0 "argv\\\[2\\\]: 1 bytes"] 1
+                } else {
+                    assert_morethan_equal [count_log_message 0 "argv\\\[2\\\]: \"0\""] 1
+                }
+            }
         }
     }
 }

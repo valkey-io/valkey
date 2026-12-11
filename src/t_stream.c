@@ -140,7 +140,7 @@ int streamDecrID(streamID *id) {
 
 /* Generate the next stream item ID given the previous one. If the current
  * milliseconds Unix time is greater than the previous one, just use this
- * as time part and start with sequence part of zero. Otherwise we use the
+ * as time part and start with sequence part of zero. Otherwise, we use the
  * previous time (and never go backward) and increment the sequence. */
 void streamNextID(streamID *last_id, streamID *new_id) {
     uint64_t ms = commandTimeSnapshot();
@@ -389,7 +389,7 @@ int streamCompareID(streamID *a, streamID *b) {
 
 /* Retrieves the ID of the stream edge entry. An edge is either the first or
  * the last ID in the stream, and may be a tombstone. To filter out tombstones,
- * set the'skip_tombstones' argument to 1. */
+ * set the 'skip_tombstones' argument to 1. */
 void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_id) {
     streamIterator si;
     int64_t numfields;
@@ -477,10 +477,14 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
 
     size_t lp_bytes = 0;      /* Total bytes in the tail listpack. */
     unsigned char *lp = NULL; /* Tail listpack pointer. */
+    /* What the rax holds for the key this call writes, NULL if it holds nothing.
+     * Only used to skip a raxInsert storing a pointer the rax already has. */
+    unsigned char *rax_lp = NULL;
 
     if (!raxEOF(&ri)) {
         /* Get a reference to the tail node listpack. */
         lp = ri.data;
+        rax_lp = ri.data;
         lp_bytes = lpBytes(lp);
     }
     raxStop(&ri);
@@ -542,7 +546,8 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
         if (new_node) {
             /* Shrink extra pre-allocated memory */
             lp = lpShrinkToFit(lp);
-            if (ri.data != lp) raxInsert(s->rax, ri.key, ri.key_len, lp, NULL);
+            if (rax_lp != lp) raxInsert(s->rax, ri.key, ri.key_len, lp, NULL);
+            rax_lp = NULL; /* the rest of this call writes rax_key, a new key */
             lp = NULL;
         }
     }
@@ -570,7 +575,6 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
             lp = lpAppend(lp, (unsigned char *)field, sdslen(field));
         }
         lp = lpAppendInteger(lp, 0); /* primary entry zero terminator. */
-        raxInsert(s->rax, (unsigned char *)&rax_key, sizeof(rax_key), lp, NULL);
         /* The first entry we insert, has obviously the same fields of the
          * primary entry. */
         flags |= STREAM_ITEM_FLAG_SAMEFIELDS;
@@ -651,7 +655,7 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
     lp = lpAppendInteger(lp, lp_count);
 
     /* Insert back into the tree in order to update the listpack pointer. */
-    if (ri.data != lp) raxInsert(s->rax, (unsigned char *)&rax_key, sizeof(rax_key), lp, NULL);
+    if (rax_lp != lp) raxInsert(s->rax, (unsigned char *)&rax_key, sizeof(rax_key), lp, NULL);
     s->length++;
     s->entries_added++;
     s->last_id = id;
@@ -670,6 +674,9 @@ typedef struct {
     /* XADD + XTRIM common options */
     int trim_strategy;         /* TRIM_STRATEGY_* */
     int trim_strategy_arg_idx; /* Index of the count in MAXLEN/MINID, for rewriting. */
+    int limit_arg_idx;         /* Index of the first LIMIT token in argv if it was
+                                * given, 0 otherwise. Used to strip the redundant LIMIT
+                                * options when rewriting the command for propagation. */
     int approx_trim;           /* If 1 only delete whole radix tree nodes, so
                                 * the trim argument is not applied verbatim. */
     long long limit;           /* Maximum amount of entries to trim. If 0, no limitation
@@ -716,6 +723,15 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
 
     if (trim_strategy == TRIM_STRATEGY_NONE) return 0;
     if (trim_strategy == TRIM_STRATEGY_MAXLEN && s->length <= maxlen) return 0;
+    if (trim_strategy == TRIM_STRATEGY_MAXLEN && maxlen == 0 && !approx && limit == 0) {
+        int64_t deleted = s->length;
+        raxFreeWithCallback(s->rax, lpFreeVoid);
+        s->rax = raxNew();
+        s->length = 0;
+        s->first_id.ms = 0;
+        s->first_id.seq = 0;
+        return deleted;
+    }
 
     raxIterator ri;
     raxStart(&ri, s->rax);
@@ -845,8 +861,16 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
             /* TODO: perform a garbage collection. */
         }
 
-        /* Update the listpack with the new pointer. */
-        raxInsert(s->rax, ri.key, ri.key_len, lp, NULL);
+        if (entries == 0) {
+            /* As XDEL does, free a node left with no live entries. Otherwise
+             * a later trim frees it while removing no entry, and that trim
+             * is not propagated. */
+            lpFree(lp);
+            raxRemove(s->rax, ri.key, ri.key_len, NULL);
+        } else {
+            /* Update the listpack with the new pointer. */
+            raxInsert(s->rax, ri.key, ri.key_len, lp, NULL);
+        }
 
         break; /* If we are here, there was enough to delete in the current
                   node, so no need to go to the next node. */
@@ -960,6 +984,9 @@ static int streamParseAddOrTrimArgsOrReply(client *c, streamAddTrimArgs *args, i
                 return -1;
             }
             limit_given = 1;
+            /* Remember the first LIMIT position so the rewrite path can drop
+             * every two-arg LIMIT option, since LIMIT may be repeated. */
+            if (!args->limit_arg_idx) args->limit_arg_idx = i;
             i++;
         } else if (xadd && !strcasecmp(opt, "nomkstream")) {
             args->no_mkstream = 1;
@@ -1021,7 +1048,7 @@ static int streamParseAddOrTrimArgsOrReply(client *c, streamAddTrimArgs *args, i
 /* Initialize the stream iterator, so that we can call iterating functions
  * to get the next items. This requires a corresponding streamIteratorStop()
  * at the end. The 'rev' parameter controls the direction. If it's zero the
- * iteration is from the start to the end element (inclusive), otherwise
+ * iteration is from the start to the end element (inclusive); otherwise,
  * if rev is non-zero, the iteration is reversed.
  *
  * Once the iterator is initialized, we iterate like this:
@@ -1088,7 +1115,7 @@ void streamIteratorStart(streamIterator *si, stream *s, streamID *start, streamI
 }
 
 /* Return 1 and store the current item ID at 'id' if there are still
- * elements within the iteration range, otherwise return 0 in order to
+ * elements within the iteration range; otherwise, return 0 in order to
  * signal the iteration terminated. */
 int streamIteratorGetID(streamIterator *si, streamID *id, int64_t *numfields) {
     while (1) { /* Will stop when element > stop_key or end of radix tree. */
@@ -1450,7 +1477,14 @@ void streamReplyWithCGLag(client *c, stream *s, streamCG *cg) {
     } else if (cg->entries_read != SCG_INVALID_ENTRIES_READ && !streamRangeHasTombstones(s, &cg->last_id, NULL)) {
         /* No fragmentation ahead means that the group's logical reads counter
          * is valid for performing the lag calculation. */
-        lag = (long long)s->entries_added - cg->entries_read;
+        if (!s->length || streamCompareID(&cg->last_id, &s->first_id) < 0) {
+            /* The group is positioned before the first entry, so entries it
+             * hasn't read may have been trimmed (XTRIM doesn't update
+             * max_deleted_entry_id). Everything left in the stream is unread. */
+            lag = (long long)s->length;
+        } else {
+            lag = (long long)s->entries_added - cg->entries_read;
+        }
         valid = 1;
     } else {
         /* Attempt to retrieve the group's last ID logical read counter. */
@@ -1592,9 +1626,10 @@ void streamPropagateGroupID(client *c, robj *key, streamCG *group, robj *groupna
     decrRefCount(argv[6]);
 }
 
-/* We need this when we want to propagate creation of consumer that was created
- * by XREADGROUP with the NOACK option. In that case, the only way to create
- * the consumer at the replica is by using XGROUP CREATECONSUMER (see issue #7140)
+/* We need this when we want to propagate creation of a consumer that was
+ * created by XREADGROUP, XCLAIM or XAUTOCLAIM without an XCLAIM naming it
+ * (NOACK, empty delivery/claim; see issue #7140). In that case the only way
+ * to create the consumer at the replica is by using XGROUP CREATECONSUMER:
  *
  *  XGROUP CREATECONSUMER <key> <groupname> <consumername>
  */
@@ -1609,6 +1644,47 @@ void streamPropagateConsumerCreation(client *c, robj *key, robj *groupname, sds 
     alsoPropagate(c->db->id, argv, 5, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
 
     decrRefCount(argv[4]);
+}
+
+/* Propagate the deletion of stream entries as
+ *
+ *  XDEL <key> <id1> <id2> ... <idn>
+ *
+ * XDELEX & XACKDEL propagate their effects manually this way to ensure
+ * compatibility with any pre-9.2 replicas. */
+static void streamPropagateDelIDs(client *c, robj *key, streamID *ids, int count) {
+    if (count == 0) return;
+
+    robj **argv = zmalloc(sizeof(robj *) * (2 + count));
+    argv[0] = shared.xdel;
+    argv[1] = key;
+    for (int j = 0; j < count; j++) argv[2 + j] = createObjectFromStreamID(&ids[j]);
+
+    alsoPropagate(c->db->id, argv, 2 + count, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+
+    for (int j = 0; j < count; j++) decrRefCount(argv[2 + j]);
+    zfree(argv);
+}
+
+/* Propagate acknowledgement of 'count' ids for 'groupname' as
+ *
+ *  XACK <key> <groupname> <id1> <id2> ... <idn>
+ *
+ * XDELEX & XACKDEL propagate their effects manually this way to ensure
+ * compatibility with any pre-9.2 replicas. */
+static void streamPropagateAckIDs(client *c, robj *key, robj *groupname, streamID *ids, int count) {
+    if (count == 0) return;
+
+    robj **argv = zmalloc(sizeof(robj *) * (3 + count));
+    argv[0] = shared.xack;
+    argv[1] = key;
+    argv[2] = groupname;
+    for (int j = 0; j < count; j++) argv[3 + j] = createObjectFromStreamID(&ids[j]);
+
+    alsoPropagate(c->db->id, argv, 3 + count, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+
+    for (int j = 0; j < count; j++) decrRefCount(argv[3 + j]);
+    zfree(argv);
 }
 
 /* Send the stream items in the specified range to the client 'c'. The range
@@ -1748,7 +1824,7 @@ size_t streamReplyWithRange(client *c,
 
             /* Try to add a new NACK. Most of the time this will work and
              * will not require extra lookups. We'll fix the problem later
-             * if we find that there is already a entry for this ID. */
+             * if we find that there is already an entry for this ID. */
             streamNACK *nack = streamCreateNACK(consumer);
             int group_inserted = raxTryInsert(group->pel, buf, sizeof(buf), nack, NULL);
             int consumer_inserted = raxTryInsert(consumer->pel, buf, sizeof(buf), nack, NULL);
@@ -1867,10 +1943,31 @@ robj *streamTypeLookupWriteOrCreate(client *c, robj *key, int no_create) {
     return o;
 }
 
+/* Parse one numeric part of a stream ID. string2ull() rejects negative
+ * numbers, but older versions accepted them through strtoull(), which wraps
+ * them (e.g. "1--18446744073709551615" was read as 1-1). Explicit IDs are
+ * propagated as given, so such commands may exist in AOF files or come from
+ * older primaries: keep the old conversion while executing commands from
+ * those sources. Check the client that is executing the command rather than
+ * the one passed to the parser, since some callers pass NULL to suppress
+ * error replies (XCLAIM), and scripts run commands through their own client.
+ * Plain negative numbers such as "-3" were already rejected by older versions
+ * (string2ll() succeeds on them), so they are not accepted here either. */
+static int streamParseIDPart(const char *s, size_t slen, unsigned long long *value) {
+    if (string2ull(s, slen, value)) return 1;
+    if (server.current_client == NULL || !mustObeyClient(server.current_client)) return 0;
+    long long ll;
+    if (string2ll(s, slen, &ll)) return 0;
+    errno = 0;
+    char *endptr = NULL;
+    *value = strtoull(s, &endptr, 10);
+    return errno != EINVAL && errno != ERANGE && *s != '\0' && *endptr == '\0';
+}
+
 /* Parse a stream ID in the format given by clients to the server, that is
  * <ms>-<seq>, and converts it into a streamID structure. If
  * the specified ID is invalid C_ERR is returned and an error is reported
- * to the client, otherwise C_OK is returned. The ID may be in incomplete
+ * to the client; otherwise, C_OK is returned. The ID may be in incomplete
  * form, just stating the milliseconds time part of the stream. In such a case
  * the missing part is set according to the value of 'missing_seq' parameter.
  *
@@ -1915,14 +2012,14 @@ int streamGenericParseIDOrReply(client *c,
     unsigned long long ms, seq;
     char *dot = strchr(buf, '-');
     if (dot) *dot = '\0';
-    if (string2ull(buf, strlen(buf), &ms) == 0) goto invalid;
+    if (streamParseIDPart(buf, strlen(buf), &ms) == 0) goto invalid;
     if (dot) {
         size_t seqlen = strlen(dot + 1);
         if (seq_given != NULL && seqlen == 1 && *(dot + 1) == '*') {
             /* Handle the <ms>-* form. */
             seq = 0;
             *seq_given = 0;
-        } else if (string2ull(dot + 1, seqlen, &seq) == 0) {
+        } else if (streamParseIDPart(dot + 1, seqlen, &seq) == 0) {
             goto invalid;
         }
     } else {
@@ -1999,6 +2096,51 @@ void streamRewriteTrimArgument(client *c, stream *s, int trim_strategy, int idx)
     decrRefCount(arg);
 }
 
+/* Drop the two-argument "LIMIT <count>" option from the rewritten command.
+ *
+ * Once we have rewritten "MAXLEN ~ N" to "MAXLEN = <resulting-len>",
+ * the trim that will run on the replay side is fully deterministic
+ * and the LIMIT cap can no longer fire.
+ * More critically, when the migration tool sends the rewritten command
+ * without marking it as 'mustObeyClient', the destination DB will return an error.
+ *
+ * LIMIT may be repeated, so drop every "LIMIT <count>" in argv[limit_idx..end),
+ * where limit_idx is the first LIMIT token and 'end' is one past the last option
+ * argument. Every option argument was parsed as a keyword, '~', '=', an integer or a
+ * stream ID, so a "LIMIT" string among them can only be a LIMIT token. The rewritten
+ * trim argument may be integer encoded, hence the sdsEncodedObject() check.
+ * Returns the number of arguments removed. */
+static int streamRewriteStripAllLimits(client *c, int limit_idx, int end) {
+    serverAssert(limit_idx > 0 && limit_idx + 1 < end && end <= c->argc);
+    serverAssert(c->argv != c->original_argv);
+
+    /* Compact argv in a single pass. Shifting the tail once per pair is
+     * quadratic in the number of pairs. */
+    int dst = limit_idx;
+    int j = limit_idx;
+    while (j < end) {
+        robj *o = c->argv[j];
+        if (sdsEncodedObject(o) && !strcasecmp(objectGetVal(o), "limit")) {
+            serverAssert(j + 1 < end);
+            robj *limit_val = c->argv[j + 1];
+            c->argv_len_sum -= getStringObjectLen(o);
+            c->argv_len_sum -= getStringObjectLen(limit_val);
+            decrRefCount(o);
+            decrRefCount(limit_val);
+            j += 2;
+        } else {
+            c->argv[dst++] = o;
+            j++;
+        }
+    }
+
+    int removed = end - dst;
+    memmove(&c->argv[dst], &c->argv[end], sizeof(robj *) * (c->argc - end));
+    c->argc -= removed;
+    memset(&c->argv[c->argc], 0, sizeof(robj *) * removed);
+    return removed;
+}
+
 /* XADD key [(MAXLEN [~|=] <count> | MINID [~|=] <id>) [LIMIT <entries>]] [NOMKSTREAM] <ID or *> [field value] [field
  * value] ... */
 void xaddCommand(client *c) {
@@ -2019,6 +2161,14 @@ void xaddCommand(client *c) {
      * database. */
     if (parsed_args.id_given && parsed_args.seq_given && parsed_args.id.ms == 0 && parsed_args.id.seq == 0) {
         addReplyError(c, "The ID specified in XADD must be greater than 0-0");
+        return;
+    }
+
+    /* Same for elements streamAppendItem would refuse as too large. */
+    size_t totelelen = 0;
+    for (int j = field_pos; j < c->argc; j++) totelelen += sdslen(objectGetVal(c->argv[j]));
+    if (totelelen > STREAM_LISTPACK_MAX_SIZE) {
+        addReplyError(c, "Elements are too large to be stored");
         return;
     }
 
@@ -2067,6 +2217,11 @@ void xaddCommand(client *c) {
              * way LIMIT is given without the ~ option. */
             streamRewriteApproxSpecifier(c, parsed_args.trim_strategy_arg_idx - 1);
             streamRewriteTrimArgument(c, s, parsed_args.trim_strategy, parsed_args.trim_strategy_arg_idx);
+
+            if (parsed_args.limit_arg_idx) {
+                serverAssert(parsed_args.limit_arg_idx < idpos);
+                idpos -= streamRewriteStripAllLimits(c, parsed_args.limit_arg_idx, idpos);
+            }
         }
     }
 
@@ -2334,8 +2489,10 @@ void xreadCommand(client *c) {
         if (o == NULL) continue;
         stream *s = objectGetVal(o);
         streamID *gt = ids + i; /* ID must be greater than this. */
+        int modified_stream = 0;
         int serve_synchronously = 0;
-        int serve_history = 0;                                      /* True for XREADGROUP with ID != ">". */
+        int serve_history = 0; /* True for XREADGROUP with ID != ">". */
+        int consumer_created = 0;
         streamConsumer *consumer = NULL;                            /* Unused if XREAD */
         streamPropInfo spi = {c->argv[streams_arg + i], groupname}; /* Unused if XREAD */
 
@@ -2363,7 +2520,8 @@ void xreadCommand(client *c) {
             if (consumer == NULL) {
                 consumer = streamCreateConsumer(groups[i], objectGetVal(consumername), c->argv[streams_arg + i], c->db->id,
                                                 SCC_DEFAULT);
-                if (noack) streamPropagateConsumerCreation(c, spi.keyname, spi.groupname, consumer->name);
+                consumer_created = 1;
+                modified_stream = 1;
             }
             consumer->seen_time = commandTimeSnapshot();
         } else if (s->length) {
@@ -2376,6 +2534,7 @@ void xreadCommand(client *c) {
             }
         }
 
+        size_t delivered = 0;
         if (serve_synchronously) {
             arraylen++;
             if (arraylen == 1) arraylen_ptr = addReplyDeferredLen(c);
@@ -2393,9 +2552,18 @@ void xreadCommand(client *c) {
             int flags = 0;
             if (noack) flags |= STREAM_RWR_NOACK;
             if (serve_history) flags |= STREAM_RWR_HISTORY;
-            streamReplyWithRange(c, s, &start, NULL, count, 0, groups ? groups[i] : NULL, consumer, flags, &spi);
-            if (groups) server.dirty++;
+            delivered = streamReplyWithRange(c, s, &start, NULL, count, 0, groups ? groups[i] : NULL, consumer, flags, &spi);
+            if (groups && delivered > 0) {
+                server.dirty++;
+                modified_stream = 1;
+            }
         }
+
+        if (consumer_created && (noack || delivered == 0)) {
+            streamPropagateConsumerCreation(c, spi.keyname, spi.groupname, consumer->name);
+        }
+
+        if (modified_stream) signalModifiedKey(c, c->db, c->argv[streams_arg + i]);
     }
 
     /* We replied synchronously! Set the top array len and return to caller. */
@@ -2465,6 +2633,21 @@ void streamFreeNACK(streamNACK *na) {
     zfree(na);
 }
 
+/* Delete a pending entry from the group PEL and from the PEL of the consumer
+ * owning it, freeing the NACK. Returns 1 if entry was pending and was deleted,
+ * 0 otherwise leaving both group & individual consumer PEL untouched. */
+static int streamDeletePELEntry(rax *pel, streamID *id) {
+    unsigned char buf[sizeof(streamID)];
+    streamEncodeID(buf, id);
+    void *result;
+    if (!raxFind(pel, buf, sizeof(buf), &result)) return 0;
+    streamNACK *nack = result;
+    raxRemove(pel, buf, sizeof(buf), NULL);
+    raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+    streamFreeNACK(nack);
+    return 1;
+}
+
 /* Free a consumer and associated data structures. Note that this function
  * will not reassign the pending messages associated with this consumer
  * nor will delete them from the stream, so when this function is called
@@ -2484,7 +2667,7 @@ static void streamFreeConsumerVoid(void *sc) {
 
 /* Create a new consumer group in the context of the stream 's', having the
  * specified name, last server ID and reads counter. If a consumer group with
- * the same name already exists NULL is returned, otherwise the pointer to the
+ * the same name already exists NULL is returned; otherwise, the pointer to the
  * consumer group is returned. */
 streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, long long entries_read) {
     if (s->cgroups == NULL) s->cgroups = raxNew();
@@ -2512,7 +2695,7 @@ void streamFreeCGVoid(void *cg) {
 }
 
 /* Lookup the consumer group in the specified stream and returns its
- * pointer, otherwise if there is no such group, NULL is returned. */
+ * pointer; otherwise, if there is no such group, NULL is returned. */
 streamCG *streamLookupCG(stream *s, sds groupname) {
     if (s->cgroups == NULL) return NULL;
     void *cg = NULL;
@@ -2680,11 +2863,11 @@ void xgroupCommand(client *c) {
             o = createStreamObject();
             dbAdd(c->db, c->argv[2], &o);
             s = objectGetVal(o);
-            signalModifiedKey(c, c->db, c->argv[2]);
         }
 
         streamCG *cg = streamCreateCG(s, grpname, sdslen(grpname), &id, entries_read);
         if (cg) {
+            signalModifiedKey(c, c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-create", c->argv[2], c->db->id);
             addReply(c, shared.ok);
@@ -2700,6 +2883,7 @@ void xgroupCommand(client *c) {
         }
         cg->last_id = id;
         cg->entries_read = entries_read;
+        signalModifiedKey(c, c->db, c->argv[2]);
         server.dirty++;
         notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-setid", c->argv[2], c->db->id);
         addReply(c, shared.ok);
@@ -2707,6 +2891,7 @@ void xgroupCommand(client *c) {
         if (cg) {
             raxRemove(s->cgroups, (unsigned char *)grpname, sdslen(grpname), NULL);
             streamFreeCG(cg);
+            signalModifiedKey(c, c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-destroy", c->argv[2], c->db->id);
             addReply(c, shared.cone);
@@ -2717,6 +2902,7 @@ void xgroupCommand(client *c) {
         }
     } else if (!strcasecmp(opt, "CREATECONSUMER") && c->argc == 5) {
         streamConsumer *created = streamCreateConsumer(cg, objectGetVal(c->argv[4]), c->argv[2], c->db->id, SCC_DEFAULT);
+        if (created) signalModifiedKey(c, c->db, c->argv[2]);
         addReplyLongLong(c, created ? 1 : 0);
     } else if (!strcasecmp(opt, "DELCONSUMER") && c->argc == 5) {
         long long pending = 0;
@@ -2726,6 +2912,7 @@ void xgroupCommand(client *c) {
              * that were yet associated with such a consumer. */
             pending = raxSize(consumer->pel);
             streamDelConsumer(cg, consumer);
+            signalModifiedKey(c, c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-delconsumer", c->argv[2], c->db->id);
         }
@@ -2782,7 +2969,7 @@ void xsetidCommand(client *c) {
 
     /* If the stream has at least one item, we want to check that the user
      * is setting a last ID that is equal or greater than the current top
-     * item, otherwise the fundamental ID monotonicity assumption is violated. */
+     * item; otherwise, the fundamental ID monotonicity assumption is violated. */
     if (s->length > 0) {
         streamID maxid;
         streamLastValidID(s, &maxid);
@@ -2802,6 +2989,7 @@ void xsetidCommand(client *c) {
     s->last_id = id;
     if (entries_added != -1) s->entries_added = entries_added;
     if (!streamIDEqZero(&max_xdel_id)) s->max_deleted_entry_id = max_xdel_id;
+    signalModifiedKey(c, c->db, c->argv[1]);
     server.dirty++;
     notifyKeyspaceEvent(NOTIFY_STREAM, "xsetid", c->argv[1], c->db->id);
     addReply(c, shared.ok);
@@ -2849,16 +3037,12 @@ void xackCommand(client *c) {
         /* Lookup the ID in the group PEL: it will have a reference to the
          * NACK structure that will have a reference to the consumer, so that
          * we are able to remove the entry from both PELs. */
-        void *result;
-        if (raxFind(group->pel, buf, sizeof(buf), &result)) {
-            streamNACK *nack = result;
-            raxRemove(group->pel, buf, sizeof(buf), NULL);
-            raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
-            streamFreeNACK(nack);
+        if (streamDeletePELEntry(group->pel, &ids[j - 3])) {
             acknowledged++;
             server.dirty++;
         }
     }
+    if (acknowledged) signalModifiedKey(c, c->db, c->argv[1]);
     addReplyLongLong(c, acknowledged);
 cleanup:
     if (ids != static_ids) zfree(ids);
@@ -3090,8 +3274,8 @@ void xpendingCommand(client *c) {
  * 4. FORCE:
  *      Creates the pending message entry in the PEL even if certain
  *      specified IDs are not already in the PEL assigned to a different
- *      client. However the message must be exist in the stream, otherwise
- *      the IDs of non existing messages are ignored.
+ *      client. The message must exist in the stream, except AOF/slot
+ *      replay of FORCE JUSTID which may restore a deleted ID.
  *
  * 5. JUSTID:
  *      Return just an array of IDs of messages successfully claimed,
@@ -3116,6 +3300,7 @@ void xclaimCommand(client *c) {
     mstime_t deliverytime = -1; /* -1 means IDLE/TIME options not given. */
     int force = 0;
     int justid = 0;
+    int modified = 0;
 
     if (o) {
         if (checkType(c, o, OBJ_STREAM)) return; /* Type error. */
@@ -3210,8 +3395,11 @@ void xclaimCommand(client *c) {
 
     /* Do the actual claiming. */
     streamConsumer *consumer = streamLookupConsumer(group, objectGetVal(c->argv[3]));
+    int consumer_created = 0;
     if (consumer == NULL) {
         consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
+        consumer_created = 1;
+        modified = 1;
     }
     consumer->seen_time = commandTimeSnapshot();
 
@@ -3226,28 +3414,27 @@ void xclaimCommand(client *c) {
         void *result = NULL;
         raxFind(group->pel, buf, sizeof(buf), &result);
         streamNACK *nack = result;
+        int exists = streamEntryExists(objectGetVal(o), &id);
 
-        /* Item must exist for us to transfer it to another consumer. */
-        if (!streamEntryExists(objectGetVal(o), &id)) {
+        /* Drop PEL entries whose stream item is gone, except AOF/slot replay. */
+        if (!exists) {
             /* Clear this entry from the PEL, it no longer exists */
             if (nack != NULL) {
                 /* Propagate this change (we are going to delete the NACK). */
                 streamPropagateXCLAIM(c, c->argv[1], group, c->argv[2], c->argv[j], nack);
                 propagate_last_id = 0; /* Will be propagated by XCLAIM itself. */
                 server.dirty++;
+                modified = 1;
                 /* Release the NACK */
                 raxRemove(group->pel, buf, sizeof(buf), NULL);
                 raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
                 streamFreeNACK(nack);
+                continue;
             }
-            continue;
+            if (!(force && justid && mustObeyClient(c))) continue;
         }
 
-        /* If FORCE is passed, let's check if at least the entry
-         * exists in the Stream. In such case, we'll create a new
-         * entry in the PEL from scratch, so that XCLAIM can also
-         * be used to create entries in the PEL. Useful for AOF
-         * and replication of consumer groups. */
+        /* FORCE: create a PEL entry from scratch (AOF/replication). */
         if (force && nack == NULL) {
             /* Create the NACK. */
             nack = streamCreateNACK(NULL);
@@ -3259,7 +3446,7 @@ void xclaimCommand(client *c) {
              * by the caller is satisfied by this entry.
              *
              * Note that the nack could be created by FORCE, in this
-             * case there was no pre-existing entry and minidle should
+             * case there was no preexisting entry and minidle should
              * be ignored, but in that case nack->consumer is NULL. */
             if (nack->consumer && minidle) {
                 mstime_t this_idle = now - nack->delivery_time;
@@ -3273,7 +3460,7 @@ void xclaimCommand(client *c) {
                 if (nack->consumer) raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
             }
             nack->delivery_time = deliverytime;
-            /* Set the delivery attempts counter if given, otherwise
+            /* Set the delivery attempts counter if given; otherwise,
              * autoincrement unless JUSTID option provided */
             if (retrycount >= 0) {
                 nack->delivery_count = retrycount;
@@ -3289,6 +3476,7 @@ void xclaimCommand(client *c) {
             if (justid) {
                 addReplyStreamID(c, &id);
             } else {
+                serverAssert(exists);
                 serverAssert(streamReplyWithRange(c, objectGetVal(o), &id, &id, 1, 0, NULL, NULL, STREAM_RWR_RAWENTRIES, NULL) ==
                              1);
             }
@@ -3300,12 +3488,17 @@ void xclaimCommand(client *c) {
             streamPropagateXCLAIM(c, c->argv[1], group, c->argv[2], c->argv[j], nack);
             propagate_last_id = 0; /* Will be propagated by XCLAIM itself. */
             server.dirty++;
+            modified = 1;
         }
     }
     if (propagate_last_id) {
         streamPropagateGroupID(c, c->argv[1], group, c->argv[2]);
         server.dirty++;
+        modified = 1;
     }
+    if (consumer_created && arraylen == 0)
+        streamPropagateConsumerCreation(c, c->argv[1], c->argv[2], consumer->name);
+    if (modified) signalModifiedKey(c, c->db, c->argv[1]);
     setDeferredArrayLen(c, arraylenptr, arraylen);
     preventCommandPropagation(c);
 cleanup:
@@ -3337,6 +3530,7 @@ void xautoclaimCommand(client *c) {
     streamID startid;
     int startex;
     int justid = 0;
+    int modified = 0;
 
     /* Parse idle/start/end/count arguments ASAP if needed, in order to report
      * syntax errors before any other error. */
@@ -3389,8 +3583,11 @@ void xautoclaimCommand(client *c) {
 
     /* Do the actual claiming. */
     streamConsumer *consumer = streamLookupConsumer(group, objectGetVal(c->argv[3]));
+    int consumer_created = 0;
     if (consumer == NULL) {
         consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
+        consumer_created = 1;
+        modified = 1;
     }
     consumer->seen_time = commandTimeSnapshot();
 
@@ -3421,6 +3618,7 @@ void xautoclaimCommand(client *c) {
             streamPropagateXCLAIM(c, c->argv[1], group, c->argv[2], idstr, nack);
             decrRefCount(idstr);
             server.dirty++;
+            modified = 1;
             /* Clear this entry from the PEL, it no longer exists */
             raxRemove(group->pel, ri.key, ri.key_len, NULL);
             raxRemove(nack->consumer->pel, ri.key, ri.key_len, NULL);
@@ -3471,7 +3669,10 @@ void xautoclaimCommand(client *c) {
         streamPropagateXCLAIM(c, c->argv[1], group, c->argv[2], idstr, nack);
         decrRefCount(idstr);
         server.dirty++;
+        modified = 1;
     }
+
+    if (modified) signalModifiedKey(c, c->db, c->argv[1]);
 
     /* We need to return the next entry as a cursor for the next XAUTOCLAIM call */
     raxNext(&ri);
@@ -3493,51 +3694,300 @@ void xautoclaimCommand(client *c) {
     }
     zfree(deleted_ids);
 
+    if (consumer_created && arraylen == 0)
+        streamPropagateConsumerCreation(c, c->argv[1], c->argv[2], consumer->name);
     preventCommandPropagation(c);
 }
 
-/* XDEL <key> [<ID1> <ID2> ... <IDN>]
- *
- * Removes the specified entries from the stream. Returns the number
- * of items actually deleted, that may be different from the number
- * of IDs passed in case certain IDs do not exist. */
-void xdelCommand(client *c) {
-    robj *o;
+/* PEL handling modes shared by XDELEX & XACKDEL. */
+typedef enum {
+    PELMODE_KEEPREF = 0,
+    PELMODE_DELREF,
+    PELMODE_ACKED
+} streamPELMode;
 
-    if ((o = lookupKeyWriteOrReply(c, c->argv[1], shared.czero)) == NULL || checkType(c, o, OBJ_STREAM)) return;
+/* Command variant for xdelGenericCommand. */
+typedef enum {
+    XDEL_CMD,    /* XDEL <key> <ID1> ... <IDN> */
+    XDELEX_CMD,  /* XDELEX <key> [KEEPREF|DELREF|ACKED] IDS <n> <ID1> ... <IDN> */
+    XACKDEL_CMD, /* XACKDEL <key> <group> [KEEPREF|DELREF|ACKED] IDS <n> <ID1> ... <IDN> */
+} xdelVariant;
+
+/* XDEL <key> [<ID1> <ID2> ... <IDN>]
+ * XDELEX <key> [KEEPREF | DELREF | ACKED] IDS num [<ID1> <ID2> ... <IDN>]
+ * XACKDEL <key> <group> [KEEPREF | DELREF | ACKED] IDS num [<ID1> <ID2> ... <IDN>]
+ *
+ * Unified implementation of XDEL, XDELEX and XACKDEL.
+ *
+ * XDEL removes stream entries unconditionally.
+ * XDELEX is XDEL with PEL-awareness across all consumer groups.
+ * XACKDEL is XDELEX scoped to a target consumer group: it acknowledges
+ * entries in the target group first, then consults remaining groups. */
+static void xdelGenericCommand(client *c, xdelVariant variant) {
+    bool has_group = (variant == XACKDEL_CMD);
+    bool has_pelmode = (variant != XDEL_CMD);
+    bool array_reply = (variant != XDEL_CMD);
+
+    /* --- Argument parsing ------------------------------------------------ */
+    streamCG *group = NULL;
+    streamPELMode mode = PELMODE_KEEPREF;
+    robj *o = lookupKeyWrite(c->db, c->argv[1]);
+    int argi = 2;
+
+    if (o && checkType(c, o, OBJ_STREAM)) return; /* Type error. */
+
+    if (has_group) {
+        /* The group name is a positional argument: always consume it, even
+         * when the key is missing (the lookup simply yields a NULL group). */
+        if (o) {
+            group = streamLookupCG(objectGetVal(o), objectGetVal(c->argv[argi]));
+        }
+        argi++; /* past group */
+    }
+
+    size_t id_count;
+    if (!has_pelmode) {
+        /* XDEL has no IDS token, so the remaining args is the id count. */
+        id_count = c->argc - argi;
+    } else {
+        /* Parse optional PEL mode: [KEEPREF | DELREF | ACKED] */
+        if (strcasecmp(objectGetVal(c->argv[argi]), "KEEPREF") == 0) {
+            argi++;
+        } else if (strcasecmp(objectGetVal(c->argv[argi]), "DELREF") == 0) {
+            argi++;
+            mode = PELMODE_DELREF;
+        } else if (strcasecmp(objectGetVal(c->argv[argi]), "ACKED") == 0) {
+            argi++;
+            mode = PELMODE_ACKED;
+        }
+
+        /* Expect IDS token. */
+        if (strcasecmp(objectGetVal(c->argv[argi]), "IDS") != 0) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        argi++; /* past IDS */
+
+        /* Parse and validate numids: must be a positive integer. */
+        long long ll;
+        if (getLongLongFromObject(c->argv[argi], &ll) != C_OK || ll <= 0) {
+            addReplyError(c, "Number of IDs must be a positive integer");
+            return;
+        }
+        argi++; /* past numids */
+
+        /* Validate numids matches remaining arg count. */
+        if (ll != c->argc - argi) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        id_count = (size_t)ll;
+    }
+
+    /* --- Missing key / group early exit ---------------------------------- */
+    if (o == NULL || (has_group && group == NULL)) {
+        if (array_reply) {
+            addReplyArrayLen(c, id_count);
+            for (size_t i = 0; i < id_count; i++) addReplyLongLong(c, -1);
+        } else {
+            addReply(c, shared.czero);
+        }
+        return;
+    }
     stream *s = objectGetVal(o);
+
+    /* --- Allocate working arrays ----------------------------------------- *
+     * Each variant only declares static buffers for the arrays it actually
+     * uses.  Unused pointers are NULL so accidental access crashes rather
+     * than silently touching an unrelated stack buffer.  For large id_count
+     * the heap path also skips allocations the variant does not need. */
+    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
+    streamID *ids = static_ids;
+
+    streamID static_del_ids[STREAMID_STATIC_VECTOR_LEN];
+    streamID *del_ids = static_del_ids;
+    int del_count = 0;
+
+    int static_resps[STREAMID_STATIC_VECTOR_LEN];
+    int *resps = array_reply ? static_resps : NULL;
+
+    unsigned char static_acked_flags[STREAMID_STATIC_VECTOR_LEN];
+    unsigned char *acked_flags = has_group ? static_acked_flags : NULL;
+
+    unsigned char static_exists[STREAMID_STATIC_VECTOR_LEN];
+    unsigned char *exists = (mode == PELMODE_ACKED) ? static_exists : NULL;
+
+    unsigned char static_cleared[STREAMID_STATIC_VECTOR_LEN];
+    unsigned char *cleared = (mode == PELMODE_DELREF || mode == PELMODE_ACKED) ? static_cleared : NULL;
+
+    streamID static_ack_ids[STREAMID_STATIC_VECTOR_LEN];
+    streamID *ack_ids = (has_group || mode == PELMODE_DELREF || mode == PELMODE_ACKED) ? static_ack_ids : NULL;
+
+    if (id_count > STREAMID_STATIC_VECTOR_LEN) {
+        ids = zmalloc(sizeof(streamID) * id_count);
+        del_ids = zmalloc(sizeof(streamID) * id_count);
+        if (resps) resps = zmalloc(sizeof(int) * id_count);
+        if (acked_flags) acked_flags = zmalloc(sizeof(unsigned char) * id_count);
+        if (exists) exists = zmalloc(sizeof(unsigned char) * id_count);
+        if (cleared) cleared = zmalloc(sizeof(unsigned char) * id_count);
+        if (ack_ids) ack_ids = zmalloc(sizeof(streamID) * id_count);
+    }
 
     /* We need to sanity check the IDs passed to start. Even if not
      * a big issue, it is not great that the command is only partially
      * executed because at some point an invalid ID is parsed. */
-    streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
-    streamID *ids = static_ids;
-    int id_count = c->argc - 2;
-    if (id_count > STREAMID_STATIC_VECTOR_LEN) ids = zmalloc(sizeof(streamID) * id_count);
-    for (int j = 2; j < c->argc; j++) {
-        if (streamParseStrictIDOrReply(c, c->argv[j], &ids[j - 2], 0, NULL) != C_OK) goto cleanup;
+    for (size_t j = 0; j < id_count; j++) {
+        if (streamParseStrictIDOrReply(c, c->argv[argi + j], &ids[j], 0, NULL) != C_OK) goto cleanup;
+        if (array_reply) resps[j] = 1;
     }
 
-    /* Actually apply the command. */
+    int acked = 0;
     int deleted = 0;
-    int first_entry = 0;
-    for (int j = 2; j < c->argc; j++) {
-        streamID *id = &ids[j - 2];
-        if (streamDeleteItem(s, id)) {
-            /* We want to know if the first entry in the stream was deleted
-             * so we can later set the new one. */
-            if (streamCompareID(id, &s->first_id) == 0) {
-                first_entry = 1;
+    bool first_entry = 0;
+    if (acked_flags) memset(acked_flags, 0, id_count);
+
+    /* --- KEEPREF fast path ----------------------------------------------- *
+     * When the mode is KEEPREF: with a target group we gate deletion on the
+     * entry being pending in that group's PEL; without a group we delete
+     * unconditionally (the original XDEL / XDELEX KEEPREF behaviour). */
+    if (mode == PELMODE_KEEPREF) {
+        for (size_t j = 0; j < id_count; j++) {
+            streamID *id = &ids[j];
+
+            if (group) {
+                /* XACKDEL KEEPREF: only delete if pending in target group. */
+                if (!streamDeletePELEntry(group->pel, id)) {
+                    if (array_reply) resps[j] = -1;
+                    continue;
+                }
+                acked++;
+                acked_flags[j] = 1;
             }
-            /* Update the stream's maximal tombstone if needed. */
-            if (streamCompareID(id, &s->max_deleted_entry_id) > 0) {
-                s->max_deleted_entry_id = *id;
+
+            if (streamDeleteItem(s, id)) {
+                deleted++;
+                del_ids[del_count++] = *id;
+                if (streamCompareID(id, &s->first_id) == 0) first_entry = 1;
+                if (streamCompareID(id, &s->max_deleted_entry_id) > 0) s->max_deleted_entry_id = *id;
+            } else if (array_reply && (!acked_flags || !acked_flags[j])) {
+                /* Message does not exist in the stream and is not pending
+                 * in the target group. */
+                resps[j] = -1;
             }
-            deleted++;
-        };
+        }
+        goto sync;
     }
 
-    /* Update the stream's first ID. */
+    /* --- Phase 1 (XACKDEL only): target-group PEL scan ------------------- *
+     * If the entry isn't pending in the target group we mark it -1 and skip
+     * it in Phase 2. XDELEX has no target group so this phase is skipped. */
+    if (group) {
+        for (size_t j = 0; j < id_count; j++) {
+            if (streamDeletePELEntry(group->pel, &ids[j])) {
+                acked++;
+                acked_flags[j] = 1;
+                /* resps[j] stays 1: eligible for deletion. */
+            } else {
+                resps[j] = -1;
+            }
+        }
+    }
+
+    /* --- Phase 2: iterate consumer groups -------------------------------- *
+     * XDELEX iterates all groups uniformly; XACKDEL skips the target group
+     * (handled in Phase 1). The `if (cg == group) continue` naturally
+     * never fires when group is NULL (XDELEX). */
+    if ((mode == PELMODE_DELREF || mode == PELMODE_ACKED) && s->cgroups != NULL) {
+        memset(cleared, 0, id_count);
+
+        /* Determine stream message existence upfront for ACKED mode. */
+        if (mode == PELMODE_ACKED) {
+            for (size_t j = 0; j < id_count; j++) {
+                exists[j] = streamEntryExists(s, &ids[j]);
+            }
+        }
+
+        raxIterator ri_cgroups;
+        raxStart(&ri_cgroups, s->cgroups);
+        raxSeek(&ri_cgroups, "^", NULL, 0);
+        while (raxNext(&ri_cgroups)) {
+            streamCG *cg = ri_cgroups.data;
+            if (cg == group) continue; /* Target group handled in Phase 1. */
+
+            for (size_t j = 0; j < id_count; j++) {
+                if (resps[j] != 1) continue; /* Already finalized. */
+                if (mode == PELMODE_ACKED && resps[j] == 2) continue;
+
+                streamID *id = &ids[j];
+
+                if (mode == PELMODE_DELREF) {
+                    if (streamDeletePELEntry(cg->pel, id)) {
+                        acked++;
+                        cleared[j] = 1;
+                    }
+                } else {
+                    /* ACKED: check PEL before consulting cg->last_id. */
+                    unsigned char buf[sizeof(streamID)];
+                    streamEncodeID(buf, id);
+                    void *result;
+                    if (raxFind(cg->pel, buf, sizeof(buf), &result)) {
+                        resps[j] = 2;
+                    } else if (exists[j] &&
+                               streamCompareID(id, &cg->last_id) > 0) {
+                        resps[j] = 2;
+                    }
+                }
+            }
+
+            if (mode == PELMODE_DELREF) {
+                int ack_count = 0;
+                for (size_t j = 0; j < id_count; j++) {
+                    if (cleared[j]) {
+                        ack_ids[ack_count++] = ids[j];
+                        cleared[j] = 0;
+                    }
+                }
+                if (ack_count) {
+                    robj *groupname = createStringObject((char *)ri_cgroups.key, ri_cgroups.key_len);
+                    streamPropagateAckIDs(c, c->argv[1], groupname, ack_ids, ack_count);
+                    decrRefCount(groupname);
+                }
+            }
+        }
+        raxStop(&ri_cgroups);
+
+        /* ACKED without a target group: entries that don't exist and that no
+         * group references return "not found".  When a target group exists
+         * Phase 1 already marked non-pending entries as -1. */
+        if (mode == PELMODE_ACKED && !group) {
+            for (size_t j = 0; j < id_count; j++) {
+                if (resps[j] == 1 && !exists[j]) resps[j] = -1;
+            }
+        }
+    }
+
+    /* --- Deletion phase -------------------------------------------------- *
+     * Delete entries whose status is still 1 (eligible). */
+    for (size_t j = 0; j < id_count; j++) {
+        if (resps[j] == 1) {
+            streamID *id = &ids[j];
+            if (streamDeleteItem(s, id)) {
+                deleted++;
+                del_ids[del_count++] = *id;
+                if (streamCompareID(id, &s->first_id) == 0) first_entry = 1;
+                if (streamCompareID(id, &s->max_deleted_entry_id) > 0) s->max_deleted_entry_id = *id;
+            } else if (!acked_flags || !acked_flags[j]) {
+                /* Entry doesn't exist and was never pending in the target
+                 * group — genuinely not found.  When acked_flags[j] is set
+                 * the target-group PEL was successfully cleared in Phase 1,
+                 * so the entry being already gone is fine (status stays 1). */
+                resps[j] = -1;
+            }
+        }
+    }
+
+sync:
+    /* --- Stream bookkeeping & signalling --------------------------------- */
     if (deleted) {
         if (s->length == 0) {
             s->first_id.ms = 0;
@@ -3546,16 +3996,61 @@ void xdelCommand(client *c) {
             streamGetEdgeID(s, 1, 1, &s->first_id);
         }
     }
-
-    /* Propagate the write if needed. */
-    if (deleted) {
+    if (deleted || acked) {
         signalModifiedKey(c, c->db, c->argv[1]);
-        notifyKeyspaceEvent(NOTIFY_STREAM, "xdel", c->argv[1], c->db->id);
-        server.dirty += deleted;
+        server.dirty += deleted + acked;
     }
-    addReplyLongLong(c, deleted);
+    if (deleted) notifyKeyspaceEvent(NOTIFY_STREAM, "xdel", c->argv[1], c->db->id);
+
+    /* --- Propagation ----------------------------------------------------- *
+     * XDELEX/XACKDEL are rewritten as XACK + XDEL primitives so that
+     * pre-9.2 replicas can apply them.  XDEL propagates as itself. */
+    if (has_pelmode) {
+        preventCommandPropagation(c);
+
+        /* Target-group acknowledgements (XACKDEL only). */
+        if (group) {
+            int ack_count = 0;
+            for (size_t j = 0; j < id_count; j++) {
+                if (acked_flags[j]) ack_ids[ack_count++] = ids[j];
+            }
+            streamPropagateAckIDs(c, c->argv[1], c->argv[2], ack_ids, ack_count);
+        }
+
+        streamPropagateDelIDs(c, c->argv[1], del_ids, del_count);
+    }
+
+    /* --- Reply ----------------------------------------------------------- */
+    if (array_reply) {
+        addReplyArrayLen(c, id_count);
+        for (size_t j = 0; j < id_count; j++) addReplyLongLong(c, resps[j]);
+    } else {
+        addReplyLongLong(c, deleted);
+    }
+
 cleanup:
     if (ids != static_ids) zfree(ids);
+    if (resps != static_resps) zfree(resps);
+    if (acked_flags != static_acked_flags) zfree(acked_flags);
+    if (exists != static_exists) zfree(exists);
+    if (cleared != static_cleared) zfree(cleared);
+    if (ack_ids != static_ack_ids) zfree(ack_ids);
+    if (del_ids != static_del_ids) zfree(del_ids);
+}
+
+/* XDEL <key> [<ID1> <ID2> ... <IDN>] */
+void xdelCommand(client *c) {
+    xdelGenericCommand(c, XDEL_CMD);
+}
+
+/* XDELEX <key> [KEEPREF | DELREF | ACKED] IDS num [<ID1> ... <IDN>] */
+void xdelexCommand(client *c) {
+    xdelGenericCommand(c, XDELEX_CMD);
+}
+
+/* XACKDEL <key> <group> [KEEPREF | DELREF | ACKED] IDS num [<ID1> ... <IDN>] */
+void xackdelCommand(client *c) {
+    xdelGenericCommand(c, XACKDEL_CMD);
 }
 
 /* General form: XTRIM <key> [... options ...]
@@ -3606,6 +4101,10 @@ void xtrimCommand(client *c) {
              * way LIMIT is given without the ~ option. */
             streamRewriteApproxSpecifier(c, parsed_args.trim_strategy_arg_idx - 1);
             streamRewriteTrimArgument(c, s, parsed_args.trim_strategy, parsed_args.trim_strategy_arg_idx);
+
+            if (parsed_args.limit_arg_idx) {
+                streamRewriteStripAllLimits(c, parsed_args.limit_arg_idx, c->argc);
+            }
         }
 
         /* Propagate the write. */
@@ -3928,13 +4427,18 @@ void xinfoCommand(client *c) {
 
 /* Validate the integrity stream listpack entries structure. Both in term of a
  * valid listpack, but also that the structure of the entries matches a valid
- * stream. return 1 if valid 0 if not valid. */
-int streamValidateListpackIntegrity(unsigned char *lp, size_t size) {
+ * stream. return 1 if valid 0 if not valid.
+ *
+ * If 'valid_count' is not NULL, the number of non-deleted (non-tombstone)
+ * entries in this listpack is added to it. Callers use this to validate the
+ * stream length loaded from an RDB payload against the entries actually
+ * present. */
+int streamValidateListpackIntegrity(unsigned char *lp, size_t size, uint64_t *valid_count) {
     int valid_record;
     unsigned char *p, *next;
 
     /* Validate the listpack structure (header + all entries). */
-    if (!lpValidateIntegrity(lp, size, NULL, NULL)) return 0;
+    if (!lpValidateIntegrity(lp, size, NULL, NULL, 0)) return 0;
 
     next = p = lpValidateFirst(lp);
     if (!lpValidateNext(lp, &next, size)) return 0;
@@ -3942,19 +4446,23 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size) {
 
     /* entry count */
     int64_t entry_count = lpGetIntegerIfValid(p, &valid_record);
-    if (!valid_record) return 0;
+    if (!valid_record || entry_count < 0) return 0;
     p = next;
     if (!lpValidateNext(lp, &next, size)) return 0;
 
+    /* The master entry count is the number of live (non-deleted) entries in
+     * this listpack. Accumulate it so the caller can verify the stream length. */
+    if (valid_count) *valid_count += entry_count;
+
     /* deleted */
     int64_t deleted_count = lpGetIntegerIfValid(p, &valid_record);
-    if (!valid_record) return 0;
+    if (!valid_record || deleted_count < 0) return 0;
     p = next;
     if (!lpValidateNext(lp, &next, size)) return 0;
 
     /* num-of-fields */
     int64_t primary_fields = lpGetIntegerIfValid(p, &valid_record);
-    if (!valid_record) return 0;
+    if (!valid_record || primary_fields < 0) return 0;
     p = next;
     if (!lpValidateNext(lp, &next, size)) return 0;
 
@@ -3970,12 +4478,24 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size) {
     p = next;
     if (!lpValidateNext(lp, &next, size)) return 0;
 
+    /* Only the sum of the two header counts is validated by the traversal
+     * below, so count the live and deleted records actually present and
+     * reconcile both. streamIteratorRemoveEntry() frees the whole node once the
+     * declared live count reaches 1, so a header that understates it makes XDEL
+     * destroy the records it failed to account for. */
+    int64_t declared_live = entry_count, declared_deleted = deleted_count;
+    uint64_t live_records = 0, deleted_records = 0;
+
     entry_count += deleted_count;
     while (entry_count--) {
         if (!p) return 0;
         int64_t fields = primary_fields, extra_fields = 3;
         int64_t flags = lpGetIntegerIfValid(p, &valid_record);
         if (!valid_record) return 0;
+        if (flags & STREAM_ITEM_FLAG_DELETED)
+            deleted_records++;
+        else
+            live_records++;
         p = next;
         if (!lpValidateNext(lp, &next, size)) return 0;
 
@@ -3992,7 +4512,7 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size) {
         if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
             /* num-of-fields */
             fields = lpGetIntegerIfValid(p, &valid_record);
-            if (!valid_record) return 0;
+            if (!valid_record || fields < 0) return 0;
             p = next;
             if (!lpValidateNext(lp, &next, size)) return 0;
 
@@ -4020,6 +4540,7 @@ int streamValidateListpackIntegrity(unsigned char *lp, size_t size) {
     }
 
     if (next) return 0;
+    if (live_records != (uint64_t)declared_live || deleted_records != (uint64_t)declared_deleted) return 0;
 
     return 1;
 }

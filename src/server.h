@@ -2923,6 +2923,8 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  *                      key argument, so its result depends on any uncommitted
  *                      write. Reply blocking holds its reply on the global
  *                      replication offset. Examples: KEYS, SCAN, RANDOMKEY
+ *                      Commands that only count keys (DBSIZE, INFO) are not flagged
+ *                      on purpose: a count is not authoritative.
  *
  * The following additional flags are only used in order to put commands
  * in a specific ACL category. Commands can have multiple ACL categories.

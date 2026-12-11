@@ -8962,10 +8962,9 @@ int clusterCommandSpecial(client *c) {
             serverLog(LL_NOTICE, "Stop replication and turning myself into empty primary (request from '%s').", client);
             sdsfree(client);
             /* Leaving replica mode: clear any transient sibling sync target.
-             * Unlike clusterSetPrimary(), this promotion path does not go
-             * through replicationSetPrimary(), and replicationUnsetPrimary()
-             * does not clear the guard flag in every replication state (e.g.
-             * REPL_STATE_CONNECT), so discard the sibling sync explicitly here. */
+             * clusterSetNodeAsPrimary() below also clears it, through
+             * replicationUnsetPrimary(). Discarding it here first logs why
+             * the sibling sync was dropped, before the topology changes. */
             clusterDiscardSiblingSyncIfActive();
             clusterSetNodeAsPrimary(myself);
             flushAllDataAndResetRDB(server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);

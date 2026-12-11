@@ -34,7 +34,8 @@ tags {"benchmark network external:skip logreqres:skip"} {
 
         test {benchmark: set,get} {
             set cmd [valkeybenchmark $master_host $master_port "-c 5 -n 10 -t set,get"]
-            common_bench_setup $cmd
+            set output [common_bench_setup $cmd]
+            assert_match {*avg*min*p50*p95*p99*p99.9*max*} $output
             default_set_get_checks
         }
 
@@ -54,6 +55,12 @@ tags {"benchmark network external:skip logreqres:skip"} {
             common_bench_setup $cmd
             assert_equal 10 [r get counter]
             assert_match {*calls=10,*} [cmdstat incr]
+        }
+
+        test {benchmark: rps summary includes p99.9} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 1 -n 10 --rps 10 INCR counter"]
+            set output [common_bench_setup $cmd]
+            assert_match {*RPS Summary:*avg*min*p50*p95*p99*p99.9*max*Latency by percentile*} $output
         }
 
         test {benchmark: connecting using URI set,get} {
@@ -616,6 +623,9 @@ tags {"benchmark network external:skip logreqres:skip"} {
             set output [common_bench_setup $cmd]
             # CSV output should contain comma-separated values
             assert_match "*,*,*,*" $output
+            # Header and each row carry p999_latency_ms between p99 and max
+            assert_match {*"p99_latency_ms","p999_latency_ms","max_latency_ms"*} $output
+            assert {[regexp {(?n)^"SET"(,"[^"]*"){8}$} $output]}
             # Should not contain the usual formatted output
             assert_no_match "*requests per second*" $output
             # Should not contain carriage returns or progress indicators
@@ -637,8 +647,26 @@ tags {"benchmark network external:skip logreqres:skip"} {
 
         # tls specific tests
         if {$::tls} {
+            set tls_groups_supported 0
+            if {![catch {exec $::VALKEY_BENCHMARK_BIN --help} help]} {
+                set tls_groups_supported [string match "*--tls-groups*" $help]
+            }
+
             test {benchmark: specific tls-ciphers} {
                 set cmd [valkeybenchmark $master_host $master_port "-r 50 -t set -n 1000 --tls-ciphers \"DEFAULT:-AES128-SHA256\""]
+                common_bench_setup $cmd
+                assert_match  {*calls=1000,*} [cmdstat set]
+                # assert one of the non benchmarked commands is not present
+                assert_match  {} [cmdstat get]
+            }
+
+            test {benchmark: specific tls-groups} {
+                if {!$tls_groups_supported} {
+                    skip "TLS named groups are not supported by this build"
+                }
+                r flushall
+                r config resetstat
+                set cmd [valkeybenchmark $master_host $master_port "-r 50 -t set -n 1000 --tls-groups prime256v1"]
                 common_bench_setup $cmd
                 assert_match  {*calls=1000,*} [cmdstat set]
                 # assert one of the non benchmarked commands is not present

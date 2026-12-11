@@ -679,6 +679,30 @@ TEST_F(SdsTest, TestSdsnsplitargs) {
     sdsfree(complex_str);
 }
 
+#if (LONG_MAX == LLONG_MAX)
+TEST_F(SdsTest, TestSdsnsplitargsLargerThanUINT32MAX) {
+    if (!large_memory) GTEST_SKIP() << "Skipping large memory test";
+
+#ifdef VALKEY_ADDRESS_SANITIZER
+    /* Skip under ASAN: the 4GB input and the 4GB argument plus ASAN overhead
+     * exceed GitHub runner limits. */
+    GTEST_SKIP() << "Skipping large memory test under address sanitizer";
+#endif
+
+    /* One byte past 2^32, so a 32-bit length wraps to 1. */
+    size_t arg_len = (1ull << 32) + 1;
+    sds line = sdsnewlen(SDS_NOINIT, arg_len);
+    memset(line, 'a', arg_len);
+    int len;
+    sds *sargv = sdsnsplitargs(line, arg_len, &len);
+    ASSERT_NE(sargv, nullptr);
+    ASSERT_EQ(1, len);
+    ASSERT_EQ(arg_len, sdslen(sargv[0]));
+    sdsfreesplitres(sargv, len);
+    sdsfree(line);
+}
+#endif
+
 /* This test is disabled by default because it takes a long time to run (1M iterations).
  * It's used for performance comparison between sdsnsplitargs and sdssplitargs.
  * To run this test explicitly, use:

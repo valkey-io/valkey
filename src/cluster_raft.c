@@ -916,6 +916,8 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
 
     clusterRaftState *rs = RAFT_STATE();
 
+    if (link->node && link->node->link == link) link->flags |= CLUSTER_LINK_RAFT_HI_RECEIVED;
+
     /* If we just established a link to the leader and have deferred
      * proposals, trigger retry in the next beforeSleep. */
     if ((rs->role == RAFT_ROLE_FOLLOWER || rs->role == RAFT_ROLE_LEARNER) &&
@@ -2456,6 +2458,7 @@ static void clusterRaftSendInstallSnapshot(clusterLink *link, clusterNode *node)
               node->name, (unsigned long long)rs->last_applied,
               (unsigned long long)rs->snapshot_term);
     /* next_index is updated by the AE_ACK sent after installing it. */
+    link->flags |= CLUSTER_LINK_RAFT_SNAPSHOT_SENT;
     RAFT_NODE(node)->last_snapshot_time = monotonicMs();
     RAFT_NODE(node)->last_snapshot_index = rs->last_applied;
 }
@@ -2471,9 +2474,10 @@ static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node) {
     /* If the follower needs entries we've already trimmed, send a snapshot. */
     uint64_t first_available = rs->log_count > 0 ? rs->log[0]->index : rs->last_applied + 1;
     if (next < first_available) {
-        /* Don't resend it on every heartbeat while the follower installs it,
-         * but resend it if it's lost. */
-        if (monotonicMs() - rd->last_snapshot_time > server.cluster_node_timeout / 2)
+        /* A snapshot queued on the old link may have been lost. Once HI confirms
+         * the new link, send its first snapshot without waiting for that timeout. */
+        bool first_on_link = (link->flags & CLUSTER_LINK_RAFT_HI_RECEIVED) && !(link->flags & CLUSTER_LINK_RAFT_SNAPSHOT_SENT);
+        if (first_on_link || monotonicMs() - rd->last_snapshot_time > server.cluster_node_timeout / 2)
             clusterRaftSendInstallSnapshot(link, node);
         return;
     }

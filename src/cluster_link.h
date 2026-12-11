@@ -79,6 +79,8 @@ typedef struct clusterLink {
 
 /* Cluster link flags */
 #define CLUSTER_LINK_EXTENSIONS_SUPPORTED (1 << 0)
+#define CLUSTER_LINK_RAFT_HI_RECEIVED (1 << 1)
+#define CLUSTER_LINK_RAFT_SNAPSHOT_SENT (1 << 2)
 #define linkSupportsExtension(link) ((link)->flags & CLUSTER_LINK_EXTENSIONS_SUPPORTED)
 
 clusterLink *createClusterLink(clusterNode *node);

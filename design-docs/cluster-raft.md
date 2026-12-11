@@ -870,10 +870,9 @@ Slot migration markers (`[slot->…]` and `[slot-<-…]`) aren't part of the
 snapshot, since they are local to a shard and propagated through
 replication.
 
-The leader keeps resending the snapshot until the follower acknowledges
-that it has installed it, at most every half node timeout. A lost
-snapshot is therefore resent, but a slow follower doesn't get one on
-every heartbeat.
+The leader retries an unacknowledged snapshot at most once per half node
+timeout on the same link. Once `HI` confirms the peer on a new outbound
+link, the leader can send that link's first snapshot immediately.
 
 ### No-op entry on election
 

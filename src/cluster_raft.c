@@ -3744,7 +3744,11 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     int new_quorum = (server.cluster->size - 1) / 2 + 1;
     bool balance_zones = zone_count >= 3;
     /* Preserve a responsive quorum. When shrinking across zones, prefer an
-     * unresponsive auto voter before considering zone counts. */
+     * unresponsive auto voter before considering zone counts: demoting a
+     * healthy voter while an unresponsive one keeps its vote, e.g. a voter
+     * that was just promoted for balancing and disconnected before acking,
+     * leaves fewer live voters than before the promotion. Balancing is tried
+     * again once all voters are healthy. */
     bool only_unresponsive = responsive_voters == new_quorum ||
                              (surplus && balance_zones && unresponsive_candidate &&
                               demote->voter_policy == CLUSTER_VOTER_AUTO);

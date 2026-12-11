@@ -3,7 +3,15 @@
 
 #include <valkey/valkey.h>
 #include "sds.h"
+#include "tls.h"
 #include <stdint.h>
+
+#if VALKEY_TLS_SUPPORTS_GROUPS
+#define CLI_TLS_SUPPORTS_GROUPS 1
+#define cliSslCtxSetGroupsList(ctx, list) valkeyTlsCtxSetGroupsList((ctx), (list))
+#else
+#define CLI_TLS_SUPPORTS_GROUPS 0
+#endif
 
 typedef struct cliSSLconfig {
     /* Requested SNI, or NULL */
@@ -22,6 +30,8 @@ typedef struct cliSSLconfig {
     char *ciphers;
     /* Preferred ciphersuites list, or NULL (applies only to TLSv1.3) */
     char *ciphersuites;
+    /* Preferred TLS named groups list, or NULL */
+    char *groups;
 } cliSSLconfig;
 
 
@@ -54,8 +64,8 @@ sds cliVersion(void);
 
 valkeyContext *valkeyConnectWrapper(enum valkeyConnectionType ct, const char *ip_or_path, int port, const struct timeval tv, int nonblock, int multipath);
 
-/* Two random() calls combined for 62-bit range. Not genrand64_int64: its
- * state is unlocked and callers are multi-threaded. Seed via srandom(). */
+/* 62-bit per-thread PRNG (splitmix64), lock-free. Each thread's stream is
+ * seeded on first use from the srandom()-seedable global generator. */
 uint64_t rand62(void);
 
 #endif /* __CLICOMMON_H */

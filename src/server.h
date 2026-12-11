@@ -3586,7 +3586,7 @@ uint64_t aofChecksumHeader(uint64_t crc, const char *line, size_t linelen, const
 int aofChecksumBlock(FILE *fp, long long len, char *buf, uint64_t *crc);
 int aofDelHistoryFiles(void);
 int aofRewriteLimited(void);
-int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count);
+int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count, mstime_t expired_before);
 int rewriteSelectDbRio(rio *aof, int db_num);
 
 /* Child info */

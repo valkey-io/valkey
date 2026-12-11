@@ -6,6 +6,7 @@ void InfoFunc(ValkeyModuleInfoCtx *ctx, int for_crash_report) {
     ValkeyModule_InfoAddSection(ctx, "");
     ValkeyModule_InfoAddFieldLongLong(ctx, "global", -2);
     ValkeyModule_InfoAddFieldULongLong(ctx, "uglobal", (unsigned long long)-2);
+    ValkeyModule_InfoAddFieldCString(ctx, "colon", "a:b");
 
     ValkeyModule_InfoAddSection(ctx, "Spanish");
     ValkeyModule_InfoAddFieldCString(ctx, "uno", "one");

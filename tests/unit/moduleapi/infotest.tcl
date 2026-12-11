@@ -63,8 +63,8 @@ start_server {tags {"modules"}} {
             incr checked
         }
         assert {$checked > 100}
-        # The module section with a key made of a dict field
-        assert_equal [r info.gets everything infotest_global] -2
+        # A value that has a ':' is split at the first ':' of its line
+        assert_equal [r info.gets everything infotest_colon] "a:b"
     }
 
     test {module info all} {

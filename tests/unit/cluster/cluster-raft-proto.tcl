@@ -2784,13 +2784,11 @@ test "Raft proto: a reset node still ignores its old leader after a restart" {
 test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
-        # L leads a cluster of L and us (voters) and P (learner, its own shard)
-        # L commits two entries:
-        #   - First, slot 100 moves to us
-        #   - Second, we become a replica of P
-        # This is allowed under the leader's pre-validation checks but should fail
-        # on apply. If we become a replica that owns a slot, we will crash on an
-        # assertion in clusterSetPrimary that our number of slots is 0
+        # L leads a cluster of L and us (voters). L commits:
+        # - Slot 100 to us
+        # - Us as L's replica
+        # Pre-validation allows both, but apply must reject the second: a replica
+        # that owns a slot crashes on clusterSetPrimary's assert that it owns none
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
 
@@ -2800,31 +2798,24 @@ test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
         set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$self_shard"
 
         set l_id [string repeat "1" 40]
-        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-
-        set p_id [string repeat "2" 40]
-        set p_shard [string repeat c 40]
-        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
+        set l_shard [string repeat b 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=$l_shard"
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
 
-        # L commits the cluster, slot 100 to us, then us as P's replica
         set entries [list \
             "1 NODE_JOIN $l_id $l_addr voter" \
             "1 NODE_JOIN $self_id $self_addr voter" \
-            "1 NODE_JOIN $p_id $p_addr learner" \
             "1 SLOT_CHANGE - 0 $self_id 0 100" \
-            "1 SET_REPLICA_OF $self_id $self_shard 0 $p_id $p_shard 0"]
-        set n [llength $entries]
-        raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
-        assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
+            "1 SET_REPLICA_OF $self_id $self_shard 0 $l_id $l_shard 0"]
+        raft_send $fd "AE $l_id 1 0 0 4 0 4\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 4 *" [raft_recv_until $fd "AE_ACK *"]
 
-        # We're still a primary that owns slot 100
         set me [get_myself 0]
-        assert_equal - [dict get $me slaveof]
-        assert_equal {100} [dict get $me slots]
+        assert_equal - [dict get $me slaveof]       ; # We're still a primary
+        assert_equal {100} [dict get $me slots]     ; # that owns slot 100
 
         close $fd
     }
@@ -2833,30 +2824,23 @@ test "Raft proto: SET_REPLICA_OF of a node that owns slots is rejected" {
 test "Raft proto: SET_REPLICA_OF doesn't move a primary away from its replicas" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
-        # L leads a cluster of L and us (voters), and P and R (learners), applying:
-        # - R replicates P
-        # - P owns slot 100
-        # - FAILOVER R to primary
-        # - R runs CLUSTER REPLICATE NO ONE
-        # The last entry should not allow R and slot 100 to move to a new shard,
-        # this would leave its replica P behind. Of course, we set shard epochs correctly.
+        # L leads a cluster of L and us (voters). L commits:
+        # - Us as L's replica, and slot 100 to L
+        # - FAILOVER us to primary, so L becomes our replica
+        # - Our stale CLUSTER REPLICATE NO ONE
+        # The last entry must not move us and slot 100 to a new shard, away from
+        # our replica L
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
 
         # Setup
         set self_id [R 0 CLUSTER MYID]
-        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set self_shard [string repeat a 40]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$self_shard"
 
         set l_id [string repeat "1" 40]
-        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-
-        set p_id [string repeat "2" 40]
-        set p_shard [string repeat c 40]
-        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
-
-        set r_id [string repeat "3" 40]
-        set r_shard [string repeat d 40]
-        set r_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=$r_shard"
+        set l_shard [string repeat b 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=$l_shard"
 
         set new_shard [string repeat e 40]
 
@@ -2867,22 +2851,18 @@ test "Raft proto: SET_REPLICA_OF doesn't move a primary away from its replicas" 
         set entries [list \
             "1 NODE_JOIN $l_id $l_addr voter" \
             "1 NODE_JOIN $self_id $self_addr voter" \
-            "1 NODE_JOIN $p_id $p_addr learner" \
-            "1 NODE_JOIN $r_id $r_addr learner" \
-            "1 SET_REPLICA_OF $r_id $r_shard 0 $p_id $p_shard 0" \
-            "1 SLOT_CHANGE - 0 $p_id 1 100" \
-            "1 FAILOVER $r_id $p_id $p_shard 1" \
-            "1 SET_REPLICA_OF $r_id $p_shard 2 - $new_shard 0"]
-        set n [llength $entries]
+            "1 SET_REPLICA_OF $self_id $self_shard 0 $l_id $l_shard 0" \
+            "1 SLOT_CHANGE - 0 $l_id 1 100" \
+            "1 FAILOVER $self_id $l_id $l_shard 1" \
+            "1 SET_REPLICA_OF $self_id $l_shard 2 - $new_shard 0"]
+        raft_send $fd "AE $l_id 1 0 0 6 0 6\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 6 *" [raft_recv_until $fd "AE_ACK *"]
 
-        raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
-        assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
-
-        set r [cluster_get_node_by_id 0 $r_id]
-        assert_equal - [dict get $r slaveof]                                    ; # R is primary
-        assert_equal {100} [dict get $r slots]                                  ; # R owns slot 100
-        assert_equal $r_id [dict get [cluster_get_node_by_id 0 $p_id] slaveof]  ; # P replicates R
-        assert_equal [shard_of 0 $r_id] [shard_of 0 $p_id]                      ; # P and R in same shard
+        set me [get_myself 0]
+        assert_equal - [dict get $me slaveof]                                    ; # We're a primary
+        assert_equal {100} [dict get $me slots]                                  ; # that owns slot 100
+        assert_equal $self_id [dict get [cluster_get_node_by_id 0 $l_id] slaveof]; # L replicates us
+        assert_equal [shard_of 0 $self_id] [shard_of 0 $l_id]                    ; # in our shard
 
         close $fd
     }
@@ -2891,8 +2871,8 @@ test "Raft proto: SET_REPLICA_OF doesn't move a primary away from its replicas" 
 test "Raft proto: SET_REPLICA_OF is rejected when attempting to promote an existing primary" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
-        # L leads a cluster of L and us (voters) and P (learner):
-        # - P owns every slot and we replicate P
+        # L leads a cluster of L and us (voters). L owns every slot and we
+        # replicate L:
         # - We run CLUSTER REPLICATE NO ONE, proposing our promotion
         # - L commits FAILOVER us to primary, then our proposal, now stale
         # - We retry it, ack a write as the new primary, then L commits the retry
@@ -2908,44 +2888,40 @@ test "Raft proto: SET_REPLICA_OF is rejected when attempting to promote an exist
 
         set listen_l [raft_listen l_cport]
         set l_id [string repeat "1" 40]
-        set l_addr "127.0.0.1:[expr {$l_cport - 10000}]@$l_cport,,tls-port=0,shard-id=[string repeat b 40]"
-
-        set p_id [string repeat "2" 40]
-        set p_shard [string repeat c 40]
-        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
+        set l_shard [string repeat b 40]
+        set l_addr "127.0.0.1:[expr {$l_cport - 10000}]@$l_cport,,tls-port=0,shard-id=$l_shard"
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
 
+        # L sends everything up to the FAILOVER, but commits only up to us
+        # replicating L (4)
         set entries [list \
             "1 NODE_JOIN $l_id $l_addr voter" \
             "1 NODE_JOIN $self_id $self_addr voter" \
-            "1 NODE_JOIN $p_id $p_addr learner" \
-            "1 SLOT_CHANGE - 0 $p_id 0 0-16383" \
-            "1 SET_REPLICA_OF $self_id $self_shard 0 $p_id $p_shard 0" \
-            "1 FAILOVER $self_id $p_id $p_shard 1"]
-
-        # First, we commit up to us replicating P
-        raft_send $fd "AE $l_id 1 0 0 5 0 6\n[join $entries \n]"
-        assert_match "AE_ACK 1 1 6 *" [raft_recv_until $fd "AE_ACK *"]
+            "1 SLOT_CHANGE - 0 $l_id 0 0-16383" \
+            "1 SET_REPLICA_OF $self_id $self_shard 0 $l_id $l_shard 0" \
+            "1 FAILOVER $self_id $l_id $l_shard 1"]
+        raft_send $fd "AE $l_id 1 0 0 4 0 5\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 5 *" [raft_recv_until $fd "AE_ACK *"]
         set out_l [raft_accept $listen_l]
 
-        # Then, we propose our promotion
+        # We propose our promotion
         set rd [valkey_deferring_client]
         $rd cluster replicate no one
         set propose [raft_recv_until $out_l "PROPOSE SET_REPLICA_OF *"]
         set entry [string range $propose [string length "PROPOSE "] end]
 
-        # L commits the FAILOVER and our proposal
-        raft_send $fd "AE $l_id 1 6 1 7 0 1\n1 $entry"
-        assert_match "AE_ACK 1 1 7 *" [raft_recv_until $fd "AE_ACK *"]
+        # L commits the FAILOVER (5) and our proposal (6), now stale; we retry it
+        raft_send $fd "AE $l_id 1 5 1 6 0 1\n1 $entry"
+        assert_match "AE_ACK 1 1 6 *" [raft_recv_until $fd "AE_ACK *"]
         set propose [raft_recv_until $out_l "PROPOSE SET_REPLICA_OF *"]
         set entry [string range $propose [string length "PROPOSE "] end]
 
-        assert_equal OK [R 0 SET foo bar]               ; # We ack a write as a new primary
-        raft_send $fd "AE $l_id 1 7 1 8 0 1\n1 $entry"  ; # L commits the entry
-        assert_error "*rejected*" {$rd read}            ; # The command (promotion) fails
+        assert_equal OK [R 0 SET foo bar]               ; # We ack a write as the new primary
+        raft_send $fd "AE $l_id 1 6 1 7 0 1\n1 $entry"  ; # L commits the retry (7)
+        assert_error "*rejected*" {$rd read}            ; # The promotion fails
         assert_equal bar [R 0 GET foo]                  ; # Our data isn't flushed
 
         $rd close
@@ -2957,121 +2933,11 @@ test "Raft proto: SET_REPLICA_OF is rejected when attempting to promote an exist
 test "Raft proto: SET_REPLICA_OF to create a replica of a JOINING node is rejected" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
-        # L leads a cluster of L and us (voters) and R (learner, its own shard)
-        # X connects to us before its NODE_JOIN, so we hold it as JOINING
-        # L commits SET_REPLICA_OF R -> X:
-        # - A node that holds X would make R a replica of a non-member
-        # - A node that doesn't finds no X and rejects the entry
-        # We should reject it too: R stays a primary
-        # --------------------------------------------------------------------------
-        set cport [expr {[srv 0 port] + 10000}]
-
-        # Setup
-        set self_id [R 0 CLUSTER MYID]
-        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
-
-        set l_id [string repeat "1" 40]
-        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-
-        set r_id [string repeat "3" 40]
-        set r_shard [string repeat d 40]
-        set r_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=$r_shard"
-
-        set x_id [string repeat "7" 40]
-        set x_shard [string repeat e 40]
-        set x_addr "127.0.0.1:9997@19997,,tls-port=0,shard-id=$x_shard"
-
-        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
-        raft_send $fd "MEET cluster"
-        assert_match "ADD_ME*" [raft_recv $fd]
-
-        # L commits the cluster
-        set entries [list \
-            "1 NODE_JOIN $l_id $l_addr voter" \
-            "1 NODE_JOIN $self_id $self_addr voter" \
-            "1 NODE_JOIN $r_id $r_addr learner"]
-        raft_send $fd "AE $l_id 1 0 0 3 0 3\n[join $entries \n]"
-        assert_match "AE_ACK 1 1 3 *" [raft_recv_until $fd "AE_ACK *"]
-
-        # X says HELLO, so we hold it as JOINING
-        set x_fd [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_addr]
-        assert_not_equal {} [cluster_get_node_by_id 0 $x_id]
-
-        # L commits R as X's replica (4)
-        raft_send $fd "AE $l_id 1 3 1 4 0 1\n1 SET_REPLICA_OF $r_id $r_shard 0 $x_id $x_shard 0"
-        assert_match "AE_ACK 1 1 4 *" [raft_recv_until $fd "AE_ACK *"]
-
-        assert_equal - [dict get [cluster_get_node_by_id 0 $r_id] slaveof]    ; # R is still a primary
-
-        close $x_fd
-        close $fd
-    }
-}
-
-test "Raft proto: SET_REPLICA_OF to create a replica from a JOINING node is rejected" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
-        # --------------------------------------------------------------------------
-        # L leads a cluster of L and us (voters) and P (learner, its own shard)
-        # X connects to us before its NODE_JOIN, so we hold it as JOINING
-        # L commits SET_REPLICA_OF X -> P:
-        # - A node that holds X would give P a replica that isn't a member
-        # - A node that doesn't finds no X and rejects the entry
-        # We should reject it too: X doesn't replicate P
-        # --------------------------------------------------------------------------
-        set cport [expr {[srv 0 port] + 10000}]
-
-        # Setup
-        set self_id [R 0 CLUSTER MYID]
-        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
-
-        set l_id [string repeat "1" 40]
-        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-
-        set p_id [string repeat "2" 40]
-        set p_shard [string repeat c 40]
-        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
-
-        set x_id [string repeat "7" 40]
-        set x_shard [string repeat e 40]
-        set x_addr "127.0.0.1:9997@19997,,tls-port=0,shard-id=$x_shard"
-
-        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
-        raft_send $fd "MEET cluster"
-        assert_match "ADD_ME*" [raft_recv $fd]
-
-        # L commits the cluster
-        set entries [list \
-            "1 NODE_JOIN $l_id $l_addr voter" \
-            "1 NODE_JOIN $self_id $self_addr voter" \
-            "1 NODE_JOIN $p_id $p_addr learner"]
-        raft_send $fd "AE $l_id 1 0 0 3 0 3\n[join $entries \n]"
-        assert_match "AE_ACK 1 1 3 *" [raft_recv_until $fd "AE_ACK *"]
-
-        # X says HELLO, so we hold it as JOINING
-        set x_fd [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_addr]
-        assert_not_equal {} [cluster_get_node_by_id 0 $x_id]
-
-        # L commits X as P's replica (4)
-        raft_send $fd "AE $l_id 1 3 1 4 0 1\n1 SET_REPLICA_OF $x_id $x_shard 0 $p_id $p_shard 0"
-        assert_match "AE_ACK 1 1 4 *" [raft_recv_until $fd "AE_ACK *"]
-
-        assert_equal - [dict get [cluster_get_node_by_id 0 $x_id] slaveof]    ; # X doesn't replicate P
-
-        close $x_fd
-        close $fd
-    }
-}
-
-test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
-        # --------------------------------------------------------------------------
-        # L leads a cluster of L and us (voters) and P (learner, its own shard)
-        # L commits two entries:
-        #   - First, we become a replica of P
-        #   - Second, slot 100 moves to us
-        # This is allowed under the leader's pre-validation checks but should fail
-        # on apply. If we become a replica that owns a slot, we will crash on an
-        # assertion in clusterSetPrimary that our number of slots is 0
+        # L leads a cluster of L and us (voters)
+        # X connects to us before its NODE_JOIN, so we hold it as JOINING. Nodes
+        # it doesn't connect to don't hold it
+        # L commits us as X's replica: every node should reject it, as one without
+        # X does, so we stay a primary
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
 
@@ -3083,30 +2949,115 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
         set l_id [string repeat "1" 40]
         set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
 
-        set p_id [string repeat "2" 40]
-        set p_shard [string repeat c 40]
-        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
+        set x_id [string repeat "7" 40]
+        set x_shard [string repeat e 40]
+        set x_addr "127.0.0.1:9997@19997,,tls-port=0,shard-id=$x_shard"
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
 
-        # L commits the cluster, we become P's replica, then the slot change should fail
+        set entries [list \
+            "1 NODE_JOIN $l_id $l_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter"]
+        raft_send $fd "AE $l_id 1 0 0 2 0 2\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 2 *" [raft_recv_until $fd "AE_ACK *"]
+
+        # X says HELLO, so we hold it as JOINING
+        set x_fd [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_addr]
+        assert_not_equal {} [cluster_get_node_by_id 0 $x_id]
+
+        raft_send $fd "AE $l_id 1 2 1 3 0 1\n1 SET_REPLICA_OF $self_id $self_shard 0 $x_id $x_shard 0"
+        assert_match "AE_ACK 1 1 3 *" [raft_recv_until $fd "AE_ACK *"]
+
+        assert_equal - [dict get [get_myself 0] slaveof]    ; # We're still a primary
+
+        close $x_fd
+        close $fd
+    }
+}
+
+test "Raft proto: SET_REPLICA_OF to create a replica from a JOINING node is rejected" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # L leads a cluster of L and us (voters)
+        # X connects to us before its NODE_JOIN, so we hold it as JOINING. Nodes
+        # it doesn't connect to don't hold it
+        # L commits X as L's replica: every node should reject it, as one without
+        # X does, so X replicates nothing
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+
+        set l_id [string repeat "1" 40]
+        set l_shard [string repeat b 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=$l_shard"
+
+        set x_id [string repeat "7" 40]
+        set x_shard [string repeat e 40]
+        set x_addr "127.0.0.1:9997@19997,,tls-port=0,shard-id=$x_shard"
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+
+        set entries [list \
+            "1 NODE_JOIN $l_id $l_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter"]
+        raft_send $fd "AE $l_id 1 0 0 2 0 2\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 2 *" [raft_recv_until $fd "AE_ACK *"]
+
+        # X says HELLO, so we hold it as JOINING
+        set x_fd [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_addr]
+        assert_not_equal {} [cluster_get_node_by_id 0 $x_id]
+
+        raft_send $fd "AE $l_id 1 2 1 3 0 1\n1 SET_REPLICA_OF $x_id $x_shard 0 $l_id $l_shard 0"
+        assert_match "AE_ACK 1 1 3 *" [raft_recv_until $fd "AE_ACK *"]
+
+        assert_equal - [dict get [cluster_get_node_by_id 0 $x_id] slaveof]    ; # X doesn't replicate L
+
+        close $x_fd
+        close $fd
+    }
+}
+
+ttest "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # L leads a cluster of L and us (voters). L commits:
+        # - Us as L's replica
+        # - Slot 100 to us
+        # Pre-validation allows both, but apply must reject the second: a replica
+        # must not own slots
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_shard [string repeat a 40]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$self_shard"
+
+        set l_id [string repeat "1" 40]
+        set l_shard [string repeat b 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=$l_shard"
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+
         set entries [list \
             "1 NODE_JOIN $l_id $l_addr voter" \
             "1 NODE_JOIN $self_id $self_addr voter" \
-            "1 NODE_JOIN $p_id $p_addr learner" \
-            "1 SET_REPLICA_OF $self_id $self_shard 0 $p_id $p_shard 0" \
+            "1 SET_REPLICA_OF $self_id $self_shard 0 $l_id $l_shard 0" \
             "1 SLOT_CHANGE - 0 $self_id 1 100"]
+        raft_send $fd "AE $l_id 1 0 0 4 0 4\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 4 *" [raft_recv_until $fd "AE_ACK *"]
 
-        set n [llength $entries]
-        raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
-        assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
-
-        set me [get_myself 0]
-        assert_equal $p_id [dict get $me slaveof] ; # We're still a replica
-        assert_equal {} [dict get $me slots] ;      # We own no slots
-        assert_equal {} [R 0 CLUSTER SLOTS] ;       # Slot 100 is unassigned
+        assert_equal $l_id [dict get [get_myself 0] slaveof]    ; # We're still L's replica
+        assert_equal {} [R 0 CLUSTER SLOTS]                     ; # and slot 100 is unassigned
 
         close $fd
     }
@@ -3115,10 +3066,12 @@ test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
 test "Raft proto: SLOT_CHANGE to a forgotten node is rejected" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
-        # Cluster setup: self (voter), L (leader), T (learner)
-        # Assign ownership of slot 5 to the node
-        # Then, L forgets T, then attempts to move slot 5 to T
-        # This movement should be a no-op
+        # L leads a cluster of L and us (voters) and T (learner). L commits:
+        # - Slot 5 to us
+        # - NODE_FORGET T
+        # - Slot 5 to T
+        # T no longer exists when the last entry applies, so it must be rejected:
+        # we keep slot 5
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
 
@@ -3136,7 +3089,6 @@ test "Raft proto: SLOT_CHANGE to a forgotten node is rejected" {
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
 
-        # We move the slot, forget T, and then try to move the slot to T
         set entries [list \
             "1 NODE_JOIN $l_id $l_addr voter" \
             "1 NODE_JOIN $self_id $self_addr voter" \
@@ -3144,13 +3096,11 @@ test "Raft proto: SLOT_CHANGE to a forgotten node is rejected" {
             "1 SLOT_CHANGE - 0 $self_id 0 5" \
             "1 NODE_FORGET $t_id 0" \
             "1 SLOT_CHANGE $self_id 0 $t_id 0 5"]
-        set n [llength $entries]
+        raft_send $fd "AE $l_id 1 0 0 6 0 6\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 6 *" [raft_recv_until $fd "AE_ACK *"]
 
-        raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
-        assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
-
-        assert_equal {} [cluster_get_node_by_id 0 $t_id]            ; # T is forgotten
-        assert_equal {5} [dict get [get_myself 0] slots]            ; # We own slot 5 (locally)
+        assert_equal {} [cluster_get_node_by_id 0 $t_id]    ; # T is forgotten
+        assert_equal {5} [dict get [get_myself 0] slots]    ; # We still own slot 5
 
         close $fd
     }
@@ -3160,11 +3110,10 @@ test "Raft proto: SLOT_CHANGE to a JOINING node is rejected" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
         # L leads a cluster of L and us (voters). We own slot 100
-        # X connects to us before its NODE_JOIN, so we hold it as JOINING
-        # L commits SLOT_CHANGE us -> X for slot 100:
-        # - A node that holds X would give it the slot
-        # - A node that doesn't finds no target and rejects the entry
-        # We should reject it too and keep slot 100
+        # X connects to us before its NODE_JOIN, so we hold it as JOINING. Nodes
+        # it doesn't connect to don't hold it
+        # L commits slot 100 to X: every node should reject it, as one without X
+        # does, so we keep slot 100
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
 
@@ -3182,7 +3131,6 @@ test "Raft proto: SLOT_CHANGE to a JOINING node is rejected" {
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
 
-        # L commits the cluster and slot 100 to us
         set entries [list \
             "1 NODE_JOIN $l_id $l_addr voter" \
             "1 NODE_JOIN $self_id $self_addr voter" \
@@ -3194,7 +3142,6 @@ test "Raft proto: SLOT_CHANGE to a JOINING node is rejected" {
         set x_fd [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_addr]
         assert_not_equal {} [cluster_get_node_by_id 0 $x_id]
 
-        # L commits slot 100 to X (4)
         raft_send $fd "AE $l_id 1 3 1 4 0 1\n1 SLOT_CHANGE $self_id 0 $x_id 0 100"
         assert_match "AE_ACK 1 1 4 *" [raft_recv_until $fd "AE_ACK *"]
 
@@ -3224,36 +3171,30 @@ test "Raft proto: NODE_FORGET of a JOINING node doesn't bump its shard's epoch" 
         set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
 
         set l_id [string repeat "1" 40]
-        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-
-        set p_id [string repeat "2" 40]
-        set p_shard [string repeat c 40]
-        set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$p_shard"
+        set l_shard [string repeat b 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=$l_shard"
 
         set x_id [string repeat "7" 40]
-        set x_addr "127.0.0.1:9997@19997,,tls-port=0,shard-id=$p_shard"
+        set x_addr "127.0.0.1:9997@19997,,tls-port=0,shard-id=$l_shard"
 
         set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
 
-        # L commits the cluster
         set entries [list \
             "1 NODE_JOIN $l_id $l_addr voter" \
-            "1 NODE_JOIN $self_id $self_addr voter" \
-            "1 NODE_JOIN $p_id $p_addr learner"]
-        raft_send $fd "AE $l_id 1 0 0 3 0 3\n[join $entries \n]"
-        assert_match "AE_ACK 1 1 3 *" [raft_recv_until $fd "AE_ACK *"]
+            "1 NODE_JOIN $self_id $self_addr voter"]
+        raft_send $fd "AE $l_id 1 0 0 2 0 2\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 2 *" [raft_recv_until $fd "AE_ACK *"]
 
-        # X says HELLO in P's shard
+        # X says HELLO in L's shard, so we hold it as JOINING
         set x_fd [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_addr]
         assert_not_equal {} [cluster_get_node_by_id 0 $x_id]
 
-        # L commits NODE_FORGET X (4)
-        raft_send $fd "AE $l_id 1 3 1 4 0 1\n1 NODE_FORGET $x_id 0"
-        assert_match "AE_ACK 1 1 4 *" [raft_recv_until $fd "AE_ACK *"]
+        raft_send $fd "AE $l_id 1 2 1 3 0 1\n1 NODE_FORGET $x_id 0"
+        assert_match "AE_ACK 1 1 3 *" [raft_recv_until $fd "AE_ACK *"]
 
-        assert_equal 0 [dict get [cluster_get_node_by_id 0 $p_id] config_epoch]    ; # P's shard epoch is unchanged
+        assert_equal 0 [dict get [cluster_get_node_by_id 0 $l_id] config_epoch]    ; # L's shard epoch is unchanged
 
         close $x_fd
         close $fd

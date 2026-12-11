@@ -2887,13 +2887,39 @@ static int updateLuaEnableInsecureApi(const char **err) {
     return 1;
 }
 
+/* Reject a password the crypto provider cannot hash, while nothing has been
+ * changed yet. updateRequirePass() below runs in the apply phase, and CONFIG
+ * SET reports a failure there only after restoring the previous value and
+ * applying it again: for a default user whose password came from ACL SETUSER
+ * the previous requirepass is unset, which applies as "nopass" and leaves the
+ * server accepting unauthenticated clients. */
+static int isValidRequirePass(sds val, const char **err) {
+    /* The config file parser reports an error by printing the offending line,
+     * which here would disclose a cleartext password. Startup instead fails
+     * closed in initServer(), which logs no secret. */
+    if (reading_config_file) return 1;
+
+    /* An empty value clears requirepass and hashes nothing. Accept it even
+     * from a provider that cannot hash, so that a password can always be
+     * removed. */
+    if (sdslen(val) == 0) return 1;
+
+    if (!ACLPasswordIsHashable(val)) {
+        *err = "The password could not be hashed because the crypto provider failed to compute SHA-256";
+        return 0;
+    }
+    return 1;
+}
+
 int updateRequirePass(const char **err) {
-    UNUSED(err);
     /* The old "requirepass" directive just translates to setting
      * a password to the default user. The only thing we do
      * additionally is to remember the cleartext password in this
      * case, for backward compatibility. */
-    ACLUpdateDefaultUserPassword(server.requirepass);
+    if (ACLUpdateDefaultUserPassword(server.requirepass) != C_OK) {
+        *err = "The password could not be hashed because the crypto provider failed to compute SHA-256";
+        return 0;
+    }
     return 1;
 }
 
@@ -3607,7 +3633,7 @@ standardConfig static_configs[] = {
 
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
-    createSDSConfig("requirepass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.requirepass, NULL, NULL, updateRequirePass),
+    createSDSConfig("requirepass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.requirepass, NULL, isValidRequirePass, updateRequirePass),
     createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", NULL, updateClusterAvailabilityZone),
     createSDSConfig("hash-seed", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.hash_seed, NULL, isValidDbHashSeed, NULL),
 

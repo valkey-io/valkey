@@ -6015,9 +6015,9 @@ void handleBioThreadFinishedRDBDownload(void) {
         cancelReplicationHandshake(1);
         return;
     }
-    replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
     server.repl_transfer_size = bio_repl_transfer_size;
     server.repl_transfer_read = bio_repl_transfer_read;
+    replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
 }
 
 /* --------------------------- REPLICATION CRON  ---------------------------- */

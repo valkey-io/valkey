@@ -1859,13 +1859,17 @@ typedef struct {
                                      disk, we need to persist it immediately. */
 } aofManifest;
 
-/* A parsed AOF integrity header, see aofParseHeader(). */
+/* A parsed AOF header, see aofParseHeader(). */
 typedef struct {
     long long len;     /* Length of the block that follows the header. */
     uint64_t checksum; /* Running checksum at the end of the block. */
     int has_checksum;
     size_t checksum_start; /* Offset of the checksum value in the header line. */
     size_t checksum_end;   /* Offset right after the checksum value. */
+    long long reploff;     /* Replication offset at the end of the block. */
+    int has_reploff;
+    char replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
+    int has_replid;
 } aofHeader;
 
 /*-----------------------------------------------------------------------------
@@ -2199,10 +2203,16 @@ struct valkeyServer {
     int aof_integrity_check;            /* Enable metadata integrity check in AOF */
     int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
     uint64_t aof_running_checksum;      /* Current AOF running checksum */
+
+    int aof_repl_offsets;                         /* Record the replication offset in AOF headers. */
+    char aof_last_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID last recorded in the current INCR file. */
+    bool aof_repl_offsets_suspended;              /* Replica-only write bypassed AOF; suspend reploff until rewrite. */
+    bool aof_repl_diverged_during_rewrite;        /* Replica-only write occurred after the active rewrite forked. */
+
     uint64_t aof_rewrite_base_checksum; /* AOF running checksum at the start of rewrite */
     int aof_rewrite_integrity;          /* The INCR file opened at the start of rewrite has integrity headers. */
-    sds aof_retry_buf;                  /* Unwritten remainder of a partially written AOF block (header + commands),
-                                           used when integrity is enabled. It must be written before anything else. */
+    sds aof_retry_buf;                  /* Unwritten remainder of a partially written AOF block (header + commands).
+                                           It must be written before anything else. */
     int aof_lastbgrewrite_status;       /* C_OK or C_ERR */
     unsigned long aof_delayed_fsync;    /* delayed AOF fsync() counter */
     int aof_rewrite_incremental_fsync;  /* fsync incrementally while aof rewriting? */
@@ -3570,7 +3580,9 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc);
 sds catAppendOnlyGenericCommand(sds dst, int argc, robj **argv);
 void aofRemoveTempFile(pid_t childpid, int from_signal);
 int rewriteAppendOnlyFileBackground(void);
-int loadAppendOnlyFiles(aofManifest *am);
+int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi);
+void aofRecordReplicationOffset(void);
+void aofMarkReplOffsetDiverged(void);
 void stopAppendOnly(void);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);

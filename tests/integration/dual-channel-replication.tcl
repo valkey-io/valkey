@@ -573,6 +573,41 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             $replica debug loadaof
             assert_equal [$primary debug digest] [$replica debug digest]
         }
+
+        test "Psync established after rdb load: RESP AOF rewrite records replication offset" {
+            # When aof-use-rdb-preamble is no, replicaSetupAfterRdbLoad() falls back
+            # to restartAOFAfterSYNC() while repl_rdb_channel_state is
+            # REPL_DUAL_CHANNEL_RDB_LOADED (before server.primary is resurrected).
+            # rdbPopulateSaveInfo() must still populate replid/reploff/stream-db.
+            $replica replicaof no one
+            test_config_set $replica appendonly yes
+            test_config_set $replica aof-use-rdb-preamble no
+            test_config_set $replica aof-replication-offsets yes
+            waitForBgrewriteaof $replica
+            set loglines [count_log_lines -1]
+            set primary_loglines [count_log_lines 0]
+            set primary_replid [status $primary master_replid]
+            set retries [expr {$::valgrind ? 500 : 50}]
+
+            test_defer_fail [list resume_process [srv 0 pid]]
+            $replica replicaof $primary_host $primary_port
+            wait_for_log_messages -1 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines $retries 100
+            set endoff [lindex [wait_for_log_messages 0 {"*RDB end offset*"} $primary_loglines $retries 100] 0]
+            assert {[regexp {RDB end offset ([0-9]+)} $endoff -> rdb_offset]}
+            # Let the AOF rewrite finish while still in REPL_DUAL_CHANNEL_RDB_LOADED.
+            waitForBgrewriteaof $replica
+            set base_path [get_base_aof_path $replica]
+            assert_match "*#HDR:v1;len:*;replid:$primary_replid;reploff:$rdb_offset;*" [read_binary_file $base_path]
+            wait_and_resume_process 0
+            wait_for_log_messages -1 {"*Dual channel replication: Psync established after rdb load*"} $loglines $retries 100
+            wait_for_condition $retries 100 {
+                [status $replica master_link_status] eq "up"
+            } else {
+                fail "Replica is not synced"
+            }
+            wait_for_ofs_sync $primary $replica
+            assert_equal [$primary debug digest] [$replica debug digest]
+        }
     }
 }
 

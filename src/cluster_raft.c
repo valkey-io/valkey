@@ -1511,8 +1511,9 @@ static uint64_t clusterRaftRejectIndex(uint64_t retry_after) {
     clusterRaftState *rs = RAFT_STATE();
     if (!retry_after) return rs->last_applied;
 
-    /* A proposer may have applied an inherited entry before we became leader.
-     * Have it wait at least for our election no-op so we can catch up. */
+    /* Until we've applied our election no-op (snapshot_term is the term of the
+     * entry at last_applied), a proposer may have applied an inherited entry
+     * that we haven't. Have it wait at least for our no-op so we can catch up. */
     if (rs->snapshot_term != rs->current_term) {
         uint64_t last = raftLogLastIndex();
         for (uint64_t i = retry_after; i <= last; i++) {

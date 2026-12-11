@@ -43,7 +43,9 @@ int info_get(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, char fie
     }
     int err = VALKEYMODULE_OK;
     const char *section, *field;
+    /* An empty section name asks for the info without a section filter. */
     section = ValkeyModule_StringPtrLen(argv[1], NULL);
+    if (section[0] == '\0') section = NULL;
     field = ValkeyModule_StringPtrLen(argv[2], NULL);
     ValkeyModuleServerInfoData *info = ValkeyModule_GetServerInfo(ctx, section);
     if (field_type=='i') {

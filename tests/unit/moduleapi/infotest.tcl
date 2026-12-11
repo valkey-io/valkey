@@ -36,6 +36,35 @@ start_server {tags {"modules"}} {
         assert_match {*not found*} $e
     }
 
+    test {module reading info without a section} {
+        # An empty section name makes the test module pass a NULL section
+        assert_equal [r info.gets {} role] "master"
+        # Same as INFO without arguments: no commandstats
+        catch { r info.gets {} cmdstat_info.gets } e
+        assert_match {*not found*} $e
+    }
+
+    test {module reading info returns every field INFO returns} {
+        set info [r info everything]
+        set checked 0
+        foreach line [split $info "\r\n"] {
+            if {$line eq "" || [string index $line 0] eq "#"} continue
+            set sep [string first ":" $line]
+            if {$sep < 1} continue
+            set key [string range $line 0 [expr {$sep - 1}]]
+            set val [string range $line [expr {$sep + 1}] end]
+            # Every field must be found. Compare the values that do not change.
+            set got [r info.gets everything $key]
+            if {[string match "infotest_*" $key] || $key in {valkey_version tcp_port run_id role}} {
+                assert_equal $val $got
+            }
+            incr checked
+        }
+        assert {$checked > 100}
+        # The module section with a key made of a dict field
+        assert_equal [r info.gets everything infotest_global] -2
+    }
+
     test {module info all} {
         set info [r info all]
         # info all does not contain modules

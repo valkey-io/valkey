@@ -846,11 +846,19 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
         clusterAddNode(sender);
     }
 
-    /* Update sender address. */
+    /* Update sender address. A member's shard comes from the log. Its HELLO
+     * may say otherwise, e.g. after a restart with an old nodes.conf, or
+     * after a CLUSTER_RESET whose NODE_FORGET we haven't applied yet. */
     char old_ip[NET_IP_STR_LEN];
     int old_cport = sender->cport;
+    int parsed;
     memcpy(old_ip, sender->ip, sizeof(old_ip));
-    if (clusterNodeParseAddressString(sender, argv[2]) == C_ERR) {
+    if (sender->flags & CLUSTER_NODE_JOINING) {
+        parsed = clusterNodeParseAddressString(sender, argv[2]);
+    } else {
+        parsed = clusterNodeParseAddressStringNoShardId(sender, argv[2]);
+    }
+    if (parsed == C_ERR) {
         serverLog(LL_WARNING, "Bad address in HELLO from %.40s", sender_name);
         return 1;
     }

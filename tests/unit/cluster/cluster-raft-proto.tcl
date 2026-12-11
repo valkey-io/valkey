@@ -1568,6 +1568,86 @@ proc shard_of {id node_id} {
     }
 }
 
+test "Raft proto: a new leader uses its no-op as the retry index for inherited conflicts" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set self [R 0 CLUSTER MYID]
+        set peer [string repeat a 40]
+        set fd [raft_join_fake_follower $peer [string repeat b 40] yes]
+        set last [raft_wait_for_fake_voters $fd 2]
+        set epoch [dict get [cluster_get_node_by_id 0 $self] config_epoch]
+
+        # The peer led term 2. We have its slot grant and FORGET, but have only
+        # applied its no-op. The slot grant will make the FORGET fail on apply.
+        set ae "AE $peer 2 $last 1 [expr {$last + 1}] 0 3\n2 NOOP "
+        append ae "\n2 SLOT_CHANGE - 0 $self $epoch 0\n2 NODE_FORGET $self $epoch"
+        raft_send $fd $ae
+        raft_recv_until $fd "AE_ACK 2 1 [expr {$last + 3}] *"
+        raft_send $fd "TIMEOUT_NOW 2"
+        raft_recv_until $fd "VOTE_REQ $self 3 *"
+        raft_send $fd "VOTE 3 1"
+        set noop [raft_recv_until $fd "AE *\n3 NOOP*"]
+        set noop_index [expr {$last + 4}]
+
+        # The peer may already have applied the FORGET. It must wait for our
+        # no-op, even if an unrelated entry follows it.
+        R 0 CONFIG SET cluster-announce-hostname after-election.example
+        set slot_change "SLOT_CHANGE - 0 $self $epoch 1"
+        foreach {entry reason} [list $slot_change conflict "DEL_VOTER $peer" retry-after] {
+            raft_send $fd "PROPOSE $entry"
+            assert_equal "REJECT $reason $noop_index $entry" [raft_recv_until $fd "REJECT *"]
+        }
+
+        raft_reply_ae_ack $fd $noop 0
+        raft_send $fd "PROPOSE $slot_change"
+        raft_recv_until $fd "AE *\n3 $slot_change*"
+        close $fd
+    }
+}
+
+test "Raft proto: a quorum wait preserves all ten epoch retries for FORGET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set shard [shard_of 0 $node_id]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$shard"
+        set leader [string repeat d 40]
+        set leader_shard [string repeat b 40]
+        set listen [raft_listen leader_port]
+        set addr "127.0.0.1:[expr {$leader_port - 10000}]@$leader_port,,tls-port=0,shard-id=$leader_shard"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader $addr]
+        raft_send $fd "MEET cluster"
+        raft_recv_until $fd "ADD_ME*"
+        raft_send $fd "AE $leader 1 0 0 2 0 2\n1 NODE_JOIN $leader $addr voter\n1 NODE_JOIN $node_id $node_addr voter"
+        raft_recv_until $fd "AE_ACK *"
+        set out [raft_accept $listen]
+        raft_recv_until $out "HELLO *"
+        raft_send $out "HI $leader $addr"
+
+        set rd [valkey_deferring_client]
+        $rd CLUSTER FORGET $leader
+        set entry "NODE_FORGET $leader 0"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
+
+        # FORGET waits for another voter change, then retries at the same shard epoch.
+        raft_send $out "REJECT retry-after 3 $entry"
+        raft_send $fd "AE $leader 1 2 1 3 0 1\n1 DEL_VOTER $node_id"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
+
+        # Index 4 moves the target to a shard with epoch 1. All ten retries remain.
+        raft_send $out "REJECT conflict 4 $entry"
+        raft_send $fd "AE $leader 1 3 1 4 0 1\n1 SET_REPLICA_OF $leader $leader_shard 0 $node_id $shard 0"
+        set entry "NODE_FORGET $leader 1"
+        for {set i 0} {$i < 10} {incr i} {
+            assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
+            raft_send $out "REJECT conflict 4 $entry"
+        }
+        assert_error "*stale shard epoch*" {$rd read}
+        $rd close
+        close $fd
+        close $out
+    }
+}
+
 test "Raft proto: SET_REPLICA_OF follows a target that became a replica in its shard" {
     # Entries applied in this order by a follower: the target X of a
     # SET_REPLICA_OF fails over before it's applied, so the node replicates
@@ -2046,7 +2126,7 @@ test "Raft proto: the leader doesn't append a slot change that changes nothing" 
 # to the raft log (commit index unchanged, cluster state unchanged).
 # --------------------------------------------------------------------------
 
-start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 loglevel debug}} {
+start_cluster 1 1 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 2000 loglevel debug}} {
     set node_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
     set port [srv 0 port]
@@ -2092,8 +2172,8 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 lo
             raft_send $fd $propose_msg
 
             # Expect a REJECT message back from the leader.
-            set reply [raft_recv $fd 2000]
-            assert_match "REJECT *" $reply
+            set entry [string range $propose_msg [string length "PROPOSE "] end]
+            assert_equal "REJECT conflict $commit_before $entry" [raft_recv_until $fd "REJECT *"]
 
             # Verify rejection logged.
             wait_for_log_messages 0 {"*Leader pre-validation: rejecting*"} $loglines 1000 10
@@ -2138,7 +2218,7 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 lo
             # Verify rejection logged.
             wait_for_log_messages 0 {"*Leader pre-validation: rejecting*"} $loglines 1000 10
 
-            # Verify log index unchanged (rejected at pre-validation, epoch not bumped).
+            # Verify log index unchanged (rejected at pre-validation, shard epoch not bumped).
             set commit_after [CI 0 cluster_raft_commit_index]
             assert_equal $commit_before $commit_after
 
@@ -2176,6 +2256,44 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-node-timeout 2000 lo
 
             close $fd
         }
+    }
+
+    test "Raft shard epoch: uncommitted FAILOVER rejects a second proposal for the same epoch" {
+        # Long timeout so the leader stays up while the replica cannot ACK.
+        R 0 CONFIG SET cluster-node-timeout 30000
+        pause_process [srv -1 pid]
+        test_defer [list resume_process [srv -1 pid]]
+
+        set applied_before [CI 0 cluster_raft_last_applied]
+        set logs_before [CI 0 cluster_raft_log_entries]
+        set commit_before [CI 0 cluster_raft_commit_index]
+        set failover_index [expr {$applied_before + 1}]
+
+        set failover_msg "PROPOSE FAILOVER $node1_id $node_id $node0_shard 1"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+        raft_send $fd $failover_msg
+
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_log_entries] == [expr {$logs_before + 1}] &&
+            [CI 0 cluster_raft_last_applied] == $applied_before
+        } else {
+            fail "first FAILOVER was not appended without applying"
+        }
+        assert_equal $commit_before [CI 0 cluster_raft_commit_index]
+
+        # A later NODE_INFO must not move the index reported for this shard.
+        R 0 CONFIG SET cluster-announce-hostname after-failover.example
+        assert {[raft_inflight_count [srv 0 client] NODE_INFO] > 0}
+        set logs_after [CI 0 cluster_raft_log_entries]
+        foreach proposal [list $failover_msg "PROPOSE SLOT_CHANGE $node_id 1 $node1_id 1 0-100"] {
+            raft_send $fd $proposal
+            set entry [string range $proposal [string length "PROPOSE "] end]
+            assert_equal "REJECT conflict $failover_index $entry" [raft_recv_until $fd "REJECT *"]
+            assert_equal $logs_after [CI 0 cluster_raft_log_entries]
+            assert_equal $applied_before [CI 0 cluster_raft_last_applied]
+        }
+
+        close $fd
     }
 }
 

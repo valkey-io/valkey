@@ -89,13 +89,10 @@ PROPOSE <entry>
 
 REJECT <reason> <index> <entry>
     Reply to PROPOSE when the leader's pre-validation fails. <reason> is
-    "conflict" (stale shard epoch; the proposer retries with fresh
-    epochs), "transfer" (the leader is handing off leadership; the
-    proposer retries with the new leader), "rejected" (the client gets
-    an error) or "retry-after" (the proposer retries once its own
-    last_applied reaches <index>). For conflicting voter changes, the
-    leader sets <index> to the in-flight change's log index. Other
-    REJECT reasons carry the leader's last_applied.
+    "transfer" (leader transfer in progress; retry with the new leader),
+    "rejected" (return an error), "retry-after" (resend the same proposal once
+    <index> is applied) or "conflict" (once <index> is applied, re-evaluate the
+    proposal against the current state before proposing again).
 
 UNCHANGED <index> <entry>
     Reply to PROPOSE for an entry that wouldn't change anything, as found
@@ -927,35 +924,32 @@ Epoch validation happens at two points:
 1. **Pre-validation on the leader** — before appending to the log.
    This is a best-effort optimization that rejects obviously stale
    proposals early, saving log space and replication bandwidth. It
-   performs a read-only check without bumping the epoch.
+   performs a read-only check without bumping the applied epoch.
+   The leader also considers unapplied entries that would advance the
+   shard epoch (`FAILOVER`, `SET_REPLICA_OF`, `NODE_FORGET`).
+   `SLOT_CHANGE` only checks the epoch, so concurrent slot moves still pass.
 
 2. **Apply-time validation** — the authoritative check. Each apply
-   function validates the entry's epoch against the current shard
-   epoch. On match (or epoch 0 for a new shard), the epoch is bumped
-   and the entry is applied. On mismatch, the entry is a no-op and
-   the error is propagated to the caller's callback.
+   function validates the entry's epoch against the applied shard
+   epoch. On a match (or epoch 0 for a new shard), the entry takes
+   effect. On a mismatch, the entry is skipped and the proposer can retry.
 
 ### Retry on stale epoch
 
 Proposals rejected due to a stale shard epoch are automatically retried
-with a fresh epoch (up to 5 attempts):
+after applying the specified index (up to 10 retries):
 
 - **SET_REPLICA_OF / NODE_FORGET / FAILOVER (force) / SLOT_CHANGE** —
   the proposal is rebuilt with current epoch(s) and re-submitted.
+  If an unapplied entry caused the conflict but was skipped on apply
+  or dropped on leader change, the proposal can retry at the same epoch.
 
 - **Automatic failover** — if the FAILOVER proposal is rejected, the
   failover is re-scheduled (via `todo_schedule_failover`) as long as
   the primary is still failed. The next attempt uses the current epoch.
   For automatic failover, no cap on retry attempt to avoid leaderless shard.
 
-Only a stale shard epoch triggers a retry with fresh epochs. Format errors
-and other terminal rejections are forwarded to the client immediately.
-
-When the leader rejects a forwarded proposal at pre-validation, it sends
-a `REJECT <reason> <index> <type> <data...>` message back. The reason is a
-token: `conflict` (stale epoch, retryable), `transfer` (retried with the new
-leader), `retry-after` (retry after applying `<index>`), or
-`rejected` (permanent error).
+Format errors and other terminal rejections are forwarded to the client immediately.
 
 ### Entries that don't carry an epoch
 

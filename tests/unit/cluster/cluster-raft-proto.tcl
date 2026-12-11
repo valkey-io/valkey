@@ -69,15 +69,20 @@ proc raft_recv_until {fd pattern {timeout 5000}} {
 
 tags {tls:skip external:skip cluster singledb} {
 
-# Listen on a random port for one connection. Sets the listen port in the
-# upvar port_var and returns the listening fd, to be passed to raft_accept.
+# Use this worker's bus ports so other workers cannot reuse the address after close.
+# Sets port_var and returns the listener for raft_accept.
 proc raft_listen {port_var {port 0}} {
     upvar $port_var listen_port
     set key [incr ::_raft_listen_seq]
+    for {set attempt 1} {1} {incr attempt} {
+        set listen_port [expr {$port ? $port : 10000 + [find_available_port $::baseport $::portcount]}]
+        if {![catch {socket -server [list _raft_on_accept $key] -myaddr 127.0.0.1 $listen_port} listen_fd opts]} break
+        if {$port || $attempt >= $::portcount || [lindex [dict get $opts -errorcode] 1] ne "EADDRINUSE"} {
+            return -options $opts $listen_fd
+        }
+    }
     set ::_raft_accepted($key) ""
-    set listen_fd [socket -server [list _raft_on_accept $key] -myaddr 127.0.0.1 $port]
     set ::_raft_listen_key($listen_fd) $key
-    set listen_port [lindex [fconfigure $listen_fd -sockname] 2]
     return $listen_fd
 }
 
@@ -104,7 +109,7 @@ proc raft_accept {listen_fd {timeout 5000}} {
     return $fd
 }
 
-# Listen on a random port, run optional setup code, accept one connection, close
+# Listen on a free port, run optional setup code, accept one connection, close
 # the listener. Returns the accepted client fd. Sets the listen port in the
 # upvar port_var before running the setup code.
 proc raft_listen_and_accept {port_var {timeout 5000} {before_accept {}}} {
@@ -198,10 +203,12 @@ test "Raft proto: reconnect to a node until it answers our MEET" {
     # link drops after the HI, we must reconnect, or the MEET never returns.
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set listen [raft_listen fake_cport]
+        set fake_port [expr {$fake_cport - 10000}]
+        assert {$fake_port >= $::baseport && $fake_port < $::baseport + $::portcount}
         set fake_id [string repeat "a" 40]
-        set fake_addr "127.0.0.1:[expr {$fake_cport - 10000}]@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set fake_addr "127.0.0.1:$fake_port@$fake_cport,,tls-port=0,shard-id=[string repeat b 40]"
         set meet [valkey_deferring_client]
-        $meet CLUSTER MEET 127.0.0.1 [expr {$fake_cport - 10000}]
+        $meet CLUSTER MEET 127.0.0.1 $fake_port
 
         set fd [raft_accept $listen]
         assert_match "HELLO *" [raft_recv $fd]
@@ -1114,8 +1121,7 @@ test "Raft proto: leader sends REPL_OFFSETS after follower offset changes" {
         set fd [raft_join_fake_follower $fake_id [string repeat "b" 40]]
 
         # Wait for next AE heartbeat.
-        set reply [raft_recv $fd 5000]
-        assert_match "AE *" $reply
+        set reply [raft_recv_until $fd "AE *"]
 
         # Reply with repl_offset=5000 (0 -> non-zero transition).
         raft_reply_ae_ack $fd $reply 5000
@@ -1136,6 +1142,40 @@ test "Raft proto: leader sends REPL_OFFSETS after follower offset changes" {
         assert_equal 1 $found "leader should send REPL_OFFSETS with offset 5000"
 
         close $fd
+    }
+}
+
+test "Raft proto: leader sends known offsets to a node that starts replicating" {
+    # A restarted or joining node knows no offsets, and CLUSTER SLOTS hides
+    # replicas with offset 0. The periodic broadcast comes 10s after the
+    # leader starts, so a REPL_OFFSETS before that must be sent because the
+    # node started replicating.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set a_id [string repeat "a" 40]
+        set b_id [string repeat "c" 40]
+        set c_id [string repeat "e" 40]
+        set a [raft_join_fake_follower $a_id [string repeat "b" 40]]
+        test_defer [list close $a]
+        raft_reply_ae_ack $a [raft_recv_until $a "AE *"] 5000
+        raft_recv_until $a "REPL_OFFSETS *$a_id 5000*"
+
+        # c never acks, so the leader doesn't know its offset. b acks its first
+        # AE with offset 0 when it joins.
+        set c [raft_join_fake_follower $c_id [string repeat "f" 40] no 0]
+        test_defer [list close $c]
+        set b [raft_join_fake_follower $b_id [string repeat "d" 40]]
+        test_defer [list close $b]
+        # On a slow runner, a periodic broadcast can come while b joins, without
+        # b's offset. Wait for one with it.
+        if {[catch {raft_recv_until $b "REPL_OFFSETS *$b_id *" 3000} msg]} {
+            fail "leader should send b the offsets it knows: $msg"
+        }
+
+        # Known offsets are sent, even zero, but not c's: b would overwrite its
+        # own with it.
+        assert_match "* $a_id 5000 *" "$msg "
+        assert_match "* $b_id 0 *" "$msg "
+        assert_no_match "*$c_id*" $msg
     }
 }
 

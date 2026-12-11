@@ -1288,3 +1288,101 @@ start_cluster 1 0 {tags {"expire external:skip cluster"}} {
         assert_equal 0 [s 0 expired_time_cap_reached_count]
     } {} {needs:debug}
 }
+
+start_cluster 1 0 {tags {"expire external:skip cluster"}} {
+    test "cluster mode: active expire reclaims keys in other slots while a large slot holds only live keys" {
+        r flushall
+        r debug set-active-expire 0
+
+        # A large tag of live keys in a low slot. hashslot(alice) is 749.
+        # Walking slots in order, the expire cursor would sit in this slot
+        # and see no expired keys for a long time.
+        set live 40000
+        populate $live "{alice}:" 1 0 false 3600
+
+        # Short-TTL keys in 20 tags whose slots come after 749,
+        # written one tag at a time (bulk load by hash tag).
+        set tags 0
+        for {set i 0} {$tags < 20} {incr i} {
+            if {[r cluster keyslot "t$i"] > 749} {
+                populate 500 "{t$i}:" 1 0 false 0.1
+                incr tags
+            }
+        }
+
+        # Let the short-TTL keys expire, then turn active expire back on.
+        # A higher hz keeps the test short. Stock 9.1 needs about 20 s here,
+        # because its cursor walks the live slot first.
+        after 200
+        set old_hz [lindex [r config get hz] 1]
+        r config set hz 100
+        r debug set-active-expire 1
+
+        # At least 90% of the 10000 expired keys should be reclaimed. The last
+        # few can take longer, as on a single table, once expired keys are rare.
+        wait_for_condition 120 100 {
+            [r dbsize] <= $live + 1000
+        } else {
+            r config set hz $old_hz
+            fail "expired keys in other slots were not reclaimed: dbsize [r dbsize]"
+        }
+        r config set hz $old_hz
+        # The live keys must all still be there. All short-TTL tags are in
+        # higher slots, so slot 749 holds only the live keys.
+        assert_equal $live [r cluster countkeysinslot 749]
+    } {} {needs:debug}
+
+    test "cluster mode: active expire works when a slot is emptied and filled again" {
+        r flushall
+
+        for {set j 0} {$j < 1000} {incr j} {
+            r psetex "{t1}:$j" 100 v
+        }
+        wait_for_condition 50 100 {
+            [r dbsize] == 0
+        } else {
+            fail "keys were not expired the first time: dbsize [r dbsize]"
+        }
+
+        # The slot's table was emptied and freed. Fill the same slot again.
+        for {set j 0} {$j < 1000} {incr j} {
+            r psetex "{t1}:$j" 100 v
+        }
+        wait_for_condition 50 100 {
+            [r dbsize] == 0
+        } else {
+            fail "keys were not expired after the slot was refilled: dbsize [r dbsize]"
+        }
+    }
+
+    test "cluster mode: active expire works after FLUSHALL" {
+        r flushall
+
+        for {set j 0} {$j < 1000} {incr j} {
+            r psetex "{t1}:$j" 100 v
+        }
+        r flushall
+        for {set j 0} {$j < 1000} {incr j} {
+            r psetex "{t2}:$j" 100 v
+        }
+        wait_for_condition 50 100 {
+            [r dbsize] == 0
+        } else {
+            fail "keys written after FLUSHALL were not expired: dbsize [r dbsize]"
+        }
+    }
+
+    test "cluster mode: active expire works after DEBUG RELOAD" {
+        r flushall
+
+        for {set j 0} {$j < 1000} {incr j} {
+            r psetex "{t1}:$j" 2000 v
+        }
+        r debug reload
+        wait_for_condition 50 100 {
+            [r dbsize] == 0
+        } else {
+            fail "keys were not expired after DEBUG RELOAD: dbsize [r dbsize]"
+        }
+    } {} {needs:debug}
+}

@@ -3064,6 +3064,8 @@ serverDb *createDatabase(int id) {
     db->ready_keys = dictCreate(&objectKeyPointerValueDictType);
     db->watched_keys = dictCreate(&keylistDictType);
     db->id = id;
+    db->expiry[KEYS].slot_cursors = zcalloc(kvstoreNumHashtables(db->expires) * sizeof(unsigned long long));
+    db->expiry[FIELDS].slot_cursors = NULL;
     resetDbExpiryState(db);
     return db;
 }

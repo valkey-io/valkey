@@ -990,8 +990,9 @@ typedef struct serverDb {
     dict *watched_keys;                   /* WATCHED keys for MULTI/EXEC CAS */
     int id;                               /* Database ID */
     struct {
-        long long avg_ttl;    /* Average TTL, just for stats */
-        unsigned long cursor; /* Cursor of the active expire cycle. */
+        long long avg_ttl;                /* Average TTL, just for stats */
+        unsigned long cursor;             /* Cursor of the active expire cycle. */
+        unsigned long long *slot_cursors; /* Cursors for each slot (KEYS only). */
     } expiry[ACTIVE_EXPIRY_TYPE_COUNT];
 } serverDb;
 

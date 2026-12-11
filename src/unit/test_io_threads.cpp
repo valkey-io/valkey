@@ -94,3 +94,37 @@ TEST(IOThreadsTest, BusyEventLoopProcessesRemainingCommandBatch) {
     listRelease(server.clients_to_close);
     listRelease(server.clients_pending_write);
 }
+
+TEST(IOThreadsTest, YieldingCommandDefersPendingReplicatedInput) {
+    MockValkey mock;
+    client primary = {};
+    primary.flag.primary = 1;
+    primary.flag.pending_command = 1;
+    list *saved_unblocked_clients = server.unblocked_clients;
+    int saved_yield_flags = server.busy_module_yield_flags;
+    int saved_processing_events = ProcessingEventsWhileBlocked;
+    server.unblocked_clients = listCreate();
+    server.busy_module_yield_flags = BUSY_MODULE_YIELD_CLIENTS;
+    ProcessingEventsWhileBlocked = 1;
+
+    ON_CALL(mock, processCommand(&primary)).WillByDefault(testing::Return(C_ERR));
+    EXPECT_CALL(mock, processCommand(&primary)).Times(0);
+    EXPECT_EQ(__real_processPendingCommandAndInputBuffer(&primary), C_OK);
+    EXPECT_EQ(__real_processPendingCommandAndInputBuffer(&primary), C_OK);
+    EXPECT_TRUE(primary.flag.pending_command);
+    EXPECT_TRUE(primary.flag.unblocked);
+    EXPECT_EQ(listLength(server.unblocked_clients), 1u);
+
+    server.busy_module_yield_flags = BUSY_MODULE_YIELD_NONE;
+    ProcessingEventsWhileBlocked = 0;
+    EXPECT_CALL(mock, processCommand(&primary)).WillOnce(testing::Return(C_ERR));
+    EXPECT_CALL(mock, beforeNextClient(&primary)).Times(1);
+    processUnblockedClients();
+    EXPECT_FALSE(primary.flag.unblocked);
+    EXPECT_EQ(listLength(server.unblocked_clients), 0u);
+
+    listRelease(server.unblocked_clients);
+    server.unblocked_clients = saved_unblocked_clients;
+    server.busy_module_yield_flags = saved_yield_flags;
+    ProcessingEventsWhileBlocked = saved_processing_events;
+}

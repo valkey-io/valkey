@@ -198,6 +198,18 @@ test "Raft proto: no outbound link to a node only known from its HELLO" {
     }
 }
 
+test "Raft proto: CLUSTER FORGET of a JOINING node is an error" {
+    # A node only known from its HELLO isn't a member yet. Its NODE_JOIN may
+    # be in flight, so it could still join after we answer.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set fake_id [string repeat "a" 40]
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id "127.0.0.1:9994@19994,,tls-port=0"]
+        assert_error "*not a cluster member yet*" {R 0 CLUSTER FORGET $fake_id}
+        close $fd
+    }
+}
+
 test "Raft proto: reconnect to a node until it answers our MEET" {
     # A joiner defers our MEET and answers later on the link from us. If that
     # link drops after the HI, we must reconnect, or the MEET never returns.

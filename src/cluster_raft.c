@@ -1353,6 +1353,16 @@ typedef struct {
     int range_start_arg; /* Index in argv where ranges begin (first range element). */
 } slotChangeEpochInfo;
 
+/* Look up a member named in a committed log entry. To avoid divergent state,
+ * we should only operate on nodes whose state we have confirmed. A JOINING
+ * node is skipped prior to NODE_JOIN being committed, as it does not exist in
+ * the nodes it has not connected to. */
+static clusterNode *clusterRaftLookupMember(const char *name, int length) {
+    clusterNode *node = clusterLookupNode(name, length);
+    if (node && (node->flags & CLUSTER_NODE_JOINING)) return NULL;
+    return node;
+}
+
 /* Parse fields from a SLOT_CHANGE entry's split argv.
  * Format: "<source-id-or-dash> <source-epoch> <target-id-or-dash> <target-epoch> <ranges...>"
  * Caller must have verified argc >= 5.
@@ -1362,13 +1372,13 @@ static bool parseSlotChangeEpochs(sds *argv, int argc, slotChangeEpochInfo *info
 
     /* argv[0] = source-id-or-dash */
     info->source_node = (sdslen(argv[0]) == CLUSTER_NAMELEN)
-                            ? clusterLookupNode(argv[0], CLUSTER_NAMELEN)
+                            ? clusterRaftLookupMember(argv[0], CLUSTER_NAMELEN)
                             : NULL;
     /* argv[1] = source-epoch */
     info->source_epoch = strtoull(argv[1], NULL, 10);
     /* argv[2] = target-id-or-dash */
     info->target_node = (sdslen(argv[2]) == CLUSTER_NAMELEN)
-                            ? clusterLookupNode(argv[2], CLUSTER_NAMELEN)
+                            ? clusterRaftLookupMember(argv[2], CLUSTER_NAMELEN)
                             : NULL;
     /* argv[3] = target-epoch */
     info->target_epoch = strtoull(argv[3], NULL, 10);
@@ -5153,7 +5163,7 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
         goto reject;
     }
 
-    clusterNode *replica = clusterLookupNode(argv[0], sdslen(argv[0]));
+    clusterNode *replica = clusterRaftLookupMember(argv[0], sdslen(argv[0]));
     if (!replica) goto reject;
 
     char *source_shard = argv[1];
@@ -5175,7 +5185,7 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
      * with slots, which will crash the node. */
     clusterNode *primary = NULL;
     if (sdslen(argv[3]) != 1 || argv[3][0] != '-') {
-        clusterNode *requested = clusterLookupNode(argv[3], sdslen(argv[3]));
+        clusterNode *requested = clusterRaftLookupMember(argv[3], sdslen(argv[3]));
         if (!requested) goto reject;
         if (memcmp(requested->shard_id, target_shard, CLUSTER_NAMELEN) != 0) goto reject;
         primary = clusterNodeGetPrimary(requested);
@@ -5466,8 +5476,9 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, int validate_only
     sds *argv = sdssplitlen(data, sdslen(data), " ", 1, &argc);
     if (!argv || argc < 2) goto reject;
 
-    clusterNode *node = clusterLookupNode(argv[0], sdslen(argv[0]));
-    /* Already forgotten: success (idempotent; may be a no-op log entry). */
+    clusterNode *node = clusterRaftLookupMember(argv[0], sdslen(argv[0]));
+    /* Already forgotten or not joined yet: success (idempotent; may be a
+     * no-op log entry). */
     if (!node) {
         if (validate_only) result = RAFT_RESULT_UNCHANGED;
         goto done;

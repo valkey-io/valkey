@@ -136,6 +136,32 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel de
     }
 }
 
+start_cluster 11 0 {overrides {cluster-protocol raft cluster-voter no loglevel debug}} {
+    test "Raft autopromote: balance eight zones and fall back to voter policy with nine" {
+        raft_set_initial_voter_zones {B A A A C}
+        foreach i {5 6 7 8 9 10} zone {D E F G H I} {
+            R $i CONFIG SET availability-zone $zone cluster-voter auto
+            wait_for_condition 100 50 {
+                [string match "*availability-zone $zone*" [R 0 CLUSTER SHARDS]]
+            } else {fail "Leader did not see zone $zone"}
+        }
+        set line [count_log_lines 0]
+        raft_set_voter 1 auto
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $line 100 50
+        raft_assert_no_voter_change 10 $line
+
+        # Opting the only node in I out leaves eight eligible zones.
+        raft_set_voter 10 no
+        wait_for_condition 100 50 {
+            [CI 1 cluster_raft_role] eq "learner" && [CI 0 cluster_size] == 5
+        } else {fail "Leader did not move a vote out of A with eight zones"}
+        raft_set_voter 10 yes
+        wait_for_condition 100 50 {
+            [CI 10 cluster_raft_role] eq "follower" && [CI 0 cluster_size] == 5
+        } else {fail "Leader did not honor the yes policy in the ninth zone"}
+    }
+}
+
 start_cluster 6 0 {overrides {cluster-protocol raft cluster-voter no cluster-node-timeout 30000}} {
     test "Raft autopromote: demote a disconnected auto voter before a healthy voter in the majority zone" {
         raft_set_initial_voter_zones {A A A B B C}

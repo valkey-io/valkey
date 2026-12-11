@@ -502,11 +502,13 @@ With `yes`, a member becomes a voter even above the target. With `no`,
 it stays a learner, and a leader with `no` hands over leadership to
 another voter first.
 
-With at least three known availability zones, the leader prefers to promote
-`auto` learners from zones with fewer voters. If one zone holds a majority,
-the leader can adjust the voting set even after reaching the target.
+With three to eight known availability zones among healthy, willing members,
+the leader prefers to promote `auto` learners from zones with fewer voters.
+If one zone holds a majority, the leader can adjust the voting set even after
+reaching the target.
 For example, balancing stops at 2/2/1 because losing any one zone leaves at
-least three of the five voters.
+least three of the five voters. With more than eight zones, the leader skips
+zone balancing and follows the usual voter policy.
 
 ## Failure Detection
 

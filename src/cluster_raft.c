@@ -331,6 +331,7 @@ static bool nodeIsVoter(clusterNode *n) {
 #define RAFT_LOG_REWRITE_THRESHOLD 100
 #define PROPOSAL_MAX_RETRIES 10
 #define RAFT_TARGET_VOTERS 5
+#define RAFT_MAX_VOTER_ZONES 8
 
 /* Monotonic millisecond clock for timeouts and failure detection.
  * Unlike gettimeofday(), this is not affected by system clock adjustments. */
@@ -3644,43 +3645,24 @@ static void clusterRaftAppendMembershipChange(int type, clusterNode *node) {
     if (clusterRaftHasPeerMembers()) rs->todo_broadcast_ae = 1;
 }
 
-/* A healthy, willing learner makes its zone available even if it has no voters yet. */
-static dict *clusterRaftCountVotersByZone(void) {
-    dict *zones = dictCreate(&clusterNodesDictType);
-    dictIterator di;
-    dictInitIterator(&di, server.cluster->nodes);
-    dictEntry *de;
-    while ((de = dictNext(&di)) != NULL) {
-        clusterNode *n = dictGetVal(de);
-        if (!sdslen(n->availability_zone) || (n->flags & CLUSTER_NODE_JOINING) ||
-            nodeFailed(n) || n->voter_policy == CLUSTER_VOTER_NO) continue;
-        dictEntry *zone = dictFind(zones, n->availability_zone);
-        if (!zone) {
-            zone = dictAddRaw(zones, sdsdup(n->availability_zone), NULL);
-            dictSetSignedIntegerVal(zone, 0);
-        }
-        if (nodeIsVoter(n)) dictIncrSignedIntegerVal(zone, 1);
+typedef struct {
+    sds name;
+    int voters;
+    clusterNode *learner, *demote, *unresponsive;
+} raftVoterZone;
+
+static raftVoterZone *clusterRaftTrackVoterZone(raftVoterZone *zones, int *count, sds name) {
+    if (*count < 0) return NULL;
+    for (int i = 0; i < *count; i++) {
+        if (!sdscmp(zones[i].name, name)) return &zones[i];
     }
-    dictResetIterator(&di);
-    return zones;
-}
-
-/* Fewer than three zones cannot tolerate the loss of any one zone. */
-static int clusterRaftZoneVoters(dict *zones, clusterNode *n) {
-    if (!zones || dictSize(zones) < 3 || !n || !sdslen(n->availability_zone)) return -1;
-    dictEntry *zone = dictFind(zones, n->availability_zone);
-    return zone ? dictGetSignedIntegerVal(zone) : -1;
-}
-
-/* Prefer a yes learner for promotion and a no voter for demotion.
- * Break ties between auto candidates by promoting from the least populated
- * known zone or demoting from the most populated one. */
-static bool clusterRaftPreferVoterCandidate(dict *zones, clusterNode *n, clusterNode *current) {
-    if (!current || n->voter_policy != CLUSTER_VOTER_AUTO) return true;
-    if (!zones || current->voter_policy != CLUSTER_VOTER_AUTO) return false;
-    int count = clusterRaftZoneVoters(zones, n);
-    int other = clusterRaftZoneVoters(zones, current);
-    return count >= 0 && (other < 0 || (nodeIsLearner(n) ? count < other : count > other));
+    if (*count == RAFT_MAX_VOTER_ZONES) {
+        *count = -1; /* Skip zone balancing for this pass. */
+        return NULL;
+    }
+    raftVoterZone *zone = &zones[(*count)++];
+    *zone = (raftVoterZone){.name = name};
+    return zone;
 }
 
 /* Recompute the next voting change from the applied membership on each pass. */
@@ -3700,17 +3682,25 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     int eligible = myself->voter_policy != CLUSTER_VOTER_NO;
     int healthy_voters = eligible, responsive_voters = 1; /* The leader has its own vote. */
     bool learner_catching_up = false;
-    dict *zones = NULL;
+    raftVoterZone zones[RAFT_MAX_VOTER_ZONES], unzoned = {0};
+    int zone_count = 0;
     clusterNode *learner = NULL, *failed_voter = NULL;
     clusterNode *demote = NULL, *unresponsive_candidate = NULL;
-    clusterNode *unzoned = NULL, *unresponsive_unzoned = NULL;
-    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
+    dictIterator di;
+    dictInitSafeIterator(&di, server.cluster->nodes);
     dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
+    while ((de = dictNext(&di)) != NULL) {
         clusterNode *n = dictGetVal(de);
-        if (n == myself || (n->flags & CLUSTER_NODE_JOINING)) continue;
-        if (!zones && sdslen(n->availability_zone)) zones = clusterRaftCountVotersByZone();
+        if (n->flags & CLUSTER_NODE_JOINING) continue;
         bool willing = n->voter_policy != CLUSTER_VOTER_NO;
+        raftVoterZone *zone = NULL;
+        if (willing && !nodeFailed(n)) {
+            zone = sdslen(n->availability_zone)
+                       ? clusterRaftTrackVoterZone(zones, &zone_count, n->availability_zone)
+                       : &unzoned;
+            if (zone && nodeIsVoter(n)) zone->voters++;
+        }
+        if (n == myself) continue;
         if (willing) eligible++;
         if (nodeIsLearner(n)) {
             /* Wait for MEET to finish and the learner to catch up over a live link. */
@@ -3718,8 +3708,9 @@ static void clusterRaftReconcileVoters(mstime_t now) {
                 !n->link || connGetState(n->link->conn) != CONN_STATE_CONNECTED) continue;
             if (RAFT_NODE(n)->match_index < last) {
                 learner_catching_up = true;
-            } else if (clusterRaftPreferVoterCandidate(zones, n, learner)) {
-                learner = n;
+            } else {
+                if (!learner || n->voter_policy == CLUSTER_VOTER_YES) learner = n;
+                if (zone && !zone->learner) zone->learner = n;
             }
             continue;
         }
@@ -3737,31 +3728,41 @@ static void clusterRaftReconcileVoters(mstime_t now) {
         if (responsive) responsive_voters++;
 
         if (n->voter_policy == CLUSTER_VOTER_YES) continue;
-        if (clusterRaftPreferVoterCandidate(zones, n, demote)) demote = n;
-        if (!responsive && clusterRaftPreferVoterCandidate(zones, n, unresponsive_candidate)) unresponsive_candidate = n;
-        if (n->voter_policy == CLUSTER_VOTER_AUTO && !sdslen(n->availability_zone)) {
-            if (!unzoned) unzoned = n;
-            if (!responsive && !unresponsive_unzoned) unresponsive_unzoned = n;
+        if (!demote || n->voter_policy == CLUSTER_VOTER_NO) demote = n;
+        if (!responsive && (!unresponsive_candidate || n->voter_policy == CLUSTER_VOTER_NO)) unresponsive_candidate = n;
+        if (zone) {
+            if (!zone->demote) zone->demote = n;
+            if (!responsive && !zone->unresponsive) zone->unresponsive = n;
         }
     }
-    dictReleaseIterator(di);
+    dictResetIterator(&di);
 
     /* Count failed members toward the odd target. Keep the last voter if all members opt out. */
     int target = max(1, min(eligible, RAFT_TARGET_VOTERS));
     if (target % 2 == 0) target--;
     bool surplus = server.cluster->size > target;
     int new_quorum = (server.cluster->size - 1) / 2 + 1;
+    bool balance_zones = zone_count >= 3;
     /* Preserve a responsive quorum. When shrinking across zones, prefer an
      * unresponsive auto voter before considering zone counts. */
-    if (responsive_voters == new_quorum ||
-        (surplus && zones && dictSize(zones) >= 3 && unresponsive_candidate &&
-         demote->voter_policy == CLUSTER_VOTER_AUTO)) {
-        demote = unresponsive_candidate;
-        unzoned = unresponsive_unzoned;
+    bool only_unresponsive = responsive_voters == new_quorum ||
+                             (surplus && balance_zones && unresponsive_candidate &&
+                              demote->voter_policy == CLUSTER_VOTER_AUTO);
+    if (only_unresponsive) demote = unresponsive_candidate;
+    int source_voters = -1, destination_voters = -1;
+    for (int i = 0; balance_zones && i < zone_count; i++) {
+        raftVoterZone *zone = &zones[i];
+        if (zone->learner && learner->voter_policy == CLUSTER_VOTER_AUTO &&
+            (destination_voters < 0 || zone->voters < destination_voters)) {
+            learner = zone->learner;
+            destination_voters = zone->voters;
+        }
+        clusterNode *candidate = only_unresponsive ? zone->unresponsive : zone->demote;
+        if (candidate && demote->voter_policy == CLUSTER_VOTER_AUTO && zone->voters > source_voters) {
+            demote = candidate;
+            source_voters = zone->voters;
+        }
     }
-    int source_voters = clusterRaftZoneVoters(zones, demote);
-    int destination_voters = clusterRaftZoneVoters(zones, learner);
-    if (zones) dictRelease(zones);
     /* A swap must reduce the majority zone's size without moving the same
      * majority to the learner's zone. Reevaluate the demotion after ADD_VOTER applies. */
     bool rebalance = server.cluster->size == target && healthy_voters == target && responsive_voters == target &&
@@ -3775,10 +3776,11 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     } else {
         /* Prefer an unzoned auto voter unless demotion would shrink a majority zone. */
         if (demote && demote->voter_policy == CLUSTER_VOTER_AUTO) {
+            clusterNode *unzoned_voter = only_unresponsive ? unzoned.unresponsive : unzoned.demote;
             if (!surplus)
                 demote = NULL;
-            else if (unzoned && source_voters >= 0 && source_voters <= target / 2)
-                demote = unzoned;
+            else if (unzoned_voter && source_voters >= 0 && source_voters <= target / 2)
+                demote = unzoned_voter;
         }
         /* Give a replacement time to catch up before demoting a voter that opted out. */
         if (demote && demote->voter_policy == CLUSTER_VOTER_NO && learner_catching_up) demote = NULL;

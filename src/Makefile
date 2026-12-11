@@ -151,9 +151,9 @@ DEBUG=-g -ggdb
 ifneq (,$(findstring armv,$(uname_M)))
         FINAL_LIBS+=-latomic
 else
-# Linux POWER (uname -m: ppc, ppc64, ppc64le) and PowerPC Mac OS X (uname -m:
-# "Power Macintosh") need -latomic at linking time. findstring has no wildcards.
-ifneq (,$(or $(findstring ppc,$(uname_M)),$(findstring Power Macintosh,$(uname_M))))
+# POWER needs -latomic at linking time. uname -m prints ppc* on Linux and the
+# BSDs, and "Power Macintosh" on Mac OS X.
+ifneq (,$(findstring ppc,$(uname_M))$(findstring Power Macintosh,$(uname_M)))
         FINAL_LIBS+=-latomic
 endif
 endif

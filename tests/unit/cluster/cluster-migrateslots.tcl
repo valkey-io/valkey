@@ -3043,8 +3043,12 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
 
         assert_match "500" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
 
-        # Reload the data on the replica
+        # Reload the data on the replica. R3 is still attached, so keep the
+        # primary's cron PING away from it during the load: PING lacks the
+        # LOADING flag, so a loading replica rejects it and panics.
+        R 0 config set repl-ping-replica-period 3600
         R 3 DEBUG LOADAOF
+        R 0 config set repl-ping-replica-period 10
         assert_match "500" [R 3 CLUSTER COUNTKEYSINSLOT 16383]
 
         # Cleanup for next test
@@ -3098,7 +3102,12 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         assert_match "500" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
         assert_match "500" [R 0 DBSIZE]
 
+        # R3 is still attached. Keep the primary's cron PING away from it
+        # during the load: PING lacks the LOADING flag, so a loading replica
+        # rejects it with -LOADING, and propagation-error-behavior panic aborts.
+        R 0 config set repl-ping-replica-period 3600
         R 3 DEBUG LOADAOF
+        R 0 config set repl-ping-replica-period 10
         assert_match "500" [R 3 CLUSTER COUNTKEYSINSLOT 16383]
         assert_match "500" [R 3 DBSIZE]
 

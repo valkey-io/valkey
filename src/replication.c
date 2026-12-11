@@ -1405,6 +1405,16 @@ static forklessFallbackReason forklessSyncFallbackReason(int socket_target, int 
     return FORKLESS_FALLBACK_NONE;
 }
 
+/* Whether a full sync to this replica can be a forkless sync. Assumes a socket
+ * target, as dual channel is only negotiated with diskless sync. */
+static bool replicaCanUseForklessSync(client *c) {
+    int capa = c->repl_data->replica_capa;
+    return server.forkless_policy == FORKLESS_POLICY_PREFER_FORKLESS &&
+           forklessSaveFallbackReason() == FORKLESS_FALLBACK_NONE &&
+           forklessSyncFallbackReason(1, c->repl_data->replica_req, capa, replSelectFullSyncCompression(capa)) ==
+               FORKLESS_FALLBACK_NONE;
+}
+
 /* The cohort a replica waiting for a full sync belongs to. */
 static replCohortKey replicaCohortKey(client *replica) {
     replCohortKey key;
@@ -1703,7 +1713,14 @@ void syncCommand(client *c) {
              * resync on purpose when they are not able to partially
              * resync. */
             if (primary_replid[0] != '?') server.stat_sync_partial_err++;
-            if (c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) {
+            if ((c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) && replicaCanUseForklessSync(c)) {
+                /* A forkless sync is preferred over dual channel. Fall through to
+                 * a single-channel full sync. */
+                dualChannelServerLog(LL_NOTICE,
+                                     "Replica %s is capable of dual channel synchronization, but a forkless full "
+                                     "sync is preferred.",
+                                     replicationGetReplicaName(c));
+            } else if (c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) {
                 dualChannelServerLog(LL_NOTICE,
                                      "Replica %s is capable of dual channel synchronization, and partial sync "
                                      "isn't possible. "

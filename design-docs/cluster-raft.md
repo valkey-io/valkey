@@ -359,6 +359,9 @@ The client is unblocked when any of these occur:
 - **NODE_JOIN applied** (fallback): When the target node's NODE_JOIN
   entry is applied locally (e.g., for deferred meets forwarded via
   a follower).
+- **Joined through a snapshot**: When a joiner installs a snapshot
+  that has the target node (e.g., when the WELCOME was lost). Not for
+  a node that isn't in the snapshot, which hasn't answered.
 
 ### Why early unblock is safe
 

@@ -3127,12 +3127,14 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
             serverLog(LL_NOTICE, "Promoted from joiner to %s (via snapshot).",
                       nodeIsLearner(myself) ? "learner" : "follower");
             /* As when applying their NODE_JOIN, a MEET of a node in the
-             * cluster is done. */
+             * cluster is done. Not of one we only know from our own MEET. */
             dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
             dictEntry *de;
             while ((de = dictNext(di)) != NULL) {
                 clusterNode *node = dictGetVal(de);
-                if (node != myself) clusterRaftUnblockMeet(node);
+                sds name = sdsnewlen(node->name, CLUSTER_NAMELEN);
+                if (node != myself && dictFind(snapshot_nodes, name)) clusterRaftUnblockMeet(node);
+                sdsfree(name);
             }
             dictReleaseIterator(di);
         }

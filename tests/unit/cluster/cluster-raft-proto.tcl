@@ -3023,6 +3023,11 @@ test "Raft proto: a singleton that MEETs a cluster joins it without WELCOME" {
         raft_send $out_fd "HI $leader_id $leader_addr" $cid
         assert_equal "leader" [CI 0 cluster_raft_role]
 
+        # We also MEET a node that doesn't answer.
+        set silent_client [valkey_deferring_client]
+        $silent_client CLUSTER MEET 127.0.0.1 9992 19992
+        wait_for_blocked_clients_count 2
+
         # Its cluster adds us with our cluster ID from the MEET as join ID.
         # A snapshot with it makes us step down and take the cluster's ID, and
         # unblocks our MEET.
@@ -3040,6 +3045,10 @@ test "Raft proto: a singleton that MEETs a cluster joins it without WELCOME" {
         assert_equal 1 [CI 0 cluster_raft_current_term]
         assert_equal OK [$meet_client read]
         $meet_client close
+
+        # The MEET of the node that isn't in the snapshot is still pending.
+        wait_for_blocked_clients_count 1
+        $silent_client close
 
         # A member doesn't take the ID of another cluster that has our
         # cluster ID as join ID, e.g. one whose node we MEET.

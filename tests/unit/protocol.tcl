@@ -255,6 +255,51 @@ start_server {tags {"protocol network"}} {
     # check the connection still works
     assert_equal [r ping] {PONG}
 
+    # Send a command followed by PING on a deferring client and return the
+    # command's reply. If a bulk reply is short, the client reads into the PING
+    # reply and fails its CRLF check instead of blocking.
+    proc command_and_ping {rd args} {
+        $rd {*}$args
+        $rd ping
+        set reply [$rd read]
+        assert_equal PONG [$rd read]
+        return $reply
+    }
+
+    foreach proto {2 3} {
+        test "Bulk string replies have exact framing at size boundaries - RESP$proto" {
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd hello $proto
+            $rd read
+
+            # Lengths around the shared "$<len>\r\n" headers (< 32), the
+            # header digit count change and the fused-append limit (512).
+            foreach len {1 9 10 31 32 33 99 100 511 512 513 1000} {
+                set v [string range [string repeat 0123456789abcdef [expr {$len / 16 + 1}]] 0 [expr {$len - 1}]]
+                r set mykey $v
+                r del myhash
+                r hset myhash f $v
+                assert_equal $v [command_and_ping $rd GET mykey]
+                assert_equal $v [command_and_ping $rd GETRANGE mykey 0 -1]
+                assert_equal [list f $v] [command_and_ping $rd HGETALL myhash]
+            }
+
+            # INT encoded string values. INT encoding holds a long, so the
+            # bounds depend on the build (32-bit vs 64-bit).
+            set long_max [expr {(1 << ([s arch_bits] - 1)) - 1}]
+            set long_min [expr {-$long_max - 1}]
+            foreach v [list 0 9 10 -1 123456789 $long_min $long_max] {
+                r set mykey $v
+                assert_encoding int mykey
+                assert_equal $v [command_and_ping $rd GET mykey]
+            }
+
+            r del mykey
+            r del myhash
+        }
+    }
+
     test {RESP3 attributes} {
         r hello 3
         assert_equal {Some real reply following the attribute} [r debug protocol attrib]
@@ -401,6 +446,28 @@ start_server {tags {"protocol hello"}} {
     }
 }
 
+start_server {tags {"protocol network external:skip"} overrides {loglevel verbose hide-user-data-from-log no}} {
+    test "Protocol error log includes query buffer bytes after a null byte" {
+        reconnect
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\nfoo\000bar\r\n"
+        r flush
+        assert_error "*expected '\$', got 'f'*" {r read}
+        wait_for_log_messages 0 {"*Protocol error*Query buffer: \"foo*x00bar*"} 0 10 100
+    }
+
+    test "Protocol error log samples both ends of a large binary query buffer" {
+        reconnect
+        # Long client info plus a fully escaped sample must not exceed the log line limit.
+        r client setname [string repeat n 150]
+        set payload "foo[string repeat \000 200]bar\r\n"
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\n$payload"
+        r flush
+        assert_error "*expected '\$', got 'f'*" {r read}
+        # The line must end with the closing quote of the tail, i.e. not be truncated.
+        wait_for_log_messages 0 {"*Protocol error*Query buffer: \"foo*x00\" (... more 144 bytes ...) \"*x00bar*r*n\""} 0 10 100
+    }
+}
+
 start_server {tags {"regression"}} {
     test "Regression for a crash on zero-length multibulk" {
         reconnect
@@ -445,6 +512,15 @@ start_server {tags {"regression needs:debug"} overrides {io-threads 2 io-threads
         puts -nonewline $fd "PING\r\n*3\r\n\$3\r\nSET\r\n\$1\r\na\r\n\$10\r\nhello"
         flush $fd
         read $fd 7 ;# consume +PONG\r\n
+
+        # The reply can arrive before the main thread has handled the IO
+        # thread's write. A client marked for closure is closed when that
+        # write is handled, so wait until no reply is pending.
+        wait_for_condition 50 100 {
+            [get_field_in_client_list $cid [r client list id $cid] "obl"] == 0
+        } else {
+            fail "PING reply is still pending: [r client list id $cid]"
+        }
 
         # Simulate an event that marks the client for closure.
         r DEBUG SET-CLOSE-AFTER-REPLY $cid

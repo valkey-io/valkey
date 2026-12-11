@@ -11221,24 +11221,25 @@ ValkeyModuleServerInfoData *VM_GetServerInfo(ValkeyModuleCtx *ctx, const char *s
     argv[0] = section ? createStringObject(section, strlen(section)) : NULL;
     dict *section_dict = genInfoSectionDict(argv, section ? 1 : 0, NULL, &all, &everything);
     sds info = genValkeyInfoString(section_dict, all, everything);
-    /* Parse the info string in-place to avoid per-line sds allocations. */
+    /* Parse the info string in place to avoid a per-line sds allocation. Each
+     * pass of the loop finds the end of one line and its first ':' together. */
     char *p = info;
     char *end = info + sdslen(info);
     while (p < end) {
-        char *eol = p;
-        while (eol + 1 < end && !(eol[0] == '\r' && eol[1] == '\n')) eol++;
-        char *line_end = (eol + 1 < end) ? eol : end;
-        char *next = (line_end == eol) ? eol + 2 : end;
-        size_t line_len = line_end - p;
-        if (line_len > 0 && p[0] != '#') {
-            char *sep = memchr(p, ':', line_len);
-            if (sep) {
-                unsigned char *key = (unsigned char *)p;
-                size_t keylen = sep - p;
-                sds val = sdsnewlen(sep + 1, line_end - (sep + 1));
-                if (!raxTryInsert(d->rax, key, keylen, val, NULL)) sdsfree(val);
-            }
+        char *sep = NULL;
+        char *line_end = p;
+        while (line_end < end && !(line_end[0] == '\r' && line_end + 1 < end && line_end[1] == '\n')) {
+            if (!sep && *line_end == ':') sep = line_end;
+            line_end++;
         }
+        char *next = (line_end < end) ? line_end + 2 : end;
+        /* Skip empty lines, comments and lines without a key separator. */
+        if (line_end == p || p[0] == '#' || !sep) {
+            p = next;
+            continue;
+        }
+        sds val = sdsnewlen(sep + 1, line_end - (sep + 1));
+        if (!raxTryInsert(d->rax, (unsigned char *)p, sep - p, val, NULL)) sdsfree(val);
         p = next;
     }
     sdsfree(info);

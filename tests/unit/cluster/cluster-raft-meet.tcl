@@ -9,8 +9,10 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
         set r0 [srv 0 client]
 
         $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-        wait_for_raft_cluster_size 2
-        raft_assert_same_cluster_id {0 1}
+        wait_for_cluster_size 2
+        wait_for_raft_cluster_size 1
+        wait_for_condition 50 100 {[CI 1 cluster_raft_role] eq "learner"} else {fail "R1 did not join as a learner"}
+        raft_wait_for_same_cluster_id {0 1}
     }
 }
 
@@ -22,7 +24,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
             $r0 CLUSTER MEET [srv -$i host] [srv -$i port]
         }
         wait_for_raft_cluster_size 5
-        raft_assert_same_cluster_id {0 1 2 3 4}
+        raft_wait_for_same_cluster_id {0 1 2 3 4}
     }
 }
 
@@ -32,7 +34,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
             [srv -$i client] CLUSTER MEET [srv 0 host] [srv 0 port]
         }
         wait_for_raft_cluster_size 5
-        raft_assert_same_cluster_id {0 1 2 3 4}
+        raft_wait_for_same_cluster_id {0 1 2 3 4}
     }
 }
 
@@ -44,7 +46,7 @@ start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft}}
             [srv -$i client] CLUSTER MEET [srv -[expr {$i+1}] host] [srv -[expr {$i+1}] port]
         }
         wait_for_raft_cluster_size 5
-        raft_assert_same_cluster_id {0 1 2 3 4}
+        raft_wait_for_same_cluster_id {0 1 2 3 4}
     }
 }
 
@@ -53,7 +55,7 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
         set r0 [srv 0 client]
 
         $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-        wait_for_raft_cluster_size 2
+        wait_for_cluster_size 2
 
         $r0 CLUSTER ADDSLOTSRANGE 0 16383
 
@@ -79,7 +81,7 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
         # r0 adds r1 through its own MEET handshake, and r1 adds r0 from the
         # incoming HELLO. Both ways must end with the master flag.
         $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-        wait_for_raft_cluster_size 2
+        wait_for_cluster_size 2
 
         wait_for_condition 50 100 {
             [cluster_has_flag [cluster_get_node_by_id 0 $r1_id] master] &&
@@ -99,13 +101,14 @@ foreach reset_both {no yes} {
             $r0 CLUSTER RESET
             if {$reset_both} {$r1 CLUSTER RESET}
             $r0 CLUSTER MEET [srv -1 host] [srv -1 port]
-            wait_for_raft_cluster_size 2
-            raft_assert_same_cluster_id {0 1}
+            wait_for_cluster_size 2
+            raft_wait_for_same_cluster_id {0 1}
 
             # The saved term must be valid, so that the node can start again.
             restart_server 0 true false
-            assert_equal 2 [CI 0 cluster_size]
-            raft_assert_same_cluster_id {0 1}
+            assert_equal 2 [CI 0 cluster_known_nodes]
+            assert_equal 1 [CI 0 cluster_size]
+            raft_wait_for_same_cluster_id {0 1}
         }
     }
 }
@@ -123,7 +126,7 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft}}
         assert {[CI 2 cluster_raft_cluster_id] ne $cid}
         R 0 CLUSTER MEET [srv -2 host] [srv -2 port]
         wait_for_raft_cluster_size 3
-        raft_assert_same_cluster_id {0 1 2}
+        raft_wait_for_same_cluster_id {0 1 2}
         assert_equal $cid [CI 2 cluster_raft_cluster_id]
     }
 }
@@ -134,16 +137,18 @@ start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}}
         [srv 0 client] CLUSTER MEET [srv -1 host] [srv -1 port]
         [srv -2 client] CLUSTER MEET [srv -3 host] [srv -3 port]
 
-        wait_for_raft_cluster_size 2
-        raft_assert_same_cluster_id {0 1}
-        raft_assert_same_cluster_id {2 3}
+        wait_for_condition 50 100 {
+            [CI 1 cluster_raft_role] eq "learner" && [CI 3 cluster_raft_role] eq "learner"
+        } else {fail "The two pairs did not finish joining"}
+        raft_wait_for_same_cluster_id {0 1}
+        raft_wait_for_same_cluster_id {2 3}
         assert_not_equal [CI 0 cluster_raft_cluster_id] [CI 2 cluster_raft_cluster_id]
 
         # Attempting to merge them should fail.
         catch {[srv 0 client] CLUSTER MEET [srv -2 host] [srv -2 port]} err
         assert_match "ERR Cannot merge*" $err
-        raft_assert_same_cluster_id {0 1}
-        raft_assert_same_cluster_id {2 3}
+        raft_wait_for_same_cluster_id {0 1}
+        raft_wait_for_same_cluster_id {2 3}
     }
 }
 

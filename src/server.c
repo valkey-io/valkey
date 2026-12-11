@@ -4569,9 +4569,8 @@ void afterCommand(client *c) {
         /* Flush pending tracking invalidations. */
         trackingHandlePendingKeyInvalidations();
 
-        /* Flush other pending push messages. Not interleaved with
-         * transaction response since we're already outside nesting here. */
-        listJoin(c->reply, server.pending_push_messages);
+        /* Append pending pushes after the command reply, even when it is deferred. */
+        listJoin(clientGetReplyList(c), server.pending_push_messages);
     }
 
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);

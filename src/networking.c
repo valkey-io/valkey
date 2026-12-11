@@ -579,7 +579,7 @@ void deleteCachedResponseClient(client *recording_client) {
 /* Return the reply list that new reply data should be appended to.
  * When the deferred reply buffer is active, replies go to
  * c->deferred_reply; otherwise they go to c->reply. */
-static inline list *clientGetReplyList(client *c) {
+list *clientGetReplyList(client *c) {
     return isDeferredReplyEnabled(c) ? c->deferred_reply : c->reply;
 }
 

@@ -103,6 +103,23 @@ start_server {tags {"modules"}} {
         assert_equal {PONG} [$rd1 read]
         $rd1 close
     }
+    test {Blocked EXEC replies before the self-publish push} {
+        set rd [valkey_client]
+        test_defer [list $rd close]
+        $rd hello 3
+        assert_equal {subscribe foo 1} [$rd subscribe foo]
+        $rd multi
+        $rd publish foo bar
+        # Leaving Pub/Sub mode lets the EXEC-end callback block this client.
+        $rd unsubscribe foo
+        $rd deferred 1
+        $rd exec
+        wait_for_blocked_clients_count 1
+        assert_equal {1 {unsubscribe foo 0}} [$rd read]
+        assert_equal 0 [s 0 blocked_clients]
+        assert_equal {message foo bar} [$rd read]
+    } {} {resp3}
+
     test {Event that fires twice} {
         wait_for_blocked_clients_count 0
         r b_keyspace.clear

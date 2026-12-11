@@ -1670,6 +1670,9 @@ unsigned int lpRandomPairsUnique(unsigned char *lp, unsigned int count, listpack
  * 'even_only' is nonzero, an element with an even index is picked, which is
  * useful if the listpack represents a key-value pair sequence.
  *
+ * Returns NULL when 'remaining' is 0 or when there is no element left to
+ * pick, so a caller that can reach those cases must check the result.
+ *
  * Note that this function can return p. In order to skip the previously
  * returned element, you need to call lpNext() or lpDelete() after each call to
  * lpNextRandom(). Idea:
@@ -1688,15 +1691,16 @@ unsigned int lpRandomPairsUnique(unsigned char *lp, unsigned int count, listpack
  */
 unsigned char *
 lpNextRandom(unsigned char *lp, unsigned char *p, unsigned int *index, unsigned int remaining, int even_only) {
+    /* Nothing left to pick. Without this, an element is still picked whenever
+     * rand() returns 0, because 0 <= 0 below. Checked first so the zero case
+     * does not pay for lpLength(), which scans a very large listpack. */
+    if (remaining == 0) return NULL;
     /* To only iterate once, every time we try to pick a member, the probability
      * we pick it is the quotient of the count left we want to pick and the
      * count still we haven't visited. This way, we could make every member be
      * equally likely to be picked. */
     unsigned int i = *index;
     unsigned int total_size = lpLength(lp);
-    /* Nothing left to pick. Without this, an element is still picked whenever
-     * rand() returns 0, because 0 <= 0 below. */
-    if (remaining == 0) return NULL;
     while (i < total_size && p != NULL) {
         if (even_only && i % 2 != 0) {
             p = lpNext(lp, p);

@@ -678,9 +678,10 @@ static void clusterRaftSingletonStepDown(void) {
     rs->max_unchanged_index = 0;
 }
 
-/* Propose NODE_JOIN + SLOT_CHANGE for ourselves. Called once, before the
- * leader appends its first real entry. Ensures the leader's NODE_JOIN is
- * first in the log so followers can look up the leader on apply. */
+
+/* Propose NODE_JOIN for ourselves. Called once, before the leader appends its
+ * first real entry. Ensures the leader's NODE_JOIN is first in the log so
+ * followers can look up the leader on apply. */
 static void clusterRaftSelfJoin(void) {
     clusterRaftState *rs = RAFT_STATE();
     serverAssert(rs->role == RAFT_ROLE_LEADER && raftLogLastIndex() == 0);
@@ -692,8 +693,12 @@ static void clusterRaftSelfJoin(void) {
     entry = sdscat(entry, " voter");
     clusterRaftPropose(entry, NULL, NULL);
     sdsfree(entry);
+}
 
-    /* Propose SLOT_CHANGE for slots assigned before any node joined. */
+/* Propose SLOT_CHANGE for the slots we were assigned when we were a singleton.
+ * Called after NODE_JOIN applies, ensuring we are a member when validation
+ * runs on the leader. */
+static void clusterRaftProposeOwnSlots(void) {
     sds slots = sdsempty();
     for (int j = 0; j < CLUSTER_SLOTS; j++) {
         if (server.cluster->slots[j] != myself) continue;
@@ -705,7 +710,7 @@ static void clusterRaftSelfJoin(void) {
             slots = sdscatfmt(slots, " %i-%i", start, j);
     }
     if (sdslen(slots) > 0) {
-        entry = sdsnew("SLOT_CHANGE - 0 ");
+        sds entry = sdsnew("SLOT_CHANGE - 0 ");
         entry = sdscatlen(entry, myself->name, CLUSTER_NAMELEN);
         entry = sdscat(entry, " 0");
         entry = sdscatsds(entry, slots);
@@ -1393,6 +1398,16 @@ typedef struct {
     int range_start_arg; /* Index in argv where ranges begin (first range element). */
 } slotChangeEpochInfo;
 
+/* Look up a member named in a committed log entry. To avoid divergent state,
+ * we should only operate on nodes whose state we have confirmed. A JOINING
+ * node is skipped prior to NODE_JOIN being committed, as it does not exist in
+ * the nodes it has not connected to. */
+static clusterNode *clusterRaftLookupMember(const char *name, int length) {
+    clusterNode *node = clusterLookupNode(name, length);
+    if (node && (node->flags & CLUSTER_NODE_JOINING)) return NULL;
+    return node;
+}
+
 /* Parse fields from a SLOT_CHANGE entry's split argv.
  * Format: "<source-id-or-dash> <source-epoch> <target-id-or-dash> <target-epoch> <ranges...>"
  * Caller must have verified argc >= 5.
@@ -1402,13 +1417,13 @@ static bool parseSlotChangeEpochs(sds *argv, int argc, slotChangeEpochInfo *info
 
     /* argv[0] = source-id-or-dash */
     info->source_node = (sdslen(argv[0]) == CLUSTER_NAMELEN)
-                            ? clusterLookupNode(argv[0], CLUSTER_NAMELEN)
+                            ? clusterRaftLookupMember(argv[0], CLUSTER_NAMELEN)
                             : NULL;
     /* argv[1] = source-epoch */
     info->source_epoch = strtoull(argv[1], NULL, 10);
     /* argv[2] = target-id-or-dash */
     info->target_node = (sdslen(argv[2]) == CLUSTER_NAMELEN)
-                            ? clusterLookupNode(argv[2], CLUSTER_NAMELEN)
+                            ? clusterRaftLookupMember(argv[2], CLUSTER_NAMELEN)
                             : NULL;
     /* argv[3] = target-epoch */
     info->target_epoch = strtoull(argv[3], NULL, 10);
@@ -2233,33 +2248,8 @@ static void raftLogApply(raftLogEntry *e) {
                         rs->role = RAFT_ROLE_FOLLOWER;
                 }
 
-                if (was_joiner) {
-                    serverLog(LL_NOTICE, "Promoted from joiner to %s.", learner ? "learner" : "follower");
-
-                    /* Propose SLOT_CHANGE for slots assigned before joining
-                     * the cluster (from our singleton state). */
-                    int count = 0;
-                    sds slot_range = sdsempty();
-                    for (int j = 0; j < CLUSTER_SLOTS; j++) {
-                        if (server.cluster->slots[j] != myself) continue;
-                        int start = j;
-                        while (j + 1 < CLUSTER_SLOTS && server.cluster->slots[j + 1] == myself) j++;
-                        if (j == start)
-                            slot_range = sdscatfmt(slot_range, " %i", start);
-                        else
-                            slot_range = sdscatfmt(slot_range, " %i-%i", start, j);
-                        count++;
-                    }
-                    if (count > 0) {
-                        sds entry = sdsnew("SLOT_CHANGE - 0 ");
-                        entry = sdscatlen(entry, myself->name, CLUSTER_NAMELEN);
-                        entry = sdscat(entry, " 0");
-                        entry = sdscatsds(entry, slot_range);
-                        clusterRaftPropose(entry, NULL, NULL);
-                        sdsfree(entry);
-                    }
-                    sdsfree(slot_range);
-                }
+                if (was_joiner) serverLog(LL_NOTICE, "Promoted from joiner to %s.", learner ? "learner" : "follower");
+                if (was_joiner || (first_join && rs->role == RAFT_ROLE_LEADER)) clusterRaftProposeOwnSlots();
             }
 
             /* If we have a pending CLUSTER MEET for this node, fire its
@@ -5175,6 +5165,12 @@ static RaftProposalResult clusterRaftApplySlotChange(sds data, int validate_only
         goto reject;
     }
 
+    /* Replica validation, a replica cannot own slots */
+    if (info.target_node && nodeIsReplica(info.target_node)) goto reject;
+
+    /* Avoid assigning slots to a forgotten node, designated by a "-" */
+    if (strcmp(argv[2], "-") != 0 && !info.target_node) goto reject;
+
     /* Range fields are argv[range_start_arg] through argv[argc-1]: "0-5460"
      * or "5461". Check them all before changing anything, also when applying,
      * so that every node rejects a malformed entry. */
@@ -5274,7 +5270,7 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
         goto reject;
     }
 
-    clusterNode *replica = clusterLookupNode(argv[0], sdslen(argv[0]));
+    clusterNode *replica = clusterRaftLookupMember(argv[0], sdslen(argv[0]));
     if (!replica) goto reject;
 
     char *source_shard = argv[1];
@@ -5292,26 +5288,28 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
     /* The primary, or "-" to promote. If it has become a replica since this
      * was proposed, follow it to its primary, so that a replica's primary is
      * always a primary. Both must be in the target shard, so a node doesn't
-     * implicitly switch to another shard. */
+     * implicitly switch to another shard. We also avoid creating a replica
+     * with slots, which will crash the node. */
     clusterNode *primary = NULL;
     if (sdslen(argv[3]) != 1 || argv[3][0] != '-') {
-        clusterNode *requested = clusterLookupNode(argv[3], sdslen(argv[3]));
+        clusterNode *requested = clusterRaftLookupMember(argv[3], sdslen(argv[3]));
         if (!requested) goto reject;
         if (memcmp(requested->shard_id, target_shard, CLUSTER_NAMELEN) != 0) goto reject;
         primary = clusterNodeGetPrimary(requested);
         if (primary == replica) goto reject;
+        if (replica->numslots > 0) goto reject;
         if (!validate_only && primary != requested && replica == myself) {
             serverLog(LL_NOTICE, "Node %.40s (%s) became a replica. Replicating its primary %.40s (%s) instead.",
                       requested->name, humanNodename(requested), primary->name, humanNodename(primary));
         }
     }
 
+    /* Only a replica can be promoted. We never promote a primary so that we
+     * never move a primary out of the same shard as its replicas. We reject
+     * this change, because reporting success would result in a data flush. */
+    if (!primary && !nodeIsReplica(replica)) goto reject;
     if (validate_only) {
-        /* Unchanged if the node already replicates the (resolved) primary, or
-         * is already a primary in the target shard. */
-        bool unchanged = primary ? nodeIsReplica(replica) && replica->replicaof == primary
-                                 : nodeIsPrimary(replica) && !memcmp(replica->shard_id, target_shard, CLUSTER_NAMELEN);
-        if (unchanged) result = RAFT_RESULT_UNCHANGED;
+        if (primary && nodeIsReplica(replica) && replica->replicaof == primary) result = RAFT_RESULT_UNCHANGED;
         goto done;
     }
 
@@ -5319,13 +5317,12 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, int validate_only
 
     if (!primary) {
         /* Promote to primary with the target-shard from the entry. */
-        if (nodeIsReplica(replica)) {
-            if (replica->replicaof) clusterNodeRemoveReplica(replica->replicaof, replica);
-            replica->flags &= ~CLUSTER_NODE_REPLICA;
-            replica->flags |= CLUSTER_NODE_PRIMARY;
-            replica->replicaof = NULL;
-            if (replica == myself) rs->todo_update_replication = 1;
-        }
+        if (replica->replicaof) clusterNodeRemoveReplica(replica->replicaof, replica);
+        replica->flags &= ~CLUSTER_NODE_REPLICA;
+        replica->flags |= CLUSTER_NODE_PRIMARY;
+        replica->replicaof = NULL;
+        if (replica == myself) rs->todo_update_replication = 1;
+
         clusterRemoveNodeFromShard(replica);
         memcpy(replica->shard_id, target_shard, CLUSTER_NAMELEN);
         clusterAddNodeToShard(target_shard, replica);
@@ -5472,8 +5469,8 @@ static RaftProposalResult clusterRaftApplyAddVoter(sds data, int validate_only) 
         return RAFT_RESULT_REJECTED;
     }
 
-    clusterNode *node = clusterLookupNode(argv[0], CLUSTER_NAMELEN);
-    if (!node || (node->flags & CLUSTER_NODE_JOINING) || !nodeIsLearner(node)) {
+    clusterNode *node = clusterRaftLookupMember(argv[0], CLUSTER_NAMELEN);
+    if (!node || !nodeIsLearner(node)) {
         sdsfreesplitres(argv, argc);
         return RAFT_RESULT_REJECTED;
     }
@@ -5506,8 +5503,8 @@ static RaftProposalResult clusterRaftApplyDelVoter(sds data, int validate_only) 
         return RAFT_RESULT_REJECTED;
     }
 
-    clusterNode *node = clusterLookupNode(argv[0], CLUSTER_NAMELEN);
-    if (!node || (node->flags & CLUSTER_NODE_JOINING) || nodeIsLearner(node) ||
+    clusterNode *node = clusterRaftLookupMember(argv[0], CLUSTER_NAMELEN);
+    if (!node || nodeIsLearner(node) ||
         server.cluster->size <= 1) {
         sdsfreesplitres(argv, argc);
         return RAFT_RESULT_REJECTED;
@@ -5586,8 +5583,9 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, int validate_only
     sds *argv = sdssplitlen(data, sdslen(data), " ", 1, &argc);
     if (!argv || argc < 2) goto reject;
 
-    clusterNode *node = clusterLookupNode(argv[0], sdslen(argv[0]));
-    /* Already forgotten: success (idempotent; may be a no-op log entry). */
+    clusterNode *node = clusterRaftLookupMember(argv[0], sdslen(argv[0]));
+    /* Already forgotten or not joined yet: success (idempotent; may be a
+     * no-op log entry). */
     if (!node) {
         if (validate_only) result = RAFT_RESULT_UNCHANGED;
         goto done;
@@ -5689,6 +5687,11 @@ static void clusterRaftForgetNode(const char *node_id, size_t id_len, void *ctx,
     clusterNode *node = clusterLookupNode(node_id, id_len < CLUSTER_NAMELEN ? id_len : CLUSTER_NAMELEN);
     if (!node) {
         if (callback) callback(ctx, NULL);
+        return;
+    }
+    /* NODE_JOIN may be in flight, so we can't reply UNCHANGED/OK to a client */
+    if (node->flags & CLUSTER_NODE_JOINING) {
+        if (callback) callback(ctx, "node is not a cluster member yet");
         return;
     }
     uint64_t epoch = clusterGetShardEpoch(node->shard_id);

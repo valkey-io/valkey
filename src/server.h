@@ -1301,11 +1301,40 @@ typedef struct ClientFlags {
 static_assert(sizeof(ClientFlags) <= sizeof(uint64_t) * 2,
               "ClientFlags exceeds 128 bits; add a new word or remove a flag");
 
+struct conflatedSub;
+struct conflatedInterval;
+
 typedef struct ClientPubSubData {
-    hashtable *pubsub_channels;      /* channels a client is interested in (SUBSCRIBE) */
-    hashtable *pubsub_patterns;      /* patterns a client is interested in (PSUBSCRIBE) */
-    hashtable *pubsubshard_channels; /* shard level channels a client is interested in (SSUBSCRIBE) */
-    size_t pubsub_object_mem;        /* Memory used by channel/pattern name robj objects. */
+    hashtable *pubsub_channels;                                /* channels a client is interested in (SUBSCRIBE) */
+    hashtable *pubsub_patterns;                                /* patterns a client is interested in (PSUBSCRIBE) */
+    hashtable *pubsubshard_channels;                           /* shard level channels a client is interested in (SSUBSCRIBE) */
+    hashtable *conflated_channels;                             /* channels a client subscribed to with CSUBSCRIBE */
+    hashtable *conflated_patterns;                             /* patterns from CPSUBSCRIBE (pattern -> dict channel -> conflatedSub) */
+    hashtable *conflated_shard_channels;                       /* shard channels from CSSUBSCRIBE */
+    size_t conflated_pending_bytes;                            /* pending payload bytes held by this client */
+    unsigned long long conflated_pending_slots;                /* pending payload slots */
+    unsigned long long conflated_pattern_entries;              /* nested pattern->channel entries */
+    size_t conflated_overhead_mem;                             /* structs, names and nested tables of conflated subs */
+    struct conflatedInterval *conflated_intervals;             /* per-client due-ordered buckets by interval */
+    struct conflatedInterval *conflated_last_interval;         /* cache for the common exact/shard case */
+    struct conflatedInterval *conflated_last_pattern_interval; /* cache for the pattern queue */
+    struct conflatedInterval **conflated_interval_index;       /* stable index for sub->local_bucket */
+    uint16_t conflated_interval_count;
+    uint16_t conflated_interval_cap;
+    struct conflatedSub *conflated_null_head; /* delivered pattern entries ready to recycle */
+    struct conflatedSub *conflated_null_tail;
+    struct conflatedSub *conflated_parked_head; /* backpressured slots, oldest first */
+    struct conflatedSub *conflated_parked_tail;
+    size_t conflated_parked_heap_idx;              /* slot in server parked-client heap */
+    mstime_t conflated_parked_when;                /* monotonic ms of the next retry */
+    int32_t conflated_parked_min_interval;         /* smallest parked interval; 0 = none */
+    unsigned long long conflated_parked_min_count; /* slots at the minimum */
+    rax *conflated_parked_intervals;               /* interval -> parked slot count, lazy */
+    size_t conflated_parked_index_mem;             /* estimated rax allocation */
+    size_t conflated_gate_bytes;                   /* payload bytes queued this cron tick */
+    uint64_t conflated_gate_tick;                  /* tick the gate bytes belong to */
+    struct listNode *conflated_clients_node;       /* node in server's conflated-client list */
+    size_t pubsub_object_mem;                      /* Memory used by channel/pattern name robj objects. */
     /* If this client is in tracking mode and this field is non zero,
      * invalidation messages for keys fetched by this client will be sent to
      * the specified client ID. */
@@ -1314,6 +1343,14 @@ typedef struct ClientPubSubData {
                                       subscribed to in BCAST mode, in the
                                       context of client side caching. */
 } ClientPubSubData;
+
+/* One ordered transparent-conflation rule from conflated-pubsub-auto:
+ * <user|*> <subscription-pattern> <interval-ms>. The first matching rule wins. */
+typedef struct conflatedAutoRule {
+    sds user;
+    sds pattern;
+    long long interval_ms;
+} conflatedAutoRule;
 
 /* Max decoded bytes processed before yielding to the event loop. This is
  * shared by steady-state and dual-channel replication paths. */
@@ -2457,6 +2494,49 @@ struct valkeyServer {
     kvstore *pubsubshard_channels; /* Map shard channels in every slot to list of subscribed clients */
     unsigned int pubsub_clients;   /* # of clients in Pub/Sub mode */
     unsigned int watching_clients; /* # of clients are watching keys */
+    /* Conflated Pub/Sub: CSUBSCRIBE subscribers receive only the latest payload
+     * per channel, delivered on an interval. PUBLISH itself is unchanged. */
+    dict *pubsub_conflated_channels;                         /* channel -> hashtable of conflated subscribers */
+    dict *pubsub_conflated_patterns;                         /* pattern -> hashtable of conflated pattern subscribers */
+    kvstore *pubsub_conflated_shard_channels;                /* slot -> shard channel -> conflated subscribers */
+    unsigned long long pubsub_conflated_subscriptions;       /* # of active conflated exact/pattern subscriptions */
+    unsigned long long pubsub_conflated_shard_subscriptions; /* # of active conflated shard subscriptions */
+    unsigned long long pubsub_conflated_delivered;           /* # of payloads delivered by the conflated tick */
+    unsigned long long pubsub_conflated_replaced;            /* # of pending payloads replaced before delivery */
+    unsigned long long pubsub_conflated_pending;             /* gauge: pending payload slots */
+    unsigned long long pubsub_conflated_pending_bytes;       /* gauge: pending payload bytes */
+    unsigned long long pubsub_conflated_pattern_entries;     /* gauge: pattern->channel pending entries */
+    unsigned long long pubsub_conflated_dropped;             /* # of incoming values dropped by a memory cap */
+    unsigned long long pubsub_conflated_evicted;             /* # of pending entries evicted to make room */
+    unsigned long long pubsub_conflated_flush_truncated;     /* # of ticks that hit the flush budget */
+    unsigned long long pubsub_conflated_backpressure;        /* # of deliveries deferred by the output-buffer gate */
+    unsigned long long pubsub_conflated_defrag_scanned;      /* # of clients visited by the conflated defrag stage */
+    unsigned long long pubsub_conflated_defrag_runs;         /* # of completed conflated defrag walks */
+    struct conflatedInterval *pubsub_conflated_intervals;    /* interval -> due-ordered slots */
+    rax *pubsub_conflated_intervals_by_ms;                   /* int32 interval -> conflatedInterval */
+    struct conflatedInterval **pubsub_conflated_heap;        /* min-heap of non-empty interval buckets */
+    size_t pubsub_conflated_heap_len;
+    size_t pubsub_conflated_heap_cap;
+    ClientPubSubData **pubsub_conflated_parked_heap; /* parked clients, keyed by retry time */
+    size_t pubsub_conflated_parked_heap_len;
+    size_t pubsub_conflated_parked_heap_cap;
+    list *pubsub_conflated_clients;               /* clients with any conflated subscription */
+    uint64_t pubsub_conflated_clients_generation; /* bumped when the client list changes */
+    uint64_t pubsub_conflated_cron_tick;          /* identifies one delivery cron pass */
+    mstime_t pubsub_conflated_backpressure_when;  /* monotonic ms of the next parked retry */
+    unsigned long long pubsub_conflated_parked;   /* gauge: parked backpressured slots */
+    mstime_t pubsub_conflated_next_due;           /* earliest pending due (monotonic ms); LLONG_MAX = none */
+    long long pubsub_conflated_timer_id;          /* ae timer id, -1 when not created */
+    mstime_t pubsub_conflated_timer_when;         /* monotonic ms of the scheduled timer */
+    int pubsub_conflated_interval_ms;             /* Delivery interval; 0 disables conflation */
+    int pubsub_conflated_max_pending_bytes;       /* per-client pending payload byte cap; 0 = unlimited */
+    int pubsub_conflated_max_total_pending_bytes; /* global pending payload byte cap; 0 = unlimited */
+    int pubsub_conflated_max_pending_keys;        /* per-client pattern entry cap; 0 = unlimited */
+    int pubsub_conflated_max_total_pending_keys;  /* global pending payload slot cap; 0 = unlimited */
+    int pubsub_conflated_overflow_policy;         /* drop_newest (default) or drop_oldest */
+    int pubsub_conflated_flush_budget;            /* max deliveries per timer tick */
+    size_t pubsub_conflated_backpressure_bytes;   /* defer delivery above this output-buffer size; 0 = off */
+    list *pubsub_conflated_auto_rules;            /* Ordered conflatedAutoRule entries from conflated-pubsub-auto */
     /* Cluster */
     int cluster_enabled;                                   /* Is cluster enabled? */
     int cluster_port;                                      /* Set the cluster port for a node. */
@@ -3073,6 +3153,7 @@ static inline bool onServerMainThread(void) {
 
 extern struct sharedObjectsStruct shared;
 extern dictType objectKeyPointerValueDictType;
+extern dictType objToHashtableDictType;
 extern hashtableType objectHashtableType;
 extern dictType objectKeyHeapPointerValueDictType;
 extern hashtableType setHashtableType;
@@ -3819,6 +3900,7 @@ void checkChildrenDone(void);
 int setOOMScoreAdj(int process_class);
 void rejectCommandFormat(client *c, int notify_modules, const char *fmt, ...);
 void *activeDefragAlloc(void *ptr);
+void defragStringObjectSds(robj *ob);
 sds activeDefragSds(sds sdsptr);
 robj *activeDefragStringOb(robj *ob);
 void dismissSds(sds s);
@@ -3936,6 +4018,7 @@ void phpathcountCommand(client *c);
 int pubsubUnsubscribeAllChannels(client *c, int notify);
 int pubsubUnsubscribeShardAllChannels(client *c, int notify);
 void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot);
+void pubsubConflatedShardUnsubscribeAllChannelsInSlot(unsigned int slot);
 int pubsubUnsubscribeAllPatterns(client *c, int notify);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
@@ -3947,6 +4030,12 @@ void unmarkClientAsPubSub(client *c);
 int pubsubTotalSubscriptions(void);
 hashtable *getClientPubSubChannels(client *c);
 hashtable *getClientPubSubShardChannels(client *c);
+void pubsubDefragConflatedReset(void);
+int pubsubDefragConflatedStep(monotime endtime);
+void pubsubConflatedReschedule(void);
+void pubsubConflatedConfigChanged(void);
+void pubsubConflatedApplyConfig(void);
+void pubsubConflatedConfigRollback(void);
 void initClientPubSubData(client *c);
 void freeClientPubSubData(client *c);
 
@@ -3957,21 +4046,22 @@ sds keyspaceEventsFlagsToString(int flags);
 
 /* Configuration */
 /* Configuration Flags */
-#define MODIFIABLE_CONFIG 0             /* This is the implied default for a standard \
-                                         * config, which is mutable. */
-#define IMMUTABLE_CONFIG (1ULL << 0)    /* Can this value only be set at startup? */
-#define SENSITIVE_CONFIG (1ULL << 1)    /* Does this value contain sensitive information */
-#define DEBUG_CONFIG (1ULL << 2)        /* Values that are useful for debugging. */
-#define MULTI_ARG_CONFIG (1ULL << 3)    /* This config receives multiple arguments. */
-#define HIDDEN_CONFIG (1ULL << 4)       /* This config is hidden in `config get <pattern>` (used for tests/debugging) */
-#define PROTECTED_CONFIG (1ULL << 5)    /* Becomes immutable if enable-protected-configs is enabled. */
-#define DENY_LOADING_CONFIG (1ULL << 6) /* This config is forbidden during loading. */
-#define ALIAS_CONFIG (1ULL << 7)        /* For configs with multiple names, this flag is set on the alias. */
-#define MODULE_CONFIG (1ULL << 8)       /* This config is a module config */
-#define VOLATILE_CONFIG (1ULL << 9)     /* The config is a reference to the config data and not the config data itself (ex. \
-                                         * a file name containing more configuration like a tls key). In this case we want  \
-                                         * to apply the configuration change even if the new config value is the same as    \
-                                         * the old. */
+#define MODIFIABLE_CONFIG 0                  /* This is the implied default for a standard \
+                                              * config, which is mutable. */
+#define IMMUTABLE_CONFIG (1ULL << 0)         /* Can this value only be set at startup? */
+#define SENSITIVE_CONFIG (1ULL << 1)         /* Does this value contain sensitive information */
+#define DEBUG_CONFIG (1ULL << 2)             /* Values that are useful for debugging. */
+#define MULTI_ARG_CONFIG (1ULL << 3)         /* This config receives multiple arguments. */
+#define HIDDEN_CONFIG (1ULL << 4)            /* This config is hidden in `config get <pattern>` (used for tests/debugging) */
+#define PROTECTED_CONFIG (1ULL << 5)         /* Becomes immutable if enable-protected-configs is enabled. */
+#define DENY_LOADING_CONFIG (1ULL << 6)      /* This config is forbidden during loading. */
+#define ALIAS_CONFIG (1ULL << 7)             /* For configs with multiple names, this flag is set on the alias. */
+#define MODULE_CONFIG (1ULL << 8)            /* This config is a module config */
+#define MULTI_ARG_QUOTED_CONFIG (1ULL << 10) /* MULTI_ARG_CONFIG whose value may contain quoted arguments. */
+#define VOLATILE_CONFIG (1ULL << 9)          /* The config is a reference to the config data and not the config data itself (ex. \
+                                              * a file name containing more configuration like a tls key). In this case we want  \
+                                              * to apply the configuration change even if the new config value is the same as    \
+                                              * the old. */
 
 /* Numeric Flags */
 #define INTEGER_CONFIG 0              /* No flags means a simple integer configuration */
@@ -4475,6 +4565,18 @@ void hincrbyfloatCommand(client *c);
 void subscribeCommand(client *c);
 void unsubscribeCommand(client *c);
 void psubscribeCommand(client *c);
+void csubscribeCommand(client *c);
+void cssubscribeCommand(client *c);
+void csunsubscribeCommand(client *c);
+void cunsubscribeCommand(client *c);
+void cpsubscribeCommand(client *c);
+void cpunsubscribeCommand(client *c);
+void pubsubConflatedCron(void);
+mstime_t pubsubConflatedNow(void);
+long long pubsubConflatedTimer(struct aeEventLoop *eventLoop, long long id, void *clientData);
+
+#define PUBSUB_CONFLATED_DROP_NEWEST 0
+#define PUBSUB_CONFLATED_DROP_OLDEST 1
 void punsubscribeCommand(client *c);
 void publishCommand(client *c);
 void pubsubCommand(client *c);

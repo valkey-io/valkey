@@ -126,8 +126,11 @@ FAILOVER_PAUSED <offset>
 REPL_OFFSETS <node-id> <offset> [<node-id> <offset> ...]
     Sent by the leader to propagate replication offsets. Broadcast
     periodically (every 10s) and immediately when a replica's offset
-    transitions from 0 to non-zero. Also sent before NODE_FAIL to
-    provide replicas with sibling offsets for failover ranking.
+    changes between 0 and non-zero. Also sent to a node when it starts
+    replicating the leader's log. This message and the periodic one
+    leave out the nodes that haven't acked an AE since the leader was
+    elected. Also sent before NODE_FAIL to provide replicas with
+    sibling offsets for failover ranking.
     Recipients update node->repl_offset for CLUSTER SLOTS/SHARDS
     health reporting.
 
@@ -694,17 +697,20 @@ This is not persisted in nodes.conf — it's purely ephemeral.
 
 The leader learns each follower's replication offset from AE_ACK
 messages and updates `node->repl_offset` locally. To propagate
-offsets to other nodes, the leader sends REPL_OFFSETS messages. This
-is currently done before NODE_FAIL (for failover ranking) and is
-planned for when a replica finishes initial sync (offset transitions
-from 0 to non-zero).
+offsets to other nodes, the leader sends REPL_OFFSETS messages, as
+described below. Before NODE_FAIL, it also sends them to the replicas
+of the failing primary for failover ranking.
 
 On the leader, CLUSTER SLOTS and CLUSTER SHARDS show accurate offsets
 and health. On followers, remote replicas start with `repl_offset = 0`
 (hidden from CLUSTER SLOTS) until the leader broadcasts their real
 offset via REPL_OFFSETS. The broadcast is triggered immediately when
-a node's offset transitions from 0 to non-zero, and periodically
-every 10 seconds.
+a node's offset changes between 0 and non-zero, and periodically
+every 10 seconds. A node that starts replicating the leader's log,
+such as after a restart or when it joins, is sent the offsets the
+leader knows right away, so it doesn't wait for the periodic
+broadcast. The leader knows the offset of a node once it has acked
+an AE since the leader was elected.
 
 ## Persistence
 

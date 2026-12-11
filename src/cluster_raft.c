@@ -227,6 +227,7 @@ typedef struct {
     unsigned int todo_update_slot_coverage : 1;
     unsigned int todo_connect_nodes : 1;
     unsigned int todo_broadcast_ae : 1;
+    unsigned int todo_send_needed_offsets : 1;
     unsigned int todo_retry_proposals : 1;
     unsigned int todo_retry_after : 1; /* A pending proposal has reached its retry_after index. */
     unsigned int todo_schedule_failover : 1;
@@ -310,6 +311,7 @@ typedef struct {
     uint64_t acked_round;                 /* Highest AE round this peer acked, for ReadIndex */
     unsigned int pending_fail_change : 1; /* NODE_FAIL or NODE_RECOVER in flight */
     unsigned int replicating : 1;         /* Acked an AE: pipeline the next ones */
+    unsigned int needs_offsets : 1;       /* Leader: send it the known offsets in beforeSleep */
 } clusterNodeRaftData;
 
 #define RAFT_NODE(n) ((clusterNodeRaftData *)(n)->protocol_data)
@@ -416,7 +418,9 @@ static long long clusterRaftMyReplicationOffset(void) {
     return getNodeReplicationOffset(myself);
 }
 
-/* Build a REPL_OFFSETS message containing all known non-zero offsets.
+/* Build a REPL_OFFSETS message containing the offsets of all nodes. Leave out
+ * the nodes that haven't acked an AE since we became leader: we don't know
+ * their offsets yet, and the receiver would overwrite its own.
  * Returns a refcounted send block, or NULL if there's nothing to send.
  * Caller must call clusterMsgSendBlockDecrRefCount when done. */
 static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
@@ -427,6 +431,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
     while ((de = dictNext(di)) != NULL) {
         clusterNode *n = dictGetVal(de);
         if (n->flags & CLUSTER_NODE_JOINING) continue;
+        if (n != myself && RAFT_NODE(n)->acked_round == 0) continue;
         long long off = (n == myself) ? clusterRaftMyReplicationOffset() : n->repl_offset;
         msg = sdscatlen(msg, " ", 1);
         msg = sdscatlen(msg, n->name, CLUSTER_NAMELEN);
@@ -444,6 +449,29 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
     memcpy(block->data, msg, msg_len);
     sdsfree(msg);
     return block;
+}
+
+/* Send the known offsets to the nodes that started replicating our log. A
+ * restarted or new node knows no offsets, and CLUSTER SLOTS hides replicas
+ * with offset 0, so don't let it wait for the periodic broadcast. */
+static void clusterRaftSendNeededOffsets(void) {
+    clusterMsgSendBlock *block = clusterRaftBuildAllOffsetsMsg();
+    if (!block) return;
+    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        clusterNode *n = dictGetVal(de);
+        clusterNodeRaftData *rd = RAFT_NODE(n);
+        if (n == myself || !rd->needs_offsets) continue;
+        /* The ACK came on its link to us while ours is down. Keep the flag and
+         * send on a later ACK: if it restarts before we reconnect, replicating
+         * stays set and nothing else would send them. */
+        if (!n->link) continue;
+        rd->needs_offsets = 0;
+        clusterRaftSendBlock(n->link, block);
+    }
+    dictReleaseIterator(di);
+    clusterMsgSendBlockDecrRefCount(block);
 }
 
 /* --------------------------------------------------------------------------
@@ -2755,6 +2783,11 @@ static int clusterRaftProcessAppendEntriesResponse(clusterLink *link, int argc, 
         rd->match_index = follower_last_index;
         if (!rd->replicating || rd->next_index < follower_last_index + 1)
             rd->next_index = follower_last_index + 1;
+        /* It may have restarted or joined, and then it knows no offsets. It has
+         * our log now, so it knows the nodes, except ones it hasn't applied
+         * yet: those get theirs in the periodic broadcast. */
+        if (!rd->replicating) rd->needs_offsets = 1;
+        if (rd->needs_offsets) rs->todo_send_needed_offsets = 1;
         rd->replicating = 1;
         /* Installed: a newer snapshot needn't wait for the resend timeout. */
         if (follower_last_index >= rd->last_snapshot_index) rd->last_snapshot_time = 0;
@@ -4078,6 +4111,10 @@ static void clusterRaftBeforeSleep(bool blocked) {
     if (rs->todo_broadcast_ae) {
         rs->todo_broadcast_ae = 0;
         if (rs->role == RAFT_ROLE_LEADER) clusterRaftBroadcastAppendEntries();
+    }
+    if (rs->todo_send_needed_offsets) {
+        rs->todo_send_needed_offsets = 0;
+        if (rs->role == RAFT_ROLE_LEADER) clusterRaftSendNeededOffsets();
     }
     clusterRaftProcessPendingReads();
 

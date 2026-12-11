@@ -318,6 +318,12 @@ election detection (1–2× node-timeout), the election itself (~1×),
 plus margin. If a proposal expires, the client receives a timeout
 error.
 
+The `NODE_JOIN` of a node that we invited after its MEET or ADD_ME
+expires only after 10× cluster-node-timeout. No client waits for it,
+and the node doesn't ask again, so it must survive an election that
+takes longer, e.g. when the leader is a node that was reset and MEETs
+a member to join again.
+
 ## Link Identification (HELLO/HI)
 
 HELLO is sent on every new outbound connection. HI is the reply on
@@ -365,12 +371,12 @@ to joiner, it cannot:
 - Form a cluster independently
 
 The worst case on crash is liveness failure (orphaned joiners), not
-safety violation (disjoint clusters). Joiners revert to singleton
-leader after 4× cluster-node-timeout — intentionally longer than
-the proposal expiry (3× cluster-node-timeout) to avoid a race: if
-a re-proposed NODE_JOIN commits and AE is sent to the joiner, the
-joiner must still be waiting. If it reverts first, it bumps its
-term and rejects AE, potentially disrupting the cluster's leader.
+safety violation (disjoint clusters). A joiner reverts to singleton
+leader after 4× cluster-node-timeout. Its NODE_JOIN may still
+commit after that, since it's kept for longer. The node still joins
+then: AE carries its join ID, so it steps down and takes the
+cluster's ID and term instead of rejecting AE for its higher term
+(see Cluster ID).
 
 ### Deferred MEET
 

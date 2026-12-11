@@ -3951,7 +3951,13 @@ static void clusterRaftCron(void) {
          * during prolonged partitions. The timeout covers failure detection
          * (1-2x node_timeout), the election and the commit after the last
          * time the proposal was sent; a resend to a new leader restarts it.
-         * The cap bounds the total time if the leader keeps changing. */
+         * The cap bounds the total time if the leader keeps changing.
+         *
+         * NODE_JOIN for a node we invited only has the cap. The node already
+         * got our WELCOME or ADD_ME, so nobody asks again if it's dropped,
+         * and an election may take longer than the timeout, e.g. when the
+         * leader is the node that was reset. A joiner that gives up waiting
+         * before then still joins, see clusterRaftMaybeTakeClusterId(). */
         if (listLength(rs->pending_proposals) > 0) {
             mstime_t timeout = server.cluster_node_timeout * 3;
             mstime_t cap = server.cluster_node_timeout * 10;
@@ -3960,7 +3966,8 @@ static void clusterRaftCron(void) {
             listRewind(rs->pending_proposals, &ei);
             while ((eln = listNext(&ei)) != NULL) {
                 raftPendingProposal *pp = listNodeValue(eln);
-                if (now - pp->propose_time > timeout || now - pp->ctime > cap) {
+                bool invite = pp->type == RAFT_ENTRY_NODE_JOIN && !pp->callback;
+                if ((!invite && now - pp->propose_time > timeout) || now - pp->ctime > cap) {
                     serverLog(LL_NOTICE, "Expiring stale proposal %s after %lldms.",
                               raftEntryTypeName(pp->type), (long long)(now - pp->ctime));
                     if (pp->callback) pp->callback(pp->ctx, "-TIMEOUT Cluster consensus not reached in time");

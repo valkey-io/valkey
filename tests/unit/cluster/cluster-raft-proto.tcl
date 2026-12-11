@@ -1575,6 +1575,60 @@ test "Raft proto: proposal waits for a new leader and ignores the old leader's R
     }
 }
 
+test "Raft proto: NODE_JOIN of a node we welcomed waits for a new leader" {
+    # The leader goes silent after receiving the NODE_JOIN, and a new leader
+    # shows up more than 3x node-timeout later, e.g. when the leader was the
+    # node that is reset and MEETs us. The welcomed node doesn't ask again, so
+    # the NODE_JOIN is resent to the new leader instead of expiring.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set a_id [string repeat "d" 40]
+        set b_id [string repeat "e" 40]
+        set c_id [string repeat "f" 40]
+        set c_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=[string repeat 9 40]"
+        set c_cid 0123456789abcdef
+
+        # Listeners for the node's outbound links to the fake nodes A and B.
+        set listen_a [raft_listen a_cport]
+        set listen_b [raft_listen b_cport]
+        set a_addr "127.0.0.1:[expr {$a_cport - 10000}]@$a_cport,,tls-port=0,shard-id=[string repeat b 40]"
+        set b_addr "127.0.0.1:[expr {$b_cport - 10000}]@$b_cport,,tls-port=0,shard-id=[string repeat c 40]"
+
+        # A forms a cluster of three voters (A, B and the node) and leads it.
+        set fd_a [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
+        raft_send $fd_a "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd_a]
+        raft_send $fd_a "AE $a_id 1 0 0 3 0 3\n1 NODE_JOIN $a_id $a_addr voter\n1 NODE_JOIN $node_id $node_addr voter\n1 NODE_JOIN $b_id $b_addr voter"
+        assert_match "AE_ACK *" [raft_recv $fd_a]
+        set out_a [raft_accept $listen_a]
+        set out_b [raft_accept $listen_b]
+        assert_match "HELLO *" [raft_recv $out_a]
+        raft_send $out_a "HI $a_id $a_addr"
+        assert_match "HELLO *" [raft_recv $out_b]
+        raft_send $out_b "HI $b_id $b_addr"
+
+        # A singleton C MEETs the node, which welcomes it and proposes its
+        # NODE_JOIN to A. A doesn't answer.
+        set fd_c [raft_connect_fake_node 127.0.0.1 $cport $c_id $c_addr $c_cid]
+        raft_send $fd_c "MEET singleton" $c_cid
+        assert_equal "WELCOME" [raft_recv $fd_c]
+        set propose [raft_recv_until $out_a "PROPOSE NODE_JOIN $c_id *"]
+        assert_match "* learner $c_cid" $propose
+
+        # B becomes leader in term 2, more than 3x node-timeout later. The node
+        # resends the NODE_JOIN to B.
+        after 3500
+        set fd_b [raft_connect_fake_node 127.0.0.1 $cport $b_id $b_addr]
+        raft_send $fd_b "AE $b_id 2 3 1 3 0 0"
+        assert_equal $propose [raft_recv_until $out_b "PROPOSE NODE_JOIN *"]
+        assert_equal 0 [count_log_message 0 "Expiring stale proposal NODE_JOIN"]
+
+        foreach fd [list $fd_a $fd_b $fd_c $out_a $out_b] {close $fd}
+    }
+}
+
 # The shard id of a node, from CLUSTER SHARDS on server id.
 proc shard_of {id node_id} {
     foreach shard [R $id cluster shards] {

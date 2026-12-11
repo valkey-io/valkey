@@ -79,10 +79,12 @@ start_server {tags {"modules"}} {
         assert_equal {QUEUED} [$rd1 read]
         assert_equal {1 1} [$rd1 read]
         wait_for_condition 1000 50 {
-            [string match "*{event exec key*}" [r b_keyspace.events]]
+            [llength [r b_keyspace.events]] >= 3
         } else {
-            fail "EXEC-end keyspace event not seen: [r b_keyspace.events]"
+            fail "Did not see both hset events and the exec event: [r b_keyspace.events]"
         }
+        set expected {{event hset key d} {event hset key e} {event exec key {}}}
+        assert_equal [lsort $expected] [lsort [r b_keyspace.events]]
         $rd1 close
     }
     test {Blocking after a nested notification holds the EXEC reply and pipelined commands} {

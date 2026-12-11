@@ -8,14 +8,10 @@ proc start_server_and_kill_it {overrides code} {
     set config [concat $defaults $overrides]
     set srv [start_server [list overrides $config keep_persistence true]]
     uplevel 1 $code
-    # The server aborts on its own. Wait for it to exit, so that kill_server
-    # does not signal it while it runs its exit-time leak check. A server that
-    # is still running after the wait is stopped by kill_server.
-    wait_for_condition 500 100 {
+    # kill_server must not signal a server that is already exiting.
+    wait_for_condition 100 100 {
         ![is_alive [dict get $srv pid]]
-    } else {
-        puts "Server (pid [dict get $srv pid]) did not exit on its own, killing it"
-    }
+    } else {}
     kill_server $srv
 }
 
@@ -1748,7 +1744,7 @@ test {client freed during loading} {
 
         # Wait for the server to exit, so that kill_server does not signal it
         # again while it runs its exit-time leak check.
-        wait_for_condition 500 100 {
+        wait_for_condition 100 100 {
             ![is_alive [srv 0 pid]]
         } else {
             fail "server (pid [srv 0 pid]) did not exit after SIGTERM during loading"

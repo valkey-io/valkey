@@ -354,9 +354,6 @@ start_cluster 3 3 {overrides {cluster-protocol raft}} {
         } else {
             fail "Instance #3 did not report all slots as healthy after failover"
         }
-        set info [R 3 CLUSTER INFO]
-        assert_equal 16384 [getInfoProperty $info cluster_slots_ok]
-        assert_equal 0 [getInfoProperty $info cluster_slots_fail]
 
         resume_process [srv 0 pid]
     }

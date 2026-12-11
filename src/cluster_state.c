@@ -524,6 +524,7 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->replicaof = NULL;
     node->orphaned_time = 0;
     node->outbound_link_attempt_time = 0;
+    node->outbound_link_retry_delay = 0;
     node->data_received = 0;
     node->link = NULL;
     node->inbound_link = NULL;

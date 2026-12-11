@@ -51,6 +51,7 @@ struct clusterNode {
                                              tables. */
     mstime_t data_received;                 /* Unix time we received any data */
     mstime_t outbound_link_attempt_time;    /* Unix time we last tried to establish an outgoing link */
+    mstime_t outbound_link_retry_delay;     /* Current outbound reconnect backoff. 0 means default. */
     mstime_t inbound_link_freed_time;       /* Last time we freed the inbound link for this node.
                                                If it was never freed, it is the same as ctime */
     long long repl_offset;                  /* Last known repl offset for this node. */

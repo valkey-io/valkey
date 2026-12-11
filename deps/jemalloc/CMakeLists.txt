@@ -32,4 +32,4 @@ endif ()
 # Import the compiled library as a CMake target
 add_library(jemalloc STATIC IMPORTED GLOBAL)
 set_target_properties(jemalloc PROPERTIES IMPORTED_LOCATION "${JEMALLOC_INSTALL_DIR}/lib/libjemalloc.a"
-                                          INCLUDE_DIRECTORIES "${JEMALLOC_INSTALL_DIR}/include")
+                                          INTERFACE_INCLUDE_DIRECTORIES "${JEMALLOC_INSTALL_DIR}/include")

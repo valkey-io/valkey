@@ -330,12 +330,6 @@ endif ()
 
 add_subdirectory("${CMAKE_SOURCE_DIR}/deps")
 
-# Update linker flags for the allocator
-if (USE_JEMALLOC AND NOT USE_SYSTEM_JEMALLOC_LIB)
-    # jemalloc's generated headers live in the build folder (see deps/jemalloc/CMakeLists.txt)
-    include_directories("${CMAKE_BINARY_DIR}/jemalloc-build/include")
-endif ()
-
 # Common compiler flags
 add_valkey_server_compiler_options("-pedantic")
 

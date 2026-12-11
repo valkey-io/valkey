@@ -2520,8 +2520,37 @@ static void raftApplyCommitted(void) {
  * has joined. See clusterRaftMaybeTakeClusterId.
  * -------------------------------------------------------------------------- */
 
+/* The join IDs of the nodes that haven't joined yet, which the leader sends,
+ * as <node-id>:<join-id>,... They're saved in nodes.conf, for after a restart,
+ * and sent in snapshots, for when the receiver becomes the leader. See
+ * clusterRaftMaybeTakeClusterId. */
+static sds clusterRaftGetJoinIds(void) {
+    sds join_ids = sdsempty();
+    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        clusterNode *node = dictGetVal(de);
+        if (!RAFT_NODE(node)->join_id || (node->flags & CLUSTER_NODE_JOINING)) continue;
+        join_ids = sdscatprintf(join_ids, "%s%.40s:%016llx", sdslen(join_ids) ? "," : "", node->name,
+                                (unsigned long long)RAFT_NODE(node)->join_id);
+    }
+    dictReleaseIterator(di);
+    return join_ids;
+}
+
+static void clusterRaftSetJoinIds(const char *value) {
+    int count;
+    sds *join_ids = sdssplitlen(value, strlen(value), ",", 1, &count);
+    for (int i = 0; i < count; i++) {
+        if (sdslen(join_ids[i]) <= CLUSTER_NAMELEN || join_ids[i][CLUSTER_NAMELEN] != ':') continue;
+        clusterNode *node = clusterLookupNode(join_ids[i], CLUSTER_NAMELEN);
+        if (node && node != myself) RAFT_NODE(node)->join_id = strtoull(join_ids[i] + CLUSTER_NAMELEN + 1, NULL, 16);
+    }
+    sdsfreesplitres(join_ids, count);
+}
+
 /* Send a snapshot to a follower whose next_index is behind the trimmed log.
- * Format: INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]\n<config> */
+ * Format: INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]\n<config>[joinIds <join-ids>] */
 static void clusterRaftSendInstallSnapshot(clusterLink *link, clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
     /* Strip MYSELF flag so the receiver doesn't adopt our identity.
@@ -2540,6 +2569,9 @@ static void clusterRaftSendInstallSnapshot(clusterLink *link, clusterNode *node)
     msg = sdscatlen(msg, "\n", 1);
     msg = sdscatsds(msg, config);
     sdsfree(config);
+    sds join_ids = clusterRaftGetJoinIds();
+    if (sdslen(join_ids)) msg = sdscatfmt(msg, "joinIds %S\n", join_ids);
+    sdsfree(join_ids);
     msg = wireFinishMsg(msg);
     clusterRaftSendMsg(link, msg);
     serverLog(LL_NOTICE, "Sent INSTALL_SNAPSHOT to %.40s (last_applied=%llu, term=%llu).",
@@ -2932,7 +2964,12 @@ static void clusterRaftCheckLostLastSlot(bool my_shard_had_slots, clusterNode *t
     }
 }
 
-/* INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]\n<node lines> */
+/* The line after the node lines of a snapshot, see clusterRaftGetJoinIds. */
+static const char *raftSnapshotJoinIds(sds line) {
+    return !strncmp(line, "joinIds ", 8) ? line + 8 : NULL;
+}
+
+/* INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]\n<node lines>[\njoinIds <join-ids>] */
 static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *argv, sds *config_lines, int config_line_count) {
     if (argc < 5) return 1;
     if (sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
@@ -2984,9 +3021,14 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
      * The leader sends it again later. The leader strips its myself flag, so
      * a line with it is invalid too. */
     bool sender_included = false;
+    const char *join_ids = NULL;
     dict *seen = dictCreate(&clusterNodesDictType);
     for (int i = 0; i < config_line_count; i++) {
         if (sdslen(config_lines[i]) == 0) continue;
+        if (raftSnapshotJoinIds(config_lines[i])) {
+            join_ids = raftSnapshotJoinIds(config_lines[i]);
+            continue;
+        }
         int largc;
         sds *largv = sdssplitargs(config_lines[i], &largc);
         bool valid = largv && clusterValidateNodeLine(largv, largc) == C_OK &&
@@ -3078,7 +3120,7 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
      * already partly replaced. */
     dict *snapshot_nodes = dictCreate(&clusterNodesDictType);
     for (int i = 0; i < config_line_count; i++) {
-        if (sdslen(config_lines[i]) == 0) continue;
+        if (sdslen(config_lines[i]) == 0 || raftSnapshotJoinIds(config_lines[i])) continue;
         int largc;
         sds *largv = sdssplitargs(config_lines[i], &largc);
         if (clusterLoadNodeLine(largv, largc, snapshot_nodes) == C_ERR) {
@@ -3130,6 +3172,10 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
         dictReleaseIterator(di);
     }
     dictRelease(seen);
+    /* The join IDs are in the NODE_JOINs before the snapshot, which we don't
+     * apply. Take them from the leader, so that we send them as well if we
+     * become the leader. */
+    if (join_ids) clusterRaftSetJoinIds(join_ids);
     /* If we were a joiner and the snapshot includes us (our NODE_JOIN was
      * committed), promote to learner or follower, same as
      * raftLogApply(NODE_JOIN). Otherwise sync the role with our voter or
@@ -4660,18 +4706,7 @@ static sds clusterRaftAppendVarsLine(sds config) {
         config = sdscatlen(config, rs->leader, CLUSTER_NAMELEN);
     }
     if (rs->cluster_id) config = sdscatprintf(config, " clusterId %016llx", (unsigned long long)rs->cluster_id);
-    /* Join IDs of nodes that haven't joined yet, for after a restart, see
-     * clusterRaftMaybeTakeClusterId. Format: <node-id>:<join-id>,... */
-    sds join_ids = sdsempty();
-    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        clusterNode *node = dictGetVal(de);
-        if (!RAFT_NODE(node)->join_id || (node->flags & CLUSTER_NODE_JOINING)) continue;
-        join_ids = sdscatprintf(join_ids, "%s%.40s:%016llx", sdslen(join_ids) ? "," : "", node->name,
-                                (unsigned long long)RAFT_NODE(node)->join_id);
-    }
-    dictReleaseIterator(di);
+    sds join_ids = clusterRaftGetJoinIds();
     if (sdslen(join_ids)) config = sdscatfmt(config, " joinIds %S", join_ids);
     sdsfree(join_ids);
     config = sdscatlen(config, "\n", 1);
@@ -4700,14 +4735,7 @@ static int clusterRaftParseVarsLine(const char *name, const char *value) {
         rs->cluster_id = strtoull(value, NULL, 16);
         return 1;
     } else if (!strcasecmp(name, "joinIds")) {
-        int count;
-        sds *join_ids = sdssplitlen(value, strlen(value), ",", 1, &count);
-        for (int i = 0; i < count; i++) {
-            if (sdslen(join_ids[i]) <= CLUSTER_NAMELEN || join_ids[i][CLUSTER_NAMELEN] != ':') continue;
-            clusterNode *node = clusterLookupNode(join_ids[i], CLUSTER_NAMELEN);
-            if (node) RAFT_NODE(node)->join_id = strtoull(join_ids[i] + CLUSTER_NAMELEN + 1, NULL, 16);
-        }
-        sdsfreesplitres(join_ids, count);
+        clusterRaftSetJoinIds(value);
         return 1;
     }
     return 0;

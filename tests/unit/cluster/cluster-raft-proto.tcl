@@ -3099,9 +3099,58 @@ test "Raft proto: a leader keeps the join ID of a node that hasn't joined across
         set fd [raft_accept [raft_listen unused $fake_cport] 10000]
         assert_match "HELLO *" [raft_recv $fd]
         raft_send $fd "HI $fake_id $fake_addr" $cid
-        assert_equal $cid [raft_join_id [raft_recv_until $fd "INSTALL_SNAPSHOT *" 10000]]
+        set snapshot [raft_recv_until $fd "INSTALL_SNAPSHOT *" 10000]
+        assert_equal $cid [raft_join_id $snapshot]
+        # It also has the join IDs it sends, for the node that receives it.
+        assert_match "*\njoinIds $fake_id:$cid*" $snapshot
 
         close $fd
+    }
+}
+
+test "Raft proto: a node that learns about a node from a snapshot sends its join ID as leader" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 500}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat 1 40]"
+        set leader_id [string repeat "2" 40]
+        set d_id [string repeat "4" 40]
+        set d_cid 0123456789abcdef
+
+        # Listeners for our links to the leader and to D.
+        set listen_l [raft_listen l_cport]
+        set listen_d [raft_listen d_cport]
+        set leader_addr "127.0.0.1:[expr {$l_cport - 10000}]@$l_cport,,tls-port=0,shard-id=[string repeat 3 40]"
+        set d_addr "127.0.0.1:[expr {$d_cport - 10000}]@$d_cport,,tls-port=0,shard-id=[string repeat 5 40]"
+
+        # We join through a snapshot. D is in it, but hasn't joined yet, so it
+        # has D's join ID.
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+        set snapshot "INSTALL_SNAPSHOT $leader_id 1 10 1"
+        append snapshot "\n$leader_id $leader_addr master - 0 0 1 connected 0-16383"
+        append snapshot "\n$self_id $self_addr master - 0 0 1 connected"
+        append snapshot "\n$d_id $d_addr master,learner - 0 0 1 connected"
+        append snapshot "\njoinIds $d_id:$d_cid"
+        raft_send $fd $snapshot
+        assert_match "AE_ACK 1 1 10 *" [raft_recv_until $fd "AE_ACK *"]
+        assert_equal follower [CI 0 cluster_raft_role]
+        set out_l [raft_accept $listen_l]
+        assert_match "HELLO *" [raft_recv $out_l]
+        raft_send $out_l "HI $leader_id $leader_addr"
+        set out_d [raft_accept $listen_d]
+        assert_match "HELLO *" [raft_recv $out_d]
+        raft_send $out_d "HI $d_id $d_addr" $d_cid
+
+        # We become the leader and send D its join ID.
+        raft_recv_until $out_l "PRE_VOTE_REQ $self_id 2 10 1"
+        raft_send $out_l "PRE_VOTE 2 1"
+        raft_recv_until $out_l "VOTE_REQ $self_id 2 10 1"
+        raft_send $out_l "VOTE 2 1"
+        assert_equal $d_cid [raft_join_id [raft_recv_until $out_d "AE *"]]
+
+        foreach f [list $fd $out_l $out_d] {close $f}
     }
 }
 

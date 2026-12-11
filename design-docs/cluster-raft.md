@@ -64,7 +64,7 @@ INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     Sent by the leader instead of AE to a follower that needs entries
     the leader has trimmed, or entries that removed it from the cluster
     before it was added again. Followed by the node lines of the
-    leader's state. See InstallSnapshot below.
+    leader's state and the join IDs it sends. See InstallSnapshot below.
 
 VOTE_REQ <candidate-id> <term> <last-log-index> <last-log-term>
     RequestVote. Sent by candidates during elections.
@@ -416,6 +416,8 @@ asked to join knows which cluster that is, so the cluster tells it:
   sends it in AE and INSTALL_SNAPSHOT to the node, until the node sends a
   message with the leader's cluster ID. The join IDs that are still sent
   are saved as `joinIds` in the vars line, since the log may be trimmed.
+  They're also sent in INSTALL_SNAPSHOT, since a node that installs it
+  doesn't apply the NODE_JOINs before it, but may become the leader.
 - A joiner, or a singleton leader whose WELCOME was lost, that receives AE
   or INSTALL_SNAPSHOT with its own cluster ID as join ID takes the cluster
   ID in its header. The singleton leader steps down first. It also takes
@@ -927,6 +929,7 @@ them back. The message contains:
     <node line 1>
     <node line 2>
     ...
+    [joinIds <node-id>:<join-id>,...]
 
 The follower processes the snapshot by:
 
@@ -935,7 +938,8 @@ The follower processes the snapshot by:
    isn't included, the snapshot is rejected with a failed AE_ACK and the
    follower keeps its state.
 2. Replacing its cluster state with the node lines: nodes are created or
-   updated, and nodes not present in the snapshot are removed.
+   updated, and nodes not present in the snapshot are removed. It takes
+   the join IDs too, see Cluster ID.
 3. Updating local state for slots whose owner changed, as when applying
    a slot change: completed importing and migrating markers are cleared,
    and keys in slots it no longer owns are deleted.

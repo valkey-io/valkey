@@ -2148,7 +2148,7 @@ start_server {tags {"stream"}} {
     }
 }
 
-start_server {tags {"stream needs:debug external:skip"} overrides {enable-debug-command yes stream-node-max-entries 100}} {
+start_server {tags {"stream needs:debug external:skip"} overrides {stream-node-max-entries 100}} {
     test {XTRIM MINID respects entries above a restored last ID} {
         r DEL src restored
         for {set j 1} {$j <= 10} {incr j} { r XADD src $j-0 f v }

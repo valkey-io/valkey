@@ -744,7 +744,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
     if (s->length == 0 && raxSize(s->rax) == 0) return 0;
 
     bool within_limit = limit == 0 || s->length <= (uint64_t)limit;
-    int trim_all = trim_strategy == TRIM_STRATEGY_MAXLEN && maxlen == 0;
+    bool trim_all = trim_strategy == TRIM_STRATEGY_MAXLEN && maxlen == 0;
     if (within_limit && trim_strategy == TRIM_STRATEGY_MINID && streamCompareID(&s->last_id, id) < 0) {
         trim_all = streamAllNodesBeforeID(s, id);
     }

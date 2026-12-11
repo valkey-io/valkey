@@ -2169,6 +2169,19 @@ start_server {tags {"scripting"}} {
         assert_match {*Unexpected flag in script shebang*} $e
     }
 
+    test "Shebang errors do not split the reply stream" {
+        set rd [valkey_client]
+        assert_error {*Unknown lua shebang option: bad  +FAKE*} {
+            $rd eval "#!lua \"bad\\r\\n+FAKE\"\nreturn 1" 0
+        }
+        assert_equal PONG [$rd ping]
+        assert_error {*Unknown lua shebang option: bad  +FAKE*} {
+            $rd script load "#!lua \"bad\\r\\n+FAKE\"\nreturn 1"
+        }
+        assert_equal PONG [$rd ping]
+        $rd close
+    }
+
     test "allow-oom shebang flag" {
         r set x 123
 

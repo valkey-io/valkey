@@ -5362,8 +5362,8 @@ static RaftProposalResult clusterRaftApplyAddVoter(sds data, int validate_only) 
         return RAFT_RESULT_REJECTED;
     }
 
-    clusterNode *node = clusterLookupNode(argv[0], CLUSTER_NAMELEN);
-    if (!node || (node->flags & CLUSTER_NODE_JOINING) || !nodeIsLearner(node)) {
+    clusterNode *node = clusterRaftLookupMember(argv[0], CLUSTER_NAMELEN);
+    if (!node || !nodeIsLearner(node)) {
         sdsfreesplitres(argv, argc);
         return RAFT_RESULT_REJECTED;
     }
@@ -5396,8 +5396,8 @@ static RaftProposalResult clusterRaftApplyDelVoter(sds data, int validate_only) 
         return RAFT_RESULT_REJECTED;
     }
 
-    clusterNode *node = clusterLookupNode(argv[0], CLUSTER_NAMELEN);
-    if (!node || (node->flags & CLUSTER_NODE_JOINING) || nodeIsLearner(node) ||
+    clusterNode *node = clusterRaftLookupMember(argv[0], CLUSTER_NAMELEN);
+    if (!node || nodeIsLearner(node) ||
         server.cluster->size <= 1) {
         sdsfreesplitres(argv, argc);
         return RAFT_RESULT_REJECTED;

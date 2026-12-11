@@ -54,7 +54,9 @@ start_server {tags {"modules"}} {
             set key [string range $line 0 [expr {$sep - 1}]]
             set val [string range $line [expr {$sep + 1}] end]
             # Every field must be found. Compare the values that do not change.
-            set got [r info.gets everything $key]
+            if {[catch {r info.gets everything $key} got]} {
+                fail "field $key of INFO EVERYTHING not found: $got"
+            }
             if {[string match "infotest_*" $key] || $key in {valkey_version tcp_port run_id role}} {
                 assert_equal $val $got
             }

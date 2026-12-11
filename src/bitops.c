@@ -955,7 +955,7 @@ void bitopNotSSE2(unsigned char *dst, unsigned char **src, unsigned long *len, u
     const __m128i ones = _mm_set1_epi8((char)0xff);
     unsigned long j = 0;
 
-    (void)minlen;
+    UNUSED(minlen);
 
     while (j + 8 * 16 <= maxlen) {
         __m128i r0 = _mm_xor_si128(BITOP_SSE2_LOAD(src[0] + j), ones);
@@ -1166,7 +1166,7 @@ void bitopNotAVX2(unsigned char *dst, unsigned char **src, unsigned long *len, u
     const __m256i ones = _mm256_set1_epi8((char)0xff);
     unsigned long j = 0;
 
-    (void)minlen;
+    UNUSED(minlen);
 
     while (j + 8 * 32 <= maxlen) {
         __m256i r0 = _mm256_xor_si256(BITOP_AVX2_LOAD(src[0] + j), ones);
@@ -1370,7 +1370,7 @@ void bitopXorNEON(unsigned char *dst, unsigned char **src, unsigned long *len, u
 void bitopNotNEON(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
     unsigned long j = 0;
 
-    (void)minlen;
+    UNUSED(minlen);
 
     while (j + 8 * 16 <= maxlen) {
         uint8x16_t r0 = vmvnq_u8(BITOP_NEON_LOAD(src[0] + j));

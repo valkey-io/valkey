@@ -354,7 +354,8 @@ start_server {tags {"bitops"}} {
 
     foreach op {and or xor NOT} {
         test "BITOP $op fuzzing" {
-            set seed 0x5eed
+            set seed [clock milliseconds]
+            puts "Using seed = $seed"
             expr {srand($seed)}
             set boundary_lengths {0 1 15 16 17 31 32 33 63 64 65 127 128 129 255 256 257 511 512 513 4095 4096 4097}
             set source_counts {1 2 3 8 15 16 17 32 33 64}

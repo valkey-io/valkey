@@ -152,7 +152,7 @@ void createDumpPayload(rio *payload, robj *o, robj *key, int dbid) {
 
 /* Verify that the RDB version of the dump payload matches the one of this
  * instance and that the checksum is ok.
- * If the DUMP payload looks valid C_OK is returned, otherwise C_ERR
+ * If the DUMP payload looks valid C_OK is returned; otherwise, C_ERR
  * is returned. If rdbver_ptr is not NULL, its populated with the value read
  * from the input buffer. */
 int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr) {
@@ -246,6 +246,9 @@ void restoreCommand(client *c) {
         return;
     } else if (ttl < 0) {
         addReplyError(c, "Invalid TTL value, must be >= 0");
+        return;
+    } else if (!absttl && ttl > LLONG_MAX - commandTimeSnapshot()) {
+        addReplyErrorExpireTime(c);
         return;
     }
 
@@ -365,8 +368,10 @@ migrateCachedSocket *migrateGetSocket(client *c, robj *host, robj *port, long ti
         dictDelete(server.migrate_cached_sockets, dictGetKey(de));
     }
 
-    /* Create the connection */
+    /* Create the connection and tag as high-priority so key/slot migration
+     * packets are not delayed by normal tenant commands. */
     conn = connCreate(connTypeOfCluster());
+    connSetPriority(conn, true);
     if (connBlockingConnect(conn, objectGetVal(host), atoi(objectGetVal(port)), timeout) != C_OK) {
         addReplyError(c, "-IOERR error or timeout connecting to the client");
         connClose(conn);
@@ -404,7 +409,7 @@ void migrateCloseSocket(robj *host, robj *port) {
     sdsfree(name);
 }
 
-void migrateCloseTimedoutSockets(void) {
+void migrateCloseTimedOutSockets(void) {
     dictIterator *di = dictGetSafeIterator(server.migrate_cached_sockets);
     dictEntry *de;
 
@@ -447,6 +452,19 @@ void migrateCommand(client *c) {
     int first_key = 3; /* Argument index of the first key. */
     int num_keys = 1;  /* By default only migrate the 'key' argument. */
 
+    /* Redact credentials before parsing the options, since a rejected command
+     * is still shown in MONITOR and the commandlog. */
+    for (j = 6; j < c->argc; j++) {
+        const char *opt = objectGetVal(c->argv[j]);
+        if (!strcasecmp(opt, "keys")) break;
+        if (!strcasecmp(opt, "auth")) {
+            if (j + 1 < c->argc) redactClientCommandArgument(c, ++j);
+        } else if (!strcasecmp(opt, "auth2")) {
+            if (j + 1 < c->argc) redactClientCommandArgument(c, ++j);
+            if (j + 1 < c->argc) redactClientCommandArgument(c, ++j);
+        }
+    }
+
     /* Parse additional options */
     for (j = 6; j < c->argc; j++) {
         int moreargs = (c->argc - 1) - j;
@@ -461,16 +479,13 @@ void migrateCommand(client *c) {
             }
             j++;
             password = objectGetVal(c->argv[j]);
-            redactClientCommandArgument(c, j);
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "auth2")) {
             if (moreargs < 2) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 return;
             }
             username = objectGetVal(c->argv[++j]);
-            redactClientCommandArgument(c, j);
             password = objectGetVal(c->argv[++j]);
-            redactClientCommandArgument(c, j);
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "keys")) {
             if (sdslen(objectGetVal(c->argv[3])) != 0) {
                 addReplyError(c, "When using MIGRATE KEYS option, the key argument"
@@ -834,8 +849,9 @@ unsigned int countKeysInSlotForDb(unsigned int hashslot, serverDb *db) {
 
 unsigned int countKeysInSlot(unsigned int slot) {
     unsigned int result = 0;
-    for (int i = 0; i < server.dbnum; i++) {
-        result += server.db[i] ? countKeysInSlotForDb(slot, server.db[i]) : 0;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        result += countKeysInSlotForDb(slot, db);
     }
     return result;
 }
@@ -862,8 +878,11 @@ void clusterCommandHelp(client *c) {
         "SLOTS",
         "    Return information about slots range mappings. Each range is made of:",
         "    start, end, primary and replicas IP addresses, ports and ids",
-        "SLOT-STATS",
-        "    Return an array of slot usage statistics for slots assigned to the current node.",
+        "SLOT-STATS SLOTSRANGE <start-slot> <end-slot>",
+        "    Return an array of slot usage statistics for the slots in the range assigned to the current node.",
+        "SLOT-STATS ORDERBY <metric> [LIMIT <limit>] [ASC|DESC]",
+        "    Return an array of slot usage statistics for slots assigned to the current node, sorted by <metric>.",
+        "    <metric> is key-count, cpu-usec, network-bytes-in or network-bytes-out (all but key-count need cluster-slot-stats-enabled).",
         "SHARDS",
         "    Return information about slot range mappings and the nodes associated with them.",
         NULL};
@@ -983,6 +1002,9 @@ int clusterSlotByCommand(struct serverCommand *cmd, robj **argv, int argc, int *
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
     int slot = -1;
+    /* Callers may reuse the same flags across commands, so drop any result
+     * left over from a previous call. */
+    *read_flags &= ~(READ_FLAGS_NO_KEYS | READ_FLAGS_CROSSSLOT);
     if (numkeys == 0) *read_flags |= READ_FLAGS_NO_KEYS;
     for (int i = 0; i < numkeys; i++) {
         sds key = objectGetVal(argv[result.keys[i].pos]);
@@ -1068,8 +1090,14 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
      * distributed system. */
 
     /* Determine transaction slot and return early on cross-slot. */
-    if (c->cmd->proc == execCommand && c->flag.multi) {
-        int slot = -1;
+    if (c->cmd->proc == execCommand) {
+        if (!c->flag.multi || c->flag.dirty_exec) return myself;
+
+        int slot = c->slot;
+        if (c->read_flags & READ_FLAGS_CROSSSLOT) {
+            if (error_code) *error_code = CLUSTER_REDIR_CROSS_SLOT;
+            return NULL;
+        }
         for (i = 0; i < c->mstate->count; i++) {
             if (slot == -1) {
                 slot = c->mstate->commands[i].slot;
@@ -1101,7 +1129,7 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
 
     /* If we are migrating or importing this slot, we need to check
      * if we have all the keys in the request (the only way we
-     * can safely serve the request, otherwise we return a TRYAGAIN
+     * can safely serve the request; otherwise, we return a TRYAGAIN
      * error). To do so we set the importing/migrating state and
      * increment a counter for every missing key. */
     if (clusterNodeIsPrimary(myself) || c->flag.readonly) {
@@ -1130,9 +1158,6 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
     /* We handle all the cases as if they were EXEC commands, so we have
      * a common code path for everything */
     if (c->cmd->proc == execCommand) {
-        /* If CLIENT_MULTI flag is not set EXEC is just going to return an
-         * error. */
-        if (!c->flag.multi) return myself;
         ms = c->mstate;
     } else {
         /* In order to have a single codepath create a fake Multi State
@@ -1150,15 +1175,21 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
     serverDb *currentDb = origDb;
 
     /* Check for multiple keys, existing keys, missing keys. */
-    for (i = 0; i < ms->count; i++) {
+    for (i = c->cmd->proc == execCommand ? -1 : 0; i < ms->count; i++) {
         struct serverCommand *mcmd;
         robj **margv;
         int margc, numkeys, j;
         keyReference *keyindex;
 
-        mcmd = ms->commands[i].cmd;
-        margc = ms->commands[i].argc;
-        margv = ms->commands[i].argv;
+        if (i == -1) {
+            mcmd = c->cmd;
+            margc = c->argc;
+            margv = c->argv;
+        } else {
+            mcmd = ms->commands[i].cmd;
+            margc = ms->commands[i].argc;
+            margv = ms->commands[i].argv;
+        }
 
         getKeysResult result;
         initGetKeysResult(&result);
@@ -1356,6 +1387,11 @@ void clusterRedirectClient(client *c, clusterNode *n, int hashslot, int error_co
  * returns 1. Otherwise, 0 is returned and no operation is performed. */
 int clusterRedirectBlockedClientIfNeeded(client *c) {
     clusterNode *myself = getMyClusterNode();
+
+    /* getNodeByQuery() accepts any key when a module disabled cluster
+     * redirections, skip the slot check here as well. */
+    if (server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION) return 0;
+
     if (c->flag.blocked && (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET ||
                             c->bstate->btype == BLOCKED_STREAM || c->bstate->btype == BLOCKED_MODULE)) {
         dictEntry *de;

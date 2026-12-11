@@ -377,3 +377,121 @@ start_cluster 1 1 {tags {external:skip cluster} } {
      
     }
 }
+
+# A replica restarted from an RDB file partially resyncs, and the replication
+# stream continues in the DB it was in, without a SELECT: both the writes made
+# while the replica was down, replayed from the backlog, and the next ones.
+start_cluster 1 1 {tags {external:skip cluster} overrides {save {900 1}}} {
+    test "Restarted replica partially resyncs in the DB of the replication stream" {
+        set primary [srv 0 client]
+        set replica [srv -1 client]
+        wait_for_condition 100 100 {
+            [status $replica master_link_status] eq "up"
+        } else {
+            fail "Replica didn't sync"
+        }
+        $primary select 5
+        $primary set a 1
+        wait_for_ofs_sync $primary $replica
+        $primary config resetstat
+
+        # The replica saves an RDB file at shutdown. Without it, the replica would
+        # restart from the RDB file of its initial sync, and the backlog it then
+        # gets would start with a SELECT.
+        catch {$replica shutdown}
+        wait_for_condition 50 100 {
+            ![is_alive [srv -1 pid]]
+        } else {
+            fail "Replica didn't exit"
+        }
+        $primary set b 2
+        restart_server -1 true false
+        set replica [srv -1 client]
+        wait_for_condition 100 100 {
+            [status $replica master_link_status] eq "up"
+        } else {
+            fail "Replica didn't reconnect"
+        }
+        assert_equal 0 [status $primary sync_full]
+        assert_equal 1 [status $primary sync_partial_ok]
+
+        $primary set c 3
+        wait_for_ofs_sync $primary $replica
+        $replica readonly
+        $replica select 5
+        assert_equal 2 [$replica get b]
+        assert_equal 3 [$replica get c]
+        $replica select 0
+        assert_equal 0 [$replica exists b]
+        assert_equal 0 [$replica exists c]
+    }
+}
+
+# Same scenario after a failover while the replica was down: the restarted
+# replica partially resyncs (+CONTINUE with the new replid) and replays the
+# pre-failover write from the backlog without a SELECT, which must land in DB 5.
+start_cluster 1 2 {tags {external:skip cluster} overrides {save {900 1}}} {
+    test "Restarted replica partially resyncs in the DB of the replication stream after failover" {
+        set old_primary [srv 0 client]
+        set new_primary [srv -1 client]
+        set replica [srv -2 client]
+        set retries [expr {$::valgrind ? 500 : 100}]
+        wait_for_condition $retries 100 {
+            [status $new_primary master_link_status] eq "up" &&
+            [status $replica master_link_status] eq "up"
+        } else {
+            fail "Replicas didn't sync"
+        }
+        $old_primary select 5
+        $old_primary set a 1
+        wait_for_ofs_sync $old_primary $new_primary
+        wait_for_ofs_sync $old_primary $replica
+
+        catch {$replica shutdown}
+        wait_for_condition $retries 100 {
+            ![is_alive [srv -2 pid]]
+        } else {
+            fail "Replica didn't exit"
+        }
+        # Written in DB 5 without a SELECT while the replica is down.
+        $old_primary set b 2
+        wait_for_ofs_sync $old_primary $new_primary
+
+        # Promote the other replica to primary; the old primary becomes its replica.
+        $new_primary cluster failover takeover
+        wait_for_condition $retries 100 {
+            [status $new_primary role] eq "master" &&
+            [status $old_primary role] eq "slave" &&
+            [status $old_primary master_link_status] eq "up"
+        } else {
+            fail "Failover didn't complete"
+        }
+        $old_primary config resetstat
+        $new_primary config resetstat
+
+        $new_primary select 5
+        $new_primary set c 3
+        wait_for_ofs_sync $new_primary $old_primary
+
+        restart_server -2 true false
+        set replica [srv -2 client]
+        wait_for_condition $retries 100 {
+            [status $replica master_link_status] eq "up" &&
+            [status $replica master_port] eq [srv -1 port]
+        } else {
+            fail "Replica didn't reconnect to the new primary"
+        }
+        wait_for_ofs_sync $new_primary $replica
+        assert_equal 0 [status $old_primary sync_full]
+        assert_equal 0 [status $new_primary sync_full]
+        assert {[status $new_primary sync_partial_ok] >= 1}
+
+        $replica readonly
+        $replica select 5
+        assert_equal 2 [$replica get b]
+        assert_equal 3 [$replica get c]
+        $replica select 0
+        assert_equal 0 [$replica exists b]
+        assert_equal 0 [$replica exists c]
+    }
+}

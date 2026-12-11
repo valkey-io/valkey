@@ -2,6 +2,11 @@ start_server {tags {"tls"}} {
     if {$::tls} {
         package require tls
 
+        set ::tls_groups 0
+        if {![catch {exec $::VALKEY_CLI_BIN --help} help]} {
+            set ::tls_groups [string match "*--tls-groups*" $help]
+        }
+
         proc check_client_stuck {control_client client_port {min_omem 1}} {
             set clients [$control_client CLIENT LIST]
             foreach client [split $clients "\n"] {
@@ -12,6 +17,16 @@ start_server {tags {"tls"}} {
                 }
             }
             return 0
+        }
+
+        if {$::tls_groups} {
+            proc tls_valkey_cli {host port groups} {
+                set cmd [valkeycli $host $port [list \
+                    --tls-ciphers ECDHE-RSA-AES128-GCM-SHA256 \
+                    --tls-groups $groups \
+                    PING]]
+                string trim [exec {*}$cmd 2>@1]
+            }
         }
 
         test {TLS: Not accepting non-TLS connections on a TLS port} {
@@ -106,6 +121,39 @@ start_server {tags {"tls"}} {
             r CONFIG SET tls-ciphers "DEFAULT"
         }
 
+        test {TLS: Verify tls-groups validates group names} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-groups prime256v1
+
+            catch {r CONFIG SET tls-groups "invalid-group"} e
+            assert_match {*Unable to update TLS configuration*} $e
+        }
+
+        test {TLS: Verify tls-groups with a common group} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-protocols TLSv1.2
+            test_config_set r tls-ciphers ECDHE-RSA-AES128-GCM-SHA256
+            test_config_set r tls-groups prime256v1
+
+            assert_equal {PONG} [tls_valkey_cli [srv 0 host] [srv 0 port] prime256v1]
+        }
+
+        test {TLS: Verify tls-groups with disjoint groups} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-protocols TLSv1.2
+            test_config_set r tls-ciphers ECDHE-RSA-AES128-GCM-SHA256
+            test_config_set r tls-groups prime256v1
+
+            assert_equal 1 [catch {tls_valkey_cli [srv 0 host] [srv 0 port] secp384r1} e]
+            assert_no_match {*PONG*} $e
+        }
+
         test {TLS: Verify tls-cert-file is also used as a client cert if none specified} {
             set master [srv 0 client]
             set master_host [srv 0 host]
@@ -124,6 +172,212 @@ start_server {tags {"tls"}} {
                 } else {
                     fail "Can't authenticate to master using just tls-cert-file!"
                 }
+            }
+        }
+
+        test {TLS: basic dual certificates support} {
+            # backup current certificates
+            set orig_server_crt [lindex [r config get tls-cert-file] 1]
+            set orig_server_key [lindex [r config get tls-key-file] 1]
+            set orig_server_alt_crt [lindex [r config get tls-alt-cert-file] 1]
+            set orig_server_alt_key [lindex [r config get tls-alt-key-file] 1]
+            set ca_file [lindex [r config get tls-ca-cert-file] 1]
+
+            set valkey_crt [format "%s/tests/tls/valkey.crt" [pwd]]
+            set valkey_key [format "%s/tests/tls/valkey.key" [pwd]]
+            set valkey_ec_crt [format "%s/tests/tls/valkey-ec.crt" [pwd]]
+            set valkey_ec_key [format "%s/tests/tls/valkey-ec.key" [pwd]]
+            try {
+                r CONFIG SET tls-cert-file $valkey_ec_crt tls-key-file $valkey_ec_key tls-alt-cert-file $valkey_crt tls-alt-key-file $valkey_key
+                set s [valkey_client]
+                assert_equal "PONG" [$s PING]
+                $s close
+                # also test connecting with openssl without ec ciphers support
+                set port [lindex [r config get tls-port] 1]
+                catch {exec openssl s_client -connect localhost:$port -CAfile $valkey_crt -sigalgs "rsa_pss_pss_sha256:rsa_pss_rsae_sha256" < /dev/null} out
+                assert_match {*Peer signature type: [rR][sS][aA][-_][pP][sS][sS]*} $out
+            } finally {
+                #cleanup
+                r CONFIG SET tls-cert-file $orig_server_crt tls-key-file $orig_server_key tls-alt-cert-file $orig_server_alt_crt tls-alt-key-file $orig_server_alt_key
+            }
+        }
+
+        test {TLS: INFO reports each certificate against the config that loaded it} {
+            set rsa_crt [format "%s/tests/tls/valkey.crt" [pwd]]
+            set rsa_key [format "%s/tests/tls/valkey.key" [pwd]]
+            set ec_crt [format "%s/tests/tls/valkey-ec.crt" [pwd]]
+            set ec_key [format "%s/tests/tls/valkey-ec.key" [pwd]]
+
+            # With one certificate there is nothing to attribute, so this pins which
+            # serial belongs to which file.
+            start_server [list overrides [list tls-cert-file $ec_crt tls-key-file $ec_key]] {
+                set info [r info tls]
+                set ec_serial [getInfoProperty $info tls_server_cert_serial]
+                assert {$ec_serial ni {"" "none"}}
+                assert_equal "none" [getInfoProperty $info tls_server_alt_cert_serial]
+            }
+
+            # OpenSSL orders its certificate slots by key algorithm, not by the order
+            # the certificates were configured, so the EC certificate has to follow the
+            # config it was given to rather than staying on one side.
+            start_server [list overrides [list tls-cert-file $ec_crt tls-key-file $ec_key \
+                                              tls-alt-cert-file $rsa_crt tls-alt-key-file $rsa_key]] {
+                set info [r info tls]
+                assert_equal $ec_serial [getInfoProperty $info tls_server_cert_serial]
+                set rsa_serial [getInfoProperty $info tls_server_alt_cert_serial]
+                assert {$rsa_serial ne $ec_serial}
+            }
+
+            start_server [list overrides [list tls-cert-file $rsa_crt tls-key-file $rsa_key \
+                                              tls-alt-cert-file $ec_crt tls-alt-key-file $ec_key]] {
+                set info [r info tls]
+                assert_equal $rsa_serial [getInfoProperty $info tls_server_cert_serial]
+                assert_equal $ec_serial [getInfoProperty $info tls_server_alt_cert_serial]
+            }
+        }
+
+        test {TLS: INFO follows the config across a background reload} {
+            if {$::tls_module} {
+                # The auto-reload cron is only installed when TLS is built in
+                skip "Not supported with TLS built as a module"
+            }
+
+            set rsa_crt [format "%s/tests/tls/valkey.crt" [pwd]]
+            set rsa_key [format "%s/tests/tls/valkey.key" [pwd]]
+            set ec_crt [format "%s/tests/tls/valkey-ec.crt" [pwd]]
+            set ec_key [format "%s/tests/tls/valkey-ec.key" [pwd]]
+            set tmp_crt [format "%s/tests/tls/reload-primary.crt" [pwd]]
+            set tmp_key [format "%s/tests/tls/reload-primary.key" [pwd]]
+            set tmp_alt_crt [format "%s/tests/tls/reload-alt.crt" [pwd]]
+            set tmp_alt_key [format "%s/tests/tls/reload-alt.key" [pwd]]
+            file copy -force $ec_crt $tmp_crt
+            file copy -force $ec_key $tmp_key
+            file copy -force $rsa_crt $tmp_alt_crt
+            file copy -force $rsa_key $tmp_alt_key
+
+            try {
+                start_server [list overrides [list tls-cert-file $tmp_crt tls-key-file $tmp_key \
+                                                  tls-alt-cert-file $tmp_alt_crt tls-alt-key-file $tmp_alt_key \
+                                                  tls-auto-reload-interval 1]] {
+                    set info [r info tls]
+                    set before_primary [getInfoProperty $info tls_server_cert_serial]
+                    set before_alt [getInfoProperty $info tls_server_alt_cert_serial]
+                    assert {$before_primary ni {"" "none"}}
+                    assert {$before_primary ne $before_alt}
+
+                    # The reload builds its context off the main thread, so it has to
+                    # carry its own mapping. Trade the two files, and the two reported
+                    # serials have to trade with them.
+                    file copy -force $rsa_crt $tmp_crt
+                    file copy -force $rsa_key $tmp_key
+                    file copy -force $ec_crt $tmp_alt_crt
+                    file copy -force $ec_key $tmp_alt_key
+                    wait_for_log_messages 0 {"*TLS materials reloaded successfully*"} 0 150 100
+
+                    set info [r info tls]
+                    assert_equal $before_alt [getInfoProperty $info tls_server_cert_serial]
+                    assert_equal $before_primary [getInfoProperty $info tls_server_alt_cert_serial]
+                }
+            } finally {
+                file delete -force $tmp_crt $tmp_key $tmp_alt_crt $tmp_alt_key
+            }
+        }
+
+        test {TLS: alt cert and key files must be provided together} {
+            # backup current certificates
+            set orig_server_crt [lindex [r config get tls-cert-file] 1]
+            set orig_server_key [lindex [r config get tls-key-file] 1]
+            set orig_server_alt_crt [lindex [r config get tls-alt-cert-file] 1]
+            set orig_server_alt_key [lindex [r config get tls-alt-key-file] 1]
+
+            try {
+                r CONFIG SET tls-cert-file $orig_server_crt tls-key-file $orig_server_key tls-alt-cert-file "" tls-alt-key-file ""
+
+                catch {r CONFIG SET tls-alt-cert-file $orig_server_crt} e
+                assert_match {*related to argument 'tls-alt-cert-file'*} $e
+                catch {r CONFIG SET tls-alt-key-file $orig_server_key} e
+                assert_match {*related to argument 'tls-alt-key-file'*} $e
+            } finally {
+                #cleanup
+                r CONFIG SET tls-cert-file $orig_server_crt tls-key-file $orig_server_key tls-alt-cert-file $orig_server_alt_crt tls-alt-key-file $orig_server_alt_key
+            }
+        }
+
+        test {TLS: the same certificate twice not allowed} {
+            # backup current certificates
+            set orig_server_crt [lindex [r config get tls-cert-file] 1]
+            set orig_server_key [lindex [r config get tls-key-file] 1]
+            set orig_server_alt_crt [lindex [r config get tls-alt-cert-file] 1]
+            set orig_server_alt_key [lindex [r config get tls-alt-key-file] 1]
+
+            try {
+                catch {r CONFIG SET tls-alt-cert-file $orig_server_crt tls-alt-key-file $orig_server_key} e
+                assert_match {*Unable to update TLS configuration*} $e
+            } finally {
+                #cleanup
+                r CONFIG SET tls-cert-file $orig_server_crt tls-key-file $orig_server_key tls-alt-cert-file $orig_server_alt_crt tls-alt-key-file $orig_server_alt_key
+            }
+        }
+
+        test {TLS: Two certificates of the same type not allowed} {
+            # backup current certificates
+            set orig_server_crt [lindex [r config get tls-cert-file] 1]
+            set orig_server_key [lindex [r config get tls-key-file] 1]
+            set orig_server_alt_crt [lindex [r config get tls-alt-cert-file] 1]
+            set orig_server_alt_key [lindex [r config get tls-alt-key-file] 1]
+
+            set valkey_crt [format "%s/tests/tls/valkey.crt" [pwd]]
+            set valkey_key [format "%s/tests/tls/valkey.key" [pwd]]
+            set valkey_ec_crt [format "%s/tests/tls/valkey-ec.crt" [pwd]]
+            set valkey_ec_key [format "%s/tests/tls/valkey-ec.key" [pwd]]
+            set valkey_pw_crt [format "%s/tests/tls/valkey-pw.crt" [pwd]]
+            set valkey_pw_key [format "%s/tests/tls/valkey-pw.key" [pwd]]
+            set valkey_ec_pw_crt [format "%s/tests/tls/valkey-ec-pw.crt" [pwd]]
+            set valkey_ec_pw_key [format "%s/tests/tls/valkey-ec-pw.key" [pwd]]
+
+            try {
+                r CONFIG SET tls-cert-file $valkey_ec_crt tls-key-file $valkey_ec_key tls-alt-cert-file $valkey_crt tls-alt-key-file $valkey_key
+                set s [valkey_client]
+                assert_equal "PONG" [$s PING]
+                $s close
+                catch {r CONFIG SET tls-alt-cert-file $valkey_ec_pw_crt tls-alt-key-file $valkey_ec_pw_key tls-key-file-pass 1234} e
+                assert_match {*Unable to update TLS configuration*} $e
+                catch {r CONFIG SET tls-cert-file $valkey_pw_crt tls-key-file $valkey_pw_key tls-key-file-pass 1234} e
+                assert_match {*Unable to update TLS configuration*} $e
+                set logs [exec tail -n 100 < [srv 0 stdout]]
+                assert_match {*Primary and alternate certificates must use different key algorithms*Primary and alternate certificates must use different key algorithms*} $logs
+            } finally {
+                #cleanup
+                r CONFIG SET tls-cert-file $orig_server_crt tls-key-file $orig_server_key tls-alt-cert-file $orig_server_alt_crt tls-alt-key-file $orig_server_alt_key tls-key-file-pass ""
+            }
+        }
+
+        test {TLS: Dual certificates with passphrases} {
+            # backup current certificates
+            set orig_server_crt [lindex [r config get tls-cert-file] 1]
+            set orig_server_key [lindex [r config get tls-key-file] 1]
+            set orig_server_alt_crt [lindex [r config get tls-alt-cert-file] 1]
+            set orig_server_alt_key [lindex [r config get tls-alt-key-file] 1]
+
+            set valkey_crt [format "%s/tests/tls/valkey.crt" [pwd]]
+            set valkey_key [format "%s/tests/tls/valkey.key" [pwd]]
+            set valkey_ec_crt [format "%s/tests/tls/valkey-ec.crt" [pwd]]
+            set valkey_ec_key [format "%s/tests/tls/valkey-ec.key" [pwd]]
+            set valkey_pw_crt [format "%s/tests/tls/valkey-pw.crt" [pwd]]
+            set valkey_pw_key [format "%s/tests/tls/valkey-pw.key" [pwd]]
+            set valkey_ec_pw_crt [format "%s/tests/tls/valkey-ec-pw.crt" [pwd]]
+            set valkey_ec_pw_key [format "%s/tests/tls/valkey-ec-pw.key" [pwd]]
+
+            try {
+                r CONFIG SET tls-cert-file $valkey_ec_pw_crt tls-key-file $valkey_ec_pw_key tls-alt-cert-file $valkey_crt tls-alt-key-file $valkey_key tls-key-file-pass asdf tls-alt-key-file-pass 1234
+                set s [valkey_client]
+                assert_equal "PONG" [$s PING]
+                $s close
+                r CONFIG SET tls-cert-file $valkey_ec_pw_crt tls-key-file $valkey_ec_pw_key tls-alt-cert-file $valkey_pw_crt tls-alt-key-file $valkey_pw_key
+                r CONFIG SET tls-cert-file $valkey_ec_crt tls-key-file $valkey_ec_key tls-alt-cert-file $valkey_pw_crt tls-alt-key-file $valkey_pw_key
+            } finally {
+                #cleanup
+                r CONFIG SET tls-cert-file $orig_server_crt tls-key-file $orig_server_key tls-alt-cert-file $orig_server_alt_crt tls-alt-key-file $orig_server_alt_key tls-key-file-pass "" tls-alt-key-file-pass ""
             }
         }
 
@@ -277,17 +531,26 @@ start_server {tags {"tls"}} {
             # Get current certificate files
             set orig_server_crt [lindex [r config get tls-cert-file] 1]
             set orig_server_key [lindex [r config get tls-key-file] 1]
+            set orig_server_alt_crt [lindex [r config get tls-alt-cert-file] 1]
+            set orig_server_alt_key [lindex [r config get tls-alt-key-file] 1]
+            set valkey_alt_crt [format "%s/tests/tls/valkey-ec.crt" [pwd]]
+            set valkey_alt_key [format "%s/tests/tls/valkey-ec.key" [pwd]]
+            set orig_server_key_pass [lindex [r config get tls-alt-key-file-pass] 1]
 
             # Create temporary certificate files (copies of current ones)
             set temp_crt "$orig_server_crt.temp"
             set temp_key "$orig_server_key.temp"
             file copy -force $orig_server_crt $temp_crt
             file copy -force $orig_server_key $temp_key
+            set temp_alt_crt "$valkey_alt_crt.temp"
+            set temp_alt_key "$valkey_alt_key.temp"
+            file copy -force $valkey_alt_crt $temp_alt_crt
+            file copy -force $valkey_alt_key $temp_alt_key
 
             # Ensure cleanup happens even if test fails
             try {
                 # Update server to use temporary certificate files
-                r CONFIG SET tls-cert-file $temp_crt tls-key-file $temp_key
+                r CONFIG SET tls-cert-file $temp_crt tls-key-file $temp_key tls-alt-cert-file $temp_alt_crt tls-alt-key-file $temp_alt_key tls-alt-key-file-pass "asdf"
 
                 # Enable auto-reload with 1 second interval for faster testing
                 r CONFIG SET tls-auto-reload-interval 1
@@ -300,7 +563,11 @@ start_server {tags {"tls"}} {
                 if {![regexp {tls_server_cert_serial:([^\r\n]+)} $info1 -> serial1]} {
                     fail "INFO tls missing tls_server_cert_serial"
                 }
+                if {![regexp {tls_server_alt_cert_serial:([^\r\n]+)} $info1 -> alt_serial1]} {
+                    fail "INFO tls missing tls_server_alt_cert_serial"
+                }
                 assert {$serial1 ne "none"}
+                assert {$alt_serial1 ne "none"}
 
                 # Wait for at least one auto-reload cycle to complete
                 after 1100
@@ -326,6 +593,29 @@ start_server {tags {"tls"}} {
                 assert {$serial2 ne "none"}
                 assert {$serial1 ne $serial2}
 
+                set valkey_alt_pw_crt [format "%s/tests/tls/valkey-ec-pw.crt" [pwd]]
+                set valkey_alt_pw_key [format "%s/tests/tls/valkey-ec-pw.key" [pwd]]
+                file copy -force $valkey_alt_pw_crt $temp_alt_crt
+                file copy -force $valkey_alt_pw_key $temp_alt_key
+
+                # Wait for another auto-reload cycle to complete
+                after 2100
+
+                # Wait for reload to actually complete by checking server logs
+                # Use generous timeout for slow/busy CI systems
+                wait_for_log_messages 0 {"*TLS materials reloaded successfully*"} 0 150 100
+
+                # Verify connection still works after reload
+                set s [valkey_client]
+                assert_equal "PONG" [$s PING]
+                $s close
+                set info3 [r info tls]
+                if {![regexp {tls_server_alt_cert_serial:([^\r\n]+)} $info3 -> alt_serial2]} {
+                    fail "INFO tls missing tls_server_alt_cert_serial"
+                }
+                assert {$alt_serial2 ne "none"}
+                assert {$alt_serial1 ne $alt_serial2}
+
                 # Wait again to ensure filesystem timestamp will be different
                 # for the second modification and next reload cycle can detect it
                 after 1100
@@ -333,6 +623,8 @@ start_server {tags {"tls"}} {
                 # Restore original certificate content to temporary files
                 file copy -force $orig_server_crt $temp_crt
                 file copy -force $orig_server_key $temp_key
+                file copy -force $valkey_alt_crt $temp_alt_crt
+                file copy -force $valkey_alt_key $temp_alt_key
 
                 # Wait for second reload to complete
                 # Use generous timeout for slow/busy CI systems
@@ -344,13 +636,41 @@ start_server {tags {"tls"}} {
                 $s close
             } finally {
                 # Restore original configuration
-                r CONFIG SET tls-cert-file $orig_server_crt tls-key-file $orig_server_key
+                r CONFIG SET tls-cert-file $orig_server_crt tls-key-file $orig_server_key tls-alt-cert-file $orig_server_alt_crt tls-alt-key-file $orig_server_alt_key tls-alt-key-file-pass $orig_server_key_pass
 
                 # Disable auto-reload
                 r CONFIG SET tls-auto-reload-interval 0
 
                 # Clean up temporary files
-                file delete -force $temp_crt $temp_key
+                file delete -force $temp_crt $temp_key $temp_alt_crt $temp_alt_key
+            }
+        }
+
+        test {TLS: Auto-reload picks up a certificate appended to the CA bundle} {
+            if {$::tls_module} {
+                # Auto-reload requires built-in TLS
+                skip "Not supported with TLS built as a module"
+            }
+            set orig_ca [lindex [r config get tls-ca-cert-file] 1]
+            set temp_ca "$orig_ca.temp"
+            file copy -force $orig_ca $temp_ca
+
+            try {
+                r CONFIG SET tls-ca-cert-file $temp_ca
+                r CONFIG SET tls-auto-reload-interval 1
+                after 1100
+
+                # Keep the first certificate and append another one, as a CA bundle
+                # gets a new root ahead of a rotation.
+                set loglines [count_log_lines 0]
+                set fd [open $temp_ca a]
+                puts -nonewline $fd [exec cat [format "%s/tests/tls/client.crt" [pwd]]]
+                close $fd
+
+                wait_for_log_messages 0 {"*TLS materials reloaded successfully*"} $loglines 150 100
+            } finally {
+                r CONFIG SET tls-ca-cert-file $orig_ca tls-auto-reload-interval 0
+                file delete -force $temp_ca
             }
         }
 
@@ -494,6 +814,9 @@ start_server {tags {"tls"}} {
 
             # Not-yet-valid CA certificate directory
             test_tls_cert_rejection ca-dir $tlsdir/ca-notyet {*One or more loaded CA certificates are invalid*}
+
+            # Empty CA certificate directory
+            test_tls_cert_rejection ca-dir $tlsdir/ca-empty {*No CA certificates loaded from directory*}
         }
 
         proc test_tls_cert_rejection_runtime {r cert_type cert_path} {
@@ -540,6 +863,9 @@ start_server {tags {"tls"}} {
 
             # Not-yet-valid CA certificate directory
             test_tls_cert_rejection_runtime r ca-dir $tlsdir/ca-notyet
+
+            # Empty CA certificate directory
+            test_tls_cert_rejection_runtime r ca-dir $tlsdir/ca-empty
         }
     }
 }

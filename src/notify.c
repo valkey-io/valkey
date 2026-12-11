@@ -59,6 +59,7 @@ int keyspaceEventsStringToFlags(char *classes) {
         case 'm': flags |= NOTIFY_KEY_MISS; break;
         case 'd': flags |= NOTIFY_MODULE; break;
         case 'n': flags |= NOTIFY_NEW; break;
+        case 'p': flags |= NOTIFY_PATH_HASH; break;
         default: return -1;
         }
     }
@@ -86,8 +87,9 @@ sds keyspaceEventsFlagsToString(int flags) {
         if (flags & NOTIFY_EVICTED) res = sdscatlen(res, "e", 1);
         if (flags & NOTIFY_STREAM) res = sdscatlen(res, "t", 1);
         if (flags & NOTIFY_MODULE) res = sdscatlen(res, "d", 1);
-        if (flags & NOTIFY_NEW) res = sdscatlen(res, "n", 1);
+        if (flags & NOTIFY_PATH_HASH) res = sdscatlen(res, "p", 1);
     }
+    if (flags & NOTIFY_NEW) res = sdscatlen(res, "n", 1);
     if (flags & NOTIFY_KEYSPACE) res = sdscatlen(res, "K", 1);
     if (flags & NOTIFY_KEYEVENT) res = sdscatlen(res, "E", 1);
     if (flags & NOTIFY_KEY_MISS) res = sdscatlen(res, "m", 1);
@@ -107,24 +109,37 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
     robj *chanobj, *eventobj;
     char buf[24];
     client *c = server.executing_client;
-    debugServerAssert(moduleNotifyKeyspaceSubscribersCnt() == 0 ||
-                      (type & (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_LIST | NOTIFY_SET | NOTIFY_HASH | NOTIFY_ZSET | NOTIFY_STREAM)) == 0 ||
-                      c == NULL ||
-                      c->cmd == NULL ||
-                      (c->cmd->flags & CMD_WRITE) == 0 ||
-                      c->flag.buffered_reply == 0 ||
-                      c->flag.keyspace_notified == 1 ||
-                      c->id == UINT64_MAX || // AOF client
-                      getClientType(c) != CLIENT_TYPE_NORMAL);
-    /* If any modules are interested in events, notify the module system now.
-     * This bypasses the notifications configuration, but the module engine
-     * will only call event subscribers if the event type matches the types
-     * they are interested in. */
-    moduleNotifyKeyspaceEvent(type, event, key, dbid);
-    if (c) {
-        c->flag.keyspace_notified = 1;
-        commitDeferredReplyBuffer(c, 1);
+
+    if (!server.reply_blocking.in_post_commit_task_execution) {
+        debugServerAssert(moduleNotifyKeyspaceSubscribersCnt() == 0 ||
+                          (type & (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_LIST | NOTIFY_SET | NOTIFY_HASH | NOTIFY_ZSET | NOTIFY_STREAM | NOTIFY_PATH_HASH)) == 0 ||
+                          c == NULL ||
+                          c->cmd == NULL ||
+                          (c->cmd->flags & CMD_WRITE) == 0 ||
+                          c->flag.buffered_reply == 0 ||
+                          c->flag.keyspace_notified == 1 ||
+                          c->id == UINT64_MAX || // AOF client
+                          getClientType(c) != CLIENT_TYPE_NORMAL);
+
+        /* Notify modules inline, at the time the keyspace change occurs (bypassing
+         * notify-keyspace-events; the module engine filters by each subscriber's event mask),
+         * so subscribers are notified for every write regardless of config or origin, and a
+         * module that blocks the client from its callback can engage the deferred-reply buffer
+         * before the reply is committed. */
+        moduleNotifyKeyspaceEvent(type, event, key, dbid);
+        if (c) {
+            c->flag.keyspace_notified = 1;
+            commitDeferredReplyBuffer(c, 1);
+        }
     }
+
+    /* Under reply blocking the pub/sub messages are written to the subscribers
+     * now, as stock does, and held in their output until the write is durable
+     * (see pubsubAddMessage()). The event belongs to a write of the current
+     * execution unit, so it is held at the unit's placeholder. */
+    long long hold = isPrimaryReplyBlockingEnabled() && !server.reply_blocking.in_post_commit_task_execution
+                         ? LLONG_MAX
+                         : -1;
 
     /* If notifications for this class of events are off, return ASAP. */
     if (!(server.notify_keyspace_events & type)) return;
@@ -148,7 +163,7 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
         chan = sdscatsds(chan, objectGetVal(key));
         chanobj = createObject(OBJ_STRING, chan);
         eventobj = createStringObject(event, eventlen);
-        pubsubPublishMessage(chanobj, eventobj, 0);
+        pubsubPublishMessageHeld(chanobj, eventobj, 0, hold);
         decrRefCount(chanobj);
         decrRefCount(eventobj);
     }
@@ -162,7 +177,7 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
         chan = sdscatlen(chan, "__:", 3);
         chan = sdscatlen(chan, event, eventlen);
         chanobj = createObject(OBJ_STRING, chan);
-        pubsubPublishMessage(chanobj, key, 0);
+        pubsubPublishMessageHeld(chanobj, key, 0, hold);
         decrRefCount(chanobj);
     }
 }

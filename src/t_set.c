@@ -40,8 +40,6 @@
  * Set Commands
  *----------------------------------------------------------------------------*/
 
-void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstkey, int op);
-
 /* Factory method to return a set that *can* hold "value". When the object has
  * an integer-encodable value, an intset will be returned. Otherwise, a listpack
  * or a regular hash table.
@@ -113,7 +111,7 @@ static void maybeConvertToIntset(robj *set) {
 /* Add the specified sds value into a set.
  *
  * If the value was already member of the set, nothing is done and 0 is
- * returned, otherwise the new element is added and 1 is returned. */
+ * returned; otherwise, the new element is added and 1 is returned. */
 int setTypeAdd(robj *subject, sds value) {
     return setTypeAddAux(subject, value, sdslen(value), 0, 1);
 }
@@ -731,8 +729,27 @@ static void smismemberReplyWithHashtable(client *c, hashtable *ht, robj **member
 
 void sismemberCommand(client *c) {
     robj *set;
+    int xx = 0;
 
-    if ((set = lookupKeyReadOrReply(c, c->argv[1], shared.czero)) == NULL || checkType(c, set, OBJ_SET)) return;
+    if (c->argc == 4 && !strcasecmp(objectGetVal(c->argv[3]), "XX")) {
+        xx = 1;
+    } else if (c->argc > 3) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+
+    set = lookupKeyRead(c->db, c->argv[1]);
+    if (set == NULL) {
+        if (xx)
+            /* If key doesn't exist and XX is specified, return -1 */
+            addReplyLongLong(c, -1);
+        else
+            /* If key doesn't exist and XX is not specified, return 0 */
+            addReply(c, shared.czero);
+        return;
+    }
+
+    if (checkType(c, set, OBJ_SET)) return;
 
     sismemberReply(c, set, c->argv[2]);
 }
@@ -774,6 +791,23 @@ void scardCommand(client *c) {
     addReplyLongLong(c, setTypeSize(o));
 }
 
+/* Reply with all the members of the set, as a set reply. */
+static void addReplySetMembers(client *c, robj *set) {
+    setTypeIterator *si = setTypeInitIterator(set);
+    char *str;
+    size_t len;
+    int64_t llele;
+
+    addReplySetLen(c, setTypeSize(set));
+    while (setTypeNext(si, &str, &len, &llele) != -1) {
+        if (str)
+            addReplyBulkCBuffer(c, str, len);
+        else
+            addReplyBulkLongLong(c, llele);
+    }
+    setTypeReleaseIterator(si);
+}
+
 /* Handle the "SPOP key <count>" variant. The normal version of the
  * command is handled by the spopCommand() function itself. */
 
@@ -813,8 +847,15 @@ void spopWithCountCommand(client *c) {
      * The number of requested elements is greater than or equal to
      * the number of elements inside the set: simply return the whole set. */
     if (count >= size) {
-        /* We just return the entire set */
-        sunionDiffGenericCommand(c, c->argv + 1, 1, NULL, SET_OP_UNION);
+        /* Reply with the entire set directly. There is no need to build a
+         * copy of it, because the set is deleted right after. A module may
+         * change or delete the key from the spop notification above, so
+         * look the key up again before using it. */
+        set = lookupKeyWriteWithFlags(c->db, c->argv[1], LOOKUP_NOEFFECTS);
+        if (set == NULL)
+            addReply(c, shared.emptyset[c->resp]);
+        else if (!checkType(c, set, OBJ_SET))
+            addReplySetMembers(c, set);
 
         /* Delete the set as it is now empty */
         dbDelete(c->db, c->argv[1]);
@@ -1210,7 +1251,7 @@ void srandmemberWithCountCommand(client *c) {
                 sdsele = sdsnewlen(str, len);
             }
             /* Try to add the object to the dictionary. If it already exists
-             * free it, otherwise increment the number of objects we have
+             * free it; otherwise, increment the number of objects we have
              * in the result dictionary. */
             if (hashtableAdd(ht, sdsele))
                 added++;
@@ -1488,7 +1529,7 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
     robj *dstset = NULL;
     int dstset_encoding = OBJ_ENCODING_INTSET;
     char *str;
-    size_t len;
+    size_t len = 0;
     int64_t llval;
     int encoding;
     int j, cardinality = 0;
@@ -1634,15 +1675,7 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
 
     /* Output the content of the resulting set, if not in STORE mode */
     if (!dstkey) {
-        addReplySetLen(c, cardinality);
-        si = setTypeInitIterator(dstset);
-        while (setTypeNext(si, &str, &len, &llval) != -1) {
-            if (str)
-                addReplyBulkCBuffer(c, str, len);
-            else
-                addReplyBulkLongLong(c, llval);
-        }
-        setTypeReleaseIterator(si);
+        addReplySetMembers(c, dstset);
         server.lazyfree_lazy_server_del ? freeObjAsync(NULL, dstset, -1) : decrRefCount(dstset);
     } else {
         /* If we have a target key where to store the resulting set

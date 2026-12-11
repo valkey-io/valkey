@@ -356,8 +356,12 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             # make sure debug info is hidden
             set info [r info]
             assert_equal [getInfoProperty $info eventloop_duration_aof_sum] {}
+            assert_equal [getInfoProperty $info eventloop_priority_duration_max] {}
+            assert_equal [getInfoProperty $info eventloop_priority_cmd_per_cycle_max] {}
             set info_all [r info all]
             assert_equal [getInfoProperty $info_all eventloop_duration_aof_sum] {}
+            assert_equal [getInfoProperty $info_all eventloop_priority_duration_max] {}
+            assert_equal [getInfoProperty $info_all eventloop_priority_cmd_per_cycle_max] {}
 
             set info1 [r info debug]
 
@@ -369,6 +373,10 @@ start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
             assert {$cycle_max1 > 0}
             set duration_max1 [getInfoProperty $info1 eventloop_duration_max]
             assert {$duration_max1 > 0}
+            set priority_duration_max1 [getInfoProperty $info1 eventloop_priority_duration_max]
+            assert {$priority_duration_max1 >= 0}
+            set priority_cycle_max1 [getInfoProperty $info1 eventloop_priority_cmd_per_cycle_max]
+            assert {$priority_cycle_max1 >= 0}
 
             after 110 ;# hz is 10, wait for a cron tick.
             set info2 [r info debug]
@@ -569,6 +577,33 @@ start_server {tags {"info" "external:skip"}} {
         assert_range [dict get $mem_stats overhead.db.hashtable.rehashing] 1 64
         assert_equal [dict get $mem_stats db.dict.rehashing.count] {1}
     }
+
+    test {memory: used_memory_dataset does not underflow when overhead exceeds used_memory} {
+        r flushall
+
+        # Multiple clients subscribing to the same large channel share one robj,
+        # while pubsubMemOverhead() attributes the channel size to each client.
+        # Once clientsCron updates stat_clients_type_memory, used_memory_overhead
+        # deterministically exceeds used_memory.
+        set chan [string repeat "c" 262144]
+        for {set i 0} {$i < 12} {incr i} {
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd subscribe $chan
+            $rd read
+        }
+
+        r set k v
+        wait_for_condition 50 100 {
+            [s used_memory_overhead] > [s used_memory]
+        } else {
+            fail "used_memory_overhead never exceeded used_memory"
+        }
+        assert_equal [s used_memory_dataset] 0
+        set mem_stats [r memory stats]
+        assert_equal [dict get $mem_stats dataset.bytes] 0
+        assert_equal [dict get $mem_stats keys.bytes-per-key] 0
+    }
 }
 
 start_server {tags {"info" "external:skip"} overrides {save "" forkless-infrastructure-enabled yes}} {
@@ -595,7 +630,7 @@ start_server {tags {"info" "external:skip"} overrides {save "" forkless-infrastr
         
         # Start slow forkless save
         r config set rdb-key-save-delay 100000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {
@@ -632,7 +667,7 @@ start_server {tags {"info" "external:skip"} overrides {save "" forkless-infrastr
         
         # Start slow forkless save
         r config set rdb-key-save-delay 50000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {
@@ -674,7 +709,7 @@ start_server {tags {"info" "external:skip"} overrides {save "" forkless-infrastr
         
         # Start very slow forkless save - 2 seconds per key
         r config set rdb-key-save-delay 2000000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {
@@ -708,7 +743,7 @@ start_server {tags {"info" "external:skip"} overrides {save "" forkless-infrastr
         # Set 1 second delay per key
         r config set rdb-key-save-delay 1000000
         waitForBgsave r
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {
@@ -743,7 +778,7 @@ start_server {tags {"info" "external:skip"} overrides {save "" forkless-infrastr
         
         # Start and complete a fast forkless save
         r config set rdb-key-save-delay 0
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         waitForBgsave r
         
@@ -766,7 +801,7 @@ start_server {tags {"info" "external:skip"} overrides {save "" forkless-infrastr
         
         # Start slow forkless save
         r config set rdb-key-save-delay 100000
-        r config set bgsave-default-method forkless
+        r config set forkless-policy prefer-forkless
         r bgsave
         
         wait_for_condition 50 100 {

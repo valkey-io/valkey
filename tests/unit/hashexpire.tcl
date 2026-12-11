@@ -380,6 +380,15 @@ start_server {tags {"hashexpire"}} {
             set e
         } {ERR *}
     }
+
+    test {HGETEX on a key named fields} {
+        r FLUSHALL
+        r HSET fields f1 v1
+        assert_equal {v1} [r HGETEX fields FIELDS 1 f1]
+        assert_equal {v1} [r HGETEX fields PERSIST FIELDS 1 f1]
+        assert_equal {v1} [r HGETEX fields EX 100 FIELDS 1 f1]
+        assert_range [r HTTL fields FIELDS 1 f1] 1 100
+    }
 }
 
 start_server {tags {"hashexpire"}} {
@@ -558,6 +567,23 @@ start_server {tags {"hashexpire"}} {
         catch {r HSETEX myhash EX 10 FIELDS 2 field1 val1} e
         set e
     } {ERR *}
+
+    test {HSETEX - negative numfields that wraps when doubled returns error} {
+        r FLUSHALL
+        # LLONG_MIN + k doubles to 2k, which matches k field/value pairs.
+        assert_error {ERR numfields should be greater than 0 and match the provided number of fields} {r HSETEX myhash NX EX 100 FIELDS -9223372036854775808}
+        assert_error {ERR numfields should be greater than 0 and match the provided number of fields} {r HSETEX myhash FIELDS -9223372036854775807 field1 val1}
+        assert_equal 0 [r EXISTS myhash]
+    }
+
+    test {HSETEX on a key named fields} {
+        r FLUSHALL
+        assert_equal 1 [r HSETEX fields FIELDS 1 f1 v1]
+        assert_equal 1 [r HSETEX fields EX 100 FIELDS 1 f2 v2]
+        assert_equal {v1 v2} [r HMGET fields f1 f2]
+        assert_equal -1 [r HTTL fields FIELDS 1 f1]
+        assert_range [r HTTL fields FIELDS 1 f2] 1 100
+    }
 
     foreach command {EX PX EXAT PXAT} {
         test "HSETEX $command 0/past time works correctly with 2 fields" {
@@ -808,6 +834,11 @@ start_server {tags {"hashexpire"}} {
         r HSETEX myhash2 xx PXAT $exp FIELDS 1 f1 v1
         r HSETEX myhash2 fnx PXAT $exp FIELDS 1 f2 v2
         r HSETEX myhash2 fxx PXAT $exp FIELDS 1 f2 v2
+        # Keys named like the validation arguments are kept.
+        r HSETEX nx NX PXAT $exp FIELDS 1 f1 v1
+        r HSETEX XX NX PXAT $exp FIELDS 1 f1 v1
+        r HSETEX fnx FNX PXAT $exp FIELDS 1 f1 v1
+        r HSETEX Fxx NX PXAT $exp FIELDS 1 f1 v1
 
         assert_replication_stream $repl [subst {
             {select *}
@@ -819,6 +850,10 @@ start_server {tags {"hashexpire"}} {
             {hsetex myhash2 PXAT $exp FIELDS 1 f1 v1}
             {hsetex myhash2 PXAT $exp FIELDS 1 f2 v2}
             {hsetex myhash2 PXAT $exp FIELDS 1 f2 v2}
+            {hsetex nx PXAT $exp FIELDS 1 f1 v1}
+            {hsetex XX PXAT $exp FIELDS 1 f1 v1}
+            {hsetex fnx PXAT $exp FIELDS 1 f1 v1}
+            {hsetex Fxx PXAT $exp FIELDS 1 f1 v1}
         }]
         close_replication_stream $repl
     }
@@ -1068,6 +1103,55 @@ start_server {tags {"hashexpire"}} {
             assert_error "*value is not an integer or out of range" {r $cmd myhash FIELDS a b c}
         }
     }
+
+    test {Hash TTL batch lookup handles live, expired, persistent and missing fields} {
+        set original_max [lindex [r config get hash-max-listpack-entries] 1]
+        r config set hash-max-listpack-entries 0
+        test_defer {r config set hash-max-listpack-entries $original_max}
+
+        # Keep expired entries to test lookup filtering.
+        r DEBUG SET-ACTIVE-EXPIRE 0
+        test_defer {r DEBUG SET-ACTIVE-EXPIRE 1}
+        r del ttlbatchtest
+        set live_fields {}
+        set expired_fields {}
+        set query_fields {}
+
+        for {set i 1} {$i <= 6} {incr i} {
+            r hset ttlbatchtest live$i value expired$i stale persistent$i value
+            lappend live_fields live$i
+            lappend expired_fields expired$i
+            lappend query_fields live$i expired$i persistent$i
+        }
+        lappend query_fields missing
+        set expire_at_sec [expr {[clock seconds] + 60}]
+        set expire_at_ms [expr {$expire_at_sec * 1000}]
+        r hpexpireat ttlbatchtest $expire_at_ms FIELDS 6 {*}$live_fields
+        r hpexpire ttlbatchtest 1 FIELDS 6 {*}$expired_fields
+        assert_encoding hashtable ttlbatchtest
+        wait_for_condition 100 10 {
+            [r hpttl ttlbatchtest FIELDS 6 {*}$expired_fields] eq {-2 -2 -2 -2 -2 -2}
+        } else {
+            fail "Hash fields did not expire"
+        }
+
+        foreach {cmd min max} [list \
+            HTTL 50 60 \
+            HPTTL 50000 60000 \
+            HEXPIRETIME $expire_at_sec $expire_at_sec \
+            HPEXPIRETIME $expire_at_ms $expire_at_ms] {
+            set result [r $cmd ttlbatchtest FIELDS 19 {*}$query_fields]
+            assert_equal 19 [llength $result]
+
+            # Groups: live, expired, persistent; missing is last.
+            foreach {ttl expired persistent} [lrange $result 0 end-1] {
+                assert_range $ttl $min $max
+                assert_equal -2 $expired
+                assert_equal -1 $persistent
+            }
+            assert_equal -2 [lindex $result end]
+        }
+    } {} {needs:debug}
 
     ##### EXPIRETIME ######
 
@@ -1638,11 +1722,19 @@ start_server {tags {"hashexpire"}} {
             if {$cmd eq "RESTORE"} {
                 assert_equal 2 [get_keys r]
                 assert_equal 2 [get_keys_with_volatile_items r]
+                # RESTORE rebuilds the object; the listpack is byte-identical
+                # but with libc malloc the allocation's usable size (what
+                # MEMORY USAGE reports) can differ by an allocator chunk.
+                # Assert what matters: the encoding is preserved, and memory
+                # stays in the same ballpark.
+                assert_encoding listpack $newhash
+                assert_range $memory_after [expr {$mem_before - 16}] [expr {$mem_before + 16}]
             } else {
                 assert_equal 1 [get_keys r]
                 assert_equal 1 [get_keys_with_volatile_items r]
+                # RENAME does not touch the object: memory must be identical.
+                assert_equal $mem_before $memory_after
             }
-            assert_equal $mem_before $memory_after
         } {} {needs:debug}
     }
 
@@ -1659,7 +1751,10 @@ start_server {tags {"hashexpire"}} {
         r copy myhash{t} nwhash{t}
 
         # Verify initial TTL state
-        assert_equal [r MEMORY USAGE myhash{t}] [r MEMORY USAGE nwhash{t}]
+        # With libc malloc, MEMORY USAGE of the copy can differ by an allocator chunk.
+        assert_equal [r OBJECT ENCODING myhash{t}] [r OBJECT ENCODING nwhash{t}]
+        set mem_src [r MEMORY USAGE myhash{t}]
+        assert_range [r MEMORY USAGE nwhash{t}] [expr {$mem_src - 16}] [expr {$mem_src + 16}]
         assert_equal "v1 v3 v4" [r HMGET myhash{t} f1 f3 f4]
         assert_equal "v1 v3 v4" [r HMGET nwhash{t} f1 f3 f4]
         assert_equal [r HEXPIRETIME myhash{t} FIELDS 1 f1] [r HEXPIRETIME nwhash{t} FIELDS 1 f1] 
@@ -1741,6 +1836,35 @@ start_server {tags {"hashexpire"}} {
 
         assert_equal {value {} {}} [r hmget hmgetbatchhfetest alive expired missing]
         assert_equal {} [r hget hmgetbatchhfetest expired]
+
+        r DEBUG SET-ACTIVE-EXPIRE 1
+    } {OK} {needs:debug}
+
+    test {MEMORY USAGE counts expired but unreaped hash fields} {
+        r DEBUG SET-ACTIVE-EXPIRE 0
+
+        # One small live field and 99 large fields that expire right away.
+        # With active expiry off nothing is reclaimed, so the large fields
+        # still occupy memory. If the size estimate sampled only live fields
+        # it would extrapolate the small one across the whole table and
+        # report a few hundred bytes for a ~100KB hash.
+        r del memusagehfe
+        r hset memusagehfe live v
+        set value [string repeat x 1000]
+        for {set i 1} {$i <= 99} {incr i} {
+            r hset memusagehfe f$i $value
+        }
+        assert_encoding hashtable memusagehfe
+        set fields {}
+        for {set i 1} {$i <= 99} {incr i} {
+            lappend fields f$i
+        }
+        assert_equal 99 [llength [r hpexpire memusagehfe 1 fields 99 {*}$fields]]
+        after 5
+        assert_equal 100 [r hlen memusagehfe]
+        assert_equal {} [r hget memusagehfe f1]
+
+        assert_morethan [r memory usage memusagehfe samples 0] 99000
 
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
@@ -4439,8 +4563,9 @@ start_server {tags {"hashexpire external:skip"}} {
             while {$i < $read_amount} {
                 set curr_read [$rd_replica read]
                 
-                # Skip lines with INFO commands
-                if {[regexp {\"info\"} $curr_read] || [regexp {\"SELECT\"} $curr_read]} {
+                # Skip lines with INFO and SELECT commands, and the pings the
+                # primary sends at regular intervals in the replication stream.
+                if {[regexp {\"info\"} $curr_read] || [regexp {\"SELECT\"} $curr_read] || [regexp {\"ping\"} $curr_read]} {
                     continue
                 }
                 lappend res $curr_read
@@ -4849,7 +4974,7 @@ start_server {tags {"hash"}} {
        r config set import-mode yes
        assert_equal [r hsetex myhash exat 0 fields 2 f2 v2 f3 v3] 1
        assert_equal [r hlen myhash] 3
-       assert_equal [r OBJECT ENCODING myhash] "hashtable"
+       assert_equal [r OBJECT ENCODING myhash] "listpack"
        r config set import-mode no
        wait_for_condition 30 100 {
            [r hlen myhash] == 1
@@ -4997,6 +5122,272 @@ start_server {tags {"hashexpire"}} {
         # Re-enable active expiration
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
+
+    test {RESTORE rejects a hash payload that repeats an expired field} {
+        test_config_set r hash-max-listpack-entries 128
+        test_config_set r hash-max-listpack-value 64
+        test_defer {r DEL src{t} dup{t}}
+        r HSETEX src{t} EX 1000 FIELDS 3 a x b yy c z
+        assert_encoding listpack src{t}
+
+        # After the type and length bytes, each pair is a field, a value and
+        # an 8-byte expiry. Expire the first 'a', which RESTORE loads but hides.
+        set payload [r DUMP src{t}]
+        assert_equal {a c} [list [string index $payload 3] [string index $payload 28]]
+        set payload [string replace $payload 6 13 [binary format w 1]]
+        r DEBUG SET-SKIP-CHECKSUM-VALIDATION 1
+        test_defer {r DEBUG SET-SKIP-CHECKSUM-VALIDATION 0}
+        r DEBUG SET-ACTIVE-EXPIRE 0
+        test_defer {r DEBUG SET-ACTIVE-EXPIRE 1}
+        test_config_set r hash-max-listpack-entries 1
+        assert_equal OK [r RESTORE dup{t} 0 $payload]
+        assert_encoding hashtable dup{t}
+        assert_equal {0 yy} [list [r HEXISTS dup{t} a] [r HGET dup{t} b]]
+        r DEL dup{t}
+
+        # Rename 'c' to 'a' and load it as a listpack, a hashtable from the
+        # start, and a listpack that converts when 'b yy' exceeds
+        # hash-max-listpack-value.
+        set payload [string replace $payload 28 28 a]
+        foreach {entries value} {128 64 1 64 128 1} {
+            test_config_set r hash-max-listpack-entries $entries
+            test_config_set r hash-max-listpack-value $value
+            assert_error {*Bad data format*} {r RESTORE dup{t} 0 $payload}
+            assert_equal 0 [r EXISTS dup{t}]
+        }
+    } {} {needs:debug}
+}
+
+start_server {tags {"hash expire listpack"}} {
+    set original_max_value [lindex [r config get hash-max-listpack-value] 1]
+    set original_max_entries [lindex [r config get hash-max-listpack-entries] 1]
+    r config set hash-max-listpack-entries 128
+
+    test "Volatile-count header tracks listpack expiry transitions" {
+        r del myhash
+        r hset myhash f1 v1 f2 v2 f3 v3
+        assert_encoding listpack myhash
+        assert_equal 0 [get_keys_with_volatile_items r]
+
+        # 0 -> 1: first expiry creates the aggregate header
+        assert_equal {1} [r hexpire myhash 1000 FIELDS 1 f1]
+        assert_equal 1 [get_keys_with_volatile_items r]
+
+        # 1 -> 2 -> 1: add another, then persist one
+        assert_equal {1} [r hexpire myhash 1000 FIELDS 1 f2]
+        assert_equal {1} [r hpersist myhash FIELDS 1 f1]
+        assert_equal 1 [get_keys_with_volatile_items r]
+
+        # 1 -> 0: last volatile field persisted, header removed
+        assert_equal {1} [r hpersist myhash FIELDS 1 f2]
+        assert_equal 0 [get_keys_with_volatile_items r]
+        assert_equal 3 [r hlen myhash]
+    }
+
+    test "Volatile-count header follows HDEL of a volatile field" {
+        r del myhash
+        r hset myhash f1 v1 f2 v2
+        r hexpire myhash 1000 FIELDS 1 f1
+        assert_equal 1 [get_keys_with_volatile_items r]
+        r hdel myhash f1
+        assert_equal 0 [get_keys_with_volatile_items r]
+        assert_equal {v2} [r hget myhash f2]
+    }
+
+    test "Volatile-count header survives RDB reload and DUMP/RESTORE" {
+        r del myhash
+        r hset myhash f1 v1 f2 v2
+        r hsetex myhash EX 1000 FIELDS 1 t1 x1
+        assert_encoding listpack myhash
+        r debug reload
+        assert_encoding listpack myhash
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_range [lindex [r httl myhash FIELDS 1 t1] 0] 1 1000
+
+        set d [r dump myhash]
+        r del myhash
+        r restore myhash 0 $d
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_range [lindex [r httl myhash FIELDS 1 t1] 0] 1 1000
+    } {} {needs:debug}
+
+    test "Volatile-count header cleared when active expiry reaps last field" {
+        r del myhash
+        r hset myhash f1 v1
+        r hpexpire myhash 50 FIELDS 1 f1
+        assert_equal 1 [get_keys_with_volatile_items r]
+        wait_for_condition 50 100 {
+            [get_keys_with_volatile_items r] == 0
+        } else {
+            fail "volatile tracking not cleared after reap"
+        }
+    }
+
+    # A HASH_2 payload that makes the loader convert to a hashtable only after
+    # a volatile field has landed in the listpack: 'a' and 'b' are one byte and
+    # stay under the lowered value threshold, field 'cc' does not. The loader
+    # installs the aggregate volatile-count header after its listpack loop, so
+    # at conversion time the listpack does not have one yet.
+    r config set hash-max-listpack-value $original_max_value
+    r del myhash
+    r hset myhash a b cc dd
+    r hexpire myhash 1000 FIELDS 1 a
+    assert_encoding listpack myhash
+    set mid_load_payload [r dump myhash]
+    r config set hash-max-listpack-value 1
+
+    test "RESTORE tracks field TTLs when the load converts mid-listpack" {
+        r del myhash
+        r restore myhash 0 $mid_load_payload
+        assert_encoding hashtable myhash
+
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_range [lindex [r httl myhash FIELDS 1 a] 0] 1 1000
+        assert_equal 1 [r hdel myhash a]
+        assert_equal 0 [get_keys_with_volatile_items r]
+        assert_equal {dd} [r hget myhash cc]
+    }
+
+    test "Field TTLs survive a save after a mid-listpack conversion" {
+        # An untracked expiry also makes the save pick RDB_TYPE_HASH over
+        # RDB_TYPE_HASH_2, dropping the TTL instead of crashing.
+        r del myhash
+        r restore myhash 0 $mid_load_payload
+        r debug reload
+        assert_range [lindex [r httl myhash FIELDS 1 a] 0] 1 1000
+    } {} {needs:debug}
+
+    test "Conversion carries an expired-but-unreaped field into the hashtable" {
+        r DEBUG SET-ACTIVE-EXPIRE 0
+        # Earlier tests in this block leave hash-max-listpack-value at 1
+        r config set hash-max-listpack-value $original_max_value
+        r config set hash-max-listpack-entries $original_max_entries
+        r del myhash
+        r hset myhash f1 v1 f2 v2
+        r hpexpire myhash 1 FIELDS 1 f1
+        wait_for_condition 100 10 {
+            [r hexists myhash f1] == 0
+        } else {
+            fail "Field f1 was never logically expired"
+        }
+        assert_encoding listpack myhash
+        # f1 is hidden from reads but still present and still counted
+        assert_equal 2 [r hlen myhash]
+        assert_equal 1 [get_keys_with_volatile_items r]
+
+        # A value over hash-max-listpack-value forces listpack -> hashtable.
+        # The conversion has to carry f1 over instead of dropping it: dropping
+        # it deletes a field as a side effect of an encoding change, with no
+        # HDEL propagated, no hexpired notification and no expired_fields bump.
+        r hset myhash f3 [string repeat x 128]
+        assert_encoding hashtable myhash
+        assert_equal 3 [r hlen myhash]
+        assert_equal 0 [r hexists myhash f1]
+        assert_equal 1 [get_keys_with_volatile_items r]
+
+        # f1 is the hash's only volatile field, so a conversion that dropped it
+        # would leave the db tracking the key as volatile while the object is
+        # not, and the field-expire cron would abort in fieldExpireScanCallback
+        # on hashTypeHasVolatileFields().
+        set initial_expired [info_field [r info stats] expired_fields]
+        r DEBUG SET-ACTIVE-EXPIRE 1
+        wait_for_active_expiry r myhash 2 $initial_expired 1
+        assert_equal {PONG} [r ping]
+        assert_equal 0 [get_keys_with_volatile_items r]
+    } {} {needs:debug}
+
+    test "Conversion does not leave field TTLs globally ignored" {
+        r DEBUG SET-ACTIVE-EXPIRE 0
+        r config set hash-max-listpack-value $original_max_value
+        r config set hash-max-listpack-entries 16
+        r del victimhash{t} otherhash{t}
+        r hset victimhash{t} g1 v1 g2 v2
+        r hpexpire victimhash{t} 1 FIELDS 1 g1
+        wait_for_condition 100 10 {
+            [r hexists victimhash{t} g1] == 0
+        } else {
+            fail "Field g1 was never logically expired"
+        }
+        assert_encoding listpack victimhash{t}
+
+        # Convert an unrelated hash by crossing hash-max-listpack-entries. That
+        # conversion is the last statement of hashTypeSet()'s listpack branch,
+        # which returns without running the ignore-TTL reset its hashtable
+        # branch ends with, so a conversion that leaves the ignore-TTL state set
+        # leaks it to every later listpack hash in the server.
+        for {set i 1} {$i <= 16} {incr i} { r hset otherhash{t} f$i v$i }
+        assert_encoding listpack otherhash{t}
+        r hset otherhash{t} f17 v17
+        assert_encoding hashtable otherhash{t}
+
+        # victimhash{t} was never touched, so g1 must still be hidden
+        assert_equal 0 [r hexists victimhash{t} g1]
+        assert_equal {} [r hget victimhash{t} g1]
+        assert_equal {g2 v2} [r hgetall victimhash{t}]
+
+        r config set hash-max-listpack-entries $original_max_entries
+        r DEBUG SET-ACTIVE-EXPIRE 1
+    } {OK} {needs:debug}
+
+    foreach live_ttl_fields {0 3} {
+        test "Conversion tracks every expired-but-unreaped field (live volatile fields: $live_ttl_fields)" {
+            r DEBUG SET-ACTIVE-EXPIRE 0
+            r config set hash-max-listpack-value $original_max_value
+            r config set hash-max-listpack-entries $original_max_entries
+            # Earlier tests leave expired fields behind; they would be reaped
+            # below and skew the expired_fields count.
+            r flushall
+            r hset myhash p v e1 v e2 v e3 v
+            r hpexpire myhash 1 FIELDS 3 e1 e2 e3
+            for {set i 1} {$i <= $live_ttl_fields} {incr i} {
+                r hsetex myhash PX 100000 FIELDS 1 l$i v
+            }
+            wait_for_condition 100 10 {
+                [r hexists myhash e1] == 0 && [r hexists myhash e2] == 0 && [r hexists myhash e3] == 0
+            } else {
+                fail "Fields e1, e2 and e3 were never logically expired"
+            }
+            assert_encoding listpack myhash
+            set original_notify [lindex [r config get notify-keyspace-events] 1]
+            set rd [setup_single_keyspace_notification r]
+
+            # The conversion registers each expiring entry in the volatile set.
+            # The first one creates the set and switches the hashtable to the
+            # TTL-validating type, so every expired field must still be
+            # tracked after that, not only the first one visited.
+            r hset myhash big [string repeat x 128]
+            assert_encoding hashtable myhash
+            set expected_len [expr {2 + $live_ttl_fields}]
+
+            # All three expired fields must be reaped. An untracked one is
+            # never reaped: it stays counted by HLEN and either reappears with
+            # its value (once the volatile set empties) or stays hidden.
+            set initial_expired [info_field [r info stats] expired_fields]
+            r DEBUG SET-ACTIVE-EXPIRE 1
+            wait_for_active_expiry r myhash $expected_len $initial_expired 3
+            assert_equal {} [lsearch -all -inline -glob [r hkeys myhash] e*]
+
+            # Writing to the field must work too. With an untracked entry this
+            # crashed in the volatile set update or removal.
+            assert_equal 1 [r hset myhash e1 n]
+            assert_equal {1} [r hexpire myhash 100 FIELDS 1 e1]
+            assert_equal {1} [r hpersist myhash FIELDS 1 e1]
+            assert_equal 1 [r hdel myhash e1]
+            assert_equal $expected_len [r hlen myhash]
+            assert_equal {PONG} [r ping]
+
+            # Active expiry reaps the three fields in one batch, which emits a
+            # single hexpired. The writes to e1 must not emit another one: that
+            # only happens when a write overwrites a field that expired but was
+            # never reaped.
+            assert_keyevent_patterns $rd myhash hset hexpired hset hexpire hpersist hdel
+            $rd close
+            r config set notify-keyspace-events $original_notify
+        } {OK} {needs:debug}
+    }
+
+    r config set hash-max-listpack-value $original_max_value
+    r config set hash-max-listpack-entries $original_max_entries
 }
 
 start_server {tags {"hashexpire"}} {
@@ -5104,4 +5495,445 @@ start_server {tags {"hashexpire external:skip"}} {
     }
 
     $r2 close
+}
+
+start_server {tags {"hashexpire external:skip"}} {
+    start_server {tags {needs:repl external:skip}} {
+        set primary [srv -1 client]
+        set primary_host [srv -1 host]
+        set primary_port [srv -1 port]
+        set replica [srv 0 client]
+
+        test {Conversion of a hash holding an expired-but-unreaped field keeps the replica in sync} {
+            lassign [setup_replication_test $primary $replica $primary_host $primary_port] primary_initial_expired replica_initial_expired
+
+            # Keep the reaper off both sides so it cannot collect f1 before the
+            # conversion runs.
+            $primary DEBUG SET-ACTIVE-EXPIRE 0
+            $replica DEBUG SET-ACTIVE-EXPIRE 0
+
+            # f4 carries a long TTL only so the hash still has a volatile field
+            # once f1 expires.
+            $primary HSET myhash f1 v1 f2 v2 f4 v4
+            $primary HPEXPIRE myhash 1 FIELDS 1 f1
+            $primary HPEXPIRE myhash 100000 FIELDS 1 f4
+            wait_for_condition 100 10 {
+                [$primary HEXISTS myhash f1] == 0
+            } else {
+                fail "Field f1 was never logically expired on the primary"
+            }
+            wait_for_ofs_sync $primary $replica
+            assert_equal 3 [$primary HLEN myhash]
+            assert_equal 3 [$replica HLEN myhash]
+
+            # A value over hash-max-listpack-value converts on both sides.
+            $primary HSET myhash f3 [string repeat x 128]
+            wait_for_ofs_sync $primary $replica
+            assert_equal {hashtable} [$primary object encoding myhash]
+            assert_equal {hashtable} [$replica object encoding myhash]
+
+            # The primary must not drop f1 here. The replica keeps expired
+            # fields until the primary tells it to delete them, so a primary
+            # that forgets f1 during the conversion never sends that deletion
+            # and the two diverge for the life of the replication link.
+            assert_equal 4 [$primary HLEN myhash]
+            assert_equal [$primary HLEN myhash] [$replica HLEN myhash]
+
+            # With f1 carried over, the normal reaper deletes it and propagates
+            # the deletion, so both sides converge.
+            $primary DEBUG SET-ACTIVE-EXPIRE 1
+            $replica DEBUG SET-ACTIVE-EXPIRE 1
+            wait_for_active_expiry $primary myhash 3 $primary_initial_expired 1
+            wait_for_ofs_sync $primary $replica
+            assert_equal 3 [$replica HLEN myhash]
+            assert_equal {} [$replica HGET myhash f1]
+            assert_equal {f2 f3 f4} [lsort [$replica HKEYS myhash]]
+        } {} {needs:debug}
+
+        # The value size picks the encoding on both sides.
+        foreach {encoding f2_value} [list listpack v2 hashtable [string repeat x 128]] {
+            test "COPY of a hash holding an expired-but-unreaped field keeps the replica in sync - $encoding" {
+                lassign [setup_replication_test $primary $replica $primary_host $primary_port] primary_initial_expired replica_initial_expired
+
+                $primary DEBUG SET-ACTIVE-EXPIRE 0
+                $replica DEBUG SET-ACTIVE-EXPIRE 0
+
+                $primary HSET myhash f1 v1 f2 $f2_value
+                $primary HPEXPIRE myhash 1 FIELDS 1 f1
+                wait_for_condition 100 10 {
+                    [$primary HEXISTS myhash f1] == 0
+                } else {
+                    fail "Field f1 was never logically expired on the primary"
+                }
+                assert_equal $encoding [$primary object encoding myhash]
+
+                # The replica ignores field expiry while applying COPY, so its
+                # copy has f1. The primary has to copy f1 too, otherwise it
+                # never propagates the deletion of f1 from the copy.
+                $primary COPY myhash mycopy
+                wait_for_ofs_sync $primary $replica
+                assert_equal $encoding [$primary object encoding mycopy]
+                assert_equal $encoding [$replica object encoding mycopy]
+                assert_equal 2 [$primary HLEN mycopy]
+                assert_equal [$primary HLEN mycopy] [$replica HLEN mycopy]
+                # The copy must be tracked, otherwise active expiry never reaps f1 from it.
+                assert_equal 2 [get_keys_with_volatile_items $primary]
+
+                $primary DEBUG SET-ACTIVE-EXPIRE 1
+                $replica DEBUG SET-ACTIVE-EXPIRE 1
+                wait_for_active_expiry $primary mycopy 1 $primary_initial_expired 2
+                wait_for_ofs_sync $primary $replica
+                assert_equal {f2} [$replica HKEYS mycopy]
+                assert_equal {f2} [$replica HKEYS myhash]
+            } {} {needs:debug}
+        }
+    }
+}
+
+# Loading and the replication stream ignore field expiry, so HDEL, HGETDEL,
+# HPERSIST and HEXPIRE must not propagate an expired field that they treat as
+# nonexistent but active expiry has not yet reclaimed.
+start_server {tags {"hashexpire needs:debug external:skip"}} {
+    r debug set-active-expire 0
+    set exat [get_long_expire_value HEXPIREAT]
+
+    # myhash holds live and live2 with a TTL, nottl without one, and an expired
+    # field that the server does not serve.
+    proc setup_expired_field_stream {encoding} {
+        r flushall
+        r hset myhash nottl v
+        r hsetex myhash PX 100000 FIELDS 2 live v live2 v
+        r hsetex myhash PX 1 FIELDS 1 expired v
+        wait_for_condition 50 10 {
+            [r hexists myhash expired] == 0
+        } else {
+            fail "Hash is showing expired elements"
+        }
+        assert_equal 4 [r hlen myhash]
+        assert_encoding $encoding myhash
+    }
+
+    foreach {encoding max_entries} {listpack 128 hashtable 0} {
+        r config set hash-max-listpack-entries $max_entries
+
+        foreach {name cmd expected} [list \
+            HDEL "hdel myhash expired live" "hdel myhash live" \
+            HGETDEL "hgetdel myhash FIELDS 2 expired live" "hdel myhash live" \
+            {HDEL multiple} "hdel myhash live expired live2" "hdel myhash live live2" \
+            {HGETDEL multiple} "hgetdel myhash FIELDS 3 live expired live2" "hdel myhash live live2" \
+            {HGETDEL no skip} "hgetdel myhash FIELDS 1 live" "hgetdel myhash FIELDS 1 live" \
+            HPERSIST "hpersist myhash FIELDS 2 expired live" "hpersist myhash FIELDS 1 live" \
+            HEXPIREAT "hexpireat myhash $exat XX GT FIELDS 2 expired live" "hpexpireat myhash [expr {$exat * 1000}] XX GT FIELDS 1 live" \
+            HPEXPIREAT "hpexpireat myhash [expr {$exat * 1000}] XX GT FIELDS 2 expired live" "hpexpireat myhash [expr {$exat * 1000}] XX GT FIELDS 1 live" \
+            HEXPIRE "hexpire myhash 1000 FIELDS 2 expired live" "hpexpireat myhash * FIELDS 1 live" \
+            HPEXPIRE "hpexpire myhash 1000000 FIELDS 2 expired live" "hpexpireat myhash * FIELDS 1 live" \
+            {HPERSIST multiple} "hpersist myhash FIELDS 4 live expired missing live2" "hpersist myhash FIELDS 2 live live2" \
+            {HEXPIREAT multiple} "hexpireat myhash $exat XX GT FIELDS 4 live expired missing live2" "hpexpireat myhash [expr {$exat * 1000}] XX GT FIELDS 2 live live2" \
+            {HDEL trailing} "hdel myhash live expired" "hdel myhash live" \
+            {HGETDEL trailing} "hgetdel myhash FIELDS 2 live expired" "hdel myhash live" \
+            {HPERSIST trailing} "hpersist myhash FIELDS 2 live expired" "hpersist myhash FIELDS 1 live" \
+            {HEXPIREAT trailing} "hexpireat myhash $exat XX GT FIELDS 2 live expired" "hpexpireat myhash [expr {$exat * 1000}] XX GT FIELDS 1 live" \
+            {HPERSIST no TTL} "hpersist myhash FIELDS 3 nottl expired live" "hpersist myhash FIELDS 2 nottl live" \
+            {HEXPIREAT condition not met} "hexpireat myhash $exat XX GT FIELDS 3 nottl expired live" "hpexpireat myhash [expr {$exat * 1000}] XX GT FIELDS 2 nottl live" \
+            {HEXPIREAT past time} "hexpireat myhash 1 FIELDS 2 expired live" "hdel myhash live"] {
+            test "$name does not propagate the expired field - $encoding" {
+                setup_expired_field_stream $encoding
+                set repl [attach_to_replication_stream]
+                r {*}$cmd
+                assert_replication_stream $repl [list {select *} $expected]
+                close_replication_stream $repl
+            }
+        }
+
+        foreach {name cmd} [list \
+            HDEL "hdel myhash expired missing" \
+            HGETDEL "hgetdel myhash FIELDS 2 expired missing" \
+            HPERSIST "hpersist myhash FIELDS 2 expired missing" \
+            HEXPIREAT "hexpireat myhash $exat XX GT FIELDS 2 expired missing"] {
+            test "$name that changes no field propagates nothing - $encoding" {
+                setup_expired_field_stream $encoding
+                set repl [attach_to_replication_stream]
+                r {*}$cmd
+                r set marker 1
+                assert_replication_stream $repl {{select *} {set marker 1}}
+                close_replication_stream $repl
+            }
+        }
+    }
+}
+
+# A replica applies its primary's stream ignoring field expiry, so an expired
+# field that HDEL, HGETDEL, HPERSIST or HEXPIRE treats as nonexistent, but
+# active expiry has not yet reclaimed, must not be applied on the replica.
+start_server {tags {"hashexpire external:skip"}} {
+    start_server {tags {needs:repl needs:debug external:skip}} {
+        set primary [srv -1 client]
+        set replica [srv 0 client]
+        $replica replicaof [srv -1 host] [srv -1 port]
+        wait_for_sync $replica
+        $primary debug set-active-expire 0
+
+        # myhash holds a live field and an expired one that neither server serves.
+        proc setup_expired_field {primary replica} {
+            $primary flushall
+            $primary hsetex myhash PX 100000 FIELDS 1 live v
+            $primary hsetex myhash PX 1 FIELDS 1 expired v
+            wait_for_condition 50 10 {
+                [$primary hexists myhash expired] == 0
+            } else {
+                fail "Hash is showing expired elements"
+            }
+            wait_for_ofs_sync $primary $replica
+            assert_equal {} [$primary hget myhash expired]
+            assert_equal {} [$replica hget myhash expired]
+        }
+
+        foreach {encoding max_entries} {listpack 128 hashtable 0} {
+            $primary config set hash-max-listpack-entries $max_entries
+            $replica config set hash-max-listpack-entries $max_entries
+
+            test "HPERSIST of an expired field is not applied on the replica - $encoding" {
+                setup_expired_field $primary $replica
+                assert_equal $encoding [$primary object encoding myhash]
+
+                # The primary reports the field as nonexistent.
+                assert_equal {-2 1} [$primary hpersist myhash FIELDS 2 expired live]
+                wait_for_ofs_sync $primary $replica
+
+                assert_equal {} [$primary hget myhash expired]
+                assert_equal {} [$replica hget myhash expired]
+                assert_equal -2 [$replica hpttl myhash FIELDS 1 expired]
+            }
+
+            test "HEXPIRE of an expired field is not applied on the replica - $encoding" {
+                setup_expired_field $primary $replica
+
+                assert_equal {-2 1} [$primary hexpire myhash 100 FIELDS 2 expired live]
+                wait_for_ofs_sync $primary $replica
+
+                assert_equal {} [$primary hget myhash expired]
+                assert_equal {} [$replica hget myhash expired]
+                assert_equal -2 [$replica httl myhash FIELDS 1 expired]
+            }
+
+            test "HDEL of an expired field is not applied on the replica - $encoding" {
+                setup_expired_field $primary $replica
+
+                # The primary deletes live and keeps the key for the stored expired field.
+                assert_equal 1 [$primary hdel myhash live expired]
+                wait_for_ofs_sync $primary $replica
+
+                assert_equal 1 [$primary exists myhash]
+                assert_equal 1 [$replica exists myhash]
+            }
+
+            test "HGETDEL of an expired field is not applied on the replica - $encoding" {
+                setup_expired_field $primary $replica
+
+                assert_equal {{} v} [$primary hgetdel myhash FIELDS 2 expired live]
+                wait_for_ofs_sync $primary $replica
+
+                assert_equal 1 [$primary exists myhash]
+                assert_equal 1 [$replica exists myhash]
+            }
+        }
+    }
+}
+
+# Loading ignores field expiry as well, so the same commands must not be
+# applied to an expired field when the AOF is replayed.
+start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appendonly yes appendfsync always}} {
+    r debug set-active-expire 0
+
+    # myhash holds a live field and an expired one that the server does not serve.
+    proc setup_expired_field_aof {} {
+        r flushall
+        r hsetex myhash PX 100000 FIELDS 1 live v
+        r hsetex myhash PX 1 FIELDS 1 expired v
+        wait_for_condition 50 10 {
+            [r hexists myhash expired] == 0
+        } else {
+            fail "Hash is showing expired elements"
+        }
+    }
+
+    foreach {encoding max_entries} {listpack 128 hashtable 0} {
+        r config set hash-max-listpack-entries $max_entries
+
+        test "HPERSIST of an expired field is not applied when loading the AOF - $encoding" {
+            setup_expired_field_aof
+            assert_encoding $encoding myhash
+            assert_equal {-2 1} [r hpersist myhash FIELDS 2 expired live]
+
+            r debug loadaof
+            assert_equal -1 [r hpttl myhash FIELDS 1 live]
+            assert_equal {} [r hget myhash expired]
+            assert_equal -2 [r hpttl myhash FIELDS 1 expired]
+        }
+
+        test "HEXPIRE of an expired field is not applied when loading the AOF - $encoding" {
+            setup_expired_field_aof
+            assert_equal {-2 1} [r hexpire myhash 100 FIELDS 2 expired live]
+
+            r debug loadaof
+            assert_morethan [r httl myhash FIELDS 1 live] 0
+            assert_equal {} [r hget myhash expired]
+            assert_equal -2 [r httl myhash FIELDS 1 expired]
+        }
+
+        test "HDEL of an expired field is not applied when loading the AOF - $encoding" {
+            setup_expired_field_aof
+            assert_equal 1 [r hdel myhash expired live]
+
+            r debug loadaof
+            assert_equal 0 [r hexists myhash live]
+            assert_equal 1 [r exists myhash]
+        }
+
+        test "HGETDEL of an expired field is not applied when loading the AOF - $encoding" {
+            setup_expired_field_aof
+            assert_equal {{} v} [r hgetdel myhash FIELDS 2 expired live]
+
+            r debug loadaof
+            assert_equal 0 [r hexists myhash live]
+            assert_equal 1 [r exists myhash]
+        }
+    }
+}
+
+start_server {tags {hashexpire aof external:skip} overrides {appendonly yes appendfsync always auto-aof-rewrite-percentage 0}} {
+    test {HINCRBY preserves large integers after AOF restart} {
+        set expiry [expr {[clock milliseconds] + 600000}]
+        r hset myhash expiring 9007199254740992 persistent 9007199254740992
+        r hpexpireat myhash $expiry FIELDS 1 expiring
+
+        # Exercise both the HSETEX and HSET propagation paths.
+        assert_equal 9007199254740993 [r hincrby myhash expiring 1]
+        assert_equal 9007199254740993 [r hincrby myhash persistent 1]
+
+        restart_server 0 true false
+
+        assert_equal {9007199254740993 9007199254740993} [r hmget myhash expiring persistent]
+        assert_equal [list $expiry -1] [r hpexpiretime myhash FIELDS 2 expiring persistent]
+    }
+}
+
+# Replicas must preserve expired-but-unreaped volatile hash fields during RESP
+# BGREWRITEAOF and reload so they remain consistent with the primary.
+start_server {tags {"hashexpire aof needs:repl needs:debug external:skip"}} {
+    start_server {overrides {appendonly yes aof-use-rdb-preamble no auto-aof-rewrite-percentage 0}} {
+        set primary [srv -1 client]
+        set primary_host [srv -1 host]
+        set primary_port [srv -1 port]
+        set replica [srv 0 client]
+
+        $primary debug set-active-expire 0
+        $replica replicaof $primary_host $primary_port
+        wait_for_condition 50 100 {
+            [s 0 master_link_status] eq {up}
+        } else {
+            fail "Replication not started."
+        }
+        # Wait for the initial AOF rewrite triggered by restartAOFAfterSYNC().
+        waitForBgrewriteaof $replica
+
+        foreach {encoding max_entries} {listpack 128 hashtable 0} {
+            test "Replica RESP BGREWRITEAOF preserves expired volatile hash fields - $encoding" {
+                $primary flushall
+                $primary config set hash-max-listpack-entries $max_entries
+                $replica config set hash-max-listpack-entries $max_entries
+
+                $primary hset mixed persist vp
+                $primary hsetex mixed PX 100000 FIELDS 1 live vl
+                $primary hsetex mixed PX 10 FIELDS 1 expired ve
+                $primary hsetex only_expired PX 10 FIELDS 1 expired ve2
+
+                wait_for_ofs_sync $primary $replica
+
+                wait_for_condition 50 50 {
+                    [$primary hexists mixed expired] == 0 &&
+                    [$primary hexists only_expired expired] == 0 &&
+                    [$replica hexists mixed expired] == 0 &&
+                    [$replica hexists only_expired expired] == 0
+                } else {
+                    fail "Hash fields did not expire"
+                }
+
+                assert_equal $encoding [$primary object encoding mixed]
+                assert_equal $encoding [$replica object encoding mixed]
+                assert_equal 3 [$primary hlen mixed]
+                assert_equal 3 [$replica hlen mixed]
+                assert_equal 1 [$primary hlen only_expired]
+                assert_equal 1 [$replica hlen only_expired]
+
+                set digest_before [$primary debug digest]
+                assert_equal $digest_before [$replica debug digest]
+
+                $replica bgrewriteaof
+                waitForBgrewriteaof $replica
+                assert_equal ok [status $replica aof_last_bgrewrite_status]
+                $replica debug loadaof
+
+                assert_equal 3 [$replica hlen mixed]
+                assert_equal 1 [$replica exists only_expired]
+                assert_equal 1 [$replica hlen only_expired]
+                assert_equal vp [$replica hget mixed persist]
+                assert_equal vl [$replica hget mixed live]
+                assert_morethan [$replica hpttl mixed FIELDS 1 live] 0
+                assert_equal {} [$replica hget mixed expired]
+                assert_equal -2 [$replica hpttl mixed FIELDS 1 expired]
+                assert_equal {} [$replica hget only_expired expired]
+                assert_equal -2 [$replica hpttl only_expired FIELDS 1 expired]
+                assert_equal $digest_before [$replica debug digest]
+            }
+        }
+    }
+}
+
+# Servers in import-mode must also preserve expired-but-unreaped volatile hash
+# fields during RESP BGREWRITEAOF and reload until an explicit HDEL/DEL arrives.
+start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appendonly yes aof-use-rdb-preamble no auto-aof-rewrite-percentage 0}} {
+    r config set import-mode yes
+
+    foreach {encoding max_entries} {listpack 128 hashtable 0} {
+        test "Import-mode RESP BGREWRITEAOF preserves expired volatile hash fields - $encoding" {
+            r flushall
+            r config set hash-max-listpack-entries $max_entries
+
+            r hset mixed persist vp
+            r hsetex mixed PX 100000 FIELDS 1 live vl
+            r hsetex mixed PX 10 FIELDS 1 expired ve
+            r hsetex only_expired PX 10 FIELDS 1 expired ve2
+
+            wait_for_condition 50 50 {
+                [r hexists mixed expired] == 0 &&
+                [r hexists only_expired expired] == 0
+            } else {
+                fail "Hash fields did not expire"
+            }
+
+            assert_equal $encoding [r object encoding mixed]
+            assert_equal 3 [r hlen mixed]
+            assert_equal 1 [r hlen only_expired]
+
+            set digest_before [r debug digest]
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_equal ok [s 0 aof_last_bgrewrite_status]
+            r debug loadaof
+
+            assert_equal 3 [r hlen mixed]
+            assert_equal 1 [r exists only_expired]
+            assert_equal 1 [r hlen only_expired]
+            assert_equal vp [r hget mixed persist]
+            assert_equal vl [r hget mixed live]
+            assert_morethan [r hpttl mixed FIELDS 1 live] 0
+            assert_equal {} [r hget mixed expired]
+            assert_equal -2 [r hpttl mixed FIELDS 1 expired]
+            assert_equal {} [r hget only_expired expired]
+            assert_equal -2 [r hpttl only_expired FIELDS 1 expired]
+            assert_equal $digest_before [r debug digest]
+        }
+    }
 }

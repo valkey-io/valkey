@@ -1396,25 +1396,52 @@ compressionAlgo replSelectFullSyncCompression(int replica_capa) {
     return replicaAcceptsCompressionAlgorithm(replica_capa, disk_algo) ? disk_algo : ALGO_NONE;
 }
 
-/* Whether a replica waiting for a full sync belongs to the cohort described by the
- * given requirements, RDB version and codec, i.e. whether it can share that sync.
- * Replicas that don't match are served by a separate one. */
-bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo compr) {
-    return replica->repl_data->replica_req == req &&
-           replicaRdbVersion(replica) == rdbver &&
-           replSelectFullSyncCompression(replica->repl_data->replica_capa) == compr;
+/* Why a forkless save can't serve a sync cohort, on top of the reasons in
+ * forklessSaveFallbackReason(). */
+static forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr) {
+    if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) return FORKLESS_FALLBACK_EXCLUDE_DATA;
+    if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) return FORKLESS_FALLBACK_MISSING_INBAND_REPL;
+    if (compr != ALGO_NONE) return FORKLESS_FALLBACK_COMPRESSION;
+    return FORKLESS_FALLBACK_NONE;
+}
+
+/* Whether a full sync to this replica can be a forkless sync. Assumes a socket
+ * target, as dual channel is only negotiated with diskless sync. */
+static bool replicaCanUseForklessSync(client *c) {
+    int capa = c->repl_data->replica_capa;
+    return server.forkless_policy == FORKLESS_POLICY_PREFER_FORKLESS &&
+           forklessSaveFallbackReason() == FORKLESS_FALLBACK_NONE &&
+           forklessSyncFallbackReason(1, c->repl_data->replica_req, capa, replSelectFullSyncCompression(capa)) ==
+               FORKLESS_FALLBACK_NONE;
+}
+
+/* The cohort a replica waiting for a full sync belongs to. */
+static replCohortKey replicaCohortKey(client *replica) {
+    replCohortKey key;
+    key.req = replica->repl_data->replica_req;
+    key.rdbver = replicaRdbVersion(replica);
+    key.compr = replSelectFullSyncCompression(replica->repl_data->replica_capa);
+    return key;
+}
+
+/* Whether a replica waiting for a full sync belongs to the given cohort, i.e.
+ * whether it can share that sync. Replicas that don't match are served by a
+ * separate one. */
+bool isReplicaInCohort(client *replica, const replCohortKey *key) {
+    replCohortKey replica_key = replicaCohortKey(replica);
+    return replica_key.req == key->req && replica_key.rdbver == key->rdbver && replica_key.compr == key->compr;
 }
 
 /* Set up every WAIT_BGSAVE_START replica of this cohort for full resync at the
  * given initial offset */
-static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlgo compr, long long offset) {
+static void setupCohortReplicasForFullResync(const replCohortKey *key, long long offset) {
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li))) {
         client *replica = ln->value;
         if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_START) continue;
-        if (!isReplicaInCohort(replica, req, rdbver, compr)) continue;
+        if (!isReplicaInCohort(replica, key)) continue;
         replicationSetupReplicaForFullResync(replica, offset);
     }
 }
@@ -1426,18 +1453,20 @@ static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlg
  * of the replicas waiting for this BGSAVE, so represents the replica capabilities
  * all the replicas support. Can be tested via REPLICA_CAPA_* macros.
  *
- * The rdbver argument is the RDB version to use. It should be calculated based
- * on what the replicas reported using REPLCONF VERSION.
+ * The cohort_key argument describes the cohort of waiting replicas this BGSAVE
+ * serves, including the RDB version to use.
  *
  * Side effect, other than starting a BGSAVE: the replicas in WAIT_START state
  * are handled, by preparing them for a full sync if the BGSAVE was successfully
  * started, or sending them an error and dropping them from the list of replicas.
  *
  * Returns C_OK on success or C_ERR otherwise. */
-int startBgsaveForReplication(int mincapa, int req, int rdbver) {
+int startBgsaveForReplication(int mincapa, const replCohortKey *cohort_key) {
     int socket_target = 0;
     const char *fail_msg = NULL;
-    compressionAlgo sync_compression_algo = replSelectFullSyncCompression(mincapa);
+    int req = cohort_key->req;
+    int rdbver = cohort_key->rdbver;
+    compressionAlgo sync_compression_algo = cohort_key->compr;
     listIter li;
     listNode *ln;
 
@@ -1466,20 +1495,23 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
 
     int chosen_save_type = resolveBgsaveType();
 
-    /* Forkless output can only emit an uncompressed RDB, and on a socket also
-     * requires the replica to support inline replication.
-     * For any cohort it cannot serve, fall back to fork. */
+    /* For any cohort forkless cannot serve, fall back to fork. */
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
         const char *reason = NULL;
-        if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
+        switch (forklessSyncFallbackReason(socket_target, req, mincapa, sync_compression_algo)) {
+        case FORKLESS_FALLBACK_EXCLUDE_DATA:
             server.stat_forkless_fallbacks_exclude_data++;
             reason = "cohort requested an RDB without keyspace data";
-        } else if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) {
+            break;
+        case FORKLESS_FALLBACK_MISSING_INBAND_REPL:
             server.stat_forkless_fallbacks_missing_inband_repl++;
             reason = "replica does not support inline replication";
-        } else if (sync_compression_algo != ALGO_NONE) {
+            break;
+        case FORKLESS_FALLBACK_COMPRESSION:
             server.stat_forkless_fallbacks_compression++;
             reason = "cohort needs stream compression";
+            break;
+        default: break;
         }
         if (reason != NULL) {
             serverLog(LL_NOTICE, "Falling back to fork-based save for SYNC: %s", reason);
@@ -1500,7 +1532,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * setup. */
     long long offset =
         (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS && socket_target) ? -1 : getPsyncInitialOffset();
-    setupCohortReplicasForFullResync(req, rdbver, sync_compression_algo, offset);
+    setupCohortReplicasForFullResync(cohort_key, offset);
 
     /* The RDB snapshot bypasses the durable send limit that caps the
      * replication stream. Drain any offloaded AOF flush first so everything
@@ -1570,7 +1602,7 @@ error:
 
         if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_START ||
             replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END) {
-            if (!isReplicaInCohort(replica, req, rdbver, sync_compression_algo)) continue;
+            if (!isReplicaInCohort(replica, cohort_key)) continue;
             replica->repl_data->repl_state = REPL_STATE_NONE;
             replica->flag.replica = 0;
             listDelNode(server.replicas, ln);
@@ -1681,7 +1713,14 @@ void syncCommand(client *c) {
              * resync on purpose when they are not able to partially
              * resync. */
             if (primary_replid[0] != '?') server.stat_sync_partial_err++;
-            if (c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) {
+            if ((c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) && replicaCanUseForklessSync(c)) {
+                /* A forkless sync is preferred over dual channel. Fall through to
+                 * a single-channel full sync. */
+                dualChannelServerLog(LL_NOTICE,
+                                     "Replica %s is capable of dual channel synchronization, but a forkless full "
+                                     "sync is preferred.",
+                                     replicationGetReplicaName(c));
+            } else if (c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) {
                 dualChannelServerLog(LL_NOTICE,
                                      "Replica %s is capable of dual channel synchronization, and partial sync "
                                      "isn't possible. "
@@ -1793,9 +1832,8 @@ void syncCommand(client *c) {
             /* We don't have a BGSAVE in progress, let's start one. Diskless
              * or disk-based mode is determined by replica's capacity. */
             if (!hasActiveChildProcess() && !replicationWaitsForAofRewrite()) {
-                startBgsaveForReplication(c->repl_data->replica_capa,
-                                          c->repl_data->replica_req,
-                                          replicaRdbVersion(c));
+                replCohortKey cohort_key = replicaCohortKey(c);
+                startBgsaveForReplication(c->repl_data->replica_capa, &cohort_key);
             } else {
                 serverLog(LL_NOTICE, "No BGSAVE in progress, but another BG operation is active. "
                                      "BGSAVE for replication delayed");
@@ -6336,7 +6374,7 @@ int replicationWaitsForAofRewrite(void) {
     return isReplyBlockingEnabled() && server.aof_state == AOF_WAIT_REWRITE && server.aof_rewrite_scheduled;
 }
 
-int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out) {
+int shouldStartChildReplication(int *mincapa_out, replCohortKey *cohort_key_out) {
     /* We should start a BGSAVE good for replication if we have replicas in
      * WAIT_BGSAVE_START state.
      *
@@ -6347,9 +6385,7 @@ int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out)
         time_t idle, max_idle = 0;
         int replicas_waiting = 0;
         int mincapa = 0;
-        int rdbver = 0;
-        int req = 0;
-        compressionAlgo compr = ALGO_NONE;
+        replCohortKey cohort_key = {0};
         int first = 1;
         listNode *ln;
         listIter li;
@@ -6358,13 +6394,10 @@ int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out)
         while ((ln = listNext(&li))) {
             client *replica = ln->value;
             if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_START) {
-                compressionAlgo replica_compr = replSelectFullSyncCompression(replica->repl_data->replica_capa);
                 if (first) {
                     /* Get first replica's requirements */
-                    req = replica->repl_data->replica_req;
-                    rdbver = replicaRdbVersion(replica);
-                    compr = replica_compr;
-                } else if (!isReplicaInCohort(replica, req, rdbver, compr)) {
+                    cohort_key = replicaCohortKey(replica);
+                } else if (!isReplicaInCohort(replica, &cohort_key)) {
                     /* Skip replicas that don't match */
                     continue;
                 }
@@ -6381,8 +6414,7 @@ int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out)
                                   replicas_waiting >= server.repl_diskless_sync_max_replicas) ||
                                  max_idle >= server.repl_diskless_sync_delay)) {
             if (mincapa_out) *mincapa_out = mincapa;
-            if (req_out) *req_out = req;
-            if (rdbver_out) *rdbver_out = rdbver;
+            if (cohort_key_out) *cohort_key_out = cohort_key;
             return 1;
         }
     }
@@ -6392,14 +6424,13 @@ int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out)
 
 void replicationStartPendingFork(void) {
     int mincapa = -1;
-    int req = -1;
-    int rdbver = -1;
+    replCohortKey cohort_key;
 
-    if (shouldStartChildReplication(&mincapa, &req, &rdbver)) {
+    if (shouldStartChildReplication(&mincapa, &cohort_key)) {
         /* Start the BGSAVE. The called function may start a
          * BGSAVE with socket target or disk target depending on the
          * configuration and replicas capabilities and requirements. */
-        startBgsaveForReplication(mincapa, req, rdbver);
+        startBgsaveForReplication(mincapa, &cohort_key);
     }
 }
 

@@ -715,6 +715,13 @@ typedef enum {
     FORKLESS_POLICY_PREFER_FORKLESS /* Forkless, falling back to fork when it cannot be served. */
 } forklessPolicy;
 
+/* What replicas waiting for a full sync must share to be served by the same sync. */
+typedef struct {
+    int req;
+    int rdbver;
+    compressionAlgo compr;
+} replCohortKey;
+
 /* Replica failover policy for server.cluster_replica_no_failover. */
 typedef enum {
     CLUSTER_REPLICA_NO_FAILOVER_NO = 0,   /* Allow automatic failover (default). */
@@ -3577,7 +3584,7 @@ int sendCurrentOffsetToReplica(client *replica);
 int replicaRdbVersion(client *replica);
 /* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
 compressionAlgo replSelectFullSyncCompression(int replica_capa);
-bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo compr);
+bool isReplicaInCohort(client *replica, const replCohortKey *key);
 void addRdbReplicaToPsyncWait(client *replica);
 void initClientReplicationData(client *c);
 void freeClientReplicationData(client *c);

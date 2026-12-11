@@ -1628,7 +1628,7 @@ test "Raft proto: a quorum wait preserves all ten epoch retries for FORGET" {
         set entry "NODE_FORGET $leader 0"
         assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
 
-        # FORGET waits for another voter change, then retries at the same epoch.
+        # FORGET waits for another voter change, then retries at the same shard epoch.
         raft_send $out "REJECT retry-after 3 $entry"
         raft_send $fd "AE $leader 1 2 1 3 0 1\n1 DEL_VOTER $node_id"
         assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
@@ -2218,7 +2218,7 @@ start_cluster 1 1 {overrides {cluster-protocol raft cluster-voter yes cluster-no
             # Verify rejection logged.
             wait_for_log_messages 0 {"*Leader pre-validation: rejecting*"} $loglines 1000 10
 
-            # Verify log index unchanged (rejected at pre-validation, epoch not bumped).
+            # Verify log index unchanged (rejected at pre-validation, shard epoch not bumped).
             set commit_after [CI 0 cluster_raft_commit_index]
             assert_equal $commit_before $commit_after
 

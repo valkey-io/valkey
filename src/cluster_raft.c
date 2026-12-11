@@ -63,7 +63,7 @@ typedef enum {
 #define STALE_SHARD_EPOCH_REJECTION_MSG "proposal rejected due to stale shard epoch"
 
 /* Wire-protocol tokens used in REJECT proposal between leader -> follower. */
-#define REJECT_WIRE_CONFLICT "conflict"       /* Retry after applying the index of an epoch conflict. */
+#define REJECT_WIRE_CONFLICT "conflict"       /* Stale shard epoch. Retry after applying the reported index. */
 #define REJECT_WIRE_REJECTED "rejected"       /* for any other validation fail. */
 #define REJECT_WIRE_TRANSFER "transfer"       /* the leader is handing off leadership first. */
 #define REJECT_WIRE_RETRY_AFTER "retry-after" /* retry once the specified index is applied. */
@@ -160,8 +160,8 @@ typedef struct {
     void (*callback)(void *ctx, const char *error);
     mstime_t ctime;        /* Creation time, for the overall expiry cap */
     mstime_t propose_time; /* Last time it was sent to the leader, for expiry */
-    int retries;           /* Remaining retries for stale epoch conflicts. */
-    bool stale_epoch;      /* The retry_after wait is for an epoch conflict. */
+    int retries;           /* Remaining retries for stale shard epochs. */
+    bool stale_epoch;      /* The retry_after wait is for a shard epoch conflict. */
     uint64_t wait_index;   /* Got UNCHANGED: complete once applied up to this */
     uint64_t min_index;    /* Lowest index our entry can have, see clusterRaftCompletePendingProposal() */
     uint64_t retry_after;  /* Retry once last_applied reaches this index. Zero means no index to wait for. */
@@ -1262,19 +1262,19 @@ static uint64_t raftEntryBumpEpochForShard(raftLogEntry *e, const char *shard_id
     sds epoch = NULL;
     switch (e->type) {
     case RAFT_ENTRY_FAILOVER:
-        /* <replica> <primary> <shard> <epoch> */
+        /* <replica> <primary> <shard> <shard-epoch> */
         if (argc == 4 && sdslen(argv[2]) == CLUSTER_NAMELEN && !memcmp(argv[2], shard_id, CLUSTER_NAMELEN))
             epoch = argv[3];
         break;
     case RAFT_ENTRY_SET_REPLICA_OF:
-        /* <replica> <source-shard> <epoch> <primary> <target-shard> <epoch> */
+        /* <replica> <source-shard> <source-shard-epoch> <primary> <target-shard> <target-shard-epoch> */
         if (argc == 6) {
             if (sdslen(argv[1]) == CLUSTER_NAMELEN && !memcmp(argv[1], shard_id, CLUSTER_NAMELEN)) epoch = argv[2];
             if (sdslen(argv[4]) == CLUSTER_NAMELEN && !memcmp(argv[4], shard_id, CLUSTER_NAMELEN)) epoch = argv[5];
         }
         break;
     case RAFT_ENTRY_NODE_FORGET:
-        /* <node> <epoch> */
+        /* <node> <shard-epoch> */
         if (argc >= 2) {
             clusterNode *node = clusterLookupNode(argv[0], sdslen(argv[0]));
             if (node && !memcmp(node->shard_id, shard_id, CLUSTER_NAMELEN)) epoch = argv[1];
@@ -1285,7 +1285,7 @@ static uint64_t raftEntryBumpEpochForShard(raftLogEntry *e, const char *shard_id
     if (epoch) {
         uint64_t carried = strtoull(epoch, NULL, 10);
         if (!current || current == carried) {
-            /* FORGET increments the stored epoch, including for a new shard. */
+            /* FORGET increments the stored shard epoch, including for a new shard. */
             current = (e->type == RAFT_ENTRY_NODE_FORGET ? current : carried) + 1;
         }
     }
@@ -1294,7 +1294,7 @@ static uint64_t raftEntryBumpEpochForShard(raftLogEntry *e, const char *shard_id
 }
 
 /* On apply, validate only against applied state. On pre-validation, also
- * account for unapplied bumps and report the index that supplied the epoch. */
+ * account for unapplied bumps and report the index that supplied the shard epoch. */
 static bool clusterValidateShardEpoch(const char *shard_id, uint64_t epoch, uint64_t *retry_after) {
     if (!shard_id) return true;
     clusterRaftState *rs = RAFT_STATE();
@@ -1317,7 +1317,7 @@ static bool clusterValidateShardEpoch(const char *shard_id, uint64_t epoch, uint
     return false;
 }
 
-/* Rebase a proposal on the epochs applied locally before resending it. */
+/* Rebase a proposal on the locally applied shard epochs before resending it. */
 static void raftRefreshEpochInData(int type, sds *data) {
     int argc;
     sds *argv = sdssplitlen(*data, sdslen(*data), " ", 1, &argc);
@@ -1382,13 +1382,13 @@ static void raftRefreshEpochInData(int type, sds *data) {
         break;
     }
     case RAFT_ENTRY_NODE_FORGET: {
-        /* Format: <node-id> <epoch> */
+        /* Format: <node-id> <shard-epoch> */
         if (argc >= 2) {
             clusterNode *node = clusterLookupNode(argv[0], sdslen(argv[0]));
             if (node) {
                 uint64_t entry_epoch = strtoull(argv[1], NULL, 10);
                 uint64_t current = clusterGetShardEpoch(node->shard_id);
-                /* FORGET follows the node even if its new shard has a lower epoch. */
+                /* FORGET uses the target node's current shard epoch, even if it moved to a shard with a lower value. */
                 if (current != entry_epoch) {
                     changed = true;
                     sdsfree(argv[1]);
@@ -1409,7 +1409,7 @@ static void raftRefreshEpochInData(int type, sds *data) {
     sdsfreesplitres(argv, argc);
 }
 
-/* Parsed fields from a SLOT_CHANGE entry's epoch-related data.
+/* Parsed fields from a SLOT_CHANGE entry's shard epoch data.
  * Format: "<source-id-or-dash> <source-epoch> <target-id-or-dash> <target-epoch> <ranges...>" */
 typedef struct {
     clusterNode *target_node;    /* NULL if dash */
@@ -1778,7 +1778,7 @@ static int clusterRaftProcessUnchanged(clusterLink *link, int argc, sds *argv) {
 /* Handle the leader's REJECT for a forwarded PROPOSE. Match the pending
  * proposals and use the reason to decide whether to retry or return an error.
  * Format: "REJECT <reason> <index> <type> <data...>"
- * <reason> is a single word: "conflict" (retryable epoch), "rejected" (terminal),
+ * <reason> is a single word: "conflict" (stale shard epoch), "rejected" (terminal),
  * "retry-after" (retry after applying <index>), etc. */
 static int clusterRaftProcessReject(clusterLink *link, int argc, sds *argv) {
     /* argv[0]="REJECT", argv[1]=reason, argv[2]=index, argv[3]=type, argv[4..]=data */
@@ -3589,7 +3589,7 @@ static void clusterRaftRetryProposals(int include_pending) {
         if (pp->wait_index) continue;
 
         /* A reconnect before retry_after is applied resends the original proposal
-         * without consuming an epoch retry. */
+         * without consuming a shard epoch retry. */
         bool retry_after_reached = pp->retry_after && rs->last_applied >= pp->retry_after;
         if (!retry_after_reached && !include_pending) continue;
         if (retry_after_reached && pp->stale_epoch) {
@@ -5069,7 +5069,7 @@ static void clusterRaftUpdateLocalSlotState(int slot, clusterNode *old_owner, cl
 /* Apply (or validate) a SLOT_CHANGE entry.
  * Format: "<source-id-or-dash> <source-epoch> <target-id-or-dash> <target-epoch> <ranges...>"
  * Ranges use the same format as nodes.conf: "0-5460" or "5461".
- * With retry_after set, only validate and return a retry index on epoch conflict.
+ * With retry_after set, only validate and return a retry index on a shard epoch conflict.
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
 static RaftProposalResult clusterRaftApplySlotChange(sds data, uint64_t *retry_after) {
@@ -5082,7 +5082,7 @@ static RaftProposalResult clusterRaftApplySlotChange(sds data, uint64_t *retry_a
     slotChangeEpochInfo info;
     if (!parseSlotChangeEpochs(argv, argc, &info)) goto reject;
 
-    /* Epoch validation: validate both source and target epochs. */
+    /* Validate the source and target shard epochs. */
     if (!clusterValidateShardEpoch(info.source_shard_id, info.source_epoch, retry_after) ||
         !clusterValidateShardEpoch(info.target_shard_id, info.target_epoch, retry_after)) {
         result = RAFT_RESULT_STALE_EPOCH;
@@ -5135,7 +5135,7 @@ static RaftProposalResult clusterRaftApplySlotChange(sds data, uint64_t *retry_a
     goto done;
 
 reject:
-    /* Default to generic rejection; stale-epoch callers set result before jumping here. */
+    /* Keep the specific rejection reason if shard epoch validation failed. */
     if (result == RAFT_RESULT_OK) result = RAFT_RESULT_REJECTED;
 done:
     if (argv) sdsfreesplitres(argv, argc);
@@ -5174,7 +5174,7 @@ static void clusterRaftSetNodePrimary(clusterNode *node, clusterNode *primary) {
 
 /* Apply (or validate) a SET_REPLICA_OF entry.
  * Format: "<replica-id> <source-shard> <source-epoch> <primary-id-or-dash> <target-shard> <target-epoch>"
- * With retry_after set, only validate and return a retry index on epoch conflict.
+ * With retry_after set, only validate and return a retry index on a shard epoch conflict.
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
 static RaftProposalResult clusterRaftApplySetReplica(sds data, uint64_t *retry_after) {
@@ -5266,7 +5266,7 @@ static RaftProposalResult clusterRaftApplySetReplica(sds data, uint64_t *retry_a
     goto done;
 
 reject:
-    /* Default to generic rejection; stale-epoch callers set result before jumping here. */
+    /* Keep the specific rejection reason if shard epoch validation failed. */
     if (result == RAFT_RESULT_OK) result = RAFT_RESULT_REJECTED;
 done:
     if (argv) sdsfreesplitres(argv, argc);
@@ -5277,7 +5277,7 @@ done:
  * Format: "<replica-id> <primary-id> <shard-id> <shard-epoch>"
  * The replica takes over the primary's slots and becomes primary.
  * The old primary becomes a replica of the new primary.
- * With retry_after set, only validate and return a retry index on epoch conflict.
+ * With retry_after set, only validate and return a retry index on a shard epoch conflict.
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
 static RaftProposalResult clusterRaftApplyFailover(sds data, uint64_t *retry_after) {
@@ -5299,7 +5299,7 @@ static RaftProposalResult clusterRaftApplyFailover(sds data, uint64_t *retry_aft
         goto reject;
     }
 
-    /* Epoch validation: validate against the shard-id from the entry (no bump yet). */
+    /* Validate the shard epoch for the shard ID in the entry without bumping it. */
     uint64_t shard_epoch = strtoull(argv[3], NULL, 10);
     if (!clusterValidateShardEpoch(argv[2], shard_epoch, retry_after)) {
         result = RAFT_RESULT_STALE_EPOCH;
@@ -5369,7 +5369,7 @@ static RaftProposalResult clusterRaftApplyFailover(sds data, uint64_t *retry_aft
     goto done;
 
 reject:
-    /* Default to generic rejection; stale-epoch callers set result before jumping here. */
+    /* Keep the specific rejection reason if shard epoch validation failed. */
     if (result == RAFT_RESULT_OK) result = RAFT_RESULT_REJECTED;
 done:
     if (argv) sdsfreesplitres(argv, argc);
@@ -5490,7 +5490,7 @@ static void clusterRaftForgetMyself(void) {
 }
 
 /* Apply (or validate) a NODE_FORGET entry. Format: "<node-id> <shard-epoch>"
- * With retry_after set, only validate and return a retry index on epoch conflict.
+ * With retry_after set, only validate and return a retry index on a shard epoch conflict.
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
 static RaftProposalResult clusterRaftApplyNodeForget(sds data, uint64_t *retry_after) {
@@ -5567,7 +5567,7 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, uint64_t *retry_a
     goto done;
 
 reject:
-    /* Default to generic rejection; stale-epoch callers set result before jumping here. */
+    /* Keep the specific rejection reason if shard epoch validation failed. */
     if (result == RAFT_RESULT_OK) result = RAFT_RESULT_REJECTED;
 done:
     if (argv) sdsfreesplitres(argv, argc);
@@ -5575,7 +5575,7 @@ done:
 }
 
 
-/* Callback for automatic failover proposals. On rejection (stale epoch or any
+/* Callback for automatic failover proposals. On rejection (stale shard epoch or any
  * reason), re-schedule the failover if the primary is still failed. The next
  * attempt will rebuild the proposal with a fresh shard epoch. */
 static void clusterRaftAutoFailoverCallback(void *ctx, const char *error) {

@@ -91,7 +91,7 @@ test "Raft: an applied FAILOVER completes its client after repeated reconnects" 
         pause_process [srv -1 pid]
         $rd CLUSTER FAILOVER FORCE
         wait_for_log_messages 0 {"*Leader appended proposed FAILOVER*"} $loglines 100 20
-        # Reconnect more times than the epoch retry limit before the entry can commit.
+        # Reconnect more times than the shard epoch retry limit before the entry can commit.
         for {set i 0} {$i < 12} {incr i} {
             R 2 DEBUG CLUSTERLINK KILL TO $leader
             # Wait for a reply on the new link before dropping it again.
@@ -144,7 +144,7 @@ test "Raft: a skipped FORGET lets a deferred slot change retry at the same epoch
         set loglines [count_log_lines 0]
 
         # FORGET passes pre-validation while slot 0 is uncommitted. Its predicted
-        # epoch bump then prevents the leader from appending the request for slot 1.
+        # shard epoch bump then prevents the leader from appending the request for slot 1.
         pause_process [srv -1 pid]
         $first CLUSTER ADDSLOTS 0
         wait_for_log_messages 0 {"*Leader appended proposed SLOT_CHANGE*"} $loglines 100 20

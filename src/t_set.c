@@ -1601,7 +1601,6 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
         dstset = createIntsetObject();
     } else {
         dstset = createSetObject();
-        /* The union has at least as many elements as its largest input set. */
         if (op == SET_OP_UNION) hashtableExpand(objectGetVal(dstset), max_setsize);
     }
 

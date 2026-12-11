@@ -46,6 +46,12 @@ start_server {tags {"dismiss external:skip"}} {
         # stream
         r xadd bigstream * entry1 $bigstr entry2 $bigstr
 
+        # bitmap
+        r setrange bigbitmap1 0 [string repeat "\xaa" 65536] ; # 8 bitset containers
+        r bitconvert bigbitmap1 bitmap
+        r setrange bigbitmap2 0 [string repeat "\x01\x00" 32768] ; # 8 array containers
+        r bitconvert bigbitmap2 bitmap
+
         set digest [debug_digest]
         r config set aof-use-rdb-preamble no
         r bgrewriteaof

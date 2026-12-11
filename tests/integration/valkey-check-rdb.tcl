@@ -111,10 +111,10 @@ tags {"check-rdb external:skip logreqres:skip"} {
     }
 
     test {Check RDB with a DB ID at the stats limit, with and without --stats} {
-        # SELECTDB 268435455 (INT_MAX / OBJ_TYPE_MAX), string key "k" -> "v",
+        # SELECTDB 238609294 (INT_MAX / OBJ_TYPE_MAX), string key "k" -> "v",
         # EOF, zero checksum. Without --stats the DB ID is valid.
         set rdb [tmpfile stats-limit-selectdb.rdb]
-        write_binary_file $rdb [binary format a9H* REDIS0009 fe800fffffff00016b0176ff0000000000000000]
+        write_binary_file $rdb [binary format a9H* REDIS0009 fe800e38e38e00016b0176ff0000000000000000]
         set status [catch {
             exec $::VALKEY_CHECK_RDB_BIN $rdb
         } result]
@@ -129,7 +129,7 @@ tags {"check-rdb external:skip logreqres:skip"} {
         set errorcode [dict get $options -errorcode]
         assert_equal CHILDSTATUS [lindex $errorcode 0]
         assert_equal 1 [lindex $errorcode 2]
-        assert_match {*DB ID 268435455 is too large for --stats (max 268435454)*} $result
+        assert_match {*DB ID 238609294 is too large for --stats (max 238609293)*} $result
     }
 
     test {Check RDB with an inline replication command} {
@@ -437,6 +437,12 @@ tags {"check-rdb network external:skip logreqres:skip"} {
                     r xadd $key * $field $field_value
                 }
             }
+            r select 6
+            for {set i 70} {$i < 80} {incr i} {
+                set key [string repeat "$i" 10]
+                r bitconvert $key bitmap
+                r setbit $key [expr {$i * 1000}] 1
+            }
             r save
             
             set dump_rdb [file join [lindex [r config get dir] 1] dump.rdb]
@@ -450,6 +456,7 @@ tags {"check-rdb network external:skip logreqres:skip"} {
             assert_match "*db.3.type.zset.keys.total:10*" $result
             assert_match "*db.4.type.hash.keys.total:10*" $result
             assert_match "*db.5.type.stream.keys.total:10*" $result
+            assert_match "*db.6.type.bitmap.keys.total:10*" $result
         }
     }
 }

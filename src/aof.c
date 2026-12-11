@@ -1912,8 +1912,7 @@ oomerr: /* An argument too large to allocate. */
     /* fall through to cleanup. */
 
 cleanup:
-    /* Restore the AOF state on every exit, not only on success: after a failed
-     * DEBUG LOADAOF the server keeps running, and writes must still reach the AOF. */
+    /* Restore on every exit; the server keeps running after a failed load. */
     server.aof_state = old_aof_state;
     if (fakeClient) freeClient(fakeClient);
     server.current_client = old_cur_client;

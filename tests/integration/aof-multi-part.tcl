@@ -1701,4 +1701,82 @@ tags {"external:skip"} {
             }
         }
     }
+
+    test {AOF history is kept with aof-disable-auto-gc and can be removed externally} {
+        set gc_dir [tmpdir server.multi.aof.gc]
+        set gc_dirpath "$gc_dir/$aof_dirname"
+        set gc_manifest "$gc_dirpath/${aof_basename}$::manifest_suffix"
+
+        start_server [list overrides [concat $defaults [list dir $gc_dir aof-disable-auto-gc yes]] keep_persistence true] {
+            # The config is a regular (non-hidden) config now.
+            assert_equal {aof-disable-auto-gc yes} [r config get aof-*-gc]
+
+            r set k1 v1
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r set k2 v2
+
+            # The previous BASE and INCR are kept as HISTORY.
+            assert_aof_manifest_content $gc_manifest {
+                {file appendonly.aof.2.base.rdb seq 2 type b}
+                {file appendonly.aof.1.incr.aof seq 1 type h}
+                {file appendonly.aof.1.base.rdb seq 1 type h}
+                {file appendonly.aof.2.incr.aof seq 2 type i}
+            }
+            assert_equal 1 [check_file_exist $gc_dirpath "${aof_basename}.1${::base_aof_suffix}${::rdb_format_suffix}"]
+            assert_equal 1 [check_file_exist $gc_dirpath "${aof_basename}.1${::incr_aof_suffix}${::aof_format_suffix}"]
+
+            # HISTORY files survive a restart, and the data loads from BASE + INCR only.
+            restart_server 0 true false
+            wait_done_loading r
+            assert_equal v1 [r get k1]
+            assert_equal v2 [r get k2]
+            assert_aof_manifest_content $gc_manifest {
+                {file appendonly.aof.2.base.rdb seq 2 type b}
+                {file appendonly.aof.1.incr.aof seq 1 type h}
+                {file appendonly.aof.1.base.rdb seq 1 type h}
+                {file appendonly.aof.2.incr.aof seq 2 type i}
+            }
+
+            # An external tool may delete HISTORY files after copying them.
+            file delete "$gc_dirpath/${aof_basename}.1${::base_aof_suffix}${::rdb_format_suffix}"
+            restart_server 0 true false
+            wait_done_loading r
+            assert_equal v1 [r get k1]
+            assert_equal v2 [r get k2]
+
+            # The next rewrite drops the entry of the deleted file from the
+            # manifest and keeps the rest, so the manifest doesn't grow
+            # with the history the tool already removed.
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            assert_aof_manifest_content $gc_manifest {
+                {file appendonly.aof.3.base.rdb seq 3 type b}
+                {file appendonly.aof.2.incr.aof seq 2 type h}
+                {file appendonly.aof.2.base.rdb seq 2 type h}
+                {file appendonly.aof.1.incr.aof seq 1 type h}
+                {file appendonly.aof.3.incr.aof seq 3 type i}
+            }
+
+            # The tool deletes another file, then GC is re-enabled. The
+            # remaining HISTORY files are removed, and the missing one is only
+            # dropped from the manifest.
+            file delete "$gc_dirpath/${aof_basename}.1${::incr_aof_suffix}${::aof_format_suffix}"
+            r config set aof-disable-auto-gc no
+            assert_aof_manifest_content $gc_manifest {
+                {file appendonly.aof.3.base.rdb seq 3 type b}
+                {file appendonly.aof.3.incr.aof seq 3 type i}
+            }
+            wait_for_condition 1000 10 {
+                [check_file_exist $gc_dirpath "${aof_basename}.2${::base_aof_suffix}${::rdb_format_suffix}"] == 0 &&
+                [check_file_exist $gc_dirpath "${aof_basename}.2${::incr_aof_suffix}${::aof_format_suffix}"] == 0
+            } else {
+                fail "Failed to delete history AOF"
+            }
+            assert_equal 0 [count_log_message 0 "Removing the history file appendonly.aof.1.incr.aof"]
+            assert_equal v2 [r get k2]
+        }
+
+        clean_aof_persistence $gc_dirpath
+    }
 }

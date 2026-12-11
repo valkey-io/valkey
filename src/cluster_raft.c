@@ -675,9 +675,10 @@ static void clusterRaftSingletonStepDown(void) {
     rs->max_unchanged_index = 0;
 }
 
-/* Propose NODE_JOIN + SLOT_CHANGE for ourselves. Called once, before the
- * leader appends its first real entry. Ensures the leader's NODE_JOIN is
- * first in the log so followers can look up the leader on apply. */
+
+/* Propose NODE_JOIN for ourselves. Called once, before the leader appends its
+ * first real entry. Ensures the leader's NODE_JOIN is first in the log so
+ * followers can look up the leader on apply. */
 static void clusterRaftSelfJoin(void) {
     clusterRaftState *rs = RAFT_STATE();
     serverAssert(rs->role == RAFT_ROLE_LEADER && raftLogLastIndex() == 0);
@@ -689,8 +690,12 @@ static void clusterRaftSelfJoin(void) {
     entry = sdscat(entry, " voter");
     clusterRaftPropose(entry, NULL, NULL);
     sdsfree(entry);
+}
 
-    /* Propose SLOT_CHANGE for slots assigned before any node joined. */
+/* Propose SLOT_CHANGE for the slots we were assigned when we were a singleton.
+ * Called after NODE_JOIN applies, ensuring we are a member when validation
+ * runs on the leader. */
+static void clusterRaftProposeOwnSlots(void) {
     sds slots = sdsempty();
     for (int j = 0; j < CLUSTER_SLOTS; j++) {
         if (server.cluster->slots[j] != myself) continue;
@@ -702,7 +707,7 @@ static void clusterRaftSelfJoin(void) {
             slots = sdscatfmt(slots, " %i-%i", start, j);
     }
     if (sdslen(slots) > 0) {
-        entry = sdsnew("SLOT_CHANGE - 0 ");
+        sds entry = sdsnew("SLOT_CHANGE - 0 ");
         entry = sdscatlen(entry, myself->name, CLUSTER_NAMELEN);
         entry = sdscat(entry, " 0");
         entry = sdscatsds(entry, slots);
@@ -2231,33 +2236,8 @@ static void raftLogApply(raftLogEntry *e) {
                         rs->role = RAFT_ROLE_FOLLOWER;
                 }
 
-                if (was_joiner) {
-                    serverLog(LL_NOTICE, "Promoted from joiner to %s.", learner ? "learner" : "follower");
-
-                    /* Propose SLOT_CHANGE for slots assigned before joining
-                     * the cluster (from our singleton state). */
-                    int count = 0;
-                    sds slot_range = sdsempty();
-                    for (int j = 0; j < CLUSTER_SLOTS; j++) {
-                        if (server.cluster->slots[j] != myself) continue;
-                        int start = j;
-                        while (j + 1 < CLUSTER_SLOTS && server.cluster->slots[j + 1] == myself) j++;
-                        if (j == start)
-                            slot_range = sdscatfmt(slot_range, " %i", start);
-                        else
-                            slot_range = sdscatfmt(slot_range, " %i-%i", start, j);
-                        count++;
-                    }
-                    if (count > 0) {
-                        sds entry = sdsnew("SLOT_CHANGE - 0 ");
-                        entry = sdscatlen(entry, myself->name, CLUSTER_NAMELEN);
-                        entry = sdscat(entry, " 0");
-                        entry = sdscatsds(entry, slot_range);
-                        clusterRaftPropose(entry, NULL, NULL);
-                        sdsfree(entry);
-                    }
-                    sdsfree(slot_range);
-                }
+                if (was_joiner) serverLog(LL_NOTICE, "Promoted from joiner to %s.", learner ? "learner" : "follower");
+                if (was_joiner || (first_join && rs->role == RAFT_ROLE_LEADER)) clusterRaftProposeOwnSlots();
             }
 
             /* If we have a pending CLUSTER MEET for this node, fire its

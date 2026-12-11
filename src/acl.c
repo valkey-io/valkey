@@ -4374,6 +4374,18 @@ void authCommand(client *c) {
  * the passwords it had: the hash is computed before "resetpass" runs, so a
  * provider that cannot compute SHA-256 cannot leave the default user without
  * a password. */
+/* Returns 1 if the crypto provider can hash `password`, and 0 if it cannot, in
+ * which case the password can neither be stored nor verified. Lets a caller
+ * refuse a password before changing anything, without reaching for the digest
+ * itself. */
+int ACLPasswordIsHashable(sds password) {
+    sds hashed = ACLHashPassword((unsigned char *)password, sdslen(password));
+
+    if (hashed == NULL) return 0;
+    sdsfree(hashed);
+    return 1;
+}
+
 int ACLUpdateDefaultUserPassword(sds password) {
     sds hashed = NULL;
 

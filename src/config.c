@@ -31,7 +31,6 @@
 #include "io_threads.h"
 #include "sds.h"
 #include "server.h"
-#include "sha256.h"
 #include "hotkeys.h"
 #include "cluster.h"
 #include "connection.h"
@@ -2880,8 +2879,6 @@ static int updateLuaEnableInsecureApi(const char **err) {
  * the previous requirepass is unset, which applies as "nopass" and leaves the
  * server accepting unauthenticated clients. */
 static int isValidRequirePass(sds val, const char **err) {
-    unsigned char hash[SHA256_BLOCK_SIZE];
-
     /* The config file parser reports an error by printing the offending line,
      * which here would disclose a cleartext password. Startup instead fails
      * closed in initServer(), which logs no secret. */
@@ -2892,7 +2889,7 @@ static int isValidRequirePass(sds val, const char **err) {
      * removed. */
     if (sdslen(val) == 0) return 1;
 
-    if (!digestSHA256(hash, val, sdslen(val))) {
+    if (!ACLPasswordIsHashable(val)) {
         *err = "The password could not be hashed because the crypto provider failed to compute SHA-256";
         return 0;
     }

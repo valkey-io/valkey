@@ -753,12 +753,251 @@ void getbitCommand(client *c) {
     addReply(c, bitval ? shared.cone : shared.czero);
 }
 
-/* BITOP op_name target_key src_key1 src_key2 src_key3 ... src_keyN */
+/* Byte fallback and SIMD-tail helper. It owns BITOP's zero-extension semantics
+ * and preserves the legacy AND/OR early-exit behavior for terminal bytes. */
+static void bitopScalarRange(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long start, unsigned long end, int op) {
+    unsigned char output, byte;
+    unsigned long i, j;
+
+    for (j = start; j < end; j++) {
+        output = (len[0] <= j) ? 0 : src[0][j];
+        if (op == BITOP_NOT) output = ~output;
+        for (i = 1; i < numkeys; i++) {
+            int skip = 0;
+            byte = (len[i] <= j) ? 0 : src[i][j];
+            switch (op) {
+            case BITOP_AND:
+                output &= byte;
+                skip = (output == 0);
+                break;
+            case BITOP_OR:
+                output |= byte;
+                skip = (output == 0xff);
+                break;
+            case BITOP_XOR: output ^= byte; break;
+            }
+
+            if (skip) {
+                break;
+            }
+        }
+        dst[j] = output;
+    }
+}
+
+#if HAVE_X86_SIMD || HAVE_ARM_NEON
+/* SDS payloads can start at any byte and are also accessed as character data. */
+typedef unsigned char bitopVec16 __attribute__((vector_size(16), aligned(1), may_alias));
+
+/* At -O2 GCC otherwise spills the eight accumulators to the stack between sources. */
+#if defined(__GNUC__) && __GNUC__ >= 8
+#define BITOP_UNROLL_8 _Pragma("GCC unroll 8")
+#else
+#define BITOP_UNROLL_8
+#endif
+
+/* Reduce eight vectors together so each source pointer is loaded once per
+ * block. An AND result is zero beyond the shortest source; OR and XOR still
+ * need to combine any remaining bytes from longer sources. */
+#define BITOP_VEC_BINARY(name, vec, op, combine, attr)                                                 \
+    attr void name(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, \
+                   unsigned long minlen, unsigned long maxlen) {                                       \
+        unsigned long j = 0;                                                                           \
+        vec block[8];                                                                                  \
+        for (; minlen - j >= sizeof(block); j += sizeof(block)) {                                      \
+            memcpy(block, src[0] + j, sizeof(block));                                                  \
+            for (unsigned long i = 1; i < numkeys; i++) {                                              \
+                vec input[8];                                                                          \
+                memcpy(input, src[i] + j, sizeof(input));                                              \
+                BITOP_UNROLL_8                                                                         \
+                for (unsigned k = 0; k < 8; k++) block[k] combine input[k];                            \
+            }                                                                                          \
+            memcpy(dst + j, block, sizeof(block));                                                     \
+        }                                                                                              \
+        for (; minlen - j >= sizeof(vec); j += sizeof(vec)) {                                          \
+            vec result = *(const vec *)(src[0] + j);                                                   \
+            for (unsigned long i = 1; i < numkeys; i++) result combine *(const vec *)(src[i] + j);     \
+            *(vec *)(dst + j) = result;                                                                \
+        }                                                                                              \
+        unsigned long end = op == BITOP_AND ? minlen : maxlen;                                         \
+        bitopScalarRange(dst, src, len, numkeys, j, end, op);                                          \
+        if (end < maxlen) memset(dst + end, 0, maxlen - end);                                          \
+    }
+
+#define BITOP_VEC_NOT(name, vec, attr)                                                                 \
+    attr void name(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, \
+                   unsigned long minlen, unsigned long maxlen) {                                       \
+        unsigned long j = 0;                                                                           \
+        const unsigned char *input = src[0];                                                           \
+        UNUSED(minlen);                                                                                \
+        vec block[8];                                                                                  \
+        for (; maxlen - j >= sizeof(block); j += sizeof(block)) {                                      \
+            memcpy(block, input + j, sizeof(block));                                                   \
+            BITOP_UNROLL_8                                                                             \
+            for (unsigned k = 0; k < 8; k++) block[k] = ~block[k];                                     \
+            memcpy(dst + j, block, sizeof(block));                                                     \
+        }                                                                                              \
+        for (; maxlen - j >= sizeof(vec); j += sizeof(vec))                                            \
+            *(vec *)(dst + j) = ~*(const vec *)(input + j);                                            \
+        bitopScalarRange(dst, src, len, numkeys, j, maxlen, BITOP_NOT);                                \
+    }
+
+#if HAVE_X86_SIMD
+typedef unsigned char bitopVec32 __attribute__((vector_size(32), aligned(1), may_alias));
+
+BITOP_VEC_BINARY(bitopAndSSE2, bitopVec16, BITOP_AND, &=, ATTRIBUTE_TARGET_SSE2)
+BITOP_VEC_BINARY(bitopOrSSE2, bitopVec16, BITOP_OR, |=, ATTRIBUTE_TARGET_SSE2)
+BITOP_VEC_BINARY(bitopXorSSE2, bitopVec16, BITOP_XOR, ^=, ATTRIBUTE_TARGET_SSE2)
+BITOP_VEC_NOT(bitopNotSSE2, bitopVec16, ATTRIBUTE_TARGET_SSE2)
+
+BITOP_VEC_BINARY(bitopAndAVX2, bitopVec32, BITOP_AND, &=, ATTRIBUTE_TARGET_AVX2)
+BITOP_VEC_BINARY(bitopOrAVX2, bitopVec32, BITOP_OR, |=, ATTRIBUTE_TARGET_AVX2)
+BITOP_VEC_BINARY(bitopXorAVX2, bitopVec32, BITOP_XOR, ^=, ATTRIBUTE_TARGET_AVX2)
+BITOP_VEC_NOT(bitopNotAVX2, bitopVec32, ATTRIBUTE_TARGET_AVX2)
+#endif
+#if HAVE_ARM_NEON
+BITOP_VEC_BINARY(bitopAndNEON, bitopVec16, BITOP_AND, &=, )
+BITOP_VEC_BINARY(bitopOrNEON, bitopVec16, BITOP_OR, |=, )
+BITOP_VEC_BINARY(bitopXorNEON, bitopVec16, BITOP_XOR, ^=, )
+BITOP_VEC_NOT(bitopNotNEON, bitopVec16, )
+#endif
+
+#undef BITOP_UNROLL_8
+#undef BITOP_VEC_BINARY
+#undef BITOP_VEC_NOT
+
+/* NOT uses maxlen; other ops use minlen. Many-source AND/OR stay scalar.
+ * Guarded so 32-bit builds, which have no SIMD caller, do not warn. */
+static int bitopUseSimd(int op, unsigned long numkeys, unsigned long minlen, unsigned long maxlen, unsigned long threshold) {
+    if (op == BITOP_NOT) return maxlen >= threshold;
+
+    /* Preserve the legacy byte loop for many-source AND/OR so it can stop early
+     * when the accumulated byte reaches 0x00 or 0xff. */
+    if ((op == BITOP_AND || op == BITOP_OR) && numkeys > 16) return 0;
+
+    return minlen >= threshold;
+}
+#endif
+
+typedef void (*bitopFunc)(unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen);
+
+/* Select a SIMD kernel when eligible, otherwise use the word and byte fallbacks.
+ * All paths preserve zero-extension and the existing AND/OR short-circuit policy. */
 VALKEY_NO_SANITIZE("alignment")
+static void bitopCompute(int op, unsigned char *dst, unsigned char **src, unsigned long *len, unsigned long numkeys, unsigned long minlen, unsigned long maxlen) {
+    bitopFunc kernel = NULL;
+    unsigned long j = 0;
+
+#if HAVE_X86_SIMD
+    if (bitopUseSimd(op, numkeys, minlen, maxlen, 32) && __builtin_cpu_supports("avx2")) {
+        static const bitopFunc kernels[] = {
+            [BITOP_AND] = bitopAndAVX2,
+            [BITOP_OR] = bitopOrAVX2,
+            [BITOP_XOR] = bitopXorAVX2,
+            [BITOP_NOT] = bitopNotAVX2,
+        };
+        kernel = kernels[op];
+    } else if (bitopUseSimd(op, numkeys, minlen, maxlen, 16)) {
+        /* SSE2 is part of the x86-64 baseline. */
+        static const bitopFunc kernels[] = {
+            [BITOP_AND] = bitopAndSSE2,
+            [BITOP_OR] = bitopOrSSE2,
+            [BITOP_XOR] = bitopXorSSE2,
+            [BITOP_NOT] = bitopNotSSE2,
+        };
+        kernel = kernels[op];
+    }
+#endif
+#if HAVE_ARM_NEON
+    if (bitopUseSimd(op, numkeys, minlen, maxlen, 16)) {
+        static const bitopFunc kernels[] = {
+            [BITOP_AND] = bitopAndNEON,
+            [BITOP_OR] = bitopOrNEON,
+            [BITOP_XOR] = bitopXorNEON,
+            [BITOP_NOT] = bitopNotNEON,
+        };
+        kernel = kernels[op];
+    }
+#endif
+    if (kernel) {
+        kernel(dst, src, len, numkeys, minlen, maxlen);
+        return;
+    }
+
+    /* Process the common prefix a word at a time when unaligned access is safe. */
+#ifndef USE_ALIGNED_ACCESS
+    if (minlen >= sizeof(unsigned long) * 4 && numkeys <= 16) {
+        unsigned long i;
+        unsigned long *lp[16];
+        unsigned long *lres = (unsigned long *)dst;
+
+        memcpy(lp, src, sizeof(unsigned long *) * numkeys);
+        memcpy(dst, src[0], minlen);
+
+        /* Different branches per different operations for speed (sorry). */
+        if (op == BITOP_AND) {
+            while (minlen >= sizeof(unsigned long) * 4) {
+                for (i = 1; i < numkeys; i++) {
+                    lres[0] &= lp[i][0];
+                    lres[1] &= lp[i][1];
+                    lres[2] &= lp[i][2];
+                    lres[3] &= lp[i][3];
+                    lp[i] += 4;
+                }
+                lres += 4;
+                j += sizeof(unsigned long) * 4;
+                minlen -= sizeof(unsigned long) * 4;
+            }
+        } else if (op == BITOP_OR) {
+            while (minlen >= sizeof(unsigned long) * 4) {
+                for (i = 1; i < numkeys; i++) {
+                    lres[0] |= lp[i][0];
+                    lres[1] |= lp[i][1];
+                    lres[2] |= lp[i][2];
+                    lres[3] |= lp[i][3];
+                    lp[i] += 4;
+                }
+                lres += 4;
+                j += sizeof(unsigned long) * 4;
+                minlen -= sizeof(unsigned long) * 4;
+            }
+        } else if (op == BITOP_XOR) {
+            while (minlen >= sizeof(unsigned long) * 4) {
+                for (i = 1; i < numkeys; i++) {
+                    lres[0] ^= lp[i][0];
+                    lres[1] ^= lp[i][1];
+                    lres[2] ^= lp[i][2];
+                    lres[3] ^= lp[i][3];
+                    lp[i] += 4;
+                }
+                lres += 4;
+                j += sizeof(unsigned long) * 4;
+                minlen -= sizeof(unsigned long) * 4;
+            }
+        } else if (op == BITOP_NOT) {
+            while (minlen >= sizeof(unsigned long) * 4) {
+                lres[0] = ~lres[0];
+                lres[1] = ~lres[1];
+                lres[2] = ~lres[2];
+                lres[3] = ~lres[3];
+                lres += 4;
+                j += sizeof(unsigned long) * 4;
+                minlen -= sizeof(unsigned long) * 4;
+            }
+        }
+    }
+#endif
+
+    /* j is set to the next byte to process by the previous loop. */
+    bitopScalarRange(dst, src, len, numkeys, j, maxlen, op);
+}
+
+/* BITOP op_name target_key src_key1 src_key2 src_key3 ... src_keyN */
 void bitopCommand(client *c) {
     char *opname = objectGetVal(c->argv[1]);
     robj *o, *targetkey = c->argv[2];
-    unsigned long op, j, numkeys;
+    int op;
+    unsigned long j, numkeys;
     robj **objects;                 /* Array of source objects. */
     unsigned char **src;            /* Array of source strings pointers. */
     unsigned long *len, maxlen = 0; /* Array of length of src strings,
@@ -822,102 +1061,7 @@ void bitopCommand(client *c) {
     /* Compute the bit operation, if at least one string is not empty. */
     if (maxlen) {
         res = (unsigned char *)sdsnewlen(NULL, maxlen);
-        unsigned char output, byte;
-        unsigned long i;
-
-        /* Fast path: as far as we have data for all the input bitmaps we
-         * can take a fast path that performs much better than the
-         * vanilla algorithm. On ARM we skip the fast path since it will
-         * result in GCC compiling the code using multiple-words load/store
-         * operations that are not supported even in ARM >= v6. */
-        j = 0;
-#ifndef USE_ALIGNED_ACCESS
-        if (minlen >= sizeof(unsigned long) * 4 && numkeys <= 16) {
-            unsigned long *lp[16];
-            unsigned long *lres = (unsigned long *)res;
-
-            memcpy(lp, src, sizeof(unsigned long *) * numkeys);
-            memcpy(res, src[0], minlen);
-
-            /* Different branches per different operations for speed (sorry). */
-            if (op == BITOP_AND) {
-                while (minlen >= sizeof(unsigned long) * 4) {
-                    for (i = 1; i < numkeys; i++) {
-                        lres[0] &= lp[i][0];
-                        lres[1] &= lp[i][1];
-                        lres[2] &= lp[i][2];
-                        lres[3] &= lp[i][3];
-                        lp[i] += 4;
-                    }
-                    lres += 4;
-                    j += sizeof(unsigned long) * 4;
-                    minlen -= sizeof(unsigned long) * 4;
-                }
-            } else if (op == BITOP_OR) {
-                while (minlen >= sizeof(unsigned long) * 4) {
-                    for (i = 1; i < numkeys; i++) {
-                        lres[0] |= lp[i][0];
-                        lres[1] |= lp[i][1];
-                        lres[2] |= lp[i][2];
-                        lres[3] |= lp[i][3];
-                        lp[i] += 4;
-                    }
-                    lres += 4;
-                    j += sizeof(unsigned long) * 4;
-                    minlen -= sizeof(unsigned long) * 4;
-                }
-            } else if (op == BITOP_XOR) {
-                while (minlen >= sizeof(unsigned long) * 4) {
-                    for (i = 1; i < numkeys; i++) {
-                        lres[0] ^= lp[i][0];
-                        lres[1] ^= lp[i][1];
-                        lres[2] ^= lp[i][2];
-                        lres[3] ^= lp[i][3];
-                        lp[i] += 4;
-                    }
-                    lres += 4;
-                    j += sizeof(unsigned long) * 4;
-                    minlen -= sizeof(unsigned long) * 4;
-                }
-            } else if (op == BITOP_NOT) {
-                while (minlen >= sizeof(unsigned long) * 4) {
-                    lres[0] = ~lres[0];
-                    lres[1] = ~lres[1];
-                    lres[2] = ~lres[2];
-                    lres[3] = ~lres[3];
-                    lres += 4;
-                    j += sizeof(unsigned long) * 4;
-                    minlen -= sizeof(unsigned long) * 4;
-                }
-            }
-        }
-#endif
-
-        /* j is set to the next byte to process by the previous loop. */
-        for (; j < maxlen; j++) {
-            output = (len[0] <= j) ? 0 : src[0][j];
-            if (op == BITOP_NOT) output = ~output;
-            for (i = 1; i < numkeys; i++) {
-                int skip = 0;
-                byte = (len[i] <= j) ? 0 : src[i][j];
-                switch (op) {
-                case BITOP_AND:
-                    output &= byte;
-                    skip = (output == 0);
-                    break;
-                case BITOP_OR:
-                    output |= byte;
-                    skip = (output == 0xff);
-                    break;
-                case BITOP_XOR: output ^= byte; break;
-                }
-
-                if (skip) {
-                    break;
-                }
-            }
-            res[j] = output;
-        }
+        bitopCompute(op, res, src, len, numkeys, minlen, maxlen);
     }
     for (j = 0; j < numkeys; j++) {
         if (objects[j]) decrRefCount(objects[j]);

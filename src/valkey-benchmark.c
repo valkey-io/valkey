@@ -1238,14 +1238,15 @@ static void showRPSReport(void) {
         const float p50 = (float)hdr_value_at_percentile(config.rps_histogram, 50.0);
         const float p95 = (float)hdr_value_at_percentile(config.rps_histogram, 95.0);
         const float p99 = (float)hdr_value_at_percentile(config.rps_histogram, 99.0);
+        const float p999 = (float)hdr_value_at_percentile(config.rps_histogram, 99.9);
         const float p100 = (float)hdr_max(config.rps_histogram);
 
         printf("\n");
         printf("RPS Summary:\n");
         printf("  target RPS: %.2f\n", target_rps);
         printf("  RPS distribution (reqs/sec):\n");
-        printf("    %9s %9s %9s %9s %9s %9s\n", "avg", "min", "p50", "p95", "p99", "max");
-        printf("    %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f\n", avg_rps, p0, p50, p95, p99, p100);
+        printf("    %9s %9s %9s %9s %9s %9s %9s\n", "avg", "min", "p50", "p95", "p99", "p99.9", "max");
+        printf("    %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f\n", avg_rps, p0, p50, p95, p99, p999, p100);
     }
 }
 
@@ -1255,6 +1256,7 @@ static void showReport(void) {
     const float p50 = hdr_value_at_percentile(config.latency_histogram, 50.0) / 1000.0f;
     const float p95 = hdr_value_at_percentile(config.latency_histogram, 95.0) / 1000.0f;
     const float p99 = hdr_value_at_percentile(config.latency_histogram, 99.0) / 1000.0f;
+    const float p999 = hdr_value_at_percentile(config.latency_histogram, 99.9) / 1000.0f;
     const float p100 = ((float)hdr_max(config.latency_histogram)) / 1000.0f;
     const float avg = hdr_mean(config.latency_histogram) / 1000.0f;
 
@@ -1332,11 +1334,11 @@ static void showReport(void) {
         printf("Summary:\n");
         printf("  throughput summary: %.2f requests per second\n", reqpersec);
         printf("  latency summary (msec):\n");
-        printf("    %9s %9s %9s %9s %9s %9s\n", "avg", "min", "p50", "p95", "p99", "max");
-        printf("    %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f\n", avg, p0, p50, p95, p99, p100);
+        printf("    %9s %9s %9s %9s %9s %9s %9s\n", "avg", "min", "p50", "p95", "p99", "p99.9", "max");
+        printf("    %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f\n", avg, p0, p50, p95, p99, p999, p100);
     } else if (config.csv) {
-        printf("\"%s\",\"%.2f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\"\n", config.title, reqpersec, avg,
-               p0, p50, p95, p99, p100);
+        printf("\"%s\",\"%.2f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\"\n", config.title, reqpersec,
+               avg, p0, p50, p95, p99, p999, p100);
     } else {
         printf("%*s\r", config.last_printed_bytes, " "); // ensure there is a clean line
         printf("%s: %.2f requests per second, p50=%.3f msec\n", config.title, reqpersec, p50);
@@ -1518,7 +1520,8 @@ static void freeClusterNodes(void) {
 
 static clusterNode **addClusterNode(clusterNode *node) {
     int count = config.cluster_node_count + 1;
-    config.cluster_nodes = zrealloc(config.cluster_nodes, count * sizeof(*node));
+    config.cluster_nodes =
+        zrealloc(config.cluster_nodes, count * sizeof(*config.cluster_nodes));
     if (!config.cluster_nodes) return NULL;
     config.cluster_nodes[config.cluster_node_count++] = node;
     return config.cluster_nodes;
@@ -2003,6 +2006,11 @@ int parseOptions(int argc, char **argv) {
             if (lastarg) goto invalid;
             config.sslconfig.ciphersuites = strdup(argv[++i]);
 #endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        } else if (!strcmp(argv[i], "--tls-groups")) {
+            if (lastarg) goto invalid;
+            config.sslconfig.groups = strdup(argv[++i]);
+#endif
 #endif
 #ifdef USE_RDMA
         } else if (!strcmp(argv[i], "--rdma")) {
@@ -2075,6 +2083,10 @@ usage:
         "                    colon (\":\"). See the ciphers(1ssl) manpage for more\n"
         "                    information about the syntax of this string, and\n"
         "                    specifically for TLSv1.3 ciphersuites.\n"
+#endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        " --tls-groups <list> Sets the list of preferred TLS groups\n"
+        "                    in order of preference from highest to lowest separated by colon (\":\").\n"
 #endif
 #endif
         "";
@@ -2173,8 +2185,8 @@ usage:
         "                    the number of times the command sequence is sent in each\n"
         "                    pipeline.\n",
         " -q                 Quiet. Just show query/sec values\n"
-        " --precision        Number of decimal places to display in latency output\n"
-        "                    (default 0)\n"
+        " --precision        Number of significant figures in latency histograms\n"
+        "                    (default 3, maximum 4)\n"
         " --csv              Output in CSV format\n"
         " -l                 Loop. Run the tests forever\n"
         " -t <tests>         Only run the comma separated list of tests. The test\n"
@@ -2688,7 +2700,7 @@ int main(int argc, char **argv) {
     }
     if (config.csv) {
         printf("\"test\",\"rps\",\"avg_latency_ms\",\"min_latency_ms\",\"p50_latency_ms\",\"p95_latency_ms\",\"p99_"
-               "latency_ms\",\"max_latency_ms\"\n");
+               "latency_ms\",\"p999_latency_ms\",\"max_latency_ms\"\n");
     }
 
     if (config.fuzz_mode) {

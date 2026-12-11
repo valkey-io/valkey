@@ -10,7 +10,9 @@ Enabled via `cluster-protocol raft` (mutually exclusive with gossip).
 
 ## Wire Format
 
-Binary header (8 bytes): `"RAFT" + uint32 BE totlen`.
+Binary header (16 bytes): `"RAFT" + uint32 BE totlen + uint64 BE cluster ID`.
+The cluster ID is a random non-zero value that the sender's cluster got
+when it was created. See [Cluster ID](#cluster-id).
 Payload: space-separated text. First token is the message type.
 Multi-line messages use `\n` to separate the header line from entry lines.
 
@@ -40,26 +42,29 @@ WELCOME
     cluster member that received MEET from a singleton. The receiver
     steps down to joiner on receiving WELCOME.
 
-MEET_REJECTED
+MEET_REJECTED [forgotten]
     Reply to MEET: both sides are already in a non-singleton cluster.
     Merging clusters is not supported. The CLUSTER MEET client
-    receives an error.
+    receives an error. With "forgotten", the receiver was removed from
+    its cluster and needs CLUSTER RESET first (see Cluster ID).
 
-AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count>
+AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count> [<join-id>]
     AppendEntries. Carries log entries from leader to followers.
     Followed by <count> entry lines: <term> <type> <data>.
     With zero entries, serves as a heartbeat. <round> counts the leader's
-    AE broadcasts, for ReadIndex (see UNCHANGED).
+    AE broadcasts, for ReadIndex (see UNCHANGED). <join-id> is sent to a
+    node that hasn't joined yet (see Cluster ID).
 
 AE_ACK <term> <success> <verified-log-index> <round> <repl-offset>
     Response to AE. Reports whether entries were accepted, the
     follower's last verified log index for matchIndex tracking, the last
     AE round it got from this leader, and the node's replication offset.
 
-INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term>
+INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     Sent by the leader instead of AE to a follower that needs entries
-    the leader has trimmed. Followed by the node lines of the leader's
-    state. See InstallSnapshot below.
+    the leader has trimmed, or entries that removed it from the cluster
+    before it was added again. Followed by the node lines of the
+    leader's state and the join IDs it sends. See InstallSnapshot below.
 
 VOTE_REQ <candidate-id> <term> <last-log-index> <last-log-term>
     RequestVote. Sent by candidates during elections.
@@ -180,10 +185,11 @@ Each log entry has a type and a text data field. The entry types and
 their data formats:
 
 ```
-NODE_JOIN <node-id> <address> <learner|voter>
+NODE_JOIN <node-id> <address> <learner|voter> [<join-id>]
     Add a node to the cluster. Applied when a new node is discovered
     via MEET. New peers join as learners, so this entry does not change
-    quorum. The local singleton self-join uses voter mode.
+    quorum. The local singleton self-join uses voter mode. <join-id> is
+    the node's cluster ID when it asked to join (see Cluster ID).
 
 ADD_VOTER <node-id>
     Promote a learner to a voting follower after it has caught up with
@@ -313,6 +319,12 @@ election detection (1–2× node-timeout), the election itself (~1×),
 plus margin. If a proposal expires, the client receives a timeout
 error.
 
+The `NODE_JOIN` of a node that we invited after its MEET or ADD_ME
+expires only after 10× cluster-node-timeout. No client waits for it,
+and the node doesn't ask again, so it must survive an election that
+takes longer, e.g. when the leader is a node that was reset and MEETs
+a member to join again.
+
 ## Link Identification (HELLO/HI)
 
 HELLO is sent on every new outbound connection. HI is the reply on
@@ -348,6 +360,9 @@ The client is unblocked when any of these occur:
 - **NODE_JOIN applied** (fallback): When the target node's NODE_JOIN
   entry is applied locally (e.g., for deferred meets forwarded via
   a follower).
+- **Joined through a snapshot**: When a joiner installs a snapshot
+  that has the target node (e.g., when the WELCOME was lost). Not for
+  a node that isn't in the snapshot, which hasn't answered.
 
 ### Why early unblock is safe
 
@@ -360,12 +375,12 @@ to joiner, it cannot:
 - Form a cluster independently
 
 The worst case on crash is liveness failure (orphaned joiners), not
-safety violation (disjoint clusters). Joiners revert to singleton
-leader after 4× cluster-node-timeout — intentionally longer than
-the proposal expiry (3× cluster-node-timeout) to avoid a race: if
-a re-proposed NODE_JOIN commits and AE is sent to the joiner, the
-joiner must still be waiting. If it reverts first, it bumps its
-term and rejects AE, potentially disrupting the cluster's leader.
+safety violation (disjoint clusters). A joiner reverts to singleton
+leader after 4× cluster-node-timeout. Its NODE_JOIN may still
+commit after that, since it's kept for longer. The node still joins
+then: AE carries its join ID, so it steps down and takes the
+cluster's ID and term instead of rejecting AE for its higher term
+(see Cluster ID).
 
 ### Deferred MEET
 
@@ -374,6 +389,69 @@ multiple nodes MEET the same target), the MEET is deferred until the
 joiner promotes to follower (applies its own NODE_JOIN). At that
 point, the node has size > 1 and processes deferred meets by sending
 WELCOME and inviting the sender.
+
+### Cluster ID
+
+Every cluster has a random 64-bit cluster ID, sent in the header of every
+message. It tells a node which cluster a message comes from: terms can't,
+since each cluster counts its own, and node IDs can't, since a node that was
+reset has forgotten all nodes.
+
+- A new node creates a cluster ID, as the singleton cluster it starts as.
+  CLUSTER RESET (soft or hard) creates a new one, since the node leaves its
+  cluster.
+- Otherwise the cluster ID is kept, also by a singleton that steps down to
+  join another cluster, by a joiner that times out, and across restarts.
+  It only changes when the node is added to another cluster.
+- The cluster ID is saved as `clusterId` in the vars line, and is shown as
+  `cluster_raft_cluster_id` in CLUSTER INFO.
+
+A node takes the cluster ID of the cluster that adds it. Only a node that
+asked to join knows which cluster that is, so the cluster tells it:
+
+- The node that receives the MEET or ADD_ME of a node that isn't in its
+  cluster yet puts the cluster ID in that message's header into the node's
+  `NODE_JOIN`, as its join ID.
+- When a `NODE_JOIN` is applied, all nodes remember the join ID. The leader
+  sends it in AE and INSTALL_SNAPSHOT to the node, until the node sends a
+  message with the leader's cluster ID. The join IDs that are still sent
+  are saved as `joinIds` in the vars line, since the log may be trimmed.
+  They're also sent in INSTALL_SNAPSHOT, since a node that installs it
+  doesn't apply the NODE_JOINs before it, but may become the leader.
+- A joiner, or a singleton leader whose WELCOME was lost, that receives AE
+  or INSTALL_SNAPSHOT with its own cluster ID as join ID takes the cluster
+  ID in its header. The singleton leader steps down first. It also takes
+  the leader's term, which may be lower than its own, since terms are
+  counted per cluster. This is checked before the message is processed.
+- A member never takes another cluster ID, so another cluster can't take a
+  node that MEETs it while in a cluster.
+
+The node's own cluster ID is the join ID, not its node ID, since a reset
+node keeps its node ID (soft reset), but gets a new cluster ID. So the
+NODE_JOIN for a reset node isn't a duplicate of its earlier one, and it is
+added again. A reset node is a new node, like a new member in etcd or a
+new directory ID in KRaft: a reset voter can only be added again while the
+other voters have a quorum.
+
+A message with another cluster ID is dropped, except for the join handshake
+(HELLO, HI, MEET, ADD_ME, WELCOME, MEET_REJECTED), which is how nodes of
+different clusters meet, and AE or INSTALL_SNAPSHOT that makes the node take
+the sender's cluster ID. So a node that left a cluster with CLUSTER RESET
+doesn't follow the old leader, which may still send it AE, votes and
+proposals until it forgets the node, also while the node joins another
+cluster. A member that is added again after a soft reset doesn't follow the
+leader before its new NODE_JOIN is committed either, since only that gives
+the leader its new join ID.
+
+A node removed from its cluster with `NODE_FORGET` is a learner without peers,
+and still has that cluster's ID and log. Since only a joiner or a singleton
+leader takes another cluster ID, it can't join a cluster until CLUSTER RESET,
+also the one it was removed from. So its CLUSTER MEET fails, and a MEET from
+another node is answered with `MEET_REJECTED forgotten`, which makes that
+node's CLUSTER MEET fail with a hint to use CLUSTER RESET. A CLUSTER MEET
+still pending when the node is removed fails the same way. After CLUSTER
+RESET SOFT, the node keeps its node ID, so when it's added again, the leader
+sends it a snapshot instead of its old NODE_FORGET (see InstallSnapshot).
 
 ### Two singletons meeting
 
@@ -841,12 +919,17 @@ an entry it has trimmed, it sends a snapshot instead.
 ### InstallSnapshot
 
 When a follower needs entries that the leader has trimmed, the leader
-sends `INSTALL_SNAPSHOT` instead of AE. The message contains:
+sends `INSTALL_SNAPSHOT` instead of AE. It also does for a node that was
+removed and added again with the same node ID, e.g. after CLUSTER RESET
+SOFT, if the entries it needs include its NODE_FORGET. The node must not
+apply it: it would forget its peers, and the later entries don't add
+them back. The message contains:
 
-    INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term>
+    INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     <node line 1>
     <node line 2>
     ...
+    [joinIds <node-id>:<join-id>,...]
 
 The follower processes the snapshot by:
 
@@ -855,7 +938,8 @@ The follower processes the snapshot by:
    isn't included, the snapshot is rejected with a failed AE_ACK and the
    follower keeps its state.
 2. Replacing its cluster state with the node lines: nodes are created or
-   updated, and nodes not present in the snapshot are removed.
+   updated, and nodes not present in the snapshot are removed. It takes
+   the join IDs too, see Cluster ID.
 3. Updating local state for slots whose owner changed, as when applying
    a slot change: completed importing and migrating markers are cleared,
    and keys in slots it no longer owns are deleted.

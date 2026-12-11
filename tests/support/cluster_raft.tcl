@@ -4,6 +4,15 @@ proc raft_set_voter {node policy} {
     R $node CONFIG SET cluster-voter $policy
 }
 
+# Wait until the nodes with the given indexes are in the same cluster.
+proc raft_wait_for_same_cluster_id {indexes} {
+    wait_for_condition 50 100 {
+        [llength [lsort -unique [lmap idx $indexes {CI $idx cluster_raft_cluster_id}]]] == 1
+    } else {
+        fail "Nodes $indexes are in different clusters: [lmap idx $indexes {CI $idx cluster_raft_cluster_id}]"
+    }
+}
+
 proc raft_add_voter {leader node} {
     set node_id [R $node CLUSTER MYID]
     # Wait until NODE_JOIN finished: learner, or already a voting member.

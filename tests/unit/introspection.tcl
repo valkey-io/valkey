@@ -1340,8 +1340,8 @@ start_server {tags {"introspection"}} {
 
         # Values that don't fit struct saveparam, both just above the limit and
         # way beyond what strtoll() can represent.
-        assert_error {ERR CONFIG SET failed*Invalid save parameters*} {r config set save "1 2147483648"}
-        assert_error {ERR CONFIG SET failed*Invalid save parameters*} {r config set save "2147483648 1"}
+        assert_error {ERR CONFIG SET failed*changes must be between 0 and 2147483647*} {r config set save "1 2147483648"}
+        assert_error {ERR CONFIG SET failed*seconds must be between 1 and 2147483647*} {r config set save "2147483648 1"}
         assert_error {ERR CONFIG SET failed*Invalid save parameters*} {r config set save "1 999999999999999999999999"}
         assert_error {ERR CONFIG SET failed*Invalid save parameters*} {r config set save "999999999999999999999999 1"}
         assert_error {ERR CONFIG SET failed*Invalid save parameters*} {r config set save "1 21474836499999999999999999999999"}

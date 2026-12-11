@@ -2962,7 +2962,7 @@ static bool parseSaveSecondsChangesPair(sds seconds_str, sds changes_str, time_t
         return false;
     }
     if (errno == ERANGE || seconds < 1 || seconds > INT_MAX) {
-        *err = "Invalid save parameters: seconds must be between 1 and INT_MAX";
+        *err = "Invalid save parameters: seconds must be between 1 and 2147483647";
         return false;
     }
 
@@ -2973,7 +2973,7 @@ static bool parseSaveSecondsChangesPair(sds seconds_str, sds changes_str, time_t
         return false;
     }
     if (errno == ERANGE || changes < 0 || changes > INT_MAX) {
-        *err = "Invalid save parameters: changes must be between 0 and INT_MAX";
+        *err = "Invalid save parameters: changes must be between 0 and 2147483647";
         return false;
     }
 

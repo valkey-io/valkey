@@ -168,7 +168,7 @@ typedef struct {
     int retries;           /* Remaining retries for stale shard epochs. */
     bool stale_epoch;      /* The retry_after wait is for a shard epoch conflict. */
     uint64_t wait_index;   /* Got UNCHANGED: complete once applied up to this */
-    uint64_t min_index;    /* Lowest index our entry can have, see clusterRaftCompletePendingProposal() */
+    uint64_t min_index;    /* Lowest index our entry can have, see clusterRaftCompleteProposalsOnApply() */
     uint64_t retry_after;  /* Retry once last_applied reaches this index. Zero means no index to wait for. */
 } raftPendingProposal;
 
@@ -484,7 +484,7 @@ static void clusterRaftSendNeededOffsets(void) {
  * -------------------------------------------------------------------------- */
 
 /* Identity of a quorum-changing transition is (entry type, full payload).
- * SAME uses sdscmp so it matches clusterRaftCompletePendingProposal. */
+ * SAME uses sdscmp so it matches clusterRaftCompleteProposalsOnApply. */
 typedef enum {
     RAFT_QC_NONE = 0, /* No quorum-changing entry in flight. */
     RAFT_QC_SAME,     /* The same transition is already in flight. */
@@ -494,7 +494,7 @@ typedef enum {
 static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx, const char *error));
 static void clusterRaftProposeNodeFail(clusterNode *node);
 static void clusterRaftDeferPendingProposals(void);
-static void clusterRaftCompletePendingProposal(int type, sds data, RaftProposalResult result, uint64_t index, bool applied);
+static void clusterRaftCompleteProposalOnReply(int type, sds data, RaftProposalResult result, uint64_t retry_after);
 static void clusterRaftCompleteUnchangedProposals(void);
 static bool clusterRaftLeaderStateIsCurrent(void);
 static void clusterRaftAddPendingRead(int type, sds data, clusterNode *proposer);
@@ -1659,7 +1659,7 @@ static void clusterRaftResolvePendingRead(raftPendingRead *r) {
         if (clusterRaftHasPeerMembers()) rs->todo_broadcast_ae = 1;
     } else if (local) {
         if (result == RAFT_RESULT_UNCHANGED) result = RAFT_RESULT_OK;
-        clusterRaftCompletePendingProposal(r->type, r->data, result, prevalidation.retry_after, false);
+        clusterRaftCompleteProposalOnReply(r->type, r->data, result, prevalidation.retry_after);
     } else if (result == RAFT_RESULT_UNCHANGED) {
         sds msg = wireNewMsg("UNCHANGED");
         msg = sdscatfmt(msg, " %U %s %S", (unsigned long long)rs->last_applied, raftEntryTypeName(r->type), r->data);
@@ -1801,7 +1801,7 @@ static int clusterRaftProcessReject(clusterLink *link, int argc, sds *argv) {
 
     RaftProposalResult result = raftProposalResultFromWire(reason);
 
-    clusterRaftCompletePendingProposal(type, data, result, index, false);
+    clusterRaftCompleteProposalOnReply(type, data, result, index);
     sdsfree(data);
     return 1;
 }
@@ -2129,14 +2129,23 @@ static void clusterRaftScheduleRetryAfter(void) {
     }
 }
 
-/* Complete pending proposals matching type+data. For an applied entry, the
- * result comes from applying it, and it completes every one whose min_index
- * it isn't below, so that the entry isn't older than the proposal. An older
- * identical entry would otherwise complete a newer proposal whose own entry
- * isn't committed yet. For a reply (a REJECT, or a read on the leader),
- * the result belongs to one proposal, so only the first one is completed.
- * Several callers can wait on one in-flight entry. */
-static void clusterRaftCompletePendingProposal(int type, sds data, RaftProposalResult result, uint64_t index, bool applied) {
+/* Complete a pending proposal with its result, or make it wait for retry_after. */
+static void clusterRaftResolvePendingProposal(listNode *ln, RaftProposalResult result, uint64_t retry_after) {
+    clusterRaftState *rs = RAFT_STATE();
+    raftPendingProposal *pp = listNodeValue(ln);
+    /* Resent to the new leader by the retry on leader change. */
+    if (result == RAFT_RESULT_LEADER_TRANSFER) return;
+    if (result == RAFT_RESULT_RETRY_AFTER || result == RAFT_RESULT_STALE_EPOCH) {
+        pp->retry_after = retry_after ? retry_after : 1;
+        pp->stale_epoch = result == RAFT_RESULT_STALE_EPOCH;
+        if (pp->retry_after <= rs->last_applied) rs->todo_retry_after = 1;
+    } else {
+        clusterRaftFinishPendingProposal(ln, raftProposalResultMsg(result));
+    }
+}
+
+/* An applied entry completes every identical proposal it isn't older than. */
+static void clusterRaftCompleteProposalsOnApply(raftLogEntry *e, RaftProposalResult result) {
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_proposals) == 0) return;
 
@@ -2145,21 +2154,23 @@ static void clusterRaftCompletePendingProposal(int type, sds data, RaftProposalR
     listRewind(rs->pending_proposals, &li);
     while ((ln = listNext(&li)) != NULL) {
         raftPendingProposal *pp = listNodeValue(ln);
-        /* A reply belongs to one outstanding request. An apply can still
-         * complete the original entry while its rejected resend is waiting. */
-        if (pp->wait_index || (!applied && pp->retry_after)) continue;
-        if (applied && index < pp->min_index) continue;
+        if (pp->wait_index || e->index < pp->min_index) continue;
+        if (pp->type != e->type || sdscmp(pp->data, e->data)) continue;
+        clusterRaftResolvePendingProposal(ln, result, e->index);
+    }
+}
+
+/* A REJECT or a confirmed local read resolves only the first matching proposal. */
+static void clusterRaftCompleteProposalOnReply(int type, sds data, RaftProposalResult result, uint64_t retry_after) {
+    listIter li;
+    listNode *ln;
+    listRewind(RAFT_STATE()->pending_proposals, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        raftPendingProposal *pp = listNodeValue(ln);
+        if (pp->wait_index || pp->retry_after) continue;
         if (pp->type != type || sdscmp(pp->data, data)) continue;
-        /* Resent to the new leader by the retry on leader change. */
-        if (result == RAFT_RESULT_LEADER_TRANSFER) continue;
-        if (result == RAFT_RESULT_RETRY_AFTER || result == RAFT_RESULT_STALE_EPOCH) {
-            pp->retry_after = index ? index : 1;
-            pp->stale_epoch = result == RAFT_RESULT_STALE_EPOCH;
-            if (pp->retry_after <= rs->last_applied) rs->todo_retry_after = 1;
-        } else {
-            clusterRaftFinishPendingProposal(ln, raftProposalResultMsg(result));
-        }
-        if (!applied) break;
+        clusterRaftResolvePendingProposal(ln, result, retry_after);
+        return;
     }
 }
 
@@ -2430,8 +2441,7 @@ static void raftLogApply(raftLogEntry *e) {
                   raftProposalResultMsg(entry_result), raftEntryTypeName(e->type), (unsigned long long)e->index);
     }
 
-    /* Check pending proposals for a match and remove it. */
-    clusterRaftCompletePendingProposal(e->type, e->data, entry_result, e->index, true);
+    clusterRaftCompleteProposalsOnApply(e, entry_result);
 
     /* Applying this entry may have reached a proposal's retry_after index. */
     if (listLength(rs->pending_proposals) > 0) clusterRaftScheduleRetryAfter();

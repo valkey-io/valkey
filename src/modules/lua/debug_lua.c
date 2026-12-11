@@ -47,9 +47,10 @@ int ldbIsEnabled(void) {
     return ldb.active && ldb.step;
 }
 
-/* Enable debug mode of Lua scripts for this client. */
+/* Enable debug mode of Lua scripts for this client. Do not set ldb.active
+ * here: ldbStart() sets it when this client's own session starts. Setting it
+ * here makes every other client's script run under the debugger. */
 void ldbEnable(void) {
-    ldb.active = 1;
     ldb.step = 1;
     ldb.bpcount = 0;
     ldb.luabp = 0;
@@ -64,7 +65,7 @@ void ldbDisable(void) {
 }
 
 static char **split_text_by_lines(const char *text, size_t len, int *lines) {
-    ValkeyModule_Assert(text != NULL && len > 0);
+    ValkeyModule_Assert(text != NULL);
 
     int count = 1;
     for (size_t i = 0; i < len; i++) {
@@ -244,6 +245,12 @@ static ValkeyModuleString *ldbCatStackValueRec(ValkeyModuleString *s, lua_State 
     }
     case LUA_TNIL: ValkeyModule_StringAppendBuffer(NULL, s, "nil", 3); break;
     case LUA_TTABLE: {
+        /* Each nested level keeps a key and a value on the stack. */
+        if (!lua_checkstack(lua, 2)) {
+            const char *msg = "<max lua stack reached>";
+            ValkeyModule_StringAppendBuffer(NULL, s, msg, strlen(msg));
+            break;
+        }
         int expected_index = 1; /* First index we expect in an array. */
         int is_array = 1;       /* Will be set to null if check fails. */
         /* Note: we create two representations at the same time, one
@@ -468,6 +475,7 @@ static void ldbEval(lua_State *lua, ValkeyModuleString **argv, int argc) {
             char *err_msg = lm_asprintf("Error compiling code: %s", lua_tostring(lua, -1));
             ldbLogCString(err_msg);
             ValkeyModule_Free(err_msg);
+            lua_pop(lua, 1);
             ValkeyModule_FreeString(NULL, code);
             ValkeyModule_FreeString(NULL, expr);
             return;

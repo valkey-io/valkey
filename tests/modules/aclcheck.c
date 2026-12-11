@@ -202,6 +202,36 @@ int rm_call_aclcheck_cmd_module_user(ValkeyModuleCtx *ctx, ValkeyModuleString **
     return res;
 }
 
+/* Give a module user access to all databases, have an invalid db= list
+ * rejected, and authenticate the caller as that user, so the caller can
+ * check which databases the user can still select. */
+static ValkeyModuleUser *db_user = NULL;
+int aclcheck_module_user_rejected_db_list(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    if (db_user) ValkeyModule_FreeModuleUser(db_user);
+    db_user = ValkeyModule_CreateModuleUser("dbuser");
+    ValkeyModule_SetModuleUserACL(db_user, "allcommands");
+    ValkeyModule_SetModuleUserACL(db_user, "allkeys");
+    ValkeyModule_SetModuleUserACL(db_user, "alldbs");
+    ValkeyModule_SetModuleUserACL(db_user, "on");
+    if (ValkeyModule_SetModuleUserACL(db_user, "db=3,xyz") == VALKEYMODULE_OK) {
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid db list accepted");
+    }
+    ValkeyModule_AuthenticateClientWithUser(ctx, db_user, NULL, NULL, NULL);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* Authenticate the caller back as "default" and free the module user. */
+int aclcheck_module_user_rejected_db_list_free(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    ValkeyModule_AuthenticateClientWithACLUser(ctx, "default", 7, NULL, NULL, NULL);
+    if (db_user) ValkeyModule_FreeModuleUser(db_user);
+    db_user = NULL;
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 int rm_call_aclcheck_with_errors(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc){
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -383,6 +413,12 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx,"aclcheck.rm_call.check.cmd.module.user", rm_call_aclcheck_cmd_module_user,"",0,0,0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx,"aclcheck.module.user.rejected.db.list", aclcheck_module_user_rejected_db_list,"",0,0,0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx,"aclcheck.module.user.rejected.db.list.free", aclcheck_module_user_rejected_db_list_free,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx,"aclcheck.rm_call", rm_call_aclcheck,

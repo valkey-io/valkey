@@ -101,6 +101,12 @@ start_server {tags {"scripting"}} {
         r get x
     } {}
 
+    test {EVAL - Return or raise error table with a metatable that raises error} {
+        catch {run_script {return setmetatable({err='x'}, {__index=function() error('boom') end})} 0}
+        catch {run_script {error(setmetatable({}, {__index=function() error('boom') end}))} 0}
+        r ping
+    } {PONG}
+
     test {EVAL - Lua integer -> Redis protocol type conversion} {
         run_script {return 100.5} 0
     } {100}
@@ -1058,6 +1064,12 @@ start_server {tags {"scripting"}} {
         verify_log_message 0 "*<lua> before  after*" $loglines
     } {} {external:skip}
 
+    test {server.log() skips a first argument that is not a string} {
+        set loglines [count_log_lines 0]
+        run_script {redis.log(redis.LOG_WARNING, {}, 'after-skipped-arg')} 0
+        verify_log_message 0 "*<lua>  after-skipped-arg*" $loglines
+    } {} {external:skip}
+
     test {Correct handling of reused argv (issue #1939)} {
         run_script {
               for i = 0, 10 do
@@ -1302,6 +1314,21 @@ start_server {tags {"scripting external:skip large-memory"}} {
 }
 
 start_server {tags {"scripting external:skip large-memory"}} {
+    test {EVAL - server.error_reply with a string larger than 2GB} {
+        # The formatted "-<msg>" error is longer than INT_MAX, which vsnprintf() rejects.
+        # With jemalloc, the short error_reply() leaves "-PRIME" in the allocation that a failed
+        # vsnprintf() would hand back unwritten, so the bug yields "ERR PRIME", not "ERR ".
+        run_script {
+            local s = string.rep("a", 1024 * 1024)
+            for i=1,9 do s = s .. s end
+            s = s .. s .. s .. s
+            server.error_reply("-PRIME")
+            return {#s, server.error_reply(s)["err"]}
+        } 0
+    } {2147483648 {ERR }}
+}
+
+start_server {tags {"scripting external:skip large-memory"}} {
     test {EVAL - Test long escape sequences for strings} {
         r eval {
             -- Generate 1gb '==...==' separator
@@ -1383,6 +1410,58 @@ start_server {tags {"scripting"}} {
         $rd close
 
         assert_match {*killed by user*} $res
+    }
+
+    test {Timed out read-only scripts can be killed by SCRIPT KILL even when use nested coroutines} {
+        set rd [valkey_deferring_client]
+        r config set lua-time-limit 10
+        run_script_on_connection $rd {
+            local function spin() while true do end end
+            local function mid() while true do coroutine.resume(coroutine.create(spin)) end end
+            while true do coroutine.resume(coroutine.create(mid)) end
+        } 0
+
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+        assert_match {BUSY*} $e
+
+        kill_script
+
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 0
+        } else {
+            fail "Can't wait for script to be killed"
+        }
+        assert_equal [r ping] "PONG"
+
+        catch {$rd read} res
+        $rd close
+
+        assert_match {*killed by user*} $res
+    }
+
+    test {Timed out scripts are detected even when each coroutine runs briefly} {
+        set rd [valkey_deferring_client]
+        r config set lua-time-limit 10
+        run_script_on_connection $rd {
+            local function spin() for i=1,10000 do end end
+            local function mid() for i=1,50 do coroutine.resume(coroutine.create(spin)) end end
+            for i=1,50 do coroutine.resume(coroutine.create(mid)) end
+        } 0
+
+        # The script only runs for a moment, so poll often.
+        wait_for_condition 500 10 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+        assert_match {BUSY*} $e
+
+        $rd read
+        $rd close
     }
 
     test {Timed out script does not cause a false dead client} {
@@ -1738,15 +1817,235 @@ start_server {tags {"scripting external:skip tls:skip"}} {
         $rd eval {return 'hello'} 0
         assert_match {*Stopped at*} [$rd read]
 
+        set loglines [count_log_lines 0]
         r config set save "1 1"
         r set foo bar
-        wait_for_condition 50 100 {
-            [s rdb_changes_since_last_save] == 0
-        } else {
-            fail "Save point did not fire while a forked debug session was open"
-        }
+        # serverCron logs this line when the save point fires, before starting the
+        # save, so it does not depend on the save type (fork or forkless). Waiting for
+        # rdb_changes_since_last_save to reach 0 would also wait for the save to
+        # finish writing, which can be slow on a loaded runner.
+        wait_for_log_messages 0 {"*changes in * seconds. Saving*"} $loglines 50 100
         $rd close
         r config set save ""
+    }
+}
+
+start_server {tags {"scripting external:skip tls:skip"}} {
+    test {SCRIPT DEBUG on one client does not debug scripts of other clients} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+
+        assert_equal ok [r eval {local a = 'ok' return a} 0]
+
+        # The debugging client got no debugger output from that script.
+        $rd ping
+        assert_equal PONG [$rd read]
+    }
+
+    test {server.breakpoint() returns false in a script of a client that is not debugging} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+
+        assert_equal false [r eval {return tostring(server.breakpoint())} 0]
+
+        # The debugging client got no debugger output from that script.
+        $rd ping
+        assert_equal PONG [$rd read]
+    }
+
+    test {A debugging session talks to the client that runs the script} {
+        set rd1 [valkey_deferring_client]
+        # rd1 is closed in the body to end its session, so the deferred close
+        # only runs if the test fails before that.
+        test_defer [list catch [list $rd1 close]]
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Read without blocking, so the test fails instead of hanging if the
+        # session talks to the other client.
+        $rd1 eval {return 'hello'} 0
+        set ch [$rd1 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The debugging session did not talk to the client that ran EVAL"
+        }
+        fconfigure $ch -blocking 1
+        $rd1 close
+
+        $rd2 ping
+        assert_equal PONG [$rd2 read]
+    }
+
+    test {A forked debugging session works after the client that enabled debugging disconnects} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list $rd1 close]
+        set rd2 [valkey_deferring_client]
+        test_defer [list catch [list $rd2 close]]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Close the enabling client before the session starts.
+        $rd2 close
+
+        $rd1 eval {return 'hello'} 0
+        assert_match {*Stopped at*} [$rd1 read]
+        $rd1 write "*1\r\n\$8\r\ncontinue\r\n"
+        $rd1 flush
+        assert_equal {<endsession>} [$rd1 read]
+        assert_equal hello [$rd1 read]
+    }
+
+    test {A second debugging client gets a working session after the first session ends} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list catch [list $rd1 close]]
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # The first client runs a session and ends it.
+        $rd1 eval {return 'hello'} 0
+        set ch [$rd1 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The first client's session did not stop"
+        }
+        $rd1 close
+
+        # The second client's session must still stop and accept commands.
+        $rd2 eval {return 'hello2'} 0
+        set ch [$rd2 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The second client's session did not stop: [string map {"\r\n" " "} $buf]"
+        }
+        $rd2 continue
+        wait_for_condition 50 100 {
+            [string match {*<endsession>*} [append buf [read $ch]]]
+        } else {
+            fail "The second client's session did not finish: [string map {"\r\n" " "} $buf]"
+        }
+        fconfigure $ch -blocking 1
+        assert_no_match {*Unknown debugger command*} $buf
+    }
+
+    test {A debugging session starts at the default maxlen even after another client lowered it} {
+        set longval [string repeat x 120]
+
+        # Victim client: arm the debugger first, before the other client lowers
+        # maxlen, so it does not reset maxlen again at its own SCRIPT DEBUG.
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Another client runs a SYNC session, which shares the in-process
+        # debugger state, and lowers maxlen to 60.
+        set rd1 [valkey_client]
+        test_defer_fail [list catch [list $rd1 close]]
+        $rd1 script debug sync
+        assert_match {*Stopped at 1*} [$rd1 eval {return 1} 0]
+        assert_match {*truncated at 60*} [$rd1 maxlen 60]
+        $rd1 close
+
+        # The victim's session must start at the default maxlen, so its ARGV
+        # dump is printed in full rather than inheriting the maxlen of 60.
+        $rd2 eval {return 1} 1 k $longval
+        set ch [$rd2 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "the victim session did not stop: [string map {"\r\n" " "} $buf]"
+        }
+        $rd2 print ARGV
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match "*$longval*" [append buf [read $ch]]]
+        } else {
+            fail "the victim's ARGV was trimmed; maxlen carried over from another client's session"
+        }
+        $rd2 continue
+        fconfigure $ch -blocking 1
+    }
+}
+
+start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {appendonly yes}} {
+    test {Stopping AOF during a rewrite does not reap a forked scripting debug session} {
+        r set foo bar
+        r config set rdb-key-save-delay 10000000
+        r config set lua-time-limit 10
+
+        set dbg [valkey_deferring_client]
+        $dbg script debug yes
+        assert_equal OK [$dbg read]
+        $dbg eval {return 'hello'} 0
+        assert_match {*Stopped at*} [$dbg read]
+        set dbg_pid [get_child_pid 0]
+
+        # serverCron doesn't reap children while a script is running. Send the
+        # commands in a single write, so the rewrite is started and killed right
+        # after the script, before serverCron runs.
+        set rd [valkey_deferring_client]
+        $rd write [format_command eval {while true do end} 0]
+        $rd write [format_command bgrewriteaof]
+        $rd write [format_command config set appendonly no]
+        $rd flush
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+
+        # End the debug session. Its child exits and waits to be reaped.
+        $dbg write [format_command c]
+        $dbg flush
+        assert_equal {<endsession>} [$dbg read]
+        wait_for_condition 50 100 {
+            ![process_is_alive $dbg_pid]
+        } else {
+            fail "Debug session child did not exit"
+        }
+
+        r script kill
+        assert_error {*killed*} {$rd read}
+        assert_match {*rewriting started*} [$rd read]
+        assert_equal OK [$rd read]
+
+        # serverCron reaps the debug session child and stops tracking it. If
+        # killing the rewrite child reaped it instead, the server keeps tracking
+        # it and kills its pid on shutdown.
+        wait_for_condition 50 100 {
+            [catch {exec ps -p $dbg_pid}]
+        } else {
+            fail "Debug session child was not reaped"
+        }
+        $dbg close
+        $rd close
+        restart_server 0 true false
+        assert_equal 0 [count_log_message 0 "Killing debugging session"]
     }
 }
 
@@ -1790,6 +2089,35 @@ start_server {tags {"scripting needs:debug external:skip"}} {
         assert_equal [r ping] {PONG}
     }
 
+    test {Test scripting debug eval compile error does not leak Lua stack slots} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # lua_checkstack() refuses to reserve past 8000 slots, so leaking one per
+        # failed eval would make the server command below fail its stack check.
+        set cmd "*2\r\n\$4\r\neval\r\n\$3\r\n1 +\r\n"
+        for {set j 0} {$j < 8000} {incr j} {
+            r write $cmd
+            r flush
+            assert_match {*Error compiling code*} [r read]
+        }
+        r write "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
+        r flush
+        assert_match {*PONG*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug eval prints a table at the max nesting depth} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # At this depth the printer needs more stack than the line hook reserves.
+        set code "[string repeat \{ 10]1[string repeat \} 10]"
+        r write "*2\r\n\$4\r\neval\r\n\$[string length $code]\r\n$code\r\n"
+        r flush
+        set expected "<retval> [string repeat \{ 10]<max recursion level reached! Nested table?>[string repeat "; \}" 10]"
+        assert_equal $expected [lindex [r read] 0]
+        reconnect
+    }
+
     test {Test scripting debug session survives SCRIPT FLUSH ASYNC that recreates the Lua state} {
         # First debug session, Lua state is created.
         r script debug sync
@@ -1820,6 +2148,49 @@ start_server {tags {"scripting needs:debug external:skip"}} {
         r write $cmd
         r flush
         assert_match {*<value>*somearg*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug command larger than one read} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # The debugger reads 1024 bytes at a time, so this command arrives in two reads.
+        set arg [string repeat x 1020]
+        r write "*2\r\n\$5\r\nprint\r\n\$1020\r\n$arg\r\n"
+        r flush
+        r read
+        reconnect
+        assert_equal [r ping] {PONG}
+    }
+
+    test {Test scripting debug input buffer is cleared after max client buffer error} {
+        r script debug sync
+        r eval {pcall(function()
+                    server.breakpoint()
+                    return 1
+                end)
+                server.breakpoint()
+                return 'done'} 0
+        r write "*1\r\n\$8\r\ncontinue\r\n"
+        r flush
+        r read
+        # pcall catches the buffer limit error, so the script stops at the second breakpoint.
+        r write "*[string repeat x [expr {1 << 20}]]"
+        r flush
+        assert_match {*Stopped at 6*} [r read]
+        r write "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
+        r flush
+        assert_match {*PONG*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug with an empty script} {
+        r script debug sync
+        assert_match {{* Stopped at 1, stop reason = step over} *} [r eval "\r\n" 0]
+        r write "*1\r\n\$4\r\nstep\r\n"
+        r flush
+        assert_equal {<endsession>} [r read]
+        assert_equal {} [r read]
         reconnect
     }
 }

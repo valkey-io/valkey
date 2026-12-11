@@ -2249,14 +2249,21 @@ test "Raft proto: NODE_FORGET resets tracking from AE_ACK" {
 
         set cport [expr {[srv 0 port] + 10000}]
         set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
         set l0_id [string repeat "c" 40]
         set l0_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=[string repeat f 40]"
         set l1_id [string repeat "d" 40]
         set l1_addr "127.0.0.1:9995@19995,,tls-port=0,shard-id=[string repeat e 40]"
  
-        # Put NODE_FORGET in the log but do not commit
+        # Put our NODE_JOIN and NODE_FORGET in the log but do not commit
         set fd0 [raft_connect_fake_node 127.0.0.1 $cport $l0_id $l0_addr]
-        raft_send $fd0 "AE $l0_id 3 0 0 0 0 5\n3 NOOP -\n3 NOOP -\n3 NODE_FORGET $self_id 0\n3 NOOP -\n3 NOOP -"
+        set entries [list \
+            "3 NODE_JOIN $self_id $self_addr learner" \
+            "3 NOOP -" \
+            "3 NODE_FORGET $self_id 0" \
+            "3 NOOP -" \
+            "3 NOOP -"]
+        raft_send $fd0 "AE $l0_id 3 0 0 0 0 5\n[join $entries \n]"
         assert_match "AE_ACK 3 1 5 *" [raft_recv_until $fd0 "AE_ACK *"]
  
         # Now commit and truncate the log

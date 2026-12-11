@@ -3024,7 +3024,7 @@ test "Raft proto: SET_REPLICA_OF to create a replica from a JOINING node is reje
     }
 }
 
-ttest "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
+test "Raft proto: SLOT_CHANGE to move slots to a replica is rejected" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
         # L leads a cluster of L and us (voters). L commits:

@@ -499,6 +499,21 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
 start_cluster 5 10 {tags {external:skip cluster} overrides {shutdown-timeout 0}} {
 test "Replica migration to orphaned primaries" {
 
+    # In Raft mode, voters are chosen at random. Make sure the replicas we
+    # pause aren't voters, so that pausing them doesn't lose the quorum.
+    if {$::cluster_raft} {
+        set ids {}
+        foreach i {5 10 6 11} {
+            R $i CONFIG SET cluster-voter no
+            lappend ids [R $i CLUSTER MYID]
+        }
+        wait_for_condition 100 100 {
+            [cluster_all_see_flag {0} $ids learner]
+        } else {
+            fail "The replicas to pause are still voters"
+        }
+    }
+
     # Killing all the replicas of primary #0 and #1
     pause_process [srv -5 pid]
     pause_process [srv -10 pid]

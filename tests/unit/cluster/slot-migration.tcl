@@ -536,6 +536,21 @@ start_cluster 2 0 {tags {tls:skip external:skip cluster regression} overrides {c
 
 start_cluster 3 6 {tags {external:skip cluster} overrides {cluster-node-timeout 1000} } {
     test "Slot migration is ok when the replicas are down" {
+        # In Raft mode, voters are chosen at random. Make sure the replicas we
+        # kill aren't voters, so that killing them doesn't lose the quorum.
+        if {$::cluster_raft} {
+            set ids {}
+            foreach i {3 4 6} {
+                R $i CONFIG SET cluster-voter no
+                lappend ids [R $i CLUSTER MYID]
+            }
+            wait_for_condition 100 100 {
+                [cluster_all_see_flag {0} $ids learner]
+            } else {
+                fail "The replicas to kill are still voters"
+            }
+        }
+
         # Killing all replicas in primary 0.
         assert_equal 2 [s 0 connected_slaves]
         catch {R 3 shutdown nosave}

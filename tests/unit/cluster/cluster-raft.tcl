@@ -247,6 +247,162 @@ test "Raft: CLUSTER FORGET of a live node must not reappear via HELLO" {
     }
 }
 
+test "Raft: replica reconnects after its primary restarts on new ports" {
+    set overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1500}
+    start_multiple_servers 4 [list overrides $overrides] {
+        raft_form_cluster 3 4
+        continuous_slot_allocation 3 1
+        R 3 config set cluster-replica-no-failover yes
+        set primary_id [R 1 cluster myid]
+        assert_equal OK [R 3 cluster replicate $primary_id]
+        wait_for_sync [Rn 3]
+        set old_port [srv -1 port]
+        assert_equal $old_port [s -3 master_port]
+
+        set nodes_conf [file join [lindex [R 1 config get dir] 1] [lindex [R 1 config get cluster-config-file] 1]]
+        assert_equal OK [R 1 cluster saveconfig]
+        catch {R 1 shutdown nosave}
+        wait_for_condition 100 100 {
+            [CI 3 cluster_state] eq "fail" && [s -3 master_link_status] eq "down"
+        } else {
+            fail "Replica did not see its primary go offline"
+        }
+
+        # Pause the other voters so the restarted primary can send HELLO before any NODE_INFO can commit.
+        set paused_voters [list [srv 0 pid] [srv -2 pid]]
+        foreach pid $paused_voters {
+            pause_process $pid
+        }
+
+        start_server [list overrides [concat $overrides [list cluster-config-file $nodes_conf]]] {
+            assert_equal $primary_id [R 0 cluster myid]
+            set new_port [srv 0 port]
+            set new_bus_port [expr {$new_port + 10000}]
+            assert {$new_port != $old_port}
+            wait_for_condition 100 100 {
+                [string match "*:$new_port@$new_bus_port" [dict get [cluster_get_node_by_id 4 $primary_id] addr]] &&
+                [s -4 master_port] == $new_port && [s -4 master_link_status] eq "up"
+            } else {
+                fail "Replica did not reconnect to its primary on port $new_port after HELLO"
+            }
+            assert_equal fail [CI 4 cluster_state]
+
+            foreach pid $paused_voters {
+                resume_process $pid
+            }
+            wait_for_condition 100 100 {
+                [CI 4 cluster_state] eq "ok" &&
+                [s -4 master_port] == $new_port && [s -4 master_link_status] eq "up"
+            } else {
+                fail "Cluster or replication did not recover after quorum returned"
+            }
+        }
+    }
+}
+
+start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-manual-failover-timeout 10000}} {
+    test "Raft: reconnecting to a new primary port aborts manual failover" {
+        raft_form_cluster 1 2
+        assert_equal OK [R 0 cluster addslotsrange 0 16383]
+        set primary_id [R 0 cluster myid]
+        assert_equal OK [R 1 cluster replicate $primary_id]
+        wait_for_sync [Rn 1]
+
+        R 1 DEBUG PAUSE-CRON 1
+        test_defer {R 1 DEBUG PAUSE-CRON 0}
+        set failover_client [valkey_deferring_client -1]
+        test_defer [list $failover_client close]
+        $failover_client CLUSTER FAILOVER
+        wait_for_log_messages -1 {"*Primary paused writes at offset*"} 0 100 20
+
+        set old_port [srv 0 port]
+        set bus_port [expr {$old_port + 10000}]
+        set new_port [find_available_port $::baseport $::portcount]
+        set port_config [expr {$::tls ? "tls-port" : "port"}]
+        assert_equal $old_port [s -1 master_port]
+        # Keep the bus address so the port change is propagated over the existing links.
+        assert_equal OK [R 0 config set $port_config $new_port cluster-announce-bus-port $bus_port]
+        wait_for_condition 100 100 {
+            [string match "*:$new_port@$bus_port" [dict get [cluster_get_node_by_id 1 $primary_id] addr]]
+        } else {
+            fail "Replica did not receive the updated NODE_INFO"
+        }
+        wait_for_condition 100 100 {
+            [s -1 master_port] == $new_port && [s -1 master_link_status] eq "up"
+        } else {
+            fail "Replica did not reconnect to its primary on port $new_port"
+        }
+
+        R 1 DEBUG PAUSE-CRON 0
+        assert_error "*manual failover aborted*" {$failover_client read}
+    } {} {needs:debug}
+}
+
+test "Raft: replica defers a primary port change while loading an RDB" {
+    start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft repl-diskless-sync-delay 0 rdbcompression no}} {
+        raft_form_cluster 1 2
+        assert_equal OK [R 0 cluster addslotsrange 0 16383]
+        set primary_id [R 0 cluster myid]
+        set old_port [srv 0 port]
+        set bus_port [expr {$old_port + 10000}]
+        set new_port [find_available_port $::baseport $::portcount]
+        set port_config [expr {$::tls ? "tls-port" : "port"}]
+
+        R 1 config set repl-diskless-load swapdb key-load-delay 10000 loading-process-events-interval-bytes 1024
+        set value [string repeat A 2048]
+        for {set i 0} {$i < 300} {incr i} {
+            R 0 set key$i $value
+        }
+        assert_equal OK [R 1 cluster replicate $primary_id]
+        wait_for_condition 100 20 {
+            [s -1 loading] == 1
+        } else {
+            fail "Replica did not begin loading the primary's RDB"
+        }
+
+        assert_equal OK [R 0 config set $port_config $new_port cluster-announce-bus-port $bus_port]
+        wait_for_condition 100 20 {
+            [string match "*:$new_port@$bus_port" [dict get [cluster_get_node_by_id 1 $primary_id] addr]]
+        } else {
+            fail "Replica did not apply NODE_INFO during RDB loading"
+        }
+        assert_equal 1 [s -1 loading]
+        assert_equal $old_port [s -1 master_port]
+
+        wait_for_condition 100 100 {
+            [s -1 master_port] == $new_port && [s -1 master_link_status] eq "up"
+        } else {
+            fail "Replica did not reconnect after RDB loading"
+        }
+    }
+}
+
+test "Raft: replica keeps its connection when a NODE_INFO batch ends with port zero" {
+    start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}} {
+        raft_form_cluster 1 2
+        assert_equal OK [R 0 cluster addslotsrange 0 16383]
+        set primary_id [R 0 cluster myid]
+        assert_equal OK [R 1 cluster replicate $primary_id]
+        wait_for_sync [Rn 1]
+
+        set old_port [srv 0 port]
+        set bus_port [expr {$old_port + 10000}]
+        set new_port [find_available_port $::baseport $::portcount]
+        set port_config [expr {$::tls ? "tls-port" : "port"}]
+        R 0 MULTI
+        R 0 CONFIG SET $port_config $new_port cluster-announce-bus-port $bus_port
+        R 0 CONFIG SET $port_config 0
+        assert_equal {OK OK} [R 0 EXEC]
+        wait_for_condition 100 100 {
+            [string match "*:0@$bus_port" [dict get [cluster_get_node_by_id 1 $primary_id] addr]]
+        } else {
+            fail "Replica did not apply the final port change"
+        }
+        assert_equal $old_port [s -1 master_port]
+        assert_equal up [s -1 master_link_status]
+    }
+}
+
 test "Raft: a proposal that changes nothing is answered without a log entry" {
     start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 2000}} {
         raft_form_cluster 2 3

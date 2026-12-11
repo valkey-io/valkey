@@ -6,6 +6,12 @@ test "Sentinel ignores hello messages with a negative epoch" {
     set master_ip [get_instance_attrib valkey $master_id host]
     set master_port [get_instance_attrib valkey $master_id port]
 
+    # A vote is only granted for an epoch that is not behind the current one,
+    # and the Sentinels keep their current epoch across units: earlier units
+    # vote at epoch 99 and then run several failovers. Use an epoch safely
+    # above that, yet far below the value a negative epoch would wrap to.
+    set vote_epoch 1000
+
     foreach_sentinel_id id {
         # PUBLISH on a Sentinel processes the hello before replying, so no
         # wait is needed. Negative current epoch, negative primary config
@@ -21,8 +27,8 @@ test "Sentinel ignores hello messages with a negative epoch" {
         # The current epoch did not wrap around: a vote for a normal epoch
         # is still granted.
         set myid [S $id SENTINEL MYID]
-        set result [S $id SENTINEL IS-PRIMARY-DOWN-BY-ADDR $master_ip $master_port 100 $myid]
+        set result [S $id SENTINEL IS-PRIMARY-DOWN-BY-ADDR $master_ip $master_port $vote_epoch $myid]
         assert_equal $myid [lindex $result 1]
-        assert_equal {100} [lindex $result 2]
+        assert_equal $vote_epoch [lindex $result 2]
     }
 }

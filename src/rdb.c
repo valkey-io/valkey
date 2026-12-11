@@ -1587,7 +1587,6 @@ werr:
  * error. */
 static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
     long key_counter = 0;
-    int j;
 
     if (rdbWriteHeader(rdb, req, rdbver, rdbflags, rsi) == C_ERR) goto werr;
 
@@ -1596,8 +1595,9 @@ static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdb
         /* RDB slot import info is encoded in a required opcode since exposing
          * importing slots is a consistency problem. */
         if (clusterRDBSaveSlotImports(rdb, rdbver) == C_ERR) goto werr;
-        for (j = 0; j < server.dbnum; j++) {
-            if (rdbSaveDb(rdb, j, rdbflags, rdbver, &key_counter) == -1) goto werr;
+        serverDb *db;
+        forEachCreatedDb(db) {
+            if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter) == -1) goto werr;
         }
     }
 
@@ -1700,14 +1700,16 @@ int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, 
     streamWriter compression_writer;
     bool use_streaming_compression = compression_algo != ALGO_NONE && compression_algo != ALGO_LZF;
 
+    /* AOF integrity check relies on the RDB preamble checksum even if rdbchecksum is disabled. */
+    int checksum_enabled = server.rdb_checksum || (server.aof_integrity_check && (rdbflags & RDBFLAGS_AOF_PREAMBLE));
     if (use_streaming_compression) {
-        if (rdbCompressionInit(rdb, &compression_writer, compression_algo, server.rdb_checksum) == C_ERR) {
+        if (rdbCompressionInit(rdb, &compression_writer, compression_algo, checksum_enabled) == C_ERR) {
             if (error) *error = EIO;
             return C_ERR;
         }
     }
 
-    if (use_streaming_compression || !server.rdb_checksum) {
+    if (use_streaming_compression || !checksum_enabled) {
         rdb->flags |= RIO_FLAG_SKIP_RDB_CHECKSUM;
         rdb->update_cksum = NULL;
         rdb->cksum = 0;
@@ -1982,6 +1984,14 @@ robj *rdbLoadCheckModuleValue(rio *rdb, char *modulename) {
             if (rdbLoadBinaryDoubleValue(rdb, &val) == -1) {
                 rdbReportCorruptRDB("Error reading double from module %s value", modulename);
             }
+        } else if (opcode == RDB_LENERR) {
+            /* Without this, a file that ends where the next opcode should be
+             * makes the loop read RDB_LENERR forever. */
+            rdbReportReadError("Short read in module %s value", modulename);
+            break;
+        } else {
+            rdbReportCorruptRDB("Unknown opcode %llu in module %s value", (unsigned long long)opcode, modulename);
+            break;
         }
     }
     return createStringObject("module-dummy-value", 18);
@@ -2580,10 +2590,16 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                 continue;
             }
 
-            /* Add pair to hash table */
+            /* Add pair to hash table. RESTORE keeps expired fields, which
+             * lookups on a hash with volatile fields treat as absent, so check
+             * for a duplicate with TTLs ignored. */
             entry *entry = entryCreate(field, value, itemexpiry);
             sdsfree(field);
-            if (!hashtableAdd((hashtable *)objectGetVal(o), entry)) {
+            hashtable *ht = objectGetVal(o);
+            hashtableType *type = hashtableSetType(ht, &hashHashtableType);
+            bool added = hashtableAdd(ht, entry);
+            hashtableSetType(ht, type);
+            if (!added) {
                 rdbReportCorruptRDB("Duplicate hash fields detected");
                 entryFree(entry);
                 decrRefCount(o);
@@ -3482,7 +3498,7 @@ void stopSaving(int success) {
 /* Track loading progress in order to serve client's from time to time
    and if needed calculate rdb checksum  */
 void rdbLoadProgressCallback(rio *r, const void *buf, size_t len) {
-    if (server.rdb_checksum && !(r->flags & RIO_FLAG_SKIP_RDB_CHECKSUM))
+    if ((server.rdb_checksum || (r->flags & RIO_FLAG_AOF_INTEGRITY)) && !(r->flags & RIO_FLAG_SKIP_RDB_CHECKSUM))
         rioGenericUpdateChecksum(r, buf, len);
 
     /* Event scheduling uses decoded (logical) bytes so that
@@ -3607,9 +3623,11 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
     compressionAlgo compression_algo = ALGO_NONE;
     int retval;
 
+    /* AOF integrity relies on the checksum of the preamble, even if rdbchecksum is disabled. */
+    if (server.aof_integrity_check && (rdbflags & RDBFLAGS_AOF_PREAMBLE)) rdb->flags |= RIO_FLAG_AOF_INTEGRITY;
     bool skip_codec_checksum_validation =
         (rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) ||
-        !server.rdb_checksum ||
+        !(server.rdb_checksum || (rdb->flags & RIO_FLAG_AOF_INTEGRITY)) ||
         server.skip_checksum_validation;
     rdbStreamReaderInitResult init_rc =
         rdbInitStreamReader(rdb, &stream_reader, skip_codec_checksum_validation, &compression_algo);
@@ -3719,13 +3737,13 @@ done:
 }
 
 /* Adapts rioRead to the read_fn signature used by parseRespCommandFromReader. */
-static size_t rdbRioReader(void *ctx, void *buf, size_t len) {
+size_t rdbRioReader(void *ctx, void *buf, size_t len) {
     return rioRead((rio *)ctx, buf, len);
 }
 
 /* Adapts rioRead to the readline_fn signature used by parseRespCommandFromReader:
  * like fgets, reads up to and including '\n', one byte at a time. */
-static char *rdbRioReadLine(void *ctx, char *buf, int size) {
+char *rdbRioReadLine(void *ctx, char *buf, int size) {
     int pos = 0;
     while (pos < size - 1) {
         if (rioRead((rio *)ctx, buf + pos, 1) == 0) break;
@@ -3784,10 +3802,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         rdb_loading_ctx->functions_lib_ctx = functionsLibCtxGetCurrent();
     }
 
-    if (rdb_loading_ctx->dbarray[0] == NULL) {
-        rdb_loading_ctx->dbarray[0] = createDatabase(0);
-    }
-    serverDb *db = rdb_loading_ctx->dbarray[0];
+    serverDb *db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, 0);
 
     /* Key-specific attributes, set by opcodes before the key type. */
     long long lru_idle = -1, lfu_freq = -1, expiretime = -1, now = mstime();
@@ -3893,10 +3908,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                           SERVER_TITLE, server.dbnum);
                 exit(1);
             }
-            if (rdb_loading_ctx->dbarray[dbid] == NULL) {
-                rdb_loading_ctx->dbarray[dbid] = createDatabase(dbid);
-            }
-            db = rdb_loading_ctx->dbarray[dbid];
+            db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, dbid);
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_RESIZEDB) {
             /* RESIZEDB: Hint about the size of the keys in the currently
@@ -3919,7 +3931,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             }
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
-            if (clusterRDBLoadSlotImport(rdb) == C_ERR) goto eoferr;
+            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB
@@ -4224,11 +4236,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         if (rioRead(rdb, &cksum, 8) == 0) goto eoferr;
         if (rdb->flags & RIO_FLAG_STREAMING_COMPRESSION) {
             serverLog(LL_NOTICE, "Logical RDB CRC64 skipped for streaming-compressed input.");
-        } else if (server.rdb_checksum && !server.skip_checksum_validation) {
+        } else if ((server.rdb_checksum || (rdb->flags & RIO_FLAG_AOF_INTEGRITY)) && !server.skip_checksum_validation) {
             memrev64ifbe(&cksum);
             if (rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) {
                 serverLog(LL_NOTICE, "RDB file was saved with checksum disabled: skipped checksum for this transfer");
-            } else if (cksum == 0) {
+            } else if (cksum == 0 && !(rdbflags & RDBFLAGS_AOF_INTEGRITY)) {
                 serverLog(LL_NOTICE, "RDB file was saved with checksum disabled: no check performed.");
             } else if (cksum != expected) {
                 serverLog(LL_WARNING,
@@ -4802,7 +4814,8 @@ ssize_t rdbSaveDbSizeHints(rio *rdb, serverDb *db, int include_importing) {
  * Returns C_OK on success, C_ERR on error. */
 int rdbWriteHeader(rio *rdb, int req, int rdbver, int rdbflags, rdbSaveInfo *rsi) {
     char magic[10];
-    if (server.rdb_checksum && !(rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM)) {
+    if ((server.rdb_checksum || (server.aof_integrity_check && (rdbflags & RDBFLAGS_AOF_PREAMBLE))) &&
+        !(rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM)) {
         rdb->update_cksum = rioGenericUpdateChecksum;
     }
 

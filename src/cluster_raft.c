@@ -5599,6 +5599,11 @@ static void clusterRaftForgetNode(const char *node_id, size_t id_len, void *ctx,
         if (callback) callback(ctx, NULL);
         return;
     }
+    /* NODE_JOIN may be in flight, so we can't reply UNCHANGED/OK to a client */
+    if (node->flags & CLUSTER_NODE_JOINING) {
+        if (callback) callback(ctx, "node is not a cluster member yet");
+        return;
+    }
     uint64_t epoch = clusterGetShardEpoch(node->shard_id);
     sds entry = sdsnew("NODE_FORGET ");
     entry = sdscatlen(entry, node_id, CLUSTER_NAMELEN);

@@ -2,6 +2,11 @@ start_server {tags {"tls"}} {
     if {$::tls} {
         package require tls
 
+        set ::tls_groups 0
+        if {![catch {exec $::VALKEY_CLI_BIN --help} help]} {
+            set ::tls_groups [string match "*--tls-groups*" $help]
+        }
+
         proc check_client_stuck {control_client client_port {min_omem 1}} {
             set clients [$control_client CLIENT LIST]
             foreach client [split $clients "\n"] {
@@ -12,6 +17,16 @@ start_server {tags {"tls"}} {
                 }
             }
             return 0
+        }
+
+        if {$::tls_groups} {
+            proc tls_valkey_cli {host port groups} {
+                set cmd [valkeycli $host $port [list \
+                    --tls-ciphers ECDHE-RSA-AES128-GCM-SHA256 \
+                    --tls-groups $groups \
+                    PING]]
+                string trim [exec {*}$cmd 2>@1]
+            }
         }
 
         test {TLS: Not accepting non-TLS connections on a TLS port} {
@@ -104,6 +119,39 @@ start_server {tags {"tls"}} {
 
             r CONFIG SET tls-protocols ""
             r CONFIG SET tls-ciphers "DEFAULT"
+        }
+
+        test {TLS: Verify tls-groups validates group names} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-groups prime256v1
+
+            catch {r CONFIG SET tls-groups "invalid-group"} e
+            assert_match {*Unable to update TLS configuration*} $e
+        }
+
+        test {TLS: Verify tls-groups with a common group} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-protocols TLSv1.2
+            test_config_set r tls-ciphers ECDHE-RSA-AES128-GCM-SHA256
+            test_config_set r tls-groups prime256v1
+
+            assert_equal {PONG} [tls_valkey_cli [srv 0 host] [srv 0 port] prime256v1]
+        }
+
+        test {TLS: Verify tls-groups with disjoint groups} {
+            if {!$::tls_groups} {
+                skip "TLS named groups are not supported by this build"
+            }
+            test_config_set r tls-protocols TLSv1.2
+            test_config_set r tls-ciphers ECDHE-RSA-AES128-GCM-SHA256
+            test_config_set r tls-groups prime256v1
+
+            assert_equal 1 [catch {tls_valkey_cli [srv 0 host] [srv 0 port] secp384r1} e]
+            assert_no_match {*PONG*} $e
         }
 
         test {TLS: Verify tls-cert-file is also used as a client cert if none specified} {
@@ -595,6 +643,34 @@ start_server {tags {"tls"}} {
 
                 # Clean up temporary files
                 file delete -force $temp_crt $temp_key $temp_alt_crt $temp_alt_key
+            }
+        }
+
+        test {TLS: Auto-reload picks up a certificate appended to the CA bundle} {
+            if {$::tls_module} {
+                # Auto-reload requires built-in TLS
+                skip "Not supported with TLS built as a module"
+            }
+            set orig_ca [lindex [r config get tls-ca-cert-file] 1]
+            set temp_ca "$orig_ca.temp"
+            file copy -force $orig_ca $temp_ca
+
+            try {
+                r CONFIG SET tls-ca-cert-file $temp_ca
+                r CONFIG SET tls-auto-reload-interval 1
+                after 1100
+
+                # Keep the first certificate and append another one, as a CA bundle
+                # gets a new root ahead of a rotation.
+                set loglines [count_log_lines 0]
+                set fd [open $temp_ca a]
+                puts -nonewline $fd [exec cat [format "%s/tests/tls/client.crt" [pwd]]]
+                close $fd
+
+                wait_for_log_messages 0 {"*TLS materials reloaded successfully*"} $loglines 150 100
+            } finally {
+                r CONFIG SET tls-ca-cert-file $orig_ca tls-auto-reload-interval 0
+                file delete -force $temp_ca
             }
         }
 

@@ -303,9 +303,10 @@ void computeDatasetDigest(unsigned char *final) {
 
     memset(final, 0, 20); /* Start with a clean result */
 
-    for (int j = 0; j < server.dbnum; j++) {
-        serverDb *db = server.db[j];
-        if (db == NULL || kvstoreSize(db->keys) == 0) continue;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (kvstoreSize(db->keys) == 0) continue;
+        int j = db->id;
         kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
 
         /* hash the DB id, so the same dataset moved in a different DB will lead to a different digest */
@@ -559,6 +560,8 @@ void debugCommand(client *c) {
             "    Force TLS write error for testing.",
             "BIO-DRAIN <type>",
             "    Wait for the specified bio job queue to become empty.",
+            "SET-CLOSE-AFTER-REPLY <id>",
+            "    Mark a client to be closed after its pending replies are written.",
             NULL};
         addExtendedReplyHelp(c, help, clusterDebugCommandExtendedHelp());
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "segfault")) {
@@ -974,6 +977,15 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-skip-checksum-validation") && c->argc == 3) {
         server.skip_checksum_validation = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "aof-offload-short-write") && c->argc == 3) {
+        long long bytes;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &bytes, NULL) != C_OK) return;
+        if (bytes < 0) {
+            addReplyError(c, "bytes must be positive");
+            return;
+        }
+        server.debug_aof_offload_short_write = (size_t)bytes;
+        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "aof-flush-sleep") && c->argc == 3) {
         server.aof_flush_sleep = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
@@ -1141,6 +1153,31 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "client-enforce-reply-list") && c->argc == 3) {
         server.debug_client_enforce_reply_list = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "reply-blocking-pause") && c->argc == 3) {
+        if (!strcasecmp(objectGetVal(c->argv[2]), "aof")) {
+            pauseAofReplyBlocking();
+            addReply(c, shared.ok);
+        } else {
+            addReplyError(c, "No such reply-blocking provider");
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "reply-blocking-resume") && c->argc == 3) {
+        if (!strcasecmp(objectGetVal(c->argv[2]), "aof")) {
+            resumeAofReplyBlocking();
+            addReply(c, shared.ok);
+        } else {
+            addReplyError(c, "No such reply-blocking provider");
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "reply-blocking-ack") && c->argc == 4) {
+        long long offset;
+        if (strcasecmp(objectGetVal(c->argv[2]), "aof")) {
+            addReplyError(c, "No such reply-blocking provider");
+        } else if (getLongLongFromObjectOrReply(c, c->argv[3], &offset, NULL) == C_OK) {
+            if (ackPausedAofReplyBlocking(offset) == C_OK) {
+                addReply(c, shared.ok);
+            } else {
+                addReplyError(c, "The AOF provider is not paused");
+            }
+        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "force-free-primary-async") && c->argc == 3) {
         server.debug_force_free_primary_async = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
@@ -1183,6 +1220,17 @@ void debugCommand(client *c) {
         }
         bioDrainWorker(type);
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-close-after-reply") && c->argc == 3) {
+        long long target_id;
+        if (getLongLongFromObjectOrReply(c, c->argv[2], &target_id, NULL) != C_OK) return;
+        client *target = lookupClientByID(target_id);
+        if (!target) {
+            addReplyError(c, "No such client");
+            return;
+        }
+        /* Queue the reply first, so it is not dropped when targeting ourselves. */
+        addReply(c, shared.ok);
+        target->flag.close_after_reply = 1;
     } else if (!handleDebugClusterCommand(c)) {
         addReplySubcommandSyntaxError(c);
         return;
@@ -1239,13 +1287,14 @@ void _serverAssertPrintClientInfo(const client *c) {
     serverLog(LL_WARNING, "client->argc = %d", c->argc);
     for (j = 0; j < c->argc; j++) {
         if (shouldRedactArg(c, j)) {
-            serverLog(LL_WARNING, "client->argv[%d]: %zu bytes", j, sdslen((sds)objectGetVal(c->argv[j])));
+            serverLog(LL_WARNING, "client->argv[%d]: %zu bytes", j, stringObjectLen(c->argv[j]));
             continue;
         }
         sds repr = getArgvReprString(c->argv[j]);
         serverLog(LL_WARNING, "client->argv[%d] = %s (refcount: %d)", j, repr, c->argv[j]->refcount);
         sdsfree(repr);
-        if (!strcasecmp(objectGetVal(c->argv[j]), "auth") || !strcasecmp(objectGetVal(c->argv[j]), "auth2")) {
+        if (sdsEncodedObject(c->argv[j]) &&
+            (!strcasecmp(objectGetVal(c->argv[j]), "auth") || !strcasecmp(objectGetVal(c->argv[j]), "auth2"))) {
             break;
         }
     }
@@ -2230,13 +2279,14 @@ void logCurrentClient(client *cc, const char *title) {
     serverLog(LL_WARNING | LL_RAW, "argc: %d\n", cc->argc);
     for (j = 0; j < cc->argc; j++) {
         if (shouldRedactArg(cc, j)) {
-            serverLog(LL_WARNING | LL_RAW, "argv[%d]: %zu bytes\n", j, sdslen((sds)objectGetVal(cc->argv[j])));
+            serverLog(LL_WARNING | LL_RAW, "argv[%d]: %zu bytes\n", j, stringObjectLen(cc->argv[j]));
             continue;
         }
         sds repr = getArgvReprString(cc->argv[j]);
         serverLog(LL_WARNING | LL_RAW, "argv[%d]: %s\n", j, repr);
         sdsfree(repr);
-        if (!strcasecmp(objectGetVal(cc->argv[j]), "auth") || !strcasecmp(objectGetVal(cc->argv[j]), "auth2")) {
+        if (sdsEncodedObject(cc->argv[j]) &&
+            (!strcasecmp(objectGetVal(cc->argv[j]), "auth") || !strcasecmp(objectGetVal(cc->argv[j]), "auth2"))) {
             break;
         }
     }

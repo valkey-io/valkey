@@ -85,6 +85,7 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  * expired on replicas even if the primary is lagging expiring our key via DELs
  * in the replication link. */
 robj *lookupKey(serverDb *db, robj *key, int flags) {
+    if (server.bio_aof_offload_enabled) replyBlockingTrackKeyRead(db, key);
     int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
     robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
     if (val) {
@@ -128,8 +129,10 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         /* TODO: Use separate misses stats and notify event for WRITE */
     }
 
-    /* Charge this lookup to hot-key detection. All the policy (whether detection
-     * is on, which lookups count, and sampling) lives in hotkeys.c. */
+    /* Charge this lookup to hot-key detection. It sits after the hit/miss branch
+     * on purpose, so misses are counted by design: a repeatedly-probed key that
+     * isn't there is still real load, and is what makes key creation visible.
+     * HOTKEYS GET can therefore list a key that does not exist. */
     hotkeysRecordLookup(key, db->id, flags);
 
     return val;
@@ -451,7 +454,7 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
         dbSetValue(db, key, valref, 1, NULL);
     }
     bgIteration_dbEntryModified(*valref);
-    if (!(flags & SETKEY_KEEPTTL)) removeExpire(db, key);
+    if (!(flags & SETKEY_KEEPTTL) && objectGetExpire(*valref) != EXPIRY_NONE) removeExpire(db, key);
     if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(c, db, key);
 }
 
@@ -535,6 +538,10 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
 
         return 1;
     } else {
+        /* Delete miss: the key wasn't there, so nothing was removed. Charged
+         * anyway — a client DEL/UNLINK is activity on the key name whether or
+         * not it resolves, exactly as a lookup miss is counted (lookupKey). */
+        hotkeysRecordDelete(key, db->id, flags);
         return 0;
     }
 }
@@ -751,6 +758,10 @@ void discardTempDb(serverDb **tempDb) {
             dictRelease(tempDb[i]->blocking_keys_unblock_on_nokey);
             dictRelease(tempDb[i]->ready_keys);
             dictRelease(tempDb[i]->watched_keys);
+            if (tempDb[i]->uncommitted_keys) {
+                hashtableRelease(tempDb[i]->uncommitted_keys);
+                tempDb[i]->uncommitted_keys = NULL;
+            }
             zfree(tempDb[i]);
             tempDb[i] = NULL;
         }
@@ -766,10 +777,9 @@ int selectDb(client *c, int id) {
 
 long long dbTotalServerKeyCount(void) {
     long long total = 0;
-    int j;
-    for (j = 0; j < server.dbnum; j++) {
-        if (dbHasNoKeys(j)) continue;
-        total += kvstoreSize(server.db[j]->keys);
+    serverDb *db;
+    forEachCreatedDb(db) {
+        total += kvstoreSize(db->keys);
     }
     return total;
 }
@@ -787,8 +797,13 @@ long long dbTotalServerKeyCount(void) {
  * a context of a client. */
 void signalModifiedKey(client *c, serverDb *db, robj *key) {
     touchWatchedKey(db, key);
-    trackingInvalidateKey(c, key, 1);
     bgIteration_keyModified(db->id, objectGetVal(key));
+    /* Under reply blocking the tracking invalidation is held until the write
+     * is durable; everything above must run right away. */
+    if (replyBlockingSignalModifiedKey(c, db, key)) {
+        return;
+    }
+    trackingInvalidateKey(c, key, 1);
 }
 
 void signalFlushedDb(int dbid, int async) {
@@ -804,6 +819,10 @@ void signalFlushedDb(int dbid, int async) {
         if (server.db[j] == NULL) continue;
         scanDatabaseForDeletedKeys(server.db[j], NULL);
         touchAllWatchedKeysInDb(server.db[j], NULL);
+    }
+
+    if (replyBlockingSignalFlushedDb(async)) {
+        return;
     }
 
     trackingInvalidateKeysOnFlush(async);
@@ -913,7 +932,14 @@ void delGenericCommand(client *c, int lazy) {
     int numdel = 0, j;
 
     for (j = 1; j < c->argc; j++) {
-        if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) continue;
+        if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) {
+            /* The key was logically expired, so it was removed by the
+             * expire path and never reached the DB delete: without this
+             * the client's own DEL would be classified as passive expiry
+             * and counted as nothing. */
+            hotkeysRecordDelete(c->argv[j], c->db->id, DB_FLAG_KEY_DELETED);
+            continue;
+        }
         int deleted = lazy ? dbAsyncDelete(c->db, c->argv[j]) : dbSyncDelete(c->db, c->argv[j]);
         if (deleted) {
             signalModifiedKey(c, c->db, c->argv[j]);
@@ -1431,8 +1457,8 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
             orderedIndexItemGetElement(item, &element, &len);
             addReplyBulkCBuffer(c, element, len);
             if (opts->only_keys) continue;
-            char buf[MAX_LONG_DOUBLE_CHARS];
-            int score_len = ld2string(buf, sizeof(buf), orderedIndexItemGetScore(item), LD_STR_AUTO);
+            char buf[MAX_D2STRING_CHARS];
+            int score_len = d2string(buf, sizeof(buf), orderedIndexItemGetScore(item));
             addReplyBulkCBuffer(c, buf, score_len);
         }
     } else {
@@ -1856,6 +1882,13 @@ int dbSwapDatabases(int id1, int id2) {
     db2->keys_with_volatile_items = aux.keys_with_volatile_items;
     copyDbExpiry(db2, &aux);
 
+    /* Swap uncommitted key tracking so it stays consistent with the key data. */
+    db1->uncommitted_keys = db2->uncommitted_keys;
+    db1->dirty_repl_offset = db2->dirty_repl_offset;
+
+    db2->uncommitted_keys = aux.uncommitted_keys;
+    db2->dirty_repl_offset = aux.dirty_repl_offset;
+
     /* Now we need to handle clients blocked on lists: as an effect
      * of swapping the two DBs, a client that was waiting for list
      * X in a given DB, may now actually be unblocked if X happens
@@ -1867,6 +1900,7 @@ int dbSwapDatabases(int id1, int id2) {
      * if needed. */
     scanDatabaseForReadyKeys(db1);
     scanDatabaseForReadyKeys(db2);
+    if (!replyBlockingSignalFlushedDb(1)) trackingInvalidateKeysOnFlush(1);
     return C_OK;
 }
 
@@ -1882,7 +1916,7 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);
-        if (server.db[i] == NULL) server.db[i] = createDatabase(i);
+        if (server.db[i] == NULL) createDatabaseIfNeeded(i);
         serverDb aux = *server.db[i];
         serverDb *activedb = server.db[i], *newdb = tempDb[i];
 
@@ -1905,6 +1939,13 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
         newdb->expires = aux.expires;
         newdb->keys_with_volatile_items = aux.keys_with_volatile_items;
         copyDbExpiry(newdb, &aux);
+
+        /* Swap uncommitted key tracking so it stays consistent with the key data. */
+        activedb->uncommitted_keys = newdb->uncommitted_keys;
+        activedb->dirty_repl_offset = newdb->dirty_repl_offset;
+
+        newdb->uncommitted_keys = aux.uncommitted_keys;
+        newdb->dirty_repl_offset = aux.dirty_repl_offset;
 
         /* Now we need to handle clients blocked on lists: as an effect
          * of swapping the two DBs, a client that was waiting for list
@@ -2767,15 +2808,17 @@ int genericGetKeys(int storeKeyOfs,
                    int argc,
                    getKeysResult *result) {
     int i, num;
+    long long ll;
     keyReference *keys;
+    sds numstr = objectGetVal(argv[keyCountOfs]);
 
-    num = atoi(objectGetVal(argv[keyCountOfs]));
     /* Sanity check. Don't return any key if the command is going to
-     * reply with syntax error. (no input keys). */
-    if (num < 1 || num > (argc - firstKeyOfs) / keyStep) {
+     * reply with an error: a key count it can't parse, or no input keys. */
+    if (!string2ll(numstr, sdslen(numstr), &ll) || ll < 1 || ll > (argc - firstKeyOfs) / keyStep) {
         result->numkeys = 0;
         return 0;
     }
+    num = (int)ll;
 
     int numkeys = storeKeyOfs ? num + 1 : num;
     keys = getKeysPrepareResult(result, numkeys);

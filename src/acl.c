@@ -4370,15 +4370,26 @@ void authCommand(client *c) {
 /* Set the password for the "default" ACL user. This implements supports for
  * requirepass config, so passing in NULL will set the user to be nopass.
  *
- * Returns C_ERR if the password could not be hashed. "resetpass" has already
- * run by then, so the default user is left with no password and nobody can
- * authenticate as it; the caller must report that. */
+ * Returns C_ERR if the password could not be hashed, and then the user keeps
+ * the passwords it had: the hash is computed before "resetpass" runs, so a
+ * provider that cannot compute SHA-256 cannot leave the default user without
+ * a password. */
 int ACLUpdateDefaultUserPassword(sds password) {
-    ACLSetUser(DefaultUser, "resetpass", -1);
+    sds hashed = NULL;
+
     if (password) {
-        sds aclop = sdscatlen(sdsnew(">"), password, sdslen(password));
+        hashed = ACLHashPassword((unsigned char *)password, sdslen(password));
+        if (hashed == NULL) return C_ERR;
+    }
+
+    ACLSetUser(DefaultUser, "resetpass", -1);
+    if (hashed) {
+        /* Add the hash computed above instead of the cleartext, so that the
+         * password is hashed once. */
+        sds aclop = sdscatlen(sdsnew("#"), hashed, sdslen(hashed));
         int res = ACLSetUser(DefaultUser, aclop, sdslen(aclop));
         sdsfree(aclop);
+        sdsfree(hashed);
         if (res != C_OK) return C_ERR;
     } else {
         ACLSetUser(DefaultUser, "nopass", -1);

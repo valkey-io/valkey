@@ -1428,6 +1428,7 @@ test "Raft proto: a reconnected learner gets its first snapshot on HI" {
 
         raft_send $fd "HI $id $addr"
         raft_send $fd "PRE_VOTE_REQ $id $term 0 0"
+        raft_recv_until $fd "INSTALL_SNAPSHOT *"
         raft_recv_until $fd "PRE_VOTE *"
         assert_equal 2 [count_log_message 0 $sent]
         close $fd

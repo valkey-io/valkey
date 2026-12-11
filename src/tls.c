@@ -1352,6 +1352,21 @@ static void updateSSLState(connection *conn_) {
     updatePendingData(conn);
 }
 
+/* Return the length in bytes of the content of s, or 0 if it has none.
+ *
+ * ASN1_STRING_length() is deprecated in OpenSSL 4.1 in favor of
+ * ASN1_STRING_get_length(), which returns a size_t and reports a length
+ * that does not fit (a negative one) as 0. Older versions only have the
+ * int variant, so a negative length is mapped to 0 the same way. */
+static size_t asn1StringLength(const ASN1_STRING *s) {
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    return ASN1_STRING_get_length(s);
+#else
+    int len = ASN1_STRING_length(s);
+    return len > 0 ? (size_t)len : 0;
+#endif
+}
+
 /* Return the named field of cert's subject, or NULL if it is absent or empty.
  * Caller frees.
  *
@@ -1390,8 +1405,8 @@ static sds getCertSubjectFieldByName(X509 *cert, const char *field) {
     if (!data) return NULL;
 
     const unsigned char *str = ASN1_STRING_get0_data(data);
-    int str_len = ASN1_STRING_length(data);
-    if (!str || str_len <= 0) return NULL;
+    size_t str_len = asn1StringLength(data);
+    if (!str || str_len == 0) return NULL;
 
     return sdsnewlen(str, str_len);
 }
@@ -1414,9 +1429,9 @@ static user *getValidUserFromCertSanUri(X509 *cert, sds *cert_username) {
         if (name->type == GEN_URI) {
             ASN1_STRING *uri_asn1 = name->d.uniformResourceIdentifier;
             const unsigned char *uri_data = ASN1_STRING_get0_data(uri_asn1);
-            int uri_len = ASN1_STRING_length(uri_asn1);
+            size_t uri_len = asn1StringLength(uri_asn1);
 
-            if (!uri_data || uri_len <= 0 || memchr(uri_data, '\0', uri_len)) {
+            if (!uri_data || uri_len == 0 || memchr(uri_data, '\0', uri_len)) {
                 serverLog(LL_DEBUG, "TLS: Invalid or malformed SAN URI in certificate");
                 continue;
             }

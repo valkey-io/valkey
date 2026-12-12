@@ -7474,6 +7474,9 @@ void daemonize(void) {
 
     if (valkey_fork() != 0) exit(0); /* parent exits */
     setsid();                        /* create a new session */
+#ifdef __QNX__
+    moduleReinitGILAfterFork();
+#endif
 
     /* Every output goes to /dev/null. If the server is daemonized but
      * the 'logfile' is set to 'stdout' in the configuration file

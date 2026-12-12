@@ -3369,6 +3369,7 @@ void initServer(void) {
 
     /* Initialize ACL default password if it exists */
     ACLUpdateDefaultUserPassword(server.requirepass);
+    server.requirepass_applied = server.requirepass ? sdsdup(server.requirepass) : NULL;
 
     /* Initialize the functions engine based off of LUA initialization. */
     if (functionsInit() == C_ERR) {

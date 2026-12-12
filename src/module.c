@@ -14633,6 +14633,8 @@ int moduleConfigApplyConfig(list *module_configs, const char **err, const char *
             if (err_arg_name) *err_arg_name = module_config->name;
             propagateErrorString(error, err);
             moduleFreeContext(&ctx);
+            /* Keep only the applies that ran, so a rollback re-runs just those. */
+            while ((ln = listNext(&li))) listDelNode(module_configs, ln);
             return 0;
         }
         moduleFreeContext(&ctx);

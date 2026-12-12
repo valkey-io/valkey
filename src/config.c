@@ -227,6 +227,7 @@ struct {
     {ALIAS_CONFIG, "alias"},
     {MODULE_CONFIG, "module"},
     {VOLATILE_CONFIG, "volatile"},
+    {INFALLIBLE_APPLY_CONFIG, "infallible-apply"},
 };
 
 /* Generic config infrastructure function pointers
@@ -815,11 +816,41 @@ int performModuleConfigSetDefaultFromName(sds name, const char **err) {
     return 0;
 }
 
+/* CONFIG SET calls in progress: one issued from inside another (by a module
+ * callback or an event handler) is nested. */
+static int config_set_depth = 0;
+/* Bumped each time the default user's password is set from requirepass. */
+static long long requirepass_updates = 0;
+
+/* State of the flagged configs when a CONFIG SET started. */
+typedef struct configSetMarks {
+    long long requirepass_updates;
+    int lua_insecure_api;
+} configSetMarks;
+
+static int updateLuaEnableInsecureApi(const char **err);
+int updateRequirePass(const char **err);
+
+/* Whether a failed CONFIG SET re-runs an infallible apply to reconcile. The
+ * outermost one always does. A nested one does only if a deeper command changed
+ * that config's state, since otherwise it would apply the outer command's
+ * pending value. */
+static int configSetReconciles(apply_fn fn, const configSetMarks *marks) {
+    if (config_set_depth == 1) return 1;
+    if (fn == updateRequirePass) return requirepass_updates != marks->requirepass_updates;
+    if (fn == updateLuaEnableInsecureApi) return server.lua_insecure_api_current != marks->lua_insecure_api;
+    /* A new infallible config needs a mark in configSetMarks and a case here. */
+    serverPanic("Infallible config apply without a reconcile mark");
+}
+
 static void restoreBackupConfig(standardConfig **set_configs,
                                 sds *old_values,
                                 int count,
                                 apply_fn *apply_fns,
-                                list *module_configs) {
+                                int *config_map_fns,
+                                int apply_count,
+                                list *module_configs,
+                                const configSetMarks *marks) {
     int i;
     const char *errstr = "unknown error";
     /* Set all backup values */
@@ -828,11 +859,23 @@ static void restoreBackupConfig(standardConfig **set_configs,
             serverLog(LL_WARNING, "Failed restoring failed CONFIG SET command. Error setting %s to '%s': %s",
                       set_configs[i]->name, old_values[i], errstr);
     }
-    /* Apply backup */
+    /* Re-run the fallible applies that ran. */
     if (apply_fns) {
-        for (i = 0; i < count && apply_fns[i] != NULL; i++) {
+        for (i = 0; i < apply_count; i++) {
+            if (set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG) continue;
             if (!apply_fns[i](&errstr))
                 serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
+        }
+    }
+    /* Infallible applies never ran on failure, but a CONFIG SET nested in a set
+     * callback or an apply may have applied one. Reconcile each restored flagged
+     * config, even one that queued no apply because a nested command had already
+     * set its new value. They are idempotent, so they only act on a change. */
+    if (marks) {
+        for (i = 0; i < count; i++) {
+            apply_fn fn = set_configs[i]->interface.apply;
+            if (!(set_configs[i]->flags & INFALLIBLE_APPLY_CONFIG) || !fn || !configSetReconciles(fn, marks)) continue;
+            if (!fn(&errstr)) serverLog(LL_WARNING, "Failed applying restored failed CONFIG SET command: %s", errstr);
         }
     }
     if (module_configs) {
@@ -909,7 +952,7 @@ void configSetCommand(client *c) {
     sds *new_values;
     sds *old_values = NULL;
     apply_fn *apply_fns; /* TODO: make this a set for better performance */
-    int config_count, i, j;
+    int config_count, apply_count, i, j;
     int invalid_args = 0, deny_loading_error = 0;
     int *config_map_fns;
 
@@ -919,6 +962,9 @@ void configSetCommand(client *c) {
         return;
     }
     config_count = (c->argc - 2) / 2;
+
+    config_set_depth++;
+    configSetMarks marks = {requirepass_updates, server.lua_insecure_api_current};
 
     module_configs_apply = listCreate();
     set_configs = zcalloc(sizeof(standardConfig *) * config_count);
@@ -991,7 +1037,7 @@ void configSetCommand(client *c) {
     for (i = 0; i < config_count; i++) {
         int res = performInterfaceSet(set_configs[i], new_values[i], &errstr);
         if (!res) {
-            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL);
+            restoreBackupConfig(set_configs, old_values, i + 1, NULL, NULL, 0, NULL, &marks);
             err_arg_name = set_configs[i]->name;
             goto err;
         } else if (res == 1) {
@@ -1016,23 +1062,35 @@ void configSetCommand(client *c) {
         }
     }
 
-    /* Apply all configs after being set */
+    /* Apply all configs after being set. Infallible applies are skipped here and
+     * run once everything that can fail has succeeded. */
     for (i = 0; i < config_count && apply_fns[i] != NULL; i++) {
+        if (set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG) continue;
         if (!apply_fns[i](&errstr)) {
             serverLog(
                 LL_WARNING,
                 "Failed applying new configuration. Possibly related to new %s setting. Restoring previous settings.",
                 set_configs[config_map_fns[i]]->name);
-            restoreBackupConfig(set_configs, old_values, config_count, apply_fns, NULL);
+            restoreBackupConfig(set_configs, old_values, config_count, apply_fns, config_map_fns, i + 1, NULL,
+                                &marks);
             err_arg_name = set_configs[config_map_fns[i]]->name;
             goto err;
         }
     }
+    apply_count = i;
     /* Apply all module configs that were set. */
     if (!moduleConfigApplyConfig(module_configs_apply, &errstr, &err_arg_name)) {
         serverLogRaw(LL_WARNING, "Failed applying new module configuration. Restoring previous settings.");
-        restoreBackupConfig(set_configs, old_values, config_count, apply_fns, module_configs_apply);
+        restoreBackupConfig(set_configs, old_values, config_count, apply_fns, config_map_fns, apply_count,
+                            module_configs_apply, &marks);
         goto err;
+    }
+    for (i = 0; i < apply_count; i++) {
+        if (!(set_configs[config_map_fns[i]]->flags & INFALLIBLE_APPLY_CONFIG)) continue;
+        /* Too late to roll back, so the server would run with the config and
+         * its state out of sync: fallible work belongs in the set phase. */
+        if (!apply_fns[i](&errstr))
+            serverPanic("Failed applying new %s setting: %s", set_configs[config_map_fns[i]]->name, errstr);
     }
 
     ValkeyModuleConfigChangeV1 cc = {.num_changes = config_count, .config_names = config_names};
@@ -1060,6 +1118,7 @@ end:
     zfree(apply_fns);
     zfree(config_map_fns);
     listRelease(module_configs_apply);
+    config_set_depth--;
 }
 
 /* Used by configGetCommand */
@@ -2879,7 +2938,13 @@ int invalidateClusterSlotsResp(const char **err) {
 }
 
 static int updateLuaEnableInsecureApi(const char **err) {
+    static int last_applied = -1;
     UNUSED(err);
+    /* Count only a real change: a rollback re-runs this apply with the value unchanged. */
+    if (server.lua_enable_insecure_api != last_applied) {
+        last_applied = server.lua_enable_insecure_api;
+        server.lua_insecure_api_gen++;
+    }
     if (server.lua_insecure_api_current != server.lua_enable_insecure_api) {
         evalReset(server.lazyfree_lazy_user_flush ? 1 : 0);
     }
@@ -2893,7 +2958,14 @@ int updateRequirePass(const char **err) {
      * a password to the default user. The only thing we do
      * additionally is to remember the cleartext password in this
      * case, for backward compatibility. */
-    ACLUpdateDefaultUserPassword(server.requirepass);
+    sds cur = server.requirepass, last = server.requirepass_applied;
+    /* Unchanged since the last apply: a CONFIG SET rollback re-runs this, and
+     * resetting would drop passwords set with ACL SETUSER. */
+    if ((!cur && !last) || (cur && last && !sdscmp(cur, last))) return 1;
+    ACLUpdateDefaultUserPassword(cur);
+    requirepass_updates++;
+    sdsfree(last);
+    server.requirepass_applied = cur ? sdsdup(cur) : NULL;
     return 1;
 }
 
@@ -2944,6 +3016,9 @@ static int applyBind(const char **err) {
             connCloseListener(tcp_listener); /* failed with TCP together */
             return 0;
         }
+    } else if (tls_listener) {
+        /* A rollback can restore tls-port to 0 without re-running its apply. */
+        connCloseListener(tls_listener);
     }
 
     return 1;
@@ -3567,7 +3642,7 @@ standardConfig static_configs[] = {
     createBoolConfig("enable-debug-assert", NULL, IMMUTABLE_CONFIG | HIDDEN_CONFIG, server.enable_debug_assert, 0, NULL, NULL),
     createBoolConfig("cluster-slot-stats-enabled", NULL, MODIFIABLE_CONFIG, server.cluster_slot_stats_enabled, 0, NULL, NULL),
     createBoolConfig("hide-user-data-from-log", NULL, MODIFIABLE_CONFIG, server.hide_user_data_from_log, 1, NULL, NULL),
-    createBoolConfig("lua-enable-insecure-api", "lua-enable-deprecated-api", MODIFIABLE_CONFIG | HIDDEN_CONFIG | PROTECTED_CONFIG, server.lua_enable_insecure_api, 0, NULL, updateLuaEnableInsecureApi),
+    createBoolConfig("lua-enable-insecure-api", "lua-enable-deprecated-api", MODIFIABLE_CONFIG | HIDDEN_CONFIG | PROTECTED_CONFIG | INFALLIBLE_APPLY_CONFIG, server.lua_enable_insecure_api, 0, NULL, updateLuaEnableInsecureApi),
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
     createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
@@ -3607,7 +3682,7 @@ standardConfig static_configs[] = {
 
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
-    createSDSConfig("requirepass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.requirepass, NULL, NULL, updateRequirePass),
+    createSDSConfig("requirepass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG | INFALLIBLE_APPLY_CONFIG, EMPTY_STRING_IS_NULL, server.requirepass, NULL, NULL, updateRequirePass),
     createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", NULL, updateClusterAvailabilityZone),
     createSDSConfig("hash-seed", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.hash_seed, NULL, isValidDbHashSeed, NULL),
 

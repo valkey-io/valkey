@@ -406,6 +406,31 @@ start_server {tags {"tls"}} {
             $rd close
         }
 
+        test {TLS: failed CONFIG SET does not leave a TLS listener open} {
+            set srv_port [srv 0 port]
+            set rd [valkey [srv 0 host] $srv_port 0 1]
+            test_defer {$rd close}
+            $rd CONFIG SET tls-port 0
+            $rd CONFIG SET port $srv_port
+            # Back to TLS only on srv_port; this also closes any stray TLS listener.
+            test_defer {
+                $rd CONFIG SET port 0
+                $rd CONFIG SET tls-port $srv_port
+            }
+
+            # bind applies first and opens the TLS listener on the new tls-port, then
+            # locale-collate fails and rollback puts tls-port back to 0.
+            set bind [lindex [$rd CONFIG GET bind] 1]
+            set free [find_available_port $::baseport $::portcount]
+            catch {$rd CONFIG SET bind $bind locale-collate __invalid_locale__ tls-port $free} err
+            assert_match {*Invalid locale name*} $err
+            assert_equal [list tls-port 0] [$rd CONFIG GET tls-port]
+            if {![catch {socket 127.0.0.1 $free} sock]} {
+                close $sock
+                fail "TLS listener still open on port $free"
+            }
+        }
+
         test {TLS: Working with an encrypted keyfile} {
             # Create an encrypted version
             set keyfile [lindex [r config get tls-key-file] 1]

@@ -1490,12 +1490,12 @@ start_server {
         r XADD k 3-3 f c
         r XADD k 4-4 f d ;# group lag is 2
 
-        # Trim stream to empty: unread entries trimmed from memory continue counting towards lag
+        # Trim stream to empty: trimmed entries are no longer in the stream, so lag is 0
         r XTRIM k MAXLEN 0
         set reply [r XINFO GROUPS k]
         set group [lindex $reply 0]
         assert_equal [dict get $group entries-read] 2
-        assert_equal [dict get $group lag] 2
+        assert_equal [dict get $group lag] 0
 
         # Group created at arbitrary future ID on emptied stream has undetermined lag (null)
         r XGROUP CREATE k gf 9-9
@@ -1517,13 +1517,13 @@ start_server {
             }
         }
 
-        # Next XADD smoothly advances lag: 2 -> 3 for g, 0 -> 1 for g0, and remains null for gf
+        # Next XADD advances lag: 0 -> 1 for g, 0 -> 1 for g0, and remains null for gf
         r XADD k 5-5 f e
         set reply [r XINFO GROUPS k]
         foreach grp $reply {
             if {[dict get $grp name] eq "g"} {
                 assert_equal [dict get $grp entries-read] 2
-                assert_equal [dict get $grp lag] 3
+                assert_equal [dict get $grp lag] 1
             }
             if {[dict get $grp name] eq "g0"} {
                 assert_equal [dict get $grp entries-read] {}
@@ -1578,7 +1578,7 @@ start_server {
 
     test {Consumer group lag when last-delivered-id is deleted via XDEL} {
         # 1. XDEL of last-delivered-id (max_deleted_entry_id == last_id) followed by
-        #    XTRIM MAXLEN 0 and XADD preserves valid entries-read and lag: (2, 2) -> (2, 2) -> (2, 3)
+        #    XTRIM MAXLEN 0 and XADD preserves valid entries-read and reports stream-length lag: (2, 2) -> (2, 0) -> (2, 1)
         r DEL k
         r XGROUP CREATE k g $ MKSTREAM
         r XADD k 1-1 f a
@@ -1595,15 +1595,15 @@ start_server {
         r XTRIM k MAXLEN 0
         set group [lindex [r XINFO GROUPS k] 0]
         assert_equal [dict get $group entries-read] 2
-        assert_equal [dict get $group lag] 2
+        assert_equal [dict get $group lag] 0
 
         r XADD k 5-5 f e
         set group [lindex [r XINFO GROUPS k] 0]
         assert_equal [dict get $group entries-read] 2
-        assert_equal [dict get $group lag] 3
+        assert_equal [dict get $group lag] 1
 
         # 1b. XDEL of all already-read entries (1-1 and 2-2) followed by
-        #     XTRIM MAXLEN 0 and XADD preserves valid entries-read and lag: (2, 2) -> (2, 2) -> (2, 3)
+        #     XTRIM MAXLEN 0 and XADD preserves valid entries-read and reports stream-length lag: (2, 2) -> (2, 0) -> (2, 1)
         r DEL k1b
         r XGROUP CREATE k1b g $ MKSTREAM
         r XADD k1b 1-1 f a
@@ -1620,12 +1620,12 @@ start_server {
         r XTRIM k1b MAXLEN 0
         set group [lindex [r XINFO GROUPS k1b] 0]
         assert_equal [dict get $group entries-read] 2
-        assert_equal [dict get $group lag] 2
+        assert_equal [dict get $group lag] 0
 
         r XADD k1b 5-5 f e
         set group [lindex [r XINFO GROUPS k1b] 0]
         assert_equal [dict get $group entries-read] 2
-        assert_equal [dict get $group lag] 3
+        assert_equal [dict get $group lag] 1
 
         # 2. Control: tombstone strictly ahead of last-delivered-id (3-3 > 2-2) yields null lag
         #    both before and after trimming to empty and re-adding

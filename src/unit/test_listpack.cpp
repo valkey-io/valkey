@@ -590,6 +590,42 @@ TEST_F(ListpackTest, listpackReplaceWithDifferentSize) {
     lpFree(lp);
 }
 
+static void verifyReplacementEstimate(unsigned char *replacement, uint32_t len) {
+    unsigned char *lp = createList();
+    unsigned char *original = lpDup(lp);
+    unsigned char *p = lpSeek(lp, 1);
+
+    uint64_t estimated = lpEstimateReplacementBytes(lp, p, replacement, len);
+    ASSERT_EQ(lpBytes(lp), lpBytes(original));
+    ASSERT_EQ(memcmp(lp, original, lpBytes(original)), 0);
+    lpFree(original);
+
+    lp = lpReplace(lp, &p, replacement, len);
+    ASSERT_NE(lp, nullptr);
+    EXPECT_EQ(estimated, lpBytes(lp));
+    lpFree(lp);
+}
+
+TEST_F(ListpackTest, listpackEstimateReplacementStringsAndIntegers) {
+    verifyReplacementEstimate((unsigned char *)"replacement", 11);
+    verifyReplacementEstimate((unsigned char *)"65536", 5);
+    verifyReplacementEstimate((unsigned char *)"", 0);
+    verifyReplacementEstimate(nullptr, 0);
+}
+
+TEST_F(ListpackTest, listpackEstimateReplacementEncodingBoundaries) {
+    /* String headers change at 64 and 4096 payload bytes. Backlens grow at
+     * encoded lengths 128, 16383 and 2097151, which include the string header. */
+    const uint32_t lengths[] = {63, 64, 4095, 4096, 125, 126, 16377, 16378, 2097145, 2097146};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        uint32_t len = lengths[i];
+        unsigned char *replacement = (unsigned char *)zmalloc(len);
+        memset(replacement, 'x', len);
+        verifyReplacementEstimate(replacement, len);
+        zfree(replacement);
+    }
+}
+
 TEST_F(ListpackTest, listpackRegressionGt255Bytes) {
     /* Regression test for >255 byte strings */
     unsigned char *lp, *p, *vstr;
@@ -1222,6 +1258,25 @@ TEST_F(ListpackTest, listpackBothBacklenWidthsAreReadable) {
 
             lpFree(lp);
         }
+    }
+}
+
+TEST_F(ListpackTest, listpackEstimateReplacementOfBothBacklenWidths) {
+    for (int width = 2; width <= 3; width++) {
+        unsigned char *lp = createBacklenListpack(16383, width, 'x');
+        lp = lpAppend(lp, (unsigned char *)"tail", 4);
+        unsigned char *p = lpFirst(lp);
+        unsigned char replacement[] = "small";
+        uint64_t estimated = lpEstimateReplacementBytes(lp, p, replacement, sizeof(replacement) - 1);
+
+        /* Strip exactly the persisted entry (including its original backlen)
+         * and add the seven bytes encoding "small". */
+        EXPECT_EQ(estimated, lpBytes(lp) - 16383 - width + 7);
+        lp = lpReplace(lp, &p, replacement, sizeof(replacement) - 1);
+        ASSERT_EQ(lpBytes(lp), estimated);
+        ASSERT_TRUE(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 0));
+        EXPECT_TRUE(lpCompare(lpLast(lp), (unsigned char *)"tail", 4));
+        lpFree(lp);
     }
 }
 

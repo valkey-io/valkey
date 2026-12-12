@@ -782,6 +782,23 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
     return NULL;
 }
 
+/* Include the stored backlen, whose width can vary between listpack versions. */
+static uint32_t lpReplacedBytes(unsigned char *lp, unsigned char *p) {
+    uint32_t len = lpCurrentEncodedSizeUnsafe(p);
+    len += lpBacklenBytes(len, p + len);
+    ASSERT_INTEGRITY_LEN(lp, p, len);
+    return len;
+}
+
+uint64_t lpEstimateReplacementBytes(unsigned char *lp, unsigned char *p, unsigned char *s, uint32_t slen) {
+    unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
+    uint64_t enclen;
+    uint64_t bytes = lpGetTotalBytes(lp) - lpReplacedBytes(lp, p);
+    if (!s) return bytes; /* lpReplace() deletes the entry when s is NULL. */
+    lpEncodeGetType(s, slen, intenc, &enclen);
+    return bytes + enclen + lpEncodeBacklen(NULL, enclen);
+}
+
 /* Insert, delete or replace the specified string element 'elestr' of length
  * 'size' or integer element 'eleint' at the specified position 'p', with 'p'
  * being a listpack element pointer obtained with lpFirst(), lpLast(), lpNext(),
@@ -884,12 +901,7 @@ static unsigned char *lpInsertImpl(unsigned char *lp,
      * the end to the start. */
     unsigned long backlen_size = (!del_ele) ? lpEncodeBacklen(backlen, enclen) : 0;
     uint64_t old_listpack_bytes = lpGetTotalBytes(lp);
-    uint32_t replaced_len = 0;
-    if (where == LP_REPLACE) {
-        replaced_len = lpCurrentEncodedSizeUnsafe(p);
-        replaced_len += lpBacklenBytes(replaced_len, p + replaced_len);
-        ASSERT_INTEGRITY_LEN(lp, p, replaced_len);
-    }
+    uint32_t replaced_len = where == LP_REPLACE ? lpReplacedBytes(lp, p) : 0;
 
     uint64_t new_listpack_bytes = old_listpack_bytes + enclen + backlen_size - replaced_len;
     if (new_listpack_bytes > UINT32_MAX) return NULL;

@@ -1972,7 +1972,18 @@ foreach {type large} [array get largevalue] {
         }
 
         test "LSET out of range index - $type" {
+            set before [r lrange mylist 0 -1]
+            set before_encoding [r object encoding mylist]
+            set before_dirty [s rdb_changes_since_last_save]
             assert_error ERR*range* {r lset mylist 10 foo}
+            assert_equal $before [r lrange mylist 0 -1]
+            assert_equal $before_encoding [r object encoding mylist]
+            assert_equal $before_dirty [s rdb_changes_since_last_save]
+
+            assert_error ERR*range* {r lset mylist -10 foo}
+            assert_equal $before [r lrange mylist 0 -1]
+            assert_equal $before_encoding [r object encoding mylist]
+            assert_equal $before_dirty [s rdb_changes_since_last_save]
         }
 
         test "LSET does not truncate large indexes - $type" {
@@ -2110,9 +2121,41 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
     }
 }
 
+    foreach fill {3 -2} {
+        test "List LSET uses exact encoded size at the 8192-byte limit - $fill" {
+            test_config_set r list-max-listpack-size $fill
+            create_listpack lst "a"
+
+            # Listpack header and EOF use 7 bytes. A string of this length
+            # adds a 5-byte entry header and 2-byte backlen.
+            foreach {length encoding} {8178 listpack 8179 quicklist} {
+                set value [string repeat x $length]
+                r LSET lst 0 $value
+                assert_encoding $encoding lst
+                assert_equal [list $value] [r LRANGE lst 0 -1]
+            }
+        }
+    }
+
     foreach {max_lp_size large} "3 $largevalue(listpack) -1 $largevalue(quicklist)" {
+        test "List LSET keeps listpack encoding when replacement stays within limits - $max_lp_size" {
+            test_config_set r list-max-listpack-size $max_lp_size
+
+            create_listpack lst "a b c"
+            r LSET lst 0 x
+            assert_encoding listpack lst
+        }
+
+        test "List LSET converts listpack when replacement exceeds safety limit - $max_lp_size" {
+            test_config_set r list-max-listpack-size $max_lp_size
+
+            create_listpack lst "a"
+            r LSET lst 0 [string repeat x 9000]
+            assert_encoding quicklist lst
+        }
+
         test "List listpack -> quicklist encoding conversion" {
-            set origin_conf [config_get_set list-max-listpack-size $max_lp_size]
+            test_config_set r list-max-listpack-size $max_lp_size
 
             # RPUSH
             create_listpack lst "a b c"
@@ -2124,18 +2167,21 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
             r LINSERT lst after b $large
             assert_encoding quicklist lst
 
-            # LSET
+            # LSET replaces an element, so it does not exceed count limits.
+            # Size-based limits can still force conversion for large values.
             create_listpack lst "a b c"
             r LSET lst 0 $large
-            assert_encoding quicklist lst
+            if {$max_lp_size == 3} {
+                assert_encoding listpack lst
+            } else {
+                assert_encoding quicklist lst
+            }
 
             # LMOVE
             create_quicklist lsrc{t} "a b c $large"
             create_listpack ldes{t} "d e f"
             r LMOVE lsrc{t} ldes{t} right right
             assert_encoding quicklist ldes{t}
-
-            r config set list-max-listpack-size $origin_conf
         }
     }
 

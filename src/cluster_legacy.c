@@ -4647,8 +4647,11 @@ int clusterProcessPacket(clusterLink *link) {
 
                     /* Primary turned into a replica! Reconfigure the node. */
                     if (sender_claimed_primary && areInSameShard(sender_claimed_primary, sender)) {
-                        /* `sender` was a primary and was in the same shard as its new primary */
-                        if (nodeEpoch(sender) > sender_claimed_config_epoch ||
+                        /* `sender` was a primary in the same shard as its new primary. Its own
+                         * epoch shows the claim is stale only while it owns slots. Without slots,
+                         * that epoch can come from collision handling or a stale primary claim,
+                         * and its replica claims never carry a higher one. */
+                        if ((sender->numslots > 0 && nodeEpoch(sender) > sender_claimed_config_epoch) ||
                             nodeEpoch(sender_claimed_primary) > sender_claimed_config_epoch) {
                             serverLog(LL_NOTICE,
                                       "Ignore stale message from %.40s (%s) in shard %.40s;"

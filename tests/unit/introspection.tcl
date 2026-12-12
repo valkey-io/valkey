@@ -1656,6 +1656,24 @@ start_server {tags {"introspection"}} {
         assert_match {*'replicaof "--127.0.0.1"'*wrong number of arguments*} $err
     } {} {external:skip}
 
+    test {valkey-server command line arguments - sensitive values are not reported} {
+        # An error on a directive flagged SENSITIVE_CONFIG names the directive
+        # without quoting the credential that follows it.
+        catch {exec $::VALKEY_SERVER_BIN --requirepass hunter2 extra-token} err
+        assert_match {*wrong number of arguments*} $err
+        assert_match {*'requirepass (redacted)'*} $err
+        assert_equal 0 [string match {*hunter2*} $err]
+
+        # The directive is matched lowercased, as the parser matches it.
+        catch {exec $::VALKEY_SERVER_BIN --PrimaryAuth hunter2 extra-token} err
+        assert_match {*wrong number of arguments*} $err
+        assert_equal 0 [string match {*hunter2*} $err]
+
+        # A directive that carries no credential is still quoted in full.
+        catch {exec $::VALKEY_SERVER_BIN --port 6379 6380} err
+        assert_match {*'port "6379" "6380"'*wrong number of arguments*} $err
+    } {} {external:skip}
+
     test {tot-net-out for replica client}  {
         start_server {} {
             start_server {} {

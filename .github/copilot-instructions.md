@@ -23,7 +23,7 @@ Flag PRs that appear to be "Technical Major Decisions" requiring TSC consensus:
 
 ## 4. Documentation Reminder
 If PR changes user-facing behavior (new commands, changed semantics, new config):
-- **Remind** author that docs at [valkey-doc](https://github.com/valkey-io/valkey-doc) may need updating.
+- **Remind** author to update the docs in `docs/commands/` or `docs/topics/` in the same PR.
 - **Suggest** linking PR to related Issue with "Fixes #xyz" pattern if applicable.
 
 ## 5. Governance Changes

@@ -12,7 +12,7 @@ start_cluster 3 4 {tags {external:skip cluster} overrides {cluster-ping-interval
 
     set paused_pid [srv 0 pid]
     test "Killing one primary node" {
-        pause_process $paused_pid
+        pause_process_persistent $paused_pid
     }
 
     test "Wait for failover" {
@@ -31,7 +31,7 @@ start_cluster 3 4 {tags {external:skip cluster} overrides {cluster-ping-interval
             set replica_to_be_primary -3
             set paused_pid2 [srv -6 pid]
         }
-        pause_process $paused_pid2
+        pause_process_persistent $paused_pid2
     }
 
     test "Cluster should eventually be up again" {
@@ -203,8 +203,11 @@ proc test_replica_config_epoch_failover {type drop_nack} {
         } elseif {$type == "manual"} {
             R 3 CONFIG SET cluster-replica-no-failover yes
         }
-        R 3 DEBUG DROP-CLUSTER-PACKET-FILTER $CLUSTER_PACKET_TYPE_ALL
+        # Enable closing the link before the filter, so every dropped packet
+        # closes its link. Traffic queued on that link cannot be processed
+        # after the filter is lifted.
         R 3 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1
+        R 3 DEBUG DROP-CLUSTER-PACKET-FILTER $CLUSTER_PACKET_TYPE_ALL
 
         set R0_nodeid [R 0 cluster myid]
 

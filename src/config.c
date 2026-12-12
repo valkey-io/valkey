@@ -34,6 +34,7 @@
 #include "hotkeys.h"
 #include "cluster.h"
 #include "connection.h"
+#include "tls.h"
 #include "bio.h"
 #include "module.h"
 #include "cluster_migrateslots.h"
@@ -185,9 +186,9 @@ configEnum rdb_compression_enum[] = {{"no", RDB_COMPRESSION_NO},
                                      {"zstd", RDB_COMPRESSION_ZSTD},
                                      {NULL, 0}};
 
-configEnum bgsave_method_enum[] = {{"fork", RDB_BGSAVE_TYPE_FORK},
-                                   {"forkless", RDB_BGSAVE_TYPE_FORKLESS},
-                                   {NULL, 0}};
+configEnum forkless_policy_enum[] = {{"require-fork", FORKLESS_POLICY_REQUIRE_FORK},
+                                     {"prefer-forkless", FORKLESS_POLICY_PREFER_FORKLESS},
+                                     {NULL, 0}};
 
 configEnum cluster_replica_no_failover_enum[] = {{"no", CLUSTER_REPLICA_NO_FAILOVER_NO},
                                                  {"yes", CLUSTER_REPLICA_NO_FAILOVER_YES},
@@ -547,7 +548,7 @@ void loadServerConfigFromString(sds config) {
 
             if ((config->flags & MULTI_ARG_CONFIG) && argc == 2 && sdslen(argv[1])) {
                 /* For MULTI_ARG_CONFIGs, if we only have one argument, try to split it by spaces.
-                 * Only if the argument is not empty, otherwise something like --save "" will fail.
+                 * Only if the argument is not empty; otherwise, something like --save "" will fail.
                  * So that we can support something like --config "arg1 arg2 arg3". */
                 sds *new_argv;
                 int new_argc;
@@ -671,8 +672,8 @@ void loadServerConfigFromString(sds config) {
         err = "replicaof directive not allowed in cluster mode";
         goto loaderr;
     }
-    if (server.bgsave_default_method == RDB_BGSAVE_TYPE_FORKLESS && !server.forkless_infrastructure_enabled) {
-        err = "'bgsave-default-method forkless' can only be selected when the server was started with "
+    if (server.forkless_policy != FORKLESS_POLICY_REQUIRE_FORK && !server.forkless_infrastructure_enabled) {
+        err = "'forkless-policy prefer-forkless' can only be selected when the server was started with "
               "'forkless-infrastructure-enabled yes'";
         goto loaderr;
     }
@@ -1235,7 +1236,9 @@ struct rewriteConfigState *rewriteConfigReadOldFile(char *path) {
 
     /* Load the file content */
     sds config = sdsnewlen(SDS_NOINIT, sb.st_size);
-    if (fread(config, 1, sb.st_size, fp) == 0) {
+    if (fread(config, 1, sb.st_size, fp) != (size_t)sb.st_size) {
+        /* A short read at EOF leaves errno untouched. */
+        if (!ferror(fp)) errno = EIO;
         sdsfree(config);
         rewriteConfigReleaseState(state);
         fclose(fp);
@@ -1590,7 +1593,9 @@ void rewriteConfigReplicaOfOption(standardConfig *config, const char *name, stru
         rewriteConfigMarkAsProcessed(state, name);
         return;
     }
-    line = sdscatprintf(sdsempty(), "%s %s %d", name, server.primary_host, server.primary_port);
+    line = sdscatfmt(sdsempty(), "%s ", name);
+    line = sdscatrepr(line, server.primary_host, strlen(server.primary_host));
+    line = sdscatfmt(line, " %i", server.primary_port);
     rewriteConfigRewriteLine(state, name, line, 1);
 }
 
@@ -1799,7 +1804,7 @@ sds getConfigDebugInfo(void) {
 /* This function replaces the old configuration file with the new content
  * in an atomic manner.
  *
- * The function returns 0 on success, otherwise -1 is returned and errno
+ * The function returns 0 on success; otherwise, -1 is returned and errno
  * is set accordingly. */
 int rewriteConfigOverwriteFile(char *configfile, sds content) {
     int fd = -1;
@@ -1869,7 +1874,7 @@ cleanup:
  * The force_write flag overrides this behavior and forces everything to be
  * written. This is currently only used for testing purposes.
  *
- * On error -1 is returned and errno is set accordingly, otherwise 0. */
+ * On error -1 is returned and errno is set accordingly; otherwise, 0. */
 int rewriteConfig(char *path, int force_write) {
     struct rewriteConfigState *state;
     sds newcontent;
@@ -2478,15 +2483,25 @@ static void numericConfigRewrite(standardConfig *config, const char *name, struc
     {.type = SPECIAL_CONFIG,                                                           \
      embedCommonConfig(name, alias, modifiable) embedConfigInterface(NULL, setfn, getfn, rewritefn, applyfn)}
 
-static int isValidBgsaveDefaultMethod(int val, const char **err) {
+static int isValidForklessPolicy(int val, const char **err) {
     /* During startup config parsing the directives are applied one by one, so
      * forkless-infrastructure-enabled may not have been read yet when this
      * value is set. We will check it when loading the config string */
     if (reading_config_file) return 1;
-    if (val == RDB_BGSAVE_TYPE_FORKLESS && !server.forkless_infrastructure_enabled) {
-        *err = "'forkless' can only be selected when the server was started with "
+    if (val != FORKLESS_POLICY_REQUIRE_FORK && !server.forkless_infrastructure_enabled) {
+        *err = "'prefer-forkless' can only be selected when the server was started with "
                "'forkless-infrastructure-enabled yes'";
         return 0;
+    }
+    return 1;
+}
+
+static int updateForklessPolicy(const char **err) {
+    UNUSED(err);
+    if (server.forkless_policy == FORKLESS_POLICY_PREFER_FORKLESS && !moduleAllModulesHandleForkless()) {
+        serverLog(LL_WARNING, "forkless-policy is 'prefer-forkless' but a loaded module does not declare "
+                              "VALKEYMODULE_OPTIONS_HANDLE_FORKLESS; forkless operations will fall "
+                              "back to fork.");
     }
     return 1;
 }
@@ -2787,6 +2802,9 @@ static int updateAppendOnly(const char **err) {
             return 0;
         }
     }
+    /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
+     * AOF on, so toggling appendonly may enable or disable it. */
+    replyBlockingReset();
     return 1;
 }
 
@@ -2795,7 +2813,18 @@ static int updateAofAutoGCEnabled(const char **err) {
     if (!server.aof_disable_auto_gc) {
         aofDelHistoryFiles();
     }
+    return 1;
+}
 
+/* Applies a runtime change of aof-integrity-check. */
+static int updateAofIntegrityCheck(const char **err) {
+    UNUSED(err);
+    /* The new setting applies from the next INCR file, which an AOF rewrite opens. */
+    if (server.aof_state != AOF_OFF && server.aof_integrity_check != server.aof_integrity_active) {
+        serverLog(LL_NOTICE, "AOF integrity check %s, scheduling an AOF rewrite to apply it",
+                  server.aof_integrity_check ? "enabled" : "disabled");
+        server.aof_rewrite_scheduled = 1;
+    }
     return 1;
 }
 
@@ -2876,6 +2905,15 @@ int updateAppendFsync(const char **err) {
          * worker thread. */
         bioDrainWorker(BIO_AOF_FSYNC);
     }
+    /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
+     * AOF on, so toggling appendfsync may enable or disable it. */
+    replyBlockingReset();
+    return 1;
+}
+
+static int updateBioAofOffloadEnabled(const char **err) {
+    UNUSED(err);
+    replyBlockingReset();
     return 1;
 }
 
@@ -3396,6 +3434,43 @@ void rewriteConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *con
     rewriteConfigRewriteLine(state, name, line, 1);
 }
 
+/* aof-offload-write-timeout <soft-ms> <hard-ms>: the soft limit logs a warning
+ * once for an offloaded AOF write that is still in flight, the hard limit logs
+ * and exits. 0 disables the respective limit. */
+static int setConfigAofOffloadWriteTimeoutOption(standardConfig *config, sds *argv, int argc, const char **err) {
+    UNUSED(config);
+    long long soft, hard;
+    if (argc != 2) {
+        *err = "aof-offload-write-timeout requires two arguments: <soft-ms> <hard-ms>";
+        return 0;
+    }
+    if (!string2ll(argv[0], sdslen(argv[0]), &soft) || !string2ll(argv[1], sdslen(argv[1]), &hard) || soft < 0 ||
+        hard < 0) {
+        *err = "aof-offload-write-timeout arguments must be non-negative integers";
+        return 0;
+    }
+    if (soft != 0 && hard != 0 && soft > hard) {
+        *err = "aof-offload-write-timeout soft timeout must not be greater than the hard timeout";
+        return 0;
+    }
+    server.aof_offload_soft_timeout = soft;
+    server.aof_offload_hard_timeout = hard;
+    return 1;
+}
+
+static sds getConfigAofOffloadWriteTimeoutOption(standardConfig *config) {
+    UNUSED(config);
+    return sdscatprintf(sdsempty(), "%lld %lld", server.aof_offload_soft_timeout, server.aof_offload_hard_timeout);
+}
+
+static void
+rewriteConfigAofOffloadWriteTimeoutOption(standardConfig *config, const char *name, struct rewriteConfigState *state) {
+    UNUSED(config);
+    sds line = sdscatprintf(sdsnew(name), " %lld %lld", server.aof_offload_soft_timeout, server.aof_offload_hard_timeout);
+    int is_default = server.aof_offload_soft_timeout == 2000 && server.aof_offload_hard_timeout == 15000;
+    rewriteConfigRewriteLine(state, name, line, !is_default);
+}
+
 static int applyClientMaxMemoryUsage(const char **err) {
     UNUSED(err);
     listIter li;
@@ -3448,7 +3523,6 @@ standardConfig static_configs[] = {
     createBoolConfig("rdb-del-sync-files", NULL, MODIFIABLE_CONFIG, server.rdb_del_sync_files, 0, NULL, NULL),
     createBoolConfig("activerehashing", NULL, MODIFIABLE_CONFIG, server.activerehashing, 1, NULL, NULL),
     createBoolConfig("stop-writes-on-bgsave-error", NULL, MODIFIABLE_CONFIG, server.stop_writes_on_bgsave_err, 1, NULL, NULL),
-    createEnumConfig("bgsave-default-method", NULL, MODIFIABLE_CONFIG, bgsave_method_enum, server.bgsave_default_method, RDB_BGSAVE_TYPE_FORK, isValidBgsaveDefaultMethod, NULL),
     createBoolConfig("set-proc-title", NULL, IMMUTABLE_CONFIG, server.set_proc_title, 1, NULL, NULL), /* Should setproctitle be used? */
     createBoolConfig("lazyfree-lazy-eviction", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_eviction, 1, NULL, NULL),
     createBoolConfig("lazyfree-lazy-expire", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_expire, 1, NULL, NULL),
@@ -3467,6 +3541,7 @@ standardConfig static_configs[] = {
     createBoolConfig("aof-load-truncated", NULL, MODIFIABLE_CONFIG, server.aof_load_truncated, 1, NULL, NULL),
     createBoolConfig("aof-use-rdb-preamble", NULL, MODIFIABLE_CONFIG, server.aof_use_rdb_preamble, 1, NULL, NULL),
     createBoolConfig("aof-timestamp-enabled", NULL, MODIFIABLE_CONFIG, server.aof_timestamp_enabled, 0, NULL, NULL),
+    createBoolConfig("aof-integrity-check", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_integrity_check, 0, NULL, updateAofIntegrityCheck),
     createBoolConfig("replica-lazy-flush", "slave-lazy-flush", MODIFIABLE_CONFIG, server.repl_replica_lazy_flush, 1, NULL, NULL),
     createBoolConfig("replica-serve-stale-data", "slave-serve-stale-data", MODIFIABLE_CONFIG, server.repl_serve_stale_data, 1, NULL, NULL),
     createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, NULL),
@@ -3495,6 +3570,7 @@ standardConfig static_configs[] = {
     createBoolConfig("lua-enable-insecure-api", "lua-enable-deprecated-api", MODIFIABLE_CONFIG | HIDDEN_CONFIG | PROTECTED_CONFIG, server.lua_enable_insecure_api, 0, NULL, updateLuaEnableInsecureApi),
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
+    createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
@@ -3558,6 +3634,7 @@ standardConfig static_configs[] = {
     createEnumConfig("rdbcompression", NULL, MODIFIABLE_CONFIG, rdb_compression_enum, server.rdb_compression, RDB_COMPRESSION_YES, isValidRdbCompression, NULL),
     createEnumConfig("cluster-replica-no-failover", "cluster-slave-no-failover", MODIFIABLE_CONFIG, cluster_replica_no_failover_enum, server.cluster_replica_no_failover, CLUSTER_REPLICA_NO_FAILOVER_NO, NULL, updateClusterFlags), /* Failover by default. */
     createEnumConfig("repl-compression", NULL, MODIFIABLE_CONFIG, repl_compression_enum, server.repl_compression, REPL_COMPRESSION_NO, isValidReplCompression, NULL),
+    createEnumConfig("forkless-policy", NULL, MODIFIABLE_CONFIG, forkless_policy_enum, server.forkless_policy, FORKLESS_POLICY_REQUIRE_FORK, isValidForklessPolicy, updateForklessPolicy),
 
     /* Integer configs */
     createIntConfig("databases", NULL, IMMUTABLE_CONFIG, 1, INT_MAX, server.config_databases, 16, INTEGER_CONFIG, NULL, NULL),
@@ -3702,6 +3779,9 @@ standardConfig static_configs[] = {
     createStringConfig("tls-protocols", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.protocols, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-ciphers", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphers, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-ciphersuites", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.ciphersuites, NULL, NULL, applyTlsCfg),
+#if VALKEY_TLS_SUPPORTS_GROUPS
+    createStringConfig("tls-groups", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.groups, NULL, NULL, applyTlsCfg),
+#endif
 
     /* Special configs */
     createSpecialConfig("dir", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG | DENY_LOADING_CONFIG, setConfigDirOption, getConfigDirOption, rewriteConfigDirOption, NULL),
@@ -3712,6 +3792,7 @@ standardConfig static_configs[] = {
     createSpecialConfig("bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigSocketBindOption, getConfigBindOption, rewriteConfigSocketBindOption, applyBind),
     createSpecialConfig("rdma-bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigRdmaBindOption, getConfigRdmaBindOption, rewriteConfigRdmaBindOption, applyRdmaBind),
     createSpecialConfig("replicaof", "slaveof", IMMUTABLE_CONFIG | MULTI_ARG_CONFIG, setConfigReplicaOfOption, getConfigReplicaOfOption, rewriteConfigReplicaOfOption, NULL),
+    createSpecialConfig("aof-offload-write-timeout", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigAofOffloadWriteTimeoutOption, getConfigAofOffloadWriteTimeoutOption, rewriteConfigAofOffloadWriteTimeoutOption, NULL),
     createSpecialConfig("latency-tracking-info-percentiles", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigLatencyTrackingInfoPercentilesOutputOption, getConfigLatencyTrackingInfoPercentilesOutputOption, rewriteConfigLatencyTrackingInfoPercentilesOutputOption, NULL),
 
     /* NULL Terminator, this is dropped when we convert to the runtime array. */

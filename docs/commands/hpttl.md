@@ -17,7 +17,7 @@ Array of values associated with the result of getting the remaining time-to-live
 ```
 127.0.0.1:6379> HSET myhash f1 v1 f2 v2 f3 v3
 (integer) 3
-27.0.0.1:6379> HPEXPIRE myhash 10000 FIELDS 2 f2 f3
+127.0.0.1:6379> HPEXPIRE myhash 10000 FIELDS 2 f2 f3
 1) (integer) 1
 2) (integer) 1
 127.0.0.1:6379> HPTTL myhash FIELDS 3 f1 f2 f3

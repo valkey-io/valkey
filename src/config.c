@@ -160,6 +160,7 @@ configEnum cluster_preferred_endpoint_type_enum[] = {
 configEnum cluster_configfile_save_behavior_enum[] = {
     {"sync", CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_SYNC},
     {"best-effort", CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_BEST_EFFORT},
+    {"diskless", CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_DISKLESS},
     {NULL, 0}};
 
 configEnum propagation_error_behavior_enum[] = {
@@ -3004,6 +3005,26 @@ static int updateClusterAvailabilityZone(const char **err) {
     return 1;
 }
 
+static int updateClusterConfigSaveBehavior(const char **err) {
+    if (!server.cluster_enabled) return 1;
+
+    if (server.cluster_configfile_save_behavior == CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_DISKLESS) {
+        /* Switching to diskless: drain pending saves so the file is left
+         * consistent, then release the lock so another process can take over
+         * the file. */
+        bioDrainWorker(BIO_CLUSTER_SAVE);
+        clusterReleaseConfigLock();
+    } else if (server.cluster_config_file_lock_fd == -1) {
+        /* Switching back to a persisting mode: re-acquire the lock so we never
+         * save without it. Fail the CONFIG SET if the lock cannot be acquired. */
+        if (clusterLockConfig(server.cluster_configfile) == C_ERR) {
+            *err = "Unable to acquire the cluster config file lock. Check server logs.";
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int applyTlsCfg(const char **err) {
     UNUSED(err);
 
@@ -3624,7 +3645,7 @@ standardConfig static_configs[] = {
     createEnumConfig("enable-debug-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_debug_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("enable-module-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_module_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("cluster-preferred-endpoint-type", NULL, MODIFIABLE_CONFIG, cluster_preferred_endpoint_type_enum, server.cluster_preferred_endpoint_type, CLUSTER_ENDPOINT_TYPE_IP, NULL, invalidateClusterSlotsResp),
-    createEnumConfig("cluster-config-save-behavior", NULL, MODIFIABLE_CONFIG, cluster_configfile_save_behavior_enum, server.cluster_configfile_save_behavior, CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_SYNC, NULL, NULL),
+    createEnumConfig("cluster-config-save-behavior", NULL, MODIFIABLE_CONFIG, cluster_configfile_save_behavior_enum, server.cluster_configfile_save_behavior, CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_SYNC, NULL, updateClusterConfigSaveBehavior),
     createEnumConfig("propagation-error-behavior", NULL, MODIFIABLE_CONFIG, propagation_error_behavior_enum, server.propagation_error_behavior, PROPAGATION_ERR_BEHAVIOR_IGNORE, NULL, NULL),
     createEnumConfig("shutdown-on-sigint", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, shutdown_on_sig_enum, server.shutdown_on_sigint, 0, isValidShutdownOnSigFlags, NULL),
     createEnumConfig("shutdown-on-sigterm", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, shutdown_on_sig_enum, server.shutdown_on_sigterm, 0, isValidShutdownOnSigFlags, NULL),

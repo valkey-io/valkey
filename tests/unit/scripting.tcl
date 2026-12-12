@@ -2210,6 +2210,16 @@ start_server {tags {"scripting needs:debug external:skip"}} {
         assert_equal {No breakpoints set. Use 'b <line>' to add one.} [lindex [r break] 0]
         reconnect
     }
+
+    test {Test scripting debug break rejects line numbers outside int range} {
+        r script debug sync
+        r eval "local a = 1\nlocal b = 2\nreturn a" 0
+        assert_equal {Wrong line number.} [lindex [r break 4294967298] 0]
+        assert_equal {Wrong line number.} [lindex [r break -4294967298] 0]
+        assert_equal {Wrong line number.} [lindex [r break -9223372036854775808] 0]
+        assert_equal {No breakpoints set. Use 'b <line>' to add one.} [lindex [r break] 0]
+        reconnect
+    }
 }
 
 start_server {tags {"scripting external:skip"}} {

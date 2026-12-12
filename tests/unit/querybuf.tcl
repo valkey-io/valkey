@@ -102,7 +102,7 @@ start_server {tags {"querybuf slow"}} {
         }
         r config set proto-max-bulk-len $announcement
         foreach len [list $announcement [expr {$announcement - 1}]] {
-            set rd [valkey_deferring_client]
+            set rd [redis_deferring_client]
             $rd write "*1\r\n\$$len\r\n"
             $rd flush
             assert_error "*invalid bulk length*" {$rd read}

@@ -1437,7 +1437,7 @@ void databasesCron(void) {
 static inline void updateCachedTimeWithUs(int update_daylight_info, const ustime_t ustime) {
     server.ustime = ustime;
     server.mstime = server.ustime / 1000;
-    server.unixtime = server.mstime / 1000;
+    atomic_store_explicit(&server.unixtime, server.mstime / 1000, memory_order_relaxed);
     lrulfu_updateClockAndPolicy(server.mstime, (server.maxmemory_policy & MAXMEMORY_FLAG_LFU) != 0);
 
     /* To get information about daylight saving time, we need to call

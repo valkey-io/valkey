@@ -2936,7 +2936,8 @@ void processMultibulkBuffer(client *c) {
                 return;
             }
             if (ll > LONG_MAX - 2) {
-                return READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
+                c->read_flags |= READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
+                return;
             }
 
             c->qb_pos = newline - c->querybuf + 2;

@@ -68,6 +68,33 @@ start_server {tags {"modules"}} {
         assert_equal [r acl whoami] "default"
     }
 
+    test {Module API user switch filters RESP3 subscriptions} {
+        r auth default ""
+        r ACL SETUSER module_sub_a reset on >module_sub_a_pass ~* resetchannels \
+            &module:keep &module:drop +@all
+        r ACL SETUSER module_sub_b reset on >module_sub_b_pass ~* resetchannels \
+            &module:keep +@all
+
+        set rd [valkey_deferring_client]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH module_sub_a module_sub_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE module:keep module:drop
+        $rd read
+        $rd read
+
+        $rd auth.authrealuser module_sub_b
+        $rd read
+        $rd ACL WHOAMI
+        assert_equal module_sub_b [$rd read]
+        assert_equal {module:drop 0} [r PUBSUB NUMSUB module:drop]
+        assert_equal {module:keep 1} [r PUBSUB NUMSUB module:keep]
+
+        $rd close
+        r ACL DELUSER module_sub_a module_sub_b
+    }
+
     test {modules can redact arguments} {
         r config set slowlog-log-slower-than 0
         r slowlog reset

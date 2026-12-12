@@ -263,6 +263,8 @@ void clientSetUser(client *c, user *u, int authenticated) {
     c->flag.authenticated = authenticated;
     if (authenticated)
         c->flag.ever_authenticated = authenticated;
+    if (authenticated && u && c->pubsub_data)
+        pubsubRemoveUnauthorizedSubscriptions(c, u);
 }
 
 static int clientEverAuthenticated(client *c) {
@@ -388,6 +390,7 @@ client *createClient(connection *conn) {
     c->slot = -1;
     c->ctime = c->last_interaction = server.unixtime;
     c->duration = 0;
+    c->pubsub_data = NULL;
     clientSetDefaultAuth(c);
     c->slot_migration_job = NULL;
     c->reply = listCreate();
@@ -404,7 +407,6 @@ client *createClient(connection *conn) {
     c->throttle_start = 0;
     c->cob_trend = NULL;
     c->bstate = NULL;
-    c->pubsub_data = NULL;
     c->module_data = NULL;
     c->mstate = NULL;
     c->woff = 0;

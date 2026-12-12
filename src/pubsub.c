@@ -43,6 +43,9 @@ typedef struct pubsubtype {
     robj **messageBulk;
 } pubsubtype;
 
+int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype type);
+int pubsubUnsubscribePattern(client *c, robj *pattern, int notify);
+
 /*
  * Get client's global Pub/Sub channels subscription count.
  */
@@ -253,6 +256,41 @@ void unmarkClientAsPubSub(client *c) {
         c->flag.pubsub = 0;
         server.pubsub_clients--;
     }
+}
+
+/* A subscription survives a user change only if the newly authenticated user
+ * can subscribe to its channel or pattern. */
+void pubsubRemoveUnauthorizedSubscriptions(client *c, user *new_user) {
+    if (!c->pubsub_data) return;
+
+    hashtableIterator iter;
+    void *name;
+
+    hashtableInitIterator(&iter, c->pubsub_data->pubsub_channels, HASHTABLE_ITER_SAFE);
+    while (hashtableNext(&iter, &name)) {
+        robj *channel = name;
+        if (ACLUserCheckChannelPerm(new_user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
+            pubsubUnsubscribeChannel(c, channel, 0, pubSubType);
+    }
+    hashtableCleanupIterator(&iter);
+
+    hashtableInitIterator(&iter, c->pubsub_data->pubsub_patterns, HASHTABLE_ITER_SAFE);
+    while (hashtableNext(&iter, &name)) {
+        robj *pattern = name;
+        if (ACLUserCheckChannelPerm(new_user, objectGetVal(pattern), 1) == ACL_DENIED_CHANNEL)
+            pubsubUnsubscribePattern(c, pattern, 0);
+    }
+    hashtableCleanupIterator(&iter);
+
+    hashtableInitIterator(&iter, c->pubsub_data->pubsubshard_channels, HASHTABLE_ITER_SAFE);
+    while (hashtableNext(&iter, &name)) {
+        robj *channel = name;
+        if (ACLUserCheckChannelPerm(new_user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
+            pubsubUnsubscribeChannel(c, channel, 0, pubSubShardType);
+    }
+    hashtableCleanupIterator(&iter);
+
+    if (clientTotalPubSubSubscriptionCount(c) == 0) unmarkClientAsPubSub(c);
 }
 
 void initClientPubSubData(client *c) {

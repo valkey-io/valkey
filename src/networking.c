@@ -7142,6 +7142,16 @@ static void pauseClientsByClient(mstime_t endTime, int isPauseClientAll) {
     pauseActions(PAUSE_BY_CLIENT_COMMAND, endTime, actions);
 }
 
+/* Return 1 if a pause that has not expired yet blocks replica traffic.
+ * Unlike updatePausedActions(), this changes no state. */
+static int isReplicaTrafficPausedNow(void) {
+    for (int i = 0; i < NUM_PAUSE_PURPOSES; i++) {
+        pause_event *p = &server.client_pause_per_purpose[i];
+        if ((p->paused_actions & PAUSE_ACTION_REPLICA) && p->end > server.mstime) return 1;
+    }
+    return 0;
+}
+
 /* Pause actions up to the specified unixtime (in ms) for a given type of
  * purpose.
  *
@@ -7156,6 +7166,8 @@ static void pauseClientsByClient(mstime_t endTime, int isPauseClientAll) {
  * The new paused_actions of a given 'purpose' will override the old ones and
  * end time will be updated if new end time is bigger than currently configured */
 void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {
+    int replica_was_paused = isReplicaTrafficPausedNow();
+
     /* Manage pause type and end time per pause purpose. */
     server.client_pause_per_purpose[purpose].paused_actions = actions;
 
@@ -7170,7 +7182,32 @@ void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {
      * in propagateNow(). */
     if (server.in_exec) {
         server.client_pause_in_transaction = 1;
+
+        /* Remember that the transaction paused replica traffic itself, so its
+         * module writes can still propagate (see
+         * isInsideTransactionThatPausedReplicas()). Only a pause issued by the
+         * transaction counts, and only if replica traffic was not already
+         * paused: writes from this transaction must not go out under a pause
+         * someone else holds. A pause issued while the transaction is busy,
+         * by another client's command or by an event such as a manual
+         * failover request from the cluster bus, runs at a deeper
+         * ProcessingEventsWhileBlocked level than the transaction. */
+        if (!replica_was_paused && isPausedActions(PAUSE_ACTION_REPLICA) &&
+            ProcessingEventsWhileBlocked == server.in_exec_depth) {
+            server.client_pause_by_transaction = 1;
+        }
     }
+}
+
+/* Return 1 if the caller runs as part of the MULTI/EXEC transaction that
+ * paused replica traffic itself, so its writes may still propagate like the
+ * native writes of that transaction. Code that runs while the transaction is
+ * busy (other clients' commands and events handled by
+ * processEventsWhileBlocked()) runs at a deeper ProcessingEventsWhileBlocked
+ * level and is excluded. */
+int isInsideTransactionThatPausedReplicas(void) {
+    return server.in_exec && server.client_pause_by_transaction &&
+           ProcessingEventsWhileBlocked == server.in_exec_depth;
 }
 
 /* Unpause actions and queue them for reprocessing. */

@@ -3251,10 +3251,12 @@ void initServer(void) {
     server.watching_clients = 0;
     server.cronloops = 0;
     server.in_exec = 0;
+    server.in_exec_depth = 0;
     server.in_call = 0;
     server.busy_module_yield_flags = BUSY_MODULE_YIELD_NONE;
     server.busy_module_yield_reply = NULL;
     server.client_pause_in_transaction = 0;
+    server.client_pause_by_transaction = 0;
     server.child_pid = -1;
     server.child_type = CHILD_TYPE_NONE;
     server.rdb_write_target = RDB_WRITE_TARGET_NONE;
@@ -4531,6 +4533,7 @@ void call(client *c, int flags) {
      * to be located after everything is propagated. */
     if (!server.in_exec && server.client_pause_in_transaction) {
         server.client_pause_in_transaction = 0;
+        server.client_pause_by_transaction = 0;
     }
 
     server.executing_client = prev_client;

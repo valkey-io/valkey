@@ -3,7 +3,7 @@
         "summary": "Releases stream message(s) in a consumer group's Pending Entries List for immediate reclaim by another consumer.",
         "complexity": "O(1) for each stream message NACK'd, regardless of the stream size",
         "group": "stream",
-        "since": "9.2.0",
+        "since": "10.0.0",
         "arity": -7,
         "function": "xnackCommand",
         "command_flags": [

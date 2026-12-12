@@ -1495,6 +1495,20 @@ start_server {tags {"introspection"}} {
         assert_equal [eval "r config set $backups"] "OK"
     }
 
+    test {CONFIG SET rejects memory values that overflow with a unit} {
+        set mm_backup [lindex [r config get maxmemory] 1]
+        set obl_backup [lindex [r config get client-output-buffer-limit] 1]
+        # 17179869184gb is 2^64 bytes, and 17179869185gb would wrap to 1gb.
+        assert_error "*argument must be a memory value*" {r config set maxmemory 17179869184gb}
+        assert_error "*argument must be a memory value*" {r config set maxmemory 17179869185gb}
+        assert_error "*argument must be a memory value*" {r config set maxmemory 18446744073709552k}
+        assert_equal [lindex [r config get maxmemory] 1] $mm_backup
+        assert_error "*Error in hard, soft or soft_seconds*" {
+            r config set client-output-buffer-limit "pubsub 17179869185gb 0 0"
+        }
+        assert_equal [lindex [r config get client-output-buffer-limit] 1] $obl_backup
+    }
+
     test {CONFIG SET rollback on set error} {
         # This test passes an invalid percent value to maxmemory-clients which should cause an
         # input verification failure during the "set" phase before trying to apply the

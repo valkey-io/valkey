@@ -320,6 +320,51 @@ tags {"aof external:skip"} {
         }
     }
 
+    start_server {overrides {appendonly {yes} appendfsync always io-threads 4 events-per-io-thread 0}} {
+        test {AOF fsync always barrier with io-threads} {
+            # With io-threads > 1 and appendfsync always, a client reply must not
+            # be offloaded to an IO thread before flushAppendOnlyFile() writes and
+            # fsyncs the AOF buffer.
+            # When an IO thread finishes a partial write (64KB = NET_MAX_WRITES_PER_EVENT)
+            # and a write command in the same event loop iteration appends to
+            # that client's output buffer (e.g. a tracking invalidation or a follow-up
+            # write reply), processClientIOWriteDone() must defer the next write until
+            # after flushAppendOnlyFile().
+            r debug aof-flush-sleep 0
+            r setrange big 70000 x
+            r set tracked 0
+            set aof [get_last_incr_aof_path r]
+            set rd [valkey_deferring_client]
+            set r2 [valkey_deferring_client]
+            $rd hello 3
+            $rd read
+            $rd client tracking on
+            assert_equal OK [$rd read]
+            r debug aof-flush-sleep 200000
+            for {set i 0} {$i < 20} {incr i} {
+                $rd get tracked
+                $rd read
+                set size1 [file size $aof]
+                $rd get big
+                $rd flush
+                # Vary tiny spin so INCR tracked lands in the event loop iteration
+                # right after GET big's first 64KB chunk is offloaded to an IO thread.
+                for {set j 0} {$j < $i * 50} {incr j} {}
+                $r2 incr tracked
+                $r2 flush
+                $rd read
+                # Read the tracking invalidation push message triggered by INCR tracked
+                $rd read
+                set size2 [file size $aof]
+                assert {$size1 != $size2}
+                $r2 read
+            }
+            assert {[s io_threaded_writes_processed] > 0}
+            $rd close
+            $r2 close
+        }
+    }
+
     start_server {overrides {appendonly {yes}}} {
         test {GETEX should not append to AOF} {
             set aof [get_last_incr_aof_path r]

@@ -78,7 +78,7 @@ ssize_t aofWrite(int fd, const char *buf, size_t len);
 
 static unsigned int bio_job_to_worker[] = {
     [BIO_CLOSE_FILE] = 0,
-    [BIO_AOF_FSYNC] = 1,
+    [BIO_AOF_FSYNC] = 1, /* Shared FIFO worker with BIO_CLOSE_AOF; aofClearCoveredFsyncError() relies on this. */
     [BIO_CLOSE_AOF] = 1,
     [BIO_LAZY_FREE] = 2,
     [BIO_RDB_SAVE] = 3,
@@ -126,6 +126,7 @@ typedef union bio_job {
         long long offset;                /* A job-specific offset, if applicable. For AOF fsync
                                           * jobs this is the replication offset to publish via
                                           * fsynced_reploff_pending once the fsync completes. */
+        uint64_t aof_fd_gen;             /* Incremental AOF fd generation when job was queued */
         sds buf;                         /* If non-NULL, the worker writes this buffer before
                                           * fsyncing and notifies the main thread via
                                           * server.aof_pipe[1] when done. Used for the
@@ -233,6 +234,7 @@ void bioCreateCloseAofJob(int fd, long long offset, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
     job->fd_args.offset = offset;
+    job->fd_args.aof_fd_gen = server.aof_fd_gen;
     job->fd_args.buf = NULL;
     job->fd_args.need_fsync = 1;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
@@ -244,6 +246,7 @@ void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
     job->fd_args.offset = offset;
+    job->fd_args.aof_fd_gen = server.aof_fd_gen;
     job->fd_args.buf = NULL;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
@@ -272,6 +275,7 @@ void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
     job->fd_args.offset = reploff;
+    job->fd_args.aof_fd_gen = server.aof_fd_gen;
     job->fd_args.buf = buf;
     job->fd_args.need_reclaim_cache = 0;
     /* Read on the main thread, which DEBUG aof-flush-sleep writes. */
@@ -298,7 +302,7 @@ static void bioProcessAofFlushOffload(bio_job *job) {
     ssize_t nwritten = aofWrite(job->fd_args.fd, buf, to_write);
     if (nwritten != (ssize_t)len) {
         err = (nwritten == -1) ? errno : ENOSPC;
-    } else if (valkey_fsync(job->fd_args.fd) == -1) {
+    } else if (aofFsync(job->fd_args.fd) == -1) {
         err = errno;
     }
 
@@ -311,7 +315,9 @@ static void bioProcessAofFlushOffload(bio_job *job) {
         atomic_store_explicit(&server.aof_bio_flush_errno, err, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_ERR, memory_order_release);
     } else {
-        atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
+        if (atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire) == C_OK) {
+            atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
+        }
         atomic_store_explicit(&server.aof_bio_flush_size, len, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_DONE, memory_order_release);
     }
@@ -372,20 +378,31 @@ void *bioProcessBackgroundJobs(void *arg) {
                 serverAssert(job_type == BIO_AOF_FSYNC);
                 bioProcessAofFlushOffload(job);
             } else {
-                /* The fd may be closed by main thread and reused for another
-                 * socket, pipe, or file. We just ignore these errno because
-                 * aof fsync did not really fail. */
-                if (valkey_fsync(job->fd_args.fd) == -1 && errno != EBADF && errno != EINVAL) {
-                    int last_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
-
-                    atomic_store_explicit(&server.aof_bio_fsync_errno, errno, memory_order_relaxed);
-                    atomic_store_explicit(&server.aof_bio_fsync_status, C_ERR, memory_order_release);
-                    if (last_status == C_OK) {
-                        serverLog(LL_WARNING, "Fail to fsync the AOF file: %s", strerror(errno));
+                /* Keep a background AOF fsync error latched until a covering rewrite or
+                 * AOF reopen clears it: retrying fdatasync() on the failed fd (such as via
+                 * BIO_CLOSE_AOF) can return 0 under errseq_t without proving discarded pages
+                 * reached disk, and syncing a newer incremental file does not cover the
+                 * failed prefix until a replacement base commits. */
+                int last_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
+                if (last_status == C_OK) {
+                    /* The fd may be closed by main thread and reused for another
+                     * socket, pipe, or file. We just ignore these errno because
+                     * aof fsync did not really fail. */
+                    if (aofFsync(job->fd_args.fd) == -1 && errno != EBADF && errno != EINVAL) {
+                        atomic_store_explicit(&server.aof_bio_fsync_errno, errno, memory_order_relaxed);
+                        atomic_store_explicit(&server.aof_bio_fsync_error_gen, job->fd_args.aof_fd_gen,
+                                              memory_order_relaxed);
+                        atomic_store_explicit(&server.aof_bio_fsync_status, C_ERR, memory_order_release);
+                        serverLog(LL_WARNING,
+                                  "Fail to fsync the AOF file: %s. Writes will be rejected until a covering "
+                                  "background AOF rewrite succeeds (scheduled automatically or via BGREWRITEAOF) "
+                                  "or AOF is reopened.",
+                                  strerror(errno));
+                    } else {
+                        atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset,
+                                              memory_order_relaxed);
+                        atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_release);
                     }
-                } else {
-                    atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
-                    atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
                 }
 
                 if (job->fd_args.need_reclaim_cache) {

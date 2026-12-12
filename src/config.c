@@ -2904,6 +2904,7 @@ int updateAppendFsync(const char **err) {
          * between updates to `fsynced_reploff_pending` done in the main thread and those done on the
          * worker thread. */
         bioDrainWorker(BIO_AOF_FSYNC);
+        bioDrainWorker(BIO_CLOSE_AOF);
     }
     /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
      * AOF on, so toggling appendfsync may enable or disable it. */

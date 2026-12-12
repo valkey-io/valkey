@@ -1690,6 +1690,9 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Handle background operations on databases. */
     databasesCron();
 
+    /* Schedule automatic recovery if a background AOF fsync error is latched. */
+    aofScheduleFsyncErrorRecovery();
+
     /* Start a scheduled AOF rewrite if this was requested by the user while
      * a BGSAVE was in progress. We don't start the rewrite if there is an
      * active child process (to avoid multiple concurrent fork children) or if
@@ -2477,6 +2480,11 @@ void initServerConfig(void) {
     server.aof_running_checksum = 0;
     server.aof_integrity_active = 0;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_fsync_errno, 0, memory_order_relaxed);
+    server.aof_fd_gen = 0;
+    atomic_store_explicit(&server.aof_bio_fsync_error_gen, 0, memory_order_relaxed);
+    server.aof_rewrite_base_fd_gen = 0;
+    server.aof_committed_base_fd_gen = 0;
     server.bio_aof_offload_enabled = 0;
     server.aof_offload_soft_timeout = 2000;
     server.aof_offload_hard_timeout = 15000;
@@ -5501,8 +5509,12 @@ int writeCommandsDeniedByDiskError(void) {
         /* AOF fsync error. */
         int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
         if (aof_bio_fsync_status == C_ERR) {
-            server.aof_last_write_errno = atomic_load_explicit(&server.aof_bio_fsync_errno, memory_order_relaxed);
-            return DISK_ERROR_TYPE_AOF;
+            aofClearCoveredFsyncError();
+            aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
+            if (aof_bio_fsync_status == C_ERR) {
+                server.aof_last_write_errno = atomic_load_explicit(&server.aof_bio_fsync_errno, memory_order_relaxed);
+                return DISK_ERROR_TYPE_AOF;
+            }
         }
     }
 
@@ -6869,7 +6881,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         } else if (server.stat_current_save_keys_total) {
             save_perc = ((double)server.stat_current_save_keys_processed / server.stat_current_save_keys_total) * 100;
         }
-        int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
+        int aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
+        if (aof_bio_fsync_status == C_ERR) {
+            aofClearCoveredFsyncError();
+            aof_bio_fsync_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire);
+        }
 
         /* Determine current bgsave type */
         const char *current_bgsave_type;

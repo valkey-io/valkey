@@ -504,7 +504,7 @@ void generateRandomSpecialValue(FuzzerCommand *cmd, ConfigEntry *entry, const ch
             "e",  /* Evicted events */
             "KEA" /* Combination */
         };
-        appendArg(cmd, sdsnew(options[rand() % 14]));
+        appendArg(cmd, sdsnew(options[rand() % (sizeof(options) / sizeof(options[0]))]));
     } else if (strcasecmp(config_name, "oom-score-adj-values") == 0) {
         /* Format: <value> <value> <value> */
         int val1 = rand() % 1000;
@@ -977,6 +977,10 @@ static int shouldFilterCommand(const sds cmdName, int fuzz_flags) {
         "SLAVEOF",
         "FAILOVER",
         "CLUSTER REPLICATE",
+        "CLUSTER RESET",
+        "CLUSTER FLUSHSLOTS",
+        "CLUSTER DELSLOTS",
+        "CLUSTER DELSLOTSRANGE",
         "SCRIPT DEBUG",
         "CLIENT PAUSE",
         "SAVE",

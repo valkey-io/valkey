@@ -1949,6 +1949,7 @@ static void clusterMsgSendBlockDecrRefCount(void *node) {
 clusterLink *createClusterLink(clusterNode *node) {
     clusterLink *link = zmalloc(sizeof(*link));
     link->ctime = mstime();
+    link->last_pong_received = 0;
     link->send_msg_queue = listCreate();
     listSetFreeMethod(link->send_msg_queue, clusterMsgSendBlockDecrRefCount);
     link->head_msg_send_offset = 0;
@@ -2007,6 +2008,9 @@ int freeClusterLink(clusterLink *link) {
     if (link->node) {
         if (link->node->link == link) {
             serverAssert(!link->inbound);
+            /* Automatic MEET is valid only on the link that saw the PONG.
+             * Keep retries for an explicit handshake. */
+            if (!nodeInHandshake(link->node)) link->node->flags &= ~CLUSTER_NODE_MEET;
             link->node->link = NULL;
         } else if (link->node->inbound_link == link) {
             serverAssert(link->inbound);
@@ -2829,6 +2833,12 @@ int clusterBlacklistExists(char *nodeid, size_t len) {
  * CLUSTER messages exchange - PING/PONG and gossip
  * -------------------------------------------------------------------------- */
 
+/* Cancel a pending MEET when the node becomes PFAIL, FAIL, or NOADDR.
+ * clusterProcessPacket() also clears MEET when the peer replies. */
+static void clusterNodeClearMeetFlag(clusterNode *node) {
+    node->flags &= ~CLUSTER_NODE_MEET;
+}
+
 /* Marks a node as FAIL. Apart from clusterLoadConfig, this is the only way we mark a
  * node as FAIL during runtime. */
 void markNodeAsFailing(clusterNode *node) {
@@ -2840,6 +2850,7 @@ void markNodeAsFailing(clusterNode *node) {
     node->fail_time = mstime();
     /* Remove the PFAIL flag. */
     node->flags &= ~CLUSTER_NODE_PFAIL;
+    clusterNodeClearMeetFlag(node);
 
     /* Immediately check if the failing node is our primary node. */
     if (nodeIsReplica(myself) && myself->replicaof == node) {
@@ -4561,6 +4572,7 @@ int clusterProcessPacket(clusterLink *link) {
                           link->node->name, humanNodename(link->node), link->node->shard_id,
                           (int)(now - (link->node->ctime)), link->node->flags);
                 link->node->flags |= CLUSTER_NODE_NOADDR;
+                clusterNodeClearMeetFlag(link->node);
                 link->node->ip[0] = '\0';
                 link->node->tcp_port = 0;
                 link->node->tls_port = 0;
@@ -4605,6 +4617,7 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Update our info about the node */
         if (!link->inbound && type == CLUSTERMSG_TYPE_PONG) {
+            link->last_pong_received = now;
             link->node->pong_received = now;
             link->node->ping_sent = 0;
 
@@ -6950,13 +6963,17 @@ static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t now, long 
     }
     if (nodeInNormalState(node) && node->link != NULL && node->inbound_link == NULL &&
         now - node->inbound_link_freed_time > getHandshakeTimeout() &&
-        now - node->meet_sent > getHandshakeTimeout() &&
-        nodeSupportsMultiMeet(node)) {
+        now - node->meet_sent > getHandshakeTimeout() && nodeSupportsMultiMeet(node) &&
+        node->link->last_pong_received != 0 && now - node->link->last_pong_received <= server.cluster_node_timeout) {
         /* Node has an outbound link, but no inbound link for more than the handshake timeout.
          * This probably means this node does not know us yet, whereas we know it.
          * So we send it a MEET packet to do a handshake with it and correct the inconsistent cluster view.
          * We make sure to not re-send a MEET packet more than once every handshake timeout period, so as to
-         * leave the other node time to complete the handshake. */
+         * leave the other node time to complete the handshake.
+         *
+         * Require a recent PONG received directly from the expected peer on this outbound
+         * link. The node-level pong_received can be refreshed by gossip and does not prove
+         * this link's identity. A replacement link starts without a verified PONG. */
         node->flags |= CLUSTER_NODE_MEET;
         serverLog(LL_NOTICE, "Sending MEET packet to node %.40s (%s) because there is no inbound link for it",
                   node->name, humanNodename(node));
@@ -7202,6 +7219,7 @@ void clusterCron(void) {
             if (!(node->flags & (CLUSTER_NODE_PFAIL | CLUSTER_NODE_FAIL))) {
                 serverLog(LL_NOTICE, "NODE %.40s (%s) possibly failing.", node->name, humanNodename(node));
                 node->flags |= CLUSTER_NODE_PFAIL;
+                clusterNodeClearMeetFlag(node);
                 update_state = 1;
                 if (clusterNodeIsVotingPrimary(myself)) {
                     markNodeAsFailingIfNeeded(node);

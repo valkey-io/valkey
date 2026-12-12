@@ -427,6 +427,7 @@ typedef struct ValkeyModuleEventListener {
 } ValkeyModuleEventListener;
 
 list *ValkeyModule_EventListeners;                /* Global list of all the active events. */
+int module_command_result_listeners = 0;          /* Total modules listening for command result success or failure. */
 static int commandResultSuccessListeners = 0;     /* Count of modules listening for command result success. */
 static int commandResultFailureListeners = 0;     /* Count of modules listening for command result failure. */
 static int commandResultRejectedListeners = 0;    /* Count of modules listening for command result rejected. */
@@ -13313,14 +13314,17 @@ int VM_SubscribeToServerEvent(ValkeyModuleCtx *ctx, ValkeyModuleEvent event, Val
         if (callback == NULL) {
             listDelNode(ValkeyModule_EventListeners, ln);
             zfree(el);
-            if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_SUCCESS)
+            if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_SUCCESS) {
                 commandResultSuccessListeners--;
-            else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE)
+                module_command_result_listeners--;
+            } else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE) {
                 commandResultFailureListeners--;
-            else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED)
+                module_command_result_listeners--;
+            } else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED) {
                 commandResultRejectedListeners--;
-            else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED)
+            } else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED) {
                 commandResultACLRejectedListeners--;
+            }
         } else {
             el->callback = callback; /* Update the callback with the new one. */
         }
@@ -13335,14 +13339,17 @@ int VM_SubscribeToServerEvent(ValkeyModuleCtx *ctx, ValkeyModuleEvent event, Val
     el->event = event;
     el->callback = callback;
     listAddNodeTail(ValkeyModule_EventListeners, el);
-    if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_SUCCESS)
+    if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_SUCCESS) {
         commandResultSuccessListeners++;
-    else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE)
+        module_command_result_listeners++;
+    } else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE) {
         commandResultFailureListeners++;
-    else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED)
+        module_command_result_listeners++;
+    } else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED) {
         commandResultRejectedListeners++;
-    else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED)
+    } else if (event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED) {
         commandResultACLRejectedListeners++;
+    }
     return VALKEYMODULE_OK;
 }
 
@@ -13493,14 +13500,17 @@ void moduleUnsubscribeAllServerEvents(ValkeyModule *module) {
     while ((ln = listNext(&li))) {
         el = ln->value;
         if (el->module == module) {
-            if (el->event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_SUCCESS)
+            if (el->event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_SUCCESS) {
                 commandResultSuccessListeners--;
-            else if (el->event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE)
+                module_command_result_listeners--;
+            } else if (el->event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_FAILURE) {
                 commandResultFailureListeners--;
-            else if (el->event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED)
+                module_command_result_listeners--;
+            } else if (el->event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED) {
                 commandResultRejectedListeners--;
-            else if (el->event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED)
+            } else if (el->event.id == VALKEYMODULE_EVENT_COMMAND_RESULT_ACL_REJECTED) {
                 commandResultACLRejectedListeners--;
+            }
             listDelNode(ValkeyModule_EventListeners, ln);
             zfree(el);
         }

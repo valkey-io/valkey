@@ -4388,7 +4388,8 @@ void call(client *c, int flags) {
     }
 
     /* Fire command result event for subscribed modules. */
-    moduleFireCommandResultEvent(c, real_cmd, command_failed, duration, dirty);
+    if (unlikely(moduleHasCommandResultListeners()))
+        moduleFireCommandResultEvent(c, real_cmd, command_failed, duration, dirty);
 
     /* After executing command, we will close the client after writing entire
      * reply if it is set 'CLIENT_CLOSE_AFTER_COMMAND' flag. */
@@ -4429,7 +4430,8 @@ void call(client *c, int flags) {
      * since some administrative commands are considered too dangerous to be shown.
      * Other exceptions is a client which is unblocked and retrying to process the command
      * or we are currently in the process of loading AOF. */
-    if (update_command_stats && !reprocessing_command && !(c->cmd->flags & (CMD_SKIP_MONITOR | CMD_ADMIN))) {
+    if (server.monitors && unlikely(listLength(server.monitors)) && update_command_stats && !reprocessing_command &&
+        !(c->cmd->flags & (CMD_SKIP_MONITOR | CMD_ADMIN))) {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
         int argc = c->original_argv ? c->original_argc : c->argc;
         replicationFeedMonitors(c, server.monitors, c->db->id, argv, argc);
@@ -4442,7 +4444,8 @@ void call(client *c, int flags) {
         real_cmd->microseconds += c->duration;
         if (server.latency_tracking_enabled)
             updateCommandLatencyHistogram(&(real_cmd->latency_histogram), c->duration * 1000);
-        clusterSlotStatsAddCpuDuration(c, c->duration);
+        if (unlikely(server.cluster_slot_stats_enabled))
+            clusterSlotStatsAddCpuDuration(c, c->duration);
     }
 
     /* The duration needs to be reset after each call except for a blocked command,
@@ -4490,13 +4493,13 @@ void call(client *c, int flags) {
     /* If the client has keys tracking enabled for client side caching,
      * make sure to remember the keys it fetched via this command. For read-only
      * scripts, don't process the script, only the commands it executes. */
-    if ((c->cmd->flags & CMD_READONLY) && (c->cmd->proc != evalRoCommand) && (c->cmd->proc != evalShaRoCommand) &&
-        (c->cmd->proc != fcallroCommand)) {
+    if (unlikely(server.tracking_clients) && server.current_client && server.current_client->flag.tracking &&
+        !server.current_client->flag.tracking_bcast) {
         /* We use the tracking flag of the original external client that
          * triggered the command, but we take the keys from the actual command
          * being executed. */
-        if (server.current_client && (server.current_client->flag.tracking) &&
-            !(server.current_client->flag.tracking_bcast)) {
+        if ((c->cmd->flags & CMD_READONLY) && (c->cmd->proc != evalRoCommand) && (c->cmd->proc != evalShaRoCommand) &&
+            (c->cmd->proc != fcallroCommand)) {
             trackingRememberKeys(server.current_client, c);
         }
     }
@@ -4617,7 +4620,8 @@ void afterCommand(client *c) {
         listJoin(c->reply, server.pending_push_messages);
     }
 
-    clusterSlotStatsAddNetworkBytesOutForUserClient(c);
+    if (unlikely(server.cluster_slot_stats_enabled))
+        clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 }
 
 /* Check if c->cmd exists, fills `err` with details in case it doesn't.

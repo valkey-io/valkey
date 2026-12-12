@@ -4665,7 +4665,7 @@ int VM_StringSet(ValkeyModuleKey *key, ValkeyModuleString *str) {
     VM_DeleteKey(key);
     /* Retain str so setKey copies it to db rather than reallocating it. */
     incrRefCount(str);
-    setKey(key->ctx->client, key->db, key->key, &str, SETKEY_NO_SIGNAL | SETKEY_DOESNT_EXIST);
+    setKey(key->ctx->client, key->db, key->key, &str, SETKEY_NO_SIGNAL);
     key->value = str;
     return VALKEYMODULE_OK;
 }
@@ -4735,21 +4735,28 @@ char *VM_StringDMA(ValkeyModuleKey *key, size_t *len, int mode) {
  * unless the new length value requested is zero. */
 int VM_StringTruncate(ValkeyModuleKey *key, size_t newlen) {
     if (!(key->mode & VALKEYMODULE_WRITE)) return VALKEYMODULE_ERR;
-    if (key->value && objectGetType(key->value) != OBJ_STRING) return VALKEYMODULE_ERR;
     if (newlen > 512 * 1024 * 1024) return VALKEYMODULE_ERR;
+
+    robj *value = key->value;
+    if (value == NULL) {
+        /* An empty handle may predate a write through another handle. */
+        value = lookupKeyWriteWithFlags(key->db, key->key, LOOKUP_NOTOUCH);
+        if (value && bgIteration_isEntryInuse(value)) return VALKEYMODULE_ERR;
+    }
+    if (value && objectGetType(value) != OBJ_STRING) return VALKEYMODULE_ERR;
 
     /* Empty key and new len set to 0. Just return VALKEYMODULE_OK without
      * doing anything. */
-    if (key->value == NULL && newlen == 0) return VALKEYMODULE_OK;
+    if (value == NULL && newlen == 0) return VALKEYMODULE_OK;
 
-    if (key->value == NULL) {
+    if (value == NULL) {
         /* Empty key: create it with the new size. */
         robj *o = createObject(OBJ_STRING, sdsnewlen(NULL, newlen));
         setKey(key->ctx->client, key->db, key->key, &o, SETKEY_NO_SIGNAL | SETKEY_DOESNT_EXIST);
         key->value = o;
     } else {
         /* Unshare and resize. */
-        key->value = dbUnshareStringValue(key->db, key->key, key->value);
+        key->value = dbUnshareStringValue(key->db, key->key, value);
         size_t curlen = sdslen(objectGetVal(key->value));
         if (newlen > curlen) {
             objectSetVal(key->value, sdsgrowzero(objectGetVal(key->value), newlen));
@@ -7826,7 +7833,7 @@ int VM_ModuleTypeSetValue(ValkeyModuleKey *key, moduleType *mt, void *value) {
     if (!(key->mode & VALKEYMODULE_WRITE) || key->iter) return VALKEYMODULE_ERR;
     VM_DeleteKey(key);
     robj *o = createModuleObject(mt, value);
-    setKey(key->ctx->client, key->db, key->key, &o, SETKEY_NO_SIGNAL | SETKEY_DOESNT_EXIST);
+    setKey(key->ctx->client, key->db, key->key, &o, SETKEY_NO_SIGNAL);
     key->value = o;
     return VALKEYMODULE_OK;
 }

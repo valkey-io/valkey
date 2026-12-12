@@ -303,6 +303,8 @@ void removeReplicaFromPsyncWait(client *replica_main_client) {
     replBufBlock *o;
     /* Get replBufBlock pointed by this replica */
     client *replica_rdb_client = lookupRdbClientByID(replica_main_client->repl_data->associated_rdb_client_id);
+    /* Callers must confirm the rdb client exists via lookupRdbClientByID() first. */
+    serverAssert(replica_rdb_client != NULL);
     ln = replica_rdb_client->repl_data->ref_repl_buf_node;
     o = ln ? listNodeValue(ln) : NULL;
     if (o != NULL) {
@@ -428,12 +430,15 @@ void incrementalTrimReplicationBacklog(size_t max_blocks) {
 
 /* Free replication buffer blocks that are referenced by this client. */
 void freeReplicaReferencedReplBuffer(client *replica) {
-    if (replica->flag.repl_rdb_channel) {
-        uint64_t rdb_cid = htonu64(replica->id);
-        if (raxRemove(server.replicas_waiting_psync, (unsigned char *)&rdb_cid, sizeof(rdb_cid), NULL)) {
-            dualChannelServerLog(LL_DEBUG, "Remove psync waiting replica %s with cid %llu from replicas rax.",
-                                 replicationGetReplicaName(replica), (long long unsigned int)replica->id);
-        }
+    /* Remove the client from the psync-wait set keyed on its own id. We do this
+     * unconditionally rather than gating on replica->flag.repl_rdb_channel, as the
+     * flag can be cleared while an entry is still tracked, and raxRemove() is a
+     * no-op when the key is absent. Gating on the flag could leave a freed client
+     * pointer in the rax that a later PSYNC would dereference. */
+    uint64_t rdb_cid = htonu64(replica->id);
+    if (raxRemove(server.replicas_waiting_psync, (unsigned char *)&rdb_cid, sizeof(rdb_cid), NULL)) {
+        dualChannelServerLog(LL_DEBUG, "Remove psync waiting replica %s with cid %llu from replicas rax.",
+                             replicationGetReplicaName(replica), (long long unsigned int)replica->id);
     }
     if (replica->repl_data->ref_repl_buf_node != NULL) {
         /* Decrease the start buffer node reference count. */
@@ -1943,10 +1948,17 @@ void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *c
     UNUSED(mask);
     UNUSED(clientData);
     UNUSED(eventLoop);
-    if (!server.slot_migration_pipe_buff) server.slot_migration_pipe_buff = zmalloc(PROTO_IOBUF_LEN);
+    /* No work to do if our connection has been closed. Drop the read event
+     * because the pipe is level-triggered, and ensure the child is killed in
+     * case slot_migration_pipe_conn was cleared before unlinkClient() ran
+     * (e.g. if freeClient() went async in the error paths below). */
+    if (!server.slot_migration_pipe_conn) {
+        aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+        killSlotMigrationChild();
+        return;
+    }
 
-    /* No work to do if our connection has been closed. */
-    if (!server.slot_migration_pipe_conn) return;
+    if (!server.slot_migration_pipe_buff) server.slot_migration_pipe_buff = zmalloc(PROTO_IOBUF_LEN);
 
     while (1) {
         server.slot_migration_pipe_bufflen = read(fd, server.slot_migration_pipe_buff, PROTO_IOBUF_LEN);

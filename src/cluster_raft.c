@@ -4516,6 +4516,8 @@ static void clusterRaftUnblockMeet(clusterNode *node) {
 static void clusterRaftOnLinkFree(struct clusterLink *link) {
     if (link->node->link != link) return;
     clusterNodeRaftData *rd = RAFT_NODE(link->node);
+    /* A snapshot queued on this link may be lost with it. Don't wait to resend. */
+    rd->last_snapshot_time = 0;
     if (rd->replicating) {
         rd->replicating = 0;
         rd->next_index = rd->match_index + 1;

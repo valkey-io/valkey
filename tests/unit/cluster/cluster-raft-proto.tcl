@@ -1390,6 +1390,39 @@ test "Raft proto: an entry commits on a quorum of voters, learners don't count" 
     }
 }
 
+test "Raft proto: a reconnected learner gets a snapshot without waiting for the retry timeout" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 20000}} {
+        set id [string repeat "a" 40]
+        set fd [raft_join_fake_follower $id [string repeat "b" 40] no 0]
+        set cport [lindex [fconfigure $fd -sockname] 2]
+        set addr [dict get [cluster_get_node_by_id 0 $id] addr]
+        set term [CI 0 cluster_raft_current_term]
+        set sent "Sent INSTALL_SNAPSHOT to $id"
+
+        # Withhold ACKs until the leader trims the log and sends a snapshot.
+        for {set j 0} {$j < 140} {incr j} {
+            R 0 config set cluster-announce-hostname "snap-$j.com"
+        }
+        raft_recv_until $fd "INSTALL_SNAPSHOT *"
+
+        # Reconnect without acknowledging the snapshot. The read timeout
+        # is shorter than the 10-second snapshot retry interval.
+        set listen [raft_listen port $cport]
+        close $fd
+        set fd [raft_accept $listen]
+        raft_send $fd "HI $id $addr"
+        raft_recv_until $fd "INSTALL_SNAPSHOT *"
+
+        # A retry on the same link is still throttled. The PRE_VOTE reply
+        # tells us the leader has processed the rejected AE.
+        raft_send $fd "AE_ACK $term 0 0 0 0"
+        raft_send $fd "PRE_VOTE_REQ $id $term 0 0"
+        raft_recv_until $fd "PRE_VOTE *"
+        assert_equal 2 [count_log_message 0 $sent]
+        close $fd
+    }
+}
+
 test "Raft proto: outbound link without HI is dropped and reconnected" {
     # The real node joins a fake leader. Its outbound link to the leader goes
     # to a listener that accepts the connection but never replies, like a

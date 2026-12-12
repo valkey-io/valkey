@@ -273,6 +273,121 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
     }
 
+    foreach command {FLUSHALL {DEBUG RELOAD} {DEBUG LOADAOF}} {
+      foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
+        test "$command after bgsave $bgsave_type finished keeps the change counter correct" {
+            # With save points, FLUSHALL saves the dataset synchronously. Keep
+            # them off for DEBUG LOADAOF: the AOF holds the FLUSHALL below, and
+            # replaying it would run the same synchronous save.
+            if {$command ne "DEBUG LOADAOF"} {
+                test_config_set r save "900 1"
+            }
+            test_config_set r lua-time-limit 10
+            r config set rdb-key-save-delay 0
+            r config set forkless-policy $policy
+            if {$command eq "DEBUG LOADAOF"} {
+                test_config_set r appendonly yes
+                waitForBgrewriteaof r
+            }
+            set dir [lindex [r config get dir] 1]
+
+            # The server doesn't handle the end of the bgsave while a script is
+            # running. Pipeline the command after the script, so it runs before
+            # the server handles the end.
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            test_defer_fail {
+                catch {r script kill}
+                catch {r bgsave cancel}
+                wait_for_condition 50 100 {
+                    [s rdb_bgsave_in_progress] == 0
+                } else {
+                    fail "bgsave not done during cleanup"
+                }
+            }
+            for {set attempt 0} {$attempt < 10} {incr attempt} {
+                # Start each attempt from a saved, empty dataset.
+                r flushall
+                populate 100
+                set loglines [count_log_lines 0]
+                if {$bgsave_type eq "fork"} {
+                    $rd write [format_command bgsave]
+                } else {
+                    # The forkless save writes its file in the main thread.
+                    r bgsave
+                    wait_for_log_messages 0 {"*created background thread to perform snapshot file close and rename*"} $loglines 2000 1
+                }
+                $rd write [format_command eval {
+                    if string.find(redis.call('info', 'persistence'), 'rdb_bgsave_in_progress:0') then
+                        return 'bgsave already done'
+                    end
+                    while true do end
+                } 0]
+                $rd write [format_command {*}$command]
+                $rd write [format_command set foo bar]
+                $rd flush
+                wait_for_condition 50 100 {
+                    [catch {r info persistence} info] ||
+                    [getInfoProperty $info rdb_bgsave_in_progress] == 0
+                } else {
+                    fail "Can't wait for script to start running"
+                }
+                if {[string match {BUSY*} $info]} {
+                    break
+                }
+                # Completion may have been handled before EVAL arrived. Drain
+                # this attempt's replies and retry rather than pass vacuously.
+                if {$bgsave_type eq "fork"} {
+                    assert_match {*started*} [$rd read]
+                }
+                assert_equal {bgsave already done} [$rd read]
+                assert_equal OK [$rd read]
+                assert_equal OK [$rd read]
+            }
+            assert_match {BUSY*} $info
+
+            # Wait for the bgsave to finish its file.
+            if {$bgsave_type eq "fork"} {
+                set line [lindex [wait_for_log_messages 0 {"*Background saving started by pid*"} $loglines 100 100] 0]
+                regexp {started by pid ([0-9]+)} $line -> child_pid
+                wait_for_condition 50 100 {
+                    ![process_is_alive $child_pid]
+                } else {
+                    fail "bgsave child did not exit"
+                }
+            } else {
+                wait_for_condition 50 100 {
+                    [glob -nocomplain -directory $dir temp-forkless-*.rdb] eq {}
+                } else {
+                    fail "bgsave file was not renamed"
+                }
+            }
+
+            r script kill
+            if {$bgsave_type eq "fork"} {
+                assert_match {*started*} [$rd read]
+            }
+            assert_error {*killed*} {$rd read}
+            assert_equal OK [$rd read]
+            assert_equal OK [$rd read]
+            wait_for_condition 50 100 {
+                [s rdb_bgsave_in_progress] == 0
+            } else {
+                fail "bgsave not done"
+            }
+            # The command did not abort the already-finished bgsave.
+            if {$bgsave_type eq "fork"} {
+                verify_log_message 0 "*Background saving terminated with success*" $loglines
+            } else {
+                verify_log_message 0 "*forkless save complete*" $loglines
+            }
+            assert_equal [s rdb_last_bgsave_type] $bgsave_type
+            # Only the write after the save or reload is not accounted for.
+            assert_equal [s rdb_changes_since_last_save] 1
+        }
+      }
+    }
+
     foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         test "bgsave $bgsave_type metrics are correct after success" {
             set saves_before [s rdb_saves]

@@ -2796,7 +2796,6 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
 
 loaded_ok: /* DB loaded, cleanup and return success (AOF_OK or AOF_TRUNCATED). */
     loadingIncrProgress(ftello(fp) - last_progress_report_size);
-    server.aof_state = old_aof_state;
     goto cleanup;
 
 readerr: /* Read error. If feof(fp) is true, fall through to unexpected EOF. */
@@ -2882,6 +2881,8 @@ oomerr: /* An argument too large to allocate. */
     /* fall through to cleanup. */
 
 cleanup:
+    /* Restore on every exit; the server keeps running after a failed load. */
+    server.aof_state = old_aof_state;
     if (fakeClient) freeClient(fakeClient);
     zfree(block_buf);
     server.current_client = old_cur_client;

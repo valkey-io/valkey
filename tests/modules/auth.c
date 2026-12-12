@@ -226,6 +226,26 @@ int test_rm_register_blocking_auth_cb(ValkeyModuleCtx *ctx, ValkeyModuleString *
     return VALKEYMODULE_OK;
 }
 
+/* Auth callback that calls the plain ValkeyModule_BlockClient() instead of
+ * ValkeyModule_BlockClientOnAuth(). The server rejects it with an error reply,
+ * and the module then releases the handle. */
+int plain_block_auth_cb(ValkeyModuleCtx *ctx, ValkeyModuleString *username, ValkeyModuleString *password, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(username);
+    VALKEYMODULE_NOT_USED(password);
+    VALKEYMODULE_NOT_USED(err);
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClient(ctx, NULL, NULL, NULL, 0);
+    ValkeyModule_UnblockClient(bc, NULL);
+    return VALKEYMODULE_AUTH_HANDLED;
+}
+
+int test_rm_register_plain_block_auth_cb(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    ValkeyModule_RegisterAuthCallback(ctx, plain_block_auth_cb);
+    ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    return VALKEYMODULE_OK;
+}
+
 /* This function must be present on each module. It is used in order to
  * register the commands into the server. */
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -261,6 +281,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx,"testmoduleone.rm_register_blocking_auth_cb",
         test_rm_register_blocking_auth_cb,"",0,0,0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx,"testmoduleone.rm_register_plain_block_auth_cb",
+        test_rm_register_plain_block_auth_cb,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     return VALKEYMODULE_OK;

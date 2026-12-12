@@ -150,6 +150,26 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     set R5_id [R 5 CLUSTER MYID]
     R 0 SET "{aga}2" banana
 
+    test "CLUSTER SETSLOT waiting for the replicas is counted once in the command stats" {
+        # SETSLOT only waits for online replicas.
+        wait_replica_online [Rn 0]
+        R 0 CONFIG RESETSTAT
+        # The next tests expect slot 609 to be stable.
+        test_defer_fail {
+            R 0 CLUSTER SETSLOT 609 STABLE
+            wait_for_slot_state 3 ""
+        }
+        # The primary replicates the command and blocks the client until the
+        # replica acks it, and only then it executes the command.
+        assert_equal {OK} [R 0 CLUSTER SETSLOT 609 MIGRATING $R1_id]
+        wait_for_slot_state 3 "\[609->-$R1_id\]"
+        assert_match {calls=1,*} [cmdrstat cluster\\|setslot [Rn 0]]
+
+        assert_equal {OK} [R 0 CLUSTER SETSLOT 609 STABLE]
+        wait_for_slot_state 3 ""
+        assert_match {calls=2,*} [cmdrstat cluster\\|setslot [Rn 0]]
+    }
+
     test "Slot migration states are replicated" {
         test_defer_fail { normalize_cluster $shard_pairs }
         # Validate initial states
@@ -495,6 +515,8 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     set R1_id [R 1 CLUSTER MYID]
 
     test "CLUSTER SETSLOT with an explicit timeout" {
+        wait_replica_online [Rn 0]
+        R 0 CONFIG RESETSTAT
         # Pause the replica to simulate a failure
         pause_process [srv -3 pid]
 
@@ -509,6 +531,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
 
         # Setslot should fail with not enough good replicas to write after the timeout
         assert_equal {NOREPLICAS Not enough good replicas to write.} $e
+        assert_match {calls=1,*,rejected_calls=0,failed_calls=1} [cmdrstat cluster\\|setslot [Rn 0]]
 
         resume_process [srv -3 pid]
     }

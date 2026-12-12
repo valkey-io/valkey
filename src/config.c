@@ -672,6 +672,10 @@ void loadServerConfigFromString(sds config) {
         err = "replicaof directive not allowed in cluster mode";
         goto loaderr;
     }
+    if (server.rdma_replication && (server.tls_replication || server.repl_mptcp || server.cluster_enabled || server.sentinel_mode)) {
+        err = "rdma-replication requires standalone mode and is incompatible with tls-replication and repl-mptcp";
+        goto loaderr;
+    }
     if (server.forkless_policy != FORKLESS_POLICY_REQUIRE_FORK && !server.forkless_infrastructure_enabled) {
         err = "'forkless-policy prefer-forkless' can only be selected when the server was started with "
               "'forkless-infrastructure-enabled yes'";
@@ -3005,7 +3009,10 @@ static int updateClusterAvailabilityZone(const char **err) {
 }
 
 static int applyTlsCfg(const char **err) {
-    UNUSED(err);
+    if (server.rdma_replication && server.tls_replication) {
+        *err = "tls-replication and rdma-replication are mutually exclusive";
+        return 0;
+    }
 
     /* If TLS is enabled, try to configure OpenSSL. */
     if ((server.tls_port || server.tls_replication || server.tls_cluster) &&
@@ -3290,6 +3297,7 @@ static int applyRdmaBind(const char **err) {
         return 0;
     }
 
+    replicationRdmaListenerChanged();
     return 1;
 }
 
@@ -3310,6 +3318,7 @@ static int updateRdmaPort(const char **err) {
         return 0;
     }
 
+    replicationRdmaListenerChanged();
     return 1;
 }
 
@@ -3530,6 +3539,7 @@ standardConfig static_configs[] = {
     createBoolConfig("lazyfree-lazy-user-del", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_user_del, 1, NULL, NULL),
     createBoolConfig("lazyfree-lazy-user-flush", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_user_flush, 1, NULL, NULL),
     createBoolConfig("repl-disable-tcp-nodelay", NULL, MODIFIABLE_CONFIG, server.repl_disable_tcp_nodelay, 0, NULL, NULL),
+    createBoolConfig("rdma-replication", NULL, IMMUTABLE_CONFIG, server.rdma_replication, 0, NULL, NULL),
     createBoolConfig("repl-mptcp", NULL, IMMUTABLE_CONFIG, server.repl_mptcp, 0, isValidMptcp, NULL),
     createBoolConfig("repl-diskless-sync", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_diskless_sync, 1, NULL, NULL),
     createBoolConfig("dual-channel-replication-enabled", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.dual_channel_replication, 0, NULL, NULL),

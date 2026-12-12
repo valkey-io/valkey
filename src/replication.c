@@ -62,7 +62,8 @@ void replicationAbortSyncTransfer(void);
 void replicationDiscardCachedPrimary(void);
 void replicationResurrectCachedPrimary(connection *conn);
 void replicationResurrectProvisionalPrimary(void);
-void replicationSendAck(void);
+static int readReplicaRdmaEndpoint(client *replica, int *opt, bool ack);
+static void updateFailoverTargetEndpoint(client *replica);
 static int replicaPutOnline(client *replica);
 static void replicaStartCommandStream(client *replica);
 int cancelReplicationHandshake(int reconnect);
@@ -76,6 +77,7 @@ void syncWithPrimary(connection *conn);
  * because of replication, so that we can remove the RDB file in case
  * the instance is configured to have no persistence. */
 int RDBGeneratedByReplication = 0;
+static bool rdma_listener_changed; /* Include the new endpoint in the next ACK. */
 
 /* Bumped by every cancelReplicationHandshake() that cancels a sync. Loading
  * a primary RDB from disk processes events, and one of them (e.g. a cluster
@@ -85,6 +87,7 @@ static unsigned long long repl_handshake_cancellations = 0;
 
 /* --------------------------- Utility functions ---------------------------- */
 ConnectionType *connTypeOfReplication(void) {
+    if (server.rdma_replication) return connectionByType(CONN_TYPE_RDMA);
     if (server.tls_replication) {
         return connectionTypeTls();
     }
@@ -1407,7 +1410,7 @@ bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo com
 
 /* Set up every WAIT_BGSAVE_START replica of this cohort for full resync at the
  * given initial offset */
-static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlgo compr, long long offset) {
+static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlgo compr, long long offset, bool socket_target) {
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
@@ -1415,6 +1418,7 @@ static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlg
         client *replica = ln->value;
         if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_START) continue;
         if (!isReplicaInCohort(replica, req, rdbver, compr)) continue;
+        replica->repl_data->repl_start_cmd_stream_on_ack = socket_target;
         replicationSetupReplicaForFullResync(replica, offset);
     }
 }
@@ -1500,7 +1504,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * setup. */
     long long offset =
         (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS && socket_target) ? -1 : getPsyncInitialOffset();
-    setupCohortReplicasForFullResync(req, rdbver, sync_compression_algo, offset);
+    setupCohortReplicasForFullResync(req, rdbver, sync_compression_algo, offset, socket_target);
 
     /* The RDB snapshot bypasses the durable send limit that caps the
      * replication stream. Drain any offloaded AOF flush first so everything
@@ -1617,6 +1621,9 @@ void syncCommand(client *c) {
 
     /* Don't let replicas sync with us while we're failing over */
     if (server.failover_state != NO_FAILOVER) {
+        /* A reconnecting FORCE target has advertised its endpoint by the time it requests PSYNC. */
+        if (server.force_failover && c->argc == 3 && !strcasecmp(objectGetVal(c->argv[1]), server.replid))
+            updateFailoverTargetEndpoint(c);
         addReplyError(c, "-NOMASTERLINK Can't SYNC while failing over");
         return;
     }
@@ -1874,9 +1881,88 @@ void freeClientReplicationData(client *c) {
     }
     if (c->flag.primary) replicationHandlePrimaryDisconnection();
     sdsfree(c->repl_data->replica_addr);
+    sdsfree(c->repl_data->replica_rdma_addr);
     sdsfree(c->repl_data->replica_nodeid);
     zfree(c->repl_data);
     c->repl_data = NULL;
+}
+
+/* Wire order for REPLCONF capa redirect. A missing listener is "-", and
+ * "*:port" uses the hostname supplied to REPLICAOF (which may be a DNS name). */
+static const ConnectionTypeId redirectTypes[] = {CONN_TYPE_SOCKET, CONN_TYPE_TLS, CONN_TYPE_RDMA};
+static sds primaryRedirects[CONN_TYPE_MAX];
+
+static void clearPrimaryRedirects(void) {
+    for (int type = 0; type < CONN_TYPE_MAX; type++) {
+        sdsfree(primaryRedirects[type]);
+        primaryRedirects[type] = NULL;
+    }
+}
+
+static const char *replicationListenerHost(const connListener *listener, const char *local) {
+    const char *host = NULL;
+    int candidates = 0;
+    for (int i = 0; i < listener->bindaddr_count; i++) {
+        const char *addr = listener->bindaddr[i];
+        bool optional = *addr == '-';
+        if (optional) addr++;
+        bool any4 = !strcmp(addr, "*") || !strcmp(addr, "0.0.0.0");
+        bool any6 = !strcmp(addr, "::*") || !strcmp(addr, "::");
+        if (local[0] && (!strcmp(addr, local) || (strchr(local, ':') ? any6 : any4))) return "*";
+        if (!any4 && !any6 && (!optional || listener->count == listener->bindaddr_count)) {
+            host = addr;
+            candidates++;
+        }
+    }
+    /* RDMA listens on all interfaces when no bind addresses are configured. */
+    if (!listener->bindaddr_count) return "*";
+    return candidates == 1 ? host : NULL;
+}
+
+/* A wildcard RDMA listener can reuse the source address of an RDMA link.
+ * On other transports only advertise an unambiguous explicit RDMA bind. */
+static const char *replicaRdmaListenerHost(connection *conn, char local[NET_IP_STR_LEN]) {
+    const connListener *listener = &server.listeners[CONN_TYPE_RDMA];
+    if (!listener->count) return NULL;
+    local[0] = '\0';
+    if (connGetType(conn) == CONN_TYPE_RDMA && connAddrSockName(conn, local, NET_IP_STR_LEN, NULL) == C_ERR)
+        local[0] = '\0';
+    const char *host = replicationListenerHost(listener, local);
+    if (host && !strcmp(host, "*")) return local[0] ? local : NULL;
+    return host;
+}
+
+static void replyWithRedirectEndpoints(client *c) {
+    char local[NET_IP_STR_LEN] = "";
+    connAddrSockName(c->conn, local, sizeof(local), NULL);
+    sds reply = sdsnew("ENDPOINTS");
+    for (size_t i = 0; i < numElements(redirectTypes); i++) {
+        int type = redirectTypes[i];
+        const connListener *listener = &server.listeners[type];
+        const char *host = listener->count ? replicationListenerHost(listener, local) : NULL;
+        if (host) {
+            reply = sdscatfmt(reply, " %s:%i", host, listener->port);
+        } else {
+            reply = sdscatlen(reply, " -", 2);
+        }
+    }
+    addReplyStatus(c, reply);
+    sdsfree(reply);
+}
+
+const char *addReplyStandaloneRedirect(client *c) {
+    int type = connGetType(c->conn);
+    ConnectionType *upstream = server.primary && server.primary->conn ? server.primary->conn->type : connTypeOfReplication();
+    if (type == CONN_TYPE_UNIX || (c->conn && c->conn->type == upstream)) {
+        addReplyErrorFormat(c, "-REDIRECT %s:%d", server.primary_host, server.primary_port);
+        return "-REDIRECT";
+    }
+    if (type != CONN_TYPE_INVALID && primaryRedirects[type]) {
+        addReplyErrorFormat(c, "-REDIRECT %s", primaryRedirects[type]);
+        return "-REDIRECT";
+    }
+    addReplyError(c, "-MASTERDOWN No primary endpoint known for this client transport");
+    return "-MASTERDOWN";
 }
 
 /* REPLCONF <option> <value> <option> <value> ...
@@ -1906,9 +1992,12 @@ void freeClientReplicationData(client *c) {
  *              replicas configured for swapdb loading or with a module that does not
  *              handle forkless operations do not advertise it.
  *
- * - ack <offset> [fack <aofofs>]
+ * - capa redirect requests the primary's TCP, TLS and RDMA endpoints for client redirects.
+ *
+ * - ack <offset> [fack <aofofs>] [rdma-port <port> [rdma-address <host>]]
  * Replica informs the primary the amount of replication stream that it
  * processed so far, and optionally the replication offset fsynced to the AOF file.
+ * A changed RDMA listener is included here, with port zero withdrawing it.
  * This special pattern doesn't reply to the caller.
  *
  * - getack <dummy>
@@ -1939,6 +2028,7 @@ void freeClientReplicationData(client *c) {
  * */
 void replconfCommand(client *c) {
     int j;
+    bool redirect = false;
 
     if ((c->argc % 2) == 0) {
         /* Number of arguments must be odd to make sure that every
@@ -1956,6 +2046,11 @@ void replconfCommand(client *c) {
 
             if ((getLongFromObjectOrReply(c, c->argv[j + 1], &port, NULL) != C_OK)) return;
             c->repl_data->replica_listening_port = port;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "rdma-port")) {
+            if (readReplicaRdmaEndpoint(c, &j, false) == C_ERR) {
+                addReplyError(c, "Invalid RDMA replication endpoint");
+                return;
+            }
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ip-address")) {
             sds addr = objectGetVal(c->argv[j + 1]);
             if (sdslen(addr) < NET_HOST_STR_LEN) {
@@ -1970,11 +2065,14 @@ void replconfCommand(client *c) {
             }
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "capa")) {
             /* Ignore capabilities not understood by this primary. */
-            if (!strcasecmp(objectGetVal(c->argv[j + 1]), "eof"))
+            if (!strcasecmp(objectGetVal(c->argv[j + 1]), "redirect"))
+                redirect = true;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "eof"))
                 c->repl_data->replica_capa |= REPLICA_CAPA_EOF;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "psync2"))
                 c->repl_data->replica_capa |= REPLICA_CAPA_PSYNC2;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "dual-channel") && server.dual_channel_replication) {
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), "dual-channel") && server.dual_channel_replication &&
+                     connSupportsDualChannelReplication(c->conn)) {
                 /* If dual-channel is disable on this primary, treat this command as unrecognized
                  * replconf option. */
                 if (server.repl_diskless_sync) {
@@ -2003,22 +2101,28 @@ void replconfCommand(client *c) {
             if (!c->flag.replica) return;
             if ((getLongLongFromObject(c->argv[j + 1], &offset) != C_OK)) return;
             if (offset > c->repl_data->repl_ack_off) c->repl_data->repl_ack_off = offset;
-            if (c->argc > j + 3 && !strcasecmp(objectGetVal(c->argv[j + 2]), "fack")) {
-                if ((getLongLongFromObject(c->argv[j + 3], &offset) != C_OK)) return;
+            int opt = j + 2;
+            if (opt < c->argc && !strcasecmp(objectGetVal(c->argv[opt]), "fack")) {
+                if (getLongLongFromObject(c->argv[opt + 1], &offset) != C_OK) return;
                 if (offset > c->repl_data->repl_aof_off) c->repl_data->repl_aof_off = offset;
+                opt += 2;
+            }
+            if (opt < c->argc && !strcasecmp(objectGetVal(c->argv[opt]), "rdma-port")) {
+                if (readReplicaRdmaEndpoint(c, &opt, true) == C_ERR) return;
             }
             c->repl_data->repl_ack_time = server.unixtime;
-            /* If this was a diskless replication, we need to really put
-             * the replica online when the first ACK is received (which
-             * confirms replica is online and ready to get more data). This
+            /* In diskless replication the first ACK confirms that the replica
+             * is online and ready to get more data. Waiting for this ACK
              * allows for simpler and less CPU intensive EOF detection
              * when streaming RDB files.
              * There's a chance the ACK got to us before we detected that the
-             * bgsave is done (since that depends on cron ticks), so run a
-             * quick check first (instead of waiting for the next ACK. */
-            if (server.child_type == CHILD_TYPE_RDB && c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END)
-                checkChildrenDone();
-            if (c->repl_data->repl_start_cmd_stream_on_ack && c->repl_data->repl_state == REPLICA_STATE_ONLINE) {
+             * bgsave is done. Remember the ACK before checking the child,
+             * since checkChildrenDone() can take the replica online here
+             * without waiting for the next cron tick. */
+            if (c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END) {
+                c->repl_data->repl_start_cmd_stream_on_ack = 0;
+                if (server.child_type == CHILD_TYPE_RDB) checkChildrenDone();
+            } else if (c->repl_data->repl_start_cmd_stream_on_ack && c->repl_data->repl_state == REPLICA_STATE_ONLINE) {
                 replicaStartCommandStream(c);
             }
             if (c->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD) {
@@ -2081,6 +2185,10 @@ void replconfCommand(client *c) {
             if (getRangeLongFromObjectOrReply(c, c->argv[j + 1], 0, 1, &start_with_offset, NULL) != C_OK) {
                 return;
             }
+            if (start_with_offset && !connSupportsDualChannelReplication(c->conn)) {
+                addReplyError(c, "This connection supports single-channel replication only");
+                return;
+            }
             if (start_with_offset == 1) {
                 c->flag.repl_rdb_channel = 1;
                 c->repl_data->replica_req |= REPLICA_REQ_RDB_CHANNEL;
@@ -2120,7 +2228,10 @@ void replconfCommand(client *c) {
             return;
         }
     }
-    addReply(c, shared.ok);
+    if (redirect && !server.cluster_enabled)
+        replyWithRedirectEndpoints(c);
+    else
+        addReply(c, shared.ok);
 }
 
 /* This function puts a replica in the online state, and should be called just
@@ -2589,25 +2700,26 @@ void updateReplicasWaitingBgsave(int bgsaveerr, int type) {
              * diskless replication, our work is trivial, we can just put
              * the replica online. */
             if (type == RDB_WRITE_TARGET_SOCKET) {
-                serverLog(LL_NOTICE,
-                          "Streamed RDB transfer with replica %s succeeded (socket). Waiting for REPLCONF ACK from "
-                          "replica to enable streaming",
-                          replicationGetReplicaName(replica));
-                /* Note: we wait for a REPLCONF ACK message from the replica in
-                 * order to really put it online (install the write handler
-                 * so that the accumulated data can be transferred). However
-                 * we change the replication state ASAP, since our replica
-                 * is technically online now.
+                serverLog(LL_NOTICE, "Streamed RDB transfer with replica %s succeeded (socket).%s",
+                          replicationGetReplicaName(replica),
+                          replica->repl_data->repl_start_cmd_stream_on_ack ? " Waiting for REPLCONF ACK from replica to enable streaming" : "");
+                /* Note: we wait for a REPLCONF ACK message from the replica
+                 * before sending the accumulated data. However, we change
+                 * the replication state ASAP, since our replica is
+                 * technically online now.
                  *
-                 * So things work like that:
+                 * When we process save completion before the ACK, things work like this:
                  *
                  * 1. We end transferring the RDB file via socket.
                  * 2. The replica is put ONLINE but the write handler
                  *    is not installed.
-                 * 3. The replica however goes really online, and pings us
-                 *    back via REPLCONF ACK commands.
-                 * 4. Now we finally install the write handler, and send
-                 *    the buffers accumulated so far to the replica.
+                 * 3. The replica acknowledges the RDB with REPLCONF ACK.
+                 * 4. The ACK handler starts the command stream and schedules
+                 *    the buffers accumulated so far for transfer to the replica.
+                 *
+                 * If the ACK was processed while we were still waiting for
+                 * BGSAVE to finish, we start the command stream here as soon
+                 * as the replica is ONLINE.
                  *
                  * But why we do that? Because the replica, when we stream
                  * the RDB directly via the socket, must detect the RDB
@@ -2622,7 +2734,7 @@ void updateReplicasWaitingBgsave(int bgsaveerr, int type) {
                     freeClientAsync(replica);
                     continue;
                 }
-                replica->repl_data->repl_start_cmd_stream_on_ack = 1;
+                if (!replica->repl_data->repl_start_cmd_stream_on_ack) replicaStartCommandStream(replica);
             } else {
                 repldbfd = open(server.rdb_filename, O_RDONLY);
                 if (repldbfd == -1) {
@@ -3079,8 +3191,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
 
     /* Put the socket in blocking mode to simplify RDB transfer.
      * We'll restore it when the RDB is received. */
-    connBlock(conn);
-    connRecvTimeout(conn, server.repl_timeout * 1000);
+    connSetTransferTimeout(conn, server.repl_timeout * 1000LL, false, NULL);
 
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
     startLoading(server.repl_transfer_size, RDBFLAGS_REPLICATION, asyncLoading);
@@ -3162,8 +3273,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     /* Cleanup and restore the socket to the original state to continue
      * with the normal replication. */
     rioFreeConn(&rdb, NULL);
-    connNonBlock(conn);
-    connRecvTimeout(conn, 0);
+    connSetTransferTimeout(conn, 0, false, NULL);
     return C_OK;
 }
 
@@ -3394,12 +3504,11 @@ void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel, c
 
     /* Put the socket in blocking mode to simplify RDB transfer.
      * We'll restore it when the RDB is received. */
-    connBlock(conn);
     /* Bound this read with the short repl_syncio_timeout (as the other sync
      * replication reads do), not the large repl-timeout: the abort flag is only
      * checked between reads, so on a silent primary this stalls the main thread
      * in cancelReplicationHandshake() for at most repl_syncio_timeout. */
-    connRecvTimeout(conn, server.repl_syncio_timeout * 1000);
+    connSetTransferTimeout(conn, server.repl_syncio_timeout * 1000LL, false, NULL);
 
     atomic_store_explicit(&server.replica_bio_disk_save_state, REPL_BIO_DISK_SAVE_STATE_IN_PROGRESS, memory_order_release);
     /* Loop until we can read the sync metadata or fail */
@@ -3512,8 +3621,7 @@ done:
     rdbTranscoderFree(&transcoder);
     /* Restore the socket to the original state to continue
      * with normal replication. */
-    connNonBlock(conn);
-    connRecvTimeout(conn, 0);
+    connSetTransferTimeout(conn, 0, false, NULL);
 
     /* We will not use the primary's connection any more, it is now safe to restore the main thread's access to it */
     if (is_dual_channel) {
@@ -3533,7 +3641,7 @@ done:
 }
 
 sds receiveSynchronousResponse(connection *conn) {
-    char buf[256];
+    char buf[sizeof("+ENDPOINTS ") + numElements(redirectTypes) * NET_HOST_PORT_STR_LEN];
     /* Read the reply from the server. */
     if (connSyncReadLine(conn, buf, sizeof(buf), server.repl_syncio_timeout * 1000) == -1) {
         serverLog(LL_WARNING, "Failed to read response from the server: %s", connGetLastError(conn));
@@ -3656,6 +3764,7 @@ void receiveRDBinBioThread(bool is_dual_channel) {
         server.repl_transfer_s = NULL;
     }
     connSetReadHandler(conn, NULL);
+    connSetWorkerTransferActive(conn, true);
     /* Resolve the on-disk target codec now, on the main thread, so a runtime
      * CONFIG SET rdbcompression cannot retarget an already-started transfer. */
     bioCreateSaveRDBToDiskJob(conn, is_dual_channel, rdbStreamCompressionAlgorithm());
@@ -4431,6 +4540,11 @@ int replicaProcessPsyncReply(connection *conn) {
     }
 
     if (!strncmp(reply, "+DUALCHANNELSYNC", strlen("+DUALCHANNELSYNC"))) {
+        if (!connSupportsDualChannelReplication(conn)) {
+            serverLog(LL_WARNING, "Primary requested dual-channel sync on a single-channel connection");
+            sdsfree(reply);
+            return PSYNC_TRY_LATER;
+        }
         /* A response of +DUALCHANNELSYNC from the primary implies that partial
          * synchronization is not possible and that the primary supports full
          * sync using dedicated RDB channel. Full sync will continue that way. */
@@ -4610,9 +4724,18 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
      * replica listening port correctly. */
     {
         sds portstr = getReplicaPortString();
-        err = sendCommand(conn, "REPLCONF", "listening-port", portstr, NULL);
+        char local[NET_IP_STR_LEN];
+        const char *rdma_host = replicaRdmaListenerHost(conn, local);
+        if (rdma_host) {
+            sds rdma_portstr = sdsfromlonglong(server.rdma_ctx_config.port);
+            err = sendCommand(conn, "REPLCONF", "listening-port", portstr, "rdma-port", rdma_portstr, "rdma-address", rdma_host, NULL);
+            sdsfree(rdma_portstr);
+        } else {
+            err = sendCommand(conn, "REPLCONF", "listening-port", portstr, NULL);
+        }
         sdsfree(portstr);
         if (err) goto err;
+        rdma_listener_changed = false;
     }
 
     /* Set the replica ip, so that primary's INFO command can list the
@@ -4637,9 +4760,9 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[15] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    size_t lens[15] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    int argc = 5;
+    char *argv[17] = {"REPLCONF", "capa", "eof", "capa", "psync2", "capa", "redirect"};
+    size_t lens[17] = {8, 4, 3, 4, 6, 4, 8};
+    int argc = server.cluster_enabled ? 5 : 7;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
@@ -4657,7 +4780,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         lens[argc] = strlen(REPLICA_CAPA_INBAND_REPL_STR);
         argc++;
     }
-    if (server.dual_channel_replication) {
+    if (server.dual_channel_replication && connSupportsDualChannelReplication(conn)) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
         argc++;
@@ -4748,6 +4871,25 @@ int syncWithPrimaryHandleReceiveCapaReplyState(connection *conn) {
                   "(Non critical) Primary does not understand "
                   "REPLCONF capa: %s",
                   err);
+    }
+    clearPrimaryRedirects();
+    if (!strncmp(err, "+ENDPOINTS ", 11)) {
+        int count = 0;
+        sds *fields = sdssplitlen(err + 11, sdslen(err) - 11, " ", 1, &count);
+        if (count == (int)numElements(redirectTypes)) {
+            for (int i = 0; i < count; i++) {
+                char *port = strrchr(fields[i], ':');
+                long value;
+                if (!port || port == fields[i] || port - fields[i] >= NET_HOST_STR_LEN ||
+                    !string2l(port + 1, strlen(port + 1), &value) || value <= 0 || value > 65535)
+                    continue;
+                if (!strncmp(fields[i], "*:", 2))
+                    primaryRedirects[redirectTypes[i]] = sdscat(sdsnew(server.primary_host), port);
+                else
+                    primaryRedirects[redirectTypes[i]] = sdsdup(fields[i]);
+            }
+        }
+        sdsfreesplitres(fields, count);
     }
     sdsfree(err);
     return C_OK;
@@ -5288,6 +5430,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
      * directly from within that call. */
     server.primary_host = sdsnew(ip);
     server.primary_port = port;
+    clearPrimaryRedirects();
 
     /* Clients blocked in primary, now replica.
      * Note that we need to set the new primary first
@@ -5350,6 +5493,7 @@ void replicationUnsetPrimary(void) {
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
     sdsfree(server.primary_host);
     server.primary_host = NULL;
+    clearPrimaryRedirects();
     if (server.primary && server.primary == server.current_client) {
         /* The primary is running this command, so it is still in use until the
          * command returns. Free it then instead of caching it. */
@@ -5574,6 +5718,11 @@ void roleCommand(client *c) {
     }
 }
 
+void replicationRdmaListenerChanged(void) {
+    rdma_listener_changed = true;
+    if (server.repl_state == REPL_STATE_CONNECTED && !server.primary->flag.pre_psync) replicationSendAck();
+}
+
 /* Send a REPLCONF ACK command to the primary to inform it about the current
  * processed offset. If we are not connected with a primary, the command has
  * no effects. */
@@ -5582,14 +5731,26 @@ void replicationSendAck(void) {
 
     if (c != NULL) {
         int send_fack = server.fsynced_reploff != -1;
+        char local[NET_IP_STR_LEN];
+        const char *rdma_host = rdma_listener_changed ? replicaRdmaListenerHost(c->conn, local) : NULL;
         c->flag.primary_force_reply = 1;
-        addReplyArrayLen(c, send_fack ? 5 : 3);
+        addReplyArrayLen(c, 3 + (send_fack ? 2 : 0) + (rdma_listener_changed ? 2 : 0) + (rdma_host ? 2 : 0));
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, c->repl_data->reploff);
         if (send_fack) {
             addReplyBulkCString(c, "FACK");
             addReplyBulkLongLong(c, server.fsynced_reploff);
+        }
+        /* Older primaries ignore extra options after ACK and FACK. */
+        if (rdma_listener_changed) {
+            addReplyBulkCString(c, "rdma-port");
+            addReplyBulkLongLong(c, rdma_host ? server.rdma_ctx_config.port : 0);
+            if (rdma_host) {
+                addReplyBulkCString(c, "rdma-address");
+                addReplyBulkCString(c, rdma_host);
+            }
+            rdma_listener_changed = false;
         }
         c->flag.primary_force_reply = 0;
 
@@ -6120,6 +6281,7 @@ void handleBioThreadFinishedRDBDownload(void) {
     /* If the connection was cleared then the bio_save_state should've also been cleared, so we shouldn't have
      * gotten here in the first place */
     debugServerAssert(conn);
+    connSetWorkerTransferActive(conn, false);
 
     replicaBeforeLoadPrimaryRDB(conn, 0);
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
@@ -6403,6 +6565,16 @@ void replicationStartPendingFork(void) {
     }
 }
 
+static bool replicaMatchesAddress(client *replica, const char *host, int port) {
+    if (port != replica->repl_data->replica_listening_port) return false;
+    char ip[NET_IP_STR_LEN], *replicaip = replica->repl_data->replica_addr;
+    if (!replicaip) {
+        if (connAddrPeerName(replica->conn, ip, sizeof(ip), NULL) == -1) return false;
+        replicaip = ip;
+    }
+    return !strcasecmp(host, replicaip);
+}
+
 /* Find replica at IP:PORT from replica list */
 static client *findReplica(char *host, int port) {
     listIter li;
@@ -6412,17 +6584,53 @@ static client *findReplica(char *host, int port) {
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li))) {
         replica = ln->value;
-        char ip[NET_IP_STR_LEN], *replicaip = replica->repl_data->replica_addr;
-
-        if (!replicaip) {
-            if (connAddrPeerName(replica->conn, ip, sizeof(ip), NULL) == -1) continue;
-            replicaip = ip;
-        }
-
-        if (!strcasecmp(host, replicaip) && (port == replica->repl_data->replica_listening_port)) return replica;
+        if (replicaMatchesAddress(replica, host, port)) return replica;
     }
 
     return NULL;
+}
+
+/* Return the advertised port for the reverse replication link, or 0 if unavailable. */
+static int getReplicaFailoverPort(const client *replica) {
+    int port = server.rdma_replication ? replica->repl_data->replica_rdma_port : replica->repl_data->replica_listening_port;
+    return port > 0 && port <= 65535 ? port : 0;
+}
+
+static void updateFailoverTargetEndpoint(client *replica) {
+    if (!server.rdma_replication || server.failover_state != FAILOVER_WAIT_FOR_SYNC || !server.target_replica_host)
+        return;
+    client *target = findReplica(server.target_replica_host, server.target_replica_port);
+    if (replica->flag.replica) {
+        if (target != replica) return;
+    } else if (target || !replicaMatchesAddress(replica, server.target_replica_host, server.target_replica_port)) {
+        return;
+    }
+
+    int port = getReplicaFailoverPort(replica);
+    if (port) {
+        server.target_replica_sync_port = port;
+        valkey_strlcpy(server.target_replica_rdma_host, replica->repl_data->replica_rdma_addr, NET_HOST_STR_LEN);
+    } else {
+        abortFailover("Target replica withdrew its RDMA endpoint");
+    }
+}
+
+/* A port-only announcement from an older replica cannot identify its RDMA listener. */
+static int readReplicaRdmaEndpoint(client *replica, int *opt, bool ack) {
+    long long port;
+    if (getLongLongFromObject(replica->argv[*opt + 1], &port) != C_OK || port < (ack ? 0 : 1) || port > 65535)
+        return C_ERR;
+    sds host = NULL;
+    if (*opt + 3 < replica->argc && !strcasecmp(objectGetVal(replica->argv[*opt + 2]), "rdma-address")) {
+        host = objectGetVal(replica->argv[*opt + 3]);
+        if (!sdslen(host) || sdslen(host) >= NET_HOST_STR_LEN || strlen(host) != sdslen(host)) return C_ERR;
+        *opt += 2;
+    }
+    sdsfree(replica->repl_data->replica_rdma_addr);
+    replica->repl_data->replica_rdma_addr = host && port ? sdsdup(host) : NULL;
+    replica->repl_data->replica_rdma_port = host ? port : 0;
+    if (replica->flag.replica) updateFailoverTargetEndpoint(replica);
+    return C_OK;
 }
 
 const char *getFailoverStateString(void) {
@@ -6443,6 +6651,7 @@ void clearFailoverState(bool success) {
     zfree(server.target_replica_host);
     server.target_replica_host = NULL;
     server.target_replica_port = 0;
+    server.target_replica_sync_port = 0;
     server.failover_state = NO_FAILOVER;
     if (success) disconnectOrRedirectAllBlockedClients();
     unpauseActions(PAUSE_DURING_FAILOVER);
@@ -6571,10 +6780,28 @@ void failoverCommand(client *c) {
             return;
         }
 
+        server.target_replica_sync_port = getReplicaFailoverPort(replica);
+        if (!server.target_replica_sync_port) {
+            addReplyError(c, "FAILOVER target replica did not advertise a compatible replication endpoint.");
+            return;
+        }
+
+        if (server.rdma_replication)
+            valkey_strlcpy(server.target_replica_rdma_host, replica->repl_data->replica_rdma_addr, NET_HOST_STR_LEN);
         server.target_replica_host = zstrdup(host);
         server.target_replica_port = port;
         serverLog(LL_NOTICE, "FAILOVER requested to %s:%ld.", host, port);
     } else {
+        listIter li;
+        listNode *ln;
+        listRewind(server.replicas, &li);
+        while ((ln = listNext(&li))) {
+            if (getReplicaFailoverPort(listNodeValue(ln))) break;
+        }
+        if (!ln) {
+            addReplyError(c, "FAILOVER requires a replica that advertises a compatible replication endpoint.");
+            return;
+        }
         serverLog(LL_NOTICE, "FAILOVER requested to any replica.");
     }
 
@@ -6607,7 +6834,8 @@ void updateFailoverStatus(void) {
                       server.target_replica_port);
             server.failover_state = FAILOVER_IN_PROGRESS;
             /* If timeout has expired force a failover if requested. */
-            replicationSetPrimary(server.target_replica_host, server.target_replica_port, 0, false);
+            char *host = server.rdma_replication ? server.target_replica_rdma_host : server.target_replica_host;
+            replicationSetPrimary(host, server.target_replica_sync_port, 0, false);
             return;
         } else {
             /* Force was not requested, so timeout. */
@@ -6629,6 +6857,7 @@ void updateFailoverStatus(void) {
         while ((ln = listNext(&li))) {
             replica = ln->value;
             if (replica->repl_data->repl_ack_off == server.primary_repl_offset) {
+                if (!getReplicaFailoverPort(replica)) continue;
                 char ip[NET_IP_STR_LEN], *replicaaddr = replica->repl_data->replica_addr;
 
                 if (!replicaaddr) {
@@ -6642,14 +6871,21 @@ void updateFailoverStatus(void) {
                 break;
             }
         }
+        if (!ln) return;
     }
 
     /* We've found a replica that is caught up */
     if (replica && (replica->repl_data->repl_ack_off == server.primary_repl_offset)) {
+        int sync_port = getReplicaFailoverPort(replica);
+        if (!sync_port) {
+            abortFailover("Target replica did not advertise a compatible replication endpoint");
+            return;
+        }
         server.failover_state = FAILOVER_IN_PROGRESS;
         serverLog(LL_NOTICE, "Failover target %s:%d is synced, failing over.", server.target_replica_host,
                   server.target_replica_port);
         /* Designated replica is caught up, failover to it. */
-        replicationSetPrimary(server.target_replica_host, server.target_replica_port, 0, false);
+        char *host = server.rdma_replication ? replica->repl_data->replica_rdma_addr : server.target_replica_host;
+        replicationSetPrimary(host, sync_port, 0, false);
     }
 }

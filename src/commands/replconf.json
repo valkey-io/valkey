@@ -17,7 +17,10 @@
             "ALLOW_BUSY"
         ],
         "reply_schema": {
-            "const": "OK"
+            "oneOf": [
+                {"const": "OK"},
+                {"type": "string", "pattern": "^ENDPOINTS ", "description": "TCP, TLS and RDMA redirect endpoints requested with CAPA REDIRECT."}
+            ]
         },
         "acl_categories": [
             "ADMIN",

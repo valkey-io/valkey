@@ -51,6 +51,9 @@ uint64_t TrackingTableTotalItems = 0; /* Total number of IDs stored across
                                          are using server side for CSC. */
 robj *TrackingChannelName;
 
+/* Forward declaration. */
+void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto);
+
 /* This is the structure that we have as value of the PrefixTable, and
  * represents the list of keys modified, and the list of clients that need
  * to be notified, for a given prefix. */
@@ -65,8 +68,15 @@ typedef struct bcastState {
  * tracking mode, because we just store the ID of the client in the tracking
  * table, so we'll remove the ID reference in a lazy way. Otherwise, when a
  * client with many entries in the table is removed, it would cost a lot of
- * time to do the cleanup. */
-void disableTracking(client *c) {
+ * time to do the cleanup.
+ *
+ * The 'voluntary' parameter indicates whether tracking was disabled as a
+ * result of an explicit client request (1), like CLIENT TRACKING OFF or RESET,
+ * or because the data connection was terminated (0). When the tracking source
+ * disconnects involuntarily and has a valid redirection target, we send a
+ * NULL message to the redirect client to signal that all keys should be
+ * invalidated. */
+void disableTracking(client *c, int voluntary) {
     /* If this client is in broadcasting mode, we need to unsubscribe it
      * from all the prefixes it is registered to. */
     if (c->flag.tracking_bcast) {
@@ -93,8 +103,24 @@ void disableTracking(client *c) {
         c->pubsub_data->client_tracking_prefixes = NULL;
     }
 
-    /* Clear flags and adjust the count. */
+    /* Clear flags and adjust the count. If tracking is disabled
+     * involuntarily (e.g. the connection was terminated) and the client
+     * redirects invalidation messages to another client, notify the
+     * redirection target that all keys should be invalidated. */
     if (c->flag.tracking) {
+        /* Resolve the target here, before sending: this path also runs from
+         * freeClientPubSubData() while 'c' itself is being freed, and both the
+         * broken-redirect branch of sendTrackingMessage() and a self-redirect
+         * (REDIRECT with the client's own ID) would append a reply to 'c'.
+         * Only notify a different, still-live client, and use its RESP version
+         * for the NULL encoding. */
+        client *redir = voluntary ? NULL : lookupClientByID(c->pubsub_data->client_tracking_redirection);
+        if (redir && redir != c && !redir->flag.close_asap && !redir->flag.close_after_reply) {
+            /* Send a NULL invalidation to indicate that all keys
+             * should be invalidated. */
+            sendTrackingMessage(c, objectGetVal(shared.null[redir->resp]),
+                                sdslen(objectGetVal(shared.null[redir->resp])), 1);
+        }
         server.tracking_clients--;
         c->flag.tracking = 0;
         c->flag.tracking_broken_redir = 0;

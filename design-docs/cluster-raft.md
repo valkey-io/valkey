@@ -505,6 +505,14 @@ With `yes`, a member becomes a voter even above the target. With `no`,
 it stays a learner, and a leader with `no` hands over leadership to
 another voter first.
 
+With 3 to 64 known availability zones among healthy, willing members,
+the leader prefers to promote `auto` learners from zones with fewer voters.
+If one zone holds a majority, the leader can adjust the voting set even after
+reaching the target.
+For example, balancing stops at 2/2/1 because losing any one zone leaves at
+least three of the five voters. With more than 64 zones, the leader skips
+zone balancing and follows the usual voter policy.
+
 ## Failure Detection
 
 The leader tracks `last_ack_time` per peer, updated on every AE_ACK
@@ -992,10 +1000,6 @@ reconnect, which starts a new transfer. Otherwise it times out.
 ## Future Work
 
 - Chained learner replication.
-- Balancing voters over availability zones: the leader can use the
-  per-node availability-zone info to add/remove voters so that voters
-  are spread across at least 3 zones, letting the cluster survive a
-  single zone outage.
 - Cluster merging via MEET: when two independently configured clusters
   are joined via CLUSTER MEET, the clusters should merge, either
   atomically or not.

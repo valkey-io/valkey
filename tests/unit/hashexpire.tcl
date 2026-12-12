@@ -5590,6 +5590,40 @@ start_server {tags {"hashexpire external:skip"}} {
     }
 }
 
+# Active expiry reclaims at most 80 fields of a hash per visit (default effort)
+# and rescans the bucket while the hash has more. Another hash later in the
+# same bucket must not make it move on.
+start_server {tags {"hashexpire needs:debug external:skip"}} {
+    test {Active expiry drains a hash that shares a bucket with another volatile hash} {
+        r flushall
+        r debug set-active-expire 0
+        # At hz 1 a slow cycle can run for 250ms, plenty to drain the big hash.
+        # Reclaiming 80 fields per cycle would take far longer than the wait
+        # below.
+        test_config_set r hz 1
+
+        # Two keys fit in the single bucket of a new table. The big hash is
+        # added first, so the scan visits it before the small one.
+        set args {}
+        for {set i 0} {$i < 10000} {incr i} { lappend args f$i v }
+        r hsetex big PX 1 FIELDS 10000 {*}$args
+        r hsetex small PX 100000000 FIELDS 1 f v
+        wait_for_condition 50 10 {
+            [r hexists big f0] == 0
+        } else {
+            fail "Fields of big did not expire"
+        }
+
+        r debug set-active-expire 1
+        wait_for_condition 10 1000 {
+            [r exists big] == 0
+        } else {
+            fail "Active expiry did not drain the big hash, [r hlen big] fields left"
+        }
+        assert_equal 1 [r hlen small]
+    }
+}
+
 # Loading and the replication stream ignore field expiry, so HDEL, HGETDEL,
 # HPERSIST and HEXPIRE must not propagate an expired field that they treat as
 # nonexistent but active expiry has not yet reclaimed.

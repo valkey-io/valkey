@@ -315,6 +315,8 @@ static int auxVoterPresent(clusterNode *n) {
  * 1. the order of the elements below must match that of their
  *    indices as defined in auxFieldIndex
  * 2. aux name can contain characters that pass the isValidAuxChar check only */
+/* Snapshot address validation uses a temporary node. New setters that read
+ * node fields or change cluster state must be handled there as well. */
 auxFieldHandler auxFieldHandlers[] = {
     {"shard-id", auxShardIdSetter, auxShardIdGetter, auxShardIdPresent},
     {"nodename", auxHumanNodenameSetter, auxHumanNodenameGetter, auxHumanNodenamePresent},
@@ -411,7 +413,7 @@ sds clusterNodeAppendAddressStringNoShardId(sds s, clusterNode *node, int tls_pr
 /* Parse an address+aux string onto a node. The string format is:
  * ip:port@cport[,hostname][,aux=val]*
  * Returns C_OK on success, C_ERR on parse error. The input string is modified. */
-int clusterNodeParseAddressString(clusterNode *n, char *str) {
+static int clusterNodeParseAddressStringInternal(clusterNode *n, char *str, int validate_only) {
     int aux_argc;
     sds *aux_argv = sdssplitlen(str, strlen(str), ",", 1, &aux_argc);
     if (aux_argv == NULL) return C_ERR;
@@ -450,7 +452,11 @@ int clusterNodeParseAddressString(clusterNode *n, char *str) {
             found = 1;
             aux_tcp_port |= j == af_tcp_port;
             aux_tls_port |= j == af_tls_port;
-            if (auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1])) != C_OK) {
+            /* A temporary node must not be added to the cluster's shards. */
+            int valid = validate_only && j == af_shard_id
+                            ? verifyClusterNodeId(field_argv[1], sdslen(field_argv[1]))
+                            : auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1]));
+            if (valid != C_OK) {
                 sdsfreesplitres(field_argv, field_argc);
                 goto err;
             }
@@ -486,6 +492,29 @@ int clusterNodeParseAddressString(clusterNode *n, char *str) {
 err:
     sdsfreesplitres(aux_argv, aux_argc);
     return C_ERR;
+}
+
+int clusterNodeParseAddressString(clusterNode *n, char *str) {
+    return clusterNodeParseAddressStringInternal(n, str, 0);
+}
+
+/* Validate a snapshot address with the same parser used when loading it,
+ * without changing a member or the cluster's shard lists. */
+static int clusterValidateNodeAddressString(char *str) {
+    clusterNode node = {0};
+    node.hostname = sdsempty();
+    node.human_nodename = sdsempty();
+    node.availability_zone = sdsempty();
+    node.announce_client_ipv4 = sdsempty();
+    node.announce_client_ipv6 = sdsempty();
+
+    int valid = clusterNodeParseAddressStringInternal(&node, str, 1);
+    sdsfree(node.hostname);
+    sdsfree(node.human_nodename);
+    sdsfree(node.availability_zone);
+    sdsfree(node.announce_client_ipv4);
+    sdsfree(node.announce_client_ipv6);
+    return valid;
 }
 
 /* Generate a csv-alike representation of the specified cluster node.
@@ -862,11 +891,11 @@ static int clusterParseSlotField(const char *field, int *start, int *stop, char 
 }
 
 /* Check a node line without changing any state, so a set of lines can be
- * validated before any of them is loaded. The address isn't checked. Returns
- * C_OK/C_ERR. */
+ * validated before any of them is loaded. Returns C_OK/C_ERR. */
 int clusterValidateNodeLine(sds *argv, int argc) {
     if (argc < 8) return C_ERR;
     if (verifyClusterNodeId(argv[0], sdslen(argv[0])) == C_ERR) return C_ERR;
+    if (clusterValidateNodeAddressString(argv[1]) == C_ERR) return C_ERR;
     if (argv[3][0] != '-' && verifyClusterNodeId(argv[3], sdslen(argv[3])) == C_ERR) return C_ERR;
     int count;
     sds *flags = sdssplitlen(argv[2], sdslen(argv[2]), ",", 1, &count);

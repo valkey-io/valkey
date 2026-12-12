@@ -701,6 +701,27 @@ test "Raft proto: INSTALL_SNAPSHOT validation and node removal" {
         assert_equal 3 [CI 0 cluster_raft_last_applied]
         assert_equal 1 [CI 0 cluster_raft_current_term]
 
+        # Malformed node addresses must be rejected before replacing the state.
+        set bad_addrs [list invalid-address "[string repeat 1 200]:9994@19994" \
+            "$leader_addr,client-ipv4=invalid" "127.0.0.1:9994@19994,,shard-id=invalid"]
+        set expected_rejections 5
+        foreach bad_addr $bad_addrs {
+            set snapshot "INSTALL_SNAPSHOT $leader_id 1 10 1"
+            append snapshot "\n$leader_id $bad_addr master - 0 0 1 connected 0-16383"
+            append snapshot "\n$node_id $node_addr master - 0 0 1 connected"
+            raft_send $fd $snapshot
+            while {![string match "AE_ACK *" [set reply [raft_recv $fd]]]} {}
+            assert_match "AE_ACK 1 0 *" $reply
+            incr expected_rejections
+            wait_for_condition 50 100 {
+                [count_log_message 0 "Rejecting INSTALL_SNAPSHOT"] == $expected_rejections
+            } else {
+                fail "The malformed snapshot address was not logged"
+            }
+        }
+        assert_equal 3 [CI 0 cluster_raft_last_applied]
+        assert_equal 0 [CI 0 cluster_slots_assigned]
+
         # A valid snapshot without C removes C and closes its link. The leak
         # check at shutdown catches links that aren't freed. The snapshot
         # covers all slots, so the cluster becomes ok, and CLUSTER SLOTS

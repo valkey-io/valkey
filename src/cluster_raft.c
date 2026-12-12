@@ -3043,8 +3043,8 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
     sds my_addr = clusterNodeAppendAddressStringNoShardId(sdsempty(), myself, server.tls_cluster);
 
     /* Load the validated node lines — updates existing nodes, creates new
-     * ones. Only an invalid address can still fail here, and the state is
-     * already partly replaced. */
+     * ones. A failure here means validation and loading have diverged after
+     * the state was partly replaced. */
     dict *snapshot_nodes = dictCreate(&clusterNodesDictType);
     for (int i = 0; i < config_line_count; i++) {
         if (sdslen(config_lines[i]) == 0) continue;

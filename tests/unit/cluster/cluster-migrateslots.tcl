@@ -3053,6 +3053,186 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         wait_for_migration 2 16383
     }
 
+    test "RESP BGREWRITEAOF during slot import preserves keys and import state" {
+        # Disable RDB preamble so BGREWRITEAOF uses rewriteAppendOnlyFileRio()
+        assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble no]
+        test_defer {R 0 CONFIG SET aof-use-rdb-preamble yes}
+        test_config_set {R 3} aof-use-rdb-preamble no
+        test_defer_fail {
+            set_debug_prevent_pause 0
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 0 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {ensure_slot_on_node 2 16383}
+            catch {R 0 FLUSHDB SYNC}
+            catch {R 2 FLUSHDB SYNC}
+        }
+
+        # Load data into slot 16383 on source node 2
+        populate 500 "$16383_slot_tag:1:" 1000 -2
+
+        # Pause migration after snapshot is imported while slot is still importing
+        set_debug_prevent_pause 1
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 2 16383]
+        wait_for_migration_field 2 $jobname state waiting-to-pause
+        wait_for_countkeysinslot 0 16383 500
+        wait_for_countkeysinslot 3 16383 500
+
+        # Rewrite AOF in RESP format on target primary and its replica while importing
+        assert_match "0" [R 0 DBSIZE]
+        assert_match "0" [R 3 DBSIZE]
+        R 0 BGREWRITEAOF
+        waitForBgrewriteaof [srv 0 client]
+        assert_equal ok [status [srv 0 client] aof_last_bgrewrite_status]
+        R 3 BGREWRITEAOF
+        waitForBgrewriteaof [srv -3 client]
+        assert_equal ok [status [srv -3 client] aof_last_bgrewrite_status]
+
+        # Allow migration to complete and verify keys survive AOF reload
+        set_debug_prevent_pause 0
+        wait_for_migration 0 16383
+        wait_for_countkeysinslot 3 16383 500
+        assert_match "1 1" [R 0 WAITAOF 1 1 0]
+
+        R 0 DEBUG LOADAOF
+        assert_match "500" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
+        assert_match "500" [R 0 DBSIZE]
+
+        R 3 DEBUG LOADAOF
+        assert_match "500" [R 3 CLUSTER COUNTKEYSINSLOT 16383]
+        assert_match "500" [R 3 DBSIZE]
+
+        # Move slot back to node 2 to test mid-import restart cleanup after RESP BGREWRITEAOF
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+        assert_match "500" [R 2 CLUSTER COUNTKEYSINSLOT 16383]
+        assert_match "0" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
+
+        set_debug_prevent_pause 1
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 2 16383]
+        wait_for_migration_field 2 $jobname state waiting-to-pause
+        wait_for_countkeysinslot 0 16383 500
+
+        # Rewrite AOF in RESP format on target primary while importing, then restart mid-import
+        R 0 BGREWRITEAOF
+        waitForBgrewriteaof [srv 0 client]
+        assert_equal ok [status [srv 0 client] aof_last_bgrewrite_status]
+        do_node_restart 0
+        wait_for_cluster_state ok
+        wait_for_migration_field 2 $jobname state failed
+
+        # Partial importing keys must be cleaned up on restart, not exposed
+        wait_for_countkeysinslot 0 16383 0
+        assert_match "0" [R 0 DBSIZE]
+        wait_for_sync [srv -3 client] 50 1000
+        wait_for_countkeysinslot 3 16383 0
+
+        # Restore defaults and clean up
+        set_debug_prevent_pause 0
+        assert_match "OK" [R 2 FLUSHDB SYNC]
+    }
+
+    test "AOF reload tolerates SYNCSLOTS ESTABLISH whose ranges now span multiple shards" {
+        test_defer_fail {
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 0 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 1 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {
+                if {[is_slot_migrated 0 16200]} {
+                    R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16200 16300 16350 16382 NODE $node2_id
+                    wait_for_migration 2 16200
+                    wait_for_migration 2 16382
+                }
+            }
+            catch {ensure_slot_on_node 2 16383}
+        }
+
+        # Import a two-range job into node 0 from node 2; ESTABLISH is persisted
+        # to node 0's AOF with both ranges.
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16200 16300 16350 16383 NODE $node0_id]
+        wait_for_migration 0 16200
+        wait_for_migration 0 16383
+
+        # Move one slot out to node 1 so the persisted ESTABLISH ranges now span
+        # multiple shards (node 0 and node 1).
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node1_id]
+        wait_for_migration 1 16383
+        assert_match "1 *" [R 0 WAITAOF 1 0 0]
+
+        # Replaying ESTABLISH during AOF reload must skip the single-shard
+        # ownership check rather than failing/panicking under
+        # propagation-error-behavior panic.
+        assert_match "OK" [R 0 DEBUG LOADAOF]
+
+        # Restore slot ownership to node 2 for subsequent tests.
+        assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 16200 16300 16350 16382 NODE $node2_id]
+        wait_for_migration 2 16200
+        wait_for_migration 2 16382
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node2_id]
+        wait_for_migration 2 16383
+    }
+
+    test "Restart after RESP BGREWRITEAOF does not claim unassigned importing slot" {
+        assert_match "OK" [R 0 CONFIG SET aof-use-rdb-preamble no]
+        test_defer {R 0 CONFIG SET aof-use-rdb-preamble yes}
+        test_defer {
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 0 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 1 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {set_debug_prevent_pause 0}
+            set has_owner 0
+            foreach idx {0 1 2} {
+                if {![catch {is_slot_migrated $idx 16383} owned] && $owned} {
+                    set has_owner 1
+                    break
+                }
+            }
+            if {$has_owner} {
+                catch {ensure_slot_on_node 2 16383}
+            } else {
+                catch {R 2 CLUSTER ADDSLOTS 16383}
+                catch {wait_for_migration 2 16383}
+            }
+            catch {wait_for_cluster_state ok}
+            catch {R 0 FLUSHDB SYNC}
+            catch {R 2 FLUSHDB SYNC}
+        }
+
+        # Populate slot 16383 on node 2 and start importing into node 0.
+        populate 500 "$16383_slot_tag:1:" 1000 -2
+        set_debug_prevent_pause 1
+        test_defer_fail {
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+        }
+        assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 2 16383]
+        wait_for_migration_field 2 $jobname state waiting-to-pause
+        wait_for_countkeysinslot 0 16383 500
+
+        # Rewrite node 0's AOF in RESP format while importing so ESTABLISH and
+        # the partial keys are persisted without FINISH.
+        R 0 BGREWRITEAOF
+        waitForBgrewriteaof [srv 0 client]
+        assert_equal ok [status [srv 0 client] aof_last_bgrewrite_status]
+
+        # Unassign slot 16383 on both source and target so node 0 persists
+        # nodes.conf with slot 16383 unassigned, then restart node 0 before FINISH.
+        assert_match "OK" [R 2 CLUSTER DELSLOTS 16383]
+        assert_match "OK" [R 0 CLUSTER DELSLOTS 16383]
+        assert_match "PONG" [R 0 PING]
+
+        do_node_restart 0
+        wait_for_migration_field 2 $jobname state failed
+
+        # Node 0 must not claim the unassigned slot or expose the partial keys.
+        wait_for_countkeysinslot 0 16383 0
+        assert_match "0" [R 0 DBSIZE]
+        assert_equal 0 [is_slot_migrated 0 16383]
+        wait_for_sync [srv -3 client] 50 1000
+        wait_for_countkeysinslot 3 16383 0
+    }
+
     test "AOF maintains consistency through many migrations" {
         # Load some data before the migration
         populate 500 "$16383_slot_tag:1:" 1 -2
@@ -3523,5 +3703,58 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         wait_for_migration 0 16383
         assert_equal PONG [R 1 ping]
         R 1 flushall
+    }
+
+    test "Slot migration target disconnect during snapshot does not busy-spin event loop" {
+        # Pick a slot owned by node 1 (no replica) and populate keys so the
+        # snapshot child stays alive long enough to disconnect the target.
+        set tag ""
+        set slot 0
+        for {set i 0} {$i < 1000} {incr i} {
+            set s [R 1 CLUSTER KEYSLOT "{$i}"]
+            if {$s >= 8192 && $s < 16383} {
+                set tag "{$i}"
+                set slot $s
+                break
+            }
+        }
+        assert {$tag ne ""}
+        R 1 debug populate 50 $tag 100
+        R 1 config set rdb-key-save-delay 100000
+        R 1 config set hz 1
+
+        set loglines [count_log_lines -1]
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $node0_id]
+        set jobname [get_job_name 1 $slot]
+
+        # Wait until snapshotting begins (triggered from serverCron, so the
+        # next serverCron with hz=1 is ~1s away).
+        wait_for_condition 500 20 {
+            [dict get [get_migration_by_name 1 $jobname] state] eq "snapshotting"
+        } else {
+            fail "Migration did not enter snapshotting state"
+        }
+
+        set cycles_before [getInfoProperty [R 1 info stats] eventloop_cycles]
+
+        # Cancel/disconnect the target during snapshotting.
+        R 1 CLUSTER CANCELSLOTMIGRATIONS
+        wait_for_log_messages -1 {"*Slot migration target dropped, killing fork child.*"} $loglines 200 20
+        wait_for_log_messages -1 {"*Background SLOT MIGRATION transfer terminated by signal*"} $loglines 200 50
+
+        set cycles_after [getInfoProperty [R 1 info stats] eventloop_cycles]
+        set delta [expr {$cycles_after - $cycles_before}]
+
+        # Restore config before asserting so subsequent tests stay clean.
+        R 1 config set rdb-key-save-delay 0
+        R 1 config set hz 10
+        R 1 flushall
+
+        # Without the fix, slotMigrationPipeReadHandler busy-spins in epoll_wait
+        # until serverCron reaps the child (~1s), causing tens/hundreds of
+        # thousands of event loop cycles.
+        if {$delta >= 10000} {
+            fail "Event loop busy-spun after slot migration target disconnect ($delta cycles)"
+        }
     }
 }

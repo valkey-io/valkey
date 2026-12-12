@@ -3256,7 +3256,6 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         # nodes.conf with slot 16383 unassigned, then restart node 0 before FINISH.
         assert_match "OK" [R 2 CLUSTER DELSLOTS 16383]
         assert_match "OK" [R 0 CLUSTER DELSLOTS 16383]
-        assert_match "PONG" [R 0 PING]
 
         do_node_restart 0
         wait_for_migration_field 2 $jobname state failed
@@ -3759,9 +3758,11 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
             }
         }
         assert {$tag ne ""}
+        test_defer {R 1 flushall}
         R 1 debug populate 50 $tag 100
-        R 1 config set rdb-key-save-delay 100000
-        R 1 config set hz 1
+        test_config_set {R 1} rdb-key-save-delay 100000
+        test_config_set {R 1} hz 1
+        test_defer_fail {catch {R 1 CLUSTER CANCELSLOTMIGRATIONS}}
 
         set loglines [count_log_lines -1]
         assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE $node0_id]
@@ -3784,11 +3785,6 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
 
         set cycles_after [getInfoProperty [R 1 info stats] eventloop_cycles]
         set delta [expr {$cycles_after - $cycles_before}]
-
-        # Restore config before asserting so subsequent tests stay clean.
-        R 1 config set rdb-key-save-delay 0
-        R 1 config set hz 10
-        R 1 flushall
 
         # Without the fix, slotMigrationPipeReadHandler busy-spins in epoll_wait
         # until serverCron reaps the child (~1s), causing tens/hundreds of

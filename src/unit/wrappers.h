@@ -46,6 +46,7 @@ extern "C" {
 #define protected protected_                     /* Avoid conflict with C++ 'protected' keyword */
 
 #include "ae.h"
+#include "anet.h"
 #include "compression.h"
 #include "server.h"
 #include "stat_calc.h"
@@ -67,13 +68,17 @@ extern "C" {
  */
 long long __wrap_aeCreateTimeEvent(aeEventLoop *eventLoop, long long milliseconds, aeTimeProc *proc, void *clientData, aeEventFinalizerProc *finalizerProc);
 int __wrap_aeDeleteTimeEvent(aeEventLoop *eventLoop, long long id);
+int __wrap_aeWait(int fd, int mask, long long milliseconds);
+int __wrap_anetTcpNonBlockConnect(char *err, const char *addr, int port);
 size_t __wrap_getClientOutputBufferMemoryUsage(client *c);
 int __wrap_getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *level);
 void __wrap_queueClientForReprocessing(client *c);
 int __wrap_freeClient(client *c);
 ssize_t __wrap_streamDecompressorFeed(streamDecompressor *decompressor, uint8_t *output, size_t output_capacity, const uint8_t *input, size_t input_len, size_t *input_consumed);
 void __wrap_zmadvise_dontneed(void *ptr, size_t size_hint);
+int __wrap_fsyncFile(int fd);
 int __wrap_processPendingCommandAndInputBuffer(client *c);
+int __wrap_processCommand(client *c);
 void __wrap_beforeNextClient(client *c);
 
 void __wrap_blockClientInUseOnKeys(client *c, int nKeys, robj **keys);

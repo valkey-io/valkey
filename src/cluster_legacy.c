@@ -4195,6 +4195,15 @@ int clusterxProcessPacket(clusterLink *link) {
         sender->repl_offset = ntohu64(msg->offset);
     }
 
+    if (sender && (sender->flags & CLUSTER_NODE_NOADDR) && !nodeInHandshake(sender)) {
+        if (nodeUpdateAddressIfNeeded(sender, link, msg)) {
+            serverLog(LL_NOTICE,
+                "Recovered NOADDR node %.40s (%s) on receiving a %s: address %s:%d restored, NOADDR cleared",
+                sender->name, sender->human_nodename, clusterGetMessageTypeString(type), sender->ip,
+                getNodeDefaultClientPort(sender));
+        }
+    }
+
     /* Initial processing of PING and MEET requests replying with a PONG. */
     if (type == CLUSTERMSG_TYPE_PING || type == CLUSTERMSG_TYPE_MEET) {
         if (type == CLUSTERMSG_TYPE_MEET && sender->link && nodeExceedsHandshakeTimeout(sender, now)) {
@@ -4234,6 +4243,16 @@ int clusterxProcessPacket(clusterLink *link) {
                  * address. This can happen if the node did CLUSTER RESET and changed
                  * its node ID. In this case, the old node ID will not come back. */
                 clusterNode *noaddr_node = link->node;
+                if (!nodeExceedsHandshakeTimeout(noaddr_node, now)) {
+                    serverLog(LL_NOTICE,
+                              "PONG contains mismatching sender ID %.40s. About node %.40s (%s) in shard %.40s added %d ms ago, "
+                              "having flags %d. Node was added recently, retry instead of marking it NOADDR",
+                              msg->sender, noaddr_node->name, noaddr_node->human_nodename, noaddr_node->shard_id,
+                              (int)(now - (noaddr_node->ctime)), noaddr_node->flags);
+                    freeClusterLink(link);
+                    return 0;
+                }
+
                 serverLog(LL_NOTICE,
                           "PONG contains mismatching sender ID. About node %.40s (%s) in shard %.40s added %d ms ago, "
                           "having flags %d",
@@ -6744,6 +6763,23 @@ static long long maxConnectionAttemptsPerCron(void) {
     return min_nodes_for_coverage * NODE_CONNECTION_RETRIES_PER_TIMEOUT;
 }
 
+static void clusterxDisconnectStaleReplicas(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *replica = listNodeValue(ln);
+        if (replica->flag.close_asap) continue;
+        sds nodeid = replica->repl_data ? replica->repl_data->replica_nodeid : NULL;
+        if (nodeid == NULL || sdslen(nodeid) != CLUSTER_NAMELEN) continue;
+        clusterNode *replica_node = clusterLookupNode(nodeid, CLUSTER_NAMELEN);
+        if (replica_node && nodeIsReplica(replica_node) && replica_node->replicaof == myself) continue;
+        serverLog(LL_NOTICE, "Disconnecting replica %s: not a replica of me in the current cluster topology",
+            replicationGetReplicaName(replica));
+        freeClientAsync(replica);
+    }
+}
+
 /* This is executed 10 times every second */
 void clusterxCron(void) {
     dictIterator *di;
@@ -6753,6 +6789,8 @@ void clusterxCron(void) {
     clusterNode *min_pong_node = NULL;
     static unsigned long long iteration = 0;
     iteration++; /* Number of times this function was called so far. */
+
+    clusterxDisconnectStaleReplicas();
 
     /* Clear so clusterNodeCronHandleReconnect can count the number of nodes in PFAIL. */
     server.cluster->stats_pfail_nodes = 0;
@@ -9303,6 +9341,15 @@ bool isAnySlotInManualMigratingState(void) {
 static void freeNodeMemory(clusterNode *n) {
     if (n == NULL) return;
 
+    if (n->link) {
+        freeClusterLink(n->link);
+        n->link = NULL;
+    }
+    if (n->inbound_link) {
+        freeClusterLink(n->inbound_link);
+        n->inbound_link = NULL;
+    }
+
     if (n->slot_info_pairs) {
         zfree(n->slot_info_pairs);
         n->slot_info_pairs = NULL;
@@ -9326,15 +9373,6 @@ static void freeNodeMemory(clusterNode *n) {
     if (n->fail_reports) {
         raxFree(n->fail_reports);
         n->fail_reports = NULL;
-    }
-
-    if (n->link) {
-        freeClusterLink(n->link);
-        n->link = NULL;
-    }
-    if (n->inbound_link) {
-        freeClusterLink(n->inbound_link);
-        n->inbound_link = NULL;
     }
 
     n->replicaof = NULL;
@@ -9463,8 +9501,11 @@ int setClusterNodes(client *c, sds nodes_str, long long version) {
         }
     }
 
+    /* Disconnect replicas that are no longer part of the new topology */
+    clusterxDisconnectStaleReplicas();
+
     zfree(slots_nodes);
-    clusterSaveConfigOrDie(1);
+    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
     return C_OK;
 }
 

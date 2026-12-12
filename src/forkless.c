@@ -649,7 +649,7 @@ void retireForklessManagedReplica(client *c) {
         if (listLength(server.replicas) == 0) server.repl_no_replicas_since = server.unixtime;
         refreshGoodReplicasCount();
     }
-    c->flag.replica = 0;
+    c->flag.replica_or_monitor = 0;
     c->flag.monitor = 0;
 
     freeReplicaReferencedReplBuffer(c);

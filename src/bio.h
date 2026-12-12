@@ -45,17 +45,20 @@ void bioCreateSaveRDBToDiskJob(connection *conn, int is_dual_channel, compressio
 void bioCreateTlsReloadJob(void);
 void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff);
 void bioCreateClusterConfigSaveJob(sds content, bool do_fsync);
+struct clusterResolveRequest;
+void bioCreateClusterResolveHostnameJob(struct clusterResolveRequest *req);
 int inBioThread(void);
 
 /* Background job opcodes */
 enum {
-    BIO_CLOSE_FILE = 0, /* Deferred close(2) syscall. */
-    BIO_AOF_FSYNC,      /* Deferred AOF fsync. */
-    BIO_LAZY_FREE,      /* Deferred objects freeing. */
-    BIO_CLOSE_AOF,      /* Deferred close for AOF files. */
-    BIO_RDB_SAVE,       /* Deferred save RDB to disk on replica */
-    BIO_TLS_RELOAD,     /* Deferred TLS reload. */
-    BIO_CLUSTER_SAVE,   /* Deferred cluster config file save and fsync. */
+    BIO_CLOSE_FILE = 0,  /* Deferred close(2) syscall. */
+    BIO_AOF_FSYNC,       /* Deferred AOF fsync. */
+    BIO_LAZY_FREE,       /* Deferred objects freeing. */
+    BIO_CLOSE_AOF,       /* Deferred close for AOF files. */
+    BIO_RDB_SAVE,        /* Deferred save RDB to disk on replica */
+    BIO_TLS_RELOAD,      /* Deferred TLS reload. */
+    BIO_CLUSTER_SAVE,    /* Deferred cluster config file save and fsync. */
+    BIO_CLUSTER_RESOLVE, /* Deferred DNS resolution of cluster node hostnames. */
     BIO_NUM_OPS
 };
 

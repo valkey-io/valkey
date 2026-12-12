@@ -186,6 +186,41 @@ tags {"benchmark network external:skip logreqres:skip"} {
             assert_equal  {keys=50} [regexp -inline {keys=[\d]*} [r info keyspace]]
         }
 
+        test {benchmark: a write to a closed connection exits instead of spinning} {
+            r flushall
+            set old_bulk [lindex [r config get proto-max-bulk-len] 1]
+            # The server rejects the first bulk header and closes the connection
+            # while each client is still writing its 12 MB pipeline.
+            r config set proto-max-bulk-len 1mb
+            set cmd [valkeybenchmark $master_host $master_port "-c 2 -P 8 -d 1500000 -n 100 -t set"]
+            set out [tmpfile bench_out]
+            set rcfile [tmpfile bench_rc]
+            set pid [exec sh -c {o=$1; r=$2; shift 2; "$@" >"$o" 2>&1; echo $? >"$r"} sh $out $rcfile {*}$cmd &]
+            try {
+                wait_for_condition 100 100 {
+                    [file exists $rcfile] && [file size $rcfile] > 0
+                } else {
+                    fail "valkey-benchmark still running 10s after the server closed its connection"
+                }
+                set fd [open $rcfile]
+                set rc [string trim [read $fd]]
+                close $fd
+                set fd [open $out]
+                set output [read $fd]
+                close $fd
+                assert_equal 1 $rc "valkey-benchmark output: $output"
+                assert_match {*Error writing to the server*} $output
+            } finally {
+                if {[process_is_alive $pid]} {
+                    catch {exec pkill -P $pid}
+                    catch {exec kill -9 $pid}
+                }
+                file delete $out $rcfile
+                r config set proto-max-bulk-len $old_bulk
+                r flushall
+            }
+        }
+
         test {benchmark: keyspace covered by sequential option} {
             set cmd [valkeybenchmark $master_host $master_port "-r 50 -t set -n 50 --sequential"]
             common_bench_setup $cmd

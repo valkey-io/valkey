@@ -493,6 +493,28 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
  * abnormal aggregate `save T C` functionality. Remove in the future. */
 static int reading_config_file;
 
+/* If `line` configures a value flagged SENSITIVE_CONFIG, returns the length of
+ * its directive name, so that an error can name the directive without quoting
+ * the credential after it. Returns 0 for every other line.
+ *
+ * The directive is taken as the first whitespace-delimited token rather than
+ * from a parsed argument vector, because a line that failed to parse at all
+ * still has to be reported. */
+static size_t sensitiveConfigNameLen(const char *line) {
+    const char *end = line;
+    while (*end && !isspace((unsigned char)*end)) end++;
+
+    /* Directives are matched lowercased, as the parser does before its own
+     * lookup, so that "RequirePass" is recognized too. */
+    sds name = sdsnewlen(line, end - line);
+    sdstolower(name);
+    standardConfig *config = lookupConfig(name);
+    sdsfree(name);
+
+    if (config == NULL || !(config->flags & SENSITIVE_CONFIG)) return 0;
+    return (size_t)(end - line);
+}
+
 void loadServerConfigFromString(sds config) {
     deprecatedConfig deprecated_configs[] = {
         {"list-max-ziplist-entries", 2, 2},
@@ -690,8 +712,13 @@ loaderr:
     if (argv) sdsfreesplitres(argv, argc);
     fprintf(stderr, "\n*** FATAL CONFIG FILE ERROR (Version %s) ***\n", VALKEY_VERSION);
     if (i < totlines) {
+        size_t namelen = sensitiveConfigNameLen(lines[i]);
         fprintf(stderr, "Reading the configuration file, at line %d\n", linenum);
-        fprintf(stderr, ">>> '%s'\n", lines[i]);
+        if (namelen > 0) {
+            fprintf(stderr, ">>> '%.*s (redacted)'\n", (int)namelen, lines[i]);
+        } else {
+            fprintf(stderr, ">>> '%s'\n", lines[i]);
+        }
     }
     fprintf(stderr, "%s\n", err);
     exit(1);

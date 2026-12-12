@@ -259,24 +259,59 @@ void restoreCommand(client *c) {
     }
 
     rioInitWithBuffer(&payload, objectGetVal(c->argv[3]));
-    type = rdbLoadObjectType(&payload);
+    type = rdbLoadObjectType(&payload, rdbver);
     if (type == -1) {
         addReplyError(c, "Bad data format");
         return;
     }
 
-    /* If it's a foreign RDB format, only accept old data types that we know
-     * existed in the past and that don't clash with new types added later. */
-    if (rdbIsForeignVersion(rdbver) && type >= RDB_FOREIGN_TYPE_MIN) {
+    /* Foreign formats may use old shared types or explicitly supported foreign
+     * types, but must not be interpreted using Valkey's newer type namespace. */
+    if (rdbIsForeignVersion(rdbver) && type >= RDB_FOREIGN_TYPE_MIN &&
+        !rdbIsSupportedForeignType(rdbver, type)) {
         addReplyErrorFormat(c, "Unsupported foreign data type: %d", type);
         return;
     }
 
-    obj = rdbLoadObject(type, &payload, objectGetVal(key), c->db->id, NULL, RDBFLAGS_NONE, 0);
+    bool discarded_idmp = false;
+    unsigned long long discarded_nack = 0;
+    obj = rdbLoadObject(type,
+                        rdbIsForeignVersion(rdbver) ? rdbver : 0,
+                        &payload,
+                        objectGetVal(key),
+                        c->db->id,
+                        NULL,
+                        RDBFLAGS_NONE,
+                        0,
+                        &discarded_idmp,
+                        &discarded_nack);
+    /* Every foreign payload is re-serialized to a native DUMP below, so a
+     * truncated or trailing-byte payload must not slip through: the object must
+     * consume exactly up to the 10-byte DUMP footer. This applies to every
+     * foreign version, not only the supported stream types -- otherwise a
+     * foreign shared-type value that eats into the footer would be laundered
+     * into a native payload a strict receiver would have rejected. */
+    if (obj && rdbIsForeignVersion(rdbver) &&
+        rioTell(&payload) != (off_t)(sdslen(objectGetVal(c->argv[3])) - 10)) {
+        decrRefCount(obj);
+        obj = NULL;
+    }
     if (obj == NULL) {
         addReplyError(c, "Bad data format");
         return;
     }
+    /* A foreign-version RESTORE re-serializes the object to a native DUMP for
+     * propagation (below), which calls the module type's rdb_save. Some module
+     * types register without one; reject such an object now, before it enters
+     * the keyspace, instead of crashing on a NULL rdb_save after dbAdd(). */
+    if (rdbIsForeignVersion(rdbver) && objectGetType(obj) == OBJ_MODULE &&
+        ((moduleValue *)objectGetVal(obj))->type->rdb_save == NULL) {
+        decrRefCount(obj);
+        addReplyError(c, "Bad data format");
+        return;
+    }
+    if (discarded_idmp) rdbLogDiscardedRedisStreamIdmp(objectGetVal(key));
+    if (discarded_nack) rdbLogDiscardedRedisStreamNackZone(objectGetVal(key), discarded_nack);
 
     /* Remove the old key if needed. */
     int deleted = 0;
@@ -309,6 +344,15 @@ void restoreCommand(client *c) {
             decrRefCount(ttl_obj);
             rewriteClientCommandArgument(c, c->argc, shared.absttl);
         }
+    }
+    if (rdbIsForeignVersion(rdbver)) {
+        rio native_payload;
+        createDumpPayload(&native_payload, obj, key, c->db->id);
+        robj *native_dump =
+            createStringObject(native_payload.io.buffer.ptr, sdslen(native_payload.io.buffer.ptr));
+        rewriteClientCommandArgument(c, 3, native_dump);
+        decrRefCount(native_dump);
+        sdsfree(native_payload.io.buffer.ptr);
     }
     objectSetLRUOrLFU(obj, lfu_freq, lru_idle);
     signalModifiedKey(c, c->db, key);

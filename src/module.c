@@ -6975,6 +6975,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
                 reply_error_msg = sdscatfmt(sdsempty(), "-NOPERM %S\r\n", acl_msg);
                 sdsfree(acl_msg);
             }
+            moduleFireCommandACLRejectedEvent(c, moduleGetCommandACLRejectedSubevent(acl_retval), acl_errpos);
             errno = EACCES;
             goto cleanup;
         }
@@ -12194,9 +12195,20 @@ void moduleFireCommandRejectedEvent(client *c, const char *reply_str) {
     moduleFireServerEvent(VALKEYMODULE_EVENT_COMMAND_RESULT_REJECTED, 0, &info);
 }
 
+/* Convert an ACL_DENIED_* result to the subevent used for command result
+ * ACL rejection events. */
+uint64_t moduleGetCommandACLRejectedSubevent(int acl_retval) {
+    switch (acl_retval) {
+    case ACL_DENIED_DB: return VALKEYMODULE_ACL_LOG_DB;
+    case ACL_DENIED_KEY: return VALKEYMODULE_ACL_LOG_KEY;
+    case ACL_DENIED_CHANNEL: return VALKEYMODULE_ACL_LOG_CHANNEL;
+    default: return VALKEYMODULE_ACL_LOG_CMD;
+    }
+}
+
 /* Fire command result ACL rejected server event.
- * Called from processCommand() when ACLCheckAllPerm() denies the command, or
- * when authRequired() rejects an unauthenticated client.
+ * Called when ACLCheckAllPerm() or ACLCheckAllUserCommandPerm() denies the
+ * command, or when authRequired() rejects an unauthenticated client.
  * subevent is a ValkeyModuleACLLogEntryReason value (VALKEYMODULE_ACL_LOG_*).
  * errpos is the index into c->argv of the denied key or channel for
  * VALKEYMODULE_ACL_LOG_KEY/CHANNEL; pass -1 for all other subevents. */

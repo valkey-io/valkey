@@ -277,3 +277,25 @@ start_server {tags {"modules"}} {
         assert_equal {40 50 60 70} [module_get_args moduleparameter]
     }
 }
+
+start_server {tags {"modules"} overrides {persist-auth-configs no}} {
+    r module load $testmodule
+
+    test {CONFIG REWRITE skips an AUTH module config of any type with persist-auth-configs no} {
+        r config set moduleconfigs.auth_numeric 5
+        r config rewrite
+        restart_server 0 true false
+        assert_equal [r config get moduleconfigs.auth_numeric] "moduleconfigs.auth_numeric 0"
+    }
+}
+
+start_server {tags {"modules"}} {
+    r module load $testmodule
+
+    test {CONFIG REWRITE writes an AUTH module config with persist-auth-configs yes} {
+        r config set moduleconfigs.auth_numeric 5
+        r config rewrite
+        restart_server 0 true false
+        assert_equal [r config get moduleconfigs.auth_numeric] "moduleconfigs.auth_numeric 5"
+    }
+}

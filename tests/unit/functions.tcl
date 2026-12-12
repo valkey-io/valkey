@@ -1003,35 +1003,6 @@ start_server {tags {"scripting"}} {
         set _ $e
     } {*Unknown argument bad_argument*}
 
-    test {FUNCTION - load errors do not split the reply stream} {
-        set rd [valkey_client]
-        assert_error {*Invalid metadata value given: bad  +FAKE*} {
-            $rd function load "#!lua name=lib \"bad\\r\\n+FAKE\"\nreturn 1"
-        }
-        assert_equal PONG [$rd ping]
-        assert_error {*Error compiling function*  +FAKE*} {
-            $rd function load "#!lua name=lib2\nlocal a = 1 'x\\r\\n+FAKE'"
-        }
-        assert_equal PONG [$rd ping]
-        $rd close
-    }
-
-    test {FUNCTION - restore errors do not split the reply stream} {
-        set rd [valkey_client]
-        set code "#!lua name=lib1 \"bad\\r\\n+FAKE\"\nreturn 1"
-        # The RDB length is written as one byte, so the code must be under 64 bytes.
-        assert {[string length $code] < 64}
-        set rdbver [string range [r function dump] end-9 end-8]
-        set payload [binary format cca*a2x8 245 [string length $code] $code $rdbver]
-        r debug set-skip-checksum-validation 1
-        catch {$rd function restore $payload} e
-        r debug set-skip-checksum-validation 0
-        assert_match {*Invalid metadata value given: bad  +FAKE*} $e
-        assert_equal PONG [$rd ping]
-        $rd close
-        set _ {}
-    } {} {needs:debug}
-
     test {FUNCTION - test function list with bad argument to library name} {
         catch {r function list libraryname} e
         set _ $e
@@ -1272,6 +1243,35 @@ start_server {tags {"scripting"}} {
         }} e
         set _ $e
     } {ERR Invalid metadata value given: foo=bar}
+
+    test {FUNCTION - load errors do not split the reply stream} {
+        set rd [valkey_client]
+        assert_error {*Invalid metadata value given: bad  +FAKE*} {
+            $rd function load "#!lua name=lib \"bad\\r\\n+FAKE\"\nreturn 1"
+        }
+        assert_equal PONG [$rd ping]
+        assert_error {*Error compiling function*  +FAKE*} {
+            $rd function load "#!lua name=lib2\nlocal a = 1 'x\\r\\n+FAKE'"
+        }
+        assert_equal PONG [$rd ping]
+        $rd close
+    }
+
+    test {FUNCTION - restore errors do not split the reply stream} {
+        set rd [valkey_client]
+        set code "#!lua name=lib1 \"bad\\r\\n+FAKE\"\nreturn 1"
+        # The RDB length is written as one byte, so the code must be under 64 bytes.
+        assert {[string length $code] < 64}
+        set rdbver [string range [r function dump] end-9 end-8]
+        set payload [binary format cca*a2x8 245 [string length $code] $code $rdbver]
+        r debug set-skip-checksum-validation 1
+        catch {$rd function restore $payload} e
+        r debug set-skip-checksum-validation 0
+        assert_match {*Invalid metadata value given: bad  +FAKE*} $e
+        assert_equal PONG [$rd ping]
+        $rd close
+        set _ {}
+    } {} {needs:debug}
 
     test {FUNCTION - function test no name} {
          catch {r function load replace {#!lua

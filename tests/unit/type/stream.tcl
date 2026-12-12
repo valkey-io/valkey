@@ -1616,6 +1616,14 @@ start_server {
         assert_equal [r xrevrange teststream2 1234567891245 -] {{1234567891240-0 {key1 value2}} {1234567891230-0 {key1 value1}}}
     }
 
+    test {XREVRANGE with an end before the first entry} {
+        r DEL revstream
+        r XADD revstream 10-1 f v
+        assert_equal {} [r XREVRANGE revstream 10-0 -]
+        assert_equal {} [r XREVRANGE revstream 0-0 -]
+        assert_equal {{10-1 {f v}}} [r XREVRANGE revstream 10-1 -]
+    }
+
     test {XREAD streamID edge (no-blocking)} {
         r del x
         r XADD x 1-1 f v

@@ -1989,6 +1989,14 @@ test {config during loading} {
 
         # no need to keep waiting for loading to complete
         exec kill [srv 0 pid]
+
+        # Wait for the server to exit, so that it is not signaled again
+        # while its exit-time leak check is running.
+        wait_for_condition 500 100 {
+            ![is_alive [srv 0 pid]]
+        } else {
+            fail "Server (pid [srv 0 pid]) is still alive after SIGTERM during loading"
+        }
     }
 } {} {external:skip}
 

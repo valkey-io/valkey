@@ -3527,11 +3527,11 @@ static int rewriteFunctions(rio *aof) {
         if (rioWriteBulkString(aof, li->code, sdslen(li->code)) == 0) goto werr;
     }
     dictReleaseIterator(iter);
-    return 1;
+    return C_OK;
 
 werr:
     dictReleaseIterator(iter);
-    return 0;
+    return C_ERR;
 }
 
 int rewriteSelectDbRio(rio *aof, int db_num) {

@@ -90,6 +90,31 @@ TEST(AofRewriteTest, selectWriteErrorOnSecondDbReleasesIteratorOnce) {
     EXPECT_EQ(zmalloc_used_memory(), used_before);
 }
 
+static size_t alwaysFailWrite(rio *r, const void *buf, size_t len) {
+    (void)r;
+    (void)buf;
+    (void)len;
+    return 0;
+}
+
+/* A write error while saving the functions must fail the rewrite, also when
+ * there are no keys to write after the functions. */
+TEST(AofRewriteTest, functionWriteErrorFailsRewrite) {
+    setupTwoDbs(); /* Both dbs stay empty. */
+    functionLibInfo *li = (functionLibInfo *)zcalloc(sizeof(*li));
+    li->name = sdsnew("lib");
+    li->code = sdsnew("#!lua name=lib\nreturn 1");
+    ASSERT_EQ(dictAdd(functionsLibGet(), sdsdup(li->name), li), DICT_OK);
+
+    rio r;
+    rioInitWithBuffer(&r, sdsempty());
+    r.write = alwaysFailWrite;
+
+    EXPECT_EQ(rewriteAppendOnlyFileRio(&r), C_ERR);
+
+    sdsfree(r.io.buffer.ptr);
+}
+
 static int aof_load_env_initialized = 0;
 
 static void setupAofLoadEnv(void) {

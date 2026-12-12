@@ -204,6 +204,144 @@ tags {"external:skip"} {
         }
     }
 
+    test {Multi Part AOF exits on startup when parent dir fsync fails after creating AOF dir} {
+        if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
+            set dir [tmpdir server.aof.dir.fsync.create]
+            test_defer [list catch [list file attributes $dir -permissions 0755]]
+
+            file attributes $dir -permissions 0300
+            try {
+                start_server_aof_ex [list dir $dir] [list wait_ready false] {
+                    wait_for_condition [expr {$::valgrind ? 1000 : 100}] 50 {
+                        ! [is_alive [srv pid]]
+                    } else {
+                        fail "Server did not exit when parent dir fsync failed after creating AOF dir"
+                    }
+                }
+            } finally {
+                file attributes $dir -permissions 0755
+            }
+            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error:"]
+            assert_equal 0 [count_message_lines $dir/stdout "Creating AOF base file"]
+            assert_equal 0 [count_message_lines $dir/stdout "Ready to accept"]
+            assert_equal 0 [file exists "$dir/$aof_dirname"]
+        }
+    }
+
+    test {Multi Part AOF exits during legacy AOF upgrade when parent dir fsync fails} {
+        if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
+            set dir [tmpdir server.aof.dir.fsync.upgrade]
+            set legacy_aof "$dir/$aof_basename"
+            test_defer [list catch [list file attributes $dir -permissions 0755]]
+
+            create_aof $dir $legacy_aof {
+                append_to_aof [formatCommand set k1 v1]
+            }
+
+            file attributes $dir -permissions 0300
+            try {
+                start_server_aof_ex [list dir $dir] [list wait_ready false] {
+                    wait_for_condition [expr {$::valgrind ? 1000 : 100}] 50 {
+                        ! [is_alive [srv pid]]
+                    } else {
+                        fail "Server did not exit when parent dir fsync failed during legacy AOF upgrade"
+                    }
+                }
+            } finally {
+                file attributes $dir -permissions 0755
+            }
+            assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error:"]
+            assert_equal 1 [file exists $legacy_aof]
+            assert_equal 0 [file exists "$dir/$aof_dirname"]
+            assert_equal 0 [count_message_lines $dir/stdout "Ready to accept"]
+        }
+    }
+
+    test {Multi Part AOF tolerates pre-existing AOF dir in traverse-only non-writable parent} {
+        if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
+            set outer_dir [tmpdir server.aof.dir.fsync.traverse]
+            set data_dir "$outer_dir/data"
+            set dir_aof "$data_dir/$aof_dirname"
+            set dir_base "$dir_aof/${aof_basename}.1$::base_aof_suffix$::aof_format_suffix"
+            set dir_manifest "$dir_aof/${aof_basename}$::manifest_suffix"
+            test_defer [list catch [list file attributes $data_dir -permissions 0755]]
+
+            create_aof $dir_aof $dir_base {
+                append_to_aof [formatCommand set k1 v1]
+            }
+            create_aof_manifest $dir_aof $dir_manifest {
+                append_to_manifest "file appendonly.aof.1.base.aof seq 1 type b\n"
+            }
+            # Pre-create log files so start_server can append to them when data_dir is 0111.
+            close [open "$data_dir/stdout" w]
+            close [open "$data_dir/stderr" w]
+            if {$::log_req_res} {
+                close [open "$data_dir/stdout.reqres" w]
+            }
+
+            file attributes $data_dir -permissions 0111
+            try {
+                start_server [list overrides [list dir $data_dir appendonly yes appenddirname $aof_dirname appendfilename $aof_basename auto-aof-rewrite-percentage 0 save ""] keep_persistence true] {
+                    r select 0
+                    assert_equal "v1" [r get k1]
+                    assert_equal "OK" [r set k2 v2]
+                    assert_equal "v2" [r get k2]
+                    assert_equal 1 [count_log_message 0 "Unable to fsync parent directory of existing AOF dir $aof_dirname:"]
+                    assert_equal 0 [count_log_message 0 "Can't persist AOF directory"]
+                }
+            } finally {
+                file attributes $data_dir -permissions 0755
+            }
+        }
+    }
+
+    test {CONFIG SET appendonly yes returns error without exiting when parent dir fsync fails} {
+        if {[exec id -u] != 0 && [string tolower [exec uname -s]] ne "aix"} {
+            set dir [tmpdir server.aof.dir.fsync.configset]
+            test_defer [list catch [list file attributes $dir -permissions 0755]]
+
+            start_server [list overrides [list dir $dir appendonly no appenddirname $aof_dirname appendfilename $aof_basename save ""] keep_persistence true] {
+                r set k1 v1
+                file attributes $dir -permissions 0300
+                try {
+                    assert_error "*ERR*" {r config set appendonly yes}
+                    assert_equal "PONG" [r ping]
+                    assert_equal "v1" [r get k1]
+                    assert_equal "no" [lindex [r config get appendonly] 1]
+                    assert_equal 0 [file exists "$dir/$aof_dirname"]
+                    assert_equal 1 [count_message_lines $dir/stdout "Can't persist AOF directory $aof_dirname due to parent directory fsync error:"]
+                } finally {
+                    file attributes $dir -permissions 0755
+                }
+                assert_equal "OK" [r config set appendonly yes]
+                wait_for_condition [expr {$::valgrind ? 1000 : 100}] 50 {
+                    [set info [r info persistence]] ne "" &&
+                    [getInfoProperty $info aof_enabled] eq 1 &&
+                    [getInfoProperty $info aof_rewrite_in_progress] eq 0 &&
+                    [getInfoProperty $info aof_rewrite_scheduled] eq 0 &&
+                    [getInfoProperty $info aof_last_bgrewrite_status] eq "ok"
+                } else {
+                    fail "CONFIG SET appendonly yes did not recover after restoring parent permissions"
+                }
+                assert_equal 1 [file isdirectory "$dir/$aof_dirname"]
+                assert_equal "v1" [r get k1]
+            }
+        }
+    }
+
+    test {CONFIG SET appendonly yes returns error without exiting on pre-fsync AOF dir failure} {
+        set dir [tmpdir server.aof.dir.enotdir]
+        close [open "$dir/$aof_dirname" w]
+
+        start_server [list overrides [list dir $dir appendonly no appenddirname $aof_dirname appendfilename $aof_basename save ""] keep_persistence true] {
+            assert_error "*ERR*" {r config set appendonly yes}
+            assert_equal "PONG" [r ping]
+            assert_equal "no" [lindex [r config get appendonly] 1]
+            assert_equal 1 [count_message_lines $dir/stdout "Can't open or create append-only dir $aof_dirname:"]
+            assert_equal 0 [count_message_lines $dir/stdout "Can't persist AOF directory"]
+        }
+    }
+
     test {Multi Part AOF can't load data when the sequence not increase monotonically} {
         create_aof $aof_dirpath $aof_incr1_file {
             append_to_aof [formatCommand set k1 v1]

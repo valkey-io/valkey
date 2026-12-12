@@ -16,6 +16,20 @@
 
 #define UNUSED JEMALLOC_ATTR(unused)
 
+/*
+ * Exempt a local variable from -ftrivial-auto-var-init, which would otherwise
+ * clear it on every call.  Use it only for large buffers that are always
+ * written before they are read.
+ */
+#if defined(__has_attribute)
+#  if __has_attribute(uninitialized)
+#    define JEMALLOC_NO_AUTO_INIT __attribute__((uninitialized))
+#  endif
+#endif
+#ifndef JEMALLOC_NO_AUTO_INIT
+#  define JEMALLOC_NO_AUTO_INIT
+#endif
+
 #define ZU(z)	((size_t)z)
 #define ZD(z)	((ssize_t)z)
 #define QU(q)	((uint64_t)q)

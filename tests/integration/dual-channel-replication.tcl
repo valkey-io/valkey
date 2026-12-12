@@ -1835,6 +1835,7 @@ foreach compression {no lz4} {
 
         start_server {} {
             set replica [srv 0 client]
+            set replica_pid [srv 0 pid]
 
             $replica config set dual-channel-replication-enabled yes
             $replica config set repl-compression $compression
@@ -1873,6 +1874,17 @@ foreach compression {no lz4} {
                 wait_for_log_messages 0 {"*Done loading RDB*"} $loglines 1000 10
                 assert_equal 0 [s 0 loading]
                 assert_morethan [$primary client kill type replica] 0
+
+                # The replica notices the dropped link on its second keepalive
+                # write after the kill, and it writes one a second. A pause of
+                # over a second makes the next keepalive due at once, and the PING
+                # reply shows it was sent.
+                for {set i 0} {$i < 2} {incr i} {
+                    pause_process $replica_pid
+                    after 1100
+                    resume_process $replica_pid
+                    $replica ping
+                }
 
                 wait_for_log_messages 0 {"*Primary connection lost while streaming local replication buffer*"} $loglines 1000 10
                 verify_no_log_message 0 "*Successfully streamed replication data into memory*" $loglines

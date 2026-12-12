@@ -2223,7 +2223,7 @@ void removeRDBUsedToSyncReplicas(void) {
                 RDBGeneratedByReplication = 0;
                 serverLog(LL_NOTICE, "Removing the RDB file used to feed replicas "
                                      "in a persistence-less instance");
-                bg_unlink(server.rdb_filename);
+                rdbRemoveSyncFile();
             }
         }
     }
@@ -3224,7 +3224,7 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
             serverLog(LL_NOTICE, "Removing the RDB file obtained from "
                                  "the primary. This replica has persistence "
                                  "disabled");
-            bg_unlink(server.rdb_filename);
+            rdbRemoveSyncFile();
         }
 
         /* If RDB failed compatibility check, we did not load the new data set or flush our old data. */
@@ -3250,7 +3250,7 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
         serverLog(LL_NOTICE, "Removing the RDB file obtained from "
                              "the primary. This replica has persistence "
                              "disabled");
-        bg_unlink(server.rdb_filename);
+        rdbRemoveSyncFile();
     }
 
     zfree(server.repl_transfer_tmpfile);

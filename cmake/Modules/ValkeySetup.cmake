@@ -330,11 +330,6 @@ endif ()
 
 add_subdirectory("${CMAKE_SOURCE_DIR}/deps")
 
-# Update linker flags for the allocator
-if (USE_JEMALLOC AND NOT USE_SYSTEM_JEMALLOC_LIB)
-    include_directories("${CMAKE_SOURCE_DIR}/deps/jemalloc/include")
-endif ()
-
 # Common compiler flags
 add_valkey_server_compiler_options("-pedantic")
 

@@ -2183,6 +2183,10 @@ int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int pairs, int al
     return ret;
 }
 
+/* Duplicates in a set of up to this many elements that is loaded as a listpack
+ * are searched with lpFind(), which is cheaper than building a hash table. */
+#define RDB_SET_LISTPACK_DUP_SCAN_MAX 16
+
 /* Load an Object of the specified type from the specified file.
  * On success a newly allocated object is returned; otherwise, NULL.
  * When the function returns NULL and if 'error' is not NULL, the
@@ -2242,11 +2246,18 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
 
         /* Load every single element of the set */
         size_t maxelelen = 0, sumelelen = 0;
+        /* In a set with more than RDB_SET_LISTPACK_DUP_SCAN_MAX elements that
+         * is loaded as a listpack, duplicates are searched in this hash table
+         * rather than with lpFind(), which would make loading O(N^2). It owns
+         * its elements and is released when the set is converted to a hash
+         * table. */
+        hashtable *dupSearchHashtable = NULL;
         for (i = 0; i < len; i++) {
             long long llval;
             sds sdsele;
 
             if ((sdsele = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
+                if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
                 decrRefCount(o);
                 return NULL;
             }
@@ -2265,11 +2276,29 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                         sdsfree(sdsele);
                         return NULL;
                     }
-                } else if (setTypeSize(o) < server.set_max_listpack_entries &&
-                           maxelelen <= server.set_max_listpack_value && lpSafeToAdd(NULL, sumelelen)) {
+                } else if (len <= server.set_max_listpack_entries && maxelelen <= server.set_max_listpack_value &&
+                           lpSafeToAdd(NULL, sumelelen)) {
                     /* We checked if it's safe to add one large element instead
                      * of many small ones. It's OK since lpSafeToAdd doesn't
-                     * care about individual elements, only the total size. */
+                     * care about individual elements, only the total size.
+                     * A set with more than set-max-listpack-entries elements
+                     * goes straight to a hash table below, since it would be
+                     * converted to one before the end anyway. */
+                    if (len > RDB_SET_LISTPACK_DUP_SCAN_MAX) {
+                        dupSearchHashtable = hashtableCreate(&setHashtableType);
+                        if (!hashtableTryExpand(dupSearchHashtable, len)) {
+                            rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
+                            hashtableRelease(dupSearchHashtable);
+                            sdsfree(sdsele);
+                            decrRefCount(o);
+                            return NULL;
+                        }
+                        /* The integers loaded so far take part in the dup search. */
+                        setTypeIterator *si = setTypeInitIterator(o);
+                        sds ele;
+                        while ((ele = setTypeNextObject(si)) != NULL) hashtableAdd(dupSearchHashtable, ele);
+                        setTypeReleaseIterator(si);
+                    }
                     setTypeConvert(o, OBJ_ENCODING_LISTPACK);
                 } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
                     rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
@@ -2284,19 +2313,31 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
                 if (setTypeSize(o) < server.set_max_listpack_entries && elelen <= server.set_max_listpack_value &&
                     lpSafeToAdd(objectGetVal(o), elelen)) {
-                    unsigned char *p = lpFirst(objectGetVal(o));
-                    if (p && lpFind(objectGetVal(o), p, (unsigned char *)sdsele, elelen, 0)) {
+                    int dup;
+                    if (dupSearchHashtable) {
+                        dup = !hashtableAdd(dupSearchHashtable, sdsele);
+                    } else {
+                        unsigned char *p = lpFirst(objectGetVal(o));
+                        dup = p && lpFind(objectGetVal(o), p, (unsigned char *)sdsele, elelen, 0);
+                    }
+                    if (dup) {
                         rdbReportCorruptRDB("Duplicate set members detected");
+                        if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
                         decrRefCount(o);
                         sdsfree(sdsele);
                         return NULL;
                     }
                     objectSetVal(o, lpAppend(objectGetVal(o), (unsigned char *)sdsele, elelen));
-                } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
-                    rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                    sdsfree(sdsele);
-                    decrRefCount(o);
-                    return NULL;
+                    if (dupSearchHashtable) sdsele = NULL; /* Owned by dupSearchHashtable. */
+                } else {
+                    if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
+                    dupSearchHashtable = NULL;
+                    if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
+                        rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
+                        sdsfree(sdsele);
+                        decrRefCount(o);
+                        return NULL;
+                    }
                 }
             }
 
@@ -2313,6 +2354,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                 sdsfree(sdsele);
             }
         }
+        if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
     } else if (rdbtype == RDB_TYPE_ZSET_2 || rdbtype == RDB_TYPE_ZSET) {
         /* Read sorted set value. */
         uint64_t zsetlen;

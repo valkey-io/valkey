@@ -518,3 +518,84 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
         assert_equal 1 [regexp -all {myself} [R 0 cluster nodes]]
     }
 }
+
+# Save the bus connection the server opens to our listener.
+proc accept_outbound_link {channel addr port} {
+    fconfigure $channel -translation binary -buffering none -blocking 0
+    set ::outbound_link $channel
+}
+
+start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
+    test "Self-named gossip on our outbound link does not free the link being read" {
+        # F is a fake peer.
+        set fake_node_id "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        set fake_tcp_port 45678
+
+        # F never answers A's PINGs, so use a long timeout to stop A from
+        # dropping the link mid-test.
+        R 0 config set cluster-node-timeout 15000
+
+        # Make A connect to our listener. This becomes A's outbound link to F.
+        set listener [socket -server accept_outbound_link -myaddr 127.0.0.1 0]
+        test_defer {close $listener}
+        set listener_port [lindex [fconfigure $listener -sockname] 2]
+        R 0 cluster meet 127.0.0.1 $fake_tcp_port $listener_port
+        set accept_timer [after 5000 {set ::outbound_link timeout}]
+        vwait ::outbound_link
+        after cancel $accept_timer
+        assert_not_equal $::outbound_link timeout "A never dialed the listener"
+        set conn $::outbound_link
+        test_defer {close $conn}
+
+        # Reply as F to finish the handshake, so A knows this link belongs to F.
+        set pongpkt [create_cluster_meet_packet $fake_node_id $fake_tcp_port $listener_port 0 0 0]
+        set pongpkt [string replace $pongpkt 12 13 [binary format S 1]]   ;# type PONG
+        puts -nonewline $conn $pongpkt
+        flush $conn
+        wait_for_condition 1000 10 {
+            [set node [cluster_get_node_by_id 0 $fake_node_id]] ne {} &&
+            ![cluster_has_flag $node handshake]
+        } else {
+            fail "Handshake with fake node never completed"
+        }
+        set addr_before [dict get [cluster_get_node_by_id 0 $fake_node_id] addr]
+
+        # A only takes a new address from gossip for a failing node, so mark F as
+        # FAIL. One FAIL message is enough.
+        set failpkt [create_cluster_meet_packet $fake_node_id $fake_tcp_port $listener_port 0 0 0]
+        set failpkt [string replace $failpkt 12 13 [binary format S 3]]   ;# type FAIL
+        append failpkt $fake_node_id
+        set failpkt [string replace $failpkt 4 7 [binary format I [string length $failpkt]]]
+        puts -nonewline $conn $failpkt
+        flush $conn
+        wait_for_condition 1000 10 {
+            [cluster_has_flag [cluster_get_node_by_id 0 $fake_node_id] fail]
+        } else {
+            fail "Fake node was never marked FAIL"
+        }
+
+        # Send a PING whose only gossip entry is F itself at a new address.
+        # Without the fix, A frees this link while still reading the PING.
+        set pongs [CI 0 cluster_stats_messages_pong_sent]
+        set pingpkt [create_cluster_meet_packet $fake_node_id $fake_tcp_port $listener_port 1 0 0]
+        set pingpkt [string replace $pingpkt 12 13 [binary format S 0]]   ;# type PING
+        append pingpkt $fake_node_id
+        append pingpkt [binary format II 0 0]                             ;# ping_sent, pong_received
+        append pingpkt [string range "127.0.0.2[string repeat "\x00" 46]" 0 45]
+        append pingpkt [binary format SSSSS 45679 $listener_port 1 0 0]   ;# port, cport, flags, pport, notused1
+        set pingpkt [string replace $pingpkt 4 7 [binary format I [string length $pingpkt]]]
+        puts -nonewline $conn $pingpkt
+        flush $conn
+
+        # A replies with a PONG only to a valid PING.
+        wait_for_condition 1000 10 {
+            [CI 0 cluster_stats_messages_pong_sent] > $pongs
+        } else {
+            fail "Self-named gossip PING was never answered with a PONG"
+        }
+
+        # A is still up and ignored the new address.
+        assert_equal "PONG" [R 0 ping]
+        assert_equal $addr_before [dict get [cluster_get_node_by_id 0 $fake_node_id] addr]
+    }
+}

@@ -2589,8 +2589,18 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
 
         if (fseek(fp, 0, SEEK_SET) == -1) goto readerr;
         rioInitWithFile(&rdb, fp);
-        if (rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE | (verify_crc ? RDBFLAGS_AOF_INTEGRITY : 0), NULL, aof_filepath) !=
-            RDB_OK) {
+        rioSetFileBuffer(&rdb, RIO_FILE_BUFFER_SIZE);
+        int rdb_ret = rdbLoadRio(&rdb, RDBFLAGS_AOF_PREAMBLE | (verify_crc ? RDBFLAGS_AOF_INTEGRITY : 0), NULL,
+                                 aof_filepath);
+        /* Seek fp back over the bytes the rio read ahead. Its read-ahead may
+         * have set the EOF indicator of fp, so readerr can't tell a failed seek
+         * from a truncated file. */
+        if (!rioReleaseFileBuffer(&rdb) && rdb_ret == RDB_OK) {
+            serverLog(LL_WARNING, "Error seeking in the append only file %s: %s", filename, strerror(errno));
+            ret = AOF_FAILED;
+            goto cleanup;
+        }
+        if (rdb_ret != RDB_OK) {
             if (old_style)
                 serverLog(LL_WARNING, "Error reading the RDB preamble of the AOF file %s, AOF loading aborted",
                           filename);
@@ -3713,6 +3723,7 @@ int rewriteAppendOnlyFile(char *filename) {
     }
 
     rioInitWithFile(&aof, fp);
+    rioSetFileBuffer(&aof, RIO_FILE_BUFFER_SIZE);
 
     if (server.aof_rewrite_incremental_fsync) {
         rioSetAutoSync(&aof, REDIS_AUTOSYNC_BYTES);
@@ -3740,6 +3751,7 @@ int rewriteAppendOnlyFile(char *filename) {
     }
 
     /* Make sure data will not remain on the OS's output buffers */
+    if (!rioReleaseFileBuffer(&aof)) goto werr;
     if (fflush(fp)) goto werr;
     if (fsync(fileno(fp))) goto werr;
     if (reclaimFilePageCache(fileno(fp), 0, 0) == -1) {
@@ -3766,6 +3778,7 @@ int rewriteAppendOnlyFile(char *filename) {
 
 werr:
     serverLog(LL_WARNING, "Write error writing append only file on disk: %s", strerror(errno));
+    rioReleaseFileBuffer(&aof);
     if (fp) fclose(fp);
     unlink(tmpfile);
     stopSaving(0);

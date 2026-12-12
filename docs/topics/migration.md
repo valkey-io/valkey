@@ -1,424 +1,144 @@
 ---
-title: Migration from Redis to Valkey
-description: How to migrate from Redis to Valkey and check Redis compatibility
+title: Migration to Valkey
+description: Choose how to move to Valkey from a RESP-compatible server
 ---
 
-This is a migration guide from Redis open source versions to Valkey.
-You will learn how to migrate a standalone Redis server instance and a Redis Cluster. 
+This guide helps you to move to Valkey from a server that speaks the RESP protocol.
+In this guide, that server is called the *source server*.
+It covers standalone instances and clusters.
+To move from a key-value store that doesn't speak RESP, export the data with that store's tools and import it into Valkey; this guide does **not** cover that.
 
-This guide provides migration steps for Redis server and Valkey deployed in Docker; however, they should also apply for other deployments.
-Refer to [install Valkey](installation.md) for installation options.
+## What Valkey accepts
 
-## Why to migrate to Valkey?
+Valkey accepts the following:
 
-Valkey is a vendor-neutral, open-source continuation of Redis OSS.
-It keeps compatibility with Redis OSS 7.2 and earlier versions while adding Valkey-specific features and improvements in later releases.
+* Clients: Valkey speaks RESP2 and RESP3. Client libraries that connect to the source server can connect to Valkey.
+* Replication: Valkey can replicate from a source server that supports `PSYNC` or `SYNC` and sends a snapshot Valkey can read.
+* Snapshot files: Valkey loads RDB files up to format version 11.
+* Any RESP server: If none of the above applies, Valkey can still receive a copy of every key over RESP.
+* Commands: For commands your application calls that Valkey doesn't have, see [Command mapping](migration-command-mapping.md).
 
-## Redis compatibility and migration options
+The examples in this guide were tested with Valkey 9.2.1.
+For more information on installation, refer to the [Install Valkey](installation.md) page.
 
-You can migrate a Redis server to Valkey.
-Valkey is compatible with Redis OSS 7.2 and all earlier open-source Redis versions, as Valkey 7.2.4 is a fork of Redis OSS 7.2.4.
-Migrating from one of these Redis versions to Valkey is effectively an upgrade.
+## Choose how to move
 
-> NOTE: In this guide, whenever a reference to a `redis-cli` or `valkey-cli` command is provided, the reference will only point to the Valkey version of the documentation.
+Answer the following three questions in order and stop at the first yes:
 
-Redis Community Edition (CE) version 7.4 and later produce data files that are not compatible with Valkey.
-It may be possible to migrate the data to Valkey from proprietary Redis versions and other Redis-like software, but it requires another method and is not covered by this document.
+1. **Is the source server only a cache, with the data kept in another database?**
+   Point your application at an empty Valkey server.
+   It fills up again as the application reads data that is missing from the cache.
+   Expect more cache misses, and more load on the other database, until Valkey has warmed up.
+   You don't need the rest of this guide.
 
-The following table provides migration options depending on the Redis version you run:
+2. **Can you change the application to write to both servers?**
+   [Write to both servers](#write-to-both-servers): new writes go to the source server and Valkey, and you switch reads to Valkey when it holds everything.
+   This works with any source server.
 
-| Redis source          | Valkey target       | Notes |
-|-----------------------|---------------------|-------|
-| OSS 2.x - 7.2.x       | Valkey 7.2 or later | Uses compatible protocol, configuration, and RDB/AOF formats. |
-| CE 7.4 and later      | n/a                 | Data files are not compatible with Valkey. |
+3. **Otherwise, move the data.**
+   Run the two checks below to find the method that works best for your source server.
 
-Compatibility details:
+## Find the method for your source server
 
-* Protocol: Valkey uses the RESP wire protocol and supports both RESP2 and RESP3. Existing Redis client libraries can connect to Valkey without code changes.
-* Persistence: Valkey reads and writes RDB and AOF files compatible with Redis OSS 7.2. RDB files produced by Redis CE 7.4 and later are not compatible.
-* Configuration: Valkey accepts Redis-style configuration files. Existing Redis OSS 7.2 configuration directives are supported, with additional Valkey-specific options for new features.
-* CLI: `redis-cli` works with Valkey servers, and `valkey-cli` works with Redis OSS servers.
-* INFO: Valkey reports `redis_version:7.2.4` in the [INFO](../commands/info.md) output for backward compatibility. Use `server_name` and `valkey_version` to detect the actual Valkey server and version.
-* Lua scripting: Existing scripts that use the `redis` namespace continue to work. Valkey also supports the `server` namespace and `SERVER_NAME`, `SERVER_VERSION`, and `SERVER_VERSION_NUM` globals.
-* Modules: Modules written for Redis OSS using the `RedisModule_` API work in Valkey. Valkey also provides the `ValkeyModule_` API and `valkeymodule.h` header for new modules.
+> **Tip:** If you already know which method works for your source server, go straight to [Replication](migration-standalone.md#replication), [Snapshot copy](migration-standalone.md#snapshot-copy), [Logical copy](migration-standalone.md#logical-copy), or [Migrate a cluster](migration-cluster.md).
 
-## Migrate a standalone instance
+Run these checks against a test Valkey server, **not** your production target.
+Replace `<source-host>` and `<source-port>` with the source server's host and port.
+The test server must be able to reach the source server over the network.
 
-To migrate a standalone Redis server to Valkey, you have the following options:
-
-* [Physical migration](#physical-migration) by copying the most recent on-disk snapshot from the Redis server to Valkey and starting Valkey server with it
-* [Setting up replication](#replication) between Redis and Valkey 
-* [Migrating specific keys](#migrate-specific-keys) 
-
-The example migration steps are provided for Redis 7.2.5 and Valkey version 7.2.6. 
-
-Note that Redis and Valkey Docker containers are considered stand-alone servers, if they are not part of a cluster.
-
-### Physical migration
-
-This is the easiest and fastest migration method. You make a fresh snapshot of your Redis instance and copy it over to Valkey. Valkey reads the data from the snapshot on startup and restores its contents into memory. The tradeoffs for this method are:
-
-* The downtime to shutdown Redis and wait for Valkey to load the data. 
-* Potential risk of data loss on instances with heavy writes. To prevent it, you must disconnect all active connections before starting the migration.
-
-To perform a physical migration:
-
-1. Disconnect all active connections to the Redis instance.
-
-2. Connect to your Redis container using `redis-cli`, and check the number of keys, using the `INFO KEYSPACE` command. This will be used later to verify that the entire database has been successfully migrated. In this example, `keys=6286` indicates that there are 6,286 keys in the database.
+1. Start a test Valkey server on port 6400:
 
    ```
-   $ redis-cli -h 127.0.0.1 -p 6379
-   redis 127.0.0.1:6379> INFO KEYSPACE
-   # Keyspace
-   db0:keys=6286,expires=0,avg_ttl=0
-   ```
-    
-3. Check the configuration for the directory (`dir`) where Redis stores its database files and the name of the database file (`dbfilename`). In this example, Redis saves the backup into the `/data/dump.rdb` file
-
-     > NOTE: If your Redis Docker container `/data` directory is mounted to a directory on your host, the RDB file is also written to that host directory.
-
-    ```
-    redis 127.0.0.1:6379> CONFIG GET dir dbfilename
-    1) "dir"
-    2) "/data"
-    3) "dbfilename"
-    4) "dump.rdb"
-    ```
-4. Create the backup file. Since all active connections have been disconnected for this example, the `redis-cli` [SAVE](../commands/save.md) command can be used to create the backup file.
-
-   ```
-   redis 127.0.0.1:6379> SAVE
-   OK
+   $ valkey-server --port 6400 --logfile "$PWD/replication-test.log" --daemonize yes
+   $ sleep 1
+   $ valkey-cli -p 6400 PING
+   PONG
    ```
 
-5. Exit  `redis-cli` by pressing `CTRL-D` or typing `exit`.
-6. Create a directory on your host to which you will mount the `/data` directory of the Valkey container.
-7. Copy the RDB file from Redis to Valkey, using one of the following:
+2. Run the checks in order: if the first check passes, skip the second.
 
-   - If the Redis and Valkey containers are both mounted to a host directory: 
-
-     Copy the RDB file from the host directory mounted to the Redis container to the host directory being mounted to the Valkey container.
-
-
-   - If the Redis container is not mounted to a host directory but the Valkey container is:
-
-     Use `docker cp` to copy the RDB file from within the Redis container to the host directory that will be mounted to your Valkey container.
-
-       > NOTE: You may also want to copy the RDB file to a second location as a backup.
-
-     ```
-     docker cp redis-container-name:/dir-name/dbfilename <path/on/host>/dbfilename
-     ```
-
-8. Stop the Redis server.
-9. Start Valkey:
-   > NOTE: If you enabled AOF in your Valkey configuration, disable it on the first start. Otherwise, the copied RDB file will not be imported into Valkey.
-
-   Run the following command:
-
-   ```
-   docker run -d --name valkey-container-name -v <path/on/host>:<path/in/Valkey/container> image-name
-   
-   ```
-
-10. To verify that the data has been successfully migrated, determine the number of keys in the Valkey database. If the migration is successful, then the number of keys in the Valkey database match the number of keys in the Redis database that you obtained in step 2:
-
-    ```
-    $ docker exec -it somevalkey valkey-cli
-    valkey 127.0.0.1:6379> INFO KEYSPACE
-    # Keyspace
-    db0:keys=6286,expires=0,avg_ttl=0
-    ```
-
-11. To exit `valkey-cli`, press `Ctrl-D` or type `exit`.
-
-### Replication
-
-To minimize the downtime during migration, you can use replication. Both Redis and Valkey allow replaying data on another server to handle the workload.
-
-In this scenario we will configure Valkey to be the replica of Redis. For illustrative purposes, both Redis and Valkey are running in separate Docker containers connected to the same network.
-
-1. Retrieve the IP address of the Redis container. Replace the `myredis` placeholder with the name of your container. In this example, `172.17.0.2` is returned as the IP address of the `myredis` container.
-
-   ```
-   $ docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' myredis
-   172.17.0.2
-   ```
-2. Determine the port on which your Redis container is exposed. Note that for clarity, not all of the fields are shown in the response. In this example, the `myredis` container is exposed on port `6379`.
-
-   ```
-   docker container ls
-   CONTAINER ID   ...     PORTS      NAMES
-   bffc575f261a   ...     6379/tcp   myvalkey
-   ab18318ce820   ...     6379/tcp   myredis
-   ```
-   
-3. Connect to your Valkey container and start the `valkey-cli` to configure replication using the [REPLICAOF](../commands/replicaof.md) command. In this example, the Redis IP address is `172.17.0.2` and the port is `6379`. Replace with the IP address and port of your Redis container obtained in steps 1 and 2.
-
-   ```
-   docker exec -it myvalkey valkey-cli
-   valkey 127.0.0.1:6379> REPLICAOF 172.17.0.2 6379
-   OK
-   ```
-   
-4. Check the replication status in Valkey using the `INFO REPLICATION` command. If `master_link_status:up` is present, then the Redis and Valkey servers are synchronized. [INFO Command](../commands/info.md) describes the different output fields.
-
-    ```
-    valkey 127.0.0.1:6379> INFO REPLICATION
-    # Replication
-    role:slave
-    master_host:172.17.0.2
-    master_port:6379
-    master_link_status:up
-    master_last_io_seconds_ago:4
-    master_sync_in_progress:0
-    ....
-    ```
-
-5. Once Redis and Valkey are synchronized, verify that your applications connect to Valkey and shut down your Redis instance.
-
-   > NOTE: Since the Redis 7.0 release, the `SHUTDOWN` command waits for a time period, set by the `shutdown-timeout` configuration variable, for any lagging replicas to sync. There may be potential data loss in the case where there are writes active on the Redis primary while it is syncing with the replica.
-
-   You can shut down Redis in one of the following ways:
-
-   * Using `redis-cli`:
-
-     ```
-     $ redis-cli SHUTDOWN
-     ```
-
-
-   * If Redis was started directly in the foreground (using redis-server), you can simply stop it by pressing `Ctrl-C` in the terminal where it is running.
-
-9. In your Valkey container, stop the Valkey replication using the `REPLICAOF` command with `NO ONE` as the options:
- 
-    ```
-    valkey 127.0.0.1:6379> REPLICAOF NO ONE
-    OK
-    ```
-10. You can verify that replication has stopped by running the `valkey-cli` command, `INFO REPLICATION`. If you see `role:master` and `connected_slaves:0`, then the Valkey container is now the master and is no longer connected to the Redis server. [INFO Command](../commands/info.md) describes the different output fields.
-
-    ```
-    127.0.0.1:6379> INFO REPLICATION
-    # Replication
-    role:master
-    connected_slaves:0
-    master_failover_state:no-failover
-    master_replid:8d48c4667129cdb5933f9a12a1d5e6a24899602b
-    master_replid2:602b7046ada6d2d6f0e89657e646d5932cc42791
-    master_repl_offset:1336
-    second_repl_offset:1337
-    repl_backlog_active:1
-    repl_backlog_size:1048576
-    repl_backlog_first_byte_offset:1
-    repl_backlog_histlen:1336
-    ```
-
-> NOTE: If not for backward compatibility, the Valkey project no longer uses the words "master" and "slave". Unfortunately, in this command these words are part of the protocol, so we’ll be able to remove such occurrences only when this API is naturally deprecated.
-
-### Migrate specific keys
-
-Both physical migration and replication migrate the entire keyspace over to Valkey. 
-
-There may be cases when you need to migrate only a specific set of critical keys. 
-The `redis-cli` command, [MIGRATE](../commands/migrate.md) is used to migrate one or more keys.
-
-Requirements for this example:
-
-- The Redis and Valkey Docker containers are on the same network and can communicate with each other.
-
-- The Redis and Valkey containers are running without authentication.
-
-Perform the following steps:
-
-1. Determine the keys you wish to migrate. In this example, the `message` and  `mydata` keys are being migrated from the `myredis` container, and the `redis-cli` is used to view their current values.
-   
-    ```
-    $ docker exec -it myredis redis-cli
-    redis 127.0.0.1:6379> GET message
-    "Hello Valkey"
-    redis 127.0.0.1:6379> HGETALL  mydata
-    1) "name"
-    2) "Alice"
-    3) "age"
-    4) "33"
-    5) "country"
-    6) "Brazil"
-    7) "favorite food"
-    8) "beans"
-    ```
-
-2. Retrieve the IP address of your Valkey container. Replace `myvalkey` with the name of your Valkey container.
-    
-    ```
-    $ docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' myvalkey
-    172.21.0.3
-    ```
-
-3. Start the `valkey-cli` in your Valkey container and get the database number using the `INFO KEYSPACE` command. In this example, the database number is `0` (db0).
-   
-   ```
-   valkey 127.0.0.1:6379> INFO KEYSPACE
-   # Keyspace
-   db0:keys=3,expires=0,avg_ttl=0
-   ```
-    > NOTE: If you haven't migrated or added any data to your Valkey database, then the `INFO KEYSPACE` command will not return any database number. You can use `0` for the `MIGRATE` command in step 4.
-   
-4. From the Redis server, run the `MIGRATE` command:
-    ```
-    MIGRATE valkey-ip valkey-port <key | ""> valkey-db-number timeout-value [COPY] [REPLACE] [AUTH password | AUTH2 username password] [KEYS key [key ...]]
-    ```
-    For example, to migrate the `message` and `mydata` keys to the Valkey instance with the IP address 172.21.0.3 and port 6379, the command would look similar to:
-
-    ```
-    redis 127.0.0.1:6379> MIGRATE 172.21.0.3 6379 "" 0 10 COPY REPLACE KEYS message mydata
-    ```
-    
-   where:
-   - `""` = Indicates that we are migrating multiple keys. You can use `key` name here if you are only migrating a single key.
-   - `0` = The database number.
-   - `10`= The maximum idle time, in milliseconds, allowed when communicating with the destination server.
-   - `COPY` = Do not remove the key from the Redis database.
-   - `REPLACE` = Replace existing key on the Valkey database.
-   - `KEYS` = We are migrating multiple keys, and it is followed by the key names.
-
-    
-
-7. Exit `redis-cli` by pressing `Ctrl-D` or typing `exit`.
-
-4. Connect to Valkey and check the migrated keys. replace `myvalkey` with the name of your Valkey container.
-   
-    ```
-    $ docker exec -it myvalkey valkey-cli
-    valkey 127.0.0.1:6379> GET message
-    "Hello Valkey"
-    valkey 127.0.0.1:6379> HGETALL mydata
-    1) "name"
-    2) "Alice"
-    3) "age"
-    4) "33"
-    5) "country"
-    6) "Brazil"
-    7) "favorite food"
-    8) "beans"
-    ....
-    ```
-
-## Migrate a Cluster
-
-This section demonstrates how to migrate a cluster. The first step is to add the required number of Valkey nodes to the existing cluster as replicas. Once the new Valkey nodes replicate the data, one Valkey replica is promoted to be a new primary for each Redis primary. After the migration, the Redis nodes are removed from the cluster.
-
-> NOTE: You can also use data migration tools such as [RIOT](https://redis.github.io/riot/#_introduction), [RedisShake](https://github.com/tair-opensource/RedisShake), and [Redis-Migrate-Tool](https://github.com/vipshop/redis-migrate-tool) but that is beyond the scope of this document.
-
-Requirements for this example:
-
-- The Redis and Valkey cluster nodes are on the same network and can communicate with each other.
-
-For this scenario, there is a Redis Cluster consisting of 3 primary and 3 replica nodes up and running. 
-
-To perform the migration:
-
-1.  Use the `redis-cli` on one of the cluster nodes to check the current state of the cluster and to ensure all nodes are connected and active. In this cluster, there are three primary (master) and three replica (slave) nodes.
-
-    ```
-    $ redis-cli -h 127.0.0.1 -p 6379 -c CLUSTER NODES
-    70beedebe43e422b275ee1a7bac0d3819dedca98 172.22.0.3:6379@16379 master - 0 1725450849000 1 connected 0-5460
-    8bbe836c59644f7395bbab09c6f8b36bc277e902 172.22.0.5:6379@16379 slave 58061fb2836bdb2f5a0973e1ccfd74a66166f329 0 1725450849510 3 connected
-    65061b94da5b481dc35c2df7dae13c233d4b3ad2 172.22.0.4:6379@16379 master - 0 1725450848000 2 connected 5461-10922
-    a242941d0e3edad27a954bc14ac3a3413f3040aa 172.22.0.7:6379@16379 slave 65061b94da5b481dc35c2df7dae13c233d4b3ad2 0 1725450849000 2 connected
-    3499854656f085ebb77b5b921389a91b7ae9d703 172.22.0.6:6379@16379 slave 70beedebe43e422b275ee1a7bac0d3819dedca98 0 1725450849829 1 connected
-    58061fb2836bdb2f5a0973e1ccfd74a66166f329 172.22.0.2:6379@16379 myself,master - 0 1725450846000 3 connected 10923-16383
-    ```
-
-2. Create a valkey.conf configuration file and specify the following parameters. Note that this configuration file enables clustering. [Valkey configuration file example](https://raw.githubusercontent.com/valkey-io/valkey/7.2/valkey.conf) provides a description of the various configuration arguments:
-
-    ```
-    # valkey.conf file
-    port 6379
-    cluster-enabled yes
-    cluster-config-file nodes.conf
-    cluster-node-timeout 5000
-    appendonly yes
-    ```
-
-3. Start a Valkey instance with your custom configuration file. The following command starts Valkey in Docker:
-
-    ```
-    $ docker run  -d -v myvalkey/conf:/usr/local/etc/valkey --name valkey-1 --net mynetwork valkey/valkey valkey-server /usr/local/etc/valkey/valkey.conf
-    ```
-
-   where:
-   * `myvalkey/conf` is a local directory containing your `valkey.conf` configuration file that is being mapped to the `/usr/local/etc/valkey` directory within the Docker Valkey container.
-   * `valkey-1` is the name of your container
-   * `mynetwork` is the name of the network where Redis cluster is running.
-   * `valkey/valkey` is the name of the Valkey image
-
-4. Retrieve the IP address of the Valkey instance; replacing `valkey-1` with the name of your container.
-
-    ```
-    $ docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' valkey-1
-    ```
-
-5. Add your new Valkey node to the Redis Cluster as a replica. Replace the `redis-1`, `valkey-node-ip`, and `existing-node-ip` placeholders with your values:
-
-    ```
-    $ docker exec -it redis-1 bash
-    $ redis-cli --cluster add-node valkey-node-ip:6379 existing-node-ip:6379 --cluster-replica
-    ```
-
-6. Check the cluster status. The output of the `CLUSTER NODES` command is described in [CLUSTER NODES](../commands/cluster-nodes.md).
-
-    ```
-    $ redis-cli -c CLUSTER NODES
-    ```
-
-    In the output, you will see the newly added node as a replica (slave). For example, we have added a Valkey node with the IP address `172.22.0.8:6379`. The cluster nodes list now includes a new entry as follows:
-
-    ```
-    a98d5bac59672597b8509f24970e413002f896b6 172.22.0.8:6379@16379 slave 58061fb2836bdb2f5a0973e1ccfd74a66166f329 0 1725451086000 3 connected
-    ```
-    
-7. Verify that your newly added Valkey node is recognized as a replica by running the `INFO REPLICATION` command. The output displays information about the node's primary.
-
-8. Start the `valkey-cli` in your new Valkey container and enter the following command to promote it to be primary. [CLUSTER FAILOVER](../commands/cluster-failover.md) provides additional information.
-
-   ```
-   docker exec -it valkey-container-name valkey-cli
-   valkey 127.0.0.1:6379> CLUSTER FAILOVER
-   OK
-   ```
-
-9. Use the `CLUSTER NODES` command to display the cluster state and verify that your new Valkey node is now a new primary.
-
-10. Repeat steps 3-9 to add 2 more Valkey nodes and replace the Redis primary nodes.
-11. Repeat steps 3-7 to add 3 Valkey replica nodes.
-
-    To add a replica to a specific primary, do the following:
-
-    a. Filter primary nodes. Connect to any node in the Cluster and run the following command, replacing `valkey-1` with then name of your Valkey container:
-
-       ```
-       $ docker exec -it valkey-1 bash
-       $ valkey-cli -c cluster nodes | grep master
-       70beedebe43e422b275ee1a7bac0d3819dedca98 172.22.0.3:6379@16379 master - 0 1725451135799 1 connected 0-5460
-       65061b94da5b481dc35c2df7dae13c233d4b3ad2 172.22.0.4:6379@16379 master - 0 1725451136000 2 connected 5461-10922
-       58061fb2836bdb2f5a0973e1ccfd74a66166f329 172.22.0.2:6379@16379 myself,master - 0 1725451136000 3 connected 10923-16383
-       ```
-    > NOTE: The node ID is the 40-character globally unique string that is generated when the node is created. In this example, `70beedebe43e422b275ee1a7bac0d3819dedca98` is the ID of the primary (master) node with the IP address `172.22.0.3:6379`. The ID of a node is required when adding a new Valkey replica to a specific primary in step b.
-    
-    b. Add a new node to a specific primary, replacing node-id with your node ID:
+   **Replication:**
+      Make the test server a replica of the source server, wait a few seconds, and compare the link and the key counts:
 
       ```
-      $ valkey-cli --cluster add-node 172.22.0.10:6379 172.22.0.2:6379 --cluster-replica --cluster-master-id node-id
+      $ valkey-cli -p 6400 REPLICAOF <source-host> <source-port>
+      OK
+      $ sleep 10
+      $ valkey-cli -p 6400 INFO REPLICATION | grep master_link_status
+      master_link_status:up
+      $ valkey-cli -p 6400 DBSIZE
+      (integer) 212
+      $ valkey-cli -h <source-host> -p <source-port> --scan | wc -l
+      212
       ```
-    
-12. Remove Redis nodes:
 
-     ```
-     redis-cli --cluster del-node 127.0.0.1:6379 node-id
-     ```
+      The check passes if the link is `up` and the two key counts match.
+      The check fails if the link stays `down` and `DBSIZE` returns `(integer) 0`. The reason is in `replication-test.log`.
+      Detach the test server when you're done:
 
-     The first argument is just a random node in the cluster, the second argument is the ID of the node you want to remove.
+      ```
+      $ valkey-cli -p 6400 REPLICAOF NO ONE
+      OK
+      ```
 
-> NOTE: If not for backward compatibility, the Valkey project no longer uses the words "master" and "slave". Unfortunately, in the given commands these words are part of the protocol, so we'll be able to remove such occurrences only when this API is naturally deprecated.
+   **Snapshot:**
+      Make the source server write a snapshot file, copy it into a new folder, and start a second test server on port 6401 with that folder as its data directory.
+      Replace `<snapshot-file>` with the source server's snapshot file; [Snapshot copy](migration-standalone.md#snapshot-copy), step 1, shows how to find it.
+
+      ```
+      $ valkey-cli -h <source-host> -p <source-port> SAVE
+      OK
+      $ mkdir snapshot-test
+      $ scp <source-host>:<snapshot-file> snapshot-test/dump.rdb
+      $ valkey-server --port 6401 --dir "$PWD/snapshot-test" --logfile "$PWD/snapshot-test.log" --daemonize yes
+      $ sleep 5
+      $ valkey-cli -p 6401 DBSIZE
+      (integer) 212
+      $ valkey-cli -p 6401 SHUTDOWN NOSAVE
+      ```
+
+      If `SAVE` returns `ERR Background save already in progress`, the source server is already writing a snapshot. Wait until `LASTSAVE` returns a newer time, then run `SAVE` again, and continue when it returns `OK`.
+      The check passes if the key count matches.
+      If `DBSIZE` returns `LOADING`, Valkey is still loading the snapshot: wait a few seconds and run it again.
+      If `DBSIZE` can't connect, Valkey couldn't load the snapshot, and the check fails. The reason is in `snapshot-test.log`.
+
+      > **Tip:** If Valkey couldn't load the snapshot because of `Can't handle RDB format version N`, you can try [relaxed loading](migration-compatibility.md#load-a-snapshot-with-a-newer-format-version) before you count the check as failed.
+
+3. When you're done with the checks, stop the test server:
+
+   ```
+   $ valkey-cli -p 6400 SHUTDOWN NOSAVE
+   ```
+
+| Result | Use | Downtime | If that doesn't suit you |
+|--------|-----|----------|--------------------------|
+| Replication passes | [Replication](migration-standalone.md#replication), or for a cluster, [add Valkey nodes and fail over](migration-cluster.md#add-valkey-nodes-and-fail-over) | Seconds | [Snapshot copy](migration-standalone.md#snapshot-copy) |
+| Only the snapshot passes | [Snapshot copy](migration-standalone.md#snapshot-copy) | Grows with the size of the data | [Logical copy](migration-standalone.md#logical-copy) |
+| Both fail | [Logical copy](migration-standalone.md#logical-copy), or for a cluster, [copy into a new Valkey cluster](migration-cluster.md#copy-into-a-new-valkey-cluster) | Grows with the size of the data | |
+
+> **Tip:** To move only some keys, use [`MIGRATE`](migration-standalone.md#move-only-some-keys) if the replication check passed, or a [logical copy](migration-standalone.md#logical-copy) with `--match` otherwise.
+
+## Migration steps
+
+With your chosen method from the table above:
+
+1. Check what your data needs:
+   * For a logical copy, check [Data types](migration-compatibility.md#data-types) and [Modules](migration-compatibility.md#modules), then go to step 2.
+   * For other methods, read the full [Migration compatibility](migration-compatibility.md) page.
+2. [Prepare the source server](migration-prepare.md): record the key count, types, and TTLs, check the commands your application calls, and recreate configuration and ACL users on Valkey.
+3. Migrate the data: [standalone instance](migration-standalone.md) or [cluster](migration-cluster.md).
+4. When the method page sends you there: [verify the data](migration-verify.md#verify-the-migrated-data), [switch clients](migration-verify.md#switch-clients-to-valkey), and keep a way to [roll back](migration-verify.md#roll-back).
+
+## Write to both servers
+
+This is an alternative for teams that can change their application code. New writes go to both servers while older keys are copied over, so it is not required to know whether Valkey can replicate from the source or load its snapshots.
+
+1. Create the Valkey server and recreate the source server's configuration and ACL users on it.
+2. Change the application so that every write, including deletes and expirations, goes to both servers.
+   If a write fails on one server, the application must retry it or record it, or the two servers drift apart.
+3. Copy the keys that existed before step 2.
+   If every key has a TTL, you can wait for the old keys to expire instead.
+   Otherwise, run a [logical copy](migration-standalone.md#logical-copy) while the application writes to both servers.
+   A key that the application changes while the copy reads it can end up with the older value on Valkey, so run the copy when writes are few.
+4. [Verify the data](migration-verify.md#verify-the-migrated-data).
+5. Switch reads to Valkey, then stop writing to the source server.

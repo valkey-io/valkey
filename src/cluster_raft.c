@@ -4911,14 +4911,20 @@ static sds clusterRaftAppendInfoFields(sds info) {
     clusterRaftState *rs = RAFT_STATE();
 
     /* Common cluster state fields. */
-    int slots_assigned = 0, slots_ok = 0;
+    int slots_assigned = 0, slots_ok = 0, slots_pfail = 0, slots_fail = 0;
     dictIterator *di = dictGetIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         clusterNode *node = dictGetVal(de);
         if (node->numslots) {
             slots_assigned += node->numslots;
-            slots_ok += node->numslots;
+            if (nodeFailed(node)) {
+                slots_fail += node->numslots;
+            } else if (nodeTimedOut(node)) {
+                slots_pfail += node->numslots;
+            } else {
+                slots_ok += node->numslots;
+            }
         }
     }
     dictReleaseIterator(di);
@@ -4928,13 +4934,13 @@ static sds clusterRaftAppendInfoFields(sds info) {
                      "cluster_state:%s\r\n"
                      "cluster_slots_assigned:%i\r\n"
                      "cluster_slots_ok:%i\r\n"
-                     "cluster_slots_pfail:0\r\n"
-                     "cluster_slots_fail:0\r\n"
+                     "cluster_slots_pfail:%i\r\n"
+                     "cluster_slots_fail:%i\r\n"
                      "cluster_known_nodes:%U\r\n"
                      "cluster_size:%i\r\n"
                      "cluster_config_save_status:%s\r\n"
                      "cluster_config_last_save_time:%I\r\n",
-                     statestr, slots_assigned, slots_ok,
+                     statestr, slots_assigned, slots_ok, slots_pfail, slots_fail,
                      (unsigned long long)dictSize(server.cluster->nodes),
                      server.cluster->size,
                      (atomic_load_explicit(&server.cluster_config_save_status, memory_order_relaxed) == C_OK) ? "ok" : "err",

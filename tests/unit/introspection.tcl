@@ -816,6 +816,12 @@ start_server {tags {"introspection"}} {
         assert_error "ERR Unknown client type*" {r client list not-type wrong_type}
 
         assert_error "ERR No such user*" {r client list not-user wrong_user}
+
+        # ID and NOT-ID take at least one client ID, also before another filter.
+        assert_error "ERR syntax error" {r client list id type normal}
+        assert_error "ERR syntax error" {r client list type normal id}
+        assert_error "ERR syntax error" {r client list not-id type normal}
+        assert_error "ERR syntax error" {r client list type normal not-id}
     }
 
     proc get_client_tot_in_out_cmds {id} {
@@ -898,6 +904,12 @@ start_server {tags {"introspection"}} {
         assert_error "ERR *not an integer or out of range*" {r client kill maxage str}
         assert_error "ERR *not an integer or out of range*" {r client kill maxage 9999999999999999999}
         assert_error "ERR *greater than 0*" {r client kill maxage -1}
+
+        # ID and NOT-ID take at least one client ID, also before another filter.
+        assert_error "ERR syntax error*" {r client kill id type normal}
+        assert_error "ERR syntax error*" {r client kill maxage 1000000 id}
+        assert_error "ERR syntax error*" {r client kill not-id maxage 1000000}
+        assert_error "ERR syntax error*" {r client kill maxage 1000000 not-id}
     }
 
     test {CLIENT KILL maxAGE will kill old clients} {

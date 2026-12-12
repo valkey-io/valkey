@@ -2941,7 +2941,7 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
     connSetReadHandler(conn, NULL);
 }
 
-/* Helper function to update the full sync duration metric for both single/dual channel replication. */
+/* Update the full sync duration metric for single-channel replication. */
 static void captureReplFullSyncCompleteDuration(void) {
     if (server.repl_full_sync_start_time) {
         server.repl_full_sync_complete_duration_ms = elapsedMs(server.repl_full_sync_start_time);
@@ -4156,8 +4156,12 @@ int streamReplDataBufToDb(client *c) {
 int dualChannelSyncSuccess(bool rdb_just_loaded, int disk_based_sync) {
     server.primary_initial_offset = server.repl_provisional_primary.reploff;
     replicationResurrectProvisionalPrimary();
-    /* Finalize full sync duration here to exclude backlog draining/streaming time to be consistent with single channel. */
-    captureReplFullSyncCompleteDuration();
+    /* Measure before draining the buffer, but publish only if the sync succeeds. */
+    long long full_sync_duration_ms = -1;
+    if (server.repl_full_sync_start_time) {
+        full_sync_duration_ms = elapsedMs(server.repl_full_sync_start_time);
+        server.repl_full_sync_start_time = 0;
+    }
     if (rdb_just_loaded) replicaSetupAfterRdbLoad(disk_based_sync);
     /* Wait for the accumulated buffer to be processed before reading any more replication updates */
     if (server.pending_repl_data.blocks && streamReplDataBufToDb(server.primary) == C_ERR) {
@@ -4177,6 +4181,7 @@ int dualChannelSyncSuccess(bool rdb_just_loaded, int disk_based_sync) {
     replicationSendAck(); /* Send ACK to notify primary that replica is synced */
     server.rdb_client_id = -1;
     server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_STATE_NONE;
+    if (full_sync_duration_ms >= 0) server.repl_full_sync_complete_duration_ms = full_sync_duration_ms;
     return C_OK;
 }
 

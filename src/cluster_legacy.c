@@ -3351,6 +3351,11 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
     uint16_t dirty_slots[CLUSTER_SLOTS];
     int dirty_slots_count = 0;
     int delete_dirty_slots = 0;
+    /* Bitmap of dirty slots that were being exported via atomic slot migration
+     * at the time of the topology update. We must capture this before
+     * clusterUpdateSlotExportsOnOwnershipChange() finishes the jobs below. */
+    unsigned char dirty_slots_exporting[CLUSTER_SLOTS / 8];
+    memset(dirty_slots_exporting, 0, sizeof(dirty_slots_exporting));
 
     /* Handle importing/exporting slots which have topology updates. */
     int exporting_slots_count = 0;
@@ -3423,12 +3428,14 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
 
                 /* Was this slot mine, and still contains keys? Mark it as
                  * a dirty slot. */
+                bool is_exporting = clusterIsSlotExporting(j);
                 if (server.cluster->slots[j] == myself && countKeysInSlot(j) && sender != myself) {
                     dirty_slots[dirty_slots_count] = j;
                     dirty_slots_count++;
+                    if (is_exporting) bitmapSetBit(dirty_slots_exporting, j);
                 }
 
-                if (clusterIsSlotExporting(j)) exporting_slots_count++;
+                if (is_exporting) exporting_slots_count++;
 
                 if (clusterIsSlotImporting(j)) importing_slots_count++;
 
@@ -3656,7 +3663,12 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
         for (int j = 0; j < dirty_slots_count; j++) {
             serverLog(LL_NOTICE, "Deleting keys in dirty slot %d on node %.40s (%s) in shard %.40s", dirty_slots[j],
                       myself->name, humanNodename(myself), myself->shard_id);
-            delKeysInSlot(dirty_slots[j], server.lazyfree_lazy_server_del, true, false);
+            /* If the dirty slot was being exported via atomic slot migration,
+             * propagate a single CLUSTER FLUSHSLOT instead of one DEL/UNLINK
+             * per key. Slots lost for any other reason (e.g. operator SETSLOT,
+             * legacy migration or forced takeover) keep per-key propagation. */
+            bool propagate_as_flushslot = bitmapTestBit(dirty_slots_exporting, dirty_slots[j]);
+            delKeysInSlot(dirty_slots[j], server.lazyfree_lazy_server_del, true, false, propagate_as_flushslot);
         }
     }
 }
@@ -7698,7 +7710,7 @@ int verifyClusterConfigWithData(void) {
                           in->name, humanNodename(in), in->shard_id, j,
                           slot_owner->name, humanNodename(slot_owner), slot_owner->shard_id);
             }
-            delKeysInSlot(j, server.lazyfree_lazy_server_del, true, false);
+            delKeysInSlot(j, server.lazyfree_lazy_server_del, true, false, false);
         }
     }
     if (update_config) {
@@ -8372,17 +8384,85 @@ void removeChannelsInSlot(unsigned int slot) {
     pubsubShardUnsubscribeAllChannelsInSlot(slot);
 }
 
-/* Remove all the keys in the specified hash slot.
- * The number of removed items is returned. */
-unsigned int delKeysInSlot(unsigned int hashslot, int lazy, bool propagate_del, bool send_del_event) {
-    if (!countKeysInSlot(hashslot)) return 0;
+/* Queue a CLUSTER FLUSHSLOT for replicas and the AOF during atomic slot
+ * migration cleanup.
+ *
+ * Must be called inside an execution unit: the command is only queued here and
+ * goes out when that unit ends, together with everything else the unit
+ * propagates (see delKeysInSlotDetached()). */
+static void propagateFlushSlot(unsigned int hashslot, int lazy) {
+    robj *argv[4];
+    argv[0] = shared.cluster;
+    argv[1] = createStringObject("FLUSHSLOT", 9);
+    argv[2] = createStringObjectFromLongLong(hashslot);
+    /* Always say how to free. Without the argument a replica falls back to its
+     * own lazyfree-lazy-user-flush, which is not the config that decided
+     * 'lazy' on the primary. */
+    argv[3] = lazy ? createStringObject("ASYNC", 5) : createStringObject("SYNC", 4);
 
-    /* We may lose a slot during the pause. We need to track this
-     * state so that we don't assert in propagateNow(). */
-    server.server_del_keys_in_slot = 1;
+    /* The primary decided to drop the slot, so this must reach the replicas no
+     * matter what, like propagateDeletion() does for a single key.
+     *
+     * CLUSTER FLUSHSLOT is database agnostic, so use dbid -1 to avoid
+     * emitting an unnecessary SELECT in the replication stream / AOF. */
+    int prev_replication_allowed = server.replication_allowed;
+    server.replication_allowed = 1;
+    alsoPropagate(-1, argv, 4, PROPAGATE_REPL | PROPAGATE_AOF, hashslot);
+    server.replication_allowed = prev_replication_allowed;
+
+    decrRefCount(argv[1]);
+    decrRefCount(argv[2]);
+    decrRefCount(argv[3]);
+}
+
+/* Keys of a slot whose table was detached by delKeysInSlot() can still matter
+ * to clients that WATCH them or are blocked on them. Find those through the
+ * (usually small) watched and blocking key dicts of the db instead of walking
+ * every key of the slot. */
+static void signalDetachedSlotKeys(serverDb *db, hashtable *keys, unsigned int hashslot) {
+    dict *dicts[2] = {db->watched_keys, db->blocking_keys_unblock_on_nokey};
+    for (int d = 0; d < 2; d++) {
+        if (dictSize(dicts[d]) == 0) continue;
+
+        /* Collect first: touchWatchedKey() unwatches the client's keys, which
+         * deletes entries from watched_keys while we would be iterating it. */
+        list *matched = listCreate();
+        dictIterator *di = dictGetIterator(dicts[d]);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            robj *key = dictGetKey(de);
+            sds k = objectGetVal(key);
+            if (keyHashSlot(k, sdslen(k)) != hashslot) continue;
+            incrRefCount(key);
+            listAddNodeTail(matched, key);
+        }
+        dictReleaseIterator(di);
+
+        listIter li;
+        listNode *ln;
+        listRewind(matched, &li);
+        while ((ln = listNext(&li))) {
+            robj *key = ln->value;
+            void *val;
+            if (hashtableFind(keys, objectGetVal(key), &val)) {
+                if (d == 0) {
+                    touchWatchedKey(db, key);
+                } else {
+                    signalDeletedKeyAsReady(db, key, ((robj *)val)->type);
+                }
+            }
+            decrRefCount(key);
+        }
+        listRelease(matched);
+    }
+}
+
+/* Remove the keys of a slot one by one, each in its own execution unit, so
+ * that every deletion is propagated (DEL/UNLINK) together with its side
+ * effects. Used when the slot was lost for a reason other than atomic slot
+ * migration, e.g. operator SETSLOT, legacy migration or a takeover. */
+static unsigned int delKeysInSlotPerKey(unsigned int hashslot, int lazy, bool propagate_del, bool send_del_event) {
     unsigned int j = 0;
-    int before_execution_nesting = server.execution_nesting;
-
     serverDb *db;
     forEachCreatedDb(db) {
         kvstoreHashtableIterator *kvs_di = NULL;
@@ -8398,7 +8478,6 @@ unsigned int delKeysInSlot(unsigned int hashslot, int lazy, bool propagate_del, 
             } else {
                 dbSyncDelete(db, key);
             }
-            // if is command, skip del propagate
             if (propagate_del) propagateDeletion(db, key, lazy, hashslot);
             signalModifiedKey(NULL, db, key);
             if (send_del_event) {
@@ -8417,6 +8496,181 @@ unsigned int delKeysInSlot(unsigned int hashslot, int lazy, bool propagate_del, 
             server.dirty++;
         }
         kvstoreReleaseHashtableIterator(kvs_di);
+    }
+    return j;
+}
+
+/* Remove all the keys of a slot at once, by detaching the slot's hash tables
+ * (keys, expires and keys with volatile items) from every database.
+ *
+ * The whole cleanup is a single execution unit:
+ *  1. If 'propagate_flushslot' is set, queue a CLUSTER FLUSHSLOT.
+ *  2. Fire the module unlink events while the keys are still in the keyspace,
+ *     so that a module can still open them by name, as for DEL.
+ *  3. Detach the tables of every database, replacing them with fresh ones.
+ *  4. Fire the remaining notifications on the detached tables.
+ *  5. Release the detached tables, in the background when 'lazy' is set.
+ *  6. End the execution unit: the module post notification jobs run, and
+ *     everything queued is propagated at once.
+ *
+ * This has the following properties:
+ *  - The FLUSHSLOT and all the side effects of the cleanup reach replicas and
+ *    the AOF as one MULTI/EXEC, so a replica never applies the flush without
+ *    its side effects.
+ *  - Keys written into the slot by module callbacks after the detach, in any
+ *    database, land in the fresh tables and are neither re-iterated nor
+ *    deleted. They follow the FLUSHSLOT in the transaction, so they also
+ *    survive on replicas and in the AOF.
+ *  - No per-key snapshot is needed, so the memory overhead does not depend on
+ *    the slot size. */
+static unsigned int delKeysInSlotDetached(unsigned int hashslot, int lazy, bool propagate_flushslot, bool send_del_event) {
+    unsigned int j = 0;
+    serverDb *db;
+
+    enterExecutionUnit(1, 0);
+    if (propagate_flushslot) propagateFlushSlot(hashslot, lazy);
+
+    /* Walking every key is only needed when someone wants to hear about each
+     * one: a module, clients subscribed to keyspace events (CLUSTER FLUSHSLOT)
+     * or client tracking. Otherwise the keys only matter to WATCH and blocked
+     * clients, which signalDetachedSlotKeys() handles without walking the
+     * slot. */
+    bool per_key = moduleNeedsPerKeyDeleteEvents() || server.tracking_clients ||
+                   (send_del_event && (server.notify_keyspace_events & NOTIFY_GENERIC));
+
+    /* The unlink event is meant to fire while the key is still reachable, so
+     * fire it before detaching anything. */
+    if (moduleNeedsKeyUnlinkEvents()) {
+        forEachCreatedDb(db) {
+            kvstoreHashtableIterator *kvs_di = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE);
+            void *next;
+            while (kvstoreHashtableIteratorNext(kvs_di, &next)) {
+                robj *val = next;
+                sds sdskey = objectGetKey(val);
+                robj *key = createStringObject(sdskey, sdslen(sdskey));
+                /* The callback may replace the value (e.g. VM_StringDMA), so
+                 * retain it like dbGenericDeleteWithDictIndex() does. */
+                incrRefCount(val);
+                moduleNotifyKeyUnlink(key, val, db->id, DB_FLAG_KEY_DELETED);
+                decrRefCount(val);
+                decrRefCount(key);
+            }
+            kvstoreReleaseHashtableIterator(kvs_di);
+        }
+    }
+
+    /* Detach the slot's hash tables from the kvstores of *every* database
+     * before firing any other notification. From this point on the keys are no
+     * longer reachable from the database. Doing this in a separate pass is
+     * required: a module callback fired for a key in db i may write into the
+     * same slot of another db j, and that write must land in a fresh table
+     * rather than in a table we are about to release. */
+    hashtable **old_keys = zcalloc(sizeof(hashtable *) * server.dbnum);
+    hashtable **old_expires = zcalloc(sizeof(hashtable *) * server.dbnum);
+    hashtable **old_volatile = zcalloc(sizeof(hashtable *) * server.dbnum);
+    forEachCreatedDb(db) {
+        old_keys[db->id] = kvstoreDetachHashtable(db->keys, hashslot);
+        old_expires[db->id] = kvstoreDetachHashtable(db->expires, hashslot);
+        old_volatile[db->id] = kvstoreDetachHashtable(db->keys_with_volatile_items, hashslot);
+    }
+
+    for (int i = 0; i < server.dbnum; i++) {
+        db = server.db[i];
+        if (db == NULL) continue;
+
+        if (!old_keys[i]) {
+            if (old_expires[i]) hashtableRelease(old_expires[i]);
+            if (old_volatile[i]) hashtableRelease(old_volatile[i]);
+            continue;
+        }
+
+        /* signalDetachedSlotKeys() scans the db's watched and blocking key
+         * dicts, which is only cheaper than walking the slot while those are
+         * no larger than the slot. Otherwise walk the slot, so that flushing
+         * many small slots doesn't scan every watched key of the db each time. */
+        unsigned long count = hashtableSize(old_keys[i]);
+        if (!per_key && dictSize(db->watched_keys) + dictSize(db->blocking_keys_unblock_on_nokey) <= count) {
+            signalDetachedSlotKeys(db, old_keys[i], hashslot);
+            j += count;
+            server.dirty += count;
+            goto release;
+        }
+
+        /* Fire the per-key notifications. The values remain owned by the
+         * detached 'old_keys' table and are released together with it below. */
+        hashtableIterator di;
+        hashtableInitIterator(&di, old_keys[i], HASHTABLE_ITER_SAFE);
+        void *next;
+        while (hashtableNext(&di, &next)) {
+            robj *val = next;
+            sds sdskey = objectGetKey(val);
+            robj *key = createStringObject(sdskey, sdslen(sdskey));
+
+            /* Unblock any module clients or clients using a blocking XREADGROUP */
+            signalDeletedKeyAsReady(db, key, val->type);
+            signalModifiedKey(NULL, db, key);
+            if (send_del_event) {
+                /* In the `cluster flushslot` scenario, the keys are actually deleted so notify everyone. */
+                notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, db->id);
+            } else {
+                /* The keys are not actually logically deleted from the database, just moved to another node.
+                 * The modules needs to know that these keys are no longer available locally, so just send the
+                 * keyspace notification to the modules, but not to clients. */
+                moduleNotifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, db->id);
+            }
+            decrRefCount(key);
+            j++;
+            server.dirty++;
+        }
+        hashtableCleanupIterator(&di);
+
+    release:
+        /* Release the detached tables. The 'old_keys' table owns the values and
+         * frees them through its entry destructor; the expires and volatile
+         * items tables only hold references to the same objects. */
+        if (lazy) {
+            freeSlotHashtablesAsync(old_keys[i], old_expires[i], old_volatile[i]);
+        } else {
+            hashtableRelease(old_keys[i]);
+            if (old_expires[i]) hashtableRelease(old_expires[i]);
+            if (old_volatile[i]) hashtableRelease(old_volatile[i]);
+        }
+    }
+    zfree(old_keys);
+    zfree(old_expires);
+    zfree(old_volatile);
+
+    /* Run the post notification jobs and propagate the FLUSHSLOT with all the
+     * side effects of the cleanup. When called from a command (CLUSTER
+     * FLUSHSLOT) this is a nested unit and the command's own unit does it. */
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+    return j;
+}
+
+/* Remove all the keys in the specified hash slot.
+ * The number of removed items is returned.
+ *
+ * If 'propagate_del' is set, the deletion is propagated to replicas and AOF:
+ *  - as a single CLUSTER FLUSHSLOT when 'propagate_as_flushslot' is also set
+ *    (atomic slot migration cleanup), see delKeysInSlotDetached();
+ *  - as one DEL/UNLINK per key otherwise, see delKeysInSlotPerKey().
+ *
+ * Without 'propagate_del' (the CLUSTER FLUSHSLOT command, which is replicated
+ * as itself) the slot is also dropped at once. */
+unsigned int delKeysInSlot(unsigned int hashslot, int lazy, bool propagate_del, bool send_del_event, bool propagate_as_flushslot) {
+    if (!countKeysInSlot(hashslot)) return 0;
+
+    /* We may lose a slot during the pause. We need to track this
+     * state so that we don't assert in propagateNow(). */
+    server.server_del_keys_in_slot = 1;
+    unsigned int j;
+    int before_execution_nesting = server.execution_nesting;
+
+    if (propagate_del && !propagate_as_flushslot) {
+        j = delKeysInSlotPerKey(hashslot, lazy, propagate_del, send_del_event);
+    } else {
+        j = delKeysInSlotDetached(hashslot, lazy, propagate_del, send_del_event);
     }
 
     /* The slot's keys have been removed locally (flushed or migrated away), so

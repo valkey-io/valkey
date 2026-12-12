@@ -266,6 +266,103 @@ start_cluster 2 2 [list config_lines $modules] {
         }
         close_replication_stream $repl
     }
+
+    test "Verify keys deletion and notification effects happened on atomic slot migration are replicated with CLUSTER FLUSHSLOT in one multi exec" {
+        # Slot 16383 ({6ZJ}) is owned by master2. Populate it, then move it to
+        # master1 with atomic slot migration. On the exporting side (master2)
+        # the cleanup must propagate a single CLUSTER FLUSHSLOT, followed by
+        # the module notification side effects in the same transaction, so that
+        # the replica never applies the flush without them and anything the
+        # module writes during the cleanup survives on the replica.
+        $master2 set count_dels_1_{6ZJ} 1
+        $master2 set count_dels_2_{6ZJ} 1
+        set dels_before [$master2 keyspace.get_dels]
+        set before_deleted_len [$master2 llen before_deleted]
+        assert_equal $dels_before [$replica2 keyspace.get_dels]
+        wait_for_ofs_sync $master2 $replica2
+        assert_equal 2 [$replica2 cluster countkeysinslot 16383]
+
+        set repl [attach_to_replication_stream_on_connection -1]
+
+        $master2 cluster migrateslots slotsrange 16383 16383 node [$master1 cluster myid]
+        wait_for_condition 100 100 {
+            [$master1 cluster countkeysinslot 16383] eq 2 &&
+            [$master2 cluster countkeysinslot 16383] eq 0
+        } else {
+            fail "slot 16383 was not migrated to master1"
+        }
+        wait_for_cluster_propagation
+
+        # The module del callback ran once per key on the primary and its
+        # replicated side effect (keyspace.incr_dels) reached the replica.
+        wait_for_condition 50 100 {
+            [$master2 keyspace.get_dels] eq [expr {$dels_before + 2}]
+        } else {
+            fail "master did not run the del notification for the migrated keys"
+        }
+        wait_for_condition 50 100 {
+            [$replica2 keyspace.get_dels] eq [expr {$dels_before + 2}]
+        } else {
+            fail "replica did not increase del counter"
+        }
+
+        # The whole cleanup is one transaction: exactly one FLUSHSLOT first, no
+        # per-key DEL/UNLINK, then the side effects of the del notifications
+        # (keyspace.incr_dels) and, last, the post notification jobs queued by
+        # the key unlink events (lpush). FLUSHSLOT itself is database agnostic
+        # (no SELECT before it); the SELECT is only emitted for the first
+        # db-bound command after our listener attached.
+        assert_replication_stream $repl {
+            {multi}
+            {cluster FLUSHSLOT 16383 ASYNC}
+            {select 0}
+            {keyspace.incr_dels}
+            {keyspace.incr_dels}
+            {lpush before_deleted count_dels_*_{6ZJ}}
+            {lpush before_deleted count_dels_*_{6ZJ}}
+            {exec}
+        }
+        close_replication_stream $repl
+
+        # The replica dropped the slot and kept the module's post-notification writes.
+        wait_for_condition 50 100 {
+            [$replica2 cluster countkeysinslot 16383] eq 0
+        } else {
+            fail "replica did not flush slot 16383"
+        }
+        $replica2 readonly
+        assert_equal [expr {$before_deleted_len + 2}] [$replica2 llen before_deleted]
+        assert_equal [expr {$before_deleted_len + 2}] [$master2 llen before_deleted]
+    }
+
+    test "A key written into the slot by a module during atomic slot migration cleanup survives on primary and replica" {
+        # Slot 16381 ({0TG}) is owned by master2. When 'recreate_{0TG}' is
+        # deleted, the keyspace_events module writes 'recreated_{0TG}' (same
+        # slot) from a post notification job. That write happens during the
+        # cleanup of the migrated slot, so it must not be dropped with the
+        # slot, neither on the primary nor on the replica.
+        $master2 set recreate_{0TG} 1
+        wait_for_ofs_sync $master2 $replica2
+
+        $master2 cluster migrateslots slotsrange 16381 16381 node [$master1 cluster myid]
+        wait_for_condition 100 100 {
+            [$master1 cluster countkeysinslot 16381] eq 1 &&
+            [lindex [$master2 cluster getkeysinslot 16381 10] 0] eq "recreated_{0TG}"
+        } else {
+            fail "slot 16381 was not migrated, or the module's key did not survive on master2"
+        }
+        assert_equal 1 [$master2 cluster countkeysinslot 16381]
+        assert_equal "recreate_{0TG}" [lindex [$master1 cluster getkeysinslot 16381 10] 0]
+
+        wait_for_condition 50 100 {
+            [$replica2 cluster getkeysinslot 16381 10] eq [$master2 cluster getkeysinslot 16381 10]
+        } else {
+            fail "replica does not have the same keys as its primary in slot 16381"
+        }
+
+        # Cleanup
+        $master2 cluster flushslot 16381
+    }
 }
 
 set testmodule [file normalize tests/modules/basics.so]
@@ -503,6 +600,22 @@ start_cluster 2 0 {overrides {cluster-node-timeout 1000}} {
 
 }
 
+start_cluster 1 0 {} {
+    test "Flush slot from a module's OnLoad calls the unlink callback of its type" {
+        set testmodule [file normalize tests/modules/test_lazyfree.so]
+
+        # The test config enables keyspace events, which makes CLUSTER
+        # FLUSHSLOT visit every key whether or not a module needs it.
+        R 0 config set notify-keyspace-events ""
+
+        # The module creates a value of its type and flushes its slot from
+        # OnLoad, before it is registered.
+        assert_equal {OK} [R 0 MODULE LOAD $testmodule flushslot lazykey]
+        assert_equal 0 [R 0 exists lazykey]
+        assert_equal 1 [R 0 lazyfreelink.unlinkcount]
+    }
+}
+
 set testmodule [file normalize tests/modules/blockonkeys.so]
 set modules [list loadmodule $testmodule]
 start_cluster 1 0 [list config_lines $modules] {
@@ -535,6 +648,29 @@ start_cluster 1 0 [list config_lines $modules] {
         assert_equal [s blocked_clients] 0
 
         $rd close
+    }
+}
+
+set testmodule [file normalize tests/modules/hooks.so]
+set modules [list loadmodule $testmodule]
+start_cluster 2 0 [list config_lines $modules] {
+    test "Module key event fires while the key is still in the keyspace during atomic slot migration cleanup" {
+        set master1 [srv 0 client]
+        set master2 [srv -1 client]
+
+        # Slot 16383 ({6ZJ}) is owned by master2. On the key event, the hooks
+        # module re-opens the key by name and asserts it is still there.
+        $master2 set hooks_{6ZJ} abc
+        $master2 cluster migrateslots slotsrange 16383 16383 node [$master1 cluster myid]
+        wait_for_condition 100 100 {
+            [$master1 cluster countkeysinslot 16383] eq 1 &&
+            [$master2 cluster countkeysinslot 16383] eq 0
+        } else {
+            fail "slot 16383 was not migrated to master1"
+        }
+
+        assert_equal PONG [$master2 ping]
+        assert_equal {abc deleted} [$master2 hooks.is_key_removed hooks_{6ZJ}]
     }
 }
 

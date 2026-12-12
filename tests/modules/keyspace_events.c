@@ -65,9 +65,38 @@ static int KeySpace_NotificationLoaded(ValkeyModuleCtx *ctx, int type, const cha
     return VALKEYMODULE_OK;
 }
 
+static void KeySpace_RecreateKeyFreePD(void *pd) {
+    ValkeyModule_FreeString(NULL, pd);
+}
+
+/* Post notification job: writes the key named by 'pd' and replicates the write. */
+static void KeySpace_RecreateKeyJob(ValkeyModuleCtx *ctx, void *pd) {
+    ValkeyModuleString *key_name = pd;
+    ValkeyModuleString *val = ValkeyModule_CreateString(ctx, "recreated", 9);
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, key_name, VALKEYMODULE_WRITE);
+    ValkeyModule_StringSet(key, val);
+    ValkeyModule_CloseKey(key);
+    ValkeyModule_Replicate(ctx, "SET", "ss", key_name, val);
+    ValkeyModule_FreeString(ctx, val);
+}
+
 static int KeySpace_NotificationGeneric(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
     VALKEYMODULE_NOT_USED(type);
     const char *key_str = ValkeyModule_StringPtrLen(key, NULL);
+    if (strncmp(key_str, "recreate_", 9) == 0 && strcmp(event, "del") == 0) {
+        /* When 'recreate_<x>' is deleted, write 'recreated_<x>' once the
+         * notification is done. With a hash tag in <x> both keys are in the
+         * same slot, which lets tests write into a slot that is being dropped. */
+        if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_PRIMARY) {
+            ValkeyModuleString *new_key = ValkeyModule_CreateStringPrintf(NULL, "recreated_%s", key_str + 9);
+            if (ValkeyModule_AddPostNotificationJob(ctx, KeySpace_RecreateKeyJob, new_key, KeySpace_RecreateKeyFreePD) == VALKEYMODULE_ERR) {
+                KeySpace_RecreateKeyFreePD(new_key);
+            }
+        }
+        return VALKEYMODULE_OK;
+    }
+    /* Nothing to do when the key written above is deleted in turn. */
+    if (strncmp(key_str, "recreated_", 10) == 0 && strcmp(event, "del") == 0) return VALKEYMODULE_OK;
     if (strncmp(key_str, "count_dels_", 11) == 0 && strcmp(event, "del") == 0) {
         if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_PRIMARY) {
             dels++;
@@ -322,6 +351,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_Init(ctx,"testkeyspace",1,VALKEYMODULE_APIVER_1) == VALKEYMODULE_ERR){
         return VALKEYMODULE_ERR;
     }
+
+    /* This module only reacts to notifications, so it can safely be used with
+     * atomic slot migration (exercised by the cluster module tests). */
+    ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
     loaded_event_log = ValkeyModule_CreateDict(ctx);
     module_event_log = ValkeyModule_CreateDict(ctx);

@@ -1390,7 +1390,7 @@ test "Raft proto: an entry commits on a quorum of voters, learners don't count" 
     }
 }
 
-test "Raft proto: a reconnected learner gets its first snapshot on HI" {
+test "Raft proto: a reconnected learner gets a snapshot without waiting for the retry timeout" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 20000}} {
         set id [string repeat "a" 40]
         set fd [raft_join_fake_follower $id [string repeat "b" 40] no 0]
@@ -1399,36 +1399,24 @@ test "Raft proto: a reconnected learner gets its first snapshot on HI" {
         set term [CI 0 cluster_raft_current_term]
         set sent "Sent INSTALL_SNAPSHOT to $id"
 
-        # Hold HI on the next link until the leader has trimmed the log and
-        # queued a snapshot. HI must not trigger another copy on this link.
-        set listen [raft_listen port $cport]
-        close $fd
-        set fd [raft_accept $listen]
-        raft_recv_until $fd "HELLO *"
+        # Withhold ACKs until the leader trims the log and sends a snapshot.
         for {set j 0} {$j < 140} {incr j} {
             R 0 config set cluster-announce-hostname "snap-$j.com"
         }
         raft_recv_until $fd "INSTALL_SNAPSHOT *"
-        raft_send $fd "HI $id $addr"
-        # A reply on the same link tells us the leader processed HI.
-        raft_send $fd "PRE_VOTE_REQ $id $term 0 0"
-        raft_recv_until $fd "PRE_VOTE *"
-        assert_equal 1 [count_log_message 0 $sent]
 
-        # Lose the snapshot without acknowledging it. On the new link a
-        # rejected AE is still throttled until HI confirms the peer.
+        # Reconnect without acknowledging the snapshot. The read timeout
+        # is shorter than the 10-second snapshot retry interval.
         set listen [raft_listen port $cport]
         close $fd
         set fd [raft_accept $listen]
-        raft_recv_until $fd "HELLO *"
+        raft_send $fd "HI $id $addr"
+        raft_recv_until $fd "INSTALL_SNAPSHOT *"
+
+        # A retry on the same link is still throttled. The PRE_VOTE reply
+        # tells us the leader has processed the rejected AE.
         raft_send $fd "AE_ACK $term 0 0 0 0"
         raft_send $fd "PRE_VOTE_REQ $id $term 0 0"
-        raft_recv_until $fd "PRE_VOTE *"
-        assert_equal 1 [count_log_message 0 $sent]
-
-        raft_send $fd "HI $id $addr"
-        raft_send $fd "PRE_VOTE_REQ $id $term 0 0"
-        raft_recv_until $fd "INSTALL_SNAPSHOT *"
         raft_recv_until $fd "PRE_VOTE *"
         assert_equal 2 [count_log_message 0 $sent]
         close $fd

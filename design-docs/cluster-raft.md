@@ -871,8 +871,8 @@ snapshot, since they are local to a shard and propagated through
 replication.
 
 The leader retries an unacknowledged snapshot at most once per half node
-timeout on the same link. Once `HI` confirms the peer on a new outbound
-link, the leader can send that link's first snapshot immediately.
+timeout on the same link. When the outbound link closes, the leader resets
+the retry timer so it can send a snapshot immediately on the next link.
 
 ### No-op entry on election
 

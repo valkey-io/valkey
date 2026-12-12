@@ -624,6 +624,24 @@ start_server {overrides {save {900 1}} tags {"modules"}} {
             close_replication_stream $repl
         } {} {needs:repl}
     }
+
+    test "module OverMaxmemoryAfterAlloc" {
+        r config set maxmemory 0
+        assert_equal 0 [r test.overalloc 0]
+        assert_equal 0 [r test.overalloc 1000000000]
+
+        r config set maxmemory [expr {[s used_memory] + 100000000}]
+        assert_equal 0 [r test.overalloc 0]
+        assert_equal 1 [r test.overalloc 1000000000]
+
+        r config set maxmemory 1
+        assert_equal 1 [r test.overalloc 0]
+        r config set maxmemory 0
+    } {OK} {needs:config-maxmemory}
+
+    test "Unload the module - misc" {
+        assert_equal {OK} [r module unload misc]
+    }
 }
 
 start_server {tags {"modules"}} {

@@ -2391,6 +2391,11 @@ int processMultibulkBuffer(client *c) {
                 setProtocolError("unauth bulk length", c);
                 return C_ERR;
             }
+            if (ll > LONG_MAX - 2) {
+                addReplyError(c,"Protocol error: invalid bulk length");
+                setProtocolError("invalid bulk length",c);
+                return C_ERR;
+            }
 
             c->qb_pos = newline-c->querybuf+2;
             if (!(c->flags & CLIENT_MASTER) && ll >= PROTO_MBULK_BIG_ARG) {

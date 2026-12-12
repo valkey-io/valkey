@@ -3036,7 +3036,7 @@ int loadAppendOnlyFiles(aofManifest *am) {
             }
 
             /* We know that (at least) one of the AOF files has data (total_size > 0),
-             * so empty incr AOF file doesn't count as a AOF_EMPTY result */
+             * so empty incr AOF file doesn't count as an AOF_EMPTY result */
             if (ret == AOF_EMPTY) ret = AOF_OK;
 
             if (ret == AOF_OPEN_ERR || ret == AOF_FAILED) {

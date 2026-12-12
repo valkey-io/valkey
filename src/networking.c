@@ -5512,10 +5512,6 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
                 filter->ip = NULL;
             }
             filter->ip = sdsnew(objectGetVal(c->argv[index + 1]));
-            if (sdslen(filter->ip) == 0) {
-                addReplyError(c, "IP filter cannot be empty");
-                return C_ERR;
-            }
             index += 2;
         } else if (!strcasecmp(objectGetVal(c->argv[index]), "not-ip") && moreargs) {
             if (filter->not_ip) {
@@ -5523,10 +5519,6 @@ static int parseClientFiltersOrReply(client *c, int index, clientFilter *filter)
                 filter->not_ip = NULL;
             }
             filter->not_ip = sdsnew(objectGetVal(c->argv[index + 1]));
-            if (sdslen(filter->not_ip) == 0) {
-                addReplyError(c, "NOT-IP filter cannot be empty");
-                return C_ERR;
-            }
             index += 2;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);

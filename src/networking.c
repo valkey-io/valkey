@@ -582,7 +582,7 @@ void deleteCachedResponseClient(client *recording_client) {
 /* Return the reply list that new reply data should be appended to.
  * When the deferred reply buffer is active, replies go to
  * c->deferred_reply; otherwise they go to c->reply. */
-static inline list *clientGetReplyList(client *c) {
+list *clientGetReplyList(client *c) {
     return isDeferredReplyEnabled(c) ? c->deferred_reply : c->reply;
 }
 
@@ -1782,7 +1782,7 @@ static void resetDeferredReplyBuffer(client *c) {
 /* Move the client deferred reply buffer into the client reply buffer and put the client
  * in the pending write queue. */
 void commitDeferredReplyBuffer(client *c, int skip_if_blocked) {
-    if (skip_if_blocked && c->flag.blocked) return;
+    if (c->flag.defer_exec_reply || (skip_if_blocked && c->flag.blocked)) return;
 
     if (!isDeferredReplyEnabled(c) || (c->deferred_reply && listLength(c->deferred_reply) == 0)) {
         resetDeferredReplyBuffer(c);
@@ -7001,7 +7001,8 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
     /* Note that c->reply_bytes is irrelevant for replica clients
      * (they use the global repl buffers). */
     size_t tracked_len = atomic_load_explicit(&c->io_tracked_reply_len, memory_order_relaxed);
-    if ((c->reply_bytes == 0 && tracked_len == 0 && getClientType(c) != CLIENT_TYPE_REPLICA) ||
+    bool has_deferred_output = isDeferredReplyEnabled(c) && c->deferred_reply_bytes != 0;
+    if ((c->reply_bytes == 0 && tracked_len == 0 && !has_deferred_output && getClientType(c) != CLIENT_TYPE_REPLICA) ||
         (c->flag.close_asap && !(c->flag.protected_rdb_channel)))
         return 0;
     if (checkClientOutputBufferLimits(c)) {

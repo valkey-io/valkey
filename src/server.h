@@ -740,6 +740,7 @@ typedef enum {
 #define NOTIFY_MODULE (1 << 13)    /* d, module key space notification */
 #define NOTIFY_NEW (1 << 14)       /* n, new key notification */
 #define NOTIFY_PATH_HASH (1 << 15) /* p */
+#define NOTIFY_EXEC (1 << 16)      /* module only, MULTI/EXEC finished executing queued commands */
 #define NOTIFY_ALL                                                                                            \
     (NOTIFY_GENERIC | NOTIFY_STRING | NOTIFY_LIST | NOTIFY_SET | NOTIFY_HASH | NOTIFY_ZSET | NOTIFY_EXPIRED | \
      NOTIFY_EVICTED | NOTIFY_STREAM | NOTIFY_MODULE | NOTIFY_PATH_HASH) /* A flag */
@@ -1300,6 +1301,7 @@ typedef struct ClientFlags {
     uint64_t import_source : 1;            /* This client is importing data to server and can visit expired key. */
     uint64_t buffered_reply : 1;           /* Indicates the reply for the current command was buffered, either in client::reply
                                               or client::buf. */
+    uint64_t defer_exec_reply : 1;         /* Hold the EXEC reply until all EXEC-end callbacks return. */
     uint64_t keyspace_notified : 1;        /* Indicates that a keyspace notification was triggered during the execution of the
                                               current command. */
     uint64_t argv_borrowed : 1;            /* The argv array and its elements are borrowed from the caller (VM_CallArgv) and must not be freed. */
@@ -3214,6 +3216,7 @@ void freeClientOriginalArgv(client *c);
 void freeClientArgv(client *c);
 void sendReplyToClient(connection *conn);
 int isDeferredReplyEnabled(client *c);
+list *clientGetReplyList(client *c);
 void initDeferredReplyBuffer(client *c);
 void *addReplyDeferredLen(client *c);
 void setDeferredArrayLen(client *c, void *node, long length);
@@ -4005,6 +4008,7 @@ void freeClientPubSubData(client *c);
 
 /* Keyspace events notification */
 void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid);
+void notifyModulesExecEnded(client *c);
 int keyspaceEventsStringToFlags(char *classes);
 sds keyspaceEventsFlagsToString(int flags);
 

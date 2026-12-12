@@ -61,8 +61,10 @@ static void *GenericEvent_BackgroundWork(void *arg) {
 static int KeySpace_NotificationGeneric(ValkeyModuleCtx *ctx, int type,
                                         const char *event,
                                         ValkeyModuleString *key) {
-    VALKEYMODULE_NOT_USED(ctx);
-    VALKEYMODULE_NOT_USED(type);
+    if (type == VALKEYMODULE_NOTIFY_EXEC) {
+        /* The shared EXEC/MODULE subscription prevents reentry before we block. */
+        ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_MODULE, "nested", key);
+    }
     ValkeyModuleString *retained_key = ValkeyModule_HoldString(ctx, key);
     ValkeyModuleBlockedClient *bc =
         block_timeout_ms > 0 ? ValkeyModule_BlockClient(ctx, NULL, BlockTimeout_Reply, NULL, block_timeout_ms)
@@ -143,6 +145,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
         // VALKEYMODULE_NOTIFY_LOADED event are not supported we cannot start
         return VALKEYMODULE_ERR;
     }
+    if (!(keySpaceAll & VALKEYMODULE_NOTIFY_EXEC)) {
+        return VALKEYMODULE_ERR;
+    }
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_LOADED,
                                                KeySpace_NotificationGeneric) !=
             VALKEYMODULE_OK ||
@@ -152,7 +157,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
         ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_EXPIRED,
                                                KeySpace_NotificationGeneric) !=
             VALKEYMODULE_OK ||
-        ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_MODULE,
+        ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_MODULE | VALKEYMODULE_NOTIFY_EXEC,
                                                KeySpace_NotificationGeneric) !=
             VALKEYMODULE_OK ||
         ValkeyModule_SubscribeToKeyspaceEvents(

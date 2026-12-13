@@ -71,3 +71,10 @@ foreach scenario {persistent transient no-free-port} {
         }
     }
 }
+
+test "Port selection skips an occupied IPv4 loopback port" {
+    set listener [socket -server {} -myaddr 127.0.0.1 0]
+    test_defer [list close $listener]
+    set port [lindex [fconfigure $listener -sockname] end]
+    assert_error {Can't find a non busy port*} {find_available_port $port 1}
+}

@@ -119,29 +119,37 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
             fail "follower did not catch up before the pause"
         }
 
-        # The leader sends a snapshot to the paused follower, which only gets
-        # it into its socket buffer.
+        # Make the follower fall behind the leader's trim point.
         pause_process [srv -$f pid]
         set sent_before [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
         for {set j 0} {$j < 140} {incr j} {
             R $l config set cluster-announce-hostname "host-d-$j.com"
         }
-        wait_for_condition 100 100 {
-            [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"] > $sent_before
+
+        if {[lindex [R $l CONFIG GET tls-cluster] 1]} {
+            # A paused follower can't complete the TLS handshake on a new link.
+            wait_node_marked_fail $l $f_id
+            set sent_before_restart [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
+            assert_equal $sent_before $sent_before_restart
         } else {
-            fail "leader did not send a snapshot (log entries=[CI $l cluster_raft_log_entries])"
+            # With plain TCP the snapshot can reach the paused follower's socket buffer.
+            wait_for_condition 100 100 {
+                [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"] > $sent_before
+            } else {
+                fail "leader did not send a snapshot (log entries=[CI $l cluster_raft_log_entries])"
+            }
+
+            # In less than node-timeout/2, allow at most one retry on the
+            # current link and one immediate send per new outbound link.
+            set links [CI $l total_cluster_links_established_outbound]
+            set sent [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
+            after 1000
+            set sent_before_restart [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
+            set reconnects [expr {[CI $l total_cluster_links_established_outbound] - $links}]
+            assert_range $sent_before_restart $sent [expr {$sent + 1 + $reconnects}]
         }
 
-        # In less than node-timeout/2, allow at most one retry on the
-        # current link and one immediate send per new outbound link.
-        set links [CI $l total_cluster_links_established_outbound]
-        set sent [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
-        after 1000
-        set sent_before_restart [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
-        set reconnects [expr {[CI $l total_cluster_links_established_outbound] - $links}]
-        assert_range $sent_before_restart $sent [expr {$sent + 1 + $reconnects}]
-
-        # Lose the snapshot by killing the follower before it reads it.
+        # Kill the follower before it can read any buffered data.
         exec kill -9 [srv -$f pid]
         restart_server -$f true false
         wait_for_condition 100 200 {

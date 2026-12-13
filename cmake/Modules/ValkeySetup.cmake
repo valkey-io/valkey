@@ -358,7 +358,7 @@ if (PYTHON_EXE)
     file(GLOB COMMAND_FILES_JSON "${CMAKE_SOURCE_DIR}/src/commands/*.json")
     add_custom_command(
         OUTPUT ${CMAKE_BINARY_DIR}/commands_def_generated
-        DEPENDS ${COMMAND_FILES_JSON}
+        DEPENDS ${COMMAND_FILES_JSON} ${CMAKE_SOURCE_DIR}/utils/generate-command-code.py
         COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-command-code.py
         COMMAND touch ${CMAKE_BINARY_DIR}/commands_def_generated
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")

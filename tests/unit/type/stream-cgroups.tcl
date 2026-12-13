@@ -1970,6 +1970,23 @@ start_server {
             assert_equal 0 [llength [$master XPENDING stream grp - + 10]]
         }
 
+        test {XNACK FORCE for deleted entry does not create phantom PEL on replica} {
+            $master DEL stream
+            $master XADD stream 1-0 f v
+            $master XADD stream 2-0 f v
+            $master XGROUP CREATE stream grp 0
+            $master XDEL stream 2-0
+            assert_equal 1 [$master XNACK stream grp FAIL IDS 2 1-0 2-0 FORCE]
+            assert_equal 1 [llength [$master XPENDING stream grp - + 10]]
+            wait_for_ofs_sync $master $replica
+
+            # The replica replays the XNACK from primary, and this checks that
+            # no PEL entry gets created for the deleted message the primary skips.
+            assert_equal 1 [llength [$replica XPENDING stream grp - + 10]]
+            set pend [$replica XPENDING stream grp - + 10]
+            assert_equal 1-0 [lindex [lindex $pend 0] 0]
+        }
+
         test {XACKDEL KEEPREF on already deleted entry propagates XACK only} {
             $master DEL stream
             $master XADD stream 1-0 f v
@@ -2087,7 +2104,7 @@ start_server {
             fail "Replication not started."
         }
 
-        test {XNACK replicates as-is} {
+        test {XNACK replicates only applied IDs} {
             $master DEL stream
             $master XADD stream 1-0 f v
             $master XADD stream 2-0 f v
@@ -2113,7 +2130,9 @@ start_server {
                 set line [$rd read]
                 if {[string match {*XNACK*} $line]} break
             }
-            assert_match {*"XNACK"*"FAIL"*"IDS" "3" "1-0" "2-0" "3-0"*} $line
+            # Only applied IDs are relayed: 3-0 is not pending and no FORCE
+            # was given, so the replicated command ends exactly at "2-0".
+            assert_match {*"XNACK" "stream" "grp" "FAIL" "IDS" "2" "1-0" "2-0"} $line
 
             # Run a second XNACK with the trailing options: FORCE creates
             # 3-0's PEL entry and RETRYCOUNT sets its delivery count. Both
@@ -2226,6 +2245,43 @@ start_server {
             set consumers [r XINFO CONSUMERS mystream mygroup]
             assert_equal 1 [llength $consumers]
             assert_equal {name alice pending 1} [lrange [lindex $consumers 0] 0 3]
+        }
+    }
+
+    start_server {tags {"stream needs:debug"} overrides {appendonly yes aof-use-rdb-preamble no}} {
+        test {XNACK's disowned PEL entries of deleted messages survive AOF rewrite} {
+            # 1-0 becomes an owned PEL entry (XCLAIM FORCE JUSTID), 2-0 a
+            # disowned one (XNACK FORCE); then both messages are deleted.
+            r DEL mystream
+            r XADD mystream 1-0 f v
+            r XADD mystream 2-0 f v
+            r XGROUP CREATE mystream mygroup 0
+
+            assert_equal {1-0} [r XCLAIM mystream mygroup alice 0 1-0 FORCE JUSTID]
+            assert_equal 1 [r XNACK mystream mygroup FAIL IDS 1 2-0 FORCE]
+
+            # Both messages are gone from the stream, both PEL entries remain
+            assert_equal 2 [r XDEL mystream 1-0 2-0]
+            assert_equal 0 [r XLEN mystream]
+            set pend [r XPENDING mystream mygroup - + 10]
+            assert_equal 2 [llength $pend]
+            assert_equal 1-0 [lindex $pend 0 0]
+            assert_equal alice [lindex $pend 0 1]
+            assert_equal 1 [lindex $pend 0 3]
+            assert_equal {2-0 {} -1 0} [lindex $pend 1]
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            # Like XCLAIM FORCE JUSTID, replaying the rewritten XNACK must
+            # restore deleted IDs: both PEL entries have to survive.
+            set pend [r XPENDING mystream mygroup - + 10]
+            assert_equal 2 [llength $pend]
+            assert_equal 1-0 [lindex $pend 0 0]
+            assert_equal alice [lindex $pend 0 1]
+            assert_equal 1 [lindex $pend 0 3]
+            assert_equal {2-0 {} -1 0} [lindex $pend 1]
         }
     }
 

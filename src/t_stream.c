@@ -3281,6 +3281,40 @@ int streamParseNumIDSOrReply(client *c, int argi, int arg_endi, size_t *id_count
     return C_OK;
 }
 
+/* Propagate negative acknowledgement of 'count' ids for 'groupname' as
+ *
+ *  XNACK <key> <groupname> <nack-mode> IDS <count> <id1> <id2> ... <idn> <trail-opts>
+ *
+ * This is necessary to prevent PEL entries from getting created for
+ * messages that don't exist on the primary when running the command on
+ * replica's, AOF replay, and slot migration. */
+static void streamPropagateXNACK(client *c, robj *key, robj *groupname, streamID *ids, int id_count, int *affected_ids, int affected_count) {
+    if (affected_count == 0) return;
+
+    int trail_count = c->argc - 6 - id_count;
+    int argc = 6 + affected_count + trail_count;
+    robj **argv = zmalloc(sizeof(robj *) * argc);
+    argv[0] = shared.xnack;
+    argv[1] = key;
+    argv[2] = groupname;
+    argv[3] = c->argv[3]; /* nack mode */
+    argv[4] = shared.ids;
+    argv[5] = createStringObjectFromLongLong(affected_count); /* id count */
+
+    int argi = 6;
+    for (int j = 0; j < id_count; j++) {
+        if (!affected_ids[j]) continue;
+        argv[argi++] = createObjectFromStreamID(&ids[j]);
+    }
+
+    for (int j = 0; j < trail_count; j++) argv[argi++] = c->argv[6 + id_count + j];
+
+    alsoPropagate(c->db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+
+    for (int j = 0; j < affected_count + 1; j++) decrRefCount(argv[5 + j]);
+    zfree(argv);
+}
+
 /* NACK modes. */
 typedef enum {
     NACKMODE_SILENT = 0,
@@ -3306,8 +3340,11 @@ typedef enum {
  * - FATAL sets the delivery count to LLONG_MAX (permanent failure).
  *
  * FORCE creates PEL entries for IDs that are not already pending, provided
- * the entries exist in the stream. A FORCE-created entry is unowned and
- * starts with a delivery count of 0 (or RETRYCOUNT, or LLONG_MAX for FATAL).
+ * the entries exist in the stream or we're a mode that requires honoring
+ * effects: AOF replay, slot migration, etc.
+ *
+ * A FORCE-created entry is unowned and starts with a delivery count of 0 (or
+ * RETRYCOUNT, or LLONG_MAX for FATAL).
  *
  * Return value of the command is the number of messages successfully NACK'd.
  */
@@ -3390,10 +3427,16 @@ void xnackCommand(client *c) {
     /* --- Parse IDS array -------------------------------------------------- */
     streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
     streamID *ids = static_ids;
+
+    int static_affected_ids[STREAMID_STATIC_VECTOR_LEN];
+    int *affected_ids = static_affected_ids;
+
     if (id_count > STREAMID_STATIC_VECTOR_LEN) {
         ids = zmalloc(sizeof(streamID) * id_count);
+        affected_ids = zmalloc(sizeof(int) * id_count);
     }
 
+    memset(affected_ids, 0, sizeof(int) * id_count);
     for (size_t j = 0; j < id_count; j++) {
         if (streamParseStrictIDOrReply(c, c->argv[6 + j], &ids[j], 0, NULL) != C_OK) goto cleanup;
     }
@@ -3408,9 +3451,7 @@ void xnackCommand(client *c) {
         /* Lookup the ID in the group PEL. */
         void *result = NULL;
         if (!raxFind(group->pel, buf, sizeof(buf), &result)) {
-            if (!force_mode || !streamEntryExists(s, &id)) {
-                continue;
-            }
+            if (!force_mode || (!streamEntryExists(s, &id) && !mustObeyClient(c))) continue;
 
             /* Create the NACK. It starts unowned (consumer = NULL), like any
              * other released entry. streamCreateNACK() sets delivery_count to
@@ -3432,6 +3473,7 @@ void xnackCommand(client *c) {
             nack->consumer = NULL;
         }
         nack->delivery_time = 0;
+        affected_ids[j] = 1;
         nacked++;
 
         /* Manage delivery_count based on the MODE */
@@ -3455,15 +3497,21 @@ void xnackCommand(client *c) {
         }
     }
 
+    /* Stream bookkeeping & signaling */
     if (nacked > 0) {
         server.dirty += nacked;
         signalModifiedKey(c, c->db, c->argv[1]);
     }
 
+    /* Only propagate affected IDs; this NOOPs if none affected. */
+    preventCommandPropagation(c);
+    streamPropagateXNACK(c, c->argv[1], c->argv[2], ids, id_count, affected_ids, nacked);
+
     addReplyLongLong(c, nacked);
 
 cleanup:
     if (ids != static_ids) zfree(ids);
+    if (affected_ids != static_affected_ids) zfree(affected_ids);
     return;
 }
 

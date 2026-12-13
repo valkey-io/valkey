@@ -2125,6 +2125,32 @@ start_server {tags {"stream needs:debug"} overrides {appendonly yes}} {
     }
 }
 
+start_server {tags {"stream needs:debug"} overrides {appendonly yes aof-use-rdb-preamble no}} {
+    test {XNACK FORCE with mix of affected & unaffected IDs does not create phantom PEL entry on AOF replay} {
+        # Check that only applied IDs propagate, because otherwise AOF rewrite (which adds FORCE)
+        # would resurrect the deleted ID that the live command skipped.
+        r DEL mystream
+        r XADD mystream 1-0 f v
+        r XADD mystream 2-0 f v
+        r XGROUP CREATE mystream mygroup 0
+        assert_equal {1-0} [lindex [r XREADGROUP GROUP mygroup c1 COUNT 1 STREAMS mystream >] 0 1 0 0]
+
+        # XNACK here doesn't include force, but AOF rewrite will
+        assert_equal 1 [r XDEL mystream 2-0]
+        assert_equal 1 [r XNACK mystream mygroup FAIL IDS 2 1-0 2-0]
+        set pend [r XPENDING mystream mygroup - + 10]
+        assert_equal 1 [llength $pend]
+        assert_equal 1-0 [lindex $pend 0 0]
+
+        # After reload, state is the same (1-0 in PEL; 2-0 not b/c deleted before XNACK)
+        r debug loadaof
+        set pend [r XPENDING mystream mygroup - + 10]
+        assert_equal 1 [llength $pend]
+        assert_equal 1-0 [lindex $pend 0 0]
+        assert_equal {} [lindex $pend 0 1]  ;# message 1-0 is the only pending
+    }
+}
+
 start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-max-entries 100}} {
     test {XADD with ~ MAXLEN can propagate correctly} {
         for {set j 0} {$j < 100} {incr j} {

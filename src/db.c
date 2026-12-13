@@ -85,6 +85,7 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  * expired on replicas even if the primary is lagging expiring our key via DELs
  * in the replication link. */
 robj *lookupKey(serverDb *db, robj *key, int flags) {
+    if (server.bio_aof_offload_enabled) replyBlockingTrackKeyRead(db, key);
     int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
     robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
     if (val) {
@@ -750,6 +751,10 @@ void discardTempDb(serverDb **tempDb) {
         dictRelease(db->blocking_keys_unblock_on_nokey);
         dictRelease(db->ready_keys);
         dictRelease(db->watched_keys);
+        if (db->uncommitted_keys) {
+            hashtableRelease(db->uncommitted_keys);
+            db->uncommitted_keys = NULL;
+        }
         zfree(db);
         tempDb[i] = NULL;
     }
@@ -784,8 +789,13 @@ long long dbTotalServerKeyCount(void) {
  * a context of a client. */
 void signalModifiedKey(client *c, serverDb *db, robj *key) {
     touchWatchedKey(db, key);
-    trackingInvalidateKey(c, key, 1);
     bgIteration_keyModified(db->id, objectGetVal(key));
+    /* Under reply blocking the tracking invalidation is held until the write
+     * is durable; everything above must run right away. */
+    if (replyBlockingSignalModifiedKey(c, db, key)) {
+        return;
+    }
+    trackingInvalidateKey(c, key, 1);
 }
 
 static void signalFlushedDbKeys(serverDb *db) {
@@ -801,6 +811,10 @@ void signalFlushedDb(int dbid, int async) {
         }
     } else if (server.db[dbid] != NULL) {
         signalFlushedDbKeys(server.db[dbid]);
+    }
+
+    if (replyBlockingSignalFlushedDb(async)) {
+        return;
     }
 
     trackingInvalidateKeysOnFlush(async);
@@ -1860,6 +1874,13 @@ int dbSwapDatabases(int id1, int id2) {
     db2->keys_with_volatile_items = aux.keys_with_volatile_items;
     copyDbExpiry(db2, &aux);
 
+    /* Swap uncommitted key tracking so it stays consistent with the key data. */
+    db1->uncommitted_keys = db2->uncommitted_keys;
+    db1->dirty_repl_offset = db2->dirty_repl_offset;
+
+    db2->uncommitted_keys = aux.uncommitted_keys;
+    db2->dirty_repl_offset = aux.dirty_repl_offset;
+
     /* Now we need to handle clients blocked on lists: as an effect
      * of swapping the two DBs, a client that was waiting for list
      * X in a given DB, may now actually be unblocked if X happens
@@ -1871,7 +1892,7 @@ int dbSwapDatabases(int id1, int id2) {
      * if needed. */
     scanDatabaseForReadyKeys(db1);
     scanDatabaseForReadyKeys(db2);
-    trackingInvalidateKeysOnFlush(1);
+    if (!replyBlockingSignalFlushedDb(1)) trackingInvalidateKeysOnFlush(1);
     return C_OK;
 }
 
@@ -1910,6 +1931,13 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
         newdb->expires = aux.expires;
         newdb->keys_with_volatile_items = aux.keys_with_volatile_items;
         copyDbExpiry(newdb, &aux);
+
+        /* Swap uncommitted key tracking so it stays consistent with the key data. */
+        activedb->uncommitted_keys = newdb->uncommitted_keys;
+        activedb->dirty_repl_offset = newdb->dirty_repl_offset;
+
+        newdb->uncommitted_keys = aux.uncommitted_keys;
+        newdb->dirty_repl_offset = aux.dirty_repl_offset;
 
         /* Now we need to handle clients blocked on lists: as an effect
          * of swapping the two DBs, a client that was waiting for list

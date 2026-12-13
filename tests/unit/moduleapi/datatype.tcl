@@ -30,8 +30,14 @@ start_server {tags {"modules"}} {
     } {*Invalid*}
 
     test {DataType: RM_SaveLongDouble(), RM_LoadLongDouble() work} {
+        test_defer {r del dtkey dtkeycopy}
         r datatype.set dtkey 1 MyString
-        foreach value {1.5 -0.25 inf -inf nan} {
+        set values {1.5 -0.25}
+        # valgrind simulates long double with double precision, so an infinity
+        # may not be parsed as one there.
+        if {!$::valgrind} {lappend values inf -inf}
+        lappend values nan
+        foreach value $values {
             r datatype.setld dtkey $value
             set encoded [r datatype.dump dtkey]
 
@@ -48,6 +54,7 @@ start_server {tags {"modules"}} {
     }
 
     test {DataType: RM_LoadLongDouble() reports a value that is not a number} {
+        test_defer {r del dtkey dtkeycopy}
         r del dtkeycopy
         r datatype.set dtkey 1 MyString
         r datatype.setld dtkey 1.5

@@ -474,6 +474,36 @@ static int cmdKeyExpiry(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     return VALKEYMODULE_OK;
 }
 
+/* HOOKS.IS_SUBEVENT_SUPPORTED <event> <subevent>
+ *
+ * Replies with 1 if ValkeyModule_IsSubEventSupported() reports the subevent
+ * of the event as supported, and with 0 if it does not. */
+static int cmdIsSubEventSupported(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) {
+        return ValkeyModule_WrongArity(ctx);
+    }
+
+    ValkeyModuleEvent event;
+    const char *name = ValkeyModule_StringPtrLen(argv[1], NULL);
+    if (!strcmp(name, "persistence")) {
+        event = ValkeyModuleEvent_Persistence;
+    } else if (!strcmp(name, "replica-change")) {
+        event = ValkeyModuleEvent_ReplicaChange;
+    } else if (!strcmp(name, "atomic-slot-migration")) {
+        event = ValkeyModuleEvent_AtomicSlotMigration;
+    } else {
+        return ValkeyModule_ReplyWithError(ctx, "ERR Unknown event");
+    }
+
+    long long subevent;
+    if (ValkeyModule_StringToLongLong(argv[2], &subevent) != VALKEYMODULE_OK) {
+        return ValkeyModule_ReplyWithError(ctx, "ERR Invalid subevent");
+    }
+
+    int supported = ValkeyModule_IsSubEventSupported(event, (uint64_t)subevent);
+    return ValkeyModule_ReplyWithLongLong(ctx, supported != 0);
+}
+
 /* This function must be present on each module. It is used in order to
  * register the commands into the server. */
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -545,6 +575,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx,"hooks.clear", cmdEventsClear,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx,"hooks.is_key_removed", cmdIsKeyRemoved,"",0,0,0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx,"hooks.is_subevent_supported", cmdIsSubEventSupported,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx,"hooks.pexpireat", cmdKeyExpiry,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

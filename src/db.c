@@ -143,7 +143,7 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
     /* Hot-key detection is disabled by default (hotkeys-top-k is 0), and
      * hotkeysRecordLookup() would only re-check that. Skip the cross-module
      * call on every lookup while detection is off. */
-    if (server.hotkeys_top_k) hotkeysRecordLookup(key, db->id, flags);
+    if (hotkeysEnabled()) hotkeysRecordLookup(key, db->id, flags);
 
     return val;
 }

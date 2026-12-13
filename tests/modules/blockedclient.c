@@ -155,13 +155,13 @@ void *bg_call_worker(void *arg) {
     ValkeyModule_ThreadSafeContextLock(ctx);
 
     // Test slow operation yielding
-    if (__atomic_load_n(&g_slow_bg_operation, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&g_is_in_slow_bg_operation, 1, __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(&g_slow_bg_operation, __ATOMIC_SEQ_CST)) {
+    if (g_slow_bg_operation) {
+        g_is_in_slow_bg_operation = 1;
+        while (g_slow_bg_operation) {
             ValkeyModule_Yield(ctx, VALKEYMODULE_YIELD_FLAG_CLIENTS, "Slow module operation");
             usleep(1000);
         }
-        __atomic_store_n(&g_is_in_slow_bg_operation, 0, __ATOMIC_SEQ_CST);
+        g_is_in_slow_bg_operation = 0;
     }
 
     // Call the command
@@ -1011,7 +1011,7 @@ static int set_slow_bg_operation(ValkeyModuleCtx *ctx, ValkeyModuleString **argv
         ValkeyModule_ReplyWithError(ctx, "Invalid integer value");
         return VALKEYMODULE_OK;
     }
-    __atomic_store_n(&g_slow_bg_operation, ll, __ATOMIC_SEQ_CST);
+    g_slow_bg_operation = ll;
     ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     return VALKEYMODULE_OK;
 }
@@ -1024,7 +1024,7 @@ static int is_in_slow_bg_operation(ValkeyModuleCtx *ctx, ValkeyModuleString **ar
         return VALKEYMODULE_OK;
     }
 
-    ValkeyModule_ReplyWithLongLong(ctx, __atomic_load_n(&g_is_in_slow_bg_operation, __ATOMIC_SEQ_CST));
+    ValkeyModule_ReplyWithLongLong(ctx, g_is_in_slow_bg_operation);
     return VALKEYMODULE_OK;
 }
 

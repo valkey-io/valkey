@@ -35,14 +35,14 @@ static void *datatype_load(ValkeyModuleIO *io, int encver) {
     dt->intval = intval;
     dt->strval = strval;
 
-    if (__atomic_load_n(&slow_loading, __ATOMIC_SEQ_CST)) {
+    if (slow_loading) {
         ValkeyModuleCtx *ctx = ValkeyModule_GetContextFromIO(io);
-        __atomic_store_n(&is_in_slow_loading, 1, __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(&slow_loading, __ATOMIC_SEQ_CST)) {
+        is_in_slow_loading = 1;
+        while (slow_loading) {
             ValkeyModule_Yield(ctx, VALKEYMODULE_YIELD_FLAG_CLIENTS, "Slow module operation");
             usleep(1000);
         }
-        __atomic_store_n(&is_in_slow_loading, 0, __ATOMIC_SEQ_CST);
+        is_in_slow_loading = 0;
     }
 
     return dt;
@@ -217,7 +217,7 @@ static int datatype_slow_loading(ValkeyModuleCtx *ctx, ValkeyModuleString **argv
         ValkeyModule_ReplyWithError(ctx, "Invalid integer value");
         return VALKEYMODULE_OK;
     }
-    __atomic_store_n(&slow_loading, ll, __ATOMIC_SEQ_CST);
+    slow_loading = ll;
     ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     return VALKEYMODULE_OK;
 }
@@ -230,7 +230,7 @@ static int datatype_is_in_slow_loading(ValkeyModuleCtx *ctx, ValkeyModuleString 
         return VALKEYMODULE_OK;
     }
 
-    ValkeyModule_ReplyWithLongLong(ctx, __atomic_load_n(&is_in_slow_loading, __ATOMIC_SEQ_CST));
+    ValkeyModule_ReplyWithLongLong(ctx, is_in_slow_loading);
     return VALKEYMODULE_OK;
 }
 

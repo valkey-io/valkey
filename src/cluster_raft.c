@@ -2471,6 +2471,7 @@ static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node) {
     /* If the follower needs entries we've already trimmed, send a snapshot. */
     uint64_t first_available = rs->log_count > 0 ? rs->log[0]->index : rs->last_applied + 1;
     if (next < first_available) {
+        if (connGetState(link->conn) != CONN_STATE_CONNECTED) return;
         /* Don't resend it on every heartbeat while the follower installs it,
          * but resend it if it's lost. */
         if (monotonicMs() - rd->last_snapshot_time > server.cluster_node_timeout / 2)

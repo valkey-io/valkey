@@ -132,10 +132,14 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
             fail "leader did not send a snapshot (log entries=[CI $l cluster_raft_log_entries])"
         }
 
-        # It isn't resent on every heartbeat, only after node-timeout/2.
+        # In less than node-timeout/2, allow at most one retry on the
+        # current link and one immediate send per new outbound link.
+        set links [CI $l total_cluster_links_established_outbound]
         set sent [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
         after 1000
-        assert_range [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"] $sent [expr {$sent + 1}]
+        set sent_before_restart [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
+        set reconnects [expr {[CI $l total_cluster_links_established_outbound] - $links}]
+        assert_range $sent_before_restart $sent [expr {$sent + 1 + $reconnects}]
 
         # Lose the snapshot by killing the follower before it reads it.
         exec kill -9 [srv -$f pid]
@@ -146,7 +150,7 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
             fail "follower did not catch up (follower=[CI $f cluster_raft_last_applied] leader=[CI $l cluster_raft_last_applied])"
         }
         assert_equal [expr {$installed_before + 1}] [count_log_message -$f "Installed snapshot"]
-        assert_morethan [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"] $sent
+        assert_morethan [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"] $sent_before_restart
     }
 }
 

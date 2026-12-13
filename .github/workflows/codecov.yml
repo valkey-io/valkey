@@ -11,11 +11,13 @@ on:
       - '**/*.md'
       - '**/00-RELEASENOTES'
       - '**/COPYING'
+      - 'docs/**'
   pull_request:
     paths-ignore:
       - '**/*.md'
       - '**/00-RELEASENOTES'
       - '**/COPYING'
+      - 'docs/**'
 
 concurrency:
   group: codecov-${{ github.head_ref || github.ref }}

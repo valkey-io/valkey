@@ -377,6 +377,49 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     }
 }
 
+start_server {overrides {forkless-infrastructure-enabled yes save "" enable-protected-configs yes}} {
+    foreach bgsave_type {"fork" "forkless"} {
+        test "bgsave $bgsave_type writes to the dir it started in when dir changes mid-save" {
+            set old_dir [lindex [r config get dir] 1]
+            set new_dir [file normalize [tmpdir "server.rdb-dir-change"]]
+            set rdb_name [lindex [r config get dbfilename] 1]
+            file delete [file join $old_dir $rdb_name]
+            foreach f [glob -nocomplain -directory $old_dir temp-*.rdb] {file delete $f}
+
+            r flushall
+            populate 100 "" 16
+            r config set rdb-key-save-delay 20000
+            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
+            set loglines [count_log_lines 0]
+            r bgsave
+            wait_for_condition 50 100 {
+                [s rdb_bgsave_in_progress] == 1
+            } else {
+                fail "$bgsave_type bgsave did not start"
+            }
+
+            r config set dir $new_dir
+            r debug log "dir changed mid-save"
+            r config set rdb-key-save-delay 0
+            waitForBgsave r
+
+            # The forkless rename is queued by the completion proc, so the dir
+            # change must be logged first or the test proves nothing.
+            if {$bgsave_type eq "forkless"} {
+                set first [wait_for_log_messages 0 {"*DEBUG LOG: dir changed mid-save*" "*forkless-save: completion proc*"} $loglines 1 0]
+                assert_match "*DEBUG LOG: dir changed mid-save*" [lindex $first 0]
+            }
+
+            assert_equal [s rdb_last_bgsave_status] "ok"
+            assert {[file exists [file join $old_dir $rdb_name]]}
+            assert_equal {} [glob -nocomplain -directory $old_dir temp-*.rdb]
+            assert_equal {} [glob -nocomplain -directory $new_dir *]
+
+            r config set dir $old_dir
+        }
+    }
+}
+
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     foreach {policy bgsave_type} {require-fork fork prefer-forkless forkless} {
         foreach scenario {"new key MOVE" "recreated key MOVE" "recreated key COPY"} {
@@ -559,6 +602,55 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
         }
         assert_equal [s rdb_last_bgsave_status] ok
     }
+}
+
+start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
+    # EXEC expedites the keys it expects the queued commands to write, but it cannot foresee a
+    # database remapped by a queued SWAPDB or by a script.  Lists are used because they are never
+    # cloned, so the writer has to wait.
+    test "forkless save survives MULTI writes to keys EXEC could not foresee" {
+        r config set forkless-policy prefer-forkless
+        r select 0
+        r debug populate 1000
+        r rpush L0 x
+        r select 2
+        r rpush L1 a
+        r select 3
+        r rpush L2 a
+        r select 0
+
+        r config set rdb-key-save-delay 10000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+
+        r multi
+        r swapdb 1 2
+        r copy L0 L1 db 1 replace
+        assert_equal {OK 1} [r exec]
+
+        r multi
+        r eval {server.call('swapdb', 0, 3)} 0
+        r rpush L2 b
+        assert_equal {{} 2} [r exec]
+
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+
+        # The snapshot holds every key as it was when the save started.
+        assert_equal OK [r debug reload nosave]
+        r select 0
+        assert_equal {x} [r lrange L0 0 -1]
+        r select 1
+        assert_equal 0 [r dbsize]
+        r select 2
+        assert_equal {a} [r lrange L1 0 -1]
+        r select 3
+        assert_equal {a} [r lrange L2 0 -1]
+    } {} {needs:debug}
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {

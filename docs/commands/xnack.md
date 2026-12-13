@@ -32,7 +32,7 @@ longer (or never) existing in the stream; such entries still count as released.
 ## Examples
 
 Below, we create 2 messages, read & then `XNACK` them. These show in [XPENDING](xpending.md)
-as unowned and can be immediately reclaimed with [XAUTOCLAIM](xautoclaim.md)
+as not owned and can be immediately reclaimed with [XAUTOCLAIM](xautoclaim.md)
 despite not meeting the `<min-idle-time>` of `999999999`.
 
 ```

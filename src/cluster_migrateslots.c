@@ -1539,8 +1539,11 @@ void clusterCommandCancelSlotMigrations(client *c) {
     listRewind(server.cluster->slot_migration_jobs, &li);
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
+        /* Once failover is granted the target may already own the slots, so
+         * we stay paused until we see the takeover or the pause times out. */
         if (!isSlotMigrationJobInProgress(job) ||
-            job->type == SLOT_MIGRATION_IMPORT) {
+            job->type == SLOT_MIGRATION_IMPORT ||
+            job->state == SLOT_EXPORT_FAILOVER_GRANTED) {
             continue;
         }
         finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_CANCELLED, NULL);

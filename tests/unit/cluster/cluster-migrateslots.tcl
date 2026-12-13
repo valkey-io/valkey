@@ -1650,10 +1650,10 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
         }
     }
 
-    test "Export unpauses when cancelled" {
+    test "Export stays paused when cancelled after failover granted" {
         assert_does_not_resync {
-            # Lower manual failover timeout for this test
-            test_config_set {R 0} cluster-manual-failover-timeout 100
+            # Keep the pause long enough to observe it after the cancel
+            test_config_set {R 0} cluster-manual-failover-timeout 2000
 
             # Use debug command to prevent failover
             set_debug_prevent_failover 1
@@ -1664,9 +1664,13 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_match "slot_migration_in_progress" [s -0 paused_reason]
             assert_match "write" [s -0 paused_actions]
 
-            # Cancel the job
+            # Cancel must not lift the pause, the target may already own the slot
             assert_match "OK" [R 0 CLUSTER CANCELSLOTMIGRATIONS]
-            wait_for_migration_field 0 $jobname state cancelled
+            assert_match "failover-granted" [dict get [get_migration_by_name 0 $jobname] state]
+            assert_match "slot_migration_in_progress" [s -0 paused_reason]
+
+            # The job ends only when the pause times out
+            wait_for_migration_field 0 $jobname state failed
             wait_for_migration_field 2 $jobname state failed
 
             assert_match "none" [s -0 paused_reason]

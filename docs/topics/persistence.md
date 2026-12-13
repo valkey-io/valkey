@@ -228,7 +228,7 @@ and a parent process.
 and uses the newly opened increment file and child generated base file to build a temp manifest,
 and persist it.
 
-* Profit! Now Valkey does an atomic exchange of the manifest files so that the result of this AOF rewrite takes effect. Valkey also cleans up the old base file and any unused increment files.
+* Profit! Now Valkey does an atomic exchange of the manifest files so that the result of this AOF rewrite takes effect. Valkey also cleans up the old base file and any unused increment files, unless `aof-disable-auto-gc` is enabled (see [Keeping the AOF history](#keeping-the-aof-history)).
 
 ### How I can switch to AOF, if I'm currently using dump.rdb snapshots?
 
@@ -312,6 +312,24 @@ consistent at any given point in time.
 
 **Note:** If you want to handle the case of the server being restarted during the backup and make sure no rewrite will automatically start after the restart you can change step 1 above to also persist the updated configuration via `CONFIG REWRITE`.
 Just make sure to re-enable automatic rewrites when done (step 4) and persist it with another `CONFIG REWRITE`.
+
+### Keeping the AOF history
+
+After a successful [rewrite](#log-rewriting), the previous base file and incremental files become *history* files and Valkey deletes them.
+To restore the data as it was at an earlier point in time, you need those files.
+Setting `aof-disable-auto-gc yes` keeps them instead: they stay in the `appenddirname` directory and are listed in the manifest with type `h`.
+Together with `aof-timestamp-enabled yes`, which records timestamp annotations in the AOF, an external backup tool can copy the full AOF history and later replay it up to a chosen timestamp.
+
+A backup tool using this setting should:
+
+1. Copy each history file listed in the manifest (type `h`), along with the current base and incremental files if it needs them.
+2. Delete each history file once it has been copied. History files are never loaded, so deleting them is safe while Valkey is running.
+   The next rewrite drops the entries of deleted files from the manifest.
+
+While `aof-disable-auto-gc` is enabled, the `appenddirname` directory grows with every rewrite until the tool removes the history files.
+
+**Warning:** Setting `aof-disable-auto-gc` back to `no` immediately deletes every history file still listed in the manifest, including files from a rewrite that finished after the tool's last copy.
+Copy any history you need before you change the setting.
 
 ## Disaster recovery
 

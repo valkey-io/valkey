@@ -2490,6 +2490,9 @@ static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node) {
         return;
     }
 
+    /* Let the connect callback queue HELLO before the first AE. */
+    if (connGetState(link->conn) != CONN_STATE_CONNECTED) return;
+
     uint64_t prev_index = next > 0 ? next - 1 : 0;
     uint64_t prev_term = raftLogTermAt(prev_index);
 

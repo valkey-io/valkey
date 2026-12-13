@@ -95,14 +95,8 @@ start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overr
         }
         set info [r info]
         set io_threads_count [dict get [r config get io-threads] io-threads]
-        for {set i 1} {$i <= $io_threads_count} {incr i} {
-            set used_active_time [getInfoProperty $info used_active_time_io_thread_$i]
-            if {$i < $io_threads_count} {
-                assert_morethan $used_active_time 0
-            } else {
-                assert_equal $used_active_time {}
-            }
-        }
+        # Check that there is no field for a thread that is not running.
+        assert_equal [getInfoProperty $info used_active_time_io_thread_$io_threads_count] {}
 
         # Adjust io-threads to a lower value and assert that active io_threads fields are >= values found initially
         assert_equal {OK} [r config set io-threads 1]

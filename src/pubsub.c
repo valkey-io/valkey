@@ -533,7 +533,7 @@ static long long pubsub_hold_offset = -1;
 static void pubsubAddMessage(client *c, robj *pattern, robj *channel, robj *message, robj *message_bulk) {
     preExecutionOffsetPosition pos = {0};
     if (pubsub_hold_offset != -1) {
-        if (c == server.current_client && server.executing_client)
+        if (c == server.current_client && (server.executing_client || c->reply_blocking_state.offset.recorded))
             replyBlockingHoldCurrentCommandAt(c, pubsub_hold_offset);
         else
             replyBlockingBeforePush(c, &pos);

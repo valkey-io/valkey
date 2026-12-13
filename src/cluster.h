@@ -54,6 +54,8 @@ void clusterBeforeSleep(void);
 int verifyClusterConfigWithData(void);
 void clusterHandleServerShutdown(bool auto_failover);
 
+int clusterModuleMessageLengthValid(uint32_t len);
+
 int clusterSendModuleMessageToTarget(const char *target,
                                      uint64_t module_id,
                                      uint8_t type,
@@ -70,6 +72,7 @@ void clusterUpdateMyselfHumanNodename(void);
 void clusterUpdateMyselfAvailabilityZone(void);
 void clusterUpdateMyselfReplicaPriority(void);
 
+int clusterPublishMessageLengthValid(robj *channel, robj *message);
 void clusterPropagatePublish(robj *channel, robj *message, int sharded);
 void clusterBroadcastPong(int target);
 

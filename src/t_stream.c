@@ -3503,7 +3503,7 @@ void xnackCommand(client *c) {
         signalModifiedKey(c, c->db, c->argv[1]);
     }
 
-    /* Only propagate affected IDs; this NOOPs if none affected. */
+    /* Only propagate affected IDs; no command propagates if no messages are affected. */
     preventCommandPropagation(c);
     streamPropagateXNACK(c, c->argv[1], c->argv[2], ids, id_count, affected_ids, nacked);
 

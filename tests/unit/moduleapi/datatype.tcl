@@ -29,6 +29,37 @@ start_server {tags {"modules"}} {
         set e
     } {*Invalid*}
 
+    test {DataType: RM_SaveLongDouble(), RM_LoadLongDouble() work} {
+        r datatype.set dtkey 1 MyString
+        foreach value {1.5 -0.25 inf -inf nan} {
+            r datatype.setld dtkey $value
+            set encoded [r datatype.dump dtkey]
+
+            assert_equal 4 [r datatype.restore dtkeycopy $encoded 4]
+            assert_equal $value [r datatype.getld dtkeycopy]
+        }
+
+        # A NaN saved by an older version can be "-nan".
+        set older [string map [list "\x03nan" "\x04-nan"] $encoded]
+        assert {$older ne $encoded}
+        r del dtkeycopy
+        assert_equal 4 [r datatype.restore dtkeycopy $older 4]
+        assert_equal nan [r datatype.getld dtkeycopy]
+    }
+
+    test {DataType: RM_LoadLongDouble() reports a value that is not a number} {
+        r del dtkeycopy
+        r datatype.set dtkey 1 MyString
+        r datatype.setld dtkey 1.5
+        set encoded [r datatype.dump dtkey]
+        # A finite long double is saved as a hexadecimal floating-point string.
+        set invalid [string map {0x 0y} $encoded]
+        assert {$invalid ne $encoded}
+
+        assert_error {*Invalid*} {r datatype.restore dtkeycopy $invalid 4}
+        assert_equal 0 [r exists dtkeycopy]
+    }
+
     test {DataType: ModuleTypeReplaceValue() happy path works} {
         r datatype.set key-a 1 AAA
         r datatype.set key-b 2 BBB

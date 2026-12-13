@@ -8201,8 +8201,18 @@ long double VM_LoadLongDouble(ValkeyModuleIO *io) {
     size_t len;
     char *str = VM_LoadStringBuffer(io, &len);
     if (!str) return 0;
-    string2ld(str, len, &value);
+    int ok = string2ld(str, len, &value);
+    if (!ok && ((len == 3 && !strncasecmp(str, "nan", 3)) || (len == 4 && !strncasecmp(str, "-nan", 4)))) {
+        /* string2ld() refuses a NaN. ValkeyModule_SaveLongDouble() saves it
+         * as "nan", and older versions saved it the way libc prints it. */
+        value = R_Nan;
+        ok = 1;
+    }
     VM_Free(str);
+    if (!ok) {
+        moduleRDBLoadError(io);
+        return 0;
+    }
     return value;
 }
 

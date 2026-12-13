@@ -318,11 +318,14 @@ Just make sure to re-enable automatic rewrites when done (step 4) and persist it
 After a successful [rewrite](#log-rewriting), the previous base file and incremental files become *history* files and Valkey deletes them.
 To restore the data as it was at an earlier point in time, you need those files.
 Setting `aof-disable-auto-gc yes` keeps them instead: they stay in the `appenddirname` directory and are listed in the manifest with type `h`.
-Together with `aof-timestamp-enabled yes`, which records timestamp annotations in the AOF, an external backup tool can copy the full AOF history and later replay it up to a chosen timestamp.
+Together with `aof-timestamp-enabled yes`, which records timestamp annotations in the AOF, an external backup tool can copy the full AOF history and later replay it up to a chosen timestamp, for example with `valkey-check-aof --truncate-to-timestamp`.
+Timestamps are only recorded for writes made after `aof-timestamp-enabled` is turned on, so enable it before the period you want to be able to restore.
+Writes recorded earlier have no timestamps, and a restore to a time within them can't stop at that time.
 
 A backup tool using this setting should:
 
-1. Copy each history file listed in the manifest (type `h`), along with the current base and incremental files if it needs them.
+1. Copy each history file listed in the manifest (type `h`).
+   Writes made since the last rewrite are only in the current incremental file, so to include them also copy the current base and incremental files, as described in [Backing up AOF persistence](#backing-up-aof-persistence).
 2. Delete each history file once it has been copied. History files are never loaded, so deleting them is safe while Valkey is running.
    The next rewrite drops the entries of deleted files from the manifest.
 
@@ -330,6 +333,7 @@ While `aof-disable-auto-gc` is enabled, the `appenddirname` directory grows with
 
 **Warning:** Setting `aof-disable-auto-gc` back to `no` immediately deletes every history file still listed in the manifest, including files from a rewrite that finished after the tool's last copy.
 Copy any history you need before you change the setting.
+Valkey also deletes them on startup when the setting is `no`, so if you enable it with `CONFIG SET`, persist it with `CONFIG REWRITE` or in the configuration file before the server restarts.
 
 ## Disaster recovery
 

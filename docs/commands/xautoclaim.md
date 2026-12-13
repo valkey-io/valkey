@@ -16,7 +16,8 @@ The command returns the claimed entries as an array. It also returns a stream ID
 When there are no remaining PEL entries, the command returns the special `0-0` ID to signal completion.
 However, note that you may want to continue calling `XAUTOCLAIM` even after the scan is complete with the `0-0` as `<start>` ID, because enough time passed, so older pending entries may now be eligible for claiming.
 
-Note that only messages that are idle longer than `<min-idle-time>` are claimed, and claiming a message resets its idle time.
+Note that only messages that are idle longer than `<min-idle-time>` are claimed, and claiming a message resets its idle time. The exception to this is [XNACK](xnack.md), which sets a message's delivery time to 0. These NACK'd messages are immediately reclaimable because they meet any idle time threshold.
+
 This ensures that only a single consumer can successfully claim a given pending message at a specific instant of time and trivially reduces the probability of processing the same message multiple times.
 
 While iterating the PEL, if `XAUTOCLAIM` stumbles upon a message which doesn't exist in the stream anymore (either trimmed or deleted by `XDEL`) it does not claim it, and deletes it from the PEL in which it was found.

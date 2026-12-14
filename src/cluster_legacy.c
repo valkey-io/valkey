@@ -3341,10 +3341,11 @@ static void clusterLogSlotRangeMigration(int first_slot,
  *
  * The 'advertised_shard_id' is the shard id carried by the PING/PONG that
  * reported these slots, or NULL when it is unavailable. It is used only by the
- * empty shard special case below. Do not apply it to sender->shard_id before
- * calling this function: shard ids may still be diverged after a rolling upgrade,
- * and a node that owns slots must keep following its locally known shard mate
- * after a failover. */
+ * empty-shard special case below, where the sender may have deliberately
+ * changed its shard id, for example after CLUSTER RESET or CLUSTER REPLICATE
+ * NO ONE. Do not apply it to sender->shard_id before calling this function:
+ * shard ids may still be diverged after a rolling upgrade, and a node that
+ * owns slots must keep following its locally known shard mate after a failover. */
 void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots, const char *advertised_shard_id) {
     int j;
     clusterNode *cur_primary = NULL, *new_primary = NULL;
@@ -3584,9 +3585,10 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
      * sender's. */
     if (!new_primary && myself->replicaof != sender && sender_slots == 0 && myself->numslots == 0 &&
         nodeEpoch(myself) < senderConfigEpoch) {
-        /* A CLUSTER RESET SOFT replica may advertise a shard id that has not
-         * converged locally. Prefer it here, falling back to the local view;
-         * slot-owning failover above still uses the local view. */
+        /* The sender may have deliberately changed its shard id, for example
+         * after CLUSTER RESET or CLUSTER REPLICATE NO ONE. Prefer the advertised
+         * id here, falling back to the local view; slot-owning failover above
+         * still uses the local view. */
         int sender_in_my_shard = are_in_same_shard;
         if (advertised_shard_id != NULL)
             sender_in_my_shard = memcmp(advertised_shard_id, myself->shard_id, CLUSTER_NAMELEN) == 0;
@@ -3850,7 +3852,8 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
 }
 
 /* Read the shard_id advertised in a PING/PONG message for the empty-shard
- * check in clusterUpdateSlotsConfigWith().
+ * check in clusterUpdateSlotsConfigWith(), where it distinguishes a deliberate
+ * shard change from a failover within the local shard.
  *
  * The value is deliberately not written to sender->shard_id. Shard ids can be
  * temporarily divergent after a rolling upgrade; applying the advertised id

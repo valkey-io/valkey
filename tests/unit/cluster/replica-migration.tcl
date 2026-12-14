@@ -463,6 +463,24 @@ start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 
 } my_slot_allocation2 cluster_allocate_replicas ;# start_cluster
 
 start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
+    test "Empty shard will not be reconfigured after CLUSTER REPLICATE NO ONE" {
+        R 2 cluster replicate no one
+
+        wait_for_condition 1000 50 {
+            [llength [R 0 cluster shards]] == 3 &&
+            [llength [R 1 cluster shards]] == 3 &&
+            [llength [R 2 cluster shards]] == 3
+        } else {
+            fail "R 2 does not become a new shard"
+        }
+
+        # Make sure there is no reconfiguration
+        assert_equal [s 0 role] "master"
+        assert_equal [s -2 role] "master"
+    }
+} my_slot_allocation2 cluster_allocate_replicas ;# start_cluster
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
     test "Empty shard can be reconfigured after the cluster failover" {
         R 2 cluster failover
         wait_for_condition 1000 50 {

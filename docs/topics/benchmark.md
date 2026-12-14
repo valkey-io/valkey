@@ -163,6 +163,20 @@ In command arguments, the following placeholders are substituted:
 **`--rps`** _requests_
 : Limit the total number of requests per second. Default 0 (no limit).
 
+**`--open-loop`**
+: Make `--rps` open-loop: requests arrive as a Poisson process that does not
+  wait for replies, and latency is measured from each request's intended send
+  time so queueing behind slow replies is counted (avoiding coordinated
+  omission). Requires `--rps`, and cannot be used with `-k 0`, `-I`, or
+  `--fuzz`. Use enough clients (`-c`) to cover rate times latency (Little's
+  law). To time arrivals to the microsecond, each event loop busy-polls a full
+  CPU core whenever the next arrival is under 2 milliseconds away (above about
+  500 requests per second per thread); avoid running it on the server's cores.
+  In open-loop mode, default, `-q`, and `--csv` output also report
+  `queued_pct` (percentage of admitted arrivals that found every connection
+  busy) and `backlog` (estimated overdue arrivals not yet sent when a
+  `--duration` run ends; always `0` in `-n` count mode).
+
 **`--seed`** _num_
 : Set the seed for random number generator. Default seed is based on time.
 

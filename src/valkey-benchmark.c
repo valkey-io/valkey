@@ -212,6 +212,7 @@ typedef struct _client {
     uint64_t reuse : 1;
     uint64_t request_started : 1; /* Request initialized, even if no bytes were written. */
     uint64_t ol_idle : 1;         /* Open-loop: waiting in the scheduler's idle list. */
+    uint64_t ol_queued : 1;       /* Open-loop: arrival queued behind busy connections. */
     long long ol_start;           /* Open-loop: intended send time of the next request (ustime). */
 } *client;
 
@@ -253,6 +254,7 @@ typedef struct openLoopScheduler {
     long long queued;     /* Arrivals that were due while no connection was idle. */
     long long stopped_ns; /* When the run ended, 0 while running. */
     int warmup_cleared;   /* Counters were reset at the end of warmup. */
+    int timer_sleeping;   /* Timer returned 1 while overdue with no idle client. */
 } openLoopScheduler;
 
 /* Cluster. */
@@ -647,15 +649,27 @@ static long long olNextGap(openLoopScheduler *s) {
     return llround(-log(u) * s->mean_gap_ns);
 }
 
+static void olMaybeClearWarmup(openLoopScheduler *s) {
+    if (!s->warmup_cleared &&
+        atomic_load_explicit(&config.current_warmup_duration, memory_order_relaxed) <= 0) {
+        /* Each loop clears its own counters, so the warmup reset in
+         * showThroughput() does not race with this thread. */
+        s->arrivals = 0;
+        s->queued = 0;
+        s->warmup_cleared = 1;
+    }
+}
+
 /* Hand the arrival intended for 'intended_ns' to client 'c' and start writing
  * it. The client's start time is back-dated by however late the arrival is,
  * so that the recorded latency includes the time spent waiting for a free
- * connection. */
-static void olDispatch(openLoopScheduler *s, client c, long long intended_ns) {
+ * connection. Arrival counters are updated in writeHandler() once the request
+ * passes admission. */
+static void olDispatch(openLoopScheduler *s, client c, long long intended_ns, int queued) {
     /* Read the clock per dispatch: in a burst, earlier writes delay later
      * arrivals, and that delay is part of their latency. */
     c->ol_start = ustime() - (nstime() - intended_ns) / 1000;
-    s->arrivals++;
+    c->ol_queued = queued;
     if (config.ct == VALKEY_CONN_RDMA) {
         createFileEvent(s->el, c->context->fd, AE_WRITABLE, writeHandler, c);
     } else {
@@ -690,6 +704,8 @@ static int olStopped(openLoopScheduler *s, long long now) {
     return done;
 }
 
+static long long olTimer(struct aeEventLoop *eventLoop, long long id, void *clientData);
+
 /* Called when a client received all its replies. Take the next arrival if it
  * is already due, otherwise park the client until the timer hands it one. */
 static void olClientDone(client c) {
@@ -702,13 +718,20 @@ static void olClientDone(client c) {
     c->pending = config.pipeline * c->seqlen;
 
     long long now = nstime();
+    olMaybeClearWarmup(s);
     if (s->started && s->next_ns <= now && !olStopped(s, now)) {
         long long intended = s->next_ns;
         s->next_ns += olNextGap(s);
-        if (listLength(s->idle_clients) == 0) s->queued++;
-        olDispatch(s, c, intended);
+        olDispatch(s, c, intended, listLength(s->idle_clients) == 0);
     } else {
         olAddIdleClient(s, c);
+        /* If olTimer() went to sleep for 1 ms while all connections were busy,
+         * wake it so the next arrival is not delayed until that sleep ends. */
+        if (s->timer_sleeping && !olStopped(s, now)) {
+            aeDeleteTimeEvent(s->el, s->timer_id);
+            s->timer_id = aeCreateTimeEvent(s->el, 0, olTimer, s, NULL);
+            s->timer_sleeping = 0;
+        }
     }
 }
 
@@ -722,34 +745,37 @@ static long long olTimer(struct aeEventLoop *eventLoop, long long id, void *clie
     UNUSED(eventLoop);
     UNUSED(id);
     openLoopScheduler *s = clientData;
+    s->timer_sleeping = 0;
     long long now = nstime();
     if (!s->started) {
-        s->next_ns = now;
+        /* Sample the first arrival from the same exponential distribution so
+         * each worker does not force an immediate burst at t = 0. */
+        s->next_ns = now + olNextGap(s);
         s->started = 1;
     }
     if (olStopped(s, now)) return 1;
-    if (!s->warmup_cleared && atomic_load_explicit(&config.current_warmup_duration, memory_order_relaxed) <= 0) {
-        /* Each loop clears its own counters, so the warmup reset in
-         * showThroughput() does not race with this thread. */
-        s->arrivals = 0;
-        s->queued = 0;
-        s->warmup_cleared = 1;
-    }
+    olMaybeClearWarmup(s);
 
-    while (listLength(s->idle_clients) && s->next_ns <= now) {
+    while (listLength(s->idle_clients) && s->next_ns <= now && !olStopped(s, now)) {
         listNode *ln = listFirst(s->idle_clients);
         client c = ln->value;
         listDelNode(s->idle_clients, ln);
         c->ol_idle = 0;
         long long intended = s->next_ns;
         s->next_ns += olNextGap(s);
-        olDispatch(s, c, intended);
+        olDispatch(s, c, intended, 0);
     }
+    if (s->stopped_ns) return 1;
 
     long long wait_ns = s->next_ns - nstime();
     /* Overdue with no idle connection: a completing request takes the arrival
-     * in olClientDone(), and its reply wakes the poll, so no need to spin. */
-    if (wait_ns <= 0 && listLength(s->idle_clients) == 0) return 1;
+     * in olClientDone(), and its reply wakes the poll, so no need to spin.
+     * Remember that we slept so olClientDone() wakes us if a connection later
+     * parks with next_ns in the future. */
+    if (wait_ns <= 0 && listLength(s->idle_clients) == 0) {
+        s->timer_sleeping = 1;
+        return 1;
+    }
     if (wait_ns < 2000000) return 0;
     return wait_ns / 1000000 - 1;
 }
@@ -762,18 +788,21 @@ static openLoopScheduler *olCreateScheduler(aeEventLoop *el, double rate) {
     s->timer_id = -1;
     if (rate <= 0) return s; /* Owns no clients. */
     s->mean_gap_ns = 1e9 * config.ol_arrival_size / rate;
-    s->timer_id = aeCreateTimeEvent(el, 1, olTimer, s, NULL);
+    s->timer_id = aeCreateTimeEvent(el, 0, olTimer, s, NULL);
     return s;
 }
 
-/* Number of arrivals that were due but never sent when the run ended. These
+/* Estimated number of arrivals that were due but never sent when a duration
+ * run ended. Counts the already-scheduled overdue arrival at next_ns plus the
+ * expected additional arrivals over the remaining overdue interval. These
  * requests are missing from the latency histogram, so a large backlog means
  * the recorded tail understates the real one. With -n the run is defined by
  * the requests issued, so arrivals past the last one are not backlog. */
 static long long olBacklog(openLoopScheduler *s) {
     if (!s || !s->started || s->mean_gap_ns <= 0 || config.duration <= 0) return 0;
     long long late = (s->stopped_ns ? s->stopped_ns : nstime()) - s->next_ns;
-    return late > 0 ? (long long)(late / s->mean_gap_ns) : 0;
+    if (late < 0) return 0;
+    return 1 + (long long)(late / s->mean_gap_ns);
 }
 
 static void olFreeScheduler(openLoopScheduler *s) {
@@ -1197,7 +1226,16 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
 
         if (config.cluster_mode && c->staglen > 0) setClusterKeyHashTag(c);
         c->slots_last_update = atomic_load_explicit(&config.slots_last_update, memory_order_relaxed);
-        c->start = config.openloop ? c->ol_start : ustime();
+        if (config.openloop) {
+            openLoopScheduler *s = olGetScheduler(c);
+            olMaybeClearWarmup(s);
+            s->arrivals++;
+            if (c->ol_queued) s->queued++;
+            c->ol_queued = 0;
+            c->start = c->ol_start;
+        } else {
+            c->start = ustime();
+        }
         c->latency = -1;
         c->request_started = 1;
     }
@@ -1300,6 +1338,7 @@ static client createClient(char *cmd, int len, int seqlen, client from, int thre
     c->reuse = 0;
     c->request_started = 0;
     c->ol_idle = 0;
+    c->ol_queued = 0;
     c->ol_start = 0;
     c->thread_id = thread_id;
     /* Suppress libvalkey cleanup of unused buffers for max speed. */

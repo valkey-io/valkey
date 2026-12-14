@@ -662,7 +662,14 @@ tags {"benchmark network external:skip logreqres:skip"} {
                     # tolerate host stalls while still catching a broken rate
                     # limiter.
                     set calls [r get counter]
-                    assert_range $calls 50 700
+                    if {$closed_1s >= 2000} {
+                        # Spare capacity confirmed: enforce a generous margin
+                        # around the expected ~400 arrivals to catch per-client
+                        # or per-thread rate-division regressions.
+                        assert_range $calls 250 600
+                    } else {
+                        assert_range $calls 50 700
+                    }
                     if {$closed_1s > 1000} {
                         assert_lessthan $calls $closed_1s
                     }
@@ -688,6 +695,8 @@ tags {"benchmark network external:skip logreqres:skip"} {
                 assert {[regexp {avg +min +p50[^\n]*\n +[0-9.]+ +[0-9.]+ +([0-9.]+)} $output -> p50]}
                 assert_morethan $p50 50
                 assert_match {*% of arrivals queued for a connection*} $output
+                assert {[regexp {backlog ([0-9]+)} $output -> backlog]}
+                assert_morethan $backlog 0
             }
         }
 

@@ -311,6 +311,7 @@ typedef struct {
     uint64_t last_snapshot_index;         /* Last index of that snapshot */
     uint64_t acked_round;                 /* Highest AE round this peer acked, for ReadIndex */
     unsigned int pending_fail_change : 1; /* NODE_FAIL or NODE_RECOVER in flight */
+    unsigned int hi_received : 1;         /* Received HI on the current outbound link */
     unsigned int replicating : 1;         /* Acked an AE: pipeline the next ones */
     unsigned int needs_offsets : 1;       /* Leader: send it the known offsets in beforeSleep */
 } clusterNodeRaftData;
@@ -873,10 +874,11 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
  * Completes the handshake (renames handshake node to real ID). */
 static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
     if (argc < 3 || sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
+    if (!link->node || link->node->link != link) return 1;
     char *sender_name = argv[1];
 
     clusterNode *sender = clusterLookupNode(sender_name, CLUSTER_NAMELEN);
-    if (link->node && nodeInHandshake(link->node)) {
+    if (nodeInHandshake(link->node)) {
         if (!sender) {
             clusterRenameNode(link->node, sender_name);
             link->node->flags &= ~CLUSTER_NODE_HANDSHAKE;
@@ -896,7 +898,7 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
             clusterDelNode(handshake);
         }
         serverLog(LL_NOTICE, "Handshake with node %.40s completed.", sender_name);
-    } else if (link->node && memcmp(link->node->name, sender_name, CLUSTER_NAMELEN) != 0) {
+    } else if (memcmp(link->node->name, sender_name, CLUSTER_NAMELEN) != 0) {
         /* Another node answers at this node's address, e.g. a replacement
          * that reuses its IP without its nodes.conf. Its messages must not
          * count as the old node's, such as its ACKs and votes. The leader
@@ -914,20 +916,20 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
         return 0;
     }
 
+    RAFT_NODE(link->node)->hi_received = 1;
     clusterRaftState *rs = RAFT_STATE();
 
     /* If we just established a link to the leader and have deferred
      * proposals, trigger retry in the next beforeSleep. */
     if ((rs->role == RAFT_ROLE_FOLLOWER || rs->role == RAFT_ROLE_LEARNER) &&
         listLength(rs->pending_proposals) > 0 &&
-        link->node && memcmp(link->node->name, rs->leader, CLUSTER_NAMELEN) == 0) {
+        memcmp(link->node->name, rs->leader, CLUSTER_NAMELEN) == 0) {
         rs->todo_retry_proposals = 1;
     }
 
     /* If we're the leader, send AE immediately to minimize commit latency
      * after a reconnection (especially in 2-node clusters). */
-    if (rs->role == RAFT_ROLE_LEADER && link->node &&
-        !(link->node->flags & CLUSTER_NODE_JOINING)) {
+    if (rs->role == RAFT_ROLE_LEADER && !(link->node->flags & CLUSTER_NODE_JOINING)) {
         clusterRaftSendAppendEntries(link, link->node);
     }
 
@@ -2465,13 +2467,14 @@ static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node) {
     clusterNodeRaftData *rd = RAFT_NODE(node);
 
     if (!link || !link->conn) return;
+    /* FORGET can use the inbound link, already identified by HELLO. */
+    if (!link->inbound && !rd->hi_received) return;
 
     uint64_t next = rd->next_index;
 
     /* If the follower needs entries we've already trimmed, send a snapshot. */
     uint64_t first_available = rs->log_count > 0 ? rs->log[0]->index : rs->last_applied + 1;
     if (next < first_available) {
-        if (connGetState(link->conn) != CONN_STATE_CONNECTED) return;
         /* Don't resend it on every heartbeat while the follower installs it,
          * but resend it if it's lost. */
         if (monotonicMs() - rd->last_snapshot_time > server.cluster_node_timeout / 2)
@@ -4427,6 +4430,7 @@ static void clusterRaftUnblockMeet(clusterNode *node) {
 static void clusterRaftOnLinkFree(struct clusterLink *link) {
     if (link->node->link != link) return;
     clusterNodeRaftData *rd = RAFT_NODE(link->node);
+    rd->hi_received = 0;
     /* A snapshot queued on this link may be lost with it. Don't wait to resend. */
     rd->last_snapshot_time = 0;
     if (rd->replicating) {

@@ -97,7 +97,7 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
         resume_process [srv 0 pid]
     }
 
-    test "Raft snapshot: follower catches up after losing a snapshot" {
+    test "Raft snapshot: leader waits for HI before sending a snapshot on a new link" {
         # Pick the leader and a follower.
         wait_for_condition 100 100 {
             [lsearch [list [CI 0 cluster_raft_role] [CI 1 cluster_raft_role] [CI 2 cluster_raft_role]] leader] >= 0
@@ -126,28 +126,9 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
             R $l config set cluster-announce-hostname "host-d-$j.com"
         }
 
-        if {[lindex [R $l CONFIG GET tls-cluster] 1]} {
-            # A paused follower can't complete the TLS handshake on a new link.
-            wait_node_marked_fail $l $f_id
-            set sent_before_restart [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
-            assert_equal $sent_before $sent_before_restart
-        } else {
-            # With plain TCP the snapshot can reach the paused follower's socket buffer.
-            wait_for_condition 100 100 {
-                [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"] > $sent_before
-            } else {
-                fail "leader did not send a snapshot (log entries=[CI $l cluster_raft_log_entries])"
-            }
-
-            # In less than node-timeout/2, allow at most one retry on the
-            # current link and one immediate send per new outbound link.
-            set links [CI $l total_cluster_links_established_outbound]
-            set sent [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
-            after 1000
-            set sent_before_restart [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
-            set reconnects [expr {[CI $l total_cluster_links_established_outbound] - $links}]
-            assert_range $sent_before_restart $sent [expr {$sent + 1 + $reconnects}]
-        }
+        # The paused follower can't reply to HELLO on a new link.
+        wait_node_marked_fail $l $f_id
+        assert_equal $sent_before [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"]
 
         # Kill the follower before it can read any buffered data.
         exec kill -9 [srv -$f pid]
@@ -158,7 +139,7 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
             fail "follower did not catch up (follower=[CI $f cluster_raft_last_applied] leader=[CI $l cluster_raft_last_applied])"
         }
         assert_equal [expr {$installed_before + 1}] [count_log_message -$f "Installed snapshot"]
-        assert_morethan [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"] $sent_before_restart
+        assert_morethan [count_log_message -$l "Sent INSTALL_SNAPSHOT to $f_id"] $sent_before
     }
 }
 

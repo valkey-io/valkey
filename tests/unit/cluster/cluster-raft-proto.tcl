@@ -1410,6 +1410,7 @@ test "Raft proto: a reconnected learner gets a snapshot without waiting for the 
         set listen [raft_listen port $cport]
         close $fd
         set fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd]
         raft_send $fd "HI $id $addr"
         raft_recv_until $fd "INSTALL_SNAPSHOT *"
 
@@ -2686,7 +2687,8 @@ test "Raft proto: the link to a member's old address is dropped when the address
     # The leader connects to F's address, then learns F's new address before
     # the HI. It drops the link to the old address, like gossip, so a node
     # that now has the old address can't answer on it as F.
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+    # Make a heartbeat due on every cron tick, including the one that reconnects.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000 hz 1}} {
         set f_id [string repeat "f" 40]
         set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
         R 0 cluster addslots 0

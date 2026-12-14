@@ -320,8 +320,9 @@ the same link. This exchange identifies both sides and occurs on
 every connection: initial joins, reconnections, and new links to
 nodes learned via AE.
 
-After HI completes, the leader sends AE to bring the peer up to
-date. A follower retries any deferred proposals to the leader.
+The leader waits for HI before sending AE or INSTALL_SNAPSHOT on a new
+outbound link. A follower retries any deferred proposals when it receives
+HI from the leader.
 
 ## Cluster Formation (MEET/ADD_ME/WELCOME)
 
@@ -871,8 +872,8 @@ snapshot, since they are local to a shard and propagated through
 replication.
 
 The leader retries an unacknowledged snapshot at most once per half node
-timeout on the same link. When the outbound link closes, the leader resets
-the retry timer so it can send a snapshot immediately on the next link.
+timeout on the same link. After reconnecting, it can resend the snapshot
+as soon as it receives HI.
 
 ### No-op entry on election
 

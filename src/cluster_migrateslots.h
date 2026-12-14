@@ -37,7 +37,7 @@ void clusterCleanSlotImportsOnPromotion(void);
 bool clusterFinishPendingSlotImports(void);
 void clusterCleanSlotImportsBeforeLoad(bool keep_data);
 void clusterSwapSlotImports(list *imports);
-void clusterCleanSlotImportsAfterLoad(void);
+void clusterCleanSlotImportsAfterLoad(char *reason);
 int clusterRDBSaveSlotImports(rio *rdb, int rdbver);
 int clusterRDBLoadSlotImport(rio *rdb, rdbLoadingCtx *ctx);
 int clusterAOFSaveSlotImports(rio *aof);

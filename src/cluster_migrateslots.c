@@ -617,6 +617,16 @@ int clusterRDBLoadSlotImport(rio *rdb, rdbLoadingCtx *ctx) {
         slot_range->end_slot = end_slot;
         listAddNodeTail(slot_ranges, slot_range);
     }
+    /* A NOFLUSH reload can read back an import still hiding live keys.
+     * Keep its marks and a single job for the primary's FINISH. */
+    if (server.cluster_enabled && server.cluster && ctx->dbarray == server.db) {
+        slotMigrationJob *job = clusterLookupMigrationJob(objectGetVal(job_name));
+        if (job && job->type == SLOT_MIGRATION_IMPORT && !isSlotMigrationJobFinished(job)) {
+            listRelease(slot_ranges);
+            decrRefCount(job_name);
+            return C_OK;
+        }
+    }
     slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, ctx->dbarray);
     if (server.cluster_enabled && ctx->dbarray != server.db) {
         listSetFreeMethod(&ctx->slot_imports, freeSlotMigrationJob);
@@ -1338,12 +1348,12 @@ void clusterSwapSlotImports(list *imports) {
 }
 
 /* Cleanup all active imports after reloading from disk, if I am a primary. */
-void clusterCleanSlotImportsAfterLoad(void) {
+void clusterCleanSlotImportsAfterLoad(char *reason) {
     /* Only primaries should clean up slot imports when loading. Replicas may
      * need to know about previously ongoing slot imports in order to properly
      * PSYNC with primaries. */
     if (!clusterNodeIsPrimary(server.cluster->myself)) return;
-    cleanupSlotImportsWithReason("Unfinished slot import restored from disk", false);
+    cleanupSlotImportsWithReason(reason, false);
 }
 
 /* ---------------------------------- SOURCE -----------------------------------

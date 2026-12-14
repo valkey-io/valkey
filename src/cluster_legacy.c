@@ -7659,7 +7659,7 @@ int verifyClusterConfigWithData(void) {
     if (nodeIsReplica(myself)) return C_OK;
 
     /* Allow slot migrations to clean up after reloading */
-    clusterCleanSlotImportsAfterLoad();
+    clusterCleanSlotImportsAfterLoad("Process restarted");
 
     /* Check that all the slots we see populated memory have a corresponding
      * entry in the cluster table. Otherwise, fix the table. */

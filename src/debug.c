@@ -666,7 +666,7 @@ void debugCommand(client *c) {
         /* Replay can restore the import we just discarded, without its
          * FINISH. A primary must clean up the restored job, not wait for
          * a replication stream it will never receive. */
-        if (clusterIsAnySlotImporting()) clusterCleanSlotImportsAfterLoad();
+        if (clusterIsAnySlotImporting()) clusterCleanSlotImportsAfterLoad("Unfinished slot import restored from disk");
         unprotectClient(c);
         if (ret != AOF_OK && ret != AOF_EMPTY) {
             addReplyError(c, "Error trying to load the AOF files, check server logs.");

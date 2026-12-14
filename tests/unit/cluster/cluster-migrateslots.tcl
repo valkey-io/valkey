@@ -3818,6 +3818,13 @@ start_cluster 1 2 {tags {logreqres:skip external:skip cluster network} overrides
             wait_for_countkeysinslot 2 0 1
 
             if {$action eq "reload"} {
+                # A merge reload on the replica keeps the live import and
+                # reads the same job from the snapshot it just saved.
+                assert_equal OK [R 2 DEBUG RELOAD MERGE NOFLUSH]
+                assert_equal 1 [llength [R 2 CLUSTER GETSLOTMIGRATIONS]]
+                assert_equal occurring-on-primary [dict get [get_migration_by_name 2 $job] state]
+                assert_equal 0 [R 2 DBSIZE]
+
                 # The queued deletions and FINISH still need to propagate.
                 R 1 CLIENT PAUSE 60000 WRITE
                 test_defer { R 1 CLIENT UNPAUSE }
@@ -3849,12 +3856,36 @@ start_cluster 1 2 {tags {logreqres:skip external:skip cluster network} overrides
                 assert_equal 0 $visible
             } else {
                 # AOF restores the import but not the lost client.
-                if {$action eq "loadaof"} { wait_for_migration_field 1 $job state failed }
+                if {$action eq "loadaof"} {
+                    wait_for_migration_field 1 $job state failed
+                    assert_equal "Unfinished slot import restored from disk" [dict get [get_migration_by_name 1 $job] message]
+                }
                 if {$action eq "reload"} { assert_equal {} $jobs }
                 assert_equal 0 [R 1 CLUSTER COUNTKEYSINSLOT 0]
                 wait_for_migration_field 2 $job state failed
                 assert_equal 0 [R 2 CLUSTER COUNTKEYSINSLOT 0]
                 wait_for_migration_field 0 $job state failed
+                if {$action eq "reload"} {
+                    # No duplicate tracking job remains to mark a new DB.
+                    assert_equal 1 [llength [R 2 CLUSTER GETSLOTMIGRATIONS]]
+                    R 1 CLIENT UNPAUSE
+                    R 0 SELECT 2
+                    R 0 SET "{06S}:db2" value
+                    R 0 SELECT 0
+                    R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target
+                    set retry [get_job_name 0 0]
+                    wait_for_migration_field 2 $retry state occurring-on-primary
+                    set_debug_prevent_pause 0
+                    wait_for_migration 1 0
+                    wait_for_migration_field 2 $retry state success
+                    wait_for_ofs_sync [Rn 1] [Rn 2]
+                    R 2 SELECT 2
+                    assert_equal 1 [R 2 DBSIZE]
+                    R 2 SELECT 0
+                    R 1 FLUSHALL SYNC
+                    R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE [R 0 CLUSTER MYID]
+                    wait_for_migration 0 0
+                }
             }
         }
     }

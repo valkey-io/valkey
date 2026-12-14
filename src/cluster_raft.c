@@ -849,7 +849,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
 
     /* Update sender address. A member's shard comes from the log. Its HELLO
      * may say otherwise, e.g. after a restart with an old nodes.conf, or
-     * after a CLUSTER_RESET whose NODE_FORGET we haven't applied yet. */
+     * after a CLUSTER RESET whose NODE_FORGET we haven't applied yet. */
     char old_ip[NET_IP_STR_LEN];
     int old_cport = sender->cport;
     int parsed;

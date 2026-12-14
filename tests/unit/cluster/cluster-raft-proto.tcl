@@ -2879,6 +2879,9 @@ test "Raft proto: HELLO from a member doesn't change its shard" {
         set r_fd [raft_connect_fake_node 127.0.0.1 $cport $r_id \
             "127.0.0.1:9994@19994,,tls-port=0,shard-id=$p_shard"]
 
+        # R should actually stay in Q's shard
+        assert_equal $q_shard [shard_of 0 $r_id]
+
         # L commits R taking over from Q, then Q taking back over
         set entries [list \
             "1 FAILOVER $r_id $q_id $q_shard 1" \

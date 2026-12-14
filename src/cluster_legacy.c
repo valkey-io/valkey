@@ -3345,8 +3345,7 @@ static void clusterLogSlotRangeMigration(int first_slot,
  * calling this function: shard ids may still be diverged after a rolling upgrade,
  * and a node that owns slots must keep following its locally known shard mate
  * after a failover. */
-void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots,
-                                  const char *advertised_shard_id) {
+void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots, const char *advertised_shard_id) {
     int j;
     clusterNode *cur_primary = NULL, *new_primary = NULL;
     /* The dirty slots list is a list of slots for which we lose the ownership
@@ -3861,8 +3860,7 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
  *
  * NULL means the sender did not advertise a shard_id. Returns 1 if the link is
  * still valid, or 0 if it was freed after receiving an invalid shard_id. */
-static int getMessageAdvertisedShardId(clusterMsg *hdr, clusterNode *sender, clusterLink *link,
-                                       const char **shard_id) {
+static int getMessageAdvertisedShardId(clusterMsg *hdr, clusterNode *sender, clusterLink *link, const char **shard_id) {
     *shard_id = NULL;
     uint16_t extensions = ntohs(hdr->extensions);
     clusterMsgPingExt *ext = getInitialPingExt(hdr, ntohs(hdr->count));

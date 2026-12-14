@@ -663,8 +663,8 @@ static void olMaybeClearWarmup(openLoopScheduler *s) {
 /* Hand the arrival intended for 'intended_ns' to client 'c' and start writing
  * it. The client's start time is back-dated by however late the arrival is,
  * so that the recorded latency includes the time spent waiting for a free
- * connection. Arrival counters are updated in writeHandler() once the request
- * passes admission. */
+ * connection. Arrival counters and next_ns are updated in writeHandler() once
+ * the request passes admission. */
 static void olDispatch(openLoopScheduler *s, client c, long long intended_ns, int queued) {
     /* Read the clock per dispatch: in a burst, earlier writes delay later
      * arrivals, and that delay is part of their latency. */
@@ -700,7 +700,12 @@ static int olStopped(openLoopScheduler *s, long long now) {
     int done = isBenchmarkFinished(atomic_load_explicit(&config.requests_finished, memory_order_relaxed)) ||
                (config.duration <= 0 &&
                 atomic_load_explicit(&config.requests_issued, memory_order_relaxed) >= config.requests);
-    if (done && !s->stopped_ns) s->stopped_ns = now;
+    if (done) {
+        if (!s->stopped_ns) s->stopped_ns = now;
+    } else {
+        /* Clear any stale latch from a transient warmup-boundary race. */
+        s->stopped_ns = 0;
+    }
     return done;
 }
 
@@ -720,9 +725,7 @@ static void olClientDone(client c) {
     long long now = nstime();
     olMaybeClearWarmup(s);
     if (s->started && s->next_ns <= now && !olStopped(s, now)) {
-        long long intended = s->next_ns;
-        s->next_ns += olNextGap(s);
-        olDispatch(s, c, intended, listLength(s->idle_clients) == 0);
+        olDispatch(s, c, s->next_ns, listLength(s->idle_clients) == 0);
     } else {
         olAddIdleClient(s, c);
         /* If olTimer() went to sleep for 1 ms while all connections were busy,
@@ -761,11 +764,9 @@ static long long olTimer(struct aeEventLoop *eventLoop, long long id, void *clie
         client c = ln->value;
         listDelNode(s->idle_clients, ln);
         c->ol_idle = 0;
-        long long intended = s->next_ns;
-        s->next_ns += olNextGap(s);
-        olDispatch(s, c, intended, 0);
+        olDispatch(s, c, s->next_ns, 0);
     }
-    if (s->stopped_ns) return 1;
+    if (olStopped(s, nstime())) return 1;
 
     long long wait_ns = s->next_ns - nstime();
     /* Overdue with no idle connection: a completing request takes the arrival
@@ -1194,6 +1195,11 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
                                                         config.pipeline * c->seqlen,
                                                         memory_order_relaxed);
         if (isBenchmarkFinished(requests_issued)) {
+            if (config.openloop) {
+                aeDeleteFileEvent(el, c->context->fd, AE_WRITABLE);
+                c->ol_queued = 0;
+                olAddIdleClient(olGetScheduler(c), c);
+            }
             return;
         }
 
@@ -1232,6 +1238,9 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
             s->arrivals++;
             if (c->ol_queued) s->queued++;
             c->ol_queued = 0;
+            /* Advance the schedule only on admission so an arrival rejected
+             * at the duration boundary remains counted in backlog. */
+            s->next_ns += olNextGap(s);
             c->start = c->ol_start;
         } else {
             c->start = ustime();

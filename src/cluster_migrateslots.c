@@ -590,8 +590,8 @@ int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
     return C_OK;
 }
 
-/* Load a single slot import from the RDB into dbarray. */
-int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
+/* Stage swapdb imports with their database until the entire load succeeds. */
+int clusterRDBLoadSlotImport(rio *rdb, rdbLoadingCtx *ctx) {
     robj *job_name = NULL;
     list *slot_ranges = createSlotRangeList();
     uint64_t num_slot_ranges;
@@ -617,8 +617,13 @@ int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
         slot_range->end_slot = end_slot;
         listAddNodeTail(slot_ranges, slot_range);
     }
-    slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, dbarray);
-    slotMigrationJobListAdd(new_import, false);
+    slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, ctx->dbarray);
+    if (server.cluster_enabled && ctx->dbarray != server.db) {
+        listSetFreeMethod(&ctx->slot_imports, freeSlotMigrationJob);
+        listAddNodeTail(&ctx->slot_imports, new_import);
+    } else {
+        slotMigrationJobListAdd(new_import, false);
+    }
     decrRefCount(job_name);
     return C_OK;
 
@@ -1118,10 +1123,11 @@ bool clusterIsAnySlotImporting(void) {
     return slot_migration_index.num_imports > 0;
 }
 
-void clusterMarkImportingSlotsInDb(serverDb *db) {
+/* Apply the live or temporary dataset's imports to a newly created DB. */
+void clusterMarkImportingSlotsInDb(serverDb *db, list *jobs) {
     listNode *ln;
     listIter li;
-    listRewind(server.cluster->slot_migration_jobs, &li);
+    listRewind(jobs, &li);
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
         if (job->type != SLOT_MIGRATION_IMPORT) continue;
@@ -1140,7 +1146,7 @@ void clusterUpdateSlotImportsOnOwnershipChange(void) {
     while ((ln = listNext(&li))) {
         slotMigrationJob *job = (slotMigrationJob *)ln->value;
         if (job->type != SLOT_MIGRATION_IMPORT) continue;
-        if (!isSlotMigrationJobInProgress(job)) continue;
+        if (isSlotMigrationJobFinished(job)) continue;
         if (!nodeIsPrimary(server.cluster->myself)) {
             /* Performing the cleanup once we are demoted would cause desync
              * with the primary. Instead, we reset the job (closing the outgoing
@@ -1158,14 +1164,13 @@ void clusterUpdateSlotImportsOnOwnershipChange(void) {
             if (job->state != SLOT_IMPORT_OCCURRING_ON_PRIMARY) {
                 updateSlotMigrationJobState(job, SLOT_IMPORT_OCCURRING_ON_PRIMARY);
                 job->is_tracking_only = true;
-                /* Close the client, but first unlink this migration to prevent it from being
-                 * treated as a slot migration client from here on (e.g. preventing proxying
-                 * of any pending commands to our old replicas). */
-                job->client->slot_migration_job = NULL;
+                /* Reset unlinks the client if still present. A failed import
+                 * awaiting cleanup has already closed it. */
                 resetSlotMigrationJob(job);
             }
             continue;
         }
+        if (job->state == SLOT_IMPORT_FINISHED_CLEANING_UP) continue;
         if (strlen(job->source_node_name) == 0) continue;
         clusterNode *n = getClusterNodeBySlotRanges(job->slot_ranges, NULL);
         if (n && !memcmp(n->name, job->source_node_name, CLUSTER_NAMELEN)) continue;
@@ -1242,7 +1247,25 @@ void propagateSyncSlotsFinish(slotMigrationJob *job) {
     if (message_obj) decrRefCount(message_obj);
 }
 
-void cleanupSlotImportsWithReason(char *reason) {
+/* A replica merging an RDB must keep hiding existing imported keys. */
+static bool slotImportHasKeys(slotMigrationJob *job) {
+    listIter li;
+    listNode *ln;
+    listRewind(job->slot_ranges, &li);
+    while ((ln = listNext(&li))) {
+        slotRange *range = ln->value;
+        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+            serverDb *db;
+            forEachCreatedDb(db) {
+                if (kvstoreHashtableSize(db->keys, slot)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Settle imports when roles or datasets change. */
+static void cleanupSlotImportsWithReason(char *reason, bool keep_data) {
     if (!server.cluster_enabled || !server.cluster) return;
     listIter li;
     listNode *ln = NULL;
@@ -1250,8 +1273,19 @@ void cleanupSlotImportsWithReason(char *reason) {
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = (slotMigrationJob *)ln->value;
         if (job->type != SLOT_MIGRATION_IMPORT) continue;
-        if (!isSlotMigrationJobInProgress(job)) continue;
-        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, reason);
+        if (isSlotMigrationJobFinished(job)) continue;
+        if (keep_data && job->state == SLOT_IMPORT_OCCURRING_ON_PRIMARY && slotImportHasKeys(job)) continue;
+        if (server.loading && job->state == SLOT_IMPORT_FINISHED_CLEANING_UP &&
+            nodeIsPrimary(server.cluster->myself)) {
+            /* A module can load an RDB directly. Clean the old data even if
+             * the RDB header turns out to be invalid, without counting these
+             * deletions as writes by the loading command. */
+            long long dirty = server.dirty;
+            proceedWithSlotMigration(job);
+            server.dirty = dirty;
+        } else if (server.loading || isSlotMigrationJobInProgress(job)) {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, reason);
+        }
     }
 }
 
@@ -1259,16 +1293,48 @@ void cleanupSlotImportsWithReason(char *reason) {
  * will perform any necessary key deletions in the importing slots, and only
  * afterwards will it send a FINISH notification to its replicas. */
 void clusterCleanSlotImportsOnPromotion(void) {
-    cleanupSlotImportsWithReason("A failover occurred during slot import");
+    cleanupSlotImportsWithReason("A failover occurred during slot import", false);
 }
 
-/* Remove all slot migrations in anticipation for a load. */
-void clusterCleanSlotImportsBeforeLoad(void) {
-    /* Fail them first for a clean error message in the log */
-    cleanupSlotImportsWithReason("A new RDB is being loaded");
+/* DEBUG RELOAD can retain old keys (NOFLUSH) and has live replicas.
+ * Drain deferred cleanup before saving and before loading disables
+ * propagation. Return whether we performed any cleanup. */
+bool clusterFinishPendingSlotImports(void) {
+    if (!clusterIsAnySlotImporting() || !nodeIsPrimary(server.cluster->myself)) return false;
+    bool cleaned = false;
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li))) {
+        slotMigrationJob *job = ln->value;
+        if (job->state != SLOT_IMPORT_FINISHED_CLEANING_UP) continue;
+        int pending = server.also_propagate.numops;
+        proceedWithSlotMigration(job);
+        /* Inside a command, propagation waits for the outer execution
+         * unit. Carry the pause exemption through to that point. */
+        server.also_propagate.slot_cleanup_ops += server.also_propagate.numops - pending;
+        cleaned = true;
+    }
+    return cleaned;
+}
+
+/* Retire old imports before loading, except tracking jobs still hiding
+ * keys on a replica merging into its existing dataset. */
+void clusterCleanSlotImportsBeforeLoad(bool keep_data) {
+    cleanupSlotImportsWithReason("A new RDB is being loaded", keep_data);
     serverLog(LL_NOTICE, "Cleaning slot migration log in anticipation of a load operation.");
-    /* Also cleanup all the slot migrations so that we have a clean state. */
+    /* Drop the old log before installing imports from the snapshot. */
     clusterCleanupSlotMigrationLog(0);
+}
+
+/* The temporary dataset is about to become live. Only now can we retire
+ * the old imports and publish the ones loaded into the temporary DBs. */
+void clusterSwapSlotImports(list *imports) {
+    if (!server.cluster_enabled) return;
+    clusterCleanSlotImportsBeforeLoad(false);
+    if (!listLength(imports)) return;
+    listJoin(server.cluster->slot_migration_jobs, imports);
+    markSlotMigrationIndexDirty();
 }
 
 /* Cleanup all active imports after reloading from disk, if I am a primary. */
@@ -1277,7 +1343,7 @@ void clusterCleanSlotImportsAfterLoad(void) {
      * need to know about previously ongoing slot imports in order to properly
      * PSYNC with primaries. */
     if (!clusterNodeIsPrimary(server.cluster->myself)) return;
-    cleanupSlotImportsWithReason("Process restarted");
+    cleanupSlotImportsWithReason("Unfinished slot import restored from disk", false);
 }
 
 /* ---------------------------------- SOURCE -----------------------------------
@@ -2286,6 +2352,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             }
             return;
         case SLOT_IMPORT_FINISHED_CLEANING_UP:
+            if (!nodeIsPrimary(server.cluster->myself)) return;
             serverLog(LL_NOTICE, "Cleaning up slot migration %s after %s", job->description,
                       slotMigrationJobStateToString(job->post_cleanup_state));
             delKeysNotOwnedByMyself(job->slot_ranges);

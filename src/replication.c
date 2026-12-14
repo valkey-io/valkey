@@ -3105,6 +3105,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     }
 
     if (loadingFailed) {
+        listEmpty(&loadingCtx.slot_imports);
         stopLoading(0);
         rioFreeConn(&rdb, NULL);
 
@@ -3141,6 +3142,7 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
         replicationAttachToNewPrimary();
 
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Swapping active DB with loaded DB");
+        clusterSwapSlotImports(&loadingCtx.slot_imports);
         swapMainDbWithTempDb(diskless_load_tempDb);
 
         /* swap existing functions ctx with the temporary one */

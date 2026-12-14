@@ -24,9 +24,11 @@
 - Build and run all unit tests: `make -C src test-unit`
 - Unit tests cover data-structure and low-level logic changes.
 - A single test filter can be run with: `make -C src test-unit && ./src/unit/valkey-unit-gtests --gtest_filter='<TestSuite>.<TestName>'`
+- **Write tests in minimal C++.** GTest provides the test runner, but test code should look like C. No STL containers (`std::vector`, `std::string`, `std::set`), no STL algorithms, no `auto`, no lambdas, no templates, no RAII. Use fixed-size C arrays, `sds`, `qsort`, and explicit types. See `src/unit/README.md` for full guidelines and examples.
 
 ## Integration tests
 - Integration tests live under `tests/` and are written in Tcl.
+- Before adding or changing a test, read "Writing tests that don't flake" in `tests/README.md`: poll with `wait_for_condition` instead of sleeping, scale budgets for `$::valgrind`, wait explicitly for replication and cluster convergence, and restore any config override with `test_config_set` or `test_defer` (or `with_config`/`with_cleanup` for a scoped block).
 - Run the full integration suite: `make test` (from the repo root).
 - Run a single test file: `./runtest --single <path/to/test.tcl>`
 - Additional specialized suites:
@@ -46,7 +48,7 @@
 - Code changes should include relevant tests when the repo already has a matching test location.
 - Data-structure and low-level logic changes usually belong in `src/unit/` (C++ gtest).
 - End-to-end behavior changes usually belong in `tests/` (Tcl integration tests).
-- If behavior or commands change, check whether related documentation also needs updating.
+- If behavior or commands change, update the related documentation in `docs/commands/` or `docs/topics/` in the same PR.
 
 ## Files to avoid touching unless required
 - Do not commit local runtime artifacts such as `dump.rdb`, `nodes.conf`, `*.log`, or ad hoc cluster directories unless the task explicitly requires them.

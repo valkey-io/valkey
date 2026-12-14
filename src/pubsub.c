@@ -261,6 +261,7 @@ void initClientPubSubData(client *c) {
     c->pubsub_data->pubsub_channels = hashtableCreate(&objectHashtableType);
     c->pubsub_data->pubsub_patterns = hashtableCreate(&objectHashtableType);
     c->pubsub_data->pubsubshard_channels = hashtableCreate(&objectHashtableType);
+    c->pubsub_data->pubsub_object_mem = 0;
     c->pubsub_data->client_tracking_redirection = 0;
     c->pubsub_data->client_tracking_prefixes = NULL;
 }
@@ -301,7 +302,7 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
         retval = 1;
         /* Add the client to the channel -> list of clients hash table */
         if (server.cluster_enabled && type.shard) {
-            slot = getKeySlot(objectGetVal(channel));
+            slot = getCachedKeySlot(objectGetVal(channel));
         }
 
         hashtablePosition pos;
@@ -321,6 +322,7 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
         serverAssert(hashtableAdd(clients, c));
         hashtableInsertAtPosition(type.clientPubSubChannels(c), channel, &position);
         incrRefCount(channel);
+        c->pubsub_data->pubsub_object_mem += getStringObjectMemory(channel);
     }
     /* Notify the client */
     addReplyPubsubSubscribed(c, channel, type);
@@ -337,11 +339,12 @@ int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype ty
     /* Remove the channel from the client -> channels hash table */
     incrRefCount(channel); /* channel may be just a pointer to the same object
                             we have in the hash tables. Protect it... */
-    if (hashtableDelete(type.clientPubSubChannels(c), channel)) {
+    void *popped = NULL;
+    if (hashtablePop(type.clientPubSubChannels(c), channel, &popped)) {
         retval = 1;
         /* Remove the client from the channel -> clients list hash table */
         if (server.cluster_enabled && type.shard) {
-            /* Using keyHashSlot directly because we can't rely on the current_client's slot via getKeySlot() here,
+            /* Using keyHashSlot directly because we can't rely on the current_client's slot via getCachedKeySlot() here,
              * as it might differ from the channel's slot. */
             slot = keyHashSlot(objectGetVal(channel), (int)sdslen(objectGetVal(channel)));
         }
@@ -356,6 +359,8 @@ int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype ty
              * PUBSUB creating millions of channels. */
             kvstoreHashtableDelete(*type.serverPubSubChannels, slot, channel);
         }
+        c->pubsub_data->pubsub_object_mem -= getStringObjectMemory(popped);
+        decrRefCount(popped);
     }
     /* Notify the client */
     if (notify) {
@@ -388,6 +393,7 @@ void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot) {
             if (clientTotalPubSubSubscriptionCount(c) == 0) {
                 unmarkClientAsPubSub(c);
             }
+            c->pubsub_data->pubsub_object_mem -= getStringObjectMemory(channel);
         }
         hashtableCleanupIterator(&client_iter);
         kvstoreHashtableDelete(server.pubsubshard_channels, slot, channel);
@@ -399,9 +405,11 @@ void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot) {
  * or false if the client was already subscribed to that pattern. */
 bool pubsubSubscribePattern(client *c, robj *pattern) {
     if (!c->pubsub_data) initClientPubSubData(c);
-    bool pattern_added = hashtableAdd(c->pubsub_data->pubsub_patterns, pattern);
+
+    /* Add the pattern to the client -> patterns hash table */
+    hashtablePosition position;
+    bool pattern_added = hashtableFindPositionForInsert(c->pubsub_data->pubsub_patterns, pattern, &position, NULL);
     if (pattern_added) {
-        incrRefCount(pattern);
         /* Add the client to the pattern -> list of clients hash table */
         hashtable *clients;
         dictEntry *de = dictFind(server.pubsub_patterns, pattern);
@@ -410,9 +418,13 @@ bool pubsubSubscribePattern(client *c, robj *pattern) {
             dictAdd(server.pubsub_patterns, pattern, clients);
             incrRefCount(pattern);
         } else {
+            pattern = dictGetKey(de);
             clients = dictGetVal(de);
         }
         serverAssert(hashtableAdd(clients, c));
+        hashtableInsertAtPosition(c->pubsub_data->pubsub_patterns, pattern, &position);
+        incrRefCount(pattern);
+        c->pubsub_data->pubsub_object_mem += getStringObjectMemory(pattern);
     }
     /* Notify the client */
     addReplyPubsubPatSubscribed(c, pattern);
@@ -425,7 +437,8 @@ int pubsubUnsubscribePattern(client *c, robj *pattern, int notify) {
     if (!c->pubsub_data) initClientPubSubData(c);
 
     incrRefCount(pattern); /* Protect the object. May be the same we remove */
-    int pattern_deleted = hashtableDelete(c->pubsub_data->pubsub_patterns, pattern);
+    void *popped = NULL;
+    int pattern_deleted = hashtablePop(c->pubsub_data->pubsub_patterns, pattern, &popped);
     if (pattern_deleted) {
         /* Remove the client from the pattern -> clients list hash table */
         dictEntry *de = dictFind(server.pubsub_patterns, pattern);
@@ -436,6 +449,8 @@ int pubsubUnsubscribePattern(client *c, robj *pattern, int notify) {
             /* Free the clients hashtable if this was the last client. */
             dictDelete(server.pubsub_patterns, pattern);
         }
+        c->pubsub_data->pubsub_object_mem -= getStringObjectMemory(popped);
+        decrRefCount(popped);
     }
     /* Notify the client */
     if (notify) addReplyPubsubPatUnsubscribed(c, pattern);
@@ -502,6 +517,34 @@ int pubsubUnsubscribeAllPatterns(client *c, int notify) {
     return count;
 }
 
+/* Under reply blocking, the replication offset the messages published now
+ * must wait for (LLONG_MAX: the current execution unit, not stamped yet), or
+ * -1. Each message is written to its subscriber at once, as stock does, and
+ * held in that client's output at this offset like a reply, so the receivers
+ * are the clients subscribed when the message is published. */
+static long long pubsub_hold_offset = -1;
+
+/* Add a message to subscriber c, holding it at pubsub_hold_offset. The client
+ * running the command (a RESP3 client may publish to itself, in MULTI or a
+ * script too) gets its messages after the command's reply, inside the
+ * command's own output: its boundary is raised to the offset instead, as a
+ * second boundary in that output could make the command's own one be
+ * skipped. */
+static void pubsubAddMessage(client *c, robj *pattern, robj *channel, robj *message, robj *message_bulk) {
+    preExecutionOffsetPosition pos = {0};
+    if (pubsub_hold_offset != -1) {
+        if (c == server.current_client)
+            replyBlockingHoldCurrentCommandAt(c, pubsub_hold_offset);
+        else
+            replyBlockingBeforePush(c, &pos);
+    }
+    if (pattern)
+        addReplyPubsubPatMessage(c, pattern, channel, message);
+    else
+        addReplyPubsubMessage(c, channel, message, message_bulk);
+    replyBlockingHoldPush(c, &pos, pubsub_hold_offset);
+}
+
 /*
  * Publish a message to all the subscribers.
  */
@@ -522,7 +565,7 @@ int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type) 
         hashtableInitIterator(&iter, clients, 0);
         void *c;
         while (hashtableNext(&iter, &c)) {
-            addReplyPubsubMessage(c, channel, message, *type.messageBulk);
+            pubsubAddMessage(c, NULL, channel, message, *type.messageBulk);
             clusterSlotStatsAddNetworkBytesOutForShardedPubSubInternalPropagation(c, slot);
             updateClientMemUsageAndBucket(c);
             receivers++;
@@ -550,7 +593,7 @@ int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type) 
             hashtableInitIterator(&iter, clients, 0);
             void *c;
             while (hashtableNext(&iter, &c)) {
-                addReplyPubsubPatMessage(c, pattern, channel, message);
+                pubsubAddMessage(c, pattern, channel, message, NULL);
                 updateClientMemUsageAndBucket(c);
                 receivers++;
             }
@@ -567,6 +610,15 @@ int pubsubPublishMessage(robj *channel, robj *message, int sharded) {
     return pubsubPublishMessageInternal(channel, message, sharded ? pubSubShardType : pubSubType);
 }
 
+/* Publish a message whose subscribers must not see it before offset is durable
+ * (-1: no hold), see pubsub_hold_offset. */
+int pubsubPublishMessageHeld(robj *channel, robj *message, int sharded, long long offset) {
+    pubsub_hold_offset = offset;
+    int receivers = pubsubPublishMessage(channel, message, sharded);
+    pubsub_hold_offset = -1;
+    return receivers;
+}
+
 /*-----------------------------------------------------------------------------
  * Pubsub commands implementation
  *----------------------------------------------------------------------------*/
@@ -577,7 +629,7 @@ void subscribeCommand(client *c) {
     if (c->flag.deny_blocking && !c->flag.multi) {
         /**
          * A client that has CLIENT_DENY_BLOCKING flag on
-         * expect a reply per command and so can not execute subscribe.
+         * expect a reply per command and so cannot execute subscribe.
          *
          * Notice that we have a special treatment for multi because of
          * backward compatibility
@@ -611,7 +663,7 @@ void psubscribeCommand(client *c) {
     if (c->flag.deny_blocking && !c->flag.multi) {
         /**
          * A client that has CLIENT_DENY_BLOCKING flag on
-         * expect a reply per command and so can not execute subscribe.
+         * expect a reply per command and so cannot execute subscribe.
          *
          * Notice that we have a special treatment for multi because of
          * backward compatibility
@@ -639,10 +691,23 @@ void punsubscribeCommand(client *c) {
 }
 
 /* This function wraps pubsubPublishMessage and also propagates the message to cluster.
- * Used by the commands PUBLISH/SPUBLISH and their respective module APIs.*/
+ * Used by the commands PUBLISH/SPUBLISH and their respective module APIs.
+ * Returns zero without publishing if the message exceeds the supported cluster
+ * bus publish size. */
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded) {
-    int receivers = pubsubPublishMessage(channel, message, sharded);
-    if (server.cluster_enabled) clusterPropagatePublish(channel, message, sharded);
+    if (server.cluster_enabled && !clusterPublishMessageLengthValid(channel, message)) return 0;
+
+    /* Under reply blocking a message waits until the writes before it are
+     * durable, as replies do: a subscriber must not see a message about a
+     * write (or carrying a value) a crash could still lose. It is written to
+     * the subscribers now and held in their output; the forward to the other
+     * cluster nodes waits in the deferred task queue. */
+    long long hold = replyBlockingPublishHoldOffset();
+    int receivers = pubsubPublishMessageHeld(channel, message, sharded, hold);
+    if (server.cluster_enabled) {
+        if (!replyBlockingDeferClusterPublish(channel, message, sharded, hold))
+            clusterPropagatePublish(channel, message, sharded);
+    }
     return receivers;
 }
 
@@ -653,6 +718,10 @@ void publishCommand(client *c) {
         return;
     }
 
+    if (server.cluster_enabled && !clusterPublishMessageLengthValid(c->argv[1], c->argv[2])) {
+        addReplyError(c, "Publish message is too large for the cluster bus");
+        return;
+    }
     int receivers = pubsubPublishMessageAndPropagateToCluster(c->argv[1], c->argv[2], 0);
     if (!server.cluster_enabled) forceCommandPropagation(c, PROPAGATE_REPL);
     addReplyLongLong(c, receivers);
@@ -743,6 +812,10 @@ void channelList(client *c, sds pat, kvstore *pubsub_channels) {
 
 /* SPUBLISH <shardchannel> <message> */
 void spublishCommand(client *c) {
+    if (server.cluster_enabled && !clusterPublishMessageLengthValid(c->argv[1], c->argv[2])) {
+        addReplyError(c, "Publish message is too large for the cluster bus");
+        return;
+    }
     int receivers = pubsubPublishMessageAndPropagateToCluster(c->argv[1], c->argv[2], 1);
     if (!server.cluster_enabled) forceCommandPropagation(c, PROPAGATE_REPL);
     addReplyLongLong(c, receivers);
@@ -752,7 +825,7 @@ void spublishCommand(client *c) {
 void ssubscribeCommand(client *c) {
     if (c->flag.deny_blocking) {
         /* A client that has CLIENT_DENY_BLOCKING flag on
-         * expect a reply per command and so can not execute subscribe. */
+         * expect a reply per command and so cannot execute subscribe. */
         addReplyError(c, "SSUBSCRIBE isn't allowed for a DENY BLOCKING client");
         return;
     }
@@ -787,6 +860,11 @@ size_t pubsubMemOverhead(client *c) {
     mem += hashtableMemUsage(c->pubsub_data->pubsub_channels);
     /* Sharded PubSub channels */
     mem += hashtableMemUsage(c->pubsub_data->pubsubshard_channels);
+    /* Account for channel/pattern name objects. A channel name robj
+     * is shared (via refcount) by all its subscribers, but we attribute
+     * it to each subscribing client so it stays visible to CLIENT INFO
+     * and maxmemory-clients. */
+    mem += c->pubsub_data->pubsub_object_mem;
     return mem;
 }
 

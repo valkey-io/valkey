@@ -1693,17 +1693,20 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             wait_for_cluster_propagation
             assert_morethan [CI 0 cluster_my_epoch] [CI 1 cluster_my_epoch]
 
-            # Cancel leaves a failover-granted export running, so wait for
-            # the pause to time out before the next test starts.
-            test_defer_fail {
-                wait_for_condition 300 100 {
-                    [s -0 paused_reason] eq "none"
-                } else {
-                    fail "Node 0 is still paused"
-                }
-            }
             # Use debug command to prevent failover
             test_defer_fail { set_debug_prevent_failover 0 }
+            # Cancel leaves a failover-granted export running. Deferred scripts
+            # run in reverse order, so this wait runs while failover is still
+            # prevented and slot 0 stays on node 0 when the pause times out.
+            test_defer_fail {
+                wait_for_condition 300 100 {
+                    [s -0 paused_reason] eq "none" &&
+                    [lsearch -exact [lmap m [R 0 CLUSTER GETSLOTMIGRATIONS] {dict get $m state}] failover-granted] == -1 &&
+                    [lsearch -exact [lmap m [R 2 CLUSTER GETSLOTMIGRATIONS] {dict get $m state}] failover-granted] == -1
+                } else {
+                    fail "Slot migration is still in failover-granted"
+                }
+            }
             test_defer_fail {
                 for {set i 1} {$i < [llength $::servers]} {incr i} {
                     R $i DEBUG DROP-CLUSTER-PACKET-FILTER -1

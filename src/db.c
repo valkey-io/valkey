@@ -2171,7 +2171,7 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
 
         total_expired += expired;
         max_entries -= expired;
-        if (deleteKey || replaced) break; /* Stop if key was deleted */
+        if (deleteKey || replaced) break;
     }
     return total_expired;
 }

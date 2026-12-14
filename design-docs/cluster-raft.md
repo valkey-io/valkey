@@ -62,9 +62,8 @@ AE_ACK <term> <success> <verified-log-index> <round> <repl-offset>
 
 INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     Sent by the leader instead of AE to a follower that needs entries
-    the leader has trimmed, or entries that removed it from the cluster
-    before it was added again. Followed by the node lines of the
-    leader's state and the join IDs it sends. See InstallSnapshot below.
+    the leader has trimmed. Followed by the node lines of the leader's
+    state and the join IDs it sends. See InstallSnapshot below.
 
 VOTE_REQ <candidate-id> <term> <last-log-index> <last-log-term>
     RequestVote. Sent by candidates during elections.
@@ -336,6 +335,10 @@ The leader waits for HI before sending AE or INSTALL_SNAPSHOT on a new
 outbound link. A follower retries any deferred proposals when it receives
 HI from the leader.
 
+A HI with another node ID than the node the link is to comes from another
+node at its address, e.g. a node that was reset. The link is dropped, and
+the leader fails the node.
+
 ## Cluster Formation (MEET/ADD_ME/WELCOME)
 
 CLUSTER MEET is synchronous from the client's perspective: the command
@@ -427,12 +430,12 @@ asked to join knows which cluster that is, so the cluster tells it:
 - A member never takes another cluster ID, so another cluster can't take a
   node that MEETs it while in a cluster.
 
-The node's own cluster ID is the join ID, not its node ID, since a reset
-node keeps its node ID (soft reset), but gets a new cluster ID. So the
-NODE_JOIN for a reset node isn't a duplicate of its earlier one, and it is
-added again. A reset node is a new node, like a new member in etcd or a
-new directory ID in KRaft: a reset voter can only be added again while the
-other voters have a quorum.
+CLUSTER RESET, soft or hard, also gives the node a new node ID. A reset
+node is a new node, like a new member in etcd or a new directory ID in
+KRaft, so the old cluster can't take it for its old member, e.g. count it
+as a voter. When the old cluster connects to its address, the HI has
+another node ID, so the link is dropped (see Link Identification). The old
+member fails like any node that is gone, until it's forgotten.
 
 A message with another cluster ID is dropped, except for the join handshake
 (HELLO, HI, MEET, ADD_ME, WELCOME, MEET_REJECTED), which is how nodes of
@@ -440,9 +443,7 @@ different clusters meet, and AE or INSTALL_SNAPSHOT that makes the node take
 the sender's cluster ID. So a node that left a cluster with CLUSTER RESET
 doesn't follow the old leader, which may still send it AE, votes and
 proposals until it forgets the node, also while the node joins another
-cluster. A member that is added again after a soft reset doesn't follow the
-leader before its new NODE_JOIN is committed either, since only that gives
-the leader its new join ID.
+cluster.
 
 A node removed from its cluster with `NODE_FORGET` is a learner without peers,
 and still has that cluster's ID and log. Since only a joiner or a singleton
@@ -450,9 +451,7 @@ leader takes another cluster ID, it can't join a cluster until CLUSTER RESET,
 also the one it was removed from. So its CLUSTER MEET fails, and a MEET from
 another node is answered with `MEET_REJECTED forgotten`, which makes that
 node's CLUSTER MEET fail with a hint to use CLUSTER RESET. A CLUSTER MEET
-still pending when the node is removed fails the same way. After CLUSTER
-RESET SOFT, the node keeps its node ID, so when it's added again, the leader
-sends it a snapshot instead of its old NODE_FORGET (see InstallSnapshot).
+still pending when the node is removed fails the same way.
 
 ### Two singletons meeting
 
@@ -928,11 +927,7 @@ an entry it has trimmed, it sends a snapshot instead.
 ### InstallSnapshot
 
 When a follower needs entries that the leader has trimmed, the leader
-sends `INSTALL_SNAPSHOT` instead of AE. It also does for a node that was
-removed and added again with the same node ID, e.g. after CLUSTER RESET
-SOFT, if the entries it needs include its NODE_FORGET. The node must not
-apply it: it would forget its peers, and the later entries don't add
-them back. The message contains:
+sends `INSTALL_SNAPSHOT` instead of AE. The message contains:
 
     INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]
     <node line 1>

@@ -2586,22 +2586,6 @@ static void clusterRaftSendInstallSnapshot(clusterLink *link, clusterNode *node)
     RAFT_NODE(node)->last_snapshot_index = rs->last_applied;
 }
 
-/* Whether the entries from index 'from' that we applied remove the node and
- * then add it again, e.g. after CLUSTER RESET SOFT, which keeps its node ID.
- * The node must not apply its old NODE_FORGET: it would forget its peers,
- * which the later entries don't add back. */
-static bool raftLogReaddsNode(clusterNode *node, uint64_t from) {
-    clusterRaftState *rs = RAFT_STATE();
-    bool removed = false;
-    for (uint64_t idx = from; idx <= rs->last_applied; idx++) {
-        raftLogEntry *e = raftLogGet(idx);
-        if (!e || sdslen(e->data) < CLUSTER_NAMELEN || memcmp(e->data, node->name, CLUSTER_NAMELEN) != 0) continue;
-        if (e->type == RAFT_ENTRY_NODE_FORGET) removed = true;
-        if (e->type == RAFT_ENTRY_NODE_JOIN && removed) return true;
-    }
-    return false;
-}
-
 /* Send AE, or INSTALL_SNAPSHOT if the follower needs trimmed entries. The
  * link is normally the node's outbound link, where we wait for HI so we know
  * who answers. NODE_FORGET may use the inbound link instead, which the
@@ -2617,10 +2601,9 @@ static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node) {
 
     uint64_t next = rd->next_index;
 
-    /* If the follower needs entries we've already trimmed, or that remove it
-     * from an earlier time it was in the cluster, send a snapshot. */
+    /* If the follower needs entries we've already trimmed, send a snapshot. */
     uint64_t first_available = rs->log_count > 0 ? rs->log[0]->index : rs->last_applied + 1;
-    if (next < first_available || raftLogReaddsNode(node, next)) {
+    if (next < first_available) {
         /* Don't resend it on every heartbeat while the follower installs it,
          * but resend it if it's lost. */
         if (monotonicMs() - rd->last_snapshot_time > server.cluster_node_timeout / 2)
@@ -6132,14 +6115,13 @@ static void clusterRaftResetCluster(int hard) {
     myself->flags |= CLUSTER_NODE_JOINING;
     myself->flags &= ~CLUSTER_NODE_LEARNER;
 
-    /* Hard reset: change node ID. */
-    if (hard) {
-        sds oldname = sdsnewlen(myself->name, CLUSTER_NAMELEN);
-        dictDelete(server.cluster->nodes, oldname);
-        sdsfree(oldname);
-        getRandomHexChars(myself->name, CLUSTER_NAMELEN);
-        clusterAddNode(myself);
-    }
+    /* Change node ID, also for a soft reset. The node is new, so the old
+     * cluster can't take it for its old member, e.g. count it as a voter. */
+    sds oldname = sdsnewlen(myself->name, CLUSTER_NAMELEN);
+    dictDelete(server.cluster->nodes, oldname);
+    sdsfree(oldname);
+    getRandomHexChars(myself->name, CLUSTER_NAMELEN);
+    clusterAddNode(myself);
 
     /* New shard-id. */
     clusterRemoveNodeFromShard(myself);
@@ -6155,7 +6137,7 @@ static void clusterRaftResetCluster(int hard) {
         flushAllDataAndResetRDB(server.lazyfree_lazy_user_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
     }
 
-    /* Also for a soft reset, which keeps our node ID: we are a new cluster. */
+    /* A new node is a new cluster. */
     clusterRaftNewClusterId();
 
     clearCachedClusterSlotsResponse();

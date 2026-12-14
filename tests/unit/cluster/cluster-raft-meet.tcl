@@ -119,13 +119,14 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft}}
         R 0 CLUSTER MEET [srv -2 host] [srv -2 port]
         wait_for_raft_cluster_size 3
         set cid [CI 0 cluster_raft_cluster_id]
+        set old_id [R 2 CLUSTER MYID]
 
-        # A soft reset keeps the node ID, so the cluster still has the node
-        # as a member, but the node is in a new cluster. A MEET adds it again.
+        # A soft reset also changes the node ID, so the node is a new node in
+        # a new cluster. A MEET adds it again as a new member.
         R 2 CLUSTER RESET SOFT
+        assert_not_equal $old_id [R 2 CLUSTER MYID]
         assert {[CI 2 cluster_raft_cluster_id] ne $cid}
         R 0 CLUSTER MEET [srv -2 host] [srv -2 port]
-        wait_for_raft_cluster_size 3
         raft_wait_for_same_cluster_id {0 1 2}
         assert_equal $cid [CI 2 cluster_raft_cluster_id]
     }
@@ -145,8 +146,7 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft}}
             fail "Node 2 wasn't removed"
         }
 
-        # A soft reset keeps the node ID, so the log has the node's NODE_FORGET
-        # before its new NODE_JOIN. It must not forget its peers again.
+        # The node joins as a new node. It must get its peers and slots.
         R 2 CLUSTER RESET SOFT
         R 2 CLUSTER MEET [srv 0 host] [srv 0 port]
         wait_for_condition 50 100 {

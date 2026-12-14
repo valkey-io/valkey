@@ -139,6 +139,16 @@ proc normalize_cluster {pairs} {
     }
 }
 
+# Turn $id into an empty node. With Raft, CLUSTER RESET also gives the node a
+# new node ID, so its old one is forgotten, like a node that is gone.
+proc reset_to_empty_node {id} {
+    set old_id [R $id CLUSTER MYID]
+    assert_equal {OK} [R $id CLUSTER RESET]
+    if {$::cluster_raft} {
+        assert_equal {OK} [R [expr {$id == 0 ? 1 : 0}] CLUSTER FORGET $old_id]
+    }
+}
+
 start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 5000} } {
 
     set shard_pairs {0 3 1 4 2 5}
@@ -277,7 +287,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
         test_defer_fail { normalize_cluster $shard_pairs }
         # Reset R3 to turn it into an empty node
         assert_equal [get_open_slots 3] "\[609->-$R1_id\]"
-        assert_equal {OK} [R 3 CLUSTER RESET]
+        reset_to_empty_node 3
         assert_not_equal [get_open_slots 3] "\[609->-$R1_id\]"
         # Add R3 back as a replica of R0
         assert_equal {OK} [R 3 CLUSTER MEET [srv 0 "host"] [srv 0 "port"]]
@@ -292,7 +302,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
         test_defer_fail { normalize_cluster $shard_pairs }
         # Reset R4 to turn it into an empty node
         assert_equal [get_open_slots 4] "\[609-<-$R0_id\]"
-        assert_equal {OK} [R 4 CLUSTER RESET]
+        reset_to_empty_node 4
         assert_not_equal [get_open_slots 4] "\[609-<-$R0_id\]"
         # Add R4 back as a replica of R1
         assert_equal {OK} [R 4 CLUSTER MEET [srv -1 "host"] [srv -1 "port"]]
@@ -305,8 +315,8 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
 }
 
 proc create_empty_shard {p r} {
-    assert_equal {OK} [R $p CLUSTER RESET]
-    assert_equal {OK} [R $r CLUSTER RESET]
+    reset_to_empty_node $p
+    reset_to_empty_node $r
     assert_equal {OK} [R $p CLUSTER MEET [srv 0 "host"] [srv 0 "port"]]
     assert_equal {OK} [R $r CLUSTER MEET [srv 0 "host"] [srv 0 "port"]]
     wait_for_role $p master
@@ -315,10 +325,7 @@ proc create_empty_shard {p r} {
     wait_for_role $p master
 }
 
-# TODO: Raft. After a soft CLUSTER RESET the node keeps its node ID, and on
-# CLUSTER MEET the log replay makes it a replica of its old primary again, so
-# create_empty_shard never gets an empty primary.
-start_cluster 3 5 {tags {external:skip cluster cluster-raft:skip} overrides {cluster-allow-replica-migration no cluster-node-timeout 5000} } {
+start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 5000} } {
 
     set R0_id [R 0 CLUSTER MYID]
     set R1_id [R 1 CLUSTER MYID]
@@ -412,7 +419,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
 
     test "New replica inherits multiple migrating slots" {
         # Reset R3 to turn it into an empty node
-        assert_equal {OK} [R 3 CLUSTER RESET]
+        reset_to_empty_node 3
         # Add R3 back as a replica of R0
         assert_equal {OK} [R 3 CLUSTER MEET [srv 0 "host"] [srv 0 "port"]]
         wait_for_role 0 master

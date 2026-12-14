@@ -2987,9 +2987,13 @@ test "Raft proto: a cluster ID is created by a new node and by CLUSTER RESET" {
         assert_equal $cid $::raft_last_cluster_id
         close $fd
 
+        # Both resets also change the node ID, so the node is new to its old
+        # cluster.
         foreach mode {soft hard} {
+            set id [R 0 CLUSTER MYID]
             R 0 cluster reset $mode
             assert {[CI 0 cluster_raft_cluster_id] ni [list $cid 0000000000000000]}
+            assert_not_equal $id [R 0 CLUSTER MYID]
             set cid [CI 0 cluster_raft_cluster_id]
         }
     }

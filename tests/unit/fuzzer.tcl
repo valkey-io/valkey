@@ -1,7 +1,8 @@
-source tests/support/benchmark.tcl
-
 tags {"slow"} {
     run_solo {fuzzer} {
+        # Solo code can run in another test client, so load the helper here.
+        source tests/support/benchmark.tcl
+
         # Run the fuzzer against the current server. Fail on a malformed reply, or if it doesn't
         # finish with "Total commands sent" above 0; a client timeout alone doesn't fail the test.
         proc run_fuzzer {args} {

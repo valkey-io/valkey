@@ -720,7 +720,7 @@ static void clusterRaftInvitePeer(clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
 
     /* Avoid proposing NODE_JOIN for a node that isn't JOINING.
-     * Prevents putting a reset node back in the shard it's left. */
+     * Prevents putting a reset node back in the shard it left. */
     if (!(node->flags & CLUSTER_NODE_JOINING)) return;
 
     /* Avoid duplicate NODE_JOIN in the log. */

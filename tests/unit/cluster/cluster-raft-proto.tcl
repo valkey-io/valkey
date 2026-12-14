@@ -2908,10 +2908,10 @@ test "Raft proto: a reset member is invited only after its NODE_FORGET is applie
         # --------------------------------------------------------------------------
         # Handles a scenario where a node, X, is soft reset and changes shards.
         # - Initially, X is a member of a shard OLD
-        # - On reset, X is a member of a shard NEW
+        # - On reset, X takes on a new shard id NEW
         # - When X MEETs us, its NODE_FORGET is in our log before we apply it
         # - X is still a member, so when NODE_JOIN is built it carries shard OLD
-        # - We defer the invite until after NODE_FORGET is applied
+        # - We don't invite X until until after NODE_FORGET is applied
         # - This allows X to MEET us and be invited with shard NEW
         # This happens via snapshot so we can capture a state where the initial
         # NODE_JOIN is trimmed from the log.

@@ -2595,8 +2595,20 @@ static int isValidShutdownOnSigFlags(int val, const char **err) {
 }
 
 static int isValidAnnouncedNodename(char *val, const char **err) {
+    if (sdslen(val) >= CLUSTER_HUMAN_NODENAME_MAX_LEN) {
+        *err = "Announced human node name must be less than " STRINGIFY(CLUSTER_HUMAN_NODENAME_MAX_LEN) " characters";
+        return 0;
+    }
     if (!(isValidAuxString(val, sdslen(val)))) {
         *err = "Announced human node name contained invalid character";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAvailabilityZone(char *val, const char **err) {
+    if (sdslen(val) >= CLUSTER_AVAILABILITY_ZONE_MAX_LEN) {
+        *err = "availability-zone must be less than " STRINGIFY(CLUSTER_AVAILABILITY_ZONE_MAX_LEN) " characters";
         return 0;
     }
     return 1;
@@ -3558,7 +3570,7 @@ standardConfig static_configs[] = {
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
     createSDSConfig("requirepass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.requirepass, NULL, NULL, updateRequirePass),
-    createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", NULL, updateClusterAvailabilityZone),
+    createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", isValidAvailabilityZone, updateClusterAvailabilityZone),
     createSDSConfig("hash-seed", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.hash_seed, NULL, isValidDbHashSeed, NULL),
 
     /* Enum Configs */

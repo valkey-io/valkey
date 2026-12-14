@@ -487,6 +487,11 @@ int auxShardIdPresent(clusterNode *n) {
 }
 
 int auxHumanNodenameSetter(clusterNode *n, void *value, size_t length) {
+    /* Ignore a nodename that is too long rather than fail to load the file. */
+    if (length >= CLUSTER_HUMAN_NODENAME_MAX_LEN) {
+        serverLog(LL_WARNING, "Ignoring too long nodename for node %.40s", n->name);
+        return C_OK;
+    }
     if (sdslen(n->human_nodename) == length && !strncmp(value, n->human_nodename, length)) {
         return C_OK;
     }
@@ -504,6 +509,12 @@ int auxHumanNodenamePresent(clusterNode *n) {
 }
 
 int auxAvailabilityZoneSetter(clusterNode *n, void *value, size_t length) {
+    /* Ignore an availability zone that is too long rather than fail to load
+     * the file. */
+    if (length >= CLUSTER_AVAILABILITY_ZONE_MAX_LEN) {
+        serverLog(LL_WARNING, "Ignoring too long availability zone for node %.40s", n->name);
+        return C_OK;
+    }
     if (sdslen(n->availability_zone) == length && !strncmp(value, n->availability_zone, length)) {
         return C_OK;
     }
@@ -759,6 +770,16 @@ int clusterLoadConfig(char *filename) {
         sds *argv, *aux_argv;
         clusterNode *n, *primary;
         char *p, *s;
+
+        /* A line can be longer than the buffer, but not longer than the file.
+         * Grow the buffer to the file size and read the rest of the line. */
+        size_t len = strlen(line);
+        if (len == (size_t)maxline - 1 && line[len - 1] != '\n') {
+            if (sb.st_size >= INT_MAX || (size_t)sb.st_size < len) goto fmterr;
+            maxline = sb.st_size + 1;
+            line = zrealloc(line, maxline);
+            if (fgets(line + len, (int)(maxline - len), fp) == NULL) line[len] = '\0';
+        }
 
         /* Skip blank lines, they can be created either by users manually
          * editing nodes.conf or by the config writing process if stopped
@@ -3837,9 +3858,10 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
 }
 
 /* Values received from peers are persisted to nodes.conf, so ignore any that
- * clusterLoadConfig() would reject. */
-static char *getLoadableStringExtension(char *value) {
-    return isValidAuxString(value, strlen(value)) ? value : NULL;
+ * clusterLoadConfig() would reject, or that is not shorter than max_len. */
+static char *getLoadableStringExtension(char *value, size_t max_len) {
+    size_t len = strlen(value);
+    return len < max_len && isValidAuxString(value, len) ? value : NULL;
 }
 
 static char *getLoadableIpExtension(char *value, int af) {
@@ -3868,11 +3890,11 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         uint16_t type = ntohs(ext->type);
         if (type == CLUSTERMSG_EXT_TYPE_HOSTNAME) {
             clusterMsgPingExtHostname *hostname_ext = (clusterMsgPingExtHostname *)&(ext->ext[0].hostname);
-            ext_hostname = getLoadableStringExtension(hostname_ext->hostname);
+            ext_hostname = getLoadableStringExtension(hostname_ext->hostname, NET_HOST_STR_LEN);
         } else if (type == CLUSTERMSG_EXT_TYPE_HUMAN_NODENAME) {
             clusterMsgPingExtHumanNodename *humannodename_ext =
                 (clusterMsgPingExtHumanNodename *)&(ext->ext[0].human_nodename);
-            ext_humannodename = getLoadableStringExtension(humannodename_ext->human_nodename);
+            ext_humannodename = getLoadableStringExtension(humannodename_ext->human_nodename, CLUSTER_HUMAN_NODENAME_MAX_LEN);
         } else if (type == CLUSTERMSG_EXT_TYPE_CLIENT_IPV4) {
             clusterMsgPingExtClientIpV4 *clientipv4_ext =
                 (clusterMsgPingExtClientIpV4 *)&(ext->ext[0].announce_client_ipv4);
@@ -3917,7 +3939,7 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE) {
             clusterMsgPingExtAvailabilityZone *availability_zone_ext =
                 (clusterMsgPingExtAvailabilityZone *)&(ext->ext[0].availability_zone);
-            ext_availability_zone = getLoadableStringExtension(availability_zone_ext->availability_zone);
+            ext_availability_zone = getLoadableStringExtension(availability_zone_ext->availability_zone, CLUSTER_AVAILABILITY_ZONE_MAX_LEN);
         } else if (type == CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY) {
             clusterMsgPingExtReplicaPriority *priority_ext = (clusterMsgPingExtReplicaPriority *)&(ext->ext[0].replica_priority);
             ext_replica_priority = ntohl(priority_ext->replica_priority);

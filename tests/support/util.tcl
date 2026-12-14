@@ -1387,6 +1387,21 @@ proc lmap args {
     set temp
 }
 
+# forward compatibility, try missing in TCL 8.5. Only the
+# "try body finally script" form is supported: the script always runs, then
+# the result or the error of the body is passed on to the caller.
+if {[info commands try] eq {}} {
+    proc try {body finally script} {
+        if {$finally ne "finally"} {
+            error "try: only \"try body finally script\" is supported in TCL 8.5"
+        }
+        catch {uplevel 1 $body} result options
+        uplevel 1 $script
+        dict incr options -level
+        return -options $options $result
+    }
+}
+
 proc format_command {args} {
     set cmd "*[llength $args]\r\n"
     foreach a $args {

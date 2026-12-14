@@ -418,7 +418,9 @@ node IDs can't, since a node that was reset has forgotten all nodes.
   join another cluster, by a joiner that times out, and across restarts.
   It only changes when the node joins another cluster.
 - The cluster ID is saved as `clusterId` in the vars line, and is shown as
-  `cluster_raft_cluster_id` in CLUSTER INFO.
+  `cluster_raft_cluster_id` in CLUSTER INFO. A node that has applied entries
+  but has no cluster ID, e.g. saved by a version without cluster IDs,
+  doesn't start, since it doesn't know its cluster.
 
 A node sends its cluster ID in HELLO and HI, the first messages on a link
 in each direction, and each node keeps the cluster ID of its peers. A

@@ -3041,6 +3041,38 @@ test "Raft proto: a restart keeps the cluster ID, also of a singleton" {
     }
 }
 
+test "Raft proto: a node that has been in a cluster doesn't start without a cluster ID" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set a_id [string repeat "d" 40]
+        set a_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        raft_join_fake_cluster $cport $a_id $a_addr 00000000000000aa $node_addr
+        set dir [lindex [R 0 CONFIG GET dir] 1]
+        set nodes_conf "$dir/nodes.conf"
+        catch {R 0 SHUTDOWN NOSAVE}
+
+        # E.g. one saved by a version without cluster IDs. A zero CRC isn't
+        # checked.
+        set fp [open $nodes_conf r]
+        set content [read $fp]
+        close $fp
+        assert {[regsub { clusterId [0-9a-f]+} $content {} content]}
+        regsub {crc [0-9a-f]+} $content {crc 0000000000000000} content
+        set fp [open $nodes_conf w]
+        puts -nonewline $fp $content
+        close $fp
+
+        catch {exec $::VALKEY_SERVER_BIN [srv 0 config_file] --port [srv 0 port] --dir $dir} output
+        assert_match "*No cluster ID in the cluster config file*" $output
+
+        # Restart cleanly for the teardown.
+        set fp [open $nodes_conf w]
+        close $fp
+        restart_server 0 true true
+    }
+}
+
 test "Raft proto: a joiner takes the cluster ID and term of the cluster that adds it" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 500}} {
         set cport [expr {[srv 0 port] + 10000}]

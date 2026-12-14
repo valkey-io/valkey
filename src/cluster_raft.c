@@ -3551,12 +3551,14 @@ static void clusterRaftInitLast(void) {
      * election timeout only runs when there are other nodes. */
     clusterRaftState *rs = RAFT_STATE();
     if (rs->cluster_id == 0) {
+        /* A node with state but no cluster ID doesn't know its cluster. A new
+         * ID would make it drop the messages of its peers. */
         if (rs->last_applied > 0) {
             serverLog(LL_WARNING, "No cluster ID in the cluster config file. "
                                   "Upgrading a Raft cluster from a version without cluster IDs is not supported.");
-        } else {
-            clusterRaftNewClusterId(); /* A new node. A restart keeps the ID, also as a singleton. */
+            exit(1);
         }
+        clusterRaftNewClusterId(); /* A new node. A restart keeps the ID, also as a singleton. */
     }
     if (dictSize(server.cluster->nodes) <= 1 && rs->last_applied == 0) {
         myself->flags |= CLUSTER_NODE_JOINING;

@@ -1674,12 +1674,14 @@ start_server {tags {"hashexpire"}} {
                 assert_equal 2 [get_keys r]
                 assert_equal 2 [get_keys_with_volatile_items r]
                 # RESTORE rebuilds the object; the listpack is byte-identical
-                # but with libc malloc the allocation's usable size (what
+                # but with libc malloc an allocation's usable size (what
                 # MEMORY USAGE reports) can differ by an allocator chunk.
+                # MEMORY USAGE sums two allocations here, the object with
+                # its embedded key and the listpack, so allow a chunk each.
                 # Assert what matters: the encoding is preserved, and memory
                 # stays in the same ballpark.
                 assert_encoding listpack $newhash
-                assert_range $memory_after [expr {$mem_before - 16}] [expr {$mem_before + 16}]
+                assert_range $memory_after [expr {$mem_before - 32}] [expr {$mem_before + 32}]
             } else {
                 assert_equal 1 [get_keys r]
                 assert_equal 1 [get_keys_with_volatile_items r]

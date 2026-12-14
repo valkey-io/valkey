@@ -2903,4 +2903,72 @@ test "Raft proto: HELLO from a member doesn't change its shard" {
     }
 }
 
+test "Raft proto: a reset member is invited only after its NODE_FORGET is applied" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # Handles a scenario where a node, X, is soft reset and changes shards.
+        # - Initially, X is a member of a shard OLD
+        # - On reset, X is a member of a shard NEW
+        # - When X MEETs us, its NODE_FORGET is in our log before we apply it
+        # - X is still a member, so when NODE_JOIN is built it carries shard OLD
+        # - We defer the invite until after NODE_FORGET is applied
+        # - This allows X to MEET us and be invited with shard NEW
+        # This happens via snapshot so we can capture a state where the initial
+        # NODE_JOIN is trimmed from the log.
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+
+        set l_id [string repeat 1 40]
+        set listen_l [raft_listen l_cport]
+        set l_addr "127.0.0.1:[expr {$l_cport - 10000}]@$l_cport,,tls-port=0,shard-id=[string repeat b 40]"
+
+        set x_id [string repeat 2 40]
+        set x_old_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat c 40]"
+        set x_new_shard [string repeat d 40]
+        set x_new_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=$x_new_shard"
+
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+        set snapshot "INSTALL_SNAPSHOT $l_id 1 10 1"
+        append snapshot "\n$l_id $l_addr master - 0 0 1 connected 0-16383"
+        append snapshot "\n$self_id $self_addr master - 0 0 1 connected"
+        append snapshot "\n$x_id $x_old_addr master - 0 0 1 connected"
+        raft_send $fd $snapshot
+        assert_match "AE_ACK 1 1 10 *" [raft_recv_until $fd "AE_ACK *"]
+
+        set out [raft_accept $listen_l]
+        assert_match "HELLO *" [raft_recv $out]
+        raft_send $out "HI $l_id $l_addr"
+
+        # L appends X's NODE_FORGET without committing it
+        raft_send $fd "AE $l_id 1 10 1 10 1 1\n1 NODE_FORGET $x_id 1"
+        assert_match "AE_ACK 1 1 11 *" [raft_recv_until $fd "AE_ACK *"]
+
+        # X MEETs us while it's still a member here
+        set x_fd [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_new_addr]
+        raft_send $x_fd "MEET singleton"
+        assert_equal "WELCOME" [raft_recv $x_fd]
+
+        # L commits the NODE_FORGET, and X MEETs us again
+        raft_send $fd "AE $l_id 1 11 1 11 2 0"
+        assert_match "AE_ACK 1 1 11 *" [raft_recv_until $fd "AE_ACK *"]
+        close $x_fd
+        set x_fd [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_new_addr]
+        raft_send $x_fd "MEET singleton"
+        assert_equal "WELCOME" [raft_recv $x_fd]
+
+        # The first proposal L receives is X's NODE_JOIN, with NEW
+        assert_match "PROPOSE NODE_JOIN $x_id *shard-id=$x_new_shard*" [raft_recv $out]
+
+        close $x_fd
+        close $out
+        close $fd
+    }
+}
+
 } ;# tags

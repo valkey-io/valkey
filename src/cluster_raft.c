@@ -719,6 +719,10 @@ static void clusterRaftSelfJoin(void) {
 static void clusterRaftInvitePeer(clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
 
+    /* Avoid proposing NODE_JOIN for a node that isn't JOINING.
+     * Prevents putting a reset node back in the shard it's left. */
+    if (!(node->flags & CLUSTER_NODE_JOINING)) return;
+
     /* Avoid duplicate NODE_JOIN in the log. */
     for (uint64_t i = 0; i < rs->log_count; i++) {
         if (rs->log[i]->type == RAFT_ENTRY_NODE_JOIN &&

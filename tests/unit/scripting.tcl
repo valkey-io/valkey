@@ -2007,10 +2007,12 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
         set dbg_pid [get_child_pid 0]
 
         # serverCron doesn't reap children while a script is running. Send the
-        # commands in a single write, so the rewrite is started after the first
-        # script and killed after the second, before serverCron runs.
+        # commands in a single write, in this order. bgrewriteaof must come
+        # first so the rewrite child exists before the busy script starts.
+        # config set must come after the busy script, so it waits until the
+        # script is killed. While it waits, serverCron cannot reap the debug
+        # child, so killAppendOnlyChild still sees it as an unreaped zombie.
         set rd [valkey_deferring_client]
-        $rd write [format_command eval {while true do end} 0]
         $rd write [format_command bgrewriteaof]
         $rd write [format_command eval {while true do end} 0]
         $rd write [format_command config set appendonly no]
@@ -2031,17 +2033,14 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
             fail "Debug session child did not exit"
         }
 
-        r script kill
-        # The second script holds the main thread, so serverCron cannot reap
-        # the debug child. Kill the rewrite child only once it has created its
-        # temp file, which it does after installing its SIGUSR1 handler.
+        # Kill the busy script only once the rewrite child has created its temp
+        # file, which it does after installing its SIGUSR1 handler.
         wait_for_condition 1000 10 {
             [llength [glob -nocomplain -directory $dir temp-rewriteaof-*.aof]] > 0
         } else {
             fail "AOF rewrite child did not create its temp file"
         }
         r script kill
-        assert_error {*killed*} {$rd read}
         assert_match {*rewriting started*} [$rd read]
         assert_error {*killed*} {$rd read}
         assert_equal OK [$rd read]

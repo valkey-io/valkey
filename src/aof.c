@@ -1044,7 +1044,7 @@ int openNewIncrAofForAppend(void) {
         new_aof_name = sdsdup(getNewIncrAofName(temp_am));
     }
     sds new_aof_filepath = makePath(server.aof_dirname, new_aof_name);
-    newfd = open(new_aof_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+    newfd = open(new_aof_filepath, O_WRONLY | O_APPEND | O_TRUNC | O_CREAT, 0666);
     sdsfree(new_aof_filepath);
     if (newfd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_aof_name, strerror(errno));
@@ -1334,7 +1334,7 @@ int restartAOFWithSyncRdb(void) {
 
     new_incr_filename = getNewIncrAofName(temp_am);
     new_incr_filepath = makePath(server.aof_dirname, new_incr_filename);
-    newfd = open(new_incr_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+    newfd = open(new_incr_filepath, O_WRONLY | O_APPEND | O_TRUNC | O_CREAT, 0666);
     if (newfd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_incr_filename, strerror(errno));
         goto cleanup;
@@ -1695,7 +1695,9 @@ void flushAppendOnlyFile(int force) {
                 }
             } else {
                 /* If the ftruncate() succeeded we can set nwritten to
-                 * -1 since there is no longer partial data into the AOF. */
+                 * -1 since there is no longer partial data into the AOF.
+                 * ftruncate() doesn't move the file offset, so the retry
+                 * relies on aof_fd being opened with O_APPEND. */
                 nwritten = -1;
             }
             server.aof_last_write_errno = ENOSPC;

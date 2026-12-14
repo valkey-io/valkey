@@ -165,6 +165,7 @@ typedef struct {
     uint64_t wait_index;   /* Got UNCHANGED: complete once applied up to this */
     uint64_t min_index;    /* Lowest index our entry can have, see clusterRaftCompletePendingProposal() */
     uint64_t retry_after;  /* Retry once last_applied reaches this index. Zero means no index to wait for. */
+    bool invite;           /* NODE_JOIN of a node we invited, see clusterRaftInvitePeer() */
 } raftPendingProposal;
 
 /* Leader: a proposal that pre-validation found unchanged, waiting until a
@@ -512,7 +513,7 @@ typedef enum {
     RAFT_QC_CONFLICT, /* A different transition is in flight. */
 } raftQuorumChangeStatus;
 
-static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx, const char *error));
+static raftPendingProposal *clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx, const char *error));
 static void clusterRaftProposeNodeFail(clusterNode *node);
 static void clusterRaftDeferPendingProposals(void);
 static void clusterRaftCompletePendingProposal(int type, sds data, RaftProposalResult result, uint64_t index);
@@ -769,7 +770,8 @@ static void clusterRaftInvitePeer(clusterNode *node) {
     entry = clusterNodeAppendAddressString(entry, node, server.tls_cluster);
     entry = sdscat(entry, " learner");
 
-    clusterRaftPropose(entry, NULL, NULL);
+    raftPendingProposal *pp = clusterRaftPropose(entry, NULL, NULL);
+    if (pp) pp->invite = true;
     sdsfree(entry);
 }
 
@@ -1265,8 +1267,9 @@ static const char *raftEntryTypeName(uint8_t type) {
 /* Propose a log entry. The entry is an sds containing the type name
  * followed by the data, e.g. "NODE_JOIN <id> <addr>" or
  * "SLOT_CHANGE <src-id> <src-epoch> <target-id> <target-epoch> 0-5460". On the leader, it's appended directly
- * to the log. On followers, it's forwarded to the leader. */
-static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx, const char *error)) {
+ * to the log. On followers, it's forwarded to the leader. Returns the pending
+ * proposal, or NULL if it's rejected right away. */
+static raftPendingProposal *clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx, const char *error)) {
     clusterRaftState *rs = RAFT_STATE();
 
     /* Parse type from the entry. */
@@ -1276,7 +1279,7 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
     sdsfree(type_str);
     if (type < 0) {
         if (callback) callback(ctx, "invalid entry type");
-        return;
+        return NULL;
     }
 
     sds data = sp ? sdsnew(sp + 1) : sdsempty();
@@ -1292,13 +1295,14 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
         } else if (pre_result != RAFT_RESULT_OK && pre_result != RAFT_RESULT_UNCHANGED) {
             if (callback) callback(ctx, raftProposalResultMsg(pre_result));
             sdsfree(data);
-            return;
+            return NULL;
         }
     }
 
     /* Track pending proposal for retry on leader change. */
+    raftPendingProposal *pp;
     {
-        raftPendingProposal *pp = zmalloc(sizeof(*pp));
+        pp = zmalloc(sizeof(*pp));
         pp->type = type;
         pp->data = sdsdup(data);
         pp->ctx = ctx;
@@ -1308,6 +1312,7 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
         pp->deferred = 0;
         pp->wait_index = 0;
         pp->retry_after = retry_after;
+        pp->invite = false;
         /* The leader can reuse an in-flight quorum change. New entries follow
          * its whole log. On followers they follow everything known to be
          * committed or reported as unchanged. */
@@ -1370,7 +1375,7 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
             rs->todo_retry_proposals = 1;
             rs->todo_connect_nodes = 1;
             serverLog(LL_NOTICE, "PROPOSE deferred: no outbound link to leader.");
-            return;
+            return pp;
         }
         sds msg = wireNewMsg("PROPOSE");
         msg = sdscatlen(msg, " ", 1);
@@ -1378,6 +1383,7 @@ static void clusterRaftPropose(sds entry, void *ctx, void (*callback)(void *ctx,
         msg = wireFinishMsg(msg);
         clusterRaftSendMsg(leader->link, msg);
     }
+    return pp;
 }
 
 /* --------------------------------------------------------------------------
@@ -4080,8 +4086,7 @@ static void clusterRaftCron(void) {
             listRewind(rs->pending_proposals, &ei);
             while ((eln = listNext(&ei)) != NULL) {
                 raftPendingProposal *pp = listNodeValue(eln);
-                bool invite = pp->type == RAFT_ENTRY_NODE_JOIN && !pp->callback;
-                if ((!invite && now - pp->propose_time > timeout) || now - pp->ctime > cap) {
+                if ((!pp->invite && now - pp->propose_time > timeout) || now - pp->ctime > cap) {
                     serverLog(LL_NOTICE, "Expiring stale proposal %s after %lldms.",
                               raftEntryTypeName(pp->type), (long long)(now - pp->ctime));
                     if (pp->callback) pp->callback(pp->ctx, "-TIMEOUT Cluster consensus not reached in time");

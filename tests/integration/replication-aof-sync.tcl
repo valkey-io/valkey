@@ -17,6 +17,22 @@ proc get_aof_manifest_path {r} {
     return [file join $dir $appenddirname $appendfilename$::manifest_suffix]
 }
 
+proc assert_aof_base_compression {r mode} {
+    set manifest_path [get_aof_manifest_path $r]
+    set base_name [get_cur_base_aof_name $manifest_path]
+    assert {$base_name ne ""}
+    set base_path [file join [file dirname $manifest_path] $base_name]
+
+    if {$mode eq "no"} {
+        assert_equal "VALKEY" [read_binary_file_prefix $base_path 6]
+    } else {
+        binary scan [read_binary_file_prefix $base_path 7] cu* envelope
+        set codec [dict get {lz4 1 zstd 2} $mode]
+        # V C S / envelope version / codec / reserved / RDB stream kind.
+        assert_equal [list 86 67 83 1 $codec 0 1] $envelope
+    }
+}
+
 tags {"repl external:skip"} {
 
     # Test 1: Disk-based full sync with aof-use-rdb-preamble yes should
@@ -164,6 +180,81 @@ tags {"repl external:skip"} {
         }
     }
 
+    # The primary selects the disk-based sync codec, while the replica selects
+    # the on-disk format that is reused as its AOF base.
+    foreach case {
+        {no lz4}
+        {lz4 lz4}
+        {lz4 no}
+        {lz4 zstd}
+        {zstd zstd}
+    } {
+        lassign $case primary_mode replica_mode
+        test "Disk-based [string toupper $primary_mode] sync is reused using replica rdbcompression $replica_mode" {
+            start_server {overrides {repl-diskless-sync no save ""}} {
+                set primary [srv 0 client]
+                set primary_host [srv 0 host]
+                set primary_port [srv 0 port]
+
+                if {($primary_mode eq "zstd" || $replica_mode eq "zstd") &&
+                    ![config_value_supported $primary rdbcompression zstd]} {
+                    skip "zstd is not supported by this build"
+                }
+                $primary config set rdbcompression $primary_mode
+                $primary config set repl-compression $primary_mode
+                set expected_sync_compression [expr {$primary_mode eq "no" ? "none" : $primary_mode}]
+
+                set key_prefix "rcomp-$primary_mode-$replica_mode"
+                for {set i 0} {$i < 40} {incr i} {
+                    $primary set "$key_prefix-key:$i" "value:$i"
+                }
+                set primary_loglines [count_log_lines 0]
+
+                start_server {overrides {appendonly yes aof-use-rdb-preamble yes repl-diskless-sync no save ""}} {
+                    set replica [srv 0 client]
+                    set replica_log [srv 0 stdout]
+                    $replica config set rdbcompression $replica_mode
+                    $replica config set repl-compression $primary_mode
+
+                    $replica replicaof $primary_host $primary_port
+                    wait_for_sync $replica
+                    wait_for_log_messages -1 \
+                        [list "*Starting BGSAVE for SYNC with target: disk*compression: $expected_sync_compression*"] \
+                        $primary_loglines 50 100
+
+                    # The locally encoded sync RDB is reused without another rewrite.
+                    wait_for_condition 50 100 {
+                        [log_file_matches $replica_log "*Reused RDB file from primary sync as AOF base file*"]
+                    } else {
+                        fail "Expected sync RDB to be reused as the AOF base"
+                    }
+                    assert_equal 0 [count_message_lines $replica_log "Background append only file rewriting started"]
+                    assert_aof_base_compression $replica $replica_mode
+
+                    # Data is correct after loading the locally encoded sync RDB.
+                    assert_equal 40 [$replica dbsize]
+                    for {set i 0} {$i < 40} {incr i} {
+                        assert_equal "value:$i" [$replica get "$key_prefix-key:$i"]
+                    }
+
+                    # Add an incremental command, then verify both AOF files reload.
+                    $primary set "$key_prefix-after-sync" incremental
+                    wait_for_ofs_sync $primary $replica
+                    $replica replicaof no one
+                    restart_server 0 true false
+                    set replica [srv 0 client]
+                    wait_done_loading $replica
+
+                    assert_equal 41 [$replica dbsize]
+                    for {set i 0} {$i < 40} {incr i} {
+                        assert_equal "value:$i" [$replica get "$key_prefix-key:$i"]
+                    }
+                    assert_equal incremental [$replica get "$key_prefix-after-sync"]
+                }
+            }
+        }
+    }
+
     # Test 4: aof-use-rdb-preamble no should fall back to bgrewriteaof
     test "Disk-based sync with aof-use-rdb-preamble no uses bgrewriteaof" {
         start_server {overrides {appendonly yes aof-use-rdb-preamble no repl-diskless-sync no save ""}} {
@@ -298,6 +389,80 @@ tags {"repl external:skip"} {
                     assert_equal "value:$i" [$replica get "key:$i"]
                 }
                 assert_equal "" [$replica get stale_key]
+            }
+        }
+    }
+
+    # Test 7: A dual channel sync applies the writes it buffered while loading the
+    # RDB, which doesn't have them, so the AOF must get them too. A disk-based sync
+    # with aof-use-rdb-preamble reuses the RDB file as the AOF base and writes them
+    # to the INCR file. The other combinations rewrite the AOF instead.
+    foreach diskless_load {disabled swapdb on-empty-db} {
+        foreach preamble {yes no} {
+            test "Dual channel sync keeps the buffered writes in the AOF (repl-diskless-load $diskless_load, aof-use-rdb-preamble $preamble)" {
+                start_server {overrides {repl-diskless-sync yes repl-diskless-sync-delay 0 dual-channel-replication-enabled yes rdbcompression no repl-ping-replica-period 3600 save ""}} {
+                    set primary [srv 0 client]
+                    set primary_host [srv 0 host]
+                    set primary_port [srv 0 port]
+                    populate 1000 base 1000
+
+                    start_server [list overrides [list appendonly yes aof-use-rdb-preamble $preamble repl-diskless-load $diskless_load dual-channel-replication-enabled yes loading-process-events-interval-bytes 1024 save ""]] {
+                        set replica [srv 0 client]
+                        set replica_log [srv 0 stdout]
+                        # A diskless load must not take an RDB file left from before as
+                        # the AOF base.
+                        $replica set stale_key stale_value
+                        $replica save
+                        $replica flushall
+
+                        # Keep RDB loading unfinished (30s for 1000 keys) until
+                        # the writes below are buffered on the replica.
+                        $replica config set key-load-delay 30000
+                        test_defer [list catch [list $replica config set key-load-delay 0]]
+                        $replica replicaof $primary_host $primary_port
+                        wait_for_condition 200 50 {
+                            [status $replica loading] == 1 &&
+                            [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]]
+                        } else {
+                            fail "Sync didn't start"
+                        }
+                        # The replica buffers these writes while it loads the RDB. Send
+                        # enough data to allocate at least two 16 KB buffer blocks.
+                        set buf_before [status $replica replicas_repl_buffer_size]
+                        set val [string repeat x 1000]
+                        for {set i 0} {$i < 50} {incr i} {
+                            $primary set during$i $val-$i
+                        }
+                        wait_for_condition 200 50 {
+                            [status $replica loading] == 1 &&
+                            [status $replica replicas_repl_buffer_size] >= $buf_before + 32768
+                        } else {
+                            fail "Replica didn't buffer the writes while loading the RDB"
+                        }
+                        $replica config set key-load-delay 0
+                        wait_for_condition 100 100 {
+                            [s -1 rdb_bgsave_in_progress] == 0 && [status $replica master_link_status] eq "up"
+                        } else {
+                            fail "Replica didn't sync"
+                        }
+                        wait_for_ofs_sync $primary $replica
+                        assert {[status $replica replicas_repl_buffer_peak] >= $buf_before + 32768}
+                        assert_equal 1 [count_message_lines $replica_log "PRIMARY <-> REPLICA sync: Finished with success"]
+                        set reused [log_file_matches $replica_log "*Reused RDB file from primary sync as AOF base file*"]
+                        if {$diskless_load eq "disabled" && $preamble} {
+                            assert {$reused}
+                            assert_equal 0 [count_message_lines $replica_log "Background append only file rewriting started"]
+                        } else {
+                            assert {!$reused}
+                            waitForBgrewriteaof $replica
+                        }
+                        assert_equal 1050 [$replica dbsize]
+                        assert_equal [$primary debug digest] [$replica debug digest]
+                        $replica debug loadaof
+                        assert_equal 1050 [$replica dbsize]
+                        assert_equal [$primary debug digest] [$replica debug digest]
+                    }
+                }
             }
         }
     }

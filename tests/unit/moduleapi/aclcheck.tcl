@@ -47,6 +47,21 @@ start_server {tags {"modules acl"}} {
         assert_equal [r aclcheck.rm_call.check.cmd.module.user set y 5] OK
     }
 
+    test {test module user keeps alldbs when a db list is rejected} {
+        # The invalid list must leave the user's databases as they were: all of
+        # them, so the client authenticated as the module user can still select
+        # any database.
+        set rd [valkey_deferring_client]
+        $rd aclcheck.module.user.rejected.db.list
+        assert_equal [$rd read] OK
+        $rd select 5
+        catch {$rd read} reply
+        $rd aclcheck.module.user.rejected.db.list.free
+        assert_equal OK [$rd read]
+        $rd close
+        assert_equal OK $reply
+    }
+
     test {test module check acl for channel perm} {
         # block all channels but ch1
         r acl setuser default resetchannels &ch1
@@ -216,6 +231,13 @@ start_server {tags {"modules acl"}} {
         r ACL DELUSER selcmduser
     }
 
+    test {Module unload blocked by ACL role rule} {
+        r ACL SETROLE modrole +subcommands.parent_get_fullname
+        catch {r module unload subcommands} e
+        assert_match {*one or more ACL users reference commands from this module*} $e
+        r ACL DELROLE modrole
+    }
+
     test {Unload the module - subcommands} {
         r ACL DELUSER subcmduser basecmduser denycmduser selcmduser
         assert_equal {OK} [r module unload subcommands]
@@ -278,6 +300,16 @@ start_server {tags {"modules acl"}} {
 }
 
 start_server {tags {"modules acl"}} {
+    test {test existing roles to have access to module commands loaded on runtime} {
+        r acl SETROLE writerole -@all +@WRITE
+        r acl SETUSER j7 on >password -@all role=writerole
+        assert_equal [r module load $testmodule] OK
+        assert_equal [r acl DRYRUN j7 aclcheck.module.command.aclcategories.write] OK
+        assert_equal {OK} [r module unload aclcheck]
+    }
+}
+
+start_server {tags {"modules acl"}} {
     test {test existing users without permissions, do not have access to module commands loaded on runtime.} {
         r acl SETUSER j4 on >password -@all +@READ
         r acl SETUSER j5 on >password -@all +@WRITE
@@ -317,5 +349,36 @@ start_server {tags {"modules acl"}} {
 start_server {tags {"modules acl"}} {
     test {test module load fails if exceeds the maximum number of adding acl categories} {
         assert_error {ERR Error loading module: module initialization failed} {r module load $testmodule 1}
+    }
+}
+
+start_server {tags {"modules acl"}} {
+    r module load $testmodule
+
+    test {test module check acl for key and channel perm granted by a role} {
+        r acl SETROLE modperms ~x resetchannels &ch1
+        r acl setuser default on nopass +@all resetkeys resetchannels role=modperms
+
+        assert_equal [r aclcheck.set.check.key "~" x 5] OK
+        assert_error "*DENIED KEY*" {r aclcheck.set.check.key "~" v 5}
+        assert_equal [r aclcheck.publish.check.channel ch1 msg] 0
+        assert_error "*DENIED CHANNEL*" {r aclcheck.publish.check.channel ch2 msg}
+
+        # Restore the default user so the module can be unloaded.
+        r acl setuser default resetroles on nopass ~* &* +@all alldbs
+        r acl DELROLE modperms
+    }
+
+    test {Unload the module - aclcheck role perms} {
+        assert_equal {OK} [r module unload aclcheck]
+    }
+}
+
+set modrole "modconfrole -@all +aclcheck.module.command.aclcategories.write"
+start_server [list tags {"modules acl"} overrides [list loadmodule $testmodule role $modrole]] {
+    test {role in config can reference a module command} {
+        assert_equal [r ACL ROLES] {modconfrole}
+        r acl SETUSER j10 on >password -@all role=modconfrole
+        assert_equal [r acl DRYRUN j10 aclcheck.module.command.aclcategories.write] OK
     }
 }

@@ -243,6 +243,7 @@ typedef struct sentinelValkeyInstance {
     int replica_primary_port;               /* Primary port as reported by INFO */
     int replica_primary_link_status;        /* Primary link status as reported by INFO */
     unsigned long long replica_repl_offset; /* Replica replication offset. */
+    bool online_at_primary;                 /* Listed as online in the primary's last INFO. */
     /* Failover */
     char *leader;            /* If this is a primary instance, this is the runid of
                                 the Sentinel that should perform the failover. If
@@ -413,7 +414,7 @@ void instanceLinkConnectionError(const valkeyAsyncContext *c);
 const char *sentinelValkeyInstanceTypeStr(sentinelValkeyInstance *ri);
 void sentinelAbortFailover(sentinelValkeyInstance *ri);
 void sentinelEvent(int level, char *type, sentinelValkeyInstance *ri, const char *fmt, ...);
-sentinelValkeyInstance *sentinelSelectReplica(sentinelValkeyInstance *primary);
+static sentinelValkeyInstance *sentinelSelectReplica(sentinelValkeyInstance *primary, bool coordinated);
 void sentinelScheduleScriptExecution(char *path, ...);
 void sentinelStartFailover(sentinelValkeyInstance *primary);
 void sentinelDiscardReplyCallback(valkeyAsyncContext *c, void *reply, void *privdata);
@@ -1371,6 +1372,7 @@ sentinelValkeyInstance *createSentinelValkeyInstance(char *name,
     ri->replica_primary_port = 0;
     ri->replica_primary_link_status = SENTINEL_PRIMARY_LINK_STATUS_DOWN;
     ri->replica_repl_offset = 0;
+    ri->online_at_primary = false;
     ri->sentinels = dictCreate(&instancesDictType);
     ri->quorum = quorum;
     ri->parallel_syncs = SENTINEL_DEFAULT_PARALLEL_SYNCS;
@@ -1584,6 +1586,10 @@ void sentinelResetPrimary(sentinelValkeyInstance *ri, int flags) {
     sdsfree(ri->replica_primary_host);
     ri->runid = NULL;
     ri->replica_primary_host = NULL;
+    /* Ask the primary for INFO as soon as it is connected: until then no
+     * replica counts as online at it, and a coordinated failover would get
+     * NOGOODSLAVE, see sentinelSelectReplica(). */
+    ri->info_refresh = 0;
     ri->link->act_ping_time = mstime();
     ri->link->last_ping_time = 0;
     ri->link->last_avail_time = mstime();
@@ -2506,6 +2512,16 @@ void sentinelRefreshInstanceInfo(sentinelValkeyInstance *ri, const char *info) {
     /* The following fields must be reset to a given value in the case they
      * are not found at all in the INFO output. */
     ri->primary_link_down_time = 0;
+    if (ri->flags & SRI_PRIMARY) {
+        dictIterator *di = dictGetIterator(ri->replicas);
+        dictEntry *de;
+
+        while ((de = dictNext(di)) != NULL) {
+            sentinelValkeyInstance *replica = dictGetVal(de);
+            replica->online_at_primary = false;
+        }
+        dictReleaseIterator(di);
+    }
 
     /* Process line by line. */
     lines = sdssplitlen(info, strlen(info), "\r\n", 2, &numlines);
@@ -2535,7 +2551,7 @@ void sentinelRefreshInstanceInfo(sentinelValkeyInstance *ri, const char *info) {
         /* old versions: slave0:<ip>,<port>,<state>
          * new versions: slave0:ip=127.0.0.1,port=9999,... */
         if ((ri->flags & SRI_PRIMARY) && sdslen(l) >= 7 && !memcmp(l, "slave", 5) && isdigit(l[5])) {
-            char *ip, *port, *end;
+            char *ip, *port, *end, *state = NULL;
 
             if (strstr(l, "ip=") == NULL) {
                 /* Old format. */
@@ -2557,22 +2573,35 @@ void sentinelRefreshInstanceInfo(sentinelValkeyInstance *ri, const char *info) {
                 port = strstr(l, "port=");
                 if (!port) continue;
                 port += 5; /* Now port points to start of port number. */
-                /* Nul term both fields for easy access. */
+                state = strstr(l, "state=");
+                if (state) state += 6; /* Now state points to start of the state. */
+                /* Nul term the fields for easy access. */
                 end = strchr(ip, ',');
                 if (end) *end = '\0';
                 end = strchr(port, ',');
                 if (end) *end = '\0';
+                if (state) {
+                    end = strchr(state, ',');
+                    if (end) *end = '\0';
+                }
             }
 
             /* Check if we already have this replica into our table,
              * otherwise add it. */
-            if (sentinelValkeyInstanceLookupReplica(ri, ip, atoi(port)) == NULL) {
+            replica = sentinelValkeyInstanceLookupReplica(ri, ip, atoi(port));
+            if (replica == NULL) {
                 if ((replica = createSentinelValkeyInstance(NULL, SRI_REPLICA, ip, atoi(port), ri->quorum, ri)) !=
                     NULL) {
                     sentinelEvent(LL_NOTICE, "+slave", replica, "%@");
                     sentinelFlushConfig();
                 }
             }
+            /* The primary refuses FAILOVER TO a replica it does not list as
+             * online, at the address FAILOVER TO names (see
+             * sentinelSelectReplica()). The address differs when the replica
+             * announces a hostname and Sentinel announces IPs. */
+            if (replica && state && !strcmp(state, "online") && !strcasecmp(ip, announceSentinelAddr(replica->addr)))
+                replica->online_at_primary = true;
         }
 
         /* primary_link_down_since_seconds:<seconds> */
@@ -4026,7 +4055,7 @@ void sentinelCommand(client *c) {
             addReplyError(c, "-INPROG Failover already in progress");
             return;
         }
-        if (sentinelSelectReplica(ri) == NULL) {
+        if (sentinelSelectReplica(ri, coordinated) == NULL) {
             addReplyError(c, "-NOGOODSLAVE No suitable replica to promote");
             return;
         }
@@ -4831,6 +4860,58 @@ char *sentinelGetLeader(sentinelValkeyInstance *primary, uint64_t epoch) {
     return winner;
 }
 
+/* Reply to the MULTI/EXEC sent by sentinelFailoverTo(). The primary checks the
+ * FAILOVER target only when EXEC runs, so a refused FAILOVER (for example
+ * because the replica went offline after the primary's last INFO) does not undo
+ * the CLIENT PAUSE queued before it. Rather than wait for a promotion that will
+ * not come until the failover times out, with the primary's writes paused all
+ * along, lift the pause and abort the failover at once. This also runs in TILT
+ * mode: it only undoes what this failover did.
+ *
+ * A reply that is not EXEC's (for example "EXEC without MULTI" when MULTI was
+ * rejected, in which case FAILOVER may have run on its own) is left to the
+ * promotion timeout as before. A late reply cannot reach a newer failover: the
+ * PING queued behind EXEC would get the link closed first, and a closed link
+ * calls back with no reply. */
+static void sentinelFailoverToReplyCallback(valkeyAsyncContext *c, void *reply, void *privdata) {
+    sentinelValkeyInstance *ri = privdata;
+    instanceLink *link = c->data;
+    valkeyReply *r = reply;
+    bool paused = false;
+    const char *err;
+
+    if (!reply || !link) return;
+    link->pending_commands--;
+
+    /* Only act on the failover this EXEC was sent for. */
+    if (!(ri->flags & SRI_FAILOVER_IN_PROGRESS) || !(ri->flags & SRI_COORD_FAILOVER) ||
+        ri->failover_state != SENTINEL_FAILOVER_STATE_WAIT_PROMOTION)
+        return;
+
+    if (r->type == VALKEY_REPLY_ARRAY && r->elements == 2) {
+        if (r->element[1]->type != VALKEY_REPLY_ERROR) return; /* FAILOVER accepted. */
+        paused = r->element[0]->type != VALKEY_REPLY_ERROR;
+        err = r->element[1]->str;
+    } else if (r->type == VALKEY_REPLY_ERROR && !strncmp(r->str, "EXECABORT", 9)) {
+        err = r->str; /* Nothing ran. */
+    } else {
+        return;
+    }
+
+    sentinelEvent(LL_WARNING, "-failover-abort-refused", ri, "%@ %s", err);
+    /* Leave the pause of a FAILOVER already in progress on the primary: it keeps
+     * clients from writing to a primary that is about to become a replica.
+     * Otherwise, like the end of a successful failover, CLIENT UNPAUSE also ends
+     * a pause that someone else set on the primary. */
+    if (paused && !strstr(err, "already in progress") &&
+        valkeyAsyncCommand(c, sentinelDiscardReplyCallback, ri, "%s UNPAUSE",
+                           sentinelInstanceMapCommand(ri, "CLIENT")) == C_OK)
+        link->pending_commands++;
+    /* Do not select this replica again before the primary's next INFO. */
+    if (ri->promoted_replica) ri->promoted_replica->online_at_primary = false;
+    sentinelAbortFailover(ri);
+}
+
 /* Send FAILOVER to the specified instance using the specified timeout.
  * Additionally, issue a "CLIENT PAUSE WRITE" using the same timeout to
  * keep clients in blocked state after the failover succeeded, since they
@@ -4838,8 +4919,9 @@ char *sentinelGetLeader(sentinelValkeyInstance *primary, uint64_t epoch) {
  * disconnected in the next state of the failover)
  *
  * The command returns C_OK if the FAILOVER command was accepted for
- * (later) delivery otherwise C_ERR. The command replies are just
- * discarded. */
+ * (later) delivery otherwise C_ERR. Only the EXEC reply is checked, to abort
+ * at once if the primary refuses the FAILOVER; the promotion itself is
+ * observed in the next INFO output. */
 int sentinelFailoverTo(sentinelValkeyInstance *ri, const sentinelAddr *addr, mstime_t timeout) {
     char portstr[32];
     const char *host;
@@ -4848,8 +4930,6 @@ int sentinelFailoverTo(sentinelValkeyInstance *ri, const sentinelAddr *addr, mst
     host = announceSentinelAddr(addr);
     ll2string(portstr, sizeof(portstr), addr->port);
 
-    /* Note that we don't check the replies returned by commands, since we
-     * will observe instead the effects in the next INFO output. */
     retval = valkeyAsyncCommand(ri->link->cc,
                                 sentinelDiscardReplyCallback, ri, "%s",
                                 sentinelInstanceMapCommand(ri, "MULTI"));
@@ -4871,7 +4951,7 @@ int sentinelFailoverTo(sentinelValkeyInstance *ri, const sentinelAddr *addr, mst
     ri->link->pending_commands++;
 
     retval = valkeyAsyncCommand(ri->link->cc,
-                                sentinelDiscardReplyCallback, ri, "%s",
+                                sentinelFailoverToReplyCallback, ri, "%s",
                                 sentinelInstanceMapCommand(ri, "EXEC"));
     if (retval == C_ERR) return retval;
     ri->link->pending_commands++;
@@ -5078,6 +5158,11 @@ int sentinelStartFailoverIfNeeded(sentinelValkeyInstance *primary) {
  *    available so the replica may be lagging, but not over a certain time.
  *    Anyway we'll select the best replica according to replication offset.
  * 5) Replica priority can't be zero; otherwise, the replica is discarded.
+ * 6) For a coordinated failover, the primary's last INFO lists the replica as
+ *    online. The primary refuses FAILOVER TO any other replica, for example
+ *    one still in its initial sync or one that replicates from another
+ *    replica. That INFO can be up to one INFO period old, so a refusal is
+ *    still possible: see sentinelFailoverToReplyCallback().
  *
  * Among all the replicas matching the above conditions we select the replica
  * with, in order of sorting key:
@@ -5125,7 +5210,7 @@ int compareReplicasForPromotion(const void *a, const void *b) {
     return strcasecmp(sa_runid, sb_runid);
 }
 
-sentinelValkeyInstance *sentinelSelectReplica(sentinelValkeyInstance *primary) {
+static sentinelValkeyInstance *sentinelSelectReplica(sentinelValkeyInstance *primary, bool coordinated) {
     sentinelValkeyInstance **instance = zmalloc(sizeof(instance[0]) * dictSize(primary->replicas));
     sentinelValkeyInstance *selected = NULL;
     int instances = 0;
@@ -5156,6 +5241,7 @@ sentinelValkeyInstance *sentinelSelectReplica(sentinelValkeyInstance *primary) {
             info_validity_time = sentinel_info_period * 3;
         if (mstime() - replica->info_refresh > info_validity_time) continue;
         if (replica->primary_link_down_time > max_primary_down_time) continue;
+        if (coordinated && !replica->online_at_primary) continue;
         instance[instances++] = replica;
     }
     dictReleaseIterator(di);
@@ -5200,7 +5286,7 @@ void sentinelFailoverWaitStart(sentinelValkeyInstance *ri) {
 }
 
 void sentinelFailoverSelectReplica(sentinelValkeyInstance *ri) {
-    sentinelValkeyInstance *replica = sentinelSelectReplica(ri);
+    sentinelValkeyInstance *replica = sentinelSelectReplica(ri, ri->flags & SRI_COORD_FAILOVER);
 
     /* We don't handle the timeout in this state as the function aborts
      * the failover or go forward in the next state. */
@@ -5236,10 +5322,9 @@ void sentinelFailoverSendFailover(sentinelValkeyInstance *ri) {
     }
 
     /* Send FAILOVER command to switch the role of the primary and the
-     * promoted replica. We actually register a generic callback for this
-     * command as we don't really care about the reply. We check if it worked
-     * indirectly observing if INFO returns a different role (master instead of
-     * slave). */
+     * promoted replica. A refusal is handled by the EXEC reply callback;
+     * otherwise we check if it worked indirectly observing if INFO returns a
+     * different role (master instead of slave). */
     retval = sentinelFailoverTo(ri, ri->promoted_replica->addr, ri->failover_timeout - time_passed);
     if (retval != C_OK) return;
     sentinelEvent(LL_NOTICE, "+failover-state-wait-promotion",

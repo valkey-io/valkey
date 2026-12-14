@@ -3574,8 +3574,7 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
     /* Handle a special case where new_primary is not set but both sender
      * and myself own no slots and in the same shard. Set the sender as
      * the new primary if my current config epoch is lower than the
-     * sender's. Make sure the empty shard can be reconfigured later
-     * after a failover. */
+     * sender's. */
     if (!new_primary && myself->replicaof != sender && sender_slots == 0 && myself->numslots == 0 &&
         nodeEpoch(myself) < senderConfigEpoch && are_in_same_shard) {
         new_primary = sender;
@@ -3846,8 +3845,10 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
  * handles all extensions including shard_id, is called after slot config
  * updates. Without this early shard_id update, a node that has just performed
  * CLUSTER RESET SOFT (generating a new shard_id) would still appear to be in
- * the same shard as its former primary, causing incorrect reconfiguration. */
-static void clusterProcessShardIdExtension(clusterMsg *hdr, clusterNode *sender) {
+ * the same shard as its former primary, causing incorrect reconfiguration.
+ *
+ * Returns 1 if the link is still valid, or 0 if it was freed. */
+static int clusterProcessShardIdExtension(clusterMsg *hdr, clusterNode *sender, clusterLink *link) {
     char *ext_shardid = NULL;
     uint16_t extensions = ntohs(hdr->extensions);
     clusterMsgPingExt *ext = getInitialPingExt(hdr, ntohs(hdr->count));
@@ -3856,12 +3857,24 @@ static void clusterProcessShardIdExtension(clusterMsg *hdr, clusterNode *sender)
         if (type == CLUSTERMSG_EXT_TYPE_SHARDID) {
             clusterMsgPingExtShardId *shardid_ext = (clusterMsgPingExtShardId *)&(ext->ext[0].shard_id);
             ext_shardid = shardid_ext->shard_id;
+            /* Validate the shard_id received from the network before applying it.
+             * A corrupted shard_id indicates either memory corruption or a bug on
+             * the sender side, so we drop the link to protect cluster state. */
+            if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
+                serverLog(LL_WARNING,
+                          "Received invalid shard_id from node %.40s (%s) via ping extension. "
+                          "Dropping the link to protect cluster state.",
+                          sender->name, humanNodename(sender));
+                freeClusterLink(link);
+                return 0;
+            }
             break;
         }
         ext = getNextPingExt(ext);
     }
     if (ext_shardid == NULL) ext_shardid = clusterNodeGetPrimary(sender)->shard_id;
     updateShardId(sender, ext_shardid);
+    return 1;
 }
 
 /* Values received from peers are persisted to nodes.conf, so ignore any that
@@ -3942,6 +3955,17 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_SHARDID) {
             clusterMsgPingExtShardId *shardid_ext = (clusterMsgPingExtShardId *)&(ext->ext[0].shard_id);
             ext_shardid = shardid_ext->shard_id;
+            /* Validate the shard_id received from the network before applying it.
+             * A corrupted shard_id indicates either memory corruption or a bug on
+             * the sender side, so we drop the link to protect cluster state. */
+            if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
+                serverLog(LL_WARNING,
+                          "Received invalid shard_id from node %.40s (%s) via ping extension. "
+                          "Dropping the link to protect cluster state.",
+                          sender->name, humanNodename(sender));
+                freeClusterLink(link);
+                return 0;
+            }
         } else if (type == CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE) {
             clusterMsgPingExtAvailabilityZone *availability_zone_ext =
                 (clusterMsgPingExtAvailabilityZone *)&(ext->ext[0].availability_zone);
@@ -3982,20 +4006,8 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
      * If sender is a replica, set the shard_id to the shard_id of its primary.
      * Otherwise, we'll set it now. */
     if (ext_shardid == NULL) ext_shardid = clusterNodeGetPrimary(sender)->shard_id;
-
-    /* Validate the shard_id received from the network before applying it.
-     * A corrupted shard_id indicates either memory corruption or a bug on
-     * the sender side, so we drop the link to protect cluster state. */
-    if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
-        serverLog(LL_WARNING,
-                  "Received invalid shard_id from node %.40s (%s) via ping extension. "
-                  "Dropping the link to protect cluster state.",
-                  sender->name, humanNodename(sender));
-        freeClusterLink(link);
-        return 0;
-    }
-
     updateShardId(sender, ext_shardid);
+
     return 1;
 }
 
@@ -4848,7 +4860,7 @@ int clusterProcessPacket(clusterLink *link) {
             /* 1) If the sender of the message is a primary, and we detected that
              *    the set of slots it claims changed, scan the slots to see if we
              *    need to update our configuration. */
-            clusterProcessShardIdExtension(msg, sender);
+            if (!clusterProcessShardIdExtension(msg, sender, link)) return 0;
             clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, msg->myslots);
 
             /* 2) We also check for the reverse condition, that is, the sender

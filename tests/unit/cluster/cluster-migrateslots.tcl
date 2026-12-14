@@ -1664,8 +1664,13 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_match "slot_migration_in_progress" [s -0 paused_reason]
             assert_match "write" [s -0 paused_actions]
 
+            # A second export that has not been granted failover yet
+            assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 1 1 NODE $node1_id]
+            set jobname2 [get_job_name 0 1]
+
             # Cancel must not lift the pause, the target may already own the slot
             assert_error "*already granted failover*" {R 0 CLUSTER CANCELSLOTMIGRATIONS}
+            assert_match "cancelled" [dict get [get_migration_by_name 0 $jobname2] state]
             assert_match "failover-granted" [dict get [get_migration_by_name 0 $jobname] state]
             assert_match "slot_migration_in_progress" [s -0 paused_reason]
 

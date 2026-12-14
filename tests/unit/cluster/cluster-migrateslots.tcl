@@ -1665,7 +1665,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_match "write" [s -0 paused_actions]
 
             # Cancel must not lift the pause, the target may already own the slot
-            assert_match "OK" [R 0 CLUSTER CANCELSLOTMIGRATIONS]
+            assert_error "*already granted failover*" {R 0 CLUSTER CANCELSLOTMIGRATIONS}
             assert_match "failover-granted" [dict get [get_migration_by_name 0 $jobname] state]
             assert_match "slot_migration_in_progress" [s -0 paused_reason]
 
@@ -1693,6 +1693,15 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             wait_for_cluster_propagation
             assert_morethan [CI 0 cluster_my_epoch] [CI 1 cluster_my_epoch]
 
+            # Cancel leaves a failover-granted export running, so wait for
+            # the pause to time out before the next test starts.
+            test_defer_fail {
+                wait_for_condition 300 100 {
+                    [s -0 paused_reason] eq "none"
+                } else {
+                    fail "Node 0 is still paused"
+                }
+            }
             # Use debug command to prevent failover
             test_defer_fail { set_debug_prevent_failover 0 }
             test_defer_fail {

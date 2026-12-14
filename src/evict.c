@@ -119,6 +119,7 @@ int evictionPoolPopulate(serverDb *db, kvstore *samplekvs, struct evictionPoolEn
     int slot = kvstoreGetFairRandomHashtableIndex(samplekvs);
     /* We may get not found if there are no keys */
     if (slot == KVSTORE_INDEX_NOT_FOUND) return 0;
+    if (server.cluster_enabled && clusterIsSlotDurableExporting(slot)) return 0;
     count = kvstoreHashtableSampleEntries(samplekvs, slot, &samples[0], server.maxmemory_samples);
     for (j = 0; j < count; j++) {
         unsigned long long idle;
@@ -576,6 +577,7 @@ int performEvictions(void) {
                 }
                 int slot = kvstoreGetFairRandomHashtableIndex(kvs);
                 if (slot == KVSTORE_INDEX_NOT_FOUND) continue; /* No keys in this DB. */
+                if (server.cluster_enabled && clusterIsSlotDurableExporting(slot)) continue;
                 void *entry;
                 if (kvstoreHashtableRandomEntry(kvs, slot, &entry)) {
                     bestkey = objectGetKey((robj *)entry);

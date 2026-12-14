@@ -19,14 +19,16 @@
 #define CLUSTER_FAIL_MINORITY_PARTITION 2
 
 /* Redirection errors returned by getNodeByQuery(). */
-#define CLUSTER_REDIR_NONE 0          /* Node can serve the request. */
-#define CLUSTER_REDIR_CROSS_SLOT 1    /* -CROSSSLOT request. */
-#define CLUSTER_REDIR_UNSTABLE 2      /* -TRYAGAIN redirection required */
-#define CLUSTER_REDIR_ASK 3           /* -ASK redirection required. */
-#define CLUSTER_REDIR_MOVED 4         /* -MOVED redirection required. */
-#define CLUSTER_REDIR_DOWN_STATE 5    /* -CLUSTERDOWN, global state. */
-#define CLUSTER_REDIR_DOWN_UNBOUND 6  /* -CLUSTERDOWN, unbound slot. */
-#define CLUSTER_REDIR_DOWN_RO_STATE 7 /* -CLUSTERDOWN, allow reads. */
+#define CLUSTER_REDIR_NONE 0              /* Node can serve the request. */
+#define CLUSTER_REDIR_CROSS_SLOT 1        /* -CROSSSLOT request. */
+#define CLUSTER_REDIR_UNSTABLE 2          /* -TRYAGAIN redirection required */
+#define CLUSTER_REDIR_ASK 3               /* -ASK redirection required. */
+#define CLUSTER_REDIR_MOVED 4             /* -MOVED redirection required. */
+#define CLUSTER_REDIR_DOWN_STATE 5        /* -CLUSTERDOWN, global state. */
+#define CLUSTER_REDIR_DOWN_UNBOUND 6      /* -CLUSTERDOWN, unbound slot. */
+#define CLUSTER_REDIR_DOWN_RO_STATE 7     /* -CLUSTERDOWN, allow reads. */
+#define CLUSTER_REDIR_HANDOVER_POSTPONE 8 /* Postpone client during durable slot handover. */
+#define CLUSTER_REDIR_HANDOVER_TRYAGAIN 9 /* -TRYAGAIN during durable slot handover. */
 
 /* Fixed timeout value for cluster operations (milliseconds) */
 #define CLUSTER_OPERATION_TIMEOUT 2000

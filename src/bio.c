@@ -122,6 +122,7 @@ typedef union bio_job {
         int type;
         int fd;                          /* Fd for file based background jobs */
         long long offset;                /* A job-specific offset, if applicable */
+        off_t file_size;                 /* AOF incr file size at job creation time */
         unsigned need_fsync : 1;         /* A flag to indicate that a fsync is required before
                                           * the file is closed. */
         unsigned need_reclaim_cache : 1; /* A flag to indicate that reclaim cache is required before
@@ -231,6 +232,7 @@ void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
     job->fd_args.offset = offset;
+    job->fd_args.file_size = server.aof_last_incr_size;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
     bioSubmitJob(BIO_AOF_FSYNC, job);
@@ -308,6 +310,10 @@ void *bioProcessBackgroundJobs(void *arg) {
             } else {
                 atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
                 atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
+                if (job_type == BIO_AOF_FSYNC) {
+                    atomic_store_explicit(&server.aof_last_completed_fsync_size, job->fd_args.file_size,
+                                          memory_order_relaxed);
+                }
             }
 
             if (job->fd_args.need_reclaim_cache) {

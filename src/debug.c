@@ -36,6 +36,7 @@
 #include "quicklist.h"
 #include "fpconv_dtoa.h"
 #include "cluster.h"
+#include "cluster_migrateslots.h"
 #include "threads_mngr.h"
 #include "io_threads.h"
 #include "sds.h"
@@ -654,6 +655,7 @@ void debugCommand(client *c) {
 
         if (server.aof_state != AOF_OFF) flushAppendOnlyFile(1);
         emptyData(-1, EMPTYDB_NO_FLAGS, NULL);
+        if (server.cluster_enabled) clusterCleanSlotImportsBeforeLoad();
         protectClient(c);
         if (server.aof_manifest) aofManifestFree(server.aof_manifest);
         aofLoadManifestFromDisk();
@@ -664,6 +666,7 @@ void debugCommand(client *c) {
             addReplyError(c, "Error trying to load the AOF files, check server logs.");
             return;
         }
+        if (server.cluster_enabled) verifyClusterConfigWithData();
         server.dirty = 0; /* Prevent AOF / replication */
         serverLog(LL_NOTICE, "Append Only File loaded by DEBUG LOADAOF");
         addReply(c, shared.ok);
@@ -701,11 +704,39 @@ void debugCommand(client *c) {
         }
         server.debug_cluster_failover_epoch = epoch;
         addReply(c, shared.ok);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "slotmigration") && c->argc == 4) {
-        if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-pause")) {
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "slotmigration") && c->argc >= 4 && c->argc <= 5) {
+        if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-pause") && c->argc == 4) {
             server.debug_slot_migration_prevent_pause = (atoi(objectGetVal(c->argv[3])) != 0);
-        } else if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-failover")) {
+        } else if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-failover") && c->argc == 4) {
             server.debug_slot_migration_prevent_failover = (atoi(objectGetVal(c->argv[3])) != 0);
+        } else if (!strcasecmp(objectGetVal(c->argv[2]), "hold-at") && c->argc == 4) {
+            sdsfree(server.debug_slot_migration_hold_at);
+            if (!strcasecmp(objectGetVal(c->argv[3]), "none")) {
+                server.debug_slot_migration_hold_at = NULL;
+                if (server.cluster_enabled) {
+                    clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+                }
+            } else {
+                server.debug_slot_migration_hold_at = sdsdup(objectGetVal(c->argv[3]));
+            }
+        } else if (!strcasecmp(objectGetVal(c->argv[2]), "crash-at") && (c->argc == 4 || c->argc == 5)) {
+            int trunc = 0;
+            if (c->argc == 5) {
+                if (!strcasecmp(objectGetVal(c->argv[4]), "truncate-unfsynced")) {
+                    trunc = 1;
+                } else {
+                    addReplySubcommandSyntaxError(c);
+                    return;
+                }
+            }
+            sdsfree(server.debug_slot_migration_crash_at);
+            if (!strcasecmp(objectGetVal(c->argv[3]), "none")) {
+                server.debug_slot_migration_crash_at = NULL;
+                server.debug_slot_migration_crash_truncate_unfsynced = 0;
+            } else {
+                server.debug_slot_migration_crash_at = sdsdup(objectGetVal(c->argv[3]));
+                server.debug_slot_migration_crash_truncate_unfsynced = trunc;
+            }
         } else {
             addReplySubcommandSyntaxError(c);
             return;

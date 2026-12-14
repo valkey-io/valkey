@@ -1382,10 +1382,6 @@ static int ACLSetSelectorDatabasePermissions(aclSelector *selector, const char *
     /* Initialize the database intset */
     intset *new_dbs = intsetNew();
 
-    if (selector->flags & SELECTOR_FLAG_ALLDBS) {
-        selector->flags &= ~SELECTOR_FLAG_ALLDBS;
-    }
-
     sds dblist = sdsnew(dbs_str);
     size_t len = sdslen(dblist);
 
@@ -1424,6 +1420,9 @@ static int ACLSetSelectorDatabasePermissions(aclSelector *selector, const char *
 
     sdsfreesplitres(tokens, count);
 
+    /* Only a valid list replaces the selector's databases: an invalid one
+     * leaves them, including the all databases permission, as they were. */
+    selector->flags &= ~SELECTOR_FLAG_ALLDBS;
     if (selector->dbs) {
         intsetFree(selector->dbs);
     }

@@ -189,7 +189,6 @@ static bool validateDurableHandoverPreconditions(int mode, sds *err_out);
 static void captureAwaitedReplicas(slotMigrationJob *job);
 static bool checkAwaitedReplicas(slotMigrationJob *job, long long offset, bool need_fsync, bool *lost_replica_out, int *waiting_count_out);
 static void requestAwaitedReplicaAcks(slotMigrationJob *job);
-static list *parseSlotRangesPassive(client *c, int start_index, int *end_index_out);
 
 /* Index of the slot migration jobs that have not reached a terminal state.
  *
@@ -290,11 +289,22 @@ static bool verifySlotMigrationIndex(void) {
 
 /* Rebuilds the index from server.cluster->slot_migration_jobs if a job was
  * added, freed, or moved between finished and unfinished states since the last
- * rebuild. Every lookup that reads the index calls this first. With debug
- * assertions enabled, check even a clean index to catch missed invalidation. */
+ * rebuild. Every lookup that reads the index calls this first.
+ *
+ * With debug assertions enabled, also check a clean index to catch a missed
+ * invalidation. Do this at most once per event loop iteration: lookups run on
+ * every write and once per slot in clusterUpdateSlotsConfigWith(), and each
+ * check zero-fills and compares two 16 KiB arrays. With a check on every
+ * lookup, one slot claim blocked the node for about a second on musl and
+ * valgrind. A missed invalidation leaves the index stale until the next
+ * rebuild, so the first lookup in a later iteration still catches it. */
 static void refreshSlotMigrationIndex(void) {
     if (slot_migration_index.clean) {
-        debugServerAssert(verifySlotMigrationIndex());
+        static monotime last_verified_el_start = 0;
+        if (server.enable_debug_assert && server.el_start != last_verified_el_start) {
+            last_verified_el_start = server.el_start;
+            serverAssert(verifySlotMigrationIndex());
+        }
         return;
     }
     slot_migration_index.clean = true;
@@ -487,15 +497,15 @@ void setSlotImportingStateInAllDbs(list *slot_ranges, int is_importing) {
  * be set). If parsing completes successfully, end_index_out will be set to the
  * index of the next argument needed to be parsed in c->argv.
  *
- * Note that all slots in the slot range should belong to a sole node in the
- * cluster topology. node_out will be set to the node that owns all the
- * slots. */
+ * If node_out is non-NULL, verifies that all slots in the slot ranges belong
+ * to a sole node in the cluster topology and sets *node_out to that node.
+ * Passing a NULL node_out skips the ownership check. */
 list *parseSlotRangesOrReply(client *c,
                              int start_index,
                              int *end_index_out,
                              clusterNode **node_out) {
     list *slot_ranges = createSlotRangeList();
-    *node_out = NULL;
+    if (node_out) *node_out = NULL;
     *end_index_out = c->argc;
     for (int i = start_index; i < c->argc; i += 2) {
         if (getLongLongFromObject(c->argv[i], NULL) != C_OK) {
@@ -523,17 +533,19 @@ list *parseSlotRangesOrReply(client *c,
                                 startslot, endslot);
             goto cleanup;
         }
-        /* Check if the current slot range is ready to do the migration. */
-        for (int j = startslot; j <= endslot; j++) {
-            if (server.cluster->slots[j] == NULL) {
-                addReplyErrorFormat(c, "Slot %d has no node served.", j);
-                goto cleanup;
-            }
-            if (!*node_out) {
-                *node_out = server.cluster->slots[j];
-            } else if (*node_out != server.cluster->slots[j]) {
-                addReplyError(c, "Requested slots span multiple shards");
-                goto cleanup;
+        if (node_out) {
+            /* Check if the current slot range is ready to do the migration. */
+            for (int j = startslot; j <= endslot; j++) {
+                if (server.cluster->slots[j] == NULL) {
+                    addReplyErrorFormat(c, "Slot %d has no node served.", j);
+                    goto cleanup;
+                }
+                if (!*node_out) {
+                    *node_out = server.cluster->slots[j];
+                } else if (*node_out != server.cluster->slots[j]) {
+                    addReplyError(c, "Requested slots span multiple shards");
+                    goto cleanup;
+                }
             }
         }
 
@@ -561,59 +573,6 @@ list *parseSlotRangesOrReply(client *c,
         }
 
         /* Add the current slot range to the range list. */
-        listAddNodeTail(slot_ranges, new_range);
-    }
-    if (slot_ranges->len == 0) {
-        addReplyError(c, "No slot ranges specified");
-        goto cleanup;
-    }
-    return slot_ranges;
-
-cleanup:
-    listRelease(slot_ranges);
-    return NULL;
-}
-
-/* Passive slot-range parser used for AOF/replica replay of ESTABLISH and
- * PREPARE. Validates slot bounds and intra-command overlap without
- * requiring server.cluster->slots[] to match a single current owner. */
-static list *parseSlotRangesPassive(client *c, int start_index, int *end_index_out) {
-    list *slot_ranges = createSlotRangeList();
-    *end_index_out = c->argc;
-    for (int i = start_index; i < c->argc; i += 2) {
-        if (getLongLongFromObject(c->argv[i], NULL) != C_OK) {
-            *end_index_out = i;
-            break;
-        }
-        int startslot, endslot;
-        if ((startslot = getSlotOrReply(c, c->argv[i])) == -1) goto cleanup;
-        if (i + 1 >= c->argc) {
-            addReplyError(c, "No end slot for final slot range");
-            goto cleanup;
-        }
-        if ((endslot = getSlotOrReply(c, c->argv[i + 1])) == -1) goto cleanup;
-        if (startslot > endslot) {
-            addReplyErrorFormat(c, "Start slot number %d is greater than end slot number %d.",
-                                startslot, endslot);
-            goto cleanup;
-        }
-
-        slotRange *new_range = zmalloc(sizeof(slotRange));
-        new_range->start_slot = startslot;
-        new_range->end_slot = endslot;
-
-        listNode *ln;
-        listIter li;
-        listRewind(slot_ranges, &li);
-        while ((ln = listNext(&li)) != NULL) {
-            slotRange *prev_range = ln->value;
-            if (doSlotRangesOverlap(new_range, prev_range)) {
-                addReplyErrorFormat(c, "Slot range %d-%d overlaps with previous range %d-%d.",
-                                    startslot, endslot, prev_range->start_slot, prev_range->end_slot);
-                zfree(new_range);
-                goto cleanup;
-            }
-        }
         listAddNodeTail(slot_ranges, new_range);
     }
     if (slot_ranges->len == 0) {
@@ -1338,6 +1297,41 @@ void fireModuleSlotMigrationEvent(slotMigrationJob *job, int subevent) {
     zfree(info.slot_ranges);
 }
 
+/* Save the active slot imports to the AOF file using CLUSTER SYNCSLOTS ESTABLISH.
+ * The import job name and slot ranges are saved; SOURCE is omitted because AOF
+ * replay creates a tracking-only import job and does not require it. */
+int clusterAOFSaveSlotImports(rio *aof) {
+    if (!server.cluster_enabled) return C_OK;
+    if (listLength(server.cluster->slot_migration_jobs) == 0) return C_OK;
+    listNode *ln;
+    listIter li;
+    listNode *ln2;
+    listIter li2;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (isSlotMigrationJobFinished(job)) continue;
+        if (job->type == SLOT_MIGRATION_EXPORT) continue;
+
+        /* CLUSTER SYNCSLOTS ESTABLISH NAME <name> SLOTSRANGE <start> <end> ... */
+        long argc = 6 + (long)listLength(job->slot_ranges) * 2;
+        if (rioWriteBulkCount(aof, '*', argc) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "CLUSTER", 7) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "SYNCSLOTS", 9) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "ESTABLISH", 9) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "NAME", 4) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, job->name, CLUSTER_NAMELEN) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "SLOTSRANGE", 10) == 0) return C_ERR;
+        listRewind(job->slot_ranges, &li2);
+        while ((ln2 = listNext(&li2)) != NULL) {
+            slotRange *range = ln2->value;
+            if (rioWriteBulkLongLong(aof, range->start_slot) == 0) return C_ERR;
+            if (rioWriteBulkLongLong(aof, range->end_slot) == 0) return C_ERR;
+        }
+    }
+    return C_OK;
+}
+
 /* Save the active slot imports and durable handover receipts to the RDB file. */
 int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
     if (!server.cluster_enabled) return C_OK;
@@ -1814,11 +1808,7 @@ void clusterCommandSyncSlotsEstablish(client *c) {
                 goto cleanup;
             }
             /* parseSlotRanges will set i for the next iteration */
-            if (is_tracking_only) {
-                slot_ranges = parseSlotRangesPassive(c, i + 1, &i);
-            } else {
-                slot_ranges = parseSlotRangesOrReply(c, i + 1, &i, &owning_node);
-            }
+            slot_ranges = parseSlotRangesOrReply(c, i + 1, &i, is_tracking_only ? NULL : &owning_node);
             if (slot_ranges == NULL) {
                 goto cleanup;
             }
@@ -2244,7 +2234,7 @@ void clusterCommandSyncSlotsPrepare(client *c) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 goto cleanup;
             }
-            slot_ranges = parseSlotRangesPassive(c, i + 1, &i);
+            slot_ranges = parseSlotRangesOrReply(c, i + 1, &i, NULL);
             if (!slot_ranges) goto cleanup;
         } else {
             addReplyErrorObject(c, shared.syntaxerr);

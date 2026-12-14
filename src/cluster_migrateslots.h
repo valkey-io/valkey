@@ -41,6 +41,7 @@ int clusterRDBSaveSlotImports(rio *rdb, int rdbver);
 int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray);
 int clusterRDBLoadSlotImportPrepare(rio *rdb, serverDb **dbarray);
 int clusterRDBLoadSlotExportPrepare(rio *rdb);
+int clusterAOFSaveSlotImports(rio *aof);
 bool clusterSlotMigrationNeedsAofFsync(void);
 bool clusterSlotMigrationNeedsReplicaAck(void);
 bool clusterSlotMigrationBlocksDisablingAof(void);

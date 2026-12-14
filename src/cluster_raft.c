@@ -186,12 +186,6 @@ typedef struct {
     void (*callback)(void *ctx, const char *error);
 } raftPendingMeet;
 
-/* A MEET we answer once we're in a multi-member cluster. */
-typedef struct {
-    char name[CLUSTER_NAMELEN]; /* The node that MEETs us */
-    uint64_t cluster_id;        /* Its cluster ID in that MEET, for its NODE_JOIN */
-} raftDeferredMeet;
-
 /* --------------------------------------------------------------------------
  * Protocol-specific state (stored in clusterState.protocol_data)
  * -------------------------------------------------------------------------- */
@@ -202,7 +196,7 @@ typedef struct {
     uint64_t last_applied;
     uint64_t snapshot_term;          /* Term of the entry at last_applied */
     char voted_for[CLUSTER_NAMELEN]; /* All zeros = none */
-    uint64_t cluster_id;             /* Random ID of the cluster we are in, sent in every message. 0 = none */
+    uint64_t cluster_id;             /* Random ID of the cluster we are in, sent in HELLO and HI. 0 = none */
 
     /* Volatile Raft state */
     enum raftRole role;
@@ -226,7 +220,7 @@ typedef struct {
 
     /* Pending MEET callbacks waiting for NODE_JOIN commit. */
     list *pending_meets;  /* CLUSTER MEET commands waiting for OK reply */
-    list *deferred_meets; /* raftDeferredMeet, MEETs we answer once we're in a multi-member cluster */
+    list *deferred_meets; /* MEETs we answer once we're in a multi-member cluster, "<node-id> singleton|cluster" (sds) */
 
     clusterLink *processing_link; /* Link whose message is being processed, or NULL */
 
@@ -246,6 +240,7 @@ typedef struct {
     unsigned int todo_persist_log : 1;
     unsigned int todo_save_config : 1;
     unsigned int todo_send_ae_ack : 1;
+    unsigned int fresh_cluster : 1; /* In the cluster we created, which no other node has been in. Saved in vars */
     unsigned int todo_send_vote_response : 1;
     unsigned int todo_broadcast_vote_request : 1;
     unsigned int slot_change_pending : 1;
@@ -317,7 +312,7 @@ typedef struct {
     mstime_t last_snapshot_time;          /* Last time we sent INSTALL_SNAPSHOT to this peer */
     uint64_t last_snapshot_index;         /* Last index of that snapshot */
     uint64_t acked_round;                 /* Highest AE round this peer acked, for ReadIndex */
-    uint64_t join_id;                     /* Its cluster ID when it asked to join, from its NODE_JOIN */
+    uint64_t cluster_id;                  /* Its cluster ID, from its HELLO, HI or JOINED */
     unsigned int pending_fail_change : 1; /* NODE_FAIL or NODE_RECOVER in flight */
     unsigned int hi_received : 1;         /* Received HI on the current outbound link */
     unsigned int replicating : 1;         /* Acked an AE: pipeline the next ones */
@@ -342,12 +337,14 @@ static void clusterRaftSetClusterId(uint64_t cluster_id) {
     serverLog(LL_NOTICE, "Cluster ID set to %016llx.", (unsigned long long)cluster_id);
 }
 
-/* Set a new random cluster ID. Zero means none, so it is never picked. */
+/* Set a new random cluster ID, of the fresh cluster we create: on the first
+ * start and on CLUSTER RESET. Zero means none, so it is never picked. */
 static void clusterRaftNewClusterId(void) {
     uint64_t cluster_id;
     do {
         getRandomBytes((unsigned char *)&cluster_id, sizeof(cluster_id));
     } while (cluster_id == 0);
+    RAFT_STATE()->fresh_cluster = 1;
     clusterRaftSetClusterId(cluster_id);
 }
 
@@ -355,7 +352,7 @@ static void clusterRaftNewClusterId(void) {
  * Wire format helpers
  * -------------------------------------------------------------------------- */
 
-#define RAFT_HDR_SIZE 16 /* "RAFT", total length (32 bits), cluster ID (64 bits) */
+#define RAFT_HDR_SIZE 8
 #define REPL_OFFSETS_BROADCAST_PERIOD_MS 10000
 #define RAFT_LOG_REWRITE_THRESHOLD 100
 #define PROPOSAL_MAX_RETRIES 10
@@ -374,16 +371,7 @@ static sds wireNewMsg(const char *type) {
     sds buf = sdsnewlen(NULL, RAFT_HDR_SIZE);
     memcpy(buf, "RAFT", 4);
     /* totlen patched by wireFinishMsg */
-    uint64_t cluster_id = htonu64(RAFT_STATE()->cluster_id);
-    memcpy(buf + 8, &cluster_id, 8);
     return sdscatfmt(buf, "%s", type);
-}
-
-/* The cluster ID in the header of the message being processed on a link. */
-static uint64_t wireMsgClusterId(clusterLink *link) {
-    uint64_t cluster_id;
-    memcpy(&cluster_id, link->rcvbuf + 8, 8);
-    return ntohu64(cluster_id);
 }
 
 /* Patch the totlen in the header after the message is fully built. */
@@ -646,7 +634,7 @@ static bool clusterRaftIsSingleton(void) {
 
 /* Removed from our cluster with NODE_FORGET. We still have its cluster ID and
  * log, so we can't join a cluster before CLUSTER RESET: we would never take
- * its cluster ID, since only a joiner or a singleton leader does. */
+ * its cluster ID, since only a node in a fresh cluster does. */
 static bool clusterRaftIsForgotten(void) {
     return RAFT_STATE()->role == RAFT_ROLE_LEARNER && clusterRaftIsSingleton();
 }
@@ -762,79 +750,85 @@ static void clusterRaftProposeOwnSlots(void) {
     sdsfree(slots);
 }
 
-/* Propose NODE_JOIN if sender is new to the cluster and I'm not new.
- * join_id is the node's cluster ID in its MEET or ADD_ME. The leader sends it
- * back with AE, so that the node takes our cluster ID, see
- * clusterRaftMaybeTakeClusterId. */
-static void clusterRaftInvitePeer(clusterNode *node, uint64_t join_id) {
+/* Propose NODE_JOIN if sender is new to the cluster and I'm not new. */
+static void clusterRaftInvitePeer(clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
 
-    /* Avoid duplicate NODE_JOIN in the log. One with another join ID is of a
-     * node that asked again since, e.g. after CLUSTER RESET, so it's added. */
+    /* Avoid duplicate NODE_JOIN in the log. */
     for (uint64_t i = 0; i < rs->log_count; i++) {
-        sds data = rs->log[i]->data;
-        if (rs->log[i]->type != RAFT_ENTRY_NODE_JOIN || sdslen(data) < CLUSTER_NAMELEN ||
-            memcmp(data, node->name, CLUSTER_NAMELEN) != 0) {
-            continue;
+        if (rs->log[i]->type == RAFT_ENTRY_NODE_JOIN &&
+            sdslen(rs->log[i]->data) >= CLUSTER_NAMELEN &&
+            memcmp(rs->log[i]->data, node->name, CLUSTER_NAMELEN) == 0) {
+            return;
         }
-        const char *last = strrchr(data, ' ');
-        if (last && strtoull(last + 1, NULL, 16) == join_id) return;
     }
 
     sds entry = sdsnew("NODE_JOIN ");
     entry = sdscatlen(entry, node->name, CLUSTER_NAMELEN);
     entry = sdscatlen(entry, " ", 1);
     entry = clusterNodeAppendAddressString(entry, node, server.tls_cluster);
-    entry = sdscatprintf(entry, " learner %016llx", (unsigned long long)join_id);
+    entry = sdscat(entry, " learner");
+
     clusterRaftPropose(entry, NULL, NULL);
     sdsfree(entry);
 }
 
 /* --------------------------------------------------------------------------
- * HELLO message: HELLO <node-id> <address-string>
+ * HELLO message: HELLO <node-id> <address-string> <cluster-id>
  *
  * The address string uses the nodes.conf format:
  *   ip:port@cport[,hostname][,aux=val]*
+ * The cluster ID is 16 hex digits.
  * -------------------------------------------------------------------------- */
 
 /* --------------------------------------------------------------------------
  * Cluster bus greeting messages
  *
- * HELLO <node-id> <address>
+ * HELLO <node-id> <address> <cluster-id>
  *   First message on every new outbound connection. Identifies the sender
- *   so the receiver can bind the inbound link. On MEET-initiated connections,
- *   HELLO is immediately followed by MEET.
+ *   so the receiver can bind the inbound link, and tells it the sender's
+ *   cluster ID. HI, the reply, has the same fields. On MEET-initiated
+ *   connections, HELLO is immediately followed by MEET.
  *
  * MEET singleton|cluster
  *   Sent after HELLO on MEET-initiated connections. Declares the sender's
- *   cluster status. The receiver decides based on its own status:
- *   - Receiver is non-singleton: invites sender (proposes NODE_JOIN),
- *     sends WELCOME after commit.
- *   - Receiver is singleton: steps down, replies ADDME.
+ *   cluster status: singleton for a fresh cluster, which can join another
+ *   cluster, see clusterRaftMaybeTakeClusterId(). The receiver decides based
+ *   on its own status, see clusterRaftProcessMeet():
+ *   - Receiver is in a fresh cluster: steps down, replies ADD_ME.
+ *   - Receiver isn't, sender is: replies WELCOME and invites the sender
+ *     (proposes NODE_JOIN).
+ *   - Neither is: replies MEET_REJECTED.
+ *   A joiner answers once it has joined, see clusterRaftProcessDeferredMeets().
  *
- * ADDME
+ * ADD_ME
  *   Reply to MEET: "I stepped down, please add me to your cluster."
- *   The MEET sender (now the leader) invites the peer.
+ *   The MEET sender invites the peer.
  *
  * WELCOME
- *   Sent after NODE_JOIN is committed. Unblocks the CLUSTER MEET client
- *   on the joined node.
+ *   Reply to MEET: "I'll add you to my cluster." The MEET sender steps down
+ *   if it's in a fresh cluster. Unblocks the CLUSTER MEET client.
+ *
+ * JOINED <cluster-id>
+ *   Sent on all links when a node takes the cluster ID of the cluster that
+ *   added it, since the peers got its old one in HELLO or HI.
  * -------------------------------------------------------------------------- */
 
-/* Send a greeting (HELLO or HI): verb + node-id + address. */
+/* Send a greeting (HELLO or HI): verb + node-id + address + cluster ID. */
 static void clusterRaftSendGreeting(clusterLink *link, const char *verb) {
     sds msg = wireNewMsg(verb);
     msg = sdscatlen(msg, " ", 1);
     msg = sdscatlen(msg, myself->name, CLUSTER_NAMELEN);
     msg = sdscatlen(msg, " ", 1);
     msg = clusterNodeAppendAddressString(msg, myself, server.tls_cluster);
+    msg = sdscatprintf(msg, " %016llx", (unsigned long long)RAFT_STATE()->cluster_id);
     msg = wireFinishMsg(msg);
     clusterRaftSendMsg(link, msg);
 }
 
 /* Send MEET with singleton|cluster flag. */
 static void clusterRaftSendMeet(clusterLink *link) {
-    const char *flag = clusterRaftIsSingleton() ? "singleton" : "cluster";
+    const char *flag = RAFT_STATE()->fresh_cluster ? "singleton" : "cluster";
     sds msg = wireNewMsg("MEET");
     msg = sdscatfmt(msg, " %s", flag);
     msg = wireFinishMsg(msg);
@@ -880,7 +874,7 @@ static void clusterRaftUpdateNodeAddress(clusterNode *node, char *addr) {
 
 /* HELLO handler: received on an inbound link. Binds the link to the sender. */
 static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
-    if (argc < 3 || sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
+    if (argc < 4 || sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
     char *sender_name = argv[1];
 
     serverLog(LL_DEBUG, "Received HELLO from %.40s.", sender_name);
@@ -928,6 +922,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     if (!link->node) {
         setClusterNodeToInboundClusterLink(sender, link);
     }
+    RAFT_NODE(sender)->cluster_id = strtoull(argv[3], NULL, 16);
 
     clusterRaftSendGreeting(link, "HI");
     return 1;
@@ -936,7 +931,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
 /* HI handler: received on an outbound link as reply to HELLO.
  * Completes the handshake (renames handshake node to real ID). */
 static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
-    if (argc < 3 || sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
+    if (argc < 4 || sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
     if (!link->node || link->node->link != link) return 1;
     char *sender_name = argv[1];
 
@@ -980,6 +975,7 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
     }
 
     RAFT_NODE(link->node)->hi_received = 1;
+    RAFT_NODE(link->node)->cluster_id = strtoull(argv[3], NULL, 16);
     clusterRaftState *rs = RAFT_STATE();
 
     /* If we just established a link to the leader and have deferred
@@ -1017,32 +1013,32 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
         serverLog(LL_WARNING, "Rejecting MEET from %.40s: we were removed from our cluster, CLUSTER RESET first.",
                   sender->name);
         clusterRaftSendBare(link, "MEET_REJECTED forgotten");
-    } else if (!clusterRaftIsSingleton() && !sender_is_singleton) {
+    } else if (rs->role == RAFT_ROLE_JOINER) {
+        /* Already a joiner (stepped down for another node). Defer until
+         * we join a cluster, see clusterRaftProcessDeferredMeets(). */
+        sds meet = sdsnewlen(sender->name, CLUSTER_NAMELEN);
+        listAddNodeTail(rs->deferred_meets, sdscatfmt(meet, " %s", sender_is_singleton ? "singleton" : "cluster"));
+        serverLog(LL_NOTICE, "Deferring MEET from %.40s (waiting to join cluster).", sender->name);
+    } else if (!rs->fresh_cluster && !sender_is_singleton) {
         /* Both sides are in a cluster — reject. Merging non-singleton
          * clusters is not supported. */
         serverLog(LL_WARNING, "Rejecting MEET from %.40s: both sides are in a cluster.", sender->name);
         clusterRaftSendBare(link, "MEET_REJECTED");
-    } else if (!clusterRaftIsSingleton()) {
+    } else if (!rs->fresh_cluster) {
         /* I'm in a cluster, sender is a singleton — reply WELCOME and
-         * invite the sender. WELCOME tells the sender to step down. */
+         * invite the sender. WELCOME tells the sender to step down. Also
+         * if our cluster shrank to just us, since only a fresh cluster
+         * joins another cluster, see clusterRaftMaybeTakeClusterId(). */
         clusterRaftSendBare(link, "WELCOME");
-        clusterRaftInvitePeer(sender, wireMsgClusterId(link));
-    } else if (rs->role == RAFT_ROLE_LEADER) {
-        /* I'm a singleton leader — step down, reply ADD_ME. */
+        clusterRaftInvitePeer(sender);
+    } else {
+        /* I'm a fresh singleton leader — step down, reply ADD_ME. */
         clusterRaftSingletonStepDown();
         serverLog(LL_NOTICE, "Singleton stepping down on MEET from %.40s.", sender->name);
         clusterRaftSendBare(link, "ADD_ME");
         /* Unblock any pending CLUSTER MEET client — we've stepped down to
          * joiner, so we can't form a competing cluster. */
         clusterRaftUnblockMeet(sender);
-    } else {
-        /* Already a joiner (stepped down for another node). Defer until
-         * we join a cluster and can invite the sender. */
-        raftDeferredMeet *dm = zmalloc(sizeof(*dm));
-        memcpy(dm->name, sender->name, CLUSTER_NAMELEN);
-        dm->cluster_id = wireMsgClusterId(link);
-        listAddNodeTail(rs->deferred_meets, dm);
-        serverLog(LL_NOTICE, "Deferring MEET from %.40s (waiting to join cluster).", sender->name);
     }
 
     return 1;
@@ -1057,11 +1053,21 @@ static void clusterRaftProcessDeferredMeets(void) {
     listNode *ln;
     listRewind(rs->deferred_meets, &li);
     while ((ln = listNext(&li)) != NULL) {
-        raftDeferredMeet *dm = listNodeValue(ln);
-        clusterNode *node = clusterLookupNode(dm->name, CLUSTER_NAMELEN);
-        if (node && node->inbound_link) {
+        sds meet = listNodeValue(ln);
+        clusterNode *node = clusterLookupNode(meet, CLUSTER_NAMELEN);
+        if (!node || !node->inbound_link) continue;
+        if (RAFT_NODE(node)->cluster_id == rs->cluster_id) {
+            /* Already in the cluster we joined, e.g. another member that
+             * MEETs us too. */
             clusterRaftSendBare(node->inbound_link, "WELCOME");
-            clusterRaftInvitePeer(node, dm->cluster_id);
+        } else if (strcmp(meet + CLUSTER_NAMELEN + 1, "singleton")) {
+            /* In another cluster, now that we're in one, see
+             * clusterRaftProcessMeet(). It doesn't join ours on WELCOME. */
+            serverLog(LL_WARNING, "Rejecting deferred MEET from %.40s: both sides are in a cluster.", node->name);
+            clusterRaftSendBare(node->inbound_link, "MEET_REJECTED");
+        } else {
+            clusterRaftSendBare(node->inbound_link, "WELCOME");
+            clusterRaftInvitePeer(node);
         }
     }
     listEmpty(rs->deferred_meets);
@@ -1081,8 +1087,7 @@ static int clusterRaftProcessAddme(clusterLink *link, int argc, sds *argv) {
      * so it can't form a competing cluster. */
     clusterRaftUnblockMeet(sender);
 
-    /* It stepped down and kept its cluster ID. */
-    clusterRaftInvitePeer(sender, wireMsgClusterId(link));
+    clusterRaftInvitePeer(sender);
     return 1;
 }
 
@@ -1098,7 +1103,8 @@ static int clusterRaftProcessWelcome(clusterLink *link, int argc, sds *argv) {
 
     clusterRaftState *rs = RAFT_STATE();
     sender->flags &= ~CLUSTER_NODE_MEET;
-    if (rs->role == RAFT_ROLE_LEADER && clusterRaftIsSingleton()) {
+    /* Only a fresh cluster joins another cluster, see clusterRaftMaybeTakeClusterId(). */
+    if (rs->role == RAFT_ROLE_LEADER && rs->fresh_cluster) {
         clusterRaftSingletonStepDown();
     }
 
@@ -1107,35 +1113,69 @@ static int clusterRaftProcessWelcome(clusterLink *link, int argc, sds *argv) {
     return 1;
 }
 
-/* A singleton or joiner joins the cluster whose leader sends it AE or
- * INSTALL_SNAPSHOT with its cluster ID as the join ID: that cluster added it
- * after its MEET or ADD_ME, with the cluster ID it had then. It takes that
- * cluster's ID and, since terms are counted per cluster, the leader's term,
- * also if ours is higher. A member doesn't, nor a node that was removed from
- * its cluster, so that a cluster can't take a node from another one. */
+/* Tell our peers that we took another cluster ID, since they got our old one
+ * in our HELLO or HI. Sent before we answer the AE or INSTALL_SNAPSHOT that
+ * made us, since AE_ACK is sent in beforeSleep. A link that isn't connected
+ * yet sends HELLO with the new ID. */
+static void clusterRaftSendJoined(void) {
+    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        clusterNode *node = dictGetVal(de);
+        if (node == myself) continue;
+        clusterLink *links[2] = {node->link, node->inbound_link};
+        for (int i = 0; i < 2; i++) {
+            if (!links[i] || !links[i]->conn || connGetState(links[i]->conn) != CONN_STATE_CONNECTED) continue;
+            sds msg = wireNewMsg("JOINED");
+            msg = sdscatprintf(msg, " %016llx", (unsigned long long)RAFT_STATE()->cluster_id);
+            clusterRaftSendMsg(links[i], wireFinishMsg(msg));
+        }
+    }
+    dictReleaseIterator(di);
+}
+
+/* A node in a fresh cluster, the singleton cluster it created, which no
+ * other node has been in, joins the cluster whose leader sends it AE or
+ * INSTALL_SNAPSHOT. That cluster has added it: the leader only sends them to the nodes in its
+ * log, after HI has confirmed the node ID, and a node only gets into the log
+ * through a MEET handshake with it. The node takes the cluster ID from the
+ * leader's HELLO or HI and, since terms are counted per cluster, the leader's
+ * term, also if ours is higher. A singleton leader steps down first, e.g. when
+ * its WELCOME was lost.
+ *
+ * A node that has been in a cluster with other nodes doesn't, so that a
+ * cluster that still has it can't take it, e.g. after its own cluster shrank
+ * to just itself. It needs CLUSTER RESET first. */
 static void clusterRaftMaybeTakeClusterId(clusterLink *link, int argc, sds *argv) {
     clusterRaftState *rs = RAFT_STATE();
-    int join_id_arg;
+    int min_argc;
     if (!strcasecmp(argv[0], "AE")) {
-        join_id_arg = 8;
+        min_argc = 8;
     } else if (!strcasecmp(argv[0], "INSTALL_SNAPSHOT")) {
-        join_id_arg = 5;
+        min_argc = 5;
     } else {
         return;
     }
-    if (argc <= join_id_arg || sdslen(argv[1]) != CLUSTER_NAMELEN || rs->cluster_id == 0) return;
-    uint64_t cluster_id = wireMsgClusterId(link);
-    if (cluster_id == rs->cluster_id || strtoull(argv[join_id_arg], NULL, 16) != rs->cluster_id) return;
-    bool singleton_leader = rs->role == RAFT_ROLE_LEADER && clusterRaftIsSingleton();
-    if (!singleton_leader && !(rs->role == RAFT_ROLE_JOINER && rs->last_applied == 0)) return;
+    if (!rs->fresh_cluster || !link->node || argc < min_argc || sdslen(argv[1]) != CLUSTER_NAMELEN) return;
+    uint64_t cluster_id = RAFT_NODE(link->node)->cluster_id;
+    if (cluster_id == 0 || cluster_id == rs->cluster_id) return;
 
     serverLog(LL_NOTICE, "Joining the cluster of %.40s, which added us.", argv[1]);
-    if (singleton_leader) clusterRaftSingletonStepDown();
+    if (rs->role == RAFT_ROLE_LEADER) clusterRaftSingletonStepDown();
+    rs->fresh_cluster = 0;
     clusterRaftSetClusterId(cluster_id);
     rs->current_term = strtoull(argv[2], NULL, 10);
     memset(rs->voted_for, 0, CLUSTER_NAMELEN);
     rs->snapshot_term = 0; /* We have applied nothing in this cluster. */
     raftSetVerifiedIndex(rs->current_term, 0, true);
+    clusterRaftSendJoined();
+}
+
+/* JOINED <cluster-id>: the peer took another cluster ID, see clusterRaftSendJoined(). */
+static int clusterRaftProcessJoined(clusterLink *link, int argc, sds *argv) {
+    if (argc < 2 || !link->node) return 1;
+    RAFT_NODE(link->node)->cluster_id = strtoull(argv[1], NULL, 16);
+    return 1;
 }
 
 /* MEET_REJECTED [forgotten]: the peer refused to join us, because both sides
@@ -2243,7 +2283,7 @@ static void raftLogApply(raftLogEntry *e) {
     RaftProposalResult entry_result = RAFT_RESULT_OK;
     switch (e->type) {
     case RAFT_ENTRY_NODE_JOIN: {
-        /* data: "<node-id> <address> <learner|voter> [<join-id>]" */
+        /* data: "<node-id> <address> <learner|voter>" */
         int argc;
         sds *argv = sdssplitlen(e->data, sdslen(e->data), " ", 1, &argc);
         if (argv && argc >= 3 && sdslen(argv[0]) == CLUSTER_NAMELEN) {
@@ -2273,12 +2313,6 @@ static void raftLogApply(raftLogEntry *e) {
             }
             /* On first official join, clear JOINING and mark voter/learner. */
             clusterNode *joined = existing ? existing : clusterLookupNode(argv[0], CLUSTER_NAMELEN);
-            /* The leader sends it in AE, see clusterRaftMaybeTakeClusterId. A
-             * node that asked to join with our cluster ID already has it. */
-            if (joined && joined != myself && argc >= 4) {
-                uint64_t join_id = strtoull(argv[3], NULL, 16);
-                RAFT_NODE(joined)->join_id = join_id != rs->cluster_id ? join_id : 0;
-            }
             bool first_join = false;
             if (joined && (!existing || (joined->flags & CLUSTER_NODE_JOINING))) {
                 first_join = true;
@@ -2294,6 +2328,8 @@ static void raftLogApply(raftLogEntry *e) {
                 }
                 clusterAddNodeToShard(joined->shard_id, joined);
                 rs->todo_save_config = 1;
+                /* Another node is in our cluster, see clusterRaftMaybeTakeClusterId(). */
+                if (joined != myself) rs->fresh_cluster = 0;
 
                 clusterRaftProcessDeferredMeets();
             }
@@ -2517,44 +2553,12 @@ static void raftApplyCommitted(void) {
 /* --------------------------------------------------------------------------
  * AE (AppendEntries) message
  *
- * Header line: AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count> [<join-id>]
+ * Header line: AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count>
  * Entry lines: <term> <type> <data>
- *
- * join-id is the receiver's join ID from its NODE_JOIN, in hex, sent until it
- * has joined. See clusterRaftMaybeTakeClusterId.
  * -------------------------------------------------------------------------- */
 
-/* The join IDs of the nodes that haven't joined yet, which the leader sends,
- * as <node-id>:<join-id>,... They're saved in nodes.conf, for after a restart,
- * and sent in snapshots, for when the receiver becomes the leader. See
- * clusterRaftMaybeTakeClusterId. */
-static sds clusterRaftGetJoinIds(void) {
-    sds join_ids = sdsempty();
-    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        clusterNode *node = dictGetVal(de);
-        if (!RAFT_NODE(node)->join_id || (node->flags & CLUSTER_NODE_JOINING)) continue;
-        join_ids = sdscatprintf(join_ids, "%s%.40s:%016llx", sdslen(join_ids) ? "," : "", node->name,
-                                (unsigned long long)RAFT_NODE(node)->join_id);
-    }
-    dictReleaseIterator(di);
-    return join_ids;
-}
-
-static void clusterRaftSetJoinIds(const char *value) {
-    int count;
-    sds *join_ids = sdssplitlen(value, strlen(value), ",", 1, &count);
-    for (int i = 0; i < count; i++) {
-        if (sdslen(join_ids[i]) <= CLUSTER_NAMELEN || join_ids[i][CLUSTER_NAMELEN] != ':') continue;
-        clusterNode *node = clusterLookupNode(join_ids[i], CLUSTER_NAMELEN);
-        if (node && node != myself) RAFT_NODE(node)->join_id = strtoull(join_ids[i] + CLUSTER_NAMELEN + 1, NULL, 16);
-    }
-    sdsfreesplitres(join_ids, count);
-}
-
 /* Send a snapshot to a follower whose next_index is behind the trimmed log.
- * Format: INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]\n<config>[joinIds <join-ids>] */
+ * Format: INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term>\n<config> */
 static void clusterRaftSendInstallSnapshot(clusterLink *link, clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
     /* Strip MYSELF flag so the receiver doesn't adopt our identity.
@@ -2565,17 +2569,12 @@ static void clusterRaftSendInstallSnapshot(clusterLink *link, clusterNode *node)
     sds msg = wireNewMsg("INSTALL_SNAPSHOT");
     msg = sdscatlen(msg, " ", 1);
     msg = sdscatlen(msg, myself->name, CLUSTER_NAMELEN);
-    msg = sdscatfmt(msg, " %U %U %U",
+    msg = sdscatfmt(msg, " %U %U %U\n",
                     (unsigned long long)rs->current_term,
                     (unsigned long long)rs->last_applied,
                     (unsigned long long)rs->snapshot_term);
-    if (RAFT_NODE(node)->join_id) msg = sdscatprintf(msg, " %016llx", (unsigned long long)RAFT_NODE(node)->join_id);
-    msg = sdscatlen(msg, "\n", 1);
     msg = sdscatsds(msg, config);
     sdsfree(config);
-    sds join_ids = clusterRaftGetJoinIds();
-    if (sdslen(join_ids)) msg = sdscatfmt(msg, "joinIds %S\n", join_ids);
-    sdsfree(join_ids);
     msg = wireFinishMsg(msg);
     clusterRaftSendMsg(link, msg);
     serverLog(LL_NOTICE, "Sent INSTALL_SNAPSHOT to %.40s (last_applied=%llu, term=%llu).",
@@ -2635,7 +2634,6 @@ static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node) {
                     (unsigned long long)rs->commit_index,
                     (unsigned long long)rs->ae_round,
                     count);
-    if (rd->join_id) msg = sdscatprintf(msg, " %016llx", (unsigned long long)rd->join_id);
     msg = sdscatsds(msg, entries);
     sdsfree(entries);
     msg = wireFinishMsg(msg);
@@ -2702,7 +2700,7 @@ static void raftSetVerifiedIndex(uint64_t msg_term, uint64_t verified_index, boo
 }
 
 static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *argv, sds *entry_lines, int entry_line_count) {
-    /* argv: AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count> [<join-id>] */
+    /* argv: AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count> */
     if (argc < 8) return 1;
     if (sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
     serverLog(LL_DEBUG, "Received AE from %.40s: term=%s prev=%s commit=%s round=%s count=%s",
@@ -2958,12 +2956,7 @@ static void clusterRaftCheckLostLastSlot(bool my_shard_had_slots, clusterNode *t
     }
 }
 
-/* The line after the node lines of a snapshot, see clusterRaftGetJoinIds. */
-static const char *raftSnapshotJoinIds(sds line) {
-    return !strncmp(line, "joinIds ", 8) ? line + 8 : NULL;
-}
-
-/* INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term> [<join-id>]\n<node lines>[\njoinIds <join-ids>] */
+/* INSTALL_SNAPSHOT <leader-id> <term> <last-index> <last-term>\n<node lines> */
 static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *argv, sds *config_lines, int config_line_count) {
     if (argc < 5) return 1;
     if (sdslen(argv[1]) != CLUSTER_NAMELEN) return 1;
@@ -3015,14 +3008,9 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
      * The leader sends it again later. The leader strips its myself flag, so
      * a line with it is invalid too. */
     bool sender_included = false;
-    const char *join_ids = NULL;
     dict *seen = dictCreate(&clusterNodesDictType);
     for (int i = 0; i < config_line_count; i++) {
         if (sdslen(config_lines[i]) == 0) continue;
-        if (raftSnapshotJoinIds(config_lines[i])) {
-            join_ids = raftSnapshotJoinIds(config_lines[i]);
-            continue;
-        }
         int largc;
         sds *largv = sdssplitargs(config_lines[i], &largc);
         bool valid = largv && clusterValidateNodeLine(largv, largc) == C_OK &&
@@ -3114,7 +3102,7 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
      * already partly replaced. */
     dict *snapshot_nodes = dictCreate(&clusterNodesDictType);
     for (int i = 0; i < config_line_count; i++) {
-        if (sdslen(config_lines[i]) == 0 || raftSnapshotJoinIds(config_lines[i])) continue;
+        if (sdslen(config_lines[i]) == 0) continue;
         int largc;
         sds *largv = sdssplitargs(config_lines[i], &largc);
         if (clusterLoadNodeLine(largv, largc, snapshot_nodes) == C_ERR) {
@@ -3166,10 +3154,6 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
         dictReleaseIterator(di);
     }
     dictRelease(seen);
-    /* The join IDs are in the NODE_JOINs before the snapshot, which we don't
-     * apply. Take them from the leader, so that we send them as well if we
-     * become the leader. */
-    if (join_ids) clusterRaftSetJoinIds(join_ids);
     /* If we were a joiner and the snapshot includes us (our NODE_JOIN was
      * committed), promote to learner or follower, same as
      * raftLogApply(NODE_JOIN). Otherwise sync the role with our voter or
@@ -3547,7 +3531,7 @@ static void clusterRaftInit(void) {
     rs->pending_reads = listCreate();
     listSetFreeMethod(rs->pending_reads, raftPendingReadFree);
     rs->deferred_meets = listCreate();
-    listSetFreeMethod(rs->deferred_meets, zfree);
+    listSetFreeMethod(rs->deferred_meets, sdsfreeVoid);
     rs->my_last_committed_info = sdsempty();
     rs->last_node_info_check = monotonicMs();
     rs->last_repl_offsets_broadcast = monotonicMs();
@@ -4515,8 +4499,6 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
     }
 
     RAFT_STATE()->processing_link = link;
-    /* A node that sends our cluster ID has joined: it no longer needs its join ID. */
-    if (link->node && wireMsgClusterId(link) == RAFT_STATE()->cluster_id) RAFT_NODE(link->node)->join_id = 0;
     clusterRaftMaybeTakeClusterId(link, argc, argv);
     if (!strcasecmp(argv[0], "HELLO")) {
         ret = clusterRaftProcessHello(link, argc, argv);
@@ -4530,11 +4512,14 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
         ret = clusterRaftProcessWelcome(link, argc, argv);
     } else if (!strcasecmp(argv[0], "MEET_REJECTED")) {
         ret = clusterRaftProcessMeetRejected(link, argc, argv);
-    } else if (wireMsgClusterId(link) != RAFT_STATE()->cluster_id) {
-        /* From another cluster, such as one we left with CLUSTER RESET, or
-         * one that we haven't joined yet. Only the join handshake above is
-         * accepted, and AE or INSTALL_SNAPSHOT that makes us join, see
-         * clusterRaftMaybeTakeClusterId. */
+    } else if (!strcasecmp(argv[0], "JOINED")) {
+        ret = clusterRaftProcessJoined(link, argc, argv);
+    } else if (!link->node || RAFT_NODE(link->node)->cluster_id != RAFT_STATE()->cluster_id) {
+        /* From another cluster, by the cluster ID in the sender's HELLO, HI
+         * or JOINED, such as one we left with CLUSTER RESET, or one that we
+         * haven't joined yet. Only the join handshake above is accepted, and
+         * AE or INSTALL_SNAPSHOT that makes us join, see
+         * clusterRaftMaybeTakeClusterId(). */
         serverLog(LL_DEBUG, "Ignoring %s from another cluster.", argv[0]);
     } else if (!strcasecmp(argv[0], "PROPOSE")) {
         ret = clusterRaftProcessPropose(link, argc, argv);
@@ -4694,6 +4679,10 @@ static void clusterRaftPostConnect(struct clusterLink *link) {
         serverLog(LL_NOTICE, "IP address for this node updated to %s", myself->ip);
     }
     clusterRaftSendGreeting(link, "HELLO");
+    /* HELLO goes first, since the peer drops other messages until it knows
+     * who we are. Some may have been queued while connecting, e.g. a proposal
+     * to the leader. Nothing has been written yet. */
+    listRotateTailToHead(link->send_msg_queue);
     if (link->node && nodeInHandshake(link->node)) {
         clusterRaftSendMeet(link);
     }
@@ -4781,9 +4770,7 @@ static sds clusterRaftAppendVarsLine(sds config) {
         config = sdscatlen(config, rs->leader, CLUSTER_NAMELEN);
     }
     if (rs->cluster_id) config = sdscatprintf(config, " clusterId %016llx", (unsigned long long)rs->cluster_id);
-    sds join_ids = clusterRaftGetJoinIds();
-    if (sdslen(join_ids)) config = sdscatfmt(config, " joinIds %S", join_ids);
-    sdsfree(join_ids);
+    if (rs->fresh_cluster) config = sdscat(config, " freshCluster 1");
     config = sdscatlen(config, "\n", 1);
     return config;
 }
@@ -4809,8 +4796,8 @@ static int clusterRaftParseVarsLine(const char *name, const char *value) {
     } else if (!strcasecmp(name, "clusterId")) {
         rs->cluster_id = strtoull(value, NULL, 16);
         return 1;
-    } else if (!strcasecmp(name, "joinIds")) {
-        clusterRaftSetJoinIds(value);
+    } else if (!strcasecmp(name, "freshCluster")) {
+        rs->fresh_cluster = atoi(value) != 0;
         return 1;
     }
     return 0;

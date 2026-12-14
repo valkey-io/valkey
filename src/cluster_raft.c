@@ -3710,7 +3710,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
         if (nodeIsLearner(n)) {
             /* Wait for MEET to finish and the learner to catch up over a live link. */
             if (!willing || nodeFailed(n) || (n->flags & CLUSTER_NODE_MEET) ||
-                !n->link || connGetState(n->link->conn) != CONN_STATE_CONNECTED) continue;
+                !n->link || !RAFT_NODE(n)->hi_received) continue;
             if (RAFT_NODE(n)->match_index < last) {
                 learner_catching_up = true;
             } else if (!learner || n->voter_policy == CLUSTER_VOTER_YES) {
@@ -5540,7 +5540,7 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, int validate_only
      * may free that link while the packet handler still holds it. */
     clusterLink *out = NULL;
     if (rs->role == RAFT_ROLE_LEADER) {
-        out = node->link ? node->link : node->inbound_link;
+        out = node->link && RAFT_NODE(node)->hi_received ? node->link : node->inbound_link;
         if (out && out->conn) {
             /* Deleted next: also resend the entries in flight. */
             if (RAFT_NODE(node)->replicating) RAFT_NODE(node)->next_index = RAFT_NODE(node)->match_index + 1;

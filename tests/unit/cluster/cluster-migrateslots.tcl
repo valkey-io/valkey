@@ -1655,8 +1655,22 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             # Keep the pause long enough to observe it after the cancel
             test_config_set {R 0} cluster-manual-failover-timeout 2000
 
-            # Use debug command to prevent failover
+            # Use debug command to prevent failover. If the test fails, cancel
+            # what can still be cancelled and wait for the granted export to
+            # time out while failover is still prevented. Deferred scripts run
+            # in reverse order.
             set_debug_prevent_failover 1
+            test_defer_fail { set_debug_prevent_failover 0 }
+            test_defer_fail {
+                wait_for_condition 300 100 {
+                    [s -0 paused_reason] eq "none" &&
+                    [lsearch -exact [lmap m [R 0 CLUSTER GETSLOTMIGRATIONS] {dict get $m state}] failover-granted] == -1 &&
+                    [lsearch -exact [lmap m [R 2 CLUSTER GETSLOTMIGRATIONS] {dict get $m state}] failover-granted] == -1
+                } else {
+                    fail "Slot migration is still in failover-granted"
+                }
+            }
+            test_defer_fail { catch {R 0 CLUSTER CANCELSLOTMIGRATIONS} }
             assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $node2_id]
             set jobname [get_job_name 0 0]
             wait_for_migration_field 0 $jobname state failover-granted
@@ -1664,7 +1678,10 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_match "slot_migration_in_progress" [s -0 paused_reason]
             assert_match "write" [s -0 paused_actions]
 
-            # A second export that has not been granted failover yet
+            # A second export that has not been granted failover yet. Keep it
+            # from pausing so it cannot reach failover-granted before the
+            # cancel. This does not lift the pause that is already in place.
+            set_debug_prevent_pause 1
             assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 1 1 NODE $node1_id]
             set jobname2 [get_job_name 0 1]
 
@@ -1673,6 +1690,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             assert_match "cancelled" [dict get [get_migration_by_name 0 $jobname2] state]
             assert_match "failover-granted" [dict get [get_migration_by_name 0 $jobname] state]
             assert_match "slot_migration_in_progress" [s -0 paused_reason]
+            set_debug_prevent_pause 0
 
             # The job ends only when the pause times out
             wait_for_migration_field 0 $jobname state failed

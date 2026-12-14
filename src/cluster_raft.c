@@ -2462,12 +2462,17 @@ static void clusterRaftSendInstallSnapshot(clusterLink *link, clusterNode *node)
     RAFT_NODE(node)->last_snapshot_index = rs->last_applied;
 }
 
+/* Send AE, or INSTALL_SNAPSHOT if the follower needs trimmed entries. The
+ * link is normally the node's outbound link, where we wait for HI so we know
+ * who answers. NODE_FORGET may use the inbound link instead, which the
+ * peer's HELLO already identified. */
 static void clusterRaftSendAppendEntries(clusterLink *link, clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
     clusterNodeRaftData *rd = RAFT_NODE(node);
 
     if (!link || !link->conn) return;
-    /* FORGET can use the inbound link, already identified by HELLO. */
+    /* On an outbound link, wait for HI to confirm who we're talking to. An
+     * inbound link is already identified by the peer's HELLO. */
     if (!link->inbound && !rd->hi_received) return;
 
     uint64_t next = rd->next_index;
@@ -4424,14 +4429,14 @@ static void clusterRaftUnblockMeet(clusterNode *node) {
     sdsfree(addr);
 }
 
-/* The AEs sent to a follower on its outbound link are lost with it, so resend
- * from its last acknowledged entry. Done when the link is freed, since a new
- * link may take long to connect, e.g. a TLS handshake with a paused process. */
+/* The AEs and INSTALL_SNAPSHOTs sent to a follower on its outbound link are
+ * lost with it, so resend from its last acknowledged entry. Done when the link
+ * is freed, since a new link may take long to connect, e.g. a TLS handshake
+ * with a paused process. */
 static void clusterRaftOnLinkFree(struct clusterLink *link) {
     if (link->node->link != link) return;
     clusterNodeRaftData *rd = RAFT_NODE(link->node);
     rd->hi_received = 0;
-    /* A snapshot queued on this link may be lost with it. Don't wait to resend. */
     rd->last_snapshot_time = 0;
     if (rd->replicating) {
         rd->replicating = 0;

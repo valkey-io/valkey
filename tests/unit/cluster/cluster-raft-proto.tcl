@@ -196,6 +196,48 @@ test "Raft proto: reject a HELLO address with an overlong IP" {
     }
 }
 
+test "Raft proto: a rejected HELLO address doesn't change the sender" {
+    # The address is parsed onto the sender's node: the hostname first, then
+    # each aux field in order, then ip:port@cport. Each bad address below has
+    # a valid, short IP, so it gets past the IP length check, and ends in one
+    # invalid field. A partial parse would leave hostname evil.host, which
+    # shows in the node's addr.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set fake_id [string repeat "a" 40]
+        set good_addr "127.0.0.1:9999@19999,good.host,shard-id=[string repeat b 40],voter=yes"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $good_addr]
+        test_defer [list close $fd]
+        set original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr]
+        set bad_shard [string repeat c 40]
+
+        set bad_addrs {}
+        # voter accepts only "yes" or "no" (auxVoterSetter). "auto" is the
+        # default and is never sent, so any other value fails.
+        lappend bad_addrs "127.0.0.1:9999@19999,evil.host,shard-id=$bad_shard,voter=bogus"
+        # Aux field names must be known: the parser fails on a name that isn't
+        # in auxFieldHandlers.
+        lappend bad_addrs "127.0.0.1:9999@19999,evil.host,shard-id=$bad_shard,no-such-field=1"
+        # tcp-port must be 1-5 characters and in 0-65535 (auxTcpPortSetter).
+        # 99999 passes the length check and fails the range check, after the
+        # setter has already stored it.
+        lappend bad_addrs "127.0.0.1:9999@19999,evil.host,tcp-port=99999"
+
+        set rejected 0
+        foreach bad_addr $bad_addrs {
+            raft_send $fd "HELLO $fake_id $bad_addr"
+            # The log line also tells us the HELLO has been processed.
+            incr rejected
+            wait_for_condition 50 100 {
+                [count_log_message 0 "Bad address in HELLO"] == $rejected
+            } else {
+                fail "HELLO address was not rejected: $bad_addr"
+            }
+            assert_equal $original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr] $bad_addr
+        }
+    }
+}
+
 test "Raft proto: no outbound link to a node only known from its HELLO" {
     # A node that's not in the log and that we didn't MEET, e.g. a forgotten
     # node that reconnects before it resets, is only known from its HELLO. If

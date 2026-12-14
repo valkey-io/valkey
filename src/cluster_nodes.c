@@ -315,7 +315,7 @@ static int auxVoterPresent(clusterNode *n) {
  * 1. the order of the elements below must match that of their
  *    indices as defined in auxFieldIndex
  * 2. aux name can contain characters that pass the isValidAuxChar check only */
-/* Snapshot address validation uses a temporary node. New setters that read
+/* Address validation uses a temporary node. New setters that read
  * node fields or change cluster state must be handled there as well. */
 auxFieldHandler auxFieldHandlers[] = {
     {"shard-id", auxShardIdSetter, auxShardIdGetter, auxShardIdPresent},
@@ -494,11 +494,7 @@ err:
     return C_ERR;
 }
 
-int clusterNodeParseAddressString(clusterNode *n, char *str) {
-    return clusterNodeParseAddressStringInternal(n, str, 0);
-}
-
-/* Validate a snapshot address with the same parser used when loading it,
+/* Validate a node address with the same parser used when loading it,
  * without changing a member or the cluster's shard lists. */
 static int clusterValidateNodeAddressString(char *str) {
     clusterNode node = {0};
@@ -515,6 +511,11 @@ static int clusterValidateNodeAddressString(char *str) {
     sdsfree(node.announce_client_ipv4);
     sdsfree(node.announce_client_ipv6);
     return valid;
+}
+
+int clusterNodeParseAddressString(clusterNode *n, char *str) {
+    if (clusterValidateNodeAddressString(str) == C_ERR) return C_ERR;
+    return clusterNodeParseAddressStringInternal(n, str, 0);
 }
 
 /* Generate a csv-alike representation of the specified cluster node.

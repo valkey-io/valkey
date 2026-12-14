@@ -1,7 +1,9 @@
+source tests/support/benchmark.tcl
+
 tags {"slow"} {
     run_solo {fuzzer} {
-        # Run the fuzzer against the current server and fail on a malformed reply.
-        # A non-zero exit, for example from a client timeout, doesn't fail the test.
+        # Run the fuzzer against the current server. Fail on a malformed reply, or if it doesn't
+        # finish with "Total commands sent" above 0; a client timeout alone doesn't fail the test.
         proc run_fuzzer {args} {
             # The daily sanitizer jobs set FUZZ_DURATION to fuzz for that many seconds.
             if {[info exists ::env(FUZZ_DURATION)]} {
@@ -9,13 +11,18 @@ tags {"slow"} {
             } else {
                 set limit [list -n 100000]
             }
-            set err [catch {exec $::VALKEY_BENCHMARK_BIN -p [srv 0 port] -c 20 {*}$limit --fuzz --fuzz-loglevel info {*}$args 2>@1} output]
+            set cmd [valkeybenchmark [srv 0 host] [srv 0 port] [list -c 20 {*}$limit --fuzz --fuzz-loglevel info {*}$args]]
+            set err [catch {exec {*}$cmd 2>@1} output]
             set malformed [regexp {Malformed replies: [1-9]} $output]
-            if {$malformed || ($err && $::verbose)} {
+            set sent [regexp {Total commands sent: [1-9]} $output]
+            if {$malformed || !$sent || ($err && $::verbose)} {
                 puts $output
             }
             if {$malformed} {
                 fail "valkey-benchmark got a malformed reply, see its output above"
+            }
+            if {!$sent} {
+                fail "valkey-benchmark didn't finish or sent no commands, see its output above"
             }
             # Verify server is still responsive after the fuzzer run
             # Create a new client connection in case the previous one was closed by the fuzzer.

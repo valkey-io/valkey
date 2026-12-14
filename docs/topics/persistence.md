@@ -324,16 +324,21 @@ Writes recorded earlier have no timestamps, and a restore to a time within them 
 
 A backup tool using this setting should:
 
-1. Copy each history file listed in the manifest (type `h`), and save its line from the manifest with it.
-   The line holds the file's `integrity` and `checksum` fields, which a restore needs, and the manifest drops it once the file is deleted.
+1. Copy each history file listed in the manifest (type `h`), and save a copy of the manifest with them.
+   A file's manifest line holds its `integrity` and `checksum` fields, which a restore needs, and the manifest drops the line once the file is deleted.
+   The order of the lines also shows which base each incremental file belongs to: a rewrite lists the old base's incremental files just before the old base's line.
    Writes made since the last rewrite are only in the current incremental file, so to include them also copy the current base and incremental files, as described in [Backing up AOF persistence](#backing-up-aof-persistence).
 2. Delete each history file once it has been copied. History files are never loaded, so deleting them is safe while Valkey is running.
    The next rewrite drops the entries of deleted files from the manifest.
 
-To restore to a point in time, pick the base file taken before that time and the incremental files that follow it, up to the one that covers the time.
-Put them in an empty `appenddirname` directory with a new manifest made from their saved lines, giving the base type `b` and the incremental files type `i`.
+To restore to a point in time, pick the base file taken before that time and that base's incremental files, up to the one that covers the time.
+A base's incremental files are the history incremental files listed between its line and the previous base line in the saved manifest, or for the current base, the files of type `i`.
+Don't match them by file number: a rewrite that fails leaves behind the incremental file it opened, and the next base already holds that file's writes, so base and incremental numbers don't line up.
+Put the files in an empty directory with a new manifest made from their saved lines, giving the base type `b` and the incremental files type `i`.
 If any of the saved lines has an `integrity` or `checksum` field, run `valkey-check-aof --fix` on the new manifest to add the manifest checksum it then needs.
-Then run `valkey-check-aof --truncate-to-timestamp <timestamp>` on that manifest, and start Valkey from that directory.
+Then run `valkey-check-aof --truncate-to-timestamp <timestamp>` on that manifest.
+If the files were written with `aof-integrity-check` enabled and the timestamp falls inside an integrity block, the whole block is removed, including its writes before the timestamp, so the restored data can be a little older than the requested time. `valkey-check-aof` prints a notice when this happens.
+Start Valkey with `appendonly yes`, `dir` set to the directory that holds the new directory, and `appenddirname` set to its name, in the configuration file or on the command line, since `appenddirname` can't be changed at runtime. With the default `appendonly no`, Valkey doesn't load the AOF.
 `valkey-check-aof` and Valkey only read the base and incremental files a manifest lists, never history entries, so a time before the latest rewrite needs a manifest like this.
 
 While `aof-disable-auto-gc` is enabled, the `appenddirname` directory grows with every rewrite until the tool removes the history files.

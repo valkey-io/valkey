@@ -297,6 +297,8 @@ proc test {name code {okpattern undefined} {tags {}}} {
     }
 
     set old_singledb $::singledb
+    # Flatten so {"a b"} and [list "a b"] both yield two tags, as in start_server.
+    set tags [concat {*}[string map { \" "" } $tags]]
     check_subtags $tags
     set tags [concat $::tags $tags]
     if {![tags_acceptable $tags err]} {

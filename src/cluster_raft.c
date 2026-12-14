@@ -1808,7 +1808,7 @@ static int clusterRaftIsVotedForNone(void) {
 static bool clusterRaftCanTransferTo(clusterNode *node) {
     if (!node || node == myself || !nodeIsVoter(node) || nodeInHandshake(node)) return false;
     if (nodeFailed(node) || node->voter_policy == CLUSTER_VOTER_NO) return false;
-    return node->link && connGetState(node->link->conn) == CONN_STATE_CONNECTED;
+    return node->link && RAFT_NODE(node)->hi_received;
 }
 
 /* Return the eligible voter with the highest match_index, or NULL. */

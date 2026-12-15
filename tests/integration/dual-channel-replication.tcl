@@ -1381,6 +1381,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
 }
 
 
+foreach load_mode {flush-before-load disabled} {
 start_server {tags {"dual-channel-replication external:skip"}} {
     set primary [srv 0 client]
     set primary_host [srv 0 host]
@@ -1390,20 +1391,23 @@ start_server {tags {"dual-channel-replication external:skip"}} {
     $primary config set dual-channel-replication-enabled yes
     $primary config set repl-diskless-sync-delay 0
 
-    # Generating RDB will take 100 sec to generate
     $primary debug populate 1000000 primary 1
-    $primary config set rdb-key-save-delay 10
-    
+    if {$load_mode eq "flush-before-load"} {
+        $primary config set rdb-key-save-delay 10
+    }
+
     start_server {} {
         set replica [srv 0 client]
         set replica_host [srv 0 host]
         set replica_port [srv 0 port]
-        set replica_log [srv 0 stdout]
 
         $replica config set dual-channel-replication-enabled yes
         $replica config set loglevel debug
-        $replica config set repl-diskless-load flush-before-load
+        $replica config set repl-diskless-load $load_mode
         $replica config set loading-process-events-interval-bytes 1024
+        if {$load_mode eq "disabled"} {
+            $replica config set key-load-delay 10
+        }
 
         if {$::valgrind} {
             $primary config set repl-timeout 100
@@ -1415,16 +1419,24 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             set max_tries 1000
         }
 
-        test "Replica notice main-connection killed during rdb load callback" {; # https://github.com/valkey-io/valkey/issues/1152
+        test "Replica notice main-connection killed during rdb load callback (repl-diskless-load $load_mode)" {
             set loglines [count_log_lines 0]
             $replica replicaof $primary_host $primary_port
             # Wait for sync session to start
-            wait_for_condition 500 1000 {
-                [string match "*slave*,state=wait_bgsave*,type=rdb-channel*" [$primary info replication]] &&
-                [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]] &&
-                [s -1 rdb_bgsave_in_progress] eq 1
-            } else {
-                fail "replica didn't start sync session in time"
+            if {$load_mode eq "flush-before-load"} {
+                wait_for_condition 500 1000 {
+                    [string match "*slave*,state=wait_bgsave*,type=rdb-channel*" [$primary info replication]] &&
+                    [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]] &&
+                    [s -1 rdb_bgsave_in_progress] eq 1
+                } else {
+                    fail "replica didn't start sync session in time"
+                }
+            } elseif {$load_mode eq "disabled"} {
+                wait_for_condition 500 1000 {
+                    [string match "*slave*,state=bg_transfer*,type=main-channel*" [$primary info replication]]
+                } else {
+                    fail "replica didn't start sync session in time"
+                }
             }
             wait_for_log_messages 0 {"*Loading RDB produced by Valkey version*"} $loglines 100 100
             $primary set key val
@@ -1433,7 +1445,11 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             $primary debug log "killing replica main connection $replica_main_conn_id"
             assert {$replica_main_conn_id != ""}
             set loglines [count_log_lines 0]
-            $primary config set rdb-key-save-delay 0; # disable delay to allow next sync to succeed
+            if {$load_mode eq "flush-before-load"} {
+                $primary config set rdb-key-save-delay 0; # disable delay to allow next sync to succeed
+            } elseif {$load_mode eq "disabled"} {
+                $replica config set key-load-delay 0; # disable delay to allow next sync to succeed
+            }
             $primary client kill id $replica_main_conn_id
             # Wait for primary to abort the sync
             wait_for_condition 50 1000 {
@@ -1441,10 +1457,15 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             } else {
                 fail "Primary did not free repl buf block after sync failure"
             }
-            wait_for_log_messages 0 {"*Failed trying to load the PRIMARY synchronization DB from socket*"} $loglines $max_tries 10
+            if {$load_mode eq "flush-before-load"} {
+                wait_for_log_messages 0 {"*Failed trying to load the PRIMARY synchronization DB from socket*"} $loglines $max_tries 10
+            } elseif {$load_mode eq "disabled"} {
+                wait_for_log_messages 0 {"*Failed trying to load the PRIMARY synchronization DB from disk*"} $loglines $max_tries 10
+            }
             verify_replica_online $primary 0 $max_tries
         }
     }
+}
 }
 
 test "Test dual-channel-replication replica can lazyfree the local buffer" {

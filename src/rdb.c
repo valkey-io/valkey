@@ -148,6 +148,13 @@ void rdbReportError(int corruption_error, int linenum, char *reason, ...) {
     } else if (rdbCheckMode) {
         /* If we're inside the rdb checker, let it handle the error. */
         rdbCheckError("%s", msg);
+    } else if (server.loading_rio && rioGetAsyncCloseError(server.loading_rio)) {
+        /* The rio was closed asynchronously (the main channel dropped during a
+         * dual-channel sync). This is a deliberate abort, not a corrupt RDB, so
+         * don't run the RDB checker (which would exit); report it like a short
+         * read and let the caller retry. */
+        serverLog(LL_WARNING, "%s. RDB load aborted, assuming connection error, resuming operation.", msg);
+        return;
     } else if (rdbFileBeingLoaded) {
         /* If we're loading an rdb file form disk, run rdb check (and exit) */
         serverLog(LL_WARNING, "%s", msg);

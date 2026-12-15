@@ -3997,7 +3997,10 @@ int readIntoReplDataBlock(connection *conn, replDataBufBlock *data_block, size_t
     if (nread <= 0) {
         if (nread == 0 || connGetState(conn) != CONN_STATE_CONNECTED) {
             dualChannelServerLog(LL_WARNING, "Provisional primary closed connection");
-            /* Signal ongoing RDB load to terminate gracefully */
+            /* Signal the ongoing RDB load to terminate gracefully, whether it
+             * is reading from the socket (diskless) or from a file (disk-based
+             * load). rdbReportError() treats the resulting async close as a
+             * deliberate abort rather than a corrupt RDB. */
             if (server.loading_rio) rioCloseASAP(server.loading_rio);
             cancelReplicationHandshake(1);
         }

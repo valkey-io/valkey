@@ -2903,10 +2903,13 @@ void sentinelProcessHelloMessage(char *hello, int hello_len) {
                 if (removed) sentinelUpdateSentinelAddressInAllPrimaries(si);
                 sentinelFlushConfig();
             }
-        } else if (sentinel.resolve_hostnames && strcasecmp(si->addr->hostname, token[0])) {
-            /* Matched by IP, for example after a restart loaded the Sentinel
-             * from a known-sentinel line saved with its IP. Keep the hostname
-             * it announces, so its next hello matches without a lookup. */
+        } else if (sentinel.resolve_hostnames && !strcasecmp(si->addr->hostname, si->addr->ip) &&
+                   strcasecmp(si->addr->hostname, token[0])) {
+            /* Matched by IP while known only by that IP, for example after a
+             * restart loaded the Sentinel from a known-sentinel line saved with
+             * its IP. Keep the hostname it announces, so its next hello matches
+             * without a lookup. A Sentinel already known by a hostname keeps
+             * it when it announces an IP, so reconnecting still follows DNS. */
             si->addr->hostname = sdscpy(si->addr->hostname, token[0]);
         }
 

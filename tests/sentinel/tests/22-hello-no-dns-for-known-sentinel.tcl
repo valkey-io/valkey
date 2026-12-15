@@ -80,4 +80,8 @@ test "Sentinel keeps the hostname a Sentinel known by IP announces" {
     assert_equal $ip [known_sentinel_field $id $fake_runid ip]
     S $id publish __sentinel__:hello "localhost,$tail"
     assert_equal localhost [known_sentinel_field $id $fake_runid ip]
+
+    # Once known by a hostname, a hello with its IP leaves the hostname.
+    S $id publish __sentinel__:hello "$ip,$tail"
+    assert_equal localhost [known_sentinel_field $id $fake_runid ip]
 }

@@ -989,6 +989,32 @@ int stop_slow_fg_command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int ar
     return VALKEYMODULE_OK;
 }
 
+static volatile int timer_abort_flag = 0;
+
+/* Keeps yielding from a timer callback, so no command is running, until stop_slow_timer_command. */
+static void slow_timer_callback(ValkeyModuleCtx *ctx, void *data) {
+    VALKEYMODULE_NOT_USED(data);
+    while (!timer_abort_flag) {
+        ValkeyModule_Yield(ctx, VALKEYMODULE_YIELD_FLAG_CLIENTS, "Slow module timer");
+        usleep(1000);
+    }
+}
+
+int slow_timer_command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    timer_abort_flag = 0;
+    ValkeyModule_CreateTimer(ctx, 1, slow_timer_callback, NULL);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+int stop_slow_timer_command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    timer_abort_flag = 1;
+    return ValkeyModule_ReplyWithLongLong(ctx, 1);
+}
+
 int get_repl_read_offset(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     if (argc != 1) return ValkeyModule_WrongArity(ctx);
@@ -1160,6 +1186,12 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "stop_slow_fg_command", stop_slow_fg_command,"allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "slow_timer_command", slow_timer_command, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "stop_slow_timer_command", stop_slow_timer_command, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "get_repl_read_offset", get_repl_read_offset, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)

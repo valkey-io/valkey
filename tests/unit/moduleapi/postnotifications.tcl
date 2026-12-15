@@ -141,8 +141,9 @@ tags "modules" {
             r multi
             r client pause 10000 write
             r set read_x 1
-            assert_equal {OK OK} [r exec]
+            set reply [r exec]
             r client unpause
+            assert_equal {OK OK} $reply
 
             assert_replication_stream $repl {
                 {select *}

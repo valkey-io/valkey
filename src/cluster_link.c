@@ -481,6 +481,16 @@ void clusterConnectNodes(void) {
     mstime_t default_backoff = reconnect_interval / NODE_CONNECTION_RETRIES_PER_TIMEOUT;
     if (default_backoff <= 0) default_backoff = 1;
 
+    /* Budget: let every node be probed NODE_CONNECTION_RETRIES_PER_TIMEOUT
+     * times within cluster-node-timeout, scaling with cluster size. This
+     * floors to 0 for a small cluster, where the fixed backoff above is the
+     * only throttle; for a large cluster it allows bursts of reconnects
+     * (e.g. after a mass link loss) instead of waiting out the backoff one
+     * node at a time. Deliberately has no floor: flooring it to 1 would
+     * let a retry through on every cron tick regardless of backoff. */
+    long long budget = (long long)dictSize(server.cluster->nodes) * CLUSTER_CRON_PERIOD_MS / reconnect_interval *
+                       NODE_CONNECTION_RETRIES_PER_TIMEOUT;
+
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -511,9 +521,10 @@ void clusterConnectNodes(void) {
         /* Throttle reconnection attempts. If an inbound link exists the peer
          * already knows us, so reconnect immediately without throttling. */
         if (!node->inbound_link) {
-            if (now - node->outbound_link_attempt_time < default_backoff) continue;
+            if (now - node->outbound_link_attempt_time < default_backoff && budget <= 0) continue;
         }
         node->outbound_link_attempt_time = now;
+        budget--;
 
         clusterLink *link = createClusterLink(node);
         link->conn = connCreate(connTypeOfCluster());

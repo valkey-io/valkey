@@ -601,6 +601,7 @@ start_server {tags {"repl external:skip"} overrides {save ""}} {
             }
             populate_compressible_dataset $primary "xcode-$wire-$disk-$framing"
             $primary set xcode:key value
+            set previous_rdb_size [getInfoProperty [$primary info persistence] rdb_current_size]
 
             start_server [list overrides [list save "3600 1000000000" rdbcompression $disk \
                                               repl-compression $wire repl-diskless-load disabled]] {
@@ -608,6 +609,12 @@ start_server {tags {"repl external:skip"} overrides {save ""}} {
                 $replica replicaof $primary_host $primary_port
                 assert_replica_synced $primary $replica "($wire -> $disk, $framing)"
                 assert_replica_dump $replica $disk
+                assert_equal [file size [server_rdb_path $replica]] \
+                    [getInfoProperty [$replica info persistence] rdb_current_size]
+                if {$framing eq "size"} {
+                    set previous_rdb_size [file size [server_rdb_path $primary]]
+                }
+                assert_equal $previous_rdb_size [getInfoProperty [$primary info persistence] rdb_current_size]
                 if {$wire eq $disk && $framing eq "size"} {
                     # Verbatim disk-based: the replica copies the primary's RDB
                     # byte-for-byte (a re-encode would produce a different frame).

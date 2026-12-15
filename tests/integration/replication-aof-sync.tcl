@@ -71,6 +71,7 @@ tags {"repl external:skip"} {
                 }
 
                 # Verify AOF base file exists and is RDB format
+                assert_equal 0 [getInfoProperty [$replica info persistence] rdb_current_size]
                 set manifest_path [get_aof_manifest_path $replica]
                 set base_name [get_cur_base_aof_name $manifest_path]
                 assert {$base_name ne ""}

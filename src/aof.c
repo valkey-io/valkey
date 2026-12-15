@@ -1408,12 +1408,14 @@ int restartAOFWithSyncRdb(void) {
     server.aof_state = AOF_ON;
 
     serverLog(LL_NOTICE, "Reused RDB file from primary sync as AOF base file: %s", new_base_filename);
+    server.rdb_current_size = 0;
     ret = C_OK;
     return ret;
 
 cleanup:
     if (rdbfile_renamed) {
         if (rename(new_base_filepath, server.rdb_filename) == -1) {
+            server.rdb_current_size = 0;
             serverLog(LL_WARNING,
                       "Failed to rename AOF base back to RDB file %s: %s. "
                       "Orphan file may remain at %s",
@@ -1429,7 +1431,7 @@ cleanup:
         if (rdbfile_renamed) {
             bg_unlink(new_base_filepath);
         } else {
-            bg_unlink(server.rdb_filename);
+            rdbRemoveSyncFile();
         }
     }
     if (newfd != -1) close(newfd);

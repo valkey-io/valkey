@@ -2267,6 +2267,7 @@ struct valkeyServer {
                                              the instance does not use persistence. */
     int forkless_infrastructure_enabled;  /* Enable forkless options support. */
     time_t lastsave;                      /* Unix time of last successful save */
+    off_t rdb_current_size;               /* Bytes in the last snapshot saved to or loaded from disk. */
     time_t lastbgsave_try;                /* Unix time of last attempted bgsave */
     time_t rdb_save_time_last;            /* Time used by last RDB save run. */
     time_t rdb_save_time_start;           /* Current RDB save start time. */

@@ -5,6 +5,34 @@ proc log_file_matches {log pattern} {
     string match $pattern $content
 }
 
+start_server {tags {"repl network external:skip"} overrides {save "" repl-diskless-sync no rdb-del-sync-files yes}} {
+    set primary [srv 0 client]
+    set primary_port [srv 0 port]
+    set primary_host [srv 0 host]
+    start_server {overrides {save "" repl-diskless-load disabled rdb-del-sync-files yes}} {
+        test {Removing full sync RDB files clears rdb_current_size on both nodes} {
+            set replica [srv 0 client]
+            $primary set sync-key value
+            foreach node [list $primary $replica] {
+                $node save
+                assert_morethan [getInfoProperty [$node info persistence] rdb_current_size] 0
+            }
+            $replica replicaof $primary_host $primary_port
+            wait_for_sync $replica
+            assert_equal value [$replica get sync-key]
+            foreach node [list $primary $replica] {
+                set path [server_rdb_path $node]
+                wait_for_condition 100 100 {
+                    ![file exists $path]
+                } else {
+                    fail "Full sync did not remove $path"
+                }
+                assert_equal 0 [getInfoProperty [$node info persistence] rdb_current_size]
+            }
+        }
+    }
+}
+
 start_server {tags {"repl network external:skip"}} {
     set slave [srv 0 client]
     set slave_host [srv 0 host]

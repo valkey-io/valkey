@@ -234,8 +234,9 @@ snapshot is streamed over the connection. Changing the setting does not affect a
 synchronization that is already running; it applies to subsequent ones.
 
 When the primary uses `forkless-policy prefer-forkless` and a full sync can be
-forkless, the replica gets a [forkless full sync](forkless.md) over a single
-connection instead of a dual-channel sync.
+forkless, a [forkless full sync](forkless.md) is used, since it sends the writes made
+during the sync inline with the snapshot on a single connection, rather than on a
+separate connection where they are applied only after the snapshot is loaded.
 
 ## Compressing the replication stream
 

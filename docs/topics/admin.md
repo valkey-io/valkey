@@ -3,70 +3,66 @@ title: Administration
 description: Advice for configuring and managing Valkey in production
 ---
 
-## Valkey setup tips
+## Valkey administration tips
 
 ### Linux
 
 * Deploy Valkey using the Linux operating system.
-  Valkey is also regularly tested on macOS and FreeBSD, and from time to time on other OpenBSD, NetBSD, DragonFlyBSD and Solaris-derived systems.
-  However, Linux is where most of the stress testing is performed, and where most production deployments are run.
+  Valkey is also tested regularly on macOS and FreeBSD, and occasionally on OpenBSD, NetBSD, DragonFlyBSD and Solaris-derived systems.
+  Most stress testing and most production deployments use Linux.
+  For installation steps, see the [Installation guide](installation.md).
 
-* Set the Linux kernel overcommit memory setting to 1. Add `vm.overcommit_memory = 1` to `/etc/sysctl.conf`. Then, reboot or run the command `sysctl vm.overcommit_memory=1` to activate the setting. See [FAQ: Background saving fails with a fork() error on Linux?](faq.md#background-saving-fails-with-a-fork-error-on-linux) for details. 
-
-* To ensure the Linux kernel feature Transparent Huge Pages does not impact Valkey memory usage and latency, run the command: `echo never > /sys/kernel/mm/transparent_hugepage/enabled` to disable it. See [Latency Diagnosis - Latency induced by transparent huge pages](latency.md#latency-induced-by-transparent-huge-pages) for additional context. 
+* Set `vm.overcommit_memory = 1`. Valkey turns off Transparent Huge Pages for its own process by default. See [Recommended Linux settings](installation.md#recommended-linux-settings).
 
 ### Memory
 
-* Ensured that swap is enabled and that your swap file size is equal to amount of memory on your system. If Linux does not have swap set up, and your Valkey instance accidentally consumes too much memory, Valkey can crash when it is out of memory, or the Linux kernel OOM killer can kill the Valkey process. When swapping is enabled, you can detect latency spikes and act on them.
+* Consider enabling some swap. Without swap, if Valkey uses too much memory, it can crash, or the Linux kernel OOM killer can stop it. Swap gives the system some extra room, but it doesn't prevent this: heavy swapping causes severe latency, and the process can still be killed. Treat latency spikes from swapping as a warning to act on. How much swap you need depends on your workload and operating system.
 
-* Set an explicit `maxmemory` option limit in your instance to make sure that it will report errors instead of failing when the system memory limit is near to be reached. Note that `maxmemory` should be set by calculating the overhead for Valkey, other than data, and the fragmentation overhead. So if you think you have 10 GB of free memory, set it to 8 or 9.
+* Set an explicit `maxmemory` option limit in your instance so that Valkey doesn't run out of system memory. With the default `maxmemory-policy noeviction`, Valkey returns errors for writes when it reaches the limit; with an eviction policy such as `allkeys-lru`, which suits caches, it removes keys instead. Size it from the memory the host can give Valkey, after leaving room for memory fragmentation, the extra memory used while saving (see the next tip), replication buffers, the operating system and any other services on the host.
 
-* If you are using Valkey in a write-heavy application, while saving an RDB file on disk or rewriting the AOF log, Valkey can use up to 2 times the memory normally used. The additional memory used is proportional to the number of memory pages modified by writes during the saving process, so it is often proportional to the number of keys (or aggregate types items) touched during this time. Make sure to size your memory accordingly.
+* In a write-heavy application, Valkey can use up to twice its normal memory while it saves an RDB file or rewrites the AOF. The extra memory depends on how many memory pages writes change during the save, so it often grows with the number of keys (or items in aggregate types) written during that time. Size your memory with this in mind.
 
-* See the `LATENCY DOCTOR` and `MEMORY DOCTOR` commands to assist in troubleshooting.
+* The `LATENCY DOCTOR` and `MEMORY DOCTOR` commands can help with troubleshooting.
 
-### Imaging
+### Process management
 
-* When running under daemontools, use `daemonize no`.
+* When a process supervisor such as systemd or daemontools manages Valkey, use `daemonize no`. With systemd, also set `supervised systemd`, as the distribution packages do.
 
 ### Replication
 
-* Set up a non-trivial replication backlog in proportion to the amount of memory Valkey is using. The backlog allows replicas to sync with the primary instance much more easily.
+* Size the replication backlog (`repl-backlog-size`, 10 MB by default) to hold the write traffic the primary receives during the longest replica disconnection you expect. When a replica reconnects within that window, it can do a partial resynchronization instead of a full one.
 
-* If you use replication, Valkey performs RDB saves even if persistence is disabled. (This does not apply to diskless replication.) If you don't have disk usage on the primary, enable diskless replication.
+* Valkey uses diskless replication by default (`repl-diskless-sync yes`), so a full synchronization doesn't write an RDB file on the primary. If you turn diskless replication off, Valkey performs RDB saves for replication even if persistence is disabled.
 
-* If you are using replication, ensure that either your primary has persistence enabled, or that it does not automatically restart on crashes. Replicas will try to maintain an exact copy of the primary, so if a primary restarts with an empty data set, replicas will be wiped as well.
+* If you use replication, either enable persistence on the primary or make sure it doesn't restart automatically after a crash. Replicas keep an exact copy of the primary, so if the primary restarts with an empty dataset, the replicas are emptied too.
 
 ### Security
 
-* By default, Valkey does not require any authentication and listens to all the network interfaces. This is a big security issue if you leave Valkey exposed on the internet or other places where attackers can reach it. Please check our [security page](security.md) and the [quick start](quickstart.md) for information about how to secure Valkey.
+* By default, Valkey does not require any authentication. Protected mode and the shipped `valkey.conf`, which listens only on the loopback interface, limit access to the local machine, but some setups turn these off. Never expose an unsecured instance to the internet or other networks attackers can reach. See [Securing Valkey](installation.md#securing-valkey) and the [Security](security.md) page.
 
 ## Running Valkey on EC2
 
 * Use HVM based instances, not PV based instances.
-* The use of Valkey persistence with EC2 EBS volumes needs to be handled with care because sometimes EBS volumes have high latency characteristics.
-* You may want to try diskless replication if you have issues when replicas are synchronizing with the primary.
+* Be careful with persistence on EBS volumes, which can have high latency.
 
-## Upgrading or restarting a Valkey instance without downtime
+## Upgrading or restarting a Valkey instance with minimal downtime
 
-Valkey is designed to be a long-running process in your server. You can modify many configuration options without a restart using the `CONFIG SET` command. You can also switch from AOF to RDB snapshots persistence, or the other way around, without restarting Valkey. Check the output of the `CONFIG GET *` command for more information.
+Valkey is designed to run for a long time without restarts. You can change many configuration options with the `CONFIG SET` command, and switch between AOF and RDB snapshot persistence, without restarting Valkey. Run `CONFIG GET *` to see the current settings.
 
-From time to time, a restart is required, for example, to upgrade the Valkey process to a newer version, or when you need to modify a configuration parameter that is currently not supported by the `CONFIG` command.
+You still need to restart to upgrade Valkey to a newer version, or to change a parameter that the `CONFIG` command doesn't support.
 
-Follow these steps to avoid downtime.
+Follow these steps to keep downtime to a minimum. Writes pause briefly during the switch.
 
-* Set up your new Valkey instance as a replica for your current Valkey instance. In order to do so, you need a different server, or a server that has enough RAM to keep two instances of Valkey running at the same time.
+* Set up your new Valkey instance as a replica of your current Valkey instance, for example with `REPLICAOF <primary-host> <primary-port>`. You need a second server, or a server with enough RAM to run two Valkey instances at the same time.
 
-* If you use a single server, ensure that the replica is started on a different port than the primary instance, otherwise the replica cannot start.
+* If you use a single server, give the new instance its own `port`, `dir`, `pidfile` and `logfile`. If two instances use the same `dir`, one can delete or overwrite the other's RDB and AOF files.
 
-* Wait for the replication initial synchronization to complete. Check the replica's log file.
+* Wait for the initial synchronization to complete: on the replica, `INFO replication` shows `master_link_status:up`. Use `valkey-cli` to check that the replica replies to your commands.
 
-* Using `INFO`, ensure the primary and replica have the same number of keys. Use `valkey-cli` to check that the replica is working as expected and is replying to your commands.
+* On the current primary, run `FAILOVER`. If the primary has more than one replica, choose the new instance with `FAILOVER TO <ip> <port>`, using the IP address and port shown for it in the primary's `INFO replication` output. Valkey pauses writes, waits for the replica to catch up, and then swaps the roles, so acknowledged writes are not lost. Add `TIMEOUT <milliseconds>` so that, if the replica doesn't catch up in time, the primary cancels the failover and resumes writes; without it, the primary waits indefinitely. You can follow the progress in the `master_failover_state` field of `INFO replication`. See [`FAILOVER`](../commands/failover.md).
 
-* Allow writes to the replica using `CONFIG SET replica-read-only no`.
+* Configure all your clients to use the new primary. Until they do, the old instance, which is now a replica, rejects their writes with a `READONLY` error. Then shut down the old instance.
 
-* Configure all your clients to use the new instance (the replica). Note that you may want to use the `CLIENT PAUSE` command to ensure that no client can write to the old primary during the switch.
+Don't make the replica writable (`replica-read-only no`) as an intermediate step. Writes could then reach both instances and make them inconsistent. See [Replication](replication.md).
 
-* Once you confirm that the primary is no longer receiving any queries (you can check this using the `MONITOR` command), elect the replica to primary using the `REPLICAOF NO ONE` command, and then shut down your primary.
-
-If you are using [Valkey Sentinel](sentinel.md) or [Valkey Cluster](cluster-tutorial.md), the simplest way to upgrade to newer versions is to upgrade one replica after the other. Then you can perform a manual failover to promote one of the upgraded replicas to primary, and finally promote the last replica.
+With [Valkey Sentinel](sentinel.md) or [Valkey Cluster](cluster-tutorial.md), the simplest way to upgrade is to upgrade the replicas one at a time, then use a manual failover to promote an upgraded replica to primary, and finally upgrade the old primary, which is now a replica.

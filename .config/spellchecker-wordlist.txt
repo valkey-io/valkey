@@ -80,6 +80,7 @@ B3
 backend
 Backoff
 backported
+backports
 backslashed
 backticks
 backtrace
@@ -918,6 +919,8 @@ syntaxes
 syscall
 systemctl
 systemd
+SysV
+OpenRC
 T1
 T2
 taskset

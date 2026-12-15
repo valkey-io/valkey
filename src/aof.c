@@ -1544,7 +1544,7 @@ void aofMarkReplOffsetDiverged(void) {
 }
 
 /* Populates rsi when the server has a valid replication ID and offset to record
- * in an RDB AOF base file, regardless of aof-replication-offsets. */
+ * in an RDB AOF base file, regardless of aof-replication-offset. */
 static rdbSaveInfo *aofPopulateBaseReplSaveInfo(rdbSaveInfo *rsi) {
     if (!rdbPopulateSaveInfo(rsi)) return NULL;
     if ((server.primary && server.primary->flag.pre_psync) ||
@@ -1554,7 +1554,7 @@ static rdbSaveInfo *aofPopulateBaseReplSaveInfo(rdbSaveInfo *rsi) {
     return rsi;
 }
 
-/* Populates rsi when aof-replication-offsets is enabled and the server has a
+/* Populates rsi when aof-replication-offset is enabled and the server has a
  * valid replication ID and offset to record in AOF headers. */
 static rdbSaveInfo *aofPopulateReplSaveInfo(rdbSaveInfo *rsi) {
     if (!server.aof_repl_offsets || server.aof_repl_offsets_suspended) return NULL;
@@ -1612,7 +1612,7 @@ static int aofFormatHeader(char *hdr,
     return p - hdr;
 }
 
-/* With aof-replication-offsets, writes a best-effort block to record the
+/* With aof-replication-offset, writes a best-effort block to record the
  * current replication offset at shutdown: the offset also grows without writes
  * (e.g. PUBLISH, REPLCONF GETACK). The block only selects the DB of the
  * replication stream. Nothing acknowledged depends on it, so a failure to write
@@ -1767,7 +1767,7 @@ void flushAppendOnlyFile(int force) {
         usleep(server.aof_flush_sleep);
     }
 
-    /* With aof-replication-offsets, the header also records the replication offset
+    /* With aof-replication-offset, the header also records the replication offset
      * at the end of the block, whenever an RDB file would record it. */
     rdbSaveInfo rsi;
     rdbSaveInfo *rsiptr = aofPopulateReplSaveInfo(&rsi);
@@ -3818,7 +3818,7 @@ int rewriteAppendOnlyFile(char *filename) {
     FILE *fp = NULL;
     char tmpfile[256];
     /* RDB bases always record replication aux fields (like regular RDB files);
-     * RESP bases only append an offset header block when aof-replication-offsets
+     * RESP bases only append an offset header block when aof-replication-offset
      * is enabled. */
     rdbSaveInfo rsi;
     rdbSaveInfo *rsiptr =

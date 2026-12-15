@@ -270,7 +270,7 @@ int processAnnotations(FILE *fp, char *filename, int last_file, off_t size) {
         expected_running_checksum = computed_checksum;
     } else if (last_file && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
         /* Without integrity, the server still uses the headers for the replication
-         * offset with aof-replication-offsets, and then truncates a torn last block
+         * offset with aof-replication-offset, and then truncates a torn last block
          * as a whole. Check the same way, which is also fine without that config. */
         aofHeader hdr;
         const char *err;

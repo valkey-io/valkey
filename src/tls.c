@@ -2236,7 +2236,7 @@ static void tlsClearAllCertInfo(void) {
 
 #if defined(BUILD_TLS_MODULE) && BUILD_TLS_MODULE == 2 /* BUILD_MODULE */
 
-#include "release.h"
+#include <release.h>
 
 int ValkeyModule_OnLoad(void *ctx, ValkeyModuleString **argv, int argc) {
     UNUSED(argv);

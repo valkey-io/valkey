@@ -19,7 +19,7 @@ valkey_build_and_install_bin(valkey-server "${VALKEY_SERVER_SRCS}" "${VALKEY_SER
                              "redis-server")
 add_dependencies(valkey-server generate_commands_def)
 add_dependencies(valkey-server generate_fmtargs_h)
-add_dependencies(valkey-server release_header)
+target_link_libraries(valkey-server PRIVATE valkey_release_header)
 
 if (NOT BUILD_LUA STREQUAL "no")
     message(STATUS "Build Lua scripting engine module")
@@ -78,7 +78,7 @@ list(APPEND CLI_LIBS "ffc")
 valkey_build_and_install_bin(valkey-cli "${VALKEY_CLI_SRCS}" "${VALKEY_SERVER_LDFLAGS}" "${CLI_LIBS}" "redis-cli")
 add_dependencies(valkey-cli generate_commands_def)
 add_dependencies(valkey-cli generate_fmtargs_h)
-add_dependencies(valkey-cli release_header)
+target_link_libraries(valkey-cli PRIVATE valkey_release_header)
 
 # Target: valkey-benchmark
 list(APPEND BENCH_LIBS "fpconv")
@@ -88,7 +88,7 @@ valkey_build_and_install_bin(valkey-benchmark "${VALKEY_BENCHMARK_SRCS}" "${VALK
                              "redis-benchmark")
 add_dependencies(valkey-benchmark generate_commands_def)
 add_dependencies(valkey-benchmark generate_fmtargs_h)
-add_dependencies(valkey-benchmark release_header)
+target_link_libraries(valkey-benchmark PRIVATE valkey_release_header)
 
 # Targets: valkey-sentinel, valkey-check-aof and valkey-check-rdb are just symbolic links
 valkey_create_symlink("valkey-server" "valkey-sentinel")
@@ -102,7 +102,7 @@ if (BUILD_RDMA_MODULE)
     add_library(${MODULE_NAME} SHARED "${VALKEY_RDMA_MODULE_SRCS}")
     target_compile_options(${MODULE_NAME} PRIVATE -DBUILD_RDMA_MODULE=2 -DUSE_RDMA=1)
     target_link_libraries(${MODULE_NAME} PRIVATE "${RDMA_LIBS}")
-    add_dependencies(${MODULE_NAME} release_header)
+    target_link_libraries(${MODULE_NAME} PRIVATE valkey_release_header)
     # remove the "lib" prefix from the module
     set_target_properties(${MODULE_NAME} PROPERTIES PREFIX "")
     valkey_install_bin(${MODULE_NAME})
@@ -118,8 +118,7 @@ if (BUILD_TLS_MODULE)
         # Some symbols can only be resolved during runtime (they exist in the executable)
         target_link_options(${MODULE_NAME} PRIVATE -undefined dynamic_lookup)
     endif ()
-    target_link_libraries(${MODULE_NAME} valkey::valkey_tls OpenSSL::SSL)
-    add_dependencies(${MODULE_NAME} release_header)
+    target_link_libraries(${MODULE_NAME} valkey::valkey_tls OpenSSL::SSL valkey_release_header)
     set_target_properties(${MODULE_NAME} PROPERTIES PREFIX "")
 endif ()
 

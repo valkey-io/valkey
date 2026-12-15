@@ -729,15 +729,11 @@ int test_set_shared_get(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     return VALKEYMODULE_OK;
 }
 
-int test_overalloc(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+int test_getremainingmemory(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
 
-    unsigned long long moremem;
-    if (ValkeyModule_StringToULongLong(argv[1], &moremem) != VALKEYMODULE_OK) {
-        return ValkeyModule_ReplyWithError(ctx, "Invalid allocation size");
-    }
-
-    return ValkeyModule_ReplyWithBool(ctx, ValkeyModule_OverMaxmemoryAfterAlloc((size_t)moremem));
+    return ValkeyModule_ReplyWithLongLong(ctx, ValkeyModule_GetRemainingMemory());
 }
 
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -825,7 +821,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.set_shared_get", test_set_shared_get, "write deny-oom", 1, 1, 1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
-    if (ValkeyModule_CreateCommand(ctx, "test.overalloc", test_overalloc, "", 0, 0, 0) == VALKEYMODULE_ERR)
+    if (ValkeyModule_CreateCommand(ctx, "test.getremainingmemory", test_getremainingmemory, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     return VALKEYMODULE_OK;

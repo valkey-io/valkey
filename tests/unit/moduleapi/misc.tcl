@@ -612,19 +612,16 @@ start_server {overrides {save {900 1}} tags {"modules"}} {
         } {} {needs:repl}
     }
 
-    test "module OverMaxmemoryAfterAlloc" {
-        r config set maxmemory 0
-        assert_equal 0 [r test.overalloc 0]
-        assert_equal 0 [r test.overalloc 1000000000]
+    test "module GetRemainingMemory" {
+        test_config_set r maxmemory 0
+        assert_equal 9223372036854775807 [r test.getremainingmemory]
 
-        r config set maxmemory [expr {[s used_memory] + 100000000}]
-        assert_equal 0 [r test.overalloc 0]
-        assert_equal 1 [r test.overalloc 1000000000]
+        test_config_set r maxmemory [expr {[s used_memory] + 100000000}]
+        assert_range [r test.getremainingmemory] 90000000 110000000
 
-        r config set maxmemory 1
-        assert_equal 1 [r test.overalloc 0]
-        r config set maxmemory 0
-    } {OK} {needs:config-maxmemory}
+        test_config_set r maxmemory 1
+        assert_lessthan [r test.getremainingmemory] 0
+    } {} {needs:config-maxmemory}
 
     test "Unload the module - misc" {
         assert_equal {OK} [r module unload misc]

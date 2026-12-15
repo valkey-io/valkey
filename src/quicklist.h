@@ -195,6 +195,7 @@ void quicklistRepr(unsigned char *ql, int full);
 int quicklistBookmarkCreate(quicklist **ql_ref, const char *name, quicklistNode *node);
 int quicklistBookmarkDelete(quicklist *ql, const char *name);
 quicklistNode *quicklistBookmarkFind(quicklist *ql, const char *name);
+void quicklistBookmarksReplaceNode(quicklist *ql, quicklistNode *old_node, quicklistNode *new_node);
 void quicklistBookmarksClear(quicklist *ql);
 int quicklistSetPackedThreshold(size_t sz);
 

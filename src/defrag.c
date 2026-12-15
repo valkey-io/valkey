@@ -314,6 +314,8 @@ static void activeDefragQuickListNode(quicklist *ql, quicklistNode **node_ref) {
     quicklistNode *newnode, *node = *node_ref;
     unsigned char *newzl;
     if ((newnode = activeDefragAlloc(node))) {
+        /* activeDefragAlloc freed node. Bookmarks still store that pointer. */
+        quicklistBookmarksReplaceNode(ql, node, newnode);
         if (newnode->prev)
             newnode->prev->next = newnode;
         else

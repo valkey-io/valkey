@@ -3584,7 +3584,7 @@ int sendCurrentOffsetToReplica(client *replica);
 int replicaRdbVersion(client *replica);
 /* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
 compressionAlgo replSelectFullSyncCompression(int replica_capa);
-bool isReplicaInCohort(client *replica, const replCohortKey *key);
+bool isReplicaInCohort(client *replica, const replCohortKey *cohort_key);
 void addRdbReplicaToPsyncWait(client *replica);
 void initClientReplicationData(client *c);
 void freeClientReplicationData(client *c);

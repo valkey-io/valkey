@@ -1417,31 +1417,32 @@ static bool replicaCanUseForklessSync(client *c) {
 
 /* The cohort a replica waiting for a full sync belongs to. */
 static replCohortKey replicaCohortKey(client *replica) {
-    replCohortKey key;
-    key.req = replica->repl_data->replica_req;
-    key.rdbver = replicaRdbVersion(replica);
-    key.compr = replSelectFullSyncCompression(replica->repl_data->replica_capa);
-    return key;
+    replCohortKey cohort_key;
+    cohort_key.req = replica->repl_data->replica_req;
+    cohort_key.rdbver = replicaRdbVersion(replica);
+    cohort_key.compr = replSelectFullSyncCompression(replica->repl_data->replica_capa);
+    return cohort_key;
 }
 
 /* Whether a replica waiting for a full sync belongs to the given cohort, i.e.
  * whether it can share that sync. Replicas that don't match are served by a
  * separate one. */
-bool isReplicaInCohort(client *replica, const replCohortKey *key) {
+bool isReplicaInCohort(client *replica, const replCohortKey *cohort_key) {
     replCohortKey replica_key = replicaCohortKey(replica);
-    return replica_key.req == key->req && replica_key.rdbver == key->rdbver && replica_key.compr == key->compr;
+    return replica_key.req == cohort_key->req && replica_key.rdbver == cohort_key->rdbver &&
+           replica_key.compr == cohort_key->compr;
 }
 
 /* Set up every WAIT_BGSAVE_START replica of this cohort for full resync at the
  * given initial offset */
-static void setupCohortReplicasForFullResync(const replCohortKey *key, long long offset) {
+static void setupCohortReplicasForFullResync(const replCohortKey *cohort_key, long long offset) {
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li))) {
         client *replica = ln->value;
         if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_START) continue;
-        if (!isReplicaInCohort(replica, key)) continue;
+        if (!isReplicaInCohort(replica, cohort_key)) continue;
         replicationSetupReplicaForFullResync(replica, offset);
     }
 }

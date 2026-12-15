@@ -145,7 +145,15 @@ proc reset_to_empty_node {id} {
     set old_id [R $id CLUSTER MYID]
     assert_equal {OK} [R $id CLUSTER RESET]
     if {$::cluster_raft} {
-        assert_equal {OK} [R [expr {$id == 0 ? 1 : 0}] CLUSTER FORGET $old_id]
+        # FORGET needs a leader. If $id was the leader, the others elect a new
+        # one once its lease has expired.
+        set other [expr {$id == 0 ? 1 : 0}]
+        wait_for_condition 600 100 {
+            [CI $other cluster_raft_leader] ni [list "" $old_id]
+        } else {
+            fail "No new Raft leader after node $id was reset"
+        }
+        assert_equal {OK} [R $other CLUSTER FORGET $old_id]
     }
 }
 

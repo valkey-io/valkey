@@ -1687,12 +1687,12 @@ start_cluster 3 3 {tags {external:skip cluster durable_handover} overrides {
         # Settled traffic check: zero extra UPDATE or Mismatch spam once settled!
         after 500
         set upd_before [durable_count_log_matches $t "Processing UPDATE message"]
-        set mis_before [durable_count_log_matches $u "Mismatch in topology information"]
+        set miss_before [durable_count_log_matches $u "Mismatch in topology information"]
         after 2000
         set upd_after [durable_count_log_matches $t "Processing UPDATE message"]
-        set mis_after [durable_count_log_matches $u "Mismatch in topology information"]
+        set miss_after [durable_count_log_matches $u "Mismatch in topology information"]
         assert_equal $upd_before $upd_after
-        assert_equal $mis_before $mis_after
+        assert_equal $miss_before $miss_after
     }
 }
 

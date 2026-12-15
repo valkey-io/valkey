@@ -6195,7 +6195,7 @@ void clusterSendUpdate(clusterLink *link, clusterNode *node) {
     if (node == myself && nodeIsPrimary(myself)) {
         clusterMaskOmittedSlots(hdr->data.update.nodecfg.slots, false);
     }
-    /* For same-shard relayed UPDATEs, include any hidden durable-handover slots
+    /* For same-shard relayed UPDATE, include any hidden durable-handover slots
      * advertised by 'node' so a returning lower-epoch primary in the same shard
      * demotes cleanly even under a one-sided partition without direct PING/PONG. */
     if (link->node && areInSameShard(link->node, node)) {

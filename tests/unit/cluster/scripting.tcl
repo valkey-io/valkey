@@ -105,6 +105,20 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         assert_equal [list "{b}x" "{c}x"] [lsort [r 0 keys *]]
     }
 
+    test {Keyless commands after a script in a transaction hash their own keys} {
+        r 0 flushall
+        r 0 multi
+        # The script leaves the slot of {b} behind, DEBUG POPULATE declares no key.
+        r 0 eval {#!lua
+            return redis.call('set', '{b}x', 1)
+        } 0
+        r 0 debug populate 10 "{a}key"
+        assert_equal {OK OK} [r 0 exec]
+        assert_equal 1 [r 0 cluster COUNTKEYSINSLOT [r 0 cluster KEYSLOT "{b}x"]]
+        assert_equal 10 [r 0 cluster COUNTKEYSINSLOT [r 0 cluster KEYSLOT "{a}key"]]
+        assert_equal 1 [r 0 exists "{a}key:0"]
+    }
+
     test {Functions in a transaction do not change the slot of later commands} {
         r 0 flushall
         r 0 function load REPLACE {#!lua name=txslot

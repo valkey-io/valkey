@@ -283,7 +283,8 @@ Note that `-@dangerous` does not remove the commands that change functions.
 [`FUNCTION LOAD`](../commands/function-load.md), [`FUNCTION DELETE`](../commands/function-delete.md), [`FUNCTION FLUSH`](../commands/function-flush.md) and [`FUNCTION RESTORE`](../commands/function-restore.md) are in the `@write` and `@scripting` categories, and key patterns do not restrict them because they take no keys.
 Function libraries are shared by all users, so a user who can run these commands can replace or delete the libraries loaded by other users.
 A function runs with the permissions of the user who calls it, so a replaced function runs with the permissions of every user who calls it afterwards.
-To keep users from changing each other's functions, remove `@scripting` from their permissions, or remove the four subcommands explicitly (`-function|load -function|delete -function|flush -function|restore`), or list the commands they need one by one.
+To keep users from changing each other's functions, remove the four subcommands explicitly (`-function|load -function|delete -function|flush -function|restore`), or list the commands they need one by one.
+Removing `@scripting` also works, but it removes `FCALL`, `EVAL` and the rest of the scripting commands as well, so the user can no longer call functions or run scripts.
 
 The following is a list of command categories and their meanings:
 

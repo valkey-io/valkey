@@ -595,22 +595,25 @@ proc roundFloat f {
 }
 
 set ::last_port_attempted 0
+proc ipv4_port_is_free {port} {
+    # BSD permits a wildcard bind alongside a listener on a specific address.
+    # Check the default loopback bind and the wildcard bind separately.
+    foreach address {127.0.0.1 0.0.0.0} {
+        if {[catch {socket -server {} -myaddr $address $port} listener]} {
+            return 0
+        }
+        close $listener
+    }
+    return 1
+}
+
 proc find_available_port {start count} {
     set port [expr $::last_port_attempted + 1]
     for {set attempts 0} {$attempts < $count} {incr attempts} {
         if {$port < $start || $port >= $start+$count} {
             set port $start
         }
-        set fd1 -1
-        # Cover wildcard IPv4 listeners without Tcl falling back to IPv6.
-        if {[catch {set fd1 [socket -server {} -myaddr 0.0.0.0 $port]}] ||
-            [catch {set fd2 [socket -server {} -myaddr 0.0.0.0 [expr $port+10000]]}]} {
-            if {$fd1 != -1} {
-                close $fd1
-            }
-        } else {
-            close $fd1
-            close $fd2
+        if {[ipv4_port_is_free $port] && [ipv4_port_is_free [expr {$port + 10000}]]} {
             set ::last_port_attempted $port
             return $port
         }

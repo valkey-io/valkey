@@ -44,11 +44,13 @@
 #define RIO_FLAG_CLOSE_ASAP (1 << 2) /* Rio was closed asynchronously during the current rio operation. */
 #define RIO_FLAG_SKIP_RDB_CHECKSUM (1 << 3)
 #define RIO_FLAG_STREAMING_COMPRESSION (1 << 4) /* Input uses whole-stream compression. */
+#define RIO_FLAG_AOF_INTEGRITY (1 << 5)         /* Input is an AOF preamble protected by AOF integrity. */
 
 #define RIO_TYPE_FILE (1 << 0)
 #define RIO_TYPE_BUFFER (1 << 1)
 #define RIO_TYPE_CONN (1 << 2)
 #define RIO_TYPE_FD (1 << 3)
+#define RIO_TYPE_CONNSET (1 << 5)
 
 struct streamWriter;
 struct streamReader;
@@ -280,4 +282,6 @@ void rioSetReclaimCache(rio *r, int enabled);
 uint8_t rioCheckType(rio *r);
 void rioInitWithConnset(rio *r, connection **conns, int numconns);
 void rioFreeConnset(rio *r);
+void rioFreeConnectionFromConnset(rio *r, connection *conn_to_free);
+int rioConnsetConnErrno(rio *r, connection *conn);
 #endif

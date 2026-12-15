@@ -417,7 +417,7 @@ void testOnlyFreeClusterLinkOnBufferLimitReached(clusterLink *link) {
 
 /* Double the outbound reconnect backoff for a node, starting from the
  * default if it hasn't failed yet, and cap it at cluster-node-timeout. */
-static void clusterNodeGrowOutboundRetryDelay(clusterNode *node) {
+void clusterNodeGrowOutboundRetryDelay(clusterNode *node) {
     mstime_t reconnect_interval = server.cluster_node_timeout / 2;
     if (reconnect_interval <= 0) reconnect_interval = 1;
     mstime_t default_backoff = reconnect_interval / NODE_CONNECTION_RETRIES_PER_TIMEOUT;
@@ -541,7 +541,7 @@ void clusterConnectNodes(void) {
         connSetOwnerKind(link->conn, CONN_OWNER_CLUSTER_LINK);
         if (connConnect(link->conn, node->ip, node->cport, server.bind_source_addr, 0,
                         clusterLinkConnectHandler) == C_ERR) {
-            serverLog(LL_DEBUG, "Unable to connect to Cluster Node [%s]:%d -> %s", node->ip, node->cport,
+            serverLog(LL_VERBOSE, "Unable to connect to Cluster Node [%s]:%d -> %s", node->ip, node->cport,
                       server.neterr);
             clusterNodeGrowOutboundRetryDelay(node);
             freeClusterLink(link);

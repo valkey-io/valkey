@@ -2,25 +2,8 @@
 
 tags {external:skip cluster singledb} {
 
-# Millisecond gaps between consecutive failed-connect log lines for a peer.
-proc reconnect_failure_deltas {srv_idx node_id from_line} {
-    set stdout [srv $srv_idx stdout]
-    set content [exec tail -n +[expr {$from_line + 1}] $stdout]
-    set times {}
-    foreach line [split $content "\n"] {
-        if {([string match "*Connection with Node $node_id*" $line] ||
-             [string match "*Unable to connect to Cluster Node*" $line]) &&
-            [regexp {(\d\d):(\d\d):(\d\d)\.(\d\d\d)} $line -> h m s ms]} {
-            # scan as decimal: expr reads a leading zero as octal otherwise.
-            scan "$h $m $s $ms" {%d %d %d %d} h m s ms
-            lappend times [expr {(($h * 60 + $m) * 60 + $s) * 1000 + $ms}]
-        }
-    }
-    set deltas {}
-    for {set i 0} {$i < [llength $times] - 1} {incr i} {
-        lappend deltas [expr {[lindex $times [expr {$i + 1}]] - [lindex $times $i]}]
-    }
-    return $deltas
+proc outbound_retry_delay {client node_id} {
+    return [$client debug cluster-link-retry-delay $node_id]
 }
 
 start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
@@ -33,23 +16,19 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft c
         wait_for_raft_cluster_size 3
 
         set node2_id [$r2 CLUSTER MYID]
-        set from_line [count_log_lines 0]
+        assert_equal 0 [outbound_retry_delay $r0 $node2_id]
 
         exec kill -9 [srv -2 pid]
 
-        wait_for_condition 50 100 {
-            [llength [reconnect_failure_deltas 0 $node2_id $from_line]] >= 5
+        # Backoff must grow past its early steps and then settle at the cap
+        # (cluster-node-timeout) and stay there, not keep growing past it.
+        wait_for_condition 100 100 {
+            [outbound_retry_delay $r0 $node2_id] >= 1000
         } else {
-            fail "not enough reconnect attempts were logged while the peer was down"
+            fail "outbound backoff for the dead peer never reached the cap"
         }
         after 2000
-        set deltas [reconnect_failure_deltas 0 $node2_id $from_line]
-
-        assert {[lindex $deltas 0] < 500}
-        assert {[lindex $deltas end] > 700}
-        foreach d $deltas {
-            assert {$d < 2500}
-        }
+        assert_equal 1000 [outbound_retry_delay $r0 $node2_id]
 
         set established [CI 0 total_cluster_links_established_outbound]
         restart_server -2 true false
@@ -59,17 +38,14 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft c
             fail "node 0 did not reconnect to the restarted peer"
         }
         wait_for_raft_cluster_size 3
+        assert_equal 0 [outbound_retry_delay $r0 $node2_id]
 
-        # A fresh disconnect must back off from the default again.
-        set from_line2 [count_log_lines 0]
+        # A fresh disconnect must back off from the default again, not resume
+        # from the capped value the previous outage left behind.
         exec kill -9 [srv -2 pid]
-        wait_for_condition 50 100 {
-            [llength [reconnect_failure_deltas 0 $node2_id $from_line2]] >= 1
-        } else {
-            fail "no reconnect attempt was logged after the peer came back and died again"
-        }
-        set deltas2 [reconnect_failure_deltas 0 $node2_id $from_line2]
-        assert {[lindex $deltas2 0] < 500}
+        after 300
+        set delay [outbound_retry_delay $r0 $node2_id]
+        assert {$delay > 0 && $delay < 500}
 
         restart_server -2 true false
         wait_for_raft_cluster_size 3

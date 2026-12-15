@@ -2126,12 +2126,14 @@ start_server {
 
             # Read the replicated XNACK (skipping unrelated lines)
             set line ""
-            for {set i 0} {$i < 20} {incr i} {
+            set deadline [expr {[clock milliseconds] + 10000}]
+            while 1 {
                 set line [$rd read]
                 if {[string match {*XNACK*} $line]} break
+                if {[clock milliseconds] > $deadline} break
             }
             # Only applied IDs are relayed: 3-0 is not pending and no FORCE
-            # was given, so the replicated command ends exactly at "2-0".
+            # was given. The relative FAIL mode pins the final count.
             assert_match {*"XNACK" "stream" "grp" "FAIL" "IDS" "2" "1-0" "2-0"} $line
 
             # Run a second XNACK with the trailing options: FORCE creates
@@ -2142,9 +2144,11 @@ start_server {
             wait_for_ofs_sync $master $replica
 
             set line ""
-            for {set i 0} {$i < 20} {incr i} {
+            set deadline [expr {[clock milliseconds] + 10000}]
+            while 1 {
                 set line [$rd read]
                 if {[string match {*XNACK*FORCE*} $line]} break
+                if {[clock milliseconds] > $deadline} break
             }
             assert_match {*"XNACK"*"FAIL"*"IDS" "1" "3-0"*"RETRYCOUNT" "42"*"FORCE"*} $line
             $rd close
@@ -2229,6 +2233,7 @@ start_server {
             # Trigger rewrite, causing aof to change to XNACK ... RETRYCOUNT ... FORCE
             r bgrewriteaof
             waitForBgrewriteaof r
+            assert_equal ok [status r aof_last_bgrewrite_status]
             r debug loadaof
 
             # XNACK'd entries keep their state: id, ownership, idle time, delivery count.
@@ -2272,6 +2277,7 @@ start_server {
 
             r bgrewriteaof
             waitForBgrewriteaof r
+            assert_equal ok [status r aof_last_bgrewrite_status]
             r debug loadaof
 
             # Like XCLAIM FORCE JUSTID, replaying the rewritten XNACK must
@@ -2307,6 +2313,7 @@ start_server {
 
             r bgrewriteaof
             waitForBgrewriteaof r
+            assert_equal ok [status r aof_last_bgrewrite_status]
             r debug loadaof
 
             # Owned entries keep their owner and delivery counts exactly.

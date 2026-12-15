@@ -3384,7 +3384,10 @@ int rioWriteStreamDisownedPendingEntry(rio *r,
     if (rioWriteBulkString(r, "1", 1) == 0) return 0;
     if (rioWriteBulkStreamID(r, &id) == 0) return 0;
     if (rioWriteBulkString(r, "RETRYCOUNT", 10) == 0) return 0;
-    if (rioWriteBulkLongLong(r, nack->delivery_count) == 0) return 0;
+    long long retrycount = LLONG_MAX;
+    if (nack->delivery_count < (uint64_t)LLONG_MAX)
+        retrycount = (long long)nack->delivery_count;
+    if (rioWriteBulkLongLong(r, retrycount) == 0) return 0;
     if (rioWriteBulkString(r, "FORCE", 5) == 0) return 0;
     return 1;
 }

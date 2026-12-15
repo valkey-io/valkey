@@ -13,8 +13,10 @@ In addition to setting the delivery time of the message's PEL entry to 0,
 
 While waiting to be reclaimed, the PEL entry has no consumer listed as owning
 it. `XPENDING` reports the entry with an empty consumer name and an idle time
-of -1. And, `XREADGROUP` does not read the message, as it has a PEL entry. Thus,
-the message can only be reacquired with [XCLAIM](xclaim.md) or [XAUTOCLAIM](xautoclaim.md).
+of -1. And, [XREADGROUP](xreadgroup.md) does not read the message, as it has
+a PEL entry, unless the group cursor moves behind its ID via `XGROUP SETID`.
+Thus, the message can only be reacquired with [XCLAIM](xclaim.md) or
+[XAUTOCLAIM](xautoclaim.md).
 
 There are also 2 internal options: `FORCE` and `RETRYCOUNT`. These mirror the
 [XCLAIM](xclaim.md) options of the same names, but unlike [XCLAIM](xclaim.md)

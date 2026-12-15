@@ -94,7 +94,8 @@ Messages released for reclaim with [XNACK](xnack.md) are listed here as well;
 however, they are not owned by any consumer and had their delivery time reset,
 so `XPENDING` returns an empty string for the consumer name and -1 for the idle
 time. Such entries can only be acquired again with [XCLAIM](xclaim.md) or
-[XAUTOCLAIM](xautoclaim.md).
+[XAUTOCLAIM](xautoclaim.md), unless the group cursor is moved behind them with
+`XGROUP SETID`, in which case [XREADGROUP](xreadgroup.md) delivers them again.
 
 It is possible to pass an additional argument to the command, in order
 to see the messages having a specific owner:

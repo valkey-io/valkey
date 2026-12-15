@@ -203,8 +203,11 @@ proc test_replica_config_epoch_failover {type drop_nack} {
         } elseif {$type == "manual"} {
             R 3 CONFIG SET cluster-replica-no-failover yes
         }
-        R 3 DEBUG DROP-CLUSTER-PACKET-FILTER $CLUSTER_PACKET_TYPE_ALL
+        # Enable closing the link before the filter, so every dropped packet
+        # closes its link. Traffic queued on that link cannot be processed
+        # after the filter is lifted.
         R 3 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1
+        R 3 DEBUG DROP-CLUSTER-PACKET-FILTER $CLUSTER_PACKET_TYPE_ALL
 
         set R0_nodeid [R 0 cluster myid]
 

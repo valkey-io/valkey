@@ -1045,7 +1045,7 @@ static inline bool isPtrExceedingEnd(const char *ptr, size_t len, const char *en
  * If the string is able to be parsed, this function returns the number of
  * characters that were parsed. If the argument can't be parsed, it
  * returns 0. */
-static int sdsparsearg(const char *arg, const char *end, unsigned int *len, char *dst) {
+static size_t sdsparsearg(const char *arg, const char *end, size_t *len, char *dst) {
     const char *p = arg;
     int inq = 0;  /* set to 1 if we are in "quotes" */
     int insq = 0; /* set to 1 if we are in 'single quotes' */
@@ -1162,10 +1162,11 @@ sds *sdsnsplitargs_internal(const char *line, const char *end, int *argc) {
         while (*p && !isPtrExceedingEnd(p, 0, end) && isspace(*p)) p++;
         if (!(*p && !isPtrExceedingEnd(p, 0, end))) break;
 
-        unsigned int token_len = 0;
-        if (sdsparsearg(p, end, &token_len, NULL)) {
+        size_t token_len = 0;
+        /* Fail rather than let *argc overflow. */
+        if (*argc < INT_MAX && sdsparsearg(p, end, &token_len, NULL)) {
             sds current = sdsnewlen(SDS_NOINIT, token_len);
-            int parsed_len = sdsparsearg(p, end, NULL, current);
+            size_t parsed_len = sdsparsearg(p, end, NULL, current);
             assert(parsed_len > 0);
             p += parsed_len;
 

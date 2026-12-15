@@ -139,9 +139,12 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft}}
         wait_for_raft_cluster_size 3
         R 0 CLUSTER ADDSLOTSRANGE 0 100
 
+        # Node 2 has no voters once it applies its own NODE_FORGET. It can
+        # still know a member that reconnects to it before applying the
+        # NODE_FORGET, until that member is reaped.
         R 0 CLUSTER FORGET [R 2 CLUSTER MYID]
         wait_for_condition 50 100 {
-            [CI 0 cluster_known_nodes] == 2 && [CI 2 cluster_known_nodes] == 1
+            [CI 0 cluster_known_nodes] == 2 && [CI 2 cluster_size] == 0
         } else {
             fail "Node 2 wasn't removed"
         }

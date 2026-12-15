@@ -32,6 +32,7 @@
 #include "listpack.h"
 #include "sds.h"
 #include "server.h"
+#include "forkless.h"
 #include "ordered_index.h"
 #include "bio.h"
 #include "rio.h"
@@ -59,6 +60,12 @@ aofManifest *aofLoadManifestFromFile(sds am_filepath, int *checksum_mismatch);
 void aofManifestFreeAndUpdate(aofManifest *am);
 void aof_background_fsync_and_close(int fd);
 static void aofResetRetryBuf(void);
+
+static void processAofBioFlushResult(void);
+static int tryOffloadAofFlushToBio(void);
+/* Set when reply blocking turns on: the next flush is synchronous, see
+ * aofSyncNextFlush(). */
+static int aof_sync_next_flush = 0;
 
 /* ----------------------------------------------------------------------------
  * AOF Manifest file implementation.
@@ -1194,6 +1201,7 @@ void killAppendOnlyChild(void) {
  * at runtime using the CONFIG command. */
 void stopAppendOnly(void) {
     serverAssert(server.aof_state != AOF_OFF);
+    aof_sync_next_flush = 0;
     if (server.aof_fd != -1) {
         flushAppendOnlyFile(1);
         if (valkey_fsync(server.aof_fd) == -1) {
@@ -1214,6 +1222,9 @@ void stopAppendOnly(void) {
     server.aof_last_incr_size = 0;
     server.aof_last_incr_fsync_offset = 0;
     server.fsynced_reploff = -1;
+    atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
     atomic_store_explicit(&server.fsynced_reploff_pending, 0, memory_order_relaxed);
     killAppendOnlyChild();
     sdsfree(server.aof_buf);
@@ -1230,6 +1241,12 @@ int startAppendOnly(void) {
     serverAssert(server.aof_state == AOF_OFF);
 
     server.aof_state = AOF_WAIT_REWRITE;
+    /* Under reply blocking nothing becomes durable until the initial rewrite
+     * runs, and a forkless replica sync waits for its writes to be durable
+     * before it ends, while the rewrite cannot start until it ends. Cancel
+     * the sync: the replicas retry once the rewrite has started (see
+     * replicationWaitsForAofRewrite()). */
+    if (isReplyBlockingEnabled() && isForklessSaveInProgress()) forklessSaveCancelReplicaSync();
     if (hasActiveSaveOrChild() && server.child_type != CHILD_TYPE_AOF) {
         server.aof_rewrite_scheduled = 1;
         serverLog(LL_NOTICE, "AOF was enabled but there is already another background operation. An AOF background was "
@@ -1269,6 +1286,9 @@ int startAppendOnly(void) {
         serverLog(LL_WARNING, "AOF reopen, just ignore the last error.");
         server.aof_last_write_status = C_OK;
     }
+    atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
     return C_OK;
 }
 
@@ -1510,6 +1530,138 @@ static int aofWriteRetryBuf(void) {
     return C_OK;
 }
 
+int aofIOFlushInProgress(void) {
+    return atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire) == AOF_BIO_FLUSH_PENDING;
+}
+
+/* How long the in-flight offloaded AOF write has taken, in ms, or 0. */
+long long aofOffloadFlushInFlightMs(void) {
+    return aofIOFlushInProgress() ? (long long)(mstime() - server.aof_bio_flush_start) : 0;
+}
+
+/* Called from serverCron(). The node keeps answering while an offloaded write
+ * hangs, so a write that does not complete is treated as a disk error:
+ * - past the soft timeout of aof-offload-write-timeout, log it once (and count it);
+ * - past the hard timeout (15 seconds by default, to match
+ *   cluster-node-timeout; below that a stock node would only stall and recover
+ *   without a failover), exit, like the error path of an offloaded
+ *   'appendfsync always' write. */
+void aofOffloadFlushCheckStuck(void) {
+    long long ms = aofOffloadFlushInFlightMs();
+    if (ms == 0) return;
+    if (!server.aof_bio_flush_timed_out && server.aof_offload_soft_timeout > 0 &&
+        ms > server.aof_offload_soft_timeout) {
+        server.aof_bio_flush_timed_out = 1;
+        server.stat_aof_offload_flush_timeouts++;
+        serverLog(LL_WARNING, "Offloaded AOF write has been in flight for %lld ms (disk is busy?).", ms);
+    }
+    long long hard_timeout = server.aof_offload_hard_timeout;
+    if (hard_timeout > 0 && ms > hard_timeout) {
+        serverLog(LL_WARNING,
+                  "Can't persist AOF for fsync policy 'always': the offloaded write has been hung for %lld ms "
+                  "(aof-offload-write-timeout hard limit is %lld ms). Exiting...",
+                  ms, hard_timeout);
+        exit(1);
+    }
+}
+
+/* Make the next flushAppendOnlyFile() write and fsync on the main thread, as
+ * stock appendfsync always does, so replies queued before reply blocking was
+ * on (which carry no boundary) are not sent before their data is on disk. */
+void aofSyncNextFlush(void) {
+    aof_sync_next_flush = 1;
+}
+
+static void processAofBioFlushResult(void) {
+    int state = atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire);
+    if ((state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) && server.aof_bio_flush_timed_out) {
+        serverLog(LL_WARNING, "Offloaded AOF write completed after %lld ms.",
+                  (long long)(mstime() - server.aof_bio_flush_start));
+        server.aof_bio_flush_timed_out = 0;
+    }
+    if (state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) server.aof_bio_flush_buf_alloc = 0;
+    switch (state) {
+    case AOF_BIO_FLUSH_IDLE:
+    case AOF_BIO_FLUSH_PENDING:
+        /* Nothing to reap: no offloaded flush has completed yet. */
+        return;
+
+    case AOF_BIO_FLUSH_DONE: {
+        off_t nwritten = atomic_load_explicit(&server.aof_bio_flush_size, memory_order_relaxed);
+        server.aof_current_size += nwritten;
+        server.aof_last_incr_size += nwritten;
+        server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
+        server.aof_last_fsync = server.mstime;
+        /* Like the synchronous path: a write that succeeds clears an earlier
+         * write error, so writes stop failing with MISCONF. */
+        if (server.aof_last_write_status == C_ERR) {
+            serverLog(LL_NOTICE, "AOF write error looks solved. The server can write again.");
+            server.aof_last_write_status = C_OK;
+        }
+        atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
+        notifyReplyBlockingProgress();
+        return;
+    }
+
+    case AOF_BIO_FLUSH_ERR: {
+        int err = atomic_load_explicit(&server.aof_bio_flush_errno, memory_order_relaxed);
+        off_t partial = atomic_load_explicit(&server.aof_bio_flush_size, memory_order_relaxed);
+        server.aof_last_write_errno = err;
+        atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
+
+        /* Like the synchronous path: remove a partial command left by a short
+         * write, so the AOF still loads with aof-load-truncated no. */
+        if (partial > 0) {
+            serverLog(LL_WARNING, "Short write while writing to the AOF file: (nwritten=%lld)", (long long)partial);
+            if (ftruncate(server.aof_fd, server.aof_last_incr_size) == -1) {
+                serverLog(LL_WARNING,
+                          "Could not remove short write from the append-only file. The server may refuse "
+                          "to load the AOF the next time it starts.  ftruncate: %s",
+                          strerror(errno));
+            }
+        }
+
+        serverLog(LL_WARNING, "Can't persist AOF for fsync policy 'always': %s. Exiting...", strerror(err));
+        exit(1);
+    }
+
+    default: serverPanic("Unknown AOF bio flush state: %d", state);
+    }
+}
+
+void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask) {
+    UNUSED(el);
+    UNUSED(privdata);
+    UNUSED(mask);
+    char buf[64];
+    while (read(fd, buf, sizeof(buf)) == (ssize_t)sizeof(buf));
+    processAofBioFlushResult();
+}
+
+static int tryOffloadAofFlushToBio(void) {
+    if (server.aof_fsync != AOF_FSYNC_ALWAYS || sdslen(server.aof_buf) == 0 || aofIOFlushInProgress()) {
+        return C_ERR;
+    }
+
+    if (atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire) != AOF_BIO_FLUSH_IDLE) {
+        return C_ERR;
+    }
+
+    atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, memory_order_release);
+    server.aof_bio_flush_start = mstime();
+    server.aof_bio_flush_timed_out = 0;
+
+    /* The buffer still uses memory until the write completes; like aof_buf,
+     * it is not counted against maxmemory (freeMemoryGetNotCountedMemory()). */
+    server.aof_bio_flush_buf_alloc = sdsAllocSize(server.aof_buf);
+    bioCreateAofFsyncNotifyJob(server.aof_fd, server.aof_buf, server.primary_repl_offset);
+    server.aof_buf = sdsempty();
+    server.aof_flush_postponed_start = 0;
+    return C_OK;
+}
+
 /* Write the append only file buffer on disk.
  *
  * Since we are required to write the AOF before replying to the client,
@@ -1533,10 +1685,30 @@ void flushAppendOnlyFile(int force) {
     int sync_in_progress = 0;
     mstime_t latency;
 
+    processAofBioFlushResult();
+    if (aofIOFlushInProgress()) {
+        /* If not forced, return now. The next beforeSleep iteration will flush
+         * the accumulated in-memory buffer once this offloaded flush completes. */
+        if (!force) return;
+
+        /* Forced callers (shutdown, CONFIG appendonly no, AOF rewrite) need the
+         * data on disk now, so drain the bio worker synchronously. */
+        bioDrainWorker(BIO_AOF_FSYNC);
+        processAofBioFlushResult();
+    }
+    /* The worker may have finished (DONE or ERR) after the reap above saw
+     * PENDING and before aofIOFlushInProgress() saw it done. Reap it now:
+     * the code below would otherwise treat a failed job as flushed and
+     * publish its offset as fsynced. Only the main thread moves the state
+     * out of IDLE, so it is IDLE after this. */
+    processAofBioFlushResult();
     /* A partially written block must be completed before anything else is written. */
     if (sdslen(server.aof_retry_buf) > 0 && aofWriteRetryBuf() == C_ERR) return;
 
     if (sdslen(server.aof_buf) == 0) {
+        /* Nothing to write: the paths below fsync on the main thread if
+         * anything written is not fsynced, so the request is satisfied. */
+        aof_sync_next_flush = 0;
         /* Check if we need to do fsync even the aof buffer is empty,
          * because previously in AOF_FSYNC_EVERYSEC mode, fsync is
          * called only when aof buffer is not empty, so if users
@@ -1590,6 +1762,25 @@ void flushAppendOnlyFile(int force) {
                                  "without waiting for fsync to complete, this may slow down the server.");
         }
     }
+
+    if (aof_sync_next_flush) {
+        aof_sync_next_flush = 0;
+    } else if (server.bio_aof_offload_enabled && server.aof_fsync == AOF_FSYNC_ALWAYS && !force &&
+               /* Replicas write synchronously: offloading is not supported on replicas, which have no
+                * dirty key tracking. A pending offloaded write is always
+                * completed above before the synchronous path runs, so a role change loses nothing. */
+               iAmPrimary() &&
+               /* aof-integrity-check is not supported with the offloaded write, which writes no
+                * integrity header or checksum, so it is skipped while that is active. */
+               !server.aof_integrity_active &&
+               tryOffloadAofFlushToBio() == C_OK) {
+        /* The offloaded job always fsyncs, even with no-appendfsync-on-rewrite
+         * yes and a child running: replies are held until the fsync, so
+         * skipping it would hold them for the whole rewrite. This is
+         * deliberate, unlike the try_fsync path below. */
+        return;
+    }
+
     /* We want to perform a single write. This should be guaranteed atomic
      * at least if the filesystem we are writing is a real physical one.
      * While this will save us against the server being killed I don't think

@@ -2802,6 +2802,9 @@ static int updateAppendOnly(const char **err) {
             return 0;
         }
     }
+    /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
+     * AOF on, so toggling appendonly may enable or disable it. */
+    replyBlockingReset();
     return 1;
 }
 
@@ -2902,6 +2905,15 @@ int updateAppendFsync(const char **err) {
          * worker thread. */
         bioDrainWorker(BIO_AOF_FSYNC);
     }
+    /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
+     * AOF on, so toggling appendfsync may enable or disable it. */
+    replyBlockingReset();
+    return 1;
+}
+
+static int updateBioAofOffloadEnabled(const char **err) {
+    UNUSED(err);
+    replyBlockingReset();
     return 1;
 }
 
@@ -3422,6 +3434,43 @@ void rewriteConfigLatencyTrackingInfoPercentilesOutputOption(standardConfig *con
     rewriteConfigRewriteLine(state, name, line, 1);
 }
 
+/* aof-offload-write-timeout <soft-ms> <hard-ms>: the soft limit logs a warning
+ * once for an offloaded AOF write that is still in flight, the hard limit logs
+ * and exits. 0 disables the respective limit. */
+static int setConfigAofOffloadWriteTimeoutOption(standardConfig *config, sds *argv, int argc, const char **err) {
+    UNUSED(config);
+    long long soft, hard;
+    if (argc != 2) {
+        *err = "aof-offload-write-timeout requires two arguments: <soft-ms> <hard-ms>";
+        return 0;
+    }
+    if (!string2ll(argv[0], sdslen(argv[0]), &soft) || !string2ll(argv[1], sdslen(argv[1]), &hard) || soft < 0 ||
+        hard < 0) {
+        *err = "aof-offload-write-timeout arguments must be non-negative integers";
+        return 0;
+    }
+    if (soft != 0 && hard != 0 && soft > hard) {
+        *err = "aof-offload-write-timeout soft timeout must not be greater than the hard timeout";
+        return 0;
+    }
+    server.aof_offload_soft_timeout = soft;
+    server.aof_offload_hard_timeout = hard;
+    return 1;
+}
+
+static sds getConfigAofOffloadWriteTimeoutOption(standardConfig *config) {
+    UNUSED(config);
+    return sdscatprintf(sdsempty(), "%lld %lld", server.aof_offload_soft_timeout, server.aof_offload_hard_timeout);
+}
+
+static void
+rewriteConfigAofOffloadWriteTimeoutOption(standardConfig *config, const char *name, struct rewriteConfigState *state) {
+    UNUSED(config);
+    sds line = sdscatprintf(sdsnew(name), " %lld %lld", server.aof_offload_soft_timeout, server.aof_offload_hard_timeout);
+    int is_default = server.aof_offload_soft_timeout == 2000 && server.aof_offload_hard_timeout == 15000;
+    rewriteConfigRewriteLine(state, name, line, !is_default);
+}
+
 static int applyClientMaxMemoryUsage(const char **err) {
     UNUSED(err);
     listIter li;
@@ -3521,6 +3570,7 @@ standardConfig static_configs[] = {
     createBoolConfig("lua-enable-insecure-api", "lua-enable-deprecated-api", MODIFIABLE_CONFIG | HIDDEN_CONFIG | PROTECTED_CONFIG, server.lua_enable_insecure_api, 0, NULL, updateLuaEnableInsecureApi),
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
+    createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
@@ -3742,6 +3792,7 @@ standardConfig static_configs[] = {
     createSpecialConfig("bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigSocketBindOption, getConfigBindOption, rewriteConfigSocketBindOption, applyBind),
     createSpecialConfig("rdma-bind", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigRdmaBindOption, getConfigRdmaBindOption, rewriteConfigRdmaBindOption, applyRdmaBind),
     createSpecialConfig("replicaof", "slaveof", IMMUTABLE_CONFIG | MULTI_ARG_CONFIG, setConfigReplicaOfOption, getConfigReplicaOfOption, rewriteConfigReplicaOfOption, NULL),
+    createSpecialConfig("aof-offload-write-timeout", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigAofOffloadWriteTimeoutOption, getConfigAofOffloadWriteTimeoutOption, rewriteConfigAofOffloadWriteTimeoutOption, NULL),
     createSpecialConfig("latency-tracking-info-percentiles", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, setConfigLatencyTrackingInfoPercentilesOutputOption, getConfigLatencyTrackingInfoPercentilesOutputOption, rewriteConfigLatencyTrackingInfoPercentilesOutputOption, NULL),
 
     /* NULL Terminator, this is dropped when we convert to the runtime array. */

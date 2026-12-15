@@ -317,8 +317,9 @@ the same link. This exchange identifies both sides and occurs on
 every connection: initial joins, reconnections, and new links to
 nodes learned via AE.
 
-After HI completes, the leader sends AE to bring the peer up to
-date. A follower retries any deferred proposals to the leader.
+The leader waits for HI before sending AE or INSTALL_SNAPSHOT on a new
+outbound link. A follower retries any deferred proposals when it receives
+HI from the leader.
 
 ## Cluster Formation (MEET/ADD_ME/WELCOME)
 
@@ -501,6 +502,14 @@ the target. A failed voter keeps its vote until a learner can replace it.
 With `yes`, a member becomes a voter even above the target. With `no`,
 it stays a learner, and a leader with `no` hands over leadership to
 another voter first.
+
+With 3 to 64 known availability zones among healthy, willing members,
+the leader prefers to promote `auto` learners from zones with fewer voters.
+If one zone holds a majority, the leader can adjust the voting set even after
+reaching the target.
+For example, balancing stops at 2/2/1 because losing any one zone leaves at
+least three of the five voters. With more than 64 zones, the leader skips
+zone balancing and follows the usual voter policy.
 
 ## Failure Detection
 
@@ -867,10 +876,9 @@ Slot migration markers (`[slot->…]` and `[slot-<-…]`) aren't part of the
 snapshot, since they are local to a shard and propagated through
 replication.
 
-The leader keeps resending the snapshot until the follower acknowledges
-that it has installed it, at most every half node timeout. A lost
-snapshot is therefore resent, but a slow follower doesn't get one on
-every heartbeat.
+The leader retries an unacknowledged snapshot at most once per half node
+timeout on the same link. After reconnecting, it can resend the snapshot
+as soon as it receives HI.
 
 ### No-op entry on election
 
@@ -986,10 +994,6 @@ reconnect, which starts a new transfer. Otherwise it times out.
 ## Future Work
 
 - Chained learner replication.
-- Balancing voters over availability zones: the leader can use the
-  per-node availability-zone info to add/remove voters so that voters
-  are spread across at least 3 zones, letting the cluster survive a
-  single zone outage.
 - Cluster merging via MEET: when two independently configured clusters
   are joined via CLUSTER MEET, the clusters should merge, either
   atomically or not.

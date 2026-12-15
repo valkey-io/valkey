@@ -602,9 +602,9 @@ proc find_available_port {start count} {
             set port $start
         }
         set fd1 -1
-        # A wildcard Tcl listener can succeed on IPv6 even if IPv4 is busy.
-        if {[catch {set fd1 [socket -server {} -myaddr 127.0.0.1 $port]}] ||
-            [catch {set fd2 [socket -server {} -myaddr 127.0.0.1 [expr $port+10000]]}]} {
+        # Cover wildcard IPv4 listeners without Tcl falling back to IPv6.
+        if {[catch {set fd1 [socket -server {} -myaddr 0.0.0.0 $port]}] ||
+            [catch {set fd2 [socket -server {} -myaddr 0.0.0.0 [expr $port+10000]]}]} {
             if {$fd1 != -1} {
                 close $fd1
             }

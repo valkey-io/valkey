@@ -78,3 +78,15 @@ test "Port selection skips an occupied IPv4 loopback port" {
     set port [lindex [fconfigure $listener -sockname] end]
     assert_error {Can't find a non busy port*} {find_available_port $port 1}
 }
+
+# Linux routes all of 127.0.0.0/8 to loopback without adding aliases.
+if {$::tcl_platform(os) eq "Linux"} {
+    foreach offset {0 10000} {
+        test "Port selection rejects an IPv4 collision at offset $offset on another address" {
+            set port [find_available_port $::baseport $::portcount]
+            set listener [socket -server {} -myaddr 127.0.0.2 [expr {$port + $offset}]]
+            test_defer [list close $listener]
+            assert_error {Can't find a non busy port*} {find_available_port $port 1}
+        }
+    }
+}

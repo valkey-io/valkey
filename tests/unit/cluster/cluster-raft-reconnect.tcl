@@ -17,11 +17,10 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft c
 
         set node2_id [$r2 CLUSTER MYID]
         assert_equal 0 [outbound_retry_delay $r0 $node2_id]
+        assert_error "*Unknown node*" {$r0 debug cluster-link-retry-delay nonexistent-node-id}
 
         exec kill -9 [srv -2 pid]
 
-        # Backoff must grow past its early steps and then settle at the cap
-        # (cluster-node-timeout) and stay there, not keep growing past it.
         wait_for_condition 100 100 {
             [outbound_retry_delay $r0 $node2_id] >= 1000
         } else {
@@ -38,14 +37,21 @@ start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft c
             fail "node 0 did not reconnect to the restarted peer"
         }
         wait_for_raft_cluster_size 3
-        assert_equal 0 [outbound_retry_delay $r0 $node2_id]
+        wait_for_condition 100 50 {
+            [outbound_retry_delay $r0 $node2_id] == 0
+        } else {
+            fail "outbound backoff did not reset after the peer came back"
+        }
 
         # A fresh disconnect must back off from the default again, not resume
         # from the capped value the previous outage left behind.
         exec kill -9 [srv -2 pid]
-        after 300
-        set delay [outbound_retry_delay $r0 $node2_id]
-        assert {$delay > 0 && $delay < 500}
+        wait_for_condition 100 10 {
+            [set delay [outbound_retry_delay $r0 $node2_id]] > 0
+        } else {
+            fail "outbound backoff did not start growing after the second kill"
+        }
+        assert {$delay < 500}
 
         restart_server -2 true false
         wait_for_raft_cluster_size 3

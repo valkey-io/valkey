@@ -490,8 +490,7 @@ int handleDebugClusterCommand(client *c) {
         addReplyLongLong(c, n->replica_priority);
         return 1;
     } else if (c->argc == 3 && !strcasecmp(objectGetVal(c->argv[1]), "CLUSTER-LINK-RETRY-DELAY")) {
-        /* Current outbound reconnect backoff for the given node, for testing
-         * that it grows and caps without depending on connect-failure logs. */
+        /* Current outbound reconnect backoff for the given node. */
         clusterNode *n = clusterLookupNode(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])));
         if (!n) {
             addReplyErrorFormat(c, "Unknown node %s", (char *)objectGetVal(c->argv[2]));

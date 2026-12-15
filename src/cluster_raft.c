@@ -3560,9 +3560,7 @@ static void clusterRaftDetectFailures(mstime_t now) {
             /* For failed nodes, drop stale links periodically so
              * clusterConnectNodes can establish a fresh connection.
              * This allows the leader to detect recovery via AE_ACK.
-             * Grow the outbound backoff too, same as a failed connect:
-             * otherwise this periodic drop keeps reconnecting at
-             * whatever rate it last saw, instead of backing off. */
+             * Grow the outbound backoff, or this bypasses it. */
             if (node->link) {
                 clusterNodeRaftData *rd = RAFT_NODE(node);
                 if (rd->last_ack_time > 0 &&

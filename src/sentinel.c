@@ -258,6 +258,7 @@ typedef struct sentinelValkeyInstance {
     mstime_t failover_delay_logged;                  /* For what failover_start_time value we
                                                       * logged the failover delay. */
     struct sentinelValkeyInstance *promoted_replica; /* Promoted replica instance. */
+    int failover_to_pending;                         /* Unanswered EXECs of sentinelFailoverTo(). */
     /* Scripts executed to notify admin or reconfigure clients: when they
      * are set to NULL no script is executed. */
     sds notification_script;
@@ -1391,6 +1392,7 @@ sentinelValkeyInstance *createSentinelValkeyInstance(char *name,
     ri->failover_timeout = sentinel_default_failover_timeout;
     ri->failover_delay_logged = 0;
     ri->promoted_replica = NULL;
+    ri->failover_to_pending = 0;
     ri->notification_script = NULL;
     ri->client_reconfig_script = NULL;
     ri->info = NULL;
@@ -4870,9 +4872,10 @@ char *sentinelGetLeader(sentinelValkeyInstance *primary, uint64_t epoch) {
  *
  * A reply that is not EXEC's (for example "EXEC without MULTI" when MULTI was
  * rejected, in which case FAILOVER may have run on its own) is left to the
- * promotion timeout as before. A late reply cannot reach a newer failover: the
- * PING queued behind EXEC would get the link closed first, and a closed link
- * calls back with no reply. */
+ * promotion timeout as before. The reply can come after its failover timed out
+ * and a newer one started (the link is kept unless PINGs go unanswered for half
+ * of down-after-milliseconds): replies on a link come in order, so a reply that
+ * leaves another EXEC pending is from an earlier failover and is ignored. */
 static void sentinelFailoverToReplyCallback(valkeyAsyncContext *c, void *reply, void *privdata) {
     sentinelValkeyInstance *ri = privdata;
     instanceLink *link = c->data;
@@ -4880,11 +4883,13 @@ static void sentinelFailoverToReplyCallback(valkeyAsyncContext *c, void *reply, 
     bool paused = false;
     const char *err;
 
+    /* Count every reply, including the empty one of a closed link. */
+    ri->failover_to_pending--;
     if (!reply || !link) return;
     link->pending_commands--;
 
     /* Only act on the failover this EXEC was sent for. */
-    if (!(ri->flags & SRI_FAILOVER_IN_PROGRESS) || !(ri->flags & SRI_COORD_FAILOVER) ||
+    if (ri->failover_to_pending > 0 || !(ri->flags & SRI_FAILOVER_IN_PROGRESS) || !(ri->flags & SRI_COORD_FAILOVER) ||
         ri->failover_state != SENTINEL_FAILOVER_STATE_WAIT_PROMOTION)
         return;
 
@@ -4955,6 +4960,7 @@ int sentinelFailoverTo(sentinelValkeyInstance *ri, const sentinelAddr *addr, mst
                                 sentinelInstanceMapCommand(ri, "EXEC"));
     if (retval == C_ERR) return retval;
     ri->link->pending_commands++;
+    ri->failover_to_pending++;
 
     return C_OK;
 }

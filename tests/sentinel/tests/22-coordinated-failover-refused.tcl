@@ -187,8 +187,52 @@ test "A FAILOVER rejected before EXEC aborts the failover at once" {
     assert_equal master [RI $master_id role]
 }
 
+test "A late refusal from an earlier failover does not abort a newer one" {
+    # Keep the links to the paused primary open, and the other Sentinels quiet.
+    foreach_sentinel_id id {
+        S $id SENTINEL SET mymaster down-after-milliseconds 60000
+        test_defer [list S $id SENTINEL SET mymaster down-after-milliseconds 2000]
+    }
+    # The first failover's FAILOVER is an unknown command, so its EXEC fails.
+    S 0 SENTINEL SET mymaster rename-command FAILOVER NOSUCHFAILOVER
+    test_defer {S 0 SENTINEL SET mymaster rename-command FAILOVER FAILOVER failover-timeout 60000}
+
+    set port [RPort $master_id]
+    set rd [subscribe_refused_events]
+    set pid [get_instance_attrib valkey $master_id pid]
+    pause_process $pid
+    test_defer_fail [list catch [list R $master_id CLIENT UNPAUSE]]
+    start_coordinated_failover
+    wait_for_condition [retries] 100 {
+        [dict get [S 0 SENTINEL PRIMARY mymaster] failover-state] eq {wait_promotion}
+    } else {
+        fail "The first failover did not reach wait_promotion"
+    }
+    S 0 SENTINEL SET mymaster failover-timeout 2000
+    wait_for_condition [retries] 100 {
+        [failover_in_progress] == 0
+    } else {
+        fail "The first failover did not time out"
+    }
+    # Its EXEC is still waiting for a reply when the next failover starts.
+    S 0 SENTINEL SET mymaster rename-command FAILOVER FAILOVER failover-timeout 60000
+    start_coordinated_failover
+    wait_for_condition [retries] 100 {
+        [dict get [S 0 SENTINEL PRIMARY mymaster] failover-state] eq {wait_promotion}
+    } else {
+        fail "The second failover did not reach wait_promotion"
+    }
+    resume_process $pid
+
+    wait_for_condition [retries] 100 {
+        [dict get [S 0 SENTINEL PRIMARY mymaster] port] != $port
+    } else {
+        fail "The second failover did not complete: [received $rd]"
+    }
+    assert_no_match {*-failover-abort-refused*} [received $rd]
+}
+
 test "Restore the Sentinels' default INFO and hello periods" {
-    wait_for_target_online $master_id $target
     foreach_sentinel_id id {
         S $id sentinel debug info-period 10000
         S $id sentinel debug publish-period 2000

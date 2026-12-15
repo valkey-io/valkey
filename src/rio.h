@@ -45,6 +45,10 @@
 #define RIO_FLAG_SKIP_RDB_CHECKSUM (1 << 3)
 #define RIO_FLAG_STREAMING_COMPRESSION (1 << 4) /* Input uses whole-stream compression. */
 #define RIO_FLAG_AOF_INTEGRITY (1 << 5)         /* Input is an AOF preamble protected by AOF integrity. */
+/* Per-string LZF was sampled at save start (RIO_FLAG_STRING_LZF says whether it
+ * is on), instead of following the live rdbcompression config. */
+#define RIO_FLAG_STRING_LZF_SAMPLED (1 << 6)
+#define RIO_FLAG_STRING_LZF (1 << 7)
 
 #define RIO_TYPE_FILE (1 << 0)
 #define RIO_TYPE_BUFFER (1 << 1)

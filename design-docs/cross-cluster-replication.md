@@ -1,19 +1,10 @@
 # Valkey Cross Cluster Replication design
 
-## Status and open questions
-
-This design is a work in progress. V1 streams from the current upstream shard primary.
-The feature request and the follow-up proposal for replica sources are tracked separately. [CCR tracking issue](https://github.com/valkey-io/valkey/issues/3066) · [Replica sources](https://github.com/valkey-io/valkey/issues/6002)
-
-- What durable evidence can a newly promoted shard use to reestablish its write fence or a pending slot grant?
-- How should a full sync reconstruct an interrupted slot handoff when a migration marker is outside the backlog?
-- What wire format should carry the migration markers and downstream handoff messages?
-
 # Table of contents
 
-- [Status and open questions](#status-and-open-questions)
 - [Introduction](#introduction)
   - [CCR rules](#ccr-rules)
+  - [Control plane and operator responsibilities](#control-plane-and-operator-responsibilities)
   - [Definitions](#definitions)
 - [Valkey commands](#valkey-commands)
   - [`CLUSTER SLOTDIFF`](#cluster-slotdiff)
@@ -21,16 +12,18 @@ The feature request and the follow-up proposal for replica sources are tracked s
     - [Shard number mismatch](#shard-number-mismatch)
     - [Shards match but slots mismatch](#shards-match-but-slots-mismatch)
     - [Align slot ownership before enabling CCR](#align-slot-ownership-before-enabling-ccr)
-  - [`CLUSTER SHARDWRITEMODE`](#cluster-shardwritemode)
+  - [`CLUSTER SHARDMODE`](#cluster-shardmode)
   - [`CLUSTER SHARDREPLICATE`](#cluster-shardreplicate)
     - [Detaching and changing the upstream](#detaching-and-changing-the-upstream)
   - [`CLUSTER MYSHARD`](#cluster-myshard)
     - [Discovering the upstream shard over IPv4 or IPv6](#discovering-the-upstream-shard-over-ipv4-or-ipv6)
-  - [`CLUSTER CCRINFO`](#cluster-ccrinfo)
+  - [`CLUSTER INFO [CCR]`](#cluster-info-ccr)
     - [Upstream view of multiple downstream shards](#upstream-view-of-multiple-downstream-shards)
     - [Downstream view of its upstream shard](#downstream-view-of-its-upstream-shard)
 - [Shard configuration persistence](#shard-configuration-persistence)
-- [Version compatibility](#version-compatibility)
+  - [Control plane verification](#control-plane-verification)
+  - [AOF recovery](#aof-recovery)
+- [Valkey version compatibility](#valkey-version-compatibility)
 - [CCR authentication](#ccr-authentication)
 - [Connection management](#connection-management)
   - [Transient disconnect](#transient-disconnect)
@@ -40,14 +33,17 @@ The feature request and the follow-up proposal for replica sources are tracked s
   - [Intra-cluster failover](#intra-cluster-failover)
   - [Cross-cluster failover and emergency detach](#cross-cluster-failover-and-emergency-detach)
   - [Coordinated switchover](#coordinated-switchover)
+- [Shard management during CCR](#shard-management-during-ccr)
 - [Slot migration during CCR](#slot-migration-during-ccr)
   - [When downstream B may serve the slot](#when-downstream-b-may-serve-the-slot)
   - [Example messages for one slot move](#example-messages-for-one-slot-move)
+  - [CCR link loss during slot migration](#ccr-link-loss-during-slot-migration)
 
 # Introduction
 
 This proposal describes how two independent Valkey clusters can replicate data from one cluster to the other, similar to [cross-cluster replication in OpenSearch](https://docs.opensearch.org/latest/tuning-your-cluster/replication-plugin/index/).
-Replication is enabled one shard at a time and is one direction only (Active - Passive) using Valkey existing async replication mechanism.
+CCR uses Valkey’s ordinary asynchronous primary-replica replication, one shard pair at a time.
+The downstream shard primary follows the upstream shard primary, applies its updates, and replicates them to its own local replicas.
 A common disaster recovery use case is keeping a copy of a Valkey cluster’s data in a second geographic region.
 Applications can read from the downstream cluster locally, and operators can switch writes to it during planned maintenance or disaster recovery.
 This design adds commands for pairing and inspection, and a protocol for moving a slot migration info over replication between clusters while the two replication streams can lag independently.
@@ -57,16 +53,27 @@ This design adds commands for pairing and inspection, and a protocol for moving 
 - At attachment, both clusters must have the same shard count and matching slot ranges on paired shards.
 - Local replica counts may differ.
 - Each shard keeps its native ID and both upstream and downstream record paired shard IDs.
-- Each upstream shard can pair with one shard in several downstream clusters, and the control plane coordinates attachment and verifies that every intended shard pair is attached.
-- Each upstream primary feeds its local replicas using ordinary in-cluster replication and separately sends the same ordered replication history over a separate connection to its paired downstream primary.
+- Each CCR stream stays within its configured shard pair for the lifetime of the attachment. Reconnects, failovers and slot migrations preserve the pairing. Switching to a different upstream shard requires a fresh attachment and a full sync.
+- Each upstream shard can pair with one shard in each of several downstream clusters.
+- Each upstream primary sends the same ordered replication history to its local replicas and to each paired downstream primary over separate connections.
 - Each downstream primary feeds its own local replicas.
-- Matching slot check within a cluster prevents pairing two shards in the same downstream cluster to one upstream shard.
+- The control plane pairs slotless shards one-to-one. [`CLUSTER SHARDREPLICATE`](#cluster-shardreplicate) rejects an attachment if another shard in the same downstream cluster already follows the selected upstream shard ID.
 - Because shards attach independently, one upstream shard can be paired with its intended downstream shard while another is still unpaired or paired with a shard in a different downstream cluster.
-- Before declaring setup complete, the control plane must verify that every participating upstream shard is paired with its intended counterpart in the intended downstream cluster.
-- Valkey enforces shard write mode, validates peer shards, reconnects streams and owns each local slot map.
-- The operator or control plane provisions the clusters, prepares their slot layouts, authorizes attachment and chooses when to reverse CCR.
 - Cluster-bus traffic stays within each cluster.
 
+## Control plane and operator responsibilities
+
+The control plane or an operator provisions the clusters, prepares their slot layouts, authorizes attachments and decides when to reverse replication.
+Valkey enforces `SHARDMODE`, validates peer shards, reconnects replication streams and maintains each cluster’s slot map.
+
+`CLUSTER SHARDMODE` and `CLUSTER SHARDREPLICATE` affect only the addressed shard.
+For a cluster-wide operation, the control plane or operator coordinates each step across all participating shards.
+
+1. Use `CLUSTER SHARDS` to identify the current primary of each participating shard.
+2. Send the appropriate command to each primary. For example, attaching a three-shard downstream cluster requires a separate `CLUSTER SHARDREPLICATE` command on each of its three primaries.
+3. [Verify the result on every participating shard](#control-plane-verification) before proceeding. If a primary changes, rediscover the shard’s members and repeat verification on the new primary and eligible replicas.
+
+Before declaring setup complete, confirm that every upstream shard is attached to its intended counterpart in each participating downstream cluster.
 
 ## Definitions
 
@@ -263,9 +270,10 @@ block-beta
     class B,BA,BB,BC before
 ```
 
-1. Connect to the returned source primary, downstream A at `[2001:db8:1::10]:6379`.
+1. Run `CLUSTER SHARDS` on the downstream cluster to map the source and target shard IDs from `CLUSTER SLOTDIFF` to each current primary’s node ID and endpoint.
+   Connect to the source primary, downstream A at `[2001:db8:1::10]:6379`.
    Verify that its node ID and the target’s primary role still match the plan.
-   If either primary or the slot map has changed, refresh the diff.
+   If either primary or the slot map has changed, rerun `CLUSTER SLOTDIFF` and repeat the lookup.
 2. On downstream A, run the following command with the inclusive range and **downstream B’s primary node ID**:
 
    ```text
@@ -279,31 +287,38 @@ block-beta
 The control plane can now set each downstream shard to read-only and attach all three shard pairs.
 See [Atomic slot migration](https://valkey.io/topics/atomic-slot-migration/) for details.
 
-## `CLUSTER SHARDWRITEMODE`
+## `CLUSTER SHARDMODE`
 
 ```text
-CLUSTER SHARDWRITEMODE READONLY
-CLUSTER SHARDWRITEMODE READWRITE
+CLUSTER SHARDMODE READONLY
+CLUSTER SHARDMODE READWRITE
 ```
 
 Run either form on the shard’s current primary.
 Command is idempotent so it can be repeated on the same shard if needed.   
-`READONLY` rejects client writes to that shard primary while replication continues.
+`READONLY` rejects client writes and [slot management commands](#slot-migration-during-ccr) on the shard while replication continues.
+The restriction follows the shard’s write mode, regardless of its CCR role or attachment status.
+Operators can still add nodes with `CLUSTER MEET` and configure local replicas with `CLUSTER REPLICATE` subject to the usual command checks.
 `READWRITE` returns an error while an incoming attachment exists, including while its stream is disconnected.
 Detach the shard before enabling client writes.
 
-While shard is in READONLY mode it  must never delete keys because its TTL elapsed locally or evict a key to satisfy its own memory policy.
-This rule also applies while the CCR stream is disconnected.
+While shard is in READONLY mode it must never delete keys with DEL command, because its TTL elapsed locally or evict a key to satisfy its own memory policy.
+This follows the behavior of regular replica nodes and also applies while the CCR stream is disconnected.
+Once a key’s TTL expires, client reads treat the key as missing, but the downstream retains it until it applies the deletion from the upstream.
 The upstream determines when keys expire or are evicted, and the downstream applies the resulting deletions in replication order.
 
-The shard primary replicates the write mode and its version to its local replicas through the shard’s replication stream.
+The shard primary increments `shard_mode_version` by one each time the mode changes.
+Repeating the current mode leaves the version unchanged.
+The primary sends the mode and version to its local replicas through the shard’s replication stream.
 This propagation stays within the shard and uses no cluster gossip.
 The paired shard in the other cluster manages its own write mode.
-Operators check the local shard’s applied mode and version through `CLUSTER SHARDS` which will expose a new field `shard_write_mode`.
-This is used during CCR attachment and during coordinated switchover to fence writes.
 
+For example, a primary changes from `READONLY` at version 17 to `READWRITE` at version 18 and back to `READONLY` at version 19.
+A replica still at version 17 reports the expected mode but has yet to apply the intervening `READWRITE` command.
+The control plane waits for that replica to persist `READONLY` at version 19 before treating it as fenced.
+
+Before attaching a shard or switching writers, the control plane [verifies the persisted write mode and version](#control-plane-verification) on the primary and every replica eligible for promotion.
 Both write modes follow the shard-local acknowledgment and recovery rules in [Shard configuration persistence](#shard-configuration-persistence).
-Client writes stay fenced while a mode change is pending.
 
 ```mermaid
 block-beta
@@ -330,17 +345,29 @@ CLUSTER SHARDREPLICATE 2001:db8::10 6379
 CLUSTER SHARDREPLICATE NO ONE
 ```
 
-- For a new or changed endpoint, the downstream shard primary checks that its own write mode is `READONLY`.
+The supplied IP and port are a seed for discovery only. The downstream identifies the attachment by the verified upstream shard ID and saves the shard’s full membership. It does not store or report the seed separately.
+
+- For an attachment request, the downstream shard primary checks that its own write mode is `READONLY`.
 - If the mode is `READWRITE`, it rejects the request before starting replication or replacing data.
-- A new or changed attachment rechecks slot ownership against the upstream partner, even after a successful `CLUSTER SLOTDIFF` preflight.
-- A mismatch fails the attachment before data transfer and the control plane will need to align the slots to shards.
-- On a match, the downstream primary records an attachment to the verified upstream shard.
+- The downstream primary reruns `CLUSTER SLOTDIFF`. A cluster-wide `MATCH` is necessary but does not validate the supplied endpoint.
+- It runs `CLUSTER MYSHARD` on that endpoint. The returned slot ranges must match the addressed downstream shard’s ranges exactly. For shards with slots, the returned shard ID must match the upstream ID paired with that downstream shard in `shard_pairs`.
+- If both shards have no slots, the control plane selects the pair by running `CLUSTER SHARDREPLICATE` on the intended downstream primary with the chosen upstream shard’s endpoint. Subsequent attachment checks use the saved upstream shard ID even if `SLOTDIFF` suggests a different pairing.
+- For a slotless pair, `CLUSTER SHARDREPLICATE` checks for duplicate attachments as described below.
+- If any check fails, the primary rejects the request and leaves the existing attachment and data unchanged. It saves the attachment and starts synchronization only after all checks pass.
+
+**Duplicate check for slotless pairs.** The downstream primary performs this check during `CLUSTER SHARDREPLICATE`, before saving the attachment or starting synchronization.
+
+1. Mark the upstream shard ID returned by `CLUSTER MYSHARD` as pending locally. Make it visible to other primaries before querying them.
+2. Ask every other primary in the same downstream cluster whether the ID is in use. A promoted primary replies `UNKNOWN` until it [verifies its current configuration](#control-plane-verification). Once verified, it reports `IN_USE` for a saved or pending attachment to that ID, even if the link is down, and `UNUSED` otherwise.
+3. Proceed only if every other primary replies `UNUSED` and the set of primaries is unchanged. Save the attachment before clearing the pending ID. On any other reply, timeout or primary change, reject the request and clear only this request’s pending ID.
+
+If two downstream primaries try to attach to the same upstream shard concurrently, both requests may fail. The control plane can then retry them one at a time.
 
 `CLUSTER SHARDREPLICATE <ip> <port>` requests attachment to the specified upstream.
 `CLUSTER SHARDREPLICATE NO ONE` requests detachment from the configured upstream.
-Both forms are idempotent. If the requested attachment configuration is already durably saved, the primary returns `OK` with the same attachment version.
-For a change, the primary saves the new configuration and version in its local `nodes.conf`, returns `OK`, and propagates the change asynchronously to its local replicas.
-Before proceeding, the control plane checks the persisted attachment version and configuration on every node in the shard.
+Both forms are idempotent. A verified retry for the same upstream shard preserves the existing attachment and checkpoint.
+For a change, the primary saves the new attachment configuration in its local `nodes.conf`, returns `OK`, and propagates the change asynchronously to its local replicas.
+Control plane checks that every node in the shard has saved the intended upstream shard ID after attach or cleared it after detach.
 It polls replicas that are offline or behind and can safely repeat the command on the current primary if the desired configuration still needs to be applied.
 See [Shard configuration persistence](#shard-configuration-persistence) for recovery after a primary change.
 
@@ -364,13 +391,25 @@ sequenceDiagram
     participant C as Control plane
     participant D as Downstream primary
     participant U as Upstream primary
-    C->>D: SHARDREPLICATE
+    participant P as Other downstream primaries
+    C->>D: SHARDREPLICATE for a fresh attachment
     Note over D: Require READONLY before attaching.
-    D->>U: Authenticate and query slot ownership
-    U-->>D: Shard ID and slot ranges
-    Note over D: Reject a mismatch before data transfer.
-    D->>U: Start replication handshake
-    U-->>D: Initial snapshot, then updates
+    Note over D: Require a cluster-wide SLOTDIFF match.
+    D->>U: Authenticate and run CLUSTER MYSHARD
+    U-->>D: Shard ID, slot ranges and all shard members
+    opt Both shards have no slots
+        D->>D: Mark upstream shard ID as pending
+        D->>P: Is this ID saved or pending?
+        P-->>D: UNUSED, IN_USE or UNKNOWN from each primary
+    end
+    alt All attachment checks pass
+        D->>D: Save shard ID and membership, then clear any pending ID
+        D->>U: Start replication handshake
+        U-->>D: Initial snapshot, then updates
+    else An attachment check fails
+        D->>D: Clear any pending ID for this request
+        D-->>C: Reject request and preserve existing attachment and data
+    end
 ```
 
 **A fresh attachment replaces the downstream shard’s entire dataset.**
@@ -381,11 +420,13 @@ Control plane will check replication progress separately before declaring the in
 
 ### Detaching and changing the upstream
 
-- **Same endpoint.** Repeating the configured seed IP and port returns `OK`, even when the stream is disconnected. The retry preserves sync progress and does not start another full sync.
-- **Different endpoint.** Specify the new seed IP and port directly on the downstream primary. It validates the new endpoint before switching. If validation fails, the existing attachment remains in place. A successful switch to a different upstream shard creates a fresh attachment and starts an initial full sync.
-- **Detach.** `NO ONE` stops the incoming stream and reconnect attempts, clears the upstream identity and addresses, and preserves the current data and write mode. It can complete while the upstream is unreachable. Repeating it on an already detached shard returns `OK` with the same version.
+- **Same upstream shard.** If the supplied endpoint is verified as a member of the attached shard, the downstream refreshes the saved membership and returns `OK` without resetting the checkpoint or starting another full sync.
+- **Unreachable endpoint.** If the downstream cannot reach the supplied endpoint to verify the shard ID, it returns a retryable error and keeps the existing attachment and cached membership.
+- **Different upstream shard.** The downstream repeats the cluster-wide and shard-pair checks before switching. A successful switch creates a fresh attachment and starts an initial full sync.
+- **Detach.** `NO ONE` stops the incoming stream and reconnect attempts, clears the configured upstream identity and addresses, and preserves the current dataset and write mode. It can complete while the upstream is unreachable. Repeating it on an already detached shard returns `OK`.
+  Each node retains the last valid checkpoint for that attachment with the data it applied, including across restart and promotion. Repeating `NO ONE` preserves this checkpoint. A fresh attachment or dataset replacement invalidates it.
 
-For example, to switch from the configured seed `2001:db8::10` to `2001:db8::20`, run this command on the downstream primary:
+If all cached addresses are stale, the control plane can supply a reachable member of the same upstream shard to refresh the topology:
 
 ```text
 CLUSTER SHARDREPLICATE 2001:db8::20 6379
@@ -393,12 +434,14 @@ CLUSTER SHARDREPLICATE 2001:db8::20 6379
 
 ## `CLUSTER MYSHARD`
 
-Query any reachable member of the paired upstream shard.
+For upstream discovery, query any reachable member of the paired upstream shard.
 The proposed reply includes that shard’s ID, slot ranges and members, with each node’s role, endpoint, IP and service port.
-The downstream needs one reachable address to start and can cache the returned members for rediscovery.
+The downstream needs one reachable address to start. It saves all verified members for rediscovery.
 [MYSHARD proposal](https://github.com/valkey-io/valkey/pull/4835)
 
-The following shows shard A’s slot range in this example (0–5460), its primary and local replica, and the shard ID returned at the end.
+The top-level fields `shard_mode` and `shard_mode_version` report the values the responding node last saved to its own `nodes.conf`.
+In this example, shard A’s primary on port 30001 has saved `readwrite` at version 16.
+Query the replica on port 30004 directly to check its saved values.
 
 ```text
 127.0.0.1:30001> cluster myshard
@@ -421,7 +464,8 @@ The following shows shard A’s slot range in this example (0–5460), its prima
       6# "replication-offset" => (integer) 69496
       7# "health" => "online"
 3# "id" => "784682ca3a25f2d0068755f3f41a982cbe316226"
-4# "shard_write_mode" => "readwrite"
+4# "shard_mode" => "readwrite"
+5# "shard_mode_version" => (integer) 16
 ```
 
 ### Discovering the upstream shard over IPv4 or IPv6
@@ -455,175 +499,201 @@ If a member has no announcement for the connection’s network (IPv4 or IPv6), i
 
 For membership refresh and reconnect behavior, see [Connection management](#connection-management).
 
-## `CLUSTER CCRINFO`
+## `CLUSTER INFO [CCR]`
 
-```text
-CLUSTER CCRINFO
-```
+Use `CLUSTER INFO CCR` to check the health of cross-cluster replication for the queried node’s shard.
+It shows which shards are paired, whether their links are up, how far replication has progressed and whether a full sync is underway.
+The proposed `# CCR` section also appears in the full `CLUSTER INFO` reply.
 
-The proposed reply is a **cluster-wide view assembled from local shards**.
-Each local shard primary reports its own attachments and observations.
-IDs are abbreviated.
+**Check the two replication paths independently.**
+`INFO REPLICATION` on primary will show node's view of its replicas for in-cluster replication.  
+`CLUSTER INFO CCR` on upstream will show view of downstream shards for CCR.    
+`INFO REPLICATION` on replica will show node's view of primary for in-cluster replication.    
+`CLUSTER INFO CCR` on downstream will show node's view of upstream shard for CCR.
+A downstream primary can keep up with its upstream while a local replica falls behind.
+Conversely, all local replicas can be caught up while the cross-cluster link is down and the entire downstream shard is serving stale data.
+
+Run either form on any shard member. Local replicas report their saved attachment and cached topology.
+Only the primary reports the live CCR connections it manages.
+The `role` field in `# CCR` describes the shard’s part in cross-cluster replication.
+A downstream primary reports `role:downstream` here and `role:master` in `INFO REPLICATION`.
+For a cluster-wide view, the control plane uses `CLUSTER SHARDS` to get the slot ranges and current primaries, queries those primaries in parallel, and combines the replies by `local_shard_id`.
+The examples abbreviate IDs and show the same shard pair from both ends.
 
 ### Upstream view of multiple downstream shards
 
-For each downstream attachment, upstream shard A records the paired downstream shard ID and the **one downstream node receiving its stream**.
-That node is the downstream shard primary, which feeds its own local replicas.
-The upstream can report the receiver’s node ID, endpoint, link state and last acknowledged offset without discovering the downstream shard’s other members.
+In a three-shard upstream cluster, shard A’s primary reports only its own connections, one to each of two downstream clusters.
+The ordinary cluster fields are abbreviated.
 
-```
-1# "shards" =>
-   1) 1# "local_shard_id" => "ab70…"
-      2# "slots" =>
-         1) 1) (integer) 0
-            2) (integer) 8191
-      3# "downstream" =>
-         1) 1# "shard_id" => "d41a…"
-            2# "node_id" => "d101…"
-            3# "ip" => "2001:db8:1::10"
-            4# "port" => (integer) 6379
-            5# "state" => "online"
-            6# "offset" => (integer) 9100
-         2) 1# "shard_id" => "e72c…"
-            2# "node_id" => "e201…"
-            3# "ip" => "2001:db8:2::10"
-            4# "port" => (integer) 6379
-            5# "state" => "disconnected"
-            6# "offset" => (integer) 8750
-   2) 1# "local_shard_id" => "bc81…"
-      2# "slots" =>
-         1) 1) (integer) 8192
-            2) (integer) 16383
-      3# "downstream" =>
-         1) 1# "shard_id" => "d52b…"
-            2# "node_id" => "d102…"
-            3# "ip" => "2001:db8:1::20"
-            4# "port" => (integer) 6379
-            5# "state" => "online"
-            6# "offset" => (integer) 12400
-         2) 1# "shard_id" => "e83d…"
-            2# "node_id" => "e202…"
-            3# "ip" => "2001:db8:2::20"
-            4# "port" => (integer) 6379
-            5# "state" => "online"
-            6# "offset" => (integer) 12350
+```text
+> CLUSTER INFO
+cluster_state:ok
+...
+
+# CCR
+role:upstream
+local_shard_id:ab70…
+shard_mode:readwrite
+shard_mode_version:16
+replid:6f03…
+replid2:4ac1…
+repl_offset:9200
+second_repl_offset:8801
+repl_backlog_active:1
+repl_backlog_size:1048576
+repl_backlog_first_byte_offset:8001
+repl_backlog_histlen:1200
+connected_downstreams:2
+downstream0:shard_id=d41a…,node_id=d101…,ip=2001:db8:1::10,port=6379,state=online,offset=9100,lag=1
+downstream1:shard_id=e72c…,node_id=e201…,ip=2001:db8:2::10,port=6379,state=online,offset=8750,lag=2
 ```
 
-Each attachment has its own progress.
-For the disconnected link, the downstream identity, endpoint and offset are the last observed values.
-After a downstream election, the new primary opens an authenticated connection to the upstream.
-The upstream updates the attachment’s `node_id` and endpoint from that handshake.
-Its paired downstream `shard_id` stays the same.
-The upstream ages out disconnected entries from its local view. A later authenticated connection recreates the entry for that downstream shard.
-Detaching one downstream shard leaves the other attachments intact.
+The upstream reports the current and previous replication IDs, their offsets and the available backlog once for the source stream.
+In this example the backlog holds bytes 8001 through 9200. 
+A partial sync requires both a compatible replication history and the requested bytes in the backlog.
+`connected_downstreams` counts the connected downstream primaries, with one numbered entry per connection.
+As in a primary’s `INFO REPLICATION` reply, `offset` is the last byte offset the receiver acknowledged and `lag` is the number of seconds since its last acknowledgment while online.
+When the upstream detects a disconnect, it removes the entry and decrements `connected_downstreams`.
+The control plane compares the reported shard IDs with the expected shard pairs to identify missing connections.
+After a downstream election, the new primary authenticates with the same downstream shard ID.
+The upstream primary updates the saved node ID, IP address and port for that shard and propagates the change to its local replicas.
 
 ### Downstream view of its upstream shard
 
-The downstream view reports the last known upstream membership in `known_hosts`.
-It was discovered via `CLUSTER MYSHARD` command by connecting to one node in that shard.
+On the primary of downstream shard `d41a…`, the `# CCR` section of `CLUSTER INFO` shows the incoming stream and the last known upstream membership.
 
+```text
+> CLUSTER INFO
+cluster_state:ok
+...
+
+# CCR
+role:downstream
+local_shard_id:d41a…
+shard_mode:readonly
+shard_mode_version:17
+upstream_shard_id:ab70…
+upstream_source_node_id:a010…
+last_successful_sync_duration_ms:1240
+upstream_sync_in_progress:0
+upstream_replid:6f03…
+read_offset:9180
+applied_offset:9100
+upstream_topology_stale:0
+upstream_node_count:2
+upstream_node0:node_id=a010…,role=primary,ip=2001:db8::10,port=6379
+upstream_node1:node_id=a011…,role=replica,ip=2001:db8::11,port=6379
+connected_downstreams:0
 ```
-1# "shards" =>
-   1) 1# "local_shard_id" => "d41a…"
-      2# "slots" =>
-         1) 1) (integer) 0
-            2) (integer) 8191
-      3# "upstream" =>
-         1# "shard_id" => "ab70…"
-         2# "state" => "online"
-         3# "replicating_from_node_id" => "a010…"
-         4# "replid" => "6f03…"
-         5# "applied_offset" => (integer) 9100
-         6# "observed_source_offset" => (integer) 9200
-         7# "known_hosts" =>
-            1) 1# "node_id" => "a010…"
-               2# "role" => "primary"
-               3# "ip" => "2001:db8::10"
-               4# "port" => (integer) 6379
-            2) 1# "node_id" => "a011…"
-               2# "role" => "replica"
-               3# "ip" => "2001:db8::11"
-               4# "port" => (integer) 6379
-   2) 1# "local_shard_id" => "d52b…"
-      2# "slots" =>
-         1) 1) (integer) 8192
-            2) (integer) 16383
-      3# "upstream" =>
-         1# "shard_id" => "bc81…"
-         2# "state" => "online"
-         3# "replicating_from_node_id" => "b020…"
-         4# "replid" => "8a14…"
-         5# "applied_offset" => (integer) 12400
-         6# "observed_source_offset" => (integer) 12450
-         7# "known_hosts" =>
-            1) 1# "node_id" => "b020…"
-               2# "role" => "primary"
-               3# "ip" => "2001:db8::20"
-               4# "port" => (integer) 6379
-            2) 1# "node_id" => "b021…"
-               2# "role" => "replica"
-               3# "ip" => "2001:db8::21"
-               4# "port" => (integer) 6379
+
+The downstream has read through byte 9180 of `upstream_replid` and applied through byte 9100, leaving 80 bytes to apply.
+To measure how far the downstream trails the source, compare `applied_offset` with the upstream primary’s `repl_offset` after verifying that both refer to the same replication history.
+During a full sync, the reply includes `upstream_sync_in_progress:1`, `upstream_sync_read_bytes` and `upstream_sync_last_io_seconds_ago`.
+When the transfer size is known, it also includes `upstream_sync_total_bytes`, `upstream_sync_left_bytes` and `upstream_sync_perc`.
+The numbered upstream nodes are the last known members discovered with `CLUSTER MYSHARD`.
+Match `upstream_source_node_id` to a member’s `node_id` to find the source’s IP address and port.
+Each attached node reports its saved `upstream_shard_id` and last known upstream membership even when the link is down.
+While the link is down, the primary reports `upstream_link_down_since_seconds` and omits `upstream_source_node_id`.
+The downstream retains its last valid checkpoint and cached topology.
+After detach, the node omits `upstream_shard_id`, topology and stream fields. If it has a valid checkpoint for the detached dataset, it reports that checkpoint separately, for example:
+
+```text
+detached_checkpoint:upstream_shard_id=ab70…,replid=6f03…,applied_offset=9100
 ```
+
+During switchover, the control plane tracks the overall operation. Each shard reports its own write mode, version, attachment and replication progress.
+For a promotion decision, query the current primary directly and verify that `local_shard_id` matches the intended shard.
+If the primary changes, repeat the query on its successor.
 
 # Shard configuration persistence
 
 Each shard member saves its own configuration in its local `cluster-config-file` (normally `nodes.conf`).
 The local node entry identifies the shard.
-Each `vars` line groups related key/value pairs: cluster epochs, shard write mode, CCR attachment state, or upstream discovery addresses.
-The presence of an upstream shard ID identifies an active attachment.
-Write mode and attachment state have independent versions.
+Each `vars` line groups related settings for cluster epochs, SHARDMODE or CCR.
+For each paired downstream shard, the upstream saves the shard ID and the last known primary’s node ID, IP address and port.
+On a downstream shard, the local node entry and the configured upstream shard ID identify the active pair.
 
 | Command | What each local node saves |
 | --- | --- |
-| `CLUSTER SHARDWRITEMODE READONLY\|READWRITE` | The write mode and its version. |
-| `CLUSTER SHARDREPLICATE <ip> <port>` | The attachment version, the verified upstream shard ID, the configured seed IP and port, and known upstream member endpoints for primary discovery. |
-| `CLUSTER SHARDREPLICATE NO ONE` | Advance the attachment version and clear the upstream shard ID, seed endpoint and known hosts. Retain only the version for this setting. |
+| `CLUSTER SHARDMODE READONLY\|READWRITE` | The write mode and its version. |
+| `CLUSTER SHARDREPLICATE <ip> <port>` | The verified upstream shard ID and every upstream shard member’s node ID, role, IP address and port. The downstream primary propagates topology changes to its local replicas. |
+| `CLUSTER SHARDREPLICATE NO ONE` | Remove all upstream configuration and cached topology from `nodes.conf`. |
 
-**Primary acknowledgment.** For a write-mode change, attach, or detach, the shard primary applies the change and returns `OK` once it has durably saved the new version and value locally.
+**Primary acknowledgment.** For a write-mode change, attach, or detach, the shard primary applies the change and returns `OK` once it has durably saved the requested configuration locally.
 It propagates the change to its local replicas over the ordinary asynchronous replication stream.
 Each replica applies the change and saves it in its own `nodes.conf`.
 
-**Control plane verification.** Before proceeding with a step that depends on the change, the control plane checks the version and value durably saved by the current primary and every local replica eligible for promotion.
-Each node must report its own persisted configuration so the control plane can verify the write mode or attachment, including the absence of an upstream after detach.
-If a required replica is offline or behind, the control plane waits and polls again.
-If shard membership or the primary changes during verification, the control plane repeats the check against the current membership.
+## Control plane verification
+
+Before proceeding with a step that depends on a configuration change, the control plane uses `CLUSTER SHARDS` to identify the shard’s current primary and local replicas.
+It checks the primary and every local replica eligible for promotion.
+
+- **Write mode.** Send [`CLUSTER MYSHARD`](#cluster-myshard) directly to each of these nodes. Proceed only when every node reports the requested `shard_mode` and its `shard_mode_version` matches the current primary’s persisted version.
+- **Replication.** Run [`CLUSTER INFO CCR`](#cluster-info-ccr) directly on each required node and verify that `local_shard_id` identifies the expected local shard. After attach, verify that `upstream_shard_id` matches the intended upstream shard. After detach, verify that the reply omits `upstream_shard_id`.
+
+If a required node is unreachable or behind, the control plane waits and polls again.
+If shard membership or the primary changes during verification, the control plane reruns `CLUSTER SHARDS` and repeats the checks against the current membership.
 A new or returning replica must synchronize the current configuration and data before it becomes eligible for promotion.
 
 **If the primary fails before verification completes.** A promoted replica may have missed a write fence or a detach.
-Its local file alone cannot establish that its version is current.
+Its local file alone cannot establish that its saved configuration is current.
 On restart or promotion, a CCR-managed shard keeps client writes fenced and its upstream stream closed until the current configuration can be verified.
-If the latest change cannot be established, the operator must fence the former primary and explicitly re-establish the intended configuration on the surviving shard before enabling writes or reconnecting.
 For example, if a detachment was pending, retry the detachment before enabling writes.
+Before serving reads for a slot, a restarted or promoted downstream primary must also [verify that it still owns the slot](#when-downstream-b-may-serve-the-slot). Verifying the attachment alone is insufficient.
 
-**Example downstream primary’s `nodes.conf` (excerpt).** This shard is read-only at mode version 17 and attached at attachment version 4.
-Each replica saves the same CCR fields in its own file, where `myself` identifies that replica.
+**Example upstream `nodes.conf` (excerpt).** Shard `ab70…` is writable at mode version 16 and is paired with shards `d41a…` and `e72c…` in two downstream clusters.
+Once caught up, each replica in this upstream shard saves the same shard mode, mode version and downstream entries as the primary. Each node marks its own entry as `myself`.
+If `e72c…` disconnects, [`CLUSTER INFO CCR`](#upstream-view-of-multiple-downstream-shards) reports one connected downstream. Both entries remain in `nodes.conf`, identified by shard ID regardless of connection order.
 
 ```text
-aaaabbbbccccddddeeeeffff0000111122223333 10.0.0.10:6379@16379,,shard-id=3ab47c10d8259e61177bf63c908de45a52f01bce myself,master - 0 0 8 connected 0-5460
-bbbbccccddddeeeeffff00001111222233334444 10.0.0.11:6379@16379,,shard-id=3ab47c10d8259e61177bf63c908de45a52f01bce slave aaaabbbbccccddddeeeeffff0000111122223333 0 0 8 connected
+a010000000000000000000000000000000000001 2001:db8::10:6379@16379,,shard-id=ab70000000000000000000000000000000000001 myself,master - 0 0 8 connected 0-5460
+a011000000000000000000000000000000000002 2001:db8::11:6379@16379,,shard-id=ab70000000000000000000000000000000000001 slave a010000000000000000000000000000000000001 0 0 8 connected
 vars currentEpoch 12 lastVoteEpoch 8
-vars shardWriteMode readonly shardWriteModeVersion 17
-vars ccrVersion 4 ccrUpstreamShard ab70000000000000000000000000000000000001 ccrSeedIP 2001:db8::10 ccrSeedPort 6379
-vars ccrKnownHosts [2001:db8::10]:6379,[2001:db8::11]:6379
+vars shardMode readwrite shardModeVersion 16
+vars downstream0 shardId=d41a000000000000000000000000000000000001,nodeId=d101000000000000000000000000000000000001,ip=2001:db8:1::10,port=6379
+vars downstream1 shardId=e72c000000000000000000000000000000000002,nodeId=e201000000000000000000000000000000000002,ip=2001:db8:2::10,port=6379
 ```
 
-After detach, attachment version 5 supersedes version 4. The absence of an upstream shard ID tells the node to keep the stream closed.
+**Example downstream `nodes.conf` (excerpt).** This shard is read-only at mode version 17 and follows upstream shard `ab70…`.
+Each replica saves the same CCR fields in its own file, where `myself` identifies that replica.
+The same CCR settings use camel case in `nodes.conf` and snake case in [`CLUSTER INFO CCR`](#downstream-view-of-its-upstream-shard). Only the command reports live connection details.
+
+```text
+d101000000000000000000000000000000000001 2001:db8:1::10:6379@16379,,shard-id=d41a000000000000000000000000000000000001 myself,master - 0 0 8 connected 0-5460
+d102000000000000000000000000000000000002 2001:db8:1::11:6379@16379,,shard-id=d41a000000000000000000000000000000000001 slave d101000000000000000000000000000000000001 0 0 8 connected
+vars currentEpoch 12 lastVoteEpoch 8
+vars shardMode readonly shardModeVersion 17
+vars upstreamShardId ab70000000000000000000000000000000000001
+vars upstreamNodeCount 2
+vars upstreamNode0 nodeId=a010000000000000000000000000000000000001,role=primary,ip=2001:db8::10,port=6379
+vars upstreamNode1 nodeId=a011000000000000000000000000000000000002,role=replica,ip=2001:db8::11,port=6379
+```
+
+After detach, the upstream shard ID and cached upstream nodes are gone. The absence of an upstream shard ID tells the node to keep the stream closed.
 Detach preserves write-mode version 17.
 
 ```text
 vars currentEpoch 12 lastVoteEpoch 8
-vars shardWriteMode readonly shardWriteModeVersion 17
-vars ccrVersion 5
+vars shardMode readonly shardModeVersion 17
 ```
 
-# Version compatibility
+## AOF recovery
 
-Before enabling CCR or changing shard write mode, verify that all participating primaries, their replicas and eligible failover nodes support the CCR stream records.
+When AOF is enabled, replay must restore each upstream operation or transaction and its checkpoint together.
+An AOF rewrite must preserve the attachment identity and the [upstream checkpoint](#resuming-the-stream) corresponding to the rewritten data.
+While attached, the downstream requests a full sync if the checkpoint is missing or does not match the recovered data and attachment.
+After detach, rewrite and replay preserve the detached checkpoint with its data without reopening the stream.
+
+For each [unfinished slot handoff](#when-downstream-b-may-serve-the-slot), preserve the migration ID, slot range, staged keys and local grant or claim state across rewrite and replay.
+Restore the slot’s importing state before loading its staged keys so they remain hidden until the target records its claim.
+Once the source grants the slot, its old copy must stay fenced across restarts. If ownership cannot be verified, block reads for that slot.
+
+# Valkey version compatibility
+
+Before enabling CCR or changing SHARDMODE, verify that all participating primaries, their replicas and eligible failover nodes support the CCR.
 Negotiate support during the replication handshake and reject an incompatible replica joining an enabled shard before sending a snapshot or backlog.
 During a rolling upgrade, continue using the legacy stream until the entire replication group can process the new records.
 Apply the same gate before starting a migration that requires CCR markers.
-
 The upstream uses its ordinary replication history for CCR.
 Its local replicas and AOF replay must recognize CCR markers and preserve the migration progress needed after promotion or restart.
 Only the receiving downstream attachment performs the cross-cluster handoff.
@@ -632,6 +702,10 @@ RDB snapshots and AOF rewrites must preserve the corresponding applied state.
 Before downgrading, fence client writes externally, detach CCR, finish pending migrations, and produce persistence files readable by the older binary before starting it. An older binary cannot replay new command records.
 
 # CCR authentication
+
+**Transport.** This design requires `tls-replication yes` on the downstream for every outgoing CCR connection, including `SLOTDIFF` preflight, discovery, topology refresh, synchronization and reconnects.
+Use the upstream node’s `tls-port` and reject the connection if TLS is unavailable. Never fall back to plaintext. `tls-cluster` controls the cluster bus and cannot by itself secure CCR connections.
+Before sending `AUTH`, the downstream validates the peer certificate chain and checks that the authenticated identity is authorized by the operator for the intended upstream cluster. A discovery reply alone cannot authorize a peer.
 
 For replication within a cluster, a Valkey replica authenticates to its local primary with the ACL username in `primaryuser` and the password in `primaryauth`.
 For CCR there will be separate credentials `ccruser` and `ccrauth`.
@@ -649,7 +723,7 @@ For a shard-specific operation, the error identifies the affected downstream sha
 | Discover the upstream | The downstream authenticates as `ccr-repl-user` on a reachable upstream member and runs the `CLUSTER MYSHARD`.
 | Start or resume the stream | The downstream authenticates to the upstream shard primary as `ccr-repl-user`, then uses the replication handshake, including `REPLCONF` and `PSYNC`.  On reconnect it verifies the peer shard ID before resuming from a saved replication history and offset. |
 
-A separate user with different ACL (usually an admin level account) can be used to execute commands such as `CLUSTER SHARDWRITEMODE` and `CLUSTER SHARDREPLICATE` on the downstream cluster.
+A separate user with different ACL (usually an admin level account) can be used to execute commands such as `CLUSTER SHARDMODE` and `CLUSTER SHARDREPLICATE` on the downstream cluster.
 To execute commands on the upstream nodes downstream node **explicitly supplies** the `ccr-repl-user` credentials via its `AUTH` option.
 
 # Connection management
@@ -658,9 +732,9 @@ Each downstream shard primary manages its own replication connection.
 As in regular Valkey replication, it retains its replication history and applied offset across a disconnect so it can request the missing updates when it reconnects.
 A connection loss preserves the CCR attachment and the shard’s write mode.
 
-At attach time and periodically while attached, the downstream authenticates with the configured CCR credentials and runs `CLUSTER MYSHARD` on a reachable upstream shard member.
-It refreshes the cached node IDs, endpoints, and roles only when the returned shard ID matches its configured upstream shard.
-If a refresh fails, it retains the last known membership and marks that view stale in `CLUSTER CCRINFO`.
+While attached, the downstream primary periodically authenticates to a reachable member from its saved topology and runs `CLUSTER MYSHARD`.
+If the returned shard ID matches the saved ID, the primary saves the complete updated membership and propagates changes to its local replicas.
+If a refresh fails, it retains the last known membership and reports `upstream_topology_stale:1` in `CLUSTER INFO CCR` until the next successful refresh.
 
 ```mermaid
 block-beta
@@ -694,7 +768,9 @@ If the node now reports a different role, the downstream proceeds directly to pr
 
 If retries to the previous primary keep failing, the downstream queries other cached members with `CLUSTER MYSHARD`.
 An upstream replica can answer discovery requests even though only the primary supplies the CCR stream.
-The downstream uses the returned primary endpoint, authenticates, and verifies its shard ID and role before requesting synchronization.
+Before sending `AUTH` with the `ccr-repl-user` credentials to the returned primary endpoint, the downstream [authorizes the TLS peer](#ccr-authentication).
+If authorization fails, it closes the connection without sending credentials and retries discovery through other trusted members.
+After authentication, it verifies that the endpoint reports the paired shard ID and the primary role before requesting synchronization.
 If no member is reachable or no primary can be verified, the shard stays disconnected and continues retrying while the attachment is configured.
 This works over IPv4 or IPv6 without cross-cluster gossip.
 
@@ -704,10 +780,16 @@ Each downstream shard tracks its upstream replication ID and last applied upstre
 The downstream primary propagates each complete upstream operation (or transaction) and its upstream checkpoint as one atomic apply unit on its local stream.
 Even a filtered upstream-local operation advances the checkpoint. Downstream-only operations advance only the local offset.
 Local replicas and persistence replay install the checkpoint together with the effects it describes. A full-sync snapshot includes the corresponding checkpoint and attachment identity.
+A fresh attachment or replacement full sync invalidates the old applied checkpoint before replacing data.
+Install the new checkpoint with the complete snapshot so an interrupted transfer cannot leave a valid checkpoint for a partially replaced dataset.
 After reconnect or promotion, use that upstream checkpoint for `PSYNC` only when it belongs to the paired attachment and matches the installed data. If it is missing or inconsistent, request a full sync.
 If the upstream can supply the missing history, it sends the outstanding updates and continues streaming.
 Otherwise, the affected shard performs a full sync.
 Other shard pairs recover independently.
+
+**Replacement full sync during a [slot handoff](#when-downstream-b-may-serve-the-slot).** Upstream A’s snapshot may omit slots it has already transferred to upstream B.
+Downstream A retains its serving copy of each affected slot separately from the replacement snapshot until it observes that downstream B has recorded its claim for the same migration.
+Installing the snapshot does not lift a read fence. Once A grants the slot to B, A must keep its old copy hidden.
 
 # Failover
 
@@ -717,7 +799,7 @@ When a local replica becomes primary, the shard keeps its ID, slots, write mode,
 The upstream cluster continues to supply the stream, and the downstream cluster continues to apply it.
 
 - **Upstream election.** The downstream primary queries a known upstream shard member with `CLUSTER MYSHARD`, verifies the paired shard ID, and reconnects to the newly elected upstream primary.
-- **Downstream election.** The promoted node restores its attachment record from `nodes.conf` and keeps the stream closed if no upstream shard ID is configured or the attachment version cannot be verified as current.
+- **Downstream election.** The promoted node restores its attachment record from `nodes.conf` and keeps the stream closed if no upstream shard ID is configured or it cannot verify that its configured upstream shard ID matches the intended pairing.
   With a verified active attachment, it uses the saved endpoints to discover the current primary of the recorded upstream shard, verifies the shard ID and primary role, and reconnects using its own node ID and the same downstream shard ID.
   The upstream updates the existing attachment to identify the new downstream primary.
 
@@ -741,42 +823,91 @@ block-beta
 
 ## Cross-cluster failover and emergency detach
 
-When the upstream is unreachable, it may be necessary to promote the downstream using the data each shard has already applied.
-These actions are performed by human operator or control plane, Valkey does not initiate this process.
-A write operation acknowledged upstream may be missing downstream.
+When the upstream region is unreachable, an operator can explicitly authorize the control plane to restore writes using the data available on the downstream.
+By choosing emergency promotion, the operator accepts that acknowledged upstream writes may be missing and that an interrupted full sync may leave an incomplete dataset.
+The amount of data lost can exceed the writes in flight when the connection failed.
+The control plane can proceed without an upstream acknowledgment, a final replication offset, or proof that a full sync completed.
 For a whole-cluster promotion, run the following steps across all shard pairs.
 
 1. **Detach while read-only.**
    Run `CLUSTER SHARDREPLICATE NO ONE` on each downstream shard primary.
    This stops the incoming stream and reconnect attempts, preserves the local data, and leaves the shard read-only.
-   This can complete locally during the upstream connection loss.
-2. **Verify before enabling writes.**
+   Detach can complete immediately on the downstream even if the upstream is unreachable or the initial snapshot is still being installed.
+2. **Fence the former writers and confirm detachment.**
    Fence all former upstream writers externally or confirm they cannot serve clients, including after restart. A WAN outage alone cannot establish that fence. Keep the downstream read-only until it is confirmed.
-   Confirm in `CLUSTER CCRINFO` that every intended shard is detached.
+   Run `CLUSTER INFO CCR` on each current downstream primary. Confirm that the reply identifies the expected local shard and omits `upstream_shard_id`. A disconnected link alone does not confirm detachment.
+   If the primary changes, confirm detachment on its successor before enabling writes.
    If a slot handoff was in progress, resolve local ownership before opening the affected slots to writes.
 3. **Enable client writes.**
-   Run `CLUSTER SHARDWRITEMODE READWRITE` on each promoted shard primary.
-   Verify the applied mode with `CLUSTER SHARDS` on each current primary, then direct client traffic to the promoted cluster.
+   Run `CLUSTER SHARDMODE READWRITE` on each promoted shard primary.
+   [Verify `READWRITE` and its version](#control-plane-verification) on each promoted shard before directing client traffic to the promoted cluster.
 
 ## Coordinated switchover
 
-These actions are performed by human operator or control plane, Valkey does not initiate this process.
-First make the **upstream read-only while replication keeps running**.
-This gives the downstream time to apply the final accepted writes.
+Use coordinated switchover for a planned transfer while both clusters are reachable.
+The operator or control plane fences upstream writes, leaves replication running, and waits for every downstream shard to apply its upstream partner’s final writes before detaching.
 During the transition, both clusters can be read-only.
 
 | Step | Operator action | Condition before continuing |
 | --- | --- | --- |
-| 1. Fence the upstream | Run `CLUSTER SHARDWRITEMODE READONLY` on every current upstream shard primary. Leave every shard attached. | Confirm the requested mode and version with `CLUSTER SHARDS` on every upstream primary. The fence must cover in-flight writes and any node that can become a writer during the operation. |
+| 1. Fence the upstream | Run `CLUSTER SHARDMODE READONLY` on every current upstream shard primary. Leave every shard attached. | [Verify `READONLY` and its version](#control-plane-verification) on each upstream shard. The fence must cover in-flight writes and any node that can become a writer during the operation. |
 | 2. Wait for each shard | After fencing, record each upstream shard’s replication ID and offset. Wait for the paired downstream to apply through that position on compatible history. | Every pair must reach its own checkpoint and finish any pending slot handoff. If a primary changes or a shard becomes unreachable, revalidate its fence and checkpoint before proceeding. |
-| 3. Detach the downstream | Issue `CLUSTER SHARDREPLICATE NO ONE` on every downstream shard primary. | Confirm every incoming attachment has stopped. Both clusters still reject client writes. |
-| 4. Enable the new writer | Issue `CLUSTER SHARDWRITEMODE READWRITE` on every former downstream shard primary. | Confirm the mode on its shard primaries before directing client writes there. Keep the former upstream read-only. |
+| 3. Detach the downstream | Issue `CLUSTER SHARDREPLICATE NO ONE` on every downstream shard primary. | [Verify detachment](#control-plane-verification) and check each primary’s `detached_checkpoint` against step 2. Both clusters still reject client writes. |
+| 4. Enable the new writer | Issue `CLUSTER SHARDMODE READWRITE` on every former downstream shard primary. | [Verify `READWRITE` and its version](#control-plane-verification) on each former downstream shard before directing client writes there. Keep the former upstream read-only. |
 | 5. Reverse replication | On each former upstream shard primary, issue `CLUSTER SHARDREPLICATE <new-upstream-ip> <port>` for its partner. | Verify that every reversed link is healthy and caught up before declaring cross-cluster protection restored. |
 
+Before enabling writes, the control plane queries `CLUSTER INFO CCR` on each current downstream primary. If a replica takes over after detach, the successor must validate its own checkpoint against its installed data and the control plane must repeat the checks on that successor.
+Keep the shard read-only unless the checkpoint identifies the intended former upstream shard and reaches the offset recorded in step 2 on compatible replication history.
 If a planned switchover stops after only some shards detach, keep both clusters read-only and resume from the last confirmed step.
 A WAN disconnect alone never promotes a cluster.
 
+# Shard management during CCR
+
+The control plane adds, replaces and removes nodes in each cluster and coordinates changes to the number of shards.
+It prepares new shards before moving slots to them and migrates slots from retiring shards before removing them.
+
+**Replace a failed node.** When a primary or replica fails, the control plane provisions a replacement server in the affected cluster.
+If the primary failed, the control plane waits for [local failover](#intra-cluster-failover) and identifies the promoted primary with `CLUSTER SHARDS`.
+In either case, the replacement joins the existing shard as a replica. The shard keeps its ID, slots and CCR pairing.
+
+1. Run `CLUSTER MEET <replacement-ip> <port>` on an existing member of the same cluster. Wait until the replacement sees the shard’s current primary in its local cluster topology.
+2. Run `CLUSTER REPLICATE <primary-node-id>` on the replacement. Cluster gossip supplies the local topology. The primary’s replication stream supplies the data, shard mode and version, and any CCR attachment and checkpoint.
+3. Wait for synchronization and [verify the replacement’s configuration](#control-plane-verification) before it becomes eligible for promotion. Remove the retired node’s ID from cluster membership with `CLUSTER FORGET` on the remaining nodes.
+
+**Add a shard.** The control plane introduces a new primary without slots in the upstream cluster and a matching primary in each downstream cluster.
+It adds local replicas to each new shard using the same membership and replication commands.
+The control plane sets each new downstream shard to `READONLY`, attaches it to the intended upstream shard with `CLUSTER SHARDREPLICATE`, and checks the paired shard IDs with `CLUSTER INFO CCR`.
+Empty slot ranges alone cannot distinguish multiple new shards.
+Once every pair is verified and connected, the control plane starts [slot migration](#slot-migration-during-ccr) on the upstream source shards.
+
+**Remove a shard.** The control plane first migrates all slots off the retiring upstream shard and waits for the corresponding handoffs in every downstream shard.
+It verifies that all retiring shards have zero slots and no pending handoffs, then detaches each retiring downstream shard with `CLUSTER SHARDREPLICATE NO ONE`.
+After verifying detachment, the control plane issues `CLUSTER FORGET <node-id>` for each retiring node on a remaining member of the same cluster.
+Cluster gossip propagates the removal. Before decommissioning the servers, the control plane verifies that no remaining member lists the retired node IDs.
+
 # Slot migration during CCR
+
+**CCR supports only atomic slot migration.**
+The control plane starts every slot move with `CLUSTER MIGRATESLOTS` on the writable upstream source primary. It can also cancel the move there while the shard is writable.
+Legacy migrations bypass the markers that tell downstream shards when to transfer ownership.
+
+Valkey enforces this rule even when an operator connects directly to a writable upstream shard.
+While the shard has a downstream attachment, Valkey rejects client-issued `CLUSTER SETSLOT`, `MIGRATE` and the direct ownership changes listed below, even if the CCR link is down.
+It returns an error before changing slot state or transferring keys and directs the caller to use `CLUSTER MIGRATESLOTS`.
+
+Every shard in `READONLY` mode enforces two restrictions on client commands.
+
+- **Key writes.** Valkey classifies `MIGRATE` as a write command, so the shard’s `READONLY` mode rejects it before it transfers any keys. This also applies to `MIGRATE ... COPY`. The same write check rejects incoming `RESTORE` and `RESTORE-ASKING` commands.
+- **Slot management.** The shard explicitly rejects `CLUSTER MIGRATESLOTS`, `CLUSTER CANCELSLOTMIGRATIONS`, and all forms of `CLUSTER SETSLOT`. It also rejects direct ownership changes through `CLUSTER ADDSLOTS`, `CLUSTER ADDSLOTSRANGE`, `CLUSTER DELSLOTS`, `CLUSTER DELSLOTSRANGE`, and `CLUSTER FLUSHSLOTS`. These administrative commands do not carry the `WRITE` flag.
+
+These restrictions apply to an upstream shard fenced for switchover and to a downstream shard that remains read-only after a disconnect or detach.
+Operators can still inspect migrations with `CLUSTER GETSLOTMIGRATIONS`, and the downstream shard can complete the internal CCR handoff described below.
+The control plane can [align slot ownership on the downstream cluster](#align-slot-ownership-before-enabling-ccr) before setting the shards to `READONLY` and attaching them.
+
+**Verify both ends before moving slots.**
+Before starting `CLUSTER MIGRATESLOTS`, the upstream source primary checks with the target primary that both shards have a pair in each downstream cluster served by either shard.
+This check includes disconnected attachments. The list of live connections alone is insufficient.
+If any pair is missing or cannot be verified, the source rejects the move before transferring any keys. The control plane can [complete the pairing](#shard-management-during-ccr) and retry.
 
 **There is no cross-cluster gossip.**
 Each cluster announces slot ownership on its own cluster bus, so the two slot maps may temporarily show different owners while replication catches up.
@@ -814,27 +945,45 @@ block-beta
 - `CLUSTER SYNCSLOTS ESTABLISH SOURCE <source-node-id> NAME <migration-name> SLOTSRANGE 1 1` starts tracking the import of slot 1 on the local replicas so they can hide the incoming keys from reads.
 - `CLUSTER SYNCSLOTS FINISH STATE <SUCCESS|FAILED> NAME <migration-name> [MESSAGE <message>]` tells the replicas how that import ended.
 
-The proposed `CCR-MARK` command carries one of the three events below.
+The proposed `CCR-MARK` command carries one of the four events below.
 Each marker names the same atomic migration, upstream source and target shard IDs, and slot range.
 Processing a marker proves progress on that shard’s stream only.
 
 | Proposed marker | Who sends it | What it tells the downstream |
 | --- | --- | --- |
 | `IMPORT-BEGIN` | Upstream B → downstream B | Begin staging the imported keys and subsequent updates for this slot range. Keep the staged copy hidden from reads. |
-| `SOURCE-END` | Upstream A → downstream A | “That was my final write to this slot range before the move.” By the time downstream A processes this marker, it has applied that write. Cleanup follows the marker. |
+| `SOURCE-END` | Upstream A → downstream A | Upstream A emits this marker only after it observes that B owns the range. By the time downstream A processes the marker, it has applied A’s final write to the range. Cleanup follows the marker. |
 | `TARGET-COMMIT` | Upstream B → downstream B | “I have imported this slot range and claimed it upstream.” By the time downstream B processes this marker, its staged copy is ready. It still needs the grant from downstream A before it can serve the range. |
+| `IMPORT-ABORT` | Upstream B → downstream B | The import failed or was canceled before B claimed the range. Discard the staged copy and clear the pending import only for the matching attachment and migration ID. The abort does not change which shard serves the range. |
+
+**Failed or canceled import.** After cleaning up a failed import, upstream B emits `IMPORT-ABORT` when it propagates `CLUSTER SYNCSLOTS FINISH STATE FAILED` to its local replicas.
+If upstream A paused writes, it resumes them without emitting `SOURCE-END`.
+Downstream B ignores a duplicate abort or one for an earlier migration, so a retry with a new migration ID can safely stage the same range.
 
 ## When downstream B may serve the slot
 
-After B applies `TARGET-COMMIT`, downstream B reports readiness to downstream A.
-After A also applies `SOURCE-END`, downstream A records the grant and fences old-owner reads.
-B records the claim, exposes the staged data and announces ownership locally.
+**Complete handoffs in order for each slot.** Only the current downstream owner can grant the slot, and at most one shard may serve it at a time.
+After downstream B applies `TARGET-COMMIT`, it reports readiness to downstream A.
+Once A owns the slot, has applied `SOURCE-END` and has received B’s readiness for the same migration, A records the grant and stops serving the slot before sending the grant to B.
+Only after receiving that grant does B record its claim, expose the staged data and announce ownership locally.
 A releases its old copy after observing B’s claim.
 A delayed cleanup from upstream must preserve A’s serving copy until that handoff.
 
-The stream markers and the downstream grant are proposed protocol additions.
-Persist progress by attachment and migration ID so a retry can repeat a grant or claim safely.
-If a full sync skips a marker, reconcile ownership and staged data before serving the slot or permitting promotion.
+**Recovering a handoff after failover.** Before A records a grant, A and every replica eligible for promotion must durably record the read fence, attachment, migration ID, range and target B. B likewise persists its claim and the corresponding data on all eligible members before serving the range or acknowledging the claim.
+A new replica must catch up on these records before becoming eligible. A replacement snapshot must preserve these local records.
+
+After promotion, the current downstream primaries exchange their durable records for the same attachment, migration ID and range. A’s successor blocks reads until it verifies ownership. A missing local grant never proves ownership.
+If A has the fence but no confirmed claim, A keeps the range fenced and reissues the grant to the recorded target once it verifies `SOURCE-END` and B’s readiness. B repeats its readiness message until it receives the grant, then returns its recorded claim on every retry.
+If B has already claimed the range, A accepts the matching claim and releases its old copy without reopening it.
+If the records disagree or cannot be verified, keep reads and promotion blocked for that range while replication continues.
+
+For example, if a slot moves A → B → C, B may receive `SOURCE-END` for the move to C while it is still waiting for A’s grant.
+While B’s import is hidden, B serves no reads for that slot and cannot grant it to C, even if C is ready.
+B must first record its claim from A. Once B grants the slot to C, replaying the earlier grant or claim cannot make B serve it again.
+
+**Recovering skipped markers.** Each upstream shard retains its ordered migration markers and their stream positions until every affected downstream confirms the handoff or abort. A full sync includes these records through the snapshot checkpoint and any staged data needed to complete the import.
+Each downstream restores the matching marker state with the snapshot. If A’s snapshot omits the slot, A keeps its [retained copy](#resuming-the-stream) fenced. B reports readiness only after restoring the complete target data through `TARGET-COMMIT`.
+The downstream primaries then retry the same handoff. Only B’s verified claim allows B to serve the range.
 
 ## Example messages for one slot move
 
@@ -882,3 +1031,21 @@ The streams can arrive in either order.
 If B’s link stalls after `IMPORT-BEGIN`, A can receive `SOURCE-END` and still serve the old range.
 B’s import stays hidden until both sides can complete the local handoff.
 Across regions, the marker rides on the same ordered replication stream as the data it describes.
+
+## CCR link loss during slot migration
+
+Either cross-cluster stream can disconnect during the move from A to B.
+A CCR disconnect alone does not abort the migration. Downstream B keeps the staged copy hidden until it receives `IMPORT-ABORT` or completes the handoff.
+The downstream shards use the progress they have recorded for the same attachment and migration ID to decide who may serve the range.
+The table assumes A owns the slot when the handoff begins. Later handoffs of that slot wait for B to record its claim.
+
+| Progress when the link drops | Downstream behavior |
+| --- | --- |
+| A has not applied `SOURCE-END`. | A keeps serving its copy, which may be stale. B keeps its staged copy hidden even if it has applied `TARGET-COMMIT`. |
+| A has applied `SOURCE-END`, but B has not applied `TARGET-COMMIT`. | A retains its serving copy and waits for B to report readiness. B keeps the import hidden until the handoff completes. |
+| Both markers are applied, but A has not recorded the grant. | B reports readiness and the shards can complete the local handoff without waiting for either cross-cluster stream to reconnect. |
+| A has recorded the grant, but B has not recorded its claim. | A stays fenced. Retry the grant and claim with the same migration ID. The range is unavailable until B records its claim. |
+| B has recorded its claim. | B remains the serving owner. A stays fenced and releases its old copy once it observes B’s claim. |
+
+On reconnect, [resume each interrupted stream](#resuming-the-stream) from its last applied checkpoint.
+If a full sync skips a required marker or the replacement snapshot leaves ownership uncertain, block reads and promotion for the affected range and [recover the handoff](#when-downstream-b-may-serve-the-slot). Whether A can safely resume reads earlier remains an [open question](#status-and-open-questions).

@@ -3377,7 +3377,7 @@ void sentinelConfigGetCommand(client *c) {
         }
         if (stringmatch(pattern, "aclfile", 1) && !dictFind(d, "aclfile")) {
             addReplyBulkCString(c, "aclfile");
-            addReplyBulkCString(c, server.acl_filename ? server.acl_filename : "");
+            addReplyBulkCString(c, server.acl_filename);
             dictAdd(d, "aclfile", NULL);
             matches++;
         }

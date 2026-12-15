@@ -722,7 +722,9 @@ static void releaseThrottledRdmaClient(MockValkey &mock, client *c, int prefetch
     sendToMainThread(c, JOB_RES_READ_CLIENT);
     EXPECT_CALL(mock, processPendingCommandAndInputBuffer(c)).Times(0);
     EXPECT_CALL(mock, processCommand(c)).Times(0);
-    EXPECT_CALL(mock, beforeNextClient(c)).Times(::testing::Between(1, 2));
+    /* With batching disabled, processClientIOReadsDone() calls beforeNextClient() from inside
+     * networking.c, which bypasses the mock, so only the call from handleReadJobs() is counted. */
+    EXPECT_CALL(mock, beforeNextClient(c)).Times(prefetch_batch_size ? 2 : 1);
     EXPECT_EQ(processIOThreadsResponses(), 1);
     EXPECT_TRUE(c->flag.throttled);
     EXPECT_EQ(c->flag.pending_command, 1ULL);

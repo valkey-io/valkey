@@ -4591,6 +4591,15 @@ int canParseCommand(client *c) {
     return 1;
 }
 
+/* Blocked, throttled and unblocked clients are resumed via processUnblockedClients(). Callers
+ * of processPendingCommandAndInputBuffer() must skip them, since pending_command is intentionally
+ * left set. A throttled client has already passed its throttle check, so re-entry would execute
+ * it. An unblocked client is still queued in server.unblocked_clients, for example a postponed
+ * client released by CLIENT UNPAUSE earlier in the same IO read batch. */
+bool clientAwaitingResumption(const client *c) {
+    return c->flag.blocked || c->flag.unblocked || c->flag.throttled;
+}
+
 /* Pops a command from the command queue and sets it as the client's current
  * command. Returns true on success and false if the queue was empty. */
 static bool consumeCommandQueue(client *c) {

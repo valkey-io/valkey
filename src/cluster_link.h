@@ -97,7 +97,6 @@ int freeClusterLinkOnBufferLimitReached(clusterLink *link);
 void clusterReadHandler(connection *conn);
 void clusterLinkConnectHandler(connection *conn);
 void clusterConnectNodes(void);
-void clusterNodeGrowOutboundRetryDelay(clusterNode *node);
 void clusterListenerInit(void);
 void clusterAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask);
 

@@ -489,15 +489,6 @@ int handleDebugClusterCommand(client *c) {
         }
         addReplyLongLong(c, n->replica_priority);
         return 1;
-    } else if (c->argc == 3 && !strcasecmp(objectGetVal(c->argv[1]), "CLUSTER-LINK-RETRY-DELAY")) {
-        /* Current outbound reconnect backoff for the given node. */
-        clusterNode *n = clusterLookupNode(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])));
-        if (!n) {
-            addReplyErrorFormat(c, "Unknown node %s", (char *)objectGetVal(c->argv[2]));
-            return 1;
-        }
-        addReplyLongLong(c, n->outbound_link_retry_delay);
-        return 1;
     }
     return 0;
 }
@@ -507,8 +498,6 @@ const char **clusterDebugCommandExtendedHelp(void) {
         "    Kills the link based on the direction to/from (both) with the provided node.",
         "CLUSTER-REPLICA-PRIORITY <node-id>",
         "    Return the replica priority this node knows about <node-id>.",
-        "CLUSTER-LINK-RETRY-DELAY <node-id>",
-        "    Return the current outbound reconnect backoff for <node-id>.",
         NULL};
     return help;
 }

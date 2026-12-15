@@ -1,0 +1,63 @@
+# Label PRs that only touch docs/ and request a review from the docs team.
+# Never checks out PR code, so pull_request_target is safe here.
+name: Docs-only PR
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  docs-only:
+    if: github.repository == 'valkey-io/valkey' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate token
+        id: generate-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.VALKEYRIE_BOT_APP_ID }}
+          private-key: ${{ secrets.VALKEYRIE_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: valkey
+          permission-pull-requests: write
+          permission-issues: write
+          permission-members: read
+
+      - name: Label and request docs review
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          github-token: ${{ steps.generate-token.outputs.token }}
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number,
+              per_page: 100,
+            });
+            const docsOnly = files.length > 0 && files.every(f =>
+              f.filename.startsWith('docs/') &&
+              (!f.previous_filename || f.previous_filename.startsWith('docs/')));
+            if (!docsOnly) {
+              core.info(`#${pull_number} changes files outside docs/; skipping.`);
+              return;
+            }
+
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: pull_number,
+              labels: ['documentation'],
+            });
+            await github.rest.pulls.requestReviewers({
+              owner,
+              repo,
+              pull_number,
+              team_reviewers: ['docs'],
+            });
+            core.info(`#${pull_number} is docs-only; labeled and requested docs review.`);

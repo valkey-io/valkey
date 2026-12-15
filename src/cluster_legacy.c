@@ -3345,7 +3345,9 @@ static void clusterLogSlotRangeMigration(int first_slot,
  * changed its shard id, for example after CLUSTER RESET or CLUSTER REPLICATE
  * NO ONE. Do not apply it to sender->shard_id before calling this function:
  * shard ids may still be diverged after a rolling upgrade, and a node that
- * owns slots must keep following its locally known shard mate after a failover. */
+ * owns slots must keep following its locally known shard mate after a failover.
+ * With divergent shard ids, e.g. during an upgrade from a version without shard
+ * ids, a failover in an empty shard is not followed automatically. */
 void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots, const char *advertised_shard_id) {
     int j;
     clusterNode *cur_primary = NULL, *new_primary = NULL;

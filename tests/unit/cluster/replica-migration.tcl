@@ -446,6 +446,16 @@ proc my_slot_allocation2 {masters replicas} {
 
 start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
     test "Empty shard will not be reconfigured after the cluster soft reset" {
+        # Wait for R0 to see R2 as its replica so the reconfiguration code path
+        # is actually exercised.
+        set RO_id [R 0 CLUSTER MYID]
+        set R2_id [R 2 CLUSTER MYID]
+        wait_for_condition 1000 50 {
+            [cluster_node_is_replica_of 0 $R2_id $RO_id]
+        } else {
+            fail "R 0 does not see R 2 as its replica"
+        }
+
         R 2 cluster reset soft
 
         wait_for_condition 1000 50 {
@@ -464,6 +474,16 @@ start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
 start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
     test "Empty shard will not be reconfigured after CLUSTER REPLICATE NO ONE" {
+        # Wait for R0 to see R2 as its replica so the reconfiguration code path
+        # is actually exercised.
+        set R0_id [R 0 CLUSTER MYID]
+        set R2_id [R 2 CLUSTER MYID]
+        wait_for_condition 1000 50 {
+            [cluster_node_is_replica_of 0 $R2_id $R0_id]
+        } else {
+            fail "R 0 does not see R 2 as its replica"
+        }
+
         R 2 cluster replicate no one
 
         wait_for_condition 1000 50 {

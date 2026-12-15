@@ -1447,8 +1447,6 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             set loglines [count_log_lines 0]
             if {$load_mode eq "flush-before-load"} {
                 $primary config set rdb-key-save-delay 0; # disable delay to allow next sync to succeed
-            } elseif {$load_mode eq "disabled"} {
-                $replica config set key-load-delay 0; # disable delay to allow next sync to succeed
             }
             $primary client kill id $replica_main_conn_id
             # Wait for primary to abort the sync
@@ -1461,6 +1459,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
                 wait_for_log_messages 0 {"*Failed trying to load the PRIMARY synchronization DB from socket*"} $loglines $max_tries 10
             } elseif {$load_mode eq "disabled"} {
                 wait_for_log_messages 0 {"*Failed trying to load the PRIMARY synchronization DB from disk*"} $loglines $max_tries 10
+                $replica config set key-load-delay 0; # disable delay to allow next sync to succeed
             }
             verify_replica_online $primary 0 $max_tries
         }

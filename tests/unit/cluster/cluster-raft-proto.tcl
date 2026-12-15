@@ -529,11 +529,7 @@ test "Raft proto: PRE_VOTE denied while leader lease is active" {
     }
 }
 
-test "Raft proto: PRE_VOTE granted after node-timeout even with randomized election timeout" {
-    # The leader lease uses the base node-timeout, not the randomized election
-    # timeout. If the lease used the randomized timeout (up to 2x node-timeout),
-    # a voter could incorrectly deny pre-votes from candidates that have
-    # legitimately detected a failed leader.
+test "Raft proto: PRE_VOTE lease expires at the minimum election timeout" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set cport [expr {[srv 0 port] + 10000}]
         set node_id [R 0 CLUSTER MYID]
@@ -561,13 +557,15 @@ test "Raft proto: PRE_VOTE granted after node-timeout even with randomized elect
         assert_equal "follower" [CI 0 cluster_raft_role]
         assert_equal $leader_id [CI 0 cluster_raft_leader]
 
-        # Leader goes silent. Wait just over node-timeout for lease to expire.
-        after 1100
-
-        # The old leader comes back as a candidate, sends PRE_VOTE_REQ.
-        # Its log is at least as up-to-date (same 2 entries at term 1).
+        # The same up-to-date candidate is denied while the lease is active.
         set prevote_term [expr {$term + 1}]
-        raft_send $fd1 "PRE_VOTE_REQ $leader_id $prevote_term 2 1"
+        set request "PRE_VOTE_REQ $leader_id $prevote_term 2 1"
+        raft_send $fd1 $request
+        assert_match "PRE_VOTE $term 0" [raft_recv $fd1]
+
+        # The lease expires after 500ms, even if the election timeout is longer.
+        after 600
+        raft_send $fd1 $request
         set reply [raft_recv $fd1]
         assert_match "PRE_VOTE $prevote_term 1" $reply
 
@@ -1322,7 +1320,7 @@ test "Raft proto: successful AE_ACK continues catch-up without a heartbeat" {
         # next AE, without waiting for a heartbeat or a new proposal.
         raft_send $fd "AE_ACK $term 1 [expr {$last + 1}] 0 0"
 
-        # Heartbeat interval is election_timeout/10 (>= 2s here).
+        # The heartbeat interval is 2.5s here.
         set reply [raft_recv $fd 1000]
         assert_match "AE *" $reply
         set fields [raft_ae_header $reply]
@@ -1503,12 +1501,15 @@ test "Raft proto: a new leader doesn't treat the old leader as failed if it vote
         set fd_a [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
         raft_send $fd_a "AE $a_id 2 0 0 2 0 2\n2 NODE_JOIN $node_id $node_addr voter\n2 NODE_JOIN $a_id $a_addr voter"
         assert_match "AE_ACK 2 1 2 *" [raft_recv $fd_a]
+        set last_ae [clock milliseconds]
         set out_a [raft_accept $listen_a]
         assert_match "HELLO *" [raft_recv $out_a]
         raft_send $out_a "HI $a_id $a_addr"
 
-        # A grants the pre-vote and the vote.
+        # Skip the first pre-vote so A's last AE is older than the node timeout.
+        raft_recv_until $out_a "PRE_VOTE_REQ *" 10000
         assert_match "PRE_VOTE_REQ $node_id 3 *" [raft_recv_until $out_a "PRE_VOTE_REQ *" 10000]
+        assert_morethan [expr {[clock milliseconds] - $last_ae}] 2000
         raft_send $out_a "PRE_VOTE 3 1"
         assert_match "VOTE_REQ $node_id 3 *" [raft_recv_until $out_a "VOTE_REQ *"]
         raft_send $out_a "VOTE 3 1"

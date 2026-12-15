@@ -256,7 +256,7 @@ typedef struct {
     /* Election */
     int votes_received;
     int pre_votes_received;
-    mstime_t election_timeout;            /* Randomized timeout */
+    int election_random;                  /* Random draw for the current election timeout */
     mstime_t election_timer_start;        /* Follower or candidate */
     mstime_t last_heartbeat_sent;         /* Leader: last AE broadcast */
     mstime_t last_leader_contact;         /* Last AE or snapshot from a leader, for the lease */
@@ -540,10 +540,12 @@ static uint64_t raftQuorumChangeRetryIndex(void);
 static void clusterRaftScheduleRetryAfter(void);
 static void clusterRaftReconcileVoters(mstime_t now);
 
+static mstime_t clusterRaftNodeTimeout(void) {
+    return max(server.cluster_node_timeout, 1000);
+}
+
 static void clusterRaftRandomizeElectionTimeout(void) {
-    mstime_t base = server.cluster_node_timeout;
-    if (base < 1000) base = 1000;
-    RAFT_STATE()->election_timeout = base + (rand() % base);
+    RAFT_STATE()->election_random = rand();
 }
 
 static int clusterRaftQuorum(void) {
@@ -3145,13 +3147,11 @@ static int clusterRaftCanGrantVote(clusterRaftState *rs, uint64_t candidate_last
     /* Deny vote if we are the leader or recently heard from it (leader
      * lease, Raft thesis 4.2.3). Only contact with the leader counts, not
      * our own election timer, which also restarts on startup and after a
-     * pre-vote round. Use the base node-timeout, not the randomized election
-     * timeout — the randomization is for staggering elections, not for lease
-     * duration. */
+     * pre-vote round. Match the minimum election timeout so the lease
+     * can expire in time for the first pre-vote. */
     if (rs->role == RAFT_ROLE_LEADER) return 0;
     mstime_t now = monotonicMs();
-    mstime_t lease = server.cluster_node_timeout;
-    if (lease < 1000) lease = 1000;
+    mstime_t lease = clusterRaftNodeTimeout() / 2;
     if (rs->leader[0] != '\0' && rs->last_leader_contact != 0 &&
         now - rs->last_leader_contact < lease) {
         return 0;
@@ -3483,7 +3483,7 @@ static void clusterRaftProposeNodeFail(clusterNode *node) {
 
 /* Leader: detect node failures and propose NODE_FAIL. */
 static void clusterRaftDetectFailures(mstime_t now) {
-    mstime_t node_timeout = server.cluster_node_timeout;
+    mstime_t node_timeout = clusterRaftNodeTimeout();
 
     /* Check individual nodes. */
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
@@ -3841,6 +3841,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
 static void clusterRaftCron(void) {
     clusterRaftState *rs = RAFT_STATE();
     mstime_t now = monotonicMs();
+    mstime_t node_timeout = clusterRaftNodeTimeout();
 
     clusterRaftAssertLearnerRole();
     /* Synchronize the handoff hold after slot-migration timeout handling. */
@@ -3857,7 +3858,7 @@ static void clusterRaftCron(void) {
      *   to get an AE_ACK through, so it isn't freed again on every cron tick
      *   while last_ack_time is still stale. */
     {
-        mstime_t stale = server.cluster_node_timeout / 2;
+        mstime_t stale = node_timeout / 2;
         dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
@@ -3889,15 +3890,16 @@ static void clusterRaftCron(void) {
     }
 
     if (dictSize(server.cluster->nodes) > 1) {
-        /* Follower/candidate: check election timeout. */
+        /* Keep the random draw stable but follow CONFIG SET just like the heartbeat interval. */
+        mstime_t election_timeout = node_timeout / 2 + rs->election_random % (node_timeout / 4);
         if (nodeIsVoter(myself) &&
             (rs->role == RAFT_ROLE_FOLLOWER || rs->role == RAFT_ROLE_CANDIDATE) &&
-            now - rs->election_timer_start > rs->election_timeout) {
+            now - rs->election_timer_start > election_timeout) {
             clusterRaftStartPreVote();
         }
 
         if (rs->role == RAFT_ROLE_PRE_CANDIDATE &&
-            now - rs->pre_vote_started > rs->election_timeout) {
+            now - rs->pre_vote_started > election_timeout) {
             rs->role = RAFT_ROLE_FOLLOWER;
             clusterRaftRandomizeElectionTimeout();
             rs->election_timer_start = now;
@@ -3921,7 +3923,7 @@ static void clusterRaftCron(void) {
 
         /* Expire stale pending proposals to prevent unbounded buildup
          * during prolonged partitions. The timeout covers failure detection
-         * (1-2x node_timeout), the election and the commit after the last
+         * and allows time for the election and commit after the last
          * time the proposal was sent; a resend to a new leader restarts it.
          * The cap bounds the total time if the leader keeps changing. */
         if (listLength(rs->pending_proposals) > 0) {
@@ -3960,10 +3962,10 @@ static void clusterRaftCron(void) {
 
         /* Leader */
         if (rs->role == RAFT_ROLE_LEADER) {
-            /* Send periodic heartbeats. */
-            mstime_t heartbeat_interval = rs->election_timeout / 10;
-            if (heartbeat_interval < 100) heartbeat_interval = 100;
-            if (now - rs->last_heartbeat_sent > heartbeat_interval) {
+            /* Round down to whole cron ticks to fit four heartbeats in the minimum election timeout. */
+            mstime_t heartbeat_ticks = node_timeout / 8 / CLUSTER_CRON_PERIOD_MS;
+            mstime_t heartbeat_interval = max(heartbeat_ticks, 1) * CLUSTER_CRON_PERIOD_MS;
+            if (now - rs->last_heartbeat_sent >= heartbeat_interval) {
                 rs->last_heartbeat_sent = now;
                 clusterRaftBroadcastAppendEntries();
             }

@@ -308,10 +308,9 @@ was successfully sent but the leader died before committing, the
 proposal is retried. Duplicate proposals are harmless because all
 entry types are idempotent at apply time.
 
-Pending proposals expire after 3× cluster-node-timeout. This covers
-election detection (1–2× node-timeout), the election itself (~1×),
-plus margin. If a proposal expires, the client receives a timeout
-error.
+Pending proposals expire 3× cluster-node-timeout after the last send
+to allow time for a leader election and commit. If a proposal expires,
+the client receives a timeout error.
 
 ## Link Identification (HELLO/HI)
 
@@ -517,8 +516,10 @@ zone balancing and follows the usual voter policy.
 ## Failure Detection
 
 The leader tracks `last_ack_time` per peer, updated on every AE_ACK
-received. In the leader's cron, if a peer hasn't responded within
-`cluster-node-timeout`, the leader proposes a NODE_FAIL entry.
+received. It drops stale outbound links after T/2 to allow time to
+reconnect and proposes NODE_FAIL after T without a response, where
+T = max(`cluster-node-timeout`, 1000ms). The leader still uses
+`cluster-node-timeout` to decide when to step down after losing quorum.
 
 On apply, the FAIL flag is set on the node and slot coverage is
 rechecked, transitioning `cluster_state` to `fail` if a node with
@@ -529,9 +530,10 @@ a NODE_RECOVER entry to clear the FAIL flag on all nodes.
 
 ### Election timeout
 
-The election timeout is based on `cluster-node-timeout`:
-`[T, 2T)` where T = max(cluster-node-timeout, 1000ms). The heartbeat
-interval is `election_timeout / 10`, minimum 100ms.
+The election timeout is randomized in `[T/2, 3T/4)`. The heartbeat
+interval is T/8 rounded down to whole cluster cron ticks (minimum one
+tick, 100ms). Both intervals follow changes to `cluster-node-timeout`
+on the next tick.
 
 #### Pre-vote and term inflation
 
@@ -553,8 +555,8 @@ increments `currentTerm`, votes for itself, and persists the new term
 before broadcasting `VOTE_REQ`.
 
 Nodes deny `PRE_VOTE` and `VOTE_REQ` when they still consider the
-current leader alive: `last_heartbeat` is younger than one election
-timeout. The same log-up-to-date check applies to both message types.
+current leader alive, within T/2 of its last AE or snapshot.
+The same log-up-to-date check applies to both message types.
 
 #### Timeout state machine
 
@@ -593,23 +595,22 @@ Pre-vote is an in-memory probe. It uses the speculative term
 `votedFor`. Only `StartElection()` persists a new term and self-vote,
 and only after a majority has granted pre-vote.
 
-The leader lease check is shared by pre-vote and real vote requests:
-nodes that have heard from the leader within one election timeout deny
-both. This keeps a reachable leader stable while still allowing a node
-whose pre-vote timed out to fall back to follower and retry later
+The leader lease matches the minimum election timeout so voters that
+lost contact at the same time can grant the first pre-vote. A node
+whose pre-vote timed out can fall back to follower and retry later
 without inflating its term.
 
 ### Backdating on leader election
 
 When a node wins an election, it backdates the old leader's
-`last_ack_time` to the time of the last heartbeat received. This
-allows the new leader to detect the old leader as failed almost
-immediately, without waiting an additional `node_timeout`.
+`last_ack_time` to the last contact, including any vote replies.
+Only the remaining portion of T needs to elapse before the new
+leader can propose NODE_FAIL for the old leader.
 
 ### Multiple simultaneous failures
 
-When the raft leader and another primary fail simultaneously, the
-failure detection timelines differ between gossip and raft:
+The timelines below assume the Raft leader and another primary fail
+just after a heartbeat and `cluster-node-timeout` is at least 1000ms.
 
 ```
 Gossip protocol — parallel failure detection:
@@ -631,21 +632,18 @@ Raft protocol — sequential through new leader:
 
   Time 0     Leader (L) and Primary (P) both fail
              |
-  T..2T      Election timeout fires on fastest follower
-             New leader (N) elected
+  T/2..3T/4  Fastest follower starts pre-vote
+  E          New leader (N) elected, backdates L's last_ack_time
              |
-  ~T         N backdates L's last_ack_time → proposes NODE_FAIL(L)
-             immediately. Replica of L starts failover.
+  max(T, E)  N proposes NODE_FAIL(L).
+             Replica of L starts failover after commit.
              |
-  ~2T        N's last_ack_time for P was set to election time.
-             After node_timeout from election, N detects P as failed.
-             Proposes NODE_FAIL(P). Replica of P starts failover.
-
-  Total: ~2 * node_timeout for the second failure
+  E + T      N proposes NODE_FAIL(P) since P's timer started at E.
+             Replica of P starts failover after commit.
 ```
 
 The gossip protocol detects all failures in parallel after one
-`node_timeout`. Raft detects the old leader quickly (backdating) but
+`node_timeout`. Raft can backdate the old leader's last contact but
 other failures take an additional `node_timeout` from the election,
 because the new leader has no prior heartbeat history for those nodes.
 

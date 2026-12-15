@@ -783,12 +783,13 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
         }
     }
 
-    test "Primary doesn't restore the offset with aof-replication-offsets no" {
+    test "Primary restores an already-recorded offset even with aof-replication-offsets no" {
         create_test_aof $aof_dirpath [aof_block "replid:$replid;reploff:100;" $set_a]
         start_server [list overrides [concat $defaults [list dir $server_path aof-replication-offsets no]] keep_persistence true] {
             r select 0
             assert_equal 1 [r get a]
-            assert_equal 0000000000000000000000000000000000000000 [s master_replid2]
+            assert_equal $replid [s master_replid2]
+            assert_equal 101 [s second_repl_offset]
         }
     }
 
@@ -935,9 +936,10 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
             assert_equal [string length $block] [file size $incr_path]
             assert_equal 1 [r get a]
             assert_equal 0 [r exists b]
-            assert_equal 0000000000000000000000000000000000000000 [s master_replid2]
+            assert_equal $replid [s master_replid2]
+            assert_equal 101 [s second_repl_offset]
         }
-        # valkey-check-aof agrees and re-enabling aof-replication-offsets restores Block 1 cleanly.
+        # valkey-check-aof agrees and reloading without truncation still restores Block 1 cleanly.
         exec $::VALKEY_CHECK_AOF_BIN "$aof_dirpath/appendonly.aof.manifest"
         start_server [list overrides [concat $defaults [list dir $server_path aof-replication-offsets yes aof-load-truncated no]] keep_persistence true] {
             r select 0
@@ -1366,6 +1368,138 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                             assert_equal {} [$replica get pre_enable_k]
                             assert_equal [$primary debug digest] [$replica debug digest]
                         } {} {valgrind:skip}
+                    }
+                }
+            }
+        }
+    }
+}
+
+# RDB base files always record replication aux fields and loading always
+# restores a recorded offset when the AOF ends at one, even with
+# aof-replication-offsets no. Any unheadered incremental write after the base
+# invalidates the base offset and falls back safely to a full sync.
+tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
+    foreach preamble {yes no} {
+        set overrides [list appendonly yes aof-replication-offsets no aof-use-rdb-preamble $preamble]
+        start_server [list overrides [concat $overrides {repl-ping-replica-period 3600}]] {
+            set primary [srv 0 client]
+            set primary_host [srv 0 host]
+            set primary_port [srv 0 port]
+
+            start_server [list overrides $overrides] {
+                set replica [srv 0 client]
+                $replica replicaof $primary_host $primary_port
+                $replica config rewrite
+                wait_for_sync $replica
+                wait_for_aof_on $replica
+
+                if {$preamble eq "yes"} {
+                    test "Replica partially resyncs after full-sync RDB base with aof-replication-offsets no" {
+                        $primary config resetstat
+                        set loglines [count_log_lines 0]
+                        restart_server 0 true false
+                        set replica [srv 0 client]
+                        verify_log_message 0 "*Restored replication ID *, offset * and DB * from the append only file*" $loglines
+                        wait_for_sync $replica
+                        wait_for_aof_on $replica
+                        assert_equal 0 [status $primary sync_full]
+                        assert_equal 1 [status $primary sync_partial_ok]
+                    }
+
+                    test "Replica and primary partially resync after RDB-base rewrite with aof-replication-offsets no" {
+                        $primary select 3
+                        $primary incr rdb_default_k
+                        wait_for_ofs_sync $primary $replica
+
+                        $replica bgrewriteaof
+                        wait_for_aof_on $replica
+                        $primary config resetstat
+                        restart_replica 0
+                        wait_for_sync $replica
+                        wait_for_aof_on $replica
+                        assert_equal 0 [status $primary sync_full]
+                        assert_equal 1 [status $primary sync_partial_ok]
+
+                        # Verify stream DB 3 was restored by writing without a DB switch.
+                        $primary incr rdb_default_k
+                        wait_for_ofs_sync $primary $replica
+                        $replica select 3
+                        assert_equal 2 [$replica get rdb_default_k]
+
+                        # Primary restart right after RDB-base rewrite allows replica PSYNC
+                        # (with shutdown-timeout 0 so shutdown doesn't emit REPLCONF GETACK *
+                        # past the base offset when aof-replication-offsets is disabled).
+                        $primary config set shutdown-timeout 0
+                        $primary bgrewriteaof
+                        wait_for_aof_on $primary
+                        restart_server -1 true false
+                        set primary [srv -1 client]
+                        wait_for_sync $replica
+                        wait_for_ofs_sync $primary $replica
+                        assert_equal 0 [status $primary sync_full]
+                        assert_equal 1 [status $primary sync_partial_ok]
+                        assert_equal [$primary debug digest] [$replica debug digest]
+                    }
+
+                    test "Unheadered INCR write after RDB base falls back to full sync with aof-replication-offsets no" {
+                        $primary bgrewriteaof
+                        wait_for_aof_on $primary
+                        $replica bgrewriteaof
+                        wait_for_aof_on $replica
+
+                        $primary select 3
+                        $primary incr unheadered_after_base
+                        wait_for_ofs_sync $primary $replica
+                        assert_no_match "*#HDR:v1*" [read_binary_file [get_last_incr_aof_path $primary]]
+                        assert_no_match "*#HDR:v1*" [read_binary_file [get_last_incr_aof_path $replica]]
+
+                        # Replica restart must full sync.
+                        $primary config resetstat
+                        restart_server 0 true false
+                        set replica [srv 0 client]
+                        wait_for_sync $replica
+                        wait_for_aof_on $replica
+                        assert_equal 1 [status $primary sync_full]
+                        assert_equal 0 [status $primary sync_partial_ok]
+
+                        # Primary restart after an unheadered INCR write must also full sync.
+                        $primary incr unheadered_after_base2
+                        wait_for_ofs_sync $primary $replica
+                        restart_server -1 true false
+                        set primary [srv -1 client]
+                        wait_for_sync $replica
+                        wait_for_aof_on $replica
+                        assert_equal 1 [status $primary sync_full]
+                        assert_equal 0 [status $primary sync_partial_ok]
+                        assert_equal [$primary debug digest] [$replica debug digest]
+                    }
+                } else {
+                    test "RESP base does not write offset headers with aof-replication-offsets no" {
+                        $primary set resp_base_k 1
+                        wait_for_ofs_sync $primary $replica
+                        $primary bgrewriteaof
+                        wait_for_aof_on $primary
+                        $replica bgrewriteaof
+                        wait_for_aof_on $replica
+
+                        assert_no_match "*#HDR:v1*" [read_binary_file [get_base_aof_path $primary]]
+
+                        $primary config resetstat
+                        restart_server 0 true false
+                        set replica [srv 0 client]
+                        wait_for_sync $replica
+                        wait_for_aof_on $replica
+                        assert_equal 1 [status $primary sync_full]
+                        assert_equal 0 [status $primary sync_partial_ok]
+
+                        restart_server -1 true false
+                        set primary [srv -1 client]
+                        wait_for_sync $replica
+                        wait_for_aof_on $replica
+                        assert_equal 1 [status $primary sync_full]
+                        assert_equal 0 [status $primary sync_partial_ok]
+                        assert_equal [$primary debug digest] [$replica debug digest]
                     }
                 }
             }

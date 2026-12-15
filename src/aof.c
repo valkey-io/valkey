@@ -1543,16 +1543,22 @@ void aofMarkReplOffsetDiverged(void) {
     server.aof_repl_diverged_during_rewrite = true;
 }
 
-/* Populates rsi when aof-replication-offsets is enabled and the server has a
- * valid replication ID and offset to record in the AOF. */
-static rdbSaveInfo *aofPopulateReplSaveInfo(rdbSaveInfo *rsi) {
-    if (!server.aof_repl_offsets || server.aof_repl_offsets_suspended || !rdbPopulateSaveInfo(rsi))
-        return NULL;
+/* Populates rsi when the server has a valid replication ID and offset to record
+ * in an RDB AOF base file, regardless of aof-replication-offsets. */
+static rdbSaveInfo *aofPopulateBaseReplSaveInfo(rdbSaveInfo *rsi) {
+    if (!rdbPopulateSaveInfo(rsi)) return NULL;
     if ((server.primary && server.primary->flag.pre_psync) ||
         (server.cached_primary && server.cached_primary->flag.pre_psync))
         return NULL;
     if (server.primary_repl_offset < 0 || strlen(server.replid) != CONFIG_RUN_ID_SIZE) return NULL;
     return rsi;
+}
+
+/* Populates rsi when aof-replication-offsets is enabled and the server has a
+ * valid replication ID and offset to record in AOF headers. */
+static rdbSaveInfo *aofPopulateReplSaveInfo(rdbSaveInfo *rsi) {
+    if (!server.aof_repl_offsets || server.aof_repl_offsets_suspended) return NULL;
+    return aofPopulateBaseReplSaveInfo(rsi);
 }
 
 /* Formats a v1 AOF metadata header for the given payload into 'hdr' (which must
@@ -3811,8 +3817,12 @@ int rewriteAppendOnlyFile(char *filename) {
     rio aof;
     FILE *fp = NULL;
     char tmpfile[256];
-    /* The base records the replication ID / offset of its data, like an RDB file. */
-    rdbSaveInfo rsi, *rsiptr = aofPopulateReplSaveInfo(&rsi);
+    /* RDB bases always record replication aux fields (like regular RDB files);
+     * RESP bases only append an offset header block when aof-replication-offsets
+     * is enabled. */
+    rdbSaveInfo rsi;
+    rdbSaveInfo *rsiptr =
+        server.aof_use_rdb_preamble ? aofPopulateBaseReplSaveInfo(&rsi) : aofPopulateReplSaveInfo(&rsi);
 
     /* Note that we have to use a different temp name here compared to the
      * one used by rewriteAppendOnlyFileBackground() function. */

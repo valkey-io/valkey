@@ -7801,7 +7801,7 @@ void loadDataFromDisk(void) {
     ustime_t start = ustime();
     if (server.aof_state == AOF_ON) {
         rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
-        int ret = loadAppendOnlyFiles(server.aof_manifest, server.aof_repl_offsets ? &rsi : NULL);
+        int ret = loadAppendOnlyFiles(server.aof_manifest, &rsi);
         if (ret == AOF_FAILED || ret == AOF_OPEN_ERR) exit(1);
         if (ret != AOF_NOT_EXIST)
             serverLog(LL_NOTICE, "DB loaded from append only file: %.3f seconds", (float)(ustime() - start) / 1000000);

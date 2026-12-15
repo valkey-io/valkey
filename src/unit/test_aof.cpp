@@ -24,7 +24,7 @@ extern "C" {
 void createSharedObjects(void);
 void initServerConfig(void);
 void moduleInitModulesSystem(void);
-int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file);
+int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file, void *repl);
 int rewriteAppendOnlyFileRio(rio *aof);
 }
 
@@ -206,7 +206,7 @@ static int failFsyncWithEintr(int fd) {
 
 static int runLoadSingleAof(char *aof_name, aof_file_type type, int integrity, int last_file, size_t size) {
     startLoading(size, RDBFLAGS_AOF_PREAMBLE, 0);
-    int ret = loadSingleAppendOnlyFile(aof_name, type, integrity, last_file);
+    int ret = loadSingleAppendOnlyFile(aof_name, type, integrity, last_file, NULL);
     stopLoading(ret == AOF_OK || ret == AOF_TRUNCATED);
     return ret;
 }

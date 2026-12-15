@@ -808,6 +808,33 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
         }
     }
 
+    test "Single source import - write queued after a keyless script in MULTI/EXEC reaches the target" {
+        test_defer {
+            catch {R 2 CLUSTER CANCELSLOTMIGRATIONS}
+            catch {R 2 DEL $16383_slot_tag:key1}
+            R 0 FLUSHALL SYNC
+            ensure_slot_on_node 2 16383
+        }
+        assert_does_not_resync {
+            set_debug_prevent_pause 1
+            assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+            set jobname [get_job_name 2 16383]
+            wait_for_migration_field 2 $jobname state waiting-to-pause
+
+            # The script touches no key, so it must not change the slot the SET is exported under.
+            assert_match "OK" [R 2 MULTI]
+            assert_match "QUEUED" [R 2 EVAL {return redis.call('ping')} 0]
+            assert_match "QUEUED" [R 2 SET $16383_slot_tag:key1 my_value1]
+            assert_equal {PONG OK} [R 2 EXEC]
+            assert_equal 1 [R 2 CLUSTER COUNTKEYSINSLOT 16383]
+            assert_equal waiting-to-pause [dict get [get_migration_by_name 2 $jobname] state]
+
+            set_debug_prevent_pause 0
+            wait_for_migration 0 16383
+            assert_equal my_value1 [R 0 GET $16383_slot_tag:key1]
+        }
+    }
+
     test "Single source import - write during snapshot is applied to the right database" {
         assert_does_not_resync {
             set_debug_prevent_pause 1

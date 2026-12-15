@@ -1260,7 +1260,8 @@ static int clusterSaveConfig(bool use_bio, bool do_fsync) {
     /* The subsequent function will take ownership of the string and be responsible for freeing it. */
     sds content = clusterGenNodesConfContent();
     if (use_bio) {
-        /* We can actually always fsync the file in bio, but anyway lets follow the old code. */
+        /* clusterSaveConfigImpl() always syncs the temp file before the rename; do_fsync only
+         * decides whether the directory is synced after it. */
         bioCreateClusterConfigSaveJob(content, do_fsync);
         return C_OK;
     } else {

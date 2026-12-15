@@ -1704,6 +1704,16 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             set jobname [get_job_name 0 0]
             wait_for_migration_field 0 $jobname state failover-granted
 
+            # Only node 0 has to see the slot claim that node 1 makes below, so
+            # the other nodes drop it. A node that still has slot 0 marked as
+            # not claimed by its owner since an earlier ownership change would
+            # accept the claim whatever its epoch, and the target would then
+            # fail its import.
+            for {set i 2} {$i < [llength $::servers]} {incr i} {
+                assert_match "OK" [R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]
+                assert_match "OK" [R $i DEBUG DROP-CLUSTER-PACKET-FILTER -2]
+            }
+
             # Node 1 is not the target and claims the slot with a lower epoch.
             # Node 0 rejects the claim and node 1 gives up on the slot.
             set loglines [count_log_lines 0]
@@ -1724,10 +1734,8 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             # still see it as the owner of the slot, or they would answer the
             # target's claim with an UPDATE that hands the slot back.
             wait_for_migration_field 2 $jobname state failover-granted
-            for {set i 1} {$i < [llength $::servers]} {incr i} {
-                assert_match "OK" [R $i DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]
-                assert_match "OK" [R $i DEBUG DROP-CLUSTER-PACKET-FILTER -2]
-            }
+            assert_match "OK" [R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]
+            assert_match "OK" [R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -2]
             set target_epoch [CI 2 cluster_current_epoch]
             R 1 CLUSTER BUMPEPOCH
             wait_for_condition 100 100 {

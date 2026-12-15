@@ -8,6 +8,10 @@ proc start_server_and_kill_it {overrides code} {
     set config [concat $defaults $overrides]
     set srv [start_server [list overrides $config keep_persistence true]]
     uplevel 1 $code
+    # kill_server must not signal a server that is already exiting. One that is
+    # still alive is left to kill_server: a failure outside a test would abort
+    # the run.
+    catch {wait_for_process_exit [dict get $srv pid]}
     kill_server $srv
 }
 
@@ -1829,6 +1833,10 @@ test {client freed during loading} {
 
         # no need to keep waiting for loading to complete
         exec kill [srv 0 pid]
+
+        # Wait for the server to exit, so that kill_server does not signal it
+        # again while it runs its exit-time leak check.
+        wait_for_process_exit [srv 0 pid]
     }
 }
 

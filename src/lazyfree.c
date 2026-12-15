@@ -141,7 +141,10 @@ void lazyfreeResetStats(void) {
  * elements.
  *
  * For lists the function returns the number of elements in the quicklist
- * representing the list. */
+ * representing the list.
+ *
+ * For streams the count stops once it passes LAZYFREE_THRESHOLD, so the
+ * result is only meaningful when compared against the threshold. */
 size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
     if (obj->type == OBJ_LIST && obj->encoding == OBJ_ENCODING_QUICKLIST) {
         quicklist *ql = objectGetVal(obj);

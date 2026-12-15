@@ -735,24 +735,25 @@ void markRewrittenIncrAofAsHistory(aofManifest *am) {
     am->dirty = 1;
 }
 
-/* Called in `backgroundRewriteDoneHandler` before the manifest is persisted.
- * With aof-disable-auto-gc, HISTORY files are kept for an external tool,
- * which deletes them once it has copied them. Drop the HISTORY entries whose
- * file no longer exists, so the manifest doesn't grow with every rewrite.
+/* Called in `backgroundRewriteDoneHandler` and `restartAOFWithSyncRdb` before
+ * the manifest is persisted. With aof-disable-auto-gc, HISTORY files are kept
+ * for an external tool, which deletes them once it has copied them. Drop the
+ * HISTORY entries whose file no longer exists, so the manifest doesn't grow
+ * with every rewrite.
  * Only a missing file (ENOENT) drops the entry, so a transient stat error
  * never loses track of a file that is still there. */
 static void aofPruneMissingHistoryFiles(aofManifest *am) {
     serverAssert(am != NULL);
     listNode *ln;
     listIter li;
-    struct stat sb;
+    struct valkey_stat sb;
 
     listRewind(am->history_aof_list, &li);
     while ((ln = listNext(&li)) != NULL) {
         aofInfo *ai = (aofInfo *)ln->value;
         sds aof_filepath = makePath(server.aof_dirname, ai->file_name);
-        if (stat(aof_filepath, &sb) == -1 && errno == ENOENT) {
-            serverLog(LL_VERBOSE, "Dropping the missing history file %s from the manifest", ai->file_name);
+        if (valkey_stat(aof_filepath, &sb) == -1 && errno == ENOENT) {
+            serverLog(LL_NOTICE, "Dropping the missing history file %s from the manifest", ai->file_name);
             listDelNode(am->history_aof_list, ln);
             am->dirty = 1;
         }
@@ -918,13 +919,13 @@ int aofDelHistoryFiles(void) {
         aofInfo *ai = (aofInfo *)ln->value;
         serverAssert(ai->file_type == AOF_FILE_TYPE_HIST);
         sds aof_filepath = makePath(server.aof_dirname, ai->file_name);
-        struct stat sb;
-        if (stat(aof_filepath, &sb) == -1 && errno == ENOENT) {
-            /* Already removed externally, only drop it from the manifest. */
-            serverLog(LL_VERBOSE, "Dropping the missing history file %s from the manifest", ai->file_name);
-        } else {
+        if (bg_unlink(aof_filepath) == 0) {
             serverLog(LL_NOTICE, "Removing the history file %s in the background", ai->file_name);
-            bg_unlink(aof_filepath);
+        } else if (errno == ENOENT) {
+            /* Already removed externally, only drop it from the manifest. */
+            serverLog(LL_NOTICE, "Dropping the missing history file %s from the manifest", ai->file_name);
+        } else {
+            serverLog(LL_WARNING, "Failed to remove the history file %s: %s", ai->file_name, strerror(errno));
         }
         sdsfree(aof_filepath);
         listDelNode(server.aof_manifest->history_aof_list, ln);
@@ -1390,6 +1391,9 @@ int restartAOFWithSyncRdb(void) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_incr_filename, strerror(errno));
         goto cleanup;
     }
+
+    /* Drop HISTORY entries whose file was removed externally. */
+    if (server.aof_disable_auto_gc) aofPruneMissingHistoryFiles(temp_am);
 
     if (persistAofManifest(temp_am) == C_ERR) {
         goto cleanup;
@@ -4094,8 +4098,9 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             temp_am->base_aof_info->has_checksum = 1;
         }
 
-        /* Drop HISTORY entries whose file was removed externally. */
-        aofPruneMissingHistoryFiles(temp_am);
+        /* Drop HISTORY entries whose file was removed externally. With auto-GC,
+         * aofDelHistoryFiles clears them all below anyway. */
+        if (server.aof_disable_auto_gc) aofPruneMissingHistoryFiles(temp_am);
 
         /* Persist our modifications. */
         if (persistAofManifest(temp_am) == C_ERR) {

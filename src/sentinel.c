@@ -1871,7 +1871,7 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
     } else if (!strcasecmp(argv[0], "current-epoch") && argc == 2) {
         /* current-epoch <epoch> */
         unsigned long long current_epoch;
-        if (!string2ull(argv[1], strlen(argv[1]), &current_epoch)) return "Invalid current-epoch.";
+        if (!string2ull(argv[1], &current_epoch)) return "Invalid current-epoch.";
         if (current_epoch > sentinel.current_epoch) sentinel.current_epoch = current_epoch;
     } else if (!strcasecmp(argv[0], "myid") && argc == 2) {
         if (strlen(argv[1]) != CONFIG_RUN_ID_SIZE) return "Malformed Sentinel id in myid option.";
@@ -1881,7 +1881,7 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
         ri = sentinelGetPrimaryByName(argv[1]);
         if (!ri) return "No such master with specified name.";
         unsigned long long config_epoch;
-        if (!string2ull(argv[2], strlen(argv[2]), &config_epoch)) return "Invalid config-epoch.";
+        if (!string2ull(argv[2], &config_epoch)) return "Invalid config-epoch.";
         ri->config_epoch = config_epoch;
         /* The following update of current_epoch is not really useful as
          * now the current epoch is persisted on the config file, but
@@ -1892,7 +1892,7 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
         ri = sentinelGetPrimaryByName(argv[1]);
         if (!ri) return "No such master with specified name.";
         unsigned long long leader_epoch;
-        if (!string2ull(argv[2], strlen(argv[2]), &leader_epoch)) return "Invalid leader-epoch.";
+        if (!string2ull(argv[2], &leader_epoch)) return "Invalid leader-epoch.";
         ri->leader_epoch = leader_epoch;
     } else if ((!strcasecmp(argv[0], "known-slave") || !strcasecmp(argv[0], "known-replica")) && argc == 4) {
         sentinelValkeyInstance *replica;
@@ -2776,9 +2776,7 @@ void sentinelProcessHelloMessage(char *hello, int hello_len, bool via_pubsub) {
         /* Sentinels always send unsigned epochs. Drop the message if one of
          * them is not a valid unsigned number: a negative value would wrap
          * to a huge epoch and become our current epoch. */
-        if (!string2ull(token[3], sdslen(token[3]), &current_epoch) ||
-            !string2ull(token[7], sdslen(token[7]), &primary_config_epoch))
-            goto cleanup;
+        if (!string2ull(token[3], &current_epoch) || !string2ull(token[7], &primary_config_epoch)) goto cleanup;
 
         /* First, try to see if we already have this sentinel. */
         port = atoi(token[1]);

@@ -23,13 +23,6 @@ This design focuses on the minimal, self-contained **primary-only** durable hand
   * **`no` (default):** Pure legacy ASM with zero extra AOF records or behavior changes.
   * **`yes`:** Enables a crash-safe **2PC handover** persisted to each primary's AOF (and propagated to the replication stream without blocking on replicas) using explicit **`PREPARE` → `COMMIT` → `FINISH`** records and synchronous `appendfsync always` barriers.
 
-### Non-Goals (Deferred to Follow-Up Increments)
-
-* **Synchronous replica durability & `READONLY` replica stale-read blocking:** State transitions are propagated to the replication stream (`PROPAGATE_REPL | PROPAGATE_AOF`), but primaries do **not** wait for replicas to apply or fsync them. Replica-level durability will build on Valkey's broader OSS synchronous durability effort.
-* **`appendfsync everysec` / `no-appendfsync-on-rewrite yes` (`#5402` async fsync waits):** Phase 1 requires `appendfsync always` and `no-appendfsync-on-rewrite no`, eliminating async fsync polling states and changes to `src/aof.c` / `src/bio.c`. Async `everysec` support can be layered in a follow-up PR.
-* **Software-only same-shard gossip fencing / `claim_epoch` consensus:** Primary-only AOF durability protects primary crash/restart (and shared-storage failovers with external/storage fencing), not local-disk primary VM loss with stale-AOF split-brain.
-* **Cluster v2 or PacificA:** Targets legacy cluster gossip (`src/cluster_legacy.c`), while keeping AOF/RDB records compatible with future replication-layer durability.
-
 ## 2. Handover Protocol
 
 Durable handover persists three explicit AOF state transitions across **S** and **T** using synchronous `flushAppendOnlyFile(1)` barriers (guaranteed to `fsync` under `appendfsync always` and `no-appendfsync-on-rewrite no`):

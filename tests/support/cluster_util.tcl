@@ -214,6 +214,39 @@ proc cluster_allocate_replicas {masters replicas} {
 # with a particular replication configuration.
 proc no_replica_allocation {primaries replicas} {}
 
+# Make node 0 meet the nodes it does not know and return how many those are.
+# A handshake that does not complete within the handshake timeout is dropped
+# and the node is forgotten, so a node may need to be met more than once. No
+# MEET is sent while node 0 still has a handshake in progress.
+proc cluster_meet_unknown_nodes {node_count} {
+    set port_field port
+    if {$::tls} {
+        set tls_cluster [lindex [R 0 CONFIG GET tls-cluster] 1]
+        if {!$tls_cluster} {
+            set port_field pport
+        }
+    }
+
+    set known_ids {}
+    set in_handshake 0
+    foreach node [get_cluster_nodes 0] {
+        lappend known_ids [dict get $node id]
+        if {[cluster_has_flag $node handshake]} {
+            set in_handshake 1
+        }
+    }
+
+    set unknown 0
+    for {set i 1} {$i < $node_count} {incr i} {
+        if {[lsearch -exact $known_ids [R $i CLUSTER MYID]] != -1} continue
+        incr unknown
+        if {!$in_handshake} {
+            R 0 CLUSTER MEET [srv -$i host] [srv -$i $port_field]
+        }
+    }
+    return $unknown
+}
+
 # Setup method to be executed to configure the cluster before the
 # tests run.
 proc cluster_setup {masters replicas node_count slot_allocator replica_allocator options} {
@@ -236,20 +269,15 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
     }
 
     # Have all nodes meet
-    if {$::tls} {
-        set tls_cluster [lindex [R 0 CONFIG GET tls-cluster] 1]
-    }
-    if {$::tls && !$tls_cluster} {
-        for {set i 1} {$i < $node_count} {incr i} {
-            R 0 CLUSTER MEET [srv -$i host] [srv -$i pport]
-        }
-    } else {
-        for {set i 1} {$i < $node_count} {incr i} {
-            R 0 CLUSTER MEET [srv -$i host] [srv -$i port]
-        }
-    }
+    cluster_meet_unknown_nodes $node_count
 
     $slot_allocator $masters $replicas
+
+    wait_for_condition 1000 50 {
+        [cluster_meet_unknown_nodes $node_count] == 0
+    } else {
+        fail "Node 0 does not know every node: [R 0 CLUSTER NODES]"
+    }
 
     wait_for_cluster_propagation
 

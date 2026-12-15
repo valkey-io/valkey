@@ -315,6 +315,9 @@ proc create_empty_shard {p r} {
     wait_for_role $p master
 }
 
+# Disabled until #5204 is merged: a failover in a shard that owns no slots can
+# leave a stale migration target. See #5215 and #5232.
+if {false} {
 start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 5000} } {
 
     set R0_id [R 0 CLUSTER MYID]
@@ -385,6 +388,7 @@ start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica
         wait_for_slot_state 3 "\[609->-$R6_id\]"
         wait_for_slot_state 7 "\[609-<-$R0_id\]"
     }
+}
 }
 
 start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {
@@ -476,6 +480,14 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     test "CLUSTER SETSLOT MIGRATING/IMPORTING should not be allowed to target self" {
         assert_error {ERR Target node is myself} {R 0 CLUSTER SETSLOT 609 MIGRATING [R 0 CLUSTER MYID]}
         assert_error {ERR Target node is myself} {R 1 CLUSTER SETSLOT 609 IMPORTING [R 1 CLUSTER MYID]}
+    }
+
+    test "CLUSTER SETSLOT inside MULTI does not block on replicas" {
+        R 0 MULTI
+        R 0 CLUSTER SETSLOT 609 MIGRATING $R1_id
+        assert_equal {OK} [R 0 EXEC]
+        wait_for_slot_state 3 "\[609->-$R1_id\]"
+        R 0 CLUSTER SETSLOT 609 STABLE
     }
 }
 

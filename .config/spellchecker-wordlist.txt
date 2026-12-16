@@ -921,6 +921,7 @@ systemctl
 systemd
 SysV
 OpenRC
+AppStream
 T1
 T2
 taskset

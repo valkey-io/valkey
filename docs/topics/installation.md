@@ -339,4 +339,4 @@ Then check that it works:
 
 This page covers only a few of Valkey's configuration parameters. The example [valkey.conf](https://github.com/valkey-io/valkey/blob/unstable/valkey.conf) file explains each option in comments. See also the [configuration article](valkey.conf.md), and the [Administration](admin.md) topic for production advice.
 
-To report a problem with this page or suggest an improvement, open an issue in the [valkey-doc repository](https://github.com/valkey-io/valkey-doc/issues).
+To report a problem with this page or suggest an improvement, open an issue in the [valkey repository](https://github.com/valkey-io/valkey/issues).

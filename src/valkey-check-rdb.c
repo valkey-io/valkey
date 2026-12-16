@@ -816,14 +816,6 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 }
                 decrRefCount(id);
             }
-            if (type == RDB_OPCODE_SLOT_EXPORT_PREPARE) {
-                uint64_t claim_epoch;
-                if ((claim_epoch = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-                if (claim_epoch == 0) {
-                    rdbCheckError("Invalid %s claim_epoch 0 in RDB", kind);
-                    goto err;
-                }
-            }
             uint64_t num_slot_ranges;
             if ((num_slot_ranges = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
             for (uint64_t i = 0; i < num_slot_ranges; i++) {

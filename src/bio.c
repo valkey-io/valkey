@@ -126,7 +126,6 @@ typedef union bio_job {
         long long offset;                /* A job-specific offset, if applicable. For AOF fsync
                                           * jobs this is the replication offset to publish via
                                           * fsynced_reploff_pending once the fsync completes. */
-        off_t file_size;                 /* AOF incr file size at job creation time */
         sds buf;                         /* If non-NULL, the worker writes this buffer before
                                           * fsyncing and notifies the main thread via
                                           * server.aof_pipe[1] when done. Used for the
@@ -245,7 +244,6 @@ void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
     job->fd_args.offset = offset;
-    job->fd_args.file_size = server.aof_last_incr_size;
     job->fd_args.buf = NULL;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
@@ -388,10 +386,6 @@ void *bioProcessBackgroundJobs(void *arg) {
                 } else {
                     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
                     atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
-                    if (job_type == BIO_AOF_FSYNC) {
-                        atomic_store_explicit(&server.aof_last_completed_fsync_size, job->fd_args.file_size,
-                                              memory_order_relaxed);
-                    }
                 }
 
                 if (job->fd_args.need_reclaim_cache) {

@@ -1334,21 +1334,11 @@ after_checking_each_key:
 
     /* Handle the read-only client case reading from a replica: if this
      * node is a replica and the request is about a hash slot our primary
-     * is serving, we can reply without redirection (unless the slot is
-     * blocked for a durable handover on the source shard). */
+     * is serving, we can reply without redirection. */
     int is_write_command =
         (cmd_flags & CMD_WRITE) || (c->cmd->proc == execCommand && (c->mstate->cmd_flags & CMD_WRITE));
     if ((c->flag.readonly || pubsubshard_included) && !is_write_command && clusterNodeIsReplica(myself) &&
         clusterNodeGetPrimary(myself) == n) {
-        int block_action = clusterGetSlotHandoverClientAction(c->slot);
-        if (block_action != 0) {
-            if (error_code) {
-                *error_code = (block_action == 1 && !c->flag.deny_blocking)
-                                  ? CLUSTER_REDIR_HANDOVER_POSTPONE
-                                  : CLUSTER_REDIR_HANDOVER_TRYAGAIN;
-            }
-            return NULL;
-        }
         return myself;
     }
 

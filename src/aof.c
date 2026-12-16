@@ -1005,7 +1005,6 @@ void aofOpenIfNeededOnServerStart(void) {
         exit(1);
     }
     server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
-    atomic_store_explicit(&server.aof_last_completed_fsync_size, server.aof_last_incr_size, memory_order_relaxed);
 
     if (incr_aof_len) {
         serverLog(LL_NOTICE, "Opening AOF incr file %s on server start", aof_name);
@@ -1093,7 +1092,6 @@ int openNewIncrAofForAppend(void) {
     server.aof_last_incr_size = 0;
     /* Reset the aof_last_incr_fsync_offset. */
     server.aof_last_incr_fsync_offset = 0;
-    atomic_store_explicit(&server.aof_last_completed_fsync_size, 0, memory_order_relaxed);
     /* Update `server.aof_manifest`. */
     if (temp_am) aofManifestFreeAndUpdate(temp_am);
     return C_OK;
@@ -1223,7 +1221,6 @@ void stopAppendOnly(void) {
     }
     server.aof_last_incr_size = 0;
     server.aof_last_incr_fsync_offset = 0;
-    atomic_store_explicit(&server.aof_last_completed_fsync_size, 0, memory_order_relaxed);
     server.fsynced_reploff = -1;
     atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
@@ -1401,7 +1398,6 @@ int restartAOFWithSyncRdb(void) {
     server.aof_last_fsync = server.mstime;
     server.aof_last_incr_size = 0;
     server.aof_last_incr_fsync_offset = 0;
-    atomic_store_explicit(&server.aof_last_completed_fsync_size, 0, memory_order_relaxed);
     server.aof_rewrite_base_size = getAppendOnlyFileSize(new_base_filename, NULL);
     server.aof_current_size = server.aof_rewrite_base_size;
 
@@ -1595,7 +1591,6 @@ static void processAofBioFlushResult(void) {
         server.aof_current_size += nwritten;
         server.aof_last_incr_size += nwritten;
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
-        atomic_store_explicit(&server.aof_last_completed_fsync_size, server.aof_last_incr_size, memory_order_relaxed);
         server.aof_last_fsync = server.mstime;
         /* Like the synchronous path: a write that succeeds clears an earlier
          * write error, so writes stop failing with MISCONF. */
@@ -1690,9 +1685,6 @@ void flushAppendOnlyFile(int force) {
     int sync_in_progress = 0;
     mstime_t latency;
 
-    bool need_urgent_fsync = (server.cluster_enabled && clusterSlotMigrationNeedsAofFsync()) ||
-                             server.repl_send_ack_on_fsync;
-
     processAofBioFlushResult();
     if (aofIOFlushInProgress()) {
         /* If not forced, return now. The next beforeSleep iteration will flush
@@ -1722,10 +1714,8 @@ void flushAppendOnlyFile(int force) {
          * called only when aof buffer is not empty, so if users
          * stop write commands before fsync called in one second,
          * the data in page cache cannot be flushed in time. */
-        if (server.aof_last_incr_fsync_offset != server.aof_last_incr_size &&
-            ((server.aof_fsync == AOF_FSYNC_EVERYSEC && server.mstime - server.aof_last_fsync >= 1000) ||
-             (server.aof_fsync != AOF_FSYNC_NO && need_urgent_fsync)) &&
-            !(sync_in_progress = aofFsyncInProgress())) {
+        if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.aof_last_incr_fsync_offset != server.aof_last_incr_size &&
+            server.mstime - server.aof_last_fsync >= 1000 && !(sync_in_progress = aofFsyncInProgress())) {
             goto try_fsync;
 
             /* Check if we need to do fsync even the aof buffer is empty,
@@ -1740,14 +1730,10 @@ void flushAppendOnlyFile(int force) {
              * This is needed to avoid a WAITAOF hang in case a module used RM_Call with the NO_AOF flag,
              * in which case primary_repl_offset will increase but fsynced_reploff_pending won't be updated
              * (because there's no reason, from the AOF POV, to call fsync) and then WAITAOF may wait on
-             * the higher offset (which contains data that was only propagated to replicas, and not to AOF).
-             * Only advance when all written AOF bytes have been submitted and no BIO fsync is in flight. */
-            if (server.aof_state == AOF_ON && server.aof_fsync != AOF_FSYNC_NO &&
-                server.aof_last_incr_fsync_offset == server.aof_last_incr_size &&
-                !sync_in_progress && !aofFsyncInProgress()) {
+             * the higher offset (which contains data that was only propagated to replicas, and not to AOF) */
+            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO)
                 atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
                                       memory_order_relaxed);
-            }
             return;
         }
     }
@@ -1971,26 +1957,11 @@ void flushAppendOnlyFile(int force) {
 
 try_fsync:
     /* Don't fsync if no-appendfsync-on-rewrite is set to yes and there are
-     * children doing I/O in the background, unless an urgent slot migration
-     * durability gate needs an off-thread fsync (never blocking the main thread). */
-    if (server.aof_no_fsync_on_rewrite && hasActiveChildProcess()) {
-        if (need_urgent_fsync && server.aof_state == AOF_ON && server.aof_fsync != AOF_FSYNC_NO &&
-            (server.aof_last_incr_fsync_offset != server.aof_last_incr_size ||
-             server.fsynced_reploff < server.primary_repl_offset)) {
-            if (!aofFsyncInProgress()) {
-                aof_background_fsync(server.aof_fd);
-                server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
-                server.aof_last_fsync = server.mstime;
-            }
-        }
-        return;
-    }
+     * children doing I/O in the background. */
+    if (server.aof_no_fsync_on_rewrite && hasActiveChildProcess()) return;
 
     /* Perform the fsync if needed. */
     if (server.aof_fsync == AOF_FSYNC_ALWAYS) {
-        /* Drain any earlier off-thread migration fsync before updating
-         * fsynced_reploff_pending from the main thread. */
-        if (aofFsyncInProgress()) bioDrainWorker(BIO_AOF_FSYNC);
         /* valkey_fsync is defined as fdatasync() for Linux in order to avoid
          * flushing metadata. */
         latencyStartMonitor(latency);
@@ -2009,15 +1980,10 @@ try_fsync:
         latencyTraceIfNeeded(aof, aof_fsync_always, latency);
 
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
-        atomic_store_explicit(&server.aof_last_completed_fsync_size, server.aof_last_incr_size, memory_order_relaxed);
         server.aof_last_fsync = server.mstime;
         atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
-    } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC &&
-               (server.mstime - server.aof_last_fsync >= 1000 ||
-                (need_urgent_fsync &&
-                 (server.aof_last_incr_fsync_offset != server.aof_last_incr_size ||
-                  server.fsynced_reploff < server.primary_repl_offset)))) {
-        if (!sync_in_progress && !aofFsyncInProgress()) {
+    } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.mstime - server.aof_last_fsync >= 1000) {
+        if (!sync_in_progress) {
             aof_background_fsync(server.aof_fd);
             server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         }

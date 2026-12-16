@@ -476,7 +476,6 @@ typedef enum {
 #define REPLICA_CAPA_ZSTD (1 << 5)              /* Accepts Zstd streaming-compressed replication payloads. */
 #define REPLICA_CAPA_INBAND_REPL (1 << 6)       /* Supports RDB_OPCODE_UPDATE for inline replication. */
 #define REPLICA_CAPA_DURABLE_HANDOVER (1 << 7)  /* Supports durable slot migration handover records. */
-#define REPLICA_CAPA_AOF_FSYNC (1 << 8)         /* Replica has AOF enabled with appendfsync != no. */
 #define REPLICA_CAPA_COMPRESSION_MASK (REPLICA_CAPA_LZ4 | REPLICA_CAPA_ZSTD)
 
 /* Replica capability strings */
@@ -485,7 +484,6 @@ typedef enum {
 #define REPLICA_CAPA_ZSTD_STR "zstd"                           /* Accepts Zstd streaming-compressed replication payloads. */
 #define REPLICA_CAPA_INBAND_REPL_STR "inband-repl"             /* Supports RDB_OPCODE_UPDATE for inline replication. */
 #define REPLICA_CAPA_DURABLE_HANDOVER_STR "durable-handover"   /* Supports durable slot migration handover records. */
-#define REPLICA_CAPA_AOF_FSYNC_STR "aof-fsync"                 /* Replica has AOF enabled with appendfsync != no. */
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -700,14 +698,6 @@ typedef enum {
     CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_SYNC = 0,    /* Perform a synchronous save, exit the process if it fails. */
     CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_BEST_EFFORT, /* Save asynchronously via BIO thread on a "best-effort" basis, process will not exit if it fails. */
 } cluster_persist_config_mode;
-
-/* Durable handover mode for atomic slot migration. */
-typedef enum {
-    CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_NO = 0,
-    CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_PRIMARY,
-    CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_REPLICA_APPLIED,
-    CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_REPLICA_FSYNCED,
-} cluster_slot_migration_durable_handover_mode;
 
 /* RDB write target type. */
 typedef enum {
@@ -1647,7 +1637,7 @@ struct sharedObjectsStruct {
         *retrycount, *force, *justid, *entriesread, *lastid, *ping, *setid, *keepttl, *load, *createconsumer, *getack,
         *special_asterisk, *special_equals, *default_username, *redacted, *ssubscribebulk, *sunsubscribebulk, *fields,
         *finish, *state, *success, *failed, *name, *message,
-        *fsync, *prepare, *role, *target, *targetshard, *source, *sourceshard, *slotsrange, *claimepoch,
+        *prepare, *commit, *role, *target, *targetshard, *source, *sourceshard, *slotsrange,
         *smessagebulk, *select[PROTO_SHARED_SELECT_CMDS], *integers[OBJ_SHARED_INTEGERS],
         *mbulkhdr[OBJ_SHARED_BULKHDR_LEN], /* "*<value>\r\n" */
         *bulkhdr[OBJ_SHARED_BULKHDR_LEN],  /* "$<value>\r\n" */
@@ -2333,56 +2323,55 @@ struct valkeyServer {
     int shutdown_on_sigterm; /* Shutdown flags configured for SIGTERM. */
 
     /* Replication (primary) */
-    char replid[CONFIG_RUN_ID_SIZE + 1];          /* My current replication ID. */
-    char replid2[CONFIG_RUN_ID_SIZE + 1];         /* replid inherited from primary*/
-    long long primary_repl_offset;                /* My current replication offset */
-    long long second_replid_offset;               /* Accept offsets up to this for replid2. */
-    _Atomic(long long) fsynced_reploff_pending;   /* Largest replication offset to
-                                                   * potentially have been fsynced, applied to
-                                                     fsynced_reploff only when AOF state is AOF_ON
-                                                     (not during the initial rewrite) */
-    long long fsynced_reploff;                    /* Largest replication offset that has been confirmed to be fsynced */
-    long long last_durable_handover_repl_offset;  /* Largest replication offset of a durable handover AOF/repl record (-1 if none). */
-    _Atomic(off_t) aof_last_completed_fsync_size; /* Last incr AOF byte size confirmed fsynced to disk. */
-    int replicas_eldb;                            /* Last SELECTed DB in replication output */
-    int repl_ping_replica_period;                 /* Primary pings the replica every N seconds */
-    replBacklog *repl_backlog;                    /* Replication backlog for partial syncs */
-    long long repl_backlog_size;                  /* Backlog circular buffer size */
-    replDataBuf pending_repl_data;                /* Replication data buffer for dual-channel-replication */
-    time_t repl_backlog_time_limit;               /* Time without replicas after the backlog
-                                                     gets released. */
-    time_t repl_no_replicas_since;                /* We have no replicas since that time.
-                                                   Only valid if server.replicas len is 0. */
-    int repl_min_replicas_to_write;               /* Min number of replicas to write. */
-    int repl_min_replicas_max_lag;                /* Max lag of <count> replicas to write. */
-    int repl_good_replicas_count;                 /* Number of replicas with lag <= max_lag. */
-    int repl_diskless_sync;                       /* Primary send RDB to replicas sockets directly. */
-    int repl_diskless_load;                       /* Replica parse RDB directly from the socket.
-                                                   * see REPL_DISKLESS_LOAD_* enum */
-    int repl_diskless_sync_delay;                 /* Delay to start a diskless repl BGSAVE. */
-    int repl_diskless_sync_max_replicas;          /* Max replicas for diskless repl BGSAVE
-                                                   * delay (start sooner if they all connect). */
-    int dual_channel_replication;                 /* Config used to determine if the replica should
-                                                   * use dual channel replication for full syncs. */
-    _Atomic(int) replica_bio_disk_save_state;     /* Flag set by the bio thread to indicate that the
-                                                   * RDB save to disk has completed, or failed */
-    _Atomic(bool) replica_bio_abort_save;         /* Flag set by main thread, used to signal to replica's
-                                                   * disk-saving bio thread to abort the save */
-    long long bio_stat_net_repl_input_bytes;      /* Used to calculate stat_net_repl_input_bytes on the
-                                                   * replica's bio thread without touching main thread vars */
-    off_t bio_repl_transfer_size;                 /* Used to calculate bio_repl_transfer_size on the
-                                                   * replica's bio thread without touching main thread vars */
-    off_t bio_repl_transfer_read;                 /* Used to calculate bio_repl_transfer_read on the
-                                                   * replica's bio thread without touching main thread vars */
-    int wait_before_rdb_client_free;              /* Grace period in seconds for replica main channel
-                                                   * to establish psync. */
-    int debug_pause_after_fork;                   /* Debug param that pauses the main process
-                                                   * after a replication fork() (for bgsave). */
-    int debug_pause_before_psync;                 /* Replica pauses (SIGSTOP) right before
-                                                   * sending PSYNC to its primary. */
-    size_t repl_buffer_mem;                       /* The memory of replication buffer. */
-    list *repl_buffer_blocks;                     /* Replication buffers blocks list
-                                                   * (serving replica clients and repl backlog) */
+    char replid[CONFIG_RUN_ID_SIZE + 1];         /* My current replication ID. */
+    char replid2[CONFIG_RUN_ID_SIZE + 1];        /* replid inherited from primary*/
+    long long primary_repl_offset;               /* My current replication offset */
+    long long second_replid_offset;              /* Accept offsets up to this for replid2. */
+    _Atomic(long long) fsynced_reploff_pending;  /* Largest replication offset to
+                                                  * potentially have been fsynced, applied to
+                                                    fsynced_reploff only when AOF state is AOF_ON
+                                                    (not during the initial rewrite) */
+    long long fsynced_reploff;                   /* Largest replication offset that has been confirmed to be fsynced */
+    long long last_durable_handover_repl_offset; /* Largest replication offset of a durable handover AOF/repl record (-1 if none). */
+    int replicas_eldb;                           /* Last SELECTed DB in replication output */
+    int repl_ping_replica_period;                /* Primary pings the replica every N seconds */
+    replBacklog *repl_backlog;                   /* Replication backlog for partial syncs */
+    long long repl_backlog_size;                 /* Backlog circular buffer size */
+    replDataBuf pending_repl_data;               /* Replication data buffer for dual-channel-replication */
+    time_t repl_backlog_time_limit;              /* Time without replicas after the backlog
+                                                    gets released. */
+    time_t repl_no_replicas_since;               /* We have no replicas since that time.
+                                                  Only valid if server.replicas len is 0. */
+    int repl_min_replicas_to_write;              /* Min number of replicas to write. */
+    int repl_min_replicas_max_lag;               /* Max lag of <count> replicas to write. */
+    int repl_good_replicas_count;                /* Number of replicas with lag <= max_lag. */
+    int repl_diskless_sync;                      /* Primary send RDB to replicas sockets directly. */
+    int repl_diskless_load;                      /* Replica parse RDB directly from the socket.
+                                                  * see REPL_DISKLESS_LOAD_* enum */
+    int repl_diskless_sync_delay;                /* Delay to start a diskless repl BGSAVE. */
+    int repl_diskless_sync_max_replicas;         /* Max replicas for diskless repl BGSAVE
+                                                  * delay (start sooner if they all connect). */
+    int dual_channel_replication;                /* Config used to determine if the replica should
+                                                  * use dual channel replication for full syncs. */
+    _Atomic(int) replica_bio_disk_save_state;    /* Flag set by the bio thread to indicate that the
+                                                  * RDB save to disk has completed, or failed */
+    _Atomic(bool) replica_bio_abort_save;        /* Flag set by main thread, used to signal to replica's
+                                                  * disk-saving bio thread to abort the save */
+    long long bio_stat_net_repl_input_bytes;     /* Used to calculate stat_net_repl_input_bytes on the
+                                                  * replica's bio thread without touching main thread vars */
+    off_t bio_repl_transfer_size;                /* Used to calculate bio_repl_transfer_size on the
+                                                  * replica's bio thread without touching main thread vars */
+    off_t bio_repl_transfer_read;                /* Used to calculate bio_repl_transfer_read on the
+                                                  * replica's bio thread without touching main thread vars */
+    int wait_before_rdb_client_free;             /* Grace period in seconds for replica main channel
+                                                  * to establish psync. */
+    int debug_pause_after_fork;                  /* Debug param that pauses the main process
+                                                  * after a replication fork() (for bgsave). */
+    int debug_pause_before_psync;                /* Replica pauses (SIGSTOP) right before
+                                                  * sending PSYNC to its primary. */
+    size_t repl_buffer_mem;                      /* The memory of replication buffer. */
+    list *repl_buffer_blocks;                    /* Replication buffers blocks list
+                                                  * (serving replica clients and repl backlog) */
     /* Replication (replica) */
     char *primary_user;     /* AUTH with this user and primary_auth with primary */
     sds primary_auth;       /* AUTH with this password with primary */
@@ -2443,11 +2432,8 @@ struct valkeyServer {
     /* Import Mode */
     int import_mode; /* If true, server is in import mode and forbid expiration and eviction. */
     /* Synchronous replication. */
-    list *clients_waiting_acks;          /* Clients waiting in WAIT or WAITAOF. */
-    int get_ack_from_replicas;           /* If true we send REPLCONF GETACK *. */
-    int get_fsync_ack_from_replicas;     /* If true we send REPLCONF GETACK FSYNC. */
-    int repl_send_ack_on_fsync;          /* Replica: send ACK ASAP once fsync reaches target offset. */
-    long long repl_ack_fsync_target_off; /* Replica: offset required before immediate ACK-on-fsync. */
+    list *clients_waiting_acks; /* Clients waiting in WAIT or WAITAOF. */
+    int get_ack_from_replicas;  /* If true we send REPLCONF GETACK. */
     /* Limits */
     unsigned int maxclients;                    /* Max number of simultaneous clients */
     unsigned int maxclients_reserved;           /* Client connection slots reserved for priority subnets */
@@ -2579,7 +2565,6 @@ struct valkeyServer {
     /* Debug fault-injection hooks for durable slot migration handover testing. */
     sds debug_slot_migration_hold_at;
     sds debug_slot_migration_crash_at;
-    int debug_slot_migration_crash_truncate_unfsynced;
     /* Debug config to override the failover delay (in ms). */
     int debug_cluster_failover_delay;
     /* Debug config to force the next failover election to run in a specific
@@ -4308,8 +4293,6 @@ void unblockClientsInUseOnKey(robj *key);
 void unblockClientsInUseOnAllKeys(void);
 void blockClientForReplicaAck(client *c, mstime_t timeout, long long offset, int numreplicas, int numlocal);
 void replicationRequestAckFromReplicas(void);
-void replicationRequestFsyncAckFromReplicas(void);
-void replicationSendAck(void);
 void signalDeletedKeyAsReady(serverDb *db, robj *key, int type);
 void updateStatsOnUnblock(client *c, long blocked_us, long reply_us, int failed_or_rejected);
 void scanDatabaseForDeletedKeys(serverDb *emptied, serverDb *replaced_with);

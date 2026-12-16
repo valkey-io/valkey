@@ -1092,9 +1092,9 @@ void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf
         feedReplicationBuffer(buf, buflen);
         server.replicas_eldb = end_dbid;
     } else if (server.aof_state != AOF_OFF) {
-        /* Advance primary_repl_offset even when there is no replication backlog
-         * so AOF fsync offset tracking (and reply blocking) covers imported keys. */
-        server.primary_repl_offset += buflen;
+        /* As in replicationFeedReplicas(): without a backlog the offset still
+         * advances, since AOF fsyncs (and reply blocking) are tracked by it. */
+        server.primary_repl_offset += 1;
     }
 }
 
@@ -2019,64 +2019,20 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_INBAND_REPL;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_DURABLE_HANDOVER_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_DURABLE_HANDOVER;
-            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_AOF_FSYNC_STR))
-                c->repl_data->replica_capa |= REPLICA_CAPA_AOF_FSYNC;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
              * internal only command that normal clients should never use. */
             long long offset;
-            long long prev_ack = c->repl_data->repl_ack_off;
-            long long prev_aof = c->repl_data->repl_aof_off;
 
             if (!c->flag.replica) return;
             if ((getLongLongFromObject(c->argv[j + 1], &offset) != C_OK)) return;
             if (offset > c->repl_data->repl_ack_off) c->repl_data->repl_ack_off = offset;
-            int opt_idx = j + 2;
-            bool nodeid_updated = false;
-            while (c->argc > opt_idx + 1) {
-                if (!strcasecmp(objectGetVal(c->argv[opt_idx]), "fack")) {
-                    if ((getLongLongFromObject(c->argv[opt_idx + 1], &offset) != C_OK)) return;
-                    if (offset > c->repl_data->repl_aof_off) c->repl_data->repl_aof_off = offset;
-                } else if (!strcasecmp(objectGetVal(c->argv[opt_idx]), "aoffsync")) {
-                    long long active = 0;
-                    if (getLongLongFromObject(c->argv[opt_idx + 1], &active) == C_OK) {
-                        if (active)
-                            c->repl_data->replica_capa |= REPLICA_CAPA_AOF_FSYNC;
-                        else
-                            c->repl_data->replica_capa &= ~REPLICA_CAPA_AOF_FSYNC;
-                    }
-                } else if (!strcasecmp(objectGetVal(c->argv[opt_idx]), "nodeid")) {
-                    sds nid = objectGetVal(c->argv[opt_idx + 1]);
-                    if (server.cluster_enabled && sdslen(nid) == CLUSTER_NAMELEN) {
-                        bool valid_hex = true;
-                        for (size_t k = 0; k < CLUSTER_NAMELEN; k++) {
-                            unsigned char ch = (unsigned char)nid[k];
-                            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
-                                  (ch >= 'A' && ch <= 'F'))) {
-                                valid_hex = false;
-                                break;
-                            }
-                        }
-                        if (valid_hex &&
-                            (!c->repl_data->replica_nodeid ||
-                             sdslen(c->repl_data->replica_nodeid) != CLUSTER_NAMELEN ||
-                             memcmp(c->repl_data->replica_nodeid, nid, CLUSTER_NAMELEN) != 0)) {
-                            if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
-                            c->repl_data->replica_nodeid = sdsdup(nid);
-                            nodeid_updated = true;
-                        }
-                    }
-                }
-                opt_idx += 2;
+            if (c->argc > j + 3 && !strcasecmp(objectGetVal(c->argv[j + 2]), "fack")) {
+                if ((getLongLongFromObject(c->argv[j + 3], &offset) != C_OK)) return;
+                if (offset > c->repl_data->repl_aof_off) c->repl_data->repl_aof_off = offset;
             }
             c->repl_data->repl_ack_time = server.unixtime;
-            if (server.cluster_enabled &&
-                (nodeid_updated || c->repl_data->repl_ack_off != prev_ack ||
-                 c->repl_data->repl_aof_off != prev_aof) &&
-                clusterSlotMigrationNeedsReplicaAck()) {
-                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
-            }
             /* If this was a diskless replication, we need to really put
              * the replica online when the first ACK is received (which
              * confirms replica is online and ready to get more data). This
@@ -2097,24 +2053,8 @@ void replconfCommand(client *c) {
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "getack")) {
             /* REPLCONF GETACK is used in order to request an ACK ASAP
-             * to the replica. REPLCONF GETACK FSYNC triggers an urgent AOF
-             * fsync on the replica and replies ASAP once durable. */
-            if (server.primary_host && server.primary) {
-                if (!strcasecmp(objectGetVal(c->argv[j + 1]), "fsync") &&
-                    server.aof_enabled && server.aof_fsync != AOF_FSYNC_NO) {
-                    long long target = server.primary->repl_data->reploff;
-                    if (server.aof_state == AOF_ON && server.fsynced_reploff >= target) {
-                        replicationSendAck();
-                    } else {
-                        server.repl_send_ack_on_fsync = 1;
-                        if (target > server.repl_ack_fsync_target_off) {
-                            server.repl_ack_fsync_target_off = target;
-                        }
-                    }
-                } else {
-                    replicationSendAck();
-                }
-            }
+             * to the replica. */
+            if (server.primary_host && server.primary) replicationSendAck();
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "rdb-only")) {
             /* REPLCONF RDB-ONLY is used to identify the client only wants
@@ -4723,8 +4663,8 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[21] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL};
-    size_t lens[21] = {8, 4, 3, 4, 6, 0};
+    char *argv[17] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL};
+    size_t lens[17] = {8, 4, 3, 4, 6, 0};
     int argc = 5;
     argv[argc] = "capa";
     lens[argc] = strlen("capa");
@@ -4732,14 +4672,6 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     argv[argc] = REPLICA_CAPA_DURABLE_HANDOVER_STR;
     lens[argc] = strlen(REPLICA_CAPA_DURABLE_HANDOVER_STR);
     argc++;
-    if (server.aof_enabled && server.aof_fsync != AOF_FSYNC_NO) {
-        argv[argc] = "capa";
-        lens[argc] = strlen("capa");
-        argc++;
-        argv[argc] = REPLICA_CAPA_AOF_FSYNC_STR;
-        lens[argc] = strlen(REPLICA_CAPA_AOF_FSYNC_STR);
-        argc++;
-    }
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
@@ -5147,7 +5079,6 @@ void syncWithPrimary(connection *conn) {
                                      "accept connections in read-write mode.\n");
         }
         replResetStreamReader();
-        if (server.cluster_enabled) replicationSendAck();
         return;
     }
 
@@ -5683,26 +5614,14 @@ void replicationSendAck(void) {
 
     if (c != NULL) {
         int send_fack = server.fsynced_reploff != -1;
-        int send_aoffsync = server.cluster_enabled ? 1 : 0;
-        int send_nodeid = (server.cluster_enabled && server.cluster && server.cluster->myself) ? 1 : 0;
-        int numargs = 3 + (send_fack ? 2 : 0) + (send_aoffsync ? 2 : 0) + (send_nodeid ? 2 : 0);
         c->flag.primary_force_reply = 1;
-        addReplyArrayLen(c, numargs);
+        addReplyArrayLen(c, send_fack ? 5 : 3);
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, c->repl_data->reploff);
         if (send_fack) {
             addReplyBulkCString(c, "FACK");
             addReplyBulkLongLong(c, server.fsynced_reploff);
-        }
-        if (send_aoffsync) {
-            int aof_fsync_active = (server.aof_enabled && server.aof_fsync != AOF_FSYNC_NO) ? 1 : 0;
-            addReplyBulkCString(c, "AOFFSYNC");
-            addReplyBulkLongLong(c, aof_fsync_active);
-        }
-        if (send_nodeid) {
-            addReplyBulkCString(c, "NODEID");
-            addReplyBulkCBuffer(c, server.cluster->myself->name, CLUSTER_NAMELEN);
         }
         c->flag.primary_force_reply = 0;
 
@@ -5964,10 +5883,6 @@ int checkGoodReplicasStatus(void) {
  * in a given event loop iteration, and send a single GETACK for them all. */
 void replicationRequestAckFromReplicas(void) {
     server.get_ack_from_replicas = 1;
-}
-
-void replicationRequestFsyncAckFromReplicas(void) {
-    server.get_fsync_ack_from_replicas = 1;
 }
 
 /* This function return client woff. If the script is currently running,

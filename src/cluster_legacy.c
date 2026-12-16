@@ -1625,7 +1625,6 @@ void clusterInit(void) {
     server.cluster->state = CLUSTER_FAIL;
     server.cluster->fail_reason = CLUSTER_FAIL_NONE;
     server.cluster->safe_to_join = 0;
-    server.cluster->config_save_pending = false;
     server.cluster->size = 0;
     server.cluster->todo_before_sleep = 0;
     server.cluster->nodes = dictCreate(&clusterNodesDictType);
@@ -2230,10 +2229,6 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->replicaof = NULL;
     node->last_in_ping_gossip = 0;
     node->ping_sent = node->pong_received = 0;
-    node->fresh_pong_received = 0;
-    node->hidden_slots = NULL;
-    node->hidden_slots_claim_epoch = 0;
-    node->last_rule4_update_sent = 0;
     node->outbound_link_attempt_time = 0;
     node->data_received = 0;
     node->meet_sent = 0;
@@ -2492,7 +2487,6 @@ void freeClusterNode(clusterNode *n) {
     sdsfree(n->announce_client_ipv6);
     raxFree(n->fail_reports);
     zfree(n->replicas);
-    zfree(n->hidden_slots);
     zfree(n);
 }
 
@@ -2706,51 +2700,6 @@ int clusterBumpConfigEpochWithoutConsensus(void) {
         return C_OK;
     } else {
         return C_ERR;
-    }
-}
-
-/* Reserve a fresh claim_epoch for a durable slot migration Source PREPARE receipt.
- * Raises server.cluster->currentEpoch above all known configEpochs and broadcasts
- * PONG so peers learn of the reserved epoch before the target claims at it. */
-uint64_t clusterReserveDurableHandoverClaimEpoch(void) {
-    uint64_t maxEpoch = clusterGetMaxEpoch(0);
-    if (maxEpoch > server.cluster->currentEpoch) {
-        server.cluster->currentEpoch = maxEpoch;
-    }
-    server.cluster->currentEpoch++;
-    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
-    return server.cluster->currentEpoch;
-}
-
-/* Adopt the reserved claim_epoch on the receipt-named target primary T.
- * Never lowers currentEpoch or myself->configEpoch. */
-void clusterAdoptClaimEpoch(uint64_t claim_epoch) {
-    if (claim_epoch > server.cluster->currentEpoch) {
-        server.cluster->currentEpoch = claim_epoch;
-    }
-    if (myself->configEpoch < claim_epoch) {
-        myself->configEpoch = claim_epoch;
-    }
-    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
-}
-
-/* Ensure myself->configEpoch is strictly greater than min_epoch (used by a
- * promoted successor T' taking over a durable slot migration). Keeps myself's
- * existing configEpoch when it is already strictly above min_epoch. */
-void clusterEnsureConfigEpochAbove(uint64_t min_epoch) {
-    uint64_t maxEpoch = clusterGetMaxEpoch(CLUSTER_NODE_MYSELF);
-    if (min_epoch > server.cluster->currentEpoch) {
-        server.cluster->currentEpoch = min_epoch;
-    }
-    if (maxEpoch > server.cluster->currentEpoch) {
-        server.cluster->currentEpoch = maxEpoch;
-    }
-    if (myself->configEpoch == 0 || myself->configEpoch <= min_epoch) {
-        server.cluster->currentEpoch++;
-        myself->configEpoch = server.cluster->currentEpoch;
-        clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
-        serverLog(LL_NOTICE, "New configEpoch set to %llu (above %llu)",
-                  (unsigned long long)myself->configEpoch, (unsigned long long)min_epoch);
     }
 }
 
@@ -3400,10 +3349,7 @@ static void clusterLogSlotRangeMigration(int first_slot,
  * The 'sender' is the node for which we received a configuration update.
  * Sometimes it is not actually the "Sender" of the information, like in the
  * case we receive the info via an UPDATE packet. */
-void clusterUpdateSlotsConfigWith(clusterNode *sender,
-                                  uint64_t senderConfigEpoch,
-                                  unsigned char *slots,
-                                  const unsigned char *sender_hidden_slots) {
+void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots) {
     int j;
     clusterNode *cur_primary = NULL, *new_primary = NULL;
     /* The dirty slots list is a list of slots for which we lose the ownership
@@ -3462,26 +3408,9 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender,
              * from being accepted. To counter this, if our node is aware of the
              * migration, we will accept the topology update from the target
              * regardless of the epoch. */
-            int durable_claim = clusterCheckDurableExportSlotClaim(j, sender, senderConfigEpoch);
-            bool claim_allowed = false;
-            if (durable_claim > 0) {
-                claim_allowed = true;
-            } else if (durable_claim == 0) {
-                bool unclaimed_ok = isSlotUnclaimed(j);
-                /* Enforce claim_epoch floor advertised via HIDDEN_SLOTS on third parties
-                 * so a stale claim below claim_epoch cannot take a hidden slot. */
-                if (unclaimed_ok && server.cluster->slots[j] != NULL &&
-                    server.cluster->slots[j]->hidden_slots != NULL &&
-                    bitmapTestBit(server.cluster->slots[j]->hidden_slots, j) &&
-                    server.cluster->slots[j]->hidden_slots_claim_epoch > 0 &&
-                    senderConfigEpoch < server.cluster->slots[j]->hidden_slots_claim_epoch) {
-                    unclaimed_ok = false;
-                }
-                claim_allowed = unclaimed_ok ||
-                                server.cluster->slots[j]->configEpoch < senderConfigEpoch ||
-                                clusterSlotFailoverGranted(j, sender);
-            }
-            if (claim_allowed) {
+            if (isSlotUnclaimed(j) ||
+                server.cluster->slots[j]->configEpoch < senderConfigEpoch ||
+                clusterSlotFailoverGranted(j, sender)) {
                 if (!isSlotUnclaimed(j) && !areInSameShard(server.cluster->slots[j], sender)) {
                     if (first_migrated_slot == -1) {
                         /* Delay-initialize the range of migrated slots. */
@@ -3650,57 +3579,6 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender,
                                      migration_source_node, sender);
     }
 
-    /* Rule 4 (scoped to HIDDEN_SLOTS): when a higher-epoch primary in the same
-     * shard explicitly advertises hidden durable-handover slots via the
-     * HIDDEN_SLOTS PING/PONG extension (Source PREPARED on S/S', or open Target
-     * PREPARE before takeover on promoted T'), transfer those advertised slots
-     * from any lower-epoch primary in the same shard so an old primary returning
-     * with hidden slots always demotes cleanly. Primaries that advertise no
-     * HIDDEN_SLOTS (including mode "no" and primary-mode T' without a receipt)
-     * never trigger this path. */
-    bool rule4_demoted_myself_with_hidden_slots = false;
-    if (sender_hidden_slots != NULL && nodeIsPrimary(sender) && sender->shard_id[0] != '\0') {
-        list *shard_nodes = clusterGetNodesInMyShard(sender);
-        if (shard_nodes) {
-            listIter li;
-            listNode *ln;
-            listRewind(shard_nodes, &li);
-            while ((ln = listNext(&li)) != NULL) {
-                clusterNode *peer = ln->value;
-                if (peer == sender || !nodeIsPrimary(peer)) continue;
-                if (peer->configEpoch >= senderConfigEpoch) continue;
-
-                if (peer->numslots > 0) {
-                    for (j = 0; j < CLUSTER_SLOTS; j++) {
-                        if (server.cluster->slots[j] != peer) continue;
-                        if (!bitmapTestBit((unsigned char *)sender_hidden_slots, j)) continue;
-
-                        if (clusterIsSlotExporting(j)) exporting_slots_count++;
-                        if (clusterIsSlotImporting(j)) importing_slots_count++;
-
-                        clusterNode *in = getImportingSlotSource(j);
-                        if (in != NULL && in == peer) {
-                            setImportingSlotSource(j, sender);
-                        }
-
-                        clusterDelSlot(j);
-                        clusterAddSlot(sender, j);
-                        clusterHotkeysSlotReassigned(j, peer, sender);
-                        bitmapSetBit(server.cluster->owner_not_claiming_slot, j);
-                        clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE |
-                                             CLUSTER_TODO_FSYNC_CONFIG);
-
-                        if (peer == cur_primary) {
-                            new_primary = sender;
-                            migrated_our_slots++;
-                            if (peer == myself) rule4_demoted_myself_with_hidden_slots = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /* After updating the slots configuration, don't do any actual change
      * in the state of the server if a module disabled Cluster
      * keys redirections. */
@@ -3750,13 +3628,8 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender,
             /* Don't clear the migrating/importing states if this is a replica that
              * just gets promoted to the new primary in the shard.
              *
-             * If the sender and myself are in the same shard, try psync — unless
-             * Rule 4 transferred hidden slots for a demoting primary that lacks
-             * a local durable export fence in memory (in which case force a full
-             * RDB v82 sync from sender so the fence is never missed). */
-            int force_full_sync = !are_in_same_shard ||
-                                  (rule4_demoted_myself_with_hidden_slots && !clusterHasOpenDurableHandover());
-            clusterSetPrimary(sender, !are_in_same_shard, force_full_sync);
+             * If the sender and myself are in the same shard, try psync. */
+            clusterSetPrimary(sender, !are_in_same_shard, !are_in_same_shard);
             clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_FSYNC_CONFIG |
                                  CLUSTER_TODO_BROADCAST_ALL);
         } else if (server.cluster_allow_replica_migration && nodeIsPrimary(myself)) {
@@ -3979,54 +3852,6 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
         extensions++;
     }
 
-    /* Advertise hidden durable-handover slots (bounded to <= ~2 KB) only while
-     * this primary has an open durable handover whose slots it omits from myslots. */
-    unsigned char hidden_bitmap[CLUSTER_SLOTS / 8];
-    uint64_t hidden_claim_epoch = 0;
-    if (nodeIsPrimary(myself) && clusterGetAdvertisedHiddenSlots(hidden_bitmap, &hidden_claim_epoch)) {
-        uint16_t ranges[CLUSTERMSG_EXT_HIDDEN_SLOTS_MAX_RANGES * 2];
-        uint32_t num_ranges = 0;
-        bool use_bitmap = false;
-        int s = 0;
-        while (s < CLUSTER_SLOTS) {
-            if (!bitmapTestBit(hidden_bitmap, s)) {
-                s++;
-                continue;
-            }
-            int start = s;
-            while (s + 1 < CLUSTER_SLOTS && bitmapTestBit(hidden_bitmap, s + 1)) s++;
-            if (num_ranges < CLUSTERMSG_EXT_HIDDEN_SLOTS_MAX_RANGES) {
-                ranges[num_ranges * 2] = htons((uint16_t)start);
-                ranges[num_ranges * 2 + 1] = htons((uint16_t)s);
-                num_ranges++;
-            } else {
-                use_bitmap = true;
-                break;
-            }
-            s++;
-        }
-        uint32_t payload_size = use_bitmap ? (CLUSTER_SLOTS / 8) : (num_ranges * 4);
-        uint32_t ext_size = getAlignedPingExtSize(sizeof(clusterMsgPingExtHiddenSlots) + payload_size);
-        if (cursor != NULL) {
-            memset(cursor, 0, ext_size);
-            clusterMsgPingExtHiddenSlots *ext =
-                preparePingExt(cursor, CLUSTERMSG_EXT_TYPE_HIDDEN_SLOTS, ext_size);
-            ext->claim_epoch = htonu64(hidden_claim_epoch);
-            ext->encoding = use_bitmap ? CLUSTERMSG_EXT_HIDDEN_SLOTS_ENC_BITMAP
-                                       : CLUSTERMSG_EXT_HIDDEN_SLOTS_ENC_RANGES;
-            ext->num_ranges = use_bitmap ? 0 : htons((uint16_t)num_ranges);
-            unsigned char *data = (unsigned char *)(ext + 1);
-            if (use_bitmap) {
-                memcpy(data, hidden_bitmap, CLUSTER_SLOTS / 8);
-            } else {
-                memcpy(data, ranges, payload_size);
-            }
-            cursor = getNextPingExt(cursor);
-        }
-        totlen += ext_size;
-        extensions++;
-    }
-
     if (hdr != NULL) {
         hdr->mflags[0] |= CLUSTERMSG_FLAG0_EXT_DATA;
         hdr->extensions = htons(extensions);
@@ -4044,116 +3869,6 @@ static char *getLoadableStringExtension(char *value) {
 static char *getLoadableIpExtension(char *value, int af) {
     struct in6_addr addr;
     return inet_pton(af, value, &addr) == 1 ? value : NULL;
-}
-
-/* Extract and apply CLUSTERMSG_EXT_TYPE_SHARDID and CLUSTERMSG_EXT_TYPE_HIDDEN_SLOTS
- * before slot config updates so shard changes and advertised hidden durable-handover
- * slots are in place for clusterUpdateSlotsConfigWith(). Returns 0 if the link was
- * closed due to invalid data, or 1 otherwise. */
-static int clusterApplyPingExtPreSlotUpdate(clusterMsg *hdr,
-                                            clusterLink *link,
-                                            clusterNode *sender,
-                                            int sender_claims_to_be_primary) {
-    if (!sender) return 1;
-    uint16_t extensions = (hdr->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA) ? ntohs(hdr->extensions) : 0;
-
-    char *ext_shardid = NULL;
-    bool saw_hidden_slots = false;
-    unsigned char parsed_hidden[CLUSTER_SLOTS / 8];
-    uint64_t parsed_claim_epoch = 0;
-
-    if (extensions > 0) {
-        clusterMsgPingExt *ext = getInitialPingExt(hdr, ntohs(hdr->count));
-        while (extensions--) {
-            uint16_t type = ntohs(ext->type);
-            uint32_t extlen = getPingExtLength(ext);
-            if (type == CLUSTERMSG_EXT_TYPE_SHARDID && sender_claims_to_be_primary) {
-                clusterMsgPingExtShardId *shardid_ext = (clusterMsgPingExtShardId *)&(ext->ext[0].shard_id);
-                ext_shardid = shardid_ext->shard_id;
-            } else if (type == CLUSTERMSG_EXT_TYPE_HIDDEN_SLOTS && sender_claims_to_be_primary) {
-                if (extlen < sizeof(clusterMsgPingExt) + sizeof(clusterMsgPingExtHiddenSlots)) {
-                    serverLog(LL_WARNING,
-                              "Received truncated HIDDEN_SLOTS extension (%u bytes) from %.40s; closing link.",
-                              extlen, sender->name);
-                    freeClusterLink(link);
-                    return 0;
-                }
-                clusterMsgPingExtHiddenSlots *hs = &ext->ext[0].hidden_slots;
-                uint64_t claim_epoch = ntohu64(hs->claim_epoch);
-                uint16_t num_ranges = ntohs(hs->num_ranges);
-                uint8_t encoding = hs->encoding;
-                unsigned char *data = (unsigned char *)(hs + 1);
-                memset(parsed_hidden, 0, sizeof(parsed_hidden));
-                bool valid = false;
-                if (encoding == CLUSTERMSG_EXT_HIDDEN_SLOTS_ENC_RANGES) {
-                    if (num_ranges > 0 && num_ranges <= CLUSTERMSG_EXT_HIDDEN_SLOTS_MAX_RANGES &&
-                        extlen == getAlignedPingExtSize(sizeof(clusterMsgPingExtHiddenSlots) + (uint32_t)num_ranges * 4)) {
-                        valid = true;
-                        for (uint16_t r = 0; r < num_ranges; r++) {
-                            uint16_t start_net, end_net;
-                            memcpy(&start_net, data + (size_t)r * 4, sizeof(uint16_t));
-                            memcpy(&end_net, data + (size_t)r * 4 + 2, sizeof(uint16_t));
-                            uint16_t start = ntohs(start_net);
-                            uint16_t end = ntohs(end_net);
-                            if (start > end || end >= CLUSTER_SLOTS) {
-                                valid = false;
-                                break;
-                            }
-                            for (int slot = start; slot <= end; slot++) {
-                                bitmapSetBit(parsed_hidden, slot);
-                            }
-                        }
-                    }
-                } else if (encoding == CLUSTERMSG_EXT_HIDDEN_SLOTS_ENC_BITMAP) {
-                    if (num_ranges == 0 &&
-                        extlen == getAlignedPingExtSize(sizeof(clusterMsgPingExtHiddenSlots) + CLUSTER_SLOTS / 8)) {
-                        memcpy(parsed_hidden, data, CLUSTER_SLOTS / 8);
-                        for (size_t i = 0; i < sizeof(parsed_hidden); i++) {
-                            if (parsed_hidden[i] != 0) {
-                                valid = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (!valid) {
-                    serverLog(LL_WARNING,
-                              "Received invalid HIDDEN_SLOTS extension from %.40s (enc=%u ranges=%u len=%u); closing link.",
-                              sender->name, (unsigned)encoding, (unsigned)num_ranges, extlen);
-                    freeClusterLink(link);
-                    return 0;
-                }
-                saw_hidden_slots = true;
-                parsed_claim_epoch = claim_epoch;
-            }
-            ext = getNextPingExt(ext);
-        }
-    }
-
-    if (ext_shardid != NULL) {
-        if (verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
-            serverLog(LL_WARNING,
-                      "Received invalid shard_id from node %.40s (%s) via ping extension. "
-                      "Dropping the link to protect cluster state.",
-                      sender->name, humanNodename(sender));
-            freeClusterLink(link);
-            return 0;
-        }
-        updateShardId(sender, ext_shardid);
-    }
-
-    if (sender_claims_to_be_primary && saw_hidden_slots) {
-        if (!sender->hidden_slots) sender->hidden_slots = zmalloc(CLUSTER_SLOTS / 8);
-        memcpy(sender->hidden_slots, parsed_hidden, CLUSTER_SLOTS / 8);
-        sender->hidden_slots_claim_epoch = parsed_claim_epoch;
-    } else if (sender->hidden_slots) {
-        zfree(sender->hidden_slots);
-        sender->hidden_slots = NULL;
-        sender->hidden_slots_claim_epoch = 0;
-    } else {
-        sender->hidden_slots_claim_epoch = 0;
-    }
-    return 1;
 }
 
 /* We previously validated the extensions, so this function just needs to
@@ -4230,8 +3945,6 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY) {
             clusterMsgPingExtReplicaPriority *priority_ext = (clusterMsgPingExtReplicaPriority *)&(ext->ext[0].replica_priority);
             ext_replica_priority = ntohl(priority_ext->replica_priority);
-        } else if (type == CLUSTERMSG_EXT_TYPE_HIDDEN_SLOTS) {
-            /* Validated and applied in clusterApplyPingExtPreSlotUpdate(). */
         } else {
             /* Unknown type, we will ignore it but log what happened. */
             serverLog(LL_WARNING, "Received unknown extension type %d", type);
@@ -4930,7 +4643,6 @@ int clusterProcessPacket(clusterLink *link) {
         /* Update our info about the node */
         if (!link->inbound && type == CLUSTERMSG_TYPE_PONG) {
             link->node->pong_received = now;
-            link->node->fresh_pong_received = now;
             link->node->ping_sent = 0;
 
             /* The PFAIL condition can be reversed without external
@@ -4944,14 +4656,6 @@ int clusterProcessPacket(clusterLink *link) {
                 clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE);
             } else if (nodeFailed(link->node)) {
                 clearNodeFailureIfNeeded(link->node);
-            }
-            if (clusterHasOpenDurableHandover()) {
-                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
-            }
-        } else if (sender && !nodeInHandshake(sender) && type == CLUSTERMSG_TYPE_PONG) {
-            sender->fresh_pong_received = now;
-            if (clusterHasOpenDurableHandover()) {
-                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
             }
         }
 
@@ -5135,13 +4839,6 @@ int clusterProcessPacket(clusterLink *link) {
             }
         }
 
-        /* Apply sender's shard_id and HIDDEN_SLOTS extensions before updating
-         * served slots so shard changes and advertised hidden durable-handover
-         * slots are visible to clusterUpdateSlotsConfigWith(). */
-        if (sender) {
-            if (!clusterApplyPingExtPreSlotUpdate(msg, link, sender, sender_claims_to_be_primary)) return 0;
-        }
-
         /* Update our info about served slots.
          *
          * Note: this MUST happen after we update the primary/replica state
@@ -5149,9 +4846,8 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Many checks are only needed if the set of served slots this
          * instance claims is different compared to the set of slots we have
-         * for it, if it re-advertises slots previously marked unclaimed, if
-         * it advertises HIDDEN_SLOTS overlapping a lower-epoch peer in its
-         * shard, or if there was a failover in the sender's shard. */
+         * for it, if it re-advertises slots previously marked unclaimed, or
+         * if there was a failover in the sender's shard. */
         bool sender_needs_slot_update = false;
         if (sender && sender_claims_to_be_primary) {
             if (sender_last_reported_as_replica) {
@@ -5160,34 +4856,13 @@ int clusterProcessPacket(clusterLink *link) {
                 /* Compare sender's claimed slots against what we currently believe
                  * sender claims (sender->slots minus owner_not_claiming_slot).
                  * This detects newly claimed slots, newly omitted (hidden) slots,
-                 * and re-claimed slots after an abort, without re-triggering on
-                 * every packet while sender holds a slot hidden. */
+                 * and re-claimed slots without re-triggering on every packet while
+                 * sender holds a slot hidden. */
                 for (size_t i = 0; i < sizeof(sender->slots); i++) {
                     unsigned char expected = sender->slots[i] & ~server.cluster->owner_not_claiming_slot[i];
                     if (expected != msg->myslots[i]) {
                         sender_needs_slot_update = true;
                         break;
-                    }
-                }
-                if (!sender_needs_slot_update && sender->hidden_slots != NULL && sender->shard_id[0] != '\0') {
-                    list *shard_nodes = clusterGetNodesInMyShard(sender);
-                    if (shard_nodes) {
-                        listIter li;
-                        listNode *ln;
-                        listRewind(shard_nodes, &li);
-                        while ((ln = listNext(&li)) != NULL && !sender_needs_slot_update) {
-                            clusterNode *peer = ln->value;
-                            if (peer != sender && nodeIsPrimary(peer) &&
-                                peer->configEpoch < sender_claimed_config_epoch &&
-                                peer->numslots > 0) {
-                                for (size_t i = 0; i < sizeof(peer->slots); i++) {
-                                    if (peer->slots[i] & sender->hidden_slots[i]) {
-                                        sender_needs_slot_update = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -5203,7 +4878,7 @@ int clusterProcessPacket(clusterLink *link) {
             /* 1) If the sender of the message is a primary, and we detected that
              *    the set of slots it claims changed, scan the slots to see if we
              *    need to update our configuration. */
-            clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, msg->myslots, sender->hidden_slots);
+            clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, msg->myslots);
 
             /* 2) We also check for the reverse condition, that is, the sender
              *    claims to serve slots we know are served by a primary with a
@@ -5245,40 +4920,6 @@ int clusterProcessPacket(clusterLink *link) {
                          * UPDATE packet for other nodes that are the new owner
                          * of sender's slots. */
                         found_new_owner = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        /* Rule 4 reverse UPDATE relay (scoped to HIDDEN_SLOTS and rate-limited):
-         * if sender claims slots that a strictly higher-epoch primary in its same
-         * shard currently advertises via HIDDEN_SLOTS, relay an UPDATE about that
-         * higher-epoch primary so sender demotes even across a one-sided partition. */
-        if (sender && sender_claims_to_be_primary && sender->link && sender->shard_id[0] != '\0' &&
-            (sender->last_rule4_update_sent == 0 || now - sender->last_rule4_update_sent >= 1000)) {
-            list *shard_nodes = clusterGetNodesInMyShard(sender);
-            if (shard_nodes) {
-                listIter li;
-                listNode *ln;
-                listRewind(shard_nodes, &li);
-                while ((ln = listNext(&li)) != NULL) {
-                    clusterNode *peer = ln->value;
-                    if (peer == sender || !nodeIsPrimary(peer) ||
-                        peer->configEpoch <= sender_claimed_config_epoch ||
-                        peer->hidden_slots == NULL) {
-                        continue;
-                    }
-                    bool overlaps = false;
-                    for (size_t i = 0; i < sizeof(msg->myslots); i++) {
-                        if (msg->myslots[i] & peer->hidden_slots[i]) {
-                            overlaps = true;
-                            break;
-                        }
-                    }
-                    if (overlaps) {
-                        sender->last_rule4_update_sent = now;
-                        clusterSendUpdate(sender->link, peer);
                         break;
                     }
                 }
@@ -5400,7 +5041,7 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Check the bitmap of served slots and update our
          * config accordingly. */
-        clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, msg->data.update.nodecfg.slots, NULL);
+        clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, msg->data.update.nodecfg.slots);
     } else if (type == CLUSTERMSG_TYPE_MODULE) {
         clusterProcessModulePacket(&msg->data.module.msg, sender);
     } else if (type == CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE) {
@@ -6195,23 +5836,6 @@ void clusterSendUpdate(clusterLink *link, clusterNode *node) {
     if (node == myself && nodeIsPrimary(myself)) {
         clusterMaskOmittedSlots(hdr->data.update.nodecfg.slots, false);
     }
-    /* For same-shard relayed UPDATE, include any hidden durable-handover slots
-     * advertised by 'node' so a returning lower-epoch primary in the same shard
-     * demotes cleanly even under a one-sided partition without direct PING/PONG. */
-    if (link->node && areInSameShard(link->node, node)) {
-        if (node->hidden_slots != NULL) {
-            for (unsigned int i = 0; i < sizeof(node->slots); i++) {
-                hdr->data.update.nodecfg.slots[i] |= node->hidden_slots[i];
-            }
-        } else if (node == myself && nodeIsPrimary(myself)) {
-            unsigned char hidden_bitmap[CLUSTER_SLOTS / 8];
-            if (clusterGetAdvertisedHiddenSlots(hidden_bitmap, NULL)) {
-                for (unsigned int i = 0; i < sizeof(node->slots); i++) {
-                    hdr->data.update.nodecfg.slots[i] |= hidden_bitmap[i];
-                }
-            }
-        }
-    }
 
     clusterSendMessage(link, msgblock);
     clusterMsgSendBlockDecrRefCount(msgblock);
@@ -6271,54 +5895,6 @@ void clusterSendSlotMigrationResolveReply(clusterNode *node,
 
     clusterSendMessage(node->link, msgblock);
     clusterMsgSendBlockDecrRefCount(msgblock);
-}
-
-/* Return true when we have received a direct fresh PONG (never from nodes.conf
- * or third-party gossip) from a majority of voting primaries within the
- * freshness window. */
-bool clusterHasMajorityFreshPongs(void) {
-    mstime_t now = mstime();
-    mstime_t max_age = max((mstime_t)server.cluster_node_timeout * 2, (mstime_t)5000);
-    int total = 0;
-    int fresh = 0;
-
-    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        clusterNode *n = dictGetVal(de);
-        if (nodeInHandshake(n) || !clusterNodeIsVotingPrimary(n)) continue;
-        total++;
-        if (n == myself) {
-            fresh++;
-        } else if (!nodeFailed(n) && n->fresh_pong_received > 0 && (now - n->fresh_pong_received) <= max_age) {
-            fresh++;
-        }
-    }
-    dictReleaseIterator(di);
-
-    if (total == 0) return true;
-    return fresh >= (total / 2) + 1;
-}
-
-/* Proactively PING voting primaries whose direct fresh-PONG marker is absent
- * or aging so recovery and abort verification converge without waiting for
- * clusterCron's periodic ping interval. */
-void clusterPingStaleVotingPrimaries(void) {
-    mstime_t now = mstime();
-    mstime_t half_age = max((mstime_t)server.cluster_node_timeout, (mstime_t)2500);
-
-    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        clusterNode *n = dictGetVal(de);
-        if (n == myself || nodeInHandshake(n) || !clusterNodeIsVotingPrimary(n)) continue;
-        if (!n->link) continue;
-        if (n->fresh_pong_received > 0 && (now - n->fresh_pong_received) <= half_age) continue;
-        if (n->ping_sent == 0 || (now - n->ping_sent) >= 200) {
-            clusterSendPing(n->link, CLUSTERMSG_TYPE_PING);
-        }
-    }
-    dictReleaseIterator(di);
 }
 
 /* Locate the unique non-FAILED highest-configEpoch primary in 'shard_id'.
@@ -7898,11 +7474,6 @@ void clusterBeforeSleep(void) {
              * and the save will be retried on the next config change. */
             clusterSaveConfigBackground(fsync);
         }
-        server.cluster->config_save_pending = false;
-        /* Re-check replica Rule 2 completion once nodes.conf has been persisted. */
-        if (nodeIsReplica(myself) && clusterHasOpenDurableHandover()) {
-            clusterSlotMigrationCron();
-        }
     }
 
     if (flags & CLUSTER_TODO_BROADCAST_ALL) {
@@ -7913,19 +7484,9 @@ void clusterBeforeSleep(void) {
     }
 }
 
-bool clusterIsConfigSavePending(void) {
-    if (!server.cluster) return false;
-    return server.cluster->config_save_pending ||
-           (server.cluster->todo_before_sleep & CLUSTER_TODO_SAVE_CONFIG) != 0 ||
-           bioPendingJobsOfType(BIO_CLUSTER_SAVE) > 0;
-}
-
 void clusterDoBeforeSleep(int flags) {
     /* Clear the cache if there are config changes here. */
-    if (flags & CLUSTER_TODO_SAVE_CONFIG) {
-        clearCachedClusterSlotsResponse();
-        server.cluster->config_save_pending = true;
-    }
+    if (flags & CLUSTER_TODO_SAVE_CONFIG) clearCachedClusterSlotsResponse();
 
     server.cluster->todo_before_sleep |= flags;
 }

@@ -162,13 +162,6 @@ configEnum cluster_configfile_save_behavior_enum[] = {
     {"best-effort", CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_BEST_EFFORT},
     {NULL, 0}};
 
-configEnum cluster_slot_migration_durable_handover_enum[] = {
-    {"no", CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_NO},
-    {"primary", CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_PRIMARY},
-    {"replica-applied", CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_REPLICA_APPLIED},
-    {"replica-fsynced", CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_REPLICA_FSYNCED},
-    {NULL, 0}};
-
 configEnum propagation_error_behavior_enum[] = {
     {"ignore", PROPAGATION_ERR_BEHAVIOR_IGNORE},
     {"panic", PROPAGATION_ERR_BEHAVIOR_PANIC},
@@ -2810,9 +2803,18 @@ static int isValidAppendOnly(int val, const char **err) {
 }
 
 static int isValidAppendFsync(int val, const char **err) {
-    if (!reading_config_file && val == AOF_FSYNC_NO && server.cluster_enabled &&
+    if (!reading_config_file && val != AOF_FSYNC_ALWAYS && server.cluster_enabled &&
         clusterSlotMigrationBlocksDisablingAof()) {
-        *err = "Cannot set appendfsync to no while a durable slot migration handover is open";
+        *err = "Cannot change appendfsync away from always while a durable slot migration handover is open";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAofNoFsyncOnRewrite(int val, const char **err) {
+    if (!reading_config_file && val && server.cluster_enabled &&
+        clusterSlotMigrationBlocksDisablingAof()) {
+        *err = "Cannot enable no-appendfsync-on-rewrite while a durable slot migration handover is open";
         return 0;
     }
     return 1;
@@ -2835,9 +2837,6 @@ static int updateAppendOnly(const char **err) {
             *err = "Unable to turn on AOF. Check server logs.";
             return 0;
         }
-    }
-    if (server.primary_host && server.primary && server.repl_state == REPL_STATE_CONNECTED) {
-        replicationSendAck();
     }
     /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
      * AOF on, so toggling appendonly may enable or disable it. */
@@ -2941,9 +2940,6 @@ int updateAppendFsync(const char **err) {
          * between updates to `fsynced_reploff_pending` done in the main thread and those done on the
          * worker thread. */
         bioDrainWorker(BIO_AOF_FSYNC);
-    }
-    if (server.primary_host && server.primary && server.repl_state == REPL_STATE_CONNECTED) {
-        replicationSendAck();
     }
     /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
      * AOF on, so toggling appendfsync may enable or disable it. */
@@ -3575,7 +3571,7 @@ standardConfig static_configs[] = {
     createBoolConfig("dual-channel-replication-enabled", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.dual_channel_replication, 0, NULL, NULL),
     createBoolConfig("repl-throttling-enabled", NULL, MODIFIABLE_CONFIG, throttleRepl_config.repl_throttling_enabled, 0, NULL, NULL),
     createBoolConfig("aof-rewrite-incremental-fsync", NULL, MODIFIABLE_CONFIG, server.aof_rewrite_incremental_fsync, 1, NULL, NULL),
-    createBoolConfig("no-appendfsync-on-rewrite", NULL, MODIFIABLE_CONFIG, server.aof_no_fsync_on_rewrite, 0, NULL, NULL),
+    createBoolConfig("no-appendfsync-on-rewrite", NULL, MODIFIABLE_CONFIG, server.aof_no_fsync_on_rewrite, 0, isValidAofNoFsyncOnRewrite, NULL),
     createBoolConfig("cluster-require-full-coverage", NULL, MODIFIABLE_CONFIG, server.cluster_require_full_coverage, 1, NULL, updateClusterState),
     createBoolConfig("rdb-save-incremental-fsync", NULL, MODIFIABLE_CONFIG, server.rdb_save_incremental_fsync, 1, NULL, NULL),
     createBoolConfig("aof-load-truncated", NULL, MODIFIABLE_CONFIG, server.aof_load_truncated, 1, NULL, NULL),
@@ -3593,6 +3589,7 @@ standardConfig static_configs[] = {
     createBoolConfig("cluster-enabled", NULL, IMMUTABLE_CONFIG, server.cluster_enabled, 0, NULL, NULL),
     createBoolConfig("appendonly", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_enabled, 0, isValidAppendOnly, updateAppendOnly),
     createBoolConfig("cluster-allow-reads-when-down", NULL, MODIFIABLE_CONFIG, server.cluster_allow_reads_when_down, 0, NULL, NULL),
+    createBoolConfig("cluster-slot-migration-durable-handover", NULL, MODIFIABLE_CONFIG, server.cluster_slot_migration_durable_handover, 0, NULL, NULL),
     createBoolConfig("cluster-allow-pubsubshard-when-down", NULL, MODIFIABLE_CONFIG, server.cluster_allow_pubsubshard_when_down, 1, NULL, NULL),
     createBoolConfig("crash-log-enabled", NULL, MODIFIABLE_CONFIG, server.crashlog_enabled, 1, NULL, updateSighandlerEnabled),
     createBoolConfig("crash-memcheck-enabled", NULL, MODIFIABLE_CONFIG, server.memcheck_enabled, 1, NULL, NULL),
@@ -3665,7 +3662,6 @@ standardConfig static_configs[] = {
     createEnumConfig("enable-module-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_module_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("cluster-preferred-endpoint-type", NULL, MODIFIABLE_CONFIG, cluster_preferred_endpoint_type_enum, server.cluster_preferred_endpoint_type, CLUSTER_ENDPOINT_TYPE_IP, NULL, invalidateClusterSlotsResp),
     createEnumConfig("cluster-config-save-behavior", NULL, MODIFIABLE_CONFIG, cluster_configfile_save_behavior_enum, server.cluster_configfile_save_behavior, CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_SYNC, NULL, NULL),
-    createEnumConfig("cluster-slot-migration-durable-handover", NULL, MODIFIABLE_CONFIG, cluster_slot_migration_durable_handover_enum, server.cluster_slot_migration_durable_handover, CLUSTER_SLOT_MIGRATION_DURABLE_HANDOVER_NO, NULL, NULL),
     createEnumConfig("propagation-error-behavior", NULL, MODIFIABLE_CONFIG, propagation_error_behavior_enum, server.propagation_error_behavior, PROPAGATION_ERR_BEHAVIOR_IGNORE, NULL, NULL),
     createEnumConfig("shutdown-on-sigint", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, shutdown_on_sig_enum, server.shutdown_on_sigint, 0, isValidShutdownOnSigFlags, NULL),
     createEnumConfig("shutdown-on-sigterm", NULL, MODIFIABLE_CONFIG | MULTI_ARG_CONFIG, shutdown_on_sig_enum, server.shutdown_on_sigterm, 0, isValidShutdownOnSigFlags, NULL),

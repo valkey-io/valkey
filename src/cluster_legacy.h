@@ -285,7 +285,6 @@ typedef enum {
     CLUSTERMSG_EXT_TYPE_CLIENT_TLS_PORT,
     CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE,
     CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY,
-    CLUSTERMSG_EXT_TYPE_HIDDEN_SLOTS,
 } clusterMsgPingtypes;
 
 /* Helper function for making sure extensions are eight byte aligned. */
@@ -334,19 +333,6 @@ typedef struct {
     unsigned int replica_priority; /* The replica priority. */
 } clusterMsgPingExtReplicaPriority;
 
-#define CLUSTERMSG_EXT_HIDDEN_SLOTS_ENC_RANGES 0
-#define CLUSTERMSG_EXT_HIDDEN_SLOTS_ENC_BITMAP 1
-#define CLUSTERMSG_EXT_HIDDEN_SLOTS_MAX_RANGES 512 /* 512 * 4 == 2048 bytes (<= bitmap size) */
-
-typedef struct {
-    uint64_t claim_epoch; /* Network byte order: claim_epoch floor (0 for target-side receipt). */
-    uint16_t num_ranges;  /* Network byte order: count of (start, end) uint16_t pairs when encoding == 0. */
-    uint8_t encoding;     /* CLUSTERMSG_EXT_HIDDEN_SLOTS_ENC_{RANGES,BITMAP}. */
-    uint8_t reserved[5];  /* Zero padding (16 bytes total, 8-byte aligned). */
-} clusterMsgPingExtHiddenSlots;
-
-static_assert(sizeof(clusterMsgPingExtHiddenSlots) == 16, "unexpected HIDDEN_SLOTS extension header size");
-
 typedef struct {
     uint32_t length; /* Total length of this extension message (including this header) */
     uint16_t type;   /* Type of this extension message (see clusterMsgPingtypes) */
@@ -362,7 +348,6 @@ typedef struct {
         clusterMsgPingExtClientTlsPort announce_client_tls_port;
         clusterMsgPingExtAvailabilityZone availability_zone;
         clusterMsgPingExtReplicaPriority replica_priority;
-        clusterMsgPingExtHiddenSlots hidden_slots;
     } ext[]; /* Actual extension information, formatted so that the data is 8
               * byte aligned, regardless of its content. */
 } clusterMsgPingExt;
@@ -549,7 +534,6 @@ struct _clusterNode {
     unsigned long long last_in_ping_gossip;  /* The number of the last carried in the ping gossip section */
     mstime_t ping_sent;                      /* Unix time we sent latest ping */
     mstime_t pong_received;                  /* Unix time we received the pong */
-    mstime_t fresh_pong_received;            /* Unix time of direct PONG on peer link (0 on boot; never from gossip/nodes.conf). */
     mstime_t data_received;                  /* Unix time we received any data */
     mstime_t meet_sent;                      /* Unix time we sent latest meet packet */
     mstime_t fail_time;                      /* Unix time when FAIL flag was set */
@@ -576,9 +560,6 @@ struct _clusterNode {
                                                 Update with updateAndCountChangedNodeHealth(). */
     unsigned int replica_priority;           /* Replica priority used for auto failover ranking. */
     voterElectionState voter_election_state; /* The state of the node in the current failover election. */
-    unsigned char *hidden_slots;             /* Heap-allocated CLUSTER_SLOTS/8 bitmap advertised via HIDDEN_SLOTS, or NULL. */
-    uint64_t hidden_slots_claim_epoch;       /* Claim epoch floor from sender's HIDDEN_SLOTS extension (0 if none). */
-    mstime_t last_rule4_update_sent;         /* Rate-limit timestamp for Rule 4 hidden-slot UPDATE relays to this node. */
 };
 
 /* Struct used for storing slot statistics. */
@@ -596,14 +577,13 @@ typedef struct slotRange {
 struct clusterState {
     clusterNode *myself; /* This node */
     uint64_t currentEpoch;
-    int state;                /* CLUSTER_OK, CLUSTER_FAIL, ... */
-    int fail_reason;          /* Why the cluster state changes to fail. */
-    int safe_to_join;         /* Can the restarted node safely join the cluster? */
-    bool config_save_pending; /* True while a nodes.conf save is queued or running in clusterBeforeSleep(). */
-    int size;                 /* Num of primary nodes with at least one slot */
-    dict *nodes;              /* Hash table of name -> clusterNode structures */
-    dict *shards;             /* Hash table of shard_id -> list (of nodes) structures */
-    dict *nodes_black_list;   /* Nodes we don't re-add for a few seconds. */
+    int state;              /* CLUSTER_OK, CLUSTER_FAIL, ... */
+    int fail_reason;        /* Why the cluster state changes to fail. */
+    int safe_to_join;       /* Can the restarted node safely join the cluster? */
+    int size;               /* Num of primary nodes with at least one slot */
+    dict *nodes;            /* Hash table of name -> clusterNode structures */
+    dict *shards;           /* Hash table of shard_id -> list (of nodes) structures */
+    dict *nodes_black_list; /* Nodes we don't re-add for a few seconds. */
     dict *migrating_slots_to;
     dict *importing_slots_from;
     clusterNode *slots[CLUSTER_SLOTS];
@@ -679,20 +659,13 @@ void clusterSendSlotMigrationResolve(clusterNode *node,
                                      const unsigned char *slots,
                                      uint8_t caller_role);
 void clusterSendSlotMigrationResolveReply(clusterNode *node, const char *job_name, const char *owner_id, uint64_t epoch, uint8_t status);
-bool clusterHasMajorityFreshPongs(void);
-void clusterPingStaleVotingPrimaries(void);
 clusterNode *clusterFindUniqueHighestEpochPrimaryInShard(const char *shard_id, bool require_healthy, bool *ambiguous_out);
-list *clusterGetNodesInMyShard(clusterNode *node);
 void clusterSetPrimary(clusterNode *n, int clear_slot_states, int force_full_sync);
 void clusterSaveConfigOrDie(bool fsync);
-bool clusterIsConfigSavePending(void);
 void clusterUpdateState(void);
 int clusterAddSlot(clusterNode *n, int slot);
 int clusterDelSlot(int slot);
 int clusterBumpConfigEpochWithoutConsensus(void);
-uint64_t clusterReserveDurableHandoverClaimEpoch(void);
-void clusterAdoptClaimEpoch(uint64_t claim_epoch);
-void clusterEnsureConfigEpochAbove(uint64_t min_epoch);
 int bitmapTestBit(unsigned char *bitmap, int pos);
 void bitmapSetBit(unsigned char *bitmap, int pos);
 void bitmapClearBit(unsigned char *bitmap, int pos);

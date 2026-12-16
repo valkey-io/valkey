@@ -5950,10 +5950,12 @@ start_server {tags {"hashexpire defrag external:skip"} overrides {save ""}} {
     catch {r config set activedefrag yes}
     if {[r config get activedefrag] eq "activedefrag yes"} {
         # Wait until defrag has taken more than the given number of steps. It
-        # counts a key hit or miss for every step it takes on a big key.
+        # counts a key hit or miss for every step it takes on a big key. Allow
+        # minutes for this: at 10% CPU, a server stall during a defrag cycle can
+        # add up to about 9 times its length to the pauses that follow.
         proc wait_for_defrag_steps {steps} {
             set start [expr {[s active_defrag_key_hits] + [s active_defrag_key_misses]}]
-            wait_for_condition 30000 1 {
+            wait_for_condition 150000 1 {
                 [s active_defrag_key_hits] + [s active_defrag_key_misses] > $start + $steps
             } else {
                 fail "active defrag made no progress"
@@ -5971,8 +5973,8 @@ start_server {tags {"hashexpire defrag external:skip"} overrides {save ""}} {
             # With the TTLs set, defrag finishes the hashtable (at most about n/5
             # steps) and then scans the volatile set (about n steps, as expiries
             # 10 seconds apart give every field its own bucket). Removing the TTLs
-            # after n/4 steps hits the volatile set unless the poll is very late,
-            # so do it a few times.
+            # after n/4 steps usually hits the volatile set, but a late poll can
+            # miss it, so do it a few times.
             for {set round 0} {$round < 5} {incr round} {
                 r eval {
                     for i = 0, ARGV[1] - 1 do

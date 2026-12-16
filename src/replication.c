@@ -2343,7 +2343,7 @@ void rdbPipeWriteHandlerConnRemoved(struct connection *conn) {
     replica->repl_data->repl_last_partial_write = 0;
     server.rdb_pipe_numconns_writing--;
     /* if there are no more writes for now for this conn, or write error: */
-    if (server.rdb_pipe_numconns_writing == 0) {
+    if (server.rdb_pipe_numconns_writing == 0 && server.rdb_pipe_read != -1) {
         if (aeCreateFileEvent(server.el, server.rdb_pipe_read, AE_READABLE, rdbPipeReadHandler, NULL) == AE_ERR) {
             serverPanic("Unrecoverable error creating server.rdb_pipe_read file event.");
         }
@@ -2915,14 +2915,28 @@ int tryReadBulkPayloadMetadata(connection *conn, char *buf, char *eofmark, char 
     return C_OK;
 }
 
-void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
+int replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
+    unsigned long long cancellations = repl_handshake_cancellations;
+    int rdb_child_pending = server.child_type == CHILD_TYPE_RDB;
+    int had_other_save_or_child =
+        (hasActiveChildProcess() && !rdb_child_pending && server.child_type != CHILD_TYPE_AOF) ||
+        isForklessSaveInProgress();
+
     /* We need to stop any AOF rewriting child before flushing and parsing
      * the RDB; otherwise, we'll create a copy-on-write disaster. */
     if (server.aof_state != AOF_OFF) stopAppendOnly();
+    /* killAppendOnlyChild()/killRDBChildAndWait() synchronously fire module
+     * events, and a callback may have cancelled or replaced this sync
+     * (freeing conn). In that case abandon only the superseded attempt. */
+    if (cancellations != repl_handshake_cancellations) goto cancelled;
+    if (hasActiveSaveOrChild() && !had_other_save_or_child &&
+        !(rdb_child_pending && server.child_type == CHILD_TYPE_RDB))
+        goto save_started;
+
     /* Also try to stop save RDB child before flushing and parsing the RDB:
      * 1. Ensure background save doesn't overwrite synced data after being loaded.
      * 2. Avoid copy-on-write disaster. */
-    if (server.child_type == CHILD_TYPE_RDB) {
+    if (rdb_child_pending && server.child_type == CHILD_TYPE_RDB) {
         if (!use_diskless_load) {
             serverLog(LL_NOTICE,
                       "Replica is about to load the RDB file received from the "
@@ -2932,6 +2946,8 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
                       (long)server.child_pid);
         }
         killRDBChildAndWait();
+        if (cancellations != repl_handshake_cancellations) goto cancelled;
+        if (hasActiveSaveOrChild() && !had_other_save_or_child) goto save_started;
     }
 
     /* Before loading the DB into memory we need to delete the readable
@@ -2939,6 +2955,19 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
      * rdbLoad() will call the event loop to process events from time to
      * time for non blocking loading. */
     connSetReadHandler(conn, NULL);
+    return C_OK;
+
+cancelled:
+    serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while preparing to load the DB");
+    return C_ERR;
+
+save_started:
+    /* A module callback started a new save from the outgoing dataset, which
+     * would later overwrite the incoming RDB. Abort this sync instead of
+     * letting both snapshots race. */
+    serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: A save or child process was started while preparing to load the DB");
+    cancelReplicationHandshake(1);
+    return C_ERR;
 }
 
 /* Helper function to update the full sync duration metric for both single/dual channel replication. */
@@ -3305,7 +3334,7 @@ read_from_socket:
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: receiving %lld bytes from primary to parser", (long long)server.repl_transfer_size);
     }
 
-    replicaBeforeLoadPrimaryRDB(conn, 1);
+    if (replicaBeforeLoadPrimaryRDB(conn, 1) == C_ERR) return;
     if (replicaLoadPrimaryRDBFromSocket(conn, buf, eofmark, &usemark, &rsi) == C_ERR ||
         replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");
@@ -6119,7 +6148,7 @@ void handleBioThreadFinishedRDBDownload(void) {
      * gotten here in the first place */
     debugServerAssert(conn);
 
-    replicaBeforeLoadPrimaryRDB(conn, 0);
+    if (replicaBeforeLoadPrimaryRDB(conn, 0) == C_ERR) return;
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");
         cancelReplicationHandshake(1);

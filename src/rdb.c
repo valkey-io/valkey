@@ -4441,6 +4441,13 @@ static void backgroundSaveDoneHandlerSocket(int exitcode, int bysignal) {
     }
     server.rdb_child_exit_pipe = -1;
     server.rdb_pipe_read = -1;
+    /* TLS sub-replicas may still have a write handler that can be dispatched
+     * from processEventsWhileBlocked() after the buffer is released. */
+    if (server.rdb_pipe_conns) {
+        for (int i = 0; i < server.rdb_pipe_numconns; i++) {
+            if (server.rdb_pipe_conns[i]) rdbPipeWriteHandlerConnRemoved(server.rdb_pipe_conns[i]);
+        }
+    }
     zfree(server.rdb_pipe_conns);
     server.rdb_pipe_conns = NULL;
     server.rdb_pipe_numconns = 0;

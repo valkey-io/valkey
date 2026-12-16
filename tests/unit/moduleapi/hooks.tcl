@@ -387,6 +387,7 @@ tags "modules" {
                 lassign [wait_for_log_messages 0 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines 500 10] _ finished_lineno
                 lassign [wait_for_log_messages 0 {"*module-event-fork-child-died*"} $loglines 500 10] _ died_lineno
                 assert {$died_lineno < $finished_lineno}
+                assert_equal 1 [r hooks.event_last fork-child-died-at-loading-repl-start]
                 assert_equal 1 [r hooks.event_count fork-child-born]
                 assert_equal 1 [r hooks.event_count fork-child-died]
                 $replica config set rdb-key-save-delay 0

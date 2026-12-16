@@ -226,6 +226,13 @@ void loadingCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, vo
         case VALKEYMODULE_SUBEVENT_LOADING_ENDED: keyname = "loading-end"; break;
         case VALKEYMODULE_SUBEVENT_LOADING_FAILED: keyname = "loading-failed"; break;
     }
+    if (sub == VALKEYMODULE_SUBEVENT_LOADING_REPL_START) {
+        EventElement *died =
+            ValkeyModule_DictGetC(event_log, (void *)"fork-child-died",
+                                  strlen("fork-child-died"), NULL);
+        LogNumericEvent(ctx, "fork-child-died-at-loading-repl-start",
+                        died ? died->count : 0);
+    }
     LogNumericEvent(ctx, keyname, 0);
 }
 

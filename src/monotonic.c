@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 #include "serverassert.h"
+#include "config.h"
 
 /* The function pointer for clock retrieval.  */
 monotime (*getMonotonicUs)(void) = NULL;
@@ -41,10 +42,16 @@ static char monotonic_info_string[32];
 #define TSC_CALIBRATION_ITERATIONS 3
 #define MONO_FPMULT_SHIFT 24
 
-static uint64_t mono_ticks_speed = UINT64_MAX; /* Fixed-point: (1 << MONO_FPMULT_SHIFT) / ticks_per_us */
+/* Fixed-point: (1 << MONO_FPMULT_SHIFT) / ticks_per_us. Every I/O thread reads
+ * it on each loop iteration, so it gets a cache line of its own; otherwise the
+ * main thread's writes to whatever globals the linker places next to it keep
+ * invalidating the line in all the I/O threads. */
+static struct {
+    _Alignas(CACHE_LINE_SIZE) uint64_t value;
+} mono_ticks_speed = {UINT64_MAX};
 
 static monotime getMonotonicUs_x86(void) {
-    return ((__uint128_t)__rdtsc() * mono_ticks_speed) >> MONO_FPMULT_SHIFT;
+    return ((__uint128_t)__rdtsc() * mono_ticks_speed.value) >> MONO_FPMULT_SHIFT;
 }
 
 /* Read current_clocksource into name. Returns 1 if it is tsc. */
@@ -108,8 +115,8 @@ static void monotonicInit_x86linux(void) {
         /* Use the minimum out of TSC_CALIBRATION_ITERATIONS iterations for accuracy
          * because mono_ticks_speed represents an inverse relationship of ticks_per_us.
          * Skip a zero multiplier: it would always win the minimum and freeze the clock. */
-        if (sample_mult != 0 && sample_mult < mono_ticks_speed) {
-            mono_ticks_speed = sample_mult;
+        if (sample_mult != 0 && sample_mult < mono_ticks_speed.value) {
+            mono_ticks_speed.value = sample_mult;
         }
     }
 
@@ -130,7 +137,7 @@ static void monotonicInit_x86linux(void) {
     }
     regfree(&constTscRegex);
 
-    if (mono_ticks_speed == UINT64_MAX || mono_ticks_speed == 0) {
+    if (mono_ticks_speed.value == UINT64_MAX || mono_ticks_speed.value == 0) {
         fprintf(stderr, "monotonic: x86 linux, unable to determine clock rate");
         return;
     }
@@ -140,7 +147,7 @@ static void monotonicInit_x86linux(void) {
     }
 
     /* Convert back to ticks/us for human-readable display */
-    double ticks_per_us = (double)(1ULL << MONO_FPMULT_SHIFT) / (double)mono_ticks_speed;
+    double ticks_per_us = (double)(1ULL << MONO_FPMULT_SHIFT) / (double)mono_ticks_speed.value;
     snprintf(monotonic_info_string, sizeof(monotonic_info_string), "X86 TSC @ %.2f ticks/us", ticks_per_us);
     getMonotonicUs = getMonotonicUs_x86;
 }

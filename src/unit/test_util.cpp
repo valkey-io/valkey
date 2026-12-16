@@ -488,3 +488,97 @@ TEST_F(UtilTest, TestSecureRandomBytesFillsEveryPosition) {
         ASSERT_TRUE(differed[i]) << "byte " << i << " was never written in " << kDraws << " draws";
     }
 }
+
+TEST_F(UtilTest, TestGlobPatternMatch) {
+    struct {
+        const char *pat;
+        const char *str;
+        int match;
+    } cases[] = {
+        /* Literal. */
+        {"", "", 1},
+        {"", "a", 0},
+        {"abc", "abc", 1},
+        {"abc", "abcd", 0},
+        {"abc", "ab", 0},
+        /* Stars never match the empty string. */
+        {"*", "", 0},
+        {"***", "", 0},
+        {"***", "a", 1},
+        /* Prefix. */
+        {"user:*", "user:", 1},
+        {"user:*", "user:1000", 1},
+        {"user:*", "users:1000", 0},
+        {"user:*", "use", 0},
+        /* Suffix. */
+        {"*:name", ":name", 1},
+        {"*:name", "user:1000:name", 1},
+        {"*:name", "user:1000:email", 0},
+        /* Prefix and suffix must not overlap. */
+        {"ab*bc", "abc", 0},
+        {"ab*bc", "abbc", 1},
+        {"ab*bc", "abXYZbc", 1},
+        /* Literals between stars. */
+        {"user:*:name:*", "user::name:", 1},
+        {"user:*:name:*", "user:name:", 0},
+        {"user:*:name:*", "user:1000:name:first", 1},
+        {"*aba*bab*", "ababa", 0},
+        {"*aba*bab*", "ababab", 1},
+        {"*ab*ab", "abab", 1},
+        {"*ab*ab", "aab", 0},
+        {"a*b*c*d*e*f*g*h*i*j*k", "abcdefghijk", 1},
+        {"a*b*c*d*e*f*g*h*i*j*k", "abcdefghijk?", 0},
+        /* A partial occurrence must not hide a later full one. */
+        {"*aab*", "aaab", 1},
+        /* Other special chars after a literal prefix. */
+        {"key:1??", "key:123", 1},
+        {"key:1??", "key:12", 0},
+        {"key:[0-9]*", "key:5", 1},
+        {"key:[0-9]*", "key:x", 0},
+        {"key:[0-9]*", "key:", 0},
+        {"a\\*b*", "a*bc", 1},
+        {"a\\*b*", "aXbc", 0},
+        {"trailing\\", "trailing\\", 1},
+    };
+    globPattern g;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *pat = cases[i].pat;
+        const char *str = cases[i].str;
+        globPatternInit(&g, pat, strlen(pat));
+        EXPECT_EQ(globPatternMatch(&g, str, strlen(str)), cases[i].match)
+            << "pattern '" << pat << "' string '" << str << "'";
+    }
+
+    /* Binary safe. */
+    globPatternInit(&g, "a\0b", 3);
+    EXPECT_EQ(globPatternMatch(&g, "a\0b", 3), 1);
+    EXPECT_EQ(globPatternMatch(&g, "a\0c", 3), 0);
+    EXPECT_EQ(globPatternMatch(&g, "a", 1), 0);
+    globPatternInit(&g, "a*\0b*c", 6);
+    EXPECT_EQ(globPatternMatch(&g, "ax\0byc", 6), 1);
+    EXPECT_EQ(globPatternMatch(&g, "ax\0zyc", 6), 0);
+}
+
+/* globPatternMatch() must agree with stringmatchlen() on every input,
+ * including its quirks with unclosed brackets and trailing escapes. */
+TEST_F(UtilTest, TestGlobPatternMatchesStringmatchlen) {
+    /* Repeat literals and stars to make matches common. */
+    const char pat_chars[] = "aabb***?[]^-\\";
+    const char str_chars[] = "aaaabbbb*?[]^-\\";
+    char pat[25];
+    char str[33];
+    for (int iter = 0; iter < 50000; iter++) {
+        size_t plen = rand() % sizeof(pat);
+        for (size_t j = 0; j < plen; j++) pat[j] = pat_chars[rand() % strlen(pat_chars)];
+        pat[plen] = '\0';
+        globPattern g;
+        globPatternInit(&g, pat, plen);
+        for (int s = 0; s < 4; s++) {
+            size_t slen = rand() % sizeof(str);
+            for (size_t j = 0; j < slen; j++) str[j] = str_chars[rand() % strlen(str_chars)];
+            str[slen] = '\0';
+            ASSERT_EQ(globPatternMatch(&g, str, slen), stringmatchlen(pat, plen, str, slen, 0))
+                << "pattern '" << pat << "' string '" << str << "'";
+        }
+    }
+}

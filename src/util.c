@@ -215,6 +215,54 @@ int prefixmatchlen(const char *pattern, int patternLen, const char *string, int 
     }
 }
 
+/* Analyze a case-sensitive glob pattern once to speed up repeated matching.
+ * The pattern must outlive g. */
+void globPatternInit(globPattern *g, const char *pattern, size_t plen) {
+    const char *special = mempbrk(pattern, plen, "*?[\\", 4);
+    *g = (globPattern){.pattern = pattern, .plen = plen, .prefix_len = plen};
+    if (!special) return;
+    g->prefix_len = special - pattern;
+    if (mempbrk(special, plen - g->prefix_len, "?[\\", 3)) return;
+    g->stars_only = 1;
+    while (pattern[plen - 1 - g->suffix_len] != '*') g->suffix_len++;
+    for (size_t i = 0; i < plen; i++) g->min_len += pattern[i] != '*';
+    /* stringmatchlen() never matches an empty string against "*". */
+    if (g->min_len == 0) g->min_len = 1;
+}
+
+/* Return the same result as stringmatchlen(pattern, plen, s, slen, 0). */
+int globPatternMatch(const globPattern *g, const char *s, size_t slen) {
+    if (slen < g->prefix_len || memcmp(s, g->pattern, g->prefix_len)) return 0;
+    if (!g->stars_only) {
+        return stringmatchlen(g->pattern + g->prefix_len, g->plen - g->prefix_len, s + g->prefix_len,
+                              slen - g->prefix_len, 0);
+    }
+    if (slen < g->min_len) return 0;
+    const char *send = s + slen - g->suffix_len;
+    const char *pend = g->pattern + g->plen - g->suffix_len;
+    if (memcmp(send, pend, g->suffix_len)) return 0;
+    /* Find each literal between stars at its leftmost position. The pattern
+     * between prefix and suffix starts and ends with '*'. */
+    const char *p = g->pattern + g->prefix_len;
+    s += g->prefix_len;
+    while (p < pend) {
+        if (*p == '*') {
+            p++;
+            continue;
+        }
+        size_t n = (const char *)memchr(p, '*', pend - p) - p;
+        for (;; s++) {
+            if ((size_t)(send - s) < n) return 0;
+            s = memchr(s, *p, send - s - n + 1);
+            if (!s) return 0;
+            if (memcmp(s, p, n) == 0) break;
+        }
+        s += n;
+        p += n;
+    }
+    return 1;
+}
+
 /* Fuzz stringmatchlen() trying to crash it with bad input. */
 int stringmatchlen_fuzz_test(void) {
     char str[32];

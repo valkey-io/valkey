@@ -71,9 +71,21 @@ typedef enum {
 typedef long long mstime_t; /* millisecond time type. */
 typedef long long ustime_t; /* microsecond time type. */
 
+/* Glob pattern analyzed once for repeated case-sensitive matching. */
+typedef struct globPattern {
+    const char *pattern;
+    size_t plen;
+    size_t prefix_len; /* Literal bytes before the first special char. */
+    size_t suffix_len; /* Literal bytes after the last '*'. Set if stars_only. */
+    size_t min_len;    /* Shortest matching string. Set if stars_only. */
+    int stars_only;    /* Pattern has '*' but no '?', '[' or '\\'. */
+} globPattern;
+
 int stringmatchlen(const char *p, int plen, const char *s, int slen, int nocase);
 int prefixmatchlen(const char *pattern, int patternLen, const char *string, int stringLen, int nocase);
 int stringmatch(const char *p, const char *s, int nocase);
+void globPatternInit(globPattern *g, const char *pattern, size_t plen);
+int globPatternMatch(const globPattern *g, const char *s, size_t slen);
 int stringmatchlen_fuzz_test(void);
 unsigned long long memtoull(const char *p, int *err);
 const char *mempbrk(const char *s, size_t len, const char *chars, size_t charslen);

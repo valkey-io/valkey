@@ -367,7 +367,7 @@ tags "modules" {
                 set replica [srv 0 client]
                 $replica replicaof $master_host $master_port
                 wait_replica_online $master
-                wait_done_loading r
+                wait_for_sync $replica
 
                 $replica replicaof no one
                 $replica set fork_event_key v
@@ -390,6 +390,34 @@ tags "modules" {
                 assert_equal 1 [r hooks.event_last fork-child-died-at-loading-repl-start]
                 assert_equal 1 [r hooks.event_count fork-child-born]
                 assert_equal 1 [r hooks.event_count fork-child-died]
+                $replica config set rdb-key-save-delay 0
+            }
+        }
+
+        # An AOF rewrite child can run with appendonly off; it must not be
+        # mistaken for a save started during pre-load preparation.
+        start_server {} {
+            test {Test full sync finishes with an AOF rewrite child and appendonly off} {
+                set replica [srv 0 client]
+                assert_equal no [lindex [$replica config get appendonly] 1]
+                $replica replicaof $master_host $master_port
+                wait_for_sync $replica
+
+                $replica replicaof no one
+                $replica set aof_rewrite_key v
+                $replica config set rdb-key-save-delay 100000000
+                $replica bgrewriteaof
+                wait_for_condition 50 100 {
+                    [s aof_rewrite_in_progress] == 1
+                } else {
+                    fail "aof rewrite did not start"
+                }
+
+                set loglines [count_log_lines 0]
+                $master debug change-repl-id
+                $replica replicaof $master_host $master_port
+                wait_for_log_messages 0 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines 500 10
+                wait_for_sync $replica
                 $replica config set rdb-key-save-delay 0
             }
         }

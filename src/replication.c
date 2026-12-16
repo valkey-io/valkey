@@ -2917,12 +2917,13 @@ int tryReadBulkPayloadMetadata(connection *conn, char *buf, char *eofmark, char 
 
 int replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
     unsigned long long cancellations = repl_handshake_cancellations;
+    int stopped_aof = server.aof_state != AOF_OFF;
     int rdb_child_pending = server.child_type == CHILD_TYPE_RDB;
     int had_other_save_or_child =
-        (hasActiveChildProcess() && !rdb_child_pending && server.child_type != CHILD_TYPE_AOF) ||
+        (hasActiveChildProcess() && !rdb_child_pending &&
+         !(server.child_type == CHILD_TYPE_AOF && stopped_aof)) ||
         isForklessSaveInProgress();
 
-    int stopped_aof = server.aof_state != AOF_OFF;
     /* We need to stop any AOF rewriting child before flushing and parsing
      * the RDB; otherwise, we'll create a copy-on-write disaster. */
     if (stopped_aof) stopAppendOnly();

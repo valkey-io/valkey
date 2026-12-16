@@ -8,13 +8,39 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   docs-only:
     if: github.repository == 'valkey-io/valkey' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
+      - name: Check for docs-only changes
+        id: check
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number,
+              per_page: 100,
+            });
+            // New docs terms go in the spellcheck wordlist, which lives outside docs/.
+            const isDocsPath = p => p.startsWith('docs/') || p === '.config/spellchecker-wordlist.txt';
+            const docsOnly = files.length > 0 && files.every(f =>
+              isDocsPath(f.filename) &&
+              (!f.previous_filename || isDocsPath(f.previous_filename)));
+            if (!docsOnly) {
+              core.info(`#${pull_number} changes files outside docs/; skipping.`);
+            }
+            core.setOutput('docs-only', docsOnly);
+
       - name: Generate token
+        if: steps.check.outputs.docs-only == 'true'
         id: generate-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -27,26 +53,13 @@ jobs:
           permission-members: read
 
       - name: Label and request docs review
+        if: steps.check.outputs.docs-only == 'true'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           github-token: ${{ steps.generate-token.outputs.token }}
           script: |
             const { owner, repo } = context.repo;
             const pull_number = context.payload.pull_request.number;
-
-            const files = await github.paginate(github.rest.pulls.listFiles, {
-              owner,
-              repo,
-              pull_number,
-              per_page: 100,
-            });
-            const docsOnly = files.length > 0 && files.every(f =>
-              f.filename.startsWith('docs/') &&
-              (!f.previous_filename || f.previous_filename.startsWith('docs/')));
-            if (!docsOnly) {
-              core.info(`#${pull_number} changes files outside docs/; skipping.`);
-              return;
-            }
 
             await github.rest.issues.addLabels({
               owner,

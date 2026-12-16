@@ -480,10 +480,10 @@ void clusterConnectNodes(void) {
     if (reconnect_interval <= 0) reconnect_interval = 1;
 
     /* Budget: try to contact every node NODE_CONNECTION_RETRIES_PER_TIMEOUT
-     * times within node_timeout. Each cron tick gets a proportional share.
-     * Deliberately has no floor: flooring it to 1 would let a retry through
-     * on every cron tick regardless of backoff. */
-    long long budget = (long long)dictSize(server.cluster->nodes) * CLUSTER_CRON_PERIOD_MS / reconnect_interval *
+     * times within node_timeout. Each cron tick gets a proportional share,
+     * which can be 0 and then only the per-node backoff applies. */
+    long long budget = (long long)dictSize(server.cluster->nodes) *
+                       CLUSTER_CRON_PERIOD_MS / reconnect_interval *
                        NODE_CONNECTION_RETRIES_PER_TIMEOUT;
 
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);

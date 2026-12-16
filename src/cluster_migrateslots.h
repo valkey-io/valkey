@@ -16,7 +16,7 @@ bool clusterIsSlotImporting(int slot);
 bool clusterIsSlotExporting(int slot);
 bool clusterIsAnySlotImporting(void);
 bool clusterIsAnySlotExporting(void);
-void clusterMarkImportingSlotsInDb(serverDb *db);
+void clusterMarkImportingSlotsInDb(serverDb *db, list *jobs);
 bool clusterSlotMigrationShouldInstallWriteHandler(client *c);
 void initClusterSlotMigrationJobList(void);
 void clusterSlotMigrationCron(void);
@@ -34,10 +34,12 @@ void clusterFailAllSlotExportsWithMessage(char *message);
 void clusterHandleSlotMigrationErrorResponse(slotMigrationJob *job);
 void killSlotMigrationChild(void);
 void clusterCleanSlotImportsOnPromotion(void);
-void clusterCleanSlotImportsBeforeLoad(void);
-void clusterCleanSlotImportsAfterLoad(void);
+bool clusterFinishPendingSlotImports(void);
+void clusterCleanSlotImportsBeforeLoad(bool keep_data);
+void clusterSwapSlotImports(list *imports);
+void clusterCleanSlotImportsAfterLoad(char *reason);
 int clusterRDBSaveSlotImports(rio *rdb, int rdbver);
-int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray);
+int clusterRDBLoadSlotImport(rio *rdb, rdbLoadingCtx *ctx);
 int clusterAOFSaveSlotImports(rio *aof);
 
 #endif /* __CLUSTER_MIGRATESLOTS_H */

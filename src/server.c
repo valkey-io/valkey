@@ -3060,7 +3060,8 @@ bool dbsHaveNoKeys(void) {
     return true;
 }
 
-serverDb *createDatabase(int id) {
+/* Allocate a database before applying the imports for its dataset. */
+static serverDb *createEmptyDatabase(int id) {
     int slot_count_bits = 0;
     int flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND;
     if (server.cluster_enabled) {
@@ -3072,9 +3073,6 @@ serverDb *createDatabase(int id) {
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
-    if (clusterIsAnySlotImporting()) {
-        clusterMarkImportingSlotsInDb(db);
-    }
     db->blocking_keys = dictCreate(&keylistDictType);
     db->blocking_keys_unblock_on_nokey = dictCreate(&objectKeyPointerValueDictType);
     db->ready_keys = dictCreate(&objectKeyPointerValueDictType);
@@ -3083,6 +3081,13 @@ serverDb *createDatabase(int id) {
 
     replyBlockingInitDatabase(db);
     resetDbExpiryState(db);
+    return db;
+}
+
+/* Create a database with the live cluster's importing slots. */
+serverDb *createDatabase(int id) {
+    serverDb *db = createEmptyDatabase(id);
+    if (clusterIsAnySlotImporting()) clusterMarkImportingSlotsInDb(db, server.cluster->slot_migration_jobs);
     return db;
 }
 
@@ -3124,7 +3129,8 @@ serverDb *createDatabaseIfNeeded(int id) {
  * databases created in server.db are tracked. */
 serverDb *createDatabaseInArrayIfNeeded(serverDb **dbarray, int id) {
     if (dbarray == server.db) return createDatabaseIfNeeded(id);
-    if (dbarray[id] == NULL) dbarray[id] = createDatabase(id);
+    /* Temporary databases must not inherit imports from the live dataset. */
+    if (dbarray[id] == NULL) dbarray[id] = createEmptyDatabase(id);
     return dbarray[id];
 }
 
@@ -3919,7 +3925,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
      * 3) The primary was paused by CLIENT PAUSE, and lost a slot during the
      *    pausing. */
     serverAssert(!isPausedActions(PAUSE_ACTION_REPLICA) || server.client_pause_in_transaction ||
-                 server.server_del_keys_in_slot);
+                 server.server_del_keys_in_slot || server.also_propagate.slot_cleanup_ops == server.also_propagate.numops);
 
     int propagate_to_aof = server.aof_state != AOF_OFF && target & PROPAGATE_AOF;
 
@@ -4121,6 +4127,12 @@ static void propagatePendingCommands(void) {
     }
 
     serverOpArrayFree(&server.also_propagate);
+    if (server.also_propagate.slot_cleanup_ops) {
+        /* Unlike cleanup from beforeSleep, a reload can queue an entire
+         * slot's worth of deletions in one command. Don't retain the array. */
+        zfree(server.also_propagate.ops);
+        server.also_propagate = (serverOpArray){0};
+    }
 }
 
 /* Whether any of the module-jobs / propagation / module-yield post-execution-

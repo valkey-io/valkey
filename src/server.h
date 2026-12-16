@@ -1020,6 +1020,7 @@ typedef struct functionsLibCtx functionsLibCtx;
 typedef struct rdbLoadingCtx {
     serverDb **dbarray;
     functionsLibCtx *functions_lib_ctx;
+    list slot_imports;     /* Imports staged with a temporary database during swapdb. */
     client *update_client; /* Fake client for executing inline replication commands during RDB load. */
 } rdbLoadingCtx;
 
@@ -1701,6 +1702,7 @@ typedef struct serverOpArray {
     serverOp *ops;
     int numops;
     int capacity;
+    int slot_cleanup_ops; /* Deferred slot cleanup operations from a reload. */
 } serverOpArray;
 
 /* This structure is returned by the getMemoryOverheadData() function in

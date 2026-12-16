@@ -3410,6 +3410,13 @@ emptykey:
     return NULL;
 }
 
+/* Replica RDB loads may retain the old dataset. AOF replay, in contrast,
+ * starts with an empty dataset even when it includes an RDB preamble. */
+static bool loadingReplicaRdb(int rdbflags) {
+    return !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && server.cluster_enabled && server.cluster &&
+           nodeIsReplica(server.cluster->myself);
+}
+
 /* Mark that we are loading in the global state and set up the fields
  * needed to provide loading stats. */
 void startLoading(size_t size, int rdbflags, int async) {
@@ -3424,8 +3431,9 @@ void startLoading(size_t size, int rdbflags, int async) {
     server.rdb_last_load_keys_loaded = 0;
     blockingOperationStarts();
 
-    /* Cleanup slot migrations (we need a clean state for the incoming load) */
-    clusterCleanSlotImportsBeforeLoad();
+    /* A replica still needs its tracking jobs if it rejects the header or
+     * discards a temporary DB. Retire them at replacement instead. */
+    if (!loadingReplicaRdb(rdbflags)) clusterCleanSlotImportsBeforeLoad(false);
 
     /* Fire the loading modules start event. */
     int subevent;
@@ -3798,6 +3806,10 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         return RDB_INCOMPATIBLE;
     }
 
+    if (loadingReplicaRdb(rdbflags) && rdb_loading_ctx->dbarray == server.db) {
+        clusterCleanSlotImportsBeforeLoad(!(rdbflags & RDBFLAGS_EMPTY_DATA));
+    }
+
     /* Only empty data if RDBFLAGS_EMPTY_DATA is set */
     if (rdbflags & RDBFLAGS_EMPTY_DATA) {
         int empty_db_flags = server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS;
@@ -3914,7 +3926,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                           SERVER_TITLE, server.dbnum);
                 exit(1);
             }
+            bool new_db = rdb_loading_ctx->dbarray[dbid] == NULL;
             db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, dbid);
+            if (new_db && listLength(&rdb_loading_ctx->slot_imports)) {
+                clusterMarkImportingSlotsInDb(db, &rdb_loading_ctx->slot_imports);
+            }
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_RESIZEDB) {
             /* RESIZEDB: Hint about the size of the keys in the currently
@@ -3937,7 +3953,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             }
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
-            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
+            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx) == C_ERR) goto eoferr;
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB

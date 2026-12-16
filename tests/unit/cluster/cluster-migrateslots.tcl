@@ -3798,3 +3798,133 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         }
     }
 }
+
+start_cluster 1 2 {tags {logreqres:skip external:skip cluster network} overrides {appendonly yes auto-aof-rewrite-percentage 0 cluster-allow-replica-migration no}} {
+    # Node 1 starts as a slotless primary. Node 2 follows it so we can
+    # verify that a reload doesn't suppress the cleanup in the stream.
+    set target [R 1 CLUSTER MYID]
+    R 2 CLUSTER REPLICATE $target
+    wait_for_sync [Rn 2] [expr {$::valgrind ? 1000 : 100}] 100
+
+    foreach action {reload loadaof demotion} {
+        test "Deferred slot import cleanup on $action" {
+            if {$action ne "loadaof"} { R 1 SAVE }
+            R 0 SET "{06S}:key" value
+            set_debug_prevent_pause 1
+            test_defer { set_debug_prevent_pause 0 }
+            R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target
+            set job [get_job_name 0 0]
+            wait_for_migration_field 0 $job state waiting-to-pause
+            wait_for_countkeysinslot 2 0 1
+
+            if {$action eq "reload"} {
+                # A merge reload on the replica keeps the live import and
+                # reads the same job from the snapshot it just saved.
+                assert_equal OK [R 2 DEBUG RELOAD MERGE NOFLUSH]
+                assert_equal 1 [llength [R 2 CLUSTER GETSLOTMIGRATIONS]]
+                assert_equal occurring-on-primary [dict get [get_migration_by_name 2 $job] state]
+                assert_equal 0 [R 2 DBSIZE]
+
+                # The queued deletions and FINISH still need to propagate.
+                R 1 CLIENT PAUSE 60000 WRITE
+                test_defer { R 1 CLIENT UNPAUSE }
+            }
+            # Keep the failure and the next transition in one event loop turn.
+            R 1 MULTI
+            R 1 CLIENT KILL FLAGS i
+            R 1 CLUSTER GETSLOTMIGRATIONS
+            switch $action {
+                demotion { R 1 CLUSTER REPLICATE [R 0 CLUSTER MYID] }
+                loadaof { R 1 DEBUG LOADAOF }
+                reload { R 1 DEBUG RELOAD NOSAVE NOFLUSH }
+            }
+            R 1 CLUSTER GETSLOTMIGRATIONS
+            if {$action eq "demotion"} {
+                # A merge keeps the old data, including the hidden key.
+                R 1 DEBUG RELOAD NOSAVE NOFLUSH
+                R 1 CLUSTER COUNTKEYSINSLOT 0
+                R 1 DBSIZE
+            }
+            lassign [R 1 EXEC] killed before result jobs merged count visible
+            assert_equal 1 $killed
+            assert_equal cleaning-up [dict get [lindex $before 0] state]
+            assert_equal OK $result
+            if {$action eq "demotion"} {
+                assert_equal occurring-on-primary [dict get [lindex $jobs 0] state]
+                assert_equal OK $merged
+                assert_equal 1 $count
+                assert_equal 0 $visible
+            } else {
+                # AOF restores the import but not the lost client.
+                if {$action eq "loadaof"} {
+                    wait_for_migration_field 1 $job state failed
+                    assert_equal "Unfinished slot import restored from disk" [dict get [get_migration_by_name 1 $job] message]
+                }
+                if {$action eq "reload"} { assert_equal {} $jobs }
+                assert_equal 0 [R 1 CLUSTER COUNTKEYSINSLOT 0]
+                wait_for_migration_field 2 $job state failed
+                assert_equal 0 [R 2 CLUSTER COUNTKEYSINSLOT 0]
+                wait_for_migration_field 0 $job state failed
+                if {$action eq "reload"} {
+                    # No duplicate tracking job remains to mark a new DB.
+                    assert_equal 1 [llength [R 2 CLUSTER GETSLOTMIGRATIONS]]
+                    R 1 CLIENT UNPAUSE
+                    R 0 SELECT 2
+                    R 0 SET "{06S}:db2" value
+                    R 0 SELECT 0
+                    R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target
+                    set retry [get_job_name 0 0]
+                    wait_for_migration_field 2 $retry state occurring-on-primary
+                    set_debug_prevent_pause 0
+                    wait_for_migration 1 0
+                    wait_for_migration_field 2 $retry state success
+                    wait_for_ofs_sync [Rn 1] [Rn 2]
+                    R 2 SELECT 2
+                    assert_equal 1 [R 2 DBSIZE]
+                    R 2 SELECT 0
+                    R 1 FLUSHALL SYNC
+                    R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE [R 0 CLUSTER MYID]
+                    wait_for_migration 0 0
+                }
+            }
+        }
+    }
+} continuous_slot_allocation no_replica_allocation
+
+start_cluster 2 1 {tags {logreqres:skip external:skip cluster network} overrides {repl-diskless-sync yes repl-diskless-sync-delay 0 repl-diskless-load swapdb rdbcompression no repl-backlog-size 16384}} {
+    test "Failed swapdb sync keeps the live replica's importing keys hidden" {
+        R 2 CLUSTER REPLICATE [R 1 CLUSTER MYID]
+        set retries [expr {$::valgrind ? 1000 : 100}]
+        wait_for_sync [Rn 2] $retries 100
+        R 0 SET "{06S}:key" value
+        # Use enough data for the replica to serve INFO during the load.
+        set value [string repeat X 32768]
+        for {set i 0} {$i < 150} {incr i} { R 1 SET "{6ZJ}:$i" $value }
+        wait_for_ofs_sync [Rn 1] [Rn 2] $retries
+        set_debug_prevent_pause 1
+        test_defer { set_debug_prevent_pause 0 }
+        R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE [R 1 CLUSTER MYID]
+        set job [get_job_name 0 0]
+        wait_for_migration_field 0 $job state waiting-to-pause
+        wait_for_countkeysinslot 2 0 1
+        set visible [R 2 DBSIZE]
+
+        # Overflow the backlog while disconnected to force an async full sync.
+        test_config_set {R 1} rdb-key-save-delay 50000
+        R 1 MULTI
+        R 1 CLIENT KILL TYPE replica
+        for {set i 0} {$i < 10} {incr i} { R 1 SET "{6ZJ}:$i" $value }
+        R 1 EXEC
+        wait_for_condition $retries 100 {
+            [status [Rn 2] async_loading] == 1
+        } else { fail "Replica did not start an async load" }
+        assert_equal $visible [R 2 DBSIZE]
+        test_config_set {R 1} repl-diskless-sync-delay 60
+        assert_morethan [R 1 CLIENT KILL TYPE replica] 0
+        wait_for_condition $retries 100 {
+            [status [Rn 2] async_loading] == 0
+        } else { fail "Replica did not discard the temporary DB" }
+        assert_equal $visible [R 2 DBSIZE]
+        assert_equal occurring-on-primary [dict get [get_migration_by_name 2 $job] state]
+    }
+} continuous_slot_allocation no_replica_allocation

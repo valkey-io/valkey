@@ -36,6 +36,7 @@
 #include "quicklist.h"
 #include "fpconv_dtoa.h"
 #include "cluster.h"
+#include "cluster_migrateslots.h"
 #include "threads_mngr.h"
 #include "io_threads.h"
 #include "sds.h"
@@ -621,6 +622,9 @@ void debugCommand(client *c) {
             }
         }
 
+        /* Propagate the cleanup, not DEBUG RELOAD itself. */
+        if (clusterFinishPendingSlotImports()) preventCommandPropagation(c);
+
         /* The default behavior is to save the RDB file before loading
          * it back. */
         if (save) {
@@ -659,6 +663,10 @@ void debugCommand(client *c) {
         aofLoadManifestFromDisk();
         aofDelHistoryFiles();
         int ret = loadAppendOnlyFiles(server.aof_manifest);
+        /* Replay can restore the import we just discarded, without its
+         * FINISH. A primary must clean up the restored job, not wait for
+         * a replication stream it will never receive. */
+        if (clusterIsAnySlotImporting()) clusterCleanSlotImportsAfterLoad("Unfinished slot import restored from disk");
         unprotectClient(c);
         if (ret != AOF_OK && ret != AOF_EMPTY) {
             addReplyError(c, "Error trying to load the AOF files, check server logs.");

@@ -549,6 +549,13 @@ static mstime_t clusterRaftScaledTimeout(mstime_t node_timeout, int factor) {
     return node_timeout > LLONG_MAX / factor ? LLONG_MAX : node_timeout * factor;
 }
 
+/* A joiner waits this long to be added before it reverts to singleton
+ * leader. It outlasts the proposal cap (5T) so a retried NODE_JOIN can
+ * still reach it. */
+static mstime_t clusterRaftJoinerTimeout(void) {
+    return clusterRaftScaledTimeout(clusterRaftNodeTimeout(), 6);
+}
+
 /* Round down to whole cron ticks to fit four heartbeats in the minimum election timeout. */
 static mstime_t clusterRaftHeartbeatInterval(mstime_t node_timeout) {
     mstime_t ticks = node_timeout / 8 / CLUSTER_CRON_PERIOD_MS;
@@ -3666,8 +3673,10 @@ static void clusterRaftAssertLearnerRole(void) {
  * answered our MEET is kept as long as a joiner may defer it, so that we
  * reconnect if the link drops. This assumes that the joiner has the same
  * node timeout as we do. */
-static void clusterRaftReapJoiningStubs(mstime_t timeout, mstime_t joiner_timeout) {
+static void clusterRaftReapJoiningStubs(void) {
     mstime_t now = mstime();
+    mstime_t timeout = clusterRaftNodeTimeout();
+    mstime_t joiner_timeout = clusterRaftJoinerTimeout();
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -3854,13 +3863,12 @@ static void clusterRaftCron(void) {
     clusterRaftState *rs = RAFT_STATE();
     mstime_t now = monotonicMs();
     mstime_t node_timeout = clusterRaftNodeTimeout();
-    mstime_t joiner_timeout = clusterRaftScaledTimeout(node_timeout, 6); /* Outlast the 5T proposal cap. */
 
     clusterRaftAssertLearnerRole();
     /* Synchronize the handoff hold after slot-migration timeout handling. */
     clusterRaftSyncSlotChangePending();
 
-    clusterRaftReapJoiningStubs(node_timeout, joiner_timeout);
+    clusterRaftReapJoiningStubs();
 
     /* Disconnect dead outbound links after node_timeout/2. data_received tracks
      * the last time we got data on our outbound link (HI, AE_ACK, votes).
@@ -3893,7 +3901,7 @@ static void clusterRaftCron(void) {
 
     /* Joiner timeout: if we stepped down to join a cluster but never
      * received AE, revert to singleton leader so the admin can retry. */
-    if (rs->role == RAFT_ROLE_JOINER && now - rs->joiner_since > joiner_timeout) {
+    if (rs->role == RAFT_ROLE_JOINER && now - rs->joiner_since > clusterRaftJoinerTimeout()) {
         serverLog(LL_NOTICE, "Joiner timed out waiting to be added, reverting to singleton leader.");
         rs->role = RAFT_ROLE_LEADER;
         rs->current_term++;

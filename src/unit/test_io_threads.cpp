@@ -14,6 +14,7 @@ extern "C" {
 void beforeSleep(aeEventLoop *eventLoop);
 void freePrefetchCommandsBatch(void);
 extern int ProcessingEventsWhileBlocked;
+slotMigrationJob *testOnlySlotImportJob(void);
 }
 
 /* Each IO thread writes its own counters on every busy loop iteration. These tests
@@ -95,11 +96,11 @@ TEST(IOThreadsTest, BusyEventLoopProcessesRemainingCommandBatch) {
     listRelease(server.clients_pending_write);
 }
 
-TEST(IOThreadsTest, YieldingCommandDefersPendingReplicatedInput) {
+TEST(IOThreadsTest, YieldingCommandDefersPendingSlotImport) {
     MockValkey mock;
-    client primary = {};
-    primary.flag.primary = 1;
-    primary.flag.pending_command = 1;
+    client importer = {};
+    importer.slot_migration_job = testOnlySlotImportJob();
+    importer.flag.pending_command = 1;
     list *saved_unblocked_clients = server.unblocked_clients;
     int saved_yield_flags = server.busy_module_yield_flags;
     int saved_processing_events = ProcessingEventsWhileBlocked;
@@ -107,20 +108,20 @@ TEST(IOThreadsTest, YieldingCommandDefersPendingReplicatedInput) {
     server.busy_module_yield_flags = BUSY_MODULE_YIELD_CLIENTS;
     ProcessingEventsWhileBlocked = 1;
 
-    ON_CALL(mock, processCommand(&primary)).WillByDefault(testing::Return(C_ERR));
-    EXPECT_CALL(mock, processCommand(&primary)).Times(0);
-    EXPECT_EQ(__real_processPendingCommandAndInputBuffer(&primary), C_OK);
-    EXPECT_EQ(__real_processPendingCommandAndInputBuffer(&primary), C_OK);
-    EXPECT_TRUE(primary.flag.pending_command);
-    EXPECT_TRUE(primary.flag.unblocked);
+    ON_CALL(mock, processCommand(&importer)).WillByDefault(testing::Return(C_ERR));
+    EXPECT_CALL(mock, processCommand(&importer)).Times(0);
+    EXPECT_EQ(__real_processPendingCommandAndInputBuffer(&importer), C_OK);
+    EXPECT_EQ(__real_processPendingCommandAndInputBuffer(&importer), C_OK);
+    EXPECT_TRUE(importer.flag.pending_command);
+    EXPECT_TRUE(importer.flag.unblocked);
     EXPECT_EQ(listLength(server.unblocked_clients), 1u);
 
     server.busy_module_yield_flags = BUSY_MODULE_YIELD_NONE;
     ProcessingEventsWhileBlocked = 0;
-    EXPECT_CALL(mock, processCommand(&primary)).WillOnce(testing::Return(C_ERR));
-    EXPECT_CALL(mock, beforeNextClient(&primary)).Times(1);
+    EXPECT_CALL(mock, processCommand(&importer)).WillOnce(testing::Return(C_ERR));
+    EXPECT_CALL(mock, beforeNextClient(&importer)).Times(1);
     processUnblockedClients();
-    EXPECT_FALSE(primary.flag.unblocked);
+    EXPECT_FALSE(importer.flag.unblocked);
     EXPECT_EQ(listLength(server.unblocked_clients), 0u);
 
     listRelease(server.unblocked_clients);

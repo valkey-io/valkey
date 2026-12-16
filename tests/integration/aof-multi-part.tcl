@@ -1662,4 +1662,54 @@ tags {"external:skip"} {
             }
         }
     }
+
+    # A short write is truncated away and its data is retried later. ftruncate()
+    # doesn't move the file offset, so the INCR file opened on rewrite must use
+    # O_APPEND for the retry to land at the new end of the file. Otherwise it
+    # lands past it and leaves a zero-filled hole that breaks loading the AOF.
+    # A short write can't be forced from here, so the last write is truncated
+    # away from the outside and then repeated.
+    start_server {tags {"Multi Part AOF"} overrides {appendonly {yes} appendfsync {always} auto-aof-rewrite-percentage {0}}} {
+        test "Write retried after truncation on a new INCR AOF opened on rewrite leaves no hole" {
+            # The rewrite opens a new INCR file.
+            set old_aof [get_last_incr_aof_path r]
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            set aof [get_last_incr_aof_path r]
+            assert {$aof ne $old_aof}
+
+            # With appendfsync always the AOF is written before the reply is sent.
+            r set k1 v1
+            set size1 [file size $aof]
+            r set k2 v2
+            set size2 [file size $aof]
+            assert {$size2 > $size1}
+
+            set fp [open $aof r]
+            fconfigure $fp -translation binary
+            set expected [read $fp]
+            close $fp
+
+            # Truncate the last write away, the server's file offset stays past
+            # the new end of the file.
+            set fp [open $aof r+]
+            chan truncate $fp $size1
+            close $fp
+            assert_equal $size1 [file size $aof]
+
+            # The retried write must land right after the first one.
+            r set k2 v2
+            assert_equal $size2 [file size $aof]
+
+            set fp [open $aof r]
+            fconfigure $fp -translation binary
+            set content [read $fp]
+            close $fp
+            assert {$content eq $expected}
+
+            r debug loadaof
+            assert_equal v1 [r get k1]
+            assert_equal v2 [r get k2]
+        }
+    }
 }

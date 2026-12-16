@@ -1,12 +1,7 @@
-
 ---
 title: Upgrading Valkey
-
 description: Step-by-step instructions for upgrading an existing Valkey instance with minimal downtime
-
 ---
-
-# Upgrading Valkey
 
 Valkey is designed to run as a long-running process. Many configuration options can be modified without restarting the server using the `CONFIG SET` command. However, some changes, such as upgrading the Valkey process to a newer version or modifying unsupported configuration parameters, require a restart.
 
@@ -68,33 +63,50 @@ valkey-cli -h <new-instance-host> -p <new-instance-port> INFO keyspace
 
 Compare the key counts to check for obvious differences between the instances. Since replication is asynchronous, matching key counts alone do not guarantee that the replica has received all recent writes. Before switching clients, ensure that the replica has caught up with the primary. You can compare replication offsets using the `INFO replication` command on both instances.
 
-### 5. Pause writes to the old primary
+### 5. Fail over to the new instance
 
-Before switching clients, pause write commands on the old primary:
-
-```bash
-valkey-cli -h <old-primary-host> -p <old-primary-port> CLIENT PAUSE <timeout-in-milliseconds> WRITE
-```
-The timeout is specified in milliseconds. During this period, write commands from clients are paused. Complete the promotion and client reconfiguration before the timeout expires, as clients are automatically unblocked when it expires.
-
-### 6. Wait for the replica to catch up
-
-Check the replication offsets using `INFO replication` on both instances.
-
-Ensure that the replica has processed all the writes from the old primary before promoting it.
-
-### 7. Promote the new instance to primary
-
-Promote the new instance:
+The preferred way to switch is the [`FAILOVER`](../commands/failover.md) command on the old primary:
 
 ```bash
-valkey-cli -h <new-instance-host> -p <new-instance-port> REPLICAOF NO ONE
+valkey-cli -h <old-primary-host> -p <old-primary-port> FAILOVER TO <new-instance-host> <new-instance-port>
 ```
 
-Configure application clients to connect to the new primary.
+`FAILOVER` pauses writes, waits for the new instance to process the whole replication stream, promotes it, and demotes the old primary to a replica of the new one. Clients that still write to the old primary get an error instead of writing data that the new primary never receives. The failover is complete when `master_failover_state` in `INFO replication` on the old primary is back to `no-failover` and its `role` is `slave`.
 
-After confirming that the new instance is serving client traffic correctly, safely shut down the old primary.
+Configure application clients to connect to the new primary, then go to step 6.
+
+To fail over by hand instead, do the following steps on the old primary and the new instance.
+
+1. Pause writes to the old primary:
+
+   ```bash
+   valkey-cli -h <old-primary-host> -p <old-primary-port> CLIENT PAUSE <timeout-in-milliseconds> WRITE
+   ```
+
+   Clients are unblocked when the timeout expires. If it expires before you finish step 4 below, pause again and repeat from step 2.
+
+2. Wait for the new instance to catch up. Compare `master_repl_offset` in `INFO replication` on the old primary with `slave_repl_offset` on the new instance. They are equal once the new instance has processed every write. Don't use `slave_read_repl_offset`, which counts data the new instance has read but not yet processed.
+
+3. Promote the new instance:
+
+   ```bash
+   valkey-cli -h <new-instance-host> -p <new-instance-port> REPLICAOF NO ONE
+   ```
+
+4. Demote the old primary to a replica of the new instance, before the pause expires:
+
+   ```bash
+   valkey-cli -h <old-primary-host> -p <old-primary-port> REPLICAOF <new-instance-host> <new-instance-port>
+   ```
+
+   Until this step, the old primary is still a writable primary. Writes it accepts after the new instance is promoted are lost.
+
+5. Configure application clients to connect to the new primary.
+
+### 6. Shut down the old primary
+
+After confirming that the new instance is serving client traffic correctly, shut down the old primary.
 
 ## Upgrading Valkey Sentinel or Cluster deployments
 
-If you are using [Valkey Sentinel](sentinel.md) or [Valkey Cluster](cluster-tutorial.md), the simplest way to upgrade to newer versions is to upgrade one replica after the other. Then you can perform a manual failover to promote one of the upgraded replicas to primary, and finally promote the last replica.
+If you are using [Valkey Sentinel](sentinel.md) or [Valkey Cluster](cluster-tutorial.md#upgrade-nodes-in-a-valkey-cluster), the simplest way to upgrade to newer versions is to upgrade one replica after the other. Then you can perform a manual failover to promote one of the upgraded replicas to primary, and finally upgrade the old primary, which is now a replica.

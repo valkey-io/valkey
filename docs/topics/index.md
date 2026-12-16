@@ -67,7 +67,6 @@ It's released under the
 * [Releases and Versioning](releases.md): Valkey's development cycle and version numbering.
 * [Administration](admin.md): Various administration topics.
 
-
 ### Deployment Topology
 * [Replication](replication.md): What you need to know to set up primary-replica replication.
 * [Sentinel](sentinel.md): Valkey Sentinel is one of the official high availability deployment modes.

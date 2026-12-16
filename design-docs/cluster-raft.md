@@ -640,16 +640,19 @@ Gossip protocol — parallel failure detection:
 ```
 Raft protocol — sequential through new leader:
 
-  Time 0     Leader (L) and Primary (P) both fail
-             |
-  T/2..3T/4  Fastest follower starts pre-vote
-  E          New leader (N) elected, backdates L's last_ack_time
-             |
-  max(T, E)  N proposes NODE_FAIL(L).
-             Replica of L starts failover after commit.
-             |
-  E + T      N proposes NODE_FAIL(P) since P's timer started at E.
-             Replica of P starts failover after commit.
+  Time 0      Leader (L) and Primary (P) both fail
+              |
+  T/2..3T/4   Fastest follower starts pre-vote.
+              New leader (N) elected a few round trips later.
+              |
+  T           N proposes NODE_FAIL(L), since it backdates L's last_ack_time.
+              Replica of L starts failover after commit.
+              |
+  3T/2..7T/4  N proposes NODE_FAIL(P), T after the election, since P's
+              timer started then. Replica of P starts failover after commit.
+
+  A split vote delays the election, and NODE_FAIL(P) with it, by up to
+  3T/4 per round.
 ```
 
 The gossip protocol detects all failures in parallel after one

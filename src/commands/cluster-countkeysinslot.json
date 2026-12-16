@@ -22,6 +22,7 @@
             "minimum": 0
         },
         "acl_categories": [
+            "KEYSPACE",
             "SLOW"
         ]
     }

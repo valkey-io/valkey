@@ -890,6 +890,32 @@ static void helloDebuggerEnd(ValkeyModuleCtx *module_ctx,
     ctx->debug.sp = 0;
 }
 
+/* HELLO.DEBUGFLUSH: calls ValkeyModule_ScriptingEngineDebuggerFlushLogs() from a
+ * plain command, outside any debugging session. */
+static int helloDebugFlushCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    ValkeyModule_ScriptingEngineDebuggerFlushLogs();
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* HELLO.DEBUGREAD: calls ValkeyModule_ScriptingEngineDebuggerProcessCommands()
+ * from a plain command, outside any debugging session, and replies with the
+ * client_disconnected flag. */
+static int helloDebugReadCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    int client_disconnected = 0;
+    ValkeyModuleString *err = NULL;
+    ValkeyModule_ScriptingEngineDebuggerProcessCommands(&client_disconnected, &err);
+    if (err) {
+        ValkeyModule_ReplyWithError(ctx, ValkeyModule_StringPtrLen(err, NULL));
+        ValkeyModule_FreeString(NULL, err);
+        return VALKEYMODULE_OK;
+    }
+    return ValkeyModule_ReplyWithLongLong(ctx, client_disconnected);
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx,
                         ValkeyModuleString **argv,
                         int argc) {
@@ -965,6 +991,11 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx,
                                          "HELLO",
                                          hello_ctx,
                                          methods);
+
+    if (ValkeyModule_CreateCommand(ctx, "hello.debugflush", helloDebugFlushCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "hello.debugread", helloDebugReadCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
 
     return VALKEYMODULE_OK;
 }

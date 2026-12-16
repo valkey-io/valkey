@@ -60,6 +60,7 @@ following keys. To be safe, assume all of them are optional.
   * `"BLOCKING"`
   * `"DENYOOM"`
   * `"FAST"`
+  * `"KEYSPACE_GLOBAL"`
   * `"LOADING"`
   * `"MAY_REPLICATE"`
   * `"NO_ASYNC_LOADING"`

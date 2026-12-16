@@ -575,7 +575,13 @@ start_server {} {
         foreach size [lreverse $sizes] {
             set control_mem [client_field control tot-mem]
             set total_mem [expr $total_mem - $clients_per_size * $size]
-            r config set maxmemory-clients [expr $total_mem + $control_mem]
+            # Set the limit half a client above the memory of the clients that
+            # should remain. The server then evicts all clients of this size
+            # and no others, even if the memory it has recorded for the control
+            # client is not exactly what we just read. For a no-evict client
+            # the server only updates that value in cron, where it can include
+            # a reply that is still queued.
+            r config set maxmemory-clients [expr $total_mem + $control_mem + $size / 2]
             set clients [split [string trim [r client list]] "\r\n"]
             # Verify only relevant clients were evicted
             for {set i 0} {$i < [llength $sizes]} {incr i} {
@@ -858,7 +864,7 @@ start_server {} {
 
         # Set the limit so freeing just the big client's memory suffices; the
         # small clients must not need to be touched.
-        set limit [expr {$control_mem + $small0_mem + $small1_mem + 1024}]
+        set limit [expr {$control_mem + $small0_mem + $small1_mem + $small_size / 2}]
         r config set maxmemory-clients $limit
 
         # The big client should be marked for (async) close: flags contains 'A'.

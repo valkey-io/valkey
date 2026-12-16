@@ -176,7 +176,7 @@ tags {"wait aof network external:skip"} {
         }
 
         test {WAITAOF local everysec does not ack while fsync is deferred} {
-            r config set appendfsync always
+            test_config_set r appendfsync always
             $master set before_sync 1
             assert_equal [$master waitaof 1 0 0] {1 0}
 
@@ -228,7 +228,7 @@ tags {"wait aof network external:skip"} {
             set c_pending [valkey_client]
             test_defer [list $c_pending close]
 
-            r config set appendfsync always
+            test_config_set r appendfsync always
             $c_durable set durable_prefix 1
             assert_equal [$c_durable waitaof 1 0 0] {1 0}
 

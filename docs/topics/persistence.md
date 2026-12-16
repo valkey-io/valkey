@@ -297,10 +297,8 @@ To work around this you must disable AOF rewrites during the backup:
 1. Turn off automatic rewrites with<br/>
    `CONFIG SET` `auto-aof-rewrite-percentage 0`<br/>
    Make sure you don't manually start a rewrite (using `BGREWRITEAOF`) during this time.
-2. Check there's no current rewrite in progress using<br/>
-   `INFO` `persistence`<br/>
-   and verifying `aof_rewrite_in_progress` is 0. If it's 1, then you'll need to wait for the rewrite to complete.
-3. Now you can safely copy the files in the `appenddirname` directory.
+2. Run `INFO` `persistence` and wait until `aof_rewrite_in_progress` is 0 and `aof_last_write_status` is `ok`, then record `aof_rewrites`. A background fsync error stays latched until a covering rewrite or AOF reopen succeeds, and Valkey schedules recovery rewrites even while `auto-aof-rewrite-percentage` is 0.
+3. Copy the files in the `appenddirname` directory, then re-check `INFO` `persistence` and discard the backup if `aof_rewrites` changed or `aof_last_write_status` is no longer `ok`.
 4. Re-enable rewrites when done:<br/>
    `CONFIG SET` `auto-aof-rewrite-percentage <prev-value>`
 

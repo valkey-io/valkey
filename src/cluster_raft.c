@@ -3556,13 +3556,7 @@ static void clusterRaftDetectFailures(mstime_t now) {
         clusterNode *node = dictGetVal(de);
         if (node == myself) continue;
 
-        if (nodeFailed(node)) {
-            /* A failed node's stale outbound link is already dropped by the
-             * generic stale-link check in clusterRaftCron, which lets
-             * clusterConnectNodes establish a fresh connection and the
-             * leader detect recovery via AE_ACK. */
-            continue;
-        }
+        if (nodeFailed(node)) continue;
         clusterNodeRaftData *rd = RAFT_NODE(node);
         if (rd->pending_fail_change) continue;
         if (rd->last_ack_time > 0 &&

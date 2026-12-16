@@ -443,3 +443,84 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal [R 2 dbsize] 0
     }
 } my_slot_allocation cluster_allocate_replicas ;# start_cluster
+
+# R0 is an empty shard, R1 owns all the slots.
+proc my_slot_allocation2 {masters replicas} {
+    R 1 cluster ADDSLOTSRANGE 0 16383
+}
+
+# Returns 1 if the instance 'instance_id' agrees that the node 'replica_id' is a
+# replica and is a replica of the node 'primary_id'. On this branch the helper
+# is not in a shared support file, so define it here.
+proc cluster_node_is_replica_of {instance_id replica_id primary_id} {
+    set node [cluster_get_node_by_id $instance_id $replica_id]
+    expr {[cluster_has_flag $node slave] && [dict get $node slaveof] eq $primary_id}
+}
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
+    test "Empty shard will not be reconfigured after the cluster soft reset" {
+        # Wait for R0 to see R2 as its replica so the reconfiguration code path
+        # is actually exercised.
+        set RO_id [R 0 CLUSTER MYID]
+        set R2_id [R 2 CLUSTER MYID]
+        wait_for_condition 1000 50 {
+            [cluster_node_is_replica_of 0 $R2_id $RO_id]
+        } else {
+            fail "R 0 does not see R 2 as its replica"
+        }
+
+        R 2 cluster reset soft
+
+        wait_for_condition 1000 50 {
+            [llength [R 0 cluster shards]] == 3 &&
+            [llength [R 1 cluster shards]] == 3 &&
+            [llength [R 2 cluster shards]] == 3
+        } else {
+            fail "R 2 does not become a new shard"
+        }
+
+        # Make sure there is no reconfiguration
+        assert_equal [s 0 role] "master"
+        assert_equal [s -2 role] "master"
+    }
+} my_slot_allocation2 cluster_allocate_replicas ;# start_cluster
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
+    test "Empty shard will not be reconfigured after CLUSTER REPLICATE NO ONE" {
+        # Wait for R0 to see R2 as its replica so the reconfiguration code path
+        # is actually exercised.
+        set R0_id [R 0 CLUSTER MYID]
+        set R2_id [R 2 CLUSTER MYID]
+        wait_for_condition 1000 50 {
+            [cluster_node_is_replica_of 0 $R2_id $R0_id]
+        } else {
+            fail "R 0 does not see R 2 as its replica"
+        }
+
+        R 2 cluster replicate no one
+
+        wait_for_condition 1000 50 {
+            [llength [R 0 cluster shards]] == 3 &&
+            [llength [R 1 cluster shards]] == 3 &&
+            [llength [R 2 cluster shards]] == 3
+        } else {
+            fail "R 2 does not become a new shard"
+        }
+
+        # Make sure there is no reconfiguration
+        assert_equal [s 0 role] "master"
+        assert_equal [s -2 role] "master"
+    }
+} my_slot_allocation2 cluster_allocate_replicas ;# start_cluster
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
+    test "Empty shard can be reconfigured after the cluster failover" {
+        R 2 cluster failover
+        wait_for_condition 1000 50 {
+            [s 0 role] eq {slave} &&
+            [s -2 role] eq {master}
+        } else {
+            fail "The empty shard does not reconfigured after the failover"
+        }
+    }
+} my_slot_allocation2 cluster_allocate_replicas ;# start_cluster

@@ -28,7 +28,7 @@ Answer the following three questions in order and stop at the first yes:
 1. **Is the source server only a cache, with the data kept in another database?**
    Point your application at an empty Valkey server.
    It fills up again as the application reads data that is missing from the cache.
-   Expect more cache misses, and more load on the other database, until Valkey has warmed up.
+   The impact depends on client query throughput. Until Valkey has warmed up, increased cache misses can put more load on the other database and may trigger a cache stampede.
    You don't need the rest of this guide.
 
 2. **Can you change the application to write to both servers?**
@@ -127,6 +127,8 @@ With your chosen method from the table above:
    * For other methods, read the full [Migration compatibility](migration-compatibility.md) page.
 2. [Prepare the source server](migration-prepare.md): record the key count, types, and TTLs, check the commands your application calls, and recreate configuration and ACL users on Valkey.
 3. Migrate the data: [standalone instance](migration-standalone.md) or [cluster](migration-cluster.md).
+   With replication, the source keeps accepting writes until a short stop at cutover.
+   With a snapshot copy or a logical copy, stop writes to the source from the start of the copy until clients use Valkey.
 4. When the method page sends you there: [verify the data](migration-verify.md#verify-the-migrated-data), [switch clients](migration-verify.md#switch-clients-to-valkey), and keep a way to [roll back](migration-verify.md#roll-back).
 
 ## Write to both servers

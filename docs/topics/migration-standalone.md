@@ -2,8 +2,8 @@
 title: Migrate a standalone instance
 description: Migrate a standalone server to Valkey with replication, a snapshot copy, MIGRATE, or a logical copy
 ---
-
-This page describes three ways to migrate a standalone source server to Valkey.
+ 
+This page describes three ways to migrate a standalone source server to Valkey, and one way to move only some keys.
 To find out which ones your source server supports, see [Migration to Valkey](migration.md#find-the-method-for-your-source-server).
 
 * [Replication](#replication): Valkey replicates from the source server, then you promote it. Downtime of seconds.
@@ -22,6 +22,7 @@ Valkey connects to the source server as a replica, receives a full copy of the d
 You switch clients after Valkey has caught up.
 
 1. If the source server requires a password, set it on Valkey.
+   Set `masteruser` only if the source server uses ACL users.
 
    ```
    $ valkey-cli -h <valkey-host> -p <valkey-port> CONFIG SET masterauth <password>
@@ -29,8 +30,6 @@ You switch clients after Valkey has caught up.
    $ valkey-cli -h <valkey-host> -p <valkey-port> CONFIG SET masteruser <user>
    OK
    ```
-
-   Set `masteruser` only if the source server uses ACL users.
 
 2. On Valkey, start replicating from the source server. Valkey connects to the source server's port:
 
@@ -138,7 +137,7 @@ Writes made to the source server after the snapshot aren't copied, so writes sta
    ```
 
 4. Copy the file to the Valkey data directory, `<valkey-data-dir>`, as `dump.rdb`:
-
+ 
    ```
    $ scp <source-host>:<snapshot-file> <valkey-data-dir>/dump.rdb
    ```
@@ -179,8 +178,18 @@ The following script does a logical copy. Save it as `valkey_copy.py`.
 The script is an example, not a supported tool, read it before you run it, and adapt it to your data.
 It copies one key at a time and reads each value whole, so it is slow on large datasets.
 In tests it copied about 1,400 to 2,300 keys per second, or 10 to 16 minutes per million keys.
-It needs Python 3 and the `valkey` client library (`pip install valkey`).
 It walks the keyspace with `SCAN`, reads each key with the command for its type, writes it to Valkey with its TTL, and reports the keys it skipped.
+
+The script needs Python 3 and the [valkey-py](https://github.com/valkey-io/valkey-py) client library.
+Install the library in a virtual environment:
+
+```
+$ python3 -m venv valkey-migration
+$ source valkey-migration/bin/activate
+$ pip install valkey
+```
+
+Run the script from the same shell, so that it uses the virtual environment.
 
 ```python
 import argparse
@@ -236,14 +245,16 @@ for key in src.scan_iter(match=args.match, count=1000):
     p = dst.pipeline()
     p.delete(key)
     try:
+        ttl = src.pttl(key)
         write(p, key, kind)
-    except (ValueError, valkey.ResponseError) as e:
+        if ttl > 0:
+            p.pexpire(key, ttl)
+        p.execute()
+    except (ValueError, valkey.ValkeyError) as e:
+        if not src.exists(key):
+            e = "expired or deleted during the copy"
         skipped.append((key, kind, e))
         continue
-    ttl = src.pttl(key)
-    if ttl > 0:
-        p.pexpire(key, ttl)
-    p.execute()
     copied += 1
 
 print(f"copied {copied} keys, skipped {len(skipped)}")
@@ -322,7 +333,7 @@ The source server serializes each key with `DUMP` and sends it to Valkey, which 
    If Valkey requires a password, add `AUTH <password>` or `AUTH2 <user> <password>` before `KEYS`.
 
 3. Check the keys on Valkey. Keys with a TTL keep it:
-
+ 
    ```
    $ valkey-cli -h <valkey-host> -p <valkey-port> GET greeting
    "Hello Valkey"

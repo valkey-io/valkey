@@ -9,7 +9,7 @@ Replace `<source-host>` and `<source-port>` with the source server's host and po
 1. **Key count.** Count the keys:
 
    ```
-   $ valkey-cli -h <source-host> -p <source-port> --scan --count 1000 | wc -l
+   $ valkey-cli -h <source-host> -p <source-port> --scan --no-raw --count 1000 | wc -l
    212
    ```
 

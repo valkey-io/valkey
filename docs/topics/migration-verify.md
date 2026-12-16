@@ -11,8 +11,8 @@ After the data is on Valkey, check that it matches the source server, then switc
    If Valkey has fewer keys, list the missing ones:
 
    ```
-   $ valkey-cli -h <source-host> -p <source-port> --scan | sort > source-keys.txt
-   $ valkey-cli -h <valkey-host> -p <valkey-port> --scan | sort > valkey-keys.txt
+   $ valkey-cli -h <source-host> -p <source-port> --scan --no-raw | sort > source-keys.txt
+   $ valkey-cli -h <valkey-host> -p <valkey-port> --scan --no-raw | sort > valkey-keys.txt
    $ comm -23 source-keys.txt valkey-keys.txt
    ```
 

@@ -1458,6 +1458,36 @@ void hgetCommand(client *c) {
     addHashFieldToReply(c, o, objectGetVal(c->argv[2]));
 }
 
+static void hmgetReplyWithListpack(writePreparedClient *wpc, unsigned char *zl, robj **fields, size_t count) {
+    sds keys[LP_FIND_BATCH_MAX_SIZE];
+    unsigned char *found[LP_FIND_BATCH_MAX_SIZE];
+    while (count) {
+        size_t batch = count > LP_FIND_BATCH_MAX_SIZE ? LP_FIND_BATCH_MAX_SIZE : count;
+
+        for (size_t i = 0; i < batch; i++) keys[i] = objectGetVal(fields[i]);
+        lpFindBatch(zl, keys, (int)batch, 1, found);
+
+        for (size_t i = 0; i < batch; i++) {
+            unsigned char *vptr = found[i] ? lpNext(zl, found[i]) : NULL;
+            if (vptr == NULL || !hashTypeListpackFieldIsValid(hashTypeListpackGetExpiry(zl, vptr))) {
+                addWritePreparedReplyNull(wpc);
+                continue;
+            }
+            unsigned int vlen;
+            long long vll;
+            unsigned char *vstr = lpGetValue(vptr, &vlen, &vll);
+            if (vstr) {
+                addWritePreparedReplyBulkCBuffer(wpc, vstr, vlen);
+            } else {
+                addWritePreparedReplyBulkLongLong(wpc, vll);
+            }
+        }
+
+        fields += batch;
+        count -= batch;
+    }
+}
+
 void hmgetCommand(client *c) {
     robj *o;
     size_t count = c->argc - 2;
@@ -1482,6 +1512,11 @@ void hmgetCommand(client *c) {
     /* Prefer hashtable batch lookup to improve performance. */
     if (o->encoding == OBJ_ENCODING_HASHTABLE && count > 1) {
         hmgetReplyWithHashtable(wpc, objectGetVal(o), c->argv + 2, count);
+        return;
+    }
+    /* Likewise, look up many fields in a single pass over a listpack. */
+    if (o->encoding == OBJ_ENCODING_LISTPACK && count >= LP_FIND_BATCH_MIN_SIZE) {
+        hmgetReplyWithListpack(wpc, objectGetVal(o), c->argv + 2, count);
         return;
     }
 
@@ -1694,6 +1729,25 @@ void hsetnxCommand(client *c) {
     }
 }
 
+/* Adds the field-value pairs in 'argv' to an empty listpack encoded hash, without
+ * searching the listpack for each field. Returns the number of fields added, or 0
+ * if a field is repeated, in which case the caller has to set them one by one. */
+static int hashTypeFillEmptyListpack(robj *o, robj **argv, int num_fields) {
+    sds keys[LP_FIND_BATCH_MAX_SIZE];
+    unsigned char *found[LP_FIND_BATCH_MAX_SIZE];
+    if (num_fields > LP_FIND_BATCH_MAX_SIZE) return 0;
+
+    unsigned char *zl = objectGetVal(o);
+    for (int i = 0; i < num_fields; i++) keys[i] = objectGetVal(argv[i * 2]);
+    if (lpFindBatch(zl, keys, num_fields, 1, found)) return 0;
+    for (int i = 0; i < num_fields * 2; i++) {
+        sds s = objectGetVal(argv[i]);
+        zl = lpAppend(zl, (unsigned char *)s, sdslen(s));
+    }
+    objectSetVal(o, zl);
+    return num_fields;
+}
+
 void hsetCommand(client *c) {
     int i, created = 0;
     robj *o;
@@ -1707,7 +1761,11 @@ void hsetCommand(client *c) {
     hashTypeTryConversion(o, c->argv, 2, c->argc - 1);
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
     int expired_overwritten = 0;
-    for (i = 2; i < c->argc; i += 2) {
+    int num_fields = (c->argc - 2) / 2;
+    if (o->encoding == OBJ_ENCODING_LISTPACK && num_fields >= LP_FIND_BATCH_MIN_SIZE && hashTypeLength(o) == 0) {
+        created = hashTypeFillEmptyListpack(o, c->argv + 2, num_fields);
+    }
+    for (i = created ? c->argc : 2; i < c->argc; i += 2) {
         bool expired = false;
         created += !hashTypeSet(o, objectGetVal(c->argv[i]), objectGetVal(c->argv[i + 1]), EXPIRY_NONE, HASH_SET_COPY, &expired);
         /* NOTE - We do not need to track all expired items which are overitten in order to propagate them, since the replica will surely just override them
@@ -2660,6 +2718,29 @@ static void httlReplyWithHashtable(client *c, hashtable *ht, robj **fields, size
     }
 }
 
+static void httlReplyWithListpack(client *c, unsigned char *zl, robj **fields, size_t count, mstime_t basetime, int unit) {
+    sds keys[LP_FIND_BATCH_MAX_SIZE];
+    unsigned char *found[LP_FIND_BATCH_MAX_SIZE];
+    while (count) {
+        size_t batch = count > LP_FIND_BATCH_MAX_SIZE ? LP_FIND_BATCH_MAX_SIZE : count;
+
+        for (size_t i = 0; i < batch; i++) keys[i] = objectGetVal(fields[i]);
+        lpFindBatch(zl, keys, (int)batch, 1, found);
+
+        for (size_t i = 0; i < batch; i++) {
+            mstime_t expiry = found[i] ? hashTypeListpackGetExpiry(zl, lpNext(zl, found[i])) : EXPIRY_NONE;
+            if (found[i] && hashTypeListpackFieldIsValid(expiry)) {
+                addHashExpiryToReply(c, expiry, basetime, unit);
+            } else {
+                addReplyLongLong(c, -2);
+            }
+        }
+
+        fields += batch;
+        count -= batch;
+    }
+}
+
 /* High-Level Algorithm of HTTL / HPTTL / HEXPIRETIME / HPEXPIRETIME Commands:
  *
  * - These commands return the remaining time to live (TTL) or absolute expiry time
@@ -2714,6 +2795,10 @@ void httlGenericCommand(client *c, mstime_t basetime, int unit) {
 
     if (hash && hash->encoding == OBJ_ENCODING_HASHTABLE && num_fields > 1) {
         httlReplyWithHashtable(c, objectGetVal(hash), c->argv + fields_index, num_fields, basetime, unit);
+        return;
+    }
+    if (hash && hash->encoding == OBJ_ENCODING_LISTPACK && num_fields >= LP_FIND_BATCH_MIN_SIZE) {
+        httlReplyWithListpack(c, objectGetVal(hash), c->argv + fields_index, num_fields, basetime, unit);
         return;
     }
 

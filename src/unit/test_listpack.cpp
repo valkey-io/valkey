@@ -1009,6 +1009,94 @@ TEST_F(ListpackTest, listpackLpFindWithAllMetadata) {
     lpFree(lp);
 }
 
+/* Checks that lpFindBatch() finds the same entries as lpFind(), also when it is
+ * given only the first 1, 2, ... of the strings. */
+static void compareFindBatch(unsigned char *lp, sds *strs, int count, unsigned int skip) {
+    static unsigned char *found[LP_FIND_BATCH_MAX_SIZE];
+    for (int n = 0; n <= count; n++) {
+        lpFindBatch(lp, strs, n, skip, found);
+        for (int i = 0; i < n; i++) {
+            unsigned char *p = lpFirst(lp);
+            if (p) p = lpFind(lp, p, (unsigned char *)strs[i], sdslen(strs[i]), skip);
+            ASSERT_EQ(found[i], p) << "string " << strs[i] << " of " << n << " skip " << skip;
+        }
+    }
+}
+
+TEST_F(ListpackTest, listpackLpFindBatch) {
+    /* Entries of all lengths around the word size of the hash function, integers
+     * of all widths, and strings that only look like integers. */
+    const char *special[] = {"", "0", "-1", "127", "4096", "-32768", "8388607", "2147483648",
+                             "-9223372036854775808", "9223372036854775807", "9223372036854775808",
+                             "007", "+1", "1.0", " 1", "-0"};
+    int num_special = sizeof(special) / sizeof(special[0]);
+    sds strs[200];
+    int count = 0;
+    for (int i = 0; i < num_special; i++) strs[count++] = sdsnew(special[i]);
+    while (count < 150) {
+        char pad[80];
+        memset(pad, 'x', sizeof(pad));
+        strs[count] = sdscatprintf(sdsempty(), "%.*s%d", count % 70, pad, count * 7919);
+        count++;
+    }
+
+    /* Two out of three strings are in the listpack, some of them twice. */
+    unsigned char *lp = lpNew(0);
+    compareFindBatch(lp, strs, count, 0);
+    for (int i = 0; i < count; i++) {
+        if (i % 3 == 2) continue;
+        lp = lpAppend(lp, (unsigned char *)strs[i], sdslen(strs[i]));
+        if (i % 10 == 0) lp = lpAppend(lp, (unsigned char *)strs[i / 2], sdslen(strs[i / 2]));
+    }
+    for (unsigned int skip = 0; skip < 4; skip++) compareFindBatch(lp, strs, count, skip);
+
+    lpFree(lp);
+    for (int i = 0; i < count; i++) sdsfree(strs[i]);
+}
+
+TEST_F(ListpackTest, listpackLpFindBatchRepeated) {
+    unsigned char *lp = createList(); /* "hello", "foo", "quux", "1024" */
+    unsigned char *found[5];
+    sds strs[5] = {sdsnew("foo"), sdsnew("abc"), sdsnew("1024"), sdsnew("foo"), sdsnew("abc")};
+
+    ASSERT_EQ(lpFindBatch(lp, strs, 3, 0, found), 0);
+    ASSERT_EQ(lpFindBatch(lp, strs, 4, 0, found), 1);
+    ASSERT_EQ(lpFindBatch(lp, strs + 1, 4, 0, found), 1);
+    ASSERT_EQ(lpFindBatch(lp, strs, 5, 0, found), 1);
+    verifyEntry(found[0], (unsigned char *)"foo", 3);
+    ASSERT_EQ(found[3], found[0]);
+    ASSERT_EQ(found[1], nullptr);
+    ASSERT_EQ(found[4], nullptr);
+    verifyEntry(found[2], (unsigned char *)"1024", 4);
+
+    lpFree(lp);
+    for (int i = 0; i < 5; i++) sdsfree(strs[i]);
+}
+
+TEST_F(ListpackTest, listpackLpFindBatchMaxSize) {
+    static sds strs[LP_FIND_BATCH_MAX_SIZE];
+    static unsigned char *found[LP_FIND_BATCH_MAX_SIZE];
+    unsigned char *lp = lpNew(0);
+    for (int i = 0; i < LP_FIND_BATCH_MAX_SIZE; i++) {
+        strs[i] = sdscatprintf(sdsempty(), "field:%d", i);
+        lp = lpPrepend(lp, (unsigned char *)strs[i], sdslen(strs[i]));
+    }
+    ASSERT_EQ(lpFindBatch(lp, strs, LP_FIND_BATCH_MAX_SIZE, 0, found), 0);
+    for (int i = 0; i < LP_FIND_BATCH_MAX_SIZE; i++) {
+        verifyEntry(found[i], (unsigned char *)strs[i], sdslen(strs[i]));
+        sdsfree(strs[i]);
+    }
+    lpFree(lp);
+}
+
+TEST_F(ListpackTest, listpackLpFindBatchWithMetadata) {
+    unsigned char *lp = createListWithAllMetadata();
+    sds strs[4] = {sdsnew("field1"), sdsnew("1234567890"), sdsnew("field2"), sdsnew("nofield")};
+    for (unsigned int skip = 0; skip < 3; skip++) compareFindBatch(lp, strs, 4, skip);
+    lpFree(lp);
+    for (int i = 0; i < 4; i++) sdsfree(strs[i]);
+}
+
 TEST_F(ListpackTest, listpackMetadataInvisibleToIterators) {
     /* Metadata entries are skipped by logical iteration and excluded from
      * numele; they are reachable only through lpGetMetadata(). */

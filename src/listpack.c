@@ -782,6 +782,91 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
     return NULL;
 }
 
+static inline uint64_t lpFindBatchMix(uint64_t h, uint64_t word) {
+    return ((h << 5 | h >> 59) ^ word) * 0x9E3779B97F4A7C15ULL;
+}
+
+/* A fast hash of which the most significant bits depend on all of the string.
+ * It's not seeded, so collisions can be crafted, but they only make
+ * lpFindBatch() as slow as searching the strings one by one. */
+static inline uint32_t lpFindBatchHash(const unsigned char *s, size_t len) {
+    uint64_t h = len, word;
+    if (len >= sizeof(word)) {
+        const unsigned char *last = s + len - sizeof(word);
+        for (; s < last; s += sizeof(word)) {
+            memcpy(&word, s, sizeof(word));
+            h = lpFindBatchMix(h, word);
+        }
+        memcpy(&word, last, sizeof(word)); /* May overlap the previous word. */
+    } else if (len >= sizeof(uint32_t)) {
+        uint32_t first, last;
+        memcpy(&first, s, sizeof(first));
+        memcpy(&last, s + len - sizeof(last), sizeof(last));
+        word = (uint64_t)first << 32 | last;
+    } else if (len > 0) {
+        word = (uint64_t)s[0] << 16 | (uint64_t)s[len / 2] << 8 | s[len - 1];
+    } else {
+        word = 0;
+    }
+    return (uint32_t)(lpFindBatchMix(h, word) >> 32);
+}
+
+/* Like calling lpFind() from the first entry for each of the 'count' strings in
+ * 'strs', but walks the listpack only once. Sets found[i] to the entry equal to
+ * strs[i], or to NULL if there is none. Returns 1 if a string is repeated in
+ * 'strs', otherwise 0. 'count' can be at most LP_FIND_BATCH_MAX_SIZE. */
+int lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int skip, unsigned char **found) {
+    uint32_t hashes[LP_FIND_BATCH_MAX_SIZE];
+    uint16_t table[LP_FIND_BATCH_MAX_SIZE * 2]; /* Index in 'strs' plus one, or 0 if empty. */
+    uint64_t lengths = 0;                       /* Bitmap of the lengths, modulo 64, in 'strs'. */
+    int bits = 3;                               /* The size of the table is 2^bits. */
+    int repeated = 0, missing = count;
+
+    assert(count >= 0 && count <= LP_FIND_BATCH_MAX_SIZE);
+
+    /* Build an open addressing hash table of the strings, at most half full. */
+    while (1 << bits < count * 2) bits++;
+    const uint32_t mask = (1U << bits) - 1;
+    memset(table, 0, sizeof(table[0]) << bits);
+    for (int i = 0; i < count; i++) {
+        size_t len = sdslen(strs[i]);
+        found[i] = NULL;
+        hashes[i] = lpFindBatchHash((const unsigned char *)strs[i], len);
+        lengths |= 1ULL << (len & 63);
+        uint32_t slot = hashes[i] >> (32 - bits);
+        while (table[slot]) {
+            int j = table[slot] - 1;
+            if (hashes[j] == hashes[i] && sdslen(strs[j]) == len && memcmp(strs[j], strs[i], len) == 0) repeated = 1;
+            slot = (slot + 1) & mask;
+        }
+        table[slot] = i + 1;
+    }
+
+    /* Look up each entry of the listpack in the hash table. */
+    unsigned char intbuf[LP_INTBUF_SIZE];
+    unsigned char *p = lpFirst(lp);
+    size_t lp_bytes = lpBytes(lp);
+    while (p && missing) {
+        int64_t len;
+        uint64_t entry_size = 0; /* initialized to avoid warning. */
+        unsigned char *value = lpGetWithSize(p, &len, intbuf, &entry_size);
+        /* Check the value doesn't reach outside the listpack before accessing it. */
+        assert(p + entry_size < lp + lp_bytes);
+        if (lengths & (1ULL << (len & 63))) {
+            uint32_t hash = lpFindBatchHash(value, len);
+            for (uint32_t slot = hash >> (32 - bits); table[slot]; slot = (slot + 1) & mask) {
+                int i = table[slot] - 1;
+                if (hashes[i] == hash && !found[i] && sdslen(strs[i]) == (size_t)len && memcmp(strs[i], value, len) == 0) {
+                    found[i] = p;
+                    missing--;
+                }
+            }
+        }
+        for (unsigned int i = 0; p && i <= skip; i++) p = lpNext(lp, p);
+    }
+    return repeated;
+}
+
 /* Insert, delete or replace the specified string element 'elestr' of length
  * 'size' or integer element 'eleint' at the specified position 'p', with 'p'
  * being a listpack element pointer obtained with lpFirst(), lpLast(), lpNext(),

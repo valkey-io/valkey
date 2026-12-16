@@ -2922,9 +2922,10 @@ int replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
         (hasActiveChildProcess() && !rdb_child_pending && server.child_type != CHILD_TYPE_AOF) ||
         isForklessSaveInProgress();
 
+    int stopped_aof = server.aof_state != AOF_OFF;
     /* We need to stop any AOF rewriting child before flushing and parsing
      * the RDB; otherwise, we'll create a copy-on-write disaster. */
-    if (server.aof_state != AOF_OFF) stopAppendOnly();
+    if (stopped_aof) stopAppendOnly();
     /* killAppendOnlyChild()/killRDBChildAndWait() synchronously fire module
      * events, and a callback may have cancelled or replaced this sync
      * (freeing conn). In that case abandon only the superseded attempt. */
@@ -2959,6 +2960,7 @@ int replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
 
 cancelled:
     serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while preparing to load the DB");
+    if (stopped_aof && server.aof_state == AOF_OFF && server.aof_enabled) restartAOFAfterSYNC();
     return C_ERR;
 
 save_started:
@@ -2967,6 +2969,7 @@ save_started:
      * letting both snapshots race. */
     serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: A save or child process was started while preparing to load the DB");
     cancelReplicationHandshake(1);
+    if (stopped_aof && server.aof_state == AOF_OFF && server.aof_enabled) restartAOFAfterSYNC();
     return C_ERR;
 }
 

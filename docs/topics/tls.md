@@ -256,11 +256,14 @@ requires post-quantum key exchange and rejects clients that support only
 classical groups:
 
 ```
+tls-protocols "TLSv1.3"
 tls-groups X25519MLKEM768
 ```
 
 To prefer post-quantum key exchange while still accepting classical clients,
-list more groups, for example `tls-groups X25519MLKEM768:X25519:secp256r1`.
+put it in its own group tuple with `/`, for example
+`tls-groups X25519MLKEM768/X25519:secp256r1`. Without the `/`, a client that
+sends only an X25519 key share is served X25519.
 `valkey-cli` and `valkey-benchmark` take the same list with `--tls-groups`.
 
 Versions without `tls-groups` can set `Groups` in an

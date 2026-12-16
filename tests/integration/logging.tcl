@@ -34,13 +34,9 @@ proc check_log_backtrace_for_debug {log_pattern} {
             # Search for thread names (bio_*) which appear on all systems, including Alpine where
             # function names may not be resolved
             assert_equal [count_log_message 0 "bio_"] 5
-            # Accept the explicit symbolization timeout instead of a stack trace.
-            if {[count_log_message 0 "libbacktrace symbolization timed out; preceding output may be partial; complete raw trace follows"] == 0} {
-                # Verify at least one stack frame was emitted (format: #<n> 0x...)
-                # This format is specific to libbacktrace; execinfo.h uses a different format
-                if {[catch {exec grep -a "initLibbacktraceFrameState" $::VALKEY_SERVER_BIN}] == 0} {
-                    assert_range [count_log_message 0 "#. 0x"] 1 999
-                }
+            # Both symbolized and raw libbacktrace frames start with #<n> 0x.
+            if {[catch {exec grep -a "initLibbacktraceFrameState" $::VALKEY_SERVER_BIN}] == 0} {
+                assert_range [count_log_message 0 "#. 0x"] 1 999
             }
         }
     }
@@ -136,8 +132,17 @@ tags {"valgrind:skip"} {
                 exec kill -SIGALRM $pid
                 check_log_backtrace_for_debug "*Received SIGALRM*"
                 wait_for_log_messages 0 [list "*libbacktrace symbolization timed out*"] 0 100 100
-                # Check every timed-out trace has raw frames, not just the EIP.
-                assert {[count_log_message 0 "#0 0x.*<unresolved>"] >= [count_log_message 0 "libbacktrace symbolization timed out"]}
+                # On musl, unwinding the logging thread (*) can stop before
+                # any frames remain after writeStacktraces skips the handlers.
+                set musl [expr {![catch {exec ldd $::VALKEY_SERVER_BIN} ldd] && [string match {*libc.*musl*} $ldd]}]
+                set lines [split [read_file [srv 0 stdout]] "\n"]
+                foreach i [lsearch -all -glob $lines "*libbacktrace symbolization timed out*"] {
+                    set next [lindex $lines $i+1]
+                    if {$musl && [string match {* \*} [lindex $lines $i-1]] && $next eq ""} {
+                        continue
+                    }
+                    assert_match "#0 0x* <unresolved>" $next
+                }
                 assert_equal "PONG" [r ping]
             }
         }

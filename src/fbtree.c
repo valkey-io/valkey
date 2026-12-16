@@ -131,13 +131,9 @@ static innerNode *innerNodeCreate(int cls) {
  * fbtreeSetCompactionAllowed). */
 static bool compaction_allowed = true;
 
-long long fbtree_moves[FBTREE_MOVE_REASONS];
-int fbtree_move_reason = FBTREE_MOVE_OTHER;
-
 /* Report the moves of all records of a rebuilt leaf (old block still
  * allocated), one per-record hook call each. */
 void fbtNotifyMovedBatch(fbtreeIndex *fbt, rec_t *olds, rec_t *news, int n) {
-    fbtree_moves[fbtree_move_reason] += n;
     if (fbt->tracked) {
         for (int i = 0; i < n; i++) {
             if (olds[i] == fbt->tracked) {
@@ -261,7 +257,7 @@ static bool leafCompactHeap(fbtreeIndex *fbt, leafNode *leaf) {
     leaf->top = (uint16_t)dst;
     leaf->holes = 0;
     /* One batch in move order: a later old address is never an earlier new one. */
-    if (nm) WITH_REASON(FBTREE_MOVE_HEAP, fbtNotifyMovedBatch(fbt, olds, news, nm));
+    if (nm) fbtNotifyMovedBatch(fbt, olds, news, nm);
     return moved;
 }
 
@@ -772,14 +768,14 @@ static insertResult leafNodeSplit(fbtreeIndex *fbt, leafNode *left_leaf, const n
             news[i - m] = d + hdr;
         }
         assert(!moved);
-        WITH_REASON(FBTREE_MOVE_SPLIT, fbtNotifyMovedBatch(fbt, olds, news, n - m));
+        fbtNotifyMovedBatch(fbt, olds, news, n - m);
     }
     leafDropRange(left_leaf, m, n, false);
     linkLeafRight(left_leaf, right_leaf);
     leafNode *new_left = left_leaf;
     int lcls = leafClassFor(LEAF_HDR + leafUsed(left_leaf) + (to_left ? rec : 0));
     assert(lcls >= 0);
-    if (lcls < left_leaf->header.cls) WITH_REASON(FBTREE_MOVE_SPLIT, new_left = fbtLeafRebuild(fbt, left_leaf, lcls));
+    if (lcls < left_leaf->header.cls) new_left = fbtLeafRebuild(fbt, left_leaf, lcls);
 
     insertResult leaf_result = to_left ? leafNodeInsert(fbt, new_left, nk) : leafNodeInsert(fbt, right_leaf, nk);
 
@@ -904,7 +900,7 @@ static insertResult subtreeInsert(fbtreeIndex *fbt, node *n, const newKey *nk, T
             if (cls < 0) return leafNodeSplit(fbt, leaf, nk, hint);
             /* Grow: rebuild into the next fitting class (all handles move). */
             leafNode *nl;
-            WITH_REASON(FBTREE_MOVE_GROW, nl = fbtLeafRebuild(fbt, leaf, cls));
+            nl = fbtLeafRebuild(fbt, leaf, cls);
             insertResult r = leafNodeInsert(fbt, nl, nk);
             r.replaced = (node *)nl;
             r.updated_anchor = leafNodeHighKey(nl);
@@ -1068,7 +1064,7 @@ static deleteResult leafNodeDelete(fbtreeIndex *fbt, leafNode *leaf, rec_t item)
         int c = leafClassFor(LEAF_HDR + leafUsed(leaf));
         if (c >= 0 && leafShrinkFits(leaf, c)) {
             leafNode *nl;
-            WITH_REASON(FBTREE_MOVE_SHRINK, nl = fbtLeafRebuild(fbt, leaf, c));
+            nl = fbtLeafRebuild(fbt, leaf, c);
             r.replaced = (node *)nl;
             r.updated_anchor = leafNodeHighKey(nl);
         }
@@ -1250,7 +1246,7 @@ static bool maybeCompactLeaves(fbtreeIndex *fbt, innerNode *inner) {
         return false;
     }
     inner->compact_recheck_at = 0;
-    WITH_REASON(FBTREE_MOVE_LEAFCOMPACT, compactBottomInnerLeaves(fbt, inner, needed, total, total_w));
+    compactBottomInnerLeaves(fbt, inner, needed, total, total_w);
     return true;
 }
 
@@ -1346,7 +1342,6 @@ fbtreeItem fbtreeReplaceKey(fbtreeIndex *fbt, fbtreeItem old, const char *key, s
     rec_t h = REC(fbtreeInsertKey(fbt, key, len));
     rec_t oldcur = fbt->tracked;
     fbt->tracked = NULL;
-    fbtree_moves[FBTREE_MOVE_REPLACE]++;
     if (fbt->moved) fbt->moved(oldcur, h, fbt->moved_ctx);
     fbt->tracked = h;
     bool ok = fbtreeDelete(fbt, ITEM(oldcur));
@@ -2772,11 +2767,6 @@ unsigned long fbtreeCountRangeByValue(fbtreeIndex *fbt,
 
 const char *fbtreeItemGetKey(fbtreeItem item, size_t *len) {
     return fbtreeItemKey(REC(item), len);
-}
-
-sds fbtreeItemDupKey(fbtreeItem item) {
-    fbKey k = recKey(REC(item));
-    return sdsnewlen(k.p, k.len);
 }
 
 int fbtreeItemCmpSds(fbtreeItem item, const_sds key) {

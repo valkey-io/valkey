@@ -332,16 +332,6 @@ static inline const char *innerNodeGetPrefix(innerNode *inner) {
 }
 
 
-/* Record moves by reason (INFO stats fbtree_moves_*), process wide. */
-extern int fbtree_move_reason; /* reason of the moves reported right now (WITH_REASON) */
-#define WITH_REASON(r, ...)           \
-    do {                              \
-        int saved_reason_ = fbtree_move_reason; \
-        fbtree_move_reason = (r);            \
-        __VA_ARGS__;                  \
-        fbtree_move_reason = saved_reason_;  \
-    } while (0)
-
 
 #define LEAF_MAX_CLASS (LEAF_NUM_CLASSES - 1)
 
@@ -393,11 +383,5 @@ void fbtNotifyMovedBatch(fbtreeIndex *fbt, rec_t *olds, rec_t *news, int n);
 /* Array accessors for tests (inner nodes have class-dependent layouts). */
 node **fbtreeInnerChildren(innerNode *inner);
 size_t *fbtreeInnerSizes(innerNode *inner);
-
-/* Debug functions - test-only, not part of the public API. */
-/* Validate tree invariants. Returns true when consistent. On failure, when
- * errmsg is non-NULL, a message describing the first failed check is
- * written into it (truncated to errmsg_len). */
-bool fbtreeDebugValidate(fbtreeIndex *fbt, bool verbose, char *errmsg, size_t errmsg_len);
 
 #endif /* FBTREE_INTERNAL_H */

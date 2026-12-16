@@ -501,7 +501,7 @@ unsigned long fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor, void (*it
                 olds[i] = (const char *)old_leaf + off;
                 news[i] = (const char *)leaf + off;
             }
-            WITH_REASON(FBTREE_MOVE_DEFRAG, fbtNotifyMovedBatch(fbt, olds, news, n));
+            fbtNotifyMovedBatch(fbt, olds, news, n);
         }
     }
 
@@ -520,7 +520,7 @@ static rec_t shrinkToFitNode(fbtreeIndex *fbt, node **slot) {
         int c = leafClassFor(LEAF_HDR + leafUsed(leaf));
         if (c < 0 || c >= leaf->header.cls) return NULL;
         leafNode *nl;
-        WITH_REASON(FBTREE_MOVE_FIT, nl = fbtLeafRebuild(fbt, leaf, c));
+        nl = fbtLeafRebuild(fbt, leaf, c);
         *slot = (node *)nl;
         return leafNodeHighKey(nl);
     }

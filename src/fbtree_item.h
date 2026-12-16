@@ -39,11 +39,9 @@
 #define FBTREE_ITEM_TYPE_LONG 7
 #define FBTREE_ITEM_SHORT_MIN_KEY 8
 #define FBTREE_ITEM_SHORT_MAX_KEY (FBTREE_ITEM_SHORT_MIN_KEY + 31)
-#ifndef FBTREE_EMBED_MAX_KEY
 /* Largest key (8 B score + member) stored inline. 135 = members up to 127 B;
  * longer members escape to an sds outside the leaf. */
 #define FBTREE_EMBED_MAX_KEY 135
-#endif
 static_assert(FBTREE_EMBED_MAX_KEY >= FBTREE_ITEM_SHORT_MAX_KEY && FBTREE_EMBED_MAX_KEY < FBTREE_ITEM_ESC,
               "embed limit must fit the length byte");
 
@@ -124,19 +122,8 @@ static inline uint64_t fbtLoadBE8(const char *p) {
     memcpy(&v, p, 8);
     return __builtin_bswap64(v);
 }
-static inline void fbtStoreBE8(char *p, uint64_t v) {
-    v = __builtin_bswap64(v);
-    memcpy(p, &v, 8);
-}
 
 /* ---- record access ---- */
-
-/* Key length of an embedded (non-escape) record, from its header. */
-static inline size_t fbtItemKeyLen(const char *item) {
-    unsigned char f = (unsigned char)item[-1];
-    if ((f & 7) == FBTREE_ITEM_TYPE_SHORT) return FBTREE_ITEM_SHORT_MIN_KEY + (f >> 3);
-    return (unsigned char)item[-2];
-}
 
 /* Key bytes ([8 B sortable][member]) and length of an item. */
 static inline const char *fbtreeItemKey(const char *item, size_t *len) {

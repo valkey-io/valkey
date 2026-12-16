@@ -3743,8 +3743,11 @@ TEST_F(FbtreeTest, DeleteRangeByValueSkipsDeeperMiddleLeafFalseEmpty) {
     leafNode *l0 = fbt->leftmost_leaf;
     node *c1 = fbtreeInnerChildren(asInner(fbt->root))[1];
     while (!c1->is_leaf) c1 = fbtreeInnerChildren(asInner(c1))[0];
-    sds range_min = fbtreeItemDupKey((fbtreeItem)(const void *)leafItemAt(l0, l0->header.num_items - 1));
-    sds range_max = fbtreeItemDupKey((fbtreeItem)(const void *)leafItemAt(asLeaf(c1), 0));
+    size_t kl;
+    const char *kp = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(l0, l0->header.num_items - 1), &kl);
+    sds range_min = sdsnewlen(kp, kl);
+    kp = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(asLeaf(c1), 0), &kl);
+    sds range_max = sdsnewlen(kp, kl);
     unsigned long expected = fbtreeCountRangeByValue(fbt, range_min, range_max, 1, 1);
     ASSERT_GT(expected, 1000u) << "the range must span leaves below the split node";
     {

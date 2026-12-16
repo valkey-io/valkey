@@ -742,11 +742,8 @@ void zsetConvert(robj *zobj, int encoding) {
  * hashtable entry of a moved item follows it here. The replace matches by
  * old pointer, hashes the new item (same element), and never steps a rehash,
  * so a slot pointer from hashtableFindRef stays valid across the call. */
-long long zset_index_moves = 0; /* INFO stats */
-
 static void zsetIndexMovedCallback(const OrderedIndexItem *old_item, const OrderedIndexItem *new_item, void *privdata) {
     hashtable *ht = privdata;
-    zset_index_moves++;
     bool replaced = hashtableReplaceReallocatedEntry(ht, old_item, (void *)new_item);
     serverAssert(replaced);
 }

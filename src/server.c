@@ -32,7 +32,6 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
-#include "fbtree.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
 #include "fbtree_item.h"
@@ -2945,8 +2944,6 @@ void resetServerStats(void) {
     server.stat_active_defrag_key_hits = 0;
     server.stat_active_defrag_key_misses = 0;
     server.stat_active_defrag_scanned = 0;
-    zset_index_moves = 0;
-    memset(fbtree_moves, 0, sizeof(fbtree_moves));
     server.stat_total_active_defrag_time = 0;
     server.stat_last_active_defrag_time = 0;
     server.stat_fork_time = 0;
@@ -6952,7 +6949,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "active_defrag_misses:%lld\r\n", server.stat_active_defrag_misses,
                 "active_defrag_key_hits:%lld\r\n", server.stat_active_defrag_key_hits,
                 "active_defrag_key_misses:%lld\r\n", server.stat_active_defrag_key_misses,
-                "zset_index_moves:%lld\r\n", zset_index_moves,
                 "total_active_defrag_time:%lld\r\n", (server.stat_total_active_defrag_time + current_active_defrag_time) / 1000,
                 "current_active_defrag_time:%lld\r\n", current_active_defrag_time / 1000,
                 "tracking_total_keys:%lld\r\n", (unsigned long long)trackingGetTotalKeys(),

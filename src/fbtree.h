@@ -27,8 +27,6 @@ typedef uint64_t fbtreeIterator[3];
 
 /* Key bytes and length of an item (also for detached items). */
 const char *fbtreeItemGetKey(fbtreeItem item, size_t *len);
-/* Key as a new sds (caller frees). */
-sds fbtreeItemDupKey(fbtreeItem item);
 /* Compare an item's key with a plain sds key, like sdscmp. */
 int fbtreeItemCmpSds(fbtreeItem item, const_sds key);
 /* Heap bytes held by the item outside its leaf (an escaped long key), else 0. */
@@ -44,20 +42,6 @@ fbtreeIndex *fbtreeCreate(void);
  * other tree change and before the old bytes are reused. Not called for the
  * record being inserted. Pass NULL to clear. */
 void fbtreeSetMovedCallback(fbtreeIndex *fbt, void (*moved)(const char *old_item, const char *new_item, void *ctx), void *ctx);
-/* Record moves reported through the moved hooks, by reason (process wide). */
-enum {
-    FBTREE_MOVE_OTHER = 0,
-    FBTREE_MOVE_HEAP,        /* in-leaf heap compaction */
-    FBTREE_MOVE_GROW,        /* leaf rebuilt into a larger class */
-    FBTREE_MOVE_SHRINK,      /* leaf rebuilt into a smaller class after a delete */
-    FBTREE_MOVE_SPLIT,       /* both halves of a split */
-    FBTREE_MOVE_LEAFCOMPACT, /* bottom-node re-pack (both phases) */
-    FBTREE_MOVE_DEFRAG,      /* defrag relocation */
-    FBTREE_MOVE_FIT,         /* shrink-to-fit after a bulk load */
-    FBTREE_MOVE_REPLACE,     /* score update: entry follows to the new record */
-    FBTREE_MOVE_REASONS
-};
-extern long long fbtree_moves[FBTREE_MOVE_REASONS];
 /* Rebuild every leaf whose records fit a smaller size class (for the end of a
  * bulk load, which fills edge leaves of the largest class). Moves are
  * reported like any other. */

@@ -207,7 +207,7 @@ static uint64_t crc64Vpclmul(uint64_t crc, const unsigned char *buf, uint64_t le
     __m512i x1 = _mm512_loadu_si512((const void *)(buf + 64));
     __m512i x2 = _mm512_loadu_si512((const void *)(buf + 128));
     __m512i x3 = _mm512_loadu_si512((const void *)(buf + 192));
-    x0 = _mm512_xor_si512(x0, _mm512_zextsi128_si512(_mm_cvtsi64_si128((long long)crc)));
+    x0 = _mm512_xor_si512(x0, _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, (long long)crc));
     buf += 256;
     len -= 256;
 

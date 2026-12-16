@@ -167,7 +167,7 @@ cluster with only one member. Singleton means that it's alone.
   Promoted from learner by ADD_VOTER after catching up with the log.
 - **Pre-candidate**: Runs a pre-vote round without incrementing term.
   Reverts to follower if no quorum is reached within one election timeout
-  (see [Election timeout](#election-timeout)).
+  (see [Timeout state machine](#timeout-state-machine)).
 - **Candidate**: Runs a formal election by sending VOTE_REQ after
   winning a pre-vote round.
 - **Leader**: Accepts proposals, replicates log, sends heartbeats.
@@ -514,32 +514,30 @@ For example, balancing stops at 2/2/1 because losing any one zone leaves at
 least three of the five voters. With more than 64 zones, the leader skips
 zone balancing and follows the usual voter policy.
 
-## Failure Detection
+## Leader Election
 
-The leader tracks `last_ack_time` per peer, updated on every AE_ACK
-received. It drops stale outbound links after T/2 to allow time to
-reconnect and proposes NODE_FAIL after T without a response, where
+If the Raft leader is also a primary and fails, its replicas need a
+new leader to commit NODE_FAIL before they can start failover. Raft
+starts the election early so it can finish by the time the
+[node failure timeout](#node-failure-detection) expires at
 T = max(`cluster-node-timeout`, 1000ms).
+
+A follower starts a pre-vote after a randomized election timeout in
+`[T/2, 3T/4)`. The leader sends heartbeats every T/8, rounded down to
+whole cluster cron ticks (minimum one tick, 100ms). This leaves room
+for four heartbeats before the earliest election timeout. Both
+intervals follow changes to `cluster-node-timeout` on the next tick.
+
+While a voter recognizes a leader, it rejects pre-vote and vote
+requests for T/2 after the last AE or snapshot from that leader.
+This lease matches the minimum election timeout so voters that lost
+contact at the same time can grant the first pre-vote.
 
 The leader steps down after T/2 minus one heartbeat interval without
 acknowledgments from a quorum. The heartbeat interval allows for ACK
 latency before the earliest election timeout.
 
-On apply, the FAIL flag is set on the node and slot coverage is
-rechecked, transitioning `cluster_state` to `fail` if a node with
-slots is down.
-
-When a failed node comes back and sends AE_ACK, the leader proposes
-a NODE_RECOVER entry to clear the FAIL flag on all nodes.
-
-### Election timeout
-
-The election timeout is randomized in `[T/2, 3T/4)`. The heartbeat
-interval is T/8 rounded down to whole cluster cron ticks (minimum one
-tick, 100ms). Both intervals follow changes to `cluster-node-timeout`
-on the next tick.
-
-#### Pre-vote and term inflation
+### Pre-vote and term inflation
 
 Ongaro's dissertation (§9.6) introduces pre-vote to reduce disruption
 when a partitioned node rejoins, but it does not spell out the full
@@ -558,11 +556,10 @@ majority grants `PRE_VOTE` does the node call `StartElection()`, which
 increments `currentTerm`, votes for itself, and persists the new term
 before broadcasting `VOTE_REQ`.
 
-Nodes deny `PRE_VOTE` and `VOTE_REQ` when they still consider the
-current leader alive, within T/2 of its last AE or snapshot.
-The same log-up-to-date check applies to both message types.
+For both `PRE_VOTE_REQ` and `VOTE_REQ`, the candidate's log must be
+at least as up to date as the voter's.
 
-#### Timeout state machine
+### Timeout state machine
 
 ```
                 +----------+
@@ -594,15 +591,24 @@ starting another election would bump it again even if the node cannot
 reach a majority. Re-entering pre-vote first confirms that a quorum is
 reachable before committing to another term increment.
 
-Pre-vote is an in-memory probe. It uses the speculative term
-`currentTerm + 1`, but it does not update or persist `currentTerm` or
-`votedFor`. Only `StartElection()` persists a new term and self-vote,
-and only after a majority has granted pre-vote.
+If the pre-vote times out, the node returns to follower and waits
+for another randomized election timeout before retrying, without
+incrementing its term.
 
-The leader lease matches the minimum election timeout so voters that
-lost contact at the same time can grant the first pre-vote. A node
-whose pre-vote timed out can fall back to follower and retry later
-without inflating its term.
+## Node Failure Detection
+
+The Raft leader tracks `last_ack_time` for each primary and replica,
+updating it on each AE_ACK. After T/2 without a response, the leader
+drops stale outbound links to allow time to reconnect. After T
+without a response, it proposes NODE_FAIL for that node.
+
+Applying NODE_FAIL sets the node's FAIL flag and triggers a slot
+coverage check. If the failed node owns slots and the cluster requires
+full coverage, `cluster_state` changes to `fail`. Replicas of a failed
+primary can schedule automatic failover once they apply NODE_FAIL.
+
+When a failed node comes back and sends AE_ACK, the leader proposes
+a NODE_RECOVER entry to clear the FAIL flag on all nodes.
 
 ### Backdating on leader election
 

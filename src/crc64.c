@@ -28,6 +28,7 @@
 
 #include "crc64.h"
 #include "crcspeed.h"
+#include "config.h"
 #include "serverassert.h"
 static uint64_t crc64_table[8][256] = {{0}};
 
@@ -132,12 +133,149 @@ uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t len) {
 
 /******************** END GENERATED PYCRC FUNCTIONS ********************/
 
+#if HAVE_X86_SIMD && ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8) || \
+                      (defined(__clang__) && __clang_major__ >= 9))
+#define HAVE_X86_VPCLMUL 1
+#else
+#define HAVE_X86_VPCLMUL 0
+#endif
+
+#if HAVE_X86_VPCLMUL
+/* Define __MM_MALLOC_H to prevent importing the memory aligned
+ * allocation functions, which we don't use. */
+#define __MM_MALLOC_H
+#include <immintrin.h>
+
+/* Carry-less multiplication (VPCLMULQDQ) implementation of the same CRC.
+ *
+ * The CRC is reflected with no pre/post inversion, so the running crc value
+ * can simply be XORed into the first 8 bytes of input. Input is folded with
+ * four 512-bit accumulators (256 bytes per iteration), the accumulators are
+ * folded down to a single 128-bit value, which is reduced to 64 bits with a
+ * Barrett reduction. Fewer than 16 trailing bytes are handled by the table
+ * code.
+ *
+ * Fold constants are bit-reflected values of x^(d+63) mod P and x^(d-1) mod P
+ * where d is the folding distance in bits and P is the CRC polynomial. The
+ * Barrett constant is the bit-reflected floor(x^128 / P). */
+#define CRC64_CLMUL_MIN_LEN 256
+
+#define CRC64_K_2048_LO UINT64_C(0x9a8908341a6d6d52)
+#define CRC64_K_2048_HI UINT64_C(0x9471a5389095fe44)
+#define CRC64_K_512_LO UINT64_C(0xaf86efb16d9ab4fb)
+#define CRC64_K_512_HI UINT64_C(0xf49784a634f014e4)
+#define CRC64_K_384_LO UINT64_C(0xa062b2319d66692f)
+#define CRC64_K_384_HI UINT64_C(0x7b3211a760160db8)
+#define CRC64_K_256_LO UINT64_C(0x6ba4d760ab38201e)
+#define CRC64_K_256_HI UINT64_C(0xef3d1d18ed889ed2)
+#define CRC64_K_128_LO UINT64_C(0xd9d7be7d505da32c)
+#define CRC64_K_128_HI UINT64_C(0x381d0015c96f4444)
+#define CRC64_MU UINT64_C(0x3e6cfa329aef9f77)
+#define CRC64_POLY_REFLECTED UINT64_C(0x95ac9329ac4bc9b5)
+
+static int crc64_use_vpclmul = 0;
+
+#define ATTRIBUTE_TARGET_VPCLMUL __attribute__((target("avx512f,vpclmulqdq,pclmul")))
+
+ATTRIBUTE_TARGET_VPCLMUL
+static inline __m512i crc64Fold512(__m512i acc, __m512i k, __m512i data) {
+    __m512i lo = _mm512_clmulepi64_epi128(acc, k, 0x00);
+    __m512i hi = _mm512_clmulepi64_epi128(acc, k, 0x11);
+    return _mm512_ternarylogic_epi64(lo, hi, data, 0x96); /* lo ^ hi ^ data */
+}
+
+ATTRIBUTE_TARGET_VPCLMUL
+static inline __m128i crc64Fold128(__m128i acc, __m128i k, __m128i data) {
+    __m128i lo = _mm_clmulepi64_si128(acc, k, 0x00);
+    __m128i hi = _mm_clmulepi64_si128(acc, k, 0x11);
+    return _mm_xor_si128(_mm_xor_si128(lo, hi), data);
+}
+
+/* Requires len >= CRC64_CLMUL_MIN_LEN. */
+ATTRIBUTE_TARGET_VPCLMUL
+static uint64_t crc64Vpclmul(uint64_t crc, const unsigned char *buf, uint64_t len) {
+    const __m512i k2048 = _mm512_set_epi64((long long)CRC64_K_2048_HI, (long long)CRC64_K_2048_LO,
+                                           (long long)CRC64_K_2048_HI, (long long)CRC64_K_2048_LO,
+                                           (long long)CRC64_K_2048_HI, (long long)CRC64_K_2048_LO,
+                                           (long long)CRC64_K_2048_HI, (long long)CRC64_K_2048_LO);
+    const __m512i k512 = _mm512_set_epi64((long long)CRC64_K_512_HI, (long long)CRC64_K_512_LO,
+                                          (long long)CRC64_K_512_HI, (long long)CRC64_K_512_LO,
+                                          (long long)CRC64_K_512_HI, (long long)CRC64_K_512_LO,
+                                          (long long)CRC64_K_512_HI, (long long)CRC64_K_512_LO);
+
+    __m512i x0 = _mm512_loadu_si512((const void *)(buf + 0));
+    __m512i x1 = _mm512_loadu_si512((const void *)(buf + 64));
+    __m512i x2 = _mm512_loadu_si512((const void *)(buf + 128));
+    __m512i x3 = _mm512_loadu_si512((const void *)(buf + 192));
+    x0 = _mm512_xor_si512(x0, _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, (long long)crc));
+    buf += 256;
+    len -= 256;
+
+    while (len >= 256) {
+        x0 = crc64Fold512(x0, k2048, _mm512_loadu_si512((const void *)(buf + 0)));
+        x1 = crc64Fold512(x1, k2048, _mm512_loadu_si512((const void *)(buf + 64)));
+        x2 = crc64Fold512(x2, k2048, _mm512_loadu_si512((const void *)(buf + 128)));
+        x3 = crc64Fold512(x3, k2048, _mm512_loadu_si512((const void *)(buf + 192)));
+        buf += 256;
+        len -= 256;
+    }
+
+    /* Fold the four accumulators into one. */
+    x1 = crc64Fold512(x0, k512, x1);
+    x2 = crc64Fold512(x1, k512, x2);
+    x3 = crc64Fold512(x2, k512, x3);
+
+    while (len >= 64) {
+        x3 = crc64Fold512(x3, k512, _mm512_loadu_si512((const void *)buf));
+        buf += 64;
+        len -= 64;
+    }
+
+    /* Fold the four 128-bit lanes into one. */
+    const __m128i k384 = _mm_set_epi64x((long long)CRC64_K_384_HI, (long long)CRC64_K_384_LO);
+    const __m128i k256 = _mm_set_epi64x((long long)CRC64_K_256_HI, (long long)CRC64_K_256_LO);
+    const __m128i k128 = _mm_set_epi64x((long long)CRC64_K_128_HI, (long long)CRC64_K_128_LO);
+    __m128i a = _mm512_extracti32x4_epi32(x3, 3);
+    a = crc64Fold128(_mm512_castsi512_si128(x3), k384, a);
+    a = crc64Fold128(_mm512_extracti32x4_epi32(x3, 1), k256, a);
+    a = crc64Fold128(_mm512_extracti32x4_epi32(x3, 2), k128, a);
+
+    while (len >= 16) {
+        a = crc64Fold128(a, k128, _mm_loadu_si128((const __m128i *)buf));
+        buf += 16;
+        len -= 16;
+    }
+
+    /* Reduce 128 bits to 64: first fold the low half (multiply by x^128),
+     * then Barrett-reduce. The x^64 term of the polynomial is handled by
+     * the 1-bit shift when combining the product halves. */
+    const __m128i mu_poly = _mm_set_epi64x((long long)CRC64_POLY_REFLECTED, (long long)CRC64_MU);
+    __m128i c = _mm_xor_si128(_mm_clmulepi64_si128(a, k128, 0x10), _mm_srli_si128(a, 8));
+    __m128i t1 = _mm_clmulepi64_si128(c, mu_poly, 0x00);
+    __m128i t2 = _mm_clmulepi64_si128(t1, mu_poly, 0x10);
+    uint64_t t2_lo = (uint64_t)_mm_cvtsi128_si64(t2);
+    uint64_t t2_hi = (uint64_t)_mm_extract_epi64(t2, 1);
+    uint64_t c_hi = (uint64_t)_mm_extract_epi64(c, 1);
+    crc = ((t2_hi << 1) | (t2_lo >> 63)) ^ c_hi;
+
+    if (len) crc = crcspeed64native(crc64_table, crc, (void *)buf, len);
+    return crc;
+}
+#endif /* HAVE_X86_VPCLMUL */
+
 /* Initializes the 16KB lookup tables. */
 void crc64_init(void) {
     crcspeed64native_init(_crc64, crc64_table);
+#if HAVE_X86_VPCLMUL
+    crc64_use_vpclmul = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("vpclmulqdq") &&
+                        __builtin_cpu_supports("pclmul");
+#endif
 }
 
 /* Compute crc64 */
 uint64_t crc64(uint64_t crc, const unsigned char *s, uint64_t l) {
-    return crcspeed64native(crc64_table, crc, (void *) s, l);
+#if HAVE_X86_VPCLMUL
+    if (l >= CRC64_CLMUL_MIN_LEN && crc64_use_vpclmul) return crc64Vpclmul(crc, s, l);
+#endif
+    return crcspeed64native(crc64_table, crc, (void *)s, l);
 }

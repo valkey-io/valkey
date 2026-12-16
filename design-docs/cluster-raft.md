@@ -518,8 +518,11 @@ zone balancing and follows the usual voter policy.
 The leader tracks `last_ack_time` per peer, updated on every AE_ACK
 received. It drops stale outbound links after T/2 to allow time to
 reconnect and proposes NODE_FAIL after T without a response, where
-T = max(`cluster-node-timeout`, 1000ms). The leader still uses
-`cluster-node-timeout` to decide when to step down after losing quorum.
+T = max(`cluster-node-timeout`, 1000ms).
+
+The leader steps down after T/2 minus one heartbeat interval without
+acknowledgments from a quorum. The heartbeat interval allows for ACK
+latency before the earliest election timeout.
 
 On apply, the FAIL flag is set on the node and slot coverage is
 rechecked, transitioning `cluster_state` to `fail` if a node with

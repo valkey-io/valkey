@@ -544,6 +544,12 @@ static mstime_t clusterRaftNodeTimeout(void) {
     return max(server.cluster_node_timeout, 1000);
 }
 
+/* Round down to whole cron ticks to fit four heartbeats in the minimum election timeout. */
+static mstime_t clusterRaftHeartbeatInterval(mstime_t node_timeout) {
+    mstime_t ticks = node_timeout / 8 / CLUSTER_CRON_PERIOD_MS;
+    return max(ticks, 1) * CLUSTER_CRON_PERIOD_MS;
+}
+
 static void clusterRaftRandomizeElectionTimeout(void) {
     RAFT_STATE()->election_random = rand();
 }
@@ -643,6 +649,9 @@ static int clusterRaftLeaderHasFreshQuorum(mstime_t now) {
     clusterRaftState *rs = RAFT_STATE();
     if (rs->role != RAFT_ROLE_LEADER || server.cluster->size <= 1) return 1;
 
+    /* Leave one heartbeat interval for ACK latency before the earliest election. */
+    mstime_t node_timeout = clusterRaftNodeTimeout();
+    mstime_t quorum_timeout = node_timeout / 2 - clusterRaftHeartbeatInterval(node_timeout);
     int fresh = 1; /* Self */
     int quorum = clusterRaftQuorum();
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
@@ -652,8 +661,7 @@ static int clusterRaftLeaderHasFreshQuorum(mstime_t now) {
         if (node == myself) continue;
         if (!nodeIsVoter(node)) continue;
         clusterNodeRaftData *rd = RAFT_NODE(node);
-        if (rd->last_ack_time > 0 &&
-            now - rd->last_ack_time <= server.cluster_node_timeout) {
+        if (rd->last_ack_time > 0 && now - rd->last_ack_time < quorum_timeout) {
             fresh++;
             if (fresh >= quorum) break;
         }
@@ -3962,10 +3970,7 @@ static void clusterRaftCron(void) {
 
         /* Leader */
         if (rs->role == RAFT_ROLE_LEADER) {
-            /* Round down to whole cron ticks to fit four heartbeats in the minimum election timeout. */
-            mstime_t heartbeat_ticks = node_timeout / 8 / CLUSTER_CRON_PERIOD_MS;
-            mstime_t heartbeat_interval = max(heartbeat_ticks, 1) * CLUSTER_CRON_PERIOD_MS;
-            if (now - rs->last_heartbeat_sent >= heartbeat_interval) {
+            if (now - rs->last_heartbeat_sent >= clusterRaftHeartbeatInterval(node_timeout)) {
                 rs->last_heartbeat_sent = now;
                 clusterRaftBroadcastAppendEntries();
             }

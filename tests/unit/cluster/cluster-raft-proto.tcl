@@ -1523,7 +1523,6 @@ test "Raft proto: a new leader doesn't treat the old leader as failed if it vote
         # first cron tick, since A's last AE was older than the node timeout.
         # The cron checks quorum freshness before it sends a heartbeat, so
         # the first heartbeat after the election's AE shows it stayed leader.
-        # Without ACKs, the leader drops the link after half the node timeout.
         for {set i 0} {$i < 2} {incr i} {
             if {[catch {raft_recv_until $out_a "AE *" 2000} ae]} {
                 fail "new leader stopped sending AEs (role [CI 0 cluster_raft_role])"

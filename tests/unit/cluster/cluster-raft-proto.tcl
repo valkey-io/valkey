@@ -3472,4 +3472,41 @@ test "Raft proto: the leader reconnects to a failed node that doesn't dial back"
     }
 }
 
+test "Raft proto: outbound reconnect to a dead peer is throttled" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 4000}} {
+        # F goes down, but a listener takes its place so each reconnect
+        # attempt completes (and gets closed) instead of being refused
+        # outright, letting us count how often the leader dials.
+        set f_id [string repeat "a" 40]
+        set fd [raft_join_fake_follower $f_id [string repeat "b" 40]]
+        set f_cport [lindex [fconfigure $fd -sockname] 2]
+        close $fd
+
+        wait_for_condition 100 100 {
+            "fail" in [dict get [cluster_get_node_by_id 0 $f_id] flags]
+        } else {
+            fail "F wasn't marked as failed"
+        }
+
+        set ::dial_count 0
+        set listen_fd [socket -server {apply {{fd addr port} {
+            incr ::dial_count
+            close $fd
+        }}} -myaddr 127.0.0.1 $f_cport]
+        test_defer [list catch [list close $listen_fd]]
+
+        set ::wait_done 0
+        after 2000 {set ::wait_done 1}
+        vwait ::wait_done
+
+        # Backoff is cluster-node-timeout/20 = 200ms here, so 2 seconds
+        # should yield roughly 10 dials. Without it, cron retries every
+        # 100ms (CLUSTER_CRON_PERIOD_MS), i.e. roughly 20. Leave generous
+        # slack for scheduling jitter while still catching a regression to
+        # unthrottled retries.
+        assert {$::dial_count > 0}
+        assert {$::dial_count < 15}
+    }
+}
+
 } ;# tags

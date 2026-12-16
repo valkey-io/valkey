@@ -531,7 +531,7 @@ void clusterConnectNodes(void) {
         connSetOwnerKind(link->conn, CONN_OWNER_CLUSTER_LINK);
         if (connConnect(link->conn, node->ip, node->cport, server.bind_source_addr, 0,
                         clusterLinkConnectHandler) == C_ERR) {
-            serverLog(LL_VERBOSE, "Unable to connect to Cluster Node [%s]:%d -> %s", node->ip, node->cport,
+            serverLog(LL_DEBUG, "Unable to connect to Cluster Node [%s]:%d -> %s", node->ip, node->cport,
                       server.neterr);
             freeClusterLink(link);
         }

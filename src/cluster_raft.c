@@ -3557,14 +3557,10 @@ static void clusterRaftDetectFailures(mstime_t now) {
         if (node == myself) continue;
 
         if (nodeFailed(node)) {
-            /* For failed nodes, drop stale links periodically so
-             * clusterConnectNodes can establish a fresh connection.
-             * This allows the leader to detect recovery via AE_ACK.
-             * Check the link's own age, not last_ack_time, which hasn't
-             * advanced yet on a link we just connected. */
-            if (node->link && now - node->link->ctime > node_timeout) {
-                freeClusterLink(node->link);
-            }
+            /* A failed node's stale outbound link is already dropped by the
+             * generic stale-link check in clusterRaftCron, which lets
+             * clusterConnectNodes establish a fresh connection and the
+             * leader detect recovery via AE_ACK. */
             continue;
         }
         clusterNodeRaftData *rd = RAFT_NODE(node);

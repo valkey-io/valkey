@@ -496,7 +496,7 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
 # Replica migration test.
 # Check that orphaned primaries are joined by replicas of primaries having
 # multiple replicas attached, according to the migration barrier settings.
-start_cluster 5 10 {tags {external:skip cluster} overrides {shutdown-timeout 0}} {
+start_cluster 5 10 {tags {external:skip cluster} overrides {shutdown-timeout 0 cluster-voter yes}} {
 test "Replica migration to orphaned primaries" {
 
     # Killing all the replicas of primary #0 and #1

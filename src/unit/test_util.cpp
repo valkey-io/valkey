@@ -581,4 +581,20 @@ TEST_F(UtilTest, TestGlobPatternMatchesStringmatchlen) {
                 << "pattern '" << pat << "' string '" << str << "'";
         }
     }
+
+    /* stringmatchlen() stops matching past 1000 nested stars. */
+    char stars[2 * 1001];
+    char as[1001];
+    for (int i = 0; i < 1001; i++) {
+        stars[2 * i] = '*';
+        stars[2 * i + 1] = 'a';
+        as[i] = 'a';
+    }
+    globPattern g;
+    globPatternInit(&g, stars, 2 * 1000);
+    EXPECT_EQ(globPatternMatch(&g, as, 1000), 1);
+    EXPECT_EQ(stringmatchlen(stars, 2 * 1000, as, 1000, 0), 1);
+    globPatternInit(&g, stars, 2 * 1001);
+    EXPECT_EQ(globPatternMatch(&g, as, 1001), 0);
+    EXPECT_EQ(stringmatchlen(stars, 2 * 1001, as, 1001, 0), 0);
 }

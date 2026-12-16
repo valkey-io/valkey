@@ -63,6 +63,9 @@
 #include <immintrin.h>
 #endif
 
+/* Deepest '*' nesting stringmatchlen() follows before reporting no match. */
+#define STRINGMATCH_MAX_NESTING 1000
+
 /* Glob-style pattern matching. */
 static int stringmatchlen_impl(const char *pattern,
                                int patternLen,
@@ -72,7 +75,7 @@ static int stringmatchlen_impl(const char *pattern,
                                int *skipLongerMatches,
                                int nesting) {
     /* Protection against abusive patterns. */
-    if (nesting > 1000) return 0;
+    if (nesting > STRINGMATCH_MAX_NESTING) return 0;
 
     while (patternLen && stringLen) {
         switch (pattern[0]) {
@@ -223,9 +226,13 @@ void globPatternInit(globPattern *g, const char *pattern, size_t plen) {
     if (!special) return;
     g->prefix_len = special - pattern;
     if (mempbrk(special, plen - g->prefix_len, "?[\\", 3)) return;
+    size_t stars = 0;
+    for (size_t i = g->prefix_len; i < plen; i++) stars += pattern[i] == '*';
+    /* Leave patterns that can reach the nesting limit to stringmatchlen(). */
+    if (stars > STRINGMATCH_MAX_NESTING) return;
     g->stars_only = 1;
+    g->min_len = plen - stars;
     while (pattern[plen - 1 - g->suffix_len] != '*') g->suffix_len++;
-    for (size_t i = 0; i < plen; i++) g->min_len += pattern[i] != '*';
     /* stringmatchlen() never matches an empty string against "*". */
     if (g->min_len == 0) g->min_len = 1;
 }

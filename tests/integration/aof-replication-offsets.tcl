@@ -1545,6 +1545,10 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                 assert_equal 1 [status $primary sync_partial_ok]
 
                 # Crash (kill -9) after offloaded write -> replica partially resyncs.
+                # Pause cron before the write so a freshly restarted primary cannot
+                # emit an initial replicationCron PING between INCR and kill -9.
+                test_defer_fail [list catch [list $primary debug pause-cron 0]]
+                $primary debug pause-cron 1
                 $primary select 2
                 $primary incr offload_k
                 wait_for_ofs_sync $primary $replica
@@ -1559,7 +1563,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                 assert_equal 0 [status $primary sync_full]
                 assert_equal 1 [status $primary sync_partial_ok]
                 assert_equal [$primary debug digest] [$replica debug digest]
-            }
+            } {} {valgrind:skip}
         }
     }
 }

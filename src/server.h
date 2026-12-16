@@ -2193,33 +2193,33 @@ struct valkeyServer {
                                                     invocation of the event loop. */
     int priority_preemptive_poll_interval_us; /* Priority event loop preemptive poll interval in microseconds */
     /* AOF persistence */
-    int aof_enabled;                           /* AOF configuration */
-    int aof_state;                             /* AOF_(ON|OFF|WAIT_REWRITE) */
-    int aof_fsync;                             /* Kind of fsync() policy */
-    char *aof_filename;                        /* Basename of the AOF file and manifest file */
-    char *aof_dirname;                         /* Name of the AOF directory */
-    int aof_no_fsync_on_rewrite;               /* Don't fsync if a rewrite is in prog. */
-    int aof_rewrite_perc;                      /* Rewrite AOF if % growth is > M and... */
-    off_t aof_rewrite_min_size;                /* the AOF file is at least N bytes. */
-    off_t aof_rewrite_base_size;               /* AOF size on latest startup or rewrite. */
-    off_t aof_current_size;                    /* AOF current size (Including BASE + INCRs). */
-    off_t aof_last_incr_size;                  /* The size of the latest incr AOF. */
-    off_t aof_last_incr_fsync_offset;          /* AOF offset which is already requested to be synced to disk.
-                                                * Compare with the aof_last_incr_size. */
-    int aof_flush_sleep;                       /* Micros to sleep before flush. (used by tests) */
-    int aof_rewrite_scheduled;                 /* Rewrite once BGSAVE terminates. */
-    sds aof_buf;                               /* AOF buffer, written before entering the event loop */
-    int aof_fd;                                /* File descriptor of currently selected AOF file */
-    int aof_selected_db;                       /* Currently selected DB in AOF */
-    mstime_t aof_flush_postponed_start;        /* mstime of postponed AOF flush */
-    mstime_t aof_last_fsync;                   /* mstime of last fsync() */
-    time_t aof_rewrite_time_last;              /* Time used by last AOF rewrite run. */
-    time_t aof_rewrite_time_start;             /* Current AOF rewrite start time. */
-    time_t aof_cur_timestamp;                  /* Current record timestamp in AOF */
-    int aof_timestamp_enabled;                 /* Enable record timestamp in AOF */
-    int aof_integrity_check;                   /* Enable metadata integrity check in AOF */
-    int aof_integrity_active;                  /* The current INCR file is written with integrity headers. */
-    uint64_t aof_running_checksum;             /* Current AOF running checksum */
+    int aof_enabled;                    /* AOF configuration */
+    int aof_state;                      /* AOF_(ON|OFF|WAIT_REWRITE) */
+    int aof_fsync;                      /* Kind of fsync() policy */
+    char *aof_filename;                 /* Basename of the AOF file and manifest file */
+    char *aof_dirname;                  /* Name of the AOF directory */
+    int aof_no_fsync_on_rewrite;        /* Don't fsync if a rewrite is in prog. */
+    int aof_rewrite_perc;               /* Rewrite AOF if % growth is > M and... */
+    off_t aof_rewrite_min_size;         /* the AOF file is at least N bytes. */
+    off_t aof_rewrite_base_size;        /* AOF size on latest startup or rewrite. */
+    off_t aof_current_size;             /* AOF current size (Including BASE + INCRs). */
+    off_t aof_last_incr_size;           /* The size of the latest incr AOF. */
+    off_t aof_last_incr_fsync_offset;   /* AOF offset which is already requested to be synced to disk.
+                                         * Compare with the aof_last_incr_size. */
+    int aof_flush_sleep;                /* Micros to sleep before flush. (used by tests) */
+    int aof_rewrite_scheduled;          /* Rewrite once BGSAVE terminates. */
+    sds aof_buf;                        /* AOF buffer, written before entering the event loop */
+    int aof_fd;                         /* File descriptor of currently selected AOF file */
+    int aof_selected_db;                /* Currently selected DB in AOF */
+    mstime_t aof_flush_postponed_start; /* mstime of postponed AOF flush */
+    mstime_t aof_last_fsync;            /* mstime of last fsync() */
+    time_t aof_rewrite_time_last;       /* Time used by last AOF rewrite run. */
+    time_t aof_rewrite_time_start;      /* Current AOF rewrite start time. */
+    time_t aof_cur_timestamp;           /* Current record timestamp in AOF */
+    int aof_timestamp_enabled;          /* Enable record timestamp in AOF */
+    int aof_integrity_check;            /* Enable metadata integrity check in AOF */
+    int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
+    uint64_t aof_running_checksum;      /* Current AOF running checksum */
 
     int aof_repl_offsets;                         /* Record the replication offset in AOF headers. */
     char aof_last_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID last recorded in the current INCR file. */

@@ -2476,9 +2476,16 @@ void initServerConfig(void) {
     atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
     server.aof_running_checksum = 0;
     server.aof_integrity_active = 0;
+    server.aof_unified_active = 0;
     server.aof_last_replid[0] = '\0';
     server.aof_repl_offsets_suspended = false;
     server.aof_repl_diverged_during_rewrite = false;
+    server.aof_flushed_reploff = -1;
+    server.aof_buf_start_reploff = -1;
+    server.aof_bio_flush_is_unified = false;
+    server.aof_bio_flush_end_reploff = -1;
+    server.aof_retry_is_unified = false;
+    server.aof_retry_end_reploff = -1;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
     server.bio_aof_offload_enabled = 0;
     server.aof_offload_soft_timeout = 2000;
@@ -3935,8 +3942,18 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
     }
     int propagate_to_slot_migration = target & PROPAGATE_REPL && clusterIsAnySlotExporting();
 
-    if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
-    if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
+    if (aofUnifiedStreamActive()) {
+        if (propagate_to_repl) {
+            replicationFeedReplicas(dbid, argv, argc);
+        } else if (propagate_to_aof) {
+            /* An AOF-only write (NO_REPLICAS) diverges from the replication stream. */
+            aofMarkAofOnlyWriteDiverged();
+            feedAppendOnlyFile(dbid, argv, argc);
+        }
+    } else {
+        if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
+        if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
+    }
     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
 }
 
@@ -4027,7 +4044,7 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
     client *cc = server.current_client;
     if (cc != NULL && cc->slot_migration_job && isImportSlotMigrationJob(cc->slot_migration_job) &&
         server.executing_client != NULL) {
-        if (!propagate_aof) return;
+        if (!propagate_aof || aofUnifiedStreamActive()) return;
         /* Disable propagation to replication (just do the AOF) */
         target &= ~PROPAGATE_REPL;
     }
@@ -4481,6 +4498,8 @@ void call(client *c, int flags) {
 
         if (dirty && (propagate_flags & PROPAGATE_REPL) && !(propagate_flags & PROPAGATE_AOF)) {
             aofMarkReplOffsetDiverged();
+        } else if (dirty && (propagate_flags & PROPAGATE_AOF) && !(propagate_flags & PROPAGATE_REPL)) {
+            aofMarkAofOnlyWriteDiverged();
         }
 
         /* Call alsoPropagate() only if at least one of AOF / replication
@@ -5442,9 +5461,6 @@ int finishShutdown(void) {
         }
     }
 
-    /* Free the AOF manifest. */
-    if (server.aof_manifest) aofManifestFree(server.aof_manifest);
-
     /* Fire the shutdown modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_SHUTDOWN, 0, NULL);
 
@@ -5468,6 +5484,12 @@ int finishShutdown(void) {
         if (sdslen(server.aof_buf) == 0 && sdslen(server.aof_retry_buf) == 0)
             server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         flushAppendOnlyFile(1);
+    }
+
+    /* Free the AOF manifest after the final flush. */
+    if (server.aof_manifest) {
+        aofManifestFree(server.aof_manifest);
+        server.aof_manifest = NULL;
     }
 
     /* Best effort flush of replica output buffers, so that we hopefully
@@ -7896,7 +7918,7 @@ void loadDataFromDisk(void) {
                 serverLog(LL_NOTICE, "Restored replication ID %s, offset %lld and DB %d from the append only file",
                           rsi.repl_id, rsi.repl_offset, rsi.repl_stream_db);
             }
-        } else if (server.aof_repl_offsets && !iAmPrimary() && (ret == AOF_OK || ret == AOF_TRUNCATED)) {
+        } else if (server.aof_replication_alignment && !iAmPrimary() && (ret == AOF_OK || ret == AOF_TRUNCATED)) {
             serverLog(LL_NOTICE, "The append only file doesn't end with a recorded replication offset, so this "
                                  "replica will need a full sync");
         }

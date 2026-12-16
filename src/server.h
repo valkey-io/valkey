@@ -1853,11 +1853,17 @@ typedef enum {
     AOF_FILE_TYPE_INCR = 'i', /* INCR file */
 } aof_file_type;
 
+/* Values for aof-replication-alignment config. */
+#define AOF_REPL_ALIGN_NO 0
+#define AOF_REPL_ALIGN_OFFSET 1
+#define AOF_REPL_ALIGN_UNIFIED 2
+
 typedef struct {
     sds file_name;           /* file name */
     long long file_seq;      /* file sequence */
     aof_file_type file_type; /* file type */
     int integrity;           /* Written with integrity headers. */
+    int repl_aligned;        /* Written in unified replication stream mode (aof-replication-alignment unified). */
     int has_checksum;        /* Whether last_checksum is known. */
     uint64_t last_checksum;  /* For a base, the running checksum when it was created, where the
                                 first INCR file's chain starts. */
@@ -1886,6 +1892,8 @@ typedef struct {
     int has_reploff;
     char replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
     int has_replid;
+    long long ts; /* Optional block timestamp (unified mode with aof-timestamp-enabled). */
+    int has_ts;
 } aofHeader;
 
 /*-----------------------------------------------------------------------------
@@ -2221,10 +2229,17 @@ struct valkeyServer {
     int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
     uint64_t aof_running_checksum;      /* Current AOF running checksum */
 
-    int aof_repl_offsets;                         /* Record the replication offset in AOF headers. */
+    int aof_replication_alignment;                /* AOF_REPL_ALIGN_(NO|OFFSET|UNIFIED) */
+    int aof_unified_active;                       /* Current INCR file tees the exact replication byte stream. */
     char aof_last_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID last recorded in the current INCR file. */
-    bool aof_repl_offsets_suspended;              /* Replica-only write bypassed AOF; suspend reploff until rewrite. */
-    bool aof_repl_diverged_during_rewrite;        /* Replica-only write occurred after the active rewrite forked. */
+    bool aof_repl_offsets_suspended;              /* AOF/replication diverged; suspend reploff until rewrite. */
+    bool aof_repl_diverged_during_rewrite;        /* Divergence occurred after the active rewrite forked. */
+    long long aof_flushed_reploff;                /* Highest unified offset written to disk (-1 if none). */
+    long long aof_buf_start_reploff;              /* Starting repl offset of aof_buf in unified mode (-1 if none). */
+    bool aof_bio_flush_is_unified;                /* In-flight BIO AOF flush is a unified block. */
+    long long aof_bio_flush_end_reploff;          /* End repl offset of in-flight BIO AOF flush (-1 if none). */
+    bool aof_retry_is_unified;                    /* Pending aof_retry_buf is a unified block. */
+    long long aof_retry_end_reploff;              /* End repl offset of pending aof_retry_buf (-1 if none). */
 
     uint64_t aof_rewrite_base_checksum;        /* AOF running checksum at the start of rewrite */
     int aof_rewrite_integrity;                 /* The INCR file opened at the start of rewrite has integrity headers. */
@@ -3544,6 +3559,7 @@ void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen);
 void resetReplicationBuffer(void);
 void feedReplicationBuffer(char *buf, size_t len);
+void feedReplicationBufferNoAof(char *buf, size_t len);
 void freeReplicaReferencedReplBuffer(client *replica);
 void replicationFeedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc);
 void updateReplicasWaitingBgsave(int bgsaveerr, int type);
@@ -3631,6 +3647,13 @@ int rewriteAppendOnlyFileBackground(void);
 int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi);
 void aofRecordReplicationOffset(void);
 void aofMarkReplOffsetDiverged(void);
+void aofMarkUnifiedDiverged(const char *reason);
+void aofMarkUnifiedDivergedNoReplidRotate(const char *reason);
+void aofMarkAofOnlyWriteDiverged(void);
+bool aofUnifiedStreamActive(void);
+int aofManifestHasReplAligned(aofManifest *am);
+void aofUnifiedOnDemotion(void);
+void aofUnifiedOnPromotion(void);
 void stopAppendOnly(void);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);

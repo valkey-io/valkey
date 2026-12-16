@@ -233,6 +233,8 @@ int processAnnotations(FILE *fp, char *filename, int last_file, off_t size) {
         return -1;
     }
 
+    int has_hdr_ts = 0;
+    long long hdr_ts = 0;
     if (integrity_chain_active && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
         aofHeader hdr;
         const char *err;
@@ -268,36 +270,53 @@ int processAnnotations(FILE *fp, char *filename, int last_file, off_t size) {
         block_end = current_pos + hdr.len;
 
         expected_running_checksum = computed_checksum;
-    } else if (last_file && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
+        /* Only trust the header timestamp after the integrity checksum passes. */
+        if (hdr.has_ts) {
+            has_hdr_ts = 1;
+            hdr_ts = hdr.ts;
+        }
+    } else if ((last_file || to_timestamp) && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
         /* Without integrity, the server still uses the headers for the replication
-         * offset with aof-replication-offset, and then truncates a torn last block
-         * as a whole. Check the same way, which is also fine without that config. */
+         * offset with aof-replication-alignment, and then truncates a torn last
+         * block as a whole. Check the same way, which is also fine without that config. */
         aofHeader hdr;
         const char *err;
         off_t current_pos = ftello(fp);
         if (aofParseHeader(buf, strlen(buf), &hdr, &err) == C_OK) {
-            if (hdr.len > size - current_pos) {
-                ERROR("AOF block of %lld bytes extends past the end of the file", hdr.len);
-                return -1;
+            if (last_file) {
+                if (hdr.len > size - current_pos) {
+                    ERROR("AOF block of %lld bytes extends past the end of the file", hdr.len);
+                    return -1;
+                }
+                if (epos >= block_end) {
+                    block_start = epos;
+                    block_payload_start = current_pos;
+                    block_end = current_pos + hdr.len;
+                }
             }
-            if (epos >= block_end) {
-                block_start = epos;
-                block_payload_start = current_pos;
-                block_end = current_pos + hdr.len;
+            if (hdr.has_ts) {
+                has_hdr_ts = 1;
+                hdr_ts = hdr.ts;
             }
         }
     }
 
-    if (to_timestamp && strncmp(buf, "#TS:", 4) == 0) {
-        char *endptr;
-        errno = 0;
-        time_t ts = strtol(buf + 4, &endptr, 10);
-        if (errno != 0 || *endptr != '\r') {
-            printf("Invalid timestamp annotation\n");
-            exit(1);
+    if (to_timestamp && (has_hdr_ts || strncmp(buf, "#TS:", 4) == 0)) {
+        long long ts;
+        if (has_hdr_ts) {
+            ts = hdr_ts;
+        } else {
+            char *endptr;
+            errno = 0;
+            ts = strtoll(buf + 4, &endptr, 10);
+            if (errno != 0 || *endptr != '\r') {
+                printf("Invalid timestamp annotation\n");
+                exit(1);
+            }
         }
-        if (ts <= to_timestamp) return 1;
-        /* A timestamp inside a block is truncated together with its block. */
+        if (ts <= (long long)to_timestamp) return 1;
+        /* A timestamp inside a block is truncated together with its block;
+         * a header timestamp truncates right before its own header. */
         off_t trunc_pos = epos < block_end ? block_start : epos;
         if (trunc_pos == 0) {
             printf("AOF %s has nothing before timestamp %jd, "

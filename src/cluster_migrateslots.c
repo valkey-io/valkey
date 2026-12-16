@@ -2913,8 +2913,8 @@ void clusterCommandSyncSlots(client *c) {
         return;
     }
 
-    /* Commands only used by primary (ignored on replica) */
-    if (c->flag.primary) return;
+    /* Commands only used by primary (ignored on replica and AOF replay) */
+    if (c->flag.primary || c->id == CLIENT_ID_AOF) return;
     if (!strcasecmp(objectGetVal(c->argv[2]), "snapshot-eof")) {
         /* CLUSTER SYNCSLOTS SNAPSHOT-EOF */
         clusterCommandSyncSlotsSnapshotEof(c);

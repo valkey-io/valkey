@@ -31,6 +31,8 @@ int rewriteAppendOnlyFileRio(rio *aof);
 aofManifest *aofManifestCreate(void);
 sds getAofManifestFileName(void);
 int openNewIncrAofForAppend(void);
+aofManifest *aofLoadManifestFromFile(sds am_filepath, int *checksum_mismatch);
+sds getAofManifestAsString(aofManifest *am);
 }
 
 /* A buffer rio whose write fails on the Nth SELECT command header. */
@@ -551,4 +553,323 @@ TEST(AofFlushTest, shortWriteRetryOnNewIncrFileLeavesNoHole) {
     server.aof_manifest = NULL;
     server.aof_dirname = old_dirname;
     server.aof_fsync = old_fsync;
+}
+
+/* Unified stream active predicate follows aof_unified_active, suspension,
+ * primary role, and AOF state; divergence clears aof_unified_active and resets
+ * aof_selected_db so subsequent non-unified writes emit SELECT. */
+TEST(AofLoadTest, unifiedStreamActiveAndDivergence) {
+    setupAofLoadEnv();
+    int old_align = server.aof_replication_alignment;
+    int old_active = server.aof_unified_active;
+    bool old_susp = server.aof_repl_offsets_suspended;
+    bool old_div = server.aof_repl_diverged_during_rewrite;
+    char *old_host = server.primary_host;
+    int old_state = server.aof_state;
+    int old_db = server.aof_selected_db;
+    long long old_flushed = server.aof_flushed_reploff;
+    int old_repl_allowed = server.replication_allowed;
+    int old_loading = server.loading;
+    char old_replid[CONFIG_RUN_ID_SIZE + 1];
+    char old_replid2[CONFIG_RUN_ID_SIZE + 1];
+    long long old_second_off = server.second_replid_offset;
+    memcpy(old_replid, server.replid, sizeof(old_replid));
+    memcpy(old_replid2, server.replid2, sizeof(old_replid2));
+
+    server.aof_replication_alignment = AOF_REPL_ALIGN_UNIFIED;
+    server.aof_unified_active = 0;
+    server.aof_repl_offsets_suspended = false;
+    server.primary_host = NULL;
+    server.aof_state = AOF_ON;
+    server.replication_allowed = 1;
+    server.loading = 0;
+    EXPECT_FALSE(aofUnifiedStreamActive());
+
+    server.aof_unified_active = 1;
+    EXPECT_TRUE(aofUnifiedStreamActive());
+
+    server.aof_state = AOF_WAIT_REWRITE;
+    EXPECT_TRUE(aofUnifiedStreamActive());
+
+    server.aof_state = AOF_OFF;
+    EXPECT_FALSE(aofUnifiedStreamActive());
+
+    server.aof_state = AOF_ON;
+    server.aof_selected_db = 3;
+    server.aof_flushed_reploff = 500;
+    aofMarkReplOffsetDiverged();
+    EXPECT_FALSE(aofUnifiedStreamActive());
+    EXPECT_EQ(server.aof_unified_active, 0);
+    EXPECT_TRUE(server.aof_repl_offsets_suspended);
+    EXPECT_EQ(server.aof_selected_db, -1);
+    EXPECT_EQ(server.aof_flushed_reploff, -1);
+
+    /* Even while already suspended during a recovery rewrite, an AOF-only write
+     * must still set aof_repl_diverged_during_rewrite when unified is configured. */
+    server.aof_repl_diverged_during_rewrite = false;
+    aofMarkAofOnlyWriteDiverged();
+    EXPECT_TRUE(server.aof_repl_diverged_during_rewrite);
+
+    server.aof_replication_alignment = old_align;
+    server.aof_unified_active = old_active;
+    server.aof_repl_offsets_suspended = old_susp;
+    server.aof_repl_diverged_during_rewrite = old_div;
+    server.primary_host = old_host;
+    server.aof_state = old_state;
+    server.aof_selected_db = old_db;
+    server.aof_flushed_reploff = old_flushed;
+    server.replication_allowed = old_repl_allowed;
+    server.loading = old_loading;
+    memcpy(server.replid, old_replid, sizeof(old_replid));
+    memcpy(server.replid2, old_replid2, sizeof(old_replid2));
+    server.second_replid_offset = old_second_off;
+}
+
+/* Unified INCR AOF containing PING (even when PING is disabled/removed from
+ * server.commands), PUBLISH, SPUBLISH, REPLCONF GETACK, and MULTI/EXEC
+ * wrapping PUBLISH must replay cleanly with inline ts: in #HDR:v1. */
+TEST(AofLoadTest, unifiedAofReplaySkipsEphemeralReplicationCommands) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-unified-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aof_name[] = "appendonly.aof.1.incr.aof";
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+
+    const char payload[] =
+        "*3\r\n$3\r\nSET\r\n$2\r\nu1\r\n$2\r\nv1\r\n"
+        "*1\r\n$4\r\nPING\r\n"
+        "*3\r\n$7\r\nPUBLISH\r\n$2\r\nch\r\n$3\r\nmsg\r\n"
+        "*3\r\n$8\r\nSPUBLISH\r\n$3\r\nsch\r\n$4\r\nsmsg\r\n"
+        "*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n"
+        "*1\r\n$5\r\nMULTI\r\n"
+        "*3\r\n$7\r\nPUBLISH\r\n$2\r\nch\r\n$4\r\nmsg2\r\n"
+        "*1\r\n$4\r\nEXEC\r\n"
+        "*1\r\n$5\r\nMULTI\r\n"
+        "*3\r\n$3\r\nSET\r\n$2\r\nu2\r\n$2\r\nv2\r\n"
+        "*3\r\n$7\r\nPUBLISH\r\n$2\r\nch\r\n$4\r\nmsg3\r\n"
+        "*1\r\n$4\r\nEXEC\r\n";
+    size_t payload_len = sizeof(payload) - 1;
+    char file_buf[1024];
+    int total_len = snprintf(file_buf, sizeof(file_buf),
+                             "#HDR:v1;len:%zu;replid:0123456789abcdef0123456789abcdef01234567;"
+                             "reploff:%zu;ts:1700000000;\r\n%s",
+                             payload_len, payload_len, payload);
+    if (total_len <= 0 || (size_t)total_len >= sizeof(file_buf) ||
+        writeAllToFile(filepath, file_buf, (size_t)total_len) != 0) {
+        unlink(filepath);
+        rmdir(tmpdir);
+        FAIL() << "failed to write unified AOF fixture";
+    }
+
+    /* Simulate rename-command PING "" by removing ping from server.commands. */
+    sds ping_name = sdsnew("ping");
+    struct serverCommand *saved_ping = lookupCommandBySds(ping_name);
+    if (saved_ping != NULL) hashtableDelete(server.commands, ping_name);
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = tmpdir;
+    int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, (size_t)total_len);
+    server.aof_dirname = old_dirname;
+
+    if (saved_ping != NULL) hashtableAdd(server.commands, saved_ping);
+    sdsfree(ping_name);
+
+    robj *k1 = createStringObject("u1", 2);
+    robj *k2 = createStringObject("u2", 2);
+    robj *v1 = lookupKeyRead(server.db[0], k1);
+    robj *v2 = lookupKeyRead(server.db[0], k2);
+
+    EXPECT_EQ(ret, AOF_OK);
+    EXPECT_NE(v1, (robj *)NULL);
+    EXPECT_NE(v2, (robj *)NULL);
+    if (v1 != NULL) {
+        EXPECT_STREQ((char *)objectGetVal(v1), "v1");
+    }
+    if (v2 != NULL) {
+        EXPECT_STREQ((char *)objectGetVal(v2), "v2");
+    }
+
+    /* Verify rename-command SET PUBLISH still executes SET (lookup runs first),
+     * while a renamed PUBLISH (mypub) is still skipped by proc identity. */
+    sds pub_name = sdsnew("publish");
+    sds set_name = sdsnew("set");
+    struct serverCommand *saved_pub = lookupCommandBySds(pub_name);
+    struct serverCommand *saved_set = lookupCommandBySds(set_name);
+    if (saved_pub != NULL && saved_set != NULL) {
+        sds orig_pub_cname = saved_pub->current_name;
+        sds orig_set_cname = saved_set->current_name;
+        hashtableDelete(server.commands, pub_name);
+        hashtableDelete(server.commands, set_name);
+        saved_pub->current_name = sdsnew("mypub");
+        saved_set->current_name = sdsnew("publish");
+        hashtableAdd(server.commands, saved_pub);
+        hashtableAdd(server.commands, saved_set);
+
+        const char renamed_payload[] =
+            "*3\r\n$7\r\nPUBLISH\r\n$3\r\nrk1\r\n$3\r\nrv1\r\n"
+            "*3\r\n$5\r\nMYPUB\r\n$2\r\nch\r\n$3\r\nmsg\r\n";
+        size_t rlen = sizeof(renamed_payload) - 1;
+        EXPECT_EQ(writeAllToFile(filepath, renamed_payload, rlen), 0);
+        server.aof_dirname = tmpdir;
+        int rret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, rlen);
+        server.aof_dirname = old_dirname;
+        EXPECT_EQ(rret, AOF_OK);
+
+        robj *rk1 = createStringObject("rk1", 3);
+        robj *rv1 = lookupKeyRead(server.db[0], rk1);
+        EXPECT_NE(rv1, (robj *)NULL);
+        if (rv1 != NULL) {
+            EXPECT_STREQ((char *)objectGetVal(rv1), "rv1");
+        }
+        decrRefCount(rk1);
+
+        hashtableDelete(server.commands, saved_pub->current_name);
+        hashtableDelete(server.commands, saved_set->current_name);
+        sdsfree(saved_pub->current_name);
+        sdsfree(saved_set->current_name);
+        saved_pub->current_name = orig_pub_cname;
+        saved_set->current_name = orig_set_cname;
+        hashtableAdd(server.commands, saved_pub);
+        hashtableAdd(server.commands, saved_set);
+    }
+    sdsfree(pub_name);
+    sdsfree(set_name);
+
+    /* Verify rename-command PING "" + rename-command INCRBY PING:
+     * 1-arg canonical PING is skipped via arity-mismatch fallback,
+     * 3-arg PING counter 7 executes INCRBY, and malformed 2-arg PING fails. */
+    sds incrby_name = sdsnew("incrby");
+    sds ping_alias_name = sdsnew("ping");
+    struct serverCommand *saved_ping2 = lookupCommandBySds(ping_alias_name);
+    struct serverCommand *saved_incrby = lookupCommandBySds(incrby_name);
+    if (saved_ping2 != NULL && saved_incrby != NULL) {
+        sds orig_incrby_cname = saved_incrby->current_name;
+        hashtableDelete(server.commands, ping_alias_name);
+        hashtableDelete(server.commands, incrby_name);
+        saved_incrby->current_name = sdsnew("ping");
+        hashtableAdd(server.commands, saved_incrby);
+
+        const char alias_payload[] =
+            "*1\r\n$4\r\nPING\r\n"
+            "*3\r\n$4\r\nPING\r\n$7\r\ncounter\r\n$1\r\n7\r\n";
+        size_t alen = sizeof(alias_payload) - 1;
+        EXPECT_EQ(writeAllToFile(filepath, alias_payload, alen), 0);
+        server.aof_dirname = tmpdir;
+        int aret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, alen);
+        server.aof_dirname = old_dirname;
+        EXPECT_EQ(aret, AOF_OK);
+
+        robj *ck = createStringObject("counter", 7);
+        robj *cv = lookupKeyRead(server.db[0], ck);
+        EXPECT_NE(cv, (robj *)NULL);
+        if (cv != NULL) {
+            long long cval = 0;
+            EXPECT_EQ(getLongLongFromObject(cv, &cval), C_OK);
+            EXPECT_EQ(cval, 7);
+        }
+        decrRefCount(ck);
+
+        const char bad_alias_payload[] = "*2\r\n$4\r\nPING\r\n$7\r\ncounter\r\n";
+        size_t blen = sizeof(bad_alias_payload) - 1;
+        EXPECT_EQ(writeAllToFile(filepath, bad_alias_payload, blen), 0);
+        server.aof_dirname = tmpdir;
+        int bret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, blen);
+        server.aof_dirname = old_dirname;
+        EXPECT_EQ(bret, AOF_FAILED);
+
+        hashtableDelete(server.commands, saved_incrby->current_name);
+        sdsfree(saved_incrby->current_name);
+        saved_incrby->current_name = orig_incrby_cname;
+        hashtableAdd(server.commands, saved_incrby);
+        hashtableAdd(server.commands, saved_ping2);
+    }
+    sdsfree(incrby_name);
+    sdsfree(ping_alias_name);
+
+    decrRefCount(k1);
+    decrRefCount(k2);
+    unlink(filepath);
+    rmdir(tmpdir);
+}
+
+/* Manifest files round-trip the per-file `repl-aligned 1` flag alongside
+ * `integrity 1` and verify manifest checksum validation (both match and
+ * deliberate mismatch). */
+TEST(AofLoadTest, unifiedManifestRoundTrip) {
+    setupAofLoadEnv();
+    crc64_init();
+    int old_integrity = server.aof_integrity_check;
+    server.aof_integrity_check = 1;
+
+    char tmpdir[] = "/tmp/valkey-aof-manifest-XXXXXX";
+    if (mkdtemp(tmpdir) == NULL) {
+        server.aof_integrity_check = old_integrity;
+        FAIL() << "mkdtemp failed";
+    }
+    char mpath[256];
+    snprintf(mpath, sizeof(mpath), "%s/appendonly.aof.manifest", tmpdir);
+
+    const char body[] =
+        "file appendonly.aof.1.base.rdb seq 1 type b integrity 1 checksum 0\n"
+        "file appendonly.aof.1.incr.aof seq 1 type i integrity 1 repl-aligned 1\n"
+        "file appendonly.aof.2.incr.aof seq 2 type i integrity 1\n";
+    uint64_t crc = crc64(0, (const unsigned char *)body, sizeof(body) - 1);
+    EXPECT_NE(crc, 0u);
+
+    char manifest_buf[512];
+    int mlen = snprintf(manifest_buf, sizeof(manifest_buf), "%s# manifest-checksum: %llu\n", body,
+                        (unsigned long long)crc);
+    aofManifest *am = NULL;
+    aofManifest *bad_am = NULL;
+    if (mlen > 0 && writeAllToFile(mpath, manifest_buf, (size_t)mlen) == 0) {
+        sds mpath_sds = sdsnew(mpath);
+        int mismatch = 0;
+        am = aofLoadManifestFromFile(mpath_sds, &mismatch);
+        EXPECT_NE(am, (aofManifest *)NULL);
+        EXPECT_EQ(mismatch, 0);
+        if (am != NULL && listLength(am->incr_aof_list) == 2u) {
+            aofInfo *ai1 = (aofInfo *)listNodeValue(listFirst(am->incr_aof_list));
+            aofInfo *ai2 = (aofInfo *)listNodeValue(listLast(am->incr_aof_list));
+            EXPECT_EQ(ai1->repl_aligned, 1);
+            EXPECT_EQ(ai1->integrity, 1);
+            EXPECT_EQ(ai2->repl_aligned, 0);
+            EXPECT_EQ(ai2->integrity, 1);
+            EXPECT_EQ(aofManifestHasReplAligned(am), 1);
+
+            /* Serialize back via getAofManifestAsString() and re-parse to verify round-trip. */
+            sds serialized = getAofManifestAsString(am);
+            EXPECT_NE(strstr(serialized, "repl-aligned 1"), (char *)NULL);
+            EXPECT_EQ(writeAllToFile(mpath, serialized, sdslen(serialized)), 0);
+            int rt_mismatch = 0;
+            aofManifest *rt_am = aofLoadManifestFromFile(mpath_sds, &rt_mismatch);
+            EXPECT_NE(rt_am, (aofManifest *)NULL);
+            EXPECT_EQ(rt_mismatch, 0);
+            if (rt_am != NULL) {
+                EXPECT_EQ(aofManifestHasReplAligned(rt_am), 1);
+                aofManifestFree(rt_am);
+            }
+            sdsfree(serialized);
+        } else {
+            ADD_FAILURE() << "expected 2 INCR entries in manifest";
+        }
+
+        /* Corrupt a byte in the body and confirm checksum mismatch is caught. */
+        manifest_buf[sizeof(body) - 3] = '0';
+        EXPECT_EQ(writeAllToFile(mpath, manifest_buf, (size_t)mlen), 0);
+        int bad_mismatch = 0;
+        bad_am = aofLoadManifestFromFile(mpath_sds, &bad_mismatch);
+        EXPECT_EQ(bad_mismatch, 1);
+        sdsfree(mpath_sds);
+    } else {
+        ADD_FAILURE() << "failed to write manifest fixture";
+    }
+
+    if (am != NULL) aofManifestFree(am);
+    if (bad_am != NULL) aofManifestFree(bad_am);
+    server.aof_integrity_check = old_integrity;
+    unlink(mpath);
+    rmdir(tmpdir);
 }

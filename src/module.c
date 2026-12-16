@@ -3863,6 +3863,8 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
 
     if ((target & PROPAGATE_REPL) && !(target & PROPAGATE_AOF)) {
         aofMarkReplOffsetDiverged();
+    } else if ((target & PROPAGATE_AOF) && !(target & PROPAGATE_REPL)) {
+        aofMarkAofOnlyWriteDiverged();
     }
 
     alsoPropagate(ctx->client->db->id, argv, argc, target, slot);

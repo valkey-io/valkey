@@ -259,6 +259,69 @@ TEST(AofHeaderTest, ChecksumBlock) {
     fclose(fp);
 }
 
+TEST(AofHeaderTest, ParsesAndChecksumsTimestampField) {
+    crc64_init();
+    const char *payload = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+    uint64_t seed = 98765;
+    char prefix[160], line[224];
+    snprintf(prefix, sizeof(prefix), "#HDR:v1;len:%zu;replid:%s;reploff:100;ts:1700000000;checksum:",
+             strlen(payload), TEST_REPLID);
+    uint64_t checksum = crc64(seed, (unsigned char *)prefix, strlen(prefix));
+    checksum = crc64(checksum, (unsigned char *)";\r\n", 3);
+    checksum = crc64(checksum, (unsigned char *)payload, strlen(payload));
+    snprintf(line, sizeof(line), "%s%llu;\r\n", prefix, (unsigned long long)checksum);
+
+    aofHeader hdr;
+    ASSERT_EQ(parseHeader(line, &hdr), C_OK);
+    ASSERT_TRUE(hdr.has_ts);
+    ASSERT_EQ(hdr.ts, 1700000000LL);
+    ASSERT_EQ(hdr.checksum, checksum);
+
+    /* Unmodified header matches checksum. */
+    FILE *fp = tmpfile();
+    ASSERT_NE(fp, (FILE *)NULL);
+    fputs(payload, fp);
+    rewind(fp);
+    uint64_t computed = aofChecksumHeader(seed, line, strlen(line), &hdr);
+    ASSERT_EQ(aofChecksumBlock(fp, hdr.len, NULL, &computed), C_OK);
+    ASSERT_EQ(computed, hdr.checksum);
+
+    /* Modifying a single digit in ts: must break checksum verification. */
+    char *ts_pos = strstr(line, "ts:1700000000;");
+    ASSERT_NE(ts_pos, (char *)NULL);
+    ts_pos[12] = '1'; /* 1700000001 */
+    ASSERT_EQ(parseHeader(line, &hdr), C_OK);
+    ASSERT_EQ(hdr.ts, 1700000001LL);
+    rewind(fp);
+    computed = aofChecksumHeader(seed, line, strlen(line), &hdr);
+    ASSERT_EQ(aofChecksumBlock(fp, hdr.len, NULL, &computed), C_OK);
+    ASSERT_NE(computed, hdr.checksum);
+    fclose(fp);
+}
+
+TEST(AofHeaderTest, RejectsMalformedTimestampFields) {
+    aofHeader valid_hdr;
+    ASSERT_EQ(parseHeader("#HDR:v1;len:45;ts:0;\r\n", &valid_hdr), C_OK);
+    ASSERT_TRUE(valid_hdr.has_ts);
+    ASSERT_EQ(valid_hdr.ts, 0LL);
+
+    const char *invalid[] = {
+        "#HDR:v1;len:45;ts:-1;\r\n",
+        "#HDR:v1;len:45;ts:-0;\r\n",
+        "#HDR:v1;len:45;ts:+1;\r\n",
+        "#HDR:v1;len:45;ts:00;\r\n",
+        "#HDR:v1;len:45;ts:07;\r\n",
+        "#HDR:v1;len:45;ts:;\r\n",
+        "#HDR:v1;len:45;ts:12x;\r\n",
+        "#HDR:v1;len:45;ts:9223372036854775808;\r\n",
+        "#HDR:v1;len:45;ts:100;ts:200;\r\n",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        aofHeader hdr;
+        ASSERT_EQ(parseHeader(invalid[i], &hdr), C_ERR) << invalid[i];
+    }
+}
+
 extern "C" ssize_t aofWrite(int fd, const char *buf, size_t len);
 
 /* A write that stops early, e.g. on a full disk, returns how much was written, so

@@ -241,7 +241,7 @@ void serverLogRaw(int level, const char *msg) {
         } else if (pid != server.pid) {
             role_index = 1; /* RDB / AOF writing child. */
         } else {
-            role_index = (server.primary_host ? 2 : 3); /* Replica or Primary. */
+            role_index = (atomic_load_explicit(&server.primary_host, memory_order_acquire) ? 2 : 3); /* Replica or Primary. */
         }
         switch (server.log_format) {
         case LOG_FORMAT_LOGFMT:
@@ -1488,53 +1488,81 @@ void exitExecutionUnit(void) {
     --server.execution_nesting;
 }
 
+static void processChildExit(pid_t pid, int statloc) {
+    int exitcode = WIFEXITED(statloc) ? WEXITSTATUS(statloc) : -1;
+    int bysignal = 0;
+
+    if (WIFSIGNALED(statloc)) bysignal = WTERMSIG(statloc);
+
+    /* sigKillChildHandler catches the signal and calls _exit(), but we
+     * must make sure not to flag lastbgsave_status, etc incorrectly.
+     * We could directly terminate the child process via SIGUSR1
+     * without handling it */
+    if (exitcode == SERVER_CHILD_NOERROR_RETVAL) {
+        bysignal = SIGUSR1;
+        exitcode = 1;
+    }
+
+    if (pid == server.child_pid) {
+        if (!bysignal && exitcode == 0) receiveChildInfo();
+        if (server.child_type == CHILD_TYPE_RDB) {
+            backgroundSaveDoneHandler(exitcode, bysignal);
+        } else if (server.child_type == CHILD_TYPE_AOF) {
+            backgroundRewriteDoneHandler(exitcode, bysignal);
+        } else if (server.child_type == CHILD_TYPE_MODULE) {
+            ModuleForkDoneHandler(exitcode, bysignal);
+        } else if (server.child_type == CHILD_TYPE_SLOT_MIGRATION) {
+            backgroundSlotMigrationDoneHandler(exitcode, bysignal);
+        } else {
+            serverPanic("Unknown child type %d for child pid %d", server.child_type, server.child_pid);
+            exit(1);
+        }
+        resetChildState();
+    } else {
+        if (!scriptingEngineDebuggerRemoveChild(pid)) {
+            serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
+        }
+    }
+}
+
 void checkChildrenDone(void) {
     int statloc = 0;
     pid_t pid;
 
     if ((pid = waitpid(-1, &statloc, WNOHANG)) != 0) {
-        int exitcode = WIFEXITED(statloc) ? WEXITSTATUS(statloc) : -1;
-        int bysignal = 0;
-
-        if (WIFSIGNALED(statloc)) bysignal = WTERMSIG(statloc);
-
-        /* sigKillChildHandler catches the signal and calls _exit(), but we
-         * must make sure not to flag lastbgsave_status, etc incorrectly.
-         * We could directly terminate the child process via SIGUSR1
-         * without handling it */
-        if (exitcode == SERVER_CHILD_NOERROR_RETVAL) {
-            bysignal = SIGUSR1;
-            exitcode = 1;
-        }
-
         if (pid == -1) {
             serverLog(LL_WARNING,
                       "waitpid() returned an error: %s. "
                       "child_type: %s, child_pid = %d",
                       strerror(errno), strChildType(server.child_type), (int)server.child_pid);
-        } else if (pid == server.child_pid) {
-            if (!bysignal && exitcode == 0) receiveChildInfo();
-            if (server.child_type == CHILD_TYPE_RDB) {
-                backgroundSaveDoneHandler(exitcode, bysignal);
-            } else if (server.child_type == CHILD_TYPE_AOF) {
-                backgroundRewriteDoneHandler(exitcode, bysignal);
-            } else if (server.child_type == CHILD_TYPE_MODULE) {
-                ModuleForkDoneHandler(exitcode, bysignal);
-            } else if (server.child_type == CHILD_TYPE_SLOT_MIGRATION) {
-                backgroundSlotMigrationDoneHandler(exitcode, bysignal);
-            } else {
-                serverPanic("Unknown child type %d for child pid %d", server.child_type, server.child_pid);
-                exit(1);
-            }
-            resetChildState();
         } else {
-            if (!scriptingEngineDebuggerRemoveChild(pid)) {
-                serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
-            }
+            processChildExit(pid, statloc);
         }
 
         /* start any pending forks immediately. */
         replicationStartPendingFork();
+    }
+}
+
+/* Kill the RDB child and synchronously reap it and run its completion
+ * handler. Keyed to the replica full-sync load path (before loading blocks
+ * the main thread) so that modules get FORK_CHILD_DIED immediately rather
+ * than waiting for serverCron after the load. */
+void killRDBChildAndWait(void) {
+    if (server.child_type != CHILD_TYPE_RDB) return;
+    pid_t child_pid = server.child_pid;
+    killRDBChild();
+
+    int statloc = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child_pid, &statloc, 0);
+    } while (waited == -1 && errno == EINTR);
+
+    if (waited == child_pid) {
+        processChildExit(child_pid, statloc);
+    } else if (waited == -1) {
+        serverLog(LL_WARNING, "waitpid() returned an error while killing RDB child: %s", strerror(errno));
     }
 }
 

@@ -303,7 +303,7 @@ typedef struct ValkeyModuleBlockedClient {
                                                          in thread safe contexts. */
     int dbid;                                         /* Database number selected by the original client. */
     int blocked_on_keys;                              /* If blocked via VM_BlockClientOnKeys(). */
-    int unblocked;                                    /* Already on the moduleUnblocked list. */
+    _Atomic(int) unblocked;                           /* Already on the moduleUnblocked list. */
     monotime background_timer;                        /* Timer tracking the start of background work */
     uint64_t background_duration;                     /* Current command background time duration.
                                                          Used for measuring latency of blocking cmds */
@@ -8560,7 +8560,7 @@ void VM_LatencyAddSample(const char *event, mstime_t latency) {
 int isModuleClientUnblocked(client *c) {
     ValkeyModuleBlockedClient *bc = c->bstate->module_blocked_handle;
 
-    return bc->unblocked == 1;
+    return atomic_load_explicit(&bc->unblocked, memory_order_acquire) == 1;
 }
 
 /* This is called from blocked.c in order to unblock a client: may be called
@@ -8606,7 +8606,7 @@ void unblockClientFromModule(client *c) {
      * responsibility, and if they fail to do so memory may leak. Ideally they
      * should implement the disconnect and timeout callbacks and call
      * VM_UnblockClient, but any other way is also acceptable. */
-    if (bc->blocked_on_keys && !bc->unblocked) moduleUnblockClient(c);
+    if (bc->blocked_on_keys && !atomic_load_explicit(&bc->unblocked, memory_order_acquire)) moduleUnblockClient(c);
 
     bc->client = NULL;
 }
@@ -8692,7 +8692,7 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     if (bc->client) bc->reply_client->resp = bc->client->resp;
     bc->dbid = c->db->id;
     bc->blocked_on_keys = keys != NULL;
-    bc->unblocked = 0;
+    atomic_init(&bc->unblocked, 0);
     bc->background_timer = 0;
     bc->background_duration = 0;
 
@@ -8976,7 +8976,7 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
     /* Protect against re-processing: don't serve clients that are already
      * in the unblocking list for any reason (including VM_UnblockClient()
      * explicit call). See #6798. */
-    if (bc->unblocked) return 0;
+    if (atomic_load_explicit(&bc->unblocked, memory_order_acquire)) return 0;
 
     ValkeyModuleCtx ctx;
     moduleCreateContext(&ctx, bc->module, VALKEYMODULE_CTX_BLOCKED_REPLY);
@@ -9202,7 +9202,7 @@ void VM_SignalKeyAsReady(ValkeyModuleCtx *ctx, ValkeyModuleString *key) {
 int moduleUnblockClientByHandle(ValkeyModuleBlockedClient *bc, void *privdata) {
     pthread_mutex_lock(&moduleUnblockedClientsMutex);
     if (!bc->blocked_on_keys) bc->privdata = privdata;
-    bc->unblocked = 1;
+    atomic_store_explicit(&bc->unblocked, 1, memory_order_release);
     if (listLength(moduleUnblockedClients) == 0) {
         if (write(server.module_pipe[1], "A", 1) != 1) {
             /* Ignore the error, this is best-effort. */
@@ -9267,7 +9267,7 @@ int VM_UnblockClient(ValkeyModuleBlockedClient *bc, void *privdata) {
             errno = ENOTSUP;
             return VALKEYMODULE_ERR;
         }
-        if (bc->unblocked) return VALKEYMODULE_OK;
+        if (atomic_load_explicit(&bc->unblocked, memory_order_acquire)) return VALKEYMODULE_OK;
         if (bc->client) moduleBlockedClientTimedOut(bc->client, 1);
     }
     moduleUnblockClientByHandle(bc, privdata);
@@ -9452,7 +9452,7 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     /* Protect against re-processing: don't serve clients that are already
      * in the unblocking list for any reason (including VM_UnblockClient()
      * explicit call). See #6798. */
-    if (bc->unblocked) return;
+    if (atomic_load_explicit(&bc->unblocked, memory_order_acquire)) return;
 
     ValkeyModuleCtx ctx;
     int flags = VALKEYMODULE_CTX_BLOCKED_TIMEOUT;

@@ -239,6 +239,17 @@ void loadingProgressCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t
     LogNumericEvent(ctx, keyname, ei->progress);
 }
 
+void forkChildCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data)
+{
+    VALKEYMODULE_NOT_USED(e);
+    VALKEYMODULE_NOT_USED(data);
+
+    char *keyname = (sub == VALKEYMODULE_SUBEVENT_FORK_CHILD_BORN) ?
+        "fork-child-born" : "fork-child-died";
+    ValkeyModule_Log(ctx, "warning", "module-event-%s", keyname);
+    LogNumericEvent(ctx, keyname, 0);
+}
+
 void shutdownCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data)
 {
     VALKEYMODULE_NOT_USED(e);
@@ -505,6 +516,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModuleEvent_Loading, loadingCallback);
     ValkeyModule_SubscribeToServerEvent(ctx,
         ValkeyModuleEvent_LoadingProgress, loadingProgressCallback);
+    ValkeyModule_SubscribeToServerEvent(ctx,
+        ValkeyModuleEvent_ForkChild, forkChildCallback);
 
     /* other hooks */
     ValkeyModule_SubscribeToServerEvent(ctx,

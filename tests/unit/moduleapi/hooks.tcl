@@ -359,6 +359,40 @@ tags "modules" {
             set replica_stdout [srv 0 stdout]
         }
 
+        # A replica killing its RDB child before a full-sync load must fire
+        # FORK_CHILD_DIED before blocking in the load, not later in serverCron.
+        start_server {} {
+            test {Test fork-child-died event is fired before loading primary RDB} {
+                r module load $testmodule
+                set replica [srv 0 client]
+                $replica replicaof $master_host $master_port
+                wait_replica_online $master
+                wait_done_loading r
+
+                $replica replicaof no one
+                $replica set fork_event_key v
+                $replica config set save ""
+                $replica config set rdb-key-save-delay 100000000
+                $replica bgsave
+                wait_for_condition 50 100 {
+                    [s rdb_bgsave_in_progress] == 1
+                } else {
+                    fail "bgsave did not start"
+                }
+
+                set loglines [count_log_lines 0]
+                $master debug change-repl-id
+                $replica replicaof $master_host $master_port
+
+                lassign [wait_for_log_messages 0 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines 500 10] _ finished_lineno
+                lassign [wait_for_log_messages 0 {"*module-event-fork-child-died*"} $loglines 500 10] _ died_lineno
+                assert {$died_lineno < $finished_lineno}
+                assert_equal 1 [r hooks.event_count fork-child-born]
+                assert_equal 1 [r hooks.event_count fork-child-died]
+                $replica config set rdb-key-save-delay 0
+            }
+        }
+
         test {Test swapdb hooks} {
             r swapdb 0 10
             assert_equal [r hooks.event_last swapdb-first] 0

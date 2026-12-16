@@ -2931,7 +2931,7 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
                       "any race",
                       (long)server.child_pid);
         }
-        killRDBChild();
+        killRDBChildAndWait();
     }
 
     /* Before loading the DB into memory we need to delete the readable
@@ -5263,10 +5263,9 @@ static bool cachedPrimaryMatchesMyself(void) {
 
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
-    int was_primary = server.primary_host == NULL;
+    int was_primary = atomic_load_explicit(&server.primary_host, memory_order_acquire) == NULL;
 
-    sdsfree(server.primary_host);
-    server.primary_host = NULL;
+    sdsfree(atomic_exchange_explicit(&server.primary_host, NULL, memory_order_acq_rel));
     if (server.primary) {
         /* When joining 'myself' to a new primary, set the dont_cache_primary flag
          * if a full sync is required. This happens when 'myself' was previously
@@ -5286,7 +5285,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
     /* Setting primary_host only after the call to freeClient since it calls
      * replicationHandlePrimaryDisconnection which can trigger a re-connect
      * directly from within that call. */
-    server.primary_host = sdsnew(ip);
+    atomic_store_explicit(&server.primary_host, sdsnew(ip), memory_order_release);
     server.primary_port = port;
 
     /* Clients blocked in primary, now replica.
@@ -5340,7 +5339,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
 
 /* Cancel replication, setting the instance as a primary itself. */
 void replicationUnsetPrimary(void) {
-    if (server.primary_host == NULL) return; /* Nothing to do. */
+    if (atomic_load_explicit(&server.primary_host, memory_order_acquire) == NULL) return; /* Nothing to do. */
 
     /* Fire the primary link modules event. */
     if (server.repl_state == REPL_STATE_CONNECTED)
@@ -5348,8 +5347,7 @@ void replicationUnsetPrimary(void) {
 
     /* Clear primary_host first, since the freeClient calls
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
-    sdsfree(server.primary_host);
-    server.primary_host = NULL;
+    sdsfree(atomic_exchange_explicit(&server.primary_host, NULL, memory_order_acq_rel));
     if (server.primary && server.primary == server.current_client) {
         /* The primary is running this command, so it is still in use until the
          * command returns. Free it then instead of caching it. */

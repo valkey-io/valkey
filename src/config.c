@@ -3327,8 +3327,7 @@ static int setConfigReplicaOfOption(standardConfig *config, sds *argv, int argc,
         return 0;
     }
 
-    sdsfree(server.primary_host);
-    server.primary_host = NULL;
+    sdsfree(atomic_exchange_explicit(&server.primary_host, NULL, memory_order_acq_rel));
     if (!strcasecmp(argv[0], "no") && !strcasecmp(argv[1], "one")) {
         return 1;
     }
@@ -3338,7 +3337,7 @@ static int setConfigReplicaOfOption(standardConfig *config, sds *argv, int argc,
         *err = "Invalid primary port";
         return 0;
     }
-    server.primary_host = sdsnew(argv[0]);
+    atomic_store_explicit(&server.primary_host, sdsnew(argv[0]), memory_order_release);
     server.repl_state = REPL_STATE_CONNECT;
     return 1;
 }

@@ -544,6 +544,11 @@ static mstime_t clusterRaftNodeTimeout(void) {
     return max(server.cluster_node_timeout, 1000);
 }
 
+/* cluster-node-timeout accepts values up to LLONG_MAX. */
+static mstime_t clusterRaftScaledTimeout(mstime_t node_timeout, int factor) {
+    return node_timeout > LLONG_MAX / factor ? LLONG_MAX : node_timeout * factor;
+}
+
 /* Round down to whole cron ticks to fit four heartbeats in the minimum election timeout. */
 static mstime_t clusterRaftHeartbeatInterval(mstime_t node_timeout) {
     mstime_t ticks = node_timeout / 8 / CLUSTER_CRON_PERIOD_MS;
@@ -3661,9 +3666,8 @@ static void clusterRaftAssertLearnerRole(void) {
  * answered our MEET is kept as long as a joiner may defer it, so that we
  * reconnect if the link drops. This assumes that the joiner has the same
  * node timeout as we do. */
-static void clusterRaftReapJoiningStubs(void) {
+static void clusterRaftReapJoiningStubs(mstime_t timeout, mstime_t joiner_timeout) {
     mstime_t now = mstime();
-    mstime_t timeout = max(server.cluster_node_timeout, 1000);
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -3672,7 +3676,7 @@ static void clusterRaftReapJoiningStubs(void) {
         if (node->inbound_link && node->link && now - node->link->ctime > timeout)
             freeClusterLink(node->link);
         if (node->link || node->inbound_link) continue;
-        mstime_t max_age = (node->flags & CLUSTER_NODE_MEET) ? 4 * timeout : timeout;
+        mstime_t max_age = (node->flags & CLUSTER_NODE_MEET) ? joiner_timeout : timeout;
         if (now - node->ctime > max_age) clusterDelNode(node);
     }
     dictReleaseIterator(di);
@@ -3850,12 +3854,13 @@ static void clusterRaftCron(void) {
     clusterRaftState *rs = RAFT_STATE();
     mstime_t now = monotonicMs();
     mstime_t node_timeout = clusterRaftNodeTimeout();
+    mstime_t joiner_timeout = clusterRaftScaledTimeout(node_timeout, 6); /* Outlast the 5T proposal cap. */
 
     clusterRaftAssertLearnerRole();
     /* Synchronize the handoff hold after slot-migration timeout handling. */
     clusterRaftSyncSlotChangePending();
 
-    clusterRaftReapJoiningStubs();
+    clusterRaftReapJoiningStubs(node_timeout, joiner_timeout);
 
     /* Disconnect dead outbound links after node_timeout/2. data_received tracks
      * the last time we got data on our outbound link (HI, AE_ACK, votes).
@@ -3888,8 +3893,7 @@ static void clusterRaftCron(void) {
 
     /* Joiner timeout: if we stepped down to join a cluster but never
      * received AE, revert to singleton leader so the admin can retry. */
-    if (rs->role == RAFT_ROLE_JOINER &&
-        now - rs->joiner_since > server.cluster_node_timeout * 4) {
+    if (rs->role == RAFT_ROLE_JOINER && now - rs->joiner_since > joiner_timeout) {
         serverLog(LL_NOTICE, "Joiner timed out waiting to be added, reverting to singleton leader.");
         rs->role = RAFT_ROLE_LEADER;
         rs->current_term++;
@@ -3935,8 +3939,8 @@ static void clusterRaftCron(void) {
          * time the proposal was sent; a resend to a new leader restarts it.
          * The cap bounds the total time if the leader keeps changing. */
         if (listLength(rs->pending_proposals) > 0) {
-            mstime_t timeout = server.cluster_node_timeout * 3;
-            mstime_t cap = server.cluster_node_timeout * 10;
+            mstime_t timeout = clusterRaftScaledTimeout(node_timeout, 2);
+            mstime_t cap = clusterRaftScaledTimeout(node_timeout, 5);
             listIter ei;
             listNode *eln;
             listRewind(rs->pending_proposals, &ei);

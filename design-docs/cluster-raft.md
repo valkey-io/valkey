@@ -158,7 +158,8 @@ cluster with only one member. Singleton means that it's alone.
 - **Joiner**: A singleton that stepped down to join another cluster.
   Cannot vote, propose, or form a cluster. Waits for AE from the
   leader to receive its NODE_JOIN entry. Reverts to singleton leader
-  after 4× cluster-node-timeout if no AE arrives.
+  after 6T if it has not been added, where
+  T = max(`cluster-node-timeout`, 1000ms).
 - **Learner**: A non-voting member that receives and applies the Raft
   log but is not counted for elections or commit quorum. Learners can
   own slots and act as data primaries or replicas.
@@ -308,9 +309,10 @@ was successfully sent but the leader died before committing, the
 proposal is retried. Duplicate proposals are harmless because all
 entry types are idempotent at apply time.
 
-Pending proposals expire 3× cluster-node-timeout after the last send
-to allow time for a leader election and commit. If a proposal expires,
-the client receives a timeout error.
+Pending proposals expire 2T after the last send to allow time for a
+leader election and commit. Resending restarts this timeout, up to a
+total of 5T from proposal creation. If a proposal expires, the client
+receives a timeout error.
 
 ## Link Identification (HELLO/HI)
 
@@ -361,11 +363,10 @@ to joiner, it cannot:
 
 The worst case on crash is liveness failure (orphaned joiners), not
 safety violation (disjoint clusters). Joiners revert to singleton
-leader after 4× cluster-node-timeout — intentionally longer than
-the proposal expiry (3× cluster-node-timeout) to avoid a race: if
-a re-proposed NODE_JOIN commits and AE is sent to the joiner, the
-joiner must still be waiting. If it reverts first, it bumps its
-term and rejects AE, potentially disrupting the cluster's leader.
+leader after 6T. This gives a retried NODE_JOIN up to its 5T proposal
+cap and leaves time for the joiner to receive the committed entry.
+If it reverts first, it bumps its term and rejects AE, potentially
+disrupting the cluster's leader.
 
 ### Deferred MEET
 

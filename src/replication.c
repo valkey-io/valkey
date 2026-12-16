@@ -792,6 +792,11 @@ void freeReplicaReferencedReplBuffer(client *replica) {
 void feedReplicationBuffer(char *s, size_t len) {
     static long long repl_block_id = 0;
 
+    /* In unified mode, the AOF gets the same bytes. */
+    if (aofUnifiedStreamActive()) {
+        server.aof_buf = sdscatlen(server.aof_buf, s, len);
+        if (server.repl_backlog == NULL) server.primary_repl_offset += len;
+    }
     if (server.repl_backlog == NULL) return;
 
     clusterSlotStatsIncrNetworkBytesOutForReplication(len);
@@ -950,8 +955,8 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
     if (server.primary_host != NULL) return;
 
     /* If there aren't replicas, and there is no backlog buffer to populate,
-     * we can return ASAP. */
-    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) {
+     * we can return ASAP, unless the AOF gets the replication stream. */
+    if (server.repl_backlog == NULL && listLength(server.replicas) == 0 && !aofUnifiedStreamActive()) {
         /* We increment the repl_offset anyway, since we use that for tracking AOF fsyncs
          * even when there's no replication active. This code will not be reached if AOF
          * is also disabled. */
@@ -1723,14 +1728,18 @@ void syncCommand(client *c) {
     if (listLength(server.replicas) == 1 && server.repl_backlog == NULL) {
         /* When we create the backlog from scratch, we always use a new
          * replication ID and clear the ID2, since there is no valid
-         * past history. */
-        changeReplicationId();
-        clearReplicationId2();
+         * past history. In AOF unified mode there is one, because the offset
+         * also grows with each write without a backlog. */
+        bool new_history = !aofUnifiedStreamActive();
+        if (new_history) {
+            changeReplicationId();
+            clearReplicationId2();
+        }
         createReplicationBacklog();
         serverLog(LL_NOTICE,
-                  "Replication backlog created, my new "
+                  "Replication backlog created, my %s"
                   "replication IDs are '%s' and '%s'",
-                  server.replid, server.replid2);
+                  new_history ? "new " : "", server.replid, server.replid2);
     }
 
     /* CASE 1: BGSAVE is in progress, with disk target. */
@@ -5293,6 +5302,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
      * directly from within that call. */
     server.primary_host = sdsnew(ip);
     server.primary_port = port;
+    aofLeaveUnified(); /* The AOF of a replica has the commands that it runs. */
 
     /* Clients blocked in primary, now replica.
      * Note that we need to set the new primary first
@@ -6298,9 +6308,13 @@ void replicationCron(void) {
              * 4. Later we are turned into a replica, connect to the new
              *    primary that will accept our PSYNC request by second
              *    replication ID, but there will be data inconsistency
-             *    because we received writes. */
-            changeReplicationId();
-            clearReplicationId2();
+             *    because we received writes.
+             *
+             * In AOF unified mode the offset is still updated. */
+            if (!aofUnifiedStreamActive()) {
+                changeReplicationId();
+                clearReplicationId2();
+            }
             freeReplicationBacklog();
             serverLog(LL_NOTICE,
                       "Replication backlog freed after %d seconds "

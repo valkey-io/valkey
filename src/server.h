@@ -1853,11 +1853,25 @@ typedef enum {
     AOF_FILE_TYPE_INCR = 'i', /* INCR file */
 } aof_file_type;
 
+/* Values for aof-replication-alignment config. */
+#define AOF_REPL_ALIGN_NO 0
+#define AOF_REPL_ALIGN_OFFSET 1
+#define AOF_REPL_ALIGN_UNIFIED 2
+
+/* What is written to the current INCR file with aof-replication-alignment unified. */
+typedef enum {
+    AOF_UNIFIED_OFF,   /* The same as in the other modes. */
+    AOF_UNIFIED_ON,    /* The replication stream, i.e. each byte that is sent to the replicas. */
+    AOF_UNIFIED_ENDED, /* The replication stream until now. What follows is as with AOF_UNIFIED_OFF, but
+                        * without replication offsets. The next INCR file is started soon. */
+} aofUnifiedState;
+
 typedef struct {
     sds file_name;           /* file name */
     long long file_seq;      /* file sequence */
     aof_file_type file_type; /* file type */
     int integrity;           /* Written with integrity headers. */
+    int repl_aligned;        /* An INCR file written in unified mode (aof-replication-alignment unified). */
     int has_checksum;        /* Whether last_checksum is known. */
     uint64_t last_checksum;  /* For a base, the running checksum when it was created, where the
                                 first INCR file's chain starts. */
@@ -1886,6 +1900,8 @@ typedef struct {
     int has_reploff;
     char replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
     int has_replid;
+    long long ts; /* Unix time of the write, in unified mode with aof-timestamp-enabled. */
+    int has_ts;
 } aofHeader;
 
 /*-----------------------------------------------------------------------------
@@ -2221,10 +2237,11 @@ struct valkeyServer {
     int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
     uint64_t aof_running_checksum;      /* Current AOF running checksum */
 
-    int aof_repl_offsets;                         /* Record the replication offset in AOF headers. */
+    int aof_replication_alignment;                /* AOF_REPL_ALIGN_(NO|OFFSET|UNIFIED) */
+    aofUnifiedState aof_unified;                  /* Whether the current INCR file gets the replication stream. */
     char aof_last_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID last recorded in the current INCR file. */
-    bool aof_repl_offsets_suspended;              /* Replica-only write bypassed AOF; suspend reploff until rewrite. */
-    bool aof_repl_diverged_during_rewrite;        /* Replica-only write occurred after the active rewrite forked. */
+    bool aof_repl_offsets_suspended;              /* AOF and replication diverged; suspend reploff until rewrite. */
+    bool aof_repl_diverged_during_rewrite;        /* They diverged after the active rewrite forked. */
 
     uint64_t aof_rewrite_base_checksum;        /* AOF running checksum at the start of rewrite */
     int aof_rewrite_integrity;                 /* The INCR file opened at the start of rewrite has integrity headers. */
@@ -3631,6 +3648,12 @@ int rewriteAppendOnlyFileBackground(void);
 int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi);
 void aofRecordReplicationOffset(void);
 void aofMarkReplOffsetDiverged(void);
+void aofMarkAofOnlyWriteDiverged(void);
+bool aofUnifiedStreamActive(void);
+void aofUpdateUnified(void);
+void aofLeaveUnified(void);
+bool aofManifestHasReplAligned(aofManifest *am);
+const char *aofReplicationAlignmentState(void);
 void stopAppendOnly(void);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);

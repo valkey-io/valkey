@@ -582,7 +582,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             $replica replicaof no one
             test_config_set $replica appendonly yes
             test_config_set $replica aof-use-rdb-preamble no
-            test_config_set $replica aof-replication-offset yes
+            test_config_set $replica aof-replication-alignment offset
             waitForBgrewriteaof $replica
             set loglines [count_log_lines -1]
             set primary_loglines [count_log_lines 0]

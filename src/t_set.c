@@ -816,6 +816,11 @@ static void addReplySetMembers(client *c, robj *set) {
  * implementation for more info. */
 #define SPOP_MOVE_STRATEGY_MUL 5
 
+/* How many times bigger should be a hashtable encoded set compared to the
+ * requested size for us to pick the elements one by one, instead of visiting
+ * all of them? Read later in the implementation for more info. */
+#define SPOP_SUB_STRATEGY_MUL 20
+
 void spopWithCountCommand(client *c) {
     long l;
     unsigned long count, size;
@@ -928,6 +933,36 @@ void spopWithCountCommand(client *c) {
         lp = lpBatchDelete(lp, ps, count);
         zfree(ps);
         objectSetVal(set, lp);
+    } else if (remaining * SPOP_MOVE_STRATEGY_MUL > count && set->encoding == OBJ_ENCODING_HASHTABLE &&
+               count * SPOP_SUB_STRATEGY_MUL > size) {
+        /* Specialized case for hashtable, when a sizeable share of the elements
+         * is requested. Getting a random element is a lot more expensive than
+         * visiting the next one, so traverse the set once and decide for each
+         * element if it's popped. The safe iterator allows deleting the current
+         * element. */
+        hashtable *ht = objectGetVal(set);
+        hashtableIterator iter;
+        hashtableInitIterator(&iter, ht, HASHTABLE_ITER_SAFE);
+        unsigned long needed = count, unvisited = size;
+        void *next;
+        while (needed > 0 && hashtableNext(&iter, &next)) {
+            if (!selectRandomElement(&needed, &unvisited)) continue;
+            str = next;
+            len = sdslen(next);
+            addReplyBulkCBuffer(c, str, len);
+            propargv[propindex++] = createStringObject(str, len);
+            serverAssert(hashtableDelete(ht, next));
+            /* Replicate/AOF this command as an SREM operation */
+            if (propindex == 2 + batchsize) {
+                alsoPropagate(c->db->id, propargv, propindex, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+                for (unsigned long j = 2; j < propindex; j++) {
+                    decrRefCount(propargv[j]);
+                }
+                propindex = 2;
+            }
+        }
+        hashtableCleanupIterator(&iter);
+        serverAssert(needed == 0);
     } else if (remaining * SPOP_MOVE_STRATEGY_MUL > count) {
         for (unsigned long i = 0; i < count; i++) {
             propargv[propindex] = setTypePopRandom(set);
@@ -1070,9 +1105,9 @@ void spopCommand(client *c) {
  * command is handled by the srandmemberCommand() function itself. */
 
 /* How many times bigger should be the set compared to the requested size
- * for us to don't use the "remove elements" strategy? Read later in the
+ * for us to not use the "visit all elements" strategy? Read later in the
  * implementation for more info. */
-#define SRANDMEMBER_SUB_STRATEGY_MUL 3
+#define SRANDMEMBER_SUB_STRATEGY_MUL 20
 
 /* If client is trying to ask for a very large number of random elements,
  * queuing may consume an unlimited amount of memory, so we want to limit
@@ -1196,42 +1231,30 @@ void srandmemberWithCountCommand(client *c) {
         return;
     }
 
-    /* For CASE 3 and CASE 4 we need an auxiliary hashtable. */
-    hashtable *ht = hashtableCreate(&sdsReplyHashtableType);
-
     /* CASE 3:
      * The number of elements inside the set is not greater than
      * SRANDMEMBER_SUB_STRATEGY_MUL times the number of requested elements.
-     * In this case we create a set from scratch with all the elements, and
-     * subtract random elements to reach the requested number of elements.
+     * In this case we visit the elements in iteration order and decide for each
+     * of them if it's part of the sample, without any temporary copy.
      *
-     * This is done because if the number of requested elements is just
-     * a bit less than the number of elements in the set, the natural approach
-     * used into CASE 4 is highly inefficient. */
+     * This is done because getting a random element, as in CASE 4, is a lot
+     * more expensive than visiting the next one. It also avoids picking the
+     * same elements over and over when the number of requested elements is just
+     * a bit less than the number of elements in the set. */
     if (count * SRANDMEMBER_SUB_STRATEGY_MUL > size) {
-        setTypeIterator *si;
-
-        /* Add all the elements into the temporary hashtable. */
-        si = setTypeInitIterator(set);
-        hashtableExpand(ht, size);
-        while (setTypeNext(si, &str, &len, &llele) != -1) {
+        setTypeIterator *si = setTypeInitIterator(set);
+        unsigned long needed = count, unvisited = size;
+        addReplyArrayLen(c, count);
+        while (needed > 0 && setTypeNext(si, &str, &len, &llele) != -1) {
+            if (!selectRandomElement(&needed, &unvisited)) continue;
             if (str == NULL) {
-                serverAssert(hashtableAdd(ht, (void *)sdsfromlonglong(llele)));
+                addReplyBulkLongLong(c, llele);
             } else {
-                serverAssert(hashtableAdd(ht, (void *)sdsnewlen(str, len)));
+                addReplyBulkCBuffer(c, str, len);
             }
         }
         setTypeReleaseIterator(si);
-        serverAssert(hashtableSize(ht) == size);
-
-        /* Remove random elements to reach the right count. */
-        while (size > count) {
-            void *element;
-            hashtableFairRandomEntry(ht, &element);
-            hashtableDelete(ht, element);
-            sdsfree((sds)element);
-            size--;
-        }
+        serverAssert(needed == 0);
     }
 
     /* CASE 4: We have a big set compared to the requested number of elements.
@@ -1239,6 +1262,7 @@ void srandmemberWithCountCommand(client *c) {
      * to the temporary set, trying to eventually get enough unique elements
      * to reach the specified count. */
     else {
+        hashtable *ht = hashtableCreate(&sdsReplyHashtableType);
         unsigned long added = 0;
         sds sdsele;
 
@@ -1258,10 +1282,8 @@ void srandmemberWithCountCommand(client *c) {
             else
                 sdsfree(sdsele);
         }
-    }
 
-    /* CASE 3 & 4: send the result to the user. */
-    {
+        /* Send the result to the user. */
         hashtableIterator iter;
         hashtableInitIterator(&iter, ht, 0);
 

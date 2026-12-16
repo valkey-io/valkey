@@ -2743,9 +2743,9 @@ void hpexpiretimeCommand(client *c) {
 }
 
 /* How many times bigger should be the hash compared to the requested size
- * for us to not use the "remove elements" strategy? Read later in the
+ * for us to not use the "visit all elements" strategy? Read later in the
  * implementation for more info. */
-#define HRANDFIELD_SUB_STRATEGY_MUL 3
+#define HRANDFIELD_SUB_STRATEGY_MUL 20
 
 /* If client is trying to ask for a very large number of random elements,
  * queuing may consume an unlimited amount of memory, so we want to limit
@@ -2975,51 +2975,30 @@ void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
     /* CASE 3:
      * The number of elements inside the hash is not greater than
      * HRANDFIELD_SUB_STRATEGY_MUL times the number of requested elements.
-     * In this case we create a hash from scratch with all the elements, and
-     * subtract random elements to reach the requested number of elements.
+     * In this case we visit the elements in iteration order and decide for each
+     * of them if it's part of the sample, without any temporary copy.
      *
-     * This is done because if the number of requested elements is just
-     * a bit less than the number of elements in the hash, the natural approach
-     * used into CASE 4 is highly inefficient. */
+     * This is done because getting a random element, as in CASE 4, is a lot
+     * more expensive than visiting the next one. It also avoids picking the
+     * same elements over and over when the number of requested elements is just
+     * a bit less than the number of elements in the hash. */
     if (count * HRANDFIELD_SUB_STRATEGY_MUL > size) {
-        /* Hashtable encoding (generic implementation) */
-        hashtable *ht = hashtableCreate(&sdsReplyHashtableType);
-        hashtableExpand(ht, size);
         hashtableIterator iter;
         hashtableInitIterator(&iter, objectGetVal(hash), 0);
-        void *entry;
-
-        /* Add all the elements into the temporary hashtable. */
-        while (hashtableNext(&iter, &entry)) {
-            int res = hashtableAdd(ht, entry);
-            serverAssert(res);
-            reply_size++;
-        }
-        serverAssert(hashtableSize(ht) == reply_size);
-        hashtableCleanupIterator(&iter);
-
-        /* Remove random elements to reach the right count. */
-        while (reply_size > count) {
-            void *element;
-            hashtableFairRandomEntry(ht, &element);
-            hashtableDelete(ht, element);
-            reply_size--;
-        }
-
-        /* Reply with what's in the temporary hashtable and release memory */
-        hashtableInitIterator(&iter, ht, 0);
+        unsigned long needed = count, unvisited = size;
         void *next;
-        while (hashtableNext(&iter, &next)) {
+        while (needed > 0 && hashtableNext(&iter, &next)) {
+            if (!selectRandomElement(&needed, &unvisited)) continue;
             sds field = entryGetField(next);
             size_t value_len;
             char *value = entryGetValue(next, &value_len);
             if (withvalues && c->resp > 2) addWritePreparedReplyArrayLen(wpc, 2);
             addWritePreparedReplyBulkCBuffer(wpc, field, sdslen(field));
             if (withvalues) addWritePreparedReplyBulkCBuffer(wpc, value, value_len);
+            reply_size++;
         }
-
         hashtableCleanupIterator(&iter);
-        hashtableRelease(ht);
+        serverAssert(reply_size == count);
     }
 
     /* CASE 4: We have a big hash compared to the requested number of elements.

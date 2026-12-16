@@ -3630,9 +3630,9 @@ static void zrandmemberReplyWithListpack(client *c, unsigned int count, listpack
 }
 
 /* How many times bigger should be the zset compared to the requested size
- * for us to not use the "remove elements" strategy? Read later in the
+ * for us to not use the "visit all elements" strategy? Read later in the
  * implementation for more info. */
-#define ZRANDMEMBER_SUB_STRATEGY_MUL 3
+#define ZRANDMEMBER_SUB_STRATEGY_MUL 20
 
 /* If client is trying to ask for a very large number of random elements,
  * queuing may consume an unlimited amount of memory, so we want to limit
@@ -3755,40 +3755,21 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
     /* CASE 3:
      * The number of elements inside the zset is not greater than
      * ZRANDMEMBER_SUB_STRATEGY_MUL times the number of requested elements.
-     * In this case we create a hashtable from scratch with all the elements, and
-     * subtract random elements to reach the requested number of elements.
+     * In this case we visit the elements in iteration order and decide for each
+     * of them if it's part of the sample, without any temporary copy.
      *
-     * This is done because if the number of requested elements is just
-     * a bit less than the number of elements in the set, the natural approach
-     * used into CASE 4 is highly inefficient. */
+     * This is done because getting a random element, as in CASE 4, is a lot
+     * more expensive than visiting the next one. It also avoids picking the
+     * same elements over and over when the number of requested elements is just
+     * a bit less than the number of elements in the zset. */
     if (count * ZRANDMEMBER_SUB_STRATEGY_MUL > size) {
-        /* Hashtable encoding (generic implementation) */
-        hashtable *ht = hashtableCreate(&zsetHashtableType);
-        hashtableExpand(ht, size);
         zset *zs = objectGetVal(src.subject);
         hashtableIterator iter;
         hashtableInitIterator(&iter, zs->ht, 0);
-        void *entry;
-        /* Add all the elements into the temporary hashtable. */
-        while (hashtableNext(&iter, &entry)) {
-            bool res = hashtableAdd(ht, entry);
-            serverAssert(res);
-        }
-        serverAssert(hashtableSize(ht) == size);
-
-        /* Remove random elements to reach the right count. */
-        while (size > count) {
-            void *element;
-            hashtableFairRandomEntry(ht, &element);
-            hashtableDelete(ht, element);
-            size--;
-        }
-        hashtableCleanupIterator(&iter);
-
-        /* Reply with what's in the temporary hashtable and release memory */
-        hashtableInitIterator(&iter, ht, 0);
+        unsigned long needed = count, unvisited = size;
         void *next;
-        while (hashtableNext(&iter, &next)) {
+        while (needed > 0 && hashtableNext(&iter, &next)) {
+            if (!selectRandomElement(&needed, &unvisited)) continue;
             OrderedIndexItem *node = (OrderedIndexItem *)next;
             const char *key_ptr_tmp;
             size_t key_len_tmp;
@@ -3797,9 +3778,8 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
             addReplyBulkCBuffer(c, key_ptr_tmp, key_len_tmp);
             if (withscores) addReplyDouble(c, orderedIndexItemGetScore(node));
         }
-
         hashtableCleanupIterator(&iter);
-        hashtableRelease(ht);
+        serverAssert(needed == 0);
     }
 
     /* CASE 4: We have a big zset compared to the requested number of elements.

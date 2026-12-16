@@ -416,6 +416,11 @@ int clusterNodeParseAddressString(clusterNode *n, char *str) {
     sds *aux_argv = sdssplitlen(str, strlen(str), ",", 1, &aux_argc);
     if (aux_argv == NULL) return C_ERR;
 
+    char *p = strrchr(aux_argv[0], ':');
+    if (!p) goto err;
+    size_t iplen = p - aux_argv[0];
+    if (iplen >= sizeof(n->ip)) goto err;
+
     /* Hostname */
     if (aux_argc > 1 && sdslen(aux_argv[1]) > 0) {
         n->hostname = sdscpy(n->hostname, aux_argv[1]);
@@ -455,10 +460,8 @@ int clusterNodeParseAddressString(clusterNode *n, char *str) {
     }
 
     /* ip:port@cport */
-    char *p = strrchr(aux_argv[0], ':');
-    if (!p) goto err;
     *p = '\0';
-    memcpy(n->ip, aux_argv[0], strlen(aux_argv[0]) + 1);
+    memcpy(n->ip, aux_argv[0], iplen + 1);
     char *port = p + 1;
     char *busp = strchr(port, '@');
     if (busp) {

@@ -172,6 +172,30 @@ test "Raft proto: connect to cluster bus and exchange HELLO" {
     }
 }
 
+test "Raft proto: reject a HELLO address with an overlong IP" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set fake_id [string repeat "a" 40]
+        set fake_addr "127.0.0.1:9999@19999,good.host,shard-id=[string repeat b 40],voter=yes"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+        test_defer [list close $fd]
+        set original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr]
+        set bad_shard [string repeat c 40]
+
+        foreach {iplen expected} {46 1 200 2} {
+            set long_ip [string repeat "1" $iplen]
+            raft_send $fd "HELLO $fake_id $long_ip:9999@19999,evil.host,shard-id=$bad_shard,voter=no"
+            wait_for_condition 50 100 {
+                [count_log_message 0 "Bad address in HELLO"] == $expected
+            } else {
+                fail "The overlong HELLO address was not rejected"
+            }
+            assert_equal $original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr]
+        }
+        assert_equal PONG [R 0 PING]
+    }
+}
+
 test "Raft proto: no outbound link to a node only known from its HELLO" {
     # A node that's not in the log and that we didn't MEET, e.g. a forgotten
     # node that reconnects before it resets, is only known from its HELLO. If

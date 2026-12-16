@@ -7066,7 +7066,9 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             }
         }
 
-        if (server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
+        if (server.primary_host &&
+            ((server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0) ||
+             replyBlockingDeniesStaleReads()) &&
             !(cmd_flags & CMD_STALE)) {
             errno = ESPIPE;
             if (error_as_call_replies) {
@@ -7115,10 +7117,21 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_AOF)) call_flags |= CMD_CALL_PROPAGATE_AOF;
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS)) call_flags |= CMD_CALL_PROPAGATE_REPL;
     }
+
+    /* Module commands may observe dirty (not-yet-durably-committed) reads.
+     * When reply-blocking is enabled we withhold user-facing replies in the
+     * COB until the write is acked, but a module consumes a VM_Call reply
+     * synchronously here in C, so there is nothing left to hold once call()
+     * returns. This matches stock Valkey under `appendfsync always`, where a
+     * module's VM_Call reply is likewise returned before the fsync, so we
+     * neither reject nor block here. */
+
     /* Mirror processInputBuffer: set pending_command so that if the command
      * blocks on keys, unblockClientOnKey will reprocess it on unblock. */
     c->flag.pending_command = 1;
+    replyBlockingBeforeModuleCall(c);
     call(c, call_flags);
+    replyBlockingAfterModuleCall(c);
 
     /* Propagate database changes from the temporary client back to the context client
      * when running in script mode to make next commands execute in the correct db */
@@ -8971,8 +8984,10 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
     ctx.blocked_privdata = bc->privdata;
     ctx.client = bc->client;
     ctx.blocked_client = bc;
+    replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->reply_callback(&ctx, (void **)c->argv, c->argc) == VALKEYMODULE_OK) served = 1;
     moduleFreeContext(&ctx);
+    replyBlockingHoldModuleReply(c);
     return served;
 }
 
@@ -9327,9 +9342,11 @@ void moduleHandleBlockedClients(void) {
             ctx.blocked_client = bc;
             monotime replyTimer;
             elapsedStart(&replyTimer);
+            replyBlockingSnapshotBeforeModuleReply(c);
             bc->reply_callback(&ctx, (void **)c->argv, c->argc);
             reply_us = elapsedUs(replyTimer);
             moduleFreeContext(&ctx);
+            replyBlockingHoldModuleReply(c);
         }
         /* Hold onto the blocked client if module auth is in progress. The reply callback is invoked
          * when the client is reprocessed. */
@@ -9357,7 +9374,9 @@ void moduleHandleBlockedClients(void) {
                  * reply once it unblocked the client. */
                 if (!listNodeValue(reply_ln)) setDeferredArrayLen(bc->reply_client, reply_ln, 0);
             }
+            replyBlockingSnapshotBeforeModuleReply(c);
             AddReplyFromClient(c, bc->reply_client);
+            replyBlockingHoldModuleReply(c);
         }
         moduleReleaseTempClient(bc->reply_client);
         moduleReleaseTempClient(bc->thread_safe_ctx_client);
@@ -9446,6 +9465,10 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     long long prev_error_replies;
     if (!from_module) prev_error_replies = server.stat_total_error_replies;
 
+    /* From a module thread (VM_UnblockClient on a keys-blocked client) the
+     * reply goes to bc->reply_client and is held when moduleHandleBlockedClients()
+     * glues it; reply-blocking state is main-thread only. */
+    if (!from_module) replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->timeout_callback) {
         /* In theory, the user should always pass the timeout handler as an
          * argument, but better to be safe than sorry. */
@@ -9453,6 +9476,7 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     }
 
     moduleFreeContext(&ctx);
+    if (!from_module) replyBlockingHoldModuleReply(c);
 
     if (!from_module) {
         updateStatsOnUnblock(c, bc->background_duration, 0,
@@ -11577,20 +11601,28 @@ ValkeyModuleServerInfoData *VM_GetServerInfo(ValkeyModuleCtx *ctx, const char *s
     argv[0] = section ? createStringObject(section, strlen(section)) : NULL;
     dict *section_dict = genInfoSectionDict(argv, section ? 1 : 0, NULL, &all, &everything);
     sds info = genValkeyInfoString(section_dict, all, everything);
-    int totlines, i;
-    sds *lines = sdssplitlen(info, sdslen(info), "\r\n", 2, &totlines);
-    for (i = 0; i < totlines; i++) {
-        sds line = lines[i];
-        if (line[0] == '#') continue;
-        char *sep = strchr(line, ':');
-        if (!sep) continue;
-        unsigned char *key = (unsigned char *)line;
-        size_t keylen = (intptr_t)sep - (intptr_t)line;
-        sds val = sdsnewlen(sep + 1, sdslen(line) - ((intptr_t)sep - (intptr_t)line) - 1);
-        if (!raxTryInsert(d->rax, key, keylen, val, NULL)) sdsfree(val);
+    /* Parse the info string in place to avoid a per-line sds allocation. Each
+     * pass of the loop finds the end of one line and its first ':' together. */
+    char *p = info;
+    char *end = info + sdslen(info);
+    while (p < end) {
+        char *sep = NULL;
+        char *line_end = p;
+        while (line_end < end && !(line_end[0] == '\r' && line_end + 1 < end && line_end[1] == '\n')) {
+            if (!sep && *line_end == ':') sep = line_end;
+            line_end++;
+        }
+        char *next = (line_end < end) ? line_end + 2 : end;
+        /* Skip empty lines, comments and lines without a key separator. */
+        if (line_end == p || p[0] == '#' || !sep) {
+            p = next;
+            continue;
+        }
+        sds val = sdsnewlen(sep + 1, line_end - (sep + 1));
+        if (!raxTryInsert(d->rax, (unsigned char *)p, sep - p, val, NULL)) sdsfree(val);
+        p = next;
     }
     sdsfree(info);
-    sdsfreesplitres(lines, totlines);
     releaseInfoSectionDict(section_dict);
     if (argv[0]) decrRefCount(argv[0]);
     return d;

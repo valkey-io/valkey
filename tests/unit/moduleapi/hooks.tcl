@@ -367,7 +367,7 @@ tags "modules" {
                 set replica [srv 0 client]
                 $replica replicaof $master_host $master_port
                 wait_replica_online $master
-                wait_for_sync $replica
+                wait_for_sync $replica [expr {$::valgrind ? 1500 : 50}]
 
                 $replica replicaof no one
                 $replica set fork_event_key v
@@ -384,8 +384,8 @@ tags "modules" {
                 $master debug change-repl-id
                 $replica replicaof $master_host $master_port
 
-                lassign [wait_for_log_messages 0 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines 500 10] _ finished_lineno
-                lassign [wait_for_log_messages 0 {"*module-event-fork-child-died*"} $loglines 500 10] _ died_lineno
+                lassign [wait_for_log_messages 0 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines [expr {$::valgrind ? 1500 : 500}] 10] _ finished_lineno
+                lassign [wait_for_log_messages 0 {"*module-event-fork-child-died*"} $loglines [expr {$::valgrind ? 1500 : 500}] 10] _ died_lineno
                 assert {$died_lineno < $finished_lineno}
                 assert_equal 1 [r hooks.event_last fork-child-died-at-loading-repl-start]
                 assert_equal 1 [r hooks.event_count fork-child-born]
@@ -401,7 +401,7 @@ tags "modules" {
                 set replica [srv 0 client]
                 assert_equal no [lindex [$replica config get appendonly] 1]
                 $replica replicaof $master_host $master_port
-                wait_for_sync $replica
+                wait_for_sync $replica [expr {$::valgrind ? 1500 : 50}]
 
                 $replica replicaof no one
                 $replica set aof_rewrite_key v
@@ -416,8 +416,8 @@ tags "modules" {
                 set loglines [count_log_lines 0]
                 $master debug change-repl-id
                 $replica replicaof $master_host $master_port
-                wait_for_log_messages 0 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines 500 10
-                wait_for_sync $replica
+                wait_for_log_messages 0 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines [expr {$::valgrind ? 1500 : 500}] 10
+                wait_for_sync $replica [expr {$::valgrind ? 1500 : 50}]
                 $replica config set rdb-key-save-delay 0
             }
         }

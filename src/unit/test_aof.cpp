@@ -488,6 +488,7 @@ TEST(AofFlushTest, shortWriteRetryOnNewIncrFileLeavesNoHole) {
 
     char *old_dirname = server.aof_dirname;
     server.aof_dirname = tmpdir;
+    int old_fsync = server.aof_fsync;
     server.aof_fsync = AOF_FSYNC_NO;
     server.aof_manifest = aofManifestCreate();
     ASSERT_EQ(openNewIncrAofForAppend(), C_OK);
@@ -549,4 +550,5 @@ TEST(AofFlushTest, shortWriteRetryOnNewIncrFileLeavesNoHole) {
     aofManifestFree(server.aof_manifest);
     server.aof_manifest = NULL;
     server.aof_dirname = old_dirname;
+    server.aof_fsync = old_fsync;
 }

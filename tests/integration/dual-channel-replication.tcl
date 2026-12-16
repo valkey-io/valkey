@@ -1958,7 +1958,7 @@ if {!$::tls} {
 
 # A replica serving a dual-channel sync proxies its primary's stream without
 # re-emitting SELECT, so $ENDOFF must carry the DB the stream is in.
-foreach mdl {disabled swapdb} {
+foreach load_mode {disabled swapdb} {
     start_server {tags {"dual-channel-replication external:skip"}} {
         set primary [srv 0 client]
         set primary_host [srv 0 host]
@@ -1975,9 +1975,9 @@ foreach mdl {disabled swapdb} {
                 $replica1 config set repl-diskless-sync yes
                 $replica1 config set repl-diskless-sync-delay 0
                 $replica2 config set dual-channel-replication-enabled yes
-                $replica2 config set repl-diskless-load $mdl
+                $replica2 config set repl-diskless-load $load_mode
 
-                test "Chained dual-channel replica applies the stream in the right DB (diskless-load $mdl)" {
+                test "Chained dual-channel replica applies the stream in the right DB (diskless-load $load_mode)" {
                     $replica1 replicaof $primary_host $primary_port
                     wait_for_condition 50 100 {
                         [status $replica1 master_link_status] eq "up"

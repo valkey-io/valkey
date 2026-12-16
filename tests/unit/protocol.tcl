@@ -446,6 +446,28 @@ start_server {tags {"protocol hello"}} {
     }
 }
 
+start_server {tags {"protocol network external:skip"} overrides {loglevel verbose hide-user-data-from-log no}} {
+    test "Protocol error log includes query buffer bytes after a null byte" {
+        reconnect
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\nfoo\000bar\r\n"
+        r flush
+        assert_error "*expected '\$', got 'f'*" {r read}
+        wait_for_log_messages 0 {"*Protocol error*Query buffer: \"foo*x00bar*"} 0 10 100
+    }
+
+    test "Protocol error log samples both ends of a large binary query buffer" {
+        reconnect
+        # Long client info plus a fully escaped sample must not exceed the log line limit.
+        r client setname [string repeat n 150]
+        set payload "foo[string repeat \000 200]bar\r\n"
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\n$payload"
+        r flush
+        assert_error "*expected '\$', got 'f'*" {r read}
+        # The line must end with the closing quote of the tail, i.e. not be truncated.
+        wait_for_log_messages 0 {"*Protocol error*Query buffer: \"foo*x00\" (... more 144 bytes ...) \"*x00bar*r*n\""} 0 10 100
+    }
+}
+
 start_server {tags {"regression"}} {
     test "Regression for a crash on zero-length multibulk" {
         reconnect
@@ -490,6 +512,15 @@ start_server {tags {"regression needs:debug"} overrides {io-threads 2 io-threads
         puts -nonewline $fd "PING\r\n*3\r\n\$3\r\nSET\r\n\$1\r\na\r\n\$10\r\nhello"
         flush $fd
         read $fd 7 ;# consume +PONG\r\n
+
+        # The reply can arrive before the main thread has handled the IO
+        # thread's write. A client marked for closure is closed when that
+        # write is handled, so wait until no reply is pending.
+        wait_for_condition 50 100 {
+            [get_field_in_client_list $cid [r client list id $cid] "obl"] == 0
+        } else {
+            fail "PING reply is still pending: [r client list id $cid]"
+        }
 
         # Simulate an event that marks the client for closure.
         r DEBUG SET-CLOSE-AFTER-REPLY $cid

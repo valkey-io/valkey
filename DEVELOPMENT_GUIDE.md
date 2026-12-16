@@ -66,13 +66,15 @@ Adding new commands should come with corresponding integration tests.
 When writing cluster mode tests, do not use the legacy `tests/cluster` framework, which has been deprecated, and instead write tests in `unit/cluster`.
 
 ## Documentation
-Valkey keeps most of the user documentation in the [valkey-doc](https://github.com/valkey-io/valkey-doc) repository in a few areas:
-1. Major functionality is documented in the [topics](https://github.com/valkey-io/valkey-doc/tree/main/topics) section.
-1. Specific command behavior is documented in the [commands](https://github.com/valkey-io/valkey-doc/tree/main/commands) section.
-   Command history is also documented in the [command json file](https://github.com/valkey-io/valkey/tree/unstable/src/commands).
-1. Server info fields are documented in the [INFO](https://github.com/valkey-io/valkey-doc/blob/main/commands/info.md) command.
+Valkey keeps the user documentation in the [docs](docs/) directory, which is published on [valkey.io](https://valkey.io/docs/):
+1. Major functionality is documented in the [topics](docs/topics/) section.
+1. Specific command behavior is documented in the [commands](docs/commands/) section.
+   Command history is also documented in the [command json file](src/commands/).
+1. Server info fields are documented in the [INFO](docs/commands/info.md) command.
 
-When a PR is opened that requires documentation to be updated, the `needs-doc-pr` should be added until the corresponding documentation PR is open.
+A PR that changes documented behavior should update the documentation in the same PR.
+Module documentation lives in each module's repository.
+Man pages are still built from [valkey-doc](https://github.com/valkey-io/valkey-doc).
 
 ### Adding INFO fields
 An INFO field is a `name:value` line in the output of the `INFO` command.

@@ -57,10 +57,10 @@ typedef struct {
     node header;
     uint32_t compact_recheck_at; /* skip the exact compaction check while the subtree holds more items
                                   * than this (0 = check; see maybeCompactLeaves) */
-    size_t prefix_len; /* Common prefix length of this node's anchor values (NOT all subtree keys).
-                        * Features are the 4 bytes at offset prefix_len in each anchor, so the
-                        * prefix skips identical leading bytes to keep features discriminating.
-                        * Note: this can exceed a child's prefix_len - see updateCommonPrefix. */
+    size_t prefix_len;           /* Common prefix length of this node's anchor values (NOT all subtree keys).
+                                  * Features are the 4 bytes at offset prefix_len in each anchor, so the
+                                  * prefix skips identical leading bytes to keep features discriminating.
+                                  * Note: this can exceed a child's prefix_len - see updateCommonPrefix. */
     char data[];
 } innerNode;
 
@@ -126,11 +126,11 @@ typedef void (*fbtreeMovedFn)(const char *old_item, const char *new_item, void *
 
 struct fbtreeIndex {
     node *root;
-    leafNode *leftmost_leaf;        /* Cache for fast-path prepend */
-    leafNode *rightmost_leaf;       /* Cache for fast-path append */
-    size_t num_leaves;              /* Leaf nodes currently allocated, maintained at every leaf birth and death */
-    size_t leaf_bytes;              /* Sum of the class sizes of all leaves */
-    fbtreeMovedFn moved;            /* Called after a record moved (old handle, new handle); may be NULL */
+    leafNode *leftmost_leaf;  /* Cache for fast-path prepend */
+    leafNode *rightmost_leaf; /* Cache for fast-path append */
+    size_t num_leaves;        /* Leaf nodes currently allocated, maintained at every leaf birth and death */
+    size_t leaf_bytes;        /* Sum of the class sizes of all leaves */
+    fbtreeMovedFn moved;      /* Called after a record moved (old handle, new handle); may be NULL */
     void *moved_ctx;
     const char *tracked; /* Handle kept current across moves (see fbtreeTrack) */
 };
@@ -205,11 +205,8 @@ static inline int recCmpRec(rec_t a, rec_t b) {
 #define IC_CHILD(cap_, stride_, bytes_) (IC_ANCH(cap_, stride_, bytes_) + (cap_) * sizeof(void *))
 #define IC_SIZES(cap_, stride_, bytes_) (IC_CHILD(cap_, stride_, bytes_) + (cap_) * sizeof(void *))
 #define IC_CNI(cap_, stride_, bytes_) (IC_SIZES(cap_, stride_, bytes_) + (cap_) * sizeof(size_t))
-#define IC(cap_, stride_, bytes_)                                                               \
-    {.cap = (cap_), .stride = (stride_), .embed = IC_EMBED(cap_, stride_, bytes_),              \
-     .off_feat = IC_FEAT(cap_, stride_, bytes_), .off_anch = IC_ANCH(cap_, stride_, bytes_),    \
-     .off_child = IC_CHILD(cap_, stride_, bytes_), .off_sizes = IC_SIZES(cap_, stride_, bytes_), \
-     .off_cni = IC_CNI(cap_, stride_, bytes_), .bytes = (bytes_)}
+#define IC(cap_, stride_, bytes_) \
+    {.cap = (cap_), .stride = (stride_), .embed = IC_EMBED(cap_, stride_, bytes_), .off_feat = IC_FEAT(cap_, stride_, bytes_), .off_anch = IC_ANCH(cap_, stride_, bytes_), .off_child = IC_CHILD(cap_, stride_, bytes_), .off_sizes = IC_SIZES(cap_, stride_, bytes_), .off_cni = IC_CNI(cap_, stride_, bytes_), .bytes = (bytes_)}
 
 static const innerClass inner_classes[INNER_NUM_CLASSES] = {
     IC(8, 16, INNER_CLASS_0_BYTES),
@@ -330,7 +327,6 @@ static inline const char *innerNodeGetPrefix(innerNode *inner) {
     }
     return innerPrefixBuf(inner);
 }
-
 
 
 #define LEAF_MAX_CLASS (LEAF_NUM_CLASSES - 1)

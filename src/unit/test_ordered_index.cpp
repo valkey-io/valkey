@@ -7,8 +7,8 @@
 #include "generated_wrappers.hpp"
 
 extern "C" {
-#include "ordered_index.h"
 #include "fbtree_item.h"
+#include "ordered_index.h"
 #include "server.h"
 }
 
@@ -3078,16 +3078,32 @@ static ::testing::AssertionResult embedCheck(OrderedIndex *oi, hashtable *ht, co
     for (OrderedIndexItem *it : entries) {
         std::string e = embedEle(it);
         auto r = ref.find(e);
-        if (r == ref.end()) { ok = false; why = "entry for an unknown element"; break; }
+        if (r == ref.end()) {
+            ok = false;
+            why = "entry for an unknown element";
+            break;
+        }
         double sc = orderedIndexItemGetScore(it);
-        if (memcmp(&sc, &r->second, sizeof(double)) != 0) { ok = false; why = "entry decodes to a wrong score"; break; }
+        if (memcmp(&sc, &r->second, sizeof(double)) != 0) {
+            ok = false;
+            why = "entry decodes to a wrong score";
+            break;
+        }
         unsigned long rank = orderedIndexGetIndex(oi, it);
-        if (orderedIndexGetByIndex(oi, rank) != it) { ok = false; why = "entry is not the item at its rank"; break; }
+        if (orderedIndexGetByIndex(oi, rank) != it) {
+            ok = false;
+            why = "entry is not the item at its rank";
+            break;
+        }
         sds key = sdsnewlen(e.data(), e.size());
         void *found = NULL;
         bool f = hashtableFind(ht, key, &found);
         sdsfree(key);
-        if (!f || found != it) { ok = false; why = "lookup by element does not return the entry"; break; }
+        if (!f || found != it) {
+            ok = false;
+            why = "lookup by element does not return the entry";
+            break;
+        }
         n++;
     }
     if (!ok) return ::testing::AssertionFailure() << why;
@@ -3179,8 +3195,7 @@ TEST_F(OrderedIndexTest, EmbeddedItemsFollowedByZsetHashtable) {
     /* Defrag: relocate all leaves, entries follow through the defrag callback. */
     unsigned long cursor = 0;
     do {
-        cursor = orderedIndexScanDefrag(idx, cursor, [](OrderedIndexItem *o, OrderedIndexItem *n, void *p) {
-            ASSERT_TRUE(hashtableReplaceReallocatedEntry((hashtable *)p, o, n)); }, ht, oiDefragForceRelocate);
+        cursor = orderedIndexScanDefrag(idx, cursor, [](OrderedIndexItem *o, OrderedIndexItem *n, void *p) { ASSERT_TRUE(hashtableReplaceReallocatedEntry((hashtable *)p, o, n)); }, ht, oiDefragForceRelocate);
     } while (cursor != 0);
     ASSERT_TRUE(embedCheck(idx, ht, ref)) << "after defrag";
 

@@ -24,11 +24,7 @@
 #endif
 
 /* Scalar implementation - always available for testing */
-static void featureSearchSIMD_scalar(const char *features, int stride,
-                                     int num_keys,
-                                     const unsigned char target[FEATURE_SIZE],
-                                     int *out_left,
-                                     int *out_right) {
+static void featureSearchSIMD_scalar(const char *features, int stride, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     int left = 0, right = num_keys;
 
     for (int i = 0; i < num_keys; i++) {
@@ -71,11 +67,7 @@ static void featureSearchSIMD_scalar(const char *features, int stride,
 /* The stride is a compile-time constant in every caller (the node class is
  * dispatched once in featureSearchSIMD), so the chunk loops unroll fully. */
 ATTRIBUTE_TARGET_AVX2
-FS_INLINE void featureSearchSIMD_avx2(const char *features, int stride,
-                                   int num_keys,
-                                   const unsigned char target[FEATURE_SIZE],
-                                   int *out_left,
-                                   int *out_right) {
+FS_INLINE void featureSearchSIMD_avx2(const char *features, int stride, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     uint64_t valid_mask = (num_keys >= 64) ? ~0ULL : (1ULL << num_keys) - 1;
     uint64_t ge_mask = valid_mask;
     uint64_t le_mask = valid_mask;
@@ -106,11 +98,7 @@ FS_INLINE void featureSearchSIMD_avx2(const char *features, int stride,
 }
 
 ATTRIBUTE_TARGET_SSE2
-FS_INLINE void featureSearchSIMD_sse2(const char *features, int stride,
-                                   int num_keys,
-                                   const unsigned char target[FEATURE_SIZE],
-                                   int *out_left,
-                                   int *out_right) {
+FS_INLINE void featureSearchSIMD_sse2(const char *features, int stride, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     uint64_t valid_mask = (num_keys >= 64) ? ~0ULL : (1ULL << num_keys) - 1;
     uint64_t ge_mask = valid_mask;
     uint64_t le_mask = valid_mask;
@@ -139,22 +127,28 @@ FS_INLINE void featureSearchSIMD_sse2(const char *features, int stride,
 }
 
 ATTRIBUTE_TARGET_AVX2
-static void featureSearchSIMD_avx2_s64(FS_ARGS) { featureSearchSIMD_avx2(features, 64, num_keys, target, out_left, out_right); }
+static void featureSearchSIMD_avx2_s64(FS_ARGS) {
+    featureSearchSIMD_avx2(features, 64, num_keys, target, out_left, out_right);
+}
 ATTRIBUTE_TARGET_AVX2
-static void featureSearchSIMD_avx2_s32(FS_ARGS) { featureSearchSIMD_avx2(features, 32, num_keys, target, out_left, out_right); }
+static void featureSearchSIMD_avx2_s32(FS_ARGS) {
+    featureSearchSIMD_avx2(features, 32, num_keys, target, out_left, out_right);
+}
 ATTRIBUTE_TARGET_SSE2
-static void featureSearchSIMD_sse2_s64(FS_ARGS) { featureSearchSIMD_sse2(features, 64, num_keys, target, out_left, out_right); }
+static void featureSearchSIMD_sse2_s64(FS_ARGS) {
+    featureSearchSIMD_sse2(features, 64, num_keys, target, out_left, out_right);
+}
 ATTRIBUTE_TARGET_SSE2
-static void featureSearchSIMD_sse2_s32(FS_ARGS) { featureSearchSIMD_sse2(features, 32, num_keys, target, out_left, out_right); }
+static void featureSearchSIMD_sse2_s32(FS_ARGS) {
+    featureSearchSIMD_sse2(features, 32, num_keys, target, out_left, out_right);
+}
 ATTRIBUTE_TARGET_SSE2
-static void featureSearchSIMD_sse2_s16(FS_ARGS) { featureSearchSIMD_sse2(features, 16, num_keys, target, out_left, out_right); }
+static void featureSearchSIMD_sse2_s16(FS_ARGS) {
+    featureSearchSIMD_sse2(features, 16, num_keys, target, out_left, out_right);
+}
 
 /* stride is the feature row size of the node class: 16, 32 or 64. */
-void fbtFeatureSearch(const char *features, int stride,
-                              int num_keys,
-                              const unsigned char target[FEATURE_SIZE],
-                              int *out_left,
-                              int *out_right) {
+void fbtFeatureSearch(const char *features, int stride, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     if (stride == 64) {
         if (__builtin_cpu_supports("avx2"))
             featureSearchSIMD_avx2_s64(FS_CALL);
@@ -195,11 +189,7 @@ static inline __attribute__((always_inline)) uint64_t neonMask(const uint8x16_t 
     return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
 }
 
-static inline __attribute__((always_inline)) void featureSearchNeon(const char *features, const int stride,
-                              int num_keys,
-                              const unsigned char target[FEATURE_SIZE],
-                              int *out_left,
-                              int *out_right) {
+static inline __attribute__((always_inline)) void featureSearchNeon(const char *features, const int stride, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     /* Index vector for validity mask generation */
     static const uint8x16_t neon_indices = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
 
@@ -251,16 +241,18 @@ static inline __attribute__((always_inline)) void featureSearchNeon(const char *
     *out_right = lo_mask ? __builtin_ctzll(lo_mask) : num_keys;
 }
 
-static void featureSearchNeon64(FS_ARGS) { featureSearchNeon(features, 64, num_keys, target, out_left, out_right); }
-static void featureSearchNeon32(FS_ARGS) { featureSearchNeon(features, 32, num_keys, target, out_left, out_right); }
-static void featureSearchNeon16(FS_ARGS) { featureSearchNeon(features, 16, num_keys, target, out_left, out_right); }
+static void featureSearchNeon64(FS_ARGS) {
+    featureSearchNeon(features, 64, num_keys, target, out_left, out_right);
+}
+static void featureSearchNeon32(FS_ARGS) {
+    featureSearchNeon(features, 32, num_keys, target, out_left, out_right);
+}
+static void featureSearchNeon16(FS_ARGS) {
+    featureSearchNeon(features, 16, num_keys, target, out_left, out_right);
+}
 
 /* stride is the feature row size of the node class: 16, 32 or 64. */
-void fbtFeatureSearch(const char *features, int stride,
-                              int num_keys,
-                              const unsigned char target[FEATURE_SIZE],
-                              int *out_left,
-                              int *out_right) {
+void fbtFeatureSearch(const char *features, int stride, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     if (stride == 64)
         featureSearchNeon64(FS_CALL);
     else if (stride == 32)
@@ -271,11 +263,7 @@ void fbtFeatureSearch(const char *features, int stride,
 
 #else
 
-void fbtFeatureSearch(const char *features, int stride,
-                              int num_keys,
-                              const unsigned char target[FEATURE_SIZE],
-                              int *out_left,
-                              int *out_right) {
+void fbtFeatureSearch(const char *features, int stride, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     featureSearchSIMD_scalar(features, stride, num_keys, target, out_left, out_right);
 }
 #endif /* HAVE_X86_SIMD */
@@ -309,11 +297,7 @@ void featureSearchSIMD_sse2_test_wrapper(char features[FEATURE_SIZE][FEATURE_ROW
 
 /* Same as the wrappers above but for a node class: rows of `stride` bytes (16, 32 or 64).
  * Runs the dispatching search (use_scalar == 0) or the scalar reference (use_scalar != 0). */
-void featureSearchSIMD_stride_test_wrapper(const char *features, int stride, int use_scalar,
-                                           int num_keys,
-                                           const unsigned char target[FEATURE_SIZE],
-                                           int *out_left,
-                                           int *out_right) {
+void featureSearchSIMD_stride_test_wrapper(const char *features, int stride, int use_scalar, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     if (use_scalar)
         featureSearchSIMD_scalar(features, stride, num_keys, target, out_left, out_right);
     else
@@ -327,4 +311,3 @@ void featureSearchSIMD_scalar_test_wrapper(char features[FEATURE_SIZE][FEATURE_R
                                            int *out_right) {
     featureSearchSIMD_scalar(&features[0][0], FEATURE_ROW_SIZE, num_keys, target, out_left, out_right);
 }
-

@@ -12,8 +12,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <numeric>
 #include <map>
+#include <numeric>
 #include <set>
 #include <vector>
 
@@ -199,7 +199,7 @@ TEST_F(FbtreeTest, NodeAllocationSizes) {
 #ifndef USE_JEMALLOC
     GTEST_SKIP() << "Node size-class check is jemalloc-specific";
 #endif
-    void *inner_test = zmalloc(2048); /* sizeof(innerNode) rounds up to 2048 */
+    void *inner_test = zmalloc(2048);      /* sizeof(innerNode) rounds up to 2048 */
     void *leaf_test = zmalloc(LEAF_BYTES); /* the largest leaf block */
 
     EXPECT_EQ(zmalloc_usable_size(inner_test), 2048u);
@@ -3177,7 +3177,10 @@ TEST_F(FbtreeTest, DeleteRangeByRankRepeatedFrontBackMultilevel) {
      * sparse bottom nodes whose leaves get compacted (records move, so the
      * anchor handles above them must be re-read) */
     unsigned long long x = 103;
-    auto rng = [&]() { x = x * 6364136223846793005ULL + 1442695040888963407ULL; return x >> 33; };
+    auto rng = [&]() {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        return x >> 33;
+    };
     for (int i = 0; len > (unsigned long)n / 10; i++) {
         unsigned long r = rng() % len;
         EXPECT_EQ(fbtreeDeleteRangeByRank(fbt, r, r, NULL, NULL), 1u);
@@ -3751,15 +3754,14 @@ TEST_F(FbtreeTest, DeleteRangeByValueSkipsDeeperMiddleLeafFalseEmpty) {
     unsigned long expected = fbtreeCountRangeByValue(fbt, range_min, range_max, 1, 1);
     ASSERT_GT(expected, 1000u) << "the range must span leaves below the split node";
     {
-
-    /* Exclusive bounds discovered by direct probing of this exact 5000-item
-     * tree shape: min excludes "m00061" (the last member of the leftmost
-     * leaf, landing start_idx just past that leaf -- leaf-untouched), max
-     * excludes "m02868" (the first member of some leaf under the root's
-     * second child, landing end_idx just before that leaf -- also
-     * leaf-untouched). Both boundary leaves are untouched, root's two
-     * children are (trivially) adjacent, yet 2806 elements strictly between
-     * them are in range. */
+        /* Exclusive bounds discovered by direct probing of this exact 5000-item
+         * tree shape: min excludes "m00061" (the last member of the leftmost
+         * leaf, landing start_idx just past that leaf -- leaf-untouched), max
+         * excludes "m02868" (the first member of some leaf under the root's
+         * second child, landing end_idx just before that leaf -- also
+         * leaf-untouched). Both boundary leaves are untouched, root's two
+         * children are (trivially) adjacent, yet 2806 elements strictly between
+         * them are in range. */
     }
 
     unsigned long removed = fbtreeDeleteRangeByValue(fbt, range_min, range_max, 1, 1, NULL, NULL);
@@ -5472,11 +5474,7 @@ static void testAllImpls(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
 #endif
 }
 
-extern "C" void featureSearchSIMD_stride_test_wrapper(const char *features, int stride, int use_scalar,
-                                                      int num_keys,
-                                                      const unsigned char target[FEATURE_SIZE],
-                                                      int *out_left,
-                                                      int *out_right);
+extern "C" void featureSearchSIMD_stride_test_wrapper(const char *features, int stride, int use_scalar, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right);
 
 /* The search is specialised per feature row stride (node class 0/1 = 16, 2 = 32, 3 = 64):
  * every stride must agree with the scalar reference for every key count, on sorted
@@ -5486,7 +5484,9 @@ TEST(FeatureSearchTest, strides_match_scalar) {
     for (int stride : {16, 32, 64}) {
         for (int round = 0; round < 40; round++) {
             std::vector<std::array<unsigned char, FEATURE_SIZE>> keys(stride);
-            int spread = (round % 4 == 0) ? 256 : (round % 4 == 1) ? 3 : (round % 4 == 2) ? 2 : 40;
+            int spread = (round % 4 == 0) ? 256 : (round % 4 == 1) ? 3
+                                              : (round % 4 == 2)   ? 2
+                                                                   : 40;
             for (auto &k : keys)
                 for (int j = 0; j < FEATURE_SIZE; j++) k[j] = (unsigned char)(rand() % (j < 2 ? spread : 256));
             std::sort(keys.begin(), keys.end());
@@ -6152,7 +6152,12 @@ TEST_F(FbtreeTest, DebugValidateDetectsPermutedEqualKeyLeafChain) {
 
     leafNode *l0 = leafAt(fbt, 0), *l1 = leafAt(fbt, 1), *l2 = leafAt(fbt, 2), *l3 = leafAt(fbt, 3);
     ASSERT_NE(l3, nullptr);
-    { size_t l0n, l3n; const char *k0 = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(l0, l0->header.num_items - 1), &l0n); const char *k3 = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(l3, 0), &l3n); ASSERT_TRUE(l0n == l3n && memcmp(k0, k3, l0n) == 0) << "test needs equal keys across the permuted leaves"; }
+    {
+        size_t l0n, l3n;
+        const char *k0 = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(l0, l0->header.num_items - 1), &l0n);
+        const char *k3 = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(l3, 0), &l3n);
+        ASSERT_TRUE(l0n == l3n && memcmp(k0, k3, l0n) == 0) << "test needs equal keys across the permuted leaves";
+    }
 
     l0->next = l2;
     l2->prev = l0;
@@ -6718,7 +6723,9 @@ TEST_F(FbtreeTest, InnerNodeSmallRootMemory) {
 /* Small deterministic generator (splitmix64); <random> clashes with server macros. */
 struct RedistRng {
     unsigned long long x;
-    explicit RedistRng(unsigned long long seed) : x(seed) {}
+    explicit RedistRng(unsigned long long seed) :
+        x(seed) {
+    }
     unsigned long long operator()() {
         unsigned long long z = (x += 0x9E3779B97F4A7C15ULL);
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -6783,7 +6790,10 @@ TEST_F(FbtreeTest, MixedShapeChurnMatchesStdSet) {
             default: {
                 std::string s((size_t)(1 + v % 9), '\0');
                 unsigned long long x = v * 0x9E3779B97F4A7C15ULL;
-                for (auto &c : s) { c = (char)(x & 0xff); x >>= 7; }
+                for (auto &c : s) {
+                    c = (char)(x & 0xff);
+                    x >>= 7;
+                }
                 return s;
             }
             }
@@ -6884,7 +6894,7 @@ TEST_F(FbtreeTest, ChurnWithSmallInnerClassesAndLongPrefixes) {
         }
     }
     EXPECT_TRUE(class_seen[0] && class_seen[1] && class_seen[2]) << "root classes seen: " << class_seen[0] << class_seen[1]
-                                                                  << class_seen[2] << class_seen[3];
+                                                                 << class_seen[2] << class_seen[3];
 }
 
 /* ==========================================================================

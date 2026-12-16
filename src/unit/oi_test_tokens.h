@@ -16,9 +16,9 @@
 #ifndef OI_TEST_TOKENS_H
 #define OI_TEST_TOKENS_H
 
+#include <cstring>
 #include <unordered_map>
 #include <vector>
-#include <cstring>
 
 struct OiTokMap {
     std::unordered_map<const void *, OrderedIndexItem *> rev; /* item -> token */

@@ -591,4 +591,3 @@ size_t fbtreeEstimateStructureMemory(fbtreeIndex *fbt) {
     size += (fbt->num_leaves / (NODE_SIZE - 1) + 1) * INNER_CLASS_3_BYTES;
     return size;
 }
-

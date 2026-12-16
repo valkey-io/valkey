@@ -26,11 +26,11 @@
 #ifndef FBTREE_TEST_TOKENS_H
 #define FBTREE_TEST_TOKENS_H
 
+#include <cstring>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include <string>
-#include <cstring>
 
 extern "C" {
 #include "fbtree.h"
@@ -39,7 +39,7 @@ extern "C" {
 }
 
 struct FbtTokMap {
-    std::unordered_map<const void *, sds> rev;       /* handle -> token */
+    std::unordered_map<const void *, sds> rev;        /* handle -> token */
     std::unordered_map<const void *, fbtreeItem> fwd; /* token -> handle */
     unsigned long moves = 0;
     unsigned long bad_moves = 0;
@@ -144,7 +144,10 @@ static sds tw_fbtreeInsert(fbtreeIndex *fbt, sds s) {
     /* The caller's sds becomes the token (the old API kept it as the item),
      * and the tree gets a copy. */
     sds tok = s;
-    if (m) m->tokens.insert(tok); else g_fbt_tokens.push_back(tok);
+    if (m)
+        m->tokens.insert(tok);
+    else
+        g_fbt_tokens.push_back(tok);
     fbtreeItem h = fbtreeInsert(fbt, sdsnewlen(s, sdslen(s)));
     if (m) {
         if (m->rev.count(h)) ADD_FAILURE() << "insert returned a handle that is still live";

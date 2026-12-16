@@ -30,7 +30,7 @@ static_assert(FBTREE_ITEM_BUF_SIZE >= FBTREE_ITEM_MAX_RECORD && FBTREE_ITEM_BUF_
 typedef struct {
     fbKey k;
     sds esc;
-    size_t recsz;                         /* size of the encoded record in rec */
+    size_t recsz;                     /* size of the encoded record in rec */
     char rec[FBTREE_ITEM_MAX_RECORD]; /* the record to store */
 } newKey;
 
@@ -788,8 +788,7 @@ static insertResult leafNodeSplit(fbtreeIndex *fbt, leafNode *left_leaf, const n
 }
 
 /* Feature search in an inner node. Top class: constant stride and offset. */
-static inline void innerFeatureSearch(const innerNode *inner, const unsigned char target[FEATURE_SIZE],
-                                      int *out_left, int *out_right) {
+static inline void innerFeatureSearch(const innerNode *inner, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right) {
     if (INNER_IS_TOP(inner)) {
         fbtFeatureSearch(innerBytes(inner, TOP_OFF_FEAT), FEATURE_ROW_SIZE, inner->header.num_items, target, out_left, out_right);
     } else {

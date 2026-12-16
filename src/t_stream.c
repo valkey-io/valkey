@@ -1133,7 +1133,7 @@ static unsigned char *streamIteratorSeekFromTail(streamIterator *si) {
     unsigned char *lp = si->lp;
     unsigned char *limit = lp + lpBytes(lp) / 3 * 2;
     unsigned char *lp_count_ele = lpLast(lp);
-    int is_last_entry = 1;
+    bool is_last_entry = true;
 
     while (1) {
         int64_t lp_count = lpGetInteger(lp_count_ele);
@@ -1167,7 +1167,7 @@ static unsigned char *streamIteratorSeekFromTail(streamIterator *si) {
                 offset = si->start_id.seq - si->primary_id.seq;
             }
             if (offset < span - span / 3) return NULL;
-            is_last_entry = 0;
+            is_last_entry = false;
         }
         lp_count_ele = lpPrev(lp, flags_ele); /* Seek lp-count of prev entry. */
     }

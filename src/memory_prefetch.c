@@ -169,7 +169,11 @@ static void prefetchValue(KeyPrefetchInfo *info) {
             moveToNextKey();
             return;
         }
-        if (server.io_threads_num < server.min_io_threads_copy_avoid && val->encoding == OBJ_ENCODING_RAW && val->type == OBJ_STRING) {
+        /* With copy avoidance the main thread still reads the sds header to track reply size,
+         * unless large reply tracking is disabled. */
+        if ((server.io_threads_num < server.min_io_threads_copy_avoid ||
+             server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1) &&
+            val->encoding == OBJ_ENCODING_RAW && val->type == OBJ_STRING) {
             valkey_prefetch(objectGetVal(val));
         }
     }

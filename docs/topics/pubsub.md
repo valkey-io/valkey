@@ -8,6 +8,7 @@ Subscribers express interest in one or more channels and only receive messages t
 This decoupling of publishers and subscribers allows for greater scalability and a more dynamic network topology.
 
 Pubsub channels are not persisted. If there are no subscribes to a channel when a message is published, the message is lost.
+With `aof-replication-alignment unified`, a primary with replicas also writes messages to the append-only file, but they are not published again when it is loaded.
 If you're looking for persisted messages queues, you may want to look into [Streams](streams-intro.md) instead.
 
 To subscribe to channels "channel11" and "ch:00" the client issues a `SUBSCRIBE` providing the names of the channels:

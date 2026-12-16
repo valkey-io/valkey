@@ -840,6 +840,7 @@ void clusterCommandSyncSlotsEstablish(client *c) {
     slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
     slotMigrationJobListAdd(job, true);
+    aofLeaveUnified(); /* See aofShouldUseUnified(). */
     /* A forkless sync that is still scanning would drop the migration's
      * SYNCSLOTS commands, so stop it. The replicas retry with a fork. */
     if (forklessIteratorOwnsIncomingReplication()) forklessSaveCancel();

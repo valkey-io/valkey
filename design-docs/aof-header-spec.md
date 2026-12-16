@@ -54,7 +54,7 @@ CHECKSUM-FIELD  = "checksum:" CHECKSUM ";"
 OTHER-FIELD     = FIELD-KEY ":" FIELD-VALUE ";"
 BLOCK-LEN       = "0" / (%x31-39 *DIGIT) ; Length of the following RESP command block in bytes, without leading zeros
 CHECKSUM        = 1*DIGIT ; CRC64 checksum represented as decimal
-FIELD-KEY       = "replid" / "reploff" / 1*KEY-CHAR
+FIELD-KEY       = "replid" / "reploff" / "ts" / 1*KEY-CHAR
 FIELD-VALUE     = *VALUE-CHAR
 KEY-CHAR        = %x21-39 / %x3C-7E ; Printable, except ":" and ";"
 VALUE-CHAR      = %x21-3A / %x3C-7E ; Printable, except ";"
@@ -65,9 +65,9 @@ CRLF            = %x0D %x0A ; \r\n
 1. **Required `len`**: The `len` field is **required** and MUST appear exactly once.
 2. **Optional `checksum`**: The `checksum` field MUST appear at most once.
 3. **Field Order**: Fields MAY appear in any order.
-4. **Decimal Representation**: Values for `len`, `checksum`, and `reploff` MUST be represented as decimal integers without a sign. `len` and `reploff` MUST have no leading zeros and fit in a signed 64-bit integer; `checksum` MUST fit in an unsigned 64-bit integer.
+4. **Decimal Representation**: Values for `len`, `checksum`, `reploff`, and `ts` MUST be represented as decimal integers without a sign. `len`, `reploff`, and `ts` MUST have no leading zeros and fit in a signed 64-bit integer; `checksum` MUST fit in an unsigned 64-bit integer.
 5. **Maximum Length**: The header line, including its CRLF, MUST NOT exceed 1023 bytes.
-6. **Replication Fields**: `replid` and `reploff` MUST appear at most once, and `replid` MUST have 40 characters.
+6. **Optional Fields**: `replid`, `reploff`, and `ts` MUST appear at most once, and `replid` MUST have 40 characters.
 
 ---
 
@@ -79,6 +79,7 @@ CRLF            = %x0D %x0A ; \r\n
 | `checksum` | Decimal Integer | **Required in files written with integrity.** The running CRC64 at the end of the block, see section 4. |
 | `replid` | String (40 chars) | **Optional.** The replication ID, when it differs from the last one in the file, see section 6. |
 | `reploff` | Decimal Integer | **Optional.** The replication offset at the end of the block, see section 6. |
+| `ts` | Decimal Integer | **Optional.** The Unix time in seconds when the block was written, see section 7. |
 
 ### Header Variants based on Server State:
 
@@ -88,7 +89,7 @@ CRLF            = %x0D %x0A ; \r\n
   #HDR:v1;len:45;checksum:1234567890123456789;
   ```
 
-- **Replication Offsets Enabled (`aof-replication-offset yes`)**:
+- **Replication Offsets Enabled (`aof-replication-alignment offset` or `unified`)**:
   Adds `reploff`, and `replid` when needed, before `checksum` if there's one.
   ```text
   #HDR:v1;len:45;replid:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2;reploff:100500;
@@ -125,28 +126,46 @@ Integrity is a property of each AOF file, recorded in the manifest.
 
 ## 6. Replication Offsets
 
-With `aof-replication-offset yes`, the AOF records the replication ID and offset of its data, so that a restarted server can partially resynchronize, as with the ones an RDB file records.
+With `aof-replication-alignment offset` or `unified`, the AOF records the replication ID and offset of its data, so that a restarted server can partially resynchronize, as with the ones an RDB file records.
 
-`reploff` is an offset in the replication stream, not a byte position in the AOF file. The AOF file size cannot be used as the replication offset (as earlier approaches such as #2366 explored), because the AOF and the replication stream do not contain the same bytes: for example, `PING`, `PUBLISH`, `REPLCONF GETACK`, and some `SELECT` commands appear only in the replication stream.
+`reploff` is an offset in the replication stream, not a byte position in the AOF file. The AOF file size cannot be used as the replication offset (as earlier approaches such as #2366 explored), because the AOF and the replication stream do not contain the same bytes: for example, `PING`, `PUBLISH`, `REPLCONF GETACK`, and some `SELECT` commands appear only in the replication stream. Unified mode is the exception, see section 7.
 
 - **Headers**: A header has `reploff`, the replication offset at the end of its block, whenever an RDB file would record it: on a replica with a connected or cached primary (excluding pre-PSYNC `SYNC` primaries), or on a primary with a replication backlog. The first header with `reploff` of each file also has `replid`, the replication ID, and so does a header after the ID changes. Otherwise, the ID is the one of the last header of the file that has it. Such headers are written with or without integrity.
 - **Replication Stream DB**: The replication stream can select a DB without writing to the AOF, e.g. for `PUBLISH` from another DB. If the AOF has another DB selected, a block with `reploff` ends with a `SELECT` of the DB of the replication stream, so the DB selected at the end of the block is the one of the stream at that offset.
 - **Shutdown**: The offset also grows without writes, e.g. with `PUBLISH`. At shutdown, the server writes a block that only selects the DB of the stream, to record the last offset. It's best effort: a failure to write it doesn't stop the shutdown. A short write that can't be undone leaves a torn block, as for any other write.
-- **Base Files**: An RDB base always has the `repl-id`, `repl-offset` and `repl-stream-db` aux fields (even with `aof-replication-offset no`), like a regular RDB file. So does the RDB file that a replica reuses as its base after a full sync, which has those of its primary. With `aof-replication-offset yes`, a RESP base ends with a block like those of INCR files, with `replid` and `reploff`, that only selects the DB of the stream. The CRC of the base covers it.
+- **Base Files**: An RDB base always has the `repl-id`, `repl-offset` and `repl-stream-db` aux fields (even with `aof-replication-alignment no`), like a regular RDB file. So does the RDB file that a replica reuses as its base after a full sync, which has those of its primary. With `aof-replication-alignment offset` or `unified`, a RESP base ends with a block like those of INCR files, with `replid` and `reploff`, that only selects the DB of the stream. The CRC of the base covers it.
 - **Writes Not in the AOF**: The offset assumes that the AOF gets every write that replicas get. If a write is sent to replicas without the AOF (e.g. with Lua's `server.set_repl(REPL_REPLICA)` or a module call/replication with the `A` flag), the server logs a warning and stops recording `reploff` until the next AOF rewrite completes. Because the rewritten base captures the full in-memory dataset (including that write), recording offsets resumes safely once the rewrite succeeds (provided no further replica-only write occurred while it was running); before then, a restart falls back to a full sync rather than letting the primary and replicas diverge.
-- **Loading**: The server always tracks replication offsets when loading the AOF, even with `aof-replication-offset no`. The `reploff` of a header applies once the last byte of its block is loaded. The server restores the replication ID and offset only if the loaded data ends with an RDB base or a block that recorded `reploff`, and not, for example, if commands without a header follow it. In the last file, a block that ends past the end of the file was torn and is truncated as a whole, as with integrity, even if `aof-replication-offset` is disabled. Without integrity, a header corrupted on disk can't be detected.
+- **Loading**: The server always tracks replication offsets when loading the AOF, even with `aof-replication-alignment no`. The `reploff` of a header applies once the last byte of its block is loaded. The server restores the replication ID and offset only if the loaded data ends with an RDB base or a block that recorded `reploff`, and not, for example, if commands without a header follow it. In the last file, a block that ends past the end of the file was torn and is truncated as a whole, as with integrity, even if `aof-replication-alignment` is `no`. Without integrity, a header corrupted on disk can't be detected.
 - **valkey-check-aof**: In the last file, it also treats a header that parses as the start of a block, with or without integrity: `--fix` truncates a torn block as a whole, and `--truncate-to-timestamp` truncates the block that has the timestamp as a whole.
 
 ---
 
-## 7. Versioning and Extensibility
+## 7. Unified Mode
+
+With `aof-replication-alignment unified`, a primary writes the replication stream to the AOF, i.e. each byte that it sends to its replicas.
+
+- **Files**: An INCR file with the replication stream has `repl-aligned 1` in the manifest. Each block with `reploff` in it is the part of the stream that ends at that offset, and starts where the block before it ended. The stream ends with the last of these blocks, and other blocks can follow it.
+- **Commands for Replicas**: The stream has commands that are only meant for replicas. Loading an AOF MUST skip `PING`, `PUBLISH`, `SPUBLISH`, `REPLCONF GETACK`, `CLUSTER SETSLOT` and `CLUSTER FAILOVER`, also between `MULTI` and `EXEC`. The slot configuration is in the cluster config file, and the one in the AOF is outdated. Versions that don't know `repl-aligned` load these files, but run the commands. A cluster node can then delete keys in slots that it still owns, so these files have to be replaced before a downgrade, see below.
+- **Timestamps**: With `aof-timestamp-enabled yes`, a header has the timestamp in `ts`, because a `#TS:` annotation isn't part of the stream. `valkey-check-aof --truncate-to-timestamp` uses both.
+- **Replication Stream DB**: The stream itself selects its DB, first of all in each new file, so no `SELECT` is added to a block or at shutdown. If no block has the current replication ID at shutdown, one with `len:0` records it.
+- **Start and End**: Unified mode starts with a new INCR file, which doesn't need a rewrite. When it ends, another one is started. Until then, blocks have no `reploff`. That's usually one block, but a new file has to wait while a rewrite is running. After a restart, the stream continues in the same file if the AOF ends with a recorded offset. Unified mode ends when
+  - the server becomes a replica, which records offsets as with `aof-replication-alignment offset`.
+  - an atomic slot migration to this node starts, until it ends. Replicas get the stream of the source node, which lacks what its commands cause on this node, e.g. the writes of a module.
+  - a write to the AOF fails, until the AOF can be written again. Otherwise e.g. `PUBLISH` would fill the AOF buffer.
+  - a write is sent only to replicas or only to the AOF, until the next rewrite completes, as described in section 6, or until a restart.
+  - it's disabled. This schedules a rewrite, which replaces the files with `repl-aligned 1`. After it, an older version can load the AOF.
+- **Replication History**: Each write moves the replication offset, even without a replication backlog, so the server keeps its replication ID when it creates or frees the backlog. In the other modes the offset doesn't describe the data without a backlog. That's why the server gets a new replication ID if there's no backlog when unified mode starts or ends.
+
+---
+
+## 8. Versioning and Extensibility
 
 - **Versioning**: The version token (e.g., `v1`) defines the strict grammar. A loader skips a header with an unknown version like any other annotation.
 - **Extensibility**: Within a version (e.g., `v1`), the parser MUST ignore any unrecognized fields. This allows a server running only integrity checks to safely skip `replid` and `reploff` fields, ensuring forward compatibility.
 
 ---
 
-## 8. Alternatives Considered: Base64-Encoded Packed Binary
+## 9. Alternatives Considered: Base64-Encoded Packed Binary
 
 We considered using a packed binary layout encoded in Base64 for maximum storage efficiency.
 

@@ -57,6 +57,15 @@ TEST(AofHeaderTest, ParsesReplicationFields) {
     ASSERT_FALSE(hdr.has_reploff);
 }
 
+TEST(AofHeaderTest, ParsesTimestamp) {
+    aofHeader hdr;
+    ASSERT_EQ(parseHeader("#HDR:v1;len:45;reploff:7;ts:1700000000;checksum:9;\r\n", &hdr), C_OK);
+    ASSERT_TRUE(hdr.has_ts);
+    ASSERT_EQ(hdr.ts, 1700000000);
+    ASSERT_EQ(parseHeader("#HDR:v1;len:45;reploff:7;checksum:9;\r\n", &hdr), C_OK);
+    ASSERT_FALSE(hdr.has_ts);
+}
+
 TEST(AofHeaderTest, ParsesFullRangeChecksum) {
     aofHeader hdr;
     ASSERT_EQ(parseHeader("#HDR:v1;len:0;checksum:18446744073709551615;\r\n", &hdr), C_OK);
@@ -127,6 +136,10 @@ TEST(AofHeaderTest, RejectsMalformedHeaders) {
         "#HDR:v1;len:45;checksum:+5;\r\n",                   /* Checksum with a sign. */
         "#HDR:v1;len:45;checksum:;\r\n",                     /* Empty checksum. */
         "#HDR:v1;len:45;checksum:18446744073709551616;\r\n", /* Checksum overflow. */
+        "#HDR:v1;len:45;ts:-1;\r\n",                         /* Negative timestamp. */
+        "#HDR:v1;len:45;ts:1x;\r\n",                         /* Timestamp with trailing garbage. */
+        "#HDR:v1;len:45;ts:;\r\n",                           /* Empty timestamp. */
+        "#HDR:v1;len:45;ts:1;ts:2;\r\n",                     /* Duplicate timestamp. */
         "#HDR:v1;\r\n",                                      /* No fields. */
         "\r\n",                                              /* Only CRLF. */
         "#HDR:v1;len:45;fo o:1;checksum:1;\r\n",             /* Space in a key. */

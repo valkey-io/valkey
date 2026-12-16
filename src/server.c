@@ -2085,7 +2085,10 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Write the AOF buffer on disk,
      * must be done before handleClientsWithPendingWrites,
      * in case of appendfsync=always. */
-    if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);
+    if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) {
+        aofUpdateUnified();
+        flushAppendOnlyFile(0);
+    }
 
     /* Record time consumption of AOF writing. */
     monotime aof_duration = getMonotonicUs() - aof_start_time;
@@ -2493,6 +2496,7 @@ void initServerConfig(void) {
     atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
     server.aof_running_checksum = 0;
     server.aof_integrity_active = 0;
+    server.aof_unified = AOF_UNIFIED_OFF;
     server.aof_last_replid[0] = '\0';
     server.aof_repl_offsets_suspended = false;
     server.aof_repl_diverged_during_rewrite = false;
@@ -3952,7 +3956,14 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
     }
     int propagate_to_slot_migration = target & PROPAGATE_REPL && clusterIsAnySlotExporting();
 
-    if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
+    /* In unified mode the AOF gets the replication stream, see feedReplicationBuffer(). */
+    if (propagate_to_aof && !propagate_to_repl) aofMarkAofOnlyWriteDiverged();
+    if (aofUnifiedStreamActive() && propagate_to_repl && !propagate_to_aof && argv[0] != shared.multi &&
+        argv[0] != shared.exec) {
+        /* Every replica-only command in the stream must be skipped on AOF load. */
+        debugServerAssert(aofIsReplicaOnlyCommand(lookupCommand(argv, argc), argv, argc));
+    }
+    if (propagate_to_aof && !aofUnifiedStreamActive()) feedAppendOnlyFile(dbid, argv, argc);
     if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
 }
@@ -4496,7 +4507,7 @@ void call(client *c, int flags) {
         if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
             propagate_flags &= ~PROPAGATE_AOF;
 
-        if (dirty && (propagate_flags & PROPAGATE_REPL) && !(propagate_flags & PROPAGATE_AOF)) {
+        if ((dirty || c->flag.force_aof) && (propagate_flags & PROPAGATE_REPL) && !(propagate_flags & PROPAGATE_AOF)) {
             aofMarkReplOffsetDiverged();
         }
 
@@ -5477,7 +5488,8 @@ int finishShutdown(void) {
     /* The auto failover above feeds CLUSTER FAILOVER to the replicas but not
      * to the AOF, which was fsynced already. With the AOF buffer empty this
      * marks everything propagated as fsynced, so reply blocking's replica
-     * send limit does not hold the failover request back. */
+     * send limit does not hold the failover request back. In unified mode the
+     * AOF gets it too, and it's written here. */
     if (server.aof_state != AOF_OFF) {
         /* The shutdown offset block written by aofRecordReplicationOffset() is
          * best-effort; if its fsync failed above, don't let flushAppendOnlyFile()
@@ -6969,7 +6981,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     "aof_pending_bio_fsync:%lu\r\n", bioPendingJobsOfType(BIO_AOF_FSYNC),
                     "aof_delayed_fsync:%lu\r\n", server.aof_delayed_fsync,
                     "aof_offload_flush_in_flight_ms:%lld\r\n", aofOffloadFlushInFlightMs(),
-                    "aof_offload_flush_timeouts:%lld\r\n", server.stat_aof_offload_flush_timeouts));
+                    "aof_offload_flush_timeouts:%lld\r\n", server.stat_aof_offload_flush_timeouts,
+                    "aof_replication_alignment_state:%s\r\n", aofReplicationAlignmentState()));
         }
 
         if (server.loading) {
@@ -7913,7 +7926,8 @@ void loadDataFromDisk(void) {
                 serverLog(LL_NOTICE, "Restored replication ID %s, offset %lld and DB %d from the append only file",
                           rsi.repl_id, rsi.repl_offset, rsi.repl_stream_db);
             }
-        } else if (server.aof_repl_offsets && !iAmPrimary() && (ret == AOF_OK || ret == AOF_TRUNCATED)) {
+        } else if (server.aof_replication_alignment != AOF_REPL_ALIGN_NO && !iAmPrimary() &&
+                   (ret == AOF_OK || ret == AOF_TRUNCATED)) {
             serverLog(LL_NOTICE, "The append only file doesn't end with a recorded replication offset, so this "
                                  "replica will need a full sync");
         }

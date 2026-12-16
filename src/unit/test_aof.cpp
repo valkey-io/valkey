@@ -30,7 +30,10 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
 int rewriteAppendOnlyFileRio(rio *aof);
 aofManifest *aofManifestCreate(void);
 sds getAofManifestFileName(void);
-int openNewIncrAofForAppend(void);
+int openNewIncrAofForAppend(const char *reason);
+aofManifest *aofLoadManifestFromFile(sds am_filepath, int *checksum_mismatch);
+sds getAofManifestAsString(aofManifest *am);
+sds getNewIncrAofName(aofManifest *am);
 }
 
 /* A buffer rio whose write fails on the Nth SELECT command header. */
@@ -491,7 +494,7 @@ TEST(AofFlushTest, shortWriteRetryOnNewIncrFileLeavesNoHole) {
     int old_fsync = server.aof_fsync;
     server.aof_fsync = AOF_FSYNC_NO;
     server.aof_manifest = aofManifestCreate();
-    ASSERT_EQ(openNewIncrAofForAppend(), C_OK);
+    ASSERT_EQ(openNewIncrAofForAppend("for a test"), C_OK);
     ASSERT_NE(server.aof_fd, -1);
 
     aofInfo *ai = (aofInfo *)listNodeValue(listLast(server.aof_manifest->incr_aof_list));
@@ -551,4 +554,173 @@ TEST(AofFlushTest, shortWriteRetryOnNewIncrFileLeavesNoHole) {
     server.aof_manifest = NULL;
     server.aof_dirname = old_dirname;
     server.aof_fsync = old_fsync;
+}
+
+/* Returns the result of loading a last INCR file with this content. */
+static int loadIncrFile(const char *content) {
+    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
+    if (mkdtemp(tmpdir) == NULL) return AOF_OPEN_ERR;
+    char aof_name[] = "appendonly.aof.1.incr.aof";
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+
+    int ret = AOF_OPEN_ERR;
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = tmpdir;
+    if (writeAllToFile(filepath, content, strlen(content)) == 0) {
+        ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, strlen(content));
+    }
+    server.aof_dirname = old_dirname;
+    unlink(filepath);
+    rmdir(tmpdir);
+    return ret;
+}
+
+/* In unified mode the AOF has commands that are only meant for the replicas. They don't
+ * keep the AOF from loading when they are disabled, e.g. with rename-command PING "". */
+TEST(AofLoadTest, skipsDisabledReplicaOnlyCommands) {
+    setupAofLoadEnv();
+    const char *names[] = {"ping", "publish", "spublish", "replconf", "cluster"};
+    struct serverCommand *cmds[5];
+    for (int i = 0; i < 5; i++) {
+        sds name = sdsnew(names[i]);
+        cmds[i] = lookupCommandBySds(name);
+        ASSERT_NE(cmds[i], (struct serverCommand *)NULL);
+        ASSERT_TRUE(hashtableDelete(server.commands, name));
+        sdsfree(name);
+    }
+
+    EXPECT_EQ(loadIncrFile("*1\r\n$4\r\nPING\r\n"
+                           "*1\r\n$5\r\nMULTI\r\n"
+                           "*3\r\n$7\r\nPUBLISH\r\n$2\r\nch\r\n$1\r\nm\r\n"
+                           "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n"
+                           "*1\r\n$4\r\nEXEC\r\n"
+                           "*3\r\n$8\r\nSPUBLISH\r\n$2\r\nch\r\n$1\r\nm\r\n"
+                           "*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n"
+                           "*4\r\n$7\r\nCLUSTER\r\n$7\r\nSETSLOT\r\n$1\r\n5\r\n$6\r\nSTABLE\r\n"
+                           "*3\r\n$7\r\nCLUSTER\r\n$8\r\nFAILOVER\r\n$5\r\nFORCE\r\n"),
+              AOF_OK);
+    robj *key = createStringObject("k1", 2);
+    EXPECT_NE(lookupKeyRead(server.db[0], key), (robj *)NULL);
+    decrRefCount(key);
+
+    /* Other disabled commands aren't skipped. */
+    EXPECT_EQ(loadIncrFile("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n1\r\n"), AOF_FAILED);
+    EXPECT_EQ(loadIncrFile("*2\r\n$7\r\nCLUSTER\r\n$5\r\nRESET\r\n"), AOF_FAILED);
+
+    for (int i = 0; i < 5; i++) hashtableAdd(server.commands, cmds[i]);
+}
+
+/* The manifest marks the INCR files that were written in unified mode. */
+TEST(AofManifestTest, marksIncrFilesOfUnifiedMode) {
+    setupAofLoadEnv();
+    const char manifest[] = "file appendonly.aof.1.base.rdb seq 1 type b\n"
+                            "file appendonly.aof.2.incr.aof seq 2 type i\n"
+                            "file appendonly.aof.3.incr.aof seq 3 type i repl-aligned 1\n";
+    char path[] = "/tmp/valkey-aof-manifest-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_NE(fd, -1);
+    close(fd);
+    ASSERT_EQ(writeAllToFile(path, manifest, sizeof(manifest) - 1), 0);
+
+    sds am_filepath = sdsnew(path);
+    aofManifest *am = aofLoadManifestFromFile(am_filepath, NULL);
+    sdsfree(am_filepath);
+    unlink(path);
+
+    EXPECT_EQ(((aofInfo *)listNodeValue(listFirst(am->incr_aof_list)))->repl_aligned, 0);
+    EXPECT_EQ(((aofInfo *)listNodeValue(listLast(am->incr_aof_list)))->repl_aligned, 1);
+    EXPECT_TRUE(aofManifestHasReplAligned(am));
+    sds str = getAofManifestAsString(am);
+    EXPECT_STREQ(str, manifest);
+    sdsfree(str);
+    aofManifestFree(am);
+}
+
+/* Sets up unified mode with an empty INCR file in a new directory. The AOF isn't opened yet. */
+static void setupUnifiedAof(char *tmpdir) {
+    setupAofLoadEnv();
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+    server.aof_dirname = tmpdir;
+    server.aof_fsync = AOF_FSYNC_NO;
+    server.aof_fd = -1;
+    server.aof_state = AOF_ON;
+    server.aof_replication_alignment = AOF_REPL_ALIGN_UNIFIED;
+    server.aof_manifest = aofManifestCreate();
+    getNewIncrAofName(server.aof_manifest);
+}
+
+static void teardownUnifiedAof(char *tmpdir) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/appendonly.aof.1.incr.aof", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/appendonly.aof.manifest", tmpdir);
+    unlink(path);
+    rmdir(tmpdir);
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_state = AOF_OFF;
+    server.aof_unified = AOF_UNIFIED_OFF;
+    server.aof_replication_alignment = AOF_REPL_ALIGN_NO;
+    server.aof_last_write_status = C_OK;
+    sdsclear(server.aof_buf);
+    aofManifestFree(server.aof_manifest);
+    server.aof_manifest = NULL;
+}
+
+/* What a module writes before the AOF is opened isn't part of the replication stream. */
+TEST(AofUnifiedTest, waitsForWritesFromBeforeTheAofWasOpened) {
+    char tmpdir[] = "/tmp/valkey-aof-unified-XXXXXX";
+    setupUnifiedAof(tmpdir);
+    server.aof_buf = sdscat(server.aof_buf, "*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n");
+    aofOpenIfNeededOnServerStart();
+    EXPECT_FALSE(aofUnifiedStreamActive());
+    EXPECT_STREQ(aofReplicationAlignmentState(), "suspended");
+    teardownUnifiedAof(tmpdir);
+}
+
+/* The stream in an INCR file only continues after a restart if its end was restored. */
+TEST(AofUnifiedTest, continuesTheStreamFromItsEnd) {
+    const char ping[] = "*1\r\n$4\r\nPING\r\n";
+    for (int restored = 0; restored <= 1; restored++) {
+        char tmpdir[] = "/tmp/valkey-aof-unified-XXXXXX";
+        char path[256];
+        setupUnifiedAof(tmpdir);
+        snprintf(path, sizeof(path), "%s/appendonly.aof.1.incr.aof", tmpdir);
+        ASSERT_EQ(writeAllToFile(path, ping, sizeof(ping) - 1), 0);
+        server.second_replid_offset = restored ? 100 : -1;
+        aofOpenIfNeededOnServerStart();
+        EXPECT_EQ(aofUnifiedStreamActive(), restored == 1);
+        teardownUnifiedAof(tmpdir);
+    }
+}
+
+/* A failed write ends unified mode: PUBLISH etc. go on and would fill the AOF buffer. */
+TEST(AofUnifiedTest, endsWhenAWriteFails) {
+    char tmpdir[] = "/tmp/valkey-aof-unified-XXXXXX";
+    char ping[] = "*1\r\n$4\r\nPING\r\n";
+    size_t len = sizeof(ping) - 1;
+    setupUnifiedAof(tmpdir);
+    aofOpenIfNeededOnServerStart();
+    ASSERT_TRUE(aofUnifiedStreamActive());
+
+    feedReplicationBuffer(ping, len);
+    EXPECT_STREQ(server.aof_buf, ping);
+
+    /* Writes fail with EFBIG if SIGXFSZ is ignored. */
+    struct rlimit old_rl;
+    ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &old_rl), 0);
+    struct rlimit rl = old_rl;
+    rl.rlim_cur = 0;
+    void (*old_handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &rl), 0);
+    flushAppendOnlyFile(1);
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &old_rl), 0);
+    signal(SIGXFSZ, old_handler);
+
+    EXPECT_EQ(server.aof_last_write_status, C_ERR);
+    EXPECT_FALSE(aofUnifiedStreamActive());
+    feedReplicationBuffer(ping, len);
+    EXPECT_STREQ(server.aof_buf, ping);
+    teardownUnifiedAof(tmpdir);
 }

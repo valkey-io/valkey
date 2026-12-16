@@ -309,6 +309,9 @@ Now you can copy/tar the hardlinks and delete them when done. This works because
 only appends to files in this directory, or completely replaces them if necessary, so the content should be
 consistent at any given point in time.
 
+**Note:** With `aof-replication-alignment unified`, Valkey can also start a new file without a rewrite, for example when a failover changes its role or when it imports slots.
+If the manifest file changed during step 3, copy the files again.
+
 
 **Note:** If you want to handle the case of the server being restarted during the backup and make sure no rewrite will automatically start after the restart you can change step 1 above to also persist the updated configuration via `CONFIG REWRITE`.
 Just make sure to re-enable automatic rewrites when done (step 4) and persist it with another `CONFIG REWRITE`.

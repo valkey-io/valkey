@@ -772,7 +772,7 @@ tags "modules aof" {
 
     foreach mode {rm_call replicate} {
         test "Module NO_AOF flag suspends AOF replication offsets until rewrite ($mode)" {
-            set overrides [list appendonly yes aof-replication-offset yes appendfsync always repl-ping-replica-period 3600]
+            set overrides [list appendonly yes aof-replication-alignment offset appendfsync always repl-ping-replica-period 3600]
             set primary_overrides [concat $overrides [list loadmodule "$miscmodule"]]
             start_server [list overrides $primary_overrides] {
                 set primary [srv 0 client]

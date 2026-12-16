@@ -1506,3 +1506,60 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
         }
     }
 }
+
+# bio-aof-offload-enabled with appendfsync always offloads primary AOF writes to
+# a BIO thread; verify aof-replication-offset records headers on that path so
+# replicas partially resync after both clean shutdown and crash.
+tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
+    set overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes aof-replication-offset yes repl-ping-replica-period 3600}
+    start_server [list overrides $overrides] {
+        set primary [srv 0 client]
+        set primary_host [srv 0 host]
+        set primary_port [srv 0 port]
+
+        start_server [list overrides {appendonly yes aof-replication-offset yes}] {
+            set replica [srv 0 client]
+            $replica replicaof $primary_host $primary_port
+            $replica config rewrite
+            wait_for_sync $replica
+            wait_for_aof_on $replica
+
+            test "Primary with bio-aof-offload-enabled records offsets and allows PSYNC after restart and crash" {
+                assert_equal 1 [getInfoProperty [$primary info debug] reply_blocking_enabled]
+
+                # Exercise DB switch in replication stream before a write.
+                $primary select 2
+                $primary incr offload_k
+                $primary select 4
+                $primary publish offload_ch msg
+                $primary select 2
+                $primary incr offload_k
+                wait_for_ofs_sync $primary $replica
+                assert_match "*#HDR:v1;*replid:*reploff:*" [read_binary_file [get_last_incr_aof_path $primary]]
+
+                # Clean primary shutdown + restart -> replica partially resyncs.
+                restart_server -1 true false
+                set primary [srv -1 client]
+                wait_for_sync $replica
+                assert_equal 0 [status $primary sync_full]
+                assert_equal 1 [status $primary sync_partial_ok]
+
+                # Crash (kill -9) after offloaded write -> replica partially resyncs.
+                $primary select 2
+                $primary incr offload_k
+                wait_for_ofs_sync $primary $replica
+                wait_for_condition 50 100 {
+                    [s -1 aof_offload_flush_in_flight_ms] == 0
+                } else {
+                    fail "Offloaded AOF flush still in flight"
+                }
+                restart_killed_server -1
+                set primary [srv -1 client]
+                wait_for_sync $replica
+                assert_equal 0 [status $primary sync_full]
+                assert_equal 1 [status $primary sync_partial_ok]
+                assert_equal [$primary debug digest] [$replica debug digest]
+            }
+        }
+    }
+}

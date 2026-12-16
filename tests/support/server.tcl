@@ -307,8 +307,9 @@ proc tags_acceptable {tags err_return} {
 # doesn't really belong here, but highly coupled to code in start_server
 proc tags {tags code} {
     # If we 'tags' contain multiple tags, quoted and separated by spaces,
-    # we want to get rid of the quotes in order to have a proper list
-    set tags [string map { \" "" } $tags]
+    # we want to get rid of the quotes in order to have a proper list.
+    # Flatten it so {"a b"} and [list "a b"] both yield two tags.
+    set tags [concat {*}[string map { \" "" } $tags]]
     check_subtags $tags
     set ::tags [concat $::tags $tags]
     if {![tags_acceptable $::tags err]} {
@@ -522,8 +523,9 @@ proc start_server {options {code undefined}} {
             }
             "tags" {
                 # If we 'tags' contain multiple tags, quoted and separated by spaces,
-                # we want to get rid of the quotes in order to have a proper list
-                set tags [string map { \" "" } $value]
+                # we want to get rid of the quotes in order to have a proper list.
+                # Flatten it so {"a b"} and [list "a b"] both yield two tags.
+                set tags [concat {*}[string map { \" "" } $value]]
                 check_subtags $tags
                 set ::tags [concat $::tags $tags]
             }

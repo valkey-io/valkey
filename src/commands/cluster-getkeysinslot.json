@@ -8,7 +8,8 @@
         "container": "CLUSTER",
         "function": "clusterCommand",
         "command_flags": [
-            "STALE"
+            "STALE",
+            "KEYSPACE_GLOBAL"
         ],
         "command_tips": [
             "NONDETERMINISTIC_OUTPUT"

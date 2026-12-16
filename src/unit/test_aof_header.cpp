@@ -21,6 +21,8 @@ static int parseHeader(const char *line, aofHeader *hdr) {
     return aofParseHeader(line, strlen(line), hdr, &err);
 }
 
+#define TEST_REPLID "0123456789abcdef0123456789abcdef01234567"
+
 TEST(AofHeaderTest, ParsesHeader) {
     aofHeader hdr;
     ASSERT_EQ(parseHeader("#HDR:v1;len:45;checksum:1234;\r\n", &hdr), C_OK);
@@ -29,6 +31,30 @@ TEST(AofHeaderTest, ParsesHeader) {
     ASSERT_TRUE(hdr.has_checksum);
     ASSERT_EQ(hdr.checksum_start, strlen("#HDR:v1;len:45;checksum:"));
     ASSERT_EQ(hdr.checksum_end, strlen("#HDR:v1;len:45;checksum:1234"));
+    ASSERT_FALSE(hdr.has_replid);
+    ASSERT_FALSE(hdr.has_reploff);
+}
+
+TEST(AofHeaderTest, ParsesReplicationFields) {
+    aofHeader hdr;
+    ASSERT_EQ(parseHeader("#HDR:v1;len:45;replid:" TEST_REPLID ";reploff:100500;checksum:9;\r\n", &hdr), C_OK);
+    ASSERT_TRUE(hdr.has_replid);
+    ASSERT_STREQ(hdr.replid, TEST_REPLID);
+    ASSERT_TRUE(hdr.has_reploff);
+    ASSERT_EQ(hdr.reploff, 100500);
+    ASSERT_EQ(hdr.checksum, 9u);
+
+    /* The replication ID is only recorded when it changes. */
+    ASSERT_EQ(parseHeader("#HDR:v1;len:0;reploff:0;\r\n", &hdr), C_OK);
+    ASSERT_FALSE(hdr.has_replid);
+    ASSERT_TRUE(hdr.has_reploff);
+    ASSERT_EQ(hdr.reploff, 0);
+
+    /* A replication ID without an offset. */
+    ASSERT_EQ(parseHeader("#HDR:v1;len:0;replid:" TEST_REPLID ";\r\n", &hdr), C_OK);
+    ASSERT_TRUE(hdr.has_replid);
+    ASSERT_STREQ(hdr.replid, TEST_REPLID);
+    ASSERT_FALSE(hdr.has_reploff);
 }
 
 TEST(AofHeaderTest, ParsesFullRangeChecksum) {
@@ -40,7 +66,7 @@ TEST(AofHeaderTest, ParsesFullRangeChecksum) {
 
 TEST(AofHeaderTest, IgnoresUnknownFields) {
     aofHeader hdr;
-    ASSERT_EQ(parseHeader("#HDR:v1;len:45;replid:abc;reploff:7;maxlen:5;checksum:9;\r\n", &hdr), C_OK);
+    ASSERT_EQ(parseHeader("#HDR:v1;len:45;foo:abc;bar:7;maxlen:5;checksum:9;\r\n", &hdr), C_OK);
     ASSERT_EQ(hdr.len, 45);
     ASSERT_EQ(hdr.checksum, 9u);
 }
@@ -50,6 +76,16 @@ TEST(AofHeaderTest, ParsesFieldsInAnyOrder) {
     ASSERT_EQ(parseHeader("#HDR:v1;foo:1;checksum:9;bar:2;len:45;\r\n", &hdr), C_OK);
     ASSERT_EQ(hdr.len, 45);
     ASSERT_EQ(hdr.checksum, 9u);
+}
+
+TEST(AofHeaderTest, ParsesReplicationFieldsInAnyOrder) {
+    aofHeader hdr;
+    ASSERT_EQ(parseHeader("#HDR:v1;reploff:9223372036854775807;checksum:9;replid:" TEST_REPLID ";len:0;\r\n", &hdr),
+              C_OK);
+    ASSERT_EQ(hdr.len, 0);
+    ASSERT_EQ(hdr.checksum, 9u);
+    ASSERT_STREQ(hdr.replid, TEST_REPLID);
+    ASSERT_EQ(hdr.reploff, 9223372036854775807LL);
 }
 
 TEST(AofHeaderTest, ChecksumsHeaderWithoutItsValue) {
@@ -102,6 +138,29 @@ TEST(AofHeaderTest, RejectsMalformedHeaders) {
     }
 }
 
+TEST(AofHeaderTest, RejectsMalformedReplicationFields) {
+    const char *invalid[] = {
+        "#HDR:v1;len:45;reploff:-1;\r\n",                                               /* Negative. */
+        "#HDR:v1;len:45;reploff:-0;\r\n",                                               /* Negative zero. */
+        "#HDR:v1;len:45;reploff:00;\r\n",                                               /* Leading zero on zero. */
+        "#HDR:v1;len:45;reploff:07;\r\n",                                               /* Leading zero. */
+        "#HDR:v1;len:45;reploff:+1;\r\n",                                               /* Sign. */
+        "#HDR:v1;len:45;reploff:1x;\r\n",                                               /* Trailing garbage. */
+        "#HDR:v1;len:45;reploff:;\r\n",                                                 /* Empty. */
+        "#HDR:v1;len:45;reploff:9223372036854775808;\r\n",                              /* Overflow. */
+        "#HDR:v1;len:45;reploff:1;reploff:2;\r\n",                                      /* Duplicate reploff. */
+        "#HDR:v1;len:45;replid:abc;reploff:1;\r\n",                                     /* Not 40 characters. */
+        "#HDR:v1;len:45;replid:0123456789abcdef0123456789abcdef0123456;reploff:1;\r\n", /* 39 characters. */
+        "#HDR:v1;len:45;replid:" TEST_REPLID "8;reploff:1;\r\n",                        /* 41 characters. */
+        "#HDR:v1;len:45;replid:;reploff:1;\r\n",                                        /* Empty replid. */
+        "#HDR:v1;len:45;replid:" TEST_REPLID ";replid:" TEST_REPLID ";reploff:1;\r\n",  /* Duplicate replid. */
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        aofHeader hdr;
+        ASSERT_EQ(parseHeader(invalid[i], &hdr), C_ERR) << invalid[i];
+    }
+}
+
 TEST(AofHeaderTest, ParsesUint64) {
     uint64_t v;
     ASSERT_EQ(aofParseUint64("0", 1, &v), 1);
@@ -139,6 +198,27 @@ TEST(AofHeaderTest, VerifiesABlockBuiltLikeTheWriter) {
     fputs(payload, fp);
     rewind(fp);
     uint64_t computed = aofChecksumHeader(seed, line, strlen(line), &hdr);
+    ASSERT_EQ(aofChecksumBlock(fp, hdr.len, NULL, &computed), C_OK);
+    ASSERT_EQ(computed, hdr.checksum);
+
+    /* Same with replication fields before checksum. */
+    char repl_prefix[128], repl_line[192];
+    snprintf(repl_prefix, sizeof(repl_prefix), "#HDR:v1;len:%zu;replid:%s;reploff:100500;checksum:",
+             strlen(payload), TEST_REPLID);
+    uint64_t repl_checksum = crc64(seed, (unsigned char *)repl_prefix, strlen(repl_prefix));
+    repl_checksum = crc64(repl_checksum, (unsigned char *)";\r\n", 3);
+    repl_checksum = crc64(repl_checksum, (unsigned char *)payload, strlen(payload));
+    snprintf(repl_line, sizeof(repl_line), "%s%llu;\r\n", repl_prefix, (unsigned long long)repl_checksum);
+
+    ASSERT_EQ(parseHeader(repl_line, &hdr), C_OK);
+    ASSERT_TRUE(hdr.has_replid);
+    ASSERT_STREQ(hdr.replid, TEST_REPLID);
+    ASSERT_TRUE(hdr.has_reploff);
+    ASSERT_EQ(hdr.reploff, 100500);
+    ASSERT_EQ(hdr.checksum, repl_checksum);
+
+    rewind(fp);
+    computed = aofChecksumHeader(seed, repl_line, strlen(repl_line), &hdr);
     ASSERT_EQ(aofChecksumBlock(fp, hdr.len, NULL, &computed), C_OK);
     ASSERT_EQ(computed, hdr.checksum);
     fclose(fp);

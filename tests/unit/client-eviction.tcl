@@ -685,7 +685,11 @@ start_server {} {
         $rdB client setname blpop_b
         $rdB flush
         assert_equal OK [$rdB read]
-        while {[client_field blpop_b tot-mem] < 2000000} {
+        # tot-mem counts only the replies the server still holds. It writes them to the
+        # socket whenever the kernel buffer takes more, about one reply per write, and
+        # that can happen after tot-mem was sampled here. Fill to twice the size asserted
+        # below, so that a few such writes leave the client above it.
+        while {[client_field blpop_b tot-mem] < 4000000} {
             $rdB get fat
             $rdB flush
         }
@@ -694,7 +698,7 @@ start_server {} {
         $rdB flush
 
         wait_for_blocked_clients_count 2
-        assert {[client_field blpop_b tot-mem] >= 2000000}
+        assert_morethan_equal [client_field blpop_b tot-mem] 2000000
 
         # 128KiB is the server's minimum client-eviction limit.
         set low_limit [expr {128 * 1024}]

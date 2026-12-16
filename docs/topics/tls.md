@@ -263,7 +263,7 @@ tls-groups X25519MLKEM768
 To prefer post-quantum key exchange while still accepting classical clients,
 put it in its own group tuple with `/`, for example
 `tls-groups X25519MLKEM768/X25519:secp256r1`. Without the `/`, a client that
-sends only an X25519 key share is served X25519.
+sends only an `X25519` key share is served `X25519`.
 `valkey-cli` and `valkey-benchmark` take the same list with `--tls-groups`.
 
 Versions without `tls-groups` can set `Groups` in an

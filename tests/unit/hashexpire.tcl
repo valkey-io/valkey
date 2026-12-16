@@ -578,7 +578,8 @@ start_server {tags {"hashexpire"}} {
 
     test {HSETEX with more fields than hash-max-listpack-entries converts the hash up front} {
         test_config_set r hash-max-listpack-entries 4
-        r DEL myhash myhash2
+        r DEL myhash
+        r DEL myhash2
 
         # The fields that are already in the listpack and their TTLs are kept.
         r HSET myhash old1 v1

@@ -402,8 +402,10 @@ void setcpuaffinity(const char *cpulist);
 
 #if HAS_BUILTIN_PREFETCH
 #define valkey_prefetch(addr) __builtin_prefetch(addr)
+#define valkey_prefetch_l2(addr) __builtin_prefetch(addr, 0, 2)
 #else
 #define valkey_prefetch(addr) ((void)(addr))
+#define valkey_prefetch_l2(addr) ((void)(addr))
 #endif
 
 /* Check if we can compile x86 SIMD code */

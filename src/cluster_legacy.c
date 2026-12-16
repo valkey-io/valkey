@@ -3337,8 +3337,18 @@ static void clusterLogSlotRangeMigration(int first_slot,
  *
  * The 'sender' is the node for which we received a configuration update.
  * Sometimes it is not actually the "Sender" of the information, like in the
- * case we receive the info via an UPDATE packet. */
-void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots) {
+ * case we receive the info via an UPDATE packet.
+ *
+ * The 'advertised_shard_id' is the shard id carried by the PING/PONG that
+ * reported these slots, or NULL when it is unavailable. It is used only by the
+ * empty-shard special case below, where the sender may have deliberately
+ * changed its shard id, for example after CLUSTER RESET or CLUSTER REPLICATE
+ * NO ONE. Do not apply it to sender->shard_id before calling this function:
+ * shard ids may still be diverged after a rolling upgrade, and a node that
+ * owns slots must keep following its locally known shard mate after a failover.
+ * With divergent shard ids, e.g. during an upgrade from a version without shard
+ * ids, a failover in an empty shard is not followed automatically. */
+void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots, const char *advertised_shard_id) {
     int j;
     clusterNode *cur_primary = NULL, *new_primary = NULL;
     /* The dirty slots list is a list of slots for which we lose the ownership
@@ -3576,8 +3586,15 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
      * the new primary if my current config epoch is lower than the
      * sender's. */
     if (!new_primary && myself->replicaof != sender && sender_slots == 0 && myself->numslots == 0 &&
-        nodeEpoch(myself) < senderConfigEpoch && are_in_same_shard) {
-        new_primary = sender;
+        nodeEpoch(myself) < senderConfigEpoch) {
+        /* The sender may have deliberately changed its shard id, for example
+         * after CLUSTER RESET or CLUSTER REPLICATE NO ONE. Prefer the advertised
+         * id here, falling back to the local view; slot-owning failover above
+         * still uses the local view. */
+        int sender_in_my_shard = are_in_same_shard;
+        if (advertised_shard_id != NULL)
+            sender_in_my_shard = memcmp(advertised_shard_id, myself->shard_id, CLUSTER_NAMELEN) == 0;
+        if (sender_in_my_shard) new_primary = sender;
     }
 
     /* If the shard to which this node (myself) belongs loses all of
@@ -3836,6 +3853,46 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
     return totlen;
 }
 
+/* Read the shard_id advertised in a PING/PONG message for the empty-shard
+ * check in clusterUpdateSlotsConfigWith(), where it distinguishes a deliberate
+ * shard change from a failover within the local shard.
+ *
+ * The value is deliberately not written to sender->shard_id. Shard ids can be
+ * temporarily divergent after a rolling upgrade; applying the advertised id
+ * before clusterUpdateSlotsConfigWith() would change which shard a node that
+ * still owns slots belongs to, and could break failover handling. Normal
+ * extension processing below remains responsible for converging shard ids.
+ *
+ * NULL means the sender did not advertise a shard_id. Returns 1 if the link is
+ * still valid, or 0 if it was freed after receiving an invalid shard_id. */
+static int getMessageAdvertisedShardId(clusterMsg *hdr, clusterNode *sender, clusterLink *link, const char **shard_id) {
+    *shard_id = NULL;
+    uint16_t extensions = ntohs(hdr->extensions);
+    clusterMsgPingExt *ext = getInitialPingExt(hdr, ntohs(hdr->count));
+    while (extensions--) {
+        uint16_t type = ntohs(ext->type);
+        if (type == CLUSTERMSG_EXT_TYPE_SHARDID) {
+            clusterMsgPingExtShardId *shardid_ext = (clusterMsgPingExtShardId *)&(ext->ext[0].shard_id);
+            const char *ext_shardid = shardid_ext->shard_id;
+            /* Validate the shard_id received from the network before using it.
+             * A corrupted shard_id indicates either memory corruption or a bug on
+             * the sender side, so we drop the link to protect cluster state. */
+            if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
+                serverLog(LL_WARNING,
+                          "Received invalid shard_id from node %.40s (%s) via ping extension. "
+                          "Dropping the link to protect cluster state.",
+                          sender->name, humanNodename(sender));
+                freeClusterLink(link);
+                return 0;
+            }
+            *shard_id = ext_shardid;
+            break;
+        }
+        ext = getNextPingExt(ext);
+    }
+    return 1;
+}
+
 /* Values received from peers are persisted to nodes.conf, so ignore any that
  * clusterLoadConfig() would reject. */
 static char *getLoadableStringExtension(char *value) {
@@ -3914,6 +3971,17 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_SHARDID) {
             clusterMsgPingExtShardId *shardid_ext = (clusterMsgPingExtShardId *)&(ext->ext[0].shard_id);
             ext_shardid = shardid_ext->shard_id;
+            /* Validate the shard_id received from the network before applying it.
+             * A corrupted shard_id indicates either memory corruption or a bug on
+             * the sender side, so we drop the link to protect cluster state. */
+            if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
+                serverLog(LL_WARNING,
+                          "Received invalid shard_id from node %.40s (%s) via ping extension. "
+                          "Dropping the link to protect cluster state.",
+                          sender->name, humanNodename(sender));
+                freeClusterLink(link);
+                return 0;
+            }
         } else if (type == CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE) {
             clusterMsgPingExtAvailabilityZone *availability_zone_ext =
                 (clusterMsgPingExtAvailabilityZone *)&(ext->ext[0].availability_zone);
@@ -3954,20 +4022,8 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
      * If sender is a replica, set the shard_id to the shard_id of its primary.
      * Otherwise, we'll set it now. */
     if (ext_shardid == NULL) ext_shardid = clusterNodeGetPrimary(sender)->shard_id;
-
-    /* Validate the shard_id received from the network before applying it.
-     * A corrupted shard_id indicates either memory corruption or a bug on
-     * the sender side, so we drop the link to protect cluster state. */
-    if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
-        serverLog(LL_WARNING,
-                  "Received invalid shard_id from node %.40s (%s) via ping extension. "
-                  "Dropping the link to protect cluster state.",
-                  sender->name, humanNodename(sender));
-        freeClusterLink(link);
-        return 0;
-    }
-
     updateShardId(sender, ext_shardid);
+
     return 1;
 }
 
@@ -4823,7 +4879,9 @@ int clusterProcessPacket(clusterLink *link) {
             /* 1) If the sender of the message is a primary, and we detected that
              *    the set of slots it claims changed, scan the slots to see if we
              *    need to update our configuration. */
-            clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, msg->myslots);
+            const char *advertised_shard_id = NULL;
+            if (!getMessageAdvertisedShardId(msg, sender, link, &advertised_shard_id)) return 0;
+            clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, msg->myslots, advertised_shard_id);
 
             /* 2) We also check for the reverse condition, that is, the sender
              *    claims to serve slots we know are served by a primary with a
@@ -4980,7 +5038,7 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Check the bitmap of served slots and update our
          * config accordingly. */
-        clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, msg->data.update.nodecfg.slots);
+        clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, msg->data.update.nodecfg.slots, NULL);
     } else if (type == CLUSTERMSG_TYPE_MODULE) {
         clusterProcessModulePacket(&msg->data.module.msg, sender);
     } else {

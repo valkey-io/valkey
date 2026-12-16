@@ -2243,6 +2243,21 @@ static inline int shouldRestrictCmd(struct serverCommand *cmd, int argc) {
            doesCommandHaveKeys(cmd);
 }
 
+/* Inline func to check if command should require access to all databases */
+static inline int shouldRequireAllDbs(struct serverCommand *cmd, robj **argv, int argc) {
+    if (cmd->flags & CMD_ALL_DBS) return 1;
+
+    /* The tracking tables are not specific for each DB: a client tracking in
+     * BCAST mode is sent the names of the keys modified in any of them. Every
+     * argument is matched, since the command fails when "bcast" is only the
+     * value of another option. */
+    if (cmd->proc != clientTrackingCommand || argc < 4 || strcasecmp(objectGetVal(argv[2]), "on")) return 0;
+    for (int j = 3; j < argc; j++) {
+        if (!strcasecmp(objectGetVal(argv[j]), "bcast")) return 1;
+    }
+    return 0;
+}
+
 /* Check if the command is ready to be executed according to the
  * ACLs associated with the specified selector.
  *
@@ -2290,7 +2305,7 @@ static int ACLSelectorCheckCmd(aclSelector *selector,
             if (keyidxptr) *keyidxptr = 0;
             return ACL_DENIED_DB;
         }
-    } else if ((cmd->flags & CMD_ALL_DBS) && !(selector->flags & SELECTOR_FLAG_ALLDBS)) {
+    } else if (shouldRequireAllDbs(cmd, argv, argc) && !(selector->flags & SELECTOR_FLAG_ALLDBS)) {
         for (int i = 0; i < server.dbnum; i++) {
             if (!ACLSelectorCanAccessDb(selector, i)) {
                 if (keyidxptr) *keyidxptr = 0;
@@ -2544,6 +2559,31 @@ int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, 
 int ACLCheckAllPerm(client *c, int *idxptr) {
     int dbid = (c->flag.multi && c->cmd->proc != execCommand) ? c->mstate->transaction_db_id : c->db->id;
     return ACLCheckAllUserCommandPerm(c->user, c->cmd, c->argv, c->argc, dbid, idxptr);
+}
+
+/* Check if the user of the client can run CLIENT TRACKING ON BCAST, the command
+ * that registers a client for the names of the keys modified in any database.
+ * The client stays registered after the command returns, while the rules of its
+ * user can change and the client can authenticate as another user, so the check
+ * the command passed is repeated before the key names are sent.
+ *
+ * Returns ACL_OK, or the reason the command is denied for, as
+ * ACLCheckAllUserCommandPerm() does. */
+int ACLCheckBcastTrackingPerm(client *c) {
+    static struct serverCommand *cmd = NULL;
+    static robj *argv[4];
+
+    if (cmd == NULL) {
+        cmd = ACLLookupCommand("client|tracking");
+        serverAssert(cmd != NULL);
+        argv[0] = createStringObject("client", 6);
+        argv[1] = createStringObject("tracking", 8);
+        argv[2] = createStringObject("on", 2);
+        argv[3] = createStringObject("bcast", 5);
+    }
+
+    int idx;
+    return ACLCheckAllUserCommandPerm(c->user, cmd, argv, 4, c->db->id, &idx);
 }
 
 /* Check if user has allchannels permission from own or role selectors. */

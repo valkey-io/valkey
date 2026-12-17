@@ -25,9 +25,9 @@ HI <node-id> <address> <cluster-id>
     Immediate reply to HELLO, sent on the same inbound link.
     Identifies the sender and completes the identification handshake.
 
-MEET singleton|cluster
+MEET fresh|cluster
     Sent after HELLO on CLUSTER MEET-initiated connections. Declares
-    the sender's cluster status: "singleton" means it's in a fresh
+    the sender's cluster status: "fresh" means it's in a fresh
     cluster, the one it created, which no other node has been in, and
     "cluster" means that it's been in a cluster with other nodes. The
     receiver decides based on its own status (see Cluster Formation
@@ -497,7 +497,7 @@ the same way.
     |--- CLUSTER MEET B --->|                     |
     |                       |--- HELLO ---------->|
     |                       |<------- HI ---------|
-    |                       |--- MEET singleton ->|
+    |                       |--- MEET fresh ----->|
     |                       |                     |  Step down to joiner
     |                       |<------ ADD_ME ------|
     |<------- OK -----------|                     |
@@ -521,7 +521,7 @@ the same way.
     |--- CLUSTER MEET B --->|                     |
     |                       |--- HELLO ---------->|
     |                       |<------- HI ---------|
-    |                       |--- MEET singleton ->|
+    |                       |--- MEET fresh ----->|
     |                       |                     |  Not a fresh cluster
     |                       |<----- WELCOME ------|  Invites A
     |                       |                     |

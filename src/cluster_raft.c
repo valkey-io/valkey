@@ -226,7 +226,7 @@ typedef struct {
 
     /* Pending MEET callbacks waiting for NODE_JOIN commit. */
     list *pending_meets;  /* CLUSTER MEET commands waiting for OK reply */
-    list *deferred_meets; /* MEETs we answer once we're in a multi-member cluster, "<node-id> singleton|cluster" (sds) */
+    list *deferred_meets; /* MEETs we answer once we're in a multi-member cluster, "<node-id> fresh|cluster" (sds) */
 
     clusterLink *processing_link; /* Link whose message is being processed, or NULL */
 
@@ -824,9 +824,9 @@ static void clusterRaftInvitePeer(clusterNode *node) {
  *   cluster ID. HI, the reply, has the same fields. On MEET-initiated
  *   connections, HELLO is immediately followed by MEET.
  *
- * MEET singleton|cluster
+ * MEET fresh|cluster
  *   Sent after HELLO on MEET-initiated connections. Declares the sender's
- *   cluster status: singleton for a fresh cluster, which can join another
+ *   cluster status: fresh for a fresh cluster, which can join another
  *   cluster, see clusterRaftMaybeTakeClusterId(). The receiver decides based
  *   on its own status, see clusterRaftProcessMeet():
  *   - Receiver is in a fresh cluster: steps down, replies ADD_ME.
@@ -860,9 +860,9 @@ static void clusterRaftSendGreeting(clusterLink *link, const char *verb) {
     clusterRaftSendMsg(link, msg);
 }
 
-/* Send MEET with singleton|cluster flag. */
+/* Send MEET with fresh|cluster flag. */
 static void clusterRaftSendMeet(clusterLink *link) {
-    const char *flag = RAFT_STATE()->fresh_cluster ? "singleton" : "cluster";
+    const char *flag = RAFT_STATE()->fresh_cluster ? "fresh" : "cluster";
     sds msg = wireNewMsg("MEET");
     msg = sdscatfmt(msg, " %s", flag);
     msg = wireFinishMsg(msg);
@@ -1037,7 +1037,7 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
 
     clusterNode *sender = link->node;
     const char *flag = argv[1];
-    int sender_is_singleton = !strcasecmp(flag, "singleton");
+    int sender_is_fresh = !strcasecmp(flag, "fresh");
 
     serverLog(LL_NOTICE, "Received MEET %s from %.40s.", flag, sender->name);
 
@@ -1051,22 +1051,22 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
         /* Already a joiner (stepped down for another node). Defer until
          * we join a cluster, see clusterRaftProcessDeferredMeets(). */
         sds meet = sdsnewlen(sender->name, CLUSTER_NAMELEN);
-        listAddNodeTail(rs->deferred_meets, sdscatfmt(meet, " %s", sender_is_singleton ? "singleton" : "cluster"));
+        listAddNodeTail(rs->deferred_meets, sdscatfmt(meet, " %s", sender_is_fresh ? "fresh" : "cluster"));
         serverLog(LL_NOTICE, "Deferring MEET from %.40s (waiting to join cluster).", sender->name);
-    } else if (!rs->fresh_cluster && !sender_is_singleton) {
-        /* Both sides are in a cluster — reject. Merging non-singleton
-         * clusters is not supported. */
+    } else if (!rs->fresh_cluster && !sender_is_fresh) {
+        /* Neither side is in a fresh cluster — reject. Merging clusters is
+         * not supported. */
         serverLog(LL_WARNING, "Rejecting MEET from %.40s: both sides are in a cluster.", sender->name);
         clusterRaftSendBare(link, "MEET_REJECTED");
     } else if (!rs->fresh_cluster) {
-        /* I'm in a cluster, sender is a singleton — reply WELCOME and
+        /* I'm in a cluster, sender is in a fresh one — reply WELCOME and
          * invite the sender. WELCOME tells the sender to step down. Also
          * if our cluster shrank to just us, since only a fresh cluster
          * joins another cluster, see clusterRaftMaybeTakeClusterId(). */
         clusterRaftSendBare(link, "WELCOME");
         clusterRaftInvitePeer(sender);
     } else {
-        /* I'm a fresh singleton leader — step down, reply ADD_ME. */
+        /* I'm in a fresh cluster — step down, reply ADD_ME. */
         clusterRaftStepDownToJoin();
         serverLog(LL_NOTICE, "Singleton stepping down on MEET from %.40s.", sender->name);
         clusterRaftSendBare(link, "ADD_ME");
@@ -1094,7 +1094,7 @@ static void clusterRaftProcessDeferredMeets(void) {
             /* Already in the cluster we joined, e.g. another member that
              * MEETs us too. */
             clusterRaftSendBare(node->inbound_link, "WELCOME");
-        } else if (strcmp(meet + CLUSTER_NAMELEN + 1, "singleton")) {
+        } else if (strcmp(meet + CLUSTER_NAMELEN + 1, "fresh")) {
             /* In another cluster, now that we're in one, see
              * clusterRaftProcessMeet(). It doesn't join ours on WELCOME. */
             serverLog(LL_WARNING, "Rejecting deferred MEET from %.40s: both sides are in a cluster.", node->name);

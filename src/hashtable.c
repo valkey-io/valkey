@@ -1555,10 +1555,12 @@ static bool abortShrinkIfNeeded(hashtable *ht) {
 
     /* ht[1] will be overloaded, swap the tables to abort the shrink and
      * switch it to expand. */
+    if (ht->type->rehashingCompleted) ht->type->rehashingCompleted(ht);
     swapTables(ht);
 
     /* Set rehash_idx back to 0 and restart the rehashing. */
     ht->rehash_idx = 0;
+    if (ht->type->rehashingStarted) ht->type->rehashingStarted(ht);
 
     return true;
 }

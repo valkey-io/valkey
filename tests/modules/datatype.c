@@ -275,6 +275,17 @@ static void *typecb_rdb_load(ValkeyModuleIO *io, int encver) {
     return value;
 }
 
+static void *typecb_rdb_load_nofree(ValkeyModuleIO *io, int encver) {
+    VALKEYMODULE_NOT_USED(encver);
+    ValkeyModuleString *value = ValkeyModule_LoadString(io);
+    if (ValkeyModule_IsIOError(io)) {
+        if (value) ValkeyModule_FreeString(NULL, value);
+        return NULL;
+    }
+    ValkeyModule_FreeString(NULL, value);
+    return NoFreeValue;
+}
+
 static void typecb_rdb_save(ValkeyModuleIO *io, void *value) {
     ValkeyModule_SaveString(io, (ValkeyModuleString *)value);
 }
@@ -289,6 +300,12 @@ static void typecb_aof_rewrite(ValkeyModuleIO *io, ValkeyModuleString *key, void
     VALKEYMODULE_NOT_USED(value);
 }
 
+static size_t typecb_free_effort(ValkeyModuleString *key, const void *value) {
+    VALKEYMODULE_NOT_USED(key);
+    VALKEYMODULE_NOT_USED(value);
+    return 0; /* Always free asynchronously. */
+}
+
 static ValkeyModuleType *typecb_register_type(ValkeyModuleCtx *ctx, const char *name,
                                               int omit_save, int omit_load, int omit_rewrite, int omit_free) {
     ValkeyModuleTypeMethods tm = {
@@ -297,6 +314,17 @@ static ValkeyModuleType *typecb_register_type(ValkeyModuleCtx *ctx, const char *
         .rdb_load = omit_load ? NULL : typecb_rdb_load,
         .aof_rewrite = omit_rewrite ? NULL : typecb_aof_rewrite,
         .free = omit_free ? NULL : typecb_free,
+    };
+    return ValkeyModule_CreateDataType(ctx, name, 0, &tm);
+}
+
+static ValkeyModuleType *typecb_register_nofree_type(ValkeyModuleCtx *ctx, const char *name) {
+    ValkeyModuleTypeMethods tm = {
+        .version = VALKEYMODULE_TYPE_METHOD_VERSION,
+        .rdb_save = typecb_rdb_save,
+        .rdb_load = typecb_rdb_load_nofree,
+        .aof_rewrite = typecb_aof_rewrite,
+        .free_effort = typecb_free_effort,
     };
     return ValkeyModule_CreateDataType(ctx, name, 0, &tm);
 }
@@ -432,7 +460,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     NoSaveType = typecb_register_type(ctx, "no__save_", 1, 0, 0, 0);
     NoLoadType = typecb_register_type(ctx, "no__load_", 0, 1, 0, 0);
     NoRewriteType = typecb_register_type(ctx, "no__rwrt_", 0, 0, 1, 0);
-    NoFreeType = typecb_register_type(ctx, "no__free_", 0, 0, 0, 1);
+    NoFreeType = typecb_register_nofree_type(ctx, "no__free_");
     if (NoSaveType == NULL || NoLoadType == NULL || NoRewriteType == NULL || NoFreeType == NULL)
         return VALKEYMODULE_ERR;
     NoFreeValue = ValkeyModule_CreateString(NULL, "nofree", 6);

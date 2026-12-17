@@ -139,7 +139,7 @@ start_server {tags {"modules"}} {
         assert_morethan [r memory usage $large_key] 100000
     }
 
-    test {DEL on a module type without free callback does not crash} {
+    test {DEL/UNLINK/FLUSHALL on a module type without free callback does not crash} {
         r flushall
 
         r typecb.setnofree key value
@@ -149,6 +149,17 @@ start_server {tags {"modules"}} {
         assert_equal OK [r flushdb]
         r typecb.setnofree key value
         assert_equal OK [r flushall]
+
+        # UNLINK and FLUSHALL ASYNC exercise the lazyfree thread.
+        r typecb.setnofree key value
+        assert_equal 1 [r unlink key]
+        r typecb.setnofree key value
+        assert_equal OK [r flushall async]
+        wait_for_condition 100 50 {
+            [s lazyfree_pending_objects] == 0
+        } else {
+            fail "Keys weren't freed in background."
+        }
 
         r typecb.setnofree key value
         r pexpire key 1
@@ -161,9 +172,25 @@ start_server {tags {"modules"}} {
         assert_equal {PONG} [r ping]
     }
 
+    test {RESTORE of a module type without free callback does not crash or leak} {
+        r typecb.setnofree key value
+        set payload [r dump key]
+        r del key
+        assert_equal OK [r restore key 0 $payload]
+        assert_equal 1 [r del key]
+        assert_equal {PONG} [r ping]
+    }
+
     test {DUMP of a module type without rdb_save callback does not crash} {
         r typecb.setnosave key value
         assert_error {ERR module type has no rdb_save callback} {r dump key}
+        assert_equal {PONG} [r ping]
+    }
+
+    test {MIGRATE of a module type without rdb_save callback fails before connecting} {
+        r flushall
+        r typecb.setnosave key value
+        assert_error {ERR module type has no rdb_save callback} {r migrate 127.0.0.1 1 key 0 100}
         assert_equal {PONG} [r ping]
     }
 
@@ -240,5 +267,23 @@ start_server {tags {"modules"}} {
         r flushall
         assert_error {ERR load failed*} {r typecb.loadfromstring payload}
         assert_equal {PONG} [r ping]
+    }
+}
+
+test {Loading an RDB with a module type without rdb_load callback fails} {
+    set server_path [tmpdir "server.datatype-noload"]
+    start_server [list tags {"modules"} overrides [list loadmodule $testmodule dir $server_path save ""] keep_persistence true] {
+        r typecb.setnoload key value
+        r save
+    }
+    start_server [list tags {"modules"} overrides [list loadmodule $testmodule dir $server_path save ""] keep_persistence true wait_ready false] {
+        wait_for_condition 100 50 {
+            ![is_alive [srv 0 pid]]
+        } else {
+            fail "Server loaded an RDB with a module type without rdb_load callback"
+        }
+        verify_log_message 0 "*has no rdb_load callback*" 0
+        verify_log_message 0 "*RDB ERROR DETECTED*" 0
+        assert_no_match "*RDB looks OK*" [exec cat [srv 0 stdout]]
     }
 }

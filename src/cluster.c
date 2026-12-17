@@ -118,6 +118,16 @@ ConnectionType *connTypeOfCluster(void) {
  * DUMP, RESTORE and MIGRATE commands
  * -------------------------------------------------------------------------- */
 
+/* Return true if the object can be serialized into a DUMP payload. Module
+ * types may omit rdb_save, which createDumpPayload() cannot handle. */
+static int canCreateDumpPayload(robj *o) {
+    if (objectGetType(o) == OBJ_MODULE) {
+        moduleValue *mv = objectGetVal(o);
+        return mv->type->rdb_save != NULL;
+    }
+    return 1;
+}
+
 /* Generates a DUMP-format representation of the object 'o', adding it to the
  * io stream pointed by 'rio'. This function can't fail. */
 void createDumpPayload(rio *payload, robj *o, robj *key, int dbid) {
@@ -191,15 +201,12 @@ void dumpCommand(client *c) {
         return;
     }
 
-    /* createDumpPayload() can't fail and asserts on rdbSaveObject() errors, but
-     * a module may omit rdb_save. Reject such keys here so DUMP returns an error
-     * instead of sending a truncated payload or panicking. */
-    if (objectGetType(o) == OBJ_MODULE) {
-        moduleValue *mv = objectGetVal(o);
-        if (mv->type->rdb_save == NULL) {
-            addReplyError(c, "module type has no rdb_save callback");
-            return;
-        }
+    /* createDumpPayload() assumes rdbSaveObject() succeeds, but a module
+     * may omit rdb_save. Reject such keys here so DUMP returns an error
+     * instead of sending a truncated payload. */
+    if (!canCreateDumpPayload(o)) {
+        addReplyError(c, "module type has no rdb_save callback");
+        return;
     }
 
     /* Create the DUMP encoded representation. */
@@ -530,6 +537,12 @@ void migrateCommand(client *c) {
 
     for (j = 0; j < num_keys; j++) {
         if ((ov[oi] = lookupKeyRead(c->db, c->argv[first_key + j])) != NULL) {
+            if (!canCreateDumpPayload(ov[oi])) {
+                zfree(ov);
+                zfree(kv);
+                addReplyError(c, "module type has no rdb_save callback");
+                return;
+            }
             kv[oi] = c->argv[first_key + j];
             oi++;
         }

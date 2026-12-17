@@ -3328,6 +3328,14 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         moduleType *mt = moduleTypeLookupModuleByID(moduleid);
 
         if (rdbCheckMode) {
+            /* When the checker runs inside the server process the modules are loaded,
+             * so check that the module type can actually load the value. */
+            if (mt != NULL && mt->rdb_load == NULL) {
+                rdbReportCorruptRDB("The RDB file contains module data for the module type '%s', "
+                                    "which has no rdb_load callback",
+                                    mt->name);
+                return NULL;
+            }
             char name[10];
             moduleTypeNameByID(name, moduleid);
             return rdbLoadCheckModuleValue(rdb, name);
@@ -3343,7 +3351,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
          * dereferencing the NULL callback. */
         if (mt->rdb_load == NULL) {
             rdbReportCorruptRDB("The RDB file contains module data for the module type '%s', "
-                                "which has no rdb_load callback", mt->name);
+                                "which has no rdb_load callback",
+                                mt->name);
             return NULL;
         }
         ValkeyModuleIO io;

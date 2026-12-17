@@ -7629,10 +7629,6 @@ robj *moduleTypeDupOrReply(client *c, robj *fromkey, robj *tokey, int todb, robj
  *   that should be populated with the methods callbacks and structure
  *   version, like in the following example:
  *
- *   All callbacks are optional. Omitting one does not prevent registration,
- *   but the operations needing it fail or are skipped instead of crashing:
- *   persistence, the serialization APIs, and freeing module-owned values.
- *
  *         ValkeyModuleTypeMethods tm = {
  *             .version = VALKEYMODULE_TYPE_METHOD_VERSION,
  *             .rdb_load = myType_RDBLoadCallBack,
@@ -7656,6 +7652,14 @@ robj *moduleTypeDupOrReply(client *c, robj *fromkey, robj *tokey, int todb, robj
  *             .unlink2 = myType_UnlinkCallBack2,
  *             .copy2 = myType_CopyCallback2,
  *         }
+ *
+ *   All callbacks are optional, but a type that omits a callback cannot
+ *   support the operations that need it. In particular, a type without
+ *   `rdb_save` cannot be persisted or replicated: any key of such a type
+ *   makes RDB saves and full syncs fail. A type without `rdb_load` cannot
+ *   be loaded from RDB files, a type without `aof_rewrite` cannot be
+ *   rewritten in a command-driven AOF rewrite, and a type without `free`
+ *   cannot release its values.
  *
  * * **rdb_load**: A callback function pointer that loads data from RDB files.
  * * **rdb_save**: A callback function pointer that saves data to RDB files.

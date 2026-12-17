@@ -597,4 +597,13 @@ TEST_F(UtilTest, TestGlobPatternMatchesStringmatchlen) {
     globPatternInit(&g, stars, 2 * 1001);
     EXPECT_EQ(globPatternMatch(&g, as, 1001), 0);
     EXPECT_EQ(stringmatchlen(stars, 2 * 1001, as, 1001, 0), 0);
+
+    /* A literal followed by more than 1000 stars matches the literal itself. */
+    char lit_stars[1 + 1001 + 1];
+    memset(lit_stars, '*', sizeof(lit_stars));
+    lit_stars[0] = 'a';
+    lit_stars[sizeof(lit_stars) - 1] = '\0';
+    globPatternInit(&g, lit_stars, 1 + 1001);
+    EXPECT_EQ(globPatternMatch(&g, "a", 1), 1);
+    EXPECT_EQ(stringmatchlen(lit_stars, 1 + 1001, "a", 1, 0), 1);
 }

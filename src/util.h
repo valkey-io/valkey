@@ -78,7 +78,7 @@ typedef struct globPattern {
     size_t prefix_len; /* Literal bytes before the first special char. */
     size_t suffix_len; /* Literal bytes after the last '*'. Set if stars_only. */
     size_t min_len;    /* Shortest matching string. Set if stars_only. */
-    int stars_only;    /* Pattern has '*' but no '?', '[' or '\\'. */
+    int stars_only;    /* Specials are all '*' and within the nesting limit. */
 } globPattern;
 
 int stringmatchlen(const char *p, int plen, const char *s, int slen, int nocase);

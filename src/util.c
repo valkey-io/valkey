@@ -241,8 +241,10 @@ void globPatternInit(globPattern *g, const char *pattern, size_t plen) {
 int globPatternMatch(const globPattern *g, const char *s, size_t slen) {
     if (slen < g->prefix_len || memcmp(s, g->pattern, g->prefix_len)) return 0;
     if (!g->stars_only) {
-        return stringmatchlen(g->pattern + g->prefix_len, g->plen - g->prefix_len, s + g->prefix_len,
-                              slen - g->prefix_len, 0);
+        /* stringmatchlen() rejects an empty string even when only stars remain,
+         * so skip the prefix only if the string continues past it. */
+        size_t skip = slen > g->prefix_len ? g->prefix_len : 0;
+        return stringmatchlen(g->pattern + skip, g->plen - skip, s + skip, slen - skip, 0);
     }
     if (slen < g->min_len) return 0;
     const char *send = s + slen - g->suffix_len;

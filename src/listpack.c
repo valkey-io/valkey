@@ -898,16 +898,23 @@ void lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int ski
         bool is_integer = has_integers && (value == NULL || (len < LP_INTBUF_SIZE && string2ll((char *)value, len, &v)));
         if (is_integer || (value && lengths & (1ULL << (len & 63)))) {
             uint32_t hash = is_integer ? lpFindBatchHashInteger(v) : lpFindBatchHash(value, len);
-            for (int i = *lpFindBatchTableBucket(&table, hash) - 1; i >= 0; i = table.next[i] - 1) {
-                if (table.hashes[i] != hash || found[i]) continue;
-                if (value == NULL) {
-                    len = ll2string((char *)intbuf, sizeof(intbuf), v);
-                    value = intbuf;
+            uint16_t *link = lpFindBatchTableBucket(&table, hash);
+            while (*link) {
+                int i = *link - 1;
+                if (table.hashes[i] == hash) {
+                    if (value == NULL) {
+                        len = ll2string((char *)intbuf, sizeof(intbuf), v);
+                        value = intbuf;
+                    }
+                    if (sdslen(strs[i]) == (size_t)len && memcmp(strs[i], value, len) == 0) {
+                        found[i] = p;
+                        missing--;
+                        /* Remove it, so that other entries aren't compared with it. */
+                        *link = table.next[i];
+                        continue;
+                    }
                 }
-                if (sdslen(strs[i]) == (size_t)len && memcmp(strs[i], value, len) == 0) {
-                    found[i] = p;
-                    missing--;
-                }
+                link = &table.next[i];
             }
         }
         for (unsigned int i = 0; p && i <= skip; i++) p = lpNext(lp, p);

@@ -2997,10 +2997,10 @@ static int updateClusterConfigSaveBehavior(const char **err) {
 
     if (server.cluster_configfile_save_behavior == CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_DISKLESS) {
         /* Switching to diskless: drain pending saves so the file is left
-         * consistent, then release the lock so another process can take over
-         * the file. */
+         * consistent. clusterBeforeSleep() releases the config file lock once
+         * the switch is committed, so a rolled back CONFIG SET keeps it. */
         bioDrainWorker(BIO_CLUSTER_SAVE);
-        clusterReleaseConfigLock();
+        atomic_store_explicit(&server.cluster_config_save_status, C_OK, memory_order_relaxed);
     } else if (server.cluster_config_file_lock_fd == -1) {
         /* Switching back to a persisting mode: re-acquire the lock so we never
          * save without it. Fail the CONFIG SET if the lock cannot be acquired. */
@@ -3008,6 +3008,7 @@ static int updateClusterConfigSaveBehavior(const char **err) {
             *err = "Unable to acquire the cluster config file lock. Check server logs.";
             return 0;
         }
+        clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
     }
     return 1;
 }

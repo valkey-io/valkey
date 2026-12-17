@@ -159,7 +159,6 @@ void clusterUpdateState(void);
 int clusterSaveConfigFromBio(sds content, bool do_fsync);
 void clusterSaveConfigOrDie(bool do_fsync);
 int clusterLockConfig(char *filename);
-void clusterReleaseConfigLock(void);
 int clusterDelSlot(int slot);
 int clusterAddSlot(clusterNode *n, int slot);
 int clusterBumpConfigEpochWithoutConsensus(void);

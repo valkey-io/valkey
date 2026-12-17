@@ -1368,9 +1368,9 @@ int clusterLockConfig(char *filename) {
     return C_OK;
 }
 
-/* Release the cluster config file lock and close the descriptor. Called at
- * runtime when the save behavior is switched to diskless. */
-void clusterReleaseConfigLock(void) {
+/* Release the cluster config file lock and close the descriptor. Called from
+ * clusterBeforeSleep() while diskless mode is active. */
+static void clusterReleaseConfigLock(void) {
     if (server.cluster_config_file_lock_fd == -1) return;
 
 #if !defined(__sun)
@@ -7333,6 +7333,10 @@ void clusterBeforeSleep(void) {
          * regular ping. */
         clusterBroadcastPong(CLUSTER_BROADCAST_ALL);
     }
+
+    /* A diskless node does not hold the config file lock. Release it here
+     * after CONFIG SET is committed, so a rolled back switch keeps it. */
+    if (clusterConfigSaveDisabled()) clusterReleaseConfigLock();
 }
 
 void clusterDoBeforeSleep(int flags) {

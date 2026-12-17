@@ -12,21 +12,27 @@ start_server {tags {"shutdown external:skip"}} {
         } else {
             fail "bgsave did not start in time"
         }
-        after 100 ;# give the child a bit of time for the file to be created
-
         set dir [lindex [r config get dir] 1]
         set child_pid [get_child_pid 0]
         set temp_rdb [file join [lindex [r config get dir] 1] temp-${child_pid}.rdb]
-        # Temp rdb must be existed
-        assert {[file exists $temp_rdb]}
+        # Temp rdb must exist; the child creates it shortly after fork, so poll
+        wait_for_condition 50 100 {
+            [file exists $temp_rdb]
+        } else {
+            fail "temp rdb file was not created"
+        }
 
         catch {r shutdown nosave}
         # Make sure the server was killed
         catch {set rd [valkey_deferring_client]} e
         assert_match {*connection refused*} $e
 
-        # Temp rdb file must be deleted
-        assert {![file exists $temp_rdb]}
+        # Temp rdb file must be deleted (bg_unlink runs in a bio thread, so poll)
+        wait_for_condition 50 100 {
+            ![file exists $temp_rdb]
+        } else {
+            fail "temp rdb file was not deleted on shutdown"
+        }
     }
 }
 
@@ -91,7 +97,10 @@ start_server {tags {"shutdown external:skip"} overrides {save {900 1}}} {
     test {SHUTDOWN will abort if rdb save failed on signal} {
         # trigger a shutdown which will save an rdb
         exec kill -SIGINT $pid
-        wait_for_log_messages 0 {"*Error trying to save the DB, can't exit*"} 0 100 10
+        # The final save is synchronous and its error is logged only after the
+        # temp file is written and fsynced, which can take a few seconds on a
+        # loaded runner.
+        wait_for_log_messages 0 {"*Error trying to save the DB, can't exit*"} 0 100 100
     }
     test {SHUTDOWN will abort if rdb save failed on shutdown command} {
         catch {[r shutdown]} err

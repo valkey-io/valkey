@@ -137,7 +137,7 @@ tags "modules" {
                     $master set asdf1 1
                     $master set asdf2 2
                     $master set asdf3 3
-          
+
                     $master config set maxmemory-policy allkeys-random
                     $master config set maxmemory 1
 
@@ -154,7 +154,7 @@ tags "modules" {
                     # that performs `RedisModule_Call(ctx, "INCR", "c", "multi");` if the notification is inside multi exec.
                     # so we will have 2 keys, "notifications" and "multi".
                     wait_for_condition 500 10 {
-                        [$replica dbsize] eq 2 
+                        [$replica dbsize] eq 2
                     } else {
                         fail "Not all keys have been evicted"
                     }
@@ -648,7 +648,7 @@ tags "modules" {
                     set repl [attach_to_replication_stream]
 
                     $master flushall
-                    
+
                     $master get unexisting_key
 
                     wait_for_condition 500 10 {
@@ -668,7 +668,7 @@ tags "modules" {
                         {get unexisting_key}
                         {exec}
                     }
-                    
+
                     close_replication_stream $repl
                 }
 
@@ -729,29 +729,30 @@ tags "modules aof" {
             assert_equal [s 0 unexpected_error_replies] 0
         }
     }
-    test "Modules RM_Call does not update stats during aof load: AOF-load type $aofload_type" {
+    foreach cmd {rm_call_replicate vm_call_argv_replicate} {
+    test "Modules RM_Call does not update stats during aof load: AOF-load type $aofload_type cmd $cmd" {
         start_server [list overrides [list loadmodule "$miscmodule"]] {
             # Enable the AOF
             r config set appendonly yes
             r config set auto-aof-rewrite-percentage 0 ; # Disable auto-rewrite.
             waitForBgrewriteaof r
-            
+
             r config resetstat
             r set foo bar
             r EVAL {return redis.call('SET', KEYS[1], ARGV[1])} 1 foo bar2
-            r test.rm_call_replicate set foo bar3
-            r EVAL {return redis.call('test.rm_call_replicate',ARGV[1],KEYS[1],ARGV[2])} 1 foo set bar4
-            
+            r test.$cmd set foo bar3
+            r EVAL "return redis.call('test.$cmd',ARGV\[1\],KEYS\[1\],ARGV\[2\])" 1 foo set bar4
+
             r multi
             r set foo bar5
             r EVAL {return redis.call('SET', KEYS[1], ARGV[1])} 1 foo bar6
-            r test.rm_call_replicate set foo bar7
-            r EVAL {return redis.call('test.rm_call_replicate',ARGV[1],KEYS[1],ARGV[2])} 1 foo set bar8
+            r test.$cmd set foo bar7
+            r EVAL "return redis.call('test.$cmd',ARGV\[1\],KEYS\[1\],ARGV\[2\])" 1 foo set bar8
             r exec
 
             assert_match {*calls=8,*,rejected_calls=0,failed_calls=0} [cmdrstat set r]
-            
-            
+
+
             # Load the AOF
             if {$aofload_type == "debug_cmd"} {
                 r config resetstat
@@ -761,10 +762,83 @@ tags "modules aof" {
                 restart_server 0 true false
                 wait_done_loading r
             }
-            
+
             assert_no_match {*calls=*} [cmdrstat set r]
-            
+
         }
     }
+    }
+    }
+
+    foreach mode {rm_call replicate} {
+        test "Module NO_AOF flag suspends AOF replication offsets until rewrite ($mode)" {
+            set overrides [list appendonly yes aof-replication-offset yes appendfsync always repl-ping-replica-period 3600]
+            set primary_overrides [concat $overrides [list loadmodule "$miscmodule"]]
+            start_server [list overrides $primary_overrides] {
+                set primary [srv 0 client]
+                set primary_host [srv 0 host]
+                set primary_port [srv 0 port]
+
+                start_server [list overrides $overrides] {
+                    set replica [srv 0 client]
+                    $replica replicaof $primary_host $primary_port
+                    wait_for_sync $replica
+                    waitForBgrewriteaof $primary
+                    waitForBgrewriteaof $replica
+
+                    set loglines [count_log_lines -1]
+                    if {$mode eq "rm_call"} {
+                        assert_equal OK [$primary test.rm_call_flags !A set mod_no_aof_k 1]
+                    } else {
+                        assert_equal OK [$primary test.replicate_no_aof mod_no_aof_k 1]
+                    }
+                    wait_for_log_messages -1 {"*propagated to replicas without the AOF; suspending AOF replication offsets*"} $loglines 50 100
+                    wait_for_ofs_sync $primary $replica
+                    assert_equal 1 [$replica get mod_no_aof_k]
+
+                    $primary set mod_after_div 1
+                    wait_for_ofs_sync $primary $replica
+
+                    # Restarting before a rewrite falls back to full sync so primary and replica agree.
+                    restart_server -1 true false
+                    set primary [srv -1 client]
+                    wait_for_sync $replica
+                    wait_for_ofs_sync $primary $replica
+                    waitForBgrewriteaof $replica
+                    assert_equal 1 [status $primary sync_full]
+                    assert_equal 0 [status $primary sync_partial_ok]
+                    assert_equal {} [$primary get mod_no_aof_k]
+                    assert_equal {} [$replica get mod_no_aof_k]
+                    assert_equal 1 [$primary get mod_after_div]
+                    assert_equal 1 [$replica get mod_after_div]
+                    assert_equal [$primary debug digest] [$replica debug digest]
+
+                    # A rewrite captures the in-memory write and resumes offset recording.
+                    if {$mode eq "rm_call"} {
+                        assert_equal OK [$primary test.rm_call_flags !A set mod_recovered_k 2]
+                    } else {
+                        assert_equal OK [$primary test.replicate_no_aof mod_recovered_k 2]
+                    }
+                    wait_for_ofs_sync $primary $replica
+                    set loglines [count_log_lines -1]
+                    $primary bgrewriteaof
+                    waitForBgrewriteaof $primary
+                    wait_for_log_messages -1 {"*Resuming AOF replication offsets after AOF rewrite completed*"} $loglines 50 100
+
+                    $primary set mod_post_rw 1
+                    wait_for_ofs_sync $primary $replica
+                    restart_server -1 true false
+                    set primary [srv -1 client]
+                    wait_for_sync $replica
+                    wait_for_ofs_sync $primary $replica
+                    assert_equal 0 [status $primary sync_full]
+                    assert_equal 1 [status $primary sync_partial_ok]
+                    assert_equal 2 [$primary get mod_recovered_k]
+                    assert_equal 2 [$replica get mod_recovered_k]
+                    assert_equal 1 [$primary get mod_post_rw]
+                    assert_equal [$primary debug digest] [$replica debug digest]
+                }
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 set testmodule [file normalize tests/modules/helloscripting.so]
 
-set HELLO_PROGRAM "#!hello name=mylib\nFUNCTION foo\nARGS 0\nRETURN\nFUNCTION bar\nCONSTI 432\nRETURN"
+set HELLO_PROGRAM "#!hello name=mylib\nRFUNCTION foo\nARGS 0\nRETURN\nFUNCTION bar\nCONSTI 432\nRETURN"
 
 start_server {tags {"modules"}} {
     r module load $testmodule
@@ -131,6 +131,8 @@ start_server {tags {"modules"}} {
     test {Call server command without permission} {
         r acl setuser default -set
 
+        r ACL LOG RESET
+
         assert_error {NOPERM User default has no permissions *} {r set x 5}
 
         assert_error {NOPERM User default has no permissions *} {
@@ -149,6 +151,31 @@ start_server {tags {"modules"}} {
                 return server.call('SET', 'x', 5)
             } 0
         }
+
+        # verify ACL LOG entries
+        set entries [r ACL LOG]
+        assert_equal [llength $entries] 3
+
+        set entry [lindex $entries 0]
+        assert_equal [dict get $entry username] {default}
+        assert_equal [dict get $entry context] {lua}
+        assert_equal [dict get $entry object] {set}
+        assert_equal [dict get $entry reason] {command}
+        assert_match {*cmd=eval*} [dict get $entry client-info]
+
+        set entry [lindex $entries 1]
+        assert_equal [dict get $entry username] {default}
+        assert_equal [dict get $entry context] {script}
+        assert_equal [dict get $entry object] {set}
+        assert_equal [dict get $entry reason] {command}
+        assert_match {*cmd=eval*} [dict get $entry client-info]
+
+        set entry [lindex $entries 2]
+        assert_equal [dict get $entry username] {default}
+        assert_equal [dict get $entry context] {toplevel}
+        assert_equal [dict get $entry object] {set}
+        assert_equal [dict get $entry reason] {command}
+        assert_match {*cmd=set*} [dict get $entry client-info]
 
         r acl setuser default +set
     }
@@ -170,6 +197,16 @@ start_server {tags {"modules"}} {
                 RETURN
             } 0
         }
+
+        r function load {#!hello name=errlib
+                RFUNCTION callcmd
+                CONSTS x
+                CONSTI 43
+                CONSTI 2
+                CALL SET
+                RETURN
+            }
+        assert_error {ERR Write commands are not allowed*} {r fcall callcmd 0}
     }
 
     test {Call server command when OOM} {
@@ -228,6 +265,40 @@ start_server {tags {"modules"}} {
 
     }
 
+    test {Call server command that returns NULL values} {
+        r lpush s a
+
+        set result [r eval {#!hello
+            FUNCTION callcmd
+            CONSTS s
+            CONSTI 1
+            CONSTI 2
+            CALL BLPOP
+            RETURN
+        } 0]
+        assert_equal $result "OK"
+
+        set result [r eval {#!hello
+            FUNCTION callcmd
+            CONSTS s
+            CONSTI 2
+            CONSTI 2
+            CALL BLPOP
+            RETURN
+        } 0]
+        assert_equal $result "(null array)"
+
+        set result [r eval {#!hello
+            FUNCTION callcmd
+            CONSTS f
+            CONSTI 1
+            CALL GET
+            RETURN
+        } 0]
+        assert_equal $result "(null string)"
+    }
+
+
     test {Replace function library and call functions} {
         set result [r function load replace "#!hello name=mylib\nFUNCTION foo\nARGS 0\nRETURN\nFUNCTION bar\nCONSTI 500\nRETURN"]
         assert_equal $result "mylib"
@@ -240,6 +311,7 @@ start_server {tags {"modules"}} {
     }
 
     test {List scripting engine functions} {
+        r function flush sync
         r function load replace "#!hello name=mylib\nFUNCTION foobar\nARGS 0\nRETURN"
         r function list
     } {{library_name mylib engine HELLO functions {{name foobar description {} flags {}}}}}
@@ -397,7 +469,7 @@ start_server {tags {"modules"}} {
         assert_match "*name=HELLO*" $info
 
         # Verify LUA is built-in and HELLO is from module
-        assert_match "*name=LUA,module=built-in*" $info
+        assert_match "*name=LUA,module=lua*" $info
         assert_match "*name=HELLO,module=helloengine*" $info
     }
 
@@ -426,5 +498,59 @@ start_server {tags {"modules"}} {
         assert_error {ERR The scripting engine 'HELLO' does not support interactive script debugging} {r script debug sync hello}
         set result [r module unload helloengine]
         assert_equal $result "OK"
+    }
+}
+
+# The debugger I/O API called outside a debugging session must not use a
+# missing or stale session connection.
+start_server {tags {"modules external:skip tls:skip"}} {
+    r module load $testmodule
+
+    test {Debugger FlushLogs on a server that never ran SCRIPT DEBUG} {
+        assert_equal OK [r hello.debugflush]
+    }
+
+    test {Debugger FlushLogs after a forked session does not write to another client} {
+        set rd [valkey_deferring_client]
+        test_defer_fail [list catch [list $rd close]]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+        # The parent frees this client right after the fork.
+        $rd eval {return 1} 0
+        assert_match {*Stopped at 1*} [$rd read]
+        wait_for_condition 50 100 {
+            [s connected_clients] == 1
+        } else {
+            fail "the parent did not free the debugging client"
+        }
+        # End the session, so the child exits and no longer holds the socket.
+        $rd close
+        wait_for_log_messages 0 {"*debugging session child exiting*"} 0 100 100
+        # A new client may get the freed connection's file descriptor.
+        set r2 [valkey_client]
+        test_defer [list $r2 close]
+        assert_equal OK [r hello.debugflush]
+    }
+
+    test {Debugger FlushLogs after a sync session does not write to another client} {
+        set rd [valkey_client]
+        test_defer_fail [list catch [list $rd close]]
+        $rd script debug sync
+        assert_match {*Stopped at 1*} [$rd eval {return 1} 0]
+        assert_match {*endsession*} [$rd c]
+        $rd close
+        wait_for_condition 50 100 {
+            [s connected_clients] == 1
+        } else {
+            fail "the debugging client was not freed"
+        }
+        # A new client may get the freed connection.
+        set r2 [valkey_client]
+        test_defer [list $r2 close]
+        assert_equal OK [r hello.debugflush]
+    }
+
+    test {Debugger ProcessCommands outside a session reports a disconnected client} {
+        assert_equal 1 [r hello.debugread]
     }
 }

@@ -27,7 +27,7 @@
  * RETURN        # returns the current value on the top of the stack and marks
  *               # the end of the function declaration
  *
- * FUNCTION bar  # declaration of function 'bar'
+ * RFUNCTION bar # declaration of read-only function 'bar'
  * CONSTI 432    # pushes the value 432 to the top of the stack
  * RETURN        # returns the current value on the top of the stack and marks
  *               # the end of the function declaration.
@@ -55,6 +55,7 @@
  */
 typedef enum HelloInstKind {
     FUNCTION = 0,
+    RFUNCTION,
     CONSTI,
     CONSTS,
     ARGS,
@@ -69,6 +70,7 @@ typedef enum HelloInstKind {
  */
 const char *HelloInstKindStr[] = {
     "FUNCTION",
+    "RFUNCTION",
     "CONSTI",
     "CONSTS",
     "ARGS",
@@ -119,6 +121,7 @@ typedef struct HelloFunc {
     HelloInst instructions[256];
     uint32_t num_instructions;
     uint32_t index;
+    int read_only;
 } HelloFunc;
 
 /*
@@ -207,11 +210,12 @@ static HelloInstKind helloLangParseInstruction(const char *token) {
 /*
  * Parses the function param.
  */
-static void helloLangParseFunction(HelloFunc *func) {
+static void helloLangParseFunction(HelloFunc *func, int read_only) {
     char *token = strtok(NULL, " \n");
     ValkeyModule_Assert(token != NULL);
     func->name = ValkeyModule_Alloc(sizeof(char) * strlen(token) + 1);
     strcpy(func->name, token);
+    func->read_only = read_only;
 }
 
 /*
@@ -283,12 +287,13 @@ static int helloLangParseCode(const char *code,
 
         switch (kind) {
         case FUNCTION:
+        case RFUNCTION:
             ValkeyModule_Assert(currentFunc == NULL);
             currentFunc = ValkeyModule_Alloc(sizeof(HelloFunc));
             memset(currentFunc, 0, sizeof(HelloFunc));
             currentFunc->index = program->num_functions;
             program->functions[program->num_functions++] = currentFunc;
-            helloLangParseFunction(currentFunc);
+            helloLangParseFunction(currentFunc, kind == RFUNCTION);
             break;
         case CONSTI:
             ValkeyModule_Assert(currentFunc != NULL);
@@ -373,13 +378,13 @@ static void executeCallInst(ValkeyModuleCtx *module_ctx,
             }
             (*sp)--;
         }
-        rep = ValkeyModule_Call(module_ctx, cmd_name, "ESCv", cmd_args, numargs.integer);
+        rep = ValkeyModule_Call(module_ctx, cmd_name, "ESCXv", cmd_args, numargs.integer);
         for (uint32_t i = 0; i < numargs.integer; i++) {
             ValkeyModule_FreeString(NULL, cmd_args[i]);
         }
         ValkeyModule_Free(cmd_args);
     } else {
-        rep = ValkeyModule_Call(module_ctx, cmd_name, "ESC");
+        rep = ValkeyModule_Call(module_ctx, cmd_name, "ESCX");
     }
     ValkeyModule_Assert(rep != NULL);
     int type = ValkeyModule_CallReplyType(rep);
@@ -390,6 +395,12 @@ static void executeCallInst(ValkeyModuleCtx *module_ctx,
     if (type == VALKEYMODULE_REPLY_ERROR) {
         stack[*sp].type = VALUE_ERROR;
         stack[(*sp)++].string = resp_cstr;
+    } else if (type == VALKEYMODULE_REPLY_ARRAY_NULL) {
+        stack[(*sp)].type = VALUE_STRING;
+        stack[(*sp)++].string = "(null array)";
+    } else if (type == VALKEYMODULE_REPLY_NULL) {
+        stack[(*sp)].type = VALUE_STRING;
+        stack[(*sp)++].string = "(null string)";
     } else {
         if (response_str != NULL) {
             stack[(*sp)++] = parseValue(resp_cstr);
@@ -418,6 +429,7 @@ static void helloDebuggerLogCurrentInstr(uint32_t pc, HelloInst *instr) {
         msg = ValkeyModule_CreateStringPrintf(NULL, ">>> %3u: %s", pc, HelloInstKindStr[instr->kind]);
         break;
     case FUNCTION:
+    case RFUNCTION:
     case _NUM_INSTRUCTIONS:
         ValkeyModule_Assert(0);
     }
@@ -522,6 +534,7 @@ static HelloExecutionState executeHelloLangFunction(ValkeyModuleCtx *module_ctx,
             return FINISHED;
 	    }
         case FUNCTION:
+        case RFUNCTION:
         case _NUM_INSTRUCTIONS:
             ValkeyModule_Assert(0);
         }
@@ -640,7 +653,7 @@ static ValkeyModuleScriptingEngineCompiledFunction **createHelloLangEngine(Valke
             .name = ValkeyModule_CreateString(NULL, func->name, strlen(func->name)),
             .function = func,
             .desc = NULL,
-            .f_flags = 0,
+            .f_flags = func->read_only ? VMSE_SCRIPT_FLAG_NO_WRITES : 0,
         };
 
         compiled_functions[i] = cfunc;
@@ -877,6 +890,32 @@ static void helloDebuggerEnd(ValkeyModuleCtx *module_ctx,
     ctx->debug.sp = 0;
 }
 
+/* HELLO.DEBUGFLUSH: calls ValkeyModule_ScriptingEngineDebuggerFlushLogs() from a
+ * plain command, outside any debugging session. */
+static int helloDebugFlushCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    ValkeyModule_ScriptingEngineDebuggerFlushLogs();
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* HELLO.DEBUGREAD: calls ValkeyModule_ScriptingEngineDebuggerProcessCommands()
+ * from a plain command, outside any debugging session, and replies with the
+ * client_disconnected flag. */
+static int helloDebugReadCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    int client_disconnected = 0;
+    ValkeyModuleString *err = NULL;
+    ValkeyModule_ScriptingEngineDebuggerProcessCommands(&client_disconnected, &err);
+    if (err) {
+        ValkeyModule_ReplyWithError(ctx, ValkeyModule_StringPtrLen(err, NULL));
+        ValkeyModule_FreeString(NULL, err);
+        return VALKEYMODULE_OK;
+    }
+    return ValkeyModule_ReplyWithLongLong(ctx, client_disconnected);
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx,
                         ValkeyModuleString **argv,
                         int argc) {
@@ -952,6 +991,11 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx,
                                          "HELLO",
                                          hello_ctx,
                                          methods);
+
+    if (ValkeyModule_CreateCommand(ctx, "hello.debugflush", helloDebugFlushCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "hello.debugread", helloDebugReadCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
 
     return VALKEYMODULE_OK;
 }

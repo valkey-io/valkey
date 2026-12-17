@@ -36,6 +36,37 @@ start_server {tags {"modules"}} {
         assert_match {*not found*} $e
     }
 
+    test {module reading info without a section} {
+        # An empty section name makes the test module pass a NULL section
+        assert_equal [r info.gets {} role] "master"
+        # Same as INFO without arguments: no commandstats
+        catch { r info.gets {} cmdstat_info.gets } e
+        assert_match {*not found*} $e
+    }
+
+    test {module reading info returns every field INFO returns} {
+        set info [r info everything]
+        set checked 0
+        foreach line [split $info "\r\n"] {
+            if {$line eq "" || [string index $line 0] eq "#"} continue
+            set sep [string first ":" $line]
+            if {$sep < 1} continue
+            set key [string range $line 0 [expr {$sep - 1}]]
+            set val [string range $line [expr {$sep + 1}] end]
+            # Every field must be found. Compare the values that do not change.
+            if {[catch {r info.gets everything $key} got]} {
+                fail "field $key of INFO EVERYTHING not found: $got"
+            }
+            if {[string match "infotest_*" $key] || $key in {valkey_version tcp_port run_id role}} {
+                assert_equal $val $got
+            }
+            incr checked
+        }
+        assert {$checked > 100}
+        # A value that has a ':' is split at the first ':' of its line
+        assert_equal [r info.gets everything infotest_colon] "a:b"
+    }
+
     test {module info all} {
         set info [r info all]
         # info all does not contain modules
@@ -72,7 +103,7 @@ start_server {tags {"modules"}} {
     }
 
     test {module info one module} {
-        set info [r info INFOtest] ;# test case insensitive compare
+        set info [r info INFOtest] ;# test case-insensitive compare
         # info all does not contain modules
         assert { [string match "*Spanish*" $info] }
         assert { ![string match "*used_memory*" $info] }
@@ -80,7 +111,7 @@ start_server {tags {"modules"}} {
     } {-2}
 
     test {module info one section} {
-        set info [r info INFOtest_SpanisH] ;# test case insensitive compare
+        set info [r info INFOtest_SpanisH] ;# test case-insensitive compare
         assert { ![string match "*used_memory*" $info] }
         assert { ![string match "*Italian*" $info] }
         assert { ![string match "*infotest_global*" $info] }
@@ -122,6 +153,18 @@ start_server {tags {"modules"}} {
         assert { ![string match "*Italian*Italian*" $info] }
         field $info infotest_dos
     } {2}
+
+    test {module external memory is reported only in info debug} {
+        assert_equal 321 [r info.setexternal 321]
+
+        set debug_info [r info debug]
+        set memory_info [r info memory]
+
+        assert_equal 321 [getInfoProperty $debug_info used_memory_module_external]
+        assert { ![string match "*used_memory_module_external*" $memory_info] }
+
+        assert_equal 0 [r info.setexternal 0]
+    }
 
     test "Unload the module - infotest" {
         assert_equal {OK} [r module unload infotest]

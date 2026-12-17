@@ -1,13 +1,17 @@
 /*
  * Copyright Valkey Contributors.
  * All rights reserved.
- * SPDX-License-Identifier: BSD 3-Clause
+ * SPDX-License-Identifier: BSD-3-Clause
  */
 
 #include "cluster_migrateslots.h"
 #include "bio.h"
+#include "io_threads.h"
 #include "module.h"
 #include "functions.h"
+#include "forkless.h"
+#include "sds.h"
+#include "server.h"
 
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -88,6 +92,8 @@ typedef struct slotMigrationJob {
     /* State needed during client establishment */
     connection *conn; /* Connection to slot import source node. */
     sds response_buf;
+    sds auth_user;     /* User used for AUTH of the export job. */
+    sds auth_password; /* Password used for AUTH of the export job */
 } slotMigrationJob;
 
 static bool isSlotMigrationJobFinished(slotMigrationJob *job);
@@ -95,7 +101,8 @@ static bool isSlotMigrationJobInProgress(slotMigrationJob *job);
 static slotMigrationJob *createSlotImportJob(client *c,
                                              clusterNode *source_node,
                                              char *name,
-                                             list *slot_ranges);
+                                             list *slot_ranges,
+                                             serverDb **dbarray);
 static int connectSlotExportJob(slotMigrationJob *job);
 static const char *slotMigrationJobStateToString(slotMigrationJobState state);
 static void updateSlotMigrationJobState(slotMigrationJob *job,
@@ -103,8 +110,11 @@ static void updateSlotMigrationJobState(slotMigrationJob *job,
 static void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand);
 static void proceedWithSlotMigration(slotMigrationJob *job);
 static slotMigrationJob *createSlotExportJob(clusterNode *target_node,
-                                             list *slot_ranges);
+                                             list *slot_ranges,
+                                             sds auth_user,
+                                             sds auth_password);
 static bool isSlotExportPauseTimedOut(slotMigrationJob *job);
+static void freeSlotMigrationJobAuth(slotMigrationJob *job);
 static void resetSlotMigrationJob(slotMigrationJob *job);
 static void finishSlotMigrationJob(slotMigrationJob *job,
                                    slotMigrationJobState state,
@@ -115,6 +125,161 @@ static void slotExportTryUnpause(void);
 static slotMigrationJob *clusterLookupMigrationJob(sds name);
 static sds generateSyncSlotsEstablishCommand(slotMigrationJob *job);
 static void clusterCleanupSlotMigrationLog(size_t max_len);
+
+/* Index of the slot migration jobs that have not reached a terminal state.
+ *
+ * server.cluster->slot_migration_jobs also keeps finished jobs, as a log of up
+ * to cluster-slot-migration-log-max-len entries. Some lookups on it run for
+ * every write: propagateNow() asks whether any slot is being exported. Walking
+ * the whole job list makes writes pay for finished migrations still in the log.
+ * The index answers the four import/export state lookups in O(1) and
+ * lets clusterFeedSlotExportJobs() visit only the exports in progress.
+ *
+ * The index is rebuilt from the job list on the first lookup after a job is
+ * added, freed, or moves between finished and unfinished states. A job's type
+ * and slot ranges never change after it is created, so no other event can
+ * change the index. */
+static struct {
+    bool clean;
+    /* Number of non-terminal export and import jobs. */
+    int num_exports;
+    int num_imports;
+    /* Non-terminal export jobs, in job list order. The jobs are not owned. */
+    list *exports;
+    /* Slots covered by a non-terminal export or import job. */
+    bool slot_exporting[CLUSTER_SLOTS];
+    bool slot_importing[CLUSTER_SLOTS];
+} slot_migration_index;
+
+/* Must be called after adding a job to server.cluster->slot_migration_jobs,
+ * freeing a job, or moving a job between finished and unfinished states. */
+static void markSlotMigrationIndexDirty(void) {
+    slot_migration_index.clean = false;
+}
+
+/* Keep job list insertion and index invalidation together. */
+static void slotMigrationJobListAdd(slotMigrationJob *job, bool at_head) {
+    if (at_head) {
+        listAddNodeHead(server.cluster->slot_migration_jobs, job);
+    } else {
+        listAddNodeTail(server.cluster->slot_migration_jobs, job);
+    }
+    markSlotMigrationIndexDirty();
+}
+
+/* Independently derive the expected index from the job list for debug checks.
+ * Do not refresh the cache here: a missed invalidation must remain visible.
+ * Compare export pointers without dereferencing potentially stale jobs. */
+static bool verifySlotMigrationIndex(void) {
+    serverAssert(slot_migration_index.clean);
+    int num_exports = 0, num_imports = 0;
+    bool slot_exporting[CLUSTER_SLOTS] = {0};
+    bool slot_importing[CLUSTER_SLOTS] = {0};
+    listNode *export_node = slot_migration_index.exports ? listFirst(slot_migration_index.exports) : NULL;
+
+    if (server.cluster && server.cluster->slot_migration_jobs) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.cluster->slot_migration_jobs, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotMigrationJob *job = ln->value;
+            if (isSlotMigrationJobFinished(job)) continue;
+
+            bool *slots;
+            if (job->type == SLOT_MIGRATION_EXPORT) {
+                if (!export_node || export_node->value != job) return false;
+                export_node = listNextNode(export_node);
+                num_exports++;
+                slots = slot_exporting;
+            } else {
+                num_imports++;
+                slots = slot_importing;
+            }
+
+            listIter ri;
+            listNode *rn;
+            listRewind(job->slot_ranges, &ri);
+            while ((rn = listNext(&ri)) != NULL) {
+                slotRange *range = rn->value;
+                for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+                    slots[slot] = true;
+                }
+            }
+        }
+    }
+
+    return export_node == NULL &&
+           num_exports == slot_migration_index.num_exports &&
+           num_imports == slot_migration_index.num_imports &&
+           memcmp(slot_exporting, slot_migration_index.slot_exporting, sizeof(slot_exporting)) == 0 &&
+           memcmp(slot_importing, slot_migration_index.slot_importing, sizeof(slot_importing)) == 0;
+}
+
+/* Rebuilds the index from server.cluster->slot_migration_jobs if a job was
+ * added, freed, or moved between finished and unfinished states since the last
+ * rebuild. Every lookup that reads the index calls this first.
+ *
+ * With debug assertions enabled, also check a clean index to catch a missed
+ * invalidation. Do this at most once per event loop iteration: lookups run on
+ * every write and once per slot in clusterUpdateSlotsConfigWith(), and each
+ * check zero-fills and compares two 16 KiB arrays. With a check on every
+ * lookup, one slot claim blocked the node for about a second on musl and
+ * valgrind. A missed invalidation leaves the index stale until the next
+ * rebuild, so the first lookup in a later iteration still catches it. */
+static void refreshSlotMigrationIndex(void) {
+    if (slot_migration_index.clean) {
+        static monotime last_verified_el_start = 0;
+        if (server.enable_debug_assert && server.el_start != last_verified_el_start) {
+            last_verified_el_start = server.el_start;
+            serverAssert(verifySlotMigrationIndex());
+        }
+        return;
+    }
+    slot_migration_index.clean = true;
+
+    memset(slot_migration_index.slot_exporting, 0, sizeof(slot_migration_index.slot_exporting));
+    memset(slot_migration_index.slot_importing, 0, sizeof(slot_migration_index.slot_importing));
+    slot_migration_index.num_exports = 0;
+    slot_migration_index.num_imports = 0;
+    if (slot_migration_index.exports) {
+        listEmpty(slot_migration_index.exports);
+    } else {
+        slot_migration_index.exports = listCreate();
+    }
+    if (!server.cluster || !server.cluster->slot_migration_jobs) {
+        debugServerAssert(verifySlotMigrationIndex());
+        return;
+    }
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (isSlotMigrationJobFinished(job)) continue;
+
+        bool *slots;
+        if (job->type == SLOT_MIGRATION_EXPORT) {
+            slot_migration_index.num_exports++;
+            listAddNodeTail(slot_migration_index.exports, job);
+            slots = slot_migration_index.slot_exporting;
+        } else {
+            slot_migration_index.num_imports++;
+            slots = slot_migration_index.slot_importing;
+        }
+
+        listIter ri;
+        listNode *rn;
+        listRewind(job->slot_ranges, &ri);
+        while ((rn = listNext(&ri)) != NULL) {
+            slotRange *range = rn->value;
+            for (int j = range->start_slot; j <= range->end_slot; j++) {
+                slots[j] = true;
+            }
+        }
+    }
+    debugServerAssert(verifySlotMigrationIndex());
+}
 
 /* Create an empty list of slot ranges. */
 list *createSlotRangeList(void) {
@@ -244,8 +409,8 @@ void setSlotImportingStateInDb(serverDb *db,
 }
 
 void setSlotImportingStateInAllDbs(list *slot_ranges, int is_importing) {
-    for (int i = 0; i < server.dbnum; i++) {
-        serverDb *db = server.db[i];
+    serverDb *db;
+    forEachCreatedDb(db) {
         setSlotImportingStateInDb(db, slot_ranges, is_importing);
     }
 }
@@ -255,15 +420,15 @@ void setSlotImportingStateInAllDbs(list *slot_ranges, int is_importing) {
  * be set). If parsing completes successfully, end_index_out will be set to the
  * index of the next argument needed to be parsed in c->argv.
  *
- * Note that all slots in the slot range should belong to a sole node in the
- * cluster topology. node_out will be set to the node that owns all the
- * slots. */
+ * If node_out is non-NULL, verifies that all slots in the slot ranges belong
+ * to a sole node in the cluster topology and sets *node_out to that node.
+ * Passing a NULL node_out skips the ownership check. */
 list *parseSlotRangesOrReply(client *c,
                              int start_index,
                              int *end_index_out,
                              clusterNode **node_out) {
     list *slot_ranges = createSlotRangeList();
-    *node_out = NULL;
+    if (node_out) *node_out = NULL;
     *end_index_out = c->argc;
     for (int i = start_index; i < c->argc; i += 2) {
         if (getLongLongFromObject(c->argv[i], NULL) != C_OK) {
@@ -291,17 +456,19 @@ list *parseSlotRangesOrReply(client *c,
                                 startslot, endslot);
             goto cleanup;
         }
-        /* Check if the current slot range is ready to do the migration. */
-        for (int j = startslot; j <= endslot; j++) {
-            if (server.cluster->slots[j] == NULL) {
-                addReplyErrorFormat(c, "Slot %d has no node served.", j);
-                goto cleanup;
-            }
-            if (!*node_out) {
-                *node_out = server.cluster->slots[j];
-            } else if (*node_out != server.cluster->slots[j]) {
-                addReplyError(c, "Requested slots span multiple shards");
-                goto cleanup;
+        if (node_out) {
+            /* Check if the current slot range is ready to do the migration. */
+            for (int j = startslot; j <= endslot; j++) {
+                if (server.cluster->slots[j] == NULL) {
+                    addReplyErrorFormat(c, "Slot %d has no node served.", j);
+                    goto cleanup;
+                }
+                if (!*node_out) {
+                    *node_out = server.cluster->slots[j];
+                } else if (*node_out != server.cluster->slots[j]) {
+                    addReplyError(c, "Requested slots span multiple shards");
+                    goto cleanup;
+                }
             }
         }
 
@@ -357,9 +524,10 @@ void fireModuleSlotMigrationEvent(slotMigrationJob *job, int subevent) {
     zfree(info.slot_ranges);
 }
 
-/* Save the active slot imports to the RDB file. The import job name and the
- * slot ranges are saved. */
-int clusterRDBSaveSlotImports(rio *rdb) {
+/* Save the active slot imports to the AOF file using CLUSTER SYNCSLOTS ESTABLISH.
+ * The import job name and slot ranges are saved; SOURCE is omitted because AOF
+ * replay creates a tracking-only import job and does not require it. */
+int clusterAOFSaveSlotImports(rio *aof) {
     if (!server.cluster_enabled) return C_OK;
     if (listLength(server.cluster->slot_migration_jobs) == 0) return C_OK;
     listNode *ln;
@@ -371,6 +539,44 @@ int clusterRDBSaveSlotImports(rio *rdb) {
         slotMigrationJob *job = ln->value;
         if (isSlotMigrationJobFinished(job)) continue;
         if (job->type == SLOT_MIGRATION_EXPORT) continue;
+
+        /* CLUSTER SYNCSLOTS ESTABLISH NAME <name> SLOTSRANGE <start> <end> ... */
+        long argc = 6 + (long)listLength(job->slot_ranges) * 2;
+        if (rioWriteBulkCount(aof, '*', argc) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "CLUSTER", 7) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "SYNCSLOTS", 9) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "ESTABLISH", 9) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "NAME", 4) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, job->name, CLUSTER_NAMELEN) == 0) return C_ERR;
+        if (rioWriteBulkString(aof, "SLOTSRANGE", 10) == 0) return C_ERR;
+        listRewind(job->slot_ranges, &li2);
+        while ((ln2 = listNext(&li2)) != NULL) {
+            slotRange *range = ln2->value;
+            if (rioWriteBulkLongLong(aof, range->start_slot) == 0) return C_ERR;
+            if (rioWriteBulkLongLong(aof, range->end_slot) == 0) return C_ERR;
+        }
+    }
+    return C_OK;
+}
+
+/* Save the active slot imports to the RDB file. The import job name and the
+ * slot ranges are saved. */
+int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
+    if (!server.cluster_enabled) return C_OK;
+    if (listLength(server.cluster->slot_migration_jobs) == 0) return C_OK;
+    listNode *ln;
+    listIter li;
+    listNode *ln2;
+    listIter li2;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (isSlotMigrationJobFinished(job)) continue;
+        if (job->type == SLOT_MIGRATION_EXPORT) continue;
+        if (rdbver < 80) {
+            serverLog(LL_WARNING, "Can't store slot migrations in RDB version %d", rdbver);
+            return C_ERR;
+        }
         if (rdbSaveType(rdb, RDB_OPCODE_SLOT_IMPORT) < 0) return C_ERR;
         if (rdbSaveRawString(rdb, (unsigned char *)job->name, CLUSTER_NAMELEN) < 0) return C_ERR;
         if (rdbSaveLen(rdb, listLength(job->slot_ranges)) < 0) return C_ERR;
@@ -384,26 +590,35 @@ int clusterRDBSaveSlotImports(rio *rdb) {
     return C_OK;
 }
 
-/* Load a single slot import from the RDB. */
-int clusterRDBLoadSlotImport(rio *rdb) {
-    robj *job_name;
+/* Load a single slot import from the RDB into dbarray. */
+int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
+    robj *job_name = NULL;
     list *slot_ranges = createSlotRangeList();
     uint64_t num_slot_ranges;
     if ((job_name = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if (sdslen(objectGetVal(job_name)) != CLUSTER_NAMELEN) {
+        serverLog(LL_WARNING, "Invalid slot import job name length in RDB");
+        goto err;
+    }
     if ((num_slot_ranges = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
     for (uint64_t i = 0; i < num_slot_ranges; i++) {
         uint64_t start_slot;
         uint64_t end_slot;
         if ((start_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
         if ((end_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
+        if (start_slot >= CLUSTER_SLOTS || end_slot >= CLUSTER_SLOTS || start_slot > end_slot) {
+            serverLog(LL_WARNING, "Invalid slot import range in RDB: start=%llu end=%llu",
+                      (unsigned long long)start_slot, (unsigned long long)end_slot);
+            goto err;
+        }
 
         slotRange *slot_range = zmalloc(sizeof(slotRange));
         slot_range->start_slot = start_slot;
         slot_range->end_slot = end_slot;
         listAddNodeTail(slot_ranges, slot_range);
     }
-    slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, job_name->ptr, slot_ranges);
-    listAddNodeTail(server.cluster->slot_migration_jobs, new_import);
+    slotMigrationJob *new_import = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, dbarray);
+    slotMigrationJobListAdd(new_import, false);
     decrRefCount(job_name);
     return C_OK;
 
@@ -488,16 +703,9 @@ err:
  */
 
 bool clusterIsSlotImporting(int slot) {
-    listNode *ln;
-    listIter li;
-    listRewind(server.cluster->slot_migration_jobs, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        slotMigrationJob *job = ln->value;
-        if (job->type != SLOT_MIGRATION_IMPORT) continue;
-        if (isSlotMigrationJobFinished(job)) continue;
-        if (isSlotInSlotRanges(slot, job->slot_ranges)) return true;
-    }
-    return false;
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    refreshSlotMigrationIndex();
+    return slot_migration_index.slot_importing[slot];
 }
 
 int validateSlotMigrationCanStartOrReply(client *c) {
@@ -534,6 +742,12 @@ void clusterCommandSyncSlotsEstablish(client *c) {
     char *source_node_name = NULL;
     list *slot_ranges = NULL;
 
+    if (c->slot_migration_job) {
+        addReplyError(c, "CLUSTER SYNCSLOTS ESTABLISH is not allowed on a "
+                         "client that is already a slot migration client");
+        return;
+    }
+
     if (!mustObeyClient(c) && validateSlotMigrationCanStartOrReply(c) == C_ERR) {
         return;
     }
@@ -542,9 +756,9 @@ void clusterCommandSyncSlotsEstablish(client *c) {
     bool is_tracking_only = c->flag.primary || c->id == CLIENT_ID_AOF;
     int i = 3;
     while (i < c->argc) {
-        if (!strcasecmp(c->argv[i]->ptr, "source")) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "source")) {
             if (source_node || i + 1 >= c->argc ||
-                sdslen(c->argv[i + 1]->ptr) != CLUSTER_NAMELEN) {
+                sdslen(objectGetVal(c->argv[i + 1])) != CLUSTER_NAMELEN) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 goto cleanup;
             }
@@ -556,7 +770,7 @@ void clusterCommandSyncSlotsEstablish(client *c) {
                 i += 2;
                 continue;
             }
-            source_node_name = c->argv[i + 1]->ptr;
+            source_node_name = objectGetVal(c->argv[i + 1]);
             source_node = clusterLookupNode(source_node_name, CLUSTER_NAMELEN);
             i += 2;
 
@@ -570,23 +784,23 @@ void clusterCommandSyncSlotsEstablish(client *c) {
             }
             continue;
         }
-        if (!strcasecmp(c->argv[i]->ptr, "name")) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "name")) {
             if (name || i + 1 >= c->argc ||
-                sdslen(c->argv[i + 1]->ptr) != CLUSTER_NAMELEN) {
+                sdslen(objectGetVal(c->argv[i + 1])) != CLUSTER_NAMELEN) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 goto cleanup;
             }
-            name = c->argv[i + 1]->ptr;
+            name = objectGetVal(c->argv[i + 1]);
             i += 2;
             continue;
         }
-        if (!strcasecmp(c->argv[i]->ptr, "slotsrange")) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "slotsrange")) {
             if (slot_ranges) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 goto cleanup;
             }
             /* parseSlotRanges will set i for the next iteration */
-            slot_ranges = parseSlotRangesOrReply(c, i + 1, &i, &owning_node);
+            slot_ranges = parseSlotRangesOrReply(c, i + 1, &i, is_tracking_only ? NULL : &owning_node);
             if (slot_ranges == NULL) {
                 goto cleanup;
             }
@@ -623,9 +837,12 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         goto cleanup;
     }
 
-    slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges);
+    slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
-    listAddNodeHead(server.cluster->slot_migration_jobs, job);
+    slotMigrationJobListAdd(job, true);
+    /* A forkless sync that is still scanning would drop the migration's
+     * SYNCSLOTS commands, so stop it. The replicas retry with a fork. */
+    if (forklessIteratorOwnsIncomingReplication()) forklessSaveCancel();
 
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
     forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
@@ -717,36 +934,45 @@ void clusterCommandSyncSlotsFailoverGranted(client *c) {
 /* Sent by a target primary to a replica in its shard to inform that an ongoing
  * slot import is now finished. */
 void clusterCommandSyncSlotsFinish(client *c) {
+    /* FINISH is sent within the slot migration replication stream, so it must
+     * originate from a slot migration client (primary/AOF). Reject any other
+     * client to prevent driving the import state machine to a terminal state. */
+    if (!mustObeyClient(c)) {
+        addReplyError(c, "CLUSTER SYNCSLOTS FINISH should only be used "
+                         "by slot migration clients");
+        return;
+    }
+
     char *name = NULL;
     char *state = NULL;
     char *message = NULL;
     int i = 3;
     while (i < c->argc) {
-        if (!strcasecmp(c->argv[i]->ptr, "state")) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "state")) {
             if (state || i + 1 >= c->argc) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 return;
             }
-            state = c->argv[i + 1]->ptr;
+            state = objectGetVal(c->argv[i + 1]);
             i += 2;
             continue;
         }
-        if (!strcasecmp(c->argv[i]->ptr, "name")) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "name")) {
             if (name || i + 1 >= c->argc ||
-                sdslen(c->argv[i + 1]->ptr) != CLUSTER_NAMELEN) {
+                sdslen(objectGetVal(c->argv[i + 1])) != CLUSTER_NAMELEN) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 return;
             }
-            name = c->argv[i + 1]->ptr;
+            name = objectGetVal(c->argv[i + 1]);
             i += 2;
             continue;
         }
-        if (!strcasecmp(c->argv[i]->ptr, "message")) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "message")) {
             if (message || i + 1 >= c->argc) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 return;
             }
-            message = c->argv[i + 1]->ptr;
+            message = objectGetVal(c->argv[i + 1]);
             i += 2;
             continue;
         }
@@ -760,7 +986,6 @@ void clusterCommandSyncSlotsFinish(client *c) {
         return;
     }
 
-    addReply(c, shared.ok);
     slotMigrationJob *job = clusterLookupMigrationJob(name);
     if (!job) {
         addReplyError(c, "No such slot migration job");
@@ -777,14 +1002,20 @@ void clusterCommandSyncSlotsFinish(client *c) {
         return;
     }
 
+    addReply(c, shared.ok);
     forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
+    /* Avoid duplicate events when a replicated FLUSHALL has already failed the
+     * job. Otherwise follow the primary's outcome, which is authoritative for
+     * the replica's tracking job. */
+    if (job->state == target_state) return;
     finishSlotMigrationJob(job, target_state, message);
 }
 
 slotMigrationJob *createSlotImportJob(client *c,
                                       clusterNode *source_node,
                                       char *name,
-                                      list *slot_ranges) {
+                                      list *slot_ranges,
+                                      serverDb **dbarray) {
     slotMigrationJob *job = zcalloc(sizeof(slotMigrationJob));
     memcpy(job->name, name, CLUSTER_NAMELEN);
     job->ctime = server.unixtime;
@@ -795,8 +1026,10 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->slot_ranges_str = representSlotRangeList(slot_ranges);
     job->description = generateSlotMigrationJobDescription(job, source_node);
 
-    /* Mark all the slots as importing in the kvstore */
-    setSlotImportingStateInAllDbs(slot_ranges, 1);
+    /* Mark all the slots as importing in the kvstore. During a swapdb load,
+     * dbarray is the temporary db, not server.db, which still holds the old
+     * dataset. */
+    for (int i = 0; i < server.dbnum; i++) setSlotImportingStateInDb(dbarray[i], slot_ranges, 1);
 
     serverLog(LL_NOTICE, "New slot import job created: %s.", job->description);
 
@@ -810,6 +1043,7 @@ slotMigrationJob *createSlotImportJob(client *c,
          * our primary node. If we full sync the entry will be removed. If we
          * are still a primary, or we end up being promoted, we still need this
          * tracking entry to know to broadcast FINISH to our replicas. */
+        /* The job is not in the job list yet, so no index invalidation is needed. */
         job->state = SLOT_IMPORT_OCCURRING_ON_PRIMARY;
         return job;
     }
@@ -818,9 +1052,16 @@ slotMigrationJob *createSlotImportJob(client *c,
     memcpy(job->source_node_name, source_node->name, CLUSTER_NAMELEN);
     memcpy(job->target_node_name, server.cluster->myself->name, CLUSTER_NAMELEN);
 
+    /* The job is not in the job list yet, so no index invalidation is needed. */
     job->state = SLOT_IMPORT_WAIT_ACK;
     job->client = c;
     job->client->slot_migration_job = job;
+    if (c && c->conn) {
+        /* Upgrade connection to high priority */
+        if (connSetPriority(c->conn, true) == C_ERR) {
+            serverLog(LL_WARNING, "Failed to upgrade priority for slot migration connection %d", c->conn->fd);
+        }
+    }
 
     /* We treat slot imports like primaries. Primaries are expected to have a
      * dedicated query buffer and allocated replication data.
@@ -831,8 +1072,12 @@ slotMigrationJob *createSlotImportJob(client *c,
     if (!job->client->querybuf) {
         job->client->querybuf = generateSyncSlotsEstablishCommand(job);
         job->client->qb_pos = sdslen(job->client->querybuf);
+        /* The backfilled ESTABLISH command is already applied, so qb_applied
+         * must match qb_pos for commandProcessed() to advance reploff. */
+        job->client->qb_applied = job->client->qb_pos;
     }
     job->client->repl_data->read_reploff = sdslen(job->client->querybuf);
+    job->client->repl_data->repl_applied_dbid = job->client->db->id;
 
     return job;
 }
@@ -869,15 +1114,8 @@ void performSlotImportJobFailover(slotMigrationJob *job) {
 
 bool clusterIsAnySlotImporting(void) {
     if (!server.cluster_enabled || !server.cluster) return false;
-    listNode *ln;
-    listIter li;
-    listRewind(server.cluster->slot_migration_jobs, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        slotMigrationJob *job = ln->value;
-        if (job->type != SLOT_MIGRATION_IMPORT) continue;
-        if (!isSlotMigrationJobFinished(job)) return true;
-    }
-    return false;
+    refreshSlotMigrationIndex();
+    return slot_migration_index.num_imports > 0;
 }
 
 void clusterMarkImportingSlotsInDb(serverDb *db) {
@@ -935,9 +1173,10 @@ void clusterUpdateSlotImportsOnOwnershipChange(void) {
             finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                    "Slots were unexpectedly assigned to myself "
                                    "during import");
+        } else {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Slots are no longer owned by source node");
         }
-        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
-                               "Slots are no longer owned by source node");
     }
 }
 
@@ -986,11 +1225,18 @@ void propagateSyncSlotsFinish(slotMigrationJob *job) {
     }
 
     /* Perform the propagation. Notably, we may not already be in an execution
-     * unit (cron, beforeSleep). */
+     * unit (cron, beforeSleep).
+     *
+     * The import can finish from cron or beforeSleep while writes are paused,
+     * e.g. a failed import right after delKeysInSlot() propagated its DELs.
+     * The FINISH only settles slot ownership for replicas, like those DELs, so
+     * it gets the same exemption in propagateNow(). */
+    server.server_del_keys_in_slot = 1;
     enterExecutionUnit(1, 0);
     alsoPropagate(-1, argv, argc, PROPAGATE_REPL | PROPAGATE_AOF, -1);
     exitExecutionUnit();
     postExecutionUnitOperations();
+    server.server_del_keys_in_slot = 0;
 
     if (name_obj) decrRefCount(name_obj);
     if (message_obj) decrRefCount(message_obj);
@@ -1014,11 +1260,6 @@ void cleanupSlotImportsWithReason(char *reason) {
  * afterwards will it send a FINISH notification to its replicas. */
 void clusterCleanSlotImportsOnPromotion(void) {
     cleanupSlotImportsWithReason("A failover occurred during slot import");
-}
-
-/* Cleanup all active imports on resyncing with a primary. */
-void clusterCleanSlotImportsOnFullSync(void) {
-    cleanupSlotImportsWithReason("Full resynchronization occurred");
 }
 
 /* Remove all slot migrations in anticipation for a load. */
@@ -1111,21 +1352,14 @@ void clusterCleanSlotImportsAfterLoad(void) {
 
 /* Returns 1 if the given slot is being exported, 0 otherwise. */
 bool clusterIsSlotExporting(int slot) {
-    listNode *ln;
-    listIter li;
-    listRewind(server.cluster->slot_migration_jobs, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        slotMigrationJob *job = ln->value;
-        if (job->type != SLOT_MIGRATION_EXPORT) continue;
-        if (isSlotMigrationJobFinished(job)) continue;
-        if (isSlotInSlotRanges(slot, job->slot_ranges)) return true;
-    }
-    return false;
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    refreshSlotMigrationIndex();
+    return slot_migration_index.slot_exporting[slot];
 }
 
-/* Returns the name of the slot export target for the given slot, or NULL if the
- * slot is not being exported. */
-bool clusterSlotFailoverGranted(int slot) {
+/* Returns true if the given slot is being exported to the given node, and we
+ * already granted the failover to it. */
+bool clusterSlotFailoverGranted(int slot, clusterNode *sender) {
     listNode *ln;
     listIter li;
     listRewind(server.cluster->slot_migration_jobs, &li);
@@ -1134,7 +1368,8 @@ bool clusterSlotFailoverGranted(int slot) {
         if (job->type != SLOT_MIGRATION_EXPORT) continue;
         if (!isSlotMigrationJobInProgress(job)) continue;
         if (!isSlotInSlotRanges(slot, job->slot_ranges)) continue;
-        return job->state == SLOT_EXPORT_FAILOVER_GRANTED;
+        return job->state == SLOT_EXPORT_FAILOVER_GRANTED &&
+               !memcmp(sender->name, job->target_node_name, CLUSTER_NAMELEN);
     }
     return false;
 }
@@ -1143,15 +1378,27 @@ bool clusterSlotFailoverGranted(int slot) {
  * source will attempt to migrate the slot ranges to the specified target
  * node. */
 void clusterCommandMigrateSlots(client *c) {
+    /* Redact credentials before validation so errors cannot expose them
+     * in the command log. */
+    for (int i = 2; i < c->argc; i++) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "auth")) {
+            if (i + 1 < c->argc) redactClientCommandArgument(c, i + 1);
+            if (i + 2 < c->argc) redactClientCommandArgument(c, i + 2);
+            i += 2;
+        }
+    }
+
     if (validateSlotMigrationCanStartOrReply(c) == C_ERR) return;
 
     int curr_index = 2;
     list *new_slot_migrations = listCreate();
     listSetFreeMethod(new_slot_migrations, freeSlotMigrationJob);
     list *slot_ranges = NULL;
+    sds auth_user = NULL;
+    sds auth_pass = NULL;
 
     while (curr_index < c->argc) {
-        if (strcasecmp(c->argv[curr_index]->ptr, "slotsrange")) {
+        if (strcasecmp(objectGetVal(c->argv[curr_index]), "slotsrange")) {
             addReplyErrorObject(c, shared.syntaxerr);
             goto cleanup;
         }
@@ -1192,21 +1439,21 @@ void clusterCommandMigrateSlots(client *c) {
         }
 
         if (curr_index + 1 >= c->argc ||
-            strcasecmp(c->argv[curr_index]->ptr, "node")) {
+            strcasecmp(objectGetVal(c->argv[curr_index]), "node")) {
             addReplyErrorObject(c, shared.syntaxerr);
             goto cleanup;
         }
         curr_index++;
-        if (sdslen(c->argv[curr_index]->ptr) != CLUSTER_NAMELEN) {
+        if (sdslen(objectGetVal(c->argv[curr_index])) != CLUSTER_NAMELEN) {
             addReplyErrorFormat(c, "Invalid node name: %s",
-                                (sds)c->argv[curr_index]->ptr);
+                                (sds)objectGetVal(c->argv[curr_index]));
             goto cleanup;
         }
-        clusterNode *target_node = clusterLookupNode(c->argv[curr_index]->ptr,
+        clusterNode *target_node = clusterLookupNode(objectGetVal(c->argv[curr_index]),
                                                      CLUSTER_NAMELEN);
         if (!target_node) {
             addReplyErrorFormat(c, "Unknown node name: %s",
-                                (sds)c->argv[curr_index]->ptr);
+                                (sds)objectGetVal(c->argv[curr_index]));
             goto cleanup;
         }
         if (target_node == server.cluster->myself) {
@@ -1215,9 +1462,24 @@ void clusterCommandMigrateSlots(client *c) {
         }
         curr_index++;
 
-        slotMigrationJob *job = createSlotExportJob(target_node, slot_ranges);
+        if (curr_index < c->argc) {
+            sds token = objectGetVal(c->argv[curr_index]);
+            if (!strcasecmp(token, "auth")) {
+                if (curr_index + 2 >= c->argc) {
+                    addReplyErrorObject(c, shared.syntaxerr);
+                    goto cleanup;
+                }
+                auth_user = sdsdup(objectGetVal(c->argv[curr_index + 1]));
+                auth_pass = sdsdup(objectGetVal(c->argv[curr_index + 2]));
+                curr_index += 3;
+            }
+        }
+
+        slotMigrationJob *job = createSlotExportJob(target_node, slot_ranges, auth_user, auth_pass);
         listAddNodeHead(new_slot_migrations, job);
         slot_ranges = NULL;
+        auth_user = NULL;
+        auth_pass = NULL;
     }
 
     /* If we reach here, we have successfully parsed all arguments */
@@ -1228,7 +1490,7 @@ void clusterCommandMigrateSlots(client *c) {
                                                server.hide_user_data_from_log);
     while ((ln = listNext(&li))) {
         slotMigrationJob *job = ln->value;
-        listAddNodeHead(server.cluster->slot_migration_jobs, job);
+        slotMigrationJobListAdd(job, true);
         serverLog(LL_NOTICE,
                   "Slot migration initiated through CLUSTER MIGRATESLOTS "
                   "command: %s (user request from '%s')",
@@ -1245,6 +1507,11 @@ void clusterCommandMigrateSlots(client *c) {
 cleanup:
     if (slot_ranges) listRelease(slot_ranges);
     listRelease(new_slot_migrations);
+    sdsfree(auth_user);
+    if (auth_pass) {
+        memset(auth_pass, 0, sdslen(auth_pass));
+        sdsfree(auth_pass);
+    }
 }
 
 slotMigrationJob *clusterLookupMigrationJob(sds name) {
@@ -1299,6 +1566,13 @@ void slotExportConnectHandler(connection *conn) {
  * the job as private data. */
 int connectSlotExportJob(slotMigrationJob *job) {
     clusterNode *n = clusterLookupNode(job->target_node_name, CLUSTER_NAMELEN);
+    if (n == NULL) {
+        serverLog(LL_WARNING,
+                  "Slot migration %s: target node %.40s not found in cluster, "
+                  "aborting connection attempt.",
+                  job->description, job->target_node_name);
+        return C_ERR;
+    }
     int port = getNodeDefaultReplicationPort(n);
     serverLog(LL_NOTICE, "Connecting slot migration %s (ip: %s, port %d)",
               job->description,
@@ -1306,6 +1580,8 @@ int connectSlotExportJob(slotMigrationJob *job) {
               port);
 
     job->conn = connCreate(connTypeOfReplication());
+    /* Set connection to high priority */
+    connSetPriority(job->conn, true);
     if (connConnect(job->conn, n->ip, port, server.bind_source_addr,
                     0, slotExportConnectHandler) == C_ERR) {
         return C_ERR;
@@ -1363,9 +1639,24 @@ void slotMigrationJobReadAuthResponse(connection *conn) {
  * job's connection. */
 void slotMigrationJobSendAuth(slotMigrationJob *job) {
     serverAssert(job->type == SLOT_MIGRATION_EXPORT);
-    serverAssert(server.primary_auth);
+    serverAssert((job->auth_user == NULL) == (job->auth_password == NULL));
+    const char *user = NULL;
+    size_t user_len = 0;
+    sds pass;
+    if (job->auth_user) {
+        user = job->auth_user;
+        user_len = sdslen(job->auth_user);
+        pass = job->auth_password;
+    } else {
+        user = server.primary_user;
+        user_len = user ? strlen(server.primary_user) : 0;
+        pass = server.primary_auth;
+    }
+    serverAssert(pass);
 
-    sds err = replicationSendAuth(job->conn);
+    sds err = replicationSendAuth(job->conn, user, user_len, pass, sdslen(pass));
+    /* AUTH is never retried, so the job no longer needs its credentials. */
+    freeSlotMigrationJobAuth(job);
     if (err) {
         sds status_msg = sdscatfmt(sdsempty(), "Failed to send AUTH command to target node: %s", err);
         finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, status_msg);
@@ -1406,9 +1697,9 @@ sds generateSyncSlotsEstablishCommand(slotMigrationJob *job) {
     listRewind(job->slot_ranges, &li);
     while ((ln = listNext(&li))) {
         slotRange *range = (slotRange *)ln->value;
-        sdscatfmt(result, "$%i\r\n%i\r\n$%i\r\n%i\r\n",
-                  digits10(range->start_slot), range->start_slot,
-                  digits10(range->end_slot), range->end_slot);
+        result = sdscatfmt(result, "$%i\r\n%i\r\n$%i\r\n%i\r\n",
+                           digits10(range->start_slot), range->start_slot,
+                           digits10(range->end_slot), range->end_slot);
     }
     return result;
 }
@@ -1440,13 +1731,12 @@ int slotExportTryDoPause(slotMigrationJob *job) {
 
     if (server.debug_slot_migration_prevent_pause ||
         (server.slot_migration_max_failover_repl_bytes >= 0 &&
-         getClientOutputBufferMemoryUsage(job->client) >
-             (size_t)server.slot_migration_max_failover_repl_bytes)) {
+         job->client->reply_bytes > (size_t)server.slot_migration_max_failover_repl_bytes)) {
         return C_ERR;
     }
     serverLog(LL_NOTICE,
-              "Pausing writes to allow slot migration %s to finalize failover.",
-              job->description);
+              "Pausing writes (remaining_repl_size is %lld) to allow slot migration %s to finalize failover.",
+              job->client->reply_bytes, job->description);
     job->mf_end = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
     pauseActions(PAUSE_DURING_SLOT_MIGRATION, job->mf_end,
                  PAUSE_ACTIONS_CLIENT_WRITE_SET);
@@ -1547,7 +1837,9 @@ bool shouldRewriteHashtableIndex(int didx, hashtable *ht, void *privdata) {
 int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
     list *slot_ranges = job->slot_ranges;
     size_t key_count = 0;
-    for (int db_num = 0; db_num < server.dbnum; db_num++) {
+    serverDb *db;
+    forEachCreatedDb(db) {
+        int db_num = db->id;
         listIter li;
         listNode *ln;
         listRewind(slot_ranges, &li);
@@ -1559,6 +1851,8 @@ int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
             }
         }
     }
+    /* Restore the db the parent assumes, since it doesn't see the SELECTs above. */
+    if (rewriteSelectDbRio(aof, job->client->db->id) == C_ERR) return C_ERR;
     rioWrite(aof, "*3\r\n", 4);
     rioWriteBulkString(aof, "CLUSTER", 7);
     rioWriteBulkString(aof, "SYNCSLOTS", 9);
@@ -1572,6 +1866,15 @@ int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
 void killSlotMigrationChild(void) {
     /* No slot migration child? return. */
     if (server.child_type != CHILD_TYPE_SLOT_MIGRATION) return;
+
+    /* If we already closed the exit pipe, the child is already exiting.
+     * Sending SIGUSR1 now might cause a race condition/deadlock in the child,
+     * especially when compiled with coverage. */
+    if (server.slot_migration_child_exit_pipe == -1) {
+        serverLog(LL_NOTICE, "Slot migration child %ld is already exiting, not killing.", (long)server.child_pid);
+        return;
+    }
+
     serverLog(LL_NOTICE, "Killing running slot migration child: %ld", (long)server.child_pid);
 
     /* Because we are not using here waitpid (like we have in killAppendOnlyChild
@@ -1639,6 +1942,9 @@ int slotExportJobBeginSnapshotToTargetSocket(slotMigrationJob *job) {
             close(slot_migration_pipe_write);
             close(server.slot_migration_pipe_read);
             close(server.slot_migration_child_exit_pipe);
+            close(safe_to_exit_pipe);
+            server.slot_migration_pipe_read = -1;
+            server.slot_migration_child_exit_pipe = -1;
             server.slot_migration_pipe_conn = NULL;
             return C_ERR;
         }
@@ -1713,22 +2019,20 @@ bool clusterSlotMigrationShouldInstallWriteHandler(client *c) {
 /* Feed the slot export jobs with the given argv and argc from the replication
  * log. Slot is pre-populated using the original command that was run. */
 void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
-    if (slot == -1) {
-        /* We can safely ignore any commands with no keys. This includes
-         * MULTI/EXEC. This isn't a problem since the entire slot migration is
-         * atomically visible and therefore transactions are redundant. */
-        return;
-    }
+    /* Keyless commands, including MULTI/EXEC, have no slot to forward.
+     * The slot migration itself is atomically visible. */
+    if (!clusterIsSlotExporting(slot)) return;
 
+    /* Nothing in this loop changes the job list or refreshes the index. */
     listIter li;
     listNode *ln;
-    listRewind(server.cluster->slot_migration_jobs, &li);
+    listRewind(slot_migration_index.exports, &li);
 
     /* Select cmd will be generated only if at least one client needs it. */
     robj *selectcmd = NULL;
     while ((ln = listNext(&li))) {
         slotMigrationJob *job = (slotMigrationJob *)ln->value;
-        if (job->type != SLOT_MIGRATION_EXPORT) continue;
+        serverAssert(job->type == SLOT_MIGRATION_EXPORT);
         if (!job->client) continue;
         if (!isSlotMigrationJobInProgress(job) ||
             job->state < SLOT_EXPORT_SNAPSHOTTING) continue;
@@ -1747,6 +2051,7 @@ void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
             addReplyBulk(job->client, argv[i]);
         }
     }
+    serverAssert(slot_migration_index.clean);
     if (selectcmd) {
         decrRefCount(selectcmd);
     }
@@ -1814,17 +2119,8 @@ void clusterUpdateSlotExportsOnOwnershipChange(void) {
 
 bool clusterIsAnySlotExporting(void) {
     if (!server.cluster_enabled || !server.cluster) return false;
-    listNode *ln;
-    listIter li;
-    listRewind(server.cluster->slot_migration_jobs, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        slotMigrationJob *job = ln->value;
-        if (job->type != SLOT_MIGRATION_EXPORT) continue;
-        if (!isSlotMigrationJobFinished(job)) {
-            return true;
-        }
-    }
-    return false;
+    refreshSlotMigrationIndex();
+    return slot_migration_index.num_exports > 0;
 }
 
 void clusterFailAllSlotExportsWithMessage(char *message) {
@@ -1839,14 +2135,18 @@ void clusterFailAllSlotExportsWithMessage(char *message) {
     }
 }
 
+/* Finished jobs have no client buffers. Sum over the non-terminal exports
+ * in the index so memory accounting does not scan the finished job history. */
 size_t clusterGetTotalSlotExportBufferMemory(void) {
+    refreshSlotMigrationIndex();
     listNode *ln;
     listIter li;
-    listRewind(server.cluster->slot_migration_jobs, &li);
+    listRewind(slot_migration_index.exports, &li);
     size_t result = 0;
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
-        if (job->type != SLOT_MIGRATION_EXPORT || job->client == NULL) continue;
+        serverAssert(job->type == SLOT_MIGRATION_EXPORT);
+        if (job->client == NULL) continue;
         result += getClientOutputBufferMemoryUsage(job->client);
     }
     return result;
@@ -1854,13 +2154,16 @@ size_t clusterGetTotalSlotExportBufferMemory(void) {
 
 /* Create a slot export job with the given target and slot ranges. */
 slotMigrationJob *createSlotExportJob(clusterNode *target_node,
-                                      list *slot_ranges) {
+                                      list *slot_ranges,
+                                      sds auth_user,
+                                      sds auth_password) {
     slotMigrationJob *job = zcalloc(sizeof(slotMigrationJob));
 
     job->ctime = server.unixtime;
     job->last_update = job->ctime;
     job->last_ack = job->ctime;
     job->type = SLOT_MIGRATION_EXPORT;
+    /* The job is not in the job list yet, so no index invalidation is needed. */
     job->state = SLOT_EXPORT_CONNECTING;
     job->slot_ranges = slot_ranges;
     job->slot_ranges_str = representSlotRangeList(slot_ranges);
@@ -1868,6 +2171,8 @@ slotMigrationJob *createSlotExportJob(clusterNode *target_node,
     memcpy(job->target_node_name, target_node->name, CLUSTER_NAMELEN);
     memcpy(job->source_node_name, server.cluster->myself->name, CLUSTER_NAMELEN);
     job->description = generateSlotMigrationJobDescription(job, target_node);
+    job->auth_user = auth_user;
+    job->auth_password = auth_password;
     return job;
 }
 
@@ -1876,6 +2181,14 @@ slotMigrationJob *createSlotExportJob(clusterNode *target_node,
  * success. If there is an error, fail the migration with the error message. */
 void slotMigrationJobReadEstablishResponse(connection *conn) {
     client *c = (client *)connGetPrivateData(conn);
+
+    /* Don't read while an IO thread may be concurrently writing on this
+     * connection (e.g. flushing the ESTABLISH command). Concurrent read and
+     * write on the same connection is not safe with TLS. Events are
+     * level-triggered, so this handler will fire again once the write is
+     * done. Matches the guard in readQueryFromClient(). */
+    if (clientHasPendingIO(c)) return;
+
     slotMigrationJob *job = c->slot_migration_job;
     if (c->flag.close_asap || !isSlotMigrationJobInProgress(job)) {
         return;
@@ -1992,10 +2305,11 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                 status = proceedWithSlotExportJobConnecting(job, &completed);
             }
             if (status == C_ERR) {
+                const char *conn_err = job->conn ? connGetLastError(job->conn) : "target node not found";
                 sds status_msg =
                     sdscatfmt(sdsempty(),
                               "Unable to connect to target node: %s",
-                              connGetLastError(job->conn));
+                              conn_err);
                 finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                        status_msg);
                 sdsfree(status_msg);
@@ -2004,7 +2318,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             if (!completed) return;
             serverLog(LL_NOTICE, "Slot migration %s connection established.",
                       job->description);
-            if (server.primary_auth) {
+            if (job->auth_password || server.primary_auth) {
                 updateSlotMigrationJobState(job, SLOT_EXPORT_SEND_AUTH);
             } else {
                 updateSlotMigrationJobState(job, SLOT_EXPORT_SEND_ESTABLISH);
@@ -2039,7 +2353,9 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
              * resulting in premature flush of the output buffer and data
              * consistency issues. To prevent this, we defer snapshot until
              * there are no pending writes. */
-            if (hasActiveChildProcess() || job->client->flag.pending_write) {
+            if (hasActiveChildProcess() || job->client->flag.pending_write ||
+                job->client->io_write_state != CLIENT_IDLE ||
+                job->client->io_read_state != CLIENT_IDLE) {
                 run_with_period(5000) {
                     serverLog(LL_NOTICE,
                               "Slot migration %s waiting before snapshotting "
@@ -2047,7 +2363,9 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                               job->description,
                               hasActiveChildProcess()
                                   ? "active child process"
-                                  : "pending writes in output buffer");
+                                  : (job->client->flag.pending_write
+                                         ? "pending writes in output buffer"
+                                         : "pending IO operations"));
                 }
                 return;
             }
@@ -2136,12 +2454,24 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
     }
 }
 
-/* Reset the client and connection information associated with the job, leaving
+/* Release job-owned credentials without retaining the password in migration history. */
+static void freeSlotMigrationJobAuth(slotMigrationJob *job) {
+    sdsfree(job->auth_user);
+    job->auth_user = NULL;
+    if (job->auth_password) {
+        memset(job->auth_password, 0, sdslen(job->auth_password));
+        sdsfree(job->auth_password);
+        job->auth_password = NULL;
+    }
+}
+
+/* Reset the client, connection and authentication information associated with the job, leaving
  * the migration related metadata. */
 void resetSlotMigrationJob(slotMigrationJob *job) {
     /* Only one of client or conn should be set. */
     serverAssert(!job->client || !job->conn);
     if (job->client) {
+        job->client->slot_migration_job = NULL;
         freeClientAsync(job->client);
         job->client = NULL;
     } else if (job->conn) {
@@ -2151,10 +2481,12 @@ void resetSlotMigrationJob(slotMigrationJob *job) {
 
     sdsfree(job->response_buf);
     job->response_buf = NULL;
+    freeSlotMigrationJobAuth(job);
 }
 
 void freeSlotMigrationJob(void *o) {
     slotMigrationJob *job = o;
+    markSlotMigrationIndexDirty();
     resetSlotMigrationJob(job);
     listRelease(job->slot_ranges);
     sdsfree(job->slot_ranges_str);
@@ -2168,6 +2500,7 @@ void initClusterSlotMigrationJobList(void) {
     server.cluster->slot_migration_jobs = listCreate();
     listSetFreeMethod(server.cluster->slot_migration_jobs,
                       freeSlotMigrationJob);
+    markSlotMigrationIndexDirty();
 }
 
 /* Convert a slotMigrationJobState enum to a user presentable string. */
@@ -2240,7 +2573,9 @@ void updateSlotMigrationJobState(slotMigrationJob *job,
               slotMigrationJobStateToString(job->state),
               slotMigrationJobStateToString(state));
     job->last_update = server.unixtime;
+    bool was_finished = isSlotMigrationJobFinished(job);
     job->state = state;
+    if (was_finished != isSlotMigrationJobFinished(job)) markSlotMigrationIndexDirty();
 }
 
 void clusterHandleSlotMigrationErrorResponse(slotMigrationJob *job) {
@@ -2385,7 +2720,7 @@ void clusterCommandGetSlotMigrations(client *c) {
     listRewind(server.cluster->slot_migration_jobs, &li);
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
-        addReplyMapLen(c, job->is_tracking_only ? 9 : 11);
+        addReplyMapLen(c, job->is_tracking_only ? 10 : 12);
         addReplyBulkCString(c, "name");
         addReplyBulkCBuffer(c, job->name, CLUSTER_NAMELEN);
         addReplyBulkCString(c, "operation");
@@ -2412,6 +2747,12 @@ void clusterCommandGetSlotMigrations(client *c) {
         addReplyBulkCString(c, job->status_msg ? job->status_msg : "");
         addReplyBulkCString(c, "cow_size");
         addReplyLongLong(c, (long long)job->stat_cow_bytes);
+        addReplyBulkCString(c, "remaining_repl_size");
+        if (job->type == SLOT_MIGRATION_EXPORT && job->client) {
+            addReplyLongLong(c, (long long)job->client->reply_bytes);
+        } else {
+            addReplyLongLong(c, 0);
+        }
     }
 }
 
@@ -2561,12 +2902,12 @@ void clusterCommandSyncSlotsCapa(client *c) {
  * with slot import. */
 void clusterCommandSyncSlots(client *c) {
     /* Commands used by primary and replica */
-    if (!strcasecmp(c->argv[2]->ptr, "establish")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "establish")) {
         /* CLUSTER SYNCSLOTS ESTABLISH <args> */
         clusterCommandSyncSlotsEstablish(c);
         return;
     }
-    if (!strcasecmp(c->argv[2]->ptr, "finish")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "finish")) {
         /* CLUSTER SYNCSLOTS FINISH <args> */
         clusterCommandSyncSlotsFinish(c);
         return;
@@ -2574,37 +2915,37 @@ void clusterCommandSyncSlots(client *c) {
 
     /* Commands only used by primary (ignored on replica) */
     if (c->flag.primary) return;
-    if (!strcasecmp(c->argv[2]->ptr, "snapshot-eof")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "snapshot-eof")) {
         /* CLUSTER SYNCSLOTS SNAPSHOT-EOF */
         clusterCommandSyncSlotsSnapshotEof(c);
         return;
     }
-    if (!strcasecmp(c->argv[2]->ptr, "request-pause")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "request-pause")) {
         /* CLUSTER SYNCSLOTS REQUEST-PAUSE */
         clusterCommandSyncSlotsRequestPause(c);
         return;
     }
-    if (!strcasecmp(c->argv[2]->ptr, "paused")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "paused")) {
         /* CLUSTER SYNCSLOTS PAUSED */
         clusterCommandSyncSlotsPaused(c);
         return;
     }
-    if (!strcasecmp(c->argv[2]->ptr, "request-failover")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "request-failover")) {
         /* CLUSTER SYNCSLOTS REQUEST-FAILOVER */
         clusterCommandSyncSlotsRequestFailover(c);
         return;
     }
-    if (!strcasecmp(c->argv[2]->ptr, "failover-granted")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "failover-granted")) {
         /* CLUSTER SYNCSLOTS FAILOVER-GRANTED */
         clusterCommandSyncSlotsFailoverGranted(c);
         return;
     }
-    if (!strcasecmp(c->argv[2]->ptr, "ack")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "ack")) {
         /* CLUSTER SYNCSLOTS ACK */
         clusterCommandSyncSlotsAck(c);
         return;
     }
-    if (!strcasecmp(c->argv[2]->ptr, "capa")) {
+    if (!strcasecmp(objectGetVal(c->argv[2]), "capa")) {
         /* CLUSTER SYNCSLOTS CAPA <field> [<field>...] */
         clusterCommandSyncSlotsCapa(c);
         return;

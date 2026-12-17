@@ -11,6 +11,8 @@
             "READONLY"
         ],
         "acl_categories": [
+            "READ",
+            "SLOW",
             "SORTEDSET"
         ],
         "key_specs": [
@@ -77,7 +79,7 @@
             {
                 "token": "WEIGHTS",
                 "name": "weight",
-                "type": "integer",
+                "type": "double",
                 "optional": true,
                 "multiple": true
             },

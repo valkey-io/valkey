@@ -2738,6 +2738,51 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}}
     }
 }
 
+test "Raft proto: an isolated primary waits for the leader's commit index before resuming writes" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000 cluster-require-full-coverage no}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set leader_id [string repeat "1" 40]
+        set leader_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr]
+        test_defer [list close $fd]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+
+        # We own the key's slot. The other two voters can still commit without us.
+        set entries [list \
+            "1 NODE_JOIN $leader_id $leader_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter" \
+            "1 NODE_JOIN [string repeat 2 40] 127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat c 40] voter" \
+            "1 SLOT_CHANGE - 0 $self_id 0 [R 0 CLUSTER KEYSLOT key]"]
+        raft_send $fd "AE $leader_id 1 0 0 4 0 4\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 4 *" [raft_recv_until $fd "AE_ACK *"]
+        assert_equal OK [R 0 SET key before]
+
+        # Queue the first batch during a stall so it can arrive before cron
+        # checks the timeout. It triggers a coverage check but lacks entry 6.
+        pause_process [srv 0 pid]
+        after 1000
+        raft_send $fd "AE $leader_id 1 4 1 6 0 1\n1 SLOT_CHANGE - 0 $leader_id 0 1"
+        resume_process [srv 0 pid]
+        assert_match "AE_ACK 1 1 5 *" [raft_recv_until $fd "AE_ACK *"]
+        assert_equal 5 [CI 0 cluster_raft_last_applied]
+        assert_error {CLUSTERDOWN*} {R 0 SET key behind}
+
+        raft_send $fd "AE $leader_id 1 5 1 6 0 1\n1 NOOP -"
+        assert_match "AE_ACK 1 1 6 *" [raft_recv_until $fd "AE_ACK *"]
+        wait_for_cluster_state ok
+        assert_equal OK [R 0 SET key recovered]
+
+        # With no further AE, cron must also stop writes on its own.
+        wait_for_condition 40 50 {[CI 0 cluster_state] eq "fail"} else {
+            fail "The isolated primary stayed up without a leader"
+        }
+        assert_error {CLUSTERDOWN*} {R 0 SET key isolated}
+    }
+}
+
 test "Raft proto: partially processed AE should not commit past what's verified" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
         set cport [expr {[srv 0 port] + 10000}]

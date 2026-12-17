@@ -43,13 +43,17 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 4000}} 
         wait_for_condition 40 50 {
             [CI 0 cluster_raft_role] eq "follower"
         } else {
-            resume_process [srv -1 pid]
-            resume_process [srv -2 pid]
             fail "Leader did not step down after losing quorum freshness: role=[CI 0 cluster_raft_role] leader=[CI 0 cluster_raft_leader]"
         }
 
-        resume_process [srv -1 pid]
-        resume_process [srv -2 pid]
+        # Stop writes 3T/4 after the last quorum ACK, even though we stepped down.
+        assert_equal OK [R 0 SET 06S before]
+        wait_for_condition 45 50 {
+            [CI 0 cluster_state] eq "fail"
+        } else {
+            fail "The former leader kept accepting writes without a quorum"
+        }
+        assert_error {CLUSTERDOWN*} {R 0 SET 06S isolated}
     }
 }
 

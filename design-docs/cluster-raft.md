@@ -607,6 +607,17 @@ primary can schedule automatic failover once they apply NODE_FAIL.
 When a failed node comes back and sends AE_ACK, the leader proposes
 a NODE_RECOVER entry to clear the FAIL flag on all nodes.
 
+### Writes in a minority partition
+
+An isolated primary may never receive its own NODE_FAIL entry.
+It rejects writes 3T/4 after its last AE or snapshot. A former
+leader counts from its last quorum ACK.
+
+On rejoin, the node resumes writes only after applying entries
+through the leader's advertised commit index, or its election
+NOOP if it becomes leader. This ensures it learns about any
+failover before accepting writes again.
+
 ### Backdating on leader election
 
 When a node wins an election, it backdates the old leader's

@@ -261,13 +261,6 @@ void unmarkClientAsPubSub(client *c) {
 /* A subscription survives a user change only if the newly authenticated user
  * can subscribe to its channel or pattern. */
 void pubsubRemoveUnauthorizedSubscriptions(client *c) {
-    /* Other clients cannot publish during EXEC. Check against the final user
-     * after the transaction so notifications match its final subscriptions
-     * and are encoded with its final RESP version. */
-    if (server.in_exec && c == server.current_client) {
-        c->flag.pubsub_auth_check_pending = 1;
-        return;
-    }
     if (!c->pubsub_data) return;
 
     hashtableIterator iter;

@@ -669,65 +669,6 @@ start_server {tags {"acl external:skip"}} {
             $rd PING
             assert_equal PONG [$rd read]
         }
-
-        test {MULTI reauthentication keeps the final RESP2 subscription state} {
-            r AUTH default ""
-            r ACL SETUSER multi_order_a reset on >multi_order_a_pass ~* resetchannels &multi:order +@all
-            test_defer {r ACL DELUSER multi_order_a multi_order_b}
-            r ACL SETUSER multi_order_b reset on >multi_order_b_pass ~* resetchannels +@all
-
-            set rd [valkey_deferring_client]
-            test_defer [list $rd close]
-            $rd AUTH multi_order_a multi_order_a_pass
-            assert_equal OK [$rd read]
-            $rd MULTI
-            assert_equal OK [$rd read]
-            $rd SUBSCRIBE multi:order
-            assert_equal QUEUED [$rd read]
-            $rd AUTH multi_order_b multi_order_b_pass
-            assert_equal QUEUED [$rd read]
-            $rd AUTH multi_order_a multi_order_a_pass
-            assert_equal QUEUED [$rd read]
-            $rd SUBSCRIBE multi:order
-            assert_equal QUEUED [$rd read]
-            $rd EXEC
-            assert_equal {{subscribe multi:order 1} OK OK {subscribe multi:order 1}} [$rd read]
-            assert_equal {multi:order 1} [r PUBSUB NUMSUB multi:order]
-            $rd PING
-            assert_equal {pong {}} [$rd read]
-        }
-
-        test {MULTI reauthentication uses the final RESP3 protocol for pushes} {
-            r AUTH default ""
-            r ACL SETUSER multi_proto_a reset on >multi_proto_a_pass ~* resetchannels &multi:proto +@all
-            test_defer {r ACL DELUSER multi_proto_a multi_proto_b}
-            r ACL SETUSER multi_proto_b reset on >multi_proto_b_pass ~* resetchannels +@all
-
-            set rd [valkey_deferring_client]
-            test_defer [list $rd close]
-            $rd HELLO 3
-            $rd read
-            $rd AUTH multi_proto_a multi_proto_a_pass
-            assert_equal OK [$rd read]
-            $rd SUBSCRIBE multi:proto
-            $rd read
-            $rd MULTI
-            assert_equal OK [$rd read]
-            $rd HELLO 2 AUTH multi_proto_b multi_proto_b_pass
-            assert_equal QUEUED [$rd read]
-            $rd HELLO 3
-            assert_equal QUEUED [$rd read]
-            $rd EXEC
-            set exec_reply [$rd read]
-            assert_equal 2 [dict get [lindex $exec_reply 0] proto]
-            assert_equal 3 [dict get [lindex $exec_reply 1] proto]
-            set drop multi:proto
-            set expected ">3\r\n\$11\r\nunsubscribe\r\n\$[string length $drop]\r\n$drop\r\n:0\r\n"
-            assert_equal $expected [$rd rawread [string length $expected]]
-            assert_equal {multi:proto 0} [r PUBSUB NUMSUB multi:proto]
-            $rd PING
-            assert_equal PONG [$rd read]
-        }
     }
 
     test {blocked command gets rejected when reprocessed after permission change} {

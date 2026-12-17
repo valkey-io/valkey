@@ -426,10 +426,6 @@ void execCommand(client *c) {
     discardTransaction(c);
 
     server.in_exec = 0;
-    if (c->flag.pubsub_auth_check_pending) {
-        c->flag.pubsub_auth_check_pending = 0;
-        pubsubRemoveUnauthorizedSubscriptions(c);
-    }
 }
 
 /* ===================== WATCH (CAS alike for MULTI/EXEC) ===================

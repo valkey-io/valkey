@@ -2361,7 +2361,6 @@ void clearClientConnectionState(client *c) {
     c->flag.no_touch = 0;
     c->flag.no_evict = 0;
     c->flag.import_source = 0;
-    c->flag.pubsub_auth_check_pending = 0;
 }
 
 /* Free the client structure and all the data associated with it.

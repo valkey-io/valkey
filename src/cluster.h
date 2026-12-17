@@ -157,8 +157,15 @@ void clusterLogFailReason(int reason);
 sds clusterEncodeOpenSlotsAuxField(int rdbflags);
 int clusterDecodeOpenSlotsAuxField(int rdbflags, sds s);
 
+/* Recheck a deferred request against the current state. Return NULL to
+ * proceed or an error string owned by the caller. Nodes are resolved by
+ * ID before the check, so NULL still means unassign or stop replicating. */
+typedef sds (*clusterSlotChangeRecheck)(slotRange *ranges, int numranges, clusterNode *target);
+typedef sds (*clusterSetReplicaOfRecheck)(clusterNode *primary);
+typedef sds (*clusterForgetNodeRecheck)(clusterNode *node);
+
 /* Change slot ownerships. See clusterBusType.slotChange. */
-void clusterSlotChange(slotRange *ranges, int numranges, clusterNode *target, void *ctx, void (*callback)(void *ctx, const char *error));
+void clusterSlotChange(slotRange *ranges, int numranges, clusterNode *target, clusterSlotChangeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error));
 void clusterCancelManualFailover(void);
 void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required);
 void clusterHandleLostLastSlot(clusterNode *target);

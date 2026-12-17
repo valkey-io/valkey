@@ -3437,7 +3437,8 @@ test "Raft proto: NODE_FORGET of a JOINING node doesn't bump its shard's epoch" 
 }
 
 test "Raft proto: the leader reconnects to a failed node that doesn't dial back" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+    set node_timeout 1000
+    start_server [list overrides [list cluster-enabled yes cluster-protocol raft cluster-node-timeout $node_timeout]] {
         # --------------------------------------------------------------------------
         # We lead a cluster of us (voter) and F (learner)
         # F goes down. We commit NODE_FAIL F.
@@ -3479,7 +3480,8 @@ test "Raft proto: the leader reconnects to a failed node that doesn't dial back"
 
         fconfigure $fd2 -blocking 0 -translation binary
         set closed 0
-        set deadline [expr {[clock milliseconds] + 300}]
+        # Between the bug's close (fast) and the real node_timeout/2 deadline.
+        set deadline [expr {[clock milliseconds] + $node_timeout / 2 * 3 / 5}]
         while {[clock milliseconds] < $deadline} {
             read $fd2 65536
             if {[eof $fd2]} {

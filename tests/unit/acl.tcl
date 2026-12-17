@@ -727,6 +727,43 @@ start_server {tags {"acl external:skip"}} {
             assert_equal {multi:explicit 0} [r PUBSUB NUMSUB multi:explicit]
         }
 
+        test {Mass unsubscribes in MULTI supersede AUTH removal notices} {
+            r AUTH default ""
+            r ACL SETUSER multi_unsub_all_a reset on >multi_unsub_all_a_pass ~* resetchannels \
+                &multi:unsub:all &multi:unsub:pat* &multi:unsub:shard +@all
+            test_defer {r ACL DELUSER multi_unsub_all_a multi_unsub_all_b}
+            r ACL SETUSER multi_unsub_all_b reset on >multi_unsub_all_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_unsub_all_a multi_unsub_all_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:unsub:all
+            $rd read
+            $rd PSUBSCRIBE multi:unsub:pat*
+            $rd read
+            $rd SSUBSCRIBE multi:unsub:shard
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd AUTH multi_unsub_all_b multi_unsub_all_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd UNSUBSCRIBE
+            assert_equal QUEUED [$rd read]
+            $rd PUNSUBSCRIBE
+            assert_equal QUEUED [$rd read]
+            $rd SUNSUBSCRIBE
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {OK {unsubscribe {} 0} {punsubscribe {} 0} {sunsubscribe {} 0}} [$rd read]
+            $rd PING
+            assert_equal PONG [$rd read]
+            assert_equal {multi:unsub:all 0} [r PUBSUB NUMSUB multi:unsub:all]
+            assert_equal {multi:unsub:shard 0} [r PUBSUB SHARDNUMSUB multi:unsub:shard]
+        }
+
         test {MULTI reauthentication uses the final RESP3 protocol for pushes} {
             r AUTH default ""
             r ACL SETUSER multi_proto_a reset on >multi_proto_a_pass ~* resetchannels &multi:proto +@all

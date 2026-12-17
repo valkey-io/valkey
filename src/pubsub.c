@@ -288,6 +288,13 @@ static void forgetAuthUnsubscribe(client *c, robj *name, int kind) {
     if (pending) hashtableDelete(pending, name);
 }
 
+static void forgetAllAuthUnsubscribes(client *c, int kind) {
+    hashtable *pending = pendingAuthUnsubscribes(c, kind);
+    if (!pending) return;
+    hashtableRelease(pending);
+    c->mstate->pending_pubsub_auth_unsub[kind] = NULL;
+}
+
 static hashtable *activeAuthSubscriptions(client *c, int kind) {
     if (kind == PENDING_AUTH_UNSUB_PATTERN) return c->pubsub_data->pubsub_patterns;
     if (kind == PENDING_AUTH_UNSUB_SHARD) return c->pubsub_data->pubsubshard_channels;
@@ -615,6 +622,7 @@ int pubsubUnsubscribeAllChannelsInternal(client *c, int notify, pubsubtype type)
     if (notify && count == 0) {
         addReplyPubsubUnsubscribed(c, NULL, type);
     }
+    if (notify) forgetAllAuthUnsubscribes(c, type.shard ? PENDING_AUTH_UNSUB_SHARD : PENDING_AUTH_UNSUB_CHANNEL);
     return count;
 }
 
@@ -654,6 +662,7 @@ int pubsubUnsubscribeAllPatterns(client *c, int notify) {
 
     /* We were subscribed to nothing? Still reply to the client. */
     if (notify && count == 0) addReplyPubsubPatUnsubscribed(c, NULL);
+    if (notify) forgetAllAuthUnsubscribes(c, PENDING_AUTH_UNSUB_PATTERN);
     return count;
 }
 

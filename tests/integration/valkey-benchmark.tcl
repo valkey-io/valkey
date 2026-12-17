@@ -619,7 +619,7 @@ tags {"benchmark network external:skip logreqres:skip"} {
         }
 
         test {benchmark: zipfian works with the largest keyspace} {
-            set cmd [valkeybenchmark $master_host $master_port "-r 999999999999 -n 1000 --zipfian -t set"]
+            set cmd [valkeybenchmark $master_host $master_port "-r 999999999999 -n 1000 --zipfian 1.0 -t set"]
             common_bench_setup $cmd
             assert_match {*calls=1000,*} [cmdstat set]
             # The hottest key alone gets about 3.5% of requests at this size
@@ -627,18 +627,18 @@ tags {"benchmark network external:skip logreqres:skip"} {
         }
 
         test {benchmark: zipfian requires a keyspace} {
-            set cmd [valkeybenchmark $master_host $master_port "-n 5 --zipfian -t set"]
+            set cmd [valkeybenchmark $master_host $master_port "-n 5 --zipfian 1.0 -t set"]
             catch { exec {*}$cmd } error
             assert_match "*--zipfian requires a keyspace*" $error
         }
 
         test {benchmark: zipfian is rejected with dataset} {
-            set cmd [valkeybenchmark $master_host $master_port "--dataset unused.csv -r 10 -n 5 --zipfian -- SET doc:__rand_int__ \"__field:title__\""]
+            set cmd [valkeybenchmark $master_host $master_port "--dataset unused.csv -r 10 -n 5 --zipfian 1.0 -- SET doc:__rand_int__ \"__field:title__\""]
             catch { exec {*}$cmd } error
             assert_match "*--zipfian is not supported with --dataset*" $error
         }
 
-        foreach bad {0 1.2x} {
+        foreach bad {0 1.2x -t} {
             test "benchmark: zipfian rejects alpha '$bad'" {
                 set cmd [valkeybenchmark $master_host $master_port "-r 10 -n 5 --zipfian $bad -t set"]
                 catch { exec {*}$cmd } error
@@ -646,10 +646,17 @@ tags {"benchmark network external:skip logreqres:skip"} {
             }
         }
 
-        test {benchmark: zipfian without alpha keeps the next option} {
-            set cmd [valkeybenchmark $master_host $master_port "-r 10 --zipfian -n 10 -t set"]
+        test {benchmark: zipfian without alpha is rejected} {
+            set cmd [valkeybenchmark $master_host $master_port "-r 10 -n 5 --zipfian"]
+            catch { exec {*}$cmd } error
+            assert_match "*Invalid option \"--zipfian\" or option argument missing*" $error
+        }
+
+        test {benchmark: zipfian keeps the repeat count of a custom command} {
+            set cmd [valkeybenchmark $master_host $master_port "-r 1000 -n 8 --zipfian 1.0 3 get key:__rand_int__ ; set key:__rand_int__ v"]
             common_bench_setup $cmd
-            assert_match {*calls=10,*} [cmdstat set]
+            assert_match {*calls=6,*} [cmdstat get]
+            assert_match {*calls=2,*} [cmdstat set]
         }
 
         test {benchmark: keysize sets the total key length} {

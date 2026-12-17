@@ -1959,16 +1959,13 @@ int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--sequential")) {
             config.sequential_replacement = 1;
         } else if (!strcmp(argv[i], "--zipfian")) {
+            if (lastarg) goto invalid;
             config.zipfian = 1;
-            /* An argument starting with a digit is the exponent. Anything else,
-             * e.g. "-c 50", is the next option or the command. */
-            if (!lastarg && (isdigit((unsigned char)argv[i + 1][0]) || argv[i + 1][0] == '.')) {
-                char *endptr;
-                config.zipfian_alpha = strtod(argv[++i], &endptr);
-                if (*endptr != '\0' || !isfinite(config.zipfian_alpha) || config.zipfian_alpha <= 0) {
-                    fprintf(stderr, "Invalid value for --zipfian: '%s' is not a positive number\n", argv[i]);
-                    exit(1);
-                }
+            char *endptr;
+            config.zipfian_alpha = strtod(argv[++i], &endptr);
+            if (endptr == argv[i] || *endptr != '\0' || !isfinite(config.zipfian_alpha) || config.zipfian_alpha <= 0) {
+                fprintf(stderr, "Invalid value for --zipfian: '%s' is not a positive number\n", argv[i]);
+                exit(1);
             }
         } else if (!strcmp(argv[i], "-q")) {
             config.quiet = 1;
@@ -2251,12 +2248,12 @@ usage:
         "                    independent counters. Used to create expected number of\n"
         "                    elements with multiple replacements.\n"
         "                    example: ZADD myzset __rand_int__ element:__rand_1st__\n"
-        " --zipfian [alpha]  Modifies the -r argument to draw __rand_int__ keys from a\n"
+        " --zipfian <alpha>  Modifies the -r argument to draw __rand_int__ keys from a\n"
         "                    Zipfian distribution over the keyspace instead of drawing\n"
         "                    them uniformly, so low numbered keys are hit far more\n"
-        "                    often. alpha is the exponent and defaults to 1.0. Requires\n"
-        "                    -r, and --sequential takes precedence over it. Not\n"
-        "                    supported with --dataset.\n"
+        "                    often. alpha is the exponent, 1.0 is a common choice.\n"
+        "                    Requires -r, and --sequential takes precedence over it.\n"
+        "                    Not supported with --dataset.\n"
         "                    Higher alpha means more skew. Share of requests that go\n"
         "                    to the hottest keys, with -r 1000000:\n"
         "                      alpha   top 1% of keys   top 10% of keys\n"

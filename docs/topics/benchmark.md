@@ -141,11 +141,11 @@ In command arguments, the following placeholders are substituted:
   Used to create expected number of elements with multiple replacements.
   Example: `ZADD myzset __rand_int__ element:__rand_1st__`
 
-**`--zipfian`** _[alpha]_
+**`--zipfian`** _alpha_
 : Modifies the -r argument to draw `__rand_int__` keys from a
   Zipfian distribution over the keyspace instead of drawing them
   uniformly, so low numbered keys are hit far more often. _alpha_ is
-  the exponent and defaults to 1.0. Higher alpha means more skew.
+  the exponent, 1.0 is a common choice. Higher alpha means more skew.
   With `-r 1000000` and alpha 1.0, the top 1% of keys get about 68%
   of requests and the top 10% get about 84%. Requires `-r`, and
   `--sequential` takes precedence over it. Not supported with

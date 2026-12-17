@@ -151,6 +151,40 @@ test "Raft: stale commands recheck the old primary after failover" {
     }
 }
 
+test "Raft: a stale coordinated failover is not retried after the primary resumes writes" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 10000 cluster-manual-failover-timeout 1000}} {
+        raft_form_cluster 2 4
+        set primary [R 0 CLUSTER MYID]
+        R 0 CLUSTER ADDSLOTS 7 8
+        R 2 CLUSTER REPLICATE $primary
+        wait_for_sync [Rn 2]
+        wait_for_condition 100 20 {
+            [CI 3 cluster_raft_last_applied] == [CI 0 cluster_raft_last_applied]
+        } else {
+            fail "Node 3 did not catch up before joining the shard"
+        }
+
+        # Keep the epoch bump uncommitted until the primary's write pause expires.
+        set attach [valkey_deferring_client -3]
+        set failover [valkey_deferring_client -2]
+        test_defer [list $attach close]
+        test_defer [list $failover close]
+        set lines [count_log_lines 0]
+        pause_process [srv -1 pid]
+        $attach CLUSTER REPLICATE $primary
+        wait_for_log_messages 0 {"*Leader appended proposed SET_REPLICA_OF*"} $lines 100 20
+        $failover CLUSTER FAILOVER
+        wait_for_log_messages 0 {"*rejecting FAILOVER*stale shard epoch*"} $lines 100 20
+        wait_for_log_messages 0 {"*Manual failover timed out.*"} $lines 150 20
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$attach read]
+        assert_error "*Manual failover no longer coordinated*" {$failover read}
+        assert_equal {7-8} [dict get [cluster_get_myself 0] slots]
+        assert_equal $primary [dict get [cluster_get_myself 2] slaveof]
+    }
+}
+
 test "Raft: stale FLUSHSLOTS, DELSLOTS and SETSLOT recheck their own preconditions" {
     start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-require-full-coverage no cluster-node-timeout 5000}} {
         raft_form_cluster 2 3

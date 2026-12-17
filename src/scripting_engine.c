@@ -509,13 +509,17 @@ static inline void freeLogEntry(void *obj) {
     decrRefCount((robj *)obj);
 }
 
-/* Initialize script debugger data structures. */
-void scriptingEngineDebuggerInit(void) {
+static void scriptingEngineDebuggerResetSession(void) {
+    ds.conn = NULL;
     ds.engine = NULL;
     ds.commands = NULL;
     ds.commands_len = 0;
-    ds.conn = NULL;
     ds.active = 0;
+}
+
+/* Initialize script debugger data structures. */
+void scriptingEngineDebuggerInit(void) {
+    scriptingEngineDebuggerResetSession();
     ds.logs = listCreate();
     listSetFreeMethod(ds.logs, freeLogEntry);
     ds.children = listCreate();
@@ -571,15 +575,10 @@ void scriptingEngineDebuggerDisable(client *c) {
     c->debug_engine = NULL;
     c->flag.lua_debug = 0;
     c->flag.lua_debug_sync = 0;
-    if (ds.engine == engine && !ds.active) {
-        ds.engine = NULL;
-        ds.commands = NULL;
-        ds.commands_len = 0;
-    }
     scriptingEngineCallDebuggerDisable(engine, VMSE_EVAL);
 }
 
-/* Detach any clients and debugger state referencing an engine before it is freed. */
+/* Detach any clients referencing an engine before it is freed. */
 static void scriptingEngineDebuggerDetachEngine(scriptingEngine *engine) {
     if (server.clients != NULL) {
         listIter li;
@@ -593,11 +592,7 @@ static void scriptingEngineDebuggerDetachEngine(scriptingEngine *engine) {
             }
         }
     }
-    if (ds.engine == engine) {
-        ds.engine = NULL;
-        ds.commands = NULL;
-        ds.commands_len = 0;
-    }
+    serverAssert(ds.engine != engine);
 }
 
 /* Append a log entry to the specified debug state log. */
@@ -686,8 +681,7 @@ int scriptingEngineDebuggerStartSession(client *c) {
     if (scriptingEngineCallDebuggerEnable(c->debug_engine, VMSE_EVAL, &ds.commands, &ds.commands_len) != VMSE_DEBUG_ENABLED) {
         addReplyErrorFormat(c, "The scripting engine '%s' failed to initialize interactive script debugging",
                             scriptingEngineGetName(c->debug_engine));
-        ds.commands = NULL;
-        ds.commands_len = 0;
+        scriptingEngineDebuggerResetSession();
         return 0;
     }
     ds.engine = c->debug_engine;
@@ -702,10 +696,7 @@ int scriptingEngineDebuggerStartSession(client *c) {
         pid_t cp = serverFork(CHILD_TYPE_LDB);
         if (cp == -1) {
             addReplyErrorFormat(c, "Fork() failed: can't run EVAL in debugging mode: %s", strerror(errno));
-            ds.conn = NULL;
-            ds.engine = NULL;
-            ds.commands = NULL;
-            ds.commands_len = 0;
+            scriptingEngineDebuggerResetSession();
             return 0;
         } else if (cp == 0) {
             /* Child. Let's ignore important signals handled by the parent. */
@@ -723,11 +714,8 @@ int scriptingEngineDebuggerStartSession(client *c) {
         } else {
             /* Parent */
             listAddNodeTail(ds.children, (void *)(unsigned long)cp);
-            freeClientAsync(c); /* Close the client in the parent side. */
-            ds.conn = NULL;     /* The session belongs to the child. */
-            ds.engine = NULL;
-            ds.commands = NULL;
-            ds.commands_len = 0;
+            freeClientAsync(c);                    /* Close the client in the parent side. */
+            scriptingEngineDebuggerResetSession(); /* The session belongs to the child. */
             return 0;
         }
     } else {
@@ -773,11 +761,7 @@ void scriptingEngineDebuggerEndSession(client *c) {
 
     /* The client is closed after this reply, so the session must not keep
      * using its connection or engine reference. */
-    ds.conn = NULL;
-    ds.engine = NULL;
-    ds.commands = NULL;
-    ds.commands_len = 0;
-    ds.active = 0;
+    scriptingEngineDebuggerResetSession();
 }
 
 /* If the specified pid is among the list of children spawned for

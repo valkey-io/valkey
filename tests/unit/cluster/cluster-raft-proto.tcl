@@ -3437,7 +3437,9 @@ test "Raft proto: NODE_FORGET of a JOINING node doesn't bump its shard's epoch" 
 }
 
 test "Raft proto: the leader reconnects to a failed node that doesn't dial back" {
-    set node_timeout 1000
+    # Scaled up under valgrind, where this margin before node_timeout/2
+    # can run out before the test below even gets there.
+    set node_timeout [expr {$::valgrind ? 10000 : 1000}]
     start_server [list overrides [list cluster-enabled yes cluster-protocol raft cluster-node-timeout $node_timeout]] {
         # --------------------------------------------------------------------------
         # We lead a cluster of us (voter) and F (learner)

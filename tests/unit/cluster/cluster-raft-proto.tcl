@@ -77,7 +77,17 @@ proc raft_listen {port_var {port 0}} {
     for {set attempt 1} {1} {incr attempt} {
         set listen_port [expr {$port ? $port : 10000 + [find_available_port $::baseport $::portcount]}]
         if {![catch {socket -server [list _raft_on_accept $key] -myaddr 127.0.0.1 $listen_port} listen_fd opts]} break
-        if {$port || $attempt >= $::portcount || [lindex [dict get $opts -errorcode] 1] ne "EADDRINUSE"} {
+        if {[lindex [dict get $opts -errorcode] 1] ne "EADDRINUSE"} {
+            return -options $opts $listen_fd
+        }
+        if {$port} {
+            # Rebinding a specific port, e.g. one a node just freed: retry
+            # briefly instead of failing on a transient collision.
+            if {$attempt >= 50} {
+                return -options $opts $listen_fd
+            }
+            after 100
+        } elseif {$attempt >= $::portcount} {
             return -options $opts $listen_fd
         }
     }
@@ -3514,10 +3524,18 @@ test "Raft proto: outbound reconnect to a dead peer is throttled" {
         }
 
         set ::dial_count 0
-        set listen_fd [socket -server {apply {{fd addr port} {
-            incr ::dial_count
-            close $fd
-        }}} -myaddr 127.0.0.1 $f_cport]
+        # F's old port can briefly stay taken by something else after close,
+        # so retry on a transient collision instead of failing outright.
+        for {set attempt 1} {1} {incr attempt} {
+            if {![catch {socket -server {apply {{fd addr port} {
+                incr ::dial_count
+                close $fd
+            }}} -myaddr 127.0.0.1 $f_cport} listen_fd opts]} break
+            if {$attempt >= 50 || [lindex [dict get $opts -errorcode] 1] ne "EADDRINUSE"} {
+                error [dict get $opts -errorinfo]
+            }
+            after 100
+        }
         test_defer [list catch [list close $listen_fd]]
 
         set ::wait_done 0

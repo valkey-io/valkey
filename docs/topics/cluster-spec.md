@@ -927,7 +927,7 @@ In summary, replicas are ranked by:
 
 The default value of `cluster-replica-priority` is 0. A replica advertises its priority to the other nodes through the cluster bus,
 and a replica that doesn't advertise a priority is treated as having priority 0.
-The value can be changed at runtime using `CONFIG SET`, and a non-zero value is persisted in the `nodes.conf` file.
+The value can be changed at runtime using `CONFIG SET`. To keep it across restarts, update the configuration file or run `CONFIG REWRITE`.
 
 The priority is only a tie-breaker. It is not consulted when the replication offsets differ, so under heavy write traffic, where the offsets
 of the replicas are likely to differ, the replication offset remains the deciding factor and the priority may have no effect.

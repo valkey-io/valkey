@@ -3468,7 +3468,28 @@ test "Raft proto: the leader reconnects to a failed node that doesn't dial back"
             fail "The leader never reconnected to F"
         }
 
-        close [raft_accept $listen_fd]
+        # Identify as F so the leader doesn't free this link for staying
+        # silent, then confirm it survives node_timeout/2, its window to
+        # get an AE_ACK through. A premature drop can't hide behind a
+        # later successful retry: our listener is already gone.
+        set fd2 [raft_accept $listen_fd]
+        set f_addr "127.0.0.1:[expr {$f_cport - 10000}]@$f_cport,,tls-port=0,shard-id=[string repeat "b" 40]"
+        assert_match "HELLO *" [raft_recv $fd2]
+        raft_send $fd2 "HI $f_id $f_addr"
+
+        fconfigure $fd2 -blocking 0 -translation binary
+        set closed 0
+        set deadline [expr {[clock milliseconds] + 300}]
+        while {[clock milliseconds] < $deadline} {
+            read $fd2 65536
+            if {[eof $fd2]} {
+                set closed 1
+                break
+            }
+            after 10
+        }
+        close $fd2
+        assert_equal 0 $closed
     }
 }
 

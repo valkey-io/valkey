@@ -1015,7 +1015,7 @@ void keysCommand(client *c) {
         }
     }
     globPattern glob;
-    globPatternInit(&glob, pattern, plen);
+    globPatternInit(&glob, pattern, sdslen(pattern));
     kvstoreHashtableIterator *kvs_di = NULL;
     kvstoreIterator *kvs_it = NULL;
     if (pslot != -1) {
@@ -1328,7 +1328,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
     vectorInit(&result, SCAN_VECTOR_INITIAL_ALLOC, use_zset_item_refs ? sizeof(OrderedIndexItem *) : sizeof(stringRef));
 
     globPattern glob;
-    if (opts->use_pattern) globPatternInit(&glob, opts->pat, opts->patlen);
+    if (opts->use_pattern) globPatternInit(&glob, opts->pat, sdslen(opts->pat));
 
     /* For main hash table scan or scannable data structure. */
     if (!o || ht) {

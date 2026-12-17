@@ -388,7 +388,6 @@ client *createClient(connection *conn) {
     c->slot = -1;
     c->ctime = c->last_interaction = server.unixtime;
     c->duration = 0;
-    c->pubsub_data = NULL;
     clientSetDefaultAuth(c);
     c->slot_migration_job = NULL;
     c->reply = listCreate();
@@ -405,6 +404,7 @@ client *createClient(connection *conn) {
     c->throttle_start = 0;
     c->cob_trend = NULL;
     c->bstate = NULL;
+    c->pubsub_data = NULL;
     c->module_data = NULL;
     c->mstate = NULL;
     c->woff = 0;
@@ -6516,8 +6516,8 @@ void helloCommand(client *c) {
     }
 
     /* Authentication precedes the RESP switch. Generate notifications only
-     * after the HELLO reply, and only for the negotiated RESP3 protocol. */
-    if (username && c->pubsub_data) pubsubRemoveUnauthorizedSubscriptions(c, c->user, c->resp == 3);
+     * after the HELLO reply, using the negotiated protocol. */
+    if (username && c->pubsub_data) pubsubRemoveUnauthorizedSubscriptions(c, c->user, 1);
 }
 
 /* This callback is bound to POST and "Host:" command names. Those are not

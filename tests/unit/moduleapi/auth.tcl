@@ -74,8 +74,10 @@ start_server {tags {"modules"}} {
             &module:keep &module:drop +@all
         r ACL SETUSER module_sub_b reset on >module_sub_b_pass ~* resetchannels \
             &module:keep +@all
+        test_defer {r ACL DELUSER module_sub_a module_sub_b}
 
         set rd [valkey_deferring_client]
+        test_defer [list $rd close]
         $rd HELLO 3
         $rd read
         $rd AUTH module_sub_a module_sub_a_pass
@@ -92,8 +94,6 @@ start_server {tags {"modules"}} {
         assert_equal {module:drop 0} [r PUBSUB NUMSUB module:drop]
         assert_equal {module:keep 1} [r PUBSUB NUMSUB module:keep]
 
-        $rd close
-        r ACL DELUSER module_sub_a module_sub_b
     }
 
     test {modules can redact arguments} {

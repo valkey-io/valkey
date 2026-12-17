@@ -331,10 +331,9 @@ a member to join again.
 HELLO is sent on every new outbound connection. HI is the reply on
 the same link. This exchange identifies both sides and occurs on
 every connection: initial joins, reconnections, and new links to
-nodes learned via AE. HELLO is the first message on the link, also
-before messages queued while it was connecting, e.g. a proposal to
-the leader, since the receiver drops other messages until it knows
-the sender (see Cluster ID).
+nodes learned via AE. HELLO is the first message on the link, since
+the receiver drops other messages until it knows the sender (see
+Cluster ID).
 
 The leader waits for HI before sending AE or INSTALL_SNAPSHOT on a new
 outbound link. A follower retries any deferred proposals when it receives
@@ -407,86 +406,34 @@ gets WELCOME.
 
 Every cluster has a random 64-bit cluster ID. It tells a node which cluster
 a message comes from: terms can't, since each cluster counts its own, and
-node IDs can't, since a node that was reset has forgotten all nodes.
+node IDs can't, since a reset node has forgotten all nodes. A new node
+creates one for the singleton cluster it starts as, and CLUSTER RESET
+creates a new one. Otherwise it's kept, also across restarts, until the
+node joins another cluster.
 
-- A new node creates a cluster ID, as the singleton cluster it starts as.
-  CLUSTER RESET (soft or hard) creates a new one, since the node leaves its
-  cluster.
-- Otherwise the cluster ID is kept, also by a singleton that steps down to
-  join another cluster, by a joiner that times out, and across restarts.
-  It only changes when the node joins another cluster.
-- The cluster ID is saved as `clusterId` in the vars line, and is shown as
-  `cluster_raft_cluster_id` in CLUSTER INFO. A node that has applied entries
-  but has no cluster ID, e.g. saved by a version without cluster IDs,
-  doesn't start, since it doesn't know its cluster.
+Nodes send their cluster ID in HELLO and HI, and keep their peers' IDs.
+Messages from a peer in another cluster are dropped, except for the join
+handshake. So a node that left a cluster doesn't follow its old cluster.
 
-A node sends its cluster ID in HELLO and HI, the first messages on a link
-in each direction, and each node keeps the cluster ID of its peers. A
-message from a peer with another cluster ID is dropped, except for the join
-handshake (HELLO, HI, MEET, ADD_ME, WELCOME, MEET_REJECTED, JOINED), which
-is how nodes of different clusters meet, and AE or INSTALL_SNAPSHOT that
-makes a node join the sender's cluster (below). So a node that left a
-cluster with CLUSTER RESET doesn't follow the old cluster, which may still
-send it votes and proposals until it forgets the node, also while the node
-joins another cluster.
-
-CLUSTER RESET, soft or hard, also gives the node a new node ID. A reset
-node is a new node, like a new member in etcd or a new directory ID in
-KRaft, so the old cluster can't take it for its old member, e.g. count it
-as a voter. When the old cluster connects to its address, the HI has
-another node ID, so the link is dropped (see Link Identification), and the
-old leader doesn't send it AE. The old member fails like any node that is
-gone, until it's forgotten.
+CLUSTER RESET, soft or hard, also gives the node a new node ID, so the old
+cluster can't mistake it for its old member, like a new member in etcd or
+a new directory ID in KRaft. The old member fails like any node that is
+gone.
 
 #### Joining another cluster
 
-A fresh cluster is the singleton cluster that a node created, which no
-other node has been in. Only a node in a fresh cluster joins another
-cluster: it takes the cluster ID of the first leader that sends it AE or
-INSTALL_SNAPSHOT.
-That cluster has added the node, since the leader only sends them to the
-nodes in its log that aren't JOINING, after HI has confirmed the node ID,
-and a node only gets into the log through a MEET handshake with it. So the
-node doesn't need to remember which cluster it asked to join, and its
-WELCOME may be lost, the leader may change, and the node may restart or
-time out as a joiner in the meantime.
+A fresh cluster is the singleton cluster a node created, which no other
+node has been in. Only a node in a fresh cluster joins another cluster: it
+takes the cluster ID and term of the first leader that sends it AE or
+INSTALL_SNAPSHOT. That's safe because a leader only sends them to nodes in
+its log, after HI has confirmed the node ID, and a node only gets into the
+log through a MEET handshake with it. So no join state needs to be kept.
+The node tells its peers its new ID with JOINED.
 
-- A singleton leader, e.g. one whose WELCOME was lost, steps down first.
-- The node also takes the leader's term, which may be lower than its own,
-  since terms are counted per cluster.
-- This is done before the message is processed, which is then handled as
-  one from the node's own cluster.
-- The node sends `JOINED <cluster-id>` on its links, since its peers got
-  its old cluster ID in HELLO or HI. It answers AE in beforeSleep, so
-  JOINED arrives first. A link that isn't connected yet sends HELLO with
-  the new cluster ID.
-
-The cluster is no longer fresh when another node joins it, or when the
-node joins another cluster. A fresh cluster is saved as `freshCluster 1` in
-the vars line, since the log may be trimmed, so it's only there until the
-node is in a cluster with other nodes. Another cluster may still have a
-node that isn't in a fresh cluster, and send it AE:
-
-- A new node may MEET two clusters by mistake while it's a joiner, and both
-  add it. It joins the first one that sends it AE, also if it rejects that
-  AE, so that its log is still empty.
-- A node may be alone in its cluster after the other nodes were forgotten,
-  while another cluster still has it, e.g. from such a MEET.
-
-So such a node needs CLUSTER RESET, which gives it a new node ID and a
-fresh cluster, before it can join another cluster, as in etcd and KRaft,
-where a node with state can't join another cluster. In the MEET handshake,
-it acts like a cluster also when it's alone: it sends `MEET cluster`, a new
-node that MEETs it is added to its cluster, and a MEET from another cluster
-is rejected.
-
-A node removed from its cluster with `NODE_FORGET` is a learner without peers,
-and still has that cluster's ID and log. Since its cluster isn't fresh, it
-can't join a cluster until CLUSTER RESET, also the one it was removed from. So its CLUSTER
-MEET fails, and a MEET from another node is answered with `MEET_REJECTED
-forgotten`, which makes that node's CLUSTER MEET fail with a hint to use
-CLUSTER RESET. A CLUSTER MEET still pending when the node is removed fails
-the same way.
+A node that isn't in a fresh cluster may still be in another cluster's log,
+e.g. after MEETing two clusters, so it needs CLUSTER RESET before it can
+join another cluster, as in etcd and KRaft. A node removed with NODE_FORGET
+is in that state: it rejects MEET until CLUSTER RESET.
 
 ### Two singletons meeting
 
@@ -852,7 +799,7 @@ Raft state is persisted in `nodes.conf`. The file has three sections:
 1. **Node lines** — the cluster state snapshot (nodes, slots, replication
    topology) as of `lastApplied`.
 2. **Vars line** — `currentTerm`, `lastApplied`, `snapshotTerm`,
-   `votedFor`, `raftLeader`.
+   `votedFor`, `raftLeader`, `clusterId`, `freshCluster`.
 3. **Log lines** — entries with index > `lastApplied` appended at the end.
 
 Only `currentTerm`, `votedFor`, and the log require persistence for
@@ -903,6 +850,10 @@ On load:
 The leader will send AE after reconnection, updating `commit_index`.
 Entries between `lastApplied + 1` and the new `commit_index` are then
 applied.
+
+A node that has applied entries but has no `clusterId`, e.g. saved by a
+version without cluster IDs, doesn't start, since it doesn't know its
+cluster (see Cluster ID).
 
 ### Integrity checks
 

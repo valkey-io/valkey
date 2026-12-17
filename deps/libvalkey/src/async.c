@@ -921,7 +921,15 @@ void valkeySsubscribeCallback(struct valkeyAsyncContext *ac, void *reply, void *
 
     assert(data != NULL);
     assert(data->command != NULL);
-    assert(r != NULL);
+    if (r == NULL) {
+        /* A pending SSUBSCRIBE can be cancelled when the connection closes. */
+        valkeyCallbackFn *user_callback = data->user_callback;
+        void *user_priv_data = data->user_priv_data;
+        vk_free(data->command);
+        vk_free(data);
+        if (user_callback) user_callback(ac, NULL, user_priv_data);
+        return;
+    }
     if (r->type == VALKEY_REPLY_ERROR) {
         /*/ On CROSSSLOT, MOVED and other errors */
         p = nextArgument(data->command, data->len, &cstr, &clen);

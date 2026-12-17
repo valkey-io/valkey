@@ -659,6 +659,51 @@ start_server {tags {"acl external:skip"}} {
 
     }
 
+    test {AUTH in MULTI keeps the Pub/Sub output limit for deferred notices} {
+        r AUTH default ""
+        r ACL SETUSER auth_obuf_a reset on >auth_obuf_a_pass ~* resetchannels \
+            &auth:obuf:* +@all
+        test_defer {r ACL DELUSER auth_obuf_a auth_obuf_b}
+        r ACL SETUSER auth_obuf_b reset on >auth_obuf_b_pass ~* resetchannels +@all
+        set old_obuf [lindex [r CONFIG GET client-output-buffer-limit] 1]
+        test_defer [list r CONFIG SET client-output-buffer-limit $old_obuf]
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH auth_obuf_a auth_obuf_a_pass
+        assert_equal OK [$rd read]
+        $rd CLIENT SETNAME auth_obuf
+        assert_equal OK [$rd read]
+        set channels {}
+        for {set i 0} {$i < 12} {incr i} {
+            lappend channels "auth:obuf:[string repeat x 8192]:$i"
+        }
+        $rd SUBSCRIBE {*}$channels
+        foreach channel $channels {
+            assert_equal subscribe [lindex [$rd read] 0]
+        }
+
+        # The EXEC reply stays below this cap; the deferred notices exceed it.
+        r CONFIG SET client-output-buffer-limit {normal 0 0 0 pubsub 65536 0 0}
+        set before [getInfoProperty [r INFO stats] client_output_buffer_limit_disconnections]
+        assert_match {*name=auth_obuf*} [r CLIENT LIST]
+        $rd MULTI
+        assert_equal OK [$rd read]
+        $rd AUTH auth_obuf_b auth_obuf_b_pass
+        assert_equal QUEUED [$rd read]
+        $rd EXEC
+        wait_for_condition 100 50 {
+            [string first "name=auth_obuf" [r CLIENT LIST]] == -1
+        } else {
+            fail "Revocation notices did not enforce the Pub/Sub output limit"
+        }
+        set after [getInfoProperty [r INFO stats] client_output_buffer_limit_disconnections]
+        assert_equal [expr {$before + 1}] $after
+        assert_equal 0 [lindex [r PUBSUB NUMSUB [lindex $channels 0]] 1]
+    }
+
     if {!$::force_resp3} {
         test {RESP2 MULTI SUBSCRIBE then AUTH closes after EXEC} {
             r AUTH default ""

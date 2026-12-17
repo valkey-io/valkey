@@ -27,6 +27,10 @@ closes without sending the pending notifications. This preserves the client's
 final subscription state without allowing a later command in the transaction
 to publish to a denied subscription.
 
+An existing Valkey limitation remains: a queued `SUBSCRIBE` with multiple
+channel names can misframe the `EXEC` response (see `tests/unit/pubsub.tcl`).
+The RESP2 close path does not repair that separate transaction framing issue.
+
 RESP2 has no distinct push frame. An unsolicited unsubscribe array after
 `HELLO 2 AUTH` or `EXEC` can be mistaken for the next command's reply by a
 client library. Closing after the normal reply makes the subscription state

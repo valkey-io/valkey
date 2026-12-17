@@ -2228,3 +2228,48 @@ foreach diskless_load {disabled swapdb on-empty-db} {
         }
     }
 }
+
+# A replica serving a dual-channel sync proxies its primary's stream without
+# re-emitting SELECT, so $ENDOFF must carry the DB the stream is in.
+foreach load_mode {disabled swapdb} {
+    start_multiple_servers 3 [list tags {"dual-channel-replication external:skip"} overrides [list dual-channel-replication-enabled yes repl-diskless-load $load_mode]] {
+        set primary [srv -2 client]
+        set primary_host [srv -2 host]
+        set primary_port [srv -2 port]
+        set replica1 [srv -1 client]
+        set replica1_host [srv -1 host]
+        set replica1_port [srv -1 port]
+        set replica2 [srv 0 client]
+
+        test "Chained dual-channel replica applies the stream in the right DB (diskless-load $load_mode)" {
+            $replica1 replicaof $primary_host $primary_port
+            wait_for_condition 50 100 {
+                [status $replica1 master_link_status] eq "up"
+            } else {
+                fail "replica1 didn't sync"
+            }
+
+            # Select DB 3 in the replication stream before replica2 syncs.
+            $primary select 3
+            $primary set k0 v0
+            wait_for_ofs_sync $primary $replica1
+
+            $replica2 replicaof $replica1_host $replica1_port
+            wait_for_condition 50 100 {
+                [status $replica2 master_link_status] eq "up"
+            } else {
+                fail "replica2 didn't sync"
+            }
+
+            # No new SELECT reaches replica2 for this write.
+            $primary set k1 v1
+            wait_for_ofs_sync $primary $replica2
+
+            $replica2 select 0
+            assert_equal 0 [$replica2 dbsize]
+            $replica2 select 3
+            assert_equal v0 [$replica2 get k0]
+            assert_equal v1 [$replica2 get k1]
+        }
+    }
+}

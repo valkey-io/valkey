@@ -325,7 +325,7 @@ void pubsubFlushAuthUnsubscribeNotifications(client *c) {
 
     int global_count = clientSubscriptionsCount(c);
     int shard_count = clientShardSubscriptionsCount(c);
-    int has_notices = 0;
+    bool has_notices = false;
 
     /* Count notices still owed to the client. Each notice then steps down to
      * the real final count, including when several names were removed. */
@@ -340,7 +340,7 @@ void pubsubFlushAuthUnsubscribeNotifications(client *c) {
         hashtableInitIterator(&iter, pending, 0);
         while (hashtableNext(&iter, &name)) {
             if (hashtableFind(active, name, NULL)) continue;
-            has_notices = 1;
+            has_notices = true;
             if (kind == PENDING_AUTH_UNSUB_SHARD)
                 shard_count++;
             else
@@ -351,7 +351,7 @@ void pubsubFlushAuthUnsubscribeNotifications(client *c) {
 
     /* The last revoked membership has already cleared Pub/Sub mode. Keep its
      * output buffer limit while queuing the deferred unsubscribe notices. */
-    int temporarily_pubsub = has_notices && !c->flag.pubsub;
+    bool temporarily_pubsub = has_notices && !c->flag.pubsub;
     if (temporarily_pubsub) markClientAsPubSub(c);
 
     for (int kind = 0; kind < 3; kind++) {

@@ -72,9 +72,9 @@ start_server {tags {"modules"}} {
         r auth default ""
         r ACL SETUSER module_sub_a reset on >module_sub_a_pass ~* resetchannels \
             &module:keep &module:drop +@all
+        test_defer {r ACL DELUSER module_sub_a module_sub_b}
         r ACL SETUSER module_sub_b reset on >module_sub_b_pass ~* resetchannels \
             &module:keep +@all
-        test_defer {r ACL DELUSER module_sub_a module_sub_b}
 
         set rd [valkey_deferring_client]
         test_defer [list $rd close]

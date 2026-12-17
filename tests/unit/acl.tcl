@@ -333,9 +333,9 @@ start_server {tags {"acl external:skip"}} {
                 r AUTH default ""
                 r ACL SETUSER reauth_a reset on >reauth_a_pass ~* resetchannels \
                     &reauth:keep* &reauth:drop* +@all
+                test_defer {r ACL DELUSER reauth_a reauth_b}
                 r ACL SETUSER reauth_b reset on >reauth_b_pass ~* resetchannels \
                     &reauth:keep* +@all
-                test_defer {r ACL DELUSER reauth_a reauth_b}
 
                 set rd [valkey_deferring_client]
                 test_defer [list $rd close]
@@ -396,8 +396,8 @@ start_server {tags {"acl external:skip"}} {
     test {Failed AUTH keeps RESP3 subscriptions with the original user} {
         r AUTH default ""
         r ACL SETUSER reauth_fail_a reset on >reauth_fail_a_pass ~* resetchannels &reauth:fail +@all
-        r ACL SETUSER reauth_fail_b reset on >reauth_fail_b_pass ~* resetchannels +@all
         test_defer {r ACL DELUSER reauth_fail_a reauth_fail_b}
+        r ACL SETUSER reauth_fail_b reset on >reauth_fail_b_pass ~* resetchannels +@all
 
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
@@ -421,8 +421,8 @@ start_server {tags {"acl external:skip"}} {
     test {A subscription cannot receive after its creator's channels are revoked following AUTH B} {
         r AUTH default ""
         r ACL SETUSER origin_a reset on >origin_a_pass ~* resetchannels &origin:sealed +@all
-        r ACL SETUSER origin_b reset on >origin_b_pass ~* resetchannels +@all
         test_defer {r ACL DELUSER origin_a origin_b}
+        r ACL SETUSER origin_b reset on >origin_b_pass ~* resetchannels +@all
 
         set fresh_b [valkey_deferring_client]
         test_defer [list $fresh_b close]
@@ -503,9 +503,9 @@ start_server {tags {"acl external:skip"}} {
         r AUTH default ""
         r ACL SETUSER reauth_hello_a reset on >reauth_hello_a_pass ~* resetchannels \
             &reauth:hello:* +@all
+        test_defer {r ACL DELUSER reauth_hello_a reauth_hello_b}
         r ACL SETUSER reauth_hello_b reset on >reauth_hello_b_pass ~* resetchannels \
             &reauth:hello:keep +@all
-        test_defer {r ACL DELUSER reauth_hello_a reauth_hello_b}
 
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
@@ -530,8 +530,8 @@ start_server {tags {"acl external:skip"}} {
     test {HELLO 2 AUTH reports dropped subscriptions after its reply} {
         r AUTH default ""
         r ACL SETUSER hello2_a reset on >hello2_a_pass ~* resetchannels &hello2:* +@all
-        r ACL SETUSER hello2_b reset on >hello2_b_pass ~* resetchannels &hello2:keep +@all
         test_defer {r ACL DELUSER hello2_a hello2_b}
+        r ACL SETUSER hello2_b reset on >hello2_b_pass ~* resetchannels &hello2:keep +@all
 
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
@@ -561,9 +561,9 @@ start_server {tags {"acl external:skip"}} {
         r AUTH default ""
         r ACL SETUSER reauth_all_a reset on >reauth_all_a_pass ~* resetchannels \
             &reauth:all:keep* &reauth:all:drop* +@all
+        test_defer {r ACL DELUSER reauth_all_a reauth_all_b}
         r ACL SETUSER reauth_all_b reset on >reauth_all_b_pass ~* resetchannels \
             &reauth:all:keep* +@all
-        test_defer {r ACL DELUSER reauth_all_a reauth_all_b}
 
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
@@ -619,8 +619,8 @@ start_server {tags {"acl external:skip"}} {
     test {AUTH in MULTI reports removals after EXEC reply} {
         r AUTH default ""
         r ACL SETUSER multi_a reset on >multi_a_pass ~* resetchannels &multi:drop +@all
-        r ACL SETUSER multi_b reset on >multi_b_pass ~* resetchannels +@all
         test_defer {r ACL DELUSER multi_a multi_b}
+        r ACL SETUSER multi_b reset on >multi_b_pass ~* resetchannels +@all
 
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
@@ -646,8 +646,8 @@ start_server {tags {"acl external:skip"}} {
     test {RESP2 MULTI SUBSCRIBE then AUTH reports dropped subscription} {
         r AUTH default ""
         r ACL SETUSER multi2_a reset on >multi2_a_pass ~* resetchannels &multi2:drop +@all
-        r ACL SETUSER multi2_b reset on >multi2_b_pass ~* resetchannels +@all
         test_defer {r ACL DELUSER multi2_a multi2_b}
+        r ACL SETUSER multi2_b reset on >multi2_b_pass ~* resetchannels +@all
 
         set rd [valkey_deferring_client]
         test_defer [list $rd close]

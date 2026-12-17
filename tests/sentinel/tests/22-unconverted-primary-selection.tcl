@@ -304,6 +304,17 @@ proc any_sentinel_logged_after {offsets pattern} {
     return 0
 }
 
+proc failover_rejected_nogoodslave {sid} {
+    set err [catch {S $sid SENTINEL FAILOVER mymaster} reply]
+    if {$err && [string match "*NOGOODSLAVE*" $reply]} {
+        return 1
+    }
+    if {$err && [string match "*INPROG*" $reply]} {
+        return 0
+    }
+    fail "Expected NOGOODSLAVE from SENTINEL FAILOVER, got (err=$err): $reply"
+}
+
 test "Double failure: restarted unconverted former primary aborts failover until current primary returns" {
     setup_fast_sentinel_periods 200
     restore_replica_priorities
@@ -377,7 +388,11 @@ test "Double failure: restarted unconverted former primary aborts failover until
     foreach_sentinel_id sid {
         dict set log_offsets $sid [file size "sentinel_$sid/log.txt"]
     }
-    assert_error {*NOGOODSLAVE*} {S 0 SENTINEL FAILOVER mymaster}
+    wait_for_condition 200 50 {
+        [failover_rejected_nogoodslave 0]
+    } else {
+        fail "SENTINEL FAILOVER stayed INPROG and did not return NOGOODSLAVE"
+    }
     wait_for_condition 1000 50 {
         [any_sentinel_logged_after $log_offsets "*-failover-abort-no-good-slave*"]
     } else {

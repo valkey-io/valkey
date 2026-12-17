@@ -716,8 +716,20 @@ static int clusterRaftLeaderHasFreshQuorum(mstime_t now) {
     return fresh >= quorum;
 }
 
-/* Singleton leader steps down to joiner when joining another cluster. */
-static void clusterRaftSingletonStepDown(void) {
+/* Clear our log to join another cluster. Its leader's log is authoritative, and
+ * indexes in our old log say nothing about it. */
+static void clusterRaftResetLog(void) {
+    clusterRaftState *rs = RAFT_STATE();
+    raftLogTruncateFrom(1);
+    rs->last_applied = 0;
+    rs->commit_index = 0;
+    raftSetVerifiedIndex(rs->current_term, rs->last_applied, true);
+    rs->max_unchanged_index = 0;
+}
+
+/* Leader steps down to joiner to join another cluster. The caller checks that
+ * we're in a fresh cluster, see clusterRaftMaybeTakeClusterId(). */
+static void clusterRaftStepDownToJoin(void) {
     clusterRaftState *rs = RAFT_STATE();
     clusterRaftDeferPendingProposals();
     rs->role = RAFT_ROLE_JOINER;
@@ -726,13 +738,7 @@ static void clusterRaftSingletonStepDown(void) {
     memset(rs->voted_for, 0, CLUSTER_NAMELEN);
     clusterRaftRandomizeElectionTimeout();
     rs->election_timer_start = monotonicMs();
-    /* Clear singleton log — the leader's log is authoritative. */
-    raftLogTruncateFrom(1);
-    rs->last_applied = 0;
-    rs->commit_index = 0;
-    raftSetVerifiedIndex(rs->current_term, rs->last_applied, true);
-    /* Indexes in our old log say nothing about the new cluster's log. */
-    rs->max_unchanged_index = 0;
+    clusterRaftResetLog();
 }
 
 
@@ -1061,7 +1067,7 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
         clusterRaftInvitePeer(sender);
     } else {
         /* I'm a fresh singleton leader — step down, reply ADD_ME. */
-        clusterRaftSingletonStepDown();
+        clusterRaftStepDownToJoin();
         serverLog(LL_NOTICE, "Singleton stepping down on MEET from %.40s.", sender->name);
         clusterRaftSendBare(link, "ADD_ME");
         /* Unblock any pending CLUSTER MEET client — we've stepped down to
@@ -1133,7 +1139,7 @@ static int clusterRaftProcessWelcome(clusterLink *link, int argc, sds *argv) {
     sender->flags &= ~CLUSTER_NODE_MEET;
     /* Only a fresh cluster joins another cluster, see clusterRaftMaybeTakeClusterId(). */
     if (rs->role == RAFT_ROLE_LEADER && rs->fresh_cluster) {
-        clusterRaftSingletonStepDown();
+        clusterRaftStepDownToJoin();
     }
 
     clusterRaftUnblockMeet(sender);
@@ -1168,8 +1174,9 @@ static void clusterRaftSendJoined(void) {
  * log, after HI has confirmed the node ID, and a node only gets into the log
  * through a MEET handshake with it. The node takes the cluster ID from the
  * leader's HELLO or HI and, since terms are counted per cluster, the leader's
- * term, also if ours is higher. A singleton leader steps down first, e.g. when
- * its WELCOME was lost.
+ * term, also if ours is higher. A leader steps down first, e.g. when its
+ * WELCOME was lost. In any role, the node clears its log, since the cluster's
+ * log replaces it.
  *
  * A node that has been in a cluster with other nodes doesn't, so that a
  * cluster that still has it can't take it, e.g. after its own cluster shrank
@@ -1189,7 +1196,11 @@ static void clusterRaftMaybeTakeClusterId(clusterLink *link, int argc, sds *argv
     if (cluster_id == 0 || cluster_id == rs->cluster_id) return;
 
     serverLog(LL_NOTICE, "Joining the cluster of %.40s, which added us.", argv[1]);
-    if (rs->role == RAFT_ROLE_LEADER) clusterRaftSingletonStepDown();
+    if (rs->role == RAFT_ROLE_LEADER) {
+        clusterRaftStepDownToJoin();
+    } else {
+        clusterRaftResetLog();
+    }
     rs->fresh_cluster = 0;
     clusterRaftSetClusterId(cluster_id);
     rs->current_term = strtoull(argv[2], NULL, 10);

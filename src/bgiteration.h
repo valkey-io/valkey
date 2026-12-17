@@ -365,6 +365,13 @@ size_t bgIteration_memoryInuseForReplication(void);
 bool bgIteration_isEntryInuse(dbEntry *de);
 
 
+/* Call before modifying a dbEntry outside of a client command (e.g. active expiry). Queues the
+ * pre-modification entry for consistent iterators that haven't reached it yet. Returns true if the
+ * entry may be modified now, false if a background thread is still using it and the caller must
+ * skip it and retry later. */
+bool bgIteration_expediteEntryBeforeModify(int dbid, dbEntry *de);
+
+
 /* Notify bgIteration that a dbEntry has been added/modified.
  *  - If caller has a dbEntry*, dbEntryModified is more efficient
  *  - If caller has a dbid/key, a lookup is performed to find the dbEntry */

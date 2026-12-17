@@ -2733,6 +2733,26 @@ bool bgIteration_isEntryInuse(dbEntry *de) {
 
 
 // PUBLIC API
+bool bgIteration_expediteEntryBeforeModify(int dbid, dbEntry *de) {
+    serverAssert(hasMainThreadExclusivity());
+    if (!bgIteration_iterationActive()) return true;
+
+    sds key = objectGetKey(de);
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (it->completed || it->terminated || !it->keyset_iter->isKeyInScope(it->keyset_iter, key)) continue;
+        if (!(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)) continue;
+        if (((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch > it->consistent_modification_id) continue;
+        if (!iteratorHasPassedKey(it, dbid, key, de)) addEarlyIterationKey(it, de, dbid);
+    }
+    return !isEntryInuseByAnyIterator(de);
+}
+
+
+// PUBLIC API
 void bgIteration_dbEntryModified(dbEntry *de) {
     if (bgIteration_iterationActive()) {
         bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);

@@ -16,6 +16,7 @@
 #endif
 #include "adapters/poll.h"
 #include "async.h"
+#include "async_private.h"
 #include "valkey.h"
 #include "valkey_private.h"
 
@@ -2658,6 +2659,182 @@ static void test_async_polling(struct config config) {
 }
 /* End of Async polling_adapter driven tests */
 
+typedef struct AuthUnsubscribePushState {
+    int subscribe_replies;
+    int unsubscribe_replies;
+    int auth_replies;
+    int ping_replies;
+} AuthUnsubscribePushState;
+
+static void authPushCheckOk(int status) {
+    if (status != VALKEY_OK) {
+        fprintf(stderr, "Could not queue command or feed RESP3 reply\n");
+        exit(1);
+    }
+}
+
+static void authUnsubscribeSubscriptionCallback(valkeyAsyncContext *ac, void *r, void *privdata) {
+    (void)ac;
+    AuthUnsubscribePushState *state = privdata;
+    valkeyReply *reply = r;
+    if (!reply) return; /* valkeyAsyncFree notifies active subscriptions. */
+    assert(reply->type == VALKEY_REPLY_PUSH && reply->elements == 3);
+
+    const char *type = reply->element[0]->str;
+    if (!strcmp(type, "subscribe") || !strcmp(type, "ssubscribe"))
+        state->subscribe_replies++;
+    else if (!strcmp(type, "unsubscribe") || !strcmp(type, "sunsubscribe"))
+        state->unsubscribe_replies++;
+    else
+        assert(0 && "unexpected Pub/Sub callback");
+}
+
+static void authUnsubscribeAuthCallback(valkeyAsyncContext *ac, void *r, void *privdata) {
+    (void)ac;
+    AuthUnsubscribePushState *state = privdata;
+    valkeyReply *reply = r;
+    assert(reply && reply->type == VALKEY_REPLY_STATUS && !strcmp(reply->str, "OK"));
+    state->auth_replies++;
+}
+
+static void authUnsubscribePingCallback(valkeyAsyncContext *ac, void *r, void *privdata) {
+    (void)ac;
+    AuthUnsubscribePushState *state = privdata;
+    valkeyReply *reply = r;
+    assert(reply && reply->type == VALKEY_REPLY_STATUS && !strcmp(reply->str, "PONG"));
+    state->ping_replies++;
+}
+
+/* Feed the reply order from AUTH pruning followed by an explicit unsubscribe.
+ * The commands are deliberately not written to the socket: this exercises
+ * callback matching without relying on a particular server version or race. */
+static void test_auth_unsubscribe_pushes(struct config config) {
+    static const char *subscribe_c = ">3\r\n$9\r\nsubscribe\r\n$1\r\nC\r\n:1\r\n";
+    static const char *subscribe_d = ">3\r\n$9\r\nsubscribe\r\n$1\r\nD\r\n:2\r\n";
+    static const char *ssubscribe_s = ">3\r\n$10\r\nssubscribe\r\n$1\r\nS\r\n:1\r\n";
+    static const char *unsub_c_1 = ">3\r\n$11\r\nunsubscribe\r\n$1\r\nC\r\n:1\r\n";
+    static const char *unsub_c_0 = ">3\r\n$11\r\nunsubscribe\r\n$1\r\nC\r\n:0\r\n";
+    static const char *unsub_d_0 = ">3\r\n$11\r\nunsubscribe\r\n$1\r\nD\r\n:0\r\n";
+    static const char *unsub_x_0 = ">3\r\n$11\r\nunsubscribe\r\n$1\r\nX\r\n:0\r\n";
+    static const char *unsub_null_0 = ">3\r\n$11\r\nunsubscribe\r\n_\r\n:0\r\n";
+    static const char *punsub_null_1 = ">3\r\n$12\r\npunsubscribe\r\n_\r\n:1\r\n";
+    static const char *subscribe_x_2 = ">3\r\n$9\r\nsubscribe\r\n$1\r\nX\r\n:2\r\n";
+    static const char *unsub_x_1 = ">3\r\n$11\r\nunsubscribe\r\n$1\r\nX\r\n:1\r\n";
+    static const char *sunsub_s_0 = ">3\r\n$12\r\nsunsubscribe\r\n$1\r\nS\r\n:0\r\n";
+
+    test("AUTH and explicit unsubscribe PUSH callbacks remain ordered: ");
+    int passed = 1;
+    for (int mode = 0; mode < 4; mode++) {
+        AuthUnsubscribePushState state = {0};
+        valkeyAsyncContext *ac = valkeyAsyncConnect(config.tcp.host, config.tcp.port);
+        assert(ac && ac->err == 0);
+        int sharded = mode == 3;
+        int two_channels = mode == 1 || mode == 2;
+
+        authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribeSubscriptionCallback, &state,
+                                  sharded ? "SSUBSCRIBE S" : (two_channels ? "SUBSCRIBE C D" : "SUBSCRIBE C")));
+        const char *first_sub = sharded ? ssubscribe_s : subscribe_c;
+        authPushCheckOk(valkeyReaderFeed(ac->c.reader, first_sub, strlen(first_sub)));
+        if (two_channels)
+            authPushCheckOk(valkeyReaderFeed(ac->c.reader, subscribe_d, strlen(subscribe_d)));
+        valkeyProcessCallbacks(ac);
+        assert(state.subscribe_replies == (two_channels ? 2 : 1));
+
+        authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribeAuthCallback, &state, "AUTH user password"));
+        const char *unsubscribe = sharded ? "SUNSUBSCRIBE S" :
+                                  (mode == 1 ? "UNSUBSCRIBE C X D" :
+                                   (mode == 2 ? "UNSUBSCRIBE" : "UNSUBSCRIBE C"));
+        authPushCheckOk(valkeyAsyncCommand(ac, NULL, NULL, unsubscribe));
+        authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribePingCallback, &state, "PING"));
+
+        authPushCheckOk(valkeyReaderFeed(ac->c.reader, "+OK\r\n", 5));
+        const char *first_unsub = sharded ? sunsub_s_0 : (two_channels ? unsub_c_1 : unsub_c_0);
+        authPushCheckOk(valkeyReaderFeed(ac->c.reader, first_unsub, strlen(first_unsub)));
+        if (two_channels)
+            authPushCheckOk(valkeyReaderFeed(ac->c.reader, unsub_d_0, strlen(unsub_d_0)));
+        if (mode == 2) {
+            authPushCheckOk(valkeyReaderFeed(ac->c.reader, unsub_null_0, strlen(unsub_null_0)));
+        } else {
+            const char *explicit_unsub = sharded ? sunsub_s_0 : unsub_c_0;
+            authPushCheckOk(valkeyReaderFeed(ac->c.reader, explicit_unsub, strlen(explicit_unsub)));
+            if (mode == 1) {
+                authPushCheckOk(valkeyReaderFeed(ac->c.reader, unsub_x_0, strlen(unsub_x_0)));
+                authPushCheckOk(valkeyReaderFeed(ac->c.reader, unsub_d_0, strlen(unsub_d_0)));
+            }
+        }
+        authPushCheckOk(valkeyReaderFeed(ac->c.reader, "+PONG\r\n", 7));
+        valkeyProcessCallbacks(ac);
+
+        passed &= state.auth_replies == 1 && state.ping_replies == 1 &&
+                  state.unsubscribe_replies == (two_channels ? 2 : 1) &&
+                  ac->sub.pending_unsubs == 0 && !(ac->c.flags & VALKEY_SUBSCRIBED);
+        valkeyAsyncFree(ac);
+    }
+    test_cond(passed);
+
+    test("Unknown UNSUBSCRIBE followed by SUBSCRIBE keeps the new callback: ");
+    AuthUnsubscribePushState state = {0};
+    valkeyAsyncContext *ac = valkeyAsyncConnect(config.tcp.host, config.tcp.port);
+    assert(ac && ac->err == 0);
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribeSubscriptionCallback, &state, "SUBSCRIBE C"));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, subscribe_c, strlen(subscribe_c)));
+    valkeyProcessCallbacks(ac);
+    authPushCheckOk(valkeyAsyncCommand(ac, NULL, NULL, "UNSUBSCRIBE X"));
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribeSubscriptionCallback, &state, "SUBSCRIBE X"));
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribePingCallback, &state, "PING"));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, unsub_x_1, strlen(unsub_x_1)));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, subscribe_x_2, strlen(subscribe_x_2)));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, "+PONG\r\n", 7));
+    valkeyProcessCallbacks(ac);
+    test_cond(state.subscribe_replies == 2 && state.unsubscribe_replies == 0 &&
+              state.ping_replies == 1 && ac->sub.pending_unsubs == 0 &&
+              (ac->c.flags & VALKEY_SUBSCRIBED));
+    valkeyAsyncFree(ac);
+
+    test("Empty PUNSUBSCRIBE does not consume a regular reply: ");
+    state = (AuthUnsubscribePushState){0};
+    ac = valkeyAsyncConnect(config.tcp.host, config.tcp.port);
+    assert(ac && ac->err == 0);
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribeSubscriptionCallback, &state, "SUBSCRIBE C"));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, subscribe_c, strlen(subscribe_c)));
+    valkeyProcessCallbacks(ac);
+    authPushCheckOk(valkeyAsyncCommand(ac, NULL, NULL, "PUNSUBSCRIBE"));
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribePingCallback, &state, "PING"));
+    assert(ac->sub.pending_unsubs == 1);
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, punsub_null_1, strlen(punsub_null_1)));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, "+PONG\r\n", 7));
+    valkeyProcessCallbacks(ac);
+    test_cond(state.subscribe_replies == 1 && state.ping_replies == 1 &&
+              ac->sub.pending_unsubs == 0 && (ac->c.flags & VALKEY_SUBSCRIBED));
+    valkeyAsyncFree(ac);
+
+    test("SUBSCRIBE names do not inherit another name's pending unsubscribe: ");
+    state = (AuthUnsubscribePushState){0};
+    ac = valkeyAsyncConnect(config.tcp.host, config.tcp.port);
+    assert(ac && ac->err == 0);
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribeSubscriptionCallback, &state, "SUBSCRIBE C"));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, subscribe_c, strlen(subscribe_c)));
+    valkeyProcessCallbacks(ac);
+    authPushCheckOk(valkeyAsyncCommand(ac, NULL, NULL, "UNSUBSCRIBE C"));
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribeSubscriptionCallback, &state, "SUBSCRIBE C D"));
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribePingCallback, &state, "PING"));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, unsub_c_0, strlen(unsub_c_0)));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, subscribe_c, strlen(subscribe_c)));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, subscribe_d, strlen(subscribe_d)));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, "+PONG\r\n", 7));
+    valkeyProcessCallbacks(ac);
+    assert(state.subscribe_replies == 3 && state.unsubscribe_replies == 1 && state.ping_replies == 1);
+    authPushCheckOk(valkeyAsyncCommand(ac, NULL, NULL, "UNSUBSCRIBE C D"));
+    authPushCheckOk(valkeyAsyncCommand(ac, authUnsubscribePingCallback, &state, "PING"));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, unsub_c_1, strlen(unsub_c_1)));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, unsub_d_0, strlen(unsub_d_0)));
+    authPushCheckOk(valkeyReaderFeed(ac->c.reader, "+PONG\r\n", 7));
+    valkeyProcessCallbacks(ac);
+    test_cond(state.unsubscribe_replies == 3 && state.ping_replies == 2 &&
+              ac->sub.pending_unsubs == 0 && !(ac->c.flags & VALKEY_SUBSCRIBED));
+    valkeyAsyncFree(ac);
+}
+
 #ifdef VALKEY_TEST_ASYNC
 static void sharded_pubsub_test(struct config cfg) {
     int major;
@@ -2908,6 +3085,7 @@ int main(int argc, char **argv) {
 
     cfg.type = CONN_TCP;
     printf("\nTesting asynchronous API using polling_adapter TCP (%s:%d):\n", cfg.tcp.host, cfg.tcp.port);
+    test_auth_unsubscribe_pushes(cfg);
     test_async_polling(cfg);
 #ifdef IPPROTO_MPTCP
     cfg.type = CONN_MPTCP;

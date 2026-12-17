@@ -944,20 +944,23 @@ Epoch validation happens at two points:
 
 ### Retry on stale epoch
 
-Proposals rejected due to a stale shard epoch are automatically retried
-after applying the specified index (up to 10 retries):
+After applying the conflicting index, the proposer rechecks the original
+request against its current state. For example, `ADDSLOTS 42` and
+`SETSLOT 42 NODE <myself>` can produce the same entry. If we now own slot
+42, the former reports a busy slot and the latter can succeed through
+the usual `UNCHANGED` path.
 
-- **SET_REPLICA_OF / NODE_FORGET / FAILOVER (force) / SLOT_CHANGE** —
-  the proposal is rebuilt with current epoch(s) and re-submitted.
-  If an unapplied entry caused the conflict but was skipped on apply
-  or dropped on leader change, the proposal can retry at the same epoch.
+If the checks pass, the proposer rebuilds the entry using the current
+source owner and shard epochs. A skipped or overwritten entry can leave
+the epoch unchanged. The pending request keeps its original timeout and
+budget of ten conflict retries. A `retry-after` wait for a membership
+change resends the same entry without spending that budget.
 
-- **Automatic failover** — if the FAILOVER proposal is rejected, the
-  failover is re-scheduled (via `todo_schedule_failover`) as long as
-  the primary is still failed. The next attempt uses the current epoch.
-  For automatic failover, no cap on retry attempt to avoid leaderless shard.
-
-Format errors and other terminal rejections are forwarded to the client immediately.
+A stale atomic slot import fails because its handoff may no longer be
+valid. Automatic failover returns to the scheduler, which can try again
+if the primary is still failed. A manual failover requires the original
+primary and shard, and a coordinated failover must still be within its
+pause window at the agreed replication offset.
 
 ### Entries that don't carry an epoch
 

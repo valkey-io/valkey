@@ -636,7 +636,7 @@ static size_t upsertPayloadHeader(char *buf,
     (*last_header)->slot = slot;
     (*last_header)->reply_len = 0;
     (*last_header)->track_bytes = track_bytes;
-    (*last_header)->tracked_for_cob = 0;
+    atomic_store_explicit(&(*last_header)->tracked_for_cob, 0, memory_order_relaxed);
     (*last_header)->reserved = 0;
 
     *bufpos += sizeof(payloadHeader);
@@ -1509,10 +1509,16 @@ void addReplyPushLen(client *c, long length) {
 }
 
 void addReplyNull(client *c) {
+    if (prepareClientToWrite(c) != C_OK) return;
+    addWritePreparedReplyNull((writePreparedClient *)c);
+}
+
+void addWritePreparedReplyNull(writePreparedClient *wpc) {
+    client *c = (client *)wpc;
     if (c->resp == 2) {
-        addReplyProto(c, "$-1\r\n", 5);
+        _addReplyToBufferOrList(c, "$-1\r\n", 5);
     } else {
-        addReplyProto(c, "_\r\n", 3);
+        _addReplyToBufferOrList(c, "_\r\n", 3);
     }
 }
 
@@ -4700,7 +4706,7 @@ int canParseCommand(client *c) {
      * condition on this node. We want just to accumulate the replication
      * stream (instead of replying -BUSY like we do with other clients) and
      * later resume the processing. */
-    if (isInsideYieldingLongCommand() && isReplicatedClient(c)) return 0;
+    if (isInsideYieldingLongCommand() && (isReplicatedClient(c) || c->slot_migration_job)) return 0;
 
     /* CLIENT_CLOSE_AFTER_REPLY closes the connection once the reply is
      * written to the client. Make sure to not let the reply grow after
@@ -5752,12 +5758,18 @@ static int clientMatchesIpFilter(client *c, sds ip) {
     const char *peerid = getClientPeerId(c);
     if (!peerid) return 0;
 
-    if (peerid[0] == '[') peerid++; /* IPv6 wrapped in square brackets */
+    int bracketed = peerid[0] == '['; /* IPv6 wrapped in square brackets */
+    if (bracketed) peerid++;
     size_t len = sdslen(ip);
     if (strncmp(peerid, ip, len) != 0) return 0;
 
     peerid += len;
-    if (peerid[0] == ']') peerid++; /* Skip trailing ] for IPv6 */
+    /* The whole bracketed address must match, not a part of it ending
+     * at one of its colons. */
+    if (bracketed) {
+        if (peerid[0] != ']') return 0;
+        peerid++;
+    }
 
     if (peerid[0] != ':') return 0; /* IP:port colon check */
     peerid++;

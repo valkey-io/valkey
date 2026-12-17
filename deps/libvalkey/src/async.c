@@ -492,11 +492,7 @@ static int valkeyGetSubscribeCallback(valkeyAsyncContext *ac, valkeyReply *reply
 
             if ((de = dictFind(callbacks, sname)) != NULL) {
                 cb = dictGetVal(de);
-                /* A named unsubscribe may have been queued before a later
-                 * subscribe for the same name. Its acknowledgement must not
-                 * call the new subscription's callback. */
-                if (cb->subscribed || strcasecmp(stype + pvariant + svariant, "unsubscribe"))
-                    memcpy(dstcb, cb, sizeof(*dstcb));
+                memcpy(dstcb, cb, sizeof(*dstcb));
             }
         }
 
@@ -507,17 +503,12 @@ static int valkeyGetSubscribeCallback(valkeyAsyncContext *ac, valkeyReply *reply
             cb->subscribed = 1;
         } else if (strcasecmp(stype + pvariant + svariant, "unsubscribe") == 0) {
             if (cb == NULL) {
-                /* Only an empty no-argument unsubscribe has a nameless ack.
-                 * Named acks are counted on their own callback entries. */
-                if (sname == NULL && ac->sub.pending_unsubs > 0)
+                /* An AUTH revocation can generate an extra unsubscribe PUSH
+                 * for a name whose explicit acknowledgement is still queued. */
+                if (ac->sub.pending_unsubs > 0)
                     ac->sub.pending_unsubs -= 1;
-            } else {
-                if (cb->unsubscribe_sent > 0)
-                    cb->unsubscribe_sent--;
-                cb->subscribed = 0;
-                if (cb->pending_subs == 0 && cb->unsubscribe_sent == 0)
-                    dictDelete(callbacks, sname);
-            }
+            } else if (cb->pending_subs == 0)
+                dictDelete(callbacks, sname);
 
             /* If this was the last unsubscribe message, revert to
              * non-subscribe mode. */
@@ -1033,8 +1024,6 @@ static int valkeyAsyncAppendCmdLen(valkeyAsyncContext *ac, valkeyCallbackFn *fn,
 
         /* Add every channel/pattern to the list of subscription callbacks. */
         while ((p = nextArgument(p, len - (p - cmd), &astr, &alen)) != NULL || astr != NULL) {
-            /* Each name has its own outstanding unsubscribe count. */
-            cb = (valkeyCallback){.fn = fn, .privdata = privdata, .pending_subs = 1};
             sname = sdsnewlen(astr, alen);
             if (sname == NULL)
                 goto oom;
@@ -1050,8 +1039,7 @@ static int valkeyAsyncAppendCmdLen(valkeyAsyncContext *ac, valkeyCallbackFn *fn,
                 existcb = dictGetVal(de);
                 cb.pending_subs = existcb->pending_subs + 1;
                 cb.subscribed = existcb->subscribed;
-                cb.unsubscribe_sent = existcb->unsubscribe_sent;
-                if (existcb->fn != NULL) cb.fn = existcb->fn;
+                cb.fn = existcb->fn;
             }
 
             /* Create a duplicate to be stored in dict. */
@@ -1112,23 +1100,16 @@ static int valkeyAsyncAppendCmdLen(valkeyAsyncContext *ac, valkeyCallbackFn *fn,
                 de = dictFind(cbdict, sname);
                 if (de != NULL) {
                     existcb = dictGetVal(de);
-                    existcb->unsubscribe_sent++;
-                    sdsfree(sname);
+                    if (existcb->unsubscribe_sent == 0)
+                        existcb->unsubscribe_sent = 1;
+                    else
+                        /* Already sent, reply to be ignored */
+                        ac->sub.pending_unsubs += 1;
                 } else {
-                    /* Track an unknown name separately so an unrelated
-                     * authentication-generated push cannot consume its ack. */
-                    valkeyCallback *pending = vk_calloc(1, sizeof(*pending));
-                    if (pending == NULL) {
-                        sdsfree(sname);
-                        goto oom;
-                    }
-                    pending->unsubscribe_sent = 1;
-                    if (dictAdd(cbdict, sname, pending) != DICT_OK) {
-                        vk_free(pending);
-                        sdsfree(sname);
-                        goto oom;
-                    }
+                    /* Not subscribed to, reply to be ignored */
+                    ac->sub.pending_unsubs += 1;
                 }
+                sdsfree(sname);
             }
         } else {
             /* Send an unsubscribe without specific channels/patterns.
@@ -1137,8 +1118,7 @@ static int valkeyAsyncAppendCmdLen(valkeyAsyncContext *ac, valkeyCallbackFn *fn,
             dictInitIterator(&it, cbdict);
             while ((de = dictNext(&it)) != NULL) {
                 existcb = dictGetVal(de);
-                if (existcb->unsubscribe_sent == 0 &&
-                    (existcb->subscribed || existcb->pending_subs > 0)) {
+                if (existcb->unsubscribe_sent == 0) {
                     existcb->unsubscribe_sent = 1;
                     no_subs = 0;
                 }

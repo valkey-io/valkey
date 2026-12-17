@@ -1109,6 +1109,24 @@ TEST_F(ListpackTest, listpackLpFindBatchCollisions) {
     for (int i = 0; i < 60; i++) sdsfree(strs[i]);
 }
 
+/* We always encode "1024" as an integer, but a listpack loaded from an RDB file
+ * written by something else can have it as a string. */
+TEST_F(ListpackTest, listpackLpFindBatchIntegerEncodedAsString) {
+    unsigned char lp[] = {24, 0, 0, 0, 4, 0,           /* Total bytes and number of elements. */
+                          0x84, '1', '0', '2', '4', 5, /* "1024" as a string. */
+                          0x82, '-', '7', 3,           /* "-7" as a string. */
+                          0x83, '0', '0', '7', 4,      /* "007", which isn't an integer. */
+                          7, 1, 0xFF};                 /* 7 as an integer. */
+    ASSERT_EQ(lpBytes(lp), sizeof(lp));
+    sds strs[5] = {sdsnew("7"), sdsnew("007"), sdsnew("-7"), sdsnew("1024"), sdsnew("1025")};
+    compareFindBatch(lp, strs, 5, 0);
+    compareFindBatch(lp, strs + 3, 2, 0);
+    unsigned char *found[5];
+    lpFindBatch(lp, strs, 5, 0, found);
+    ASSERT_EQ(found[3], lpFirst(lp));
+    for (int i = 0; i < 5; i++) sdsfree(strs[i]);
+}
+
 TEST_F(ListpackTest, listpackLpFindBatchMaxSize) {
     static sds strs[LP_FIND_BATCH_MAX_SIZE];
     static unsigned char *found[LP_FIND_BATCH_MAX_SIZE];

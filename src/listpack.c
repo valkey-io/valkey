@@ -870,9 +870,8 @@ void lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int ski
         long long v;
         uint32_t hash;
         found[i] = NULL;
-        /* A string that represents an integer is always encoded as an integer,
-         * see lpEncodeGetType(). Hash its value, so that the integers in the
-         * listpack don't have to be converted to strings. */
+        /* Hash the value of integers, so that the ones in the listpack don't
+         * have to be converted to strings. */
         if (len < LP_INTBUF_SIZE && string2ll(strs[i], len, &v)) {
             has_integers = true;
             hash = lpFindBatchHashInteger(v);
@@ -893,9 +892,12 @@ void lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int ski
         unsigned char *value = lpGetWithSize(p, &len, NULL, &entry_size);
         /* Check the value doesn't reach outside the listpack before accessing it. */
         assert(p + entry_size < lp + lp_bytes);
-        if (value ? (lengths & (1ULL << (len & 63))) != 0 : has_integers) {
-            int64_t v = len;
-            uint32_t hash = value ? lpFindBatchHash(value, len) : lpFindBatchHashInteger(v);
+        long long v = len;
+        /* We encode all integers as such, but a listpack that was written by
+         * something else can also have them as strings. */
+        bool is_integer = has_integers && (value == NULL || (len < LP_INTBUF_SIZE && string2ll((char *)value, len, &v)));
+        if (is_integer || (value && lengths & (1ULL << (len & 63)))) {
+            uint32_t hash = is_integer ? lpFindBatchHashInteger(v) : lpFindBatchHash(value, len);
             for (int i = *lpFindBatchTableBucket(&table, hash) - 1; i >= 0; i = table.next[i] - 1) {
                 if (table.hashes[i] != hash || found[i]) continue;
                 if (value == NULL) {

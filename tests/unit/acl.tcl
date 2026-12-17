@@ -812,8 +812,19 @@ start_server {tags {"acl external:skip"}} {
             $rd read
             $rd AUTH multi_event_a multi_event_a_pass
             assert_equal OK [$rd read]
+            $rd SELECT 0
+            assert_equal OK [$rd read]
             $rd SUBSCRIBE __keyspace@0__:multi_event_secret
             $rd read
+
+            set publisher [valkey_deferring_client]
+            test_defer [list $publisher close]
+            $publisher SELECT 0
+            assert_equal OK [$publisher read]
+            $publisher SET multi_event_secret before
+            assert_equal OK [$publisher read]
+            assert_equal {message __keyspace@0__:multi_event_secret set} [$rd read]
+
             $rd MULTI
             assert_equal OK [$rd read]
             $rd AUTH multi_event_b multi_event_b_pass

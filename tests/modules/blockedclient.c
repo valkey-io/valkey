@@ -20,9 +20,10 @@ extern int VM_ReplyRaw(ValkeyModuleCtx *ctx, const char *proto, size_t proto_len
 #define ValkeyModule_CallArgvAbort VM_CallArgvAbort
 #define ValkeyModule_ReplyRaw VM_ReplyRaw
 
-/* used to test processing events during slow bg operation */
-static volatile int g_slow_bg_operation = 0;
-static volatile int g_is_in_slow_bg_operation = 0;
+/* used to test processing events during slow bg operation
+ * accessed in main thread via yield */
+static int g_slow_bg_operation = 0;
+static int g_is_in_slow_bg_operation = 0;
 
 void *sub_worker(void *arg) {
     // Get module context
@@ -1074,6 +1075,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_Init(ctx, "blockedclient", 1, VALKEYMODULE_APIVER_1)== VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
+
+    /* "handle-forkless" lets the server use forkless saves with this module loaded. */
+    if (argc >= 1 && !strcasecmp(ValkeyModule_StringPtrLen(argv[0], NULL), "handle-forkless"))
+        ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_FORKLESS);
 
     if (ValkeyModule_CreateCommand(ctx, "acquire_gil", acquire_gil, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

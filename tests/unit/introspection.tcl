@@ -389,6 +389,10 @@ start_server {tags {"introspection"}} {
             set c [valkey ::1 [srv 0 port] 0 $::tls]
             $c client setname "client-ipv6"
 
+            # A part of the address ending at one of its colons is not a match
+            assert_no_match *client-ipv6* [r client list ip :]
+            assert_equal 0 [r client kill ip :]
+
             set client_info [$c client info]
 
             regexp {addr=\[([a-fA-F0-9:]+)\]:\d+} $client_info -> ipv6only
@@ -1397,6 +1401,7 @@ start_server {tags {"introspection"}} {
                 tls-protocols
                 tls-ciphers
                 tls-ciphersuites
+                tls-groups
                 tls-port
             }
         }
@@ -2158,7 +2163,11 @@ start_server {overrides {forkless-infrastructure-enabled yes} tags {"introspecti
 
             r config set rdb-key-save-delay 0
             r flushall
-            wait_for_condition 1000 10 {
+            # The forkless save is only cleaned up after the 10s key delay
+            # (started at bgsave) ends, and then the close job and the 200ms
+            # cleanup tick run. The budget must cover that, not just the
+            # cleanup, so it is larger than the key delay.
+            wait_for_condition 3000 10 {
                 [s rdb_bgsave_in_progress] eq 0
             } else {
                 fail "bgsave did not stop in time"

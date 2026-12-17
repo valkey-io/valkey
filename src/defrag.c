@@ -740,9 +740,15 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
     hashtable *newclients, *clients = *clients_ref;
     robj *newchannel, *channel = *(robj **)hashtableMetadata(clients);
 
-    /* Try to defrag the channel name. */
-    serverAssert(channel->refcount == (int)hashtableSize(clients) + 1);
-    newchannel = activeDefragStringOb(channel);
+    /* Try to defrag the channel name. Besides the table and its subscribers, a
+     * queued reply can hold the channel when reply copy avoidance is in use, so
+     * only move it when nothing else holds it, and skip it this cycle otherwise. */
+    int expected_refcount = (int)hashtableSize(clients) + 1;
+    serverAssert(channel->refcount >= expected_refcount);
+    size_t allocation_size;
+    newchannel = NULL;
+    if (channel->refcount == expected_refcount)
+        newchannel = activeDefragStringObWithoutFree(channel, &allocation_size);
     if (newchannel) {
         *(robj **)hashtableMetadata(clients) = newchannel;
 
@@ -758,6 +764,8 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
             serverAssert(replaced);
         }
         hashtableCleanupIterator(&iter);
+        /* The loop above looks clients up by the old pointer. */
+        allocatorDefragFree(channel, allocation_size);
     }
 
     /* Try to defrag the dictionary of clients that is stored as the value part. */
@@ -1225,12 +1233,12 @@ static void beginDefragCycle(void) {
     serverAssert(defrag.remaining_stages == NULL);
     defrag.remaining_stages = listCreate();
 
-    for (int dbid = 0; dbid < server.dbnum; dbid++) {
-        /* Skip the non-existent dbs but not empty dbs since hashtableDefragTables
-         * still defrags the internal allocations of the hashtables structs if they
-         * exist. */
-        if (server.db[dbid] == NULL) continue;
-
+    /* Visit every existing db, including empty ones, since hashtableDefragTables
+     * still defrags the internal allocations of the hashtables structs if they
+     * exist. */
+    serverDb *db;
+    forEachCreatedDb(db) {
+        int dbid = db->id;
         addDefragStage(defragStageDbKeys, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageExpiresKvstore, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageKeysWithvolaItemsKvstore, (void *)(uintptr_t)dbid, NULL);

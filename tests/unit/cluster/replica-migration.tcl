@@ -288,6 +288,24 @@ proc test_sub_replica {type} {
         # Make sure server 7 got a sub-replica log.
         verify_log_message -7 "*I'm a sub-replica!*" 0
 
+        # Server 4 takes over only the slots it knows primary 0 to own, and
+        # servers 3 and 7 follow it only if that leaves primary 0 without
+        # slots. Wait for server 4 to see server 3 as a replica, since a claim
+        # server 3 sent as a primary can still take slot 0 back, and for the
+        # replicas to agree with primary 0 on the slots.
+        set primary0_id [R 0 CLUSTER MYID]
+        wait_for_condition 1000 50 {
+            [dict get [cluster_get_node_by_id 4 $myid] slaveof] eq $primary0_id &&
+            [R 3 cluster slots] eq [R 0 cluster slots] &&
+            [R 4 cluster slots] eq [R 0 cluster slots] &&
+            [R 7 cluster slots] eq [R 0 cluster slots]
+        } else {
+            foreach j {0 3 4 7} {
+                puts "R $j cluster nodes: [R $j cluster nodes]"
+            }
+            fail "The replicas of primary 0 do not agree with it on the slots"
+        }
+
         if {$type == "shutdown"} {
             # Shutdown primary 0.
             catch {R 0 shutdown nosave}

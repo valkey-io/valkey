@@ -61,6 +61,10 @@ Follow these steps to keep downtime to a minimum. Writes pause briefly during th
 
 * On the current primary, run `FAILOVER`. If the primary has more than one replica, choose the new instance with `FAILOVER TO <ip> <port>`, using the IP address and port shown for it in the primary's `INFO replication` output. Valkey pauses writes, waits for the replica to catch up, and then swaps the roles, so acknowledged writes are not lost. Add `TIMEOUT <milliseconds>` so that, if the replica doesn't catch up in time, the primary cancels the failover and resumes writes; without it, the primary waits indefinitely. You can follow the progress in the `master_failover_state` field of `INFO replication`. See [`FAILOVER`](../commands/failover.md).
 
+* `FAILOVER` replies `OK` before the roles swap, and the failover can still time out or be aborted. Wait until the new instance reports `role:master` in `INFO replication`, or `master` in the `ROLE` reply, before you continue. `master_failover_state:no-failover` alone doesn't tell a completed failover from an aborted one.
+
+* If the old primary had other replicas, point each of them at the new primary with `REPLICAOF <new-primary-host> <new-primary-port>`. Otherwise they keep following the old instance and stop receiving updates when you shut it down.
+
 * Configure all your clients to use the new primary. Until they do, the old instance, which is now a replica, rejects their writes with a `READONLY` error. Then shut down the old instance.
 
 Don't make the replica writable (`replica-read-only no`) as an intermediate step. Writes could then reach both instances and make them inconsistent. See [Replication](replication.md).

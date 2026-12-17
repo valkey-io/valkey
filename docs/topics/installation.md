@@ -38,6 +38,8 @@ The image stores its data in `/data`. To keep your data when you remove or repla
 docker run --name valkey -p 127.0.0.1:6379:6379 -v valkey-data:/data -d valkey/valkey
 ```
 
+The volume keeps only what Valkey has saved to disk, so changes made after the last snapshot are lost if Valkey doesn't save on shutdown. Stop the container with `docker stop` before you remove it; `docker rm -f` kills Valkey without saving. See [Persistence](persistence.md).
+
 To use `valkey-cli` without installing it on the host, run it inside the container:
 
 ```bash
@@ -86,7 +88,7 @@ sudo apt install valkey-redis-compat
 
 `valkey-server` also provides the name `valkey`, so `sudo apt install valkey` installs the same packages.
 
-On Debian 12 (bookworm), Valkey is only available from the `bookworm-backports` repository. After [enabling backports](https://backports.debian.org/Instructions/), install it with:
+On Debian 12 (bookworm), Valkey is only available from the `bookworm-backports` repository, which stopped receiving updates on August 9, 2026. Prefer Debian 13 (trixie) or another installation method. To use backports anyway, [enable them](https://backports.debian.org/Instructions/) and install it with:
 
 ```bash
 sudo apt install -t bookworm-backports valkey-server valkey-tools

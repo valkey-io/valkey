@@ -353,6 +353,17 @@ int getSlotOrReply(client *c, robj *o) {
     return (int)slot;
 }
 
+static sds recheckSlotClaims(slotRange *ranges, int numranges, clusterNode *target) {
+    if (nodeIsReplica(target)) return sdsnew("A replica cannot claim slots");
+    for (int i = 0; i < numranges; i++) {
+        for (int slot = ranges[i].start_slot; slot <= ranges[i].end_slot; slot++) {
+            if (getNodeBySlot(slot) || getImportingSlotSource(slot) || !countKeysInSlot(slot))
+                return sdsnew("Slot claim no longer applicable");
+        }
+    }
+    return NULL;
+}
+
 /* This function is called after the node startup in order to verify that data
  * loaded from disk is in agreement with the cluster configuration:
  *
@@ -434,7 +445,7 @@ int verifyClusterConfigWithData(void) {
     }
     if (numclaim) {
         /* Applied right away by the legacy protocol, proposed by Raft. */
-        clusterSlotChange(claim, numclaim, myself, NULL, NULL);
+        clusterSlotChange(claim, numclaim, myself, recheckSlotClaims, NULL, NULL);
         zfree(claim);
     }
     if (update_config) {
@@ -503,9 +514,9 @@ const char **clusterDebugCommandExtendedHelp(void) {
 }
 
 /* Change slot ownerships. */
-void clusterSlotChange(slotRange *ranges, int numranges, clusterNode *target, void *ctx, void (*callback)(void *ctx, const char *error)) {
-    clusterCurrentBus->slotChange(ranges, numranges,
-                                  target, ctx, callback);
+void clusterSlotChange(slotRange *ranges, int numranges, clusterNode *target, clusterSlotChangeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error)) {
+    serverAssert(numranges > 0 || (!ranges && !target));
+    clusterCurrentBus->slotChange(ranges, numranges, target, recheck, ctx, callback);
 }
 
 void clusterCancelManualFailover(void) {
@@ -570,11 +581,20 @@ static void clusterReplicaMigrationDone(void *ctx, const char *error) {
     server.cluster->replica_migration_in_progress = 0;
 }
 
+/* Unlike periodic replica migration, losing the last slot is a one-time event. */
+static sds recheckLostLastSlot(clusterNode *target) {
+    clusterNode *primary = clusterNodeGetPrimary(myself);
+    target = clusterNodeGetPrimary(target);
+    if (!server.cluster_allow_replica_migration || primary->numslots || primary == target || !target->numslots)
+        return sdsnew("Replica migration no longer applicable");
+    return NULL;
+}
+
 /* Start replicating target. Until it takes effect, don't decide on another
  * replica migration. */
-static void clusterStartReplicaMigration(clusterNode *target) {
+static void clusterStartReplicaMigration(clusterNode *target, clusterSetReplicaOfRecheck recheck) {
     server.cluster->replica_migration_in_progress = 1;
-    clusterCurrentBus->setReplicaOf(target, NULL, clusterReplicaMigrationDone);
+    clusterCurrentBus->setReplicaOf(target, recheck, NULL, clusterReplicaMigrationDone);
 }
 
 /* Called by cluster internals when a node has lost its last slot. Triggers
@@ -587,7 +607,7 @@ void clusterHandleLostLastSlot(clusterNode *target) {
                   "Lost my last slot during slot migration. "
                   "Reconfiguring myself as a replica of %.40s (%s) in shard %.40s",
                   target->name, humanNodename(target), target->shard_id);
-        clusterStartReplicaMigration(target);
+        clusterStartReplicaMigration(target, recheckLostLastSlot);
     } else if (nodeIsPrimary(myself)) {
         serverLog(LL_NOTICE,
                   "My last slot was migrated to node %.40s (%s) "
@@ -700,7 +720,7 @@ static void clusterHandleReplicaMigration(int max_replicas) {
         !(server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_FAILOVER)) {
         serverLog(LL_NOTICE, "Migrating to orphaned primary %.40s (%s) in shard %.40s", target->name,
                   humanNodename(target), target->shard_id);
-        clusterStartReplicaMigration(target);
+        clusterStartReplicaMigration(target, NULL);
     }
 }
 
@@ -1661,30 +1681,79 @@ static void clusterCommandPromoteCompletion(void *ctx, const char *error) {
     }
 }
 
-/* Validate slot assignments for ADDSLOTS/DELSLOTS commands.
- * Checks that slots in the given ranges are not already in the desired state
- * (busy for add, unassigned for del) and not specified multiple times.
- * Returns C_OK on success, C_ERR if validation fails (error reply sent). */
-static int checkSlotAssignmentsOrReply(client *c, slotRange *ranges, int numranges, int del) {
-    unsigned char seen[CLUSTER_SLOTS / 8];
-    memset(seen, 0, sizeof(seen));
+static sds checkSlotRole(bool range) {
+    if (!nodeIsReplica(myself)) return NULL;
+    return sdsnew(range ? "Please use ADDSLOTSRANGE/DELSLOTSRANGE only with primaries."
+                        : "Please use ADDSLOTS/DELSLOTS only with primaries.");
+}
+
+/* Duplicate slots only need checking when parsing the original request. */
+static sds checkSlotAssignments(slotRange *ranges, int numranges, bool del, unsigned char *seen) {
     for (int i = 0; i < numranges; i++) {
         for (int s = ranges[i].start_slot; s <= ranges[i].end_slot; s++) {
-            if (del && getNodeBySlot(s) == NULL) {
-                addReplyErrorFormat(c, "Slot %d is already unassigned", s);
-                return C_ERR;
-            } else if (!del && getNodeBySlot(s) != NULL) {
-                addReplyErrorFormat(c, "Slot %d is already busy", s);
-                return C_ERR;
-            }
-            if (bitmapTestBit(seen, s)) {
-                addReplyErrorFormat(c, "Slot %d specified multiple times", s);
-                return C_ERR;
-            }
+            if (del && getNodeBySlot(s) == NULL)
+                return sdscatprintf(sdsempty(), "Slot %d is already unassigned", s);
+            if (!del && getNodeBySlot(s) != NULL)
+                return sdscatprintf(sdsempty(), "Slot %d is already busy", s);
+            if (!seen) continue;
+            if (bitmapTestBit(seen, s))
+                return sdscatprintf(sdsempty(), "Slot %d specified multiple times", s);
             bitmapSetBit(seen, s);
         }
     }
-    return C_OK;
+    return NULL;
+}
+
+static sds recheckSlots(slotRange *ranges, int numranges, clusterNode *target) {
+    sds err = checkSlotRole(false);
+    return err ? err : checkSlotAssignments(ranges, numranges, !target, NULL);
+}
+
+static sds recheckSlotRanges(slotRange *ranges, int numranges, clusterNode *target) {
+    sds err = checkSlotRole(true);
+    return err ? err : checkSlotAssignments(ranges, numranges, !target, NULL);
+}
+
+static void clusterAddDelSlots(client *c, slotRange *ranges, int numranges, bool del, clusterSlotChangeRecheck recheck) {
+    unsigned char seen[CLUSTER_SLOTS / 8] = {0};
+    sds err = checkSlotAssignments(ranges, numranges, del, seen);
+    if (err) {
+        addReplyErrorSds(c, err);
+        return;
+    }
+    void *h = blockClientAsync(c);
+    clusterSlotChange(ranges, numranges, del ? NULL : myself, recheck, h, clusterCommandCompletion);
+}
+
+static sds checkFlushSlots(slotRange *ranges, int numranges, clusterNode *target) {
+    UNUSED(ranges);
+    UNUSED(numranges);
+    UNUSED(target);
+    if (nodeIsReplica(myself)) return sdsnew("Please use FLUSHSLOTS only with primaries.");
+    if (!dbsHaveNoKeys()) return sdsnew("DB must be empty to perform CLUSTER FLUSHSLOTS.");
+    return NULL;
+}
+
+static sds checkSetSlot(bool from_primary) {
+    if (!from_primary && nodeIsReplica(myself)) return sdsnew("Please use SETSLOT only with masters.");
+    if (clusterIsAnySlotImporting()) return sdsnew("Slot import in progress.");
+    if (clusterIsAnySlotExporting()) return sdsnew("Slot export in progress.");
+    return NULL;
+}
+
+static sds checkSetSlotNode(int slot, clusterNode *target) {
+    if (nodeIsReplica(target)) return sdsnew("Target node is not a master");
+    if (getNodeBySlot(slot) == myself && target != myself && countKeysInSlot(slot))
+        return sdscatprintf(sdsempty(), "Can't assign hashslot %d to a different node "
+                                        "while I still hold keys for this hash slot.",
+                            slot);
+    return NULL;
+}
+
+static sds recheckSetSlot(slotRange *ranges, int numranges, clusterNode *target) {
+    serverAssert(numranges == 1);
+    sds err = checkSetSlot(false);
+    return err ? err : checkSetSlotNode(ranges[0].start_slot, target);
 }
 
 /* clusterParseSetSlotCommand validates the arguments of the CLUSTER SETSLOT command,
@@ -1701,18 +1770,9 @@ int clusterParseSetSlotCommand(client *c, int *slot_out, clusterNode **node_out,
     mstime_t timeout = commandTimeSnapshot() + CLUSTER_OPERATION_TIMEOUT;
     int optarg_pos = 0;
 
-    /* Allow primaries to replicate "CLUSTER SETSLOT" */
-    if (!c->flag.primary && nodeIsReplica(myself)) {
-        addReplyError(c, "Please use SETSLOT only with masters.");
-        return 0;
-    }
-
-    if (clusterIsAnySlotImporting()) {
-        addReplyError(c, "Slot import in progress.");
-        return 0;
-    }
-    if (clusterIsAnySlotExporting()) {
-        addReplyError(c, "Slot export in progress.");
+    sds err = checkSetSlot(c->flag.primary);
+    if (err) {
+        addReplyErrorSds(c, err);
         return 0;
     }
 
@@ -1771,20 +1831,10 @@ int clusterParseSetSlotCommand(client *c, int *slot_out, clusterNode **node_out,
             addReplyErrorFormat(c, "Unknown node %s", (char *)objectGetVal(c->argv[4]));
             return 0;
         }
-        if (nodeIsReplica(n)) {
-            addReplyError(c, "Target node is not a master");
+        err = checkSetSlotNode(slot, n);
+        if (err) {
+            addReplyErrorSds(c, err);
             return 0;
-        }
-        /* If this hash slot was served by 'myself' before to switch
-         * make sure there are no longer local keys for this hash slot. */
-        if (server.cluster->slots[slot] == myself && n != myself) {
-            if (countKeysInSlot(slot) != 0) {
-                addReplyErrorFormat(c,
-                                    "Can't assign hashslot %d to a different node "
-                                    "while I still hold keys for this hash slot.",
-                                    slot);
-                return 0;
-            }
         }
         if (c->argc > 5) optarg_pos = 5;
     } else {
@@ -1930,15 +1980,34 @@ void clusterCommandSetSlot(client *c) {
         slotRange range = {slot, slot};
         if (c == server.primary) {
             /* Replicated CLUSTER SETSLOT. Don't block and don't send a reply. */
-            clusterSlotChange(&range, 1, n, NULL, NULL);
+            clusterSlotChange(&range, 1, n, NULL, NULL, NULL);
         } else {
             void *h = blockClientAsync(c);
-            clusterSlotChange(&range, 1, n, h, clusterCommandCompletion);
+            clusterSlotChange(&range, 1, n, recheckSetSlot, h, clusterCommandCompletion);
         }
         return;
     }
 
     addReply(c, shared.ok);
+}
+
+static sds checkReplicate(clusterNode *primary) {
+    if (!primary) {
+        /* The NO ONE completion flushes the replica's data. Never run it
+         * after a concurrent promotion made this node a live primary. */
+        return nodeIsPrimary(myself) ? sdsnew("Promotion rejected: already a primary") : NULL;
+    }
+    if (primary == myself) return sdsnew("Can't replicate myself");
+    if (nodeIsReplica(primary)) return sdsnew("I can only replicate a master, not a replica.");
+    if (nodeIsPrimary(myself) && (myself->numslots || !dbsHaveNoKeys()))
+        return sdsnew("To set a master the node must be empty and without assigned slots.");
+    return NULL;
+}
+
+static sds checkForget(clusterNode *node) {
+    if (node == myself) return sdsnew("I tried hard but I can't forget myself...");
+    if (node && nodeIsReplica(myself) && myself->replicaof == node) return sdsnew("Can't forget my master!");
+    return NULL;
 }
 
 void clusterCommand(client *c) {
@@ -2055,8 +2124,9 @@ void clusterCommand(client *c) {
                c->argc >= 3) {
         /* CLUSTER ADDSLOTS <slot> [slot] ... */
         /* CLUSTER DELSLOTS <slot> [slot] ... */
-        if (nodeIsReplica(myself)) {
-            addReplyError(c, "Please use ADDSLOTS/DELSLOTS only with primaries.");
+        sds err = checkSlotRole(false);
+        if (err) {
+            addReplyErrorSds(c, err);
             return;
         }
         int j, slot;
@@ -2072,16 +2142,7 @@ void clusterCommand(client *c) {
             ranges[j].start_slot = slot;
             ranges[j].end_slot = slot;
         }
-        if (checkSlotAssignmentsOrReply(c, ranges, numslots, del) == C_ERR) {
-            zfree(ranges);
-            return;
-        }
-        /* Propose the slot change. The reply is deferred to the callback,
-         * which is called after the change is applied. */
-        void *h = blockClientAsync(c);
-        clusterSlotChange(ranges, numslots,
-                          del ? NULL : getMyClusterNode(),
-                          h, clusterCommandCompletion);
+        clusterAddDelSlots(c, ranges, numslots, del, recheckSlots);
         zfree(ranges);
     } else if ((!strcasecmp(objectGetVal(c->argv[1]), "addslotsrange") || !strcasecmp(objectGetVal(c->argv[1]), "delslotsrange")) &&
                c->argc >= 4) {
@@ -2091,8 +2152,9 @@ void clusterCommand(client *c) {
         }
         /* CLUSTER ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] */
         /* CLUSTER DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] */
-        if (nodeIsReplica(myself)) {
-            addReplyError(c, "Please use ADDSLOTSRANGE/DELSLOTSRANGE only with primaries.");
+        sds err = checkSlotRole(true);
+        if (err) {
+            addReplyErrorSds(c, err);
             return;
         }
         int j, startslot, endslot;
@@ -2119,51 +2181,20 @@ void clusterCommand(client *c) {
             ranges[j].start_slot = startslot;
             ranges[j].end_slot = endslot;
         }
-        if (checkSlotAssignmentsOrReply(c, ranges, numranges, del) == C_ERR) {
-            zfree(ranges);
-            return;
-        }
-        /* Propose the slot change. The reply is deferred to the callback,
-         * which is called after the change is applied. */
-        void *h = blockClientAsync(c);
-        clusterSlotChange(ranges, numranges,
-                          del ? NULL : getMyClusterNode(),
-                          h, clusterCommandCompletion);
+        clusterAddDelSlots(c, ranges, numranges, del, recheckSlotRanges);
         zfree(ranges);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "flushslots") && c->argc == 2) {
         /* CLUSTER FLUSHSLOTS */
-        if (nodeIsReplica(myself)) {
-            addReplyError(c, "Please use FLUSHSLOTS only with primaries.");
+        sds err = checkFlushSlots(NULL, 0, NULL);
+        if (err) {
+            addReplyErrorSds(c, err);
             return;
         }
-        if (!dbsHaveNoKeys()) {
-            addReplyError(c, "DB must be empty to perform CLUSTER FLUSHSLOTS.");
-            return;
-        }
-        clusterNode *myself = getMyClusterNode();
         if (myself->numslots == 0) {
             addReply(c, shared.ok);
         } else {
-            /* Build ranges from all slots owned by myself. */
-            slotRange *ranges = zmalloc(sizeof(slotRange) * myself->numslots);
-            int numranges = 0, in_range = 0;
-            for (int j = 0; j < CLUSTER_SLOTS; j++) {
-                if (clusterNodeCoversSlot(myself, j)) {
-                    if (!in_range) {
-                        ranges[numranges].start_slot = j;
-                        in_range = 1;
-                    }
-                    ranges[numranges].end_slot = j;
-                } else if (in_range) {
-                    numranges++;
-                    in_range = 0;
-                }
-            }
-            if (in_range) numranges++;
             void *h = blockClientAsync(c);
-            clusterSlotChange(ranges, numranges, NULL,
-                              h, clusterCommandCompletion);
-            zfree(ranges);
+            clusterSlotChange(NULL, 0, NULL, checkFlushSlots, h, clusterCommandCompletion);
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "setslot") && c->argc >= 4) {
         /* CLUSTER SETSLOT <slot> MIGRATING|IMPORTING|NODE <node-id>
@@ -2339,7 +2370,7 @@ void clusterCommand(client *c) {
             /* A command from our primary arrives on the replication link,
              * which can't block, and gets no reply. */
             void *h = c == server.primary ? NULL : blockClientAsync(c);
-            clusterCurrentBus->setReplicaOf(NULL, h, clusterCommandPromoteCompletion);
+            clusterCurrentBus->setReplicaOf(NULL, h ? checkReplicate : NULL, h, clusterCommandPromoteCompletion);
             return;
         }
         /* CLUSTER REPLICATE <NODE ID> */
@@ -2350,18 +2381,9 @@ void clusterCommand(client *c) {
                                 (char *)objectGetVal(c->argv[2]));
             return;
         }
-        if (n == myself) {
-            addReplyError(c, "Can't replicate myself");
-            return;
-        }
-        if (nodeIsReplica(n)) {
-            addReplyError(c, "I can only replicate a master, not a replica.");
-            return;
-        }
-        if (clusterNodeIsPrimary(myself) &&
-            (myself->numslots != 0 || !dbsHaveNoKeys())) {
-            addReplyError(c, "To set a master the node must be empty and "
-                             "without assigned slots.");
+        sds err = checkReplicate(n);
+        if (err) {
+            addReplyErrorSds(c, err);
             return;
         }
         if (myself->replicaof == n) {
@@ -2370,23 +2392,19 @@ void clusterCommand(client *c) {
         }
         if (c == server.primary) {
             /* CLUSTER REPLICATE sent by the primary over the replication stream. */
-            clusterCurrentBus->setReplicaOf(n, NULL, NULL);
+            clusterCurrentBus->setReplicaOf(n, NULL, NULL, NULL);
         } else {
             void *h = blockClientAsync(c);
-            clusterCurrentBus->setReplicaOf(n, h, clusterCommandCompletion);
+            clusterCurrentBus->setReplicaOf(n, checkReplicate, h, clusterCommandCompletion);
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "forget") && c->argc == 3) {
         /* CLUSTER FORGET <NODE ID> */
         const char *node_id = objectGetVal(c->argv[2]);
         size_t id_len = sdslen(objectGetVal(c->argv[2]));
         clusterNode *n = clusterLookupNode(node_id, id_len);
-        clusterNode *myself = getMyClusterNode();
-        if (n == myself) {
-            addReplyError(c, "I tried hard but I can't forget myself...");
-            return;
-        }
-        if (n && nodeIsReplica(myself) && myself->replicaof == n) {
-            addReplyError(c, "Can't forget my master!");
+        sds err = checkForget(n);
+        if (err) {
+            addReplyErrorSds(c, err);
             return;
         }
         if (n) {
@@ -2397,7 +2415,7 @@ void clusterCommand(client *c) {
             sdsfree(cl);
         }
         void *h = blockClientAsync(c);
-        clusterCurrentBus->forgetNode(node_id, id_len, h, clusterCommandCompletion);
+        clusterCurrentBus->forgetNode(node_id, id_len, checkForget, h, clusterCommandCompletion);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "count-failure-reports") && c->argc == 3) {
         /* CLUSTER COUNT-FAILURE-REPORTS <NODE ID> */
         clusterNode *n = clusterLookupNode(objectGetVal(c->argv[2]),

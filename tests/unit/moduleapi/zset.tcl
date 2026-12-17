@@ -31,8 +31,8 @@ start_server {tags {"modules"}} {
         assert_equal 0 [r exists k]
 
         r zadd k 100 hello
-        assert_equal 1 [r zset.addxx k 200 hello]
         assert_equal OK [r zset.addxx k 200 hello]
+        assert_equal {hello 200} [r zrange k 0 -1 withscores]
     }
 
     test {Module zset incrby} {
@@ -52,8 +52,8 @@ start_server {tags {"modules"}} {
         assert_equal 0 [r exists k]
 
         r zadd k 100 hello
-        assert_equal 1 [r zset.incrbyxx k hello 100]
         assert_equal 200 [r zset.incrbyxx k hello 100]
+        assert_equal {hello 200} [r zrange k 0 -1 withscores]
     }
 
     test {Module zset rangebylex} {

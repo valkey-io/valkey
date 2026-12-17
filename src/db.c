@@ -3175,6 +3175,41 @@ int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysRes
     return 1;
 }
 
+/* Helper function to extract keys from the ZADD command, which may have
+ * a read flag if the INCR argument is passed in. */
+int zaddGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
+    keyReference *keys;
+    UNUSED(cmd);
+
+    /* Not every caller checks the arity first, e.g. the ACL check done on
+     * behalf of a script. Without the key argument there is no key to return. */
+    if (argc < 2) {
+        result->numkeys = 0;
+        return 0;
+    }
+
+    keys = getKeysPrepareResult(result, 1);
+    keys[0].pos = 1; /* The key is always the first argument. */
+    result->numkeys = 1;
+
+    /* The options are the arguments before the first score, the same way
+     * zaddGenericCommand parses them. */
+    for (int i = 2; i < argc; i++) {
+        char *arg = objectGetVal(argv[i]);
+        if (!strcasecmp(arg, "incr")) {
+            keys[0].flags = CMD_KEY_RW | CMD_KEY_ACCESS | CMD_KEY_UPDATE;
+            return 1;
+        }
+        if (strcasecmp(arg, "nx") && strcasecmp(arg, "xx") && strcasecmp(arg, "ch") && strcasecmp(arg, "gt") &&
+            strcasecmp(arg, "lt")) {
+            break;
+        }
+    }
+
+    keys[0].flags = CMD_KEY_RW | CMD_KEY_UPDATE;
+    return 1;
+}
+
 /* See commandDbIdArgs in server.h. Returns argv[1] (the dbid).
  * Caller should free the returned array. */
 int *selectDbIdArgs(robj **argv, int argc, int *count) {

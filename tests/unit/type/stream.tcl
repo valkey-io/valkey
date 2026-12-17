@@ -557,18 +557,19 @@ start_server {
     }
 
     test {XREAD and XREADGROUP count each stream once in keyspace stats} {
-        r del mystream{t} nostream{t}
-        r XADD mystream{t} 1-0 a 1
-        r XGROUP CREATE mystream{t} mygroup 0
+        r del xstats{t} xstats-missing{t}
+        test_defer {r del xstats{t}}
+        r XADD xstats{t} 1-0 a 1
+        r XGROUP CREATE xstats{t} mygroup 0
         r config resetstat
-        r XREAD STREAMS mystream{t} nostream{t} 0 0
+        r XREAD STREAMS xstats{t} xstats-missing{t} 0 0
         assert_equal {1} [s keyspace_hits]
         assert_equal {1} [s keyspace_misses]
         r config resetstat
-        r XREAD STREAMS mystream{t} $
+        r XREAD STREAMS xstats{t} $
         assert_equal {1} [s keyspace_hits]
         r config resetstat
-        r XREADGROUP GROUP mygroup consumer STREAMS mystream{t} >
+        r XREADGROUP GROUP mygroup consumer STREAMS xstats{t} >
         assert_equal {1} [s keyspace_hits]
         assert_equal {0} [s keyspace_misses]
     } {} {needs:config-resetstat}

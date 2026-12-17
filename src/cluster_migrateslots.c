@@ -930,8 +930,8 @@ void performSlotImportJobFailover(slotMigrationJob *job) {
         ranges[i++] = *(slotRange *)ln->value;
     }
 
-    clusterSlotChange(ranges, numranges, server.cluster->myself,
-                      job, slotImportFailoverCallback);
+    /* A conflict invalidates the handoff. Let the job handle the failure. */
+    clusterSlotChange(ranges, numranges, server.cluster->myself, NULL, job, slotImportFailoverCallback);
     zfree(ranges);
 }
 

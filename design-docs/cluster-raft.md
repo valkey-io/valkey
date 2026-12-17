@@ -321,7 +321,7 @@ total of 5T from proposal creation. If a proposal expires, the client
 receives a timeout error.
 
 The `NODE_JOIN` of a node that we invited after its MEET or ADD_ME
-expires only after 10× cluster-node-timeout. No client waits for it,
+only expires at the 5T cap. No client waits for it,
 and the node doesn't ask again, so it must survive an election that
 takes longer, e.g. when the leader is a node that was reset and MEETs
 a member to join again.

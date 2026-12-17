@@ -744,7 +744,10 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         memcpy(tail->buf + tail->used, payload, len);
         tail->used += len;
         listAddNodeTail(reply_list, tail);
+        /* Deferred pushes are eventually joined to c->reply, even when the
+         * command's ordinary reply is using c->deferred_reply. */
         unsigned long long *reply_bytes = clientGetReplyBytesPtr(c);
+        if (reply_list == server.pending_push_messages) reply_bytes = &c->reply_bytes;
         *reply_bytes += tail->size;
 
         closeClientOnOutputBufferLimitReached(c, 1);
@@ -6515,7 +6518,7 @@ void helloCommand(client *c) {
         addReplyBulkCBuffer(c, server.availability_zone, sdslen(server.availability_zone));
     }
 
-    /* Authentication precedes the RESP switch. Generate notifications only
+    /* Authentication precedes the RESP switch. Filter subscriptions only
      * after the HELLO reply, using the negotiated protocol. */
     if (username) pubsubRemoveUnauthorizedSubscriptions(c);
 }

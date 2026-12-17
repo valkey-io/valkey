@@ -11016,8 +11016,9 @@ int VM_ACLAddLogEntryByUserName(ValkeyModuleCtx *ctx,
  * that was authenticated. This can be used with the
  * VM_DeauthenticateAndCloseClient() API in order to deauthenticate a
  * previously authenticated client if the authentication is no longer valid.
- * Pub/Sub subscriptions denied by the new user are removed and matching
- * unsubscribe notifications are sent to the client.
+ * Pub/Sub subscriptions denied by the new user are removed. RESP3 clients
+ * receive matching unsubscribe pushes; affected RESP2 clients are closed
+ * after their current reply.
  *
  * For expensive authentication operations, it is recommended to block the
  * client and do the authentication in the background and then attach the user

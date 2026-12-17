@@ -529,7 +529,7 @@ start_server {tags {"acl external:skip"}} {
     }
 
     if {!$::force_resp3} {
-        test {HELLO 2 AUTH reports dropped subscriptions after its reply} {
+        test {HELLO 2 AUTH closes after its reply when subscriptions are dropped} {
             r AUTH default ""
             r ACL SETUSER hello2_a reset on >hello2_a_pass ~* resetchannels &hello2:* +@all
             test_defer {r ACL DELUSER hello2_a hello2_b}
@@ -547,15 +547,29 @@ start_server {tags {"acl external:skip"}} {
 
             $rd HELLO 2 AUTH hello2_b hello2_b_pass
             assert_equal 2 [dict get [$rd read] proto]
-            set drop hello2:drop
-            set expected "*3\r\n\$11\r\nunsubscribe\r\n\$[string length $drop]\r\n$drop\r\n:1\r\n"
-            assert_equal $expected [$rd rawread [string length $expected]]
+            assert_equal {} [$rd rawread 1]
             assert_equal {hello2:drop 0} [r PUBSUB NUMSUB hello2:drop]
-            assert_equal {hello2:keep 1} [r PUBSUB NUMSUB hello2:keep]
-            $rd ACL WHOAMI
-            assert_error {*only (P|S)SUBSCRIBE*} {$rd read}
-            $rd PING
-            assert_equal {pong {}} [$rd read]
+            assert_equal {hello2:keep 0} [r PUBSUB NUMSUB hello2:keep]
+        }
+
+        test {RESP2 auth revocation closes when replies are disabled} {
+            r AUTH default ""
+            r ACL SETUSER quiet_a reset on >quiet_a_pass ~* resetchannels &quiet:drop +@all
+            test_defer {r ACL DELUSER quiet_a quiet_b}
+            r ACL SETUSER quiet_b reset on >quiet_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH quiet_a quiet_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE quiet:drop
+            $rd read
+            $rd CLIENT REPLY OFF
+            $rd HELLO 2 AUTH quiet_b quiet_b_pass
+            assert_equal {} [$rd rawread 1]
+            assert_equal {quiet:drop 0} [r PUBSUB NUMSUB quiet:drop]
         }
     }
 
@@ -646,7 +660,7 @@ start_server {tags {"acl external:skip"}} {
     }
 
     if {!$::force_resp3} {
-        test {RESP2 MULTI SUBSCRIBE then AUTH reports dropped subscription} {
+        test {RESP2 MULTI SUBSCRIBE then AUTH closes after EXEC} {
             r AUTH default ""
             r ACL SETUSER multi2_a reset on >multi2_a_pass ~* resetchannels &multi2:drop +@all
             test_defer {r ACL DELUSER multi2_a multi2_b}
@@ -664,13 +678,43 @@ start_server {tags {"acl external:skip"}} {
             assert_equal QUEUED [$rd read]
             $rd EXEC
             assert_equal {{subscribe multi2:drop 1} OK} [$rd read]
-            assert_equal {unsubscribe multi2:drop 0} [$rd read]
+            assert_equal {} [$rd rawread 1]
             assert_equal {multi2:drop 0} [r PUBSUB NUMSUB multi2:drop]
-            $rd PING
-            assert_equal PONG [$rd read]
         }
 
-        test {MULTI reauthentication keeps the final RESP2 subscription state} {
+        test {RESP2 auth close discards deferred publish-to-self pushes} {
+            r AUTH default ""
+            r ACL SETUSER multi_close_a reset on >multi_close_a_pass ~* resetchannels \
+                &multi:close:keep &multi:close:drop +@all
+            test_defer {r ACL DELUSER multi_close_a multi_close_b}
+            r ACL SETUSER multi_close_b reset on >multi_close_b_pass ~* resetchannels \
+                &multi:close:keep +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_close_a multi_close_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:close:keep multi:close:drop
+            $rd read
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd HELLO 2 AUTH multi_close_b multi_close_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd PUBLISH multi:close:keep message
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            set exec_reply [$rd read]
+            assert_equal 2 [dict get [lindex $exec_reply 0] proto]
+            assert_equal 1 [lindex $exec_reply 1]
+            assert_equal {} [$rd rawread 1]
+            assert_equal {multi:close:keep 0} [r PUBSUB NUMSUB multi:close:keep]
+            assert_equal {multi:close:drop 0} [r PUBSUB NUMSUB multi:close:drop]
+        }
+
+        test {MULTI reauthentication retains a final authorized RESP2 subscription} {
             r AUTH default ""
             r ACL SETUSER multi_order_a reset on >multi_order_a_pass ~* resetchannels &multi:order +@all
             test_defer {r ACL DELUSER multi_order_a multi_order_b}
@@ -727,7 +771,7 @@ start_server {tags {"acl external:skip"}} {
             assert_equal {multi:explicit 0} [r PUBSUB NUMSUB multi:explicit]
         }
 
-        test {Mass unsubscribes in MULTI supersede AUTH removal notices} {
+        test {Mass unsubscribes in MULTI preserve named AUTH removal notices} {
             r AUTH default ""
             r ACL SETUSER multi_unsub_all_a reset on >multi_unsub_all_a_pass ~* resetchannels \
                 &multi:unsub:all &multi:unsub:pat* &multi:unsub:shard +@all
@@ -758,6 +802,9 @@ start_server {tags {"acl external:skip"}} {
             assert_equal QUEUED [$rd read]
             $rd EXEC
             assert_equal {OK {unsubscribe {} 0} {punsubscribe {} 0} {sunsubscribe {} 0}} [$rd read]
+            assert_equal {unsubscribe multi:unsub:all 1} [$rd read]
+            assert_equal {punsubscribe multi:unsub:pat* 0} [$rd read]
+            assert_equal {sunsubscribe multi:unsub:shard 0} [$rd read]
             $rd PING
             assert_equal PONG [$rd read]
             assert_equal {multi:unsub:all 0} [r PUBSUB NUMSUB multi:unsub:all]

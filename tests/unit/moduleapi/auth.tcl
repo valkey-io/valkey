@@ -122,6 +122,36 @@ start_server {tags {"modules"}} {
         assert_equal PONG [$rd read]
     }
 
+    if {!$::force_resp3} {
+        test {Module API user switch in MULTI closes after final RESP2 reply} {
+            r auth default ""
+            r ACL SETUSER module_multi2_a reset on >module_multi2_a_pass ~* resetchannels &module:multi2 +@all
+            test_defer {r ACL DELUSER module_multi2_a module_multi2_b}
+            r ACL SETUSER module_multi2_b reset on >module_multi2_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH module_multi2_a module_multi2_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE module:multi2
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd HELLO 2
+            assert_equal QUEUED [$rd read]
+            $rd auth.authrealuser module_multi2_b
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            set exec_reply [$rd read]
+            assert_equal 2 [dict get [lindex $exec_reply 0] proto]
+            assert_equal 2 [llength $exec_reply]
+            assert_equal {} [$rd rawread 1]
+            assert_equal {module:multi2 0} [r PUBSUB NUMSUB module:multi2]
+        }
+    }
+
     test {modules can redact arguments} {
         r config set slowlog-log-slower-than 0
         r slowlog reset

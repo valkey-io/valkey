@@ -1251,6 +1251,7 @@ typedef struct ClientFlags {
     uint64_t in_to_table : 1;              /* This client is in the timeout table. */
     uint64_t protocol_error : 1;           /* Protocol error chatting with it. */
     uint64_t close_after_command : 1;      /* Close after executing commands and writing entire reply. */
+    uint64_t pubsub_resp2_auth_close : 1;   /* Close after RESP2 auth removed subscriptions. */
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t repl_rdbonly : 1;             /* This client is a replica that only wants RDB without replication buffer. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */

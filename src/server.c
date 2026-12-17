@@ -3151,6 +3151,7 @@ void initServer(void) {
     server.ready_keys = listCreate();
     server.tracking_pending_keys = listCreate();
     server.pending_push_messages = listCreate();
+    listSetFreeMethod(server.pending_push_messages, freeClientReplyValue);
     server.clients_waiting_acks = listCreate();
     server.get_ack_from_replicas = 0;
     server.paused_actions = 0;
@@ -4354,7 +4355,7 @@ void call(client *c, int flags) {
 
     /* After executing command, we will close the client after writing entire
      * reply if it is set 'CLIENT_CLOSE_AFTER_COMMAND' flag. */
-    if (c->flag.close_after_command) {
+    if (c->flag.close_after_command && (!c->flag.pubsub_resp2_auth_close || server.execution_nesting == 0)) {
         c->flag.close_after_command = 0;
         c->flag.close_after_reply = 1;
     }
@@ -4570,9 +4571,26 @@ void afterCommand(client *c) {
         trackingHandlePendingKeyInvalidations();
 
         /* Flush other pending push messages. Not interleaved with
-         * transaction response since we're already outside nesting here. */
-        listJoin(c->reply, server.pending_push_messages);
+         * transaction response since we're already outside nesting here.
+         * A closing RESP2 reauthentication client cannot receive these as
+         * ordinary arrays after its final command reply. */
+        if (c->flag.pubsub_resp2_auth_close) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.pending_push_messages, &li);
+            while ((ln = listNext(&li))) {
+                clientReplyBlock *block = listNodeValue(ln);
+                c->reply_bytes -= block->size;
+                listDelNode(server.pending_push_messages, ln);
+            }
+        } else {
+            listJoin(c->reply, server.pending_push_messages);
+        }
     }
+
+    /* CLIENT REPLY OFF can leave no write event to finish the close. */
+    if (c->flag.pubsub_resp2_auth_close && server.execution_nesting == 0 && !clientHasPendingReplies(c))
+        freeClientAsync(c);
 
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 }

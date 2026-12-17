@@ -4,31 +4,34 @@ Successful `AUTH`, `HELLO` with `AUTH`, and module authentication check a
 client's existing Pub/Sub subscriptions against its new user's channel
 permissions. Direct, pattern, and shard subscriptions that the new user may
 access stay active. Denied subscriptions are removed, so future publications
-no longer select them. Messages already queued for delivery are not retracted.
+no longer select them.
 Failed authentication leaves the current user and subscriptions unchanged.
 
-For each removed subscription, the client receives the corresponding
-`unsubscribe`, `punsubscribe`, or `sunsubscribe` notification with the updated
-subscription count. RESP3 encodes these notifications as push frames. RESP2
-encodes them as Pub/Sub arrays. `AUTH` sends its normal reply before the
-notifications. `HELLO` with `AUTH` sends its handshake reply first, then uses
-the negotiated RESP version for the notifications.
+For each removed subscription on a RESP3 connection, the client receives the
+corresponding `unsubscribe`, `punsubscribe`, or `sunsubscribe` push with the
+updated subscription count. `AUTH` and `HELLO` with `AUTH` send their normal
+replies before these pushes. If the resulting protocol is RESP2 and any
+subscription is removed, the server sends the normal command reply and closes
+the connection without unsolicited Pub/Sub arrays. A RESP2 connection with no
+removed subscriptions stays open.
 
 During `EXEC`, a successful user change removes denied subscriptions before
 the next queued command runs. The server records the removed names and sends
-remaining unsubscribe notifications after the `EXEC` reply, using the final
-RESP version. Their counts step down to the final subscription count. A later
-explicit subscribe or unsubscribe acknowledgement for a
-name supersedes its pending authentication notification. This preserves the
-client's final subscription state without allowing a later command in the
-transaction to publish to a denied subscription.
+remaining unsubscribe pushes after the `EXEC` reply if the final protocol is
+RESP3. Their counts step down to the final subscription count. A later explicit
+subscribe or named unsubscribe acknowledgement for a name supersedes its
+pending authentication notification. A mass unsubscribe leaves named
+authentication notifications pending. If the final protocol is RESP2 and any
+notification is still owed, the server sends the full `EXEC` reply and then
+closes without sending the pending notifications. This preserves the client's
+final subscription state without allowing a later command in the transaction
+to publish to a denied subscription.
 
-RESP2 clients can encounter a notification after `HELLO 2 AUTH` on an existing
-RESP3 subscription, or after a transaction queues `SUBSCRIBE` followed by
-`AUTH`. A client using either sequence must consume the resulting unsubscribe
-arrays before interpreting the next frame as a new command's reply. Clients
-that cannot handle this sequence should use a fresh connection when changing
-identity.
+RESP2 has no distinct push frame. An unsolicited unsubscribe array after
+`HELLO 2 AUTH` or `EXEC` can be mistaken for the next command's reply by a
+client library. Closing after the normal reply makes the subscription state
+unambiguous. Clients should reconnect under the new identity to subscribe
+again.
 
 `RESET` clears the connection's Pub/Sub state as part of resetting the entire
 connection and emits only its `RESET` reply. It does not send individual

@@ -6517,7 +6517,7 @@ void helloCommand(client *c) {
 
     /* Authentication precedes the RESP switch. Generate notifications only
      * after the HELLO reply, using the negotiated protocol. */
-    if (username && c->pubsub_data) pubsubRemoveUnauthorizedSubscriptions(c, c->user, 1);
+    if (username) pubsubRemoveUnauthorizedSubscriptions(c);
 }
 
 /* This callback is bound to POST and "Host:" command names. Those are not

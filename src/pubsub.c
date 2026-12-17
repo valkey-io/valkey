@@ -260,7 +260,7 @@ void unmarkClientAsPubSub(client *c) {
 
 /* A subscription survives a user change only if the newly authenticated user
  * can subscribe to its channel or pattern. */
-void pubsubRemoveUnauthorizedSubscriptions(client *c, user *new_user, int notify) {
+void pubsubRemoveUnauthorizedSubscriptions(client *c) {
     if (!c->pubsub_data) return;
 
     hashtableIterator iter;
@@ -269,24 +269,24 @@ void pubsubRemoveUnauthorizedSubscriptions(client *c, user *new_user, int notify
     hashtableInitIterator(&iter, c->pubsub_data->pubsub_channels, HASHTABLE_ITER_SAFE);
     while (hashtableNext(&iter, &name)) {
         robj *channel = name;
-        if (ACLUserCheckChannelPerm(new_user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribeChannel(c, channel, notify, pubSubType);
+        if (ACLUserCheckChannelPerm(c->user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
+            pubsubUnsubscribeChannel(c, channel, 1, pubSubType);
     }
     hashtableCleanupIterator(&iter);
 
     hashtableInitIterator(&iter, c->pubsub_data->pubsub_patterns, HASHTABLE_ITER_SAFE);
     while (hashtableNext(&iter, &name)) {
         robj *pattern = name;
-        if (ACLUserCheckChannelPerm(new_user, objectGetVal(pattern), 1) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribePattern(c, pattern, notify);
+        if (ACLUserCheckChannelPerm(c->user, objectGetVal(pattern), 1) == ACL_DENIED_CHANNEL)
+            pubsubUnsubscribePattern(c, pattern, 1);
     }
     hashtableCleanupIterator(&iter);
 
     hashtableInitIterator(&iter, c->pubsub_data->pubsubshard_channels, HASHTABLE_ITER_SAFE);
     while (hashtableNext(&iter, &name)) {
         robj *channel = name;
-        if (ACLUserCheckChannelPerm(new_user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribeChannel(c, channel, notify, pubSubShardType);
+        if (ACLUserCheckChannelPerm(c->user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
+            pubsubUnsubscribeChannel(c, channel, 1, pubSubShardType);
     }
     hashtableCleanupIterator(&iter);
 

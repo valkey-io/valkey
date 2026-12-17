@@ -11016,6 +11016,8 @@ int VM_ACLAddLogEntryByUserName(ValkeyModuleCtx *ctx,
  * that was authenticated. This can be used with the
  * VM_DeauthenticateAndCloseClient() API in order to deauthenticate a
  * previously authenticated client if the authentication is no longer valid.
+ * Pub/Sub subscriptions denied by the new user are removed and matching
+ * unsubscribe notifications are sent to the client.
  *
  * For expensive authentication operations, it is recommended to block the
  * client and do the authentication in the background and then attach the user
@@ -11040,8 +11042,8 @@ static int authenticateClientWithUser(ValkeyModuleCtx *ctx,
 
     if (clientHasModuleAuthInProgress(ctx->client)) {
         ctx->client->flag.module_auth_has_result = 1;
-    } else if (ctx->client->pubsub_data) {
-        pubsubRemoveUnauthorizedSubscriptions(ctx->client, user, 1);
+    } else {
+        pubsubRemoveUnauthorizedSubscriptions(ctx->client);
     }
 
     if (callback) {

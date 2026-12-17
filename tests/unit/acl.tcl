@@ -324,6 +324,7 @@ start_server {tags {"acl external:skip"}} {
     } {0}
 
     foreach resp {2 3} {
+        if {$::force_resp3 && $resp == 2} continue
         foreach {subscribe keep drop} {
             SUBSCRIBE reauth:keep reauth:drop
             PSUBSCRIBE reauth:keep* reauth:drop*
@@ -527,34 +528,35 @@ start_server {tags {"acl external:skip"}} {
 
     }
 
-    test {HELLO 2 AUTH reports dropped subscriptions after its reply} {
-        r AUTH default ""
-        r ACL SETUSER hello2_a reset on >hello2_a_pass ~* resetchannels &hello2:* +@all
-        test_defer {r ACL DELUSER hello2_a hello2_b}
-        r ACL SETUSER hello2_b reset on >hello2_b_pass ~* resetchannels &hello2:keep +@all
+    if {!$::force_resp3} {
+        test {HELLO 2 AUTH reports dropped subscriptions after its reply} {
+            r AUTH default ""
+            r ACL SETUSER hello2_a reset on >hello2_a_pass ~* resetchannels &hello2:* +@all
+            test_defer {r ACL DELUSER hello2_a hello2_b}
+            r ACL SETUSER hello2_b reset on >hello2_b_pass ~* resetchannels &hello2:keep +@all
 
-        set rd [valkey_deferring_client]
-        test_defer [list $rd close]
-        $rd HELLO 3
-        $rd read
-        $rd AUTH hello2_a hello2_a_pass
-        assert_equal OK [$rd read]
-        $rd SUBSCRIBE hello2:keep hello2:drop
-        $rd read
-        $rd read
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH hello2_a hello2_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE hello2:keep hello2:drop
+            $rd read
+            $rd read
 
-        $rd HELLO 2 AUTH hello2_b hello2_b_pass
-        assert_equal 2 [dict get [$rd read] proto]
-        set drop hello2:drop
-        set expected "*3\r\n\$11\r\nunsubscribe\r\n\$[string length $drop]\r\n$drop\r\n:1\r\n"
-        assert_equal $expected [$rd rawread [string length $expected]]
-        assert_equal {hello2:drop 0} [r PUBSUB NUMSUB hello2:drop]
-        assert_equal {hello2:keep 1} [r PUBSUB NUMSUB hello2:keep]
-        $rd ACL WHOAMI
-        assert_error {*only (P|S)SUBSCRIBE*} {$rd read}
-        $rd PING
-        assert_equal {pong {}} [$rd read]
-
+            $rd HELLO 2 AUTH hello2_b hello2_b_pass
+            assert_equal 2 [dict get [$rd read] proto]
+            set drop hello2:drop
+            set expected "*3\r\n\$11\r\nunsubscribe\r\n\$[string length $drop]\r\n$drop\r\n:1\r\n"
+            assert_equal $expected [$rd rawread [string length $expected]]
+            assert_equal {hello2:drop 0} [r PUBSUB NUMSUB hello2:drop]
+            assert_equal {hello2:keep 1} [r PUBSUB NUMSUB hello2:keep]
+            $rd ACL WHOAMI
+            assert_error {*only (P|S)SUBSCRIBE*} {$rd read}
+            $rd PING
+            assert_equal {pong {}} [$rd read]
+        }
     }
 
     test {AUTH reports direct, pattern and shard removal counts in order} {
@@ -643,28 +645,30 @@ start_server {tags {"acl external:skip"}} {
 
     }
 
-    test {RESP2 MULTI SUBSCRIBE then AUTH reports dropped subscription} {
-        r AUTH default ""
-        r ACL SETUSER multi2_a reset on >multi2_a_pass ~* resetchannels &multi2:drop +@all
-        test_defer {r ACL DELUSER multi2_a multi2_b}
-        r ACL SETUSER multi2_b reset on >multi2_b_pass ~* resetchannels +@all
+    if {!$::force_resp3} {
+        test {RESP2 MULTI SUBSCRIBE then AUTH reports dropped subscription} {
+            r AUTH default ""
+            r ACL SETUSER multi2_a reset on >multi2_a_pass ~* resetchannels &multi2:drop +@all
+            test_defer {r ACL DELUSER multi2_a multi2_b}
+            r ACL SETUSER multi2_b reset on >multi2_b_pass ~* resetchannels +@all
 
-        set rd [valkey_deferring_client]
-        test_defer [list $rd close]
-        $rd AUTH multi2_a multi2_a_pass
-        assert_equal OK [$rd read]
-        $rd MULTI
-        assert_equal OK [$rd read]
-        $rd SUBSCRIBE multi2:drop
-        assert_equal QUEUED [$rd read]
-        $rd AUTH multi2_b multi2_b_pass
-        assert_equal QUEUED [$rd read]
-        $rd EXEC
-        assert_equal {{subscribe multi2:drop 1} OK} [$rd read]
-        assert_equal {unsubscribe multi2:drop 0} [$rd read]
-        assert_equal {multi2:drop 0} [r PUBSUB NUMSUB multi2:drop]
-        $rd PING
-        assert_equal PONG [$rd read]
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd AUTH multi2_a multi2_a_pass
+            assert_equal OK [$rd read]
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi2:drop
+            assert_equal QUEUED [$rd read]
+            $rd AUTH multi2_b multi2_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {{subscribe multi2:drop 1} OK} [$rd read]
+            assert_equal {unsubscribe multi2:drop 0} [$rd read]
+            assert_equal {multi2:drop 0} [r PUBSUB NUMSUB multi2:drop]
+            $rd PING
+            assert_equal PONG [$rd read]
+        }
     }
 
     test {blocked command gets rejected when reprocessed after permission change} {

@@ -21,6 +21,7 @@ start_server {tags {"modules"}} {
 
     foreach password {allow block_allow} {
         foreach command {AUTH HELLO2 HELLO3} {
+            if {$::force_resp3 && $command eq "HELLO2"} continue
             test "$command module callback $password reports removed subscriptions after its reply" {
                 r auth default ""
                 r acl setuser foo reset on >pwd ~* resetchannels &modulecb:keep +@all

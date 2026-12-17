@@ -2,7 +2,7 @@
 title: Migrate a standalone instance
 description: Migrate a standalone server to Valkey with replication, a snapshot copy, MIGRATE, or a logical copy
 ---
- 
+
 This page describes three ways to migrate a standalone source server to Valkey, and one way to move only some keys.
 To find out which ones your source server supports, see [Migration to Valkey](migration.md#find-the-method-for-your-source-server).
 
@@ -137,7 +137,7 @@ Writes made to the source server after the snapshot aren't copied, so writes sta
    ```
 
 4. Copy the file to the Valkey data directory, `<valkey-data-dir>`, as `dump.rdb`:
- 
+
    ```
    $ scp <source-host>:<snapshot-file> <valkey-data-dir>/dump.rdb
    ```
@@ -218,12 +218,25 @@ else:
     dst = valkey.Valkey(host=args.valkey_host, port=args.valkey_port, db=args.db,
                         username=args.valkey_user, password=args.valkey_password)
 copied, skipped = 0, []
+try:  # does the source support hash field expirations?
+    src.execute_command("HTTL", "valkey-copy-probe", "FIELDS", 1, "f")
+    field_ttls = True
+except valkey.ResponseError:
+    field_ttls = False
 
 def write(p, key, kind):
     if kind == "string":
         p.set(key, src.get(key))
     elif kind == "hash":
-        p.hset(key, mapping=src.hgetall(key))
+        fields = src.hgetall(key)
+        p.hset(key, mapping=fields)
+        if field_ttls and fields:
+            ttls = src.execute_command("HTTL", key, "FIELDS", len(fields), *fields)
+            for field, ttl in zip(fields, ttls):
+                if ttl >= 0:
+                    p.execute_command("HEXPIRE", key, max(ttl, 1), "FIELDS", 1, field)
+                elif ttl == -2:
+                    p.hdel(key, field)
     elif kind == "list":
         p.rpush(key, *src.lrange(key, 0, -1))
     elif kind == "set":
@@ -231,7 +244,10 @@ def write(p, key, kind):
     elif kind == "zset":
         p.zadd(key, dict(src.zrange(key, 0, -1, withscores=True)))
     elif kind == "stream":
-        for entry_id, fields in src.xrange(key):
+        entries = src.xrange(key)
+        if not entries:
+            raise ValueError("empty stream")
+        for entry_id, fields in entries:
             p.xadd(key, fields, id=entry_id)
     else:
         raise ValueError("unsupported type")
@@ -333,7 +349,7 @@ The source server serializes each key with `DUMP` and sends it to Valkey, which 
    If Valkey requires a password, add `AUTH <password>` or `AUTH2 <user> <password>` before `KEYS`.
 
 3. Check the keys on Valkey. Keys with a TTL keep it:
- 
+
    ```
    $ valkey-cli -h <valkey-host> -p <valkey-port> GET greeting
    "Hello Valkey"

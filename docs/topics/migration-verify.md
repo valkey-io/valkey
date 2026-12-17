@@ -11,8 +11,8 @@ After the data is on Valkey, check that it matches the source server, then switc
    If Valkey has fewer keys, list the missing ones:
 
    ```
-   $ valkey-cli -h <source-host> -p <source-port> --scan --no-raw | sort > source-keys.txt
-   $ valkey-cli -h <valkey-host> -p <valkey-port> --scan --no-raw | sort > valkey-keys.txt
+   $ valkey-cli -h <source-host> -p <source-port> --scan --no-raw | sort -u > source-keys.txt
+   $ valkey-cli -h <valkey-host> -p <valkey-port> --scan --no-raw | sort -u > valkey-keys.txt
    $ comm -23 source-keys.txt valkey-keys.txt
    ```
 
@@ -68,7 +68,9 @@ Keep the source server running, unchanged, until you have confirmed that Valkey 
 If you need to go back:
 
 1. Stop writes to Valkey.
-2. Point clients back at the source server.
+2. If the source server is still paused from the migration, end the pause with `CLIENT UNPAUSE`.
+3. Point clients back at the source server. To keep the writes made to Valkey, first copy them back, as described below.
 
 Writes made to Valkey after the switch aren't on the source server.
 To keep them, copy them back with a [logical copy](migration-standalone.md#logical-copy) before you point clients back.
+The copy doesn't remove keys that were deleted on Valkey, so empty the source server first: then deleted keys stay deleted.

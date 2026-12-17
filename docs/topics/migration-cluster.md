@@ -70,41 +70,29 @@ The example was tested with a source cluster of three primaries and Valkey 9.2.1
 
    If a Valkey node's link stays `down` or keeps restarting on a busy source node, see the note in [Replication](migration-standalone.md#replication), step 3.
 
-5. Stop writes, then compare replication offsets for each pair: `master_repl_offset` on the primary must equal `slave_repl_offset` on its Valkey replica.
-
-   ```
-   $ valkey-cli -h <source-node-host> -p <source-node-port> CLIENT PAUSE 600000 WRITE
-   OK
-   $ valkey-cli -h <source-node-host> -p <source-node-port> INFO REPLICATION | grep master_repl_offset
-   master_repl_offset:14
-   $ valkey-cli -h <valkey-node-host> -p <valkey-node-port> INFO REPLICATION | grep slave_repl_offset
-   slave_repl_offset:14
-   ```
-
-   Run `CLIENT PAUSE` on every source primary. As in [Replication](migration-standalone.md#replication), step 5: choose a time longer than the rest of the migration, and if the source server replies with an error, stop the applications that write to it instead.
-
-6. On each Valkey node, take over its shard:
+5. On each Valkey node, take over its shard, one shard at a time:
 
    ```
    $ valkey-cli -h <valkey-node-host> -p <valkey-node-port> CLUSTER FAILOVER
    OK
    ```
 
+   `CLUSTER FAILOVER` pauses writes on the shard's source primary, waits until the Valkey node has received every write, and then takes over, so no write is lost.
+   Writes to that shard pause only for the failover, under a second in tests. Don't stop writes with `CLIENT PAUSE` first: clients held by the pause wait until it ends instead of moving to the Valkey node.
+
    `CLUSTER NODES` now shows the Valkey nodes as `master` and the source nodes as `slave`.
 
-   Until you remove the source nodes in step 7, you can roll back: on each source node, end the pause from step 5 and take its shard back.
+   Until you remove the source nodes in step 6, you can roll back: run `CLUSTER FAILOVER` on each source node to take its shard back.
    The source nodes keep replicating from Valkey, so they have the writes made to Valkey since this step.
 
    ```
-   $ valkey-cli -h <source-node-host> -p <source-node-port> CLIENT UNPAUSE
-   OK
    $ valkey-cli -h <source-node-host> -p <source-node-port> CLUSTER FAILOVER
    OK
    ```
 
    > **Note:** Pointing clients back at the source nodes doesn't roll back. The source nodes redirect every request to the Valkey nodes, which own the slots.
 
-7. Remove the source nodes. For each one, pass any remaining node and the ID of the node to remove:
+6. Remove the source nodes. For each one, pass any remaining node and the ID of the node to remove:
 
    ```
    $ valkey-cli --cluster del-node <valkey-node-host>:<valkey-node-port> <source-node-id>
@@ -118,9 +106,9 @@ The example was tested with a source cluster of three primaries and Valkey 9.2.1
    $ valkey-cli -h <source-node-host> -p <source-node-port> SHUTDOWN NOSAVE
    ```
 
-Do this step only when you no longer need to roll back (see step 6). After it, the source nodes can't take their shards back.
+   Do this step only when you no longer need to roll back (see step 5). After it, the source nodes can't take their shards back.
 
-8. Check the cluster: `CLUSTER INFO` shows `cluster_state:ok`, and the key counts across the Valkey primaries add up to the source total.
+7. Check the cluster: `CLUSTER INFO` shows `cluster_state:ok`, and the key counts across the Valkey primaries add up to the source total.
 
    ```
    $ valkey-cli -h <valkey-node-host> -p <valkey-node-port> CLUSTER INFO | grep cluster_state
@@ -133,7 +121,7 @@ Do this step only when you no longer need to roll back (see step 6). After it, t
 
    `--cluster info` prints one line per primary with its key count, then the total.
 
-9. Add Valkey replicas for each primary, as in step 3, to restore redundancy.
+8. Add Valkey replicas for each primary, as in step 3, to restore redundancy.
 
 ## Copy into a new Valkey cluster
 

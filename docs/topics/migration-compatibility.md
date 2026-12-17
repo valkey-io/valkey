@@ -61,6 +61,8 @@ Bitmaps, HyperLogLogs, and geospatial indexes are stored as strings and sorted s
 | `TYPE` replies `bitmap` | The key is copied as a string. |
 | `TYPE` replies `hyperloglog` | The key is skipped. Rebuild it on Valkey from your source data. |
 | Members of a set or sorted set expire individually | The members are copied without their expiration. |
+| Hash fields expire individually | The fields keep their expiration if the source server supports `HTTL`. Otherwise they are copied without it. |
+| A stream has consumer groups | The entries are copied, but the consumer groups aren't, including their pending entries and last-delivered IDs. Before consumers connect, create each group on Valkey with `XGROUP CREATE <key> <group> <last-delivered-id>`, using the ID that `XINFO GROUPS` shows on the source server. Entries that were pending on the source server aren't delivered again. |
 
 ## Modules
 

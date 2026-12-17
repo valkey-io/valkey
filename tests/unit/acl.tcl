@@ -527,7 +527,7 @@ start_server {tags {"acl external:skip"}} {
         r ACL DELUSER reauth_hello_a reauth_hello_b
     }
 
-    test {HELLO 2 AUTH replies before RESP2 unsubscribe notifications} {
+    test {HELLO 2 AUTH filters subscriptions without RESP2 notifications} {
         r AUTH default ""
         r ACL SETUSER hello2_a reset on >hello2_a_pass ~* resetchannels &hello2:* +@all
         r ACL SETUSER hello2_b reset on >hello2_b_pass ~* resetchannels &hello2:keep +@all
@@ -543,9 +543,6 @@ start_server {tags {"acl external:skip"}} {
 
         $rd HELLO 2 AUTH hello2_b hello2_b_pass
         assert_equal 2 [dict get [$rd read] proto]
-        set drop hello2:drop
-        set expected "*3\r\n\$11\r\nunsubscribe\r\n\$[string length $drop]\r\n$drop\r\n:1\r\n"
-        assert_equal $expected [$rd rawread [string length $expected]]
         assert_equal {hello2:drop 0} [r PUBSUB NUMSUB hello2:drop]
         assert_equal {hello2:keep 1} [r PUBSUB NUMSUB hello2:keep]
         $rd ACL WHOAMI

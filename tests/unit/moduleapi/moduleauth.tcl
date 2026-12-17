@@ -20,8 +20,8 @@ start_server {tags {"modules"}} {
     }
 
     foreach password {allow block_allow} {
-        foreach command {AUTH HELLO} {
-            test "$command module callback $password reports removed subscriptions after its reply" {
+        foreach command {AUTH HELLO2 HELLO3} {
+            test "$command module callback $password filters subscriptions with RESP3 pushes only" {
                 r auth default ""
                 r acl setuser foo reset on >pwd ~* resetchannels &modulecb:keep +@all
                 set rd [valkey_deferring_client]
@@ -35,12 +35,21 @@ start_server {tags {"modules"}} {
                     $rd AUTH foo $password
                     assert_equal OK [$rd read]
                 } else {
-                    $rd HELLO 2 AUTH foo $password
-                    assert_equal 2 [dict get [$rd read] proto]
+                    set proto [string index $command end]
+                    $rd HELLO $proto AUTH foo $password
+                    assert_equal $proto [dict get [$rd read] proto]
                 }
-                assert_equal {unsubscribe modulecb:drop 1} [$rd read]
+                if {$command ne "HELLO2"} {
+                    assert_equal {unsubscribe modulecb:drop 1} [$rd read]
+                }
                 assert_equal {modulecb:drop 0} [r PUBSUB NUMSUB modulecb:drop]
                 assert_equal {modulecb:keep 1} [r PUBSUB NUMSUB modulecb:keep]
+                $rd PING
+                if {$command eq "HELLO2"} {
+                    assert_equal {pong {}} [$rd read]
+                } else {
+                    assert_equal PONG [$rd read]
+                }
                 $rd close
                 r acl deluser foo
             }

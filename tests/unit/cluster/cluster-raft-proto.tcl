@@ -181,6 +181,30 @@ test "Raft proto: connect to cluster bus and exchange HELLO" {
     }
 }
 
+test "Raft proto: reject a HELLO address with an overlong IP" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set fake_id [string repeat "a" 40]
+        set fake_addr "127.0.0.1:9999@19999,good.host,shard-id=[string repeat b 40],voter=yes"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
+        test_defer [list close $fd]
+        set original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr]
+        set bad_shard [string repeat c 40]
+
+        foreach {iplen expected} {46 1 200 2} {
+            set long_ip [string repeat "1" $iplen]
+            raft_send $fd "HELLO $fake_id $long_ip:9999@19999,evil.host,shard-id=$bad_shard,voter=no"
+            wait_for_condition 50 100 {
+                [count_log_message 0 "Bad address in HELLO"] == $expected
+            } else {
+                fail "The overlong HELLO address was not rejected"
+            }
+            assert_equal $original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr]
+        }
+        assert_equal PONG [R 0 PING]
+    }
+}
+
 test "Raft proto: no outbound link to a node only known from its HELLO" {
     # A node that's not in the log and that we didn't MEET, e.g. a forgotten
     # node that reconnects before it resets, is only known from its HELLO. If
@@ -241,9 +265,8 @@ test "Raft proto: reconnect to a node until it answers our MEET" {
         } else {
             fail "The node didn't complete the handshake"
         }
-        # The link drops after the node timeout, when a node only known from
-        # its HELLO would be dropped right away.
-        after 1500
+        # Even late in the 6s joiner wait, an unanswered MEET must reconnect.
+        after 4500
         close $fd
 
         # The node reconnects, and the MEET returns once it's answered.
@@ -271,8 +294,8 @@ test "Raft proto: a new MEET to a node with an old unanswered MEET is kept until
         assert_match "MEET *" [raft_recv $fd1]
         raft_send $fd1 "HI $fake_id $fake_addr"
 
-        # Leave the first MEET unanswered for longer than 4 node timeouts.
-        after 4500
+        # Leave the first MEET unanswered past the 6s joiner timeout.
+        after 6500
 
         set listen [raft_listen port $fake_cport]
         set meet2 [valkey_deferring_client]
@@ -367,18 +390,20 @@ test "Raft proto: joiner reverts to leader after timeout" {
         set fake_addr "127.0.0.1:9996@19996,,tls-port=0,shard-id=[string repeat a 40]"
         set fd [raft_connect 127.0.0.1 $cport]
         raft_send $fd "HELLO $fake_id $fake_addr"
+        set start [clock milliseconds]
         raft_send $fd "MEET singleton"
         raft_recv $fd; raft_recv $fd
         assert_equal "joiner" [CI 0 cluster_raft_role]
         close $fd
 
-        # Timeout is 3x500ms = 1.5s. Wait up to 5s for slow CI.
+        # The 1000ms floor makes the joiner timeout 6s even with C = 500ms.
         set cid [CI 0 cluster_raft_cluster_id]
-        wait_for_condition 50 100 {
+        wait_for_condition 100 100 {
             [CI 0 cluster_raft_role] eq "leader"
         } else {
             fail "Joiner did not revert to leader"
         }
+        assert_morethan_equal [expr {[clock milliseconds] - $start}] 6000
 
         # The cluster ID is kept, so that a late NODE_JOIN can still add us.
         assert_equal $cid [CI 0 cluster_raft_cluster_id]
@@ -545,11 +570,7 @@ test "Raft proto: PRE_VOTE denied while leader lease is active" {
     }
 }
 
-test "Raft proto: PRE_VOTE granted after node-timeout even with randomized election timeout" {
-    # The leader lease uses the base node-timeout, not the randomized election
-    # timeout. If the lease used the randomized timeout (up to 2x node-timeout),
-    # a voter could incorrectly deny pre-votes from candidates that have
-    # legitimately detected a failed leader.
+test "Raft proto: PRE_VOTE lease expires at the minimum election timeout" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set cport [expr {[srv 0 port] + 10000}]
         set node_id [R 0 CLUSTER MYID]
@@ -577,13 +598,15 @@ test "Raft proto: PRE_VOTE granted after node-timeout even with randomized elect
         assert_equal "follower" [CI 0 cluster_raft_role]
         assert_equal $leader_id [CI 0 cluster_raft_leader]
 
-        # Leader goes silent. Wait just over node-timeout for lease to expire.
-        after 1100
-
-        # The old leader comes back as a candidate, sends PRE_VOTE_REQ.
-        # Its log is at least as up-to-date (same 2 entries at term 1).
+        # The same up-to-date candidate is denied while the lease is active.
         set prevote_term [expr {$term + 1}]
-        raft_send $fd1 "PRE_VOTE_REQ $leader_id $prevote_term 2 1"
+        set request "PRE_VOTE_REQ $leader_id $prevote_term 2 1"
+        raft_send $fd1 $request
+        assert_match "PRE_VOTE $term 0" [raft_recv $fd1]
+
+        # The lease expires after 500ms, even if the election timeout is longer.
+        after 600
+        raft_send $fd1 $request
         set reply [raft_recv $fd1]
         assert_match "PRE_VOTE $prevote_term 1" $reply
 
@@ -1386,7 +1409,7 @@ test "Raft proto: successful AE_ACK continues catch-up without a heartbeat" {
         # next AE, without waiting for a heartbeat or a new proposal.
         raft_send $fd "AE_ACK $term 1 [expr {$last + 1}] 0 0"
 
-        # Heartbeat interval is election_timeout/10 (>= 2s here).
+        # The heartbeat interval is 2.5s here.
         set reply [raft_recv $fd 1000]
         assert_match "AE *" $reply
         set fields [raft_ae_header $reply]
@@ -1567,12 +1590,15 @@ test "Raft proto: a new leader doesn't treat the old leader as failed if it vote
         set fd_a [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr]
         raft_send $fd_a "AE $a_id 2 0 0 2 0 2\n2 NODE_JOIN $node_id $node_addr voter\n2 NODE_JOIN $a_id $a_addr voter"
         assert_match "AE_ACK 2 1 2 *" [raft_recv $fd_a]
+        set last_ae [clock milliseconds]
         set out_a [raft_accept $listen_a]
         assert_match "HELLO *" [raft_recv $out_a]
         raft_send $out_a "HI $a_id $a_addr"
 
-        # A grants the pre-vote and the vote.
+        # Skip the first pre-vote so A's last AE is older than the node timeout.
+        raft_recv_until $out_a "PRE_VOTE_REQ *" 10000
         assert_match "PRE_VOTE_REQ $node_id 3 *" [raft_recv_until $out_a "PRE_VOTE_REQ *" 10000]
+        assert_morethan [expr {[clock milliseconds] - $last_ae}] 2000
         raft_send $out_a "PRE_VOTE 3 1"
         assert_match "VOTE_REQ $node_id 3 *" [raft_recv_until $out_a "VOTE_REQ *"]
         raft_send $out_a "VOTE 3 1"
@@ -1586,7 +1612,6 @@ test "Raft proto: a new leader doesn't treat the old leader as failed if it vote
         # first cron tick, since A's last AE was older than the node timeout.
         # The cron checks quorum freshness before it sends a heartbeat, so
         # the first heartbeat after the election's AE shows it stayed leader.
-        # Without ACKs, the leader drops the link after half the node timeout.
         for {set i 0} {$i < 2} {incr i} {
             if {[catch {raft_recv_until $out_a "AE *" 2000} ae]} {
                 fail "new leader stopped sending AEs (role [CI 0 cluster_raft_role])"
@@ -1600,11 +1625,9 @@ test "Raft proto: a new leader doesn't treat the old leader as failed if it vote
 }
 
 test "Raft proto: proposal waits for a new leader and ignores the old leader's REJECT" {
-    # The leader goes silent after receiving a proposal, and a new leader
-    # shows up more than 2x node-timeout later. The proposal is resent to the
-    # new leader, which restarts its expiry, so it commits more than 3x
-    # node-timeout after it was made instead of failing with TIMEOUT.
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+    # Resending to the new leader restarts the 2T timeout, so the proposal
+    # can still commit after its original deadline.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 500}} {
         set cport [expr {[srv 0 port] + 10000}]
         set node_id [R 0 CLUSTER MYID]
         set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
@@ -1637,9 +1660,8 @@ test "Raft proto: proposal waits for a new leader and ignores the old leader's R
         set propose [raft_recv_until $out_a "PROPOSE NODE_FORGET *"]
         set entry [string range $propose [string length "PROPOSE "] end]
 
-        # B becomes leader in term 2, more than 2x node-timeout later. The node
-        # resends the proposal to B.
-        after 2500
+        # B becomes leader in term 2 before the initial 2s timeout.
+        after 1250
         set fd_b [raft_connect_fake_node 127.0.0.1 $cport $b_id $b_addr]
         raft_send $fd_b "AE $b_id 2 3 1 4 0 2\n2 NOOP \n2 DEL_VOTER $a_id"
         assert_equal $propose [raft_recv_until $out_b "PROPOSE *"]
@@ -1656,13 +1678,14 @@ test "Raft proto: proposal waits for a new leader and ignores the old leader's R
             }
         }
 
-        # Applying B's demotion must wake the proposal even after A's reply.
-        after 1000
+        # Cross the original deadline. Applying B's demotion must still
+        # wake the proposal after A's late reply.
+        after 1250
         raft_send $fd_b "AE $b_id 2 5 2 5 0 0"
         assert_equal $propose [raft_recv_until $out_b "PROPOSE NODE_FORGET *" 1000]
         raft_send $fd_b "AE $b_id 2 5 2 6 0 1\n2 $entry"
         assert_equal {OK} [$rd read]
-        assert_morethan [expr {[clock milliseconds] - $start}] 3000
+        assert_morethan [expr {[clock milliseconds] - $start}] 2000
 
         $rd close
         foreach fd [list $fd_a $fd_b $out_a $out_b] {close $fd}
@@ -3205,7 +3228,8 @@ test "Raft proto: a joiner takes the cluster ID and term of the cluster that add
         set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr $cid]
         raft_send $fd "MEET cluster"
         assert_equal "ADD_ME" [raft_recv $fd]
-        wait_for_condition 50 100 {
+        # The joiner timeout is 6s, see "joiner reverts to leader after timeout".
+        wait_for_condition 100 100 {
             [CI 0 cluster_raft_role] eq "leader"
         } else {
             fail "Joiner did not revert to leader"

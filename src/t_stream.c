@@ -2551,7 +2551,10 @@ void xreadCommand(client *c) {
     size_t arraylen = 0;
     void *arraylen_ptr = NULL;
     for (int i = 0; i < streams_count; i++) {
-        robj *o = lookupKeyRead(c->db, c->argv[streams_arg + i]);
+        /* The ID parsing loop above already looked up each key with its side
+         * effects (stats, keymiss event, LRU/LFU, hot keys), so this second
+         * lookup must not count the access again. */
+        robj *o = lookupKeyReadWithFlags(c->db, c->argv[streams_arg + i], LOOKUP_NOEFFECTS);
         if (o == NULL) continue;
         stream *s = objectGetVal(o);
         streamID *gt = ids + i; /* ID must be greater than this. */

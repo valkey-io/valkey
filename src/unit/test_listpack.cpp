@@ -1059,18 +1059,54 @@ TEST_F(ListpackTest, listpackLpFindBatchRepeated) {
     unsigned char *found[5];
     sds strs[5] = {sdsnew("foo"), sdsnew("abc"), sdsnew("1024"), sdsnew("foo"), sdsnew("abc")};
 
-    ASSERT_EQ(lpFindBatch(lp, strs, 3, 0, found), 0);
-    ASSERT_EQ(lpFindBatch(lp, strs, 4, 0, found), 1);
-    ASSERT_EQ(lpFindBatch(lp, strs + 1, 4, 0, found), 1);
-    ASSERT_EQ(lpFindBatch(lp, strs, 5, 0, found), 1);
+    lpFindBatch(lp, strs, 5, 0, found);
     verifyEntry(found[0], (unsigned char *)"foo", 3);
     ASSERT_EQ(found[3], found[0]);
     ASSERT_EQ(found[1], nullptr);
     ASSERT_EQ(found[4], nullptr);
     verifyEntry(found[2], (unsigned char *)"1024", 4);
 
+    ASSERT_FALSE(lpBatchHasRepeated(strs, 0));
+    ASSERT_FALSE(lpBatchHasRepeated(strs, 3));
+    ASSERT_TRUE(lpBatchHasRepeated(strs, 4));
+    ASSERT_TRUE(lpBatchHasRepeated(strs + 1, 4));
+    ASSERT_FALSE(lpBatchHasRepeated(strs + 1, 3));
+
     lpFree(lp);
     for (int i = 0; i < 5; i++) sdsfree(strs[i]);
+}
+
+/* Only the end of a string is hashed, so strings of the same length that only
+ * differ at the start have the same hash. */
+TEST_F(ListpackTest, listpackLpFindBatchCollisions) {
+    sds strs[60];
+    char tail[100];
+    memset(tail, 'x', sizeof(tail));
+    unsigned char *lp = lpNew(0);
+    for (int i = 0; i < 60; i++) {
+        strs[i] = sdscatprintf(sdsempty(), "%02d%.*s", i, (int)sizeof(tail), tail);
+        if (i % 3) lp = lpAppend(lp, (unsigned char *)strs[i], sdslen(strs[i]));
+    }
+    compareFindBatch(lp, strs, 60, 0);
+    ASSERT_FALSE(lpBatchHasRepeated(strs, 60));
+    sdsfree(strs[59]);
+    strs[59] = sdsdup(strs[0]);
+    compareFindBatch(lp, strs, 60, 0);
+    ASSERT_TRUE(lpBatchHasRepeated(strs, 60));
+
+    lpFree(lp);
+    for (int i = 0; i < 60; i++) sdsfree(strs[i]);
+
+    /* Integers are hashed by value. These are multiples of the inverse of the
+     * multiplier of the hash function, so their hash is always 0. */
+    lp = lpNew(0);
+    for (int i = 0; i < 60; i++) {
+        strs[i] = sdsfromlonglong((long long)(i * 0xF1DE83E19937733DULL));
+        if (i % 3) lp = lpAppend(lp, (unsigned char *)strs[i], sdslen(strs[i]));
+    }
+    compareFindBatch(lp, strs, 60, 0);
+    lpFree(lp);
+    for (int i = 0; i < 60; i++) sdsfree(strs[i]);
 }
 
 TEST_F(ListpackTest, listpackLpFindBatchMaxSize) {
@@ -1081,7 +1117,8 @@ TEST_F(ListpackTest, listpackLpFindBatchMaxSize) {
         strs[i] = sdscatprintf(sdsempty(), "field:%d", i);
         lp = lpPrepend(lp, (unsigned char *)strs[i], sdslen(strs[i]));
     }
-    ASSERT_EQ(lpFindBatch(lp, strs, LP_FIND_BATCH_MAX_SIZE, 0, found), 0);
+    ASSERT_FALSE(lpBatchHasRepeated(strs, LP_FIND_BATCH_MAX_SIZE));
+    lpFindBatch(lp, strs, LP_FIND_BATCH_MAX_SIZE, 0, found);
     for (int i = 0; i < LP_FIND_BATCH_MAX_SIZE; i++) {
         verifyEntry(found[i], (unsigned char *)strs[i], sdslen(strs[i]));
         sdsfree(strs[i]);

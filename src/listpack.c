@@ -786,11 +786,20 @@ static inline uint64_t lpFindBatchMix(uint64_t h, uint64_t word) {
     return ((h << 5 | h >> 59) ^ word) * 0x9E3779B97F4A7C15ULL;
 }
 
-/* A fast hash of which the most significant bits depend on all of the string.
- * It's not seeded, so collisions can be crafted, but they only make
- * lpFindBatch() as slow as searching the strings one by one. */
+/* Only this many bytes at the end of a string are hashed. The requested strings
+ * can be a lot longer than any element of the listpack, and reading all of them
+ * would cost more than searching one by one, which compares the lengths first. */
+#define LP_FIND_BATCH_HASH_BYTES 64
+
+/* A fast hash of which the most significant bits depend on all of the hashed
+ * bytes. It's not seeded, so collisions can be crafted. The callers must not do
+ * more work for them than it takes to search the strings one by one. */
 static inline uint32_t lpFindBatchHash(const unsigned char *s, size_t len) {
     uint64_t h = len, word;
+    if (len > LP_FIND_BATCH_HASH_BYTES) {
+        s += len - LP_FIND_BATCH_HASH_BYTES;
+        len = LP_FIND_BATCH_HASH_BYTES;
+    }
     if (len >= sizeof(word)) {
         const unsigned char *last = s + len - sizeof(word);
         for (; s < last; s += sizeof(word)) {
@@ -811,35 +820,67 @@ static inline uint32_t lpFindBatchHash(const unsigned char *s, size_t len) {
     return (uint32_t)(lpFindBatchMix(h, word) >> 32);
 }
 
+static inline uint32_t lpFindBatchHashInteger(int64_t v) {
+    return (uint32_t)(lpFindBatchMix(0, (uint64_t)v) >> 32);
+}
+
+/* A hash table of the strings of a batch. Strings are identified by their index
+ * plus one, so that 0 ends a chain. */
+typedef struct {
+    uint32_t hashes[LP_FIND_BATCH_MAX_SIZE];
+    uint16_t next[LP_FIND_BATCH_MAX_SIZE];
+    uint16_t buckets[LP_FIND_BATCH_MAX_SIZE * 2]; /* The first 2^bits are used. */
+    int bits;
+} lpFindBatchTable;
+
+static inline void lpFindBatchTableInit(lpFindBatchTable *t, int count) {
+    assert(count >= 0 && count <= LP_FIND_BATCH_MAX_SIZE);
+    t->bits = 3;
+    while (1 << t->bits < count * 2) t->bits++;
+    memset(t->buckets, 0, sizeof(t->buckets[0]) << t->bits);
+}
+
+static inline uint16_t *lpFindBatchTableBucket(lpFindBatchTable *t, uint32_t hash) {
+    return &t->buckets[hash >> (32 - t->bits)];
+}
+
+static inline void lpFindBatchTableAdd(lpFindBatchTable *t, int i, uint32_t hash) {
+    uint16_t *bucket = lpFindBatchTableBucket(t, hash);
+    t->hashes[i] = hash;
+    t->next[i] = *bucket;
+    *bucket = i + 1;
+}
+
 /* Like calling lpFind() from the first entry for each of the 'count' strings in
  * 'strs', but walks the listpack only once. Sets found[i] to the entry equal to
- * strs[i], or to NULL if there is none. Returns 1 if a string is repeated in
- * 'strs', otherwise 0. 'count' can be at most LP_FIND_BATCH_MAX_SIZE. */
-int lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int skip, unsigned char **found) {
-    uint32_t hashes[LP_FIND_BATCH_MAX_SIZE];
-    uint16_t table[LP_FIND_BATCH_MAX_SIZE * 2]; /* Index in 'strs' plus one, or 0 if empty. */
-    uint64_t lengths = 0;                       /* Bitmap of the lengths, modulo 64, in 'strs'. */
-    int bits = 3;                               /* The size of the table is 2^bits. */
-    int repeated = 0, missing = count;
+ * strs[i], or to NULL if there is none. 'count' can be at most
+ * LP_FIND_BATCH_MAX_SIZE.
+ *
+ * The strings are only compared with entries of the same length, and never with
+ * each other. They may be repeated, and much longer than the entries. */
+void lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int skip, unsigned char **found) {
+    lpFindBatchTable table;
+    uint64_t lengths = 0; /* Bitmap of the lengths, modulo 64, of the strings that aren't integers. */
+    bool has_integers = false;
+    int missing = count;
 
-    assert(count >= 0 && count <= LP_FIND_BATCH_MAX_SIZE);
-
-    /* Build an open addressing hash table of the strings, at most half full. */
-    while (1 << bits < count * 2) bits++;
-    const uint32_t mask = (1U << bits) - 1;
-    memset(table, 0, sizeof(table[0]) << bits);
+    lpFindBatchTableInit(&table, count);
     for (int i = 0; i < count; i++) {
         size_t len = sdslen(strs[i]);
+        long long v;
+        uint32_t hash;
         found[i] = NULL;
-        hashes[i] = lpFindBatchHash((const unsigned char *)strs[i], len);
-        lengths |= 1ULL << (len & 63);
-        uint32_t slot = hashes[i] >> (32 - bits);
-        while (table[slot]) {
-            int j = table[slot] - 1;
-            if (hashes[j] == hashes[i] && sdslen(strs[j]) == len && memcmp(strs[j], strs[i], len) == 0) repeated = 1;
-            slot = (slot + 1) & mask;
+        /* A string that represents an integer is always encoded as an integer,
+         * see lpEncodeGetType(). Hash its value, so that the integers in the
+         * listpack don't have to be converted to strings. */
+        if (len < LP_INTBUF_SIZE && string2ll(strs[i], len, &v)) {
+            has_integers = true;
+            hash = lpFindBatchHashInteger(v);
+        } else {
+            lengths |= 1ULL << (len & 63);
+            hash = lpFindBatchHash((const unsigned char *)strs[i], len);
         }
-        table[slot] = i + 1;
+        lpFindBatchTableAdd(&table, i, hash);
     }
 
     /* Look up each entry of the listpack in the hash table. */
@@ -849,14 +890,19 @@ int lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int skip
     while (p && missing) {
         int64_t len;
         uint64_t entry_size = 0; /* initialized to avoid warning. */
-        unsigned char *value = lpGetWithSize(p, &len, intbuf, &entry_size);
+        unsigned char *value = lpGetWithSize(p, &len, NULL, &entry_size);
         /* Check the value doesn't reach outside the listpack before accessing it. */
         assert(p + entry_size < lp + lp_bytes);
-        if (lengths & (1ULL << (len & 63))) {
-            uint32_t hash = lpFindBatchHash(value, len);
-            for (uint32_t slot = hash >> (32 - bits); table[slot]; slot = (slot + 1) & mask) {
-                int i = table[slot] - 1;
-                if (hashes[i] == hash && !found[i] && sdslen(strs[i]) == (size_t)len && memcmp(strs[i], value, len) == 0) {
+        if (value ? (lengths & (1ULL << (len & 63))) != 0 : has_integers) {
+            int64_t v = len;
+            uint32_t hash = value ? lpFindBatchHash(value, len) : lpFindBatchHashInteger(v);
+            for (int i = *lpFindBatchTableBucket(&table, hash) - 1; i >= 0; i = table.next[i] - 1) {
+                if (table.hashes[i] != hash || found[i]) continue;
+                if (value == NULL) {
+                    len = ll2string((char *)intbuf, sizeof(intbuf), v);
+                    value = intbuf;
+                }
+                if (sdslen(strs[i]) == (size_t)len && memcmp(strs[i], value, len) == 0) {
                     found[i] = p;
                     missing--;
                 }
@@ -864,7 +910,26 @@ int lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int skip
         }
         for (unsigned int i = 0; p && i <= skip; i++) p = lpNext(lp, p);
     }
-    return repeated;
+}
+
+/* Returns true if one of the 'count' strings in 'strs' is repeated. 'count' can
+ * be at most LP_FIND_BATCH_MAX_SIZE.
+ *
+ * This compares the strings with each other, so use it only for strings that are
+ * small enough to be added to a listpack. */
+bool lpBatchHasRepeated(const sds *strs, int count) {
+    lpFindBatchTable table;
+
+    lpFindBatchTableInit(&table, count);
+    for (int i = 0; i < count; i++) {
+        size_t len = sdslen(strs[i]);
+        uint32_t hash = lpFindBatchHash((const unsigned char *)strs[i], len);
+        for (int j = *lpFindBatchTableBucket(&table, hash) - 1; j >= 0; j = table.next[j] - 1) {
+            if (table.hashes[j] == hash && sdslen(strs[j]) == len && memcmp(strs[j], strs[i], len) == 0) return true;
+        }
+        lpFindBatchTableAdd(&table, i, hash);
+    }
+    return false;
 }
 
 /* Insert, delete or replace the specified string element 'elestr' of length

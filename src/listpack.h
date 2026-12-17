@@ -35,6 +35,7 @@
 #ifndef __LISTPACK_H
 #define __LISTPACK_H
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include "sds.h"
@@ -96,7 +97,8 @@ unsigned long lpLength(unsigned char *lp);
 unsigned char *lpGet(unsigned char *p, int64_t *count, unsigned char *intbuf);
 unsigned char *lpGetValue(unsigned char *p, unsigned int *slen, long long *lval);
 unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uint32_t slen, unsigned int skip);
-int lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int skip, unsigned char **found);
+void lpFindBatch(unsigned char *lp, const sds *strs, int count, unsigned int skip, unsigned char **found);
+bool lpBatchHasRepeated(const sds *strs, int count);
 unsigned char *lpFirst(unsigned char *lp);
 unsigned char *lpLast(unsigned char *lp);
 unsigned char *lpNext(unsigned char *lp, unsigned char *p);

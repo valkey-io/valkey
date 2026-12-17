@@ -1731,15 +1731,16 @@ void hsetnxCommand(client *c) {
 
 /* Adds the field-value pairs in 'argv' to an empty listpack encoded hash, without
  * searching the listpack for each field. Returns the number of fields added, or 0
- * if a field is repeated, in which case the caller has to set them one by one. */
+ * if a field is repeated or it isn't worth it for this number of fields, in which
+ * case the caller has to set them one by one. */
 static int hashTypeFillEmptyListpack(robj *o, robj **argv, int num_fields) {
     sds keys[LP_FIND_BATCH_MAX_SIZE];
-    unsigned char *found[LP_FIND_BATCH_MAX_SIZE];
-    if (num_fields > LP_FIND_BATCH_MAX_SIZE) return 0;
+    if (num_fields < LP_FIND_BATCH_MIN_SIZE || num_fields > LP_FIND_BATCH_MAX_SIZE) return 0;
+
+    for (int i = 0; i < num_fields; i++) keys[i] = objectGetVal(argv[i * 2]);
+    if (lpBatchHasRepeated(keys, num_fields)) return 0;
 
     unsigned char *zl = objectGetVal(o);
-    for (int i = 0; i < num_fields; i++) keys[i] = objectGetVal(argv[i * 2]);
-    if (lpFindBatch(zl, keys, num_fields, 1, found)) return 0;
     for (int i = 0; i < num_fields * 2; i++) {
         sds s = objectGetVal(argv[i]);
         zl = lpAppend(zl, (unsigned char *)s, sdslen(s));
@@ -1762,7 +1763,7 @@ void hsetCommand(client *c) {
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
     int expired_overwritten = 0;
     int num_fields = (c->argc - 2) / 2;
-    if (o->encoding == OBJ_ENCODING_LISTPACK && num_fields >= LP_FIND_BATCH_MIN_SIZE && hashTypeLength(o) == 0) {
+    if (o->encoding == OBJ_ENCODING_LISTPACK && hashTypeLength(o) == 0) {
         created = hashTypeFillEmptyListpack(o, c->argv + 2, num_fields);
     }
     for (i = created ? c->argc : 2; i < c->argc; i += 2) {

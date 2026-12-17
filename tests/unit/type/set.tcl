@@ -974,6 +974,7 @@ foreach type {single multiple single_multiple} {
         for {set i 0} {$i < 3000} {incr i} { r sadd myset "m$i" }
         assert_encoding hashtable myset
         set repl [attach_to_replication_stream]
+        test_defer [list close_replication_stream $repl]
         set res [r spop myset 1500]
         r set done 1
 
@@ -990,7 +991,6 @@ foreach type {single multiple single_multiple} {
         }
         assert_equal {multi {srem myset 1024} {srem myset 476} exec} $cmds
         assert_equal [lsort $res] [lsort $removed]
-        close_replication_stream $repl
     } {} {needs:repl}
 
     test "SPOP new implementation: code path #1 propagate as DEL or UNLINK" {
@@ -1033,21 +1033,22 @@ foreach type {single multiple single_multiple} {
         r del ordinary{t} variants{t}
         set ordinary {}
         set variants {}
-        # The variants are 10000 distinct spellings of "aaaaaaaaaaaaaa" in mixed case.
-        for {set i 0} {$i < 10000} {incr i} {
+        # The variants are 200000 distinct spellings of "aaaaaaaaaaaaaaaaaa" in mixed case.
+        for {set i 0} {$i < 200000} {incr i} {
             binary scan [binary format I $i] B32 bits
-            lappend ordinary x[format %013d $i]
-            lappend variants [string map {0 a 1 A} [string range $bits 18 end]]
+            lappend ordinary x[format %017d $i]
+            lappend variants [string map {0 a 1 A} [string range $bits 14 end]]
         }
         r sadd ordinary{t} {*}$ordinary
         r sadd variants{t} {*}$variants
 
+        # The count is small enough to collect the members in a temporary table.
         # Take the fastest of several runs so one stall on a slow host does not fail the test.
         foreach key {ordinary variants} {
             set ${key}_usec {}
             for {set j 0} {$j < 3} {incr j} {
                 r config resetstat
-                r srandmember $key{t} 5000
+                r srandmember $key{t} 10000
                 regexp {usec=(\d+)} [cmdrstat srandmember r] _ usec
                 lappend ${key}_usec $usec
             }
@@ -1055,7 +1056,7 @@ foreach type {single multiple single_multiple} {
         set ordinary_usec [tcl::mathfunc::min {*}$ordinary_usec]
         set variants_usec [tcl::mathfunc::min {*}$variants_usec]
         r del ordinary{t} variants{t}
-        assert_lessthan $variants_usec [expr {10 * $ordinary_usec + 100000}]
+        assert_lessthan $variants_usec [expr {10 * $ordinary_usec + 50000}]
     } {} {needs:config-resetstat}
 
     # Make sure we can distinguish between an empty array and a null response
@@ -1232,26 +1233,28 @@ foreach type {single multiple single_multiple} {
         }
     }
 
-    test "SRANDMEMBER with <count> distribution on a big set" {
-        r del myset
-        for {set i 0} {$i < 200} {incr i} {
-            r sadd myset "m$i"
-        }
-        assert_encoding hashtable myset
-        set members [lsort [r smembers myset]]
-
-        # Use a count that visits all the elements, and a small one that picks
-        # random elements one by one.
-        foreach count {150 20 5} {
-            set allkey {}
-            for {set i 0} {$i < 8000 / $count} {incr i} {
-                set res [r srandmember myset $count]
-                assert_equal $count [llength [lsort -unique $res]]
-                lappend allkey {*}$res
+    foreach {enc prefix} {hashtable m intset {}} {
+        test "SRANDMEMBER with <count> distribution on a big set - $enc" {
+            r del myset
+            for {set i 0} {$i < 200} {incr i} {
+                r sadd myset "$prefix$i"
             }
-            assert_equal $members [lsort -unique $allkey]
-            # df = 199, 300 means 0.00001 probability
-            assert_lessthan [chi_square_value $allkey] 300
+            assert_encoding $enc myset
+            set members [lsort [r smembers myset]]
+
+            # Use a count that visits all the elements, and a small one that picks
+            # random elements one by one.
+            foreach count {150 20 5} {
+                set allkey {}
+                for {set i 0} {$i < 8000 / $count} {incr i} {
+                    set res [r srandmember myset $count]
+                    assert_equal $count [llength [lsort -unique $res]]
+                    lappend allkey {*}$res
+                }
+                assert_equal $members [lsort -unique $allkey]
+                # df = 199, 300 means 0.00001 probability
+                assert_lessthan [chi_square_value $allkey] 300
+            }
         }
     }
 

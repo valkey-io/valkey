@@ -951,7 +951,8 @@ void spopWithCountCommand(client *c) {
             len = sdslen(next);
             addReplyBulkCBuffer(c, str, len);
             propargv[propindex++] = createStringObject(str, len);
-            serverAssert(hashtableDelete(ht, next));
+            bool deleted = hashtableDelete(ht, next);
+            serverAssert(deleted);
             /* Replicate/AOF this command as an SREM operation */
             if (propindex == 2 + batchsize) {
                 alsoPropagate(c->db->id, propargv, propindex, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);

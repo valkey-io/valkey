@@ -48,8 +48,13 @@ set ::next_test 0
 
 set ::host 127.0.0.1
 set ::port 6379; # port for external server
-set ::baseport 21111; # initial port for spawned servers
+set ::baseport 11111; # initial port for spawned servers
 set ::portcount 8000; # we don't wanna use more than 10000 to avoid collision with cluster bus ports
+# Cluster bus ports are client port + 10000, so baseport + portcount +
+# 10000 needs to stay below 32768 (Linux's ephemeral port floor).
+# Otherwise an unrelated outbound connection can grab a bus port as its
+# own ephemeral source port, leaving it in TIME_WAIT right when a test
+# tries to rebind it.
 set ::traceleaks 0
 set ::valgrind 0
 set ::durable 0

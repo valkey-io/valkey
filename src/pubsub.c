@@ -156,7 +156,7 @@ void addReplyPubsubSubscribed(client *c, robj *channel, pubsubtype type) {
  * Channel can be NULL: this is useful when the client sends a mass
  * unsubscribe command but there are no channels to unsubscribe from: we
  * still send a notification. */
-void addReplyPubsubUnsubscribed(client *c, robj *channel, pubsubtype type) {
+static void addReplyPubsubUnsubscribedWithCount(client *c, robj *channel, pubsubtype type, int count) {
     struct ClientFlags old_flags = c->flag;
     c->flag.pushing = 1;
     if (c->resp == 2)
@@ -168,8 +168,12 @@ void addReplyPubsubUnsubscribed(client *c, robj *channel, pubsubtype type) {
         addReplyBulk(c, channel);
     else
         addReplyNull(c);
-    addReplyLongLong(c, type.subscriptionCount(c));
+    addReplyLongLong(c, count);
     if (!old_flags.pushing) c->flag.pushing = 0;
+}
+
+void addReplyPubsubUnsubscribed(client *c, robj *channel, pubsubtype type) {
+    addReplyPubsubUnsubscribedWithCount(c, channel, type, type.subscriptionCount(c));
 }
 
 /* Send the pubsub pattern subscription notification to the client. */
@@ -190,7 +194,7 @@ void addReplyPubsubPatSubscribed(client *c, robj *pattern) {
  * Pattern can be NULL: this is useful when the client sends a mass
  * punsubscribe command but there are no pattern to unsubscribe from: we
  * still send a notification. */
-void addReplyPubsubPatUnsubscribed(client *c, robj *pattern) {
+static void addReplyPubsubPatUnsubscribedWithCount(client *c, robj *pattern, int count) {
     struct ClientFlags old_flags = c->flag;
     c->flag.pushing = 1;
     if (c->resp == 2)
@@ -202,8 +206,12 @@ void addReplyPubsubPatUnsubscribed(client *c, robj *pattern) {
         addReplyBulk(c, pattern);
     else
         addReplyNull(c);
-    addReplyLongLong(c, clientSubscriptionsCount(c));
+    addReplyLongLong(c, count);
     if (!old_flags.pushing) c->flag.pushing = 0;
+}
+
+void addReplyPubsubPatUnsubscribed(client *c, robj *pattern) {
+    addReplyPubsubPatUnsubscribedWithCount(c, pattern, clientSubscriptionsCount(c));
 }
 
 /*-----------------------------------------------------------------------------
@@ -258,10 +266,91 @@ void unmarkClientAsPubSub(client *c) {
     }
 }
 
+enum {
+    PENDING_AUTH_UNSUB_CHANNEL,
+    PENDING_AUTH_UNSUB_PATTERN,
+    PENDING_AUTH_UNSUB_SHARD,
+};
+
+static hashtable *pendingAuthUnsubscribes(client *c, int kind) {
+    if (!server.in_exec || c != server.current_client || !c->mstate) return NULL;
+    return c->mstate->pending_pubsub_auth_unsub[kind];
+}
+
+static void rememberAuthUnsubscribe(client *c, robj *name, int kind) {
+    hashtable **pending = &c->mstate->pending_pubsub_auth_unsub[kind];
+    if (!*pending) *pending = hashtableCreate(&objectHashtableType);
+    if (hashtableAdd(*pending, name)) incrRefCount(name);
+}
+
+static void forgetAuthUnsubscribe(client *c, robj *name, int kind) {
+    hashtable *pending = pendingAuthUnsubscribes(c, kind);
+    if (pending) hashtableDelete(pending, name);
+}
+
+static hashtable *activeAuthSubscriptions(client *c, int kind) {
+    if (kind == PENDING_AUTH_UNSUB_PATTERN) return c->pubsub_data->pubsub_patterns;
+    if (kind == PENDING_AUTH_UNSUB_SHARD) return c->pubsub_data->pubsubshard_channels;
+    return c->pubsub_data->pubsub_channels;
+}
+
+/* Membership is removed at AUTH time, including inside EXEC. Only the notice
+ * waits: commands later in the transaction must not publish to a revoked
+ * subscription, and the notice must use the final protocol and state. */
+void pubsubFlushAuthUnsubscribeNotifications(client *c) {
+    if (!c->mstate || !c->pubsub_data) return;
+
+    int global_count = clientSubscriptionsCount(c);
+    int shard_count = clientShardSubscriptionsCount(c);
+
+    /* Count notices still owed to the client. Each notice then steps down to
+     * the real final count, including when several names were removed. */
+    for (int kind = 0; kind < 3; kind++) {
+        hashtable *pending = c->mstate->pending_pubsub_auth_unsub[kind];
+        if (!pending) continue;
+
+        hashtable *active = activeAuthSubscriptions(c, kind);
+
+        hashtableIterator iter;
+        void *name;
+        hashtableInitIterator(&iter, pending, 0);
+        while (hashtableNext(&iter, &name)) {
+            if (hashtableFind(active, name, NULL)) continue;
+            if (kind == PENDING_AUTH_UNSUB_SHARD)
+                shard_count++;
+            else
+                global_count++;
+        }
+        hashtableCleanupIterator(&iter);
+    }
+
+    for (int kind = 0; kind < 3; kind++) {
+        hashtable *pending = c->mstate->pending_pubsub_auth_unsub[kind];
+        if (!pending) continue;
+
+        hashtable *active = activeAuthSubscriptions(c, kind);
+        hashtableIterator iter;
+        void *name;
+        hashtableInitIterator(&iter, pending, 0);
+        while (hashtableNext(&iter, &name)) {
+            if (hashtableFind(active, name, NULL)) continue;
+            if (kind == PENDING_AUTH_UNSUB_PATTERN)
+                addReplyPubsubPatUnsubscribedWithCount(c, name, --global_count);
+            else if (kind == PENDING_AUTH_UNSUB_SHARD)
+                addReplyPubsubUnsubscribedWithCount(c, name, pubSubShardType, --shard_count);
+            else
+                addReplyPubsubUnsubscribedWithCount(c, name, pubSubType, --global_count);
+        }
+        hashtableCleanupIterator(&iter);
+    }
+}
+
 /* A subscription survives a user change only if the newly authenticated user
  * can subscribe to its channel or pattern. */
 void pubsubRemoveUnauthorizedSubscriptions(client *c) {
     if (!c->pubsub_data) return;
+
+    int defer = server.in_exec && c == server.current_client && c->mstate;
 
     hashtableIterator iter;
     void *name;
@@ -269,24 +358,30 @@ void pubsubRemoveUnauthorizedSubscriptions(client *c) {
     hashtableInitIterator(&iter, c->pubsub_data->pubsub_channels, HASHTABLE_ITER_SAFE);
     while (hashtableNext(&iter, &name)) {
         robj *channel = name;
-        if (ACLUserCheckChannelPerm(c->user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribeChannel(c, channel, 1, pubSubType);
+        if (ACLUserCheckChannelPerm(c->user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL) {
+            if (defer) rememberAuthUnsubscribe(c, channel, PENDING_AUTH_UNSUB_CHANNEL);
+            pubsubUnsubscribeChannel(c, channel, !defer, pubSubType);
+        }
     }
     hashtableCleanupIterator(&iter);
 
     hashtableInitIterator(&iter, c->pubsub_data->pubsub_patterns, HASHTABLE_ITER_SAFE);
     while (hashtableNext(&iter, &name)) {
         robj *pattern = name;
-        if (ACLUserCheckChannelPerm(c->user, objectGetVal(pattern), 1) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribePattern(c, pattern, 1);
+        if (ACLUserCheckChannelPerm(c->user, objectGetVal(pattern), 1) == ACL_DENIED_CHANNEL) {
+            if (defer) rememberAuthUnsubscribe(c, pattern, PENDING_AUTH_UNSUB_PATTERN);
+            pubsubUnsubscribePattern(c, pattern, !defer);
+        }
     }
     hashtableCleanupIterator(&iter);
 
     hashtableInitIterator(&iter, c->pubsub_data->pubsubshard_channels, HASHTABLE_ITER_SAFE);
     while (hashtableNext(&iter, &name)) {
         robj *channel = name;
-        if (ACLUserCheckChannelPerm(c->user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL)
-            pubsubUnsubscribeChannel(c, channel, 1, pubSubShardType);
+        if (ACLUserCheckChannelPerm(c->user, objectGetVal(channel), 0) == ACL_DENIED_CHANNEL) {
+            if (defer) rememberAuthUnsubscribe(c, channel, PENDING_AUTH_UNSUB_SHARD);
+            pubsubUnsubscribeChannel(c, channel, !defer, pubSubShardType);
+        }
     }
     hashtableCleanupIterator(&iter);
 
@@ -363,6 +458,7 @@ int pubsubSubscribeChannel(client *c, robj *channel, pubsubtype type) {
         c->pubsub_data->pubsub_object_mem += getStringObjectMemory(channel);
     }
     /* Notify the client */
+    forgetAuthUnsubscribe(c, channel, type.shard ? PENDING_AUTH_UNSUB_SHARD : PENDING_AUTH_UNSUB_CHANNEL);
     addReplyPubsubSubscribed(c, channel, type);
     return retval;
 }
@@ -402,6 +498,7 @@ int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype ty
     }
     /* Notify the client */
     if (notify) {
+        forgetAuthUnsubscribe(c, channel, type.shard ? PENDING_AUTH_UNSUB_SHARD : PENDING_AUTH_UNSUB_CHANNEL);
         addReplyPubsubUnsubscribed(c, channel, type);
     }
     decrRefCount(channel); /* it is finally safe to release it */
@@ -425,6 +522,7 @@ void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot) {
             client *c = next_client;
             int retval = hashtableDelete(c->pubsub_data->pubsubshard_channels, channel);
             serverAssertWithInfo(c, channel, retval);
+            forgetAuthUnsubscribe(c, channel, PENDING_AUTH_UNSUB_SHARD);
             addReplyPubsubUnsubscribed(c, channel, pubSubShardType);
             /* If the client has no other pubsub subscription,
              * move out of pubsub mode. */
@@ -465,6 +563,7 @@ bool pubsubSubscribePattern(client *c, robj *pattern) {
         c->pubsub_data->pubsub_object_mem += getStringObjectMemory(pattern);
     }
     /* Notify the client */
+    forgetAuthUnsubscribe(c, pattern, PENDING_AUTH_UNSUB_PATTERN);
     addReplyPubsubPatSubscribed(c, pattern);
     return pattern_added;
 }
@@ -491,7 +590,10 @@ int pubsubUnsubscribePattern(client *c, robj *pattern, int notify) {
         decrRefCount(popped);
     }
     /* Notify the client */
-    if (notify) addReplyPubsubPatUnsubscribed(c, pattern);
+    if (notify) {
+        forgetAuthUnsubscribe(c, pattern, PENDING_AUTH_UNSUB_PATTERN);
+        addReplyPubsubPatUnsubscribed(c, pattern);
+    }
     decrRefCount(pattern);
     return pattern_deleted;
 }

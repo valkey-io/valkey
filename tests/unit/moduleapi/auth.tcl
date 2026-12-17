@@ -96,6 +96,32 @@ start_server {tags {"modules"}} {
 
     }
 
+    test {Module API user switch in MULTI removes subscription immediately} {
+        r auth default ""
+        r ACL SETUSER module_multi_a reset on >module_multi_a_pass ~* resetchannels &module:multi +@all
+        test_defer {r ACL DELUSER module_multi_a module_multi_b}
+        r ACL SETUSER module_multi_b reset on >module_multi_b_pass ~* resetchannels +@all
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH module_multi_a module_multi_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE module:multi
+        $rd read
+        $rd MULTI
+        assert_equal OK [$rd read]
+        $rd auth.authrealuser module_multi_b
+        assert_equal QUEUED [$rd read]
+        $rd EXEC
+        assert_equal 1 [llength [$rd read]]
+        assert_equal {unsubscribe module:multi 0} [$rd read]
+        assert_equal {module:multi 0} [r PUBSUB NUMSUB module:multi]
+        $rd PING
+        assert_equal PONG [$rd read]
+    }
+
     test {modules can redact arguments} {
         r config set slowlog-log-slower-than 0
         r slowlog reset

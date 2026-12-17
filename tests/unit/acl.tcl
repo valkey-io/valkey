@@ -669,6 +669,162 @@ start_server {tags {"acl external:skip"}} {
             $rd PING
             assert_equal PONG [$rd read]
         }
+
+        test {MULTI reauthentication keeps the final RESP2 subscription state} {
+            r AUTH default ""
+            r ACL SETUSER multi_order_a reset on >multi_order_a_pass ~* resetchannels &multi:order +@all
+            test_defer {r ACL DELUSER multi_order_a multi_order_b}
+            r ACL SETUSER multi_order_b reset on >multi_order_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd AUTH multi_order_a multi_order_a_pass
+            assert_equal OK [$rd read]
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:order
+            assert_equal QUEUED [$rd read]
+            $rd AUTH multi_order_b multi_order_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd AUTH multi_order_a multi_order_a_pass
+            assert_equal QUEUED [$rd read]
+            $rd SUBSCRIBE multi:order
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {{subscribe multi:order 1} OK OK {subscribe multi:order 1}} [$rd read]
+            assert_equal {multi:order 1} [r PUBSUB NUMSUB multi:order]
+            $rd PING
+            assert_equal {pong {}} [$rd read]
+        }
+
+        test {Explicit UNSUBSCRIBE in MULTI supersedes an AUTH removal} {
+            r AUTH default ""
+            r ACL SETUSER multi_explicit_a reset on >multi_explicit_a_pass ~* resetchannels \
+                &multi:explicit +@all
+            test_defer {r ACL DELUSER multi_explicit_a multi_explicit_b}
+            r ACL SETUSER multi_explicit_b reset on >multi_explicit_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_explicit_a multi_explicit_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:explicit
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd AUTH multi_explicit_b multi_explicit_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd AUTH multi_explicit_a multi_explicit_a_pass
+            assert_equal QUEUED [$rd read]
+            $rd UNSUBSCRIBE multi:explicit
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {OK OK {unsubscribe multi:explicit 0}} [$rd read]
+            $rd PING
+            assert_equal PONG [$rd read]
+            assert_equal {multi:explicit 0} [r PUBSUB NUMSUB multi:explicit]
+        }
+
+        test {MULTI reauthentication uses the final RESP3 protocol for pushes} {
+            r AUTH default ""
+            r ACL SETUSER multi_proto_a reset on >multi_proto_a_pass ~* resetchannels &multi:proto +@all
+            test_defer {r ACL DELUSER multi_proto_a multi_proto_b}
+            r ACL SETUSER multi_proto_b reset on >multi_proto_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_proto_a multi_proto_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:proto
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd HELLO 2 AUTH multi_proto_b multi_proto_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd HELLO 3
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            set exec_reply [$rd read]
+            assert_equal 2 [dict get [lindex $exec_reply 0] proto]
+            assert_equal 3 [dict get [lindex $exec_reply 1] proto]
+            set drop multi:proto
+            set expected ">3\r\n\$11\r\nunsubscribe\r\n\$[string length $drop]\r\n$drop\r\n:0\r\n"
+            assert_equal $expected [$rd rawread [string length $expected]]
+            assert_equal {multi:proto 0} [r PUBSUB NUMSUB multi:proto]
+            $rd PING
+            assert_equal PONG [$rd read]
+        }
+
+        test {AUTH in MULTI stops keyspace events before the next command} {
+            r AUTH default ""
+            r ACL SETUSER multi_event_a reset on >multi_event_a_pass ~* resetchannels \
+                &__keyspace@0__:multi_event_secret +@all
+            test_defer {r ACL DELUSER multi_event_a multi_event_b}
+            r ACL SETUSER multi_event_b reset on >multi_event_b_pass ~* resetchannels +@all
+            set old_events [dict get [r CONFIG GET notify-keyspace-events] notify-keyspace-events]
+            test_defer [list r CONFIG SET notify-keyspace-events $old_events]
+            r CONFIG SET notify-keyspace-events K\$
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_event_a multi_event_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE __keyspace@0__:multi_event_secret
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd AUTH multi_event_b multi_event_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd SET multi_event_secret value
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {OK OK} [$rd read]
+            assert_equal {unsubscribe __keyspace@0__:multi_event_secret 0} [$rd read]
+            $rd PING
+            assert_equal PONG [$rd read]
+            assert_equal {__keyspace@0__:multi_event_secret 0} \
+                [r PUBSUB NUMSUB __keyspace@0__:multi_event_secret]
+        }
+
+        test {AUTH in MULTI reports direct pattern and shard removals} {
+            r AUTH default ""
+            r ACL SETUSER multi_all_a reset on >multi_all_a_pass ~* resetchannels \
+                &multi:all:direct &multi:all:pattern* &multi:all:shard +@all
+            test_defer {r ACL DELUSER multi_all_a multi_all_b}
+            r ACL SETUSER multi_all_b reset on >multi_all_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_all_a multi_all_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:all:direct
+            $rd read
+            $rd PSUBSCRIBE multi:all:pattern*
+            $rd read
+            $rd SSUBSCRIBE multi:all:shard
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd AUTH multi_all_b multi_all_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {OK} [$rd read]
+            assert_equal {unsubscribe multi:all:direct 1} [$rd read]
+            assert_equal {punsubscribe multi:all:pattern* 0} [$rd read]
+            assert_equal {sunsubscribe multi:all:shard 0} [$rd read]
+            $rd PING
+            assert_equal PONG [$rd read]
+            assert_equal {multi:all:direct 0} [r PUBSUB NUMSUB multi:all:direct]
+            assert_equal {multi:all:shard 0} [r PUBSUB SHARDNUMSUB multi:all:shard]
+        }
     }
 
     test {blocked command gets rejected when reprocessed after permission change} {

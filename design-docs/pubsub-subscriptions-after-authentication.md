@@ -14,6 +14,15 @@ encodes them as Pub/Sub arrays. `AUTH` sends its normal reply before the
 notifications. `HELLO` with `AUTH` sends its handshake reply first, then uses
 the negotiated RESP version for the notifications.
 
+During `EXEC`, a successful user change removes denied subscriptions before
+the next queued command runs. The server records the removed names and sends
+remaining unsubscribe notifications after the `EXEC` reply, using the final
+RESP version. Their counts step down to the final subscription count. A later
+explicit subscribe or unsubscribe acknowledgement for a
+name supersedes its pending authentication notification. This preserves the
+client's final subscription state without allowing a later command in the
+transaction to publish to a denied subscription.
+
 RESP2 clients can encounter a notification after `HELLO 2 AUTH` on an existing
 RESP3 subscription, or after a transaction queues `SUBSCRIBE` followed by
 `AUTH`. A client using either sequence must consume the resulting unsubscribe

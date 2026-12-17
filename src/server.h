@@ -1037,6 +1037,8 @@ typedef struct multiState {
     hashtable **watched_keys_by_db; /* Per-db hashtable for O(1) watched key lookup.
                                        Array of size server.dbnum, lazily allocated.
                                        Each hashtable stores watchedKey* directly. */
+    hashtable *pending_pubsub_auth_unsub[3]; /* Channel, pattern, and shard names removed by
+                                               authentication during EXEC. */
     int transaction_db_id;          /* Currently SELECTed DB id in transaction context */
 } multiState;
 
@@ -3935,6 +3937,7 @@ int pubsubUnsubscribeAllChannels(client *c, int notify);
 int pubsubUnsubscribeShardAllChannels(client *c, int notify);
 void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot);
 int pubsubUnsubscribeAllPatterns(client *c, int notify);
+void pubsubFlushAuthUnsubscribeNotifications(client *c);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
 void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk);

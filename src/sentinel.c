@@ -5086,6 +5086,11 @@ int sentinelStartFailoverIfNeeded(sentinelValkeyInstance *primary) {
  *    replica_primary_host instead of role_reported still allows failover
  *    recovery if a real replica was already promoted by a leader Sentinel that
  *    crashed before broadcasting the new configuration.
+ *    Trade-off: if the current primary goes down and a former primary restarts
+ *    as role:master while no other eligible replica exists, +convert-to-slave
+ *    cannot run while the primary is down, so failover intentionally aborts
+ *    with no-good-slave (consistent with rule 4) until the current primary
+ *    returns or an operator intervenes via SENTINEL REMOVE / SENTINEL MONITOR.
  *
  * Among all the replicas matching the above conditions we select the replica
  * with, in order of sorting key:

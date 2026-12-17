@@ -77,7 +77,9 @@ proc restore_replica_priorities {} {
 }
 
 test "Unconverted former primary does not beat a healthy lower-priority replica" {
-    setup_fast_sentinel_periods 10000
+    # Hold +convert-to-slave (4 * publish-period = 40 min) so slow runners
+    # cannot convert old primary 0 before failover #2 runs.
+    setup_fast_sentinel_periods 600000
     restore_replica_priorities
 
     # Replica 1 will be promoted first; replicas 2..4 have a lower priority
@@ -122,8 +124,6 @@ test "Unconverted former primary does not beat a healthy lower-priority replica"
 
     # Confirm old primary 0 is still unconverted (role:master, stale data) and
     # all Sentinels have fresh INFO from both 0 and 2..4.
-    assert_equal master [RI 0 role]
-    assert_equal "" [R 0 GET post_failover_key]
     wait_for_replica_field [RPort 0] role-reported master
     wait_for_replica_fresh_info [RPort 0] 2000
     foreach vid {2 3 4} {
@@ -131,6 +131,11 @@ test "Unconverted former primary does not beat a healthy lower-priority replica"
         wait_for_replica_field [RPort $vid] master-port [RPort 1]
         wait_for_replica_field [RPort $vid] slave-priority 150
         wait_for_replica_fresh_info [RPort $vid] 2000
+    }
+    assert_equal master [RI 0 role]
+    assert_equal "" [R 0 GET post_failover_key]
+    foreach_sentinel_id sid {
+        assert_equal "?" [dict get [get_replica_dict $sid [RPort 0]] master-host]
     }
 
     # Failover #2: kill current primary 1. Sentinel must select one of the
@@ -156,7 +161,7 @@ test "Unconverted former primary does not beat a healthy lower-priority replica"
 source "../tests/includes/init-tests.tcl"
 
 test "Unconverted former primary with replica-priority 0 is not promoted" {
-    setup_fast_sentinel_periods 10000
+    setup_fast_sentinel_periods 600000
     restore_replica_priorities
 
     # Configure old primary 0 and replicas 2..4 with replica-priority 0 so
@@ -192,6 +197,10 @@ test "Unconverted former primary with replica-priority 0 is not promoted" {
 
     # Failover #2 must be rejected with NOGOODSLAVE rather than promoting
     # unconverted old primary 0 in violation of replica-priority 0.
+    assert_equal master [RI 0 role]
+    foreach_sentinel_id sid {
+        assert_equal "?" [dict get [get_replica_dict $sid [RPort 0]] master-host]
+    }
     assert_error {*NOGOODSLAVE*} {S 0 SENTINEL FAILOVER mymaster}
 
     # Once +convert-to-slave runs, 0 becomes a replica of 1 and reports its
@@ -225,7 +234,7 @@ test "Unconverted former primary with replica-priority 0 is not promoted" {
 source "../tests/includes/init-tests.tcl"
 
 test "Real replica already promoted (crash-after-promotion) remains selectable" {
-    setup_fast_sentinel_periods 10000
+    setup_fast_sentinel_periods 600000
     restore_replica_priorities
 
     # Make replica 1 the sole eligible replica.
@@ -277,5 +286,119 @@ test "Real replica already promoted (crash-after-promotion) remains selectable" 
         } else {
             fail "Sentinel $sid did not recover crash-after-promotion to replica 1"
         }
+    }
+}
+
+source "../tests/includes/init-tests.tcl"
+
+proc any_sentinel_logged_after {offsets pattern} {
+    foreach_sentinel_id sid {
+        set fd [open "sentinel_$sid/log.txt" r]
+        seek $fd [dict get $offsets $sid]
+        set data [read $fd]
+        close $fd
+        if {[string match $pattern $data]} {
+            return 1
+        }
+    }
+    return 0
+}
+
+test "Double failure: restarted unconverted former primary aborts failover until current primary returns" {
+    setup_fast_sentinel_periods 200
+    restore_replica_priorities
+
+    foreach_sentinel_id sid {
+        S $sid SENTINEL SET mymaster failover-timeout 2000
+    }
+    test_defer {
+        foreach_sentinel_id sid {
+            S $sid SENTINEL SET mymaster failover-timeout 10000
+        }
+    }
+
+    # Only instances 0 and 1 can be promoted (simulating a 1-primary 1-replica
+    # pair where P0 dies, P1 takes writes, then P1 becomes unreachable while P0
+    # is down and P0 restarts as an unconverted primary).
+    R 1 CONFIG SET replica-priority 100
+    foreach vid {2 3 4} {
+        R $vid CONFIG SET replica-priority 0
+    }
+    wait_for_replica_field [RPort 1] slave-priority 100
+    foreach vid {2 3 4} {
+        wait_for_replica_field [RPort $vid] slave-priority 0
+    }
+
+    set p0_port [RPort 0]
+    set p1_port [RPort 1]
+
+    # Failover #1: P0 dies, Sentinels promote P1.
+    kill_instance valkey 0
+    test_defer {
+        if {[get_instance_attrib valkey 0 pid] == -1} {
+            restart_instance valkey 0
+        }
+    }
+    foreach_sentinel_id sid {
+        wait_for_condition 1000 50 {
+            [lindex [S $sid SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster] 1] == $p1_port
+        } else {
+            fail "Sentinel $sid did not promote P1"
+        }
+    }
+
+    # Write a key only on P1, then pause P1 while P0 is still down.
+    R 1 SET p1_only_key p1_only_val
+    set p1_pid [get_instance_attrib valkey 1 pid]
+    pause_process $p1_pid
+    foreach_sentinel_id sid {
+        wait_for_condition 1000 50 {
+            [string match "*o_down*" [dict get [S $sid SENTINEL PRIMARY mymaster] flags]]
+        } else {
+            fail "Sentinel $sid did not mark P1 as ODOWN"
+        }
+    }
+
+    # Restart P0 while P1 is down. Because P1 is not sane, +convert-to-slave
+    # cannot run and P0 remains role:master with replica_primary_host == NULL.
+    restart_instance valkey 0
+    assert_equal master [RI 0 role]
+    assert_equal "" [R 0 GET p1_only_key]
+    wait_for_replica_field $p0_port role-reported master
+    wait_for_replica_fresh_info $p0_port 2000
+    foreach_sentinel_id sid {
+        assert_equal "?" [dict get [get_replica_dict $sid $p0_port] master-host]
+    }
+
+    # Record Sentinel log positions now that P0 is alive and reporting
+    # role:master, and verify that both automatic and manual failover refuse to
+    # promote stale P0.
+    set log_offsets [dict create]
+    foreach_sentinel_id sid {
+        dict set log_offsets $sid [file size "sentinel_$sid/log.txt"]
+    }
+    assert_error {*NOGOODSLAVE*} {S 0 SENTINEL FAILOVER mymaster}
+    wait_for_condition 1000 50 {
+        [any_sentinel_logged_after $log_offsets "*-failover-abort-no-good-slave*"]
+    } else {
+        fail "No Sentinel logged -failover-abort-no-good-slave with restarted unconverted P0"
+    }
+    foreach_sentinel_id sid {
+        assert_equal $p1_port [lindex [S $sid SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster] 1]
+    }
+    assert_equal master [RI 0 role]
+
+    # Once P1 returns, its writes are preserved and Sentinel automatically
+    # converts P0 into a replica of P1.
+    resume_process $p1_pid
+    wait_for_condition 1000 50 {
+        [RI 0 role] eq "slave" && [RI 0 master_port] == $p1_port
+    } else {
+        fail "P0 was not converted to a replica of P1 after P1 returned"
+    }
+    wait_for_condition 1000 50 {
+        [R 0 GET p1_only_key] eq "p1_only_val"
+    } else {
+        fail "P0 did not sync p1_only_key from P1 after recovery"
     }
 }

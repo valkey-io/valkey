@@ -1257,6 +1257,7 @@ typedef struct ClientFlags {
     uint64_t pushing : 1;                  /* This client is pushing notifications. */
     uint64_t module_auth_has_result : 1;   /* Indicates a client in the middle of module based auth had been authenticated
                                               from the Module. */
+    uint64_t pubsub_auth_check_pending : 1; /* Revalidate subscriptions after EXEC finishes changing the client user. */
     uint64_t module_prevent_aof_prop : 1;  /* Module client do not want to propagate to AOF */
     uint64_t module_prevent_repl_prop : 1; /* Module client do not want to propagate to replica */
     uint64_t reexecuting_command : 1;      /* The client is re-executing the command. */

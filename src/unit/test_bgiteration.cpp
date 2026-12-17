@@ -2062,6 +2062,51 @@ TEST_F(BgIterationTest, fieldExpiry_eventual_PassedKeyReplicated) {
 }
 
 
+// Active hash field expiry reclaims fields in place, which modifies the key without a client
+// command.  On a consistent iterator, a key it has not reached yet must be queued ahead of time
+// with its pre-modification value, and the caller must hold off while the iterator is using it.
+TEST_F(BgIterationTest, fieldExpiry_start_FutureKeyExpedited) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_START, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Key 0 is now passed.  Keys 1 & 2 are queued.
+
+    // Key 8 is in the future and cannot be cloned, so it is queued and now in use.
+    EXPECT_FALSE(bgIteration_expediteEntryBeforeModify(getDbFromItemNum(8), getItem(8)));
+    EXPECT_TRUE(bgIteration_isEntryInuse(getItem(8)));
+
+    // Calling again while it is still queued changes nothing.
+    EXPECT_FALSE(bgIteration_expediteEntryBeforeModify(getDbFromItemNum(8), getItem(8)));
+
+    // The expedited key comes out ahead of the queued keys, with its old value.
+    expectReadKey(it, 8);
+
+    // Reading the next key releases key 8, so it can be modified now.
+    expectReadKeyWithUnblock(it, 1, 8);
+    EXPECT_FALSE(bgIteration_isEntryInuse(getItem(8)));
+    EXPECT_TRUE(bgIteration_expediteEntryBeforeModify(getDbFromItemNum(8), getItem(8)));
+
+    // Key 8 is not emitted a second time.
+    expectReadKey(it, 2);
+    expectReadKeySequence(it, 3, 7);
+    expectReadKeySequence(it, 9, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// A key the iterator has already passed is not in use, so the caller can modify it right away.
+TEST_F(BgIterationTest, fieldExpiry_start_PassedKeyNotExpedited) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_START, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Reading key 1 releases key 0.
+
+    EXPECT_TRUE(bgIteration_expediteEntryBeforeModify(getDbFromItemNum(0), getItem(0)));
+
+    expectReadKeySequence(it, 2, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
 // Same as above, but the HDEL is for a key which has not been reached yet.  It must NOT be
 // replicated, even though the last client write did replicate.  The iteration will send the key in
 // its current state.

@@ -83,7 +83,7 @@ To fail over by hand instead, do the following steps on the old primary and the 
    valkey-cli -h <old-primary-host> -p <old-primary-port> CLIENT PAUSE <timeout-in-milliseconds> WRITE
    ```
 
-   Clients are unblocked when the timeout expires. If it expires before you finish step 4 below, pause again and repeat from step 2.
+   Clients are unblocked when the timeout expires. If it expires before step 3 below, pause again and repeat from step 2.
 
 2. Wait for the new instance to catch up. Compare `master_repl_offset` in `INFO replication` on the old primary with `slave_repl_offset` on the new instance. They are equal once the new instance has processed every write. Don't use `slave_read_repl_offset`, which counts data the new instance has read but not yet processed.
 

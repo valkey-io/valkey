@@ -2751,9 +2751,11 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
     if (to_commit > rs->commit_index) rs->commit_index = to_commit;
 
     raftApplyCommitted();
-    /* The local commit index is capped by the entries verified in this AE.
-     * A later batch can still contain a failover of our shard. */
-    if (rs->last_applied >= leader_commit) rs->in_minority = 0;
+    /* A new leader may advertise a commit index that predates a failover
+     * until its election NOOP commits. Single-voter leaders skip the NOOP. */
+    if (rs->last_applied >= leader_commit &&
+        (rs->snapshot_term == rs->current_term || server.cluster->size <= 1))
+        rs->in_minority = 0;
     clusterRaftReleaseSlotChangePendingIfCaughtUp();
 
     /* Forgotten: this link is unbound. Do not ACK. */

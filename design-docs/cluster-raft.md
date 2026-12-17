@@ -613,10 +613,8 @@ An isolated primary may never receive its own NODE_FAIL entry.
 It rejects writes 3T/4 after its last AE or snapshot. A former
 leader counts from its last quorum ACK.
 
-On rejoin, the node resumes writes only after applying entries
-through the leader's advertised commit index, or its election
-NOOP if it becomes leader. This ensures it learns about any
-failover before accepting writes again.
+On rejoin, the node keeps writes blocked until it has caught up with
+the committed Raft log, including any failover that occurred while it was isolated.
 
 ### Backdating on leader election
 

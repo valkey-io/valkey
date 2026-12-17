@@ -2783,6 +2783,49 @@ test "Raft proto: an isolated primary waits for the leader's commit index before
     }
 }
 
+test "Raft proto: a rejoining primary stays down until the new leader commits in its term" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set self_id [R 0 CLUSTER MYID]
+        set shard [R 0 CLUSTER MYSHARDID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$shard"
+        set old_leader [string repeat 1 40]
+        set new_leader [string repeat 2 40]
+        set old_shard [string repeat b 40]
+        set old_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=$old_shard"
+        set new_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat c 40]"
+
+        # The old Raft leader is our data replica. We own all slots.
+        set old_fd [raft_connect_fake_node 127.0.0.1 $cport $old_leader $old_addr]
+        test_defer [list close $old_fd]
+        raft_send $old_fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $old_fd]
+        set entries [list \
+            "1 NODE_JOIN $old_leader $old_addr voter" \
+            "1 NODE_JOIN $self_id $self_addr voter" \
+            "1 NODE_JOIN $new_leader $new_addr voter" \
+            "1 SLOT_CHANGE - 0 $self_id 0 0-16383" \
+            "1 SET_REPLICA_OF $old_leader $old_shard 0 $self_id $shard 0"]
+        raft_send $old_fd "AE $old_leader 1 0 0 5 1 5\n[join $entries \n]"
+        assert_match "AE_ACK 1 1 5 *" [raft_recv_until $old_fd "AE_ACK *"]
+        assert_equal OK [R 0 SET key before]
+        wait_for_cluster_state fail
+
+        # The old leader promoted itself before it died. The new leader has
+        # that entry at 7 but advertises commit=6 until its NOOP at 8 commits.
+        set new_fd [raft_connect_fake_node 127.0.0.1 $cport $new_leader $new_addr]
+        test_defer [list close $new_fd]
+        raft_send $new_fd "AE $new_leader 2 5 1 6 1 3\n1 NODE_FAIL $self_id\n1 FAILOVER $old_leader $self_id $shard 1\n2 NOOP -"
+        assert_match "AE_ACK 2 1 8 *" [raft_recv_until $new_fd "AE_ACK *"]
+        assert_equal 6 [CI 0 cluster_raft_last_applied]
+        assert_error {CLUSTERDOWN*} {R 0 SET key during}
+
+        raft_send $new_fd "AE $new_leader 2 8 2 8 2 0"
+        assert_match "AE_ACK 2 1 8 *" [raft_recv_until $new_fd "AE_ACK *"]
+        assert_error {MOVED * 127.0.0.1:9991} {R 0 SET key after}
+    }
+}
+
 test "Raft proto: partially processed AE should not commit past what's verified" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
         set cport [expr {[srv 0 port] + 10000}]

@@ -93,8 +93,8 @@ test "Unconverted former primary does not beat a healthy lower-priority replica"
         wait_for_replica_field [RPort $vid] slave-priority 150
     }
 
-    # Failover #1: 0 -> 1. With publish-period=10000, Sentinel will not run
-    # +convert-to-slave on old primary 0 for 40 seconds.
+    # Failover #1: 0 -> 1. With publish-period=600000, Sentinel will not run
+    # +convert-to-slave on old primary 0 for 40 minutes.
     assert_equal OK [S 0 SENTINEL FAILOVER mymaster]
     foreach_sentinel_id sid {
         wait_for_condition 1000 50 {

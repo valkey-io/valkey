@@ -1934,8 +1934,15 @@ int parseOptions(int argc, char **argv) {
             if (config.datasize > 1024 * 1024 * 1024) config.datasize = 1024 * 1024 * 1024;
         } else if (!strcmp(argv[i], "--keysize")) {
             if (lastarg) goto invalid;
-            config.keysize = atoi(argv[++i]);
-            if (config.keysize > 1024 * 1024 * 1024) config.keysize = 1024 * 1024 * 1024;
+            const char *next = argv[++i];
+            char *endptr;
+            errno = 0;
+            long long val = strtoll(next, &endptr, 10);
+            if (endptr == next || *endptr != '\0' || errno == ERANGE || val < 0 || val > 1024 * 1024 * 1024) {
+                fprintf(stderr, "Invalid value for --keysize: must be between 0 and %d\n", 1024 * 1024 * 1024);
+                exit(1);
+            }
+            config.keysize = val;
         } else if (!strcmp(argv[i], "-P")) {
             if (lastarg) goto invalid;
             config.pipeline = atoi(argv[++i]);
@@ -2847,6 +2854,22 @@ int main(int argc, char **argv) {
         key_tmpl = sdscatprintf(sdsnew(""), "key%s:__rand_int__", tag);
     }
 
+    /* benchmark() takes an int length, so refuse a SET, MSET or MGET request
+     * whose encoding could pass INT_MAX. Each argument adds at most 32 bytes of
+     * RESP framing and command name. */
+    size_t keylen = sdslen(key_tmpl), datalen = config.datasize;
+    const char *too_big = NULL;
+    if (test_is_selected("set") && keylen + datalen + 3 * 32 > INT_MAX)
+        too_big = "SET";
+    else if (test_is_selected("mset") && 10 * (keylen + datalen + 64) + 32 > INT_MAX)
+        too_big = "MSET";
+    else if (test_is_selected("mget") && 10 * (keylen + 32) + 32 > INT_MAX)
+        too_big = "MGET";
+    if (too_big) {
+        fprintf(stderr, "Error: --keysize and -d make the %s request larger than %d bytes.\n", too_big, INT_MAX);
+        exit(1);
+    }
+
     /* Run default benchmark suite. */
     data = zmalloc(config.datasize + 1);
     do {
@@ -2863,6 +2886,10 @@ int main(int argc, char **argv) {
 
         if (test_is_selected("set")) {
             len = valkeyFormatCommand(&cmd, "SET %s %s", key_tmpl, data);
+            if (len < 0) {
+                fprintf(stderr, "Error: could not format the SET request.\n");
+                exit(1);
+            }
             benchmark("SET", cmd, len);
             free(cmd);
         }
@@ -2974,6 +3001,10 @@ int main(int argc, char **argv) {
                 cmd_argv[i + 1] = data;
             }
             len = valkeyFormatCommandArgv(&cmd, 21, cmd_argv, NULL);
+            if (len < 0) {
+                fprintf(stderr, "Error: could not format the MSET request.\n");
+                exit(1);
+            }
             benchmark("MSET (10 keys)", cmd, len);
             free(cmd);
         }
@@ -2985,6 +3016,10 @@ int main(int argc, char **argv) {
                 cmd_argv[i] = key_tmpl;
             }
             len = valkeyFormatCommandArgv(&cmd, 11, cmd_argv, NULL);
+            if (len < 0) {
+                fprintf(stderr, "Error: could not format the MGET request.\n");
+                exit(1);
+            }
             benchmark("MGET (10 keys)", cmd, len);
             free(cmd);
         }

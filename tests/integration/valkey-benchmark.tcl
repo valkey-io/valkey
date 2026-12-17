@@ -677,6 +677,26 @@ tags {"benchmark network external:skip logreqres:skip"} {
             }
         }
 
+        foreach bad {-1 -2147483648 abc} {
+            test "benchmark: keysize rejects '$bad'" {
+                set cmd [valkeybenchmark $master_host $master_port "-r 10 -n 10 --keysize $bad -t set"]
+                catch { exec {*}$cmd } error
+                assert_match "*Invalid value for --keysize*" $error
+            }
+        }
+
+        test {benchmark: keysize rejects an MGET request larger than INT_MAX} {
+            set cmd [valkeybenchmark $master_host $master_port "-n 1 -c 1 --keysize 220000000 -t mget"]
+            catch { exec {*}$cmd } error
+            assert_match "*make the MGET request larger than*" $error
+        }
+
+        test {benchmark: -d rejects an MSET request larger than INT_MAX} {
+            set cmd [valkeybenchmark $master_host $master_port "-n 1 -c 1 -d 300000000 -t mset"]
+            catch { exec {*}$cmd } error
+            assert_match "*make the MSET request larger than*" $error
+        }
+
         test {benchmark: keysize warns that it is ignored with a custom command} {
             set cmd [valkeybenchmark $master_host $master_port "-r 10 -n 10 --keysize 40 -- set k:__rand_int__ v"]
             set output [common_bench_setup $cmd]

@@ -98,7 +98,6 @@ struct _kvstoreHashtableIterator {
 typedef struct {
     listNode *rehashing_node; /* list node in rehashing list */
     kvstore *kvs;
-    size_t rehashing_overhead; /* Overhead added to overhead_hashtable_rehashing at start. */
 } kvstoreHashtableMetadata;
 
 hashtableType intHashtableType = {.instant_rehashing = 1};
@@ -242,7 +241,6 @@ void kvstoreHashtableRehashingStarted(hashtable *ht) {
     hashtableRehashingInfo(ht, &from, &to);
     kvs->bucket_count += to; /* Started rehashing (Add the new ht size) */
     kvs->overhead_hashtable_rehashing += from * HASHTABLE_BUCKET_SIZE;
-    metadata->rehashing_overhead = from * HASHTABLE_BUCKET_SIZE;
 }
 
 /* Remove hash table from the rehashing list.
@@ -260,12 +258,7 @@ void kvstoreHashtableRehashingCompleted(hashtable *ht) {
     size_t from, to;
     hashtableRehashingInfo(ht, &from, &to);
     kvs->bucket_count -= from; /* Finished rehashing (Remove the old ht size) */
-    /* The hashtable may swap its tables internally during rehashing, making
-     * the completed `from` differ from the started one. Subtract the exact
-     * amount recorded at start so the accounting stays independent of the
-     * internal table layout and of any rehash restart. */
-    kvs->overhead_hashtable_rehashing -= metadata->rehashing_overhead;
-    metadata->rehashing_overhead = 0;
+    kvs->overhead_hashtable_rehashing -= from * HASHTABLE_BUCKET_SIZE;
 }
 
 /* Hashtable callback to keep track of memory usage. */

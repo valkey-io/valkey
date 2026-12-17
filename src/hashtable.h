@@ -67,9 +67,11 @@ typedef struct {
     void (*entryPrefetchValue)(const void *entry);
     /* Callback to control when resizing should be allowed. */
     int (*resizeAllowed)(size_t moreMem, double usedRatio);
-    /* Invoked at the start of rehashing. */
+    /* Invoked at the start of rehashing. When a shrinking rehash is aborted,
+     * it is invoked again after swapping the tables to restart rehashing. */
     void (*rehashingStarted)(hashtable *ht);
-    /* Invoked at the end of rehashing. */
+    /* Invoked at the end of rehashing. When a shrinking rehash is aborted,
+     * it is invoked before swapping the tables while both tables still exist. */
     void (*rehashingCompleted)(hashtable *ht);
     /* Track memory usage using this callback. It is called with a positive
      * number when the hashtable allocates some memory and with a negative number

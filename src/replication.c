@@ -3762,6 +3762,7 @@ static void replicationClearSyncFromReplicaState(void) {
     server.cluster_syncing_from_replica = false;
     server.cluster_sync_from_replica_initial_offset = -1;
     server.cluster_sync_from_replica_target_offset = -1;
+    server.cluster_sync_from_replica_target_time = 0;
 }
 
 /* Forget a transient sync from a replica without redirecting primary_host. For
@@ -3820,6 +3821,7 @@ void replicationStartSyncFromReplica(char *ip, int port) {
     server.cluster_syncing_from_replica = true;
     server.cluster_sync_from_replica_initial_offset = -1;
     server.cluster_sync_from_replica_target_offset = -1;
+    server.cluster_sync_from_replica_target_time = 0;
     serverLog(LL_NOTICE, "Sync-from-replica: redirecting replication to replica %s:%d", ip, port);
     if (connectWithPrimary() == C_OK) return;
 
@@ -3844,8 +3846,9 @@ static void replicationArmSwitchToPrimaryAfterSyncFromReplica(void) {
     server.cluster_sync_from_replica_initial_offset = server.primary->repl_data->reploff;
     /* Freeze the catch-up target once, at arm time. Chasing a live offset
      * would move the goalpost on every write and under sustained traffic the
-     * switch would never fire. Anything the real primary writes after this
-     * point is covered by the final PSYNC to it, so a fixed target is safe. */
+     * switch would never fire. The target is a lower bound: after reaching it
+     * N also waits until it has read all that S sent, see
+     * replicationMaybeSwitchToPrimaryAfterSyncFromReplica(). */
     server.cluster_sync_from_replica_target_offset = server.cluster_sync_from_replica_initial_offset;
     clusterNode *pn = server.cluster->myself->replicaof;
     if (pn && pn->repl_offset > server.cluster_sync_from_replica_target_offset) {
@@ -3867,6 +3870,16 @@ static bool primaryAtAppliedCommandBoundary(client *c) {
     if (c->cmd_queue.off < c->cmd_queue.len) return false;
     if (c->argc != 0 || c->flag.pending_command) return false;
     return true;
+}
+
+/* True when N has read everything S sent so far: nothing waits in the socket,
+ * in the connection layer (TLS keeps decrypted data) or in the stream decoder.
+ * The size of the last read cannot tell, since a TLS read returns one record
+ * at a time. */
+static bool primaryStreamDrained(client *c) {
+    if (server.repl_stream_reader && replStreamHasPendingDecode()) return false;
+    if (connTypeHasPendingData()) return false;
+    return aeWait(c->conn->fd, AE_READABLE, 0) == 0;
 }
 
 /* Switch from S to P after N has applied S's post-RDB stream at a command
@@ -3905,10 +3918,29 @@ void replicationMaybeSwitchToPrimaryAfterSyncFromReplica(void) {
     if (applied_offset < server.cluster_sync_from_replica_target_offset) return;
     if (!primaryAtAppliedCommandBoundary(server.primary)) return;
 
-    serverLog(LL_NOTICE,
-              "Sync-from-replica: replica stream drained (replid=%s offset=%lld), "
-              "switching to primary %.40s",
-              server.replid, applied_offset, pn->name);
+    /* The target is P's offset as last seen in gossip when the snapshot was
+     * loaded. P kept writing since, and what N has not applied at the switch
+     * must still be in P's backlog. So also wait until N has read all that S
+     * sent. S follows P closely, so the backlog then only has to cover the
+     * reconnect.
+     *
+     * This does not chase an offset. A replica that keeps up empties its
+     * socket all the time, also under sustained traffic. One that does not
+     * keep up would wait forever, so it switches anyway after repl-timeout. */
+    if (server.cluster_sync_from_replica_target_time == 0) server.cluster_sync_from_replica_target_time = server.unixtime;
+    if (primaryStreamDrained(server.primary)) {
+        serverLog(LL_NOTICE,
+                  "Sync-from-replica: replica stream drained (replid=%s offset=%lld), "
+                  "switching to primary %.40s",
+                  server.replid, applied_offset, pn->name);
+    } else if (server.unixtime - server.cluster_sync_from_replica_target_time > server.repl_timeout) {
+        serverLog(LL_NOTICE,
+                  "Sync-from-replica: replica stream not drained after %d seconds (replid=%s offset=%lld), "
+                  "switching to primary %.40s",
+                  server.repl_timeout, server.replid, applied_offset, pn->name);
+    } else {
+        return;
+    }
     replicationClearSyncFromReplicaState();
     /* Set primary_host before caching; replicationCachePrimary() reconnects
      * through replicationHandlePrimaryDisconnection(). */

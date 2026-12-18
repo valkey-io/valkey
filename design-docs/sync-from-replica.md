@@ -49,7 +49,8 @@ This document uses three names:
    dual-channel replication when N and S both have it on.
 3. **Catch-up through S.** S forwards P's replication stream to N, as a replica
    does for any replica attached to it. N applies the stream until it reaches
-   the offset it knew for P when the snapshot finished loading.
+   the offset it knew for P when the snapshot finished loading and has read
+   everything S sent.
 4. **Switch to P.** N closes the connection to S and sends `PSYNC` to P with
    the replication ID and offset it now has. P continues from its backlog.
 
@@ -79,6 +80,14 @@ So N stays on S until it has caught up. S keeps the writes for N the way any
 node does for a replica it is syncing, under the existing limits such as
 `client-output-buffer-limit replica`. P's backlog only has to cover the switch
 itself.
+
+N has caught up when two things hold. It reached the offset it knew for P when
+the snapshot was loaded, and it has read everything S sent. The offset alone is
+not enough. N knows it from the cluster bus, where it can be seconds old, and
+P's backlog would have to hold all that P wrote since. A replica that keeps up
+empties its socket all the time, also under sustained traffic, so N does not
+wait for the traffic to stop. A replica that does not keep up switches anyway
+after `repl-timeout`.
 
 ### The connection to S is temporary
 

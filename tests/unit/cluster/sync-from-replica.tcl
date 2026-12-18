@@ -547,6 +547,10 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         detach_node3
         R 3 config set cluster-prefer-sync-from-replica yes
         test_config_set {R 2} rdb-key-save-delay 500
+        # A backlog far smaller than what the primary writes while node 3
+        # loads the snapshot and catches up. The switch gets a partial resync
+        # only if node 3 first reads all that node 2 sent.
+        test_config_set {R 0} repl-backlog-size 1mb
 
         set primary0_id [R 0 cluster myid]
         R 3 cluster replicate $primary0_id

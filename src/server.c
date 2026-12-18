@@ -2564,6 +2564,7 @@ void initServerConfig(void) {
     server.repl_full_sync_authoritative = false;
     server.cluster_sync_from_replica_initial_offset = -1;
     server.cluster_sync_from_replica_target_offset = -1;
+    server.cluster_sync_from_replica_target_time = 0;
     server.repl_transfer_tmpfile = NULL;
     server.repl_transfer_fd = -1;
     server.repl_transfer_s = NULL;

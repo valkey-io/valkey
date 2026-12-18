@@ -2425,7 +2425,8 @@ struct valkeyServer {
     /* Sync-from-replica state of the joining replica. */
     bool cluster_syncing_from_replica;                  /* Transient sync-from-replica is in progress. */
     long long cluster_sync_from_replica_initial_offset; /* Offset applied when the RDB load ended. */
-    long long cluster_sync_from_replica_target_offset;  /* Highest primary offset observed during the sync. */
+    long long cluster_sync_from_replica_target_offset;  /* Offset to reach before the switch. */
+    time_t cluster_sync_from_replica_target_time;       /* When the target offset was reached, 0 before. */
 
     int repl_compression_advertised;             /* Compression algorithm advertised in the current upstream
                                                   * handshake, or REPL_COMPRESSION_CAPA_UNKNOWN before REPLCONF capa. */

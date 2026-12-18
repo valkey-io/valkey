@@ -1914,13 +1914,6 @@ void clusterCommandSetSlot(client *c) {
         serverLog(LL_NOTICE, "Assigning slot %d to node %.40s (%s) in shard %.40s", slot, n->name, humanNodename(n),
                   n->shard_id);
 
-        /* If this slot is in migrating status but we have no keys
-         * for it assigning the slot to another node will clear
-         * the migrating status. */
-        if (countKeysInSlot(slot) == 0 && getMigratingSlotDest(slot)) {
-            setMigratingSlotDest(slot, NULL);
-        }
-
         /* Check if we were importing this slot before clearing the state. */
         int was_importing = (n == myself || n == myself->replicaof) && getImportingSlotSource(slot);
         if (was_importing) {
@@ -1934,6 +1927,13 @@ void clusterCommandSetSlot(client *c) {
         } else {
             void *h = blockClientAsync(c);
             clusterSlotChange(&range, 1, n, h, clusterCommandCompletion);
+        }
+
+        /* Keep returning ASK until the handoff takes effect locally. */
+        clusterNode *owner = getNodeBySlot(slot);
+        if (getMigratingSlotDest(slot) && (owner == n || owner != clusterNodeGetPrimary(myself)) &&
+            countKeysInSlot(slot) == 0) {
+            setMigratingSlotDest(slot, NULL);
         }
         return;
     }

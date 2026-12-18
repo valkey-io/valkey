@@ -53,6 +53,26 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 4000}} 
     }
 }
 
+start_cluster 2 0 {overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 10000}} {
+    test "Raft: SETSLOT keeps redirecting writes until the slot moves" {
+        set slot [R 0 CLUSTER KEYSLOT bar]
+        set target [R 1 CLUSTER MYID]
+        R 0 CLUSTER SETSLOT $slot MIGRATING $target
+
+        # Hold the ownership change pending while another client writes to the empty slot.
+        set rd [valkey_deferring_client]
+        pause_process [srv -1 pid]
+        $rd CLUSTER SETSLOT $slot NODE $target
+        wait_for_blocked_clients_count 1
+        assert_error "ASK $slot *" {R 0 SET bar value}
+
+        resume_process [srv -1 pid]
+        assert_equal OK [$rd read]
+        $rd close
+        assert_error "MOVED $slot *" {R 0 SET bar value}
+    }
+}
+
 test "Raft: concurrent CLUSTER FORGET requests for the same learner both return OK" {
     start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         raft_form_cluster 2 3

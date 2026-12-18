@@ -470,8 +470,8 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
         return C_ERR;
     }
 
-    /* Add the new entry. */
-    raxIterator ri;
+    /* Add the new entry. raxStart() initializes the iterator. */
+    raxIterator ri VALKEY_NO_AUTO_INIT;
     raxStart(&ri, s->rax);
     raxSeek(&ri, "$", NULL, 0);
 

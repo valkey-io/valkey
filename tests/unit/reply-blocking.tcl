@@ -3559,13 +3559,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
             }
             $w close
             # Crash, then start again from the files on disk.
-            catch {exec kill -9 [srv 0 pid]}
-            wait_for_condition 100 50 {
-                ![process_is_alive [srv 0 pid]]
-            } else {
-                fail "the server did not die"
-            }
-            restart_server 0 true false
+            restart_server 0 true false true sigkill
             foreach key $acked {
                 assert_equal v [r get $key]
             }
@@ -3603,13 +3597,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 
         $w close
         $s close
-        catch {exec kill -9 [srv 0 pid]}
-        wait_for_condition 100 50 {
-            ![process_is_alive [srv 0 pid]]
-        } else {
-            fail "the server did not die"
-        }
-        restart_server 0 true false
+        restart_server 0 true false true sigkill
         assert_equal 1 [r exists sst:dst]
     }
 }

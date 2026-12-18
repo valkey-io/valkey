@@ -355,6 +355,40 @@ TEST_F(UtilTest, TestFixedpointD2string) {
     ASSERT_EQ(sz, 0);
 }
 
+TEST_F(UtilTest, TestMemtoull) {
+    int err;
+
+    ASSERT_EQ(memtoull("0", &err), 0ULL);
+    ASSERT_EQ(err, 0);
+    ASSERT_EQ(memtoull("1kb", &err), 1024ULL);
+    ASSERT_EQ(err, 0);
+    ASSERT_EQ(memtoull("1Gb", &err), 1073741824ULL);
+    ASSERT_EQ(err, 0);
+    ASSERT_EQ(memtoull("18446744073709551615", &err), ULLONG_MAX);
+    ASSERT_EQ(err, 0);
+    ASSERT_EQ(memtoull("18446744073709551615b", &err), ULLONG_MAX);
+    ASSERT_EQ(err, 0);
+    ASSERT_EQ(memtoull("17179869183gb", &err), 17179869183ULL * 1024 * 1024 * 1024);
+    ASSERT_EQ(err, 0);
+
+    /* Values that overflow once the unit multiplier is applied. */
+    ASSERT_EQ(memtoull("17179869184gb", &err), 0ULL);
+    ASSERT_EQ(err, 1);
+    ASSERT_EQ(memtoull("17179869185gb", &err), 0ULL);
+    ASSERT_EQ(err, 1);
+    ASSERT_EQ(memtoull("18446744073709552k", &err), 0ULL);
+    ASSERT_EQ(err, 1);
+    ASSERT_EQ(memtoull("18446744073709551615kb", &err), 0ULL);
+    ASSERT_EQ(err, 1);
+
+    ASSERT_EQ(memtoull("18446744073709551616", &err), 0ULL);
+    ASSERT_EQ(err, 1);
+    ASSERT_EQ(memtoull("-1", &err), 0ULL);
+    ASSERT_EQ(err, 1);
+    ASSERT_EQ(memtoull("1x", &err), 0ULL);
+    ASSERT_EQ(err, 1);
+}
+
 TEST_F(UtilTest, TestVersion2num) {
     ASSERT_EQ(version2num("7.2.5"), 0x070205);
     ASSERT_EQ(version2num("255.255.255"), 0xffffff);

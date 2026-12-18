@@ -1530,6 +1530,7 @@ slotMigrationJob *clusterLookupMigrationJob(sds name) {
 void clusterCommandCancelSlotMigrations(client *c) {
     listNode *ln;
     listIter li;
+    bool skipped = false;
 
     if (!clusterIsAnySlotExporting()) {
         addReplyError(c, "No migrations ongoing");
@@ -1543,15 +1544,33 @@ void clusterCommandCancelSlotMigrations(client *c) {
             job->type == SLOT_MIGRATION_IMPORT) {
             continue;
         }
+        /* Once failover is granted the target may already own the slots, so
+         * we stay paused until we see the takeover or the pause times out. */
+        if (job->state == SLOT_EXPORT_FAILOVER_GRANTED) {
+            skipped = true;
+            continue;
+        }
         finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_CANCELLED, NULL);
     }
     sds client_info = catClientInfoShortString(sdsempty(), c,
                                                server.hide_user_data_from_log);
-    serverLog(LL_NOTICE,
-              "Canceled all in progress slot migrations (user request from "
-              "'%s')",
-              client_info);
+    if (skipped) {
+        serverLog(LL_NOTICE,
+                  "Canceled in progress slot migrations except those that "
+                  "already granted failover (user request from '%s')",
+                  client_info);
+    } else {
+        serverLog(LL_NOTICE,
+                  "Canceled all in progress slot migrations (user request from "
+                  "'%s')",
+                  client_info);
+    }
     sdsfree(client_info);
+    if (skipped) {
+        addReplyError(c, "Slot migration already granted failover and can no "
+                         "longer be cancelled");
+        return;
+    }
     addReply(c, shared.ok);
     return;
 }

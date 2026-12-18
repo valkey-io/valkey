@@ -90,8 +90,10 @@ typedef struct clusterLink {
 
 /* Cluster link flags and macros. */
 #define CLUSTER_LINK_EXTENSIONS_SUPPORTED (1 << 0) /* This link supports extensions. */
+#define CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED (1 << 1)
 
 #define linkSupportsExtension(link) ((link)->flags & CLUSTER_LINK_EXTENSIONS_SUPPORTED)
+#define linkSupportsRdmaEndpoint(link) ((link)->flags & CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED)
 
 /* Cluster node flags and macros. */
 #define CLUSTER_NODE_PRIMARY (1 << 0)                                             /* The node is a primary */
@@ -138,6 +140,7 @@ static_assert(CLUSTER_NODE_MAX <= UINT16_MAX, "cluster node flags must fit in 16
 #define nodeInNormalState(n) (!((n)->flags & (CLUSTER_NODE_HANDSHAKE | CLUSTER_NODE_MEET | CLUSTER_NODE_PFAIL | CLUSTER_NODE_FAIL)))
 #define nodePrimaryIsFail(n) ((n)->flags & CLUSTER_NODE_MY_PRIMARY_FAIL)
 #define nodeSupportsFailoverAuthNack(n) ((n)->flags & CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED)
+#define nodeSupportsRdmaEndpoint(n) ((n)->supports_rdma_endpoint)
 
 /* While our FAILOVER_AUTH_REQUEST is outstanding, every node is in exactly one
  * of these states; only voting primaries are counted. A voter that responded
@@ -250,6 +253,7 @@ typedef enum {
     CLUSTERMSG_EXT_TYPE_CLIENT_TLS_PORT,
     CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE,
     CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY,
+    CLUSTERMSG_EXT_TYPE_RDMA_ENDPOINT,
 } clusterMsgPingtypes;
 
 /* Helper function for making sure extensions are eight byte aligned. */
@@ -299,6 +303,13 @@ typedef struct {
 } clusterMsgPingExtReplicaPriority;
 
 typedef struct {
+    uint16_t port;
+    char ip[NET_IP_STR_LEN];
+} clusterMsgPingExtRdmaEndpoint;
+
+static_assert(sizeof(clusterMsgPingExtRdmaEndpoint) == 48, "unexpected RDMA endpoint extension size");
+
+typedef struct {
     uint32_t length; /* Total length of this extension message (including this header) */
     uint16_t type;   /* Type of this extension message (see clusterMsgPingtypes) */
     uint16_t unused; /* 16 bits of padding to make this structure 8 byte aligned. */
@@ -313,6 +324,7 @@ typedef struct {
         clusterMsgPingExtClientTlsPort announce_client_tls_port;
         clusterMsgPingExtAvailabilityZone availability_zone;
         clusterMsgPingExtReplicaPriority replica_priority;
+        clusterMsgPingExtRdmaEndpoint rdma_endpoint;
     } ext[]; /* Actual extension information, formatted so that the data is 8
               * byte aligned, regardless of its content. */
 } clusterMsgPingExt;
@@ -422,6 +434,7 @@ static_assert(offsetof(clusterMsg, data) == 2256, "unexpected field offset");
 #define CLUSTERMSG_FLAG0_FORCEACK (1 << 1) /* Give ACK to AUTH_REQUEST even if \
                                               primary is up. */
 #define CLUSTERMSG_FLAG0_EXT_DATA (1 << 2) /* Message contains extension data */
+#define CLUSTERMSG_FLAG0_RDMA_ENDPOINT_SUPPORTED (1 << 3)
 
 /* Reason values carried in clusterMsgDataFailoverNack.reason. */
 #define CLUSTERMSG_FAILOVER_AUTH_NACK_REASON_NOT_SAFE 1       /* Voter is not safe to vote yet. */
@@ -506,6 +519,9 @@ struct _clusterNode {
     int cport;                               /* Latest known cluster port of this node. */
     int announce_client_tcp_port;            /* Port for clients only. */
     int announce_client_tls_port;            /* TLS port for clients only. */
+    uint16_t rdma_port;                      /* Latest known RDMA client port. */
+    uint8_t supports_rdma_endpoint;          /* Peer understands CLUSTERMSG_EXT_TYPE_RDMA_ENDPOINT. */
+    char rdma_ip[NET_IP_STR_LEN];            /* Latest known RDMA client IP. */
     clusterLink *link;                       /* TCP/IP link established toward this node */
     clusterLink *inbound_link;               /* TCP/IP link accepted from this node */
     rax *fail_reports;                       /* Radix tree for failure reports with sorted order by timestamp */

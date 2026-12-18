@@ -11,6 +11,10 @@
             [
                 "9.1.0",
                 "Added shard level `id` field and node level `availability-zone` field."
+            ],
+            [
+                "9.3.0",
+                "Added optional `rdma-ip` and `rdma-port` fields to node metadata."
             ]
         ],
         "command_flags": [
@@ -87,6 +91,14 @@
                                 },
                                 "availability-zone": {
                                     "type": "string"
+                                },
+                                "rdma-ip": {
+                                    "type": "string"
+                                },
+                                "rdma-port": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 65535
                                 }
                             }
                         }

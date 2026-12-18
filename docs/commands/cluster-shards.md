@@ -35,6 +35,7 @@ The current list of attributes:
 * hostname (optional): The announced hostname to send requests to for this node.
 * port (optional): The TCP (non-TLS) port of the node. At least one of port or tls-port will be present.
 * tls-port (optional): The TLS port of the node. At least one of port or tls-port will be present.
+* rdma-ip and rdma-port (optional): The node's RDMA listener IP address and port, as a string and an integer. Nodes advertise these fields when they have one explicit numeric unicast `rdma-bind` address and an active RDMA listener. Wildcard or multiple bind addresses are not advertised. The TCP address is not used as a fallback. Responding nodes without a local RDMA listener can still report peer RDMA endpoints.
 * role: The replication role of this node.
 * replication-offset: The replication offset of this node. This information can be used to send commands to the most up to date replicas.
 * health: Either `online`, `fail`, or `loading`. This information should be used to determine which nodes should be sent traffic. The `loading` health state should be used to know that a node is not currently eligible to serve traffic, but may be eligible in the future. 

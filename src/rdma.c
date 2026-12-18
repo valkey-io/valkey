@@ -17,6 +17,7 @@
 #include "server.h" // Include server.h to use serverLog.
 #include "serverassert.h"
 #include "connection.h"
+#include "io_threads.h"
 
 #if defined __linux__ && defined USE_RDMA /* currently RDMA is only supported on Linux */
 #if (USE_RDMA == 1 /* BUILD_YES */) || \
@@ -694,9 +695,9 @@ static connection *connCreateRdma(void) {
     rdma_connection *rdma_conn = zcalloc(sizeof(rdma_connection));
     rdma_conn->c.type = &CT_RDMA;
     rdma_conn->c.fd = -1;
-    /* connRdmaWritev() sends each iovec via connRdmaSend() using num_sge=1,
-     * independent of device_attr.max_sge. Cap iovcnt well below VALKEY_RDMA_MAX_WQE
-     * so a single writev() cannot overflow the send queue or peer receive queue. */
+    /* connRdmaWritev() coalesces the writable iovec prefix into the pre-registered
+     * TX buffer and posts a single num_sge=1 RDMA write WR per call, independent of
+     * device_attr.max_sge. */
     rdma_conn->c.iovcnt = min(VALKEY_RDMA_MAX_IOV, IOV_MAX);
 
     return (connection *)rdma_conn;
@@ -1295,7 +1296,7 @@ static void connRdmaClose(connection *conn) {
     zfree(conn);
 }
 
-static size_t connRdmaSend(connection *conn, const void *data, size_t data_len) {
+static int connRdmaPostSend(connection *conn, uint32_t data_len) {
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     struct rdma_cm_id *cm_id = rdma_conn->cm_id;
     RdmaContext *ctx = cm_id->context;
@@ -1303,14 +1304,12 @@ static size_t connRdmaSend(connection *conn, const void *data, size_t data_len) 
     struct ibv_sge sge;
     uint32_t off = ctx->tx.offset;
     char *addr = ctx->tx.addr + off;
-    char *remote_addr = ctx->tx_addr + ctx->tx.offset;
+    char *remote_addr = ctx->tx_addr + off;
     int ret;
 
     if (connRdmaAllowCommand()) {
         return C_ERR;
     }
-
-    memcpy(addr, data, data_len);
 
     sge.addr = (uint64_t)(uintptr_t)addr;
     sge.lkey = ctx->tx.mr->lkey;
@@ -1334,7 +1333,26 @@ static size_t connRdmaSend(connection *conn, const void *data, size_t data_len) 
 
     ctx->tx.offset += data_len;
 
-    return data_len;
+    return (int)data_len;
+}
+
+static size_t connRdmaSend(connection *conn, const void *data, size_t data_len) {
+    rdma_connection *rdma_conn = (rdma_connection *)conn;
+    struct rdma_cm_id *cm_id = rdma_conn->cm_id;
+    RdmaContext *ctx = cm_id->context;
+    int ret;
+
+    if (connRdmaAllowCommand()) {
+        return C_ERR;
+    }
+
+    memcpy(ctx->tx.addr + ctx->tx.offset, data, data_len);
+    ret = connRdmaPostSend(conn, data_len);
+    if (ret == C_ERR) {
+        return C_ERR;
+    }
+
+    return (size_t)ret;
 }
 
 static int connRdmaWrite(connection *conn, const void *data, size_t data_len) {
@@ -1357,16 +1375,40 @@ static int connRdmaWrite(connection *conn, const void *data, size_t data_len) {
 }
 
 static int connRdmaWritev(connection *conn, const struct iovec *iov, int iovcnt) {
-    int ret, nwritten = 0;
+    rdma_connection *rdma_conn = (rdma_connection *)conn;
+    struct rdma_cm_id *cm_id = rdma_conn->cm_id;
+    RdmaContext *ctx = cm_id->context;
+    uint32_t avail, nwritten = 0;
 
-    for (int i = 0; i < iovcnt; i++) {
-        ret = connRdmaWrite(conn, iov[i].iov_base, iov[i].iov_len);
-        if (ret == C_ERR) return C_ERR;
-        nwritten += ret;
-        if ((size_t)ret < iov[i].iov_len) break;
+    if (connRdmaAllowRW(conn)) {
+        return C_ERR;
+    }
+    if (connRdmaAllowCommand()) {
+        return C_ERR;
     }
 
-    return nwritten;
+    assert(ctx->tx.offset <= ctx->tx.length);
+    avail = ctx->tx.length - ctx->tx.offset;
+    if (!avail) {
+        return 0;
+    }
+
+    /* Coalesce the writable prefix of iov[] directly into the pre-registered
+     * TX buffer and post a single RDMA WRITE_WITH_IMM WR. */
+    char *dst = ctx->tx.addr + ctx->tx.offset;
+    for (int i = 0; i < iovcnt && avail > 0; i++) {
+        uint32_t towrite = MIN(avail, iov[i].iov_len);
+        if (!towrite) continue;
+        memcpy(dst + nwritten, iov[i].iov_base, towrite);
+        nwritten += towrite;
+        avail -= towrite;
+    }
+
+    if (!nwritten) {
+        return 0;
+    }
+
+    return connRdmaPostSend(conn, nwritten);
 }
 
 static inline uint32_t rdmaRead(RdmaContext *ctx, void *buf, size_t buf_len) {
@@ -1768,6 +1810,7 @@ static void rdmaInit(void) {
 }
 
 static int rdmaHasPendingData(void) {
+    debugServerAssert(inMainThread());
     if (!pending_list || listLength(pending_list) == 0) return 0;
 
     listIter li;
@@ -1846,6 +1889,7 @@ static int rdmaProcessPendingData(void) {
 }
 
 static void postPoneUpdateRdmaState(struct connection *conn, int postpone_mask) {
+    debugServerAssert(inMainThread());
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     rdma_conn->postpone_mask = postpone_mask;
 }

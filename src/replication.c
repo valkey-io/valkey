@@ -72,8 +72,8 @@ int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync);
 static void dualChannelFullSyncWithPrimary(connection *conn);
 void syncWithPrimary(connection *conn);
 int connectWithPrimary(void);
-void replicationMaybeSwitchToPrimaryAfterSiblingSync(void);
-static void replicationArmSwitchToPrimaryAfterSiblingSync(void);
+void replicationMaybeSwitchToPrimaryAfterSyncFromReplica(void);
+static void replicationArmSwitchToPrimaryAfterSyncFromReplica(void);
 
 /* We take a global flag to remember if this instance generated an RDB
  * because of replication, so that we can remove the RDB file in case
@@ -1585,25 +1585,26 @@ error:
 }
 
 /* Replication offsets do not cover replica-local writes or evictions. Only a
- * full snapshot from the topology primary (or an attested sibling) establishes
- * donor safety. Config changes revoke it even if those settings change back. */
-void replicationInvalidateSiblingDonor(void) {
-    server.repl_sibling_donor_safe = false;
-    server.repl_sibling_full_sync_safe = false;
+ * full snapshot from the topology primary, or from a replica that passed this
+ * check, lets this replica serve a sync-from-replica. Config changes revoke
+ * that even if those settings change back. */
+void replicationStopServingSyncFromReplica(void) {
+    server.repl_dataset_authoritative = false;
+    server.repl_full_sync_authoritative = false;
     if (!server.clients) return;
     listIter li;
     listNode *ln;
     listRewind(server.clients, &li);
     while ((ln = listNext(&li))) {
         client *c = listNodeValue(ln);
-        if (c->repl_data && c->repl_data->sibling_sync) freeClientAsync(c);
+        if (c->repl_data && c->repl_data->sync_from_replica) freeClientAsync(c);
     }
 }
 
-static bool replicationCanServeSiblingSnapshot(void) {
+static bool replicationCanServeSyncFromReplica(void) {
     return server.cluster_enabled && server.cluster->myself->replicaof &&
            server.primary_host && server.repl_state == REPL_STATE_CONNECTED &&
-           !server.cluster_syncing_from_sibling && server.repl_sibling_donor_safe &&
+           !server.cluster_syncing_from_replica && server.repl_dataset_authoritative &&
            server.repl_replica_ro && server.repl_replica_ignore_maxmemory;
 }
 
@@ -1647,8 +1648,8 @@ void syncCommand(client *c) {
         return;
     }
 
-    if (c->repl_data->sibling_sync && !replicationCanServeSiblingSnapshot()) {
-        addReplyError(c, "Sibling snapshot is not consistent with the cluster primary");
+    if (c->repl_data->sync_from_replica && !replicationCanServeSyncFromReplica()) {
+        addReplyError(c, "Replica snapshot is not consistent with the cluster primary");
         return;
     }
 
@@ -2141,14 +2142,14 @@ void replconfCommand(client *c) {
                 return;
             }
             c->repl_data->associated_rdb_client_id = (uint64_t)client_id;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "sibling-sync")) {
-            if (!replicationCanServeSiblingSnapshot() ||
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "sync-from-replica")) {
+            if (!replicationCanServeSyncFromReplica() ||
                 sdslen(objectGetVal(c->argv[j + 1])) != CLUSTER_NAMELEN ||
                 memcmp(objectGetVal(c->argv[j + 1]), server.cluster->myself->replicaof->name, CLUSTER_NAMELEN)) {
-                addReplyError(c, "Sibling snapshot is not consistent with the cluster primary");
+                addReplyError(c, "Replica snapshot is not consistent with the cluster primary");
                 return;
             }
-            c->repl_data->sibling_sync = true;
+            c->repl_data->sync_from_replica = true;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "set-cluster-node-id")) {
             /* REPLCONF SET-CLUSTER-NODE-ID <node-id> */
             if (!server.cluster_enabled) {
@@ -3090,8 +3091,8 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
         server.repl_rdb_transfer_s = NULL;
     }
 
-    server.repl_sibling_donor_safe = server.repl_sibling_full_sync_safe;
-    replicationArmSwitchToPrimaryAfterSiblingSync();
+    server.repl_dataset_authoritative = server.repl_full_sync_authoritative;
+    replicationArmSwitchToPrimaryAfterSyncFromReplica();
 }
 
 int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, int *usemark, rdbSaveInfo *rsi) {
@@ -3749,7 +3750,7 @@ void replicationAbortDualChannelSyncTransfer(void) {
  * Replication: Replica side.
  * Sync-from-replica: chain approach (P->S->N), where
  *   P = the cluster primary,
- *   S = an in-sync sibling replica of P serving as the temporary sync source,
+ *   S = an in-sync replica of P serving as the temporary sync source,
  *   N = this node, the newly joining replica.
  *
  * Instead of a separate side-channel, N does standard replication from S.
@@ -3758,35 +3759,35 @@ void replicationAbortDualChannelSyncTransfer(void) {
  * S's replid is P's replid, so P recognizes the PSYNC.
  * --------------------------------------------------------------------------- */
 
-static void replicationClearSiblingSyncState(void) {
-    server.cluster_syncing_from_sibling = false;
-    server.cluster_sync_sibling_initial_offset = -1;
-    server.cluster_sync_sibling_target_offset = -1;
+static void replicationClearSyncFromReplicaState(void) {
+    server.cluster_syncing_from_replica = false;
+    server.cluster_sync_from_replica_initial_offset = -1;
+    server.cluster_sync_from_replica_target_offset = -1;
 }
 
-/* Forget a transient sibling sync without redirecting primary_host. For
- * callers that supersede the sibling target themselves: a topology change
+/* Forget a transient sync from a replica without redirecting primary_host. For
+ * callers that supersede the replica target themselves: a topology change
  * establishes a new primary via replicationSetPrimary(), and a promotion
  * tears replication down via replicationUnsetPrimary(). Unlike
- * replicationAbortSiblingSync() this cannot fail, since no fallback target
+ * replicationAbortSyncFromReplica() this cannot fail, since no fallback target
  * is needed. Callers log the reason for the discard. */
-void replicationDiscardSiblingSync(void) {
-    replicationClearSiblingSyncState();
+void replicationDiscardSyncFromReplica(void) {
+    replicationClearSyncFromReplicaState();
 }
 
-/* Cancel an in-progress sibling sync and redirect primary_host back to the
- * primary in the cluster topology. Safe if no sibling sync is active.
+/* Cancel an in-progress sync from a replica and redirect primary_host back to the
+ * primary in the cluster topology. Safe if no sync from a replica is active.
  *
  * Returns C_ERR without changing any state when the cluster topology has no
- * primary for this node: there is nothing to fall back to, so the sibling
+ * primary for this node: there is nothing to fall back to, so the replica
  * remains the replication target and the guard flag stays set. INFO and the
  * failover checks key off that flag, so it must keep reflecting that the node
- * still depends on the sibling. Reconnects in that state fail the handshake,
+ * still depends on that replica. Reconnects in that state fail the handshake,
  * which needs the primary's name, and retry until gossip provides a primary.
  * Callers that need a different target must establish it themselves (see
  * clusterSetPrimary()), and replicationUnsetPrimary() discards the state. */
-static int replicationAbortSiblingSync(void) {
-    if (!server.cluster_syncing_from_sibling) return C_OK;
+static int replicationAbortSyncFromReplica(void) {
+    if (!server.cluster_syncing_from_replica) return C_OK;
 
     clusterNode *pn = NULL;
     if (server.cluster_enabled && server.cluster)
@@ -3794,38 +3795,38 @@ static int replicationAbortSiblingSync(void) {
     if (pn == NULL) {
         serverLog(LL_WARNING,
                   "Sync-from-replica: cannot fall back because no cluster primary is known, "
-                  "keeping the sibling as replication target");
+                  "keeping the replica as replication target");
         return C_ERR;
     }
 
     serverLog(LL_NOTICE,
-              "Sync-from-replica: aborting sibling sync, falling back to primary");
-    replicationClearSiblingSyncState();
+              "Sync-from-replica: aborting the sync, falling back to primary");
+    replicationClearSyncFromReplicaState();
     sdsfree(server.primary_host);
     server.primary_host = sdsnew(pn->ip);
     server.primary_port = getNodeDefaultReplicationPort(pn);
     return C_OK;
 }
 
-/* Start a sibling sync: replace the connection to the primary, which
+/* Start a sync from a replica: replace the connection to the primary, which
  * replicationSetPrimary() just started, with a transient connection to the
- * sibling at ip:port. When that connection cannot be started, fall back to
+ * replica at ip:port. When that connection cannot be started, fall back to
  * the primary right away. */
-void replicationStartSiblingSync(char *ip, int port) {
+void replicationStartSyncFromReplica(char *ip, int port) {
     cancelReplicationHandshake(0);
     sdsfree(server.primary_host);
     server.primary_host = sdsnew(ip);
     server.primary_port = port;
     /* Set the state after cancelReplicationHandshake(), which clears it. */
-    server.cluster_syncing_from_sibling = true;
-    server.cluster_sync_sibling_initial_offset = -1;
-    server.cluster_sync_sibling_target_offset = -1;
-    serverLog(LL_NOTICE, "Sync-from-replica: redirecting replication to sibling %s:%d", ip, port);
+    server.cluster_syncing_from_replica = true;
+    server.cluster_sync_from_replica_initial_offset = -1;
+    server.cluster_sync_from_replica_target_offset = -1;
+    serverLog(LL_NOTICE, "Sync-from-replica: redirecting replication to replica %s:%d", ip, port);
     if (connectWithPrimary() == C_OK) return;
 
-    serverLog(LL_WARNING, "Sync-from-replica: failed to connect to sibling, falling back to primary");
-    if (replicationAbortSiblingSync() == C_OK && server.primary_host && connectWithPrimary() == C_ERR) {
-        serverLog(LL_WARNING, "Sync-from-replica: failed to connect to primary after sibling fallback");
+    serverLog(LL_WARNING, "Sync-from-replica: failed to connect to replica, falling back to primary");
+    if (replicationAbortSyncFromReplica() == C_OK && server.primary_host && connectWithPrimary() == C_ERR) {
+        serverLog(LL_WARNING, "Sync-from-replica: failed to connect to primary after the fallback");
     }
 }
 
@@ -3836,24 +3837,24 @@ void replicationStartSiblingSync(char *ip, int port) {
  * Dual-channel replication can complete from either the RDB-load callback or
  * the main PSYNC channel. Keep this helper idempotent so both paths can call it
  * once the primary client is available. */
-static void replicationArmSwitchToPrimaryAfterSiblingSync(void) {
-    if (!server.cluster_syncing_from_sibling || !server.cluster_enabled ||
-        server.primary == NULL || server.cluster_sync_sibling_initial_offset != -1)
+static void replicationArmSwitchToPrimaryAfterSyncFromReplica(void) {
+    if (!server.cluster_syncing_from_replica || !server.cluster_enabled ||
+        server.primary == NULL || server.cluster_sync_from_replica_initial_offset != -1)
         return;
 
-    server.cluster_sync_sibling_initial_offset = server.primary->repl_data->reploff;
+    server.cluster_sync_from_replica_initial_offset = server.primary->repl_data->reploff;
     /* Freeze the catch-up target once, at arm time. Chasing a live offset
      * would move the goalpost on every write and under sustained traffic the
      * switch would never fire. Anything the real primary writes after this
      * point is covered by the final PSYNC to it, so a fixed target is safe. */
-    server.cluster_sync_sibling_target_offset = server.cluster_sync_sibling_initial_offset;
+    server.cluster_sync_from_replica_target_offset = server.cluster_sync_from_replica_initial_offset;
     clusterNode *pn = server.cluster->myself->replicaof;
-    if (pn && pn->repl_offset > server.cluster_sync_sibling_target_offset) {
-        server.cluster_sync_sibling_target_offset = pn->repl_offset;
+    if (pn && pn->repl_offset > server.cluster_sync_from_replica_target_offset) {
+        server.cluster_sync_from_replica_target_offset = pn->repl_offset;
     }
     if (clientHasPendingReplies(server.primary) &&
         writeToClient(server.primary) == C_ERR) {
-        replicationAbortSiblingSync();
+        replicationAbortSyncFromReplica();
         return;
     }
     readQueryFromClient(server.primary->conn);
@@ -3871,19 +3872,19 @@ static bool primaryAtAppliedCommandBoundary(client *c) {
 
 /* Switch from S to P after N has applied S's post-RDB stream at a command
  * boundary. */
-void replicationMaybeSwitchToPrimaryAfterSiblingSync(void) {
-    if (!server.cluster_syncing_from_sibling || !server.cluster_enabled ||
+void replicationMaybeSwitchToPrimaryAfterSyncFromReplica(void) {
+    if (!server.cluster_syncing_from_replica || !server.cluster_enabled ||
         server.primary == NULL)
         return;
 
-    long long sibling_offset = server.primary->repl_data->reploff;
-    if (server.cluster_sync_sibling_initial_offset == -1 ||
-        sibling_offset <= server.cluster_sync_sibling_initial_offset)
+    long long applied_offset = server.primary->repl_data->reploff;
+    if (server.cluster_sync_from_replica_initial_offset == -1 ||
+        applied_offset <= server.cluster_sync_from_replica_initial_offset)
         return;
 
     clusterNode *pn = server.cluster->myself->replicaof;
     if (pn == NULL) {
-        /* No topology primary to switch to. Keep the sibling sync state (and
+        /* No topology primary to switch to. Keep the sync-from-replica state (and
          * with it the failover guard and INFO reporting) since N is still
          * replicating from S; retry once gossip provides a primary. Limit
          * logging rate to 1 line per second since this runs after every
@@ -3892,7 +3893,7 @@ void replicationMaybeSwitchToPrimaryAfterSiblingSync(void) {
         if (server.unixtime - lastlog_time > 0) {
             lastlog_time = server.unixtime;
             serverLog(LL_WARNING,
-                      "Sync-from-replica: no primary in cluster topology, staying connected to sibling");
+                      "Sync-from-replica: no primary in cluster topology, staying connected to replica");
         }
         return;
     }
@@ -3902,14 +3903,14 @@ void replicationMaybeSwitchToPrimaryAfterSiblingSync(void) {
     if (server.primary->io_read_state != CLIENT_IDLE ||
         server.primary->io_write_state != CLIENT_IDLE)
         return;
-    if (sibling_offset < server.cluster_sync_sibling_target_offset) return;
+    if (applied_offset < server.cluster_sync_from_replica_target_offset) return;
     if (!primaryAtAppliedCommandBoundary(server.primary)) return;
 
     serverLog(LL_NOTICE,
-              "Sync-from-replica: sibling stream drained (replid=%s offset=%lld), "
+              "Sync-from-replica: replica stream drained (replid=%s offset=%lld), "
               "switching to primary %.40s",
-              server.replid, sibling_offset, pn->name);
-    replicationClearSiblingSyncState();
+              server.replid, applied_offset, pn->name);
+    replicationClearSyncFromReplicaState();
     /* Set primary_host before caching; replicationCachePrimary() reconnects
      * through replicationHandlePrimaryDisconnection(). */
     sdsfree(server.primary_host);
@@ -3995,14 +3996,14 @@ static int dualChannelReplHandleHandshake(connection *conn, sds *err) {
     }
     argc = appendReplCompressionCapabilities(argv, lens, sizeof(argv) / sizeof(*argv), argc,
                                              replCompressionAlgorithm());
-    if (server.cluster_syncing_from_sibling) {
+    if (server.cluster_syncing_from_replica) {
         if (server.cluster->myself->replicaof == NULL) {
             sdsfree(portstr);
-            *err = sdsnew("Sync-from-replica: no cluster primary known for the sibling handshake");
+            *err = sdsnew("Sync-from-replica: no cluster primary known for the handshake");
             return C_ERR;
         }
-        argv[argc] = "sibling-sync";
-        lens[argc++] = strlen("sibling-sync");
+        argv[argc] = "sync-from-replica";
+        lens[argc++] = strlen("sync-from-replica");
         argv[argc] = server.cluster->myself->replicaof->name;
         lens[argc++] = CLUSTER_NAMELEN;
     }
@@ -4421,7 +4422,7 @@ int dualChannelSyncSuccess(bool rdb_just_loaded, int disk_based_sync) {
     replicationSendAck(); /* Send ACK to notify primary that replica is synced */
     server.rdb_client_id = -1;
     server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_STATE_NONE;
-    replicationArmSwitchToPrimaryAfterSiblingSync();
+    replicationArmSwitchToPrimaryAfterSyncFromReplica();
     return C_OK;
 }
 
@@ -4844,16 +4845,16 @@ int syncWithPrimaryHandleReceivePingReplyState(connection *conn) {
 int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     sds err;
     clusterNode *pn = server.cluster_enabled ? server.cluster->myself->replicaof : NULL;
-    /* The sibling attestation below names the cluster primary. Without one
-     * there is nothing to attest, so fail the handshake and let the error
+    /* The sync-from-replica request below names the cluster primary. Without one
+     * there is nothing to name, so fail the handshake and let the error
      * path fall back or retry. */
-    if (server.cluster_syncing_from_sibling && pn == NULL) {
-        err = sdsnew("Sync-from-replica: no cluster primary known for the sibling handshake");
+    if (server.cluster_syncing_from_replica && pn == NULL) {
+        err = sdsnew("Sync-from-replica: no cluster primary known for the handshake");
         goto err;
     }
-    server.repl_sibling_full_sync_safe = server.repl_replica_ro && server.repl_replica_ignore_maxmemory && pn &&
-                                         (server.cluster_syncing_from_sibling ||
-                                          (!strcmp(server.primary_host, pn->ip) && server.primary_port == getNodeDefaultReplicationPort(pn)));
+    server.repl_full_sync_authoritative = server.repl_replica_ro && server.repl_replica_ignore_maxmemory && pn &&
+                                          (server.cluster_syncing_from_replica ||
+                                           (!strcmp(server.primary_host, pn->ip) && server.primary_port == getNodeDefaultReplicationPort(pn)));
     /* AUTH with the primary if required. */
     if (server.primary_auth) {
         const char *user = server.primary_user;
@@ -4935,9 +4936,9 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
     /* Inform the primary of our (replica) node name. */
     if (server.cluster_enabled) {
         char *argv[] = {"REPLCONF", "SET-CLUSTER-NODE-ID", server.cluster->myself->name,
-                        "sibling-sync", pn ? pn->name : NULL};
+                        "sync-from-replica", pn ? pn->name : NULL};
         size_t lens[] = {strlen(argv[0]), strlen(argv[1]), CLUSTER_NAMELEN, strlen(argv[3]), CLUSTER_NAMELEN};
-        err = sendCommandArgv(conn, server.cluster_syncing_from_sibling ? 5 : 3, argv, lens);
+        err = sendCommandArgv(conn, server.cluster_syncing_from_replica ? 5 : 3, argv, lens);
         if (err) goto err;
     }
 
@@ -5027,10 +5028,11 @@ int syncWithPrimaryHandleReceiveVersionReplyState(connection *conn) {
 int syncWithPrimaryHandleReceiveNodeIDReplyState(connection *conn) {
     sds err = receiveSynchronousResponse(conn);
     if (err == NULL) return C_ERR;
-    /* Ordinary replication treats node IDs as best effort. Sibling seeding
-     * requires explicit donor attestation, including with older donors. */
-    if (err[0] == '-' && server.cluster_syncing_from_sibling) {
-        serverLog(LL_NOTICE, "Sync-from-replica: donor rejected snapshot attestation: %s", err);
+    /* Ordinary replication treats node IDs as best effort. A sync from a replica
+     * requires that the replica accepts the request, so a replica on an older
+     * version, which does not know the option, is not used either. */
+    if (err[0] == '-' && server.cluster_syncing_from_replica) {
+        serverLog(LL_NOTICE, "Sync-from-replica: replica rejected the request: %s", err);
         sdsfree(err);
         return C_ERR;
     }
@@ -5072,12 +5074,12 @@ void syncWithPrimaryHandleError(connection **conn) {
         server.repl_rdb_transfer_s = NULL;
     }
     replicationAbortSyncTransfer();
-    /* Handshake failure on the transient sibling target falls back to the
-     * cluster primary. If no topology primary is known yet, keep the sibling
+    /* Handshake failure on the transient replica target falls back to the
+     * cluster primary. If no topology primary is known yet, keep the replica
      * as target: the CONNECT state below retries it, and a later abort
      * succeeds once gossip provides a primary. */
-    if (server.cluster_syncing_from_sibling && server.cluster_enabled) {
-        replicationAbortSiblingSync();
+    if (server.cluster_syncing_from_replica && server.cluster_enabled) {
+        replicationAbortSyncFromReplica();
     }
     server.repl_state = REPL_STATE_CONNECT;
 }
@@ -5514,11 +5516,11 @@ int cancelReplicationHandshake(int reconnect) {
     }
     repl_handshake_cancellations++;
 
-    /* Abort the transient sibling target before reconnecting. On C_ERR no
+    /* Abort the transient replica target before reconnecting. On C_ERR no
      * topology primary is known yet; the reconnect below then retries the
-     * sibling, and a later abort succeeds once gossip provides a primary. */
-    if (server.cluster_syncing_from_sibling && server.cluster_enabled) {
-        replicationAbortSiblingSync();
+     * replica, and a later abort succeeds once gossip provides a primary. */
+    if (server.cluster_syncing_from_replica && server.cluster_enabled) {
+        replicationAbortSyncFromReplica();
     }
 
     if (!reconnect) return 1;
@@ -5541,7 +5543,7 @@ static bool cachedPrimaryMatchesMyself(void) {
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
     int was_primary = server.primary_host == NULL;
-    replicationInvalidateSiblingDonor();
+    replicationStopServingSyncFromReplica();
 
     sdsfree(server.primary_host);
     server.primary_host = NULL;
@@ -5618,13 +5620,13 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
 
 /* Cancel replication, setting the instance as a primary itself. */
 void replicationUnsetPrimary(void) {
-    /* A primary has no replication source, so a sibling sync cannot survive
+    /* A primary has no replication source, so a sync from a replica cannot survive
      * this. Clear it first: the teardown below runs the abort paths, which
-     * must not see a sibling sync without a cluster primary to fall back to
+     * must not see a sync from a replica without a cluster primary to fall back to
      * (CLUSTER RESET removes the primary node before promoting myself). */
-    replicationDiscardSiblingSync();
+    replicationDiscardSyncFromReplica();
     if (server.primary_host == NULL) return; /* Nothing to do. */
-    replicationInvalidateSiblingDonor();
+    replicationStopServingSyncFromReplica();
 
     /* Fire the primary link modules event. */
     if (server.repl_state == REPL_STATE_CONNECTED)
@@ -5696,16 +5698,16 @@ void replicationUnsetPrimary(void) {
 /* This function is called when the replica lose the connection with the
  * primary into an unexpected way. */
 void replicationHandlePrimaryDisconnection(void) {
-    /* If the transient sibling connection drops after RDB load, reconnect to
-     * the real primary immediately instead of retrying the sibling. If no
-     * topology primary is known yet, the sibling stays the target and the
+    /* If the transient connection to the replica drops after RDB load, reconnect to
+     * the real primary immediately instead of retrying the replica. If no
+     * topology primary is known yet, the replica stays the target and the
      * reconnect loop retries it until gossip provides a primary.
      *
-     * Only a link that reached REPL_STATE_CONNECTED is the sibling link. In
+     * Only a link that reached REPL_STATE_CONNECTED is the link to that replica. In
      * any other state this is the deferred free of an earlier primary client
-     * (see below), which must not abort the handshake with the sibling. */
-    if (server.cluster_syncing_from_sibling && server.cluster_enabled && server.repl_state == REPL_STATE_CONNECTED) {
-        replicationAbortSiblingSync();
+     * (see below), which must not abort the handshake with the replica. */
+    if (server.cluster_syncing_from_replica && server.cluster_enabled && server.repl_state == REPL_STATE_CONNECTED) {
+        replicationAbortSyncFromReplica();
     }
 
     /* Fire the primary link modules event. */
@@ -6478,7 +6480,7 @@ void replicationCron(void) {
      * Note that we do not send periodic acks to primary that don't
      * support PSYNC and replication offsets. */
     if (server.primary_host && server.primary && !(server.primary->flag.pre_psync)) replicationSendAck();
-    replicationMaybeSwitchToPrimaryAfterSiblingSync();
+    replicationMaybeSwitchToPrimaryAfterSyncFromReplica();
 
     /* If we have attached replicas, PING them from time to time.
      * So replicas can implement an explicit timeout to primaries, and will

@@ -2559,11 +2559,11 @@ void initServerConfig(void) {
     server.primary_initial_offset_in_rdb = false;
     server.repl_state = REPL_STATE_NONE;
     server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_STATE_NONE;
-    server.cluster_syncing_from_sibling = false;
-    server.repl_sibling_donor_safe = false;
-    server.repl_sibling_full_sync_safe = false;
-    server.cluster_sync_sibling_initial_offset = -1;
-    server.cluster_sync_sibling_target_offset = -1;
+    server.cluster_syncing_from_replica = false;
+    server.repl_dataset_authoritative = false;
+    server.repl_full_sync_authoritative = false;
+    server.cluster_sync_from_replica_initial_offset = -1;
+    server.cluster_sync_from_replica_target_offset = -1;
     server.repl_transfer_tmpfile = NULL;
     server.repl_transfer_fd = -1;
     server.repl_transfer_s = NULL;
@@ -6636,7 +6636,7 @@ void totalNumberOfStatefulKeys(unsigned long *blocking_keys,
  * transfer state, so check loading first. Every state before the transfer,
  * including waiting to reconnect, reports "handshake". */
 static const char *syncFromReplicaPhase(void) {
-    if (!server.cluster_syncing_from_sibling) return "none";
+    if (!server.cluster_syncing_from_replica) return "none";
     if (server.loading) return "rdb_loading";
     if (server.repl_state == REPL_STATE_TRANSFER || server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOAD)
         return "rdb_transfer";

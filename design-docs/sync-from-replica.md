@@ -17,28 +17,27 @@ another replica, it does a normal full sync from the primary.
 This document uses three names:
 
 - **P**: the primary of the shard.
-- **S**: the donor, an existing replica of P. The code and the logs call it the
-  sibling.
+- **S**: the replica that N syncs from, an existing replica of P.
 - **N**: the new replica.
 
 ## How it works
 
 ```text
-        N                            S                            P
-        |                            |<==== replication stream ===|
-        |                            |                            |
-  CLUSTER REPLICATE P                |                            |
-  (topology: N is a replica of P)    |                            |
-        |                            |                            |
-        |-- REPLCONF sibling-sync -->|                            |
-        |-- PSYNC ------------------>|                            |
-        |<-- +FULLRESYNC, RDB -------|  (S forks)                 |
-        |<-- P's stream, forwarded --|                            |
-        |                            |                            |
-  (N has caught up)                  |                            |
-        |-- close ------------------>|                            |
-        |-- PSYNC <replid> <offset> ----------------------------->|
-        |<-- +CONTINUE, stream -----------------------------------|
+        N                                 S                            P
+        |                                 |<==== replication stream ===|
+        |                                 |                            |
+  CLUSTER REPLICATE P                     |                            |
+  (topology: N is a replica of P)         |                            |
+        |                                 |                            |
+        |-- REPLCONF sync-from-replica -->|                            |
+        |-- PSYNC ----------------------->|                            |
+        |<-- +FULLRESYNC, RDB ------------|  (S forks)                 |
+        |<-- P's stream, forwarded -------|                            |
+        |                                 |                            |
+  (N has caught up)                       |                            |
+        |-- close ----------------------->|                            |
+        |-- PSYNC <replid> <offset> ---------------------------------->|
+        |<-- +CONTINUE, stream ----------------------------------------|
 ```
 
 1. **Join.** `CLUSTER REPLICATE <P>` makes N a replica of P in the cluster
@@ -123,35 +122,35 @@ P gets no new command and keeps no state for N. N does not replicate from P
 until the switch, and the switch is an ordinary `PSYNC`. All of the new logic
 runs on N and S.
 
-## Choosing a donor
+## Choosing the replica to sync from
 
-N chooses the donor, and the donor has to agree.
+N chooses S, and S has to agree.
 
 **N chooses.** When it handles `CLUSTER REPLICATE`, N looks at P's replicas in
 its own view of the cluster. It skips the nodes flagged `FAIL` or `PFAIL` and
 the nodes with replication offset 0. From the rest it takes the one with the
 highest replication offset. The choice is deterministic, so replicas that join
-together normally choose the same donor.
+together normally choose the same replica.
 
 **S agrees.** Replication offsets cannot show that a replica's data differs
 from P's. A writable replica can take local writes, and a replica that enforces
 `maxmemory` can evict keys. So N asks in the handshake, with
-`REPLCONF sibling-sync <node ID of P>`. S accepts only when all of these hold:
+`REPLCONF sync-from-replica <node ID of P>`. S accepts only when all of these hold:
 
 - S is a replica of that P, and its link to P is up.
 - S has `replica-read-only yes` and `replica-ignore-maxmemory yes`.
-- S got its own dataset from a full sync, from P or from a donor that passed
+- S got its own dataset from a full sync, from P or from a replica that passed
   this same check, while those two settings were on.
-- S is not itself in the middle of a sync from a donor.
+- S is not itself in the middle of a sync from another replica.
 
-S stops being a donor when one of the two settings is turned off, when its
+S stops being eligible when one of the two settings is turned off, when its
 replication target changes, and when it restarts. Turning a setting off also
-disconnects the replicas that S is serving as a donor. Only a new full sync
-makes S a donor again. Turning the settings back on does not, and neither does
+disconnects the replicas that are syncing from S this way. Only a new full sync
+makes S eligible again. Turning the settings back on does not, and neither does
 a partial resync.
 
 When S refuses, or runs a version that does not know the option, N does a full
-sync from P. N does not try a second donor.
+sync from P. N does not try a second replica.
 
 ## Failures
 
@@ -160,7 +159,7 @@ happens without this feature.
 
 | Event | Result |
 |---|---|
-| No donor is found, S refuses, S fails, or the link to S drops | N does a full sync from P. |
+| No eligible replica is found, S refuses, S fails, or the link to S drops | N does a full sync from P. |
 | N gets a different primary, is promoted, or is reset | N drops the sync from S and follows the new topology. |
 | P fails while N syncs from S | N stays on S. After the failover, N syncs from the new primary. |
 | At the switch, P's backlog no longer holds N's offset | P does a full sync. |
@@ -173,8 +172,8 @@ error, also with `FORCE` and `TAKEOVER`.
 ## User-visible interfaces
 
 - **Configuration:** `cluster-prefer-sync-from-replica yes|no`. The default is
-  `no`, and it can be changed at runtime. It is set on the joining replica. A
-  donor needs no configuration. The option has an effect only in cluster mode.
+  `no`, and it can be changed at runtime. It is set on the joining replica. S
+  needs no configuration. The option has an effect only in cluster mode.
 - **`INFO replication` on N:** `sync_from_replica_phase` is one of `handshake`,
   `rdb_transfer`, `rdb_loading` and `stream_catchup` during the sync from S, and
   `none` otherwise.
@@ -217,8 +216,8 @@ run are in
 - **Issue:** [#2767](https://github.com/valkey-io/valkey/issues/2767) has the
   requirements, the alternatives that were considered and the follow-up work.
 - **Code:** [replication.c](../src/replication.c) has the sync from S, the
-  switch to P and the donor check.
-  [cluster_legacy.c](../src/cluster_legacy.c) has the donor choice in
+  switch to P and the eligibility check.
+  [cluster_legacy.c](../src/cluster_legacy.c) has the choice of S in
   `CLUSTER REPLICATE` and the failover checks.
 - **Corner cases:** read the test cases in
   [sync-from-replica.tcl](../tests/unit/cluster/sync-from-replica.tcl).

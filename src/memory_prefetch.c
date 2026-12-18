@@ -345,7 +345,7 @@ void processClientsCommandsBatch(void) {
         bool was_primary = c == server.primary;
         if (processPendingCommandAndInputBuffer(c) != C_ERR) {
             beforeNextClient(c);
-            if (was_primary) replicationMaybeSwitchToPrimaryAfterSiblingSync();
+            if (was_primary) replicationMaybeSwitchToPrimaryAfterSyncFromReplica();
         }
     }
 

@@ -5071,7 +5071,7 @@ void readQueryFromClient(connection *conn) {
         beforeNextClient(c);
     } while (repeat);
 
-    if (was_primary) replicationMaybeSwitchToPrimaryAfterSiblingSync();
+    if (was_primary) replicationMaybeSwitchToPrimaryAfterSyncFromReplica();
 }
 
 /* An "Address String" is a colon separated ip:port pair.
@@ -7343,7 +7343,7 @@ int processClientIOReadsDone(client *c) {
         bool was_primary = c == server.primary;
         if (processPendingCommandAndInputBuffer(c) == C_OK) {
             beforeNextClient(c);
-            if (was_primary) replicationMaybeSwitchToPrimaryAfterSiblingSync();
+            if (was_primary) replicationMaybeSwitchToPrimaryAfterSyncFromReplica();
         }
     }
     return needs_post_read_update;

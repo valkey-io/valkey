@@ -8,7 +8,7 @@
 #
 # Test pattern: detach node 3 from primary 1, then CLUSTER REPLICATE to
 # primary 0. With cluster-prefer-sync-from-replica enabled, node 3 should get its
-# RDB from the existing sibling (node 2) instead of primary 0.
+# RDB from the existing replica (node 2) instead of primary 0.
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -62,8 +62,8 @@ proc wait_replica_of {idx target_node_id {maxtries 200} {delay 100}} {
     }
 }
 
-# Wait until an instance finishes sync and any transient sibling handoff clears.
-# The link status and the sibling flag must come from ONE INFO snapshot: the
+# Wait until an instance finishes sync and any transient sync from a replica ends.
+# The link status and the sync phase must come from ONE INFO snapshot: the
 # delayed switch to the primary clears the flag and reconnects in a single
 # step, so pairing the link from one INFO reply with the flag from a later one
 # can catch a stale pre-switch link status and return while the node is still
@@ -130,7 +130,7 @@ proc require_sync_from_replica {} {
     }
 }
 
-proc sync_node3_from_primary0_via_sibling {} {
+proc sync_node3_from_primary0_via_replica {} {
     require_sync_from_replica
     wait_node_synced 2
     detach_node3
@@ -187,9 +187,9 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         # Primary 0 should have done BGSAVE for normal full sync.
         assert {[get_info 0 sync_full] > $p0_sync_full_before}
 
-        # Sibling 2 should not have done BGSAVE.
+        # Replica 2 should not have done BGSAVE.
         assert_equal $s2_sync_full_before [get_info 2 sync_full] \
-            "Sibling sync_full should not change -- feature disabled"
+            "Replica 2 sync_full should not change -- feature disabled"
 
         # Data should be correct on node 3.
         R 3 readonly
@@ -200,16 +200,16 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
     # ===== HAPPY PATH (requires feature config) =====
 
-    test "HAPPY PATH - Sync from sibling replica avoids BGSAVE on primary" {
+    test "HAPPY PATH - Sync from a replica avoids BGSAVE on primary" {
         # Write test data to primary 0.
         for {set i 0} {$i < 500} {incr i} {
             R 0 set "{tag0}key:$i" "value:$i"
         }
 
-        # Wait for sibling (node 2, replica of primary 0) to be fully synced.
+        # Wait for node 2 (replica of primary 0) to be fully synced.
         wait_node_synced 2
 
-        # Record sync_full on primary 0 and sibling 2 before the new node joins.
+        # Record sync_full on primary 0 and replica 2 before the new node joins.
         set p0_sync_full_before [get_info 0 sync_full]
         set s2_sync_full_before [get_info 2 sync_full]
 
@@ -234,9 +234,9 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal $p0_sync_full_before [get_info 0 sync_full] \
             "Primary sync_full should not increase -- no BGSAVE on primary"
 
-        # Sibling 2 should have done a BGSAVE.
+        # Replica 2 should have done a BGSAVE.
         assert_equal [expr $s2_sync_full_before + 1] [get_info 2 sync_full] \
-            "Sibling sync_full should increase by 1 -- BGSAVE on sibling"
+            "Replica 2 sync_full should increase by 1 -- BGSAVE on replica 2"
 
         # Node 3 should have correct data.
         R 3 readonly
@@ -249,7 +249,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
     }
 
     test "HAPPY PATH - Ongoing replication works after sync-from-replica" {
-        sync_node3_from_primary0_via_sibling
+        sync_node3_from_primary0_via_replica
 
         for {set i 500} {$i < 600} {incr i} {
             R 0 set "{tag0}key:$i" "value:$i"
@@ -268,17 +268,17 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         }
     }
 
-    test "HAPPY PATH - After sync, node 3 replicates from primary 0, not sibling" {
-        sync_node3_from_primary0_via_sibling
+    test "HAPPY PATH - After sync, node 3 replicates from primary 0, not replica 2" {
+        sync_node3_from_primary0_via_replica
 
         # Verify via cluster topology that node 3's primary is node 0,
-        # not the sibling (node 2). Port-based checks are unreliable
+        # not the replica (node 2). Port-based checks are unreliable
         # across TLS/non-TLS modes.
         set primary0_id [R 0 cluster myid]
         assert_equal $primary0_id [get_cluster_primary_id 3]
     }
 
-    test "DUAL CHANNEL - Sync from sibling works with dual-channel replication" {
+    test "DUAL CHANNEL - Sync from a replica works with dual-channel replication" {
         if {![is_sync_from_replica_implemented]} {
             skip "cluster-prefer-sync-from-replica config is unavailable"
         }
@@ -309,9 +309,9 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal $p0_sync_full_before [get_info 0 sync_full] \
             "Primary sync_full should not increase -- no BGSAVE on primary"
         assert_equal [expr $s2_sync_full_before + 1] [get_info 2 sync_full] \
-            "Sibling sync_full should increase by 1 -- BGSAVE on sibling"
+            "Replica 2 sync_full should increase by 1 -- BGSAVE on replica 2"
         assert_equal [expr $s2_sync_partial_before + 1] [get_info 2 sync_partial_ok] \
-            "Sibling should accept the dual-channel main PSYNC"
+            "Replica 2 should accept the dual-channel main PSYNC"
 
         R 3 readonly
         for {set i 0} {$i < 300} {incr i} {
@@ -370,10 +370,10 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
     # ===== TOPOLOGY CORRECTNESS (requires feature config) =====
 
     test "TOPOLOGY - Gossip shows new node as replica of P, never of S" {
-        sync_node3_from_primary0_via_sibling
+        sync_node3_from_primary0_via_replica
 
         set primary0_id [R 0 cluster myid]
-        set sibling2_id [R 2 cluster myid]
+        set replica2_id [R 2 cluster myid]
         set node3_id [R 3 cluster myid]
 
         wait_for_condition 100 100 {
@@ -386,19 +386,19 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
             set master_field [get_observed_primary_id $observer $node3_id]
             assert_equal $primary0_id $master_field \
                 "Observer $observer sees node 3 as replica of wrong node"
-            assert {$master_field ne $sibling2_id}
+            assert {$master_field ne $replica2_id}
         }
     }
 
     test "TOPOLOGY - DBSIZE matches between primary and new replica" {
-        sync_node3_from_primary0_via_sibling
+        sync_node3_from_primary0_via_replica
         assert_equal [R 0 dbsize] [R 3 dbsize]
     }
 
     # ===== SECOND SYNC CYCLE (catches C3: stale repl_rdb_channel_state) =====
 
     test "SECOND SYNC CYCLE - repeated sync-from-replica works correctly" {
-        sync_node3_from_primary0_via_sibling
+        sync_node3_from_primary0_via_replica
 
         # Write fresh data so we can distinguish this cycle's state.
         for {set i 0} {$i < 200} {incr i} {
@@ -431,9 +431,9 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal $p0_sync_full_before [get_info 0 sync_full] \
             "Second cycle: primary sync_full should not increase"
 
-        # Sibling 2 should have done a BGSAVE for the second cycle.
+        # Replica 2 should have done a BGSAVE for the second cycle.
         assert_equal [expr $s2_sync_full_before + 1] [get_info 2 sync_full] \
-            "Second cycle: sibling sync_full should increase by 1"
+            "Second cycle: replica 2 sync_full should increase by 1"
 
         # Data from both cycles should be present.
         R 3 readonly
@@ -448,9 +448,9 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
             "Second cycle: DBSIZE should match"
     }
 
-    # ===== WRITES DURING SYNC - delayed sibling stream drain =====
+    # ===== WRITES DURING SYNC - delayed replica stream drain =====
 
-    test "WRITES DURING SYNC - keys written to P during sibling RDB are not lost" {
+    test "WRITES DURING SYNC - keys written to P during replica RDB are not lost" {
         if {![is_sync_from_replica_implemented]} {
             skip "cluster-prefer-sync-from-replica config is unavailable"
         }
@@ -463,7 +463,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set old_delay [lindex [R 2 config get rdb-key-save-delay] 1]
         test_config_set {R 0} repl-backlog-size 1kb
 
-        # Slow down sibling's BGSAVE so writes accumulate behind the RDB.
+        # Slow down replica's BGSAVE so writes accumulate behind the RDB.
         test_config_set {R 2} rdb-key-save-delay 500
 
         # Record counters before this cycle.
@@ -475,14 +475,14 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set primary0_id [R 0 cluster myid]
         R 3 cluster replicate $primary0_id
 
-        # Wait for sibling to start BGSAVE (confirms N connected to S for RDB).
+        # Wait for replica to start BGSAVE (confirms N connected to S for RDB).
         wait_for_condition 100 100 {
             [get_info 2 rdb_bgsave_in_progress] == 1
         } else {
-            fail "Sibling did not start BGSAVE for writes-during-sync test"
+            fail "Replica did not start BGSAVE for writes-during-sync test"
         }
 
-        # Write 1000 keys to primary during the sibling RDB transfer.
+        # Write 1000 keys to primary during the replica RDB transfer.
         # These writes reach S during the RDB transfer. N must apply them from
         # S before switching back to P, even when P's backlog is tiny.
         for {set i 0} {$i < 1000} {incr i} {
@@ -504,7 +504,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_condition 500 100 {
             [get_info 2 master_repl_offset] >= $p0_offset
         } else {
-            fail "Sibling did not drain the write burst before the switch"
+            fail "Replica did not drain the write burst before the switch"
         }
 
         # Restore normal BGSAVE speed and wait for sync to complete.
@@ -554,7 +554,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_condition 100 100 {
             [get_info 2 rdb_bgsave_in_progress] == 1
         } else {
-            fail "Sibling did not start BGSAVE for busy traffic test"
+            fail "Replica did not start BGSAVE for busy traffic test"
         }
 
         set load_handle [start_one_key_write_load [srv 0 host] [srv 0 port] 15 "{tag0}busy-liveness"]
@@ -571,7 +571,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
             [R 0 exists "{tag0}busy-liveness"] == 1 &&
             [get_info 3 sync_from_replica_phase] ne "none"
         } else {
-            fail "Busy traffic did not overlap with sibling sync"
+            fail "Busy traffic did not overlap with the sync from a replica"
         }
         R 2 config set rdb-key-save-delay $old_delay
 
@@ -601,7 +601,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_node_synced 2
 
         set old_delay [lindex [R 2 config get rdb-key-save-delay] 1]
-        # Detach, enable, slow BGSAVE on sibling.
+        # Detach, enable, slow BGSAVE on replica.
         detach_node3
         R 3 config set cluster-prefer-sync-from-replica yes
         test_config_set {R 2} rdb-key-save-delay 500
@@ -663,7 +663,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
     # ===== RESIDUAL STATE - normal sync after sync-from-replica =====
 
     test "RESIDUAL STATE - normal sync works after sync-from-replica completed" {
-        sync_node3_from_primary0_via_sibling
+        sync_node3_from_primary0_via_replica
 
         # Verify node 3 remains healthy after a sync-from-replica cycle.
         assert_equal "up" [get_info 3 master_link_status]
@@ -689,7 +689,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         # Primary 0 should have done BGSAVE for normal sync.
         assert {[get_info 0 sync_full] > $p0_sync_full_before}
 
-        # Sibling should not have done BGSAVE.
+        # Replica should not have done BGSAVE.
         assert_equal $s2_sync_full_before [get_info 2 sync_full]
 
         # Data correct.
@@ -717,7 +717,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         }
         wait_node_synced 2
 
-        # Sync from sibling to primary 0.
+        # Sync from a replica to primary 0.
         detach_node3
         R 3 config set cluster-prefer-sync-from-replica yes
         set primary0_id [R 0 cluster myid]
@@ -749,7 +749,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal "from_p1" [R 3 get "{aaa}reattach_p1"]
     }
 
-    test "SYNC STATE - guard flag is visible during sibling sync and clears after switch" {
+    test "SYNC STATE - guard flag is visible during the sync from a replica and clears after switch" {
         if {![is_sync_from_replica_implemented]} {
             skip "sync-from-replica not implemented"
         }
@@ -774,7 +774,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
             "Guard flag should be cleared after sync completes"
     }
 
-    test "IO THREADS - sibling stream catch-up switches back to primary" {
+    test "IO THREADS - replica stream catch-up switches back to primary" {
         if {!$::io_threads} {
             skip "requires --io-threads"
         }
@@ -810,7 +810,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
     # ------------------------------------------------------------------
     # CLUSTER FAILOVER BLOCKED - explicit failover rejected during sync
     # ------------------------------------------------------------------
-    test "FAILOVER BLOCKED - CLUSTER FAILOVER rejected during sibling sync" {
+    test "FAILOVER BLOCKED - CLUSTER FAILOVER rejected during the sync from a replica" {
         if {![is_sync_from_replica_implemented]} {
             skip "sync-from-replica not implemented"
         }
@@ -827,7 +827,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
         set code [catch {R 3 cluster failover force} err]
         assert {$code == 1}
-        assert_match {*syncing from sibling*} $err
+        assert_match {*syncing from another replica*} $err
 
         R 2 config set rdb-key-save-delay $old_delay
         R 0 set "{tag0}failover-block-marker" "done"
@@ -838,7 +838,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
     # ===== FAILURE MODES - "every failure mode falls back safely" =====
 
-    test "FALLBACK - sibling link drop mid-RDB transfer falls back to full sync from P" {
+    test "FALLBACK - replica link drop mid-RDB transfer falls back to full sync from P" {
         if {![is_sync_from_replica_implemented]} {
             skip "sync-from-replica not implemented"
         }
@@ -853,17 +853,17 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set primary0_id [R 0 cluster myid]
         R 3 cluster replicate $primary0_id
 
-        # Gate on the RDB transfer being in flight on the sibling.
+        # Gate on the RDB transfer being in flight on the replica.
         wait_sync_from_replica_started 3
         wait_for_condition 100 100 {
             [get_info 2 rdb_bgsave_in_progress] == 1
         } else {
-            fail "Sibling did not start BGSAVE for the fallback test"
+            fail "Replica did not start BGSAVE for the fallback test"
         }
 
-        # Kill the sibling's replica connections: an instant TCP reset on
+        # Kill S's replica connections: an instant TCP reset on
         # the N<->S link without harming the shared cluster. This exercises
-        # the cancelReplicationHandshake -> replicationAbortSiblingSync
+        # the cancelReplicationHandshake -> replicationAbortSyncFromReplica
         # fallback path.
         R 2 client kill type replica
         R 2 config set rdb-key-save-delay $old_delay
@@ -880,7 +880,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal [R 0 dbsize] [R 3 dbsize]
     }
 
-    test "FALLBACK - sibling link drop during stream catch-up falls back to P" {
+    test "FALLBACK - replica link drop during stream catch-up falls back to P" {
         if {![is_sync_from_replica_implemented]} {
             skip "sync-from-replica not implemented"
         }
@@ -889,8 +889,8 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set old_delay [lindex [R 2 config get rdb-key-save-delay] 1]
         detach_node3
         R 3 config set cluster-prefer-sync-from-replica yes
-        # With a socket-target BGSAVE the sibling holds its buffered stream
-        # until N acknowledges the loaded RDB, so pausing the sibling during
+        # With a socket-target BGSAVE the replica holds its buffered stream
+        # until N acknowledges the loaded RDB, so pausing the replica during
         # the load keeps N in stream catch-up until the link is dropped.
         test_config_set {R 2} repl-diskless-sync yes
         test_config_set {R 2} rdb-key-save-delay 500
@@ -905,7 +905,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_condition 100 100 {
             [get_info 2 rdb_bgsave_in_progress] == 1
         } else {
-            fail "Sibling did not start BGSAVE for the catch-up fallback test"
+            fail "Replica did not start BGSAVE for the catch-up fallback test"
         }
 
         # Burst writes while the transfer is slowed so S holds a fat
@@ -915,18 +915,18 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         }
         R 2 config set rdb-key-save-delay $old_delay
 
-        # Freeze the sibling while N loads the RDB. N then reaches the
+        # Freeze the replica while N loads the RDB. N then reaches the
         # stream catch-up phase and cannot leave it, since no stream byte
         # arrives. This is also the first explicit assertion of the phase
         # INFO field.
         wait_for_condition 500 20 {
             [getInfoProperty [set info [R 3 info all]] loading] == 1
         } else {
-            fail "Node did not start loading the sibling RDB"
+            fail "Node did not start loading the replica RDB"
         }
         assert_equal rdb_loading [getInfoProperty $info sync_from_replica_phase]
-        set sibling_pid [srv -2 pid]
-        pause_process $sibling_pid
+        set replica_pid [srv -2 pid]
+        pause_process $replica_pid
         wait_for_condition 500 20 {
             [get_info 3 sync_from_replica_phase] eq "stream_catchup"
         } else {
@@ -937,8 +937,8 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         # replicationHandlePrimaryDisconnection -> abort fallback path.
         set lines [count_log_lines -3]
         R 3 client kill type master
-        wait_for_log_messages -3 {"*aborting sibling sync, falling back to primary*"} $lines 1000 10
-        resume_process $sibling_pid
+        wait_for_log_messages -3 {"*aborting the sync, falling back to primary*"} $lines 1000 10
+        resume_process $replica_pid
 
         wait_replica_of 3 $primary0_id 500 100
         wait_node_synced 3 500 100
@@ -984,7 +984,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal [R 0 dbsize] [R 3 dbsize]
     }
 
-    test "FALLBACK - CLUSTER REPLICATE to another primary mid-sync supersedes the sibling sync" {
+    test "FALLBACK - CLUSTER REPLICATE to another primary mid-sync supersedes the sync from a replica" {
         if {![is_sync_from_replica_implemented]} {
             skip "sync-from-replica not implemented"
         }
@@ -1001,7 +1001,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_sync_from_replica_started 3
 
         # Re-point to the other shard's primary mid-sync: clusterSetPrimary
-        # must discard the transient sibling target.
+        # must discard the transient replica target.
         R 3 cluster replicate $primary1_id
         R 2 config set rdb-key-save-delay $old_delay
 
@@ -1022,13 +1022,13 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal "from_p1" [R 3 get "{aaa}supersede-marker"]
     }
 
-    test "FALLBACK - no eligible sibling falls back to normal full sync from P" {
+    test "FALLBACK - no eligible replica falls back to normal full sync from P" {
         if {![is_sync_from_replica_implemented]} {
             skip "sync-from-replica not implemented"
         }
 
         # Re-point node 3 at primary 1, whose shard has no other replica:
-        # the feature must log the no-eligible-sibling branch and use a
+        # the feature must log the no-eligible-replica branch and use a
         # normal full sync from the primary.
         detach_node3
         R 3 config set cluster-prefer-sync-from-replica yes
@@ -1038,7 +1038,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set primary1_id [R 1 cluster myid]
         R 3 cluster replicate $primary1_id
 
-        wait_for_log_messages -3 {"*no eligible sibling*"} $lines 1000 10
+        wait_for_log_messages -3 {"*no eligible replica*"} $lines 1000 10
         wait_replica_of 3 $primary1_id
         wait_node_synced 3
 
@@ -1057,9 +1057,9 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
 } ;# start_cluster
 
 # ---------------------------------------------------------------------------
-# Sibling selection with multiple candidates. Separate topology: one shard
+# Selection with multiple candidates. Separate topology: one shard
 # with three replicas, so highest-offset selection is exercised with a real
-# choice. Offsets between in-sync siblings are near-tied and the tie winner is
+# choice. Offsets between in-sync replicas are near-tied and the tie winner is
 # unspecified, so the losing candidate is frozen (SIGSTOP) and P takes a write
 # burst to engineer a deterministic offset gap.
 # ---------------------------------------------------------------------------
@@ -1077,11 +1077,11 @@ proc observed_replication_offset {observer node_id} {
     return -1
 }
 
-# A long node timeout keeps the frozen sibling from being flagged PFAIL on
+# A long node timeout keeps the frozen replica from being flagged PFAIL on
 # slow runners (valgrind) before the selection runs.
 start_cluster 1 3 {tags {external:skip cluster} overrides {cluster-node-timeout 15000 repl-ping-replica-period 1}} {
 
-    test "SELECTION - joiner picks the sibling with the highest gossip offset" {
+    test "SELECTION - joiner picks the replica with the highest gossip offset" {
         if {![is_sync_from_replica_implemented]} {
             skip "sync-from-replica not implemented"
         }
@@ -1093,40 +1093,40 @@ start_cluster 1 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_node_synced 1
         wait_node_synced 2
 
-        set sibling1_id [R 1 cluster myid]
-        set sibling2_id [R 2 cluster myid]
+        set replica1_id [R 1 cluster myid]
+        set replica2_id [R 2 cluster myid]
         set primary0_id [R 0 cluster myid]
         set node2_pid [srv -2 pid]
 
-        # Freeze sibling 2 so its gossiped offset stops advancing, then
-        # push sibling 1 ahead with a write burst.
+        # Freeze replica 2 so its gossiped offset stops advancing, then
+        # push replica 1 ahead with a write burst.
         pause_process $node2_pid
-        set frozen_offset [observed_replication_offset 3 $sibling2_id]
+        set frozen_offset [observed_replication_offset 3 $replica2_id]
         for {set i 0} {$i < 500} {incr i} {
             R 0 set "sel:gap:$i" "value:$i"
         }
 
-        # Wait until the joiner-to-be observes sibling 1 strictly ahead of
-        # the frozen sibling 2, so the selection has a deterministic winner.
+        # Wait until the joiner-to-be observes replica 1 strictly ahead of
+        # the frozen replica 2, so the selection has a deterministic winner.
         wait_for_condition 100 100 {
-            [observed_replication_offset 3 $sibling1_id] > $frozen_offset
+            [observed_replication_offset 3 $replica1_id] > $frozen_offset
         } else {
-            fail "Gossip did not propagate sibling 1's offset lead"
+            fail "Gossip did not propagate replica 1's offset lead"
         }
 
         detach_node3
         R 3 config set cluster-prefer-sync-from-replica yes
-        # The frozen sibling must still be a candidate, so that the offset
+        # The frozen replica must still be a candidate, so that the offset
         # comparison picks the winner rather than the failure flags.
-        set node2 [cluster_get_node_by_id 3 $sibling2_id]
+        set node2 [cluster_get_node_by_id 3 $replica2_id]
         if {[cluster_has_flag $node2 fail?] || [cluster_has_flag $node2 fail]} {
-            fail "Node 3 flagged the frozen sibling ([dict get $node2 flags]) before the selection"
+            fail "Node 3 flagged the frozen replica ([dict get $node2 flags]) before the selection"
         }
         set lines [count_log_lines -3]
         R 3 cluster replicate $primary0_id
 
-        # The selection log names the chosen sibling.
-        wait_for_log_messages -3 [list "*selected sibling $sibling1_id*"] $lines 1000 10
+        # The selection log names the chosen replica.
+        wait_for_log_messages -3 [list "*selected replica $replica1_id*"] $lines 1000 10
 
         wait_replica_of 3 $primary0_id
         wait_node_synced 3
@@ -1134,7 +1134,7 @@ start_cluster 1 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
         R 3 readonly
         assert_equal "value:499" [R 3 get "sel:gap:499"]
 
-        # Let the frozen sibling rejoin cleanly before the suite tears down.
+        # Let the frozen replica rejoin cleanly before the suite tears down.
         resume_process $node2_pid
         wait_node_synced 2
         wait_for_cluster_state ok
@@ -1142,8 +1142,9 @@ start_cluster 1 3 {tags {external:skip cluster} overrides {cluster-node-timeout 
 
 } ;# start_cluster 1 3
 
-# Offsets alone cannot attest a replica's dataset. Exercise donor-side rejection
-# and config history with a single sibling, so selection is deterministic.
+# Offsets alone cannot show that a replica's dataset matches the primary.
+# Exercise the rejection on the serving replica and its config history with a
+# single candidate, so selection is deterministic.
 start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 3000 repl-ping-replica-period 1}} {
     set primary_id [R 0 cluster myid]
     R 1 readonly
@@ -1152,7 +1153,7 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
     wait_node_synced 2
 
     foreach mode {writable writable-reverted evicting evicting-reverted} {
-        test "DONOR SAFETY - Reject $mode sibling snapshots" {
+        test "ELIGIBILITY - Reject $mode replica snapshots" {
             # Start every case from an authoritative full sync.
             R 1 config set replica-read-only yes replica-ignore-maxmemory yes maxmemory 0
             R 1 cluster replicate no one
@@ -1173,7 +1174,7 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
                 wait_for_condition 100 10 {
                     [get_info 1 evicted_keys] > $evictions && [R 1 dbsize] == 0
                 } else {
-                    fail "Sibling did not evict its local dataset"
+                    fail "Replica did not evict its local dataset"
                 }
             }
             assert_equal 1 [R 0 exists safety:0]
@@ -1184,92 +1185,92 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
                 wait_node_synced 1
                 assert_equal $full_syncs [get_info 0 sync_full]
             }
-            assert_error "*Sibling snapshot is not consistent*" {R 1 replconf sibling-sync $primary_id}
+            assert_error "*Replica snapshot is not consistent*" {R 1 replconf sync-from-replica $primary_id}
 
             R 2 cluster replicate no one
             R 2 config set cluster-prefer-sync-from-replica yes
             set primary_syncs [get_info 0 sync_full]
-            set sibling_syncs [get_info 1 sync_full]
+            set replica_syncs [get_info 1 sync_full]
             set lines [count_log_lines -2]
             R 2 cluster replicate $primary_id
             wait_node_synced 2
-            wait_for_log_messages -2 [list "*donor rejected snapshot attestation*"] $lines 1000 10
+            wait_for_log_messages -2 [list "*replica rejected the request*"] $lines 1000 10
             assert {[get_info 0 sync_full] > $primary_syncs}
-            assert_equal $sibling_syncs [get_info 1 sync_full]
+            assert_equal $replica_syncs [get_info 1 sync_full]
             for {set i 0} {$i < 100} {incr i} {
                 assert_equal [R 0 get "safety:$i"] [R 2 get "safety:$i"]
             }
         }
     }
 
-    test "DONOR SAFETY - Rejected attestation falls back to the primary" {
+    test "ELIGIBILITY - Rejected request falls back to the primary" {
         R 1 config set replica-read-only yes replica-ignore-maxmemory yes maxmemory 0
         R 1 cluster replicate no one
         R 1 cluster replicate $primary_id
         wait_node_synced 1
         R 2 cluster replicate no one
         set primary_syncs [get_info 0 sync_full]
-        set sibling_syncs [get_info 1 sync_full]
-        # Reject the handshake as an older or incompatible donor would.
+        set replica_syncs [get_info 1 sync_full]
+        # Reject the handshake as an older or incompatible replica would.
         R 1 acl setuser default -replconf
         test_defer {R 1 acl setuser default +replconf}
         R 2 cluster replicate $primary_id
         wait_node_synced 2
         assert {[get_info 0 sync_full] > $primary_syncs}
-        assert_equal $sibling_syncs [get_info 1 sync_full]
+        assert_equal $replica_syncs [get_info 1 sync_full]
         assert_equal [R 0 get safety:0] [R 2 get safety:0]
     }
 
-    test "DONOR SAFETY - Authoritative full sync restores sibling eligibility" {
+    test "ELIGIBILITY - Authoritative full sync restores eligibility" {
         R 1 config set replica-read-only no
         R 1 flushall
         R 1 config set replica-read-only yes
-        assert_error "*Sibling snapshot is not consistent*" {R 1 replconf sibling-sync $primary_id}
+        assert_error "*Replica snapshot is not consistent*" {R 1 replconf sync-from-replica $primary_id}
         R 1 cluster replicate no one
         R 1 cluster replicate $primary_id
         wait_node_synced 1
-        set donor_id [R 1 cluster myid]
+        set replica_id [R 1 cluster myid]
         wait_for_condition 100 20 {
-            [observed_replication_offset 2 $donor_id] > 0 &&
-            [get_observed_primary_id 2 $donor_id] eq $primary_id
+            [observed_replication_offset 2 $replica_id] > 0 &&
+            [get_observed_primary_id 2 $replica_id] eq $primary_id
         } else {
-            fail "Restored donor eligibility did not propagate through gossip"
+            fail "Restored eligibility did not propagate through gossip"
         }
         R 2 cluster replicate no one
         set primary_syncs [get_info 0 sync_full]
-        set sibling_syncs [get_info 1 sync_full]
+        set replica_syncs [get_info 1 sync_full]
         R 2 cluster replicate $primary_id
         wait_node_synced 2
         assert_equal $primary_syncs [get_info 0 sync_full]
-        assert {[get_info 1 sync_full] > $sibling_syncs}
+        assert {[get_info 1 sync_full] > $replica_syncs}
         assert_equal [R 0 get safety:0] [R 2 get safety:0]
     }
 
-    test "DONOR SAFETY - Unsafe config disconnects an attested sync client" {
-        set donor [valkey [srv -1 host] [srv -1 port] 0 $::tls]
-        test_defer {$donor close}
+    test "ELIGIBILITY - Unsafe config disconnects an accepted sync client" {
+        set link [valkey [srv -1 host] [srv -1 port] 0 $::tls]
+        test_defer {$link close}
         test_defer {R 1 config set replica-ignore-maxmemory yes}
-        assert_equal OK [$donor replconf sibling-sync $primary_id]
+        assert_equal OK [$link replconf sync-from-replica $primary_id]
         R 1 config set replica-ignore-maxmemory no
-        assert_error "*" {$donor ping}
+        assert_error "*" {$link ping}
         R 1 config set replica-ignore-maxmemory yes
-        assert_error "*Sibling snapshot is not consistent*" {R 1 replconf sibling-sync $primary_id}
+        assert_error "*Replica snapshot is not consistent*" {R 1 replconf sync-from-replica $primary_id}
     }
 }
 
 start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 3000 repl-ping-replica-period 1}} {
-    test "DONOR SAFETY - Deferred old primary cannot bypass sibling attestation" {
+    test "ELIGIBILITY - Deferred old primary cannot bypass the eligibility check" {
         R 0 set deferred-safety-key authoritative
         wait_node_synced 1
         wait_node_synced 2
         wait_for_ofs_sync [srv 0 client] [srv -1 client]
         wait_for_ofs_sync [srv 0 client] [srv -2 client]
         set primary_id [R 0 cluster myid]
-        set donor_id [R 1 cluster myid]
+        set replica_id [R 1 cluster myid]
         wait_for_condition 100 20 {
-            [observed_replication_offset 2 $donor_id] > 0
+            [observed_replication_offset 2 $replica_id] > 0
         } else {
-            fail "Donor offset did not propagate through gossip"
+            fail "Replica offset did not propagate through gossip"
         }
         R 1 config set replica-read-only no
         R 1 flushall
@@ -1279,7 +1280,7 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         set lines [count_log_lines -2]
 
         # Keep the old primary alive through both the detach and reattach.
-        # Its eventual free must not abort or downgrade the new sibling link.
+        # Its eventual free must not abort or downgrade the new replica link.
         R 2 multi
         R 2 debug force-free-primary-async 1
         R 2 cluster replicate no one
@@ -1290,15 +1291,15 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_node_synced 2
         R 2 readonly
         assert_equal authoritative [R 2 get deferred-safety-key]
-        wait_for_log_messages -2 [list "*donor rejected snapshot attestation*"] $lines 1000 10
+        wait_for_log_messages -2 [list "*replica rejected the request*"] $lines 1000 10
     }
 }
 
 # CLUSTER RESET forgets the primary node before it promotes myself, so it must
-# discard a sibling sync itself. Separate topology, since the reset node
+# discard a sync from a replica itself. Separate topology, since the reset node
 # leaves the cluster.
 start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 3000 repl-ping-replica-period 1}} {
-    test "FALLBACK - CLUSTER RESET mid-sync clears the sibling sync state" {
+    test "FALLBACK - CLUSTER RESET mid-sync clears the sync-from-replica state" {
         set primary_id [R 0 cluster myid]
         for {set i 0} {$i < 2000} {incr i} {
             R 0 set "reset:$i" "value:$i"
@@ -1318,6 +1319,6 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal master [get_info 2 role]
         assert_equal none [get_info 2 sync_from_replica_phase]
         assert_error "*should send CLUSTER FAILOVER to a replica*" {R 2 cluster failover}
-        verify_log_message -2 "*discarding sibling sync because the topology changed*" $lines
+        verify_log_message -2 "*discarding the sync because the topology changed*" $lines
     }
 }

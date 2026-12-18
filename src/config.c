@@ -2968,16 +2968,16 @@ static int updateClusterState(const char **err) {
     return 1;
 }
 
-static int updateSiblingDonorSafety(const char **err) {
+static int updateSyncFromReplicaServing(const char **err) {
     UNUSED(err);
     if (!server.repl_replica_ro || !server.repl_replica_ignore_maxmemory)
-        replicationInvalidateSiblingDonor();
+        replicationStopServingSyncFromReplica();
     return 1;
 }
 
 static int updateClusterPreferSyncFromReplica(const char **err) {
     UNUSED(err);
-    /* Sibling discovery relies on cluster gossip, so outside cluster mode the
+    /* Finding a replica to sync from relies on cluster gossip, so outside cluster mode the
      * config is a no-op; warn instead of failing so a shared config file can
      * still be used for standalone instances. */
     if (server.cluster_prefer_sync_from_replica && !server.cluster_enabled) {
@@ -3576,8 +3576,8 @@ standardConfig static_configs[] = {
     createBoolConfig("aof-replication-offset", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_repl_offsets, 0, NULL, updateAofReplOffsets),
     createBoolConfig("replica-lazy-flush", "slave-lazy-flush", MODIFIABLE_CONFIG, server.repl_replica_lazy_flush, 1, NULL, NULL),
     createBoolConfig("replica-serve-stale-data", "slave-serve-stale-data", MODIFIABLE_CONFIG, server.repl_serve_stale_data, 1, NULL, NULL),
-    createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, updateSiblingDonorSafety),
-    createBoolConfig("replica-ignore-maxmemory", "slave-ignore-maxmemory", MODIFIABLE_CONFIG, server.repl_replica_ignore_maxmemory, 1, NULL, updateSiblingDonorSafety),
+    createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, updateSyncFromReplicaServing),
+    createBoolConfig("replica-ignore-maxmemory", "slave-ignore-maxmemory", MODIFIABLE_CONFIG, server.repl_replica_ignore_maxmemory, 1, NULL, updateSyncFromReplicaServing),
     createBoolConfig("jemalloc-bg-thread", NULL, MODIFIABLE_CONFIG, server.jemalloc_bg_thread, 1, NULL, updateJemallocBgThread),
     createBoolConfig("activedefrag", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.active_defrag_enabled, CONFIG_ACTIVE_DEFRAG_DEFAULT, isValidActiveDefrag, NULL),
     createBoolConfig("forkless-infrastructure-enabled", NULL, IMMUTABLE_CONFIG, server.forkless_infrastructure_enabled, 0, NULL, NULL),

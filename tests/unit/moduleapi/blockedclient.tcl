@@ -178,6 +178,147 @@ foreach call_type {nested normal} {
     }
 }
 
+    test {Tracking invalidations don't leak into a busy module command's reply} {
+        set rd [valkey_deferring_client]
+        set rd_busy [valkey_deferring_client]
+        test_defer {$rd close}
+        test_defer {$rd_busy close}
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on
+        $rd read
+        set keys {}
+        for {set i 0} {$i < 10000} {incr i} {lappend keys key$i{t}}
+        $rd mget {*}$keys
+        $rd read
+        test_config_set r busy-reply-threshold 10
+        test_config_set r tracking-table-max-keys 1
+
+        $rd_busy slow_fg_command 0
+        $rd_busy flush
+        test_defer {catch {r stop_slow_fg_command}}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for module command to start running"
+        }
+
+        # The tracking table is over the limit while the module command yields.
+        $rd ping
+        while {![catch {$rd read} e]} {}
+        assert_match {BUSY*} $e
+
+        r stop_slow_fg_command
+        assert_equal 1 [$rd_busy read]
+        $rd_busy ping
+        assert_equal {PONG} [$rd_busy read]
+        r flushall
+    }
+
+    test {Tracking invalidations from an allow-busy command during a busy script go to its own client} {
+        set rd [valkey_deferring_client]
+        set rd_script [valkey_deferring_client]
+        test_defer {$rd close}
+        test_defer {$rd_script close}
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on
+        $rd read
+        $rd get busytrack
+        $rd read
+        test_config_set r busy-reply-threshold 10
+
+        $rd_script eval {while true do end} 0
+        test_defer {catch {r script kill}}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+
+        # The invalidation for the key this client writes follows its own reply.
+        $rd do_rm_call_allow_busy set busytrack 1
+        $rd ping
+        assert_equal {OK} [$rd read]
+        assert_equal {invalidate busytrack} [$rd read]
+        assert_error {BUSY*} {$rd read}
+
+        r script kill
+        assert_error {*killed*} {$rd_script read}
+        $rd_script ping
+        assert_equal {PONG} [$rd_script read]
+        r del busytrack
+    }
+
+    test {Push to self from an allow-busy command during a thread-safe module yield} {
+        set rd [valkey_deferring_client]
+        set rd_bg [valkey_deferring_client]
+        test_defer {$rd close}
+        test_defer {$rd_bg close}
+        $rd HELLO 3
+        $rd read
+        $rd subscribe bgch
+        $rd read
+        test_config_set r busy-reply-threshold 10
+        r set_slow_bg_operation 1
+        test_defer {
+            catch {r set_slow_bg_operation 0}
+            wait_for_condition 50 100 {[catch {r ping}] == 0} else {fail "Module thread did not stop yielding"}
+        }
+        $rd_bg do_bg_rm_call ping
+        $rd_bg flush
+        wait_for_condition 50 100 {
+            [r is_in_slow_bg_operation] eq 1 && [catch {r ping} e] == 1
+        } else {
+            fail "Failed waiting for slow operation to start"
+        }
+
+        # The push follows the reply, as it does outside a yield.
+        $rd do_rm_call_allow_busy publish bgch hello
+        assert_equal 1 [$rd read]
+        assert_equal {message bgch hello} [$rd read]
+        # The push came while the module command still yields.
+        assert_error {BUSY*} {r ping}
+        r set_slow_bg_operation 0
+        assert_equal {PONG} [$rd_bg read]
+        r ping
+    } {PONG}
+
+    test {Tracking invalidations follow the served client's pushes during a module timer yield} {
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on
+        $rd read
+        $rd get timertrack
+        $rd read
+        $rd subscribe __keyspace@9__:timertrack
+        $rd read
+        test_config_set r notify-keyspace-events KA
+        test_config_set r busy-reply-threshold 10
+
+        test_defer {r del timertrack}
+
+        r slow_timer_command
+        test_defer {
+            r stop_slow_timer_command
+            wait_for_condition 50 100 {[catch {r ping}] == 0} else {fail "Module timer did not stop yielding"}
+        }
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for the module timer to start yielding"
+        }
+        assert_match {BUSY*} $e
+
+        # Same order as outside a yield: the reply, its own keyspace message, then the invalidation.
+        $rd do_rm_call_allow_busy set timertrack 1
+        assert_equal {OK} [$rd read]
+        assert_equal {message __keyspace@9__:timertrack set} [$rd read]
+        assert_equal {invalidate timertrack} [$rd read]
+    }
+
     test {RM_Call from blocked client} {
         set busy_time_limit 5
         set old_time_limit [lindex [r config get busy-reply-threshold] 1]

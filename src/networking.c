@@ -4559,6 +4559,19 @@ void commandProcessed(client *c) {
 int processCommandAndResetClient(client *c) {
     int deadclient = 0;
     client *old_client = server.current_client;
+    /* While a busy script or module yields, deferred pushes and invalidations
+     * are only flushed when the yielding command ends, so keep c's apart and
+     * flush them after c's command. c then gets the invalidations for its own
+     * writes before those writes reach replicas and the AOF, which wait for the
+     * yielding command to end. */
+    list *yielding_pushes = NULL, *yielding_tracking_keys = NULL;
+    if (isInsideYieldingLongCommand()) {
+        yielding_pushes = server.pending_push_messages;
+        server.pending_push_messages = listCreate();
+        listSetFreeMethod(server.pending_push_messages, freeClientReplyValue);
+        yielding_tracking_keys = server.tracking_pending_keys;
+        server.tracking_pending_keys = listCreate();
+    }
     server.current_client = c;
     /* Commands of blocked clients served after this command can evict clients. Mark this
      * client so evictClients() skips it while it is still up the call stack. A client is
@@ -4579,6 +4592,17 @@ int processCommandAndResetClient(client *c) {
         /* processCommand() may return C_ERR with the client only scheduled for an
          * async close, so clear the flag while it is still allocated. */
         c->flag.processing_command = 0;
+    }
+    if (yielding_pushes) {
+        /* Same order as afterCommand(): c's pushes, then its invalidations,
+         * which may themselves be deferred. */
+        if (!deadclient) listJoin(c->reply, server.pending_push_messages);
+        trackingFlushPendingKeyInvalidations();
+        if (!deadclient) listJoin(c->reply, server.pending_push_messages);
+        listRelease(server.pending_push_messages);
+        server.pending_push_messages = yielding_pushes;
+        listRelease(server.tracking_pending_keys);
+        server.tracking_pending_keys = yielding_tracking_keys;
     }
     /*
      * Restore the old client, this is needed because when a script

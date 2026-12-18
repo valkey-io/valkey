@@ -1752,3 +1752,187 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags
         }
     }
 }
+
+# A failed CONFIG SET with requirepass must keep the default user's ACL password.
+start_server {tags {"acl external:skip"}} {
+    # SHA-256 of "secret".
+    set h 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+
+    # valkey_client runs SELECT, which fails with NOAUTH.
+    proc acl_raw_client {} {
+        return [valkey [srv 0 "host"] [srv 0 "port"] 0 $::tls]
+    }
+
+    proc acl_busy_port_listener {} {
+        set port [find_available_port $::baseport $::portcount]
+        set lsock [socket -server [list apply {{c a p} {close $c}}] -myaddr 127.0.0.1 $port]
+        return [list $lsock $port]
+    }
+
+    foreach order {requirepass-first port-first} {
+        test "Failed CONFIG SET requirepass + busy port keeps the default user's ACL password ($order)" {
+            r acl setuser default on #$h
+            r acl setuser admin on nopass ~* &* +@all
+            r auth admin x
+            lassign [acl_busy_port_listener] lsock busy
+            if {$order eq "requirepass-first"} {
+                catch {r config set requirepass foo port $busy} err
+            } else {
+                catch {r config set port $busy requirepass foo} err
+            }
+            close $lsock
+            assert_match {*Unable to listen on this port*} $err
+            assert_equal {} [lindex [r config get requirepass] 1]
+
+            set u [r acl getuser default]
+            set flags [dict get $u flags]
+            set pw [dict get $u passwords]
+            set rd [acl_raw_client]
+            test_defer { $rd close }
+            catch {$rd ping} e
+            assert_equal [list $h] $pw
+            assert_equal -1 [lsearch $flags nopass]
+            assert_match {*NOAUTH*} $e
+        }
+    }
+
+    test "Failed CONFIG SET requirepass + busy port keeps a nopass default user nopass" {
+        assert_equal OK [r config set requirepass ""]
+        r acl setuser default on nopass
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        lassign [acl_busy_port_listener] lsock busy
+        catch {r config set requirepass foo port $busy} err
+        close $lsock
+        assert_match {*Unable to listen on this port*} $err
+        assert_equal {} [lindex [r config get requirepass] 1]
+
+        set u [r acl getuser default]
+        set flags [dict get $u flags]
+        set pw [dict get $u passwords]
+        assert_equal {} $pw
+        assert {[lsearch $flags nopass] >= 0}
+
+        set rd [acl_raw_client]
+        test_defer { $rd close }
+        assert_equal PONG [$rd ping]
+    }
+
+    test "Failed set phase of CONFIG SET requirepass keeps the default user's ACL password" {
+        r acl setuser default on #$h
+        test_defer {r acl setuser default on nopass}
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        # Fails in the set phase, before any apply.
+        catch {r config set requirepass foo maxmemory-policy bogus} err
+        assert_match {*argument 'maxmemory-policy'*} $err
+        assert_equal {} [lindex [r config get requirepass] 1]
+
+        set u [r acl getuser default]
+        assert_equal [list $h] [dict get $u passwords]
+        assert_equal -1 [lsearch [dict get $u flags] nopass]
+        set rd [acl_raw_client]
+        test_defer { $rd close }
+        catch {$rd ping} e
+        assert_match {*NOAUTH*} $e
+    }
+}
+
+# CONFIG SET requirepass with the default user: the undo must touch only the passwords.
+start_server {tags {"acl external:skip"}} {
+    # SHA-256 of "secret".
+    set h 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b
+    # SHA-256 of "foo".
+    set hfoo 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+
+    test "Failed CONFIG SET requirepass + busy port leaves the default user's roles, keys and channels unchanged" {
+        test_defer {r acl setuser default on nopass ~* &* +@all}
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        r acl setrole proberole ~role:* +get
+        r acl setuser default on #$h resetkeys resetchannels ~key:* &chan:* -@all +get role=proberole
+        set before [r acl getuser default]
+        lassign [acl_busy_port_listener] lsock busy
+        catch {r config set requirepass foo port $busy} err
+        close $lsock
+        assert_match {*Unable to listen on this port*} $err
+
+        set after [r acl getuser default]
+        foreach field {commands keys channels selectors roles flags} {
+            assert_equal [dict get $before $field] [dict get $after $field]
+        }
+    }
+
+    test "Failed CONFIG SET requirepass + busy port does not disconnect a client authed as default" {
+        test_defer {r acl setuser default on nopass ~* &* +@all}
+        r acl setuser default on #$h
+        set rd [acl_raw_client]
+        test_defer { $rd close }
+        assert_equal OK [$rd auth default secret]
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        lassign [acl_busy_port_listener] lsock busy
+        catch {r config set requirepass foo port $busy} err
+        close $lsock
+        assert_match {*Unable to listen on this port*} $err
+        assert_equal PONG [$rd ping]
+    }
+
+    test "Successful CONFIG SET requirepass gives the default user only the new password" {
+        test_defer {
+            r config set requirepass ""
+            r acl setuser default on nopass
+        }
+        r acl setuser default on #$h
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        assert_equal OK [r config set requirepass foo]
+        set u [r acl getuser default]
+        assert_equal [list $hfoo] [dict get $u passwords]
+        assert_equal -1 [lsearch [dict get $u flags] nopass]
+    }
+
+    # lazyfree-lazy-eviction has no apply, so the apply list is offset from the argument list.
+    test "CONFIG SET requirepass after a config without an apply" {
+        test_defer {
+            r config set requirepass ""
+            r acl setuser default on nopass
+        }
+        test_config_set r lazyfree-lazy-eviction no
+        r acl setuser default on #$h
+        r acl setuser admin on nopass ~* &* +@all
+        r auth admin x
+        lassign [acl_busy_port_listener] lsock busy
+        catch {r config set lazyfree-lazy-eviction yes requirepass foo port $busy} err
+        close $lsock
+        assert_match {*Unable to listen on this port*} $err
+        assert_equal [list $h] [dict get [r acl getuser default] passwords]
+
+        assert_equal OK [r config set lazyfree-lazy-eviction yes requirepass foo]
+        assert_equal [list $hfoo] [dict get [r acl getuser default] passwords]
+    }
+}
+
+start_server {tags {"acl external:skip"} overrides {requirepass foobar}} {
+    test "Changing requirepass with CONFIG SET replaces the old password" {
+        r auth foobar
+        test_config_set r requirepass newpass
+        set rd [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rd close}
+        assert_error {WRONGPASS*} {$rd auth foobar}
+        assert_equal OK [$rd auth newpass]
+    }
+}
+
+# A fresh server: an earlier CONFIG SET requirepass would hide a missing startup seed.
+start_server {tags {"acl external:skip"} overrides {requirepass foobar}} {
+    test "Clearing requirepass with CONFIG SET removes a password set in the config file" {
+        set rd [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        test_defer {$rd close}
+        assert_error {NOAUTH*} {$rd ping}
+        r auth foobar
+        assert_equal OK [r config set requirepass ""]
+        assert {[lsearch [dict get [r acl getuser default] flags] nopass] >= 0}
+        assert_equal PONG [$rd ping]
+    }
+}

@@ -607,12 +607,20 @@ primary can schedule automatic failover once they apply NODE_FAIL.
 When a failed node comes back and sends AE_ACK, the leader proposes
 a NODE_RECOVER entry to clear the FAIL flag on all nodes.
 
+### Writes in a minority partition
+
+An isolated primary may never receive its own NODE_FAIL entry.
+It rejects writes 3T/4 after its last AE or snapshot. A former
+leader counts from its last quorum ACK.
+
+On rejoin, the node keeps writes blocked until it has caught up with
+the committed Raft log, including any failover that occurred while it was isolated.
+
 ### Backdating on leader election
 
-When a node wins an election, it backdates the old leader's
-`last_ack_time` to the last contact, including any vote replies.
-Only the remaining portion of T needs to elapse before the new
-leader can propose NODE_FAIL for the old leader.
+The new leader backdates the old leader's `last_ack_time` using its
+last contact, including any vote replies. It limits the backdate to
+T/2 because the old leader may have stayed in touch with a quorum.
 
 ### Multiple simultaneous failures
 
@@ -642,13 +650,13 @@ Raft protocol — sequential through new leader:
   T/2..3T/4   Fastest follower starts pre-vote.
               New leader (N) elected a few round trips later.
               |
-  T           N proposes NODE_FAIL(L), since it backdates L's last_ack_time.
+  T..5T/4     N proposes NODE_FAIL(L), T/2 after the election.
               Replica of L starts failover after commit.
               |
   3T/2..7T/4  N proposes NODE_FAIL(P), T after the election, since P's
               timer started then. Replica of P starts failover after commit.
 
-  A split vote delays the election, and NODE_FAIL(P) with it, by up to
+  A split vote delays the election and both NODE_FAIL proposals by up to
   3T/4 per round.
 ```
 

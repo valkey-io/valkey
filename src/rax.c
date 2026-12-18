@@ -44,6 +44,37 @@
 
 #include RAX_MALLOC_INCLUDE
 
+/* Fallback allocator wrappers for builds without HAVE_MALLOC_SIZE or custom
+ * RAX_MALLOC_INCLUDE headers that only define the basic four macros.
+ * Custom overrides must keep a single size-unit contract: successful
+ * rax_malloc_usable()/rax_realloc_usable() must write the exact value that
+ * rax_ptr_alloc_size() returns for that block, rax_free_with_size() is only
+ * invoked with non-NULL pointers and must accept that size for blocks from
+ * either allocation path, a failed non-zero realloc must leave the original
+ * block valid, and macro hooks must evaluate each argument at most once. */
+#ifndef rax_malloc_usable
+static inline void *rax_malloc_usable(size_t size, size_t *usable) {
+    void *ptr = rax_malloc(size);
+    if (usable) *usable = ptr ? rax_ptr_alloc_size(ptr) : 0;
+    return ptr;
+}
+#endif
+
+#ifndef rax_realloc_usable
+static inline void *rax_realloc_usable(void *ptr, size_t size, size_t *usable) {
+    void *newptr = rax_realloc(ptr, size);
+    if (usable) *usable = newptr ? rax_ptr_alloc_size(newptr) : 0;
+    return newptr;
+}
+#endif
+
+#ifndef rax_free_with_size
+static inline void rax_free_with_size(void *ptr, size_t size) {
+    (void)size;
+    rax_free(ptr);
+}
+#endif
+
 /* -------------------------------- Debugging ------------------------------ */
 
 void raxDebugShowNode(const char *msg, raxNode *n);
@@ -171,11 +202,12 @@ static inline void raxStackFree(raxStack *ts) {
 /* Allocate a new non compressed node with the specified number of children.
  * If datafield is true, the allocation is made large enough to hold the
  * associated data pointer.
- * Returns the new node pointer. On out of memory NULL is returned. */
-raxNode *raxNewNode(size_t children, int datafield) {
+ * Returns the new node pointer and stores its usable allocation size in
+ * '*usable' if non-NULL. On out of memory NULL is returned. */
+static raxNode *raxNewNode(size_t children, int datafield, size_t *usable) {
     size_t nodesize = sizeof(raxNode) + children + raxPadding(children) + sizeof(raxNode *) * children;
     if (datafield) nodesize += sizeof(void *);
-    raxNode *node = rax_malloc(nodesize);
+    raxNode *node = rax_malloc_usable(nodesize, usable);
     if (node == NULL) return NULL;
     node->iskey = 0;
     node->isnull = 0;
@@ -187,26 +219,26 @@ raxNode *raxNewNode(size_t children, int datafield) {
 /* Allocate a new rax and return its pointer. On out of memory the function
  * returns NULL. */
 rax *raxNew(void) {
-    rax *rax = rax_malloc(sizeof(*rax));
+    size_t rax_size, head_size;
+    rax *rax = rax_malloc_usable(sizeof(*rax), &rax_size);
     if (rax == NULL) return NULL;
     rax->numele = 0;
     rax->numnodes = 1;
-    rax->head = raxNewNode(0, 0);
-    rax->alloc_size = rax_ptr_alloc_size(rax) + rax_ptr_alloc_size(rax->head);
+    rax->head = raxNewNode(0, 0, &head_size);
     if (rax->head == NULL) {
-        rax_free(rax);
+        rax_free_with_size(rax, rax_size);
         return NULL;
-    } else {
-        return rax;
     }
+    rax->alloc_size = rax_size + head_size;
+    return rax;
 }
 
 /* realloc the node to make room for auxiliary data in order
  * to store an item in that node. On out of memory NULL is returned. */
-raxNode *raxReallocForData(raxNode *n, void *data) {
+static raxNode *raxReallocForData(raxNode *n, void *data, size_t *usable) {
     if (data == NULL) return n; /* No reallocation needed, setting isnull=1 */
     size_t curlen = raxNodeCurrentLength(n);
-    return rax_realloc(n, curlen + sizeof(void *));
+    return rax_realloc_usable(n, curlen + sizeof(void *), usable);
 }
 
 /* Set the node auxiliary data to the specified pointer. */
@@ -239,7 +271,7 @@ void *raxGetData(raxNode *n) {
  * On success the new parent node pointer is returned (it may change because
  * of the realloc, so the caller should discard 'n' and use the new value).
  * On out of memory NULL is returned, and the old node is still valid. */
-raxNode *raxAddChild(raxNode *n, unsigned char c, raxNode **childptr, raxNode ***parentlink) {
+static raxNode *raxAddChild(raxNode *n, unsigned char c, raxNode **childptr, raxNode ***parentlink, size_t *new_usable, size_t *child_usable) {
     assert(n->iscompr == 0);
 
     size_t curlen = raxNodeCurrentLength(n);
@@ -249,16 +281,18 @@ raxNode *raxAddChild(raxNode *n, unsigned char c, raxNode **childptr, raxNode **
                   success at the end. */
 
     /* Alloc the new child we will link to 'n'. */
-    raxNode *child = raxNewNode(0, 0);
+    size_t child_size;
+    raxNode *child = raxNewNode(0, 0, &child_size);
     if (child == NULL) return NULL;
 
     /* Make space in the original node. */
-    raxNode *newn = rax_realloc(n, newlen);
+    raxNode *newn = rax_realloc_usable(n, newlen, new_usable);
     if (newn == NULL) {
-        rax_free(child);
+        rax_free_with_size(child, child_size);
         return NULL;
     }
     n = newn;
+    if (child_usable) *child_usable = child_size;
 
     /* After the reallocation, we have up to 8/16 (depending on the system
      * pointer size, and the required node padding) bytes at the end, that is,
@@ -378,7 +412,7 @@ raxNode *raxAddChild(raxNode *n, unsigned char c, raxNode **childptr, raxNode **
  * The function also returns a child node, since the last node of the
  * compressed chain cannot be part of the chain: it has zero children while
  * we can only compress inner nodes with exactly one child each. */
-raxNode *raxCompressNode(raxNode *n, unsigned char *s, size_t len, raxNode **child) {
+static raxNode *raxCompressNode(raxNode *n, unsigned char *s, size_t len, raxNode **child, size_t *new_usable, size_t *child_usable) {
     assert(n->size == 0 && n->iscompr == 0);
     void *data = NULL; /* Initialized only to avoid warnings. */
     size_t newsize;
@@ -386,7 +420,8 @@ raxNode *raxCompressNode(raxNode *n, unsigned char *s, size_t len, raxNode **chi
     debugf("Compress node: %.*s\n", (int)len, s);
 
     /* Allocate the child to link to this node. */
-    *child = raxNewNode(0, 0);
+    size_t child_size;
+    *child = raxNewNode(0, 0, &child_size);
     if (*child == NULL) return NULL;
 
     /* Make space in the parent node. */
@@ -395,12 +430,13 @@ raxNode *raxCompressNode(raxNode *n, unsigned char *s, size_t len, raxNode **chi
         data = raxGetData(n); /* To restore it later. */
         if (!n->isnull) newsize += sizeof(void *);
     }
-    raxNode *newn = rax_realloc(n, newsize);
+    raxNode *newn = rax_realloc_usable(n, newsize, new_usable);
     if (newn == NULL) {
-        rax_free(*child);
+        rax_free_with_size(*child, child_size);
         return NULL;
     }
     n = newn;
+    if (child_usable) *child_usable = child_size;
 
     n->iscompr = 1;
     n->size = len;
@@ -512,12 +548,13 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
     if (i == len && (!h->iscompr || j == 0 /* not in the middle if j is 0 */)) {
         debugf("### Insert: node representing key exists\n");
         /* Make space for the value pointer if needed. */
-        if (!h->iskey || (h->isnull && overwrite)) {
+        if ((!h->iskey || (h->isnull && overwrite)) && data != NULL) {
             size_t oldalloc = rax_ptr_alloc_size(h);
-            h = raxReallocForData(h, data);
+            size_t newalloc;
+            h = raxReallocForData(h, data, &newalloc);
             if (h) {
                 memcpy(parentlink, &h, sizeof(h));
-                rax->alloc_size = rax->alloc_size - oldalloc + rax_ptr_alloc_size(h);
+                rax->alloc_size = rax->alloc_size - oldalloc + newalloc;
             }
         }
         if (h == NULL) {
@@ -665,6 +702,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
      */
 
     /* ------------------------- ALGORITHM 1 --------------------------- */
+    size_t oldalloc;
     if (h->iscompr && i != len) {
         debugf("ALGO 1: Stopped at compressed node %.*s (%p)\n", h->size, h->data, (void *)h);
         debugf("Still to insert: %.*s\n", (int)(len - i), s + i);
@@ -689,31 +727,32 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
 
         /* 2: Create the split node. Also allocate the other nodes we'll need
          *    ASAP, so that it will be simpler to handle OOM. */
-        raxNode *splitnode = raxNewNode(1, split_node_is_key);
+        size_t splitnode_size = 0, trimmed_size = 0, postfix_size = 0;
+        raxNode *splitnode = raxNewNode(1, split_node_is_key, &splitnode_size);
         raxNode *trimmed = NULL;
         raxNode *postfix = NULL;
 
         if (trimmedlen) {
             nodesize = sizeof(raxNode) + trimmedlen + raxPadding(trimmedlen) + sizeof(raxNode *);
             if (h->iskey && !h->isnull) nodesize += sizeof(void *);
-            trimmed = rax_malloc(nodesize);
+            trimmed = rax_malloc_usable(nodesize, &trimmed_size);
         }
 
         if (postfixlen) {
             nodesize = sizeof(raxNode) + postfixlen + raxPadding(postfixlen) + sizeof(raxNode *);
-            postfix = rax_malloc(nodesize);
+            postfix = rax_malloc_usable(nodesize, &postfix_size);
         }
 
         /* OOM? Abort now that the tree is untouched. */
         if (splitnode == NULL || (trimmedlen && trimmed == NULL) || (postfixlen && postfix == NULL)) {
-            rax_free(splitnode);
-            rax_free(trimmed);
-            rax_free(postfix);
+            if (splitnode) rax_free_with_size(splitnode, splitnode_size);
+            if (trimmed) rax_free_with_size(trimmed, trimmed_size);
+            if (postfix) rax_free_with_size(postfix, postfix_size);
             errno = ENOMEM;
             return 0;
         }
         splitnode->data[0] = h->data[j];
-        rax->alloc_size += rax_ptr_alloc_size(splitnode);
+        rax->alloc_size += splitnode_size;
 
         if (j == 0) {
             /* 3a: Replace the old node with the split node. */
@@ -738,7 +777,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
             memcpy(parentlink, &trimmed, sizeof(trimmed));
             parentlink = cp; /* Set parentlink to splitnode parent. */
             rax->numnodes++;
-            rax->alloc_size += rax_ptr_alloc_size(trimmed);
+            rax->alloc_size += trimmed_size;
         }
 
         /* 4: Create the postfix node: what remains of the original
@@ -753,7 +792,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
             raxNode **cp = raxNodeLastChildPtr(postfix);
             memcpy(cp, &next, sizeof(next));
             rax->numnodes++;
-            rax->alloc_size += rax_ptr_alloc_size(postfix);
+            rax->alloc_size += postfix_size;
         } else {
             /* 4b: just use next as postfix node. */
             postfix = next;
@@ -766,9 +805,11 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
         /* 6. Continue insertion: this will cause the splitnode to
          * get a new child (the non common character at the currently
          * inserted key). */
-        rax->alloc_size -= rax_ptr_alloc_size(h);
-        rax_free(h);
+        size_t h_size = rax_ptr_alloc_size(h);
+        rax->alloc_size -= h_size;
+        rax_free_with_size(h, h_size);
         h = splitnode;
+        oldalloc = splitnode_size;
     } else if (h->iscompr && i == len) {
         /* ------------------------- ALGORITHM 2 --------------------------- */
         debugf("ALGO 2: Stopped at compressed node %.*s (%p) j = %d\n", h->size, h->data, (void *)h, j);
@@ -777,15 +818,16 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
         size_t postfixlen = h->size - j;
         size_t nodesize = sizeof(raxNode) + postfixlen + raxPadding(postfixlen) + sizeof(raxNode *);
         if (data != NULL) nodesize += sizeof(void *);
-        raxNode *postfix = rax_malloc(nodesize);
+        size_t postfix_size = 0, trimmed_size = 0;
+        raxNode *postfix = rax_malloc_usable(nodesize, &postfix_size);
 
         nodesize = sizeof(raxNode) + j + raxPadding(j) + sizeof(raxNode *);
         if (h->iskey && !h->isnull) nodesize += sizeof(void *);
-        raxNode *trimmed = rax_malloc(nodesize);
+        raxNode *trimmed = rax_malloc_usable(nodesize, &trimmed_size);
 
         if (postfix == NULL || trimmed == NULL) {
-            rax_free(postfix);
-            rax_free(trimmed);
+            if (postfix) rax_free_with_size(postfix, postfix_size);
+            if (trimmed) rax_free_with_size(trimmed, trimmed_size);
             errno = ENOMEM;
             return 0;
         }
@@ -805,7 +847,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
         raxNode **cp = raxNodeLastChildPtr(postfix);
         memcpy(cp, &next, sizeof(next));
         rax->numnodes++;
-        rax->alloc_size += rax_ptr_alloc_size(postfix);
+        rax->alloc_size += postfix_size;
 
         /* 3: Trim the compressed node. */
         trimmed->size = j;
@@ -818,7 +860,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
             void *aux = raxGetData(h);
             raxSetData(trimmed, aux);
         }
-        rax->alloc_size += rax_ptr_alloc_size(trimmed);
+        rax->alloc_size += trimmed_size;
 
         /* Fix the trimmed node child pointer to point to
          * the postfix node. */
@@ -828,16 +870,19 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
         /* Finish! We don't need to continue with the insertion
          * algorithm for ALGO 2. The key is already inserted. */
         rax->numele++;
-        rax->alloc_size -= rax_ptr_alloc_size(h);
-        rax_free(h);
+        size_t h_size = rax_ptr_alloc_size(h);
+        rax->alloc_size -= h_size;
+        rax_free_with_size(h, h_size);
         return 1; /* Key inserted. */
+    } else {
+        oldalloc = rax_ptr_alloc_size(h);
     }
 
     /* We walked the radix tree as far as we could, but still there are left
      * chars in our string. We need to insert the missing nodes. */
     while (i < len) {
         raxNode *child;
-        size_t oldalloc = rax_ptr_alloc_size(h);
+        size_t newalloc, child_alloc;
 
         /* If this node is going to have a single child, and there
          * are other characters, so that would result in a chain
@@ -846,7 +891,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
             debugf("Inserting compressed node\n");
             size_t comprsize = len - i;
             if (comprsize > RAX_NODE_MAX_SIZE) comprsize = RAX_NODE_MAX_SIZE;
-            raxNode *newh = raxCompressNode(h, s + i, comprsize, &child);
+            raxNode *newh = raxCompressNode(h, s + i, comprsize, &child, &newalloc, &child_alloc);
             if (newh == NULL) goto oom;
             h = newh;
             memcpy(parentlink, &h, sizeof(h));
@@ -855,7 +900,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
         } else {
             debugf("Inserting normal node\n");
             raxNode **new_parentlink;
-            raxNode *newh = raxAddChild(h, s[i], &child, &new_parentlink);
+            raxNode *newh = raxAddChild(h, s[i], &child, &new_parentlink, &newalloc, &child_alloc);
             if (newh == NULL) goto oom;
             h = newh;
             memcpy(parentlink, &h, sizeof(h));
@@ -863,17 +908,20 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
             i++;
         }
         rax->numnodes++;
-        rax->alloc_size = rax->alloc_size - oldalloc + rax_ptr_alloc_size(h) + rax_ptr_alloc_size(child);
+        rax->alloc_size = rax->alloc_size - oldalloc + newalloc + child_alloc;
         h = child;
+        oldalloc = child_alloc;
     }
-    size_t oldalloc = rax_ptr_alloc_size(h);
-    raxNode *newh = raxReallocForData(h, data);
-    if (newh == NULL) goto oom;
-    h = newh;
+    if (data != NULL) {
+        size_t newalloc;
+        raxNode *newh = raxReallocForData(h, data, &newalloc);
+        if (newh == NULL) goto oom;
+        h = newh;
+        memcpy(parentlink, &h, sizeof(h));
+        rax->alloc_size = rax->alloc_size - oldalloc + newalloc;
+    }
     if (!h->iskey) rax->numele++;
     raxSetData(h, data);
-    memcpy(parentlink, &h, sizeof(h));
-    rax->alloc_size = rax->alloc_size - oldalloc + rax_ptr_alloc_size(h);
     return 1; /* Element inserted. */
 
 oom:
@@ -982,7 +1030,7 @@ raxNode **raxFindParentLink(raxNode *parent, raxNode *child) {
  * removal) is returned. Note that this function does not fix the pointer
  * of the parent node in its parent, so this task is up to the caller.
  * The function never fails for out of memory. */
-raxNode *raxRemoveChild(raxNode *parent, raxNode *child) {
+static raxNode *raxRemoveChild(raxNode *parent, raxNode *child, size_t *old_usable, size_t *new_usable) {
     debugnode("raxRemoveChild before", parent);
     /* If parent is a compressed node (having a single child, as for definition
      * of the data structure), the removal of the child consists into turning
@@ -995,6 +1043,8 @@ raxNode *raxRemoveChild(raxNode *parent, raxNode *child) {
         parent->size = 0;
         if (parent->iskey) raxSetData(parent, data);
         debugnode("raxRemoveChild after", parent);
+        *old_usable = 0;
+        *new_usable = 0;
         return parent;
     }
 
@@ -1043,13 +1093,21 @@ raxNode *raxRemoveChild(raxNode *parent, raxNode *child) {
 
     /* realloc the node according to the theoretical memory usage, to free
      * data if we are over-allocating right now. */
-    raxNode *newnode = rax_realloc(parent, raxNodeCurrentLength(parent));
+    size_t oldsize = rax_ptr_alloc_size(parent);
+    size_t newlen = raxNodeCurrentLength(parent);
+    size_t newsize;
+    raxNode *newnode = rax_realloc_usable(parent, newlen, &newsize);
     if (newnode) {
         debugnode("raxRemoveChild after", newnode);
+        *old_usable = oldsize;
+        *new_usable = newsize;
+        return newnode;
     }
     /* Note: if rax_realloc() fails we just return the old address, which
      * is valid. */
-    return newnode ? newnode : parent;
+    *old_usable = 0;
+    *new_usable = 0;
+    return parent;
 }
 
 /* Remove the specified item. Returns 1 if the item was found and
@@ -1086,8 +1144,9 @@ int raxRemove(rax *rax, unsigned char *s, size_t len, void **old) {
             child = h;
             debugf("Freeing child %p [%.*s] key:%d\n", (void *)child, (int)child->size, (char *)child->data,
                    child->iskey);
-            rax->alloc_size -= rax_ptr_alloc_size(child);
-            rax_free(child);
+            size_t child_size = rax_ptr_alloc_size(child);
+            rax->alloc_size -= child_size;
+            rax_free_with_size(child, child_size);
             rax->numnodes--;
             h = raxStackPop(&ts);
             /* If this node has more than one child, or actually holds
@@ -1096,9 +1155,9 @@ int raxRemove(rax *rax, unsigned char *s, size_t len, void **old) {
         }
         if (child) {
             debugf("Unlinking child %p from parent %p\n", (void *)child, (void *)h);
-            size_t oldalloc = rax_ptr_alloc_size(h);
-            raxNode *new = raxRemoveChild(h, child);
-            rax->alloc_size = rax->alloc_size - oldalloc + rax_ptr_alloc_size(new);
+            size_t oldalloc, newalloc;
+            raxNode *new = raxRemoveChild(h, child, &oldalloc, &newalloc);
+            rax->alloc_size = rax->alloc_size - oldalloc + newalloc;
             if (new != h) {
                 raxNode *parent = raxStackPeek(&ts);
                 raxNode **parentlink;
@@ -1203,7 +1262,8 @@ int raxRemove(rax *rax, unsigned char *s, size_t len, void **old) {
         if (nodes > 1) {
             /* If we can compress, create the new node and populate it. */
             size_t nodesize = sizeof(raxNode) + comprsize + raxPadding(comprsize) + sizeof(raxNode *);
-            raxNode *new = rax_malloc(nodesize);
+            size_t new_size;
+            raxNode *new = rax_malloc_usable(nodesize, &new_size);
             /* An out of memory here just means we cannot optimize this
              * node, but the tree is left in a consistent state. */
             if (new == NULL) {
@@ -1215,7 +1275,7 @@ int raxRemove(rax *rax, unsigned char *s, size_t len, void **old) {
             new->iscompr = 1;
             new->size = comprsize;
             rax->numnodes++;
-            rax->alloc_size += rax_ptr_alloc_size(new);
+            rax->alloc_size += new_size;
 
             /* Scan again, this time to populate the new node content and
              * to fix the new node child pointer. At the same time we free
@@ -1228,8 +1288,9 @@ int raxRemove(rax *rax, unsigned char *s, size_t len, void **old) {
                 raxNode **cp = raxNodeLastChildPtr(h);
                 raxNode *tofree = h;
                 memcpy(&h, cp, sizeof(h));
-                rax->alloc_size -= rax_ptr_alloc_size(tofree);
-                rax_free(tofree);
+                size_t tofree_size = rax_ptr_alloc_size(tofree);
+                rax->alloc_size -= tofree_size;
+                rax_free_with_size(tofree, tofree_size);
                 rax->numnodes--;
                 if (h->iskey || (!h->iscompr && h->size != 1)) break;
                 if (comprsize + h->size > RAX_NODE_MAX_SIZE) break;

@@ -45,6 +45,10 @@
 #include <string.h>
 #include "entry.h"
 
+#define HASH_FIND_BATCH_SIZE 16
+static_assert(HASH_FIND_BATCH_SIZE <= HASHTABLE_FIND_BATCH_MAX_SIZE,
+              "Hash batch size exceeds hashtable batch lookup limit");
+
 /* enumeration of all the possible return values of commands manipulating fields expiration. */
 typedef enum {
     /* SDS aux flag. If set, it indicates that the entry has TTL metadata set. */
@@ -102,8 +106,8 @@ void hashTypeUpdateVolatileCount(robj *o, long delta) {
 }
 
 /* Return the number of fields carrying an expiry, INCLUDING expired fields
- * that have not been reaped yet. O(1) for listpack (aggregate header peek);
- * O(buckets) for hashtable (vset walk). Returns 0 when none. */
+ * that have not been reaped yet. O(1) for both encodings: the listpack keeps
+ * an aggregate header and the vset tracks its size. Returns 0 when none. */
 long long hashTypeVolatileCount(robj *o) {
     serverAssert(objectGetType(o) == OBJ_HASH);
 
@@ -359,7 +363,7 @@ int hashTypeGetExpiry(robj *o, sds field, mstime_t *expiry) {
 
 /* Higher level function of hashTypeGet*() that returns the hash value
  * associated with the specified field. If the field is found C_OK
- * is returned, otherwise C_ERR. The returned object is returned by
+ * is returned; otherwise, C_ERR. The returned object is returned by
  * reference in either *vstr and *vlen if it's returned in string form,
  * or stored in *vll if it's returned as a number.
  *
@@ -642,13 +646,17 @@ static expiryModificationResult hashTypeSetExpire(robj *o, sds field, mstime_t e
      *    lookup (via the validateEntry callback inside hashtableFindRef)
      *    apply the same visibility rules. */
     mstime_t current_expire = EXPIRY_NONE;
-    void **entry_ref = NULL; /* hashtable only */
+    void **entry_ref = NULL;         /* hashtable only */
+    unsigned char *value_ptr = NULL; /* listpack only */
     if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-        unsigned char *vstr;
-        unsigned int vlen;
-        long long vll;
-        if (hashTypeGetFromListpack(o, field, &vstr, &vlen, &vll, &current_expire) < 0)
-            return EXPIRATION_MODIFICATION_NOT_EXIST;
+        unsigned char *zl = objectGetVal(o);
+        unsigned char *fptr = lpFirst(zl);
+        if (fptr != NULL) fptr = lpFind(zl, fptr, (unsigned char *)field, sdslen(field), 1);
+        if (fptr == NULL) return EXPIRATION_MODIFICATION_NOT_EXIST;
+        value_ptr = lpNext(zl, fptr);
+        serverAssert(value_ptr != NULL);
+        current_expire = hashTypeListpackGetExpiry(zl, value_ptr);
+        if (!hashTypeListpackFieldIsValid(current_expire)) return EXPIRATION_MODIFICATION_NOT_EXIST;
     } else {
         serverAssert(objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE);
         entry_ref = hashtableFindRef(objectGetVal(o), field);
@@ -675,9 +683,6 @@ static expiryModificationResult hashTypeSetExpire(robj *o, sds field, mstime_t e
      *    this path, so the handles located there are still valid. */
     if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = objectGetVal(o);
-        unsigned char *fptr = lpFind(zl, lpFirst(zl), (unsigned char *)field, sdslen(field), 1);
-        serverAssert(fptr != NULL);
-        unsigned char *value_ptr = lpNext(zl, fptr);
         unsigned char *metadata_ptr = lpGetMetadata(zl, value_ptr);
         unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
         uint64_t enclen;
@@ -807,6 +812,7 @@ void hashTypeInitIterator(robj *subject, hashTypeIterator *hi) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_ALL;
+    hi->include_expired = false;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -818,10 +824,11 @@ void hashTypeInitIterator(robj *subject, hashTypeIterator *hi) {
     }
 }
 
-void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi) {
+void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi, bool include_expired) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_VOLATILE;
+    hi->include_expired = include_expired;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -837,6 +844,7 @@ void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi) {
     hi->subject = subject;
     hi->encoding = subject->encoding;
     hi->iterator_type = HASH_ITER_PERSISTENT;
+    hi->include_expired = false;
 
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         hi->fptr = NULL;
@@ -903,7 +911,7 @@ int hashTypeNext(hashTypeIterator *hi) {
             /* Skip fields not visible in the current context (matches the
              * hashtable iterator, which filters expired entries via
              * validateEntry semantics). */
-            if (metadata_ptr != NULL) {
+            if (!hi->include_expired && metadata_ptr != NULL) {
                 int64_t expiry = lpGetMetadataValue(metadata_ptr);
                 if (!hashTypeListpackFieldIsValid(expiry)) continue;
             }
@@ -925,7 +933,7 @@ int hashTypeNext(hashTypeIterator *hi) {
                  * validateEntry callback (not raw entryIsExpired) so the skip
                  * honors the expiration policy, like hashtableNext does. */
                 if (!vsetNext(&hi->viter, &hi->next)) return C_ERR;
-            } while (!hashHashtableTypeValidate(NULL, hi->next));
+            } while (!hi->include_expired && !hashHashtableTypeValidate(NULL, hi->next));
         }
     } else {
         serverPanic("Unknown hash encoding");
@@ -1055,10 +1063,14 @@ void hashTypeConvertListpack(robj *o, int enc) {
          * in the hashtable metadata). Without it the fields would neither be
          * actively reaped nor lazily hidden after conversion, and the
          * db-level volatile-keys tracking would go stale, leaving a dangling
-         * object pointer for the active-expire cron. */
+         * object pointer for the active-expire cron. Skip validation: the
+         * first tracked entry creates the volatile set and switches the
+         * hashtable to the TTL-validating type, which would otherwise make
+         * the iterator skip every later already-expired entry, leaving it
+         * untracked. */
         if (has_volatile) {
             hashtableIterator iter;
-            hashtableInitIterator(&iter, ht, 0);
+            hashtableInitIterator(&iter, ht, HASHTABLE_ITER_SKIP_VALIDATION);
             void *next;
             while (hashtableNext(&iter, &next)) {
                 if (entryGetExpiry(next) != EXPIRY_NONE) hashTypeTrackEntry(o, next);
@@ -1109,6 +1121,12 @@ robj *hashTypeDup(robj *o) {
         hobj = createObject(OBJ_HASH, ht);
         hobj->encoding = OBJ_ENCODING_HASHTABLE;
 
+        /* Copy logically-expired fields too, like the listpack branch does. A
+         * replica applying the same COPY ignores field expiry and keeps them,
+         * so dropping them here means their deletion is never propagated. The
+         * reaper deletes them from the copy and propagates it. */
+        bool prev_state = false;
+        hashTypeIgnoreTTL(o, true, &prev_state);
         hashTypeInitIterator(o, &hi);
         while (hashTypeNext(&hi) != C_ERR) {
             /* Extract a field-value pair from an original hash object.*/
@@ -1124,6 +1142,7 @@ robj *hashTypeDup(robj *o) {
                 hashTypeTrackEntry(hobj, entry);
         }
         hashTypeResetIterator(&hi);
+        hashTypeIgnoreTTL(o, prev_state, NULL);
     } else {
         serverPanic("Unknown hash encoding");
     }
@@ -1267,9 +1286,7 @@ void hincrbyCommand(client *c) {
      * when hash has volatile item, since we do not know what will the field state be when the command reach the replica.
      * HSET is used to override the resulting value and HSETEX is used in order to maintain the expiration time on the target. */
     if (has_volatile_fields) {
-        char buf[MAX_LONG_DOUBLE_CHARS];
-        int len = ld2string(buf, sizeof(buf), value, LD_STR_HUMAN);
-        robj *newobj = createRawStringObject(buf, len);
+        robj *newobj = createStringObjectFromLongLong(value);
         if (expiry == EXPIRY_NONE) {
             rewriteClientCommandArgument(c, 0, shared.hset);
             rewriteClientCommandArgument(c, 3, newobj);
@@ -1303,7 +1320,7 @@ void hincrbyfloatCommand(client *c) {
     mstime_t expiry = EXPIRY_NONE;
 
     if (getLongDoubleFromObjectOrReply(c, c->argv[3], &incr, NULL) != C_OK) return;
-    if (isnan(incr) || isinf(incr)) {
+    if (isinf(incr)) {
         addReplyError(c, "value is NaN or Infinity");
         return;
     }
@@ -1323,7 +1340,7 @@ void hincrbyfloatCommand(client *c) {
     }
 
     value += incr;
-    if (isnan(value) || isinf(value)) {
+    if (isinf(value)) {
         addReplyError(c, "increment would produce NaN or Infinity");
         return;
     }
@@ -1375,9 +1392,9 @@ void hincrbyfloatCommand(client *c) {
     }
 }
 
-static void addHashFieldToReply(client *c, robj *o, sds field) {
+static void addHashFieldToPreparedReply(writePreparedClient *wpc, robj *o, sds field) {
     if (o == NULL) {
-        addReplyNull(c);
+        addWritePreparedReplyNull(wpc);
         return;
     }
 
@@ -1387,36 +1404,38 @@ static void addHashFieldToReply(client *c, robj *o, sds field) {
 
     if (hashTypeGetValue(o, field, &vstr, &vlen, &vll, NULL) == C_OK) {
         if (vstr) {
-            addReplyBulkCBuffer(c, vstr, vlen);
+            addWritePreparedReplyBulkCBuffer(wpc, vstr, vlen);
         } else {
-            addReplyBulkLongLong(c, vll);
+            addWritePreparedReplyBulkLongLong(wpc, vll);
         }
     } else {
-        addReplyNull(c);
+        addWritePreparedReplyNull(wpc);
     }
 }
 
-#define HMGET_FIND_BATCH_SIZE 16
-static_assert(HMGET_FIND_BATCH_SIZE <= HASHTABLE_FIND_BATCH_MAX_SIZE,
-              "HMGET batch size exceeds hashtable batch lookup limit");
+static void addHashFieldToReply(client *c, robj *o, sds field) {
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+    if (!wpc) return;
+    addHashFieldToPreparedReply(wpc, o, field);
+}
 
-static void addHashEntryToReply(client *c, const entry *hash_entry) {
+static void addHashEntryToReply(writePreparedClient *wpc, const entry *hash_entry) {
     if (hash_entry == NULL) {
-        addReplyNull(c);
+        addWritePreparedReplyNull(wpc);
         return;
     }
 
     size_t len = 0;
     char *value = entryGetValue(hash_entry, &len);
     serverAssert(value != NULL);
-    addReplyBulkCBuffer(c, value, len);
+    addWritePreparedReplyBulkCBuffer(wpc, value, len);
 }
 
-static void hmgetReplyWithHashtable(client *c, hashtable *ht, robj **fields, size_t count) {
-    const void *keys[HMGET_FIND_BATCH_SIZE];
-    void *found_entries[HMGET_FIND_BATCH_SIZE];
+static void hmgetReplyWithHashtable(writePreparedClient *wpc, hashtable *ht, robj **fields, size_t count) {
+    const void *keys[HASH_FIND_BATCH_SIZE];
+    void *found_entries[HASH_FIND_BATCH_SIZE];
     while (count) {
-        size_t batch = count > HMGET_FIND_BATCH_SIZE ? HMGET_FIND_BATCH_SIZE : count;
+        size_t batch = count > HASH_FIND_BATCH_SIZE ? HASH_FIND_BATCH_SIZE : count;
 
         for (size_t i = 0; i < batch; i++) {
             keys[i] = objectGetVal(fields[i]);
@@ -1425,7 +1444,7 @@ static void hmgetReplyWithHashtable(client *c, hashtable *ht, robj **fields, siz
         uint32_t result = hashtableFindBatch(ht, (int)batch, keys, found_entries);
 
         for (size_t i = 0; i < batch; i++) {
-            addHashEntryToReply(c, (result >> i) & 1 ? found_entries[i] : NULL);
+            addHashEntryToReply(wpc, (result >> i) & 1 ? found_entries[i] : NULL);
         }
 
         fields += batch;
@@ -1450,23 +1469,25 @@ void hmgetCommand(client *c) {
 
     if (checkType(c, o, OBJ_HASH)) return;
 
-    addReplyArrayLen(c, count);
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+    if (!wpc) return;
+    addWritePreparedReplyArrayLen(wpc, count);
 
     if (o == NULL) {
         for (size_t i = 0; i < count; i++) {
-            addReplyNull(c);
+            addWritePreparedReplyNull(wpc);
         }
         return;
     }
 
     /* Prefer hashtable batch lookup to improve performance. */
     if (o->encoding == OBJ_ENCODING_HASHTABLE && count > 1) {
-        hmgetReplyWithHashtable(c, objectGetVal(o), c->argv + 2, count);
+        hmgetReplyWithHashtable(wpc, objectGetVal(o), c->argv + 2, count);
         return;
     }
 
     for (size_t i = 0; i < count; i++) {
-        addHashFieldToReply(c, o, objectGetVal(c->argv[i + 2]));
+        addHashFieldToPreparedReply(wpc, o, objectGetVal(c->argv[i + 2]));
     }
 }
 
@@ -1764,10 +1785,11 @@ void hsetCommand(client *c) {
 void hsetexCommand(client *c) {
     robj *o;
     robj *expire = NULL;
+    int expire_idx = -1;
     robj *comparison = NULL;
     int unit = UNIT_SECONDS;
     int flags = ARGS_NO_FLAGS;
-    int fields_index = 0;
+    int fields_index = 2; /* Skip the command name and the key. */
     long long num_fields = 0;
     mstime_t when = EXPIRY_NONE;
     int i = 0;
@@ -1782,13 +1804,13 @@ void hsetexCommand(client *c) {
     for (; fields_index < c->argc - 1; fields_index++) {
         if (!strcasecmp(objectGetVal(c->argv[fields_index]), "fields")) {
             /* checking optional flags */
-            if (parseExtendedCommandArgumentsOrReply(c, COMMAND_HSET, 2, fields_index++, &flags, &unit, NULL, &expire, &comparison, NULL) != C_OK) return;
+            if (parseExtendedCommandArgumentsOrReply(c, COMMAND_HSET, 2, fields_index++, &flags, &unit, &expire_idx, &expire, NULL, &comparison, NULL, NULL, NULL) != C_OK) return;
             if (getLongLongFromObjectOrReply(c, c->argv[fields_index++], &num_fields, NULL) != C_OK) return;
             break;
         }
     }
     /* Check that the parsed fields number matches the real provided number of fields */
-    if (!num_fields || num_fields > LLONG_MAX / 2 || (num_fields * 2) != (c->argc - fields_index)) {
+    if (num_fields <= 0 || num_fields > LLONG_MAX / 2 || (num_fields * 2) != (c->argc - fields_index)) {
         addReplyError(c, "numfields should be greater than 0 and match the provided number of fields");
         return;
     }
@@ -1849,12 +1871,14 @@ void hsetexCommand(client *c) {
         o = createHashObject();
         dbAdd(c->db, c->argv[1], &o);
     }
+    /* Fields that are set with a past expiration time are only deleted. */
+    if (!set_expired) hashTypeTryConversion(o, c->argv, fields_index, c->argc - 1);
 
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
 
     /* Prepare a new argv when rewriting the command. If set_expired is true,
      * all expired fields will be deleted. Otherwise, if rewriting is needed due to NX/XX/FNX/FXX flags,
-     * copy the command, key, and optional arguments, skipping the NX/XX/FNX/FXX flags. */
+     * copy the key and optional arguments, skipping the NX/XX/FNX/FXX flags. */
     if (set_expired) {
         new_argv = zmalloc(sizeof(robj *) * (num_fields + 2));
         new_argv[new_argc++] = shared.hdel;
@@ -1863,18 +1887,29 @@ void hsetexCommand(client *c) {
     } else if (need_rewrite_argv) {
         /* We use new_argv for rewrite */
         new_argv = zmalloc(sizeof(robj *) * c->argc);
+        /* Keep the key even when it is named like a flag. */
+        new_argv[new_argc++] = shared.hsetex;
+        new_argv[new_argc++] = c->argv[1];
+        incrRefCount(c->argv[1]);
         // Copy optional args (skip NX/XX/FNX/FXX)
-        for (int i = 0; i < fields_index; i++) {
+        for (int i = 2; i < fields_index; i++) {
             if (strcasecmp(objectGetVal(c->argv[i]), "NX") &&
                 strcasecmp(objectGetVal(c->argv[i]), "XX") &&
                 strcasecmp(objectGetVal(c->argv[i]), "FNX") &&
                 strcasecmp(objectGetVal(c->argv[i]), "FXX")) {
                 /* Propagate as HSETEX Key Value PXAT millisecond-timestamp if there is
-                 * EX/PX/EXAT flag. */
-                if (expire && !(flags & ARGS_PXAT) && c->argv[i + 1] == expire) {
-                    robj *milliseconds_obj = createStringObjectFromLongLong(when);
-                    new_argv[new_argc++] = shared.pxat;
-                    new_argv[new_argc++] = milliseconds_obj;
+                 * EX/PX/EXAT flag. EX/PX/EXAT may be repeated and only the last one
+                 * applies, so drop the earlier ones, which are a syntax error next to
+                 * PXAT. The loop starts after the key. */
+                if (expire && !(flags & ARGS_PXAT) &&
+                    (!strcasecmp(objectGetVal(c->argv[i]), "EX") ||
+                     !strcasecmp(objectGetVal(c->argv[i]), "PX") ||
+                     !strcasecmp(objectGetVal(c->argv[i]), "EXAT"))) {
+                    if (i == expire_idx) {
+                        robj *milliseconds_obj = createStringObjectFromLongLong(when);
+                        new_argv[new_argc++] = shared.pxat;
+                        new_argv[new_argc++] = milliseconds_obj;
+                    }
                     i++; // skip the original expire argument
                 } else {
                     new_argv[new_argc++] = c->argv[i];
@@ -2026,7 +2061,7 @@ void hgetexCommand(client *c) {
     robj *comparison = NULL;
     int unit = UNIT_SECONDS;
     int flags = ARGS_NO_FLAGS;
-    int fields_index = 0;
+    int fields_index = 2; /* Skip the command name and the key. */
     long long num_fields = -1;
     mstime_t when = EXPIRY_NONE;
     int i = 0;
@@ -2040,7 +2075,7 @@ void hgetexCommand(client *c) {
     for (; fields_index < c->argc - 1; fields_index++) {
         if (!strcasecmp(objectGetVal(c->argv[fields_index]), "fields")) {
             /* checking optional flags */
-            if (parseExtendedCommandArgumentsOrReply(c, COMMAND_HGET, 2, fields_index++, &flags, &unit, NULL, &expire, &comparison, NULL) != C_OK) return;
+            if (parseExtendedCommandArgumentsOrReply(c, COMMAND_HGET, 2, fields_index++, &flags, &unit, NULL, &expire, NULL, &comparison, NULL, NULL, NULL) != C_OK) return;
             if (getLongLongFromObjectOrReply(c, c->argv[fields_index++], &num_fields, NULL) != C_OK) return;
             break;
         }
@@ -2168,19 +2203,110 @@ void hgetexCommand(client *c) {
     commitDeferredReplyBuffer(c, 1);
 }
 
+/* Number of hash entries prefetched at a time by the HGETALL fast path. */
+#define HGETALL_PREFETCH_BATCH 16
+
+/* Iterate a hashtable-encoded hash with no volatile fields, emitting fields
+ * and/or values as requested by 'flags'. Returns the number of bulk strings
+ * emitted.
+ *
+ * Walking the hash chases pointers into scattered heap allocations
+ * (bucket -> entry -> field/value sds). Emitting each reply as we reach the
+ * entry serializes those cache misses; collecting a batch of entries and
+ * prefetching them first lets the misses overlap. */
+static long hashTypeReplyNonVolatileHashtable(writePreparedClient *wpc, robj *o, int flags) {
+    hashtableIterator iter;
+    void *batch[HGETALL_PREFETCH_BATCH];
+    long count = 0;
+
+    hashtableInitIterator(&iter, objectGetVal(o), 0);
+    while (1) {
+        /* Phase 1: collect a batch of entry pointers and prefetch the entry
+         * structs themselves. We deliberately do not dereference them here,
+         * so the prefetches have time to land. */
+        int batch_count = 0;
+        while (batch_count < HGETALL_PREFETCH_BATCH) {
+            void *next;
+            if (!hashtableNext(&iter, &next)) break;
+            batch[batch_count++] = next;
+            valkey_prefetch(next);
+        }
+        if (batch_count == 0) break;
+
+        /* Phase 2: the entries are warm now, so prefetch the separately
+         * allocated value buffers. The field needs no prefetch - it is the
+         * entry pointer itself, already prefetched in phase 1. */
+        if (flags & OBJ_HASH_VALUE) {
+            for (int i = 0; i < batch_count; i++) {
+                /* Only the value pointer is prefetched here; its length is
+                 * read in phase 3, so pass NULL for the out-param. */
+                valkey_prefetch(entryGetValue(batch[i], NULL));
+            }
+        }
+
+        /* Phase 3: emit the replies against cache-warm data. */
+        for (int i = 0; i < batch_count; i++) {
+            if (flags & OBJ_HASH_FIELD) {
+                sds field = entryGetField(batch[i]);
+                addWritePreparedReplyBulkCBuffer(wpc, field, sdslen(field));
+                count++;
+            }
+            if (flags & OBJ_HASH_VALUE) {
+                size_t vlen;
+                char *val = entryGetValue(batch[i], &vlen);
+                addWritePreparedReplyBulkCBuffer(wpc, val, vlen);
+                count++;
+            }
+        }
+    }
+    hashtableCleanupIterator(&iter);
+    return count;
+}
+
 void genericHgetallCommand(client *c, int flags) {
     robj *o;
     hashTypeIterator hi;
-    int count = 0;
+    long count = 0;
 
     robj *emptyResp = (flags & OBJ_HASH_FIELD && flags & OBJ_HASH_VALUE) ? shared.emptymap[c->resp] : shared.emptyarray;
     if ((o = lookupKeyReadOrReply(c, c->argv[1], emptyResp)) == NULL || checkType(c, o, OBJ_HASH)) return;
 
     writePreparedClient *wpc = prepareClientForFutureWrites(c);
     if (!wpc) return;
-    /* We return a map if the user requested fields and values, like in the
-     * HGETALL case. Otherwise, to use a flat array makes more sense. */
-    void *replylen = addReplyDeferredLen(c);
+
+    /* Without volatile fields, hashTypeLength() is exact. Emit the header now so
+     * subsequent replies can use the static buffer; a deferred header would place
+     * a placeholder on the reply list and force them into reply blocks. */
+    unsigned long length = 0;
+    void *replylen = NULL;
+    bool exact_len = !hashTypeHasVolatileFields(o);
+    if (exact_len) {
+        length = hashTypeLength(o);
+        /* We return a map if the user requested fields and values, like in
+         * the HGETALL case. Otherwise, to use a flat array makes more sense. */
+        if (flags & OBJ_HASH_FIELD && flags & OBJ_HASH_VALUE) {
+            addWritePreparedReplyMapLen(wpc, length);
+        } else {
+            addWritePreparedReplyArrayLen(wpc, length);
+        }
+        if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
+            /* Batched iteration with prefetching; see the helper above. */
+            count = hashTypeReplyNonVolatileHashtable(wpc, o, flags);
+            /* The header was written up front, so the element count must
+             * match it exactly or we have emitted a malformed reply. */
+            serverAssert((unsigned long)count ==
+                         ((flags & OBJ_HASH_FIELD && flags & OBJ_HASH_VALUE) ? length * 2 : length));
+            return;
+        }
+        /* Listpack entries live in one contiguous allocation, so plain
+         * iteration below is already cache-friendly. */
+    } else {
+        /* The hash has volatile fields, so its length may shrink
+         * mid-iteration as fields expire and isn't known until we've walked
+         * it: the aggregate header has to be deferred. */
+        replylen = addReplyDeferredLen(c);
+    }
+
     hashTypeInitIterator(o, &hi);
     while (hashTypeNext(&hi) != C_ERR) {
         if (flags & OBJ_HASH_FIELD) {
@@ -2195,7 +2321,10 @@ void genericHgetallCommand(client *c, int flags) {
 
     hashTypeResetIterator(&hi);
     /* Make sure we returned the right number of elements. */
-    if (flags & OBJ_HASH_FIELD && flags & OBJ_HASH_VALUE) {
+    if (exact_len) {
+        serverAssert((unsigned long)count ==
+                     ((flags & OBJ_HASH_FIELD && flags & OBJ_HASH_VALUE) ? length * 2 : length));
+    } else if (flags & OBJ_HASH_FIELD && flags & OBJ_HASH_VALUE) {
         setDeferredMapLen(c, replylen, count / 2);
     } else {
         setDeferredArrayLen(c, replylen, count);
@@ -2499,6 +2628,41 @@ void hpersistCommand(client *c) {
     commitDeferredReplyBuffer(c, 1);
 }
 
+static void addHashExpiryToReply(client *c, mstime_t expiry, mstime_t basetime, int unit) {
+    if (expiry == EXPIRY_NONE) {
+        addReplyLongLong(c, -1);
+    } else {
+        mstime_t ttl = expiry - basetime;
+        if (ttl < 0) ttl = 0;
+        addReplyLongLong(c, unit == UNIT_MILLISECONDS ? ttl : ((ttl + 500) / 1000));
+    }
+}
+
+static void httlReplyWithHashtable(client *c, hashtable *ht, robj **fields, size_t count, mstime_t basetime, int unit) {
+    const void *keys[HASH_FIND_BATCH_SIZE];
+    void *found_entries[HASH_FIND_BATCH_SIZE];
+    while (count) {
+        size_t batch = count > HASH_FIND_BATCH_SIZE ? HASH_FIND_BATCH_SIZE : count;
+
+        for (size_t i = 0; i < batch; i++) {
+            keys[i] = objectGetVal(fields[i]);
+        }
+
+        uint32_t found = hashtableFindBatch(ht, (int)batch, keys, found_entries);
+
+        for (size_t i = 0; i < batch; i++) {
+            if ((found >> i) & 1) {
+                addHashExpiryToReply(c, entryGetExpiry(found_entries[i]), basetime, unit);
+            } else {
+                addReplyLongLong(c, -2);
+            }
+        }
+
+        fields += batch;
+        count -= batch;
+    }
+}
+
 /* High-Level Algorithm of HTTL / HPTTL / HEXPIRETIME / HPEXPIRETIME Commands:
  *
  * - These commands return the remaining time to live (TTL) or absolute expiry time
@@ -2551,15 +2715,16 @@ void httlGenericCommand(client *c, mstime_t basetime, int unit) {
     /* From this point we would return array reply */
     addReplyArrayLen(c, num_fields);
 
+    if (hash && hash->encoding == OBJ_ENCODING_HASHTABLE && num_fields > 1) {
+        httlReplyWithHashtable(c, objectGetVal(hash), c->argv + fields_index, num_fields, basetime, unit);
+        return;
+    }
+
     for (int i = 0; i < num_fields; i++) {
         if (!hash || hashTypeGetExpiry(hash, objectGetVal(c->argv[fields_index + i]), &result) == C_ERR) {
             addReplyLongLong(c, -2);
-        } else if (result == EXPIRY_NONE) {
-            addReplyLongLong(c, -1);
         } else {
-            result = result - basetime;
-            if (result < 0) result = 0;
-            addReplyLongLong(c, unit == UNIT_MILLISECONDS ? result : ((result + 500) / 1000));
+            addHashExpiryToReply(c, result, basetime, unit);
         }
     }
 }
@@ -2878,7 +3043,7 @@ void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
                 break;
 
             /* Try to add the object to the hashtable. If expired, stop adding (there are probably non left).
-             * If it already exists free it, otherwise increment the number of objects we have
+             * If it already exists free it; otherwise, increment the number of objects we have
              * in the result hashtable. */
             sds sfield = hashSdsFromListpackEntry(&field);
             if (!hashtableAdd(ht, sfield)) {
@@ -3064,7 +3229,10 @@ size_t hashTypeScanDefrag(robj *ob, size_t cursor, void *(*defragAllocfn)(void *
     } volaSetIter;
     static struct volatileSetCursor *vset_cursor = NULL;
 
-    vset_cursor = (struct volatileSetCursor *)cursor;
+    /* The deferred defrag cursor is shared by all types. If the key was
+     * replaced by this hash mid-scan, the cursor is another scanner's number,
+     * not our address, so start over. */
+    vset_cursor = (cursor == (size_t)&volaSetIter) ? &volaSetIter : NULL;
 
     if (!vset_cursor) {
         /* New object scan */

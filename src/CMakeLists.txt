@@ -64,10 +64,10 @@ endif ()
 
 if (BUILD_SANITIZER)
     # 'BUILD_SANITIZER' is defined in ValkeySetup module (based on user input) If defined, the variables
-    # 'VALKEY_SANITAIZER_CFLAGS' and 'VALKEY_SANITAIZER_LDFLAGS' are set with the link & compile flags required
+    # 'VALKEY_SANITIZER_CFLAGS' and 'VALKEY_SANITIZER_LDFLAGS' are set with the link & compile flags required
     message(STATUS "Adding sanitizer flags for target valkey-server")
-    target_compile_options(valkey-server PRIVATE ${VALKEY_SANITAIZER_CFLAGS})
-    target_link_options(valkey-server PRIVATE ${VALKEY_SANITAIZER_LDFLAGS})
+    target_compile_options(valkey-server PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+    target_link_options(valkey-server PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
 endif ()
 unset(BUILD_SANITIZER CACHE)
 
@@ -101,6 +101,9 @@ if (BUILD_RDMA_MODULE)
     message(STATUS "Building RDMA module")
     add_library(${MODULE_NAME} SHARED "${VALKEY_RDMA_MODULE_SRCS}")
     target_compile_options(${MODULE_NAME} PRIVATE -DBUILD_RDMA_MODULE=2 -DUSE_RDMA=1)
+    if (USE_JEMALLOC)
+        target_include_directories(${MODULE_NAME} PRIVATE $<TARGET_PROPERTY:jemalloc,INTERFACE_INCLUDE_DIRECTORIES>)
+    endif ()
     target_link_libraries(${MODULE_NAME} PRIVATE "${RDMA_LIBS}")
     # remove the "lib" prefix from the module
     set_target_properties(${MODULE_NAME} PROPERTIES PREFIX "")
@@ -113,6 +116,9 @@ if (BUILD_TLS_MODULE)
     set(MODULE_NAME "valkey-tls")
     add_library(${MODULE_NAME} SHARED ${VALKEY_TLS_MODULE_SRCS})
     target_compile_options(${MODULE_NAME} PRIVATE -DUSE_OPENSSL=2 -DBUILD_TLS_MODULE=2)
+    if (USE_JEMALLOC)
+        target_include_directories(${MODULE_NAME} PRIVATE $<TARGET_PROPERTY:jemalloc,INTERFACE_INCLUDE_DIRECTORIES>)
+    endif ()
     if (APPLE)
         # Some symbols can only be resolved during runtime (they exist in the executable)
         target_link_options(${MODULE_NAME} PRIVATE -undefined dynamic_lookup)

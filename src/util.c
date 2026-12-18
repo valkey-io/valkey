@@ -236,7 +236,7 @@ int stringmatchlen_fuzz_test(void) {
  * bytes, so for instance memtoull("1Gb") will return 1073741824 that is
  * (1024*1024*1024).
  *
- * On parsing error, if *err is not NULL, it's set to 1, otherwise it's
+ * On parsing error, if *err is not NULL, it's set to 1; otherwise, it's
  * set to 0. On error the function return value is 0, regardless of the
  * fact 'err' is NULL or not. */
 unsigned long long memtoull(const char *p, int *err) {
@@ -598,7 +598,7 @@ static int string2llScalar(const char *s, size_t slen, long long *value) {
         if (plen == slen) return 0;
     }
 
-    /* First digit should be 1-9, otherwise the string should just be 0. */
+    /* First digit should be 1-9; otherwise, the string should just be 0. */
     if (p[0] >= '1' && p[0] <= '9') {
         v = p[0] - '0';
         p++;
@@ -678,11 +678,19 @@ int string2ull(const char *s, size_t slen, unsigned long long *value) {
         *value = ll;
         return 1;
     }
+    /* strtoull() negates the result when the number has a leading '-'
+     * (after optional whitespace), so a negative value below LLONG_MIN
+     * would wrap to a large positive one. Reject it here. */
+    size_t i = 0;
+    while (i < slen && isspace((unsigned char)s[i])) i++;
+    if (i < slen && s[i] == '-') return 0;
     errno = 0;
     char *endptr = NULL;
     *value = strtoull(s, &endptr, 10);
-    if (errno == EINVAL || errno == ERANGE || !(*s != '\0' && *endptr == '\0')) return 0; /* strtoull() failed. */
-    return 1;                                                                             /* Conversion done! */
+    /* Require strtoull() to consume exactly slen bytes, so that the result
+     * does not depend on bytes after an embedded NUL. */
+    if (errno == EINVAL || errno == ERANGE || slen == 0 || endptr != s + slen) return 0; /* strtoull() failed. */
+    return 1;                                                                            /* Conversion done! */
 }
 
 /* Convert a string into a long. Returns 1 if the string could be parsed into a
@@ -1334,21 +1342,16 @@ int pathIsBaseName(char *path) {
     return strchr(path, '/') == NULL && strchr(path, '\\') == NULL;
 }
 
-int fileExist(char *filename) {
-    struct stat statbuf;
-    return stat(filename, &statbuf) == 0 && S_ISREG(statbuf.st_mode);
-}
-
-int dirExists(char *dname) {
-    struct stat statbuf;
-    return stat(dname, &statbuf) == 0 && S_ISDIR(statbuf.st_mode);
-}
-
 int dirCreateIfMissing(char *dname) {
     if (mkdir(dname, 0755) != 0) {
         if (errno != EEXIST) {
             return -1;
-        } else if (!dirExists(dname)) {
+        }
+        struct stat statbuf;
+        if (stat(dname, &statbuf) != 0) {
+            return -1;
+        }
+        if (!S_ISDIR(statbuf.st_mode)) {
             errno = ENOTDIR;
             return -1;
         }
@@ -1409,6 +1412,11 @@ int dirRemove(char *dname) {
 
 sds makePath(char *path, char *filename) {
     return sdscatfmt(sdsempty(), "%s/%s", path, filename);
+}
+
+/* Sync file data (and essential metadata such as file size) to disk. */
+int fsyncFile(int fd) {
+    return valkey_fsync(fd);
 }
 
 /* Given the filename, sync the corresponding directory.

@@ -1600,6 +1600,63 @@ start_server {
         }
     }
 
+    # The first entry to return is searched from the start or from the end of the
+    # stream node, so try all the positions in nodes with different shapes.
+    foreach {shape samefields bigfirst skewed} {
+        "same fields"       1 0 0
+        "different fields"  0 0 0
+        "big first entries" 0 1 0
+        "skewed IDs"        1 0 1
+    } {
+        test "XRANGE and XREAD starting from every position of a node - $shape" {
+            r del mystream
+            set ids {}
+            set ms 1000
+            for {set i 0} {$i < 250} {incr i} {
+                # A few entries share the same ms. There are always free IDs
+                # before and after each entry.
+                if {$i % 3 == 0} {
+                    incr ms [expr {$skewed && $i % 100 > 90 ? 100000 : 2}]
+                    set seq 1
+                } else {
+                    incr seq 2
+                }
+                set fields [list item $i]
+                if {!$samefields} {
+                    for {set j 0} {$j < $i % 5} {incr j} { lappend fields "f$j" "v$j" }
+                }
+                if {$bigfirst && $i % 100 < 10} { lappend fields big [string repeat x 300] }
+                lappend ids [r xadd mystream $ms-$seq {*}$fields]
+            }
+
+            foreach delete {0 1} {
+                if {$delete} {
+                    # Leave some tombstones, also at both ends of the nodes.
+                    for {set i 0} {$i < 250} {incr i} {
+                        if {$i % 100 in {0 1 50 97 99} || $i % 7 == 0} { r xdel mystream [lindex $ids $i] }
+                    }
+                }
+                set entries [r xrange mystream - +]
+                set first 0
+                foreach id $ids {
+                    lassign [split $id -] ms seq
+                    set exists [expr {[lindex $entries $first 0] eq $id}]
+                    set next [expr {$first + $exists}]
+                    set from_id [lrange $entries $first [expr {$first + 2}]]
+                    set after_id [lrange $entries $next [expr {$next + 2}]]
+                    assert_equal $from_id [r xrange mystream $ms-[expr {$seq - 1}] + count 3]
+                    assert_equal $from_id [r xrange mystream $id + count 3]
+                    assert_equal $after_id [r xrange mystream ($id + count 3]
+                    assert_equal $after_id [r xrange mystream $ms-[expr {$seq + 1}] + count 3]
+                    assert_equal [lrange $entries $first [expr {$next - 1}]] [r xrange mystream $id $id]
+                    assert_equal [lrange $entries $next $next] [lindex [r xread count 1 streams mystream $id] 0 1]
+                    set first $next
+                }
+                assert_equal [llength $entries] $first
+            }
+        }
+    }
+
     test {XREVRANGE regression test for issue #5006} {
         # Add non compressed entries
         r xadd teststream 1234567891230 key1 value1
@@ -1643,6 +1700,13 @@ start_server {
         r XADD x 2577343934890-18446744073709551615 f v ;# we need the timestamp to be in the future
         r XADD x * f2 v2
         assert_equal [r XRANGE x - +] {{2577343934890-18446744073709551615 {f v}} {2577343934891-0 {f2 v2}}}
+    }
+
+    test {XADD rejects negative sequence numbers} {
+        r del x
+        assert_error "*Invalid stream ID*" {r XADD x 1--1 f v}
+        assert_error "*Invalid stream ID*" {r XADD x 1--18446744073709551615 f v}
+        assert_equal 0 [r exists x]
     }
 
     test {XTRIM with MAXLEN option basic test} {
@@ -1853,6 +1917,19 @@ start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-
     }
 }
 
+start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-max-entries 2}} {
+    test {XTRIM that leaves a node with no live entries can propagate correctly} {
+        r XADD s 1-0 f v
+        r XADD s 2-0 f v
+        r XDEL s 2-0
+        assert_equal 1 [r XTRIM s MINID 2-0]
+        assert_equal 0 [r XTRIM s MINID 3-0]
+        set keys [dict get [r XINFO STREAM s] radix-tree-keys]
+        r debug loadaof
+        assert_equal $keys [dict get [r XINFO STREAM s] radix-tree-keys]
+    }
+}
+
 start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-max-entries 10}} {
     test {XTRIM with ~ MAXLEN can propagate correctly} {
         for {set j 0} {$j < 100} {incr j} {
@@ -1895,6 +1972,35 @@ start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-
 
         r debug loadaof
         assert_equal [expr {$len_before_trim - $trimmed}] [r xlen mystream]
+        r flushall
+    }
+
+    test {XADD/XTRIM strip every repeated LIMIT when rewriting for propagation} {
+        set aof [get_last_incr_aof_path r]
+        set aof_offset [file size $aof]
+        r config set stream-node-max-entries 10
+
+        for {set j 0} {$j < 100} {incr j} {
+            r XADD mystream * xitem v
+        }
+
+        # The last LIMIT wins. A LIMIT below the node size (10) trims nothing.
+        r XADD mystream MAXLEN ~ 55 LIMIT 5 LIMIT 30 * xitem v
+        assert_equal 71 [r xlen mystream]
+        r XADD mystream LIMIT 5 MAXLEN ~ 55 LIMIT 6 LIMIT 30 NOMKSTREAM * xitem v
+        assert_equal 62 [r xlen mystream]
+        assert_equal 10 [r XTRIM mystream MAXLEN ~ 50 LIMIT 5 LIMIT 30]
+        assert_equal 52 [r xlen mystream]
+
+        set fp [open $aof r]
+        fconfigure $fp -translation binary
+        seek $fp $aof_offset
+        set blob [read $fp]
+        close $fp
+        assert_equal -1 [string first "LIMIT" $blob]
+
+        r debug loadaof
+        assert_equal 52 [r xlen mystream]
     }
 }
 
@@ -2032,6 +2138,45 @@ start_server {tags {"stream"}} {
         r DEL x
         r XADD x 1-18446744073709551615 f1 v1
         assert_error {*The ID specified in XADD is equal or smaller*} {r XADD x 1-* f2 v2}
+    }
+
+    test {XADD across macro nodes persists every entry (stream-node-max-bytes)} {
+        # Regression test for a use-after-free in streamAppendItem() when a new
+        # macro node's listpack is reallocated to the address just freed by the
+        # previous node's lpShrinkToFit(). The specific field payload sizes
+        # below and the XADD sequence drive jemalloc into that address reuse;
+        # without this exact shape the aliasing does not occur and the test
+        # silently loses coverage. The bug is allocator-agnostic, but this
+        # shape only reliably reproduces it under jemalloc.
+        r DEL k
+        set a100 [string repeat a 100]
+        set a1200 [string repeat a 1200]
+        set fields [list f1 $a100 f2 $a1200 f3 aaaa f4 a f5 $a1200 f6 $a1200]
+
+        r XADD k 2-2 f1 gd f2 bmljhyqvch
+        assert_equal {2-2} [lmap e [dict get [r XINFO STREAM k FULL] entries] {lindex $e 0}]
+
+        set saved_max_bytes [config_get_set stream-node-max-bytes 1]
+        r XADD k 2-3 {*}$fields
+        assert_equal {2-2 2-3} [lmap e [dict get [r XINFO STREAM k FULL] entries] {lindex $e 0}]
+        assert_equal {2-2 2-3} [lmap e [r XRANGE k - +] {lindex $e 0}]
+
+        r CONFIG SET stream-node-max-bytes 4096
+        r XADD k 2-4 {*}$fields
+        assert_equal {2-2 2-3 2-4} [lmap e [dict get [r XINFO STREAM k FULL] entries] {lindex $e 0}]
+        assert_equal {2-2 2-3 2-4} [lmap e [r XRANGE k - +] {lindex $e 0}]
+
+        r XADD k 2-5 {*}$fields
+        assert_equal {2-2 2-3 2-4 2-5} [lmap e [dict get [r XINFO STREAM k FULL] entries] {lindex $e 0}]
+        assert_equal {2-2 2-3 2-4 2-5} [lmap e [r XRANGE k - +] {lindex $e 0}]
+        assert_equal {2-5 2-4 2-3 2-2} [lmap e [r XREVRANGE k + -] {lindex $e 0}]
+
+        assert_equal 4 [r XLEN k]
+
+        assert_equal {f1 gd f2 bmljhyqvch} [lindex [lindex [r XRANGE k 2-2 2-2] 0] 1]
+        assert_equal $fields [lindex [lindex [r XRANGE k 2-5 2-5] 0] 1]
+
+        config_set stream-node-max-bytes $saved_max_bytes
     }
 }
 

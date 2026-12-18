@@ -4,6 +4,7 @@
 #include "functions.h"
 #include "cluster.h"
 #include "module.h"
+#include "bgiteration.h"
 
 #include <stdatomic.h>
 
@@ -218,6 +219,8 @@ void emptyDbAsync(serverDb *db) {
         flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
     }
     kvstore *oldkeys = db->keys, *oldexpires = db->expires, *oldkeyswithexpires = db->keys_with_volatile_items;
+    /* The background thread must not release entries that a background iterator still holds. */
+    bgIteration_removeInuseEntries(oldkeys);
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);

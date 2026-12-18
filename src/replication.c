@@ -3734,12 +3734,17 @@ void replicationAbortDualChannelSyncTransfer(void) {
 
 /* Replication: Primary side.
  * Send current replication offset to replica. Use the following structure:
- * $ENDOFF:<repl-offset> <primary-repl-id> <current-db-id> <client-id> */
-int sendCurrentOffsetToReplica(client *replica) {
+ * $ENDOFF:<repl-offset> <primary-repl-id> <current-db-id> <client-id>
+ *
+ * dbid is the DB the replication stream is in at the snapshot offset, the same
+ * value saved as repl-stream-db in the RDB. server.replicas_eldb can't be used:
+ * it was already reset to -1 for the full sync, and a replica serving this sync
+ * proxies its primary's stream without emitting a new SELECT. */
+int sendCurrentOffsetToReplica(client *replica, int dbid) {
     char buf[128];
     int buflen;
     buflen = snprintf(buf, sizeof(buf), "$ENDOFF:%lld %s %d %llu\r\n", server.primary_repl_offset, server.replid,
-                      server.replicas_eldb, (long long unsigned int)replica->id);
+                      dbid, (long long unsigned int)replica->id);
     dualChannelServerLog(LL_NOTICE, "Sending to replica %s RDB end offset %lld and client-id %llu",
                          replicationGetReplicaName(replica), server.primary_repl_offset,
                          (long long unsigned int)replica->id);
@@ -6166,9 +6171,9 @@ void handleBioThreadFinishedRDBDownload(void) {
         cancelReplicationHandshake(1);
         return;
     }
-    replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
     server.repl_transfer_size = bio_repl_transfer_size;
     server.repl_transfer_read = bio_repl_transfer_read;
+    replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
 }
 
 /* --------------------------- REPLICATION CRON  ---------------------------- */

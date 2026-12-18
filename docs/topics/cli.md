@@ -130,12 +130,17 @@ This topic covers the different aspects of `valkey-cli`, starting from the simpl
 **`--tls-ciphers`** _list_
 : Sets the list of preferred ciphers (TLSv1.2 and below)
   in order of preference from highest to lowest separated by colon (":").
-  See the **ciphers**(1ssl) manpage for more information about the syntax of this string.
+  See the **`SSL_CTX_set_cipher_list`**(3) manpage for more information about the syntax of this string.
+
+**`--tls-groups`** _list_
+: Sets the list of preferred TLS key exchange groups
+  in order of preference from highest to lowest separated by colon (":").
+  See the **`SSL_CTX_set1_groups_list`**(3) manpage for more information about the syntax of this string.
 
 **`--tls-ciphersuites`** _list_
 : Sets the list of preferred ciphersuites (TLSv1.3)
   in order of preference from highest to lowest separated by colon (":").
-  See the **ciphers**(1ssl) manpage for more information about the syntax of this string,
+  See the **`SSL_CTX_set_cipher_list`**(3) manpage for more information about the syntax of this string,
   and specifically for TLSv1.3 ciphersuites.
 
 **`--rdma`**

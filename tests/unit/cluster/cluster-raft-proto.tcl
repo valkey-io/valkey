@@ -2785,8 +2785,11 @@ test "Raft proto: an isolated primary waits for the leader's commit index before
     }
 }
 
-test "Raft proto: a rejoining primary stays down until the new leader commits in its term" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+proc raft_test_rejoining_primary {restart} {
+    # On restart, keep 3T/4 above the host uptime so cron can't mask a missing
+    # startup write restriction when the last leader contact is zero.
+    set timeout [expr {$restart ? 1000000000000 : 1000}]
+    start_server [list overrides [list cluster-enabled yes cluster-protocol raft cluster-node-timeout $timeout]] {
         set cport [expr {[srv 0 port] + 10000}]
         set self_id [R 0 CLUSTER MYID]
         set shard [R 0 CLUSTER MYSHARDID]
@@ -2811,7 +2814,12 @@ test "Raft proto: a rejoining primary stays down until the new leader commits in
         raft_send $old_fd "AE $old_leader 1 0 0 5 1 5\n[join $entries \n]"
         assert_match "AE_ACK 1 1 5 *" [raft_recv_until $old_fd "AE_ACK *"]
         assert_equal OK [R 0 SET key before]
-        wait_for_cluster_state fail
+        if {$restart} {
+            restart_server 0 true false
+            assert_error {CLUSTERDOWN*} {R 0 SET key restarted}
+        } else {
+            wait_for_cluster_state fail
+        }
 
         # The old leader promoted itself before it died. The new leader has
         # that entry at 7 but advertises commit=6 until its NOOP at 8 commits.
@@ -2826,6 +2834,14 @@ test "Raft proto: a rejoining primary stays down until the new leader commits in
         assert_match "AE_ACK 2 1 8 *" [raft_recv_until $new_fd "AE_ACK *"]
         assert_error {MOVED * 127.0.0.1:9991} {R 0 SET key after}
     }
+}
+
+test "Raft proto: a rejoining primary stays down until the new leader commits in its term" {
+    raft_test_rejoining_primary 0
+}
+
+test "Raft proto: a restarted primary stays down until it catches up" {
+    raft_test_rejoining_primary 1
 }
 
 test "Raft proto: partially processed AE should not commit past what's verified" {

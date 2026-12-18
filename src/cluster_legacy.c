@@ -9274,30 +9274,7 @@ int clusterCommandSpecial(client *c) {
                           n->name, (long long)n->repl_offset,
                           (long long)(n->repl_offset - best_offset));
 
-                /* Replace the initial async connection to n with a transient
-                 * connection to the sibling. */
-                cancelReplicationHandshake(0);
-                sdsfree(server.primary_host);
-                server.primary_host = sdsnew(best_sibling->ip);
-                server.primary_port = sibling_port;
-                /* cancelReplicationHandshake() may clear this flag. */
-                server.cluster_syncing_from_sibling = true;
-                server.cluster_sync_sibling_initial_offset = -1;
-                server.cluster_sync_sibling_target_offset = -1;
-                serverLog(LL_NOTICE,
-                          "Sync-from-replica: redirecting replication to sibling %s:%d",
-                          best_sibling->ip, sibling_port);
-                if (connectWithPrimary() == C_ERR) {
-                    serverLog(LL_WARNING,
-                              "Sync-from-replica: failed to connect to sibling, "
-                              "falling back to primary");
-                    if (replicationAbortSiblingSync() == C_OK && server.primary_host) {
-                        if (connectWithPrimary() == C_ERR) {
-                            serverLog(LL_WARNING,
-                                      "Sync-from-replica: failed to connect to primary after sibling fallback");
-                        }
-                    }
-                }
+                replicationStartSiblingSync(best_sibling->ip, sibling_port);
             } else {
                 serverLog(LL_NOTICE,
                           "Sync-from-replica: no eligible sibling found for primary %.40s (%s), "

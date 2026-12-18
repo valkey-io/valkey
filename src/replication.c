@@ -67,7 +67,6 @@ static int replicaPutOnline(client *replica);
 static void replicaStartCommandStream(client *replica);
 int cancelReplicationHandshake(int reconnect);
 void replicationSteadyStateInit(void);
-void resetBioRDBSaveState(void);
 void dualChannelSetupMainConnForPsync(connection *conn);
 int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync);
 static void dualChannelFullSyncWithPrimary(connection *conn);
@@ -3786,7 +3785,7 @@ void replicationDiscardSiblingSync(void) {
  * which needs the primary's name, and retry until gossip provides a primary.
  * Callers that need a different target must establish it themselves (see
  * clusterSetPrimary()), and replicationUnsetPrimary() discards the state. */
-int replicationAbortSiblingSync(void) {
+static int replicationAbortSiblingSync(void) {
     if (!server.cluster_syncing_from_sibling) return C_OK;
 
     clusterNode *pn = NULL;
@@ -3806,6 +3805,28 @@ int replicationAbortSiblingSync(void) {
     server.primary_host = sdsnew(pn->ip);
     server.primary_port = getNodeDefaultReplicationPort(pn);
     return C_OK;
+}
+
+/* Start a sibling sync: replace the connection to the primary, which
+ * replicationSetPrimary() just started, with a transient connection to the
+ * sibling at ip:port. When that connection cannot be started, fall back to
+ * the primary right away. */
+void replicationStartSiblingSync(char *ip, int port) {
+    cancelReplicationHandshake(0);
+    sdsfree(server.primary_host);
+    server.primary_host = sdsnew(ip);
+    server.primary_port = port;
+    /* Set the state after cancelReplicationHandshake(), which clears it. */
+    server.cluster_syncing_from_sibling = true;
+    server.cluster_sync_sibling_initial_offset = -1;
+    server.cluster_sync_sibling_target_offset = -1;
+    serverLog(LL_NOTICE, "Sync-from-replica: redirecting replication to sibling %s:%d", ip, port);
+    if (connectWithPrimary() == C_OK) return;
+
+    serverLog(LL_WARNING, "Sync-from-replica: failed to connect to sibling, falling back to primary");
+    if (replicationAbortSiblingSync() == C_OK && server.primary_host && connectWithPrimary() == C_ERR) {
+        serverLog(LL_WARNING, "Sync-from-replica: failed to connect to primary after sibling fallback");
+    }
 }
 
 /* After loading S's RDB, flush ACK so S can stream commands queued during

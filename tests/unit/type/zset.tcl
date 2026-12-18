@@ -3581,6 +3581,25 @@ start_server [list overrides [list save ""] tags {"zset needs:debug external:ski
         r debug hashtable-can-abort-shrink 1
     }
 
+    test {ZSET resize test - random sampling finishes a large shrink} {
+        if {[s arch_bits] != 64} {
+            skip "This is only for 64-bit platforms"
+        }
+        r del myzset
+        set elements {}
+        for {set i 0} {$i < 20000} {incr i} {
+            lappend elements $i $i
+        }
+        r zadd myzset {*}$elements
+        r zremrangebyrank myzset 6 -1
+        assert_match "*rehashing index: 0\n*" [r debug htstats-key myzset full]
+
+        # Each pick scans all 4096 old buckets, so the picks must rehash as
+        # much as they scan, not one step each.
+        r zrandmember myzset -100
+        assert_match "*rehashing index: -1\n*" [r debug htstats-key myzset full]
+    }
+
     test {ZSET resize test - shrink rehashing can be abort if the new hashtable is too full} {
         if {[s arch_bits] != 64} {
             skip "This is only for 64-bit platforms"
@@ -3826,6 +3845,51 @@ start_server {tags {"zset" "cluster:skip"}} {
             # Offset past end
             assert_equal {} [r zrangebylex zset "\[a" "\[j" LIMIT 15 5]
         }
+    }
+
+    test {ZPOP drains both ends of a full listpack-encoded set} {
+        test_config_set r zset-max-listpack-entries 128
+        test_config_set r zset-max-listpack-value 64
+        r del zset
+        # Mix integer-encoded, string and binary members.
+        set binary "bin\x00member"
+        r zadd zset -1 $binary
+        for {set i 0} {$i < 63} {incr i} {
+            r zadd zset $i $i
+        }
+        for {set i 63} {$i < 127} {incr i} {
+            r zadd zset $i "m[format %03d $i]"
+        }
+        assert_encoding listpack zset
+        assert_equal 128 [r zcard zset]
+
+        set expected {}
+        for {set i 126} {$i >= 63} {incr i -1} {
+            lappend expected "m[format %03d $i]" $i
+        }
+        assert_equal $expected [r zpopmax zset 64]
+        assert_encoding listpack zset
+        assert_equal {} [r zscore zset m126]
+        assert_equal {} [r zscore zset m063]
+
+        set expected {}
+        for {set i 62} {$i >= 31} {incr i -1} {
+            lappend expected [list $i $i]
+        }
+        assert_equal [list zset $expected] [r zmpop 1 zset MAX COUNT 32]
+
+        assert_equal [list $binary -1 0 0] [r zpopmin zset 2]
+        assert_equal {30 30} [r zpopmax zset]
+        assert_equal 29 [r zcard zset]
+        assert_equal {1 2 3} [r zrange zset 0 2]
+        assert_equal {29 28} [r zrevrange zset 0 1]
+
+        set expected {}
+        for {set i 29} {$i >= 1} {incr i -1} {
+            lappend expected $i $i
+        }
+        assert_equal $expected [r zpopmax zset 100]
+        assert_equal 0 [r exists zset]
     }
 
     test {ZPOPMIN on btree-encoded set} {
@@ -4139,4 +4203,84 @@ start_server {tags {"zset" "cluster:skip"}} {
             assert_equal [r zrange zlp 0 -1 withscores] [r zrange zbt 0 -1 withscores] "after ZREMRANGEBYLEX $min $max on $members"
         }
     }
+}
+
+start_server {tags {"zset" "needs:debug" "external:skip"} overrides {save ""}} {
+    proc zset_fill_fixed {key n} {
+        r eval {
+            for i = 1, tonumber(ARGV[1]) do
+                server.call('ZADD', KEYS[1], i, string.format('m%06d', i))
+            end
+        } 1 $key $n
+    }
+    # Remove every member whose index i has i % mod == rem.
+    proc zset_remove_every {key n mod rem} {
+        r eval {
+            local n, mod, rem = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+            for i = 1, n do
+                if i % mod == rem then
+                    server.call('ZREM', KEYS[1], string.format('m%06d', i))
+                end
+            end
+        } 1 $key $n $mod $rem
+    }
+    # Leaf count of a btree-encoded sorted set. Exact, unlike MEMORY USAGE,
+    # whose sampled member sizes depend on the allocator.
+    proc zset_leaves {key} {
+        set info [r debug object $key]
+        assert_match {*btree_leaves:*} $info
+        regexp {btree_leaves:(\d+)} $info -> leaves
+        return $leaves
+    }
+
+    test {ZSET btree leaf compaction pauses while a child process exists} {
+        # 10 s per key: the child must outlive the removals below even on a
+        # slow runner, and it is killed as soon as the check is done.
+        test_config_set r rdb-key-save-delay 10000000
+        r del z1{t} z2{t}
+        set n 12000
+
+        # Two keys with the same members, scores and insertion order build
+        # the same tree.
+        zset_fill_fixed z1{t} $n
+        zset_fill_fixed z2{t} $n
+        assert_encoding btree z1{t}
+        assert_encoding btree z2{t}
+        set leaves [zset_leaves z1{t}]
+        assert_equal $leaves [zset_leaves z2{t}]
+
+        r bgsave
+        wait_for_condition 10 100 {
+            [s rdb_bgsave_in_progress] eq 1
+        } else {
+            fail "bgsave did not start in time"
+        }
+
+        # With a child alive, remove two of every three members from z1.
+        # Scattered in rank, so every leaf thins to about a third and none
+        # empties. The gate must keep every leaf.
+        zset_remove_every z1{t} $n 3 1
+        zset_remove_every z1{t} $n 3 2
+        assert_equal $leaves [zset_leaves z1{t}]
+
+        exec kill -9 [get_child_pid 0]
+        waitForBgsave r
+
+        # The same deletions on z2 with no child re-pack each bottom node as
+        # it crosses the trigger, freeing about a third of the leaves.
+        zset_remove_every z2{t} $n 3 1
+        zset_remove_every z2{t} $n 3 2
+        assert_equal [r zcard z1{t}] [r zcard z2{t}]
+        assert_lessthan [zset_leaves z2{t}] [expr {$leaves - 16}]
+
+        # Compaction has resumed on z1 too: after the same further deletions
+        # both trees have re-packed the same item counts and converge.
+        zset_remove_every z1{t} $n 6 0
+        zset_remove_every z2{t} $n 6 0
+        assert_equal [r zcard z1{t}] [r zcard z2{t}]
+        set leaves1 [zset_leaves z1{t}]
+        set leaves2 [zset_leaves z2{t}]
+        assert_lessthan [expr {abs($leaves1 - $leaves2)}] 8
+        assert_lessthan $leaves1 [expr {$leaves - 32}]
+    } {} {needs:debug needs:local-process}
 }

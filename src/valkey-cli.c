@@ -2852,6 +2852,10 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--tls-ciphersuites") && !lastarg) {
             config.sslconfig.ciphersuites = argv[++i];
 #endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        } else if (!strcmp(argv[i], "--tls-groups") && !lastarg) {
+            config.sslconfig.groups = argv[++i];
+#endif
 #endif
 #ifdef USE_RDMA
         } else if (!strcmp(argv[i], "--rdma")) {
@@ -3005,6 +3009,10 @@ static void usage(int err) {
         "                     See the ciphers(1ssl) manpage for more information about the syntax of this string,\n"
         "                     and specifically for TLSv1.3 ciphersuites.\n"
 #endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        "  --tls-groups <list> Sets the list of preferred TLS groups\n"
+        "                     in order of preference from highest to lowest separated by colon (\":\").\n"
+#endif
 #endif
         "";
     const char *rdma_usage =
@@ -3083,6 +3091,7 @@ static void usage(int err) {
             "                     Default time interval is 15 sec. Change it using -i.\n"
             "  --latency-dist     Shows latency as a spectrum, requires xterm 256 colors.\n"
             "                     Default time interval is 1 sec. Change it using -i.\n"
+            "  --mono             Use a monochrome palette with --latency-dist.\n"
             "  --lru-test <keys>  Simulate a cache workload with an 80-20 distribution.\n"
             "  --replica          Simulate a replica showing commands received from the primaries.\n"
             "  --rdb <filename>   Transfer an RDB dump from remote server to local file.\n"
@@ -3304,17 +3313,13 @@ static int isSensitiveCommand(int argc, char **argv) {
         }
         return 0;
         /* HELLO [protover [AUTH username password] [SETNAME clientname]] */
-    } else if (argc > 4 && !strcasecmp(argv[0], "hello")) {
-        for (int j = 2; j < argc; j++) {
-            int moreargs = argc - 1 - j;
-            if (!strcasecmp(argv[j], "AUTH") && moreargs >= 2) {
-                return 1;
-            } else if (!strcasecmp(argv[j], "SETNAME") && moreargs) {
-                j++;
-            } else {
-                return 0;
-            }
+    } else if (argc > 2 && !strcasecmp(argv[0], "hello")) {
+        /* any AUTH with an argument after it carries credentials, same as
+         * the redaction helloCommand() does before validating */
+        for (int j = 1; j < argc - 1; j++) {
+            if (!strcasecmp(argv[j], "AUTH")) return 1;
         }
+        return 0;
         /* MIGRATE host port key|"" destination-db timeout [COPY] [REPLACE]
          * [AUTH password] [AUTH2 username password] [KEYS key [key ...]] */
     } else if (argc > 7 && !strcasecmp(argv[0], "migrate")) {
@@ -3785,13 +3790,14 @@ clusterManagerCommandDef clusterManagerCommands[] = {
      "search-multiple-owners,fix-with-unreachable-primaries"},
     {"reshard", clusterManagerCommandReshard, -1, "<host:port> or <host> <port> - separated by either colon or space",
      "from <arg>,to <arg>,slots <arg>,yes,timeout <arg>,pipeline <arg>,"
-     "replace"},
+     "replace,use-atomic-slot-migration"},
     {"rebalance", clusterManagerCommandRebalance, -1,
      "<host:port> or <host> <port> - separated by either colon or space",
      "weight <node1=w1...nodeN=wN>,use-empty-primaries,"
-     "timeout <arg>,simulate,pipeline <arg>,threshold <arg>,replace"},
+     "timeout <arg>,simulate,pipeline <arg>,threshold <arg>,replace,"
+     "use-atomic-slot-migration"},
     {"add-node", clusterManagerCommandAddNode, 2, "new_host:new_port existing_host:existing_port",
-     "replica,primaries-id <arg>"},
+     "replica,primary-id <arg>"},
     {"del-node", clusterManagerCommandDeleteNode, 2, "host:port node_id", NULL},
     {"call", clusterManagerCommandCall, -2, "host:port command arg arg ... arg", "only-primaries,only-replicas"},
     {"set-timeout", clusterManagerCommandSetTimeout, 2, "host:port milliseconds", NULL},
@@ -5251,12 +5257,12 @@ static int clusterManagerMigrateKeysInSlot(clusterManagerNode *source,
         if (config.conn_info.input_dbnum == dbnum) {
             break;
         }
+        char *dots = NULL;
+        valkeyReply *reply = NULL, *migrate_reply = NULL;
         if (cliSelect(&config, source->context) == VALKEY_ERR) {
             success = 0;
             goto next;
         }
-        char *dots = NULL;
-        valkeyReply *reply = NULL, *migrate_reply = NULL;
         reply = CLUSTER_MANAGER_COMMAND(source,
                                         "CLUSTER "
                                         "GETKEYSINSLOT %d %d",
@@ -7947,7 +7953,7 @@ static int clusterManagerCommandReshard(int argc, char **argv) {
     int opts = CLUSTER_MANAGER_OPT_VERBOSE;
     if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_USE_ATOMIC_SLOT_MIGRATION)
         opts |= CLUSTER_MANAGER_OPT_USE_ATOMIC_SLOT_MIGRATION;
-    if (!clusterApplyReshardTable(table, target, opts)) {
+    if (!(result = clusterApplyReshardTable(table, target, opts))) {
         goto cleanup;
     }
 cleanup:
@@ -8102,7 +8108,7 @@ static int clusterManagerCommandRebalance(int argc, char **argv) {
                 if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_USE_ATOMIC_SLOT_MIGRATION) {
                     opts |= CLUSTER_MANAGER_OPT_USE_ATOMIC_SLOT_MIGRATION;
                 }
-                if (!clusterApplyReshardTable(table, dst, opts)) {
+                if (!(result = clusterApplyReshardTable(table, dst, opts))) {
                     goto end_move;
                 }
             }
@@ -10002,6 +10008,7 @@ void testHint(const char *input) {
 
     sds hint = getHintForInput(input);
     printf("%s\n", hint);
+    sdsfree(hint);
     exit(0);
 }
 

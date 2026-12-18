@@ -424,6 +424,16 @@ int test_rm_call(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc){
     return VALKEYMODULE_OK;
 }
 
+/* Sets a key locally and replicates it only to replicas (skipping AOF). */
+int test_replicate_no_aof(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, "SET", "ss", argv[1], argv[2]);
+    ValkeyModule_ReplyWithCallReply(ctx, rep);
+    ValkeyModule_FreeCallReply(rep);
+    ValkeyModule_Replicate(ctx, "SET", "Ass", argv[1], argv[2]);
+    return VALKEYMODULE_OK;
+}
+
 /* wrapper for RM_Call which also replicates the module command */
 int test_rm_call_replicate(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc){
     test_rm_call(ctx, argv, argc);
@@ -675,6 +685,26 @@ int test_malloc_api(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return VALKEYMODULE_OK;
 }
 
+/* nmemb * size wraps to 2, so a correct calloc must fail rather than return 2 bytes. */
+int test_trycalloc_overflow(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    UNUSED(argc);
+
+    void *p = ValkeyModule_TryCalloc(SIZE_MAX / 2 + 2, 2);
+    int failed = p == NULL;
+    ValkeyModule_Free(p);
+    return ValkeyModule_ReplyWithBool(ctx, failed);
+}
+
+/* Same wrapping product as above, which must panic. */
+int test_calloc_overflow(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    UNUSED(argc);
+
+    ValkeyModule_Free(ValkeyModule_Calloc(SIZE_MAX / 2 + 2, 2));
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 int test_keyslot(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     /* Static check of the ClusterKeySlot + ClusterCanonicalKeyNameInSlot
      * round-trip for all slots. */
@@ -694,6 +724,19 @@ int test_keyslot(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     }
     unsigned int slot = ValkeyModule_ClusterKeySlot(argv[1]);
     return ValkeyModule_ReplyWithLongLong(ctx, slot);
+}
+
+int test_set_shared_get(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 4) return ValkeyModule_WrongArity(ctx);
+
+    /* Pass one object as both the IFEQ/IFNE comparison value and the GET option. */
+    ValkeyModuleString *get = ValkeyModule_CreateString(ctx, "GET", 3);
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "SET", "!sssss", argv[1], argv[2], argv[3], get, get);
+    ValkeyModule_FreeString(ctx, get);
+    if (!reply) return ValkeyModule_ReplyWithError(ctx, strerror(errno));
+    ValkeyModule_ReplyWithCallReply(ctx, reply);
+    ValkeyModule_FreeCallReply(reply);
+    return VALKEYMODULE_OK;
 }
 
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -755,6 +798,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.rm_call_replicate", test_rm_call_replicate,"allow-stale", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.replicate_no_aof", test_replicate_no_aof, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx,"test.call_argv_generic", test_call_argv_generic,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx,"test.call_argv_info", test_call_argv_info,"",0,0,0) == VALKEYMODULE_ERR)
@@ -773,7 +818,13 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.malloc_api", test_malloc_api,"", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.trycalloc_overflow", test_trycalloc_overflow, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.calloc_overflow", test_calloc_overflow, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.keyslot", test_keyslot, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.set_shared_get", test_set_shared_get, "write deny-oom", 1, 1, 1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     return VALKEYMODULE_OK;

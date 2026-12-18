@@ -849,8 +849,9 @@ unsigned int countKeysInSlotForDb(unsigned int hashslot, serverDb *db) {
 
 unsigned int countKeysInSlot(unsigned int slot) {
     unsigned int result = 0;
-    for (int i = 0; i < server.dbnum; i++) {
-        result += server.db[i] ? countKeysInSlotForDb(slot, server.db[i]) : 0;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        result += countKeysInSlotForDb(slot, db);
     }
     return result;
 }
@@ -877,8 +878,11 @@ void clusterCommandHelp(client *c) {
         "SLOTS",
         "    Return information about slots range mappings. Each range is made of:",
         "    start, end, primary and replicas IP addresses, ports and ids",
-        "SLOT-STATS",
-        "    Return an array of slot usage statistics for slots assigned to the current node.",
+        "SLOT-STATS SLOTSRANGE <start-slot> <end-slot>",
+        "    Return an array of slot usage statistics for the slots in the range assigned to the current node.",
+        "SLOT-STATS ORDERBY <metric> [LIMIT <limit>] [ASC|DESC]",
+        "    Return an array of slot usage statistics for slots assigned to the current node, sorted by <metric>.",
+        "    <metric> is key-count, cpu-usec, network-bytes-in or network-bytes-out (all but key-count need cluster-slot-stats-enabled).",
         "SHARDS",
         "    Return information about slot range mappings and the nodes associated with them.",
         NULL};
@@ -1383,6 +1387,11 @@ void clusterRedirectClient(client *c, clusterNode *n, int hashslot, int error_co
  * returns 1. Otherwise, 0 is returned and no operation is performed. */
 int clusterRedirectBlockedClientIfNeeded(client *c) {
     clusterNode *myself = getMyClusterNode();
+
+    /* getNodeByQuery() accepts any key when a module disabled cluster
+     * redirections, skip the slot check here as well. */
+    if (server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION) return 0;
+
     if (c->flag.blocked && (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET ||
                             c->bstate->btype == BLOCKED_STREAM || c->bstate->btype == BLOCKED_MODULE)) {
         dictEntry *de;

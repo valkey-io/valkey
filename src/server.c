@@ -79,6 +79,7 @@
 #include <sys/un.h>
 #include <limits.h>
 #include <float.h>
+#include <ctype.h>
 #include <sys/utsname.h>
 #include <locale.h>
 #include <sys/socket.h>
@@ -392,8 +393,8 @@ int dictSdsKeyCompare(const void *key1, const void *key2) {
     return memcmp(key1, key2, l1) == 0;
 }
 
-/* A case-insensitive version used for the command lookup table and other
- * places where case insensitive non binary-safe comparison is needed. */
+/* A case-insensitive version used in places where case insensitive non
+ * binary-safe comparison is needed. */
 int dictSdsKeyCaseCompare(const void *key1, const void *key2) {
     return strcasecmp(key1, key2) == 0;
 }
@@ -533,6 +534,22 @@ const void *hashtableCommandGetCurrentName(const void *element) {
 const void *hashtableCommandGetOriginalName(const void *element) {
     struct serverCommand *command = (struct serverCommand *)element;
     return command->fullname;
+}
+
+/* Case-insensitive compare function for command names, which are sds strings.
+ * It is binary safe like the hash function of the command tables: two names
+ * match only if they have the same length, so a name that continues after a
+ * NUL byte doesn't match the name that ends there. */
+static int hashtableCommandNameCompare(const void *key1, const void *key2) {
+    size_t l1, l2;
+    l1 = sdslen((sds)key1);
+    l2 = sdslen((sds)key2);
+    if (l1 != l2) return 0;
+    const unsigned char *s1 = key1, *s2 = key2;
+    for (size_t j = 0; j < l1; j++) {
+        if (tolower(s1[j]) != tolower(s2[j])) return 0;
+    }
+    return 1;
 }
 
 const void *hashtableSubcommandGetKey(const void *element) {
@@ -731,13 +748,13 @@ hashtableType kvstoreExpiresHashtableType = {
 /* Command set, hashed by current command name, stores serverCommand structs. */
 hashtableType commandSetType = {.entryGetKey = hashtableCommandGetCurrentName,
                                 .hashFunction = dictSdsCaseHash,
-                                .keyCompare = dictCStrKeyCaseCompare,
+                                .keyCompare = hashtableCommandNameCompare,
                                 .instant_rehashing = 1};
 
 /* Command set, hashed by original command name, stores serverCommand structs. */
 hashtableType originalCommandSetType = {.entryGetKey = hashtableCommandGetOriginalName,
                                         .hashFunction = dictSdsCaseHash,
-                                        .keyCompare = dictCStrKeyCaseCompare,
+                                        .keyCompare = hashtableCommandNameCompare,
                                         .instant_rehashing = 1};
 
 /* Sub-command set, hashed by char* string, stores serverCommand structs. */
@@ -891,6 +908,9 @@ void updateDictResizePolicy(void) {
     } else {
         hashtableSetResizePolicy(HASHTABLE_RESIZE_ALLOW);
     }
+    /* Leaf compaction in B+tree sorted sets rewrites node pages the same way
+     * a rehash does, so it follows the same fork-aware policy. */
+    orderedIndexSetCompactionAllowed(server.in_fork_child == CHILD_TYPE_NONE && !hasActiveChildProcess());
 }
 
 const char *strChildType(int type) {
@@ -1391,19 +1411,19 @@ void databasesCron(void) {
     if (!hasActiveChildProcess()) {
         /* We use global counters so if we stop the computation at a given
          * DB we'll be able to start from the successive in the next
-         * cron loop iteration. */
+         * cron loop iteration. The counters index server.created_db_ids, so
+         * only created databases are visited. */
         static unsigned int resize_db = 0;
         static unsigned int rehash_db = 0;
         int dbs_per_call = CRON_DBS_PER_CALL;
         int j;
 
         /* Don't test more DBs than we have. */
-        if (dbs_per_call > server.dbnum) dbs_per_call = server.dbnum;
+        if (dbs_per_call > server.created_db_count) dbs_per_call = server.created_db_count;
 
         for (j = 0; j < dbs_per_call; j++) {
-            serverDb *db = server.db[resize_db % server.dbnum];
+            serverDb *db = server.db[server.created_db_ids[resize_db % server.created_db_count]];
             resize_db++;
-            if (db == NULL) continue;
             kvstoreTryResizeHashtables(db->keys, CRON_DICTS_PER_DB);
             kvstoreTryResizeHashtables(db->expires, CRON_DICTS_PER_DB);
             kvstoreTryResizeHashtables(db->keys_with_volatile_items, CRON_DICTS_PER_DB);
@@ -1414,15 +1434,13 @@ void databasesCron(void) {
             uint64_t elapsed_us = 0;
             uint64_t threshold_us = 1 * 1000000 / server.hz / 100;
             for (j = 0; j < dbs_per_call; j++) {
-                serverDb *db = server.db[rehash_db % server.dbnum];
-                if (db != NULL) {
-                    elapsed_us += kvstoreIncrementallyRehash(db->keys, threshold_us - elapsed_us);
-                    if (elapsed_us >= threshold_us) break;
-                    elapsed_us += kvstoreIncrementallyRehash(db->expires, threshold_us - elapsed_us);
-                    if (elapsed_us >= threshold_us) break;
-                    elapsed_us += kvstoreIncrementallyRehash(db->keys_with_volatile_items, threshold_us - elapsed_us);
-                    if (elapsed_us >= threshold_us) break;
-                }
+                serverDb *db = server.db[server.created_db_ids[rehash_db % server.created_db_count]];
+                elapsed_us += kvstoreIncrementallyRehash(db->keys, threshold_us - elapsed_us);
+                if (elapsed_us >= threshold_us) break;
+                elapsed_us += kvstoreIncrementallyRehash(db->expires, threshold_us - elapsed_us);
+                if (elapsed_us >= threshold_us) break;
+                elapsed_us += kvstoreIncrementallyRehash(db->keys_with_volatile_items, threshold_us - elapsed_us);
+                if (elapsed_us >= threshold_us) break;
                 rehash_db++;
             }
         }
@@ -1436,7 +1454,7 @@ void databasesCron(void) {
 static inline void updateCachedTimeWithUs(int update_daylight_info, const ustime_t ustime) {
     server.ustime = ustime;
     server.mstime = server.ustime / 1000;
-    server.unixtime = server.mstime / 1000;
+    atomic_store_explicit(&server.unixtime, server.mstime / 1000, memory_order_relaxed);
     lrulfu_updateClockAndPolicy(server.mstime, (server.maxmemory_policy & MAXMEMORY_FLAG_LFU) != 0);
 
     /* To get information about daylight saving time, we need to call
@@ -1659,16 +1677,15 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Show some info about non-empty databases */
     if (server.verbosity <= LL_VERBOSE) {
         run_with_period(5000) {
-            for (j = 0; j < server.dbnum; j++) {
-                serverDb *db = server.db[j];
-                if (db == NULL) continue;
+            serverDb *db;
+            forEachCreatedDb(db) {
                 long long size, used, vkeys;
 
-                size = kvstoreBuckets(server.db[j]->keys) * hashtableEntriesPerBucket();
-                used = kvstoreSize(server.db[j]->keys);
-                vkeys = kvstoreSize(server.db[j]->expires);
+                size = kvstoreBuckets(db->keys) * hashtableEntriesPerBucket();
+                used = kvstoreSize(db->keys);
+                vkeys = kvstoreSize(db->expires);
                 if (used || vkeys) {
-                    serverLog(LL_VERBOSE, "DB %d: %lld keys (%lld volatile) in %lld slots HT.", j, used, vkeys, size);
+                    serverLog(LL_VERBOSE, "DB %d: %lld keys (%lld volatile) in %lld slots HT.", db->id, used, vkeys, size);
                 }
             }
         }
@@ -1742,6 +1759,9 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Just for the sake of defensive programming, to avoid forgetting to
      * call this function when needed. */
     updateDictResizePolicy();
+
+    /* A stuck offloaded AOF write: log it, then give up on it. */
+    aofOffloadFlushCheckStuck();
 
     /* AOF postponed flush: Try at every cron cycle if the slow fsync
      * completed. */
@@ -1965,6 +1985,11 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
          * command yields to the event loop. */
         processed += processPendingReplStreamDecode();
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);
+        /* Durability of not-yet-fsynced replies is enforced per-client by the
+         * reply-blocking boundary (disallowed_byte_offset) and the write cap in
+         * _writeToClient()/writevToClient(), so we can flush unconditionally here
+         * just like the main beforeSleep path: durable/clean replies go out now
+         * while blocked bytes stay capped until the fsync completes. */
         processed += handleClientsWithPendingWrites();
         int last_processed = 0;
         do {
@@ -2078,6 +2103,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
          * wake them up ASAP. */
         if (listLength(server.clients_waiting_acks) && prev_fsynced_reploff != server.fsynced_reploff) dont_sleep = 1;
     }
+    notifyReplyBlockingProgress();
 
     /* Handle writes with pending output buffers. */
     int client_writes = handleClientsWithPendingWrites();
@@ -2462,7 +2488,18 @@ void initServerConfig(void) {
     server.aof_flush_sleep = 0;
     server.aof_last_fsync = time(NULL) * 1000;
     server.aof_cur_timestamp = 0;
+    atomic_store_explicit(&server.aof_bio_flush_state, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
+    server.aof_running_checksum = 0;
+    server.aof_integrity_active = 0;
+    server.aof_last_replid[0] = '\0';
+    server.aof_repl_offsets_suspended = false;
+    server.aof_repl_diverged_during_rewrite = false;
     atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
+    server.bio_aof_offload_enabled = 0;
+    server.aof_offload_soft_timeout = 2000;
+    server.aof_offload_hard_timeout = 15000;
     server.aof_rewrite_time_last = -1;
     server.aof_rewrite_time_start = -1;
     server.aof_lastbgrewrite_status = C_OK;
@@ -2519,6 +2556,7 @@ void initServerConfig(void) {
     server.primary = NULL;
     server.cached_primary = NULL;
     server.primary_initial_offset = -1;
+    server.primary_initial_offset_in_rdb = false;
     server.repl_state = REPL_STATE_NONE;
     server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_STATE_NONE;
     server.cluster_syncing_from_sibling = false;
@@ -2968,7 +3006,6 @@ void resetServerStats(void) {
     server.stat_forkless_fallbacks_exclude_data = 0;
     server.stat_forkless_fallbacks_missing_inband_repl = 0;
     server.stat_forkless_fallbacks_compression = 0;
-    server.stat_forkless_fallbacks_old_rdb_version = 0;
     server.stat_rejected_conn = 0;
     server.stat_rejected_priority_conn = 0;
     server.stat_sync_full = 0;
@@ -2990,6 +3027,7 @@ void resetServerStats(void) {
         memset(server.inst_metric[j].samples, 0, sizeof(server.inst_metric[j].samples));
     }
     server.stat_aof_rewrites = 0;
+    server.stat_aof_offload_flush_timeouts = 0;
     server.stat_rdb_saves = 0;
     server.stat_aofrw_consecutive_failures = 0;
     server.stat_net_input_bytes = 0;
@@ -3040,9 +3078,9 @@ int dbHasNoKeys(int dbid) {
 }
 
 bool dbsHaveNoKeys(void) {
-    for (int i = 0; i < server.dbnum; i++) {
-        if (!dbHasNoKeys(i))
-            return false;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (kvstoreSize(db->keys) != 0) return false;
     }
     return true;
 }
@@ -3067,15 +3105,52 @@ serverDb *createDatabase(int id) {
     db->ready_keys = dictCreate(&objectKeyPointerValueDictType);
     db->watched_keys = dictCreate(&keylistDictType);
     db->id = id;
+
+    replyBlockingInitDatabase(db);
     resetDbExpiryState(db);
     return db;
+}
+
+/* Adds id to server.created_db_ids. Databases are never freed while the
+ * server runs, so the list only grows. Its array grows by doubling, up to
+ * dbnum entries, so memory follows the number of created databases. The list
+ * is sorted by id so that the order of loops over it (for example eviction
+ * sampling and defrag stages) is deterministic and does not depend on the
+ * order databases were created. Only createDatabaseIfNeeded() calls this; it
+ * is exported for unit tests. */
+void trackCreatedDatabase(int id) {
+    serverAssert(server.created_db_count < server.dbnum);
+    if (server.created_db_count == server.created_db_capacity) {
+        int cap = server.created_db_capacity ? server.created_db_capacity * 2 : 16;
+        if (cap > server.dbnum) cap = server.dbnum;
+        server.created_db_ids = zrealloc(server.created_db_ids, sizeof(int) * cap);
+        server.created_db_capacity = cap;
+    }
+    int pos = server.created_db_count;
+    while (pos > 0 && server.created_db_ids[pos - 1] > id) {
+        server.created_db_ids[pos] = server.created_db_ids[pos - 1];
+        pos--;
+    }
+    serverAssert(pos == 0 || server.created_db_ids[pos - 1] != id);
+    server.created_db_ids[pos] = id;
+    server.created_db_count++;
 }
 
 serverDb *createDatabaseIfNeeded(int id) {
     if (server.db[id] == NULL) {
         server.db[id] = createDatabase(id);
+        trackCreatedDatabase(id);
     }
     return server.db[id];
+}
+
+/* Like createDatabaseIfNeeded(), for code that fills either server.db or a
+ * temporary database array (for example RDB loading into a temp db). Only
+ * databases created in server.db are tracked. */
+serverDb *createDatabaseInArrayIfNeeded(serverDb **dbarray, int id) {
+    if (dbarray == server.db) return createDatabaseIfNeeded(id);
+    if (dbarray[id] == NULL) dbarray[id] = createDatabase(id);
+    return dbarray[id];
 }
 
 void initServer(void) {
@@ -3174,6 +3249,9 @@ void initServer(void) {
     }
     server.dbnum = server.cluster_enabled ? server.config_databases_cluster : server.config_databases;
     server.db = zcalloc(sizeof(serverDb *) * server.dbnum);
+    server.created_db_ids = NULL;
+    server.created_db_count = 0;
+    server.created_db_capacity = 0;
 
     /* Set object metadata size before creating any database key objects */
     if (server.forkless_infrastructure_enabled) {
@@ -3215,6 +3293,7 @@ void initServer(void) {
     server.child_info_pipe[1] = -1;
     server.child_info_nread = 0;
     server.aof_buf = sdsempty();
+    server.aof_retry_buf = sdsempty();
     server.lastsave = time(NULL); /* At startup we consider the DB saved. */
     server.lastbgsave_try = 0;    /* At startup we never tried to BGSAVE. */
     server.rdb_save_time_last = -1;
@@ -3275,6 +3354,14 @@ void initServer(void) {
         serverPanic("Error registering the readable event for the module pipe.");
     }
 
+    /* Create pipe for BIO AOF flush completion wakeup. */
+    if (anetPipe(server.aof_pipe, O_CLOEXEC | O_NONBLOCK, O_CLOEXEC | O_NONBLOCK) == -1) {
+        serverPanic("Error creating the AOF pipe: %s", strerror(errno));
+    }
+    if (aeCreateFileEvent(server.el, server.aof_pipe[0], AE_READABLE, aofPipeReadable, NULL) == AE_ERR) {
+        serverPanic("Error registering the readable event for the AOF pipe.");
+    }
+
     /* Register before and after sleep handlers (note this needs to be done
      * before loading persistence since it is used by processEventsWhileBlocked. */
     aeSetBeforeSleepProc(server.el, beforeSleep);
@@ -3315,6 +3402,8 @@ void initServer(void) {
 
     /* Initialize the EVAL scripting component. */
     evalInit();
+
+    replyBlockingInit();
 
     applyWatchdogPeriod();
 
@@ -3974,7 +4063,7 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
 }
 
 /* It is possible to call the function forceCommandPropagation() inside a
- * command implementation in order to to force the propagation of a
+ * command implementation in order to force the propagation of a
  * specific command execution into AOF / Replication. */
 void forceCommandPropagation(client *c, int flags) {
     serverAssert(c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE));
@@ -4071,7 +4160,10 @@ static void propagatePendingCommands(void) {
  * Must stay an OR of every condition below - never drop one as an
  * optimization, since that would silently skip real pending work. */
 static inline int hasPostExecutionUnitPendingWork(void) {
-    return moduleHasPostExecUnitJobs() || server.also_propagate.numops || server.busy_module_yield_flags;
+    return moduleHasPostExecUnitJobs() || server.also_propagate.numops || server.busy_module_yield_flags ||
+           bgIteration_iterationActive() ||
+           (server.bio_aof_offload_enabled && (hasPendingUncommittedData() || hasPendingDeferredTasks() ||
+                                               server.reply_blocking.has_placeholder_responses));
 }
 
 /* Performs operations that should be performed after an execution unit ends.
@@ -4108,6 +4200,13 @@ void postExecutionUnitOperations(void) {
         /* If we are at the top-most call() and not inside an active module
          * context (e.g. within a module timer) we can propagate what we accumulated. */
         propagatePendingCommands();
+
+        /* Apply the final offset to the keys, databases and deferred tasks
+         * (keyspace events, invalidations) from this unit. Must run after
+         * propagatePendingCommands() so the offset is final.
+         * hasPostExecutionUnitPendingWork() accounts for them, so this is never
+         * skipped by the gate above. */
+        if (server.bio_aof_offload_enabled) replyBlockingStampOrDeferExecutionUnit();
 
         /* Module subsystem post-execution-unit logic */
         modulePostExecutionUnitOperations();
@@ -4186,6 +4285,7 @@ void call(client *c, int flags) {
     struct ClientFlags client_old_flags = c->flag;
 
     struct serverCommand *real_cmd = c->realcmd;
+    if (server.bio_aof_offload_enabled) recordReplOffsetBaseline(c);
     client *prev_client = server.executing_client;
     server.executing_client = c;
 
@@ -4401,6 +4501,10 @@ void call(client *c, int flags) {
         if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
             propagate_flags &= ~PROPAGATE_AOF;
 
+        if (dirty && (propagate_flags & PROPAGATE_REPL) && !(propagate_flags & PROPAGATE_AOF)) {
+            aofMarkReplOffsetDiverged();
+        }
+
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
         if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
@@ -4442,6 +4546,11 @@ void call(client *c, int flags) {
 
     /* Do some maintenance job and cleanup */
     afterCommand(c);
+    /* Track replication offset for reply-blocking. This must stay in call()
+     * rather than inside afterCommand() because blocked.c also calls
+     * afterCommand() outside call() (including after processCommandAndResetClient()
+     * has already reset c->argv). */
+    if (server.bio_aof_offload_enabled) computeCommandBlockingOffset(c);
 
     /* Remember the replication offset of the client, right after its last
      * command that resulted in propagation. */
@@ -4656,6 +4765,9 @@ void unprepareCommand(client *c) {
  * other operations can be performed by the caller. Otherwise
  * if C_ERR is returned the client was destroyed (i.e. after QUIT). */
 int processCommand(client *c) {
+    /* evictClients() below relies on this flag to skip clients that are still
+     * executing further up the stack. Callers must go through processCommandAndResetClient(). */
+    debugServerAssert(c->flag.processing_command);
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
 
     if (!scriptIsTimedOut()) {
@@ -4989,6 +5101,14 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    /* A demoted primary must not serve its own writes that are not durable. */
+    if (server.primary_host && is_denystale_command && !obey_client && replyBlockingDeniesStaleReads()) {
+        rejectCommandFormat(c, 1,
+                            "-MASTERDOWN Demoted with writes that are not durable; commands are refused until the "
+                            "resync with the new primary");
+        return C_OK;
+    }
+
     /* Loading DB? Return an error if the command has not the
      * CMD_LOADING flag. */
     if (server.loading && !server.async_loading && is_denyloading_command) {
@@ -5050,8 +5170,13 @@ int processCommand(client *c) {
         queueMultiCommand(c, cmd_flags);
         addReply(c, shared.queued);
     } else {
+        /* Finalize only what was begun: the command itself may toggle the
+         * feature (CONFIG SET bio-aof-offload-enabled). */
+        int reply_blocking = server.bio_aof_offload_enabled;
+        if (reply_blocking) beginCommandReplyBlocking(c);
         int flags = CMD_CALL_FULL;
         call(c, flags);
+        if (reply_blocking) finalizeCommandReplyBlocking(c);
         if (listLength(server.ready_keys) && !isInsideYieldingLongCommand()) handleClientsBlockedOnKeys();
     }
     return C_OK;
@@ -5300,8 +5425,11 @@ int finishShutdown(void) {
         /* Append only file: flush buffers and fsync() the AOF at exit */
         serverLog(LL_NOTICE, "Calling fsync() on the AOF file.");
         flushAppendOnlyFile(1);
+        aofRecordReplicationOffset();
         if (valkey_fsync(server.aof_fd) == -1) {
             serverLog(LL_WARNING, "Fail to fsync the AOF file: %s.", strerror(errno));
+        } else {
+            server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         }
     }
 
@@ -5351,6 +5479,19 @@ int finishShutdown(void) {
     /* Handle cluster-related matters when shutdown. */
     if (server.cluster_enabled) clusterHandleServerShutdown(failover);
 
+    /* The auto failover above feeds CLUSTER FAILOVER to the replicas but not
+     * to the AOF, which was fsynced already. With the AOF buffer empty this
+     * marks everything propagated as fsynced, so reply blocking's replica
+     * send limit does not hold the failover request back. */
+    if (server.aof_state != AOF_OFF) {
+        /* The shutdown offset block written by aofRecordReplicationOffset() is
+         * best-effort; if its fsync failed above, don't let flushAppendOnlyFile()
+         * retry fsync and exit(1) mid-shutdown. */
+        if (sdslen(server.aof_buf) == 0 && sdslen(server.aof_retry_buf) == 0)
+            server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
+        flushAppendOnlyFile(1);
+    }
+
     /* Best effort flush of replica output buffers, so that we hopefully
      * send them pending writes. */
     flushReplicasOutputBuffers();
@@ -5359,6 +5500,10 @@ int finishShutdown(void) {
     closeListeningSockets(1);
 
     moduleUnloadAllModules();
+
+    /* Cleanup reply-blocking tracking resources, after modules are unloaded:
+     * a module's OnUnload may write keys, which reach trackModifiedKey(). */
+    replyBlockingCleanup();
 
     /* Module unloading may drain IO queues, so stop workers afterward. */
     killIOThreads();
@@ -5496,6 +5641,7 @@ void addReplyFlagsForCommand(client *c, struct serverCommand *cmd) {
                                   {CMD_MOVABLE_KEYS, "movablekeys"},
                                   {CMD_ALLOW_BUSY, "allow_busy"},
                                   /* {CMD_TOUCHES_ARBITRARY_KEYS,  "TOUCHES_ARBITRARY_KEYS"}, Hidden on purpose */
+                                  /* {CMD_KEYSPACE_GLOBAL,  "KEYSPACE_GLOBAL"}, Hidden on purpose */
                                   {0, NULL}};
     addReplyCommandFlags(c, cmd->flags, flagNames);
 }
@@ -6475,11 +6621,11 @@ void totalNumberOfStatefulKeys(unsigned long *blocking_keys,
                                unsigned long *blocking_keys_on_nokey,
                                unsigned long *watched_keys) {
     unsigned long bkeys = 0, bkeys_on_nokey = 0, wkeys = 0;
-    for (int j = 0; j < server.dbnum; j++) {
-        if (server.db[j] == NULL) continue;
-        bkeys += dictSize(server.db[j]->blocking_keys);
-        bkeys_on_nokey += dictSize(server.db[j]->blocking_keys_unblock_on_nokey);
-        wkeys += dictSize(server.db[j]->watched_keys);
+    serverDb *db;
+    forEachCreatedDb(db) {
+        bkeys += dictSize(db->blocking_keys);
+        bkeys_on_nokey += dictSize(db->blocking_keys_unblock_on_nokey);
+        wkeys += dictSize(db->watched_keys);
     }
     if (blocking_keys) *blocking_keys = bkeys;
     if (blocking_keys_on_nokey) *blocking_keys_on_nokey = bkeys_on_nokey;
@@ -6505,7 +6651,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
     sds info = sdsempty();
     info = sdsMakeRoomFor(info, 4096);
     time_t uptime = server.unixtime - server.stat_starttime;
-    int j;
     int sections = 0;
     if (everything) all_sections = 1;
 
@@ -6837,9 +6982,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     "aof_current_size:%lld\r\n", (long long)server.aof_current_size,
                     "aof_base_size:%lld\r\n", (long long)server.aof_rewrite_base_size,
                     "aof_pending_rewrite:%d\r\n", server.aof_rewrite_scheduled,
-                    "aof_buffer_length:%zu\r\n", sdslen(server.aof_buf),
+                    "aof_buffer_length:%zu\r\n", sdslen(server.aof_buf) + sdslen(server.aof_retry_buf),
                     "aof_pending_bio_fsync:%lu\r\n", bioPendingJobsOfType(BIO_AOF_FSYNC),
-                    "aof_delayed_fsync:%lu\r\n", server.aof_delayed_fsync));
+                    "aof_delayed_fsync:%lu\r\n", server.aof_delayed_fsync,
+                    "aof_offload_flush_in_flight_ms:%lld\r\n", aofOffloadFlushInFlightMs(),
+                    "aof_offload_flush_timeouts:%lld\r\n", server.stat_aof_offload_flush_timeouts));
         }
 
         if (server.loading) {
@@ -6928,12 +7075,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "pubsubshard_channels:%llu\r\n", kvstoreSize(server.pubsubshard_channels),
                 "latest_fork_usec:%lld\r\n", server.stat_fork_time,
                 "total_forks:%lld\r\n", server.stat_total_forks,
-                "forkless_fallbacks_module:%lld\r\n", server.stat_forkless_fallbacks_module,
-                "forkless_fallbacks_slot_import:%lld\r\n", server.stat_forkless_fallbacks_slot_import,
-                "forkless_fallbacks_exclude_data:%lld\r\n", server.stat_forkless_fallbacks_exclude_data,
-                "forkless_fallbacks_missing_inband_repl:%lld\r\n", server.stat_forkless_fallbacks_missing_inband_repl,
-                "forkless_fallbacks_compression:%lld\r\n", server.stat_forkless_fallbacks_compression,
-                "forkless_fallbacks_old_rdb_version:%lld\r\n", server.stat_forkless_fallbacks_old_rdb_version,
                 "migrate_cached_sockets:%zu\r\n", dictSize(server.migrate_cached_sockets),
                 "slave_expires_tracked_keys:%zu\r\n", getReplicaKeyWithExpireCount(),
                 "active_defrag_hits:%lld\r\n", server.stat_active_defrag_hits,
@@ -7215,9 +7356,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
     if (all_sections || (dictFind(section_dict, "keyspace") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
         info = sdscatprintf(info, "# Keyspace\r\n");
-        for (j = 0; j < server.dbnum; j++) {
-            serverDb *db = server.db[j];
-            if (db == NULL) continue;
+        serverDb *db;
+        forEachCreatedDb(db) {
             long long keys, vkeys, keysvitems;
 
             keys = kvstoreSize(db->keys);
@@ -7225,17 +7365,10 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             keysvitems = kvstoreSize(db->keys_with_volatile_items);
 
             if (keys || vkeys) {
-                info = sdscatprintf(info, "db%d:keys=%lld,expires=%lld,avg_ttl=%lld,keys_with_volatile_items=%lld\r\n", j, keys, vkeys,
+                info = sdscatprintf(info, "db%d:keys=%lld,expires=%lld,avg_ttl=%lld,keys_with_volatile_items=%lld\r\n", db->id, keys, vkeys,
                                     db->expiry[KEYS].avg_ttl, keysvitems);
             }
         }
-    }
-
-    /* Hotkeys */
-    if (all_sections || (dictFind(section_dict, "hotkeys") != NULL)) {
-        if (sections++) info = sdscat(info, "\r\n");
-        info = sdscatprintf(info, "# Hotkeys\r\n");
-        info = genHotkeysInfoString(info);
     }
 
     /* Throttling */
@@ -7272,10 +7405,18 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "eventloop_priority_duration_max:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_EL].max,
                 "eventloop_priority_cmd_per_cycle_max:%lld\r\n", server.priority_el_cmd_cnt_max,
                 "io_threaded_reads_pending:%lld\r\n", server.stat_io_reads_pending,
-                "io_threaded_writes_pending:%lld\r\n", server.stat_io_writes_pending));
+                "io_threaded_writes_pending:%lld\r\n", server.stat_io_writes_pending,
+                "forkless_fallbacks_module:%lld\r\n", server.stat_forkless_fallbacks_module,
+                "forkless_fallbacks_slot_import:%lld\r\n", server.stat_forkless_fallbacks_slot_import,
+                "forkless_fallbacks_exclude_data:%lld\r\n", server.stat_forkless_fallbacks_exclude_data,
+                "forkless_fallbacks_missing_inband_repl:%lld\r\n", server.stat_forkless_fallbacks_missing_inband_repl,
+                "forkless_fallbacks_compression:%lld\r\n", server.stat_forkless_fallbacks_compression));
 
         info = forkless_catDebugInfo(info);
         info = throttleRepl_sdscatInfoDebugMetrics(info);
+        /* The reply-blocking fields are reported under the hidden Debug section,
+         * not a customer-facing INFO section. */
+        info = genReplyBlockingInfoString(info);
     }
 
     return info;
@@ -7734,14 +7875,67 @@ int checkForSentinelMode(int argc, char **argv, char *exec_name) {
     return 0;
 }
 
+/* Restores the replication ID / offset that the loaded data corresponds to, to
+ * allow partial resynchronizations after a restart. Returns 1 if rsi has them. */
+static int restoreReplicationInfo(rdbSaveInfo *rsi) {
+    if (!rsi->repl_id_is_set || rsi->repl_offset < 0 ||
+        /* Leave room for the primary's offset increment and rebase. */
+        rsi->repl_offset == LLONG_MAX || server.primary_repl_offset > LLONG_MAX - rsi->repl_offset ||
+        /* Note that older implementations may save a repl_stream_db
+         * of -1 inside the RDB file in a wrong way, see more
+         * information in function rdbPopulateSaveInfo. */
+        rsi->repl_stream_db < 0 || rsi->repl_stream_db >= server.dbnum)
+        return 0;
+
+    if (!iAmPrimary()) {
+        memcpy(server.replid, rsi->repl_id, sizeof(server.replid));
+        server.primary_repl_offset = rsi->repl_offset;
+        /* If this is a replica, create a cached primary from this
+         * information, in order to allow partial resynchronizations
+         * with primaries. */
+        replicationCachePrimaryUsingMyself();
+        selectDb(server.cached_primary, rsi->repl_stream_db);
+    } else {
+        /* If this is a primary, we can save the replication info
+         * as secondary ID and offset, in order to allow replicas
+         * to partial resynchronizations with primaries. */
+        memcpy(server.replid2, rsi->repl_id, sizeof(server.replid));
+        server.second_replid_offset = rsi->repl_offset + 1;
+        /* Loading an RDB file creates the backlog first, to feed it the
+         * deletions of expired keys. */
+        if (!server.repl_backlog) createReplicationBacklog();
+        /* Rebase primary_repl_offset from rsi.repl_offset. */
+        server.primary_repl_offset += rsi->repl_offset;
+        server.repl_backlog->offset = server.primary_repl_offset - server.repl_backlog->histlen + 1;
+        rebaseReplicationBuffer(rsi->repl_offset);
+        server.repl_no_replicas_since = time(NULL);
+    }
+    return 1;
+}
+
 /* Function called at startup to load RDB or AOF file in memory. */
 void loadDataFromDisk(void) {
     ustime_t start = ustime();
     if (server.aof_state == AOF_ON) {
-        int ret = loadAppendOnlyFiles(server.aof_manifest);
+        rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
+        int ret = loadAppendOnlyFiles(server.aof_manifest, &rsi);
         if (ret == AOF_FAILED || ret == AOF_OPEN_ERR) exit(1);
         if (ret != AOF_NOT_EXIST)
             serverLog(LL_NOTICE, "DB loaded from append only file: %.3f seconds", (float)(ustime() - start) / 1000000);
+
+        /* Restore the replication ID / offset recorded in the AOF. */
+        if (restoreReplicationInfo(&rsi)) {
+            if (iAmPrimary()) {
+                serverLog(LL_NOTICE, "Restored replication ID %s and offset %lld from the append only file",
+                          rsi.repl_id, rsi.repl_offset);
+            } else {
+                serverLog(LL_NOTICE, "Restored replication ID %s, offset %lld and DB %d from the append only file",
+                          rsi.repl_id, rsi.repl_offset, rsi.repl_stream_db);
+            }
+        } else if (server.aof_repl_offsets && !iAmPrimary() && (ret == AOF_OK || ret == AOF_TRUNCATED)) {
+            serverLog(LL_NOTICE, "The append only file doesn't end with a recorded replication offset, so this "
+                                 "replica will need a full sync");
+        }
     } else {
         rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
         int rsi_is_valid = 0;
@@ -7758,34 +7952,7 @@ void loadDataFromDisk(void) {
             serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
 
             /* Restore the replication ID / offset from the RDB file. */
-            if (rsi.repl_id_is_set && rsi.repl_offset != -1 &&
-                /* Note that older implementations may save a repl_stream_db
-                 * of -1 inside the RDB file in a wrong way, see more
-                 * information in function rdbPopulateSaveInfo. */
-                rsi.repl_stream_db != -1) {
-                rsi_is_valid = 1;
-                if (!iAmPrimary()) {
-                    memcpy(server.replid, rsi.repl_id, sizeof(server.replid));
-                    server.primary_repl_offset = rsi.repl_offset;
-                    /* If this is a replica, create a cached primary from this
-                     * information, in order to allow partial resynchronizations
-                     * with primaries. */
-                    replicationCachePrimaryUsingMyself();
-                    selectDb(server.cached_primary, rsi.repl_stream_db);
-                } else {
-                    /* If this is a primary, we can save the replication info
-                     * as secondary ID and offset, in order to allow replicas
-                     * to partial resynchronizations with primaries. */
-                    memcpy(server.replid2, rsi.repl_id, sizeof(server.replid));
-                    server.second_replid_offset = rsi.repl_offset + 1;
-                    /* Rebase primary_repl_offset from rsi.repl_offset. */
-                    server.primary_repl_offset += rsi.repl_offset;
-                    serverAssert(server.repl_backlog);
-                    server.repl_backlog->offset = server.primary_repl_offset - server.repl_backlog->histlen + 1;
-                    rebaseReplicationBuffer(rsi.repl_offset);
-                    server.repl_no_replicas_since = time(NULL);
-                }
-            }
+            rsi_is_valid = restoreReplicationInfo(&rsi);
         } else if (rdb_load_ret != RDB_NOT_EXIST) {
             serverLog(LL_WARNING, "Fatal error loading the DB, check server logs. Exiting.");
             exit(1);
@@ -8314,20 +8481,22 @@ __attribute__((weak)) int main(int argc, char **argv) {
  * Common command extended options - EX/EXAT/PX/PXAT/KEEPTTL
  *
  * Function takes pointers to client, flags, unit, expire_idx, pointer to pointer of expire obj,
- * pointer to pointer of compare obj, pointer to pointer of incrby obj, pointer to pointer of
+ * compare_idx, pointer to pointer of compare obj, pointer to pointer of incrby obj, pointer to pointer of
  * lbound obj, pointer to pointer of ubound obj, and command_type which can be COMMAND_*.
  *
  * If there are any syntax violations C_ERR is returned else C_OK is returned.
  *
  * Input flags are updated upon parsing the arguments. Unit, expire_idx and expire are updated if there are any
- * EX/EXAT/PX/PXAT arguments. Unit is updated to millisecond if PX/PXAT is set.
+ * EX/EXAT/PX/PXAT arguments. Unit is updated to millisecond if PX/PXAT is set. compare_idx and compare_val are
+ * updated if there is an IFEQ/IFNE argument.
  *
  * start_idx provides a way to start scanning from a specific index.
  * max_args provides a way to limit the scan to a specific range of arguments.
  */
-int parseExtendedCommandArgumentsOrReply(client *c, int command_type, int start_idx, int max_args, int *flags, int *unit, int *expire_idx, robj **expire, robj **compare_val, robj **incrby_val, robj **lbound_val, robj **ubound_val) {
+int parseExtendedCommandArgumentsOrReply(client *c, int command_type, int start_idx, int max_args, int *flags, int *unit, int *expire_idx, robj **expire, int *compare_idx, robj **compare_val, robj **incrby_val, robj **lbound_val, robj **ubound_val) {
     int j = start_idx;
     if (expire_idx) *expire_idx = -1;
+    if (compare_idx) *compare_idx = -1;
     for (; j < max_args; j++) {
         char *opt = objectGetVal(c->argv[j]);
         robj *next = (j == max_args - 1) ? NULL : c->argv[j + 1];
@@ -8368,6 +8537,7 @@ int parseExtendedCommandArgumentsOrReply(client *c, int command_type, int start_
         {
             *flags |= ARGS_SET_IFEQ;
             *compare_val = next;
+            if (compare_idx) *compare_idx = j + 1;
             j++;
         } else if ((opt[0] == 'i' || opt[0] == 'I') &&
                    (opt[1] == 'f' || opt[1] == 'F') &&
@@ -8378,6 +8548,7 @@ int parseExtendedCommandArgumentsOrReply(client *c, int command_type, int start_
         {
             *flags |= ARGS_SET_IFNE;
             *compare_val = next;
+            if (compare_idx) *compare_idx = j + 1;
             j++;
         } else if ((opt[0] == 'g' || opt[0] == 'G') &&
                    (opt[1] == 'e' || opt[1] == 'E') &&

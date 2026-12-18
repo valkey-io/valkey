@@ -7,6 +7,14 @@ start_server {tags {"modules"}} {
         r test.basics
     } {ALL TESTS PASSED}
 
+    # The module asserts that a RESP3 reply cannot be forwarded to a RESP2 client
+    if {!$::force_resp3} {
+        test {RM_CallReplyAttributeElement returns attribute key and value} {
+            r hello 2
+            r test.callresp3attribute
+        } {OK}
+    }
+
     test {test rm_call auto mode} {
         r hello 2
         set reply [r test.rmcallautomode]
@@ -178,7 +186,7 @@ start_server {tags {"modules external:skip"} overrides {save {} forkless-infrast
         r bgsave
         waitForBgsave r
         assert_equal fork [getInfoProperty [r info persistence] rdb_last_bgsave_type]
-        assert_equal 1 [getInfoProperty [r info stats] forkless_fallbacks_module]
+        assert_equal 1 [getInfoProperty [r info debug] forkless_fallbacks_module]
     }
 }
 

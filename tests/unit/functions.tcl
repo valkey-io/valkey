@@ -6,6 +6,30 @@ proc get_no_writes_function_code {args} {
     return [format "#!%s name=%s\nserver.register_function{function_name='%s', callback=function(KEYS, ARGV)\n %s \nend, flags={'no-writes'}}" [lindex $args 0] [lindex $args 1] [lindex $args 2] [lindex $args 3]]
 }
 
+start_server {tags {"scripting external:skip"}} {
+    # This test must run on a fresh server before any FUNCTION LOAD has
+    # executed, so it lives in its own start_server block.
+    test {FUNCTION - NUL byte in shebang engine name does not crash on first function load} {
+        # sdsnsplitargs decodes \xNN in quoted strings, so "lua\x00zz" produces
+        # an sds with a NUL at position 3. Without the fix, the per-engine
+        # stats entry is stored under that 6-byte key. libraryLink() looks it
+        # up under the registered engine name "LUA", gets NULL, and fires
+        # serverAssert(stats). The bug only manifests on the very first
+        # FUNCTION LOAD after startup, before any earlier load has created the
+        # "LUA" stats entry. Store a key before the attempt; if the server
+        # crashes the connection drops and the read below returns empty.
+        r set pre_crash_sentinel alive
+        catch {
+            r function load "#!\"lua\\x00zz\" name=nultest\nserver.register_function('nulfunc', function(KEYS, ARGV) return 1 end)"
+        }
+        # If the server crashed the connection may be dead; catch the read
+        # error and leave sentinel empty so the assert below fires gracefully.
+        set sentinel {}
+        catch {set sentinel [r get pre_crash_sentinel]}
+        assert_equal $sentinel alive
+    }
+}
+
 start_server {tags {"scripting"}} {
     test {FUNCTION - Basic usage} {
         r function load [get_function_code LUA test test {return 'hello'}]
@@ -352,6 +376,27 @@ start_server {tags {"scripting"}} {
             r function load [get_function_code LUA test_$i test_$i {return 'hello'}]
         }
         r function flush
+    }
+
+    test {FUNCTION - lazy free of restored-over functions does not touch a recreated Lua state} {
+        test_config_set r lazyfree-lazy-user-flush yes
+        r function flush sync
+        set empty_dump [r function dump]
+        for {set i 0} {$i < 65} {incr i} {
+            r function load [get_function_code LUA test_$i test_$i {return 'hello'}]
+        }
+        r multi
+        r function restore $empty_dump flush
+        r function flush sync
+        r function load [get_function_code LUA test test {return 'hello'}]
+        r exec
+        wait_for_condition 50 100 {
+            [s lazyfree_pending_objects] == 0
+        } else {
+            fail "lazyfree isn't done"
+        }
+        catch {r fcall test 0} res
+        assert_equal $res hello
     }
 
     test {FUNCTION - test function wrong argument} {
@@ -1044,6 +1089,15 @@ start_server {tags {"scripting"}} {
         set _ $e
     } {*Unknown argument bad_argument*}
 
+    test {FUNCTION - sanitize function list errors} {
+        set rd [valkey_client]
+        test_defer {$rd close}
+        assert_error {*Unknown argument bad  +FAKE*} {
+            $rd function list "bad\r\n+FAKE"
+        }
+        assert_equal PONG [$rd ping]
+    }
+
     test {FUNCTION - test function list with bad argument to library name} {
         catch {r function list libraryname} e
         set _ $e
@@ -1309,6 +1363,35 @@ start_server {tags {"scripting"}} {
         }} e
         set _ $e
     } {ERR Invalid metadata value given: foo=bar}
+
+    test {FUNCTION - load errors do not split the reply stream} {
+        set rd [valkey_client]
+        assert_error {*Invalid metadata value given: bad  +FAKE*} {
+            $rd function load "#!lua name=lib \"bad\\r\\n+FAKE\"\nreturn 1"
+        }
+        assert_equal PONG [$rd ping]
+        assert_error {*Error compiling function*  +FAKE*} {
+            $rd function load "#!lua name=lib2\nlocal a = 1 'x\\r\\n+FAKE'"
+        }
+        assert_equal PONG [$rd ping]
+        $rd close
+    }
+
+    test {FUNCTION - restore errors do not split the reply stream} {
+        set rd [valkey_client]
+        set code "#!lua name=lib1 \"bad\\r\\n+FAKE\"\nreturn 1"
+        # The RDB length is written as one byte, so the code must be under 64 bytes.
+        assert {[string length $code] < 64}
+        set rdbver [string range [r function dump] end-9 end-8]
+        set payload [binary format cca*a2x8 245 [string length $code] $code $rdbver]
+        r debug set-skip-checksum-validation 1
+        catch {$rd function restore $payload} e
+        r debug set-skip-checksum-validation 0
+        assert_match {*Invalid metadata value given: bad  +FAKE*} $e
+        assert_equal PONG [$rd ping]
+        $rd close
+        set _ {}
+    } {} {needs:debug}
 
     test {FUNCTION - function test no name} {
          catch {r function load replace {#!lua

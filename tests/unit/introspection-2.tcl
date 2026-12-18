@@ -30,6 +30,15 @@ start_server {tags {"introspection"}} {
         assert {[r object idletime foo] >= 2}
     }
 
+    test {OBJECT introspection commands return null for missing keys} {
+        set rd [valkey_client]
+        test_defer [list $rd close]
+        $rd readraw 1
+        set null_reply [expr {$::force_resp3 ? {_} : {$-1}}]
+        assert_equal $null_reply [$rd object idletime missing]
+        assert_equal $null_reply [$rd object refcount missing]
+    }
+
     proc test_touch_alters_access_time {} {
         r set foo bar
         r set script_foo bar
@@ -285,6 +294,12 @@ start_server {tags {"introspection"}} {
 
     test {COMMAND GETKEYS LCS} {
         assert_equal {key1 key2} [r command getkeys lcs key1 key2]
+    }
+
+    test {COMMAND GETKEYS PFMERGE without source keys} {
+        assert_equal {k1} [r command getkeys pfmerge k1]
+        assert_equal {{k1 {RW access insert}}} [r command getkeysandflags pfmerge k1]
+        assert_equal {k1 k2} [r command getkeys pfmerge k1 k2]
     }
 
     test {COMMAND GETKEYS MORE THAN 256 KEYS} {

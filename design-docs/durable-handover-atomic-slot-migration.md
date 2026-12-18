@@ -23,6 +23,11 @@ This design focuses on the minimal, self-contained **primary-only** durable hand
   * **`no` (default):** Pure legacy ASM with zero extra AOF records or behavior changes.
   * **`yes`:** Enables a crash-safe **2PC handover** persisted to each primary's AOF (and propagated to the replication stream without blocking on replicas) using explicit **`PREPARE` → `COMMIT` → `FINISH`** records and synchronous `appendfsync always` barriers.
 
+The design keeps two layers conceptually separate so the core handover guarantees remain reusable by alternative cluster buses:
+
+* **Bus-agnostic handover guarantees:** ensuring imported keys are `fsync`ed on **T** before claiming ownership, fencing reads/writes/expiry/eviction on moving slots on **S** while lifting the node-wide write pause, and never cancelling after granting failover.
+* **Gossip-specific commit & recovery mechanism:** persisting `PREPARE` / `COMMIT` / `FINISH` receipts in AOF/RDB v82, omitting moving slots from `myslots` in `PONG`/`UPDATE`, and resolving post-crash outcomes via `SLOT_MIGRATION_RESOLVE` cluster-bus RPCs.
+
 ## 2. Handover Protocol
 
 Durable handover persists three explicit AOF state transitions across **S** and **T** using synchronous `flushAppendOnlyFile(1)` barriers (guaranteed to `fsync` under `appendfsync always` and `no-appendfsync-on-rewrite no`):

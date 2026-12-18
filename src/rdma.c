@@ -75,6 +75,7 @@ typedef enum ValkeyRdmaOpcode {
 
 #define VALKEY_BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
 #define VALKEY_RDMA_MAX_WQE 1024
+#define VALKEY_RDMA_MAX_IOV 16
 #define VALKEY_RDMA_DEFAULT_RX_SIZE (1024 * 1024)
 #define VALKEY_RDMA_MIN_RX_SIZE (64 * 1024)
 #define VALKEY_RDMA_MAX_RX_SIZE (16 * 1024 * 1024)
@@ -674,7 +675,6 @@ static int connRdmaAccept(connection *conn, ConnectionCallbackFunc accept_handle
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     struct rdma_cm_id *cm_id = rdma_conn->cm_id;
     RdmaContext *ctx = cm_id->context;
-    struct ibv_device_attr device_attr;
     int ret = C_OK;
 
     if (conn->state != CONN_STATE_ACCEPTING) return C_ERR;
@@ -685,12 +685,6 @@ static int connRdmaAccept(connection *conn, ConnectionCallbackFunc accept_handle
     if (!callHandler(conn, accept_handler)) ret = C_ERR;
     connDecrRefs(conn);
 
-    if (ibv_query_device(cm_id->verbs, &device_attr)) {
-        serverLog(LL_WARNING, "RDMA: ibv ibv query device failed");
-        return C_ERR;
-    }
-
-    conn->iovcnt = min(device_attr.max_sge, IOV_MAX);
     ctx->conn = conn; /* save conn into RdmaContext */
 
     return ret;
@@ -700,7 +694,10 @@ static connection *connCreateRdma(void) {
     rdma_connection *rdma_conn = zcalloc(sizeof(rdma_connection));
     rdma_conn->c.type = &CT_RDMA;
     rdma_conn->c.fd = -1;
-    rdma_conn->c.iovcnt = 1; /* at least 1, overwrite this on connect */
+    /* connRdmaWritev() sends each iovec via connRdmaSend() using num_sge=1,
+     * independent of device_attr.max_sge. Cap iovcnt well below VALKEY_RDMA_MAX_WQE
+     * so a single writev() cannot overflow the send queue or peer receive queue. */
+    rdma_conn->c.iovcnt = min(VALKEY_RDMA_MAX_IOV, IOV_MAX);
 
     return (connection *)rdma_conn;
 }
@@ -1366,6 +1363,7 @@ static int connRdmaWritev(connection *conn, const struct iovec *iov, int iovcnt)
         ret = connRdmaWrite(conn, iov[i].iov_base, iov[i].iov_len);
         if (ret == C_ERR) return C_ERR;
         nwritten += ret;
+        if ((size_t)ret < iov[i].iov_len) break;
     }
 
     return nwritten;
@@ -1770,9 +1768,39 @@ static void rdmaInit(void) {
 }
 
 static int rdmaHasPendingData(void) {
-    if (!pending_list) return 0;
+    if (!pending_list || listLength(pending_list) == 0) return 0;
 
-    return listLength(pending_list) > 0;
+    listIter li;
+    listNode *ln;
+    listRewind(pending_list, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rdma_connection *rdma_conn = listNodeValue(ln);
+        connection *conn = &rdma_conn->c;
+
+        if (conn->state == CONN_STATE_ERROR || conn->state == CONN_STATE_CLOSED) {
+            return 1;
+        }
+        if (conn->state != CONN_STATE_CONNECTED) continue;
+
+        struct rdma_cm_id *cm_id = rdma_conn->cm_id;
+        if (!cm_id || !cm_id->context) continue;
+        RdmaContext *ctx = cm_id->context;
+
+        if (!(rdma_conn->postpone_mask & CONN_POSTPONE_WRITE) && conn->write_handler &&
+            ctx->tx.offset < ctx->tx.length) {
+            return 1;
+        }
+
+        if (!(rdma_conn->postpone_mask & CONN_POSTPONE_READ) && conn->read_handler &&
+            ctx->rx.pos < ctx->rx.offset) {
+            client *c = connGetOwnerKind(conn) == CONN_OWNER_CLIENT ? connGetPrivateData(conn) : NULL;
+            if (!c || c->io_read_state != CLIENT_COMPLETED_IO) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
 }
 
 static int rdmaProcessPendingData(void) {

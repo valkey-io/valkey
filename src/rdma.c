@@ -120,6 +120,7 @@ typedef struct RdmaContext {
 
     /* RX */
     RdmaXfer rx;
+    uint64_t rx_epoch;
 
     /* CMD 0 ~ VALKEY_RDMA_MAX_WQE for recv buffer
      * VALKEY_RDMA_MAX_WQE ~ 2 * VALKEY_RDMA_MAX_WQE -1 for send buffer */
@@ -480,6 +481,7 @@ static int connRdmaRegisterRx(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
 
     ctx->rx.offset = 0;
     ctx->rx.pos = 0;
+    ctx->rx_epoch++;
 
     return rdmaSendCommand(ctx, cm_id, &cmd);
 }
@@ -733,22 +735,12 @@ static void connRdmaEventHandler(struct aeEventLoop *el, int fd, void *clientDat
         return;
     }
 
-    /* up layer should read all */
-    while (!(rdma_conn->postpone_mask & CONN_POSTPONE_READ) && ctx->rx.pos < ctx->rx.offset) {
-        /* When an IO-thread read completed but processClientIOReadsDone has not run yet,
-         * readQueryFromClient cannot consume RDMA RX; without this break the read_handler
-         * would be re-invoked in a tight loop (see trySendReadToIOThreads + postponeClientRead). */
-        client *c = connGetPrivateData(conn);
-        if (c && c->io_read_state == CLIENT_COMPLETED_IO) break;
-
-        /* the connection may be freed inside the handler */
-        if (conn->read_handler && !callHandler(conn, conn->read_handler)) {
-            return;
-        }
+    if (!connRdmaDrainRx(conn, &rdma_conn->postpone_mask, &ctx->rx.pos, &ctx->rx.offset, &ctx->rx_epoch)) {
+        return;
     }
 
-    /* recv buf is full, register a new RX buffer */
-    if (ctx->rx.pos == ctx->rx.length) {
+    /* recv buf is full, register a new RX buffer (only when no IO thread owns RX) */
+    if (!(rdma_conn->postpone_mask & CONN_POSTPONE_READ) && ctx->rx.pos == ctx->rx.length) {
         connRdmaRegisterRx(ctx, cm_id);
     }
 

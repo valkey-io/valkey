@@ -789,10 +789,21 @@ void freeReplicaReferencedReplBuffer(client *replica) {
  * 'addReply*', 'feedReplicationBacklog' for replicas and replication backlog,
  * First we add buffer into global replication buffer block list, and then
  * update replica / replication-backlog referenced node and block position. */
-void feedReplicationBuffer(char *s, size_t len) {
+static void feedReplicationBufferInternal(char *s, size_t len, int tee_aof) {
     static long long repl_block_id = 0;
 
-    if (server.repl_backlog == NULL) return;
+    int unified_tee = tee_aof && aofUnifiedStreamActive();
+    if (unified_tee && len > 0) {
+        if (sdslen(server.aof_buf) == 0) {
+            server.aof_buf_start_reploff = server.primary_repl_offset + 1;
+        }
+        server.aof_buf = sdscatlen(server.aof_buf, s, len);
+    }
+
+    if (server.repl_backlog == NULL) {
+        if (unified_tee) server.primary_repl_offset += (long long)len;
+        return;
+    }
 
     clusterSlotStatsIncrNetworkBytesOutForReplication(len);
 
@@ -894,6 +905,14 @@ void feedReplicationBuffer(char *s, size_t len) {
     }
 }
 
+void feedReplicationBuffer(char *s, size_t len) {
+    feedReplicationBufferInternal(s, len, 1);
+}
+
+void feedReplicationBufferNoAof(char *s, size_t len) {
+    feedReplicationBufferInternal(s, len, 0);
+}
+
 /* Bulk values larger than this threshold bypass the staging buffer in
  * replicationFeedReplicas() and are handed to feedReplicationBuffer() directly.
  * Below it, the extra memcpy through the staging buffer is cheaper than the
@@ -929,6 +948,7 @@ static void replicationFeedSelectDb(int dictid) {
     decrRefCount(selectcmd);
 
     server.replicas_eldb = dictid;
+    if (aofUnifiedStreamActive()) server.aof_selected_db = dictid;
 }
 
 /* Propagate write commands to replication stream.
@@ -950,8 +970,9 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
     if (server.primary_host != NULL) return;
 
     /* If there aren't replicas, and there is no backlog buffer to populate,
-     * we can return ASAP. */
-    if (server.repl_backlog == NULL && listLength(server.replicas) == 0) {
+     * we can return ASAP unless unified AOF mode is teeing the exact stream. */
+    int unified = aofUnifiedStreamActive();
+    if (!unified && server.repl_backlog == NULL && listLength(server.replicas) == 0) {
         /* We increment the repl_offset anyway, since we use that for tracking AOF fsyncs
          * even when there's no replication active. This code will not be reached if AOF
          * is also disabled. */
@@ -964,7 +985,7 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
 
     /* Must install write handler for all replicas first before feeding
      * replication stream. */
-    prepareReplicasToWrite();
+    if (server.repl_backlog != NULL) prepareReplicasToWrite();
 
     /* Send SELECT command to every replica if needed. */
     if (dictid != -1) replicationFeedSelectDb(dictid);
@@ -1084,13 +1105,15 @@ void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf
 
     /* There must be replication backlog if having attached replicas. */
     if (listLength(server.replicas)) serverAssert(server.repl_backlog != NULL);
-    if (server.repl_backlog) {
+    int unified = aofUnifiedStreamActive();
+    if (server.repl_backlog || unified) {
         /* Must install write handler for all replicas first before feeding
          * replication stream. */
-        prepareReplicasToWrite();
+        if (server.repl_backlog) prepareReplicasToWrite();
         replicationFeedSelectDb(start_dbid);
         feedReplicationBuffer(buf, buflen);
         server.replicas_eldb = end_dbid;
+        if (unified) server.aof_selected_db = end_dbid;
     } else if (server.aof_state != AOF_OFF) {
         /* As in replicationFeedReplicas(): without a backlog the offset still
          * advances, since AOF fsyncs (and reply blocking) are tracked by it. */
@@ -1721,11 +1744,13 @@ void syncCommand(client *c) {
 
     /* Create the replication backlog if needed. */
     if (listLength(server.replicas) == 1 && server.repl_backlog == NULL) {
-        /* When we create the backlog from scratch, we always use a new
-         * replication ID and clear the ID2, since there is no valid
-         * past history. */
-        changeReplicationId();
-        clearReplicationId2();
+        if (!aofUnifiedStreamActive()) {
+            /* When we create the backlog from scratch, we always use a new
+             * replication ID and clear the ID2, since there is no valid
+             * past history. */
+            changeReplicationId();
+            clearReplicationId2();
+        }
         createReplicationBacklog();
         serverLog(LL_NOTICE,
                   "Replication backlog created, my new "
@@ -2659,6 +2684,13 @@ void updateReplicasWaitingBgsave(int bgsaveerr, int type) {
  * replicas, so the command should be called when something happens that
  * alters the current story of the dataset. */
 void changeReplicationId(void) {
+    /* Never let a single unified AOF block straddle two replication IDs. */
+    if (server.aof_buf != NULL && aofUnifiedStreamActive() && server.aof_fd != -1 && sdslen(server.aof_buf) > 0) {
+        flushAppendOnlyFile(1);
+        if (sdslen(server.aof_buf) > 0)
+            aofMarkUnifiedDivergedNoReplidRotate(
+                "Pending unified AOF buffer could not be flushed before replication ID change");
+    }
     getRandomHexChars(server.replid, CONFIG_RUN_ID_SIZE);
     server.replid[CONFIG_RUN_ID_SIZE] = '\0';
 }
@@ -2678,6 +2710,13 @@ void clearReplicationId2(void) {
  * so that it can serve PSYNC requests performed using the primary
  * replication ID. */
 void shiftReplicationId(void) {
+    /* Flush pending unified bytes under the old replid before shifting. */
+    if (server.aof_buf != NULL && aofUnifiedStreamActive() && server.aof_fd != -1 && sdslen(server.aof_buf) > 0) {
+        flushAppendOnlyFile(1);
+        if (sdslen(server.aof_buf) > 0)
+            aofMarkUnifiedDivergedNoReplidRotate(
+                "Pending unified AOF buffer could not be flushed before replication ID shift");
+    }
     memcpy(server.replid2, server.replid, sizeof(server.replid));
     /* We set the second replid offset to the primary offset + 1, since
      * the replica will ask for the first byte it has not yet received, so
@@ -5288,6 +5327,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
     }
 
     replyBlockingClearPrimaryState(was_primary);
+    if (was_primary) aofUnifiedOnDemotion();
     /* Setting primary_host only after the call to freeClient since it calls
      * replicationHandlePrimaryDisconnection which can trigger a re-connect
      * directly from within that call. */
@@ -5355,6 +5395,7 @@ void replicationUnsetPrimary(void) {
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
     sdsfree(server.primary_host);
     server.primary_host = NULL;
+    aofUnifiedOnPromotion();
     if (server.primary && server.primary == server.current_client) {
         /* The primary is running this command, so it is still in use until the
          * command returns. Free it then instead of caching it. */
@@ -6284,23 +6325,25 @@ void replicationCron(void) {
         time_t idle = server.unixtime - server.repl_no_replicas_since;
 
         if (idle > server.repl_backlog_time_limit) {
-            /* When we free the backlog, we always use a new
-             * replication ID and clear the ID2. This is needed
-             * because when there is no backlog, the primary_repl_offset
-             * is not updated, but we would still retain our replication
-             * ID, leading to the following problem:
-             *
-             * 1. We are a primary instance.
-             * 2. Our replica is promoted to primary. It's repl-id-2 will
-             *    be the same as our repl-id.
-             * 3. We, yet as primary, receive some updates, that will not
-             *    increment the primary_repl_offset.
-             * 4. Later we are turned into a replica, connect to the new
-             *    primary that will accept our PSYNC request by second
-             *    replication ID, but there will be data inconsistency
-             *    because we received writes. */
-            changeReplicationId();
-            clearReplicationId2();
+            if (!aofUnifiedStreamActive()) {
+                /* When we free the backlog, we always use a new
+                 * replication ID and clear the ID2. This is needed
+                 * because when there is no backlog, the primary_repl_offset
+                 * is not updated, but we would still retain our replication
+                 * ID, leading to the following problem:
+                 *
+                 * 1. We are a primary instance.
+                 * 2. Our replica is promoted to primary. It's repl-id-2 will
+                 *    be the same as our repl-id.
+                 * 3. We, yet as primary, receive some updates, that will not
+                 *    increment the primary_repl_offset.
+                 * 4. Later we are turned into a replica, connect to the new
+                 *    primary that will accept our PSYNC request by second
+                 *    replication ID, but there will be data inconsistency
+                 *    because we received writes. */
+                changeReplicationId();
+                clearReplicationId2();
+            }
             freeReplicationBacklog();
             serverLog(LL_NOTICE,
                       "Replication backlog freed after %d seconds "

@@ -1798,9 +1798,15 @@ void clusterAutoFailoverOnShutdown(void) {
                              best_replica->repl_data->replica_nodeid);
     serverAssert(buflen <= 128);
     /* Must install write handler for all replicas first before feeding
-     * replication stream. */
+     * replication stream. This control frame runs after the final AOF flush;
+     * if that flush failed and left unified bytes in aof_buf, suspend unified
+     * tracking so advancing primary_repl_offset without extending aof_buf
+     * cannot violate the unified interval invariant on the subsequent flush. */
+    if (aofUnifiedStreamActive() && sdslen(server.aof_buf) > 0) {
+        aofMarkUnifiedDiverged("Pending unified AOF buffer could not be flushed before shutdown failover");
+    }
     prepareReplicasToWrite();
-    feedReplicationBuffer(buf, buflen);
+    feedReplicationBufferNoAof(buf, buflen);
     serverLog(LL_NOTICE, "Perform auto failover to replica %s on shutdown.", best_replica->repl_data->replica_nodeid);
 }
 
@@ -3309,6 +3315,9 @@ void clusterSetNodeAsPrimary(clusterNode *n) {
     if (n == myself) {
         myself->flags &= ~CLUSTER_NODE_MY_PRIMARY_FAIL;
         replicationUnsetPrimary();
+        /* Needed if a restarted cluster replica is promoted before clusterCron()
+         * sets primary_host (causing replicationUnsetPrimary() to return early). */
+        aofUnifiedOnPromotion();
     }
 
     /* Update config and state. */

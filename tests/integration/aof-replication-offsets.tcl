@@ -70,7 +70,7 @@ proc create_test_aof {aof_dirpath args} {
 
 tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
     foreach integrity {no yes} {
-        set overrides [list appendonly yes aof-replication-offset yes aof-integrity-check $integrity]
+        set overrides [list appendonly yes aof-replication-alignment offset aof-integrity-check $integrity]
         start_server [list overrides [concat $overrides {repl-ping-replica-period 3600}]] {
             set primary [srv 0 client]
             set primary_host [srv 0 host]
@@ -166,14 +166,14 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                     assert_equal [$primary debug digest] [$replica debug digest]
                 } {} {valgrind:skip}
 
-                test "Replica partially resyncs after runtime toggle no -> yes (integrity $integrity)" {
+                test "Replica partially resyncs after runtime toggle no -> offset (integrity $integrity)" {
                     # Toggling off and back on within one INCR file leaves a headerless
                     # gap followed by a block with reploff; the restart must restore it.
-                    test_defer_fail [list catch [list $replica config set aof-replication-offset yes]]
-                    $replica config set aof-replication-offset no
+                    test_defer_fail [list catch [list $replica config set aof-replication-alignment offset]]
+                    $replica config set aof-replication-alignment no
                     $primary incr toggle_off
                     wait_for_ofs_sync $primary $replica
-                    $replica config set aof-replication-offset yes
+                    $replica config set aof-replication-alignment offset
                     $primary incr toggle_on
                     wait_for_ofs_sync $primary $replica
                     $primary config resetstat
@@ -223,8 +223,8 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
 
                 test "Replica fully resyncs if its last writes have no offset (integrity $integrity)" {
                     # Not saved in the config file, so it's enabled again after the restart.
-                    test_defer_fail [list catch [list $replica config set aof-replication-offset yes]]
-                    $replica config set aof-replication-offset no
+                    test_defer_fail [list catch [list $replica config set aof-replication-alignment offset]]
+                    $replica config set aof-replication-alignment no
                     $primary set f 6
                     wait_for_ofs_sync $primary $replica
                     $primary config resetstat
@@ -446,7 +446,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
         set primary_port [srv 0 port]
         populate 1000 base 1000
 
-        start_server {overrides {appendonly yes aof-replication-offset yes repl-diskless-load disabled dual-channel-replication-enabled yes loading-process-events-interval-bytes 1024}} {
+        start_server {overrides {appendonly yes aof-replication-alignment offset repl-diskless-load disabled dual-channel-replication-enabled yes loading-process-events-interval-bytes 1024}} {
             set replica [srv 0 client]
 
             test "Replica partially resyncs after a dual channel sync" {
@@ -502,7 +502,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
 
     foreach preamble {yes no} {
         foreach integrity {no yes} {
-            set overrides [list appendonly yes aof-replication-offset yes aof-integrity-check $integrity aof-use-rdb-preamble $preamble]
+            set overrides [list appendonly yes aof-replication-alignment offset aof-integrity-check $integrity aof-use-rdb-preamble $preamble]
             start_server [list tags {"valgrind:skip"} overrides [concat $overrides {repl-ping-replica-period 3600}]] {
                 set primary [srv 0 client]
                 set primary_host [srv 0 host]
@@ -563,7 +563,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
         set primary_port [srv 0 port]
 
         # With appendfsync always, each write gets its own block.
-        start_server {overrides {appendonly yes aof-replication-offset yes aof-integrity-check no appendfsync always}} {
+        start_server {overrides {appendonly yes aof-replication-alignment offset aof-integrity-check no appendfsync always}} {
             set replica [srv 0 client]
             $replica replicaof $primary_host $primary_port
             $replica config rewrite
@@ -605,7 +605,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
             } {} {valgrind:skip}
         }
 
-        start_server {tags {"valgrind:skip"} overrides {appendonly yes aof-replication-offset yes aof-integrity-check no}} {
+        start_server {tags {"valgrind:skip"} overrides {appendonly yes aof-replication-alignment offset aof-integrity-check no}} {
             set replica [srv 0 client]
             $replica replicaof $primary_host $primary_port
             $replica config rewrite
@@ -632,7 +632,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
             }
         }
 
-        start_server {tags {"valgrind:skip"} overrides {appendonly yes aof-replication-offset yes}} {
+        start_server {tags {"valgrind:skip"} overrides {appendonly yes aof-replication-alignment offset}} {
             set replica [srv 0 client]
             $replica replicaof $primary_host $primary_port
             $replica config rewrite
@@ -675,7 +675,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                 /dev/full write "*Error writing to the AOF file*"
                 /dev/null fsync "*Fail to fsync the AOF file*"
             } {
-                start_server {overrides {appendonly yes aof-replication-offset yes appendfsync always}} {
+                start_server {overrides {appendonly yes aof-replication-alignment offset appendfsync always}} {
                     set replica [srv 0 client]
                     $replica replicaof $primary_host $primary_port
                     wait_for_sync $replica
@@ -708,7 +708,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
 
     # Like an RDB file, a primary without a replication backlog records no offset,
     # since it isn't part of a replication history.
-    start_server {overrides {appendonly yes aof-replication-offset yes}} {
+    start_server {overrides {appendonly yes aof-replication-alignment offset}} {
         test "A primary without a replication backlog records no offset" {
             r set a 1
             set aof [get_last_incr_aof_path r]
@@ -726,7 +726,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
 
     # Crafted AOF files, without integrity. A primary keeps the restored replication
     # ID / offset as its secondary ones.
-    set defaults {appendonly yes appendfilename appendonly.aof appenddirname appendonlydir aof-replication-offset yes aof-integrity-check no}
+    set defaults {appendonly yes appendfilename appendonly.aof appenddirname appendonlydir aof-replication-alignment offset aof-integrity-check no}
     set server_path [tmpdir server.aof-repl-offsets]
     set aof_dirpath "$server_path/appendonlydir"
     set replid 0123456789abcdef0123456789abcdef01234567
@@ -783,9 +783,9 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
         }
     }
 
-    test "Primary restores an already-recorded offset even with aof-replication-offset no" {
+    test "Primary restores an already-recorded offset even with aof-replication-alignment no" {
         create_test_aof $aof_dirpath [aof_block "replid:$replid;reploff:100;" $set_a]
-        start_server [list overrides [concat $defaults [list dir $server_path aof-replication-offset no]] keep_persistence true] {
+        start_server [list overrides [concat $defaults [list dir $server_path aof-replication-alignment no]] keep_persistence true] {
             r select 0
             assert_equal 1 [r get a]
             assert_equal $replid [s master_replid2]
@@ -928,10 +928,10 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
         }
     }
 
-    test "Torn non-integrity block is truncated as a whole even with aof-replication-offset no" {
+    test "Torn non-integrity block is truncated as a whole even with aof-replication-alignment no" {
         set torn_blk [string range [aof_block "reploff:200;" $set_b$set_c] 0 end-[string length $set_c]]
         create_test_aof $aof_dirpath $block$torn_blk
-        start_server [list overrides [concat $defaults [list dir $server_path aof-replication-offset no aof-load-truncated yes]] keep_persistence true] {
+        start_server [list overrides [concat $defaults [list dir $server_path aof-replication-alignment no aof-load-truncated yes]] keep_persistence true] {
             r select 0
             assert_equal [string length $block] [file size $incr_path]
             assert_equal 1 [r get a]
@@ -941,7 +941,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
         }
         # valkey-check-aof agrees and reloading without truncation still restores Block 1 cleanly.
         exec $::VALKEY_CHECK_AOF_BIN "$aof_dirpath/appendonly.aof.manifest"
-        start_server [list overrides [concat $defaults [list dir $server_path aof-replication-offset yes aof-load-truncated no]] keep_persistence true] {
+        start_server [list overrides [concat $defaults [list dir $server_path aof-replication-alignment offset aof-load-truncated no]] keep_persistence true] {
             r select 0
             assert_equal 1 [r get a]
             assert_equal 0 [r exists b]
@@ -998,8 +998,8 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
         }
     }
 
-    test "aof-timestamp-enabled works end-to-end with aof-replication-offset" {
-        set ts_overrides {appendonly yes aof-replication-offset yes aof-timestamp-enabled yes appendfsync always repl-ping-replica-period 3600}
+    test "aof-timestamp-enabled works end-to-end with aof-replication-alignment" {
+        set ts_overrides {appendonly yes aof-replication-alignment offset aof-timestamp-enabled yes appendfsync always repl-ping-replica-period 3600}
         start_server [list overrides $ts_overrides] {
             set primary [srv 0 client]
             set primary_host [srv 0 host]
@@ -1142,7 +1142,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
             fail "Fake pre-PSYNC primary didn't start"
         }
 
-        start_server {overrides {appendonly yes aof-replication-offset yes aof-integrity-check yes aof-use-rdb-preamble no appendfsync always}} {
+        start_server {overrides {appendonly yes aof-replication-alignment offset aof-integrity-check yes aof-use-rdb-preamble no appendfsync always}} {
             set replica [srv 0 client]
             $replica select 0
             $replica replicaof 127.0.0.1 $fake_port
@@ -1171,7 +1171,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
 
     foreach preamble {yes no} {
         foreach integrity {no yes} {
-            set overrides [list appendonly yes aof-replication-offset yes aof-integrity-check $integrity aof-use-rdb-preamble $preamble appendfsync always repl-ping-replica-period 3600]
+            set overrides [list appendonly yes aof-replication-alignment offset aof-integrity-check $integrity aof-use-rdb-preamble $preamble appendfsync always repl-ping-replica-period 3600]
             start_server [list overrides $overrides] {
                 set primary [srv 0 client]
                 set primary_host [srv 0 host]
@@ -1338,16 +1338,16 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                             assert_equal {} [$replica get during_rw_k]
                             assert_equal [$primary debug digest] [$replica debug digest]
 
-                            # 3. A replica-only write while aof-replication-offset is disabled
+                            # 3. A replica-only write while aof-replication-alignment is disabled
                             # keeps offsets suspended once enabled at runtime until a rewrite.
-                            test_defer_fail [list catch [list $primary config set aof-replication-offset yes]]
-                            $primary config set aof-replication-offset no
+                            test_defer_fail [list catch [list $primary config set aof-replication-alignment offset]]
+                            $primary config set aof-replication-alignment no
                             $primary eval {
                                 server.set_repl(server.REPL_REPLICA)
                                 server.call('SET', 'pre_enable_k', '1')
                             } 0
                             set loglines [count_log_lines -1]
-                            $primary config set aof-replication-offset yes
+                            $primary config set aof-replication-alignment offset
                             wait_for_log_messages -1 {"*AOF replication offsets are suspended until the next AOF rewrite completes*"} $loglines 50 100
 
                             set size_before [file size [get_last_incr_aof_path $primary]]
@@ -1377,11 +1377,11 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
 
 # RDB base files always record replication aux fields and loading always
 # restores a recorded offset when the AOF ends at one, even with
-# aof-replication-offset no. Any unheadered incremental write after the base
+# aof-replication-alignment no. Any unheadered incremental write after the base
 # invalidates the base offset and falls back safely to a full sync.
 tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
     foreach preamble {yes no} {
-        set overrides [list appendonly yes aof-replication-offset no aof-use-rdb-preamble $preamble]
+        set overrides [list appendonly yes aof-replication-alignment no aof-use-rdb-preamble $preamble]
         start_server [list overrides [concat $overrides {repl-ping-replica-period 3600}]] {
             set primary [srv 0 client]
             set primary_host [srv 0 host]
@@ -1395,7 +1395,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                 wait_for_aof_on $replica
 
                 if {$preamble eq "yes"} {
-                    test "Replica partially resyncs after full-sync RDB base with aof-replication-offset no" {
+                    test "Replica partially resyncs after full-sync RDB base with aof-replication-alignment no" {
                         $primary config resetstat
                         set loglines [count_log_lines 0]
                         restart_server 0 true false
@@ -1407,7 +1407,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                         assert_equal 1 [status $primary sync_partial_ok]
                     }
 
-                    test "Replica and primary partially resync after RDB-base rewrite with aof-replication-offset no" {
+                    test "Replica and primary partially resync after RDB-base rewrite with aof-replication-alignment no" {
                         $primary select 3
                         $primary incr rdb_default_k
                         wait_for_ofs_sync $primary $replica
@@ -1429,7 +1429,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
 
                         # Primary restart right after RDB-base rewrite allows replica PSYNC
                         # (with shutdown-timeout 0 so shutdown doesn't emit REPLCONF GETACK *
-                        # past the base offset when aof-replication-offset is disabled).
+                        # past the base offset when aof-replication-alignment is disabled).
                         $primary config set shutdown-timeout 0
                         $primary bgrewriteaof
                         wait_for_aof_on $primary
@@ -1442,7 +1442,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                         assert_equal [$primary debug digest] [$replica debug digest]
                     }
 
-                    test "Unheadered INCR write after RDB base falls back to full sync with aof-replication-offset no" {
+                    test "Unheadered INCR write after RDB base falls back to full sync with aof-replication-alignment no" {
                         $primary bgrewriteaof
                         wait_for_aof_on $primary
                         $replica bgrewriteaof
@@ -1475,7 +1475,7 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
                         assert_equal [$primary debug digest] [$replica debug digest]
                     }
                 } else {
-                    test "RESP base does not write offset headers with aof-replication-offset no" {
+                    test "RESP base does not write offset headers with aof-replication-alignment no" {
                         $primary set resp_base_k 1
                         wait_for_ofs_sync $primary $replica
                         $primary bgrewriteaof
@@ -1508,16 +1508,16 @@ tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
 }
 
 # bio-aof-offload-enabled with appendfsync always offloads primary AOF writes to
-# a BIO thread; verify aof-replication-offset records headers on that path so
+# a BIO thread; verify aof-replication-alignment records headers on that path so
 # replicas partially resync after both clean shutdown and crash.
 tags {"repl aof external:skip singledb:skip cluster:skip needs:debug"} {
-    set overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes aof-replication-offset yes repl-ping-replica-period 3600}
+    set overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes aof-replication-alignment offset repl-ping-replica-period 3600}
     start_server [list overrides $overrides] {
         set primary [srv 0 client]
         set primary_host [srv 0 host]
         set primary_port [srv 0 port]
 
-        start_server [list overrides {appendonly yes aof-replication-offset yes}] {
+        start_server [list overrides {appendonly yes aof-replication-alignment offset}] {
             set replica [srv 0 client]
             $replica replicaof $primary_host $primary_port
             $replica config rewrite

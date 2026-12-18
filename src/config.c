@@ -201,6 +201,11 @@ configEnum repl_compression_enum[] = {{"no", REPL_COMPRESSION_NO},
                                       {"zstd", REPL_COMPRESSION_ZSTD},
                                       {NULL, 0}};
 
+configEnum aof_repl_alignment_enum[] = {{"no", AOF_REPL_ALIGN_NO},
+                                        {"offset", AOF_REPL_ALIGN_OFFSET},
+                                        {"unified", AOF_REPL_ALIGN_UNIFIED},
+                                        {NULL, 0}};
+
 /* Output buffer limits presets. */
 clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT] = {
     {0, 0, 0},                                 /* normal */
@@ -2828,12 +2833,22 @@ static int updateAofIntegrityCheck(const char **err) {
     return 1;
 }
 
-static int updateAofReplOffsets(const char **err) {
+static int updateAofReplicationAlignment(const char **err) {
     UNUSED(err);
-    if (server.aof_repl_offsets && server.aof_state != AOF_OFF && server.aof_repl_offsets_suspended) {
+    if (server.aof_replication_alignment && server.aof_state != AOF_OFF && server.aof_repl_offsets_suspended) {
         serverLog(LL_WARNING,
-                  "AOF replication offsets are suspended until the next AOF rewrite completes because a write "
-                  "was previously propagated to replicas without the AOF.");
+                  "AOF replication offsets are suspended until the next AOF rewrite completes because AOF and "
+                  "replication previously diverged.");
+    }
+    /* Like aof-integrity-check, unified stream mode applies from the next INCR
+     * file opened by an AOF rewrite so stream and non-stream blocks never mix. */
+    int want_unified = (server.aof_replication_alignment == AOF_REPL_ALIGN_UNIFIED && iAmPrimary());
+    int need_disable_rewrite = (!want_unified &&
+                                (server.aof_unified_active || aofManifestHasReplAligned(server.aof_manifest)));
+    if (server.aof_state != AOF_OFF && (want_unified != server.aof_unified_active || need_disable_rewrite)) {
+        serverLog(LL_NOTICE, "AOF unified replication stream %s, scheduling an AOF rewrite to apply it",
+                  want_unified ? "enabled" : "disabled");
+        server.aof_rewrite_scheduled = 1;
     }
     return 1;
 }
@@ -3552,7 +3567,6 @@ standardConfig static_configs[] = {
     createBoolConfig("aof-use-rdb-preamble", NULL, MODIFIABLE_CONFIG, server.aof_use_rdb_preamble, 1, NULL, NULL),
     createBoolConfig("aof-timestamp-enabled", NULL, MODIFIABLE_CONFIG, server.aof_timestamp_enabled, 0, NULL, NULL),
     createBoolConfig("aof-integrity-check", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_integrity_check, 0, NULL, updateAofIntegrityCheck),
-    createBoolConfig("aof-replication-offset", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_repl_offsets, 0, NULL, updateAofReplOffsets),
     createBoolConfig("replica-lazy-flush", "slave-lazy-flush", MODIFIABLE_CONFIG, server.repl_replica_lazy_flush, 1, NULL, NULL),
     createBoolConfig("replica-serve-stale-data", "slave-serve-stale-data", MODIFIABLE_CONFIG, server.repl_serve_stale_data, 1, NULL, NULL),
     createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, NULL),
@@ -3646,6 +3660,7 @@ standardConfig static_configs[] = {
     createEnumConfig("cluster-replica-no-failover", "cluster-slave-no-failover", MODIFIABLE_CONFIG, cluster_replica_no_failover_enum, server.cluster_replica_no_failover, CLUSTER_REPLICA_NO_FAILOVER_NO, NULL, updateClusterFlags), /* Failover by default. */
     createEnumConfig("repl-compression", NULL, MODIFIABLE_CONFIG, repl_compression_enum, server.repl_compression, REPL_COMPRESSION_NO, isValidReplCompression, NULL),
     createEnumConfig("forkless-policy", NULL, MODIFIABLE_CONFIG, forkless_policy_enum, server.forkless_policy, FORKLESS_POLICY_REQUIRE_FORK, isValidForklessPolicy, updateForklessPolicy),
+    createEnumConfig("aof-replication-alignment", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, aof_repl_alignment_enum, server.aof_replication_alignment, AOF_REPL_ALIGN_NO, NULL, updateAofReplicationAlignment),
 
     /* Integer configs */
     createIntConfig("databases", NULL, IMMUTABLE_CONFIG, 1, INT_MAX, server.config_databases, 16, INTEGER_CONFIG, NULL, NULL),

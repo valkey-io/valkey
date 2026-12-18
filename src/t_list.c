@@ -33,6 +33,21 @@
  * List API
  *----------------------------------------------------------------------------*/
 
+/* Convert a listpack to a quicklist without applying size or length limits. */
+static void listTypeConvertListpackToQuicklist(robj *o) {
+    serverAssert(objectGetEncoding(o) == OBJ_ENCODING_LISTPACK);
+
+    quicklist *ql = quicklistNew(server.list_max_listpack_size, server.list_compress_depth);
+
+    /* Append the listpack to the quicklist if it contains any entries. */
+    if (lpLength(objectGetVal(o)))
+        quicklistAppendListpack(ql, objectGetVal(o));
+    else
+        lpFree(objectGetVal(o));
+    objectSetVal(o, ql);
+    objectSetEncoding(o, OBJ_ENCODING_QUICKLIST);
+}
+
 /* Check the length and size of a number of objects that will be added to list to see
  * if we need to convert a listpack to a quicklist. Note that we only check string
  * encoded objects as their string length can be queried in constant time.
@@ -58,15 +73,7 @@ static void listTypeTryConvertListpack(robj *o, robj **argv, int start, int end,
         /* Invoke callback before conversion. */
         if (fn) fn(data);
 
-        quicklist *ql = quicklistNew(server.list_max_listpack_size, server.list_compress_depth);
-
-        /* Append listpack to quicklist if it's not empty; otherwise, release it. */
-        if (lpLength(objectGetVal(o)))
-            quicklistAppendListpack(ql, objectGetVal(o));
-        else
-            lpFree(objectGetVal(o));
-        objectSetVal(o, ql);
-        objectSetEncoding(o, OBJ_ENCODING_QUICKLIST);
+        listTypeConvertListpackToQuicklist(o);
     }
 }
 
@@ -92,8 +99,11 @@ static void listTypeTryConvertQuicklist(robj *o, int shrinking, beforeConvertCB 
     /* Check the length or size of the quicklist is below the limit. */
     quicklistNodeLimit(server.list_max_listpack_size, &sz_limit, &count_limit);
     if (shrinking) {
-        sz_limit /= 2;
-        count_limit /= 2;
+        /* Halve the configured limit. The byte safety limit for count-based fill still applies in full. */
+        if (server.list_max_listpack_size < 0)
+            sz_limit /= 2;
+        else
+            count_limit /= 2;
     }
     if (ql->head->sz > sz_limit || ql->count > count_limit) return;
 
@@ -343,17 +353,34 @@ void listTypeInsert(listTypeEntry *entry, robj *value, int where) {
     decrRefCount(value);
 }
 
-/* Replaces entry at the current position of the iterator. */
-void listTypeReplace(listTypeEntry *entry, robj *value) {
-    robj *subject = entry->li->subject;
+/* Replace a listpack entry, seeking by index again only if the list must be converted. */
+static void listTypeReplaceListpackEntry(robj *o, unsigned char *p, long index, sds value) {
+    unsigned char *lp = objectGetVal(o);
+    size_t len = sdslen(value);
+    int convert = len > UINT32_MAX;
+    if (!convert) {
+        uint64_t projected = lpEstimateReplacementBytes(lp, p, (unsigned char *)value, len);
+        convert = projected > SIZE_MAX ||
+                  quicklistNodeExceedsLimit(server.list_max_listpack_size, (size_t)projected, lpLength(lp));
+    }
+    if (convert) {
+        listTypeConvertListpackToQuicklist(o);
+        int replaced = quicklistReplaceAtIndex(objectGetVal(o), index, value, len);
+        serverAssert(replaced);
+    } else {
+        objectSetVal(o, lpReplace(lp, &p, (unsigned char *)value, len));
+    }
+}
+
+/* Replace the entry at the iterator's current index. Release the iterator after replacement. */
+void listTypeReplace(listTypeEntry *entry, long index, robj *value) {
     value = getDecodedObject(value);
     sds str = objectGetVal(value);
-    size_t len = sdslen(str);
 
     if (entry->li->encoding == OBJ_ENCODING_QUICKLIST) {
-        quicklistReplaceEntry(entry->li->iter, &entry->entry, str, len);
+        quicklistReplaceEntry(entry->li->iter, &entry->entry, str, sdslen(str));
     } else if (entry->li->encoding == OBJ_ENCODING_LISTPACK) {
-        objectSetVal(subject, lpReplace(objectGetVal(subject), &entry->lpe, (unsigned char *)str, len));
+        listTypeReplaceListpackEntry(entry->li->subject, entry->lpe, index, str);
     } else {
         serverPanic("Unknown list encoding");
     }
@@ -368,16 +395,14 @@ void listTypeReplace(listTypeEntry *entry, robj *value) {
 int listTypeReplaceAtIndex(robj *o, long index, robj *value) {
     value = getDecodedObject(value);
     sds vstr = objectGetVal(value);
-    size_t vlen = sdslen(vstr);
     int replaced = 0;
 
     if (objectGetEncoding(o) == OBJ_ENCODING_QUICKLIST) {
-        quicklist *ql = objectGetVal(o);
-        replaced = quicklistReplaceAtIndex(ql, index, vstr, vlen);
+        replaced = quicklistReplaceAtIndex(objectGetVal(o), index, vstr, sdslen(vstr));
     } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         unsigned char *p = lpSeek(objectGetVal(o), index);
         if (p) {
-            objectSetVal(o, lpReplace(objectGetVal(o), &p, (unsigned char *)vstr, vlen));
+            listTypeReplaceListpackEntry(o, p, index, vstr);
             replaced = 1;
         }
     } else {
@@ -604,11 +629,7 @@ void lsetCommand(client *c) {
 
     if ((getLongFromObjectOrReply(c, c->argv[2], &index, NULL) != C_OK)) return;
 
-    listTypeTryConversionAppend(o, c->argv, 3, 3, NULL, NULL);
     if (listTypeReplaceAtIndex(o, index, value)) {
-        /* We might replace a big item with a small one or vice versa, but we've
-         * already handled the growing case in listTypeTryConversionAppend()
-         * above, so here we just need to try the conversion for shrinking. */
         listTypeTryConversion(o, LIST_CONV_SHRINKING, NULL, NULL);
         signalModifiedKey(c, c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_LIST, "lset", c->argv[1], c->db->id);

@@ -7,6 +7,7 @@
 #include "debug_lua.h"
 #include "script_lua.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <lua.h>
@@ -422,19 +423,21 @@ static void ldbBreak(ValkeyModuleString **argv, int argc) {
                 ldbLogCString(msg);
                 ValkeyModule_Free(msg);
             } else {
-                if (line == 0) {
+                if (line > INT_MAX || line < -INT_MAX) {
+                    ldbLogCString("Wrong line number.");
+                } else if (line == 0) {
                     ldb.bpcount = 0;
                     ldbLogCString("All breakpoints removed.");
                 } else if (line > 0) {
                     if (ldb.bpcount == LDB_BREAKPOINTS_MAX) {
                         ldbLogCString("Too many breakpoints set.");
-                    } else if (ldbAddBreakpoint(line)) {
-                        ldbList(line, 1);
+                    } else if (ldbAddBreakpoint((int)line)) {
+                        ldbList((int)line, 1);
                     } else {
                         ldbLogCString("Wrong line number.");
                     }
                 } else if (line < 0) {
-                    if (ldbDelBreakpoint(-line))
+                    if (ldbDelBreakpoint((int)-line))
                         ldbLogCString("Breakpoint removed.");
                     else
                         ldbLogCString("No breakpoint in the specified line.");

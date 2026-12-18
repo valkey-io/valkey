@@ -98,12 +98,12 @@ tags {"benchmark network external:skip logreqres:skip"} {
 
         test {benchmark: full test suite} {
             set cmd [valkeybenchmark $master_host $master_port "-c 10 -n 100"]
-            common_bench_setup $cmd
+            set output [common_bench_setup $cmd]
+            assert_equal 0 [string match {*SETIFEQ*} $output]
 
             # ping total calls are 2*issued commands per test due to PING_INLINE and PING_MBULK
             assert_match  {*calls=200,*} [cmdstat ping]
-            # SETIFEQ reuses the values populated by SET.
-            assert_match  {*calls=200,*} [cmdstat set]
+            assert_match  {*calls=100,*} [cmdstat set]
             assert_match  {*calls=100,*} [cmdstat get]
             assert_match  {*calls=100,*} [cmdstat incr]
             # lpush total calls are 2*issued commands per test due to the lrange tests

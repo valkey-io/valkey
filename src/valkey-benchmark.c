@@ -2750,7 +2750,8 @@ int main(int argc, char **argv) {
             free(cmd);
         }
 
-        if (test_is_selected("setifeq")) {
+        /* Avoid sending SET IFEQ in the default suite to older servers. */
+        if (config.tests != NULL && test_is_selected("setifeq")) {
             len = valkeyFormatCommand(&cmd,
                                       "SET key%s:__rand_int__ %s IFEQ %s",
                                       tag, data, data);

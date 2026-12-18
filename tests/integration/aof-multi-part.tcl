@@ -15,6 +15,16 @@ set aof_old_name_new_path "$aof_dirpath/$aof_basename"
 set aof_old_name_old_path2 "$server_path/${aof_basename}2"
 set aof_manifest_file2 "$server_path/$aof_dirname/${aof_basename}2$::manifest_suffix"
 
+# Execute body and always run cleanup, preserving the body's completion status.
+# Used instead of try/finally, which needs Tcl 8.6. Newer branches have this
+# helper in tests/support/util.tcl; this branch does not, so it is defined here.
+proc with_cleanup {body cleanup} {
+    catch {uplevel 1 $body} result opts
+    uplevel 1 $cleanup
+    dict incr opts -level
+    return -options $opts $result
+}
+
 tags {"external:skip"} {
 
     # Test Part 1
@@ -56,7 +66,7 @@ tags {"external:skip"} {
         exec ln -s $aof_dirname $aof_dirpath
         set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF directory"]
         set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-        try {
+        with_cleanup {
             start_server_aof [list dir $server_path] {
                 wait_for_condition 100 50 {
                     ! [is_alive $srv]
@@ -66,7 +76,7 @@ tags {"external:skip"} {
             }
             assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF directory"]
             assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-        } finally {
+        } {
             file delete -force $aof_dirpath
         }
     }
@@ -79,7 +89,7 @@ tags {"external:skip"} {
         exec ln -s "${aof_basename}$::manifest_suffix" $aof_manifest_file
         set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF manifest file"]
         set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-        try {
+        with_cleanup {
             start_server_aof [list dir $server_path] {
                 wait_for_condition 100 50 {
                     ! [is_alive $srv]
@@ -89,7 +99,7 @@ tags {"external:skip"} {
             }
             assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF manifest file"]
             assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-        } finally {
+        } {
             file delete -force $aof_manifest_file
             clean_aof_persistence $aof_dirpath
         }
@@ -108,7 +118,7 @@ tags {"external:skip"} {
             set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF manifest file"]
             set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
             file attributes $aof_dirpath -permissions 0000
-            try {
+            with_cleanup {
                 start_server_aof [list dir $server_path] {
                     wait_for_condition 100 50 {
                         ! [is_alive $srv]
@@ -118,7 +128,7 @@ tags {"external:skip"} {
                 }
                 assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF manifest file"]
                 assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-            } finally {
+            } {
                 file attributes $aof_dirpath -permissions 0755
                 clean_aof_persistence $aof_dirpath
             }
@@ -129,7 +139,7 @@ tags {"external:skip"} {
         file mkdir $aof_manifest_file
         set before_err [count_message_lines $server_path/stdout "Fatal error: the AOF manifest file .* is not a regular file"]
         set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-        try {
+        with_cleanup {
             start_server_aof [list dir $server_path] {
                 wait_for_condition 100 50 {
                     ! [is_alive $srv]
@@ -139,7 +149,7 @@ tags {"external:skip"} {
             }
             assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: the AOF manifest file .* is not a regular file"]
             assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-        } finally {
+        } {
             file delete -force $aof_manifest_file
             clean_aof_persistence $aof_dirpath
         }
@@ -151,7 +161,7 @@ tags {"external:skip"} {
         exec ln -s $aof_basename $aof_old_name_old_path
         set before_err [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF file"]
         set before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-        try {
+        with_cleanup {
             start_server_aof [list dir $server_path] {
                 wait_for_condition 100 50 {
                     ! [is_alive $srv]
@@ -161,7 +171,7 @@ tags {"external:skip"} {
             }
             assert_equal [expr {$before_err + 1}] [count_message_lines $server_path/stdout "Fatal error: can't stat the AOF file"]
             assert_equal $before_create [count_message_lines $server_path/stdout "Creating AOF base file"]
-        } finally {
+        } {
             file delete -force $aof_old_name_old_path
             clean_aof_persistence $aof_dirpath
         }
@@ -176,7 +186,7 @@ tags {"external:skip"} {
             r save
         }
 
-        try {
+        with_cleanup {
             exec ln -s $aof_dirname $aof_dirpath
             start_server [list overrides [list dir $server_path appendonly no appenddirname $aof_dirname appendfilename $aof_basename save ""] keep_persistence true] {
                 assert_equal persisted [r get rdbkey]
@@ -197,7 +207,7 @@ tags {"external:skip"} {
                 assert_equal persisted [r get rdbkey]
                 assert_equal 1 [count_log_message 0 "The AOF manifest file .* is not a regular file"]
             }
-        } finally {
+        } {
             catch {file delete -force $aof_dirpath}
             catch {file delete -force $server_path/dump.rdb}
             catch {clean_aof_persistence $aof_dirpath}
@@ -955,7 +965,7 @@ tags {"external:skip"} {
             append_to_manifest "file appendonly.aof.2.base.aof seq 2 type b\n"
         }
 
-        try {
+        with_cleanup {
             start_server_aof [list dir $server_path] {
                 set client [redis [dict get $srv host] [dict get $srv port] 0 $::tls]
                 wait_done_loading $client
@@ -971,13 +981,13 @@ tags {"external:skip"} {
                 assert_equal "v2" [$client get k2]
                 $client close
             }
-        } finally {
+        } {
             clean_aof_persistence $aof_dirpath
         }
     }
 
     test {Multi Part AOF advances incr seq past history incr entries on startup} {
-        try {
+        with_cleanup {
             # Phase 1: create base seq 1 + incr seq 1, then disable AOF and run
             # BGREWRITEAOF with auto-gc disabled so the manifest holds base seq 2
             # and history 1.incr.aof / 1.base.rdb, with no active incr entries.
@@ -1032,7 +1042,7 @@ tags {"external:skip"} {
                 assert_equal "v2" [$client get k2]
                 $client close
             }
-        } finally {
+        } {
             clean_aof_persistence $aof_dirpath
         }
     }

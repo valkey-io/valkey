@@ -1,13 +1,24 @@
 #!/bin/sh
-GIT_SHA1=`(git show-ref --head --hash=8 2> /dev/null || echo 00000000) | head -n1`
-GIT_DIRTY=`git diff --no-ext-diff -- ../src ../deps 2> /dev/null | wc -l`
+# Ask git only inside a work tree. Outside one, such as a release tarball,
+# "git diff -- ../src ../deps" falls back to --no-index and compares src/
+# with deps/, which marked every tarball build made with git installed as
+# dirty.
+if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+    GIT_SHA1=`(git show-ref --head --hash=8 2> /dev/null || echo 00000000) | head -n1`
+    GIT_DIRTY=`git diff --no-ext-diff -- ../src ../deps 2> /dev/null | wc -l`
+else
+    GIT_SHA1=00000000
+    GIT_DIRTY=0
+fi
 BUILD_ID=`uname -n`"-"`date +%s`
 if [ -n "$SOURCE_DATE_EPOCH" ]; then
   BUILD_ID=$(date -u -d "@$SOURCE_DATE_EPOCH" +%s 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH" +%s 2>/dev/null || date -u +%s)
 fi
 test -f release.h || touch release.h
-(cat release.h | grep SHA1 | grep $GIT_SHA1) && \
-(cat release.h | grep DIRTY | grep $GIT_DIRTY) && exit 0 # Already up-to-date
+# Already up to date? Compare whole lines: a substring match would take a
+# stale dirty count such as 513041 for 0.
+grep -qxF "#define REDIS_GIT_SHA1 \"$GIT_SHA1\"" release.h && \
+grep -qxF "#define REDIS_GIT_DIRTY \"$GIT_DIRTY\"" release.h && exit 0
 echo "#define REDIS_GIT_SHA1 \"$GIT_SHA1\"" > release.h
 echo "#define REDIS_GIT_DIRTY \"$GIT_DIRTY\"" >> release.h
 echo "#define REDIS_BUILD_ID \"$BUILD_ID\"" >> release.h

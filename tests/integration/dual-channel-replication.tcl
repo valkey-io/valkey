@@ -1892,11 +1892,29 @@ foreach compression {no lz4} {
                 # a missing key adds easily compressed bytes to each. With lz4 a
                 # link check runs once per 1 MB decoded, so under valgrind, where
                 # each union is slow, a longer name keeps that to ~16 commands.
+                #
+                # The replica notices the kill when a write to the primary fails.
+                # It writes once a second while streaming, and the first write
+                # after the kill still succeeds, so the stream has to last over
+                # two seconds more. The unions don't ensure that: they take as
+                # long as the CPU needs, and with TLS and lz4 the replica buffers
+                # only part of them, since each read while it loads returns one
+                # small TLS record. A replicated sleep every few unions keeps
+                # even that part several seconds long on any CPU.
                 set rd [valkey_deferring_client -1]
                 set pad [string repeat x [expr {$::valgrind ? 64000 : 4000}]]
                 set n [expr {$::valgrind ? 150 : 3000}]
-                for {set i 0} {$i < $n} {incr i} {$rd sunionstore dst bigset $pad}
-                for {set i 0} {$i < $n} {incr i} {$rd read}
+                set sleep_every [expr {$::valgrind ? 3 : 50}]
+                set replies 0
+                for {set i 0} {$i < $n} {incr i} {
+                    $rd sunionstore dst bigset $pad
+                    incr replies
+                    if {$i % $sleep_every == 0} {
+                        $rd debug replicate debug sleep 0.1
+                        incr replies
+                    }
+                }
+                for {set i 0} {$i < $replies} {incr i} {$rd read}
                 $rd close
                 assert_equal 1 [s 0 loading]
                 set syncs [expr {[s -1 sync_full] + [s -1 sync_partial_ok]}]

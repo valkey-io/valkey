@@ -2907,9 +2907,32 @@ int tryReadBulkPayloadMetadata(connection *conn, char *buf, char *eofmark, char 
         *usemark = true;
         *repl_transfer_size = 0;
     } else {
-        /* Size-based transfer: parse the size */
+        /* Size-based transfer: parse the size. The whole field must be a
+         * valid non-negative integer, so garbage or overflowing values sent
+         * by the primary are rejected instead of being trusted. */
         *usemark = false;
-        *repl_transfer_size = strtol(buf + 1, NULL, 10);
+        size_t len = strlen(buf + 1);
+        long long size;
+        /* syncReadLine() stores every byte before the line terminator,
+         * including NUL bytes, but strlen() stops at the first one. Require
+         * the byte count it reported to cover the field plus the terminator
+         * ("\r\n" or a bare "\n"), so a header like "$12\0x" is rejected
+         * instead of being silently parsed as 12.
+         *
+         * A NUL as the last field byte followed by a bare LF ("$12\0\n") is
+         * still taken as 12: syncReadLine() returns the same buf and the same
+         * nread for it as for "$12\r\n", so the framing cannot be told apart
+         * here. This is harmless because the size itself is valid; a bad
+         * payload only fails the sync and the replica retries. */
+        if (((size_t)nread != len + 2 && (size_t)nread != len + 1) ||
+            !string2ll(buf + 1, len, &size) || size < 0) {
+            serverLog(LL_WARNING,
+                      "Bad protocol from PRIMARY, invalid RDB transfer size "
+                      "(we received '%s', %zd bytes)",
+                      buf, nread);
+            return C_ERR;
+        }
+        *repl_transfer_size = size;
     }
 
     return C_OK;

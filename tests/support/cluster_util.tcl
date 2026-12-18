@@ -214,6 +214,27 @@ proc cluster_allocate_replicas {masters replicas} {
 # with a particular replication configuration.
 proc no_replica_allocation {primaries replicas} {}
 
+# Returns 1 if node 0 knows node 'i' by its node id. This is the case once the
+# handshake that CLUSTER MEET started has completed. Otherwise returns 0. If
+# node 0 has no handshake in progress, it dropped the handshake with node 'i',
+# so in that case send CLUSTER MEET for 'host' and 'port' to node 0 again.
+proc cluster_meet_completed {i host port} {
+    set id [R $i CLUSTER MYID]
+    set handshake_in_progress 0
+    foreach n [get_cluster_nodes 0] {
+        if {[dict get $n id] eq $id} {
+            return 1
+        }
+        if {[cluster_has_flag $n handshake]} {
+            set handshake_in_progress 1
+        }
+    }
+    if {!$handshake_in_progress} {
+        R 0 CLUSTER MEET $host $port
+    }
+    return 0
+}
+
 # Setup method to be executed to configure the cluster before the
 # tests run.
 proc cluster_setup {masters replicas node_count slot_allocator replica_allocator options} {
@@ -240,16 +261,27 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
         set tls_cluster [lindex [R 0 CONFIG GET tls-cluster] 1]
     }
     if {$::tls && !$tls_cluster} {
-        for {set i 1} {$i < $node_count} {incr i} {
-            R 0 CLUSTER MEET [srv -$i host] [srv -$i pport]
-        }
+        set meet_port pport
     } else {
-        for {set i 1} {$i < $node_count} {incr i} {
-            R 0 CLUSTER MEET [srv -$i host] [srv -$i port]
-        }
+        set meet_port port
+    }
+    for {set i 1} {$i < $node_count} {incr i} {
+        R 0 CLUSTER MEET [srv -$i host] [srv -$i $meet_port]
     }
 
     $slot_allocator $masters $replicas
+
+    # CLUSTER MEET only starts a handshake. Node 0 drops a handshake that does
+    # not complete within the handshake timeout, for example when node 0 is
+    # blocked for longer than that. No other node knows the dropped node, so
+    # nothing meets it again. Send the MEET again until node 0 knows every node.
+    for {set i 1} {$i < $node_count} {incr i} {
+        wait_for_condition 1000 50 {
+            [cluster_meet_completed $i [srv -$i host] [srv -$i $meet_port]]
+        } else {
+            fail "Node 0 did not complete the handshake with node $i: [R 0 CLUSTER NODES]"
+        }
+    }
 
     wait_for_cluster_propagation
 

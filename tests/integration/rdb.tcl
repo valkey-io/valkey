@@ -379,6 +379,98 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
             assert_error "ERR Background saving is currently not in progress or scheduled" {r bgsave cancel}
         }
     }
+
+    # Active expire is turned off while the hash is set up and the save starts,
+    # so the field TTL can't fire before the snapshot exists. It is turned back
+    # on once the save is running, which is when the fix has to hold.
+    test "forkless bgsave keeps a hash whose fields expire during the save" {
+        r flushall
+        test_config_set r forkless-policy prefer-forkless
+        test_config_set r rdb-key-save-delay 0
+        r debug set-active-expire 0
+        test_defer {r debug set-active-expire 1}
+        test_defer {catch {r bgsave cancel}; r select 9}
+        # Enough keys in db 0 that the iterator hasn't reached db 1 when the field expires.
+        r select 0
+        r debug populate 15000 pre 10
+        r select 1
+        r hset h perm important tmp soon
+        r hpexpire h 300 FIELDS 1 tmp
+        r select 0
+        r config set rdb-key-save-delay 10000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "bgsave did not start in time"
+        }
+        assert_equal [s rdb_current_bgsave_type] forkless
+        # The field is past its TTL but nobody reaped it, so it was in the snapshot's view.
+        after 400
+        r select 1
+        assert_equal 2 [r hlen h]
+        r debug set-active-expire 1
+        wait_for_condition 100 100 {
+            [r hlen h] == 1
+        } else {
+            fail "field did not expire"
+        }
+        r select 0
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+        assert_equal ok [s rdb_last_bgsave_status]
+        r debug reload nosave
+        r select 1
+        assert_equal important [r hget h perm]
+        r select 9
+    } {OK} {needs:debug}
+
+    test "forkless bgsave keeps a hash whose fields all expire during the save" {
+        r flushall
+        test_config_set r forkless-policy prefer-forkless
+        test_config_set r rdb-key-save-delay 0
+        r debug set-active-expire 0
+        test_defer {r debug set-active-expire 1}
+        test_defer {catch {r bgsave cancel}; r select 9}
+        r select 0
+        r debug populate 15000 pre 10
+        r select 1
+        r hset h f1 v1 f2 v2
+        r hpexpire h 300 FIELDS 2 f1 f2
+        r select 0
+        r config set rdb-key-save-delay 10000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "bgsave did not start in time"
+        }
+        assert_equal [s rdb_current_bgsave_type] forkless
+        after 400
+        r select 1
+        assert_equal 1 [r dbsize]
+        r debug set-active-expire 1
+        # dbsize doesn't touch the key, so only active expire can remove it.
+        wait_for_condition 100 100 {
+            [r dbsize] == 0
+        } else {
+            fail "hash did not expire"
+        }
+        r select 0
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+        assert_equal ok [s rdb_last_bgsave_status]
+        # A primary drops already-expired fields on load, so load as a replica
+        # to see what the RDB really holds.
+        test_defer {r replicaof no one}
+        r replicaof 127.0.0.1 1
+        r debug reload nosave
+        r select 1
+        # Reads on a replica hide expired fields, so check the key exists and has both.
+        assert_equal 0 [catch {r debug object h}]
+        assert_equal 2 [r hlen h]
+        r select 9
+    } {OK} {needs:debug}
 }
 
 start_server {overrides {forkless-infrastructure-enabled yes save "" enable-protected-configs yes}} {

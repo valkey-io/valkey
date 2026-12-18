@@ -34,10 +34,20 @@ tags "modules" {
 
         test {Subscribe again after unsubscribe} {
             assert_equal OK [r ksu.sub]
+            # Subscribe the same callback twice, so each event is counted twice.
+            assert_equal OK [r ksu.sub]
             r set s 4
             r hset h f 4
-            assert_equal 2 [r ksu.count string]
-            assert_equal 3 [r ksu.count hash]
+            assert_equal 3 [r ksu.count string]
+            assert_equal 4 [r ksu.count hash]
+        }
+
+        test {Unsubscribe removes the types from every subscription of the callback} {
+            assert_equal OK [r ksu.unsub hash]
+            r set s 5
+            r hset h f 5
+            assert_equal 5 [r ksu.count string]
+            assert_equal 4 [r ksu.count hash]
         }
 
         test {Callback can unsubscribe itself} {
@@ -69,16 +79,17 @@ tags "modules" {
 
         test {Unsubscribe within MULTI} {
             r multi
-            r set s 5
-            r ksu.unsub string
             r set s 6
+            r ksu.unsub string
+            r set s 7
             assert_equal {OK OK OK} [r exec]
-            assert_equal 3 [r ksu.count string]
+            # Both subscriptions count the first SET, neither counts the second.
+            assert_equal 7 [r ksu.count string]
         }
 
         test {Unload module after unsubscribe} {
             assert_equal {OK} [r module unload keyspace_unsubscribe]
-            r set s 7
+            r set s 8
         } {OK}
     }
 

@@ -6,8 +6,7 @@
 #include <time.h>
 #include "serverassert.h"
 
-/* The function pointer for clock retrieval.  */
-monotime (*getMonotonicUs)(void) = NULL;
+monotonicClock monotonic_clock = {.getUs = NULL, .x86_ticks_speed = UINT64_MAX, .aarch64_ticks_per_us = 0};
 
 static char monotonic_info_string[32];
 
@@ -41,10 +40,8 @@ static char monotonic_info_string[32];
 #define TSC_CALIBRATION_ITERATIONS 3
 #define MONO_FPMULT_SHIFT 24
 
-static uint64_t mono_ticks_speed = UINT64_MAX; /* Fixed-point: (1 << MONO_FPMULT_SHIFT) / ticks_per_us */
-
 static monotime getMonotonicUs_x86(void) {
-    return ((__uint128_t)__rdtsc() * mono_ticks_speed) >> MONO_FPMULT_SHIFT;
+    return ((__uint128_t)__rdtsc() * monotonic_clock.x86_ticks_speed) >> MONO_FPMULT_SHIFT;
 }
 
 /* Read current_clocksource into name. Returns 1 if it is tsc. */
@@ -106,10 +103,10 @@ static void monotonicInit_x86linux(void) {
         uint64_t sample_mult = (uint64_t)((double)(1ULL << MONO_FPMULT_SHIFT) / sample_ticks_per_us);
 
         /* Use the minimum out of TSC_CALIBRATION_ITERATIONS iterations for accuracy
-         * because mono_ticks_speed represents an inverse relationship of ticks_per_us.
+         * because x86_ticks_speed represents an inverse relationship of ticks_per_us.
          * Skip a zero multiplier: it would always win the minimum and freeze the clock. */
-        if (sample_mult != 0 && sample_mult < mono_ticks_speed) {
-            mono_ticks_speed = sample_mult;
+        if (sample_mult != 0 && sample_mult < monotonic_clock.x86_ticks_speed) {
+            monotonic_clock.x86_ticks_speed = sample_mult;
         }
     }
 
@@ -130,7 +127,7 @@ static void monotonicInit_x86linux(void) {
     }
     regfree(&constTscRegex);
 
-    if (mono_ticks_speed == UINT64_MAX || mono_ticks_speed == 0) {
+    if (monotonic_clock.x86_ticks_speed == UINT64_MAX || monotonic_clock.x86_ticks_speed == 0) {
         fprintf(stderr, "monotonic: x86 linux, unable to determine clock rate");
         return;
     }
@@ -140,7 +137,7 @@ static void monotonicInit_x86linux(void) {
     }
 
     /* Convert back to ticks/us for human-readable display */
-    double ticks_per_us = (double)(1ULL << MONO_FPMULT_SHIFT) / (double)mono_ticks_speed;
+    double ticks_per_us = (double)(1ULL << MONO_FPMULT_SHIFT) / (double)monotonic_clock.x86_ticks_speed;
     snprintf(monotonic_info_string, sizeof(monotonic_info_string), "X86 TSC @ %.2f ticks/us", ticks_per_us);
     getMonotonicUs = getMonotonicUs_x86;
 }
@@ -148,8 +145,6 @@ static void monotonicInit_x86linux(void) {
 
 
 #if defined(USE_PROCESSOR_CLOCK) && defined(__aarch64__)
-static long mono_ticksPerMicrosecond = 0;
-
 /* Read the clock value.  */
 static inline uint64_t __cntvct(void) {
     uint64_t virtual_timer_value;
@@ -165,18 +160,18 @@ static inline uint32_t cntfrq_hz(void) {
 }
 
 static monotime getMonotonicUs_aarch64(void) {
-    return __cntvct() / mono_ticksPerMicrosecond;
+    return __cntvct() / monotonic_clock.aarch64_ticks_per_us;
 }
 
 static void monotonicInit_aarch64(void) {
-    mono_ticksPerMicrosecond = (long)cntfrq_hz() / 1000L / 1000L;
-    if (mono_ticksPerMicrosecond == 0) {
+    monotonic_clock.aarch64_ticks_per_us = (long)cntfrq_hz() / 1000L / 1000L;
+    if (monotonic_clock.aarch64_ticks_per_us == 0) {
         fprintf(stderr, "monotonic: aarch64, unable to determine clock rate");
         return;
     }
 
     snprintf(monotonic_info_string, sizeof(monotonic_info_string), "ARM CNTVCT @ %ld ticks/us",
-             mono_ticksPerMicrosecond);
+             monotonic_clock.aarch64_ticks_per_us);
     getMonotonicUs = getMonotonicUs_aarch64;
 }
 #endif

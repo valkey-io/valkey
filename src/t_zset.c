@@ -3246,6 +3246,28 @@ static void zmscoreReplyWithHashtable(client *c, hashtable *ht, robj **members, 
     }
 }
 
+static void zmscoreReplyWithListpack(client *c, unsigned char *lp, robj **members, size_t count) {
+    sds keys[LP_FIND_BATCH_MAX_SIZE];
+    unsigned char *found[LP_FIND_BATCH_MAX_SIZE];
+    while (count) {
+        size_t batch = count > LP_FIND_BATCH_MAX_SIZE ? LP_FIND_BATCH_MAX_SIZE : count;
+
+        for (size_t i = 0; i < batch; i++) keys[i] = objectGetVal(members[i]);
+        lpFindBatch(lp, keys, (int)batch, 1, found);
+
+        for (size_t i = 0; i < batch; i++) {
+            if (found[i]) {
+                addReplyDouble(c, zzlGetScore(lpNext(lp, found[i])));
+            } else {
+                addReplyNull(c);
+            }
+        }
+
+        members += batch;
+        count -= batch;
+    }
+}
+
 void zmscoreCommand(client *c) {
     robj *key = c->argv[1];
     robj *zobj;
@@ -3267,6 +3289,11 @@ void zmscoreCommand(client *c) {
     if (zobj->encoding == OBJ_ENCODING_BTREE && count > 1) {
         zset *zs = objectGetVal(zobj);
         zmscoreReplyWithHashtable(c, zs->ht, c->argv + 2, count);
+        return;
+    }
+    /* Likewise, look up many members in a single pass over a listpack. */
+    if (zobj->encoding == OBJ_ENCODING_LISTPACK && count >= LP_FIND_BATCH_MIN_SIZE) {
+        zmscoreReplyWithListpack(c, objectGetVal(zobj), c->argv + 2, count);
         return;
     }
 

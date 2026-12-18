@@ -3841,3 +3841,97 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         r replicaof no one
     }
 }
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+    start_server {} {
+        set replica [srv 0 client]
+        $replica replicaof $primary_host $primary_port
+        wait_for_condition 50 100 {
+            [string match {*master_link_status:up*} [$replica info replication]]
+        } else {
+            fail "replica did not connect"
+        }
+
+        test "Ephemeral replication traffic (PUBLISH/SPUBLISH) does not hold replies or Pub/Sub pushes" {
+            set s [valkey_deferring_client -1]
+            $s subscribe eph:ch
+            $s read
+            set ss [valkey_deferring_client -1]
+            $ss ssubscribe eph:sch
+            $ss read
+
+            # Ensure baseline data is durable before pausing AOF.
+            $primary set eph:base ok
+            wait_for_ofs_sync $primary $replica
+            set off0 [s -1 master_repl_offset]
+
+            $primary DEBUG reply-blocking-pause aof
+
+            # Consecutive PUBLISH / SPUBLISH, MULTI+PUBLISH, and EVAL+PUBLISH
+            # advance master_repl_offset (with a replica attached) without any
+            # AOF data write. Neither replies nor Pub/Sub pushes may block.
+            assert_equal 1 [$primary publish eph:ch m1]
+            assert_equal {message eph:ch m1} [$s read]
+            assert_morethan [s -1 master_repl_offset] $off0
+
+            assert_equal 1 [$primary publish eph:ch m2]
+            assert_equal {message eph:ch m2} [$s read]
+
+            assert_equal 1 [$primary spublish eph:sch sm1]
+            assert_equal {smessage eph:sch sm1} [$ss read]
+
+            $primary multi
+            $primary publish eph:ch m3
+            assert_equal {1} [$primary exec]
+            assert_equal {message eph:ch m3} [$s read]
+
+            # Multi-op MULTI/EXEC and EVAL with 2+ PUBLISH commands also wrap in
+            # MULTI/EXEC in propagatePendingCommands() and must not touch AOF or block.
+            $primary multi
+            $primary publish eph:ch m3a
+            $primary publish eph:ch m3b
+            assert_equal {1 1} [$primary exec]
+            assert_equal {message eph:ch m3a} [$s read]
+            assert_equal {message eph:ch m3b} [$s read]
+
+            assert_equal 1 [$primary eval {return redis.call('publish', 'eph:ch', 'm4')} 0]
+            assert_equal {message eph:ch m4} [$s read]
+
+            assert_equal 2 [$primary eval {
+                return redis.call('publish', 'eph:ch', 'm4a') + redis.call('publish', 'eph:ch', 'm4b')
+            } 0]
+            assert_equal {message eph:ch m4a} [$s read]
+            assert_equal {message eph:ch m4b} [$s read]
+
+            # Whole-keyspace read must also stay unblocked when no data write is pending.
+            assert_equal 1 [$primary dbsize]
+
+            # A real data write followed by PUBLISH must still hold both the write
+            # reply and the Pub/Sub message until AOF resumes.
+            set w [valkey_deferring_client -1]
+            $w set eph:k v
+            wait_for_condition 50 20 {
+                [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] == 1
+            } else {
+                fail "data write was not held"
+            }
+            assert_equal 1 [$primary publish eph:ch m5]
+            set fd [$s channel]
+            fconfigure $fd -blocking 0
+            after 200
+            set got [read $fd]
+            fconfigure $fd -blocking 1
+            assert_equal "" $got
+
+            $primary DEBUG reply-blocking-resume aof
+            assert_equal OK [$w read]
+            assert_equal {message eph:ch m5} [$s read]
+            $w close
+            $s close
+            $ss close
+        }
+    }
+}

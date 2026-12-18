@@ -854,7 +854,7 @@ void trackingBroadcastInvalidationMessages(void) {
     /* Under reply blocking the keys were changed by writes that may not be
      * durable yet. They all propagated before we got here (beforeSleep), so
      * hold the messages at the current offset, as a reply would be. */
-    if (isPrimaryReplyBlockingEnabled()) tracking_push_hold_offset = server.primary_repl_offset;
+    if (isPrimaryReplyBlockingEnabled()) tracking_push_hold_offset = replyBlockingCurrentWriteOffset();
 
     raxStart(&ri, PrefixesToBroadcast);
     raxSeek(&ri, "^", NULL, 0);

@@ -54,15 +54,20 @@ typedef struct reply_blocking_t {
 
     /* Pending lists of tasks waiting for reply-blocking ack. This list is populated
      * when the current command is under execution but before we know about the
-     * updated primary_repl_offset. After the command execution completes, the
-     * server.primary_repl_offset would get incremented and we need to update
-     * this list and move all the pending tasks to the official
+     * updated data-write offset. After the command execution completes,
+     * replyBlockingCurrentWriteOffset() reflects any propagated data write and we
+     * update this list and move all the pending tasks to the official
      * tasks_waiting_ack list as part of the post-execution logic
      */
     struct list *pending_tasks_waiting_ack[POST_COMMIT_TASK_TYPE_MAX];
 
     /* Previously acknowledged durably-committed replication offset */
     long long previous_acked_offset;
+
+    /* Highest replication offset of a real data write (PROPAGATE_AOF ops and
+     * ASM slot imports), excluding ephemeral replication-only commands
+     * (PUBLISH, SPUBLISH, PING, REPLCONF GETACK, CLUSTER SETSLOT). */
+    long long last_data_write_repl_offset;
 
     /* Track the replication offset prior to executing a single command in call() */
     long long pre_call_replication_offset;
@@ -220,6 +225,8 @@ int isPrimaryReplyBlockingEnabled(void);
 int isReplyBlockingEnabled(void);
 int isAofReplyBlockingEnabled(void);
 long long getDurablyCommittedOffset(void);
+long long replyBlockingCurrentWriteOffset(void);
+void replyBlockingRecordDataWrite(void);
 long long getAofDurableOffset(void);
 void pauseAofReplyBlocking(void);
 void resumeAofReplyBlocking(void);

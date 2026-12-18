@@ -1096,6 +1096,7 @@ void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf
          * advances, since AOF fsyncs (and reply blocking) are tracked by it. */
         server.primary_repl_offset += 1;
     }
+    replyBlockingRecordDataWrite();
 }
 
 void replicationFeedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc) {

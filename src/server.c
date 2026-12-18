@@ -3954,6 +3954,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
 
     if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
     if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
+    if (propagate_to_aof && server.primary_host == NULL) replyBlockingRecordDataWrite();
     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
 }
 
@@ -4123,10 +4124,14 @@ static void propagatePendingCommands(void) {
         transaction = 0;
     }
 
+    int wrapper_target = 0;
     if (transaction) {
+        for (j = 0; j < server.also_propagate.numops; j++) {
+            wrapper_target |= server.also_propagate.ops[j].target;
+        }
         /* We use dbid=-1 to indicate we do not want to replicate SELECT.
          * It'll be inserted together with the next command (inside the MULTI) */
-        propagateNow(-1, &shared.multi, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        propagateNow(-1, &shared.multi, 1, wrapper_target, -1);
     }
 
     for (j = 0; j < server.also_propagate.numops; j++) {
@@ -4137,7 +4142,7 @@ static void propagatePendingCommands(void) {
 
     if (transaction) {
         /* We use dbid=-1 to indicate we do not want to replicate select */
-        propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+        propagateNow(-1, &shared.exec, 1, wrapper_target, -1);
     }
 
     serverOpArrayFree(&server.also_propagate);
@@ -7887,6 +7892,7 @@ static int restoreReplicationInfo(rdbSaveInfo *rsi) {
         if (!server.repl_backlog) createReplicationBacklog();
         /* Rebase primary_repl_offset from rsi.repl_offset. */
         server.primary_repl_offset += rsi->repl_offset;
+        replyBlockingRecordDataWrite();
         server.repl_backlog->offset = server.primary_repl_offset - server.repl_backlog->histlen + 1;
         rebaseReplicationBuffer(rsi->repl_offset);
         server.repl_no_replicas_since = time(NULL);

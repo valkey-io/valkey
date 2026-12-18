@@ -2763,6 +2763,7 @@ void adjustOpenFilesLimit(void) {
         server.maxclients = 1024 - CONFIG_MIN_RESERVED_FDS;
     } else {
         rlim_t oldlimit = limit.rlim_cur;
+        rlim_t oldhardlimit = limit.rlim_max;
 
         /* Set the max number of files if the current limit is not enough
          * for our needs. */
@@ -2777,7 +2778,7 @@ void adjustOpenFilesLimit(void) {
                 rlim_t decr_step = 16;
 
                 limit.rlim_cur = bestlimit;
-                limit.rlim_max = bestlimit;
+                limit.rlim_max = (oldhardlimit < bestlimit) ? bestlimit : oldhardlimit;
                 if (setrlimit(RLIMIT_NOFILE, &limit) != -1) break;
                 setrlimit_error = errno;
 

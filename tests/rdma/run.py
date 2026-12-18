@@ -16,6 +16,7 @@ import time
 import argparse
 import sys
 import signal
+from contextlib import suppress
 import rdma_env
 
 RDMA_PORT = 6379
@@ -161,11 +162,19 @@ def stop_server(svr_state):
     logfile.close()
 
 
-def run_cmd(name, cmd, timeout):
+def run_cmd(name, cmd, timeout, env=None):
     start = time.time()
     try:
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=timeout, text=True)
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, env=env, start_new_session=True) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=timeout)
+            except BaseException:
+                # runtest can leave a replica stopped with SIGSTOP.
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                raise
     except subprocess.TimeoutExpired as e:
         print("Valkey Over RDMA " + name + " timed out after " + str(timeout) + "s [FAILED]")
         if e.stdout:
@@ -173,14 +182,14 @@ def run_cmd(name, cmd, timeout):
             print("---------------\n" + outs + "---------------\n")
         return 1
 
-    if result.returncode:
+    if proc.returncode:
         print("Valkey Over RDMA " + name + " [FAILED]")
-        print("---------------\n" + result.stdout + "---------------\n")
+        print("---------------\n" + stdout + "---------------\n")
         return 1
 
     elapsed = time.time() - start
     print("Valkey Over RDMA " + name + " in " + str(round(elapsed, 2)) + "s [OK]")
-    print(result.stdout)
+    print(stdout)
     return 0
 
 
@@ -230,7 +239,10 @@ def test_rdma(ipaddr):
         if retval:
             print_server_log(svr_log, "valkey-benchmark")
             return retval
-        return 0
+        stop_server(svr)
+        svr = None
+        return run_cmd("replication", [valkeydir + "/runtest", "--single", "rdma/replication", "--clients", "1"],
+                       180, env={**os.environ, "VALKEY_TEST_RDMA_IP": ipaddr})
     finally:
         stop_server(svr)
         subprocess.Popen("rm -rf " + tmpdir, shell=True).wait()

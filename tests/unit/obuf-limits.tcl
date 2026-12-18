@@ -343,22 +343,23 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     test {Copy avoidance counts logical replies beyond 4 GiB} {
         r config set min-io-threads-avoid-copy-reply 1
         r config set io-threads 1
-        # The limit is above 4 GiB, so a 32-bit count of the logical reply
-        # size wraps before it reaches the limit.
-        r config set client-output-buffer-limit {normal 4831838208 0 0}
+        # The limit is 6 GiB, which is 2 GiB in 32 bits. The logical reply
+        # below is about 8.6 GiB. A 32-bit count of it wraps twice, to about
+        # 0.6 GiB, and stays under the limit, also under a truncated one.
+        r config set client-output-buffer-limit {normal 6442450944 0 0}
         r set wide_reply_key [string repeat l [expr 16*1024*1024]]
         set rd [valkey_deferring_client]
         $rd client id
         set client_id [$rd read]
         set closures [getInfoProperty [r info stats] client_output_buffer_limit_disconnections]
-        # 300 references to one 16 MiB value: about 4.7 GiB logical, while
+        # 550 references to one 16 MiB value: about 8.6 GiB logical, while
         # the encoded references take a few KiB.
-        $rd mget {*}[lrepeat 300 wide_reply_key]
+        $rd mget {*}[lrepeat 550 wide_reply_key]
         $rd flush
         wait_for_condition 50 100 {
             [get_field_in_client_list $client_id [r client list] id] eq ""
         } else {
-            fail "Logical reply above 4 GiB escaped the output-buffer hard limit"
+            fail "Logical reply above the limit escaped the output-buffer hard limit"
         }
         assert_equal [expr {$closures + 1}] [getInfoProperty [r info stats] client_output_buffer_limit_disconnections]
         $rd close
@@ -399,6 +400,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         r config set io-threads $old_threads
         r config set min-io-threads-avoid-copy-reply $old_copy_threads
     }
+
     test {Copy avoidance obuf tracking with IO threads} {
         # Enable copy avoidance and IO threads
         r config set min-io-threads-avoid-copy-reply 1
@@ -544,5 +546,4 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
 
         assert_equal 0 $omem
     }
-
 }

@@ -2491,6 +2491,11 @@ void initServerConfig(void) {
     atomic_store_explicit(&server.aof_bio_flush_state, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_flush_checksum, 0, memory_order_relaxed);
+    server.aof_bio_flush_seed_checksum = 0;
+    server.aof_bio_flush_has_checksum = 0;
+    server.aof_bio_flush_has_replid = 0;
+    server.aof_bio_flush_replid[0] = '\0';
     server.aof_running_checksum = 0;
     server.aof_integrity_active = 0;
     server.aof_last_replid[0] = '\0';

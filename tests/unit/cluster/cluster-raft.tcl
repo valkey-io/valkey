@@ -107,6 +107,126 @@ test "Raft: an applied FAILOVER completes its client after repeated reconnects" 
     }
 }
 
+test "Raft: stale commands recheck the old primary after failover" {
+    start_multiple_servers 5 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        raft_form_cluster 2 5
+        set primary [R 0 CLUSTER MYID]
+        R 0 CLUSTER ADDSLOTS 7 8
+        R 4 CLUSTER REPLICATE $primary
+        R 2 CLUSTER REPLICATE $primary
+        wait_for_condition 100 20 {
+            [CI 3 cluster_raft_last_applied] == [CI 0 cluster_raft_last_applied] &&
+            [CI 4 cluster_raft_last_applied] == [CI 0 cluster_raft_last_applied]
+        } else {
+            fail "Proposers did not catch up before failover"
+        }
+
+        # Hold the failover uncommitted so all requests still see node 0 as primary.
+        set failover [valkey_deferring_client -2]
+        set replicate [valkey_deferring_client -3]
+        set delslots [valkey_deferring_client]
+        set other [valkey_deferring_client -4]
+        set forget [valkey_deferring_client -4]
+        set lines [count_log_lines 0]
+        pause_process [srv -1 pid]
+        $failover CLUSTER FAILOVER FORCE
+        wait_for_log_messages 0 {"*Leader appended proposed FAILOVER*"} $lines 100 20
+        $replicate CLUSTER REPLICATE $primary
+        $delslots CLUSTER DELSLOTS 7
+        $other CLUSTER FAILOVER FORCE
+        $forget CLUSTER FORGET [R 2 CLUSTER MYID]
+        foreach type {SET_REPLICA_OF SLOT_CHANGE FAILOVER NODE_FORGET} {
+            wait_for_log_messages 0 [list "*rejecting $type*stale shard epoch*"] $lines 100 20
+        }
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$failover read]
+        assert_error "*not a replica*" {$replicate read}
+        assert_error "*only with primaries*" {$delslots read}
+        assert_error "*Primary changed during failover*" {$other read}
+        assert_error "*Can't forget my master*" {$forget read}
+        assert_equal - [dict get [cluster_get_myself 3] slaveof]
+        assert_equal {7-8} [dict get [cluster_get_myself 2] slots]
+        assert_equal [R 2 CLUSTER MYID] [dict get [cluster_get_myself 4] slaveof]
+        foreach c [list $failover $replicate $delslots $other $forget] {$c close}
+    }
+}
+
+test "Raft: a stale coordinated failover is not retried after the primary resumes writes" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 10000 cluster-manual-failover-timeout 1000}} {
+        raft_form_cluster 2 4
+        set primary [R 0 CLUSTER MYID]
+        R 0 CLUSTER ADDSLOTS 7 8
+        R 2 CLUSTER REPLICATE $primary
+        wait_for_sync [Rn 2]
+        wait_for_condition 100 20 {
+            [CI 3 cluster_raft_last_applied] == [CI 0 cluster_raft_last_applied]
+        } else {
+            fail "Node 3 did not catch up before joining the shard"
+        }
+
+        # Keep the epoch bump uncommitted until the primary's write pause expires.
+        set attach [valkey_deferring_client -3]
+        set failover [valkey_deferring_client -2]
+        test_defer [list $attach close]
+        test_defer [list $failover close]
+        set lines [count_log_lines 0]
+        pause_process [srv -1 pid]
+        $attach CLUSTER REPLICATE $primary
+        wait_for_log_messages 0 {"*Leader appended proposed SET_REPLICA_OF*"} $lines 100 20
+        $failover CLUSTER FAILOVER
+        wait_for_log_messages 0 {"*rejecting FAILOVER*stale shard epoch*"} $lines 100 20
+        wait_for_log_messages 0 {"*Manual failover timed out.*"} $lines 150 20
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$attach read]
+        assert_error "*Manual failover no longer coordinated*" {$failover read}
+        assert_equal {7-8} [dict get [cluster_get_myself 0] slots]
+        assert_equal $primary [dict get [cluster_get_myself 2] slaveof]
+    }
+}
+
+test "Raft: stale FLUSHSLOTS, DELSLOTS and SETSLOT recheck their own preconditions" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-require-full-coverage no cluster-node-timeout 5000}} {
+        raft_form_cluster 2 3
+        R 0 CLUSTER ADDSLOTS 0
+        wait_for_condition 100 50 {[CI 0 cluster_state] eq "ok"} else {fail "Cluster not ready"}
+
+        set attach [valkey_deferring_client -2]
+        set flush [valkey_deferring_client]
+        set del [valkey_deferring_client]
+        set move [valkey_deferring_client]
+        set add [valkey_deferring_client]
+        set target [R 1 CLUSTER MYID]
+        set lines [count_log_lines 0]
+        pause_process [srv -1 pid]
+        $attach CLUSTER REPLICATE [R 0 CLUSTER MYID]
+        wait_for_log_messages 0 {"*Leader appended proposed SET_REPLICA_OF*"} $lines 100 20
+
+        # The deferred proposal retains its slot range even when the client disconnects.
+        $add CLUSTER ADDSLOTSRANGE 1 2
+        wait_for_blocked_clients_count 1
+        $add close
+        wait_for_blocked_clients_count 0
+
+        # FLUSHSLOTS and DELSLOTS encode the same SLOT_CHANGE. The write
+        # invalidates FLUSHSLOTS and SETSLOT NODE but DELSLOTS stays valid.
+        $move CLUSTER SETSLOT 0 NODE $target
+        $flush CLUSTER FLUSHSLOTS
+        $del CLUSTER DELSLOTS 0
+        wait_for_blocked_clients_count 3
+        assert_equal OK [R 0 SET 06S value]
+        resume_process [srv -1 pid]
+
+        assert_equal OK [$attach read]
+        assert_error "*still hold keys*" {$move read}
+        assert_error "*DB must be empty*" {$flush read}
+        assert_equal OK [$del read]
+        assert_equal {1-2} [dict get [cluster_get_myself 0] slots]
+        foreach c [list $attach $flush $del $move] {$c close}
+    }
+}
+
 test "Raft: FORGET retries after its target moves to a shard with a lower epoch" {
     start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         raft_form_cluster 2 4

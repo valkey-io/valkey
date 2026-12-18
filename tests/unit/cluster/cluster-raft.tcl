@@ -57,6 +57,36 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 4000}} 
     }
 }
 
+test "Raft: an isolated old leader stops writes before its replica takes over" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 4000}} {
+        raft_form_cluster 3 4
+        R 0 CLUSTER ADDSLOTSRANGE 0 16383
+        wait_for_cluster_state ok
+        R 3 CLUSTER REPLICATE [R 0 CLUSTER MYID]
+        assert_equal OK [R 0 SET key before]
+        assert_equal 1 [R 0 WAIT 1 10000]
+
+        # R1 loses contact with the leader, while R0 still has a quorum with R2.
+        foreach i {0 1 2 3} {R $i DEBUG DISABLE-CLUSTER-RECONNECTION 1}
+        set r1 [R 1 CLUSTER MYID]
+        R 0 DEBUG CLUSTERLINK KILL all $r1
+        R 2 DEBUG CLUSTERLINK KILL to $r1 ;# R2 cannot request R1's vote.
+        pause_process [srv -1 pid]
+        after 2000
+
+        # Isolate R0. Once R2's T/2 lease expires, let R1 win its vote.
+        foreach i {2 3} {R 0 DEBUG CLUSTERLINK KILL all [R $i CLUSTER MYID]}
+        after 2000
+        resume_process [srv -1 pid]
+        wait_for_condition 200 50 {
+            [lindex [R 3 ROLE] 0] eq "master" && [CI 3 cluster_state] eq "ok"
+        } else {fail "The replica did not take over"}
+
+        assert_equal OK [R 3 SET key new]
+        assert_error {CLUSTERDOWN*} {R 0 SET key old}
+    }
+}
+
 test "Raft: concurrent CLUSTER FORGET requests for the same learner both return OK" {
     start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         raft_form_cluster 2 3

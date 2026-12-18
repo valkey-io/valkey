@@ -3364,6 +3364,7 @@ static void clusterRaftBecomeLeader(void) {
 
     /* Initialize nextIndex for each peer (Raft paper §5.3). */
     uint64_t last = raftLogLastIndex();
+    mstime_t now = monotonicMs();
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -3374,17 +3375,16 @@ static void clusterRaftBecomeLeader(void) {
         RAFT_NODE(peer)->replicating = 0;
         RAFT_NODE(peer)->acked_round = 0;
         RAFT_NODE(peer)->pending_fail_change = 0;
-        /* For the old leader, backdate last_ack_time to when we last
-         * heard from it, so failure detection kicks in faster. This
-         * matters if the old leader is also a primary. Its vote replies
-         * count too: if it voted for us, it's alive. 0 means never
-         * checked, so use now if we haven't heard from it. */
+        /* Count vote replies as contact with the old leader. Limit backdating
+         * to T/2 because it may have kept its quorum after we lost contact. */
         if (memcmp(peer->name, old_leader, CLUSTER_NAMELEN) == 0) {
             mstime_t contact = rs->last_leader_contact;
             if (RAFT_NODE(peer)->last_ack_time > contact) contact = RAFT_NODE(peer)->last_ack_time;
-            RAFT_NODE(peer)->last_ack_time = contact ? contact : monotonicMs();
+            mstime_t earliest = now - clusterRaftNodeTimeout() / 2;
+            if (contact && contact < earliest) contact = earliest;
+            RAFT_NODE(peer)->last_ack_time = contact ? contact : now;
         } else {
-            RAFT_NODE(peer)->last_ack_time = monotonicMs();
+            RAFT_NODE(peer)->last_ack_time = now;
         }
     }
     dictReleaseIterator(di);

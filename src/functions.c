@@ -819,7 +819,7 @@ void functionRestoreCommand(client *c) {
 
 load_error:
     if (err) {
-        addReplyErrorSds(c, err);
+        addReplyErrorSdsSafe(c, err);
     } else {
         addReply(c, shared.ok);
     }
@@ -1090,7 +1090,7 @@ void functionLoadCommand(client *c) {
         timeout = 0;
     }
     if (!(library_name = functionsCreateWithLibraryCtx(code->ptr, replace, &err, curr_functions_lib_ctx, timeout))) {
-        addReplyErrorSds(c, err);
+        addReplyErrorSdsSafe(c, err);
         return;
     }
     /* Indicate that the command changed the data so it will be replicated and

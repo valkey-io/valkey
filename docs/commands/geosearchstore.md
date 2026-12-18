@@ -17,7 +17,7 @@ Integer: the number of elements in the resulting set
 ```
 127.0.0.1:6379> GEOADD Sicily 13.361389 38.115556 "Palermo" 15.087269 37.502669 "Catania"
 (integer) 2
-127.0.0.1:6379> GEOADD Sicily 12.758489 38.788135 "edge1"   17.241510 38.788135 "edge2"
+127.0.0.1:6379> GEOADD Sicily 12.758489 38.788135 "edge1"	17.241510 38.788135 "edge2"
 (integer) 2
 127.0.0.1:6379> GEOSEARCHSTORE key1 Sicily FROMLONLAT 15 37 BYBOX 400 400 km ASC COUNT 3
 (integer) 3

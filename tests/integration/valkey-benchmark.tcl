@@ -39,6 +39,26 @@ tags {"benchmark network external:skip logreqres:skip"} {
             default_set_get_checks
         }
 
+        test {benchmark: setifeq does not create missing keys} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 1 -n 10 -t setifeq"]
+            set output [common_bench_setup $cmd]
+            assert_match {*SETIFEQ*} $output
+            assert_match {*calls=10,*} [cmdstat set]
+            assert_equal 0 [r dbsize]
+        }
+
+        test {benchmark: set,setifeq performs conditional writes} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 1 -n 10 -t set,setifeq -r 1"]
+            r flushall
+            r config resetstat
+            set dirty [s rdb_changes_since_last_save]
+            set output [exec {*}$cmd]
+            assert_match {*SETIFEQ*} $output
+            assert_match {*calls=20,*} [cmdstat set]
+            assert_equal 20 [expr {[s rdb_changes_since_last_save] - $dirty}]
+            assert_equal 1 [r dbsize]
+        }
+
         test {benchmark: single request completes across write retries} {
             # TLS negotiation can make the first write return zero. Retrying
             # must not count the same request again and exhaust the -n limit.
@@ -82,7 +102,8 @@ tags {"benchmark network external:skip logreqres:skip"} {
 
             # ping total calls are 2*issued commands per test due to PING_INLINE and PING_MBULK
             assert_match  {*calls=200,*} [cmdstat ping]
-            assert_match  {*calls=100,*} [cmdstat set]
+            # SETIFEQ reuses the values populated by SET.
+            assert_match  {*calls=200,*} [cmdstat set]
             assert_match  {*calls=100,*} [cmdstat get]
             assert_match  {*calls=100,*} [cmdstat incr]
             # lpush total calls are 2*issued commands per test due to the lrange tests

@@ -14,6 +14,12 @@ Simulates sending commands using multiple clients. The utility provides a
 default set of tests. You can run a subset of the tests using the `-t` option or
 supply one or more custom commands on the command line.
 
+The `setifeq` test runs `SET` with the `IFEQ` condition, comparing and writing
+the same generated value. Use `-t set,setifeq` to populate keys before measuring
+conditional writes. Running `-t setifeq` against an empty database measures
+failed comparisons without creating keys. With `-r`, keys not populated by the
+preceding `set` test also produce failed comparisons.
+
 To supply multiple commands on the command line, separate them with `;` as in
 `SET foo bar ';' GET foo`. (Quote `';'` to protect it from expansion by the shell.)
 You can prefix a command in the sequence with a number N to repeat the command N times.

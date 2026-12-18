@@ -1322,3 +1322,99 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         verify_log_message -2 "*discarding the sync because the topology changed*" $lines
     }
 }
+
+# A failover does not end eligibility: the surviving replicas continue the
+# same history with a partial resync. Separate topology: one shard with three
+# replicas. Node 1 takes over, node 2 follows it, node 3 rejoins through node 2.
+start_cluster 1 3 {tags {external:skip cluster} overrides {cluster-node-timeout 3000 repl-ping-replica-period 1}} {
+    test "ELIGIBILITY - A replica stays eligible after a failover with a partial resync" {
+        R 0 set failover-eligibility-key authoritative
+        foreach idx {1 2 3} {
+            wait_node_synced $idx
+            wait_for_ofs_sync [srv 0 client] [srv -$idx client]
+        }
+
+        # Take the primary away for both tests, so it is not a candidate
+        # later, and promote node 1 without it.
+        pause_process_persistent [srv 0 pid]
+        wait_for_condition 100 50 {
+            [get_info 1 master_repl_offset] eq [get_info 2 master_repl_offset] &&
+            [get_info 1 master_repl_offset] eq [get_info 3 master_repl_offset]
+        } else {
+            fail "The replicas did not reach the same offset"
+        }
+        R 1 cluster failover takeover
+        wait_for_condition 100 100 {
+            [get_info 1 role] eq {master}
+        } else {
+            fail "Node 1 did not take over"
+        }
+        set primary_id [R 1 cluster myid]
+        foreach idx {2 3} {
+            wait_replica_of $idx $primary_id
+            wait_node_synced $idx
+        }
+        # Both followed with a partial resync, so node 2 did not become
+        # eligible through a new full sync.
+        assert_equal 0 [get_info 1 sync_full]
+
+        set replica_id [R 2 cluster myid]
+        R 3 cluster replicate no one
+        wait_for_condition 100 100 {
+            [observed_replication_offset 3 $replica_id] > 0 &&
+            [get_observed_primary_id 3 $replica_id] eq $primary_id
+        } else {
+            fail "Node 3 does not see node 2 as a replica of the new primary"
+        }
+        R 3 config set cluster-prefer-sync-from-replica yes
+        set replica_syncs [get_info 2 sync_full]
+        R 3 cluster replicate $primary_id
+        wait_replica_of 3 $primary_id
+        wait_node_synced 3
+
+        assert_equal 0 [get_info 1 sync_full]
+        assert_equal [expr {$replica_syncs + 1}] [get_info 2 sync_full]
+        R 3 readonly
+        assert_equal authoritative [R 3 get failover-eligibility-key]
+    }
+
+    # Node 1 was eligible as a replica, then the primary, and is a replica
+    # again after node 2 takes over. Node 3 rejoins through node 1.
+    test "ELIGIBILITY - A replica stays eligible after it was the primary in between" {
+        # Let the old primary rejoin before the suite tears down.
+        test_defer {resume_process [srv 0 pid]}
+        # A coordinated failover: node 1 stops at the offset node 2 reached,
+        # so it can follow node 2 with a partial resync.
+        R 2 cluster failover
+        wait_for_condition 100 100 {
+            [get_info 2 role] eq {master}
+        } else {
+            fail "Node 2 was not promoted"
+        }
+        set primary_id [R 2 cluster myid]
+        set primary_syncs [get_info 2 sync_full]
+        foreach idx {1 3} {
+            wait_replica_of $idx $primary_id
+            wait_node_synced $idx
+        }
+        assert_equal $primary_syncs [get_info 2 sync_full]
+
+        set replica_id [R 1 cluster myid]
+        R 3 cluster replicate no one
+        wait_for_condition 100 100 {
+            [observed_replication_offset 3 $replica_id] > 0 &&
+            [get_observed_primary_id 3 $replica_id] eq $primary_id
+        } else {
+            fail "Node 3 does not see node 1 as a replica of the new primary"
+        }
+        set replica_syncs [get_info 1 sync_full]
+        R 3 cluster replicate $primary_id
+        wait_replica_of 3 $primary_id
+        wait_node_synced 3
+
+        assert_equal $primary_syncs [get_info 2 sync_full]
+        assert_equal [expr {$replica_syncs + 1}] [get_info 1 sync_full]
+        R 3 readonly
+        assert_equal authoritative [R 3 get failover-eligibility-key]
+    }
+}

@@ -1584,13 +1584,8 @@ error:
     return C_ERR;
 }
 
-/* Replication offsets do not cover replica-local writes or evictions. Only a
- * full snapshot from the topology primary, or from a replica that passed this
- * check, lets this replica serve a sync-from-replica. Config changes revoke
- * that even if those settings change back. */
-void replicationStopServingSyncFromReplica(void) {
-    server.repl_dataset_authoritative = false;
-    server.repl_full_sync_authoritative = false;
+/* Disconnect the replicas that are in a sync-from-replica from this node. */
+static void replicationDisconnectSyncFromReplicaClients(void) {
     if (!server.clients) return;
     listIter li;
     listNode *ln;
@@ -1599,6 +1594,20 @@ void replicationStopServingSyncFromReplica(void) {
         client *c = listNodeValue(ln);
         if (c->repl_data && c->repl_data->sync_from_replica) freeClientAsync(c);
     }
+}
+
+/* Replication offsets do not cover replica-local writes or evictions. Only a
+ * full snapshot from the topology primary, or from a replica that passed this
+ * check, lets this replica serve a sync-from-replica. Config changes revoke
+ * that even if those settings change back.
+ *
+ * A partial resync does not revoke it. The primary accepts a PSYNC only when
+ * this node's history is a prefix of its own, so the dataset still matches,
+ * also after a failover and when this node was the primary in between. */
+void replicationStopServingSyncFromReplica(void) {
+    server.repl_dataset_authoritative = false;
+    server.repl_full_sync_authoritative = false;
+    replicationDisconnectSyncFromReplicaClients();
 }
 
 static bool replicationCanServeSyncFromReplica(void) {
@@ -5533,7 +5542,14 @@ static bool cachedPrimaryMatchesMyself(void) {
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
     int was_primary = server.primary_host == NULL;
-    replicationStopServingSyncFromReplica();
+    /* With a partial resync this node keeps the same history and can go on
+     * serving a sync-from-replica. A full sync decides again when its RDB is
+     * loaded. Replicas in the middle of such a sync named the previous
+     * primary, so they are disconnected either way. */
+    if (full_sync_required)
+        replicationStopServingSyncFromReplica();
+    else
+        replicationDisconnectSyncFromReplicaClients();
 
     sdsfree(server.primary_host);
     server.primary_host = NULL;
@@ -5616,7 +5632,6 @@ void replicationUnsetPrimary(void) {
      * (CLUSTER RESET removes the primary node before promoting myself). */
     replicationDiscardSyncFromReplica();
     if (server.primary_host == NULL) return; /* Nothing to do. */
-    replicationStopServingSyncFromReplica();
 
     /* Fire the primary link modules event. */
     if (server.repl_state == REPL_STATE_CONNECTED)

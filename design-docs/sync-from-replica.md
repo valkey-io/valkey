@@ -143,11 +143,20 @@ from P's. A writable replica can take local writes, and a replica that enforces
   this same check, while those two settings were on.
 - S is not itself in the middle of a sync from another replica.
 
-S stops being eligible when one of the two settings is turned off, when its
-replication target changes, and when it restarts. Turning a setting off also
-disconnects the replicas that are syncing from S this way. Only a new full sync
-makes S eligible again. Turning the settings back on does not, and neither does
-a partial resync.
+S stops being eligible when one of the two settings is turned off, when it has
+to do a full sync from another primary, and when it restarts. Turning a setting
+off also disconnects the replicas that are syncing from S this way. Only a new
+full sync makes S eligible again. Turning the settings back on does not.
+
+A failover does not end eligibility. S follows the new primary with a partial
+resync, and a primary accepts a partial resync only when the replica's history
+is a prefix of its own. So S's dataset still matches, also when S itself was
+the primary in between. When the partial resync is refused, S does a full sync
+and the rules above decide again. The replicas that were syncing from S during
+the failover are disconnected and follow the new topology.
+
+A node that never did a full sync, such as the first primary of the shard, is
+not eligible after it becomes a replica.
 
 When S refuses, or runs a version that does not know the option, N does a full
 sync from P. N does not try a second replica.

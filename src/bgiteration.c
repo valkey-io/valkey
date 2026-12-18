@@ -442,6 +442,7 @@ static dict *inUseEntries; // dbEntry -> ref count
 /* Key values in the current command which don't exist in the DB yet.  Needed for determination of
  * replication for NON-consistent iterations. */
 static list *curCmdMissingKeys; // list of robj
+static list *curCmdPatternKeys; // list of robj
 
 /* A counter of the total amount of memory used for buffered replication data.  This amount is
  * excluded when computing the need for evictions. */
@@ -1224,6 +1225,16 @@ static bool expediteKeysForCopy(bgIterator *it,
 }
 
 
+/* Adds a key that doesn't exist yet to curCmdMissingKeys.  A command may name the same new key more
+ * than once (MSET k 1 k 2, or a SORT whose STORE key is also one of its pattern keys), but each new
+ * key must be added to early_iterate_entries only once after the command runs. */
+static void addCurCmdMissingKey(hashtable **missingKeys, robj *oKey) {
+    if (*missingKeys == NULL) *missingKeys = hashtableCreate(&tempKeysetHashtableType);
+    if (!hashtableAdd(*missingKeys, oKey)) return; // Already collected
+    incrRefCount(oKey);
+    listAddNodeHead(curCmdMissingKeys, oKey);
+}
+
 /* There are several cases where a client must be blocked on write operations.  (Clients never need
  * to be blocked for read operations.)
  *
@@ -1316,6 +1327,7 @@ static bool expediteKeysForWrite(bgIterator *it,
         /* Identification of missing keys is only needed for non-consistent iteration.  This only
          * needs to be collected once (on the 1st non-consistent iteration). */
         bool collectMissing = (listLength(curCmdMissingKeys) == 0);
+        hashtable *missingKeys = NULL; // set of robj(sds), dedupes curCmdMissingKeys
 
         if (it->iteration_flags & BGITERATOR_FLAG_REPLICATION) {
             // CONSISTENT = NO,  REPLICATION = YES
@@ -1329,10 +1341,7 @@ static bool expediteKeysForWrite(bgIterator *it,
                 sds key = objectGetVal(oKey);
                 dbEntry *de = (server.db[dbid]) ? dbFind(server.db[dbid], key) : NULL;
                 if (de == NULL) {
-                    if (collectMissing) {
-                        incrRefCount(oKey);
-                        listAddNodeHead(curCmdMissingKeys, oKey);
-                    }
+                    if (collectMissing) addCurCmdMissingKey(&missingKeys, oKey);
                     continue;
                 }
                 if (iteratorHasPassedKey(it, dbid, key, de)) {
@@ -1392,10 +1401,7 @@ static bool expediteKeysForWrite(bgIterator *it,
                 sds key = objectGetVal(oKey);
                 dbEntry *de = (server.db[dbid]) ? dbFind(server.db[dbid], key) : NULL;
                 if (de == NULL) {
-                    if (collectMissing) {
-                        incrRefCount(oKey);
-                        listAddNodeHead(curCmdMissingKeys, oKey);
-                    }
+                    if (collectMissing) addCurCmdMissingKey(&missingKeys, oKey);
                     continue;
                 }
                 if (isEntryInuseByAnyIterator(de)) {
@@ -1404,6 +1410,7 @@ static bool expediteKeysForWrite(bgIterator *it,
                 }
             }
         }
+        if (missingKeys) hashtableRelease(missingKeys);
     }
 
     return mustBlock;
@@ -1898,15 +1905,52 @@ static bool expediteKeysForWriteOnAllIterators(int dbid,
                                                hashtable *waitingOnKeys) {
     bool mustBlock = false;
 
+    /* Only replicating iterators need the SORT pattern keys, so don't resolve them (which walks the
+     * whole source key) unless one of those is active. */
+    bool anyReplicating = false;
     listIter li;
     listNode *node;
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
-        if (expediteKeysForWrite(it, dbid, cmd, argc, argv, keyrefs, numKeys, waitingOnKeys))
+        if (it->iteration_flags & BGITERATOR_FLAG_REPLICATION) anyReplicating = true;
+    }
+
+    robj **pattern_argv = NULL;
+    keyReference *pattern_keyrefs = NULL;
+    int num_pattern_keys = 0;
+    if (cmd->proc == sortCommand && anyReplicating && server.db[dbid]) {
+        robj **pattern_keys;
+        num_pattern_keys = sortGetPatternKeys(server.db[dbid], argc, argv, &pattern_keys);
+        if (num_pattern_keys) {
+            pattern_argv = zmalloc(sizeof(robj *) * (argc + num_pattern_keys));
+            memcpy(pattern_argv, argv, sizeof(robj *) * argc);
+            pattern_keyrefs = zmalloc(sizeof(keyReference) * (numKeys + num_pattern_keys));
+            memcpy(pattern_keyrefs, keyrefs, sizeof(keyReference) * numKeys);
+            for (int i = 0; i < num_pattern_keys; i++) {
+                pattern_argv[argc + i] = pattern_keys[i];
+                pattern_keyrefs[numKeys + i] = (keyReference){.pos = argc + i, .flags = CMD_KEY_RO};
+                listAddNodeTail(curCmdPatternKeys, pattern_keys[i]);
+            }
+            zfree(pattern_keys);
+        }
+    }
+
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        bool use_pattern_keys = num_pattern_keys && (it->iteration_flags & BGITERATOR_FLAG_REPLICATION);
+        if (expediteKeysForWrite(it, dbid, cmd,
+                                 use_pattern_keys ? argc + num_pattern_keys : argc,
+                                 use_pattern_keys ? pattern_argv : argv,
+                                 use_pattern_keys ? pattern_keyrefs : keyrefs,
+                                 use_pattern_keys ? numKeys + num_pattern_keys : numKeys,
+                                 waitingOnKeys))
             mustBlock = true;
     }
 
+    zfree(pattern_argv);
+    zfree(pattern_keyrefs);
     return mustBlock;
 }
 
@@ -2279,6 +2323,10 @@ void bgIteration_init(void) {
     serverAssert(curCmdMissingKeys != NULL);
     listSetFreeMethod(curCmdMissingKeys, decrRefCountVoid);
 
+    curCmdPatternKeys = listCreate();
+    serverAssert(curCmdPatternKeys != NULL);
+    listSetFreeMethod(curCmdPatternKeys, decrRefCountVoid);
+
     bufferedReplicationBytes = 0;
 
     if (BGITERATION_DEBUG) {
@@ -2398,6 +2446,9 @@ bool bgIteration_blockClientIfRequired(client *c) {
         if (numkeys > 0) {
             mustBlock = expediteKeysForWriteOnAllIterators(
                 c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
+            /* Keys of a command within a multi were expedited when the EXEC was processed, but EXEC
+             * cannot foresee every key: a SWAPDB run by a queued script, or the pattern keys of a SORT
+             * with BY/GET, which depend on a source key an earlier command may have changed. */
             if (mustBlock && (c->flag.script || c->flag.multi)) {
                 /* For scripts, we will block for keys declared in EVAL/EVALSHA/FCALL.
                  *  However, scripts are NOT required to declare keys.  Even if it declares keys,
@@ -2423,6 +2474,7 @@ bool bgIteration_blockClientIfRequired(client *c) {
                 while (mustBlock) {
                     receiveItemsBackFromIterators(true); // Blocking
                     hashtableEmpty(waitOnKeys, NULL);
+                    listEmpty(curCmdPatternKeys);
                     mustBlock = expediteKeysForWriteOnAllIterators(
                         c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
                 }
@@ -2460,6 +2512,8 @@ bool bgIteration_blockClientIfRequired(client *c) {
     }
 
     hashtableRelease(waitOnKeys);
+    /* The SORT pattern key names only had to stay alive while waitOnKeys pointed at them. */
+    listEmpty(curCmdPatternKeys);
 
     if (BGITERATION_DEBUG) {
         if (mustBlock) debugBuffer = sdscat(debugBuffer, " (blocked)\n");

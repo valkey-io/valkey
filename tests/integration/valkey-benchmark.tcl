@@ -651,6 +651,94 @@ tags {"benchmark network external:skip logreqres:skip"} {
             default_set_get_checks
         }
 
+        tags {"valgrind:skip"} {
+            test {benchmark: open-loop rate is independent of clients} {
+                # Measure unthrottled closed-loop throughput first so the check
+                # proves open-loop actually caps the rate rather than relying
+                # on a fixed host speed.
+                set cmd [valkeybenchmark $master_host $master_port "-c 5 --duration 1 INCR counter"]
+                common_bench_setup $cmd
+                set closed_1s [r get counter]
+
+                foreach opts {{-c 5} {-c 4 --threads 2}} {
+                    set cmd [valkeybenchmark $master_host $master_port "$opts --rps 200 --open-loop --duration 2 INCR counter"]
+                    set output [common_bench_setup $cmd]
+                    assert_match {*open-loop: offered 200 requests per second (poisson arrivals)*} $output
+                    # Expected ~400 requests over 2 seconds; wide bounds
+                    # tolerate host stalls while still catching a broken rate
+                    # limiter.
+                    set calls [r get counter]
+                    if {$closed_1s >= 2000} {
+                        # Spare capacity confirmed: enforce a generous margin
+                        # around the expected ~400 arrivals to catch per-client
+                        # or per-thread rate-division regressions.
+                        assert_range $calls 250 600
+                    } else {
+                        assert_range $calls 50 700
+                    }
+                    if {$closed_1s > 1000} {
+                        assert_lessthan $calls $closed_1s
+                    }
+                }
+            }
+
+            test {benchmark: open-loop pipelined rate counts commands} {
+                set cmd [valkeybenchmark $master_host $master_port "-c 2 -P 4 --rps 400 --open-loop --duration 2 INCR counter"]
+                set output [common_bench_setup $cmd]
+                assert_match {*(poisson arrivals)*} $output
+                # Expected ~800 commands (200 batches/s); if --rps counted
+                # batches instead of commands this would send ~3200.
+                assert_range [r get counter] 150 1400
+            }
+
+            test {benchmark: open-loop counts the wait for a busy connection} {
+                # One connection serves at most ~100 DEBUG SLEEP 0.01 per second.
+                # Offering 200 per second makes arrivals queue for it, and that
+                # wait is part of their latency, so p50 is far above 10 ms. A
+                # closed loop would report ~10 ms here.
+                set cmd [valkeybenchmark $master_host $master_port "-c 1 --rps 200 --open-loop --duration 2 DEBUG SLEEP 0.01"]
+                set output [common_bench_setup $cmd]
+                assert {[regexp {avg +min +p50[^\n]*\n +[0-9.]+ +[0-9.]+ +([0-9.]+)} $output -> p50]}
+                assert_morethan $p50 50
+                assert_match {*% of arrivals queued for a connection*} $output
+                assert {[regexp {backlog ([0-9]+)} $output -> backlog]}
+                assert_morethan $backlog 0
+            }
+        }
+
+        test {benchmark: open-loop request count stops cleanly} {
+            foreach opts {{-c 5} {-c 4 --threads 2} {-c 5 -P 4}} {
+                set cmd [valkeybenchmark $master_host $master_port "$opts --rps 4000 --open-loop -n 1000 INCR counter"]
+                set output [common_bench_setup $cmd]
+                # Arrivals left over once all -n requests are issued are not backlog.
+                assert_match {*backlog 0*} $output
+                assert_range [r get counter] 1000 1100
+            }
+        }
+
+        test {benchmark: open-loop CSV and quiet output include queued and backlog} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 2 --rps 500 --open-loop -n 50 --csv INCR counter"]
+            set output [common_bench_setup $cmd]
+            assert_match {*"max_latency_ms","queued_pct","backlog"*} $output
+            assert {[regexp {(?n)^"INCR counter"(,"[^"]*"){10}$} $output]}
+            set cmd [valkeybenchmark $master_host $master_port "-c 2 --rps 500 --open-loop -n 50 -q INCR counter"]
+            set output [common_bench_setup $cmd]
+            assert_match {*requests per second, p50=*, queued=*%, backlog=*} $output
+        }
+
+        test {benchmark: open-loop option validation} {
+            foreach {opts err} {
+                {--open-loop -n 10} {*--open-loop requires --rps*}
+                {--open-loop --rps 10 -k 0} {*cannot be used with -k 0*}
+                {--open-loop --rps 10 -I} {*cannot be used with -k 0*}
+                {--open-loop --rps 10 --fuzz} {*cannot be used with -k 0*}
+            } {
+                set cmd [valkeybenchmark $master_host $master_port "$opts -t set"]
+                catch { exec {*}$cmd } error
+                assert_match $err $error
+            }
+        }
+
         # tls specific tests
         if {$::tls} {
             set tls_groups_supported 0

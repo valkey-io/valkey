@@ -51,6 +51,15 @@ start_server {tags {"keyspace"}} {
         assert_equal {} [r keys *]
     }
 
+    test {KEYS and SCAN with a literal followed by many stars} {
+        # Past 1000 stars, globPatternMatch() defers to stringmatchlen().
+        r set a 1
+        set pattern a[string repeat * 1001]
+        assert_equal {a} [r keys $pattern]
+        assert_equal {0 a} [r scan 0 match $pattern count 100]
+        r del a
+    } {1}
+
     test {KEYS on a flushed DB does not leak a rehashing pause} {
         r set foo bar
         r flushdb sync

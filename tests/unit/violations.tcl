@@ -170,3 +170,21 @@ start_server [list overrides [list save ""] tags {"sort large-memory"}] {
     } {PONG} {cluster:skip}
 }
 } ;# run_solo
+
+# KEYS and SCAN MATCH with a pattern >= 2^31 bytes.
+# Both commands keep the pattern length as int, which is negative for a
+# pattern of INT_MAX+2 bytes. globPatternInit() took that length as size_t
+# and read past the pattern.
+run_solo {glob-pattern-overflow} {
+start_server [list overrides [list save ""] tags {"keyspace large-memory"}] {
+    test {KEYS and SCAN with a >=2^31-byte pattern do not read out of bounds} {
+        r config set proto-max-bulk-len 3000000000
+        r config set client-query-buffer-limit 3000000000
+        r write "*2\r\n\$4\r\nKEYS\r\n"
+        assert_equal {} [write_big_bulk 2147483649] ;# INT_MAX + 2 bytes
+        r write "*4\r\n\$4\r\nSCAN\r\n\$1\r\n0\r\n\$5\r\nMATCH\r\n"
+        assert_equal {0 {}} [write_big_bulk 2147483649]
+        r ping
+    } {PONG}
+}
+} ;# run_solo

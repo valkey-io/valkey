@@ -1042,8 +1042,8 @@ int forklessSaveToSockets(int req, int rdbver) {
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
         serverAssert(c->repl_data);
-        if (c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END &&
-            isReplicaInCohort(c, req, rdbver, ALGO_NONE)) {
+        replCohortKey cohort_key = {req, rdbver, ALGO_NONE};
+        if (c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END && isReplicaInCohort(c, &cohort_key)) {
             client_ids = sdscatprintf(client_ids, " %s (client %llu)", replicationGetReplicaName(c),
                                       (unsigned long long)c->id);
             listAddNodeTail(saveInfo->u.repl.clients, c);

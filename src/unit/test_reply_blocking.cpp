@@ -45,6 +45,7 @@ static void initReplyBlockingForTest(void) {
     uncommittedKeysInitPending();
     initTaskTypes();
     server.reply_blocking.previous_acked_offset = -1;
+    server.reply_blocking.last_data_write_repl_offset = 0;
     server.reply_blocking.clients_waiting_ack = listCreate();
     postCommitTaskInitLists();
     server.reply_blocking.clients_blocked = 0;
@@ -621,6 +622,7 @@ TEST_F(SyncReplicationTest, FunctionStoreUncommittedTracking) {
     /* Mark uncommitted */
     server.execution_nesting = 0;
     server.primary_repl_offset = 100;
+    replyBlockingRecordDataWrite();
     handleUncommittedFunctionStore();
     ASSERT_TRUE(isUncommittedFunctionStore());
     ASSERT_EQ(getFuncStoreBlockingOffset(), 100);
@@ -766,6 +768,7 @@ TEST_F(FullReplyBlockingTest, BeforeCommandTrackReplOffset) {
     c->cmd = &readonly_cmd;
 
     server.primary_repl_offset = 500;
+    replyBlockingRecordDataWrite();
     recordReplOffsetBaseline(c);
 
     /* pre_call_replication_offset should be snapshotted */
@@ -790,6 +793,7 @@ TEST_F(SyncReplicationTest, PreCommandExecReplyBlockingDisabled) {
     server.aof_state = AOF_OFF;
     server.aof_fsync = AOF_FSYNC_EVERYSEC;
     server.primary_repl_offset = 555;
+    replyBlockingRecordDataWrite();
 
     beginCommandReplyBlocking(c);
     /* beginCommandReplyBlocking always resets current_command_repl_offset to -1 */
@@ -814,6 +818,7 @@ TEST_F(FullReplyBlockingTest, PreCommandExecReplyBlockingEnabledOnPrimary) {
     c->bufpos = 7;
     c->reply_blocking_state.current_command_repl_offset = 88;
     server.primary_repl_offset = 1234;
+    replyBlockingRecordDataWrite();
 
     beginCommandReplyBlocking(c);
     /* current_command_repl_offset should be reset to -1 */
@@ -911,9 +916,11 @@ TEST_F(FullReplyBlockingTest, UntrackedCommandIsNeverHeld) {
 
     server.reply_blocking.previous_acked_offset = 50;
     server.primary_repl_offset = 100;
+    replyBlockingRecordDataWrite();
     beginCommandReplyBlocking(c);
     ASSERT_FALSE(c->reply_blocking_state.offset.recorded);
     server.primary_repl_offset = 110;
+    replyBlockingRecordDataWrite();
     c->reply_blocking_state.current_command_repl_offset = 110;
     finalizeCommandReplyBlocking(c);
     ASSERT_EQ(listLength(server.reply_blocking.clients_waiting_ack), 0u);
@@ -953,6 +960,7 @@ TEST_F(SyncReplicationTest, HandleUncommittedFunctionStoreInsideTransaction) {
     /* Inside a transaction (execution_nesting > 0): should only set the flag */
     server.execution_nesting = 1;
     server.primary_repl_offset = 300;
+    replyBlockingRecordDataWrite();
     handleUncommittedFunctionStore();
     ASSERT_TRUE(server.reply_blocking.processed_func_write_in_transaction);
     ASSERT_EQ(server.reply_blocking.func_store_blocking_offset, -1);
@@ -961,6 +969,7 @@ TEST_F(SyncReplicationTest, HandleUncommittedFunctionStoreInsideTransaction) {
     server.execution_nesting = 0;
     server.reply_blocking.processed_func_write_in_transaction = false;
     server.primary_repl_offset = 400;
+    replyBlockingRecordDataWrite();
     handleUncommittedFunctionStore();
     ASSERT_FALSE(server.reply_blocking.processed_func_write_in_transaction);
     ASSERT_EQ(server.reply_blocking.func_store_blocking_offset, 400);
@@ -1025,6 +1034,7 @@ TEST_F(FullReplyBlockingTest, KeyspaceNotifyTaskCopiesEventString) {
     ASSERT_EQ(listLength(server.reply_blocking.tasks_waiting_ack[POST_COMMIT_KEYSPACE_NOTIFY_TASK]), 0u);
     ASSERT_TRUE(hasPendingDeferredTasks());
     server.primary_repl_offset = 120; /* the DEL propagated */
+    replyBlockingRecordDataWrite();
     certifyPendingDeferredTasks();
     ASSERT_FALSE(hasPendingDeferredTasks());
     ASSERT_EQ(listLength(server.reply_blocking.tasks_waiting_ack[POST_COMMIT_KEYSPACE_NOTIFY_TASK]), 1u);
@@ -1637,6 +1647,7 @@ TEST_F(FuncStoreModuleUnitTest, ModuleFunctionLoadHoldsNextFunctionRead) {
     server.execution_nesting = 0;
     server.also_propagate.numops = 0;
     server.primary_repl_offset = 200;
+    replyBlockingRecordDataWrite();
     replyBlockingStampExecutionUnit();
 
     /* The library change is at offset 200, which is not durable (acked 100). */
@@ -1771,6 +1782,7 @@ static client *runReexecutedPop(struct serverCommand *cmd, robj *key, long long 
     server.execution_nesting = 0;
     server.also_propagate.numops = 0;
     server.primary_repl_offset = pop_offset;
+    replyBlockingRecordDataWrite();
     replyBlockingStampExecutionUnit();
     c->flag.reexecuting_command = 0;
     server.current_client = nullptr;
@@ -1939,6 +1951,7 @@ TEST_F(FullReplyBlockingTest, SlotImportKeyNotStampedByInterveningUnit) {
     /* Control: without an intervening unit the import write gets the
      * post-import offset, as designed. */
     server.primary_repl_offset = 100;
+    replyBlockingRecordDataWrite();
     server.reply_blocking.previous_acked_offset = 100;
     server.current_client = import_client;
     ASSERT_TRUE(replyBlockingIsSlotImportRunning());
@@ -1948,7 +1961,8 @@ TEST_F(FullReplyBlockingTest, SlotImportKeyNotStampedByInterveningUnit) {
                                       server.reply_blocking.previous_acked_offset),
               LLONG_MAX);
     server.primary_repl_offset = 150; /* replicationFeedStreamFromSlotImport */
-    replyBlockingStampSlotImport();   /* commandProcessed() */
+    replyBlockingRecordDataWrite();
+    replyBlockingStampSlotImport(); /* commandProcessed() */
     ASSERT_EQ(getUncommittedKeyOffset((sds)objectGetVal(key_a), server.db[0],
                                       server.reply_blocking.previous_acked_offset),
               150);
@@ -1974,6 +1988,7 @@ TEST_F(FullReplyBlockingTest, SlotImportKeyNotStampedByInterveningUnit) {
 
     /* 4. commandProcessed: the import stream is fed (P' = 200), stamp. */
     server.primary_repl_offset = 200;
+    replyBlockingRecordDataWrite();
     replyBlockingStampSlotImport();
     server.current_client = old_current_client;
 
@@ -2076,6 +2091,7 @@ TEST_F(FullReplyBlockingTest, AbandonedSlotImportStampIsSettledBeforeSleep) {
     robj *later = createStringObject("later-write", 11);
 
     server.primary_repl_offset = 100;
+    replyBlockingRecordDataWrite();
     server.reply_blocking.previous_acked_offset = 100;
     server.current_client = import_client;
     trackModifiedKey(server.db[0], imported);
@@ -2088,6 +2104,7 @@ TEST_F(FullReplyBlockingTest, AbandonedSlotImportStampIsSettledBeforeSleep) {
 
     /* A later unit of another client is stamped at its own offset. */
     server.primary_repl_offset = 150;
+    replyBlockingRecordDataWrite();
     server.current_client = other;
     trackModifiedKey(server.db[0], later);
     postExecutionUnitOperations();
@@ -2146,5 +2163,77 @@ TEST_F(FullReplyBlockingTest, PromotionWithFeatureOffDropsKeptTracking) {
     listRelease(server.replicas);
     server.clients = old_clients;
     server.main_thread_id = old_main_thread;
+    __atomic_store_n(&server.fsynced_reploff_pending, old_pending, __ATOMIC_RELAXED);
+}
+
+/* Ephemeral replication-only traffic (PUBLISH, SPUBLISH, PING, REPLCONF GETACK,
+ * CLUSTER SETSLOT) advances server.primary_repl_offset without calling
+ * replyBlockingRecordDataWrite(). Verify that reply blocking and Pub/Sub
+ * dependency tracking stay anchored at last_data_write_repl_offset, while real
+ * data writes still hold replies and Pub/Sub pushes until durable. */
+TEST_F(FullReplyBlockingTest, EphemeralReplicationOffsetDoesNotHoldPubSubOrReplies) {
+    monotonicInit(); /* blockLastResponseIfExist() starts the blocked-reply timer */
+    long long old_pending = __atomic_load_n(&server.fsynced_reploff_pending, __ATOMIC_RELAXED);
+    int old_aof_fd = server.aof_fd;
+    server.aof_fd = -1;
+
+    struct serverCommand write_cmd;
+    memset(&write_cmd, 0, sizeof(write_cmd));
+    write_cmd.declared_name = (char *)"exec";
+    write_cmd.flags = CMD_WRITE;
+
+    client *c = (client *)zcalloc(sizeof(client));
+    c->reply = listCreate();
+    replyBlockingClientInit(c);
+    c->cmd = &write_cmd;
+
+    /* Baseline: durable data write at offset 100. */
+    server.primary_repl_offset = 100;
+    replyBlockingRecordDataWrite();
+    server.fsynced_reploff = 100;
+    __atomic_store_n(&server.fsynced_reploff_pending, (long long)100, __ATOMIC_RELAXED);
+    server.reply_blocking.previous_acked_offset = 100;
+
+    EXPECT_EQ(replyBlockingCurrentWriteOffset(), 100);
+    EXPECT_EQ(replyBlockingPublishHoldOffset(), -1);
+
+    /* Ephemeral replication-only traffic advances primary_repl_offset to 150
+     * without recording a data write: neither Pub/Sub nor replies are held. */
+    beginCommandReplyBlocking(c);
+    c->bufpos += 5;
+    server.primary_repl_offset = 150;
+    EXPECT_EQ(replyBlockingCurrentWriteOffset(), 100);
+    EXPECT_EQ(replyBlockingPublishHoldOffset(), -1);
+    finalizeCommandReplyBlocking(c);
+    EXPECT_EQ(listLength(server.reply_blocking.clients_waiting_ack), 0u);
+    EXPECT_EQ(listLength(c->reply_blocking_state.blocked_responses), 0u);
+
+    /* A real data write advances primary_repl_offset to 200 and records a data
+     * write: both Pub/Sub and the command reply must be held at offset 200. */
+    beginCommandReplyBlocking(c);
+    c->bufpos += 5;
+    server.primary_repl_offset = 200;
+    replyBlockingRecordDataWrite();
+    EXPECT_EQ(replyBlockingCurrentWriteOffset(), 200);
+    EXPECT_EQ(replyBlockingPublishHoldOffset(), 200);
+    finalizeCommandReplyBlocking(c);
+    EXPECT_EQ(listLength(server.reply_blocking.clients_waiting_ack), 1u);
+    EXPECT_EQ(listLength(c->reply_blocking_state.blocked_responses), 1u);
+    if (listLength(c->reply_blocking_state.blocked_responses) == 1u) {
+        blockedResponse *br = (blockedResponse *)listNodeValue(listFirst(c->reply_blocking_state.blocked_responses));
+        EXPECT_EQ(br->primary_repl_offset, 200);
+    }
+
+    /* Demotion clears last_data_write_repl_offset; promotion re-seeds it. */
+    replyBlockingClientReset(c);
+    listRelease(c->reply);
+    zfree(c);
+
+    replyBlockingClearPrimaryState(false);
+    EXPECT_EQ(replyBlockingCurrentWriteOffset(), 0);
+    replyBlockingOnPromotion();
+    EXPECT_EQ(replyBlockingCurrentWriteOffset(), 200);
+
+    server.aof_fd = old_aof_fd;
     __atomic_store_n(&server.fsynced_reploff_pending, old_pending, __ATOMIC_RELAXED);
 }

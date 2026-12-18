@@ -6,6 +6,8 @@ By default, it stores the results in the `destination` sorted set with their geo
 
 When using the `STOREDIST` option, the command stores the items in a sorted set populated with their distance from the center of the circle, box or polygon, as a floating-point number, in the same unit specified for that shape.
 
+The `ASC` and `DESC` options do not change the order of members in the destination sorted set, which is ordered by score. They only affect which members are stored when combined with `COUNT` without `ANY`: `ASC` (the default with `COUNT`) stores the nearest matching members, up to the given count, while `DESC` stores the farthest. Without `COUNT`, all matching members are stored, so `ASC` and `DESC` have no effect.
+
 ## Reply
 
 Integer: the number of elements in the resulting set
@@ -15,7 +17,7 @@ Integer: the number of elements in the resulting set
 ```
 127.0.0.1:6379> GEOADD Sicily 13.361389 38.115556 "Palermo" 15.087269 37.502669 "Catania"
 (integer) 2
-127.0.0.1:6379> GEOADD Sicily 12.758489 38.788135 "edge1"   17.241510 38.788135 "edge2" 
+127.0.0.1:6379> GEOADD Sicily 12.758489 38.788135 "edge1"   17.241510 38.788135 "edge2"
 (integer) 2
 127.0.0.1:6379> GEOSEARCHSTORE key1 Sicily FROMLONLAT 15 37 BYBOX 400 400 km ASC COUNT 3
 (integer) 3

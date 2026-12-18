@@ -78,6 +78,15 @@ In command arguments, the following placeholders are substituted:
 **`-d`** _size_
 : Data size of SET/GET value in bytes (default 3)
 
+**`--keysize`** _size_
+: Total key length in bytes for the built-in tests that use the
+  `key:__rand_int__` key (SET, GET, MSET, MGET). The key becomes 'a'
+  padding followed by `__rand_int__`, with the cluster hash tag kept
+  and counted. Minimum 12, or 18 in cluster mode. Smaller sizes are
+  raised to the minimum with a warning. Default 0 keeps the
+  `key:__rand_int__` form. Ignored when a command is supplied on the
+  command line.
+
 **`--dbnum`** _db_
 : SELECT the specified db number (default 0)
 
@@ -131,6 +140,16 @@ In command arguments, the following placeholders are substituted:
   `__rand_1st__` through `__rand_9th__` are available with independent counters.
   Used to create expected number of elements with multiple replacements.
   Example: `ZADD myzset __rand_int__ element:__rand_1st__`
+
+**`--zipfian`** _alpha_
+: Modifies the -r argument to draw `__rand_int__` keys from a
+  Zipfian distribution over the keyspace instead of drawing them
+  uniformly, so low numbered keys are hit far more often. _alpha_ is
+  the exponent, 1.0 is a common choice. Higher alpha means more skew.
+  With `-r 1000000` and alpha 1.0, the top 1% of keys get about 68%
+  of requests and the top 10% get about 84%. Requires `-r`, and
+  `--sequential` takes precedence over it. Not supported with
+  `--dataset`.
 
 **`-P`** _numreq_
 : Pipeline _numreq_ requests. Default 1 (no pipeline).

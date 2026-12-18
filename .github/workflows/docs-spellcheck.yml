@@ -1,0 +1,37 @@
+# Spellcheck for docs/ with spellchecker-cli, ported from valkey-doc.
+# typos (spell-check.yml) skips docs/; see .config/typos.toml.
+name: Docs Spellcheck
+
+on:
+  push:
+    paths:
+      - 'docs/**'
+      - '.config/spellchecker*'
+      - '.github/workflows/docs-spellcheck.yml'
+  pull_request:
+    paths:
+      - 'docs/**'
+      - '.config/spellchecker*'
+      - '.github/workflows/docs-spellcheck.yml'
+
+concurrency:
+  group: docs-spellcheck-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  spellcheck:
+    name: Docs Spellcheck
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Spellcheck docs
+        uses: tbroadley/spellchecker-cli-action@8369e98753c0d2c3a3c76fb4519d9056d1d4b129 # v1
+        with:
+          files: docs/commands/*.md docs/topics/*.md
+          config: .config/spellchecker.yml

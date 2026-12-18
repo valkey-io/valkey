@@ -245,11 +245,21 @@ What each event does to an in-flight key:
 | :---- | :---- | :---- |
 | Read or write command on the key | The client blocks until the put completes, then the value is fetched back and the command runs. | The client blocks on the request already in flight. No second get. After a delete, the command sees no key. |
 | Metadata command, such as `EXPIRE` or `PERSIST` | Blocks until the put completes, then runs on the key. | Blocks until the fetch completes, then runs. |
-| `DEL`, `UNLINK` | Blocks until the put completes, then submits a delete to the storage engine and removes the key when it completes. | Blocks until the fetch completes, then deletes the key. The fetch consumed the record. |
+| `DEL`, `UNLINK` | Blocks until the put completes. Then it removes the key and submits a delete for the record. | Blocks until the fetch completes, then deletes the key. The fetch consumed the record. |
 | Expiry, active or lazy | Skipped. Expiry only acts on `ONLY_MEMORY` and `ONLY_FLASH` keys. The key expires on the next pass after the completion. | Skipped, same rule. |
 | Eviction pool pop | Skipped. The pool filter accepts only `ONLY_MEMORY` and `ONLY_FLASH` keys, so the pop takes the next entry. | Skipped, same rule. |
 | Second spill of the same key | Cannot happen. The spill candidate filter requires `ONLY_MEMORY`. | Cannot happen. |
 | Crash | The record is lost with the process. Nothing was durable, see [Properties](#properties-and-guarantees). | Same. |
+
+### Deleting a key
+
+`DEL` and `UNLINK` need no value. On a key whose value is in the storage engine they run without a fetch. The key leaves the keyspace, the client gets its reply and the command is replicated. The record in the storage engine is deleted afterwards. On a key in flight they wait for the request to complete first, like any command.
+
+- **The entry is set aside.** The valkey server keeps the removed entry until the delete completes, then frees it.
+- **The name is held.** Until the delete completes, a new key of that name is not spilled. Spill selection skips it.
+- **A full queue defers the delete.** The delete waits and is submitted before any new spill.
+- **A command that is refused or never runs changes nothing.** The record is only deleted after the key is gone.
+- **Flush and save settle them first.** `FLUSHDB`, `FLUSHALL` and a save wait for every outstanding delete, so memory and the storage engine agree before they start, see [Snapshotting](#9-snapshotting).
 
 ## 2. Spilling
 
@@ -597,7 +607,7 @@ Per policy:
 
 The TTL lives on the key in memory. The storage engine stores no time and never expires anything. Keys with a TTL spill like any other key.
 
-**An expired key in the storage engine is deleted without a fetch.** Fetching a value only to drop it costs a device read for nothing. The valkey server removes the key and sends a delete to the storage engine. While the delete is in flight the key is `COPYING_TO_MEMORY` and logically gone: no command may read or write it, and it never comes back.
+**An expired key in the storage engine is deleted without a fetch.** Fetching a value only to drop it costs a device read for nothing. The valkey server sends a delete to the storage engine and removes the key when it completes. While the delete is in flight the key is `COPYING_TO_MEMORY` and logically gone: no command may read or write it, and it never comes back.
 
 | Path | Key in memory | Key in the storage engine |
 | :---- | :---- | :---- |
@@ -612,7 +622,7 @@ The TTL lives on the key in memory. The storage engine stores no time and never 
 
 - Commands wait for the delete to complete. They then see no key, and no `SET` or new spill of that name can land before the delete.
 - Upstream's expiry policy decides whether to delete. Tiering only changes how.
-- `FLUSHDB` and `FLUSHALL` drain deletes in flight first, because they drop the keys those completions look up. `SWAPDB` needs no drain: requests and completions carry the physical database id, which a swap does not change, and blocked clients are tracked by key name.
+- `FLUSHDB` and `FLUSHALL` drain every delete first, in flight or waiting for a queue slot, from expiry and from `DEL` or `UNLINK`. An expiry completion looks up a key the flush would drop. A `DEL` leaves an entry set aside and a record still to delete, and the flush starts only when both layers are settled. `SWAPDB` needs no drain: requests and completions carry the physical database id, which a swap does not change, and blocked clients are tracked by key name.
 
 ## 8. Built-in and module storage engines
 
@@ -674,7 +684,7 @@ BGSAVE
 **The cut.**
 
 - `BGSAVE` does not return to the event loop before the cut. From `BGSAVE` to the cut the main thread only polls completions. It runs no command and submits no spill, so no write lands in that window.
-- The cut is the moment the last request in flight completes. At that moment every value is in memory or in the storage engine, and none is in motion.
+- The cut is the moment the last request in flight completes. Deletes waiting for a queue slot are submitted and counted as in flight. At that moment every value is in memory or in the storage engine, none is in motion, and every record in the storage engine has a key.
 - At the cut the storage engine starts its stream, and the valkey server forks or starts the background iteration thread. Both sides see the dataset as of that moment.
 - The wait has no deadline. An accepted request always completes, so the wait lasts as long as the requests in flight, about one device read in practice. A storage engine that never completes a request is a hung storage engine, see [Failure Modes](#failure-modes).
 
@@ -716,7 +726,7 @@ How it works, in four steps:
 
 **Loading on the replica.** The replica loads into memory and spills under its own `maxmemory` as it goes. A replica with less memory than its primary holds more in the storage engine, so its storage engine is sized for that.
 
-**Steady state.** The replica applies the primary's commands in order. The replication client itself never blocks. Each command is handed to a fake client from a pool. A fake client whose key is in the replica's storage engine blocks on the fetch like any client, and a queue keeps the commands in stream order. Each fake client carries the offset of its command, and the replica's applied offset moves only when that command has run. So the offset never passes a command that waits on a fetch, and `WAIT` and synchronous replication count only writes the replica has applied. A primary's expiry or eviction of a key whose value is in the storage engine arrives as `DEL`. The replica deletes its key and its record.
+**Steady state.** The replica applies the primary's commands in order. The replication client itself never blocks. Each command is handed to a fake client from a pool. A fake client whose key is in the replica's storage engine blocks on the fetch like any client, and a queue keeps the commands in stream order. Each fake client carries the offset of its command, and the replica's applied offset moves only when that command has run. So the offset never passes a command that waits on a fetch, and `WAIT` and synchronous replication count only writes the replica has applied. A primary's expiry or eviction of a key whose value is in the storage engine arrives as `DEL`. The replica removes its key and then deletes its record, with no fetch.
 
 **Failover.** A promoted replica has every key. Values in its storage engine are served from there. Nothing reloads.
 
@@ -731,8 +741,8 @@ Keys stay in memory, so most commands need no tiering awareness. One rule covers
 | Commands | Behavior on a key whose value is in the storage engine |
 | :---- | :---- |
 | **Reads** `GET`, `HGET`, `LRANGE`, `ZSCORE`, `SMEMBERS`, `DUMP`, `SORT`, `GETDEL`, ... | Fetched, then run. The value is promoted to memory. |
-| **Writes** `SET`, `HSET`, `LPUSH`, `INCR`, `APPEND`, `RESTORE`, ... | Fetched, then run. A write that replaces the whole value without reading it, such as a plain `SET`, does not fetch. It submits a delete and runs when the delete completes. The value is never read back or brought into memory. |
-| **Deletes** `DEL`, `UNLINK` | The record deleted and then the key is removed from memory layer, no fetch. |
+| **Writes** `SET`, `HSET`, `LPUSH`, `INCR`, `APPEND`, `RESTORE`, ... | Fetched, then run. This includes a write that replaces the whole value, such as a plain `SET`. A refused write then leaves the old value in place. |
+| **Deletes** `DEL`, `UNLINK` | Run without a fetch. The key is removed, then the record is deleted in the background, see [Deleting a key](#deleting-a-key). |
 | **Metadata only** `EXISTS`, `TYPE`, `TTL`, `PTTL`, `EXPIRETIME`, `EXPIRE`, `PERSIST`, `TOUCH`, `OBJECT IDLETIME`, `OBJECT FREQ` | Run without a fetch. They read or write the key entry only, which is in memory. A command flag marks them, and the fetch check passes them. The list is exact: `OBJECT ENCODING`, `MEMORY USAGE`, `DEBUG OBJECT` and `DUMP` read the value, so they fetch. `TYPE` on a module type reads the type name from the value, so it fetches. A metadata command on a key in flight blocks until the completion, like `DEL`, since `EXPIRE` and `PERSIST` can replace the object. A cold key stays cold when a client only polls it. |
 | **Keyspace scans** `SCAN`, `KEYS`, `DBSIZE`, `RANDOMKEY` | See every key, since every key is in memory. They name no key, so nothing is fetched. |
 | **Multi-key** `MGET`, `SUNIONSTORE`, `RENAME`, `COPY`, `MOVE`, ... | Every value in the storage engine that the command names is fetched, and the client blocks once for all of them. The keys are held in memory until the command runs, so one that lands early is not spilled again. |

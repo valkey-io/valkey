@@ -7663,7 +7663,7 @@ robj *moduleTypeDupOrReply(client *c, robj *fromkey, robj *tokey, int todb, robj
  *             .aof_rewrite = myType_AOFRewriteCallBack,
  *             .free = myType_FreeCallBack,
  *
- *             // Optional fields
+ *             // Other optional fields
  *             .digest = myType_DigestCallBack,
  *             .mem_usage = myType_MemUsageCallBack,
  *             .aux_load = myType_AuxRDBLoadCallBack,
@@ -7679,6 +7679,14 @@ robj *moduleTypeDupOrReply(client *c, robj *fromkey, robj *tokey, int todb, robj
  *             .unlink2 = myType_UnlinkCallBack2,
  *             .copy2 = myType_CopyCallback2,
  *         }
+ *
+ *   All callbacks are optional, but a type that omits a callback cannot
+ *   support the operations that need it. In particular, a type without
+ *   `rdb_save` cannot be persisted or replicated: any key of such a type
+ *   makes RDB saves and full syncs fail. A type without `rdb_load` cannot
+ *   be loaded from RDB files, a type without `aof_rewrite` cannot be
+ *   rewritten in a command-driven AOF rewrite, and a type without `free`
+ *   cannot release its values.
  *
  * * **rdb_load**: A callback function pointer that loads data from RDB files.
  * * **rdb_save**: A callback function pointer that saves data to RDB files.
@@ -8319,6 +8327,9 @@ void *VM_LoadDataTypeFromStringEncver(const ValkeyModuleString *str, const modul
     ValkeyModuleIO io;
     void *ret;
 
+    /* Modules may omit rdb_load. Return NULL and let the module report the error. */
+    if (mt == NULL || mt->rdb_load == NULL) return NULL;
+
     rioInitWithBuffer(&payload, objectGetVal(str));
     moduleInitIOContext(&io, (moduleType *)mt, &payload, NULL, -1);
 
@@ -8350,6 +8361,9 @@ void *VM_LoadDataTypeFromString(const ValkeyModuleString *str, const moduleType 
 ValkeyModuleString *VM_SaveDataTypeToString(ValkeyModuleCtx *ctx, void *data, const moduleType *mt) {
     rio payload;
     ValkeyModuleIO io;
+
+    /* Modules may omit rdb_save. Return NULL and let the module report the error. */
+    if (mt == NULL || mt->rdb_save == NULL) return NULL;
 
     rioInitWithBuffer(&payload, sdsempty());
     moduleInitIOContext(&io, (moduleType *)mt, &payload, NULL, -1);

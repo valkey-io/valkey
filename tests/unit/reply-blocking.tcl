@@ -285,15 +285,16 @@ foreach provider_mode {aof} {
 
                 # Busy read-only script forces the server into processEventsWhileBlocked.
                 set busy [valkey_deferring_client -1]
+                set loglines [count_log_lines -1]
                 $busy eval {while true do end} 0
 
                 # Confirm the re-entrant event loop is actually running: while busy,
                 # the server answers other clients with -BUSY from beforeSleep re-entry.
-                wait_for_condition 50 100 {
-                    [catch {$primary ping} e] == 1 && [string match "BUSY*" $e]
-                } else {
-                    fail "Busy script did not enter processEventsWhileBlocked"
-                }
+                # Wait for the script to time out before talking to the primary: a
+                # command read in the same IO threads batch as the script only runs
+                # after the script ends, and would never get its -BUSY reply.
+                wait_for_log_messages -1 {"*Slow script detected*"} $loglines 100 100
+                assert_error {BUSY*} {$primary ping}
 
                 # Give the re-entrant beforeSleep several iterations to (not) flush it.
                 after 200
@@ -2637,6 +2638,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         for {set i 0} {$i < 4} {incr i} { r set rbmon:filler $big }
         r DEBUG reply-blocking-pause aof
         set busy [valkey_deferring_client]
+        set loglines [count_log_lines 0]
         $busy eval {
             redis.call('set', KEYS[1], 'monitored-write')
             local t = redis.call('time')
@@ -2646,11 +2648,11 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
             end
             return 1
         } 1 rbmon:busy
-        wait_for_condition 100 20 {
-            [catch {r ping} e] == 1 && [string match {BUSY*} $e]
-        } else {
-            fail "script did not become busy"
-        }
+        # Wait for the script to time out before talking to the server: a
+        # command read in the same IO threads batch as the script only runs
+        # after the script ends, and would never get its -BUSY reply.
+        wait_for_log_messages 0 {"*Slow script detected*"} $loglines 100 20
+        assert_error {BUSY*} {r ping}
         uplevel 1 $during
         set fd [$mon channel]
         fconfigure $fd -blocking 0 -translation binary
@@ -3034,6 +3036,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         $busy set ab:before x
         wait_for_condition 50 20 {[s master_repl_offset] > $off0} else {fail "write not applied"}
         set off_before [s master_repl_offset]
+        set loglines [count_log_lines 0]
         $busy eval {
             redis.call('set', KEYS[1], 'v')
             local t = redis.call('time')
@@ -3043,11 +3046,11 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
             end
             return 1
         } 1 ab:k
-        wait_for_condition 100 20 {
-            [catch {r ping} e] == 1 && [string match {BUSY*} $e]
-        } else {
-            fail "script did not become busy"
-        }
+        # Wait for the script to time out before talking to the server: a
+        # command read in the same IO threads batch as the script only runs
+        # after the script ends, and would never get its -BUSY reply.
+        wait_for_log_messages 0 {"*Slow script detected*"} $loglines 100 20
+        assert_error {BUSY*} {r ping}
         # CLIENT ID is allowed while the script runs, and is finalized then.
         set other [valkey_deferring_client]
         $other client id

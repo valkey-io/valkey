@@ -13,6 +13,27 @@ proc getlru {key} {
     fail "Can't get LRU info with DEBUG OBJECT"
 }
 
+# Returns the name made of "xread", a NUL byte and 'i' as four hex digits.
+proc xread_name_with_nul_byte {i} {
+    return "xread\x00[format %04x $i]"
+}
+
+# Counts the names made of "xread", a NUL byte and four hex digits that
+# COMMAND INFO looks up as a command.
+proc count_names_with_nul_byte_found {} {
+    set found 0
+    for {set i 0} {$i <= 0xffff} {incr i 256} {
+        set names {}
+        for {set j $i} {$j < $i + 256} {incr j} {
+            lappend names [xread_name_with_nul_byte $j]
+        }
+        foreach info [r command info {*}$names] {
+            if {$info ne {}} {incr found}
+        }
+    }
+    return $found
+}
+
 start_server {tags {"introspection"}} {
     test {COMMAND DOCS allows XX with GT or LT for expiry commands} {
         foreach command {expire expireat pexpire pexpireat} {
@@ -344,6 +365,17 @@ start_server {tags {"introspection"}} {
         assert_equal {{}} [r command info config|get|key]
     }
 
+    test {COMMAND INFO of a name that continues after a NUL byte} {
+        # The name alone is found, whatever its case.
+        assert_equal xread [lindex [r command info XREAD] 0 0]
+
+        # A name that continues after a NUL byte is another name. The command
+        # table has a few hundred buckets and a lookup compares its name with
+        # the names in one of them, so many of these names reach the compare
+        # with "xread".
+        assert_equal 0 [count_names_with_nul_byte_found]
+    }
+
     test {COMMAND INFO subcommands field uses array not set type in RESP3 for commands with no subcommands} {
         r hello 3
         r readraw 1
@@ -387,3 +419,12 @@ start_server {tags {"introspection"}} {
     }
 
 }
+
+test {COMMAND INFO of a command renamed to a name with a NUL byte} {
+    start_server {tags {"introspection"} overrides {rename-command {xread "xread\x00beef"}}} {
+        # Of the names that differ only after the NUL byte, the one the
+        # command was renamed to is the only one found.
+        assert_equal xread [lindex [r command info [xread_name_with_nul_byte 0xbeef]] 0 0]
+        assert_equal 1 [count_names_with_nul_byte_found]
+    }
+} {} {external:skip}

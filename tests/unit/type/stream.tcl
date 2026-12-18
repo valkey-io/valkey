@@ -128,6 +128,37 @@ start_server {
         assert {$seq == 1}
     }
 
+    test {XADD parses the sequence part of an ID as an unsigned 64 bit integer} {
+        # Everything after the first '-' of an explicit ID is handed as is to
+        # string2ull(), and XADD replies with the ID it parsed.
+        foreach {seq expected} {
+            0                     0
+            18446744073709551615  18446744073709551615
+            +5                    5
+            +18446744073709551615 18446744073709551615
+            { 5}                  5
+        } {
+            # A leading '+' or whitespace is still accepted via strtoull().
+            r DEL mystream
+            assert_equal "1-$expected" [r XADD mystream "1-$seq" a b]
+        }
+
+        # An overflow and negative values are out of range. A negative value
+        # below LLONG_MIN, with or without leading whitespace, must not wrap
+        # through the strtoull() fallback.
+        r DEL mystream
+        foreach seq {
+            18446744073709551616
+            -1
+            -9223372036854775809
+            -18446744073709551615
+            { -18446744073709551615}
+        } {
+            assert_error {*Invalid stream ID specified*} {r XADD mystream "1-$seq" a b}
+        }
+        assert_equal 0 [r EXISTS mystream]
+    }
+
     test {XADD with MAXLEN option} {
         r DEL mystream
         for {set j 0} {$j < 1000} {incr j} {
@@ -777,6 +808,19 @@ start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-
         r debug loadaof
         r XADD mystream * xitem v
         assert {[r xlen mystream] == 72}
+    }
+}
+
+start_server {tags {"stream needs:debug"} overrides {appendonly yes stream-node-max-entries 2}} {
+    test {XTRIM that leaves a node with no live entries can propagate correctly} {
+        r XADD s 1-0 f v
+        r XADD s 2-0 f v
+        r XDEL s 2-0
+        assert_equal 1 [r XTRIM s MINID 2-0]
+        assert_equal 0 [r XTRIM s MINID 3-0]
+        set keys [dict get [r XINFO STREAM s] radix-tree-keys]
+        r debug loadaof
+        assert_equal $keys [dict get [r XINFO STREAM s] radix-tree-keys]
     }
 }
 

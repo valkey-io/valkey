@@ -1773,44 +1773,34 @@ void syncCommand(client *c) {
         client *replica;
         listNode *ln;
         listIter li;
-        int rdbonly_no_share = 0;
 
         listRewind(server.replicas, &li);
         while ((ln = listNext(&li))) {
             replica = ln->value;
             /* If the client needs a buffer of commands, we can't use
              * a replica without replication buffer. */
-            if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_END)
-                continue;
-            /* The FULLRESYNC offset must describe the RDB snapshot being
-             * sent, which only holds when the attaching replica gets the
-             * trigger's output buffer copied below. rdb-only requesters skip
-             * that copy and an rdb-only trigger has no buffer to copy from,
-             * so rdb-only syncs never share a BGSAVE in either direction. */
-            if (c->flag.repl_rdbonly || replica->flag.repl_rdbonly) {
-                rdbonly_no_share = 1;
-                continue;
-            }
-            /* Match the running save's negotiated wire codec, since its file is
-             * sent verbatim. Preserve exact requirements and compare the other
-             * capabilities independently of compression. */
-            int trigger_capa = replica->repl_data->replica_capa & ~REPLICA_CAPA_COMPRESSION_MASK;
-            if ((c->repl_data->replica_capa & trigger_capa) == trigger_capa &&
-                c->repl_data->replica_req == replica->repl_data->replica_req &&
-                replSelectFullSyncCompression(c->repl_data->replica_capa) == server.rdb_child_sync_algo)
+            if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END &&
+                (!(replica->flag.repl_rdbonly) || (c->flag.repl_rdbonly)))
                 break;
         }
-        if (ln) {
+        /* To attach this replica, we check that it has at least all the
+         * capabilities of the replica that triggered the current BGSAVE and its
+         * exact requirements. Compression capabilities are handled separately:
+         * a replica may join the in-progress disk-based save only when its own
+         * negotiated wire codec equals the codec the save is being written in
+         * (server.rdb_child_sync_algo), since the file is sent verbatim. The
+         * compression capability bits are masked out of the superset check so
+         * that check concerns only the non-compression capabilities. */
+        int trigger_capa = ln ? (replica->repl_data->replica_capa & ~REPLICA_CAPA_COMPRESSION_MASK) : 0;
+        if (ln && ((c->repl_data->replica_capa & trigger_capa) == trigger_capa) &&
+            c->repl_data->replica_req == replica->repl_data->replica_req &&
+            replSelectFullSyncCompression(c->repl_data->replica_capa) == server.rdb_child_sync_algo) {
             /* Perfect, the server is already registering differences for
              * another replica. Set the right state, and copy the buffer.
              * We don't copy buffer if clients don't want. */
             if (!c->flag.repl_rdbonly) copyReplicaOutputBuffer(c, replica);
             replicationSetupReplicaForFullResync(c, replica->repl_data->psync_initial_offset);
             serverLog(LL_NOTICE, "Waiting for end of BGSAVE for SYNC");
-        } else if (rdbonly_no_share) {
-            serverLog(LL_NOTICE,
-                      "rdb-only sync cannot share an in-progress BGSAVE. "
-                      "Waiting for next BGSAVE for SYNC");
         } else {
             /* No way, we need to wait for the next BGSAVE in order to
              * register differences. */

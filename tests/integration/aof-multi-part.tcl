@@ -1726,7 +1726,7 @@ tags {"external:skip"} {
             skip "directory 0300 permissions do not block O_RDONLY open"
         }
 
-        start_server_aof [list dir $test_dir overrides [list aof-disable-auto-gc yes]] {
+        start_server_aof [list dir $test_dir aof-disable-auto-gc yes] {
             set test_aof_dirpath "[get_valkey_dir]/appendonlydir"
             set test_aof_manifest_file "$test_aof_dirpath/appendonly.aof$::manifest_suffix"
 
@@ -1739,8 +1739,8 @@ tags {"external:skip"} {
 
             assert_aof_manifest_content $test_aof_manifest_file {
                 {file appendonly.aof.2.base.rdb seq 2 type b}
-                {file appendonly.aof.1.base.rdb seq 1 type h}
                 {file appendonly.aof.1.incr.aof seq 1 type h}
+                {file appendonly.aof.1.base.rdb seq 1 type h}
                 {file appendonly.aof.2.incr.aof seq 2 type i}
             }
 

@@ -813,10 +813,10 @@ start_server {tags {"tls"}} {
             test_tls_cert_rejection ca-file $tlsdir/ca-notyet.crt {*One or more loaded CA certificates are invalid*} all
 
             # Expired CA certificate directory
-            test_tls_cert_rejection ca-dir $tlsdir/ca-expired {*One or more loaded CA certificates are invalid*} all
+            test_tls_cert_rejection ca-dir $tlsdir/ca-expired {*CA certificate*is invalid*} all
 
             # Not-yet-valid CA certificate directory
-            test_tls_cert_rejection ca-dir $tlsdir/ca-notyet {*One or more loaded CA certificates are invalid*} all
+            test_tls_cert_rejection ca-dir $tlsdir/ca-notyet {*CA certificate*is invalid*} all
 
             # Empty CA certificate directory
             test_tls_cert_rejection ca-dir $tlsdir/ca-empty {*No CA certificates loaded from directory*} all
@@ -1030,6 +1030,29 @@ start_server {tags {"tls"}} {
 
             # With all, the expired CA prevents startup.
             test_tls_cert_rejection ca-file $bundle {*One or more loaded CA certificates are invalid*} all
+        }
+
+        test {TLS: tls-cert-validation all does not trust non-hashed CA directory files} {
+            set tlsdir [file normalize ./tests/tls]
+
+            # The directory holds the valid CA under a plain name, without the subject
+            # hash link that OpenSSL uses to find it during the handshake.
+            set plain_dir [file normalize [tmpfile ca-plain-dir]]
+            file mkdir $plain_dir
+            file copy -force $tlsdir/ca.crt $plain_dir/ca.pem
+
+            # In every mode the directory is accepted at load time, and client
+            # certificates don't verify through it: validation never changes which
+            # CAs are trusted.
+            foreach mode {off leaf all} {
+                test_config_set r tls-cert-validation $mode
+                test_config_set r tls-ca-cert-dir $plain_dir
+                test_config_set r tls-ca-cert-file ""
+                assert_no_match {PONG} [tls_new_conn_ping]
+                r CONFIG SET tls-ca-cert-file $tlsdir/ca.crt
+                r CONFIG SET tls-ca-cert-dir ""
+                assert_equal PONG [tls_new_conn_ping]
+            }
         }
 
         test {TLS: CA directory is used alongside a CA file} {

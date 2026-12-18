@@ -131,18 +131,19 @@ The validation ensures that:
 `tls-cert-validation` selects which certificates must be within their valid
 time period when TLS materials are loaded:
 
-- `off`: skips these additional validity prechecks.
+- `off`: skips these additional validity checks.
 - `leaf` (default): validates the configured leaf certificates
   (`tls-cert-file`, `tls-alt-cert-file` and `tls-client-cert-file`).
 - `all`: validates the configured leaf certificates and every CA certificate
-  loaded from `tls-ca-cert-file` and `tls-ca-cert-dir`. The directory is loaded
-  in full, and an empty directory is rejected. With this option, an expired CA
-  left in the trust store, for example after a CA rotation, prevents Valkey
-  from starting.
+  in `tls-ca-cert-file` and `tls-ca-cert-dir`. Every certificate file in the
+  directory is checked, and an empty directory is rejected. With this option,
+  an expired CA left in the trust store, for example after a CA rotation,
+  prevents Valkey from starting.
 
-These checks only decide whether certificates are accepted at load time. Even
-with `off`, OpenSSL still verifies peer certificates during the TLS handshake
-as usual, including their validity periods.
+These checks only decide whether certificates are accepted at load time. They
+don't change which CAs are trusted. Even with `off`, OpenSSL still verifies
+peer certificates during the TLS handshake as usual, including their validity
+periods.
 
 ## Client certificate authentication
 

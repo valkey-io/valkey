@@ -138,6 +138,31 @@ start_server {} {
 }}
 
 
+start_server {tags {"wait aof network external:skip"} overrides {appendonly {yes} appendfsync {no} auto-aof-rewrite-percentage {0}}} {
+    test {WAITAOF acknowledges the old AOF after a rewrite with appendfsync no} {
+        waitForBgrewriteaof r
+        r set rotated-aof value
+        assert_equal {0 0} [r waitaof 1 0 50]
+
+        assert_equal {Background append only file rewriting started} [r bgrewriteaof]
+        assert_equal {1 0} [r waitaof 1 0 10000]
+    }
+}
+
+start_server {tags {"wait aof network external:skip"} overrides {appendonly {yes} appendfsync {everysec} auto-aof-rewrite-percentage {0}}} {
+    test {WAITAOF does not acknowledge a write before its everysec fsync} {
+        # Sync the fsync clock first: after this WAITAOF the last fsync is
+        # ~now, so the next one is at least a second away and cannot have
+        # covered the write below yet.
+        r set sync 1
+        assert_equal {1 0} [r waitaof 1 0 2000]
+
+        r set fresh 1
+        assert_equal {0 0} [r waitaof 1 0 50]
+        assert_equal {1 0} [r waitaof 1 0 2000]
+    }
+}
+
 tags {"wait aof network external:skip"} {
     start_server {overrides {appendonly {yes} auto-aof-rewrite-percentage {0}}} {
         set master [srv 0 client]

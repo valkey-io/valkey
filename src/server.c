@@ -72,6 +72,7 @@
 #include <sys/un.h>
 #include <limits.h>
 #include <float.h>
+#include <ctype.h>
 #include <sys/utsname.h>
 #include <locale.h>
 #include <sys/socket.h>
@@ -391,8 +392,8 @@ int hashtableSdsKeyCompare(const void *key1, const void *key2) {
     return sdslen(sds1) != sdslen(sds2) || sdscmp(sds1, sds2);
 }
 
-/* A case insensitive version used for the command lookup table and other
- * places where case insensitive non binary-safe comparison is needed. */
+/* A case-insensitive version used in places where case insensitive non
+ * binary-safe comparison is needed. */
 int dictSdsKeyCaseCompare(const void *key1, const void *key2) {
     return strcasecmp(key1, key2) == 0;
 }
@@ -529,6 +530,22 @@ const void *hashtableCommandGetOriginalName(const void *element) {
     return command->fullname;
 }
 
+/* Case-insensitive compare function for command names, which are sds strings.
+ * It is binary safe like the hash function of the command tables: two names
+ * match only if they have the same length, so a name that continues after a
+ * NUL byte doesn't match the name that ends there. Returns 0 when names match. */
+static int hashtableCommandNameCompare(const void *key1, const void *key2) {
+    size_t l1, l2;
+    l1 = sdslen((sds)key1);
+    l2 = sdslen((sds)key2);
+    if (l1 != l2) return 1;
+    const unsigned char *s1 = key1, *s2 = key2;
+    for (size_t j = 0; j < l1; j++) {
+        if (tolower(s1[j]) != tolower(s2[j])) return 1;
+    }
+    return 0;
+}
+
 const void *hashtableSubcommandGetKey(const void *element) {
     struct serverCommand *command = (struct serverCommand *)element;
     return command->declared_name;
@@ -639,13 +656,13 @@ hashtableType kvstoreExpiresHashtableType = {
 /* Command set, hashed by current command name, stores serverCommand structs. */
 hashtableType commandSetType = {.entryGetKey = hashtableCommandGetCurrentName,
                                 .hashFunction = dictSdsCaseHash,
-                                .keyCompare = hashtableStringKeyCaseCompare,
+                                .keyCompare = hashtableCommandNameCompare,
                                 .instant_rehashing = 1};
 
 /* Command set, hashed by original command name, stores serverCommand structs. */
 hashtableType originalCommandSetType = {.entryGetKey = hashtableCommandGetOriginalName,
                                         .hashFunction = dictSdsCaseHash,
-                                        .keyCompare = hashtableStringKeyCaseCompare,
+                                        .keyCompare = hashtableCommandNameCompare,
                                         .instant_rehashing = 1};
 
 /* Sub-command set, hashed by char* string, stores serverCommand structs. */

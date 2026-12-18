@@ -2343,7 +2343,7 @@ void rdbPipeWriteHandlerConnRemoved(struct connection *conn) {
     replica->repl_data->repl_last_partial_write = 0;
     server.rdb_pipe_numconns_writing--;
     /* if there are no more writes for now for this conn, or write error: */
-    if (server.rdb_pipe_numconns_writing == 0) {
+    if (server.rdb_pipe_numconns_writing == 0 && server.rdb_pipe_read != -1) {
         if (aeCreateFileEvent(server.el, server.rdb_pipe_read, AE_READABLE, rdbPipeReadHandler, NULL) == AE_ERR) {
             serverPanic("Unrecoverable error creating server.rdb_pipe_read file event.");
         }
@@ -2915,14 +2915,30 @@ int tryReadBulkPayloadMetadata(connection *conn, char *buf, char *eofmark, char 
     return C_OK;
 }
 
-void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
+int replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
+    unsigned long long cancellations = repl_handshake_cancellations;
+    int stopped_aof = server.aof_state != AOF_OFF;
+    int rdb_child_pending = server.child_type == CHILD_TYPE_RDB;
+    int had_other_save_or_child =
+        (hasActiveChildProcess() && !rdb_child_pending &&
+         !(server.child_type == CHILD_TYPE_AOF && stopped_aof)) ||
+        isForklessSaveInProgress();
+
     /* We need to stop any AOF rewriting child before flushing and parsing
      * the RDB; otherwise, we'll create a copy-on-write disaster. */
-    if (server.aof_state != AOF_OFF) stopAppendOnly();
+    if (stopped_aof) stopAppendOnly();
+    /* killAppendOnlyChild()/killRDBChildAndWait() synchronously fire module
+     * events, and a callback may have cancelled or replaced this sync
+     * (freeing conn). In that case abandon only the superseded attempt. */
+    if (cancellations != repl_handshake_cancellations) goto cancelled;
+    if (hasActiveSaveOrChild() && !had_other_save_or_child &&
+        !(rdb_child_pending && server.child_type == CHILD_TYPE_RDB))
+        goto save_started;
+
     /* Also try to stop save RDB child before flushing and parsing the RDB:
      * 1. Ensure background save doesn't overwrite synced data after being loaded.
      * 2. Avoid copy-on-write disaster. */
-    if (server.child_type == CHILD_TYPE_RDB) {
+    if (rdb_child_pending && server.child_type == CHILD_TYPE_RDB) {
         if (!use_diskless_load) {
             serverLog(LL_NOTICE,
                       "Replica is about to load the RDB file received from the "
@@ -2931,7 +2947,9 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
                       "any race",
                       (long)server.child_pid);
         }
-        killRDBChild();
+        killRDBChildAndWait();
+        if (cancellations != repl_handshake_cancellations) goto cancelled;
+        if (hasActiveSaveOrChild() && !had_other_save_or_child) goto save_started;
     }
 
     /* Before loading the DB into memory we need to delete the readable
@@ -2939,6 +2957,21 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
      * rdbLoad() will call the event loop to process events from time to
      * time for non blocking loading. */
     connSetReadHandler(conn, NULL);
+    return C_OK;
+
+cancelled:
+    serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: Sync was cancelled while preparing to load the DB");
+    if (stopped_aof && server.aof_state == AOF_OFF && server.aof_enabled) restartAOFAfterSYNC();
+    return C_ERR;
+
+save_started:
+    /* A module callback started a new save from the outgoing dataset, which
+     * would later overwrite the incoming RDB. Abort this sync instead of
+     * letting both snapshots race. */
+    serverLog(LL_WARNING, "PRIMARY <-> REPLICA sync: A save or child process was started while preparing to load the DB");
+    cancelReplicationHandshake(1);
+    if (stopped_aof && server.aof_state == AOF_OFF && server.aof_enabled) restartAOFAfterSYNC();
+    return C_ERR;
 }
 
 /* Helper function to update the full sync duration metric for both single/dual channel replication. */
@@ -3305,7 +3338,7 @@ read_from_socket:
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: receiving %lld bytes from primary to parser", (long long)server.repl_transfer_size);
     }
 
-    replicaBeforeLoadPrimaryRDB(conn, 1);
+    if (replicaBeforeLoadPrimaryRDB(conn, 1) == C_ERR) return;
     if (replicaLoadPrimaryRDBFromSocket(conn, buf, eofmark, &usemark, &rsi) == C_ERR ||
         replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");
@@ -5268,10 +5301,9 @@ static bool cachedPrimaryMatchesMyself(void) {
 
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
-    int was_primary = server.primary_host == NULL;
+    int was_primary = atomic_load_explicit(&server.primary_host, memory_order_acquire) == NULL;
 
-    sdsfree(server.primary_host);
-    server.primary_host = NULL;
+    sdsfree(atomic_exchange_explicit(&server.primary_host, NULL, memory_order_acq_rel));
     if (server.primary) {
         /* When joining 'myself' to a new primary, set the dont_cache_primary flag
          * if a full sync is required. This happens when 'myself' was previously
@@ -5291,7 +5323,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
     /* Setting primary_host only after the call to freeClient since it calls
      * replicationHandlePrimaryDisconnection which can trigger a re-connect
      * directly from within that call. */
-    server.primary_host = sdsnew(ip);
+    atomic_store_explicit(&server.primary_host, sdsnew(ip), memory_order_release);
     server.primary_port = port;
 
     /* Clients blocked in primary, now replica.
@@ -5345,7 +5377,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
 
 /* Cancel replication, setting the instance as a primary itself. */
 void replicationUnsetPrimary(void) {
-    if (server.primary_host == NULL) return; /* Nothing to do. */
+    if (atomic_load_explicit(&server.primary_host, memory_order_acquire) == NULL) return; /* Nothing to do. */
 
     /* Fire the primary link modules event. */
     if (server.repl_state == REPL_STATE_CONNECTED)
@@ -5353,8 +5385,7 @@ void replicationUnsetPrimary(void) {
 
     /* Clear primary_host first, since the freeClient calls
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
-    sdsfree(server.primary_host);
-    server.primary_host = NULL;
+    sdsfree(atomic_exchange_explicit(&server.primary_host, NULL, memory_order_acq_rel));
     if (server.primary && server.primary == server.current_client) {
         /* The primary is running this command, so it is still in use until the
          * command returns. Free it then instead of caching it. */
@@ -6126,7 +6157,7 @@ void handleBioThreadFinishedRDBDownload(void) {
      * gotten here in the first place */
     debugServerAssert(conn);
 
-    replicaBeforeLoadPrimaryRDB(conn, 0);
+    if (replicaBeforeLoadPrimaryRDB(conn, 0) == C_ERR) return;
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");
         cancelReplicationHandshake(1);

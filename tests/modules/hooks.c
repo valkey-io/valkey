@@ -226,6 +226,13 @@ void loadingCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, vo
         case VALKEYMODULE_SUBEVENT_LOADING_ENDED: keyname = "loading-end"; break;
         case VALKEYMODULE_SUBEVENT_LOADING_FAILED: keyname = "loading-failed"; break;
     }
+    if (sub == VALKEYMODULE_SUBEVENT_LOADING_REPL_START) {
+        EventElement *died =
+            ValkeyModule_DictGetC(event_log, (void *)"fork-child-died",
+                                  strlen("fork-child-died"), NULL);
+        LogNumericEvent(ctx, "fork-child-died-at-loading-repl-start",
+                        died ? died->count : 0);
+    }
     LogNumericEvent(ctx, keyname, 0);
 }
 
@@ -237,6 +244,17 @@ void loadingProgressCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t
     char *keyname = (sub == VALKEYMODULE_SUBEVENT_LOADING_PROGRESS_RDB) ?
         "loading-progress-rdb" : "loading-progress-aof";
     LogNumericEvent(ctx, keyname, ei->progress);
+}
+
+void forkChildCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data)
+{
+    VALKEYMODULE_NOT_USED(e);
+    VALKEYMODULE_NOT_USED(data);
+
+    char *keyname = (sub == VALKEYMODULE_SUBEVENT_FORK_CHILD_BORN) ?
+        "fork-child-born" : "fork-child-died";
+    ValkeyModule_Log(ctx, "warning", "module-event-%s", keyname);
+    LogNumericEvent(ctx, keyname, 0);
 }
 
 void shutdownCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data)
@@ -505,6 +523,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModuleEvent_Loading, loadingCallback);
     ValkeyModule_SubscribeToServerEvent(ctx,
         ValkeyModuleEvent_LoadingProgress, loadingProgressCallback);
+    ValkeyModule_SubscribeToServerEvent(ctx,
+        ValkeyModuleEvent_ForkChild, forkChildCallback);
 
     /* other hooks */
     ValkeyModule_SubscribeToServerEvent(ctx,

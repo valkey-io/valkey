@@ -256,10 +256,18 @@ def test_cluster_rdma_endpoints(svrpath, clipath, tmpdir, ipaddr):
                     raise
         raise RuntimeError('Could not allocate a test RDMA listener')
 
+    def inbound_link_ctime(observer, peer_id):
+        links = json.loads(cli(ports[observer], 'CLUSTER', 'LINKS', options=('-3', '--json')))
+        for link in links:
+            if link.get('direction') == 'from' and link.get('node') == peer_id:
+                return link.get('create-time')
+        return None
+
     try:
         for i, rdma_port in enumerate((RDMA_PORT, 0, 0)):
             cmd = server_base_cmd(svrpath, tmpdir, ipaddr) + [
                 '--port', str(ports[i]), '--bind', tcp_ip, '--save', '', '--repl-diskless-sync-delay', '0',
+                '--dbfilename', 'dump-rdma-cluster-{}.rdb'.format(i), '--enable-debug-command', 'local',
                 '--cluster-enabled', 'yes', '--cluster-port', str(ports[3 + i]),
                 '--cluster-config-file', 'nodes-rdma-{}.conf'.format(i),
                 '--cluster-announce-ip', tcp_ip, '--rdma-port', str(rdma_port)]
@@ -287,6 +295,20 @@ def test_cluster_rdma_endpoints(svrpath, clipath, tmpdir, ipaddr):
         expected = (RDMA_PORT, None, replica_rdma_port)
         wait_topology(0, expected)
         wait_topology(1, expected)
+        prev_ctime = inbound_link_ctime(1, ids[0])
+        if prev_ctime is None:
+            raise RuntimeError('Missing inbound cluster link from node 0 to node 1')
+        time.sleep(0.01)
+        cli(ports[0], 'DEBUG', 'CLUSTERLINK', 'KILL', 'to', ids[1])
+        for _ in range(80):
+            new_ctime = inbound_link_ctime(1, ids[0])
+            if new_ctime is not None and new_ctime != prev_ctime:
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError('Cluster link from node 0 to node 1 did not reconnect')
+        if not check_topology(1, expected):
+            raise RuntimeError('RDMA endpoint disappeared after cluster bus reconnect')
         cli(ports[0], 'CONFIG', 'SET', 'rdma-port', str(replica_rdma_port),
             error='Unable to listen on this port for RDMA')
         configured = json.loads(cli(ports[0], 'CONFIG', 'GET', 'rdma-port', options=('-3', '--json')))

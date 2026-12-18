@@ -2268,6 +2268,7 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->announce_client_tcp_port = 0;
     node->announce_client_tls_port = 0;
     node->rdma_port = 0;
+    node->supports_rdma_endpoint = 0;
     node->rdma_ip[0] = '\0';
     node->fail_reports = raxNew();
     node->orphaned_time = 0;
@@ -4421,8 +4422,12 @@ int clusterProcessPacket(clusterLink *link) {
     if (msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA) {
         link->flags |= CLUSTER_LINK_EXTENSIONS_SUPPORTED;
     }
-    if (msg->mflags[0] & CLUSTERMSG_FLAG0_RDMA_ENDPOINT_SUPPORTED) {
-        link->flags |= CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED;
+    if (type == CLUSTERMSG_TYPE_PING || type == CLUSTERMSG_TYPE_PONG || type == CLUSTERMSG_TYPE_MEET) {
+        if (msg->mflags[0] & CLUSTERMSG_FLAG0_RDMA_ENDPOINT_SUPPORTED) {
+            link->flags |= CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED;
+        } else {
+            link->flags &= ~CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED;
+        }
     }
 
     /* Store some flags about the sender. */
@@ -4430,6 +4435,9 @@ int clusterProcessPacket(clusterLink *link) {
         /* Check if the node supports extensions. */
         if (linkSupportsExtension(link)) {
             sender->flags |= CLUSTER_NODE_EXTENSIONS_SUPPORTED;
+        }
+        if (type == CLUSTERMSG_TYPE_PING || type == CLUSTERMSG_TYPE_PONG || type == CLUSTERMSG_TYPE_MEET) {
+            sender->supports_rdma_endpoint = linkSupportsRdmaEndpoint(link) != 0;
         }
 
         /* Check if the node supports light publish message hdr */
@@ -4570,6 +4578,9 @@ int clusterProcessPacket(clusterLink *link) {
                     node->cport = ntohs(msg->cport);
                     if (linkSupportsExtension(link)) {
                         node->flags |= CLUSTER_NODE_EXTENSIONS_SUPPORTED;
+                    }
+                    if (linkSupportsRdmaEndpoint(link)) {
+                        node->supports_rdma_endpoint = 1;
                     }
                     setClusterNodeToInboundClusterLink(node, link);
                     clusterAddNode(node);
@@ -5656,7 +5667,8 @@ void clusterSendPing(clusterLink *link, int type) {
     estlen += (sizeof(clusterMsgDataGossip) * (wanted + pfail_wanted));
     /* If the link or the node indicates that it supports extensions, then we
      * pass the extensions. */
-    int supports_rdma_endpoint = link->flags & CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED;
+    int supports_rdma_endpoint =
+        linkSupportsRdmaEndpoint(link) || (link->node && nodeSupportsRdmaEndpoint(link->node));
     if (linkSupportsExtension(link) || (link->node && nodeSupportsExtensions(link->node))) {
         estlen += writePingExtensions(NULL, 0, supports_rdma_endpoint);
     }

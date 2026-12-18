@@ -93,6 +93,7 @@ typedef struct clusterLink {
 #define CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED (1 << 1)
 
 #define linkSupportsExtension(link) ((link)->flags & CLUSTER_LINK_EXTENSIONS_SUPPORTED)
+#define linkSupportsRdmaEndpoint(link) ((link)->flags & CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED)
 
 /* Cluster node flags and macros. */
 #define CLUSTER_NODE_PRIMARY (1 << 0)                                             /* The node is a primary */
@@ -139,6 +140,7 @@ static_assert(CLUSTER_NODE_MAX <= UINT16_MAX, "cluster node flags must fit in 16
 #define nodeInNormalState(n) (!((n)->flags & (CLUSTER_NODE_HANDSHAKE | CLUSTER_NODE_MEET | CLUSTER_NODE_PFAIL | CLUSTER_NODE_FAIL)))
 #define nodePrimaryIsFail(n) ((n)->flags & CLUSTER_NODE_MY_PRIMARY_FAIL)
 #define nodeSupportsFailoverAuthNack(n) ((n)->flags & CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED)
+#define nodeSupportsRdmaEndpoint(n) ((n)->supports_rdma_endpoint)
 
 /* While our FAILOVER_AUTH_REQUEST is outstanding, every node is in exactly one
  * of these states; only voting primaries are counted. A voter that responded
@@ -518,6 +520,7 @@ struct _clusterNode {
     int announce_client_tcp_port;            /* Port for clients only. */
     int announce_client_tls_port;            /* TLS port for clients only. */
     uint16_t rdma_port;                      /* Latest known RDMA client port. */
+    uint8_t supports_rdma_endpoint;          /* Peer understands CLUSTERMSG_EXT_TYPE_RDMA_ENDPOINT. */
     char rdma_ip[NET_IP_STR_LEN];            /* Latest known RDMA client IP. */
     clusterLink *link;                       /* TCP/IP link established toward this node */
     clusterLink *inbound_link;               /* TCP/IP link accepted from this node */

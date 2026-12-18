@@ -5607,6 +5607,7 @@ static RaftProposalResult clusterRaftApplyDelVoter(sds data, int validate_only) 
         }
         rs->role = RAFT_ROLE_LEARNER;
     }
+    /* Step down first so we still count as a voter when computing the last quorum ACK time. */
     node->flags |= CLUSTER_NODE_LEARNER;
     server.cluster->size--;
     rs->todo_save_config = 1;

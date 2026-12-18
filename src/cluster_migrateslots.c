@@ -2711,12 +2711,6 @@ bool isImportSlotMigrationJob(slotMigrationJob *job) {
     return job->type == SLOT_MIGRATION_IMPORT;
 }
 
-/* Let tests exercise import client classification without starting a migration. */
-slotMigrationJob *testOnlySlotImportJob(void) {
-    static slotMigrationJob job = {.type = SLOT_MIGRATION_IMPORT};
-    return &job;
-}
-
 /* Synthesizes a view of ongoing and recently completed imports for an
  * operator. */
 void clusterCommandGetSlotMigrations(client *c) {

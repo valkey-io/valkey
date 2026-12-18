@@ -71,8 +71,8 @@ proc wait_replica_of {idx target_node_id {maxtries 200} {delay 100}} {
 proc wait_node_synced {idx {maxtries 300} {delay 100}} {
     wait_for_condition $maxtries $delay {
         [getInfoProperty [set info [R $idx info replication]] master_link_status] eq {up} &&
-        ([getInfoProperty $info sync_from_replica_in_progress] eq "" ||
-         [getInfoProperty $info sync_from_replica_in_progress] == 0)
+        ([getInfoProperty $info sync_from_replica_phase] eq "" ||
+         [getInfoProperty $info sync_from_replica_phase] eq "none")
     } else {
         fail "Node $idx did not finish sync in time"
     }
@@ -83,13 +83,13 @@ proc wait_node_synced {idx {maxtries 300} {delay 100}} {
 proc is_sync_from_replica_implemented {} {
     # Test on node 3 (replica) since the feature is used by replicas.
     set info [R 3 info replication]
-    set val [getInfoProperty $info "sync_from_replica_in_progress"]
+    set val [getInfoProperty $info "sync_from_replica_phase"]
     return [expr {$val ne ""}]
 }
 
 proc wait_sync_from_replica_started {idx {maxtries 100} {delay 100}} {
     wait_for_condition $maxtries $delay {
-        [get_info $idx sync_from_replica_in_progress] == 1
+        [get_info $idx sync_from_replica_phase] ne "none"
     } else {
         fail "Node $idx did not start sync-from-replica in time"
     }
@@ -108,7 +108,7 @@ proc ensure_seed_dataset {} {
 
 proc wait_sync_from_replica_done {idx {maxtries 200} {delay 100}} {
     wait_for_condition $maxtries $delay {
-        [get_info $idx sync_from_replica_in_progress] == 0
+        [get_info $idx sync_from_replica_phase] eq "none"
     } else {
         fail "Node $idx did not finish sync-from-replica in time"
     }
@@ -569,7 +569,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_for_condition 100 100 {
             [string match {*name=LOAD_HANDLER*} [R 0 client list]] &&
             [R 0 exists "{tag0}busy-liveness"] == 1 &&
-            [get_info 3 sync_from_replica_in_progress] == 1
+            [get_info 3 sync_from_replica_phase] ne "none"
         } else {
             fail "Busy traffic did not overlap with sibling sync"
         }
@@ -584,7 +584,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
             "Busy traffic: primary sync_full should not increase"
         assert {[get_info 2 sync_full] > $s2_sync_full_before}
         assert_equal [srv 0 port] [get_info 3 master_port]
-        assert_equal 0 [get_info 3 sync_from_replica_in_progress]
+        assert_equal none [get_info 3 sync_from_replica_phase]
     }
 
     # ===== CONCURRENT WRITES - before, during, and after sync =====
@@ -699,8 +699,8 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         }
 
         # Guard flag must be cleared (no residual state contamination).
-        set in_progress [getInfoProperty [R 3 info replication] sync_from_replica_in_progress]
-        assert {$in_progress eq "" || $in_progress eq "0"}
+        set phase [getInfoProperty [R 3 info replication] sync_from_replica_phase]
+        assert {$phase eq "" || $phase eq "none"}
 
         assert_equal [R 0 dbsize] [R 3 dbsize]
     }
@@ -770,7 +770,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_node_synced 3
         wait_sync_from_replica_done 3
 
-        assert_equal 0 [get_info 3 sync_from_replica_in_progress] \
+        assert_equal none [get_info 3 sync_from_replica_phase] \
             "Guard flag should be cleared after sync completes"
     }
 
@@ -802,7 +802,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_sync_from_replica_done 3
 
         assert_equal [srv 0 port] [get_info 3 master_port]
-        assert_equal 0 [get_info 3 sync_from_replica_in_progress]
+        assert_equal none [get_info 3 sync_from_replica_phase]
         R 3 readonly
         assert_equal "value:99" [R 3 get "{tag0}io-thread-catchup:99"]
     }
@@ -874,7 +874,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_sync_from_replica_done 3 500 100
 
         assert {[get_info 0 sync_full] > $p0_sync_full_before}
-        assert_equal 0 [get_info 3 sync_from_replica_in_progress]
+        assert_equal none [get_info 3 sync_from_replica_phase]
         R 3 readonly
         assert_equal "seedval:1999" [R 3 get "{tag0}seed:1999"]
         assert_equal [R 0 dbsize] [R 3 dbsize]
@@ -932,7 +932,6 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         } else {
             fail "Node did not reach stream catch-up (phase: [get_info 3 sync_from_replica_phase])"
         }
-        assert_equal 1 [get_info 3 sync_from_replica_in_progress]
 
         # Drop the N<->S link mid catch-up: exercises the
         # replicationHandlePrimaryDisconnection -> abort fallback path.
@@ -945,7 +944,6 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_node_synced 3 500 100
         wait_sync_from_replica_done 3 500 100
 
-        assert_equal 0 [get_info 3 sync_from_replica_in_progress]
         assert_equal "none" [get_info 3 sync_from_replica_phase]
         R 3 readonly
         for {set i 0} {$i < 1000} {incr i} {
@@ -973,7 +971,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         detach_node3
         R 2 config set rdb-key-save-delay $old_delay
 
-        assert_equal 0 [get_info 3 sync_from_replica_in_progress] \
+        assert_equal none [get_info 3 sync_from_replica_phase] \
             "Guard flag must clear when leaving replica mode via NO ONE"
         assert_equal "master" [get_info 3 role]
 
@@ -1045,7 +1043,7 @@ start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         wait_node_synced 3
 
         assert {[get_info 1 sync_full] > $p1_sync_full_before}
-        assert_equal 0 [get_info 3 sync_from_replica_in_progress]
+        assert_equal none [get_info 3 sync_from_replica_phase]
 
         # Restore the suite's canonical topology (node 3 -> primary 0).
         detach_node3
@@ -1318,7 +1316,6 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
         R 2 cluster reset soft
 
         assert_equal master [get_info 2 role]
-        assert_equal 0 [get_info 2 sync_from_replica_in_progress]
         assert_equal none [get_info 2 sync_from_replica_phase]
         assert_error "*should send CLUSTER FAILOVER to a replica*" {R 2 cluster failover}
         verify_log_message -2 "*discarding sibling sync because the topology changed*" $lines

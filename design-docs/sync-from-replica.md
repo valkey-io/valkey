@@ -175,9 +175,9 @@ error, also with `FORCE` and `TAKEOVER`.
 - **Configuration:** `cluster-prefer-sync-from-replica yes|no`. The default is
   `no`, and it can be changed at runtime. It is set on the joining replica. A
   donor needs no configuration. The option has an effect only in cluster mode.
-- **`INFO replication` on N:** `sync_from_replica_in_progress` is 1 during the
-  sync from S. `sync_from_replica_phase` is one of `handshake`,
-  `rdb_transfer`, `rdb_loading`, `stream_catchup` and `none`.
+- **`INFO replication` on N:** `sync_from_replica_phase` is one of `handshake`,
+  `rdb_transfer`, `rdb_loading` and `stream_catchup` during the sync from S, and
+  `none` otherwise.
 - **`CLUSTER FAILOVER` on N:** returns an error during the sync from S.
 
 ## Compatibility

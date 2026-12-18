@@ -7244,7 +7244,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "repl_backlog_size:%lld\r\n", server.repl_backlog_size,
                 "repl_backlog_first_byte_offset:%lld\r\n", server.repl_backlog ? server.repl_backlog->offset : 0,
                 "repl_backlog_histlen:%lld\r\n", server.repl_backlog ? server.repl_backlog->histlen : 0,
-                "sync_from_replica_in_progress:%d\r\n", server.cluster_syncing_from_sibling,
                 "sync_from_replica_phase:%s\r\n", syncFromReplicaPhase()));
     }
 

@@ -5078,6 +5078,19 @@ int sentinelStartFailoverIfNeeded(sentinelValkeyInstance *primary) {
  *    available so the replica may be lagging, but not over a certain time.
  *    Anyway we'll select the best replica according to replication offset.
  * 5) Replica priority can't be zero; otherwise, the replica is discarded.
+ * 6) The instance must have reported itself as a replica at least once
+ *    (replica_primary_host != NULL). An unconverted former primary still
+ *    reporting role:master omits slave_priority, slave_repl_offset, and
+ *    master_link_down_since_seconds from INFO, leaving Sentinel with a default
+ *    priority of 100 and a disconnection time of 0. Checking
+ *    replica_primary_host instead of role_reported still allows failover
+ *    recovery if a real replica was already promoted by a leader Sentinel that
+ *    crashed before broadcasting the new configuration.
+ *    Trade-off: if the current primary goes down and a former primary restarts
+ *    as role:master while no other eligible replica exists, +convert-to-slave
+ *    cannot run while the primary is down, so failover intentionally aborts
+ *    with no-good-slave (consistent with rule 4) until the current primary
+ *    returns or an operator intervenes via SENTINEL REMOVE / SENTINEL MONITOR.
  *
  * Among all the replicas matching the above conditions we select the replica
  * with, in order of sorting key:
@@ -5156,6 +5169,7 @@ sentinelValkeyInstance *sentinelSelectReplica(sentinelValkeyInstance *primary) {
             info_validity_time = sentinel_info_period * 3;
         if (mstime() - replica->info_refresh > info_validity_time) continue;
         if (replica->primary_link_down_time > max_primary_down_time) continue;
+        if (replica->replica_primary_host == NULL) continue;
         instance[instances++] = replica;
     }
     dictReleaseIterator(di);

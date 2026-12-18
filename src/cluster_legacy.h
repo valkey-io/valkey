@@ -90,6 +90,7 @@ typedef struct clusterLink {
 
 /* Cluster link flags and macros. */
 #define CLUSTER_LINK_EXTENSIONS_SUPPORTED (1 << 0) /* This link supports extensions. */
+#define CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED (1 << 1)
 
 #define linkSupportsExtension(link) ((link)->flags & CLUSTER_LINK_EXTENSIONS_SUPPORTED)
 
@@ -431,6 +432,7 @@ static_assert(offsetof(clusterMsg, data) == 2256, "unexpected field offset");
 #define CLUSTERMSG_FLAG0_FORCEACK (1 << 1) /* Give ACK to AUTH_REQUEST even if \
                                               primary is up. */
 #define CLUSTERMSG_FLAG0_EXT_DATA (1 << 2) /* Message contains extension data */
+#define CLUSTERMSG_FLAG0_RDMA_ENDPOINT_SUPPORTED (1 << 3)
 
 /* Reason values carried in clusterMsgDataFailoverNack.reason. */
 #define CLUSTERMSG_FAILOVER_AUTH_NACK_REASON_NOT_SAFE 1       /* Voter is not safe to vote yet. */

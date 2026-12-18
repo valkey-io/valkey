@@ -3802,7 +3802,7 @@ writePortPingExtIfNonzero(uint32_t *totlen_ptr, clusterMsgPingExt **cursor_ptr, 
  *    will update the cursor to point to the end of the
  *    written extension and will return the amount of bytes
  *    written. */
-static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
+static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount, int supports_rdma_endpoint) {
     uint16_t extensions = 0;
     uint32_t totlen = 0;
     clusterMsgPingExt *cursor = NULL;
@@ -3824,7 +3824,7 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
     extensions +=
         writePortPingExtIfNonzero(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_CLIENT_TLS_PORT, myself->announce_client_tls_port);
     int rdma_port;
-    const char *rdma_ip = clusterNodeRdmaIp(myself, &rdma_port);
+    const char *rdma_ip = supports_rdma_endpoint ? clusterNodeRdmaIp(myself, &rdma_port) : NULL;
     if (rdma_ip) {
         uint32_t size = getAlignedPingExtSize(sizeof(clusterMsgPingExtRdmaEndpoint));
         if (cursor) {
@@ -4420,6 +4420,9 @@ int clusterProcessPacket(clusterLink *link) {
      * during the handshake even if we don't know the sender. */
     if (msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA) {
         link->flags |= CLUSTER_LINK_EXTENSIONS_SUPPORTED;
+    }
+    if (msg->mflags[0] & CLUSTERMSG_FLAG0_RDMA_ENDPOINT_SUPPORTED) {
+        link->flags |= CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED;
     }
 
     /* Store some flags about the sender. */
@@ -5653,8 +5656,9 @@ void clusterSendPing(clusterLink *link, int type) {
     estlen += (sizeof(clusterMsgDataGossip) * (wanted + pfail_wanted));
     /* If the link or the node indicates that it supports extensions, then we
      * pass the extensions. */
+    int supports_rdma_endpoint = link->flags & CLUSTER_LINK_RDMA_ENDPOINT_SUPPORTED;
     if (linkSupportsExtension(link) || (link->node && nodeSupportsExtensions(link->node))) {
-        estlen += writePingExtensions(NULL, 0);
+        estlen += writePingExtensions(NULL, 0, supports_rdma_endpoint);
     }
     /* Note: clusterBuildMessageHdr() expects the buffer to be always at least
      * sizeof(clusterMsg) or more. */
@@ -5738,8 +5742,10 @@ void clusterSendPing(clusterLink *link, int type) {
     /* Compute the actual total length and send! */
     uint32_t totlen = 0;
 
+    /* Advertise support even before the peer can receive extensions. */
+    hdr->mflags[0] |= CLUSTERMSG_FLAG0_RDMA_ENDPOINT_SUPPORTED;
     if (linkSupportsExtension(link) || (link->node && nodeSupportsExtensions(link->node))) {
-        totlen += writePingExtensions(hdr, gossipcount);
+        totlen += writePingExtensions(hdr, gossipcount, supports_rdma_endpoint);
     } else {
         serverLog(LL_DEBUG, "Unable to send extensions data, however setting ext data flag to true");
         hdr->mflags[0] |= CLUSTERMSG_FLAG0_EXT_DATA;

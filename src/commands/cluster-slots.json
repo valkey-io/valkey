@@ -19,6 +19,10 @@
             [
                 "9.1.0",
                 "Added `availability-zone` field inside the networking metadata."
+            ],
+            [
+                "9.3.0",
+                "Added optional `rdma-ip` and `rdma-port` fields to the networking metadata."
             ]
         ],
         "command_flags": [
@@ -84,6 +88,14 @@
                                     },
                                     "availability-zone": {
                                         "type": "string"
+                                    },
+                                    "rdma-ip": {
+                                        "type": "string"
+                                    },
+                                    "rdma-port": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 65535
                                     }
                                 }
                             }
@@ -130,6 +142,14 @@
                                 },
                                 "availability-zone": {
                                     "type": "string"
+                                },
+                                "rdma-ip": {
+                                    "type": "string"
+                                },
+                                "rdma-port": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 65535
                                 }
                             }
                         }

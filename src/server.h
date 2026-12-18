@@ -2243,7 +2243,7 @@ struct valkeyServer {
     _Atomic(int) aof_bio_fsync_errno;          /* Errno of AOF fsync in bio job. */
     aofManifest *aof_manifest;                 /* Used to track AOFs. */
     int aof_disable_auto_gc;                   /* If disable automatically deleting HISTORY type AOFs?
-                                                  default no. (for testings). */
+                                                  default no. */
     _Atomic(int) aof_bio_flush_state;          /* AOF always-fsync BIO-thread flush state. */
     _Atomic(int) aof_bio_flush_errno;          /* Errno of AOF always-fsync BIO-thread flush. */
     _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */

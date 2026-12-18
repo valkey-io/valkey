@@ -39,6 +39,7 @@
 
 #include "server.h"
 #include "cluster.h"
+#include "cluster_migrateslots.h"
 #include "cluster_slot_stats.h"
 #include "module.h"
 #include "crc16_slottable.h"
@@ -451,6 +452,11 @@ void migrateCommand(client *c) {
     /* To support the KEYS option we need the following additional state. */
     int first_key = 3; /* Argument index of the first key. */
     int num_keys = 1;  /* By default only migrate the 'key' argument. */
+
+    if (server.cluster_enabled && clusterHasOpenDurableHandover()) {
+        addReplyError(c, "-TRYAGAIN Durable slot migration handover in progress");
+        return;
+    }
 
     /* Redact credentials before parsing the options, since a rejected command
      * is still shown in MONITOR and the commandlog. */
@@ -1336,6 +1342,20 @@ after_checking_each_key:
         return myself;
     }
 
+    /* Block or postpone reads and writes on moving slots during a durable
+     * export handover on the source primary. */
+    if (n == myself) {
+        int block_action = clusterGetSlotHandoverClientAction(c->slot);
+        if (block_action != 0) {
+            if (error_code) {
+                *error_code = (block_action == 1 && !c->flag.deny_blocking)
+                                  ? CLUSTER_REDIR_HANDOVER_POSTPONE
+                                  : CLUSTER_REDIR_HANDOVER_TRYAGAIN;
+            }
+            return NULL;
+        }
+    }
+
     /* Base case: just return the right node. However, if this node is not
      * myself, set error_code to MOVED since we need to issue a redirection. */
     if (n != myself && error_code) *error_code = CLUSTER_REDIR_MOVED;
@@ -1357,6 +1377,8 @@ void clusterRedirectClient(client *c, clusterNode *n, int hashslot, int error_co
          * but the slot is not "stable" currently as there is
          * a migration or import in progress. */
         addReplyError(c, "-TRYAGAIN Multiple keys request during rehashing of slot");
+    } else if (error_code == CLUSTER_REDIR_HANDOVER_TRYAGAIN) {
+        addReplyError(c, "-TRYAGAIN Slot handover in progress");
     } else if (error_code == CLUSTER_REDIR_DOWN_STATE) {
         addReplyError(c, "-CLUSTERDOWN The cluster is down");
     } else if (error_code == CLUSTER_REDIR_DOWN_RO_STATE) {
@@ -1680,6 +1702,10 @@ void clusterCommandFlushslot(client *c) {
     int slot;
     int lazy = server.lazyfree_lazy_user_flush;
     if ((slot = getSlotOrReply(c, c->argv[2])) == -1) return;
+    if (clusterSlotMigrationOverlapsSlot(slot)) {
+        addReplyError(c, "Cannot flush slot involved in an active durable slot migration handover.");
+        return;
+    }
     if (c->argc == 4) {
         if (!strcasecmp(objectGetVal(c->argv[3]), "async")) {
             lazy = 1;

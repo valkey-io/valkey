@@ -38,6 +38,22 @@ void clusterCleanSlotImportsBeforeLoad(void);
 void clusterCleanSlotImportsAfterLoad(void);
 int clusterRDBSaveSlotImports(rio *rdb, int rdbver);
 int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray);
+int clusterRDBLoadSlotImportPrepare(rio *rdb, serverDb **dbarray);
+int clusterRDBLoadSlotExportPrepare(rio *rdb);
 int clusterAOFSaveSlotImports(rio *aof);
+bool clusterSlotMigrationBlocksDisablingAof(void);
+bool clusterHasOpenDurableHandover(void);
+bool clusterSlotMigrationBlocksManualFailover(void);
+bool clusterSlotMigrationOverlapsSlot(int slot);
+bool clusterIsSlotPreservedByMigration(int slot);
+bool clusterIsSlotDurableExporting(int slot);
+bool clusterShouldDeferFullShardReplicaMigration(clusterNode *new_primary);
+void clusterMaskOmittedSlots(unsigned char *bitmap, bool is_failover_auth_req);
+int clusterGetSlotHandoverClientAction(int slot);
+bool clusterIsSlotImportControlCommand(client *c);
+void clusterHandleSlotMigrationResolve(clusterNode *sender, const clusterMsgDataSlotMigrationResolve *req);
+void clusterHandleSlotMigrationResolveReply(clusterNode *sender, const clusterMsgDataSlotMigrationResolveReply *reply);
+void clusterResetSlotMigrationsOnClusterReset(int hard);
+void clusterGetDurableHandoverStats(long long *source_prepared_out, long long *target_prepared_out);
 
 #endif /* __CLUSTER_MIGRATESLOTS_H */

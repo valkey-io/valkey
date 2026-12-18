@@ -893,6 +893,11 @@ void flushdbCommand(client *c) {
 
     if (parseFlushCommandFlagsOrReply(c, &flags) == C_ERR) return;
 
+    if (server.cluster_enabled && !mustObeyClient(c) && clusterHasOpenDurableHandover()) {
+        addReplyError(c, "-TRYAGAIN Durable slot migration handover in progress");
+        return;
+    }
+
     /* flushdb should not flush the functions */
     server.dirty += emptyData(c->db->id, flags | EMPTYDB_NOFUNCTIONS, NULL);
 
@@ -916,6 +921,11 @@ void flushdbCommand(client *c) {
 void flushallCommand(client *c) {
     int flags;
     if (parseFlushCommandFlagsOrReply(c, &flags) == C_ERR) return;
+
+    if (server.cluster_enabled && !mustObeyClient(c) && clusterHasOpenDurableHandover()) {
+        addReplyError(c, "-TRYAGAIN Durable slot migration handover in progress");
+        return;
+    }
 
     /* flushall should not flush the functions */
     flushAllDataAndResetRDB(flags | EMPTYDB_NOFUNCTIONS);

@@ -459,6 +459,16 @@ int clusterNodeParseAddressString(clusterNode *n, char *str) {
         if (validator && validator(value, length) == C_ERR) goto err;
         values[j] = value;
     }
+
+    /* An omitted bus port must still be valid when written back explicitly.
+     * The auxiliary port for the active transport overrides the main port. */
+    if (!busp) {
+        char *port_override = values[server.tls_cluster ? af_tls_port : af_tcp_port];
+        int default_port = client_port;
+        if (port_override && parseNodePort(port_override, strlen(port_override), &default_port) == C_ERR) goto err;
+        bus_port = default_port + CLUSTER_PORT_INCR;
+        if (bus_port > 65535) goto err;
+    }
     if (!n) goto done;
 
     if (aux_argc > 1 && sdslen(aux_argv[1]) > 0) {
@@ -482,7 +492,7 @@ int clusterNodeParseAddressString(clusterNode *n, char *str) {
     } else if (!values[af_tls_port]) {
         n->tls_port = client_port;
     }
-    n->cport = busp ? bus_port : (getNodeDefaultClientPort(n) + CLUSTER_PORT_INCR);
+    n->cport = bus_port;
 
 done:
     sdsfreesplitres(aux_argv, aux_argc);

@@ -177,10 +177,11 @@ test "Raft proto: a rejected HELLO address doesn't change the sender" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
         set cport [expr {[srv 0 port] + 10000}]
         set fake_id [string repeat "a" 40]
-        set good_addr "127.0.0.1:9999@19999,good.host,shard-id=[string repeat b 40],voter=yes"
+        set good_addr "127.0.0.1:55535,good.host,shard-id=[string repeat b 40],voter=yes"
         set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $good_addr]
         test_defer [list close $fd]
         set original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr]
+        assert_equal "127.0.0.1:55535@65535,good.host" $original_addr
         set bad_shard [string repeat c 40]
 
         set bad_addrs {}
@@ -190,6 +191,9 @@ test "Raft proto: a rejected HELLO address doesn't change the sender" {
         }
         lappend bad_addrs "127.0.0.1:65536@19999,evil.host"
         lappend bad_addrs "127.0.0.1:9999@abc,evil.host"
+        # Without @cport the effective TCP port plus 10000 must fit.
+        lappend bad_addrs "127.0.0.1:55536,evil.host"
+        lappend bad_addrs "127.0.0.1:9999,evil.host,tcp-port=60000"
         # An invalid field must also prevent earlier fields from being applied.
         foreach field {voter=bogus no-such-field=1 tcp-port=99999 tls-port=abc
                        client-tcp-port=123456 client-tls-port=-1 client-ipv4=invalid
@@ -209,6 +213,10 @@ test "Raft proto: a rejected HELLO address doesn't change the sender" {
             }
             assert_equal $original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr] $bad_addr
         }
+        # A high client port is valid with an explicit bus port.
+        raft_send $fd "HELLO $fake_id 127.0.0.1:60000@19999"
+        assert_match "HI *" [raft_recv $fd]
+        assert_equal "127.0.0.1:60000@19999" [dict get [cluster_get_node_by_id 0 $fake_id] addr]
         assert_equal PONG [R 0 PING]
     }
 }
@@ -720,7 +728,7 @@ test "Raft proto: INSTALL_SNAPSHOT validation and node removal" {
 
         # Malformed node addresses must be rejected before replacing the state.
         set bad_addrs [list invalid-address "[string repeat 1 200]:9994@19994" \
-            "127.0.0.1:9994@65536" "$leader_addr,client-tcp-port=99999" \
+            "127.0.0.1:60000" "127.0.0.1:9994@65536" "$leader_addr,client-tcp-port=99999" \
             "$leader_addr,client-ipv4=invalid" "127.0.0.1:9994@19994,,shard-id=invalid"]
         set expected_rejections 5
         foreach bad_addr $bad_addrs {

@@ -2726,7 +2726,19 @@ static int updateHZ(const char **err) {
     return 1;
 }
 
+/* Check the final combination of settings before changing the listener
+ * or publishing a node address that cannot be read back. */
+static int validateClusterBusPort(const char **err) {
+    if (server.cluster_enabled && clusterAnnouncedBusPort() > 65535) {
+        *err = "Cluster bus port number is out of range";
+        return 0;
+    }
+    return 1;
+}
+
 static int updatePort(const char **err) {
+    if (!validateClusterBusPort(err)) return 0;
+
     connListener *listener = listenerByType(CONN_TYPE_SOCKET);
 
     serverAssert(listener != NULL);
@@ -2948,7 +2960,7 @@ int updateClusterFlags(const char **err) {
 }
 
 static int updateClusterAnnouncedPort(const char **err) {
-    UNUSED(err);
+    if (!validateClusterBusPort(err)) return 0;
     clusterUpdateMyselfAnnouncedPorts();
     return 1;
 }
@@ -2991,7 +3003,7 @@ static int updateClusterAvailabilityZone(const char **err) {
 }
 
 static int applyTlsCfg(const char **err) {
-    UNUSED(err);
+    if (!validateClusterBusPort(err)) return 0;
 
     /* If TLS is enabled, try to configure OpenSSL. */
     if ((server.tls_port || server.tls_replication || server.tls_cluster) &&
@@ -3004,6 +3016,8 @@ static int applyTlsCfg(const char **err) {
 }
 
 static int applyTLSPort(const char **err) {
+    if (!validateClusterBusPort(err)) return 0;
+
     /* Configure TLS in case it wasn't enabled */
     if (connTypeConfigure(connectionTypeTls(), &server.tls_ctx_config, 0) == C_ERR) {
         *err = "Unable to update TLS configuration. Check server logs.";

@@ -165,6 +165,8 @@ static int parseMultibulk(client *c,
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 _Thread_local sds thread_shared_qb = NULL;
 static bool isDeferredPipelineProcRunning = false;
+static list *deferred_pipeline_clients = NULL;
+static long long total_deferred_pipeline_clients = 0;
 
 /* fork() only preserves the calling thread's TLS. Keep a process-wide reference
  * to each thread's shared query buffer so allocations owned by vanished worker
@@ -2225,7 +2227,7 @@ void disconnectReplicas(void) {
 static void removeDeferredPipelineClient(client *c) {
     if (!c->flag.pipeline_deferred) return;
 
-    listDelNode(server.deferred_pipeline_clients, c->deferred_pipeline_node);
+    listDelNode(deferred_pipeline_clients, c->deferred_pipeline_node);
     c->flag.pipeline_deferred = 0;
     c->deferred_pipeline_node = NULL;
 }
@@ -4652,16 +4654,13 @@ void discardCommandQueue(client *c) {
     queue->off = queue->len = queue->cap = 0;
 }
 
-/* Deferred pipeline resume timer that dequeues a client from deferred-pipeline clients and
- * resumes processing its input buffer.
- * Note: process one client per timer invocation to keep the event loop spinning
- * faster, thus improving the server's responsiveness and average latency. */
+/* Deferred pipeline timer that resumes only one client per invocation, so multiple deferred pipelines don't hog the event loop at once. */
 static long long deferredPipelineTimeProc(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     UNUSED(eventLoop);
     UNUSED(id);
     UNUSED(clientData);
 
-    if (listLength(server.deferred_pipeline_clients) == 0) {
+    if (listLength(deferred_pipeline_clients) == 0) {
         isDeferredPipelineProcRunning = false;
         /* Stop the timer when there are no deferred clients left */
         return AE_NOMORE;
@@ -4669,9 +4668,7 @@ static long long deferredPipelineTimeProc(struct aeEventLoop *eventLoop, long lo
 
     /* Dequeue the client at the head of the deferral queue and queue it to be
      * reprocessed in beforeSleep() where the read-handler will be re-installed */
-    list *queue = server.deferred_pipeline_clients;
-    listNode *ln = listFirst(queue);
-    client *c = listNodeValue(ln);
+    client *c = listNodeValue(listFirst(deferred_pipeline_clients));
     removeDeferredPipelineClient(c);
     queueClientForReprocessing(c);
 
@@ -4684,12 +4681,13 @@ static long long deferredPipelineTimeProc(struct aeEventLoop *eventLoop, long lo
 static void deferPipelineClient(client *c) {
     serverAssert(!c->flag.pipeline_deferred);
 
+    if (deferred_pipeline_clients == NULL) deferred_pipeline_clients = listCreate();
+
     /* Enqueue at the tail and cache the node for O(1) removal. */
-    list *queue = server.deferred_pipeline_clients;
-    listAddNodeTail(queue, c);
+    listAddNodeTail(deferred_pipeline_clients, c);
     c->flag.pipeline_deferred = 1;
-    c->deferred_pipeline_node = listLast(queue);
-    server.stat_total_deferred_pipeline_clients++;
+    c->deferred_pipeline_node = listLast(deferred_pipeline_clients);
+    total_deferred_pipeline_clients++;
 
     /* Unregister fd from event loop's read events to avoid fetching next 16KB of query, while
      * current query buffer is not fully processed */
@@ -4699,6 +4697,15 @@ static void deferPipelineClient(client *c) {
         isDeferredPipelineProcRunning = true;
         aeCreateTimeEvent(server.el, 0, deferredPipelineTimeProc, NULL, NULL);
     }
+}
+
+/* Appends pipeline deferral debug metrics to the provided sds string. */
+sds deferredPipeline_catDebugInfo(sds info) {
+    return sdscatprintf(info,
+                        "deferred_pipeline_clients:%lu\r\n"
+                        "total_deferred_pipeline_clients:%lld\r\n",
+                        deferred_pipeline_clients ? listLength(deferred_pipeline_clients) : 0,
+                        total_deferred_pipeline_clients);
 }
 
 /* Returns the number of keys in the the incr_states array after adding keys. */

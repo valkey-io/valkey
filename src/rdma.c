@@ -76,7 +76,6 @@ typedef enum ValkeyRdmaOpcode {
 
 #define VALKEY_BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
 #define VALKEY_RDMA_MAX_WQE 1024
-#define VALKEY_RDMA_MAX_IOV 16
 #define VALKEY_RDMA_DEFAULT_RX_SIZE (1024 * 1024)
 #define VALKEY_RDMA_MIN_RX_SIZE (64 * 1024)
 #define VALKEY_RDMA_MAX_RX_SIZE (16 * 1024 * 1024)
@@ -705,7 +704,7 @@ static connection *connCreateRdma(void) {
     /* connRdmaWritev() coalesces the writable iovec prefix into the pre-registered
      * TX buffer and posts a single num_sge=1 RDMA write WR per call, independent of
      * device_attr.max_sge. */
-    rdma_conn->c.iovcnt = min(VALKEY_RDMA_MAX_IOV, IOV_MAX);
+    rdma_conn->c.iovcnt = IOV_MAX;
 
     return (connection *)rdma_conn;
 }
@@ -1843,31 +1842,22 @@ static int rdmaHasPendingData(void) {
                 return 1;
             }
             if (conn->state != CONN_STATE_CONNECTED) continue;
+        }
 
-            struct rdma_cm_id *cm_id = rdma_conn->cm_id;
-            if (!cm_id || !cm_id->context) continue;
-            RdmaContext *ctx = cm_id->context;
+        struct rdma_cm_id *cm_id = rdma_conn->cm_id;
+        if (!cm_id || !cm_id->context) continue;
+        RdmaContext *ctx = cm_id->context;
 
-            if (conn->write_handler && ctx->tx.offset < ctx->tx.length) {
+        if (!(postpone_mask & CONN_POSTPONE_WRITE) && conn->write_handler &&
+            ctx->tx.offset < ctx->tx.length) {
+            return 1;
+        }
+
+        if (!(postpone_mask & CONN_POSTPONE_READ) && conn->read_handler &&
+            ctx->rx.pos < ctx->rx.offset) {
+            client *c = connGetOwnerKind(conn) == CONN_OWNER_CLIENT ? connGetPrivateData(conn) : NULL;
+            if (!c || c->io_read_state != CLIENT_COMPLETED_IO) {
                 return 1;
-            }
-            if (!(postpone_mask & CONN_POSTPONE_READ) && conn->read_handler &&
-                ctx->rx.pos < ctx->rx.offset) {
-                client *c = connGetOwnerKind(conn) == CONN_OWNER_CLIENT ? connGetPrivateData(conn) : NULL;
-                if (!c || c->io_read_state != CLIENT_COMPLETED_IO) {
-                    return 1;
-                }
-            }
-        } else if (!(postpone_mask & CONN_POSTPONE_READ)) {
-            struct rdma_cm_id *cm_id = rdma_conn->cm_id;
-            if (!cm_id || !cm_id->context) continue;
-            RdmaContext *ctx = cm_id->context;
-
-            if (conn->read_handler && ctx->rx.pos < ctx->rx.offset) {
-                client *c = connGetOwnerKind(conn) == CONN_OWNER_CLIENT ? connGetPrivateData(conn) : NULL;
-                if (!c || c->io_read_state != CLIENT_COMPLETED_IO) {
-                    return 1;
-                }
             }
         }
     }
@@ -1876,6 +1866,7 @@ static int rdmaHasPendingData(void) {
 }
 
 static int rdmaProcessPendingData(void) {
+    debugServerAssert(inMainThread());
     listNode *ln;
     rdma_connection *rdma_conn;
     connection *conn;
@@ -1888,8 +1879,10 @@ static int rdmaProcessPendingData(void) {
         conn = &rdma_conn->c;
 
         /* a connection can be disconnected by remote peer, CM event mark state as CONN_STATE_CLOSED, kick connection
-         * read/write handler to close connection */
-        if (conn->state == CONN_STATE_ERROR || conn->state == CONN_STATE_CLOSED) {
+         * read/write handler to close connection. Skip while an I/O write job owns TX to avoid racing with
+         * conn->state updates in connRdmaPostSend(). */
+        if (!(rdma_conn->postpone_mask & CONN_POSTPONE_WRITE) &&
+            (conn->state == CONN_STATE_ERROR || conn->state == CONN_STATE_CLOSED)) {
             /* Unlink before callHandler: read_handler may schedule close and
              * free the connection when refs drop to 0 */
             listDelNode(pending_list, ln);

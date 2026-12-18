@@ -704,6 +704,48 @@ TEST_F(VsetTest, TestVsetRemoveExpiredLeavesHtBucketSizeOne) {
     vsetRelease(&set);
 }
 
+/* vsetUpdateEntry on a RAX-encoded set must report failure, and leave the set
+ * untouched, when the old entry is not in the SINGLE, VECTOR or HT bucket that
+ * covers its expiry. */
+TEST_F(VsetTest, TestVsetUpdateMissingEntryInRaxBucket) {
+    vset set;
+    vsetInit(&set);
+
+    /* The expiries are far enough apart to land in separate RAX buckets:
+     * 2 entries -> VECTOR, 1 entry -> SINGLE, 200 entries -> HT. */
+    const long long expiries[] = {1000LL, 100000LL, 200000LL};
+    const size_t counts[] = {2, 1, 200};
+    size_t total_entries = 0;
+    for (int b = 0; b < 3; b++) {
+        for (size_t i = 0; i < counts[b]; i++) insert_mock_entry_with_expiry(&set, expiries[b]);
+        total_entries += counts[b];
+    }
+    ASSERT_EQ(vsetSize(&set), total_entries);
+
+    for (int b = 0; b < 3; b++) {
+        mock_entry *missing = mockCreateEntry("missing", expiries[b]);
+        mock_entry *replacement = mockCreateEntry("replacement", expiries[b]);
+        ASSERT_FALSE(vsetUpdateEntry(&set, mockGetExpiry, missing, replacement, expiries[b], expiries[b]));
+        mockFreeEntry(missing);
+        mockFreeEntry(replacement);
+    }
+
+    ASSERT_EQ(vsetSize(&set), total_entries);
+    vsetIterator it;
+    vsetInitIterator(&set, &it);
+    void *entry;
+    size_t count = 0;
+    while (vsetNext(&it, &entry)) count++;
+    vsetResetIterator(&it);
+    ASSERT_EQ(count, total_entries);
+
+    mstime_t now = 300000;
+    ASSERT_EQ(vsetRemoveExpired(&set, mockGetExpiry, mock_entry_expire, now, total_entries, &now), total_entries);
+    ASSERT_TRUE(vsetIsEmpty(&set));
+
+    vsetRelease(&set);
+}
+
 /* Regression test for signed-overflow in the bucket-timestamp math.
  *
  * get_bucket_ts()/get_max_bucket_ts() round an expiry up to the next

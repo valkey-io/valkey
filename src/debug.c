@@ -665,6 +665,8 @@ void debugCommand(client *c) {
             return;
         }
         server.dirty = 0; /* Prevent AOF / replication */
+        /* The loaded dataset replaces the changes covered by a pending bgsave. */
+        server.dirty_before_bgsave = 0;
         serverLog(LL_NOTICE, "Append Only File loaded by DEBUG LOADAOF");
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "drop-cluster-packet-filter") && c->argc == 3) {

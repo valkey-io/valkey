@@ -1914,7 +1914,7 @@ void freeClientReplicationData(client *c) {
             moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICA_CHANGE, VALKEYMODULE_SUBEVENT_REPLICA_CHANGE_OFFLINE,
                                   NULL);
     }
-    if (c->flag.primary && c == server.primary) replicationHandlePrimaryDisconnection();
+    if (c->flag.primary) replicationHandlePrimaryDisconnection();
     sdsfree(c->repl_data->replica_addr);
     sdsfree(c->repl_data->replica_nodeid);
     zfree(c->repl_data);
@@ -5530,17 +5530,13 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
          * part of a different shard from the new primary. Since 'myself' does not
          * have the replication history of the shard it is joining, clearing the
          * cached primary is necessary to ensure proper replication behavior. */
-        client *old_primary = server.primary;
-        old_primary->flag.dont_cache_primary = full_sync_required;
+        server.primary->flag.dont_cache_primary = full_sync_required;
         /* The primary may be the client running this command, which is still
          * in use until the command returns. */
-        if (old_primary == server.current_client)
-            freeClientAsync(old_primary);
+        if (server.primary == server.current_client)
+            freeClientAsync(server.primary);
         else
-            freeClient(old_primary);
-        /* A deferred free belongs to the old connection. It must not cancel
-         * a new full-sync handshake or clear its sibling attestation guard. */
-        if (full_sync_required && server.primary == old_primary) server.primary = NULL;
+            freeClient(server.primary);
     }
 
     replyBlockingClearPrimaryState(was_primary);
@@ -5617,18 +5613,13 @@ void replicationUnsetPrimary(void) {
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
     sdsfree(server.primary_host);
     server.primary_host = NULL;
-    if (server.primary) {
-        /* Deferred freeing must not recreate the cache after promotion has
-         * discarded it, particularly when CLUSTER REPLICATE NO ONE empties DBs.
-         * The primary may also be the client running this command, which is
-         * still in use until the command returns. */
-        client *old_primary = server.primary;
-        old_primary->flag.dont_cache_primary = 1;
-        if (old_primary == server.current_client)
-            freeClientAsync(old_primary);
-        else
-            freeClient(old_primary);
-        if (server.primary == old_primary) server.primary = NULL;
+    if (server.primary && server.primary == server.current_client) {
+        /* The primary is running this command, so it is still in use until the
+         * command returns. Free it then instead of caching it. */
+        server.primary->flag.dont_cache_primary = 1;
+        freeClientAsync(server.primary);
+    } else if (server.primary) {
+        freeClient(server.primary);
     }
     replicationDiscardCachedPrimary();
     cancelReplicationHandshake(0);
@@ -5687,8 +5678,12 @@ void replicationHandlePrimaryDisconnection(void) {
     /* If the transient sibling connection drops after RDB load, reconnect to
      * the real primary immediately instead of retrying the sibling. If no
      * topology primary is known yet, the sibling stays the target and the
-     * reconnect loop retries it until gossip provides a primary. */
-    if (server.cluster_syncing_from_sibling && server.cluster_enabled) {
+     * reconnect loop retries it until gossip provides a primary.
+     *
+     * Only a link that reached REPL_STATE_CONNECTED is the sibling link. In
+     * any other state this is the deferred free of an earlier primary client
+     * (see below), which must not abort the handshake with the sibling. */
+    if (server.cluster_syncing_from_sibling && server.cluster_enabled && server.repl_state == REPL_STATE_CONNECTED) {
         replicationAbortSiblingSync();
     }
 

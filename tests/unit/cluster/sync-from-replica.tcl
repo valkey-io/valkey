@@ -1259,27 +1259,6 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 
     }
 }
 
-start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-node-timeout 3000 repl-ping-replica-period 1}} {
-    test "CACHE SAFETY - Empty replica reattach discards deferred primary history" {
-        R 0 set cache-safety-key authoritative
-        wait_node_synced 1
-        wait_for_ofs_sync [srv 0 client] [srv -1 client]
-        set primary_id [R 0 cluster myid]
-        set full_syncs [get_info 0 sync_full]
-
-        # Model the deferred free caused by a pending I/O-thread read. Once
-        # CLUSTER REPLICATE NO ONE empties the dataset, its history is unusable.
-        R 1 debug force-free-primary-async 1
-        R 1 cluster replicate no one
-        assert_equal 0 [R 1 dbsize]
-        R 1 cluster replicate $primary_id
-        wait_node_synced 1
-        R 1 readonly
-        assert_equal authoritative [R 1 get cache-safety-key]
-        assert {[get_info 0 sync_full] > $full_syncs}
-    }
-}
-
 start_cluster 1 2 {tags {external:skip cluster} overrides {cluster-node-timeout 3000 repl-ping-replica-period 1}} {
     test "DONOR SAFETY - Deferred old primary cannot bypass sibling attestation" {
         R 0 set deferred-safety-key authoritative

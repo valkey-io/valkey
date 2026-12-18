@@ -2770,10 +2770,12 @@ test "Raft proto: an isolated primary waits for the leader's commit index before
         assert_equal 5 [CI 0 cluster_raft_last_applied]
         assert_error {CLUSTERDOWN*} {R 0 SET key behind}
 
+        set loglines [count_log_lines 0]
         raft_send $fd "AE $leader_id 1 5 1 6 0 1\n1 NOOP -"
         assert_match "AE_ACK 1 1 6 *" [raft_recv_until $fd "AE_ACK *"]
         wait_for_cluster_state ok
         assert_equal OK [R 0 SET key recovered]
+        verify_log_message 0 "*No longer part of a minority partition*" $loglines
 
         # With no further AE, cron must also stop writes on its own.
         wait_for_condition 40 50 {[CI 0 cluster_state] eq "fail"} else {

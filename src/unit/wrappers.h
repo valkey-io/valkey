@@ -80,6 +80,7 @@ int __wrap_fsyncFile(int fd);
 int __wrap_processPendingCommandAndInputBuffer(client *c);
 int __wrap_processCommand(client *c);
 void __wrap_beforeNextClient(client *c);
+int __wrap_inMainThread(void);
 
 void __wrap_blockClientInUseOnKeys(client *c, int nKeys, robj **keys);
 void __wrap_unblockClientsInUseOnKey(robj *key);

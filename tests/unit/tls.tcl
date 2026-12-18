@@ -856,7 +856,7 @@ start_server {tags {"tls"}} {
             test_tls_cert_rejection_runtime r client $tlsdir/client-notyet.crt
 
             # The checks below apply to the trust store and need tls-cert-validation all
-            r CONFIG SET tls-cert-validation all
+            test_config_set r tls-cert-validation all
 
             # Expired CA certificate file
             test_tls_cert_rejection_runtime r ca-file $tlsdir/ca-expired.crt
@@ -872,8 +872,6 @@ start_server {tags {"tls"}} {
 
             # Empty CA certificate directory
             test_tls_cert_rejection_runtime r ca-dir $tlsdir/ca-empty
-
-            r CONFIG SET tls-cert-validation leaf
         }
 
         proc test_tls_cert_accepted_runtime {r config_name cert_path} {
@@ -895,16 +893,12 @@ start_server {tags {"tls"}} {
 
         test {TLS: tls-cert-validation off accepts invalid certificates} {
             set tlsdir [file normalize ./tests/tls]
-            r CONFIG SET tls-cert-validation off
-            try {
-                test_tls_cert_accepted_runtime r tls-cert-file $tlsdir/server-expired.crt
-                test_tls_cert_accepted_runtime r tls-cert-file $tlsdir/server-notyet.crt
-                test_tls_cert_accepted_runtime r tls-client-cert-file $tlsdir/client-expired.crt
-                test_tls_cert_accepted_runtime r tls-client-cert-file $tlsdir/client-notyet.crt
-                test_tls_cert_accepted_runtime r tls-ca-cert-file $tlsdir/ca-expired.crt
-            } finally {
-                r CONFIG SET tls-cert-validation leaf
-            }
+            test_config_set r tls-cert-validation off
+            test_tls_cert_accepted_runtime r tls-cert-file $tlsdir/server-expired.crt
+            test_tls_cert_accepted_runtime r tls-cert-file $tlsdir/server-notyet.crt
+            test_tls_cert_accepted_runtime r tls-client-cert-file $tlsdir/client-expired.crt
+            test_tls_cert_accepted_runtime r tls-client-cert-file $tlsdir/client-notyet.crt
+            test_tls_cert_accepted_runtime r tls-ca-cert-file $tlsdir/ca-expired.crt
         }
 
         # Open a new TLS connection with the default test client certificate and PING.
@@ -923,37 +917,39 @@ start_server {tags {"tls"}} {
             return $serial
         }
 
-        test {TLS: Failed tls-cert-validation change keeps the current TLS context} {
+        # Write a CA bundle that holds the valid test CA followed by an expired CA, as
+        # left behind by a CA rotation (#5506), and return its absolute path.
+        proc tls_ca_bundle_with_expired {} {
             set tlsdir [file normalize ./tests/tls]
-            set orig [lindex [r CONFIG GET tls-ca-cert-file] 1]
-
-            # A bundle with the valid CA and an expired CA: accepted under leaf, and
-            # client certificates still verify against the valid CA.
             set bundle [file normalize [tmpfile ca-with-expired.crt]]
             set fd [open $bundle w]
             puts -nonewline $fd [exec cat $tlsdir/ca.crt $tlsdir/ca-expired.crt]
             close $fd
+            return $bundle
+        }
 
-            r CONFIG SET tls-ca-cert-file $bundle
-            try {
-                assert_equal PONG [tls_new_conn_ping]
-                set serial [tls_server_cert_serial]
+        test {TLS: Failed tls-cert-validation change keeps the current TLS context} {
+            set orig [lindex [r CONFIG GET tls-ca-cert-file] 1]
 
-                catch {r CONFIG SET tls-cert-validation all} err
-                assert_match {*Unable to update TLS*} $err
-                assert_equal leaf [lindex [r CONFIG GET tls-cert-validation] 1]
-
-                # The previous TLS context is still in use: new handshakes succeed and
-                # INFO still reports the same certificate.
-                assert_equal PONG [tls_new_conn_ping]
-                assert_equal $serial [tls_server_cert_serial]
-            } finally {
-                r CONFIG SET tls-ca-cert-file $orig
-            }
-
-            assert_equal OK [r CONFIG SET tls-cert-validation all]
+            # Accepted under leaf, and client certificates still verify against the
+            # valid CA in the bundle.
+            test_config_set r tls-ca-cert-file [tls_ca_bundle_with_expired]
             assert_equal PONG [tls_new_conn_ping]
-            r CONFIG SET tls-cert-validation leaf
+            set serial [tls_server_cert_serial]
+
+            catch {r CONFIG SET tls-cert-validation all} err
+            assert_match {*Unable to update TLS*} $err
+            assert_equal leaf [lindex [r CONFIG GET tls-cert-validation] 1]
+
+            # The previous TLS context is still in use: new handshakes succeed and
+            # INFO still reports the same certificate.
+            assert_equal PONG [tls_new_conn_ping]
+            assert_equal $serial [tls_server_cert_serial]
+
+            # With only the valid CA loaded, switching to all succeeds.
+            r CONFIG SET tls-ca-cert-file $orig
+            test_config_set r tls-cert-validation all
+            assert_equal PONG [tls_new_conn_ping]
         }
 
         test {TLS: Failed certificate change under leaf keeps the current TLS context} {
@@ -966,30 +962,24 @@ start_server {tags {"tls"}} {
 
         test {TLS: tls-cert-validation off keeps handshake certificate verification} {
             set tlsdir [file normalize ./tests/tls]
-            r CONFIG SET tls-cert-validation off
-            try {
-                # Loading an expired client certificate is allowed under off, but the
-                # server still rejects it during the handshake.
-                set s [valkey [srv 0 host] [srv 0 port]]
-                ::tls::import [$s channel] -cafile $tlsdir/ca.crt \
-                    -certfile $tlsdir/client-expired.crt -keyfile $tlsdir/client.key
-                catch {$s PING} e
-                catch {$s close}
-                assert_no_match {PONG} $e
+            test_config_set r tls-cert-validation off
 
-                # A trust store that holds only an unrelated, expired CA is allowed under
-                # off, but client certificates no longer verify against it.
-                set orig [lindex [r CONFIG GET tls-ca-cert-file] 1]
-                r CONFIG SET tls-ca-cert-file $tlsdir/ca-expired.crt
-                try {
-                    assert_no_match {PONG} [tls_new_conn_ping]
-                } finally {
-                    r CONFIG SET tls-ca-cert-file $orig
-                }
-                assert_equal PONG [tls_new_conn_ping]
-            } finally {
-                r CONFIG SET tls-cert-validation leaf
-            }
+            # Loading an expired client certificate is allowed under off, but the
+            # server still rejects it during the handshake.
+            set s [valkey [srv 0 host] [srv 0 port]]
+            ::tls::import [$s channel] -cafile $tlsdir/ca.crt \
+                -certfile $tlsdir/client-expired.crt -keyfile $tlsdir/client.key
+            catch {$s PING} e
+            catch {$s close}
+            assert_no_match {PONG} $e
+
+            # A trust store that holds only an unrelated, expired CA is allowed under
+            # off, but client certificates no longer verify against it.
+            set orig [lindex [r CONFIG GET tls-ca-cert-file] 1]
+            test_config_set r tls-ca-cert-file $tlsdir/ca-expired.crt
+            assert_no_match {PONG} [tls_new_conn_ping]
+            r CONFIG SET tls-ca-cert-file $orig
+            assert_equal PONG [tls_new_conn_ping]
         }
 
         test {TLS: Hashed CA directory works in every tls-cert-validation mode} {
@@ -1020,6 +1010,55 @@ start_server {tags {"tls"}} {
                         assert_equal PONG [tls_new_conn_ping]
                     }
                 }
+            }
+        }
+
+        test {TLS: Startup with an expired CA in the CA bundle (#5506)} {
+            set bundle [tls_ca_bundle_with_expired]
+
+            # Without the CA check (the default, off and leaf) the server starts, and
+            # client certificates verify against the valid CA in the bundle.
+            foreach mode {default off leaf} {
+                set overrides [list tls-ca-cert-file $bundle]
+                if {$mode ne "default"} { lappend overrides tls-cert-validation $mode }
+                start_server [list overrides $overrides] {
+                    set expected [expr {$mode eq "default" ? "leaf" : $mode}]
+                    assert_equal $expected [lindex [r CONFIG GET tls-cert-validation] 1]
+                    assert_equal PONG [tls_new_conn_ping]
+                }
+            }
+
+            # With all, the expired CA prevents startup.
+            test_tls_cert_rejection ca-file $bundle {*One or more loaded CA certificates are invalid*} all
+        }
+
+        test {TLS: CA directory is used alongside a CA file} {
+            set tlsdir [file normalize ./tests/tls]
+            set ca_dir $tlsdir/ca-dir
+            if {![file isdirectory $ca_dir]} {
+                fail "missing $ca_dir; run utils/gen-test-certs.sh"
+            }
+
+            # The CA file holds only an unrelated CA, so client certificates can only
+            # verify through the hashed directory.
+            foreach mode {off leaf} {
+                start_server [list overrides [list tls-ca-cert-file $tlsdir/ca-expired.crt \
+                                                   tls-ca-cert-dir $ca_dir \
+                                                   tls-cert-validation $mode]] {
+                    assert_equal PONG [tls_new_conn_ping]
+
+                    # Without the directory, the CA file alone does not trust the client.
+                    r CONFIG SET tls-ca-cert-dir ""
+                    assert_no_match {PONG} [tls_new_conn_ping]
+                }
+            }
+
+            # With all, the directory is loaded in full next to the CA file. It links to
+            # the same CA as the file, and the duplicate is accepted.
+            start_server [list overrides [list tls-ca-cert-file $tlsdir/ca.crt \
+                                               tls-ca-cert-dir $ca_dir \
+                                               tls-cert-validation all]] {
+                assert_equal PONG [tls_new_conn_ping]
             }
         }
     }

@@ -343,7 +343,13 @@ void execCommand(client *c) {
         return;
     }
 
+    /* Temporarily set in_exec while checking the exec condition.  The check
+     * might generate replication (expires) which should logically be associated
+     * with the EXEC. */
+    server.in_exec = 1;
     int conditions_match = checkExecConditions(c);
+    server.in_exec = 0; // Unset to avoid handling for error paths
+
     if (conditions_match == -1) return;
 
     if (!conditions_match) {

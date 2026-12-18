@@ -439,6 +439,68 @@ start_server {tags {"dump"}} {
         }
     } {} {external:skip}
 
+    test {MIGRATE without AUTH does not reuse a connection authenticated by another user} {
+        set first [srv 0 client]
+        r set key "Some Value"
+        r set otherkey "Other Value"
+        r acl setuser migrate-noauth on nopass ~* +@all
+        test_defer {$first acl deluser migrate-noauth}
+        start_server {tags {"repl"}} {
+            set second [srv 0 client]
+            set second_host [srv 0 host]
+            set second_port [srv 0 port]
+            $second config set requirepass foobar
+            $second auth foobar
+
+            set other [valkey_client -1]
+            test_defer [list $other close]
+            $other auth migrate-noauth anypass
+
+            # This leaves a connection that is logged in on the target in the cache.
+            set ret [r -1 migrate $second_host $second_port key $db 5000 copy AUTH foobar]
+            assert {$ret eq {OK}}
+            assert {[$second get key] eq {Some Value}}
+
+            # A user who gives no password is refused by the target.
+            catch {$other migrate $second_host $second_port otherkey $db 5000 copy} err
+            assert_match {*NOAUTH*} $err
+            assert {[$second exists otherkey] == 0}
+        }
+    } {} {external:skip}
+
+    test {MIGRATE AUTH with a password the target stopped accepting does not write the key} {
+        set first [srv 0 client]
+        r set key "Some Value"
+        r set otherkey "Other Value"
+        test_defer {$first del key otherkey}
+        start_server {tags {"repl"}} {
+            set second [srv 0 client]
+            set second_host [srv 0 host]
+            set second_port [srv 0 port]
+            $second config set requirepass foobar
+            $second auth foobar
+
+            # This leaves a connection that is logged in on the target in the cache.
+            set ret [r -1 migrate $second_host $second_port key $db 5000 copy AUTH foobar]
+            assert {$ret eq {OK}}
+            assert {[$second get key] eq {Some Value}}
+
+            # The target replaces the password while that connection is cached.
+            $second config set requirepass foobar2
+            $second auth foobar2
+
+            # The target refuses the replaced password and does not get the key.
+            catch {r -1 migrate $second_host $second_port otherkey $db 5000 copy AUTH foobar} err
+            assert_match {*WRONGPASS*} $err
+            assert {[$second exists otherkey] == 0}
+
+            # The password the target accepts writes the key.
+            set ret [r -1 migrate $second_host $second_port otherkey $db 5000 copy AUTH foobar2]
+            assert {$ret eq {OK}}
+            assert {[$second get otherkey] eq {Other Value}}
+        }
+    } {} {external:skip}
+
     test {RESTORE rejects zipmap with overlong field length encoding (CVE-2026-25243)} {
         # Craft a RESTORE payload containing a hash-zipmap (RDB type 9) where
         # the field-name length is encoded using the 5-byte format (0xfe prefix)

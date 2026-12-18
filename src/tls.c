@@ -661,7 +661,7 @@ static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protoco
         goto error;
     }
 
-    if (!isCertValid(SSL_CTX_get0_certificate(ctx))) {
+    if (ctx_config->cert_validation >= TLS_CERT_VALIDATION_LEAF && !isCertValid(SSL_CTX_get0_certificate(ctx))) {
         serverLog(LL_WARNING, "%s TLS certificate is invalid. Aborting TLS configuration.", client ? "Client" : "Server");
         goto error;
     }
@@ -683,7 +683,7 @@ static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protoco
             goto error;
         }
 
-        if (!isCertValid(SSL_CTX_get0_certificate(ctx))) {
+        if (ctx_config->cert_validation >= TLS_CERT_VALIDATION_LEAF && !isCertValid(SSL_CTX_get0_certificate(ctx))) {
             serverLog(LL_WARNING, "Alternate server TLS certificate is invalid. Aborting TLS configuration.");
             goto error;
         }
@@ -722,14 +722,18 @@ static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protoco
             goto error;
         }
 
-        if (!loadCaCertDir(ctx, ctx_config->ca_cert_dir)) {
-            serverLog(LL_WARNING, "Failed to load CA certificates from directory: %s", ctx_config->ca_cert_dir);
-            goto error;
-        }
+        /* With "all", eagerly load the CA directory so that every trusted CA can be
+         * checked. Otherwise OpenSSL looks up certificates in the directory lazily. */
+        if (ctx_config->cert_validation == TLS_CERT_VALIDATION_ALL) {
+            if (!loadCaCertDir(ctx, ctx_config->ca_cert_dir)) {
+                serverLog(LL_WARNING, "Failed to load CA certificates from directory: %s", ctx_config->ca_cert_dir);
+                goto error;
+            }
 
-        if (!areAllCaCertsValid(ctx)) {
-            serverLog(LL_WARNING, "One or more loaded CA certificates are invalid. Aborting TLS configuration.");
-            goto error;
+            if (!areAllCaCertsValid(ctx)) {
+                serverLog(LL_WARNING, "One or more loaded CA certificates are invalid. Aborting TLS configuration.");
+                goto error;
+            }
         }
     }
 

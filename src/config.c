@@ -133,6 +133,12 @@ configEnum tls_client_auth_user_enum[] = {
     {"off", TLS_CLIENT_FIELD_OFF},
     {NULL, 0}};
 
+configEnum tls_cert_validation_enum[] = {
+    {"off", TLS_CERT_VALIDATION_OFF},
+    {"leaf", TLS_CERT_VALIDATION_LEAF},
+    {"all", TLS_CERT_VALIDATION_ALL},
+    {NULL, 0}};
+
 configEnum oom_score_adj_enum[] = {
     {"no", OOM_SCORE_ADJ_NO},
     {"yes", OOM_SCORE_RELATIVE},
@@ -3773,6 +3779,7 @@ standardConfig static_configs[] = {
     createBoolConfig("tls-replication", NULL, MODIFIABLE_CONFIG, server.tls_replication, 0, NULL, applyTlsCfg),
     createEnumConfig("tls-auth-clients", NULL, MODIFIABLE_CONFIG, tls_auth_clients_enum, server.tls_auth_clients, TLS_CLIENT_AUTH_YES, NULL, NULL),
     createEnumConfig("tls-auth-clients-user", NULL, MODIFIABLE_CONFIG, tls_client_auth_user_enum, server.tls_ctx_config.client_auth_user, TLS_CLIENT_FIELD_OFF, NULL, NULL),
+    createEnumConfig("tls-cert-validation", NULL, MODIFIABLE_CONFIG, tls_cert_validation_enum, server.tls_ctx_config.cert_validation, TLS_CERT_VALIDATION_LEAF, NULL, applyTlsCfg),
     createBoolConfig("tls-prefer-server-ciphers", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.prefer_server_ciphers, 0, NULL, applyTlsCfg),
     createBoolConfig("tls-session-caching", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.session_caching, 1, NULL, applyTlsCfg),
     createStringConfig("tls-cert-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.cert_file, NULL, NULL, applyTlsCfg),

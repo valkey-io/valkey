@@ -2244,6 +2244,101 @@ start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastruc
     }
 }
 
+# Path hash keys must survive a forkless diskless full sync like every other
+# type: the forkless save inlines updates into the RDB stream, so the replica
+# must end up identical to the primary, not merely unit-level serialized. The
+# keys are mutated while the iterator is still scanning, so the inlined-updates
+# path is exercised rather than only a static snapshot load.
+start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastructure-enabled yes forkless-policy prefer-forkless repl-diskless-sync yes repl-diskless-sync-delay 0}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+
+    # Populate plain keys in db 1 while keeping tree1 and tree2 in db 0, so
+    # the transferred RDB mixes types and the forkless scan (which proceeds db
+    # by db) always emits tree1 and tree2 before current_save_keys_processed
+    # advances through db 1.
+    $primary select 1
+    $primary debug populate 10000
+    $primary select 0
+
+    # A few paths per key, including hierarchical prefixes. One path holds
+    # 600 fields, past the default hash-max-listpack-entries (512), so its
+    # field map uses the hashtable encoding, plus a binary path/field/value
+    # group.
+    foreach path {a ab abc b} {
+        $primary phset tree1 $path fields 1 data path:$path
+    }
+    for {set i 0} {$i < 600} {incr i} {
+        $primary phset tree2 p fields 1 field:$i value:$i
+    }
+    set binfield [binary format H* 66ff]
+    set binvalue [binary format H* 0076ff]
+    $primary phset tree2 [binary format H* 00ff] fields 1 $binfield $binvalue
+
+    start_server {overrides {save {}}} {
+        set replica [srv 0 client]
+        $replica select 0
+
+        test "Forkless full sync transfers path hash keys intact" {
+            set loglines [count_log_lines -1]
+            # Pace the scan so we can wait until db 0 has been emitted and the
+            # iterator is well into db 1 before mutating tree1 and tree2.
+            $primary config set rdb-key-save-delay 500
+            $replica replicaof $primary_host $primary_port
+
+            # The forkless socket path (diskless transfer, inlined updates) ran.
+            wait_for_log_messages -1 {"*target: replicas sockets*method: forkless*"} $loglines 100 100
+
+            wait_for_condition 300 100 {
+                [s -1 current_save_keys_processed] >= 4000
+            } else {
+                fail "Scan didn't reach 4000 keys"
+            }
+
+            # Hold the rest of the scan open so the path hash writes below
+            # land while the iterator is still scanning and get inlined into
+            # the RDB stream.
+            $primary config set rdb-key-save-delay 20000
+
+            # Mutate the path hash keys mid-scan: overwrite and add paths in
+            # tree1, delete a path's last field, and overwrite and delete
+            # fields in tree2's hashtable-encoded path.
+            $primary phset tree1 a fields 1 data path:a:overwritten
+            $primary phset tree1 new fields 1 nk nv
+            $primary phdel tree1 b data
+            $primary phset tree2 p fields 1 field:0 overwritten
+            $primary phdel tree2 p field:1
+            $primary phdel tree2 p field:2
+
+            # The writes above happened while the iterator was still scanning.
+            assert_equal 1 [s -1 rdb_bgsave_in_progress]
+            assert_equal 0 [log_file_matches [srv -1 stdout] "*forkless-save: replication done*"]
+
+            $primary config set rdb-key-save-delay 0
+            wait_for_sync $replica 500 100
+            wait_for_ofs_sync $primary $replica
+
+            assert_equal [$primary dbsize] [$replica dbsize]
+            assert_equal [$primary debug digest] [$replica debug digest]
+
+            # Path hash structure and values read back identically.
+            foreach key {tree1 tree2} {
+                assert_equal [$primary phpathcount $key] [$replica phpathcount $key]
+            }
+            foreach {key path} {tree1 a tree1 ab tree1 abc tree1 new tree2 p} {
+                # The promoted field map iterates in hash order, which is
+                # seeded per process, so compare contents order-independently.
+                assert_equal [lsort [$primary phgetall $key $path]] [lsort [$replica phgetall $key $path]]
+            }
+            assert_equal [$primary phget tree2 p field:0 field:299 missing] \
+                [$replica phget tree2 p field:0 field:299 missing]
+            assert_equal [list $binvalue] \
+                [$replica phget tree2 [binary format H* 00ff] $binfield]
+        } {} {needs:debug}
+    }
+}
+
 start_server {tags {"repl external:skip tls:skip"} overrides {save {} forkless-infrastructure-enabled yes forkless-policy prefer-forkless repl-diskless-sync yes repl-diskless-sync-delay 0}} {
     test "Functions-only full sync falls back to fork" {
         set loglines [count_log_lines 0]

@@ -3295,6 +3295,8 @@ static int applyRdmaBind(const char **err) {
     rdma_listener->bindaddr_count = server.rdma_ctx_config.bindaddr_count;
     rdma_listener->port = server.rdma_ctx_config.port;
     rdma_listener->ct = connectionByType(CONN_TYPE_RDMA);
+    rdma_listener->priv = &server.rdma_ctx_config;
+    clearCachedClusterSlotsResponse();
     if (changeListener(rdma_listener) == C_ERR) {
         *err = "Failed to bind to specified addresses for RDMA.";
         return 0;
@@ -3315,6 +3317,8 @@ static int updateRdmaPort(const char **err) {
     listener->bindaddr_count = server.rdma_ctx_config.bindaddr_count;
     listener->port = server.rdma_ctx_config.port;
     listener->ct = connectionByType(CONN_TYPE_RDMA);
+    listener->priv = &server.rdma_ctx_config;
+    clearCachedClusterSlotsResponse();
     if (changeListener(listener) == C_ERR) {
         *err = "Unable to listen on this port for RDMA. Check server logs.";
         return 0;

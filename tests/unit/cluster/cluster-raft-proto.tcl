@@ -172,36 +172,8 @@ test "Raft proto: connect to cluster bus and exchange HELLO" {
     }
 }
 
-test "Raft proto: reject a HELLO address with an overlong IP" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
-        set cport [expr {[srv 0 port] + 10000}]
-        set fake_id [string repeat "a" 40]
-        set fake_addr "127.0.0.1:9999@19999,good.host,shard-id=[string repeat b 40],voter=yes"
-        set fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr]
-        test_defer [list close $fd]
-        set original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr]
-        set bad_shard [string repeat c 40]
-
-        foreach {iplen expected} {46 1 200 2} {
-            set long_ip [string repeat "1" $iplen]
-            raft_send $fd "HELLO $fake_id $long_ip:9999@19999,evil.host,shard-id=$bad_shard,voter=no"
-            wait_for_condition 50 100 {
-                [count_log_message 0 "Bad address in HELLO"] == $expected
-            } else {
-                fail "The overlong HELLO address was not rejected"
-            }
-            assert_equal $original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr]
-        }
-        assert_equal PONG [R 0 PING]
-    }
-}
-
 test "Raft proto: a rejected HELLO address doesn't change the sender" {
-    # The address is parsed onto the sender's node: the hostname first, then
-    # each aux field in order, then ip:port@cport. Each bad address below has
-    # a valid, short IP, so it gets past the IP length check, and ends in one
-    # invalid field. A partial parse would leave hostname evil.host, which
-    # shows in the node's addr.
+    # A partial update would leave evil.host in the node's address.
     start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
         set cport [expr {[srv 0 port] + 10000}]
         set fake_id [string repeat "a" 40]
@@ -212,16 +184,18 @@ test "Raft proto: a rejected HELLO address doesn't change the sender" {
         set bad_shard [string repeat c 40]
 
         set bad_addrs {}
-        # voter accepts only "yes" or "no" (auxVoterSetter). "auto" is the
-        # default and is never sent, so any other value fails.
-        lappend bad_addrs "127.0.0.1:9999@19999,evil.host,shard-id=$bad_shard,voter=bogus"
-        # Aux field names must be known: the parser fails on a name that isn't
-        # in auxFieldHandlers.
-        lappend bad_addrs "127.0.0.1:9999@19999,evil.host,shard-id=$bad_shard,no-such-field=1"
-        # tcp-port must be 1-5 characters and in 0-65535 (auxTcpPortSetter).
-        # 99999 passes the length check and fails the range check, after the
-        # setter has already stored it.
-        lappend bad_addrs "127.0.0.1:9999@19999,evil.host,tcp-port=99999"
+        # The IP must fit in NET_IP_STR_LEN, including the terminating null.
+        foreach iplen {46 200} {
+            lappend bad_addrs "[string repeat 1 $iplen]:9999@19999,evil.host,shard-id=$bad_shard,voter=no"
+        }
+        lappend bad_addrs "127.0.0.1:65536@19999,evil.host"
+        lappend bad_addrs "127.0.0.1:9999@abc,evil.host"
+        # An invalid field must also prevent earlier fields from being applied.
+        foreach field {voter=bogus no-such-field=1 tcp-port=99999 tls-port=abc
+                       client-tcp-port=123456 client-tls-port=-1 client-ipv4=invalid
+                       client-ipv6=invalid replica-priority=4294967296} {
+            lappend bad_addrs "127.0.0.1:9999@19999,evil.host,shard-id=$bad_shard,$field"
+        }
 
         set rejected 0
         foreach bad_addr $bad_addrs {
@@ -235,6 +209,7 @@ test "Raft proto: a rejected HELLO address doesn't change the sender" {
             }
             assert_equal $original_addr [dict get [cluster_get_node_by_id 0 $fake_id] addr] $bad_addr
         }
+        assert_equal PONG [R 0 PING]
     }
 }
 
@@ -745,6 +720,7 @@ test "Raft proto: INSTALL_SNAPSHOT validation and node removal" {
 
         # Malformed node addresses must be rejected before replacing the state.
         set bad_addrs [list invalid-address "[string repeat 1 200]:9994@19994" \
+            "127.0.0.1:9994@65536" "$leader_addr,client-tcp-port=99999" \
             "$leader_addr,client-ipv4=invalid" "127.0.0.1:9994@19994,,shard-id=invalid"]
         set expected_rejections 5
         foreach bad_addr $bad_addrs {

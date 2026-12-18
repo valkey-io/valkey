@@ -65,12 +65,14 @@
  * address/port/cluster_port and the optional hostname. Aux fields
  * are separated by ','. */
 
+typedef int(aux_value_validator)(void *value, size_t length);
 typedef int(aux_value_setter)(clusterNode *n, void *value, size_t length);
 typedef sds(aux_value_getter)(clusterNode *n, sds s);
 typedef int(aux_value_present)(clusterNode *n);
 
 typedef struct {
     char *field;
+    aux_value_validator *validator; /* NULL if isValidAuxString is sufficient. */
     aux_value_setter *setter;
     aux_value_getter *getter;
     aux_value_present *isPresent;
@@ -91,8 +93,12 @@ typedef enum {
     af_count, /* must be the last field */
 } auxFieldIndex;
 
+static int auxShardIdValidator(void *value, size_t length) {
+    return verifyClusterNodeId(value, length);
+}
+
 static int auxShardIdSetter(clusterNode *n, void *value, size_t length) {
-    if (verifyClusterNodeId(value, length) == C_ERR) {
+    if (auxShardIdValidator(value, length) == C_ERR) {
         return C_ERR;
     }
     if (memcmp(n->shard_id, value, CLUSTER_NAMELEN) == 0) {
@@ -156,16 +162,16 @@ static int auxAvailabilityZonePresent(clusterNode *n) {
     return sdslen(n->availability_zone);
 }
 
+static int auxClientIpV4Validator(void *value, size_t length) {
+    struct in_addr addr;
+    return length == 0 || inet_pton(AF_INET, value, &addr) == 1 ? C_OK : C_ERR;
+}
+
 static int auxAnnounceClientIpV4Setter(clusterNode *n, void *value, size_t length) {
     if (sdslen(n->announce_client_ipv4) == length && !strncmp(value, n->announce_client_ipv4, length)) {
         return C_OK;
     }
-    if (length != 0) {
-        struct sockaddr_in sa;
-        if (inet_pton(AF_INET, (const char *)value, &(sa.sin_addr)) == 0) {
-            return C_ERR;
-        }
-    }
+    if (auxClientIpV4Validator(value, length) == C_ERR) return C_ERR;
     n->announce_client_ipv4 = sdscpylen(n->announce_client_ipv4, value, length);
     return C_OK;
 }
@@ -178,16 +184,16 @@ static int auxAnnounceClientIpV4Present(clusterNode *n) {
     return sdslen(n->announce_client_ipv4) != 0;
 }
 
+static int auxClientIpV6Validator(void *value, size_t length) {
+    struct in6_addr addr;
+    return length == 0 || inet_pton(AF_INET6, value, &addr) == 1 ? C_OK : C_ERR;
+}
+
 static int auxAnnounceClientIpV6Setter(clusterNode *n, void *value, size_t length) {
     if (sdslen(n->announce_client_ipv6) == length && !strncmp(value, n->announce_client_ipv6, length)) {
         return C_OK;
     }
-    if (length != 0) {
-        struct sockaddr_in6 sa;
-        if (inet_pton(AF_INET6, (const char *)value, &(sa.sin6_addr)) == 0) {
-            return C_ERR;
-        }
-    }
+    if (auxClientIpV6Validator(value, length) == C_ERR) return C_ERR;
     n->announce_client_ipv6 = sdscpylen(n->announce_client_ipv6, value, length);
     return C_OK;
 }
@@ -200,13 +206,25 @@ static int auxAnnounceClientIpV6Present(clusterNode *n) {
     return sdslen(n->announce_client_ipv6) != 0;
 }
 
+/* Node addresses and auxiliary ports use the same decimal port format. */
+static int parseNodePort(const char *value, size_t length, int *port) {
+    if (length < 1 || length > 5) return C_ERR;
+    int result = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (value[i] < '0' || value[i] > '9') return C_ERR;
+        result = result * 10 + (value[i] - '0');
+    }
+    if (result > 65535) return C_ERR;
+    if (port) *port = result;
+    return C_OK;
+}
+
+static int auxPortValidator(void *value, size_t length) {
+    return parseNodePort(value, length, NULL);
+}
+
 static int auxTcpPortSetter(clusterNode *n, void *value, size_t length) {
-    if (length > 5 || length < 1) return C_ERR;
-    char buf[length + 1];
-    memcpy(buf, (char *)value, length);
-    buf[length] = '\0';
-    n->tcp_port = atoi(buf);
-    return (n->tcp_port < 0 || n->tcp_port >= 65536) ? C_ERR : C_OK;
+    return parseNodePort(value, length, &n->tcp_port);
 }
 
 static sds auxTcpPortGetter(clusterNode *n, sds s) {
@@ -218,12 +236,7 @@ static int auxTcpPortPresent(clusterNode *n) {
 }
 
 static int auxTlsPortSetter(clusterNode *n, void *value, size_t length) {
-    if (length > 5 || length < 1) return C_ERR;
-    char buf[length + 1];
-    memcpy(buf, (char *)value, length);
-    buf[length] = '\0';
-    n->tls_port = atoi(buf);
-    return (n->tls_port < 0 || n->tls_port >= 65536) ? C_ERR : C_OK;
+    return parseNodePort(value, length, &n->tls_port);
 }
 
 static sds auxTlsPortGetter(clusterNode *n, sds s) {
@@ -235,12 +248,7 @@ static int auxTlsPortPresent(clusterNode *n) {
 }
 
 static int auxAnnounceClientTcpPortSetter(clusterNode *n, void *value, size_t length) {
-    if (length > 5 || length < 1) return C_ERR;
-    char buf[length + 1];
-    memcpy(buf, (char *)value, length);
-    buf[length] = '\0';
-    n->announce_client_tcp_port = atoi(buf);
-    return (n->announce_client_tcp_port < 0 || n->announce_client_tcp_port >= 65536) ? C_ERR : C_OK;
+    return parseNodePort(value, length, &n->announce_client_tcp_port);
 }
 
 static sds auxAnnounceClientTcpPortGetter(clusterNode *n, sds s) {
@@ -252,12 +260,7 @@ static int auxAnnounceClientTcpPortPresent(clusterNode *n) {
 }
 
 static int auxAnnounceClientTlsPortSetter(clusterNode *n, void *value, size_t length) {
-    if (length > 5 || length < 1) return C_ERR;
-    char buf[length + 1];
-    memcpy(buf, (char *)value, length);
-    buf[length] = '\0';
-    n->announce_client_tls_port = atoi(buf);
-    return (n->announce_client_tls_port < 0 || n->announce_client_tls_port >= 65536) ? C_ERR : C_OK;
+    return parseNodePort(value, length, &n->announce_client_tls_port);
 }
 
 static sds auxAnnounceClientTlsPortGetter(clusterNode *n, sds s) {
@@ -268,15 +271,23 @@ static int auxAnnounceClientTlsPortPresent(clusterNode *n) {
     return n->announce_client_tls_port > 0 && n->announce_client_tls_port < 65536;
 }
 
-int auxReplicaPrioritySetter(clusterNode *n, void *value, size_t length) {
+static int parseReplicaPriority(void *value, size_t length, unsigned int *priority) {
     if (length < 1) return C_ERR;
 
     unsigned long long replica_priority;
     if (!string2ull((char *)value, length, &replica_priority)) return C_ERR;
     if (replica_priority > UINT_MAX) return C_ERR;
 
-    n->replica_priority = (unsigned int)replica_priority;
+    if (priority) *priority = (unsigned int)replica_priority;
     return C_OK;
+}
+
+static int auxReplicaPriorityValidator(void *value, size_t length) {
+    return parseReplicaPriority(value, length, NULL);
+}
+
+int auxReplicaPrioritySetter(clusterNode *n, void *value, size_t length) {
+    return parseReplicaPriority(value, length, &n->replica_priority);
 }
 
 sds auxReplicaPriorityGetter(clusterNode *n, sds s) {
@@ -292,14 +303,15 @@ int auxReplicaPriorityPresent(clusterNode *n) {
 }
 
 /* cluster-voter wish. auto is the default and is not stored. */
+static int auxVoterValidator(void *value, size_t length) {
+    if (length == 3 && !memcmp(value, "yes", 3)) return C_OK;
+    if (length == 2 && !memcmp(value, "no", 2)) return C_OK;
+    return C_ERR;
+}
+
 static int auxVoterSetter(clusterNode *n, void *value, size_t length) {
-    if (length == 3 && !memcmp(value, "yes", 3)) {
-        n->voter_policy = CLUSTER_VOTER_YES;
-    } else if (length == 2 && !memcmp(value, "no", 2)) {
-        n->voter_policy = CLUSTER_VOTER_NO;
-    } else {
-        return C_ERR;
-    }
+    if (auxVoterValidator(value, length) == C_ERR) return C_ERR;
+    n->voter_policy = length == 3 ? CLUSTER_VOTER_YES : CLUSTER_VOTER_NO;
     return C_OK;
 }
 
@@ -315,20 +327,18 @@ static int auxVoterPresent(clusterNode *n) {
  * 1. the order of the elements below must match that of their
  *    indices as defined in auxFieldIndex
  * 2. aux name can contain characters that pass the isValidAuxChar check only */
-/* Address validation uses a temporary node. New setters that read
- * node fields or change cluster state must be handled there as well. */
 auxFieldHandler auxFieldHandlers[] = {
-    {"shard-id", auxShardIdSetter, auxShardIdGetter, auxShardIdPresent},
-    {"nodename", auxHumanNodenameSetter, auxHumanNodenameGetter, auxHumanNodenamePresent},
-    {"tcp-port", auxTcpPortSetter, auxTcpPortGetter, auxTcpPortPresent},
-    {"tls-port", auxTlsPortSetter, auxTlsPortGetter, auxTlsPortPresent},
-    {"client-ipv4", auxAnnounceClientIpV4Setter, auxAnnounceClientIpV4Getter, auxAnnounceClientIpV4Present},
-    {"client-ipv6", auxAnnounceClientIpV6Setter, auxAnnounceClientIpV6Getter, auxAnnounceClientIpV6Present},
-    {"client-tcp-port", auxAnnounceClientTcpPortSetter, auxAnnounceClientTcpPortGetter, auxAnnounceClientTcpPortPresent},
-    {"client-tls-port", auxAnnounceClientTlsPortSetter, auxAnnounceClientTlsPortGetter, auxAnnounceClientTlsPortPresent},
-    {"availability-zone", auxAvailabilityZoneSetter, auxAvailabilityZoneGetter, auxAvailabilityZonePresent},
-    {"replica-priority", auxReplicaPrioritySetter, auxReplicaPriorityGetter, auxReplicaPriorityPresent},
-    {"voter", auxVoterSetter, auxVoterGetter, auxVoterPresent},
+    {"shard-id", auxShardIdValidator, auxShardIdSetter, auxShardIdGetter, auxShardIdPresent},
+    {"nodename", NULL, auxHumanNodenameSetter, auxHumanNodenameGetter, auxHumanNodenamePresent},
+    {"tcp-port", auxPortValidator, auxTcpPortSetter, auxTcpPortGetter, auxTcpPortPresent},
+    {"tls-port", auxPortValidator, auxTlsPortSetter, auxTlsPortGetter, auxTlsPortPresent},
+    {"client-ipv4", auxClientIpV4Validator, auxAnnounceClientIpV4Setter, auxAnnounceClientIpV4Getter, auxAnnounceClientIpV4Present},
+    {"client-ipv6", auxClientIpV6Validator, auxAnnounceClientIpV6Setter, auxAnnounceClientIpV6Getter, auxAnnounceClientIpV6Present},
+    {"client-tcp-port", auxPortValidator, auxAnnounceClientTcpPortSetter, auxAnnounceClientTcpPortGetter, auxAnnounceClientTcpPortPresent},
+    {"client-tls-port", auxPortValidator, auxAnnounceClientTlsPortSetter, auxAnnounceClientTlsPortGetter, auxAnnounceClientTlsPortPresent},
+    {"availability-zone", NULL, auxAvailabilityZoneSetter, auxAvailabilityZoneGetter, auxAvailabilityZonePresent},
+    {"replica-priority", auxReplicaPriorityValidator, auxReplicaPrioritySetter, auxReplicaPriorityGetter, auxReplicaPriorityPresent},
+    {"voter", auxVoterValidator, auxVoterSetter, auxVoterGetter, auxVoterPresent},
 };
 
 struct clusterNodeFlags {
@@ -410,112 +420,77 @@ sds clusterNodeAppendAddressStringNoShardId(sds s, clusterNode *node, int tls_pr
     return clusterNodeAppendAddressStringSkip(s, node, tls_primary, 1u << af_shard_id);
 }
 
-/* Parse an address+aux string onto a node. The string format is:
- * ip:port@cport[,hostname][,aux=val]*
- * Returns C_OK on success, C_ERR on parse error. The input string is modified. */
-static int clusterNodeParseAddressStringInternal(clusterNode *n, char *str, int validate_only) {
+/* Parse ip:port[@cport][,hostname][,aux=val]*. With a NULL node, only
+ * validate the address, so a snapshot can be checked before loading it. */
+int clusterNodeParseAddressString(clusterNode *n, char *str) {
     int aux_argc;
     sds *aux_argv = sdssplitlen(str, strlen(str), ",", 1, &aux_argc);
     if (aux_argv == NULL) return C_ERR;
 
-    char *p = strrchr(aux_argv[0], ':');
-    if (!p) goto err;
-    size_t iplen = p - aux_argv[0];
+    char *ip = aux_argv[0];
+    char *port = strrchr(ip, ':');
+    if (!port) goto err;
+    size_t iplen = port - ip;
     if (iplen >= sizeof(n->ip)) goto err;
+    *port++ = '\0';
+    char *busp = strchr(port, '@');
+    if (busp) *busp++ = '\0';
+    int client_port, bus_port = 0;
+    if (parseNodePort(port, strlen(port), &client_port) == C_ERR) goto err;
+    if (busp && parseNodePort(busp, strlen(busp), &bus_port) == C_ERR) goto err;
 
-    /* Hostname */
+    /* Validate every field before calling any setters. In particular,
+     * setting shard-id can also move the node's replicas between shards. */
+    char *values[af_count] = {0};
+    for (int i = 2; i < aux_argc; i++) {
+        char *name = aux_argv[i];
+        char *value = strchr(name, '=');
+        if (!value) goto err;
+        *value++ = '\0';
+        size_t length = strlen(value);
+        if (!isValidAuxString(value, length)) goto err;
+
+        int j;
+        for (j = 0; j < af_count; j++) {
+            if (!strcmp(name, auxFieldHandlers[j].field)) break;
+        }
+        if (j == af_count) goto err;
+        aux_value_validator *validator = auxFieldHandlers[j].validator;
+        if (validator && validator(value, length) == C_ERR) goto err;
+        values[j] = value;
+    }
+    if (!n) goto done;
+
     if (aux_argc > 1 && sdslen(aux_argv[1]) > 0) {
         n->hostname = sdscpy(n->hostname, aux_argv[1]);
     } else if (sdslen(n->hostname) != 0) {
         sdsclear(n->hostname);
     }
 
-    /* Aux fields */
-    int aux_tcp_port = 0, aux_tls_port = 0;
-    for (int i = 2; i < aux_argc; i++) {
-        int field_argc;
-        sds *field_argv = sdssplitlen(aux_argv[i], sdslen(aux_argv[i]), "=", 1, &field_argc);
-        if (field_argv == NULL || field_argc != 2) {
-            if (field_argv) sdsfreesplitres(field_argv, field_argc);
-            goto err;
-        }
-        if (!isValidAuxString(field_argv[0], sdslen(field_argv[0])) ||
-            !isValidAuxString(field_argv[1], sdslen(field_argv[1]))) {
-            sdsfreesplitres(field_argv, field_argc);
-            goto err;
-        }
-        int found = 0;
-        for (unsigned j = 0; j < af_count; j++) {
-            if (sdslen(field_argv[0]) != strlen(auxFieldHandlers[j].field) ||
-                memcmp(field_argv[0], auxFieldHandlers[j].field, sdslen(field_argv[0])) != 0)
-                continue;
-            found = 1;
-            aux_tcp_port |= j == af_tcp_port;
-            aux_tls_port |= j == af_tls_port;
-            /* A temporary node must not be added to the cluster's shards. */
-            int valid = validate_only && j == af_shard_id
-                            ? verifyClusterNodeId(field_argv[1], sdslen(field_argv[1]))
-                            : auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1]));
-            if (valid != C_OK) {
-                sdsfreesplitres(field_argv, field_argc);
-                goto err;
-            }
-        }
-        sdsfreesplitres(field_argv, field_argc);
-        if (!found) goto err;
+    for (int i = 0; i < af_count; i++) {
+        if (values[i] && auxFieldHandlers[i].setter(n, values[i], strlen(values[i])) == C_ERR) goto err;
     }
 
-    /* ip:port@cport */
-    *p = '\0';
-    memcpy(n->ip, aux_argv[0], iplen + 1);
-    char *port = p + 1;
-    char *busp = strchr(port, '@');
-    if (busp) {
-        *busp = '\0';
-        busp++;
-    }
-    if (!aux_tcp_port && !aux_tls_port) {
+    memcpy(n->ip, ip, iplen + 1);
+    if (!values[af_tcp_port] && !values[af_tls_port]) {
         if (server.tls_cluster)
-            n->tls_port = atoi(port);
+            n->tls_port = client_port;
         else
-            n->tcp_port = atoi(port);
-    } else if (!aux_tcp_port) {
-        n->tcp_port = atoi(port);
-    } else if (!aux_tls_port) {
-        n->tls_port = atoi(port);
+            n->tcp_port = client_port;
+    } else if (!values[af_tcp_port]) {
+        n->tcp_port = client_port;
+    } else if (!values[af_tls_port]) {
+        n->tls_port = client_port;
     }
-    n->cport = busp ? atoi(busp) : (getNodeDefaultClientPort(n) + CLUSTER_PORT_INCR);
+    n->cport = busp ? bus_port : (getNodeDefaultClientPort(n) + CLUSTER_PORT_INCR);
 
+done:
     sdsfreesplitres(aux_argv, aux_argc);
     return C_OK;
 
 err:
     sdsfreesplitres(aux_argv, aux_argc);
     return C_ERR;
-}
-
-/* Validate a node address with the same parser used when loading it,
- * without changing a member or the cluster's shard lists. */
-static int clusterValidateNodeAddressString(char *str) {
-    clusterNode node = {0};
-    node.hostname = sdsempty();
-    node.human_nodename = sdsempty();
-    node.availability_zone = sdsempty();
-    node.announce_client_ipv4 = sdsempty();
-    node.announce_client_ipv6 = sdsempty();
-
-    int valid = clusterNodeParseAddressStringInternal(&node, str, 1);
-    sdsfree(node.hostname);
-    sdsfree(node.human_nodename);
-    sdsfree(node.availability_zone);
-    sdsfree(node.announce_client_ipv4);
-    sdsfree(node.announce_client_ipv6);
-    return valid;
-}
-
-int clusterNodeParseAddressString(clusterNode *n, char *str) {
-    if (clusterValidateNodeAddressString(str) == C_ERR) return C_ERR;
-    return clusterNodeParseAddressStringInternal(n, str, 0);
 }
 
 /* Generate a csv-alike representation of the specified cluster node.
@@ -896,7 +871,7 @@ static int clusterParseSlotField(const char *field, int *start, int *stop, char 
 int clusterValidateNodeLine(sds *argv, int argc) {
     if (argc < 8) return C_ERR;
     if (verifyClusterNodeId(argv[0], sdslen(argv[0])) == C_ERR) return C_ERR;
-    if (clusterValidateNodeAddressString(argv[1]) == C_ERR) return C_ERR;
+    if (clusterNodeParseAddressString(NULL, argv[1]) == C_ERR) return C_ERR;
     if (argv[3][0] != '-' && verifyClusterNodeId(argv[3], sdslen(argv[3])) == C_ERR) return C_ERR;
     int count;
     sds *flags = sdssplitlen(argv[2], sdslen(argv[2]), ",", 1, &count);

@@ -170,7 +170,6 @@ void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     serverAssert(o);
     serverAssert(hashTypeHasVolatileFields(o));
 
-    data->has_more_expired_entries = false;
     data->sampled++;
 
     if (bgIteration_isEntryInuse(o)) return;
@@ -178,7 +177,8 @@ void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     mstime_t now = server.mstime;
     size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries, didx);
     if (expired_fields) {
-        data->has_more_expired_entries = (expired_fields == data->max_entries);
+        /* Never clear the flag here, the bucket may hold other keys after this one. */
+        if (expired_fields == data->max_entries) data->has_more_expired_entries = true;
         data->expired++;
     }
 }
@@ -346,6 +346,7 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
 
             while (data.sampled < num && checked_buckets < max_buckets) {
                 unsigned long cursor = db->expiry[jobType].cursor;
+                data.has_more_expired_entries = false;
                 cursor = kvstoreScan(kvs, cursor, -1, -1, scan_cb,
                                      expireShouldSkipTableForSamplingCb, &data);
                 if (!data.has_more_expired_entries) db->expiry[jobType].cursor = cursor;

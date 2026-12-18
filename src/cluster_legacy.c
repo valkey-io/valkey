@@ -4927,6 +4927,18 @@ int clusterProcessPacket(clusterLink *link) {
                     }
                 }
             }
+        } else if (sender && sender_claims_to_be_primary) {
+            /* The sender claims exactly the slots we have bound to it, so none
+             * of them is unclaimed. A slot can still be marked in
+             * owner_not_claiming_slot by a packet that did not claim it and that
+             * we processed after binding the slot to the sender, for example a
+             * PING or PONG the sender built before it took the slot. The scan
+             * above does not run while the slots match, so clear the mark here:
+             * a marked slot is given to any node that claims it, whatever its
+             * configEpoch. */
+            for (size_t i = 0; i < sizeof(sender->slots); i++) {
+                server.cluster->owner_not_claiming_slot[i] &= ~sender->slots[i];
+            }
         }
 
         /* If our config epoch collides with the sender's try to fix

@@ -52,33 +52,41 @@ start_server {tags {"modules"}} {
         }
 
         test "Module hash set KEEPTTL does not revive an expired field - $type" {
-            r config set hash-max-listpack-entries $max_entries
+            test_config_set r hash-max-listpack-entries $max_entries
             r debug set-active-expire 0
+            test_defer {r debug set-active-expire 1}
             r del k
-            r hset k f1 v1 f2 v2
+            r hset k f1 v1 f2 v2 f3 v3
             assert_encoding $type k
-            r hpexpire k 1 FIELDS 1 f1
-            after 10
+            r hpexpire k 1 FIELDS 2 f1 f2
+            wait_for_condition [expr {$::valgrind ? 500 : 50}] 10 {
+                [r httl k FIELDS 2 f1 f2] eq {-2 -2}
+            } else {
+                fail "Hash fields did not expire"
+            }
 
-            # The expired field is treated as new: it is not counted as an
-            # update and does not inherit the stale expiration.
+            # Exercise both ValkeyModuleString and C string field names.
+            # Only the live field f3 counts as an update.
             set repl [attach_to_replication_stream]
+            test_defer {if {$repl in [chan names]} {close_replication_stream $repl}}
             assert_equal 0 [r hash.set k "k" f1 new1]
-            assert_equal {-1} [r httl k FIELDS 1 f1]
-            assert_equal {new1} [r hget k f1]
+            assert_equal 1 [r hash.set k "ck" f2 new2 f3 new3]
+            assert_equal {-1 -1} [r httl k FIELDS 2 f1 f2]
+            assert_equal {new1 new2 new3} [r hmget k f1 f2 f3]
 
-            # Replicas never see the field as expired, so it must be deleted
-            # there before the command is replayed.
+            # Replicas must delete each expired field before replaying the write.
             assert_replication_stream $repl {
                 {multi}
                 {select *}
                 {hdel k f1}
                 {hash.set k k f1 new1}
                 {exec}
+                {multi}
+                {hdel k f2}
+                {hash.set k ck f2 new2 f3 new3}
+                {exec}
             }
-            close_replication_stream $repl
-            r debug set-active-expire 1
-        } {OK} {needs:debug needs:repl}
+        } {} {needs:debug needs:repl}
 
         test "Module hash set XX and KEEPTTL skips an expired field - $type" {
             r config set hash-max-listpack-entries $max_entries

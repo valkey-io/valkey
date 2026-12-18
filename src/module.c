@@ -5611,8 +5611,9 @@ int VM_HashHasStringRef(ValkeyModuleKey *key, ValkeyModuleString *field) {
  *                               whose value is overwritten. Without this flag,
  *                               overwriting a field clears its expiration time,
  *                               like HSET does. It has no effect on new fields
- *                               or deleted fields. When an already expired
- *                               field is overwritten, an HDEL for it is
+ *                               or deleted fields. An already expired field
+ *                               is treated as new and has no expiration when
+ *                               overwritten. In this case, an HDEL for it is
  *                               propagated to replicas and AOF, so a module
  *                               that replicates its command must do so after
  *                               calling this function. (Added in Valkey 9.2.)

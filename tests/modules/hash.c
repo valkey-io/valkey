@@ -15,8 +15,8 @@ static ValkeyModuleString *value_or_delete(ValkeyModuleString *s) {
 /* HASH.SET key flags field1 value1 [field2 value2 ..]
  *
  * Sets 1-4 fields. Returns the same as ValkeyModule_HashSet().
- * Flags is a string of "nxak" where n = NX, x = XX, a = COUNT_ALL,
- * k = KEEPTTL.
+ * Flags is a string of "nxakc" where n = NX, x = XX, a = COUNT_ALL,
+ * k = KEEPTTL, c = CFIELDS.
  * To delete a field, use the value ":delete:".
  */
 int hash_set(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -35,13 +35,25 @@ int hash_set(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
         case 'x': flags |= VALKEYMODULE_HASH_XX; break;
         case 'a': flags |= VALKEYMODULE_HASH_COUNT_ALL; break;
         case 'k': flags |= VALKEYMODULE_HASH_KEEPTTL; break;
+        case 'c': flags |= VALKEYMODULE_HASH_CFIELDS; break;
         }
     }
 
     /* Test some varargs. (In real-world, use a loop and set one at a time.) */
     int result;
     errno = 0;
-    if (argc == 5) {
+    if (flags & VALKEYMODULE_HASH_CFIELDS) {
+        char *fields[4] = {NULL};
+        ValkeyModuleString *values[4] = {NULL};
+        for (int i = 0; i < (argc - 3) / 2; i++) {
+            fields[i] = (char *)ValkeyModule_StringPtrLen(argv[3 + 2 * i], NULL);
+            values[i] = value_or_delete(argv[4 + 2 * i]);
+        }
+        result = ValkeyModule_HashSet(key, flags,
+                                     fields[0], values[0], fields[1], values[1],
+                                     fields[2], values[2], fields[3], values[3],
+                                     NULL);
+    } else if (argc == 5) {
         result = ValkeyModule_HashSet(key, flags,
                                      argv[3], value_or_delete(argv[4]),
                                      NULL);

@@ -323,6 +323,650 @@ start_server {tags {"acl external:skip"}} {
         $rd close
     } {0}
 
+    foreach resp {2 3} {
+        if {$::force_resp3 && $resp == 2} continue
+        foreach {subscribe keep drop} {
+            SUBSCRIBE reauth:keep reauth:drop
+            PSUBSCRIBE reauth:keep* reauth:drop*
+            SSUBSCRIBE reauth:keep reauth:drop
+        } {
+            test "AUTH and $subscribe subscriptions (RESP$resp)" {
+                r AUTH default ""
+                r ACL SETUSER reauth_a reset on >reauth_a_pass ~* resetchannels \
+                    &reauth:keep* &reauth:drop* +@all
+                test_defer {r ACL DELUSER reauth_a reauth_b}
+                r ACL SETUSER reauth_b reset on >reauth_b_pass ~* resetchannels \
+                    &reauth:keep* +@all
+
+                set rd [valkey_deferring_client]
+                test_defer [list $rd close]
+                $rd HELLO $resp
+                $rd read
+                $rd AUTH reauth_a reauth_a_pass
+                assert_equal OK [$rd read]
+                $rd $subscribe $keep $drop
+                $rd read
+                $rd read
+                if {$resp == 2} {
+                    assert_error {*only (P|S)SUBSCRIBE*} {
+                        $rd AUTH reauth_b reauth_b_pass
+                        $rd read
+                    }
+                } else {
+                    $rd AUTH reauth_b reauth_b_pass
+                    assert_equal OK [$rd read]
+                    set unsubscribe [string map {subscribe unsubscribe} [string tolower $subscribe]]
+                    assert_equal [list $unsubscribe $drop 1] [$rd read]
+                    $rd ACL WHOAMI
+                    assert_equal reauth_b [$rd read]
+
+                    if {$subscribe eq "PSUBSCRIBE"} {
+                        assert_equal 0 [r PUBLISH reauth:drop:x removed]
+                        assert_equal 1 [r PUBLISH reauth:keep:x retained]
+                        assert_equal {pmessage reauth:keep* reauth:keep:x retained} [$rd read]
+                    } elseif {$subscribe eq "SSUBSCRIBE"} {
+                        assert_equal [list $drop 0] [r PUBSUB SHARDNUMSUB $drop]
+                        assert_equal [list $keep 1] [r PUBSUB SHARDNUMSUB $keep]
+                        assert_equal 1 [r SPUBLISH $keep retained]
+                        assert_equal [list smessage $keep retained] [$rd read]
+                    } else {
+                        assert_equal [list $drop 0] [r PUBSUB NUMSUB $drop]
+                        assert_equal [list $keep 1] [r PUBSUB NUMSUB $keep]
+                        assert_equal 1 [r PUBLISH $keep retained]
+                        assert_equal [list message $keep retained] [$rd read]
+                    }
+
+                    r ACL SETUSER reauth_a resetchannels
+                    $rd PING
+                    assert_equal PONG [$rd read]
+                    if {$subscribe eq "PSUBSCRIBE"} {
+                        assert_equal 1 [r PUBLISH reauth:keep:x after-revocation]
+                        assert_equal {pmessage reauth:keep* reauth:keep:x after-revocation} [$rd read]
+                    } elseif {$subscribe eq "SSUBSCRIBE"} {
+                        assert_equal 1 [r SPUBLISH $keep after-revocation]
+                        assert_equal [list smessage $keep after-revocation] [$rd read]
+                    } else {
+                        assert_equal 1 [r PUBLISH $keep after-revocation]
+                        assert_equal [list message $keep after-revocation] [$rd read]
+                    }
+                }
+            }
+        }
+    }
+
+    test {Failed AUTH keeps RESP3 subscriptions with the original user} {
+        r AUTH default ""
+        r ACL SETUSER reauth_fail_a reset on >reauth_fail_a_pass ~* resetchannels &reauth:fail +@all
+        test_defer {r ACL DELUSER reauth_fail_a reauth_fail_b}
+        r ACL SETUSER reauth_fail_b reset on >reauth_fail_b_pass ~* resetchannels +@all
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH reauth_fail_a reauth_fail_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE reauth:fail
+        assert_equal {subscribe reauth:fail 1} [$rd read]
+
+        $rd AUTH reauth_fail_b wrong_password
+        assert_error {*WRONGPASS*} {$rd read}
+        $rd ACL WHOAMI
+        assert_equal reauth_fail_a [$rd read]
+        assert_equal {reauth:fail 1} [r PUBSUB NUMSUB reauth:fail]
+        assert_equal 1 [r PUBLISH reauth:fail retained]
+        assert_equal {message reauth:fail retained} [$rd read]
+
+    }
+
+    test {A subscription cannot receive after its creator's channels are revoked following AUTH B} {
+        r AUTH default ""
+        r ACL SETUSER origin_a reset on >origin_a_pass ~* resetchannels &origin:sealed +@all
+        test_defer {r ACL DELUSER origin_a origin_b}
+        r ACL SETUSER origin_b reset on >origin_b_pass ~* resetchannels +@all
+
+        set fresh_b [valkey_deferring_client]
+        test_defer [list $fresh_b close]
+        $fresh_b HELLO 3
+        $fresh_b read
+        $fresh_b AUTH origin_b origin_b_pass
+        assert_equal OK [$fresh_b read]
+        $fresh_b SUBSCRIBE origin:sealed
+        assert_error {*NOPERM*} {$fresh_b read}
+
+        set switched [valkey_deferring_client]
+        test_defer [list $switched close]
+        $switched HELLO 3
+        $switched read
+        $switched AUTH origin_a origin_a_pass
+        assert_equal OK [$switched read]
+        $switched SUBSCRIBE origin:sealed
+        assert_equal {subscribe origin:sealed 1} [$switched read]
+
+        set ordinary [valkey_deferring_client]
+        test_defer [list $ordinary close]
+        $ordinary HELLO 3
+        $ordinary read
+        $ordinary AUTH origin_a origin_a_pass
+        assert_equal OK [$ordinary read]
+        $ordinary SUBSCRIBE origin:sealed
+        assert_equal {subscribe origin:sealed 1} [$ordinary read]
+
+        set observer [valkey_deferring_client]
+        test_defer [list $observer close]
+        $observer HELLO 3
+        $observer read
+        $observer SUBSCRIBE origin:sealed
+        assert_equal {subscribe origin:sealed 1} [$observer read]
+
+        assert_equal 3 [r PUBLISH origin:sealed before-revocation]
+        assert_equal {message origin:sealed before-revocation} [$switched read]
+        assert_equal {message origin:sealed before-revocation} [$ordinary read]
+        assert_equal {message origin:sealed before-revocation} [$observer read]
+
+        $switched AUTH origin_b origin_b_pass
+        assert_equal OK [$switched read]
+        assert_equal {unsubscribe origin:sealed 0} [$switched read]
+        $switched ACL WHOAMI
+        assert_equal origin_b [$switched read]
+        r ACL SETUSER origin_a resetchannels
+
+        assert_equal 1 [r PUBLISH origin:sealed post-revocation]
+        assert_equal {origin:sealed 1} [r PUBSUB NUMSUB origin:sealed]
+        assert_equal {message origin:sealed post-revocation} [$observer read]
+        $switched PING
+        assert_equal PONG [$switched read]
+
+    }
+
+    test {Same-user AUTH retains an authorized RESP3 subscription} {
+        r AUTH default ""
+        r ACL SETUSER same_user reset on >same_user_pass ~* resetchannels &same:channel +@all
+        test_defer {r ACL DELUSER same_user}
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH same_user same_user_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE same:channel
+        assert_equal {subscribe same:channel 1} [$rd read]
+        $rd AUTH same_user same_user_pass
+        assert_equal OK [$rd read]
+        assert_equal {same:channel 1} [r PUBSUB NUMSUB same:channel]
+        assert_equal 1 [r PUBLISH same:channel retained]
+        assert_equal {message same:channel retained} [$rd read]
+
+    }
+
+    test {HELLO 3 AUTH filters an existing RESP3 subscription} {
+        r AUTH default ""
+        r ACL SETUSER reauth_hello_a reset on >reauth_hello_a_pass ~* resetchannels \
+            &reauth:hello:* +@all
+        test_defer {r ACL DELUSER reauth_hello_a reauth_hello_b}
+        r ACL SETUSER reauth_hello_b reset on >reauth_hello_b_pass ~* resetchannels \
+            &reauth:hello:keep +@all
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH reauth_hello_a reauth_hello_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE reauth:hello:keep reauth:hello:drop
+        $rd read
+        $rd read
+
+        $rd HELLO 3 AUTH reauth_hello_b reauth_hello_b_pass
+        assert_equal 3 [dict get [$rd read] proto]
+        assert_equal {unsubscribe reauth:hello:drop 1} [$rd read]
+        $rd ACL WHOAMI
+        assert_equal reauth_hello_b [$rd read]
+        assert_equal {reauth:hello:drop 0} [r PUBSUB NUMSUB reauth:hello:drop]
+        assert_equal {reauth:hello:keep 1} [r PUBSUB NUMSUB reauth:hello:keep]
+
+    }
+
+    if {!$::force_resp3} {
+        test {HELLO 2 AUTH closes after its reply when subscriptions are dropped} {
+            r AUTH default ""
+            r ACL SETUSER hello2_a reset on >hello2_a_pass ~* resetchannels &hello2:* +@all
+            test_defer {r ACL DELUSER hello2_a hello2_b}
+            r ACL SETUSER hello2_b reset on >hello2_b_pass ~* resetchannels &hello2:keep +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH hello2_a hello2_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE hello2:keep hello2:drop
+            $rd read
+            $rd read
+
+            $rd HELLO 2 AUTH hello2_b hello2_b_pass
+            assert_equal 2 [dict get [$rd read] proto]
+            assert_equal {} [$rd rawread 1]
+            assert_equal {hello2:drop 0} [r PUBSUB NUMSUB hello2:drop]
+            assert_equal {hello2:keep 0} [r PUBSUB NUMSUB hello2:keep]
+        }
+
+        test {RESP2 auth revocation closes when replies are disabled} {
+            r AUTH default ""
+            r ACL SETUSER quiet_a reset on >quiet_a_pass ~* resetchannels &quiet:drop +@all
+            test_defer {r ACL DELUSER quiet_a quiet_b}
+            r ACL SETUSER quiet_b reset on >quiet_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH quiet_a quiet_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE quiet:drop
+            $rd read
+            $rd CLIENT REPLY OFF
+            $rd HELLO 2 AUTH quiet_b quiet_b_pass
+            assert_equal {} [$rd rawread 1]
+            assert_equal {quiet:drop 0} [r PUBSUB NUMSUB quiet:drop]
+        }
+    }
+
+    test {AUTH reports direct, pattern and shard removal counts in order} {
+        r AUTH default ""
+        r ACL SETUSER reauth_all_a reset on >reauth_all_a_pass ~* resetchannels \
+            &reauth:all:keep* &reauth:all:drop* +@all
+        test_defer {r ACL DELUSER reauth_all_a reauth_all_b}
+        r ACL SETUSER reauth_all_b reset on >reauth_all_b_pass ~* resetchannels \
+            &reauth:all:keep* +@all
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH reauth_all_a reauth_all_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE reauth:all:keep reauth:all:drop
+        $rd read
+        $rd read
+        $rd PSUBSCRIBE reauth:all:keep* reauth:all:drop*
+        $rd read
+        $rd read
+        $rd SSUBSCRIBE reauth:all:keep reauth:all:drop
+        $rd read
+        $rd read
+
+        $rd AUTH reauth_all_b reauth_all_b_pass
+        assert_equal OK [$rd read]
+        assert_equal {unsubscribe reauth:all:drop 3} [$rd read]
+        assert_equal {punsubscribe reauth:all:drop* 2} [$rd read]
+        assert_equal {sunsubscribe reauth:all:drop 1} [$rd read]
+        assert_equal {reauth:all:drop 0} [r PUBSUB NUMSUB reauth:all:drop]
+        assert_equal {reauth:all:drop 0} [r PUBSUB SHARDNUMSUB reauth:all:drop]
+        assert_equal {reauth:all:keep 1} [r PUBSUB NUMSUB reauth:all:keep]
+        assert_equal {reauth:all:keep 1} [r PUBSUB SHARDNUMSUB reauth:all:keep]
+        assert_equal 1 [r PUBSUB NUMPAT]
+        $rd PING
+        assert_equal PONG [$rd read]
+
+    }
+
+    test {RESET silently removes RESP3 subscriptions} {
+        r AUTH default ""
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd SUBSCRIBE reset:direct
+        $rd read
+        $rd PSUBSCRIBE reset:pattern*
+        $rd read
+        $rd SSUBSCRIBE reset:shard
+        $rd read
+        $rd RESET
+        assert_equal RESET [$rd read]
+        $rd PING
+        assert_equal PONG [$rd read]
+        assert_equal {reset:direct 0} [r PUBSUB NUMSUB reset:direct]
+        assert_equal {reset:shard 0} [r PUBSUB SHARDNUMSUB reset:shard]
+    }
+
+    test {AUTH in MULTI reports removals after EXEC reply} {
+        r AUTH default ""
+        r ACL SETUSER multi_a reset on >multi_a_pass ~* resetchannels &multi:drop +@all
+        test_defer {r ACL DELUSER multi_a multi_b}
+        r ACL SETUSER multi_b reset on >multi_b_pass ~* resetchannels +@all
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH multi_a multi_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE multi:drop
+        $rd read
+        $rd MULTI
+        assert_equal OK [$rd read]
+        $rd AUTH multi_b multi_b_pass
+        assert_equal QUEUED [$rd read]
+        $rd PING
+        assert_equal QUEUED [$rd read]
+        $rd EXEC
+        assert_equal {OK PONG} [$rd read]
+        assert_equal {unsubscribe multi:drop 0} [$rd read]
+        assert_equal {multi:drop 0} [r PUBSUB NUMSUB multi:drop]
+
+    }
+
+    test {AUTH in MULTI keeps the Pub/Sub output limit for deferred notices} {
+        r AUTH default ""
+        r ACL SETUSER auth_obuf_a reset on >auth_obuf_a_pass ~* resetchannels \
+            &auth:obuf:* +@all
+        test_defer {r ACL DELUSER auth_obuf_a auth_obuf_b}
+        r ACL SETUSER auth_obuf_b reset on >auth_obuf_b_pass ~* resetchannels +@all
+        set old_obuf [lindex [r CONFIG GET client-output-buffer-limit] 1]
+        test_defer [list r CONFIG SET client-output-buffer-limit $old_obuf]
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH auth_obuf_a auth_obuf_a_pass
+        assert_equal OK [$rd read]
+        $rd CLIENT SETNAME auth_obuf
+        assert_equal OK [$rd read]
+        set channels {}
+        for {set i 0} {$i < 12} {incr i} {
+            lappend channels "auth:obuf:[string repeat x 8192]:$i"
+        }
+        $rd SUBSCRIBE {*}$channels
+        foreach channel $channels {
+            assert_equal subscribe [lindex [$rd read] 0]
+        }
+
+        # The EXEC reply stays below this cap; the deferred notices exceed it.
+        r CONFIG SET client-output-buffer-limit {normal 0 0 0 pubsub 65536 0 0}
+        set before [getInfoProperty [r INFO stats] client_output_buffer_limit_disconnections]
+        assert_match {*name=auth_obuf*} [r CLIENT LIST]
+        $rd MULTI
+        assert_equal OK [$rd read]
+        $rd AUTH auth_obuf_b auth_obuf_b_pass
+        assert_equal QUEUED [$rd read]
+        $rd EXEC
+        wait_for_condition 100 50 {
+            [string first "name=auth_obuf" [r CLIENT LIST]] == -1
+        } else {
+            fail "Revocation notices did not enforce the Pub/Sub output limit"
+        }
+        set after [getInfoProperty [r INFO stats] client_output_buffer_limit_disconnections]
+        assert_equal [expr {$before + 1}] $after
+        assert_equal 0 [lindex [r PUBSUB NUMSUB [lindex $channels 0]] 1]
+    }
+
+    if {!$::force_resp3} {
+        test {RESP2 MULTI SUBSCRIBE then AUTH closes after EXEC} {
+            r AUTH default ""
+            r ACL SETUSER multi2_a reset on >multi2_a_pass ~* resetchannels &multi2:drop +@all
+            test_defer {r ACL DELUSER multi2_a multi2_b}
+            r ACL SETUSER multi2_b reset on >multi2_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd AUTH multi2_a multi2_a_pass
+            assert_equal OK [$rd read]
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi2:drop
+            assert_equal QUEUED [$rd read]
+            $rd AUTH multi2_b multi2_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {{subscribe multi2:drop 1} OK} [$rd read]
+            assert_equal {} [$rd rawread 1]
+            assert_equal {multi2:drop 0} [r PUBSUB NUMSUB multi2:drop]
+        }
+
+        test {RESP2 auth close discards deferred publish-to-self pushes} {
+            r AUTH default ""
+            r ACL SETUSER multi_close_a reset on >multi_close_a_pass ~* resetchannels \
+                &multi:close:keep &multi:close:drop +@all
+            test_defer {r ACL DELUSER multi_close_a multi_close_b}
+            r ACL SETUSER multi_close_b reset on >multi_close_b_pass ~* resetchannels \
+                &multi:close:keep +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_close_a multi_close_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:close:keep multi:close:drop
+            $rd read
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd HELLO 2 AUTH multi_close_b multi_close_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd PUBLISH multi:close:keep message
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            set exec_reply [$rd read]
+            assert_equal 2 [dict get [lindex $exec_reply 0] proto]
+            assert_equal 1 [lindex $exec_reply 1]
+            assert_equal {} [$rd rawread 1]
+            assert_equal {multi:close:keep 0} [r PUBSUB NUMSUB multi:close:keep]
+            assert_equal {multi:close:drop 0} [r PUBSUB NUMSUB multi:close:drop]
+        }
+
+        test {MULTI reauthentication retains a final authorized RESP2 subscription} {
+            r AUTH default ""
+            r ACL SETUSER multi_order_a reset on >multi_order_a_pass ~* resetchannels &multi:order +@all
+            test_defer {r ACL DELUSER multi_order_a multi_order_b}
+            r ACL SETUSER multi_order_b reset on >multi_order_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd AUTH multi_order_a multi_order_a_pass
+            assert_equal OK [$rd read]
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:order
+            assert_equal QUEUED [$rd read]
+            $rd AUTH multi_order_b multi_order_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd AUTH multi_order_a multi_order_a_pass
+            assert_equal QUEUED [$rd read]
+            $rd SUBSCRIBE multi:order
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {{subscribe multi:order 1} OK OK {subscribe multi:order 1}} [$rd read]
+            assert_equal {multi:order 1} [r PUBSUB NUMSUB multi:order]
+            $rd PING
+            assert_equal {pong {}} [$rd read]
+        }
+
+        test {Explicit UNSUBSCRIBE in MULTI supersedes an AUTH removal} {
+            r AUTH default ""
+            r ACL SETUSER multi_explicit_a reset on >multi_explicit_a_pass ~* resetchannels \
+                &multi:explicit +@all
+            test_defer {r ACL DELUSER multi_explicit_a multi_explicit_b}
+            r ACL SETUSER multi_explicit_b reset on >multi_explicit_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_explicit_a multi_explicit_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:explicit
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd AUTH multi_explicit_b multi_explicit_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd AUTH multi_explicit_a multi_explicit_a_pass
+            assert_equal QUEUED [$rd read]
+            $rd UNSUBSCRIBE multi:explicit
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {OK OK {unsubscribe multi:explicit 0}} [$rd read]
+            $rd PING
+            assert_equal PONG [$rd read]
+            assert_equal {multi:explicit 0} [r PUBSUB NUMSUB multi:explicit]
+        }
+
+        test {Mass unsubscribes in MULTI preserve named AUTH removal notices} {
+            r AUTH default ""
+            r ACL SETUSER multi_unsub_all_a reset on >multi_unsub_all_a_pass ~* resetchannels \
+                &multi:unsub:all &multi:unsub:pat* &multi:unsub:shard +@all
+            test_defer {r ACL DELUSER multi_unsub_all_a multi_unsub_all_b}
+            r ACL SETUSER multi_unsub_all_b reset on >multi_unsub_all_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_unsub_all_a multi_unsub_all_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:unsub:all
+            $rd read
+            $rd PSUBSCRIBE multi:unsub:pat*
+            $rd read
+            $rd SSUBSCRIBE multi:unsub:shard
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd AUTH multi_unsub_all_b multi_unsub_all_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd UNSUBSCRIBE
+            assert_equal QUEUED [$rd read]
+            $rd PUNSUBSCRIBE
+            assert_equal QUEUED [$rd read]
+            $rd SUNSUBSCRIBE
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {OK {unsubscribe {} 0} {punsubscribe {} 0} {sunsubscribe {} 0}} [$rd read]
+            assert_equal {unsubscribe multi:unsub:all 1} [$rd read]
+            assert_equal {punsubscribe multi:unsub:pat* 0} [$rd read]
+            assert_equal {sunsubscribe multi:unsub:shard 0} [$rd read]
+            $rd PING
+            assert_equal PONG [$rd read]
+            assert_equal {multi:unsub:all 0} [r PUBSUB NUMSUB multi:unsub:all]
+            assert_equal {multi:unsub:shard 0} [r PUBSUB SHARDNUMSUB multi:unsub:shard]
+        }
+
+        test {MULTI reauthentication uses the final RESP3 protocol for pushes} {
+            r AUTH default ""
+            r ACL SETUSER multi_proto_a reset on >multi_proto_a_pass ~* resetchannels &multi:proto +@all
+            test_defer {r ACL DELUSER multi_proto_a multi_proto_b}
+            r ACL SETUSER multi_proto_b reset on >multi_proto_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_proto_a multi_proto_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:proto
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd HELLO 2 AUTH multi_proto_b multi_proto_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd HELLO 3
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            set exec_reply [$rd read]
+            assert_equal 2 [dict get [lindex $exec_reply 0] proto]
+            assert_equal 3 [dict get [lindex $exec_reply 1] proto]
+            set drop multi:proto
+            set expected ">3\r\n\$11\r\nunsubscribe\r\n\$[string length $drop]\r\n$drop\r\n:0\r\n"
+            assert_equal $expected [$rd rawread [string length $expected]]
+            assert_equal {multi:proto 0} [r PUBSUB NUMSUB multi:proto]
+            $rd PING
+            assert_equal PONG [$rd read]
+        }
+
+        test {AUTH in MULTI stops keyspace events before the next command} {
+            r AUTH default ""
+            r ACL SETUSER multi_event_a reset on >multi_event_a_pass ~* resetchannels \
+                &__keyspace@0__:multi_event_secret +@all
+            test_defer {r ACL DELUSER multi_event_a multi_event_b}
+            r ACL SETUSER multi_event_b reset on >multi_event_b_pass ~* resetchannels +@all
+            set old_events [dict get [r CONFIG GET notify-keyspace-events] notify-keyspace-events]
+            test_defer [list r CONFIG SET notify-keyspace-events $old_events]
+            r CONFIG SET notify-keyspace-events K\$
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_event_a multi_event_a_pass
+            assert_equal OK [$rd read]
+            $rd SELECT 0
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE __keyspace@0__:multi_event_secret
+            $rd read
+
+            set publisher [valkey_deferring_client]
+            test_defer [list $publisher close]
+            $publisher SELECT 0
+            assert_equal OK [$publisher read]
+            $publisher SET multi_event_secret before
+            assert_equal OK [$publisher read]
+            assert_equal {message __keyspace@0__:multi_event_secret set} [$rd read]
+
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd AUTH multi_event_b multi_event_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd SET multi_event_secret value
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {OK OK} [$rd read]
+            assert_equal {unsubscribe __keyspace@0__:multi_event_secret 0} [$rd read]
+            $rd PING
+            assert_equal PONG [$rd read]
+            assert_equal {__keyspace@0__:multi_event_secret 0} \
+                [r PUBSUB NUMSUB __keyspace@0__:multi_event_secret]
+        }
+
+        test {AUTH in MULTI reports direct pattern and shard removals} {
+            r AUTH default ""
+            r ACL SETUSER multi_all_a reset on >multi_all_a_pass ~* resetchannels \
+                &multi:all:direct &multi:all:pattern* &multi:all:shard +@all
+            test_defer {r ACL DELUSER multi_all_a multi_all_b}
+            r ACL SETUSER multi_all_b reset on >multi_all_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH multi_all_a multi_all_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE multi:all:direct
+            $rd read
+            $rd PSUBSCRIBE multi:all:pattern*
+            $rd read
+            $rd SSUBSCRIBE multi:all:shard
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd AUTH multi_all_b multi_all_b_pass
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            assert_equal {OK} [$rd read]
+            assert_equal {unsubscribe multi:all:direct 1} [$rd read]
+            assert_equal {punsubscribe multi:all:pattern* 0} [$rd read]
+            assert_equal {sunsubscribe multi:all:shard 0} [$rd read]
+            $rd PING
+            assert_equal PONG [$rd read]
+            assert_equal {multi:all:direct 0} [r PUBSUB NUMSUB multi:all:direct]
+            assert_equal {multi:all:shard 0} [r PUBSUB SHARDNUMSUB multi:all:shard]
+        }
+    }
+
     test {blocked command gets rejected when reprocessed after permission change} {
         r auth default ""
         r config resetstat

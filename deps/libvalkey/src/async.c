@@ -502,9 +502,12 @@ static int valkeyGetSubscribeCallback(valkeyAsyncContext *ac, valkeyReply *reply
             cb->pending_subs -= 1;
             cb->subscribed = 1;
         } else if (strcasecmp(stype + pvariant + svariant, "unsubscribe") == 0) {
-            if (cb == NULL)
-                ac->sub.pending_unsubs -= 1;
-            else if (cb->pending_subs == 0)
+            if (cb == NULL) {
+                /* An AUTH revocation can generate an extra unsubscribe PUSH
+                 * for a name whose explicit acknowledgement is still queued. */
+                if (ac->sub.pending_unsubs > 0)
+                    ac->sub.pending_unsubs -= 1;
+            } else if (cb->pending_subs == 0)
                 dictDelete(callbacks, sname);
 
             /* If this was the last unsubscribe message, revert to
@@ -562,6 +565,17 @@ static int valkeyIsSubscribeReply(valkeyReply *reply) {
            !strncasecmp(str, "unsubscribe", len);
 }
 
+static int valkeyIsUnsubscribePushReply(valkeyReply *reply) {
+    if (reply->type != VALKEY_REPLY_PUSH || reply->elements < 3 ||
+        reply->element[0]->type != VALKEY_REPLY_STRING)
+        return 0;
+
+    const char *type = reply->element[0]->str;
+    return !strcasecmp(type, "unsubscribe") ||
+           !strcasecmp(type, "punsubscribe") ||
+           !strcasecmp(type, "sunsubscribe");
+}
+
 void valkeyProcessCallbacks(valkeyAsyncContext *ac) {
     valkeyContext *c = &(ac->c);
     void *reply = NULL;
@@ -594,10 +608,14 @@ void valkeyProcessCallbacks(valkeyAsyncContext *ac) {
             continue;
         }
 
-        /* Even if the context is subscribed, pending regular
-         * callbacks will get a reply before pub/sub messages arrive. */
+        /* RESP3 unsubscribe acknowledgements can also be sent by the server
+         * after authentication removes a subscription. Route them before
+         * regular callbacks, including after the last subscription was
+         * removed. Other subscribe PUSH replies keep their existing path:
+         * the first SSUBSCRIBE reply uses a regular callback. */
+        int unsubscribe_push = valkeyIsUnsubscribePushReply(reply);
         valkeyCallback cb = {NULL, NULL, 0, 0, NULL};
-        if (valkeyShiftCallback(&ac->replies, &cb) != VALKEY_OK) {
+        if (unsubscribe_push || valkeyShiftCallback(&ac->replies, &cb) != VALKEY_OK) {
             /*
              * A spontaneous reply in a not-subscribed context can be the error
              * reply that is sent when a new connection exceeds the maximum
@@ -615,8 +633,8 @@ void valkeyProcessCallbacks(valkeyAsyncContext *ac) {
              */
             if (((valkeyReply *)reply)->type != VALKEY_REPLY_ERROR) {
                 /* No more regular callbacks and no errors, the context *must* be subscribed. */
-                assert(c->flags & VALKEY_SUBSCRIBED);
-                if (c->flags & VALKEY_SUBSCRIBED)
+                assert(unsubscribe_push || (c->flags & VALKEY_SUBSCRIBED));
+                if (unsubscribe_push || (c->flags & VALKEY_SUBSCRIBED))
                     valkeyGetSubscribeCallback(ac, reply, &cb);
             } else if (
                 (c->flags & VALKEY_SUBSCRIBED) && (((valkeyReply *)reply)->type == VALKEY_REPLY_ERROR) && (strncmp(((valkeyReply *)reply)->str, "MOVED", 5) == 0 || strncmp(((valkeyReply *)reply)->str, "CROSSSLOT", 9) == 0) && valkeyShiftCallback(&ac->sub.replies, &cb) == VALKEY_OK) {
@@ -903,7 +921,15 @@ void valkeySsubscribeCallback(struct valkeyAsyncContext *ac, void *reply, void *
 
     assert(data != NULL);
     assert(data->command != NULL);
-    assert(r != NULL);
+    if (r == NULL) {
+        /* A pending SSUBSCRIBE can be cancelled when the connection closes. */
+        valkeyCallbackFn *user_callback = data->user_callback;
+        void *user_priv_data = data->user_priv_data;
+        vk_free(data->command);
+        vk_free(data);
+        if (user_callback) user_callback(ac, NULL, user_priv_data);
+        return;
+    }
     if (r->type == VALKEY_REPLY_ERROR) {
         /*/ On CROSSSLOT, MOVED and other errors */
         p = nextArgument(data->command, data->len, &cstr, &clen);

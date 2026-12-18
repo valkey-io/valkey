@@ -240,6 +240,19 @@ robj *activeDefragStringOb(robj *ob) {
     return new_robj;
 }
 
+/* Defrag the SDS payload of a string object in place. The robj itself may be
+ * shared by several indexes, but the SDS pointer is updated in the shared
+ * object, so every reference sees the relocation. */
+void defragStringObjectSds(robj *ob) {
+    if (ob == NULL || ob->type != OBJ_STRING || ob->encoding != OBJ_ENCODING_RAW) return;
+    /* Copy-avoidance replies cache the SDS pointer in bulkStrRef. A shared
+     * object may have such a reply queued, so only relocate an exclusively
+     * owned SDS; otherwise the queued reply would keep the freed pointer. */
+    if (ob->refcount != 1) return;
+    sds newsds = activeDefragSds((sds)objectGetVal(ob));
+    if (newsds) objectSetVal(ob, newsds);
+}
+
 /* Callback for orderedIndexScanDefrag — when a packed member item is
  * relocated, update the companion hashtable's pointer to it. */
 static void defragZsetItemCallback(OrderedIndexItem *old_item, OrderedIndexItem *new_item, void *privdata) {
@@ -973,6 +986,58 @@ static doneStatus defragStagePubsubKvstore(monotime endtime, void *target, void 
                                     defragPubsubScanCallback, NULL, &ctx);
 }
 
+/* Defrag the conflated shard server index and each subscriber's shard table.
+ * The channel names and payloads are shared, so they stay in place. */
+static void defragConflatedShardScanCallback(void *privdata, void *elemref) {
+    UNUSED(privdata);
+    hashtable **clients_ref = elemref;
+    hashtable *clients = *clients_ref;
+    defragStringObjectSds(*(robj **)hashtableMetadata(clients));
+
+    hashtable *newclients = hashtableDefragTables(clients, activeDefragAlloc);
+    if (newclients) *clients_ref = newclients;
+
+    /* Per-subscriber shard tables are defragged once by the client defrag
+     * step, not once per channel here. */
+    server.stat_active_defrag_scanned++;
+}
+
+/* Defrag the conflated exact/pattern tables. The channel/pattern name objects
+ * and payloads are shared by multiple indexes, so they are not relocated here;
+ * this stage compacts the hashtable allocations and the per-client pattern
+ * channel tables. */
+static doneStatus defragStageConflatedShardKvstore(monotime endtime, void *target, void *privdata) {
+    return defragStageKvstoreHelper(endtime, (kvstore *)target, defragConflatedShardScanCallback, NULL, privdata);
+}
+
+/* Defrag the conflated exact/pattern tables and per-client indexes with a
+ * resumable cursor. Pattern nested channel tables are compacted at the table
+ * level; their individual entries are intentionally not walked in one pass. */
+static doneStatus defragStageConflatedPubsub(monotime endtime, void *target, void *privdata) {
+    UNUSED(target);
+    UNUSED(privdata);
+    if (endtime == 0) {
+        pubsubDefragConflatedReset();
+        return DEFRAG_NOT_DONE; /* required initialization */
+    }
+    /* Nothing is conflated anywhere: there is no server index and therefore no
+     * client index to walk, so finish before the step takes its O(clients)
+     * snapshot (a server with 100k plain clients must pay nothing here). */
+    if (dictSize(server.pubsub_conflated_channels) == 0 &&
+        dictSize(server.pubsub_conflated_patterns) == 0 &&
+        kvstoreSize(server.pubsub_conflated_shard_channels) == 0) {
+        /* Frees nothing on the first call, but releases the snapshot of a
+         * previous step if every subscription disappeared mid-walk. */
+        pubsubDefragConflatedReset();
+        return DEFRAG_DONE;
+    }
+    if (pubsubDefragConflatedStep(endtime)) {
+        pubsubDefragConflatedReset();
+        return DEFRAG_DONE;
+    }
+    return DEFRAG_NOT_DONE;
+}
+
 
 static doneStatus defragLuaScripts(monotime endtime, void *target, void *privdata) {
     UNUSED(target);
@@ -1018,6 +1083,7 @@ static void addDefragStage(defragStageFn stage_fn, void *target, void *privdata)
 
 // Called at the end of a complete defrag cycle, or when defrag is terminated
 static void endDefragCycle(bool normal_termination) {
+    pubsubDefragConflatedReset();
     if (normal_termination) {
         // For normal termination, we expect...
         serverAssert(!defrag.current_stage);
@@ -1248,6 +1314,8 @@ static void beginDefragCycle(void) {
     static getClientChannelsFnWrapper getClientPubSubShardChannelsFn = {getClientPubSubShardChannels};
     addDefragStage(defragStagePubsubKvstore, server.pubsub_channels, &getClientPubSubChannelsFn);
     addDefragStage(defragStagePubsubKvstore, server.pubsubshard_channels, &getClientPubSubShardChannelsFn);
+    addDefragStage(defragStageConflatedShardKvstore, server.pubsub_conflated_shard_channels, NULL);
+    addDefragStage(defragStageConflatedPubsub, NULL, NULL);
 
     addDefragStage(defragLuaScripts, NULL, NULL);
     addDefragStage(defragModuleGlobals, NULL, NULL);
@@ -1332,6 +1400,10 @@ void defragWhileBlocked(void) {
 
 sds activeDefragSds(sds sdsptr) {
     return sdsptr;
+}
+
+void defragStringObjectSds(robj *ob) {
+    UNUSED(ob);
 }
 
 #endif

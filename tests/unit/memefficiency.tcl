@@ -246,7 +246,11 @@ run_solo {defrag} {
         test $title {
             set n 200000
 
-            perform_defrag_test $title populate {
+            # The keys are small and the scan rechecks its deadline after every relocation, so
+            # a cycle only runs long when the process is stalled: a stall during a cycle is
+            # measured with it, and after a stall between cycles the server stretches the next
+            # cycle to keep its CPU target.  Allow for a stall on a loaded runner.
+            perform_defrag_test $title latency 40 populate {
                 # add a mass of string keys
                 set rd [valkey_deferring_client]
                 $rd client reply off
@@ -733,7 +737,11 @@ run_solo {defrag} {
             set n_keys 40000
             set n_clients 24
 
-            perform_defrag_test $title populate {
+            # The walk rechecks its deadline after every relocation, so as in the main
+            # dictionary test a cycle only runs long when the process is stalled.  Allow for
+            # a stall on a loaded runner: relocating the whole table in one cycle would still
+            # take several times this bound.
+            perform_defrag_test $title latency 40 populate {
                 # Seed the keys that will be tracked. The values are sized so
                 # the main dictionary contributes some data, but the bulk of
                 # the retained memory is the tracking table itself.

@@ -525,7 +525,17 @@ proc accept_outbound_link {channel addr port} {
     set ::outbound_link $channel
 }
 
-start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
+# Return the create-time of node 0's outbound link to the given node, or "" if there is none.
+proc outbound_link_create_time {node_id} {
+    foreach link [R 0 cluster links] {
+        if {[dict get $link direction] eq "to" && [dict get $link node] eq $node_id} {
+            return [dict get $link create-time]
+        }
+    }
+    return ""
+}
+
+start_cluster 1 0 {tags {external:skip cluster tls:skip network}} {
     test "Self-named gossip on our outbound link does not free the link being read" {
         # F is a fake peer.
         set fake_node_id "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -559,6 +569,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
             fail "Handshake with fake node never completed"
         }
         set addr_before [dict get [cluster_get_node_by_id 0 $fake_node_id] addr]
+        set link_before [outbound_link_create_time $fake_node_id]
 
         # A only takes a new address from gossip for a failing node, so mark F as
         # FAIL. One FAIL message is enough.
@@ -594,8 +605,9 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
             fail "Self-named gossip PING was never answered with a PONG"
         }
 
-        # A is still up and ignored the new address.
+        # A is still up, kept the same link to F and ignored the new address.
         assert_equal "PONG" [R 0 ping]
+        assert_equal $link_before [outbound_link_create_time $fake_node_id]
         assert_equal $addr_before [dict get [cluster_get_node_by_id 0 $fake_node_id] addr]
     }
 }

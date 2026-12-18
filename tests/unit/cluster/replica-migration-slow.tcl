@@ -7,11 +7,7 @@ start_cluster 5 15 {tags {external:skip cluster} overrides {cluster-allow-replic
     test "Primary #0 should re-acquire one or more replicas" {
         # Resharding all the primary #0 slots away from it
         set primary0_id [dict get [cluster_get_myself 0] id]
-        set output [exec \
-            $::VALKEY_CLI_BIN --cluster rebalance \
-            127.0.0.1:[srv 0 port] \
-            {*}[valkeycli_tls_config "./tests"] \
-            --cluster-weight ${primary0_id}=0 >@ stdout]
+        rebalance_retry_on_noreplicas --cluster-weight ${primary0_id}=0
 
         # Primary #0 who lost all slots should turn into a replica without replicas
         wait_for_condition 1000 50 {
@@ -25,12 +21,9 @@ start_cluster 5 15 {tags {external:skip cluster} overrides {cluster-allow-replic
         # Wait for the cluster config to propagate before attempting a
         # new resharding.
         wait_for_cluster_propagation
-        set output [exec \
-            $::VALKEY_CLI_BIN --cluster rebalance \
-            127.0.0.1:[srv 0 port] \
-            {*}[valkeycli_tls_config "./tests"] \
+        rebalance_retry_on_noreplicas \
             --cluster-weight ${primary0_id}=.01 \
-            --cluster-use-empty-masters >@ stdout]
+            --cluster-use-empty-masters
 
         wait_for_condition 1000 50 {
             [llength [lindex [R 0 role] 2]] >= 1
@@ -50,11 +43,7 @@ start_cluster 5 15 {tags {external:skip cluster} overrides {cluster-allow-replic
     test "Each primary should have at least two replicas attached" {
         # Resharding all the primary #0 slots away from it
         set primary0_id [dict get [cluster_get_myself 0] id]
-        set output [exec \
-            $::VALKEY_CLI_BIN --cluster rebalance \
-            127.0.0.1:[srv 0 port] \
-            {*}[valkeycli_tls_config "./tests"] \
-            --cluster-weight ${primary0_id}=0 >@ stdout]
+        rebalance_retry_on_noreplicas --cluster-weight ${primary0_id}=0
 
         wait_for_cluster_propagation
         wait_for_cluster_state "ok"

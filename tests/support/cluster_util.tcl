@@ -498,3 +498,64 @@ proc wait_for_slot_state {srv_idx pattern} {
         fail "incorrect slot state on R $srv_idx: expected $pattern; got [get_open_slots $srv_idx]"
     }
 }
+
+# Clear the slot states left behind by a failed SETSLOT that got NOREPLICAS.
+# The primary propagates SETSLOT to its replicas before executing it. When
+# the primary then times out, the replicas keep the MIGRATING or IMPORTING
+# state for the slot and the primary never executes it. So each replica that
+# shows a migrating or importing entry gets CLUSTER SETSLOT <slot> STABLE on
+# its primary.
+proc clear_stale_migrating_slots {} {
+    set ids {}
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        lappend ids [R $j cluster myid]
+    }
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        foreach line [split [R $j cluster nodes] "\r\n"] {
+            if {![string match "*myself*" $line]} continue
+            set master_id [lindex $line 3]
+            set src $j
+            if {$master_id ne "-"} { set src [lsearch -exact $ids $master_id] }
+            foreach {match slot target} [regexp -all -inline {\[(\d+)(?:->-|-<-)([0-9a-f]+)\]} $line] {
+                # STABLE also waits for the replicas' acks, so a replica that
+                # stalls again makes it fail with NOREPLICAS. Retry that case.
+                for {set try 1} {1} {incr try} {
+                    if {![catch {R $src cluster setslot $slot stable} err]} break
+                    if {$try >= 5 || ![string match "*NOREPLICAS*" $err]} {
+                        fail "CLUSTER SETSLOT $slot STABLE on R $src failed: $err"
+                    }
+                    after 1000
+                }
+            }
+        }
+    }
+}
+
+# Run "valkey-cli --cluster rebalance" with the given options. Each CLUSTER
+# SETSLOT on a primary blocks until its replicas ack it, for at most
+# CLUSTER_OPERATION_TIMEOUT (2 s), and then fails with NOREPLICAS. valkey-cli
+# aborts the whole rebalance on that first error, so a single replica that
+# stalls for a few seconds on a loaded runner fails the test. On NOREPLICAS,
+# wait for the cluster to settle, close the slot the failed move left open
+# (valkey-cli fix, then clear_stale_migrating_slots), and rebalance again.
+proc rebalance_retry_on_noreplicas {args} {
+    set cli_tls [valkeycli_tls_config "./tests"]
+    for {set attempt 1} {1} {incr attempt} {
+        set rc [catch {exec $::VALKEY_CLI_BIN --cluster rebalance \
+            127.0.0.1:[srv 0 port] {*}$cli_tls {*}$args 2>@1} output]
+        puts $output
+        if {!$rc} return
+        if {$attempt >= 3 || ![string match "*NOREPLICAS*" $output]} {
+            fail "valkey-cli --cluster rebalance failed: $output"
+        }
+        wait_for_cluster_propagation
+        wait_for_cluster_state "ok"
+        # fix fails when the only leftover state is IMPORTING on the target's
+        # replicas, which it cannot repair. clear_stale_migrating_slots covers
+        # that case, so the fix exit status is not checked.
+        catch {exec $::VALKEY_CLI_BIN --cluster fix --cluster-yes \
+            127.0.0.1:[srv 0 port] {*}$cli_tls >@ stdout}
+        clear_stale_migrating_slots
+        wait_for_cluster_propagation
+    }
+}

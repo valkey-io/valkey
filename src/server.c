@@ -2379,6 +2379,7 @@ void createSharedObjects(void) {
     shared.xclaim = createSharedString("XCLAIM");
     shared.xdel = createSharedString("XDEL");
     shared.xack = createSharedString("XACK");
+    shared.xnack = createSharedString("XNACK");
     shared.script = createSharedString("SCRIPT");
     shared.replconf = createSharedString("REPLCONF");
     shared.pexpireat = createSharedString("PEXPIREAT");
@@ -2418,6 +2419,7 @@ void createSharedObjects(void) {
     shared.failed = createSharedString("FAILED");
     shared.name = createSharedString("NAME");
     shared.message = createSharedString("MESSAGE");
+    shared.ids = createSharedString("IDS");
 
     for (j = 0; j < OBJ_SHARED_INTEGERS; j++) {
         shared.integers[j] = makeObjectShared(createObject(OBJ_STRING, (void *)(long)j));

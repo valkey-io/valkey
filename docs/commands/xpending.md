@@ -90,6 +90,15 @@ when some other consumer *claims* the message with `XCLAIM`, or when the
 message is delivered again via `XREADGROUP`, when accessing the history
 of a consumer in a consumer group (see the `XREADGROUP` page for more info).
 
+Messages released for reclaim with [XNACK](xnack.md) are listed here as well;
+however, they are not owned by any consumer and had their delivery time reset,
+so `XPENDING` returns an empty string for the consumer name and -1 for the idle
+time. Such entries can be acquired again with [XCLAIM](xclaim.md) or
+[XAUTOCLAIM](xautoclaim.md), or by [XREADGROUP](xreadgroup.md), which
+delivers them with `>` when ahead of the group cursor, for example when
+created by `XNACK ... FORCE`, or once the cursor is moved behind them
+with `XGROUP SETID`.
+
 It is possible to pass an additional argument to the command, in order
 to see the messages having a specific owner:
 

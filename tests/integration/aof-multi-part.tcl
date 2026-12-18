@@ -15,6 +15,18 @@ set aof_old_name_new_path "$aof_dirpath/$aof_basename"
 set aof_old_name_old_path2 "$server_path/${aof_basename}2"
 set aof_manifest_file2 "$server_path/$aof_dirname/${aof_basename}2$::manifest_suffix"
 
+# Tcl 8.5 has no try/finally. Run 'body' and always run 'cleanup' afterwards,
+# both in the caller's scope, then re-raise whatever 'body' raised. The shared
+# test helper doesn't exist on this branch, so define it here if it's missing.
+if {[info commands with_cleanup] eq ""} {
+    proc with_cleanup {body cleanup} {
+        catch {uplevel 1 $body} result options
+        uplevel 1 $cleanup
+        dict incr options -level
+        return -options $options $result
+    }
+}
+
 tags {"external:skip"} {
 
     # Test Part 1

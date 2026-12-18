@@ -608,14 +608,19 @@ start_server {
         wait_for_blocked_clients_count 2
 
         # After a while call xadd and let rd2 re-process the command.
-        after 200
+        after 500
+        set xadd_time [clock milliseconds]
         r xadd mystream * field value
         assert_equal {} [$rd2 read]
         set end [clock milliseconds]
 
-        # Before the fix in #13004, this time would have been 1200+ (i.e. more than 1200ms),
-        # now it should be 1000, but in order to avoid timing issues, we increase the range a bit.
-        assert_range [expr $end-$start] 1000 1199
+        # rd2 keeps the timeout it first blocked with, so it gets the null reply
+        # 1000ms after start, plus up to a server cron period and the runner's
+        # delays. A timeout restarted by the re-processing would instead end at
+        # least 1000ms after the xadd, so the delay before the xadd is the margin
+        # for those delays.
+        assert_morethan_equal [expr $end-$start] 1000
+        assert_lessthan [expr $end-$xadd_time] 1000
 
         $rd1 close
         $rd2 close

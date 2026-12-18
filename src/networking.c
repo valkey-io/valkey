@@ -180,6 +180,9 @@ typedef enum {
 
 #define COMMAND_QUEUE_MIN_CAPACITY 16
 
+/* Cumulative execution-time limit for a client's pipelined commands per cycle (at least one command always runs). */
+#define PIPELINED_LIMIT_US 1000
+
 /* Return the amount of memory used by the sds string at object->ptr
  * for a string object. This includes internal fragmentation. */
 size_t getStringObjectSdsUsedMemory(robj *o) {
@@ -4809,8 +4812,7 @@ int processInputBuffer(client *c) {
         c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
 
         if (getClientType(c) == CLIENT_TYPE_NORMAL && cmd_processed) {
-            if (server.pipelined_limit_us > 0 &&
-                elapsedUs(startTime) >= server.pipelined_limit_us) {
+            if (elapsedUs(startTime) >= PIPELINED_LIMIT_US) {
                 deferPipelineClient(c);
                 break;
             }

@@ -1,6 +1,8 @@
 #ifndef STREAM_H
 #define STREAM_H
 
+#include <stdbool.h>
+
 #include "rax.h"
 #include "listpack.h"
 
@@ -157,5 +159,6 @@ void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_i
 long long streamEstimateDistanceFromFirstEverEntry(stream *s, streamID *id);
 int64_t streamTrimByLength(stream *s, long long maxlen, int approx);
 int64_t streamTrimByID(stream *s, streamID minid, int approx);
+bool streamAllNodesBeforeID(stream *s, streamID *id);
 
 #endif

@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "module.h"
 
 /* ================================ MULTI/EXEC ============================== */
 
@@ -396,6 +397,7 @@ void execCommand(client *c) {
                                 "This command is no longer allowed for the "
                                 "following reason: %s",
                                 reason);
+            moduleFireCommandACLRejectedEvent(c, moduleGetCommandACLRejectedSubevent(acl_retval), acl_errpos);
         } else {
             if (c->id == CLIENT_ID_AOF)
                 call(c, CMD_CALL_NONE);

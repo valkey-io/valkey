@@ -221,6 +221,7 @@ void moduleFireCommandResultEvent(client *c,
                                   long long duration,
                                   long long dirty);
 void moduleFireCommandRejectedEvent(client *c, const char *reply_str);
+uint64_t moduleGetCommandACLRejectedSubevent(int acl_retval);
 void moduleFireCommandACLRejectedEvent(client *c, uint64_t subevent, int errpos);
 void modulePostExecutionUnitOperations(void);
 void ModuleForkDoneHandler(int exitcode, int bysignal);

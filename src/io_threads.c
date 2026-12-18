@@ -1267,7 +1267,10 @@ static void handleReadJobs(client **read_jobs, int read_count) {
             client *c = lookupClientByID(read_client_ids[i]);
             if (!c || !c->conn) continue;
 
-            if (processPendingCommandAndInputBuffer(c) == C_ERR) continue;
+            /* The batch may have left the client waiting for processUnblockedClients(). */
+            if (!clientAwaitingResumption(c)) {
+                if (processPendingCommandAndInputBuffer(c) == C_ERR) continue;
+            }
             beforeNextClient(c);
 
             c = lookupClientByID(read_client_ids[i]);

@@ -3381,9 +3381,7 @@ void xnackCommand(client *c) {
         return;
     }
 
-    /* Consume trailing arguments. For compatibility, only the latest option
-     * is used when multiple are present. ex. RETRYCOUNT 1 RETRYCOUNT 2 results
-     * in 2 being used and 1 is ignored. */
+    /* Consume trailing arguments, rejecting repeated arguments. */
     bool force_mode = false;
     long long retrycount = -1;
     size_t arg_endi = c->argc - 1;

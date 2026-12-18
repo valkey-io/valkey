@@ -65,7 +65,11 @@ start_cluster 3 4 {tags {external:skip cluster} overrides {cluster-ping-interval
 } ;# start_cluster
 
 # Needs to run in the body of
-# start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000}}
+# start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000 cluster-replica-no-failover yes}}
+#
+# The node timeout is long because a voter reconnects its link to a candidate
+# that sends it nothing for half the node timeout. A vote sent while that link
+# is down is lost, and the election then expires.
 proc test_same_epoch {delay} {
     test "Primaries will not time out then they are elected in the same epoch - delay $delay" {
         # Since we have the delay time, so these node may not initiate the
@@ -136,11 +140,11 @@ proc test_same_epoch {delay} {
     }
 }
 
-start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-replica-no-failover yes}} {
+start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000 cluster-replica-no-failover yes}} {
     test_same_epoch 500
 } ;# start_cluster
 
-start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-replica-no-failover yes}} {
+start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000 cluster-replica-no-failover yes}} {
     test_same_epoch 0
 } ;# start_cluster
 

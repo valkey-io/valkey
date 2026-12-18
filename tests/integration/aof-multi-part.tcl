@@ -15,6 +15,19 @@ set aof_old_name_new_path "$aof_dirpath/$aof_basename"
 set aof_old_name_old_path2 "$server_path/${aof_basename}2"
 set aof_manifest_file2 "$server_path/$aof_dirname/${aof_basename}2$::manifest_suffix"
 
+# Run 'body' and then always run 'cleanup', even if 'body' raised an error.
+# The result (or error) of 'body' is propagated to the caller afterwards.
+# This is a Tcl 8.5 compatible replacement for try/finally (Tcl 8.6+). The
+# shared test helpers on this branch don't provide it, so define it here.
+if {[info commands with_cleanup] eq ""} {
+    proc with_cleanup {body cleanup} {
+        catch {uplevel 1 $body} result options
+        uplevel 1 $cleanup
+        dict incr options -level
+        return -options $options $result
+    }
+}
+
 tags {"external:skip"} {
 
     # Test Part 1

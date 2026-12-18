@@ -6,7 +6,10 @@
 
 #include "generated_wrappers.hpp"
 
+#include <cfloat>
 #include <climits>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -278,6 +281,49 @@ TEST_F(UtilTest, TestLd2string) {
     sz = ld2string(buf, sizeof(buf), v, LD_STR_AUTO);
     ASSERT_EQ(sz, 3);
     ASSERT_TRUE(!strcmp(buf, "nan"));
+}
+
+TEST_F(UtilTest, TestLd2stringFixed17) {
+    static char buf[MAX_LONG_DOUBLE_CHARS];
+
+    /* Exact ties round half to even, whatever the long double format. */
+    ASSERT_EQ(ld2stringFixed17(buf, sizeof(buf), ldexpl(1, -18)), 19);
+    ASSERT_STREQ(buf, "0.00000381469726562");
+    ASSERT_EQ(ld2stringFixed17(buf, sizeof(buf), ldexpl(3, -18)), 19);
+    ASSERT_STREQ(buf, "0.00001144409179688");
+    ASSERT_EQ(ld2stringFixed17(buf, sizeof(buf), -123456.5L), 25);
+    ASSERT_STREQ(buf, "-123456.50000000000000000");
+
+    /* No room: nothing is written, and ld2string() reports it with 0. */
+    ASSERT_EQ(ld2stringFixed17(buf, 8, 123456.5L), -1);
+    ASSERT_EQ(ld2string(buf, 8, 123456.5L, LD_STR_HUMAN), 0);
+    ASSERT_STREQ(buf, "");
+
+#if !defined(__QNX__)
+    /* Elsewhere libc prints "%.17Lf" exactly; QNX libc is why this exists. */
+    static char want[MAX_LONG_DOUBLE_CHARS];
+    long double values[] = {0.0L, -0.0L, 0.1L, 1e17L, LDBL_MAX, -LDBL_MAX, LDBL_MIN, LDBL_MIN / 4, LDBL_EPSILON};
+    /* Valgrind runs x87 long doubles at double precision: LDBL_MAX becomes
+     * inf and 0.1L is rounded, so these only match libc natively. */
+    if (!valgrind) {
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+            int n = snprintf(want, sizeof(want), "%.17Lf", values[i]);
+            ASSERT_EQ(ld2stringFixed17(buf, sizeof(buf), values[i]), n);
+            ASSERT_STREQ(buf, want);
+        }
+    }
+    unsigned long long x = 88172645463325252ULL;
+    for (int i = 0; i < 20000; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        long double v = ldexpl((long double)(x >> 11), (int)(x % 160) - 120);
+        if (x & 1) v = -v;
+        int n = snprintf(want, sizeof(want), "%.17Lf", v);
+        ASSERT_EQ(ld2stringFixed17(buf, sizeof(buf), v), n);
+        ASSERT_STREQ(buf, want);
+    }
+#endif
 }
 
 TEST_F(UtilTest, TestFixedpointD2string) {

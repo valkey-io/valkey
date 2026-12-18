@@ -1,11 +1,13 @@
 The `HSETEX` command allows setting the value of one or more fields of a given hash key, and optionally manipulating their expiration time.
-The command will return 1 in case all provided fields have been set or 0 in case `FNX` or `FXX` were provided and none of the specified fields were set.
+The command will return 1 in case all provided fields have been set or 0 in case `NX`, `XX`, `FNX` or `FXX` were provided and none of the specified fields were set.
 Without providing any optional flags, this command behaves exactly like a normal [`HSET`](hset.md) command.
 
 ## Options
 
 The `HSETEX` command supports a set of options that modify its behavior:
 
+* NX — Only set the fields if the key does not already exist.
+* XX — Only set the fields if the key already exists.
 * FNX — Only set the fields if none of them already exist.
 * FXX — Only set the fields if all of them already exist.
 * EX seconds — Set the specified expiration time in seconds.
@@ -25,7 +27,7 @@ Note for the following:
 
 One of the following:
 
-* Integer: `0` if none of the provided fields' values and/or expiration times were set.
+* Integer: `0` if none of the provided fields' values and/or expiration times were set because of the `NX`, `XX`, `FNX` or `FXX` option.
 * Integer: `1` if all the fields' values and/or expiration times were set.
 
 ## Examples

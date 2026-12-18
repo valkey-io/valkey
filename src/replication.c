@@ -628,8 +628,9 @@ int getReplicationSendLimit(listNode **last_node, size_t *last_pos) {
     }
 
     long long durable = getAofDurableOffset();
-    if (durable >= server.primary_repl_offset) {
-        /* Everything fed so far is durable. */
+    if (durable >= replyBlockingCurrentWriteOffset()) {
+        /* Every real data write fed so far is durable; any bytes past durable
+         * are ephemeral replication-only traffic. */
         *last_node = ln;
         *last_pos = block->used;
         return 1;

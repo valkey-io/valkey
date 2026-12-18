@@ -3841,3 +3841,400 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         r replicaof no one
     }
 }
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+    start_server {} {
+        set replica [srv 0 client]
+        $replica replicaof $primary_host $primary_port
+        wait_for_condition 50 100 {
+            [string match {*master_link_status:up*} [$replica info replication]]
+        } else {
+            fail "replica did not connect"
+        }
+
+        test "Ephemeral replication traffic (PUBLISH/SPUBLISH/GETACK) does not hold replies or Pub/Sub pushes" {
+            set s [valkey_deferring_client -1]
+            $s subscribe eph:ch
+            $s read
+            set ss [valkey_deferring_client -1]
+            $ss ssubscribe eph:sch
+            $ss read
+            set tr [valkey_deferring_client -1]
+            $tr hello 3
+            $tr read
+            $tr client tracking on bcast prefix eph:
+            $tr read
+            set w [valkey_deferring_client -1]
+            set kr [valkey_deferring_client -1]
+            set gr [valkey_deferring_client -1]
+            set mw [valkey_deferring_client -1]
+
+            # Ensure baseline data is durable before pausing AOF.
+            $primary set eph:base ok
+            wait_for_ofs_sync $primary $replica
+            assert_equal {invalidate eph:base} [$tr read]
+            set off0 [s -1 master_repl_offset]
+            set aof_sz0 [s -1 aof_current_size]
+
+            $primary DEBUG reply-blocking-pause aof
+            try {
+                # Consecutive PUBLISH / SPUBLISH, MULTI+PUBLISH, EVAL+PUBLISH,
+                # and WAIT (REPLCONF GETACK) advance master_repl_offset without
+                # any AOF data write. Neither replies nor Pub/Sub pushes may block.
+                assert_equal 1 [$primary publish eph:ch m1]
+                assert_equal {message eph:ch m1} [$s read]
+                assert_morethan [s -1 master_repl_offset] $off0
+                assert_equal $off0 [getInfoProperty [$primary info debug] reply_blocking_last_data_write_repl_offset]
+
+                assert_equal 1 [$primary publish eph:ch m2]
+                assert_equal {message eph:ch m2} [$s read]
+
+                assert_equal 1 [$primary spublish eph:sch sm1]
+                assert_equal {smessage eph:sch sm1} [$ss read]
+
+                $primary multi
+                $primary publish eph:ch m3
+                assert_equal {1} [$primary exec]
+                assert_equal {message eph:ch m3} [$s read]
+
+                # Multi-op MULTI/EXEC and EVAL with 2+ PUBLISH commands wrap in
+                # MULTI/EXEC with PROPAGATE_REPL only and must not grow AOF or block.
+                $primary multi
+                $primary publish eph:ch m3a
+                $primary publish eph:ch m3b
+                assert_equal {1 1} [$primary exec]
+                assert_equal {message eph:ch m3a} [$s read]
+                assert_equal {message eph:ch m3b} [$s read]
+
+                assert_equal 1 [$primary eval {return redis.call('publish', 'eph:ch', 'm4')} 0]
+                assert_equal {message eph:ch m4} [$s read]
+
+                assert_equal 2 [$primary eval {
+                    return redis.call('publish', 'eph:ch', 'm4a') + redis.call('publish', 'eph:ch', 'm4b')
+                } 0]
+                assert_equal {message eph:ch m4a} [$s read]
+                assert_equal {message eph:ch m4b} [$s read]
+
+                # WAIT sends REPLCONF GETACK * to replicas (ephemeral); must not hold.
+                assert_equal 1 [$primary wait 1 2000]
+                assert_equal 1 [$primary publish eph:ch m_after_wait]
+                assert_equal {message eph:ch m_after_wait} [$s read]
+
+                # No empty MULTI/EXEC was written to the AOF for replication-only units.
+                assert_equal $aof_sz0 [s -1 aof_current_size]
+
+                # A real data write at off_w followed in the same tick (pipelined
+                # before beforeSleep runs trackingBroadcastInvalidationMessages)
+                # by an ephemeral PUBLISH advancing master_repl_offset to
+                # off_pub > off_w: writer, dirty-key GET, CMD_KEYSPACE_GLOBAL
+                # (KEYS *), tracking BCAST invalidation, and Pub/Sub push are
+                # all held at off_w and unblock on ack(off_w) without waiting
+                # for off_pub.
+                $w write "*3\r\n\$3\r\nSET\r\n\$5\r\neph:k\r\n\$1\r\nv\r\n*3\r\n\$7\r\nPUBLISH\r\n\$6\r\neph:ch\r\n\$2\r\nm5\r\n"
+                $w flush
+                wait_for_condition 50 20 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] == 3
+                } else {
+                    fail "data write, subscriber, and BCAST tracking client were not held"
+                }
+                set off_w [getInfoProperty [$primary info debug] reply_blocking_last_data_write_repl_offset]
+                set off_pub [s -1 master_repl_offset]
+                assert_morethan $off_pub $off_w
+
+                $kr keys *
+                $gr get eph:k
+                wait_for_condition 50 20 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] == 5
+                } else {
+                    fail "expected writer, subscriber, tracker, keys, and get to wait for ack"
+                }
+                assert_equal PONG [$primary ping]
+                set fd [$s channel]
+                fconfigure $fd -blocking 0
+                set got [read $fd]
+                fconfigure $fd -blocking 1
+                assert_equal "" $got
+
+                # Acknowledge only off_w (strictly below off_pub): everything releases.
+                $primary DEBUG reply-blocking-ack aof $off_w
+                assert_equal OK [$w read]
+                assert_equal 1 [$w read]
+                assert_equal {message eph:ch m5} [$s read]
+                assert_equal {invalidate eph:k} [$tr read]
+                assert_equal {eph:base eph:k} [lsort [$kr read]]
+                assert_equal v [$gr read]
+
+                # Mixed MULTI/EXEC (PUBLISH + SET and SET + PUBLISH) still holds
+                # both the EXEC reply and the Pub/Sub message until durable.
+                $mw multi
+                $mw read
+                $mw publish eph:ch m_mix1
+                $mw read
+                $mw set eph:mix1 1
+                $mw read
+                $mw exec
+                wait_for_condition 50 20 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] >= 2
+                } else {
+                    fail "mixed PUBLISH+SET transaction was not held"
+                }
+                $primary DEBUG reply-blocking-resume aof
+                assert_equal {1 OK} [$mw read]
+                assert_equal {message eph:ch m_mix1} [$s read]
+                assert_equal {invalidate eph:mix1} [$tr read]
+
+                $primary DEBUG reply-blocking-pause aof
+                $mw multi
+                $mw read
+                $mw set eph:mix2 2
+                $mw read
+                $mw publish eph:ch m_mix2
+                $mw read
+                $mw exec
+                wait_for_condition 50 20 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] >= 2
+                } else {
+                    fail "mixed SET+PUBLISH transaction was not held"
+                }
+                $primary DEBUG reply-blocking-resume aof
+                assert_equal {OK 1} [$mw read]
+                assert_equal {message eph:ch m_mix2} [$s read]
+                assert_equal {invalidate eph:mix2} [$tr read]
+            } finally {
+                catch {$primary DEBUG reply-blocking-resume aof}
+                catch {$mw close}
+                catch {$gr close}
+                catch {$kr close}
+                catch {$w close}
+                catch {$tr close}
+                catch {$s close}
+                catch {$ss close}
+            }
+        }
+
+        test "AOF-only (REPL_AOF) single- and multi-op writes remain durable with replica attached" {
+            $primary set aofonly:base durable
+            wait_for_ofs_sync $primary $replica
+
+            # 1. Idle primary with replica: 1-op and 2-op REPL_AOF must sync
+            # synchronously before replying (verified via flush latency and AOF reload).
+            set bg ""
+            $primary debug aof-flush-sleep 200000
+            try {
+                set t0 [clock milliseconds]
+                assert_equal OK [$primary eval {
+                    redis.set_repl(redis.REPL_AOF)
+                    redis.call('set', 'aofonly:r1', 'v1')
+                    return 'OK'
+                } 0]
+                set dt1 [expr {[clock milliseconds] - $t0}]
+                assert_morethan_equal $dt1 150
+
+                set t0 [clock milliseconds]
+                assert_equal OK [$primary eval {
+                    redis.set_repl(redis.REPL_AOF)
+                    redis.call('set', 'aofonly:r2a', 'v2a')
+                    redis.call('set', 'aofonly:r2b', 'v2b')
+                    return 'OK'
+                } 0]
+                set dt2 [expr {[clock milliseconds] - $t0}]
+                assert_morethan_equal $dt2 150
+
+                # 2. Mid-flight BIO flush: start a normal write in BIO, then run
+                # a multi-op REPL_AOF. It must drain the in-flight BIO job and
+                # fsync the REPL_AOF writes before returning.
+                $primary debug aof-flush-sleep 500000
+                set bg [valkey_deferring_client -1]
+                $bg set aofonly:bg bgval
+                wait_for_condition 50 20 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] == 1
+                } else {
+                    fail "bg write did not enter BIO offload"
+                }
+                set t0 [clock milliseconds]
+                assert_equal OK [$primary eval {
+                    redis.set_repl(redis.REPL_AOF)
+                    redis.call('set', 'aofonly:mf1', 'm1')
+                    redis.call('set', 'aofonly:mf2', 'm2')
+                    return 'OK'
+                } 0]
+                set dt3 [expr {[clock milliseconds] - $t0}]
+                assert_morethan_equal $dt3 400
+                assert_equal OK [$bg read]
+
+                # 3. With no-appendfsync-on-rewrite yes and an active BGSAVE child,
+                # aofSyncNextFlush() must still fsync. Pipeline PUBLISH + REPL_AOF
+                # in the same tick: if try_fsync returns early due to
+                # no-appendfsync-on-rewrite, fsynced_reploff_pending stays behind
+                # master_repl_offset for the entire BGSAVE.
+                $primary debug aof-flush-sleep 0
+                $primary config set no-appendfsync-on-rewrite yes
+                $primary config set rdb-key-save-delay 50000
+                for {set i 0} {$i < 20} {incr i} {
+                    $primary set aofonly:pad:$i $i
+                }
+                wait_for_ofs_sync $primary $replica
+                $primary bgsave
+                wait_for_condition 50 20 {
+                    [s -1 rdb_bgsave_in_progress] == 1
+                } else {
+                    fail "BGSAVE did not start"
+                }
+                set p2 [valkey_deferring_client -1]
+                set lua_norw "redis.set_repl(redis.REPL_AOF); redis.call('set', 'aofonly:norw', 'synced'); return 'OK'"
+                $p2 write "*3\r\n\$7\r\nPUBLISH\r\n\$8\r\naof:norw\r\n\$1\r\nx\r\n*3\r\n\$4\r\nEVAL\r\n\$[string length $lua_norw]\r\n$lua_norw\r\n\$1\r\n0\r\n"
+                $p2 flush
+                assert_equal 0 [$p2 read]
+                assert_equal OK [$p2 read]
+                $p2 close
+                assert_equal 1 [s -1 rdb_bgsave_in_progress]
+                set off_norw [s -1 master_repl_offset]
+                assert_equal $off_norw [getInfoProperty [$primary info debug] reply_blocking_previous_acked_offset]
+                wait_for_condition 200 50 {
+                    [s -1 rdb_bgsave_in_progress] == 0
+                } else {
+                    fail "BGSAVE did not finish"
+                }
+            } finally {
+                catch {$primary debug aof-flush-sleep 0}
+                catch {$primary config set rdb-key-save-delay 0}
+                catch {$primary config set no-appendfsync-on-rewrite no}
+                if {$bg ne ""} {catch {$bg close}}
+            }
+            # Verify replica did not receive the AOF-only writes, while primary's AOF has them.
+            wait_for_ofs_sync $primary $replica
+            assert_equal {} [$replica get aofonly:r2a]
+            assert_equal {} [$replica get aofonly:mf1]
+            assert_equal {} [$replica get aofonly:norw]
+            $primary debug loadaof
+            assert_equal v1 [$primary get aofonly:r1]
+            assert_equal v2a [$primary get aofonly:r2a]
+            assert_equal v2b [$primary get aofonly:r2b]
+            assert_equal m1 [$primary get aofonly:mf1]
+            assert_equal m2 [$primary get aofonly:mf2]
+            assert_equal synced [$primary get aofonly:norw]
+        }
+
+        test "AOF-only (REPL_AOF) DEL during AOF_WAIT_REWRITE is held until initial rewrite finishes" {
+            $primary set aofonly:victim ZOMBIE
+            for {set i 0} {$i < 20} {incr i} {
+                $primary set aofonly:rwpad:$i $i
+            }
+            wait_for_ofs_sync $primary $replica
+
+            $primary config set appendonly no
+            $primary config set rdb-key-save-delay 50000
+            set dw [valkey_deferring_client -1]
+            try {
+                $primary config set appendonly yes
+                wait_for_condition 50 20 {
+                    [s -1 aof_rewrite_in_progress] == 1
+                } else {
+                    fail "initial AOF rewrite did not start"
+                }
+                # EVAL with REPL_AOF + DEL does not advance primary_repl_offset
+                # when a replica is attached, yet must stay held until the rewrite ends.
+                $dw eval {
+                    redis.set_repl(redis.REPL_AOF)
+                    return redis.call('del', 'aofonly:victim')
+                } 0
+                wait_for_condition 50 20 {
+                    [getInfoProperty [$primary info debug] reply_blocking_clients_waiting_ack] >= 1
+                } else {
+                    fail "REPL_AOF DEL during AOF_WAIT_REWRITE was not held"
+                }
+                assert_equal 1 [s -1 aof_rewrite_in_progress]
+                wait_for_condition 200 50 {
+                    [s -1 aof_rewrite_in_progress] == 0
+                } else {
+                    fail "initial AOF rewrite did not finish"
+                }
+                assert_equal 1 [$dw read]
+            } finally {
+                catch {$primary config set rdb-key-save-delay 0}
+                catch {$primary config set appendonly yes}
+                catch {$dw close}
+            }
+        }
+    }
+}
+
+start_server {tags {"durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    test "AOF-only (REPL_AOF) single- and multi-op writes are held when standalone (no replica)" {
+        r set sa:base ok
+        r DEBUG reply-blocking-pause aof
+        set w1 [valkey_deferring_client]
+        set w2 [valkey_deferring_client]
+        set gr [valkey_deferring_client]
+        try {
+            $w1 eval {
+                redis.set_repl(redis.REPL_AOF)
+                redis.call('set', 'sa:one', 'v1')
+                return 'OK'
+            } 0
+            $w2 eval {
+                redis.set_repl(redis.REPL_AOF)
+                redis.call('set', 'sa:two1', 'v2a')
+                redis.call('set', 'sa:two2', 'v2b')
+                return 'OK'
+            } 0
+            $gr get sa:two1
+            wait_for_condition 50 20 {
+                [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 3
+            } else {
+                fail "standalone REPL_AOF writes and read were not held"
+            }
+            r DEBUG reply-blocking-resume aof
+            assert_equal OK [$w1 read]
+            assert_equal OK [$w2 read]
+            assert_equal v2a [$gr read]
+        } finally {
+            catch {r DEBUG reply-blocking-resume aof}
+            catch {$gr close}
+            catch {$w2 close}
+            catch {$w1 close}
+        }
+    }
+}
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes forkless-infrastructure-enabled yes forkless-policy prefer-forkless repl-diskless-sync yes repl-diskless-sync-delay 0 save ""}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+    start_server {} {
+        set replica1 [srv 0 client]
+        $replica1 replicaof $primary_host $primary_port
+        wait_for_condition 50 100 {
+            [string match {*master_link_status:up*} [$replica1 info replication]]
+        } else {
+            fail "replica1 did not connect"
+        }
+        start_server {} {
+            set replica2 [srv 0 client]
+            test "Forkless sync does not stall behind ephemeral PUBLISH while AOF is paused" {
+                $primary set fk:base ok
+                wait_for_ofs_sync $primary $replica1
+                set off0 [s -2 master_repl_offset]
+
+                $primary debug reply-blocking-pause aof
+                try {
+                    assert_equal 0 [$primary publish fk:ch msg]
+                    assert_morethan [s -2 master_repl_offset] $off0
+
+                    $replica2 replicaof $primary_host $primary_port
+                    wait_for_condition 100 100 {
+                        [string match {*master_link_status:up*} [$replica2 info replication]]
+                    } else {
+                        fail "forkless sync stalled behind ephemeral PUBLISH"
+                    }
+                    assert_equal ok [$replica2 get fk:base]
+                } finally {
+                    catch {$primary debug reply-blocking-resume aof}
+                }
+            }
+        }
+    }
+}

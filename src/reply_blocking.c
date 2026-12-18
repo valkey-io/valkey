@@ -102,6 +102,19 @@ long long getDurablyCommittedOffset(void) {
     return getAofDurableOffset();
 }
 
+/* Durable data-write offset for reply-blocking and Pub/Sub dependency tracking.
+ * Tracks only real data writes (PROPAGATE_AOF ops and ASM slot imports),
+ * excluding ephemeral replication-only commands (PUBLISH, SPUBLISH, PING,
+ * REPLCONF GETACK, CLUSTER SETSLOT) so non-durable replication traffic never
+ * stalls client replies or Pub/Sub pushes behind later AOF fsyncs. */
+long long replyBlockingCurrentWriteOffset(void) {
+    return server.reply_blocking.last_data_write_repl_offset;
+}
+
+void replyBlockingRecordDataWrite(void) {
+    server.reply_blocking.last_data_write_repl_offset = server.primary_repl_offset;
+}
+
 /* Pause AOF reply-blocking progress (via DEBUG command).
  * The current AOF-acked offset is captured and frozen — any writes after
  * the pause point will block until reply-blocking is resumed and catches up. */
@@ -472,11 +485,12 @@ static inline int isCommandReplicatedToMonitors(void) {
 /* Give the keys, databases, held replies and deferred tasks of the execution
  * unit that just ended their final offset, once it has propagated. */
 void replyBlockingStampExecutionUnit(void) {
-    stampPendingUncommittedData(server.primary_repl_offset);
-    replyBlockingStampPlaceholderResponses(server.primary_repl_offset);
+    long long offset = replyBlockingCurrentWriteOffset();
+    stampPendingUncommittedData(offset);
+    replyBlockingStampPlaceholderResponses(offset);
     /* A function write in a nested unit (VM_Call from a module timer or
      * thread) has no client command to finalize it. */
-    updateFuncStoreBlockingOffsetForWrite(server.primary_repl_offset);
+    updateFuncStoreBlockingOffsetForWrite(offset);
     certifyPendingDeferredTasks();
 }
 
@@ -497,6 +511,17 @@ bool replyBlockingIsSlotImportRunning(void) {
  * acked. That unit's own keys and tasks wait for the import stamp instead,
  * whose offset is higher, so they are held at least as long. */
 static bool slot_import_stamp_pending = false;
+static bool slot_import_aof_write_pending = false;
+
+void replyBlockingMarkSlotImportAofWrite(void) {
+    slot_import_aof_write_pending = true;
+}
+
+bool replyBlockingConsumeSlotImportAofWrite(void) {
+    bool pending = slot_import_aof_write_pending;
+    slot_import_aof_write_pending = false;
+    return pending;
+}
 
 void replyBlockingStampOrDeferExecutionUnit(void) {
     if (replyBlockingIsSlotImportRunning()) {
@@ -508,6 +533,7 @@ void replyBlockingStampOrDeferExecutionUnit(void) {
 }
 
 void replyBlockingStampSlotImport(void) {
+    slot_import_aof_write_pending = false;
     if (!slot_import_stamp_pending) return;
     slot_import_stamp_pending = false;
     replyBlockingStampExecutionUnit();
@@ -560,7 +586,8 @@ void replyBlockingAfterTimeoutReply(client *c) {
         }
         dictReleaseIterator(di);
     }
-    if (offset > server.primary_repl_offset) offset = server.primary_repl_offset;
+    long long write_off = replyBlockingCurrentWriteOffset();
+    if (offset > write_off) offset = write_off;
     blockClientOnReplOffset(c, offset);
 }
 
@@ -581,7 +608,8 @@ void replyBlockingApplyDeferredReplyBoundary(client *c) {
     long long offset = c->reply_blocking_state.deferred_block_offset;
     c->reply_blocking_state.deferred_block_offset = -1;
     /* The placeholder of a re-executed pop: its unit has propagated by now. */
-    if (offset > server.primary_repl_offset) offset = server.primary_repl_offset;
+    long long write_off = replyBlockingCurrentWriteOffset();
+    if (offset > write_off) offset = write_off;
     if (!isPrimaryReplyBlockingEnabled()) {
         resetPreExecutionOffset(c);
         return;
@@ -606,7 +634,7 @@ void replyBlockingBeforeModuleCall(client *c) {
 
 void replyBlockingAfterModuleCall(client *c) {
     if (monitor_snapshot_owner != c) return;
-    long long offset = server.primary_repl_offset;
+    long long offset = replyBlockingCurrentWriteOffset();
     if (server.also_propagate.numops > 0) {
         /* Propagated when the module's unit ends, which stamps the placeholder. */
         server.reply_blocking.has_placeholder_responses = true;
@@ -643,7 +671,7 @@ void replyBlockingHoldModuleReply(client *c) {
         blockClientOnReplOffset(c, LLONG_MAX);
         return;
     }
-    const long long offset = server.primary_repl_offset;
+    const long long offset = replyBlockingCurrentWriteOffset();
     if (getDurablyCommittedOffset() >= offset) {
         resetPreExecutionOffset(c);
         return;
@@ -819,7 +847,7 @@ void handleUncommittedFunctionStore(void) {
     if (server.execution_nesting) {
         server.reply_blocking.processed_func_write_in_transaction = true;
     } else {
-        server.reply_blocking.func_store_blocking_offset = server.primary_repl_offset;
+        server.reply_blocking.func_store_blocking_offset = replyBlockingCurrentWriteOffset();
     }
 }
 
@@ -873,7 +901,7 @@ static long long getSingleCommandBlockingOffsetForReplicatingCommand(client *c) 
     }
 
     if (!server.execution_nesting) {
-        return server.primary_repl_offset;
+        return replyBlockingCurrentWriteOffset();
     }
 
     return -1;
@@ -923,6 +951,7 @@ static long long getSingleCommandBlockingOffsetForConsistentWrites(struct client
         return -1;
 
     long long blocking_repl_offset = -1;
+    long long write_off = replyBlockingCurrentWriteOffset();
 
     // Whole-keyspace commands have no key argument, so their result depends on
     // any uncommitted write anywhere. Block them on the newest offset whenever
@@ -930,8 +959,8 @@ static long long getSingleCommandBlockingOffsetForConsistentWrites(struct client
     if (IS_KEYSPACE_GLOBAL(c->cmd) &&
         (listLength(server.reply_blocking.clients_waiting_ack) > 0 || hasUncommittedKeys() ||
          isUncommittedFunctionStore() || c->db->dirty_repl_offset > server.reply_blocking.previous_acked_offset)) {
-        blocking_repl_offset = server.primary_repl_offset;
-    } else if ((server.primary_repl_offset > server.reply_blocking.pre_call_replication_offset) || (server.also_propagate.numops > server.reply_blocking.pre_call_num_ops_pending_propagation)) {
+        blocking_repl_offset = write_off;
+    } else if ((write_off > server.reply_blocking.pre_call_replication_offset) || (server.also_propagate.numops > server.reply_blocking.pre_call_num_ops_pending_propagation)) {
         blocking_repl_offset = getSingleCommandBlockingOffsetForReplicatingCommand(c);
     } else {
         blocking_repl_offset = getSingleCommandBlockingOffsetForNonReplicatingCommand(c);
@@ -963,7 +992,7 @@ void recordReplOffsetBaseline(struct client *c) {
     replyBlockingSetClientCmdFlags(c);
 
 
-    server.reply_blocking.pre_call_replication_offset = server.primary_repl_offset;
+    server.reply_blocking.pre_call_replication_offset = replyBlockingCurrentWriteOffset();
     server.reply_blocking.pre_call_num_ops_pending_propagation = server.also_propagate.numops;
 }
 
@@ -991,7 +1020,7 @@ void computeCommandBlockingOffset(client *c) {
 
     /* Only a command that propagated changed a database: FLUSHALL with a
      * syntax error must not hold reads in every database. */
-    if (server.primary_repl_offset > server.reply_blocking.pre_call_replication_offset ||
+    if (replyBlockingCurrentWriteOffset() > server.reply_blocking.pre_call_replication_offset ||
         server.also_propagate.numops > server.reply_blocking.pre_call_num_ops_pending_propagation) {
         handleDatabaseModification(c);
     }
@@ -1011,11 +1040,13 @@ void beginCommandReplyBlocking(client *c) {
         snapshotMonitors(c);
     }
 
-    server.reply_blocking.pre_command_replication_offset = server.primary_repl_offset;
+    server.reply_blocking.pre_command_replication_offset = replyBlockingCurrentWriteOffset();
+    server.reply_blocking.aof_only_write_in_command = false;
 }
 
 void finalizeCommandReplyBlocking(client *c) {
     if (!isPrimaryReplyBlockingEnabled() || c->cmd == NULL || c->flag.multi) {
+        server.reply_blocking.aof_only_write_in_command = false;
         resetPreExecutionOffset(c);
         finalizeMonitors(c, -1);
         return;
@@ -1026,20 +1057,24 @@ void finalizeCommandReplyBlocking(client *c) {
     const bool tracked = clientEligibleForResponseTracking(c) ||
                          (c->reply_blocking_state.reply_blocking_flags & REPLY_BLOCKING_CLIENT_HOLDS_OWN_PUSH);
     long long blocking_repl_offset = tracked ? c->reply_blocking_state.current_command_repl_offset : -1;
+    long long write_off = replyBlockingCurrentWriteOffset();
+    bool aof_only_write = server.reply_blocking.aof_only_write_in_command;
+    server.reply_blocking.aof_only_write_in_command = false;
 
     /* A tracked command that propagated is held at the post-propagation offset,
      * not only CMD_WRITE ones: a read can propagate a lazy expiry DEL. Built-in
      * admin commands that are neither writes nor keyspace-global are not
      * tracked, so they are not held. */
-    if (server.primary_repl_offset > server.reply_blocking.pre_command_replication_offset && tracked && c->cmd->proc != syncCommand && c->cmd->proc != clusterCommand && c->cmd->proc != shutdownCommand) {
-        blocking_repl_offset = server.primary_repl_offset;
+    if ((write_off > server.reply_blocking.pre_command_replication_offset || aof_only_write) && tracked &&
+        c->cmd->proc != syncCommand && c->cmd->proc != clusterCommand && c->cmd->proc != shutdownCommand) {
+        blocking_repl_offset = write_off;
     }
 
     /* A key read in the same unit that modified it still carries the LLONG_MAX
      * placeholder when the read is checked. The unit has ended by now, so the
      * key's final offset is the current one. */
-    if (blocking_repl_offset > server.primary_repl_offset) {
-        blocking_repl_offset = server.primary_repl_offset;
+    if (blocking_repl_offset > write_off) {
+        blocking_repl_offset = write_off;
     }
 
     /* A blocked command re-executed when its key became ready (BLMOVE, BLPOP)
@@ -1049,7 +1084,7 @@ void finalizeCommandReplyBlocking(client *c) {
      * propagated. */
     const bool placeholder = tracked && c->flag.reexecuting_command && server.also_propagate.numops > 0;
 
-    updateFuncStoreBlockingOffsetForWrite(server.primary_repl_offset);
+    updateFuncStoreBlockingOffsetForWrite(write_off);
 
     if (c->flag.blocked && isDeferredReplyEnabled(c) && listLength(c->deferred_reply) > 0) {
         /* A module blocked the client on its KSN callback, so the reply is parked in the
@@ -1090,6 +1125,10 @@ void replyBlockingInit(void) {
     // Have to init the handlers before using them.
     initTaskTypes();
     server.reply_blocking.previous_acked_offset = -1;
+    server.reply_blocking.last_data_write_repl_offset = 0;
+    server.reply_blocking.aof_only_write_in_command = false;
+    slot_import_aof_write_pending = false;
+    aofClearSyncNextFlush();
     server.reply_blocking.clients_waiting_ack = listCreate();
     postCommitTaskInitLists();
     server.reply_blocking.clients_blocked = 0;
@@ -1160,8 +1199,9 @@ static void syncAofBeforeRelease(void) {
  * rewrite completes. Mark every database dirty so its reads wait for it. */
 static void holdReadsUntilInitialRewriteDone(void) {
     if (server.aof_state != AOF_WAIT_REWRITE) return;
+    long long write_off = replyBlockingCurrentWriteOffset();
     for (int i = 0; i < server.dbnum; i++) {
-        if (server.db[i] != NULL) server.db[i]->dirty_repl_offset = server.primary_repl_offset;
+        if (server.db[i] != NULL) server.db[i]->dirty_repl_offset = write_off;
     }
 }
 
@@ -1172,6 +1212,7 @@ static void holdReadsUntilInitialRewriteDone(void) {
  * flight, and this waits for it too. */
 void replyBlockingOnPromotion(void) {
     demoted_with_undurable_writes = false; /* a primary holds such reads again */
+    server.reply_blocking.last_data_write_repl_offset = server.primary_repl_offset;
     if (!isReplyBlockingEnabled()) {
         /* Tracking kept across a disable on the demoted node (see
          * replyBlockingReset()) has no use on a primary with the feature off. */
@@ -1227,11 +1268,12 @@ void replyBlockingClearDatasetState(void) {
  * so it is dropped here too. */
 static void dropUndurableTailOnDemotion(void) {
     long long durable = getDurablyCommittedOffset();
-    if (durable >= server.primary_repl_offset) return;
+    long long write_off = replyBlockingCurrentWriteOffset();
+    if (durable >= write_off) return;
     serverLog(LL_NOTICE,
-              "Demoted with writes not durable yet (durable offset %lld, replication offset %lld): "
+              "Demoted with writes not durable yet (durable offset %lld, data-write offset %lld): "
               "disconnecting replicas",
-              durable, server.primary_repl_offset);
+              durable, write_off);
     forklessSaveCancelReplicaSync();
     disconnectReplicas();
 
@@ -1251,7 +1293,12 @@ static void dropUndurableTailOnDemotion(void) {
 /* Clear the primary-only reply-blocking state when this node becomes a
  * replica. was_primary is true when it was a primary just before. */
 void replyBlockingClearPrimaryState(bool was_primary) {
-    if (!isReplyBlockingEnabled()) return;
+    slot_import_aof_write_pending = false;
+    server.reply_blocking.aof_only_write_in_command = false;
+    if (!isReplyBlockingEnabled()) {
+        server.reply_blocking.last_data_write_repl_offset = 0;
+        return;
+    }
     if (was_primary) {
         /* Drain already-durable tracking so demoted_with_undurable_writes is
          * only set when undurable writes remain. */
@@ -1262,6 +1309,7 @@ void replyBlockingClearPrimaryState(bool was_primary) {
             hasUncommittedKeys() || anyDatabaseDirty() || server.reply_blocking.func_store_blocking_offset != -1;
         dropUndurableTailOnDemotion();
     }
+    server.reply_blocking.last_data_write_repl_offset = 0;
     replyBlockingResetPrimaryState(true);
     /* Our offset now follows the new primary and may drop below the acked
      * watermark, which would then never be exceeded after a re-promotion. */
@@ -1294,14 +1342,16 @@ sds genReplyBlockingInfoString(sds info) {
                         "reply_blocking_clients_disconnected_before_unblocking:%llu\r\n"
                         "reply_blocking_uncommitted_keys:%llu\r\n"
                         "reply_blocking_previous_acked_offset:%lld\r\n"
-                        "reply_blocking_primary_repl_offset:%lld\r\n",
+                        "reply_blocking_primary_repl_offset:%lld\r\n"
+                        "reply_blocking_last_data_write_repl_offset:%lld\r\n",
                         server.reply_blocking.read_responses_blocked,
                         server.reply_blocking.write_responses_blocked,
                         listLength(server.reply_blocking.clients_waiting_ack),
                         server.reply_blocking.clients_disconnected_before_unblocking,
                         getNumberOfUncommittedKeys(),
                         server.reply_blocking.previous_acked_offset,
-                        server.primary_repl_offset);
+                        server.primary_repl_offset,
+                        server.reply_blocking.last_data_write_repl_offset);
 
     return info;
 }
@@ -1311,6 +1361,9 @@ void replyBlockingReset(void) {
     /* The durable offset restarts from 0 on an appendonly toggle; re-seed the
      * acked watermark from the next progress notification. */
     server.reply_blocking.previous_acked_offset = -1;
+    server.reply_blocking.last_data_write_repl_offset = server.primary_repl_offset;
+    server.reply_blocking.aof_only_write_in_command = false;
+    slot_import_aof_write_pending = false;
     if (isReplyBlockingEnabled()) {
         /* Nothing written before the feature was on is tracked: replies already
          * queued (the write that ran with it off, a GET of a key written under
@@ -1323,7 +1376,7 @@ void replyBlockingReset(void) {
             holdReadsUntilInitialRewriteDone();
             uncommittedKeysMarkAllDbsDirtyInCurrentUnit();
         }
-        server.reply_blocking.pre_command_replication_offset = server.primary_repl_offset;
+        server.reply_blocking.pre_command_replication_offset = replyBlockingCurrentWriteOffset();
         listIter li;
         listNode *ln;
         listRewind(server.clients, &li);
@@ -1346,6 +1399,7 @@ void replyBlockingReset(void) {
         }
         if (iAmPrimary()) {
             if (server.bio_aof_offload_enabled || holds_anything) replyBlockingResetPrimaryState(false);
+            if (server.aof_fd == -1) aofClearSyncNextFlush();
             /* Everything held was released, placeholders included. */
             server.reply_blocking.has_placeholder_responses = false;
             /* The replica send limit is the buffer tail again; queue replicas

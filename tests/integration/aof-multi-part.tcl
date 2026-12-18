@@ -15,6 +15,18 @@ set aof_old_name_new_path "$aof_dirpath/$aof_basename"
 set aof_old_name_old_path2 "$server_path/${aof_basename}2"
 set aof_manifest_file2 "$server_path/$aof_dirname/${aof_basename}2$::manifest_suffix"
 
+# The with_cleanup helper is not provided by the test framework on this branch,
+# so define a Tcl 8.5 compatible version here (try/finally requires Tcl 8.6).
+# Runs 'body', then always runs 'cleanup', then propagates the outcome of 'body'.
+if {[info commands with_cleanup] eq ""} {
+    proc with_cleanup {body cleanup} {
+        catch {uplevel 1 $body} result options
+        uplevel 1 $cleanup
+        dict incr options -level
+        return -options $options $result
+    }
+}
+
 tags {"external:skip"} {
 
     # Test Part 1

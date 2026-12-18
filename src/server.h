@@ -2262,6 +2262,13 @@ struct valkeyServer {
     long long stat_aof_offload_flush_timeouts; /* Offloaded writes that passed the timeout. */
     reply_blocking_t reply_blocking;           /* Reply-blocking state container. */
 
+    /* Header & checksum state for the single in-flight offloaded AOF flush. */
+    _Atomic(uint64_t) aof_bio_flush_checksum;          /* Running CRC64 computed by the BIO-thread flush. */
+    uint64_t aof_bio_flush_seed_checksum;              /* Running CRC64 passed to the in-flight BIO flush. */
+    int aof_bio_flush_has_checksum;                    /* In-flight BIO flush computes an integrity header. */
+    int aof_bio_flush_has_replid;                      /* In-flight BIO flush records aof_bio_flush_replid. */
+    char aof_bio_flush_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replid passed to the in-flight BIO flush. */
+
     /* RDB persistence */
     long long dirty;                      /* Changes to DB from the last save */
     long long dirty_before_bgsave;        /* Used to restore dirty on failed BGSAVE */
@@ -3641,6 +3648,18 @@ void aofLoadManifestFromDisk(void);
 void aofOpenIfNeededOnServerStart(void);
 void aofManifestFree(aofManifest *am);
 int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char **err);
+int aofFormatHeaderRaw(char *hdr,
+                       size_t hdr_size,
+                       const char *payload,
+                       size_t payload_len,
+                       int record_repl,
+                       const char *replid,
+                       long long reploff,
+                       int integrity,
+                       uint64_t seed_checksum,
+                       uint64_t *checksum_out);
+ssize_t aofWrite(int fd, const char *buf, size_t len);
+ssize_t aofWritev(int fd, struct iovec *iov, int iovcnt);
 int aofParseUint64(const char *s, size_t len, uint64_t *out);
 uint64_t aofChecksumHeader(uint64_t crc, const char *line, size_t linelen, const aofHeader *hdr);
 int aofChecksumBlock(FILE *fp, long long len, char *buf, uint64_t *crc);

@@ -1439,4 +1439,104 @@ tags {"aof-integrity external:skip"} {
             assert_equal v1 [r get k1]
         }
     }
+
+    test "AOF integrity: bio-aof-offload-enabled writes valid checksum chain across rewrites and restarts" {
+        set sp [tmpdir server.aof-integrity-bio-offload]
+        start_server [list tags {"valgrind:skip"} overrides [list dir $sp appendonly yes appendfsync always \
+            bio-aof-offload-enabled yes aof-integrity-check yes aof-replication-offset yes \
+            repl-ping-replica-period 3600] keep_persistence true] {
+            set primary [srv 0 client]
+            set primary_host [srv 0 host]
+            set primary_port [srv 0 port]
+            set primary_dir [lindex [$primary config get dir] 1]
+
+            start_server {overrides {appendonly no}} {
+                set replica [srv 0 client]
+                $replica replicaof $primary_host $primary_port
+                wait_for_sync $replica
+
+                # Prove the integrity write is actually offloaded to the BIO thread:
+                # while the BIO write sleeps, an unrelated client read still succeeds
+                # and aof_offload_flush_in_flight_ms > 0 is observed.
+                $primary set bio:init ok
+                $primary debug aof-flush-sleep 200000
+                set writer [valkey_deferring_client -1]
+                $writer set bio:offloaded v1
+                $writer flush
+                wait_for_condition 50 10 {
+                    [s -1 aof_offload_flush_in_flight_ms] > 0
+                } else {
+                    fail "Expected an offloaded AOF integrity flush to be in flight"
+                }
+                assert_equal PONG [$primary ping]
+                assert_equal OK [$writer read]
+                $writer close
+                $primary debug aof-flush-sleep 0
+
+                # Build a multi-block chain before and after BGREWRITEAOF.
+                for {set i 0} {$i < 5} {incr i} {
+                    $primary set bio:pre:$i val:$i
+                }
+                $primary bgrewriteaof
+                waitForBgrewriteaof $primary
+                for {set i 0} {$i < 5} {incr i} {
+                    $primary set bio:post:$i val:$i
+                }
+                wait_for_ofs_sync $primary $replica
+
+                set manifest [file join $primary_dir appendonlydir appendonly.aof.manifest]
+                assert_match "*is valid*" [exec $::VALKEY_CHECK_AOF_BIN $manifest]
+
+                # Restart primary with integrity enabled and verify full reload + PSYNC.
+                restart_server -1 true false
+                set primary [srv -1 client]
+                wait_for_condition 50 100 {
+                    [status $replica master_link_status] eq "up"
+                } else {
+                    fail "Replica did not reconnect after restart"
+                }
+                assert_equal ok [$primary get bio:init]
+                assert_equal v1 [$primary get bio:offloaded]
+                assert_equal val:4 [$primary get bio:pre:4]
+                assert_equal val:4 [$primary get bio:post:4]
+                assert_equal 0 [status $primary sync_full]
+                assert_equal 1 [status $primary sync_partial_ok]
+            }
+        }
+    }
+
+    foreach short_bytes {10 80} {
+        test "AOF integrity: bio-aof-offload short write ($short_bytes bytes) truncates cleanly before exit" {
+            set sp [tmpdir server.aof-integrity-bio-short-$short_bytes]
+            start_server [list tags {"valgrind:skip"} overrides [list dir $sp appendonly yes appendfsync always \
+                bio-aof-offload-enabled yes aof-integrity-check yes aof-load-truncated no] keep_persistence true] {
+                set dir [lindex [r config get dir] 1]
+                set pid [srv 0 pid]
+                r set sw:before durable
+                # Stop inside the header (10 bytes) or inside the payload (80 bytes).
+                r debug aof-offload-short-write $short_bytes
+                set w [valkey_deferring_client]
+                $w set sw:partial [string repeat x 1000]
+                wait_for_condition 100 50 {
+                    ![process_is_alive $pid]
+                } else {
+                    fail "the server did not exit after the short write"
+                }
+                catch {$w close}
+                verify_log_message 0 "*Short write while writing to the AOF file: (nwritten=$short_bytes)*" 0
+                verify_log_message 0 "*Can't persist AOF for fsync policy 'always'*" 0
+                set manifest [file join $dir appendonlydir appendonly.aof.manifest]
+                assert_match "*is valid*" [exec $::VALKEY_CHECK_AOF_BIN $manifest]
+                # Reload with aof-integrity-check yes and aof-load-truncated no, then
+                # write another block to confirm the checksum chain continues cleanly.
+                start_server [list overrides [list dir $dir appendonly yes appendfsync always \
+                    bio-aof-offload-enabled yes aof-integrity-check yes aof-load-truncated no] keep_persistence true] {
+                    assert_equal durable [r get sw:before]
+                    assert_equal 0 [r exists sw:partial]
+                    r set sw:after ok
+                }
+                assert_match "*is valid*" [exec $::VALKEY_CHECK_AOF_BIN $manifest]
+            }
+        }
+    }
 }

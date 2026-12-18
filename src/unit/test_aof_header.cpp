@@ -276,3 +276,54 @@ TEST(AofHeaderTest, WriteReturnsThePartialCountBeforeAnError) {
     close(fds[0]);
     close(fds[1]);
 }
+
+TEST(AofHeaderTest, FormatHeaderRawChainsChecksumsAndReplFields) {
+    crc64_init();
+    const char *p1 = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char *p2 = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv2\r\n";
+    char hdr1[256], hdr2[256];
+    uint64_t crc1 = 0, crc2 = 0;
+
+    /* Block 1: integrity + replid + reploff starting from seed 0. */
+    int len1 = aofFormatHeaderRaw(hdr1, sizeof(hdr1), p1, strlen(p1), 1, TEST_REPLID, 128, 1, 0, &crc1);
+    ASSERT_GT(len1, 0);
+    aofHeader parsed1;
+    const char *err = NULL;
+    ASSERT_EQ(aofParseHeader(hdr1, (size_t)len1, &parsed1, &err), C_OK);
+    ASSERT_EQ(parsed1.len, (long long)strlen(p1));
+    ASSERT_TRUE(parsed1.has_replid);
+    ASSERT_STREQ(parsed1.replid, TEST_REPLID);
+    ASSERT_TRUE(parsed1.has_reploff);
+    ASSERT_EQ(parsed1.reploff, 128);
+    ASSERT_TRUE(parsed1.has_checksum);
+    ASSERT_EQ(parsed1.checksum, crc1);
+
+    FILE *fp = tmpfile();
+    ASSERT_NE(fp, (FILE *)NULL);
+    fputs(p1, fp);
+    rewind(fp);
+    uint64_t check1 = aofChecksumHeader(0, hdr1, (size_t)len1, &parsed1);
+    ASSERT_EQ(aofChecksumBlock(fp, parsed1.len, NULL, &check1), C_OK);
+    ASSERT_EQ(check1, crc1);
+    fclose(fp);
+
+    /* Block 2: chained from crc1, reploff only (no replid). */
+    int len2 = aofFormatHeaderRaw(hdr2, sizeof(hdr2), p2, strlen(p2), 1, NULL, 256, 1, crc1, &crc2);
+    ASSERT_GT(len2, 0);
+    aofHeader parsed2;
+    ASSERT_EQ(aofParseHeader(hdr2, (size_t)len2, &parsed2, &err), C_OK);
+    ASSERT_FALSE(parsed2.has_replid);
+    ASSERT_TRUE(parsed2.has_reploff);
+    ASSERT_EQ(parsed2.reploff, 256);
+    ASSERT_TRUE(parsed2.has_checksum);
+    ASSERT_EQ(parsed2.checksum, crc2);
+
+    fp = tmpfile();
+    ASSERT_NE(fp, (FILE *)NULL);
+    fputs(p2, fp);
+    rewind(fp);
+    uint64_t check2 = aofChecksumHeader(crc1, hdr2, (size_t)len2, &parsed2);
+    ASSERT_EQ(aofChecksumBlock(fp, parsed2.len, NULL, &check2), C_OK);
+    ASSERT_EQ(check2, crc2);
+    fclose(fp);
+}

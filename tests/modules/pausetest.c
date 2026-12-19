@@ -10,16 +10,19 @@
  *   PAUSETEST.TIMER_CALL       - schedules a timer that does VM_Call("SET")
  *   PAUSETEST.TIMER_REPLICATE  - schedules a timer that does VM_Replicate
  *   PAUSETEST.TIMER_VERBATIM   - schedules a timer that does VM_ReplicateVerbatim
+ *   PAUSETEST.TIMER_HASHSET    - schedules a timer that does VM_HashSet with KEEPTTL
  *   PAUSETEST.GET_RESULT       - returns the result of the last timer operation
  */
 
 #include "valkeymodule.h"
+#include <errno.h>
 
 #define UNUSED(V) ((void)V)
 
 /* Store the result of the last timer operation for the test to query.
  * "NONE" = not run, "OK" = success, "NULL" = VM_Call returned NULL,
- * "ERROR" = error reply / VM_Replicate* returned an error.
+ * "ERROR" = unexpected error or VM_Replicate* returned an error,
+ * "ENOSPC" = VM_HashSet rejected the write during a pause.
  * Only one timer runs at a time, so a single variable is enough. */
 static const char *last_result = "NONE";
 
@@ -56,6 +59,17 @@ void timerVerbatimHandler(ValkeyModuleCtx *ctx, void *data) {
     last_result = (ret == VALKEYMODULE_OK) ? "OK" : "ERROR";
 }
 
+void timerHashSetHandler(ValkeyModuleCtx *ctx, void *data) {
+    UNUSED(data);
+    ValkeyModule_AutoMemory(ctx);
+    ValkeyModuleString *name = ValkeyModule_CreateString(ctx, "pause_timer_key", 15);
+    ValkeyModuleString *value = ValkeyModule_CreateString(ctx, "value", 5);
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_WRITE);
+    int flags = VALKEYMODULE_HASH_KEEPTTL | VALKEYMODULE_HASH_CFIELDS | VALKEYMODULE_HASH_COUNT_ALL;
+    int ret = ValkeyModule_HashSet(key, flags, "field", value, NULL);
+    last_result = ret ? "OK" : (errno == ENOSPC ? "ENOSPC" : "ERROR");
+}
+
 /* PAUSETEST.TIMER_CALL [delay_ms] - Schedule a timer that does VM_Call. */
 int PauseTestTimerCall_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     long long delay = 100;
@@ -82,6 +96,16 @@ int PauseTestTimerVerbatim_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **ar
     if (argc > 1) ValkeyModule_StringToLongLong(argv[1], &delay);
     last_result = "NONE";
     ValkeyModule_CreateTimer(ctx, delay, timerVerbatimHandler, NULL);
+    ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    return VALKEYMODULE_OK;
+}
+
+/* PAUSETEST.TIMER_HASHSET [delay_ms] - Schedule a timer that does VM_HashSet. */
+int PauseTestTimerHashSet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    long long delay = 100;
+    if (argc > 1) ValkeyModule_StringToLongLong(argv[1], &delay);
+    last_result = "NONE";
+    ValkeyModule_CreateTimer(ctx, delay, timerHashSetHandler, NULL);
     ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     return VALKEYMODULE_OK;
 }
@@ -117,6 +141,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.TIMER_VERBATIM", PauseTestTimerVerbatim_Command, "", 0, 0, 0) ==
+        VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "PAUSETEST.TIMER_HASHSET", PauseTestTimerHashSet_Command, "", 0, 0, 0) ==
         VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 

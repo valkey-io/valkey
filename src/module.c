@@ -5621,6 +5621,18 @@ int VM_HashHasStringRef(ValkeyModuleKey *key, ValkeyModuleString *field) {
  *                                 returned number, in addition to the number of
  *                                 updated and deleted fields. (Added in Redis OSS
  *                                 6.2.)
+ *     VALKEYMODULE_HASH_KEEPTTL: Retain the expiration time of existing fields
+ *                               whose value is overwritten. Without this flag,
+ *                               overwriting a field clears its expiration time,
+ *                               like HSET does. It has no effect on new fields
+ *                               or deleted fields. An already expired field
+ *                               is treated as new and has no expiration when
+ *                               overwritten. Overwriting one or more expired
+ *                               fields emits one hexpired event per call and
+ *                               propagates an HDEL for each such field to
+ *                               replicas and AOF. A module that replicates its
+ *                               command must do so after calling this function.
+ *                               (Added in Valkey 9.2.)
  *
  * Unless NX is specified, the command overwrites the old field value with
  * the new one.
@@ -5644,6 +5656,8 @@ int VM_HashHasStringRef(ValkeyModuleKey *key, ValkeyModuleString *field) {
  * - EINVAL if any unknown flags are set or if key is NULL.
  * - ENOTSUP if the key is associated with a non Hash value.
  * - EBADF if the key was not opened for writing.
+ * - ENOSPC if VALKEYMODULE_HASH_KEEPTTL is set and replica traffic is paused.
+ *   In this case the hash is left unchanged.
  * - ENOENT if no fields were counted as described under Return value above.
  *   This is not actually an error. The return value can be zero if all fields
  *   were just created and the COUNT_ALL flag was unset, or if changes were held
@@ -5656,7 +5670,7 @@ int VM_HashHasStringRef(ValkeyModuleKey *key, ValkeyModuleString *field) {
 int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
     va_list ap;
     if (!key || (flags & ~(VALKEYMODULE_HASH_NX | VALKEYMODULE_HASH_XX | VALKEYMODULE_HASH_CFIELDS |
-                           VALKEYMODULE_HASH_COUNT_ALL))) {
+                           VALKEYMODULE_HASH_COUNT_ALL | VALKEYMODULE_HASH_KEEPTTL))) {
         errno = EINVAL;
         return 0;
     } else if (key->value && objectGetType(key->value) != OBJ_HASH) {
@@ -5665,16 +5679,23 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
     } else if (!(key->mode & VALKEYMODULE_WRITE)) {
         errno = EBADF;
         return 0;
+    } else if ((flags & VALKEYMODULE_HASH_KEEPTTL) && isPausedActions(PAUSE_ACTION_REPLICA)) {
+        /* KEEPTTL can propagate HDEL for an expired field. Reject the whole
+         * call before creating the hash or changing any fields. */
+        errno = ENOSPC;
+        return 0;
     }
     if (key->value == NULL) moduleCreateEmptyKey(key, VALKEYMODULE_KEYTYPE_HASH);
 
     int count = 0;
+    size_t expired_overwritten = 0;
     va_start(ap, flags);
     while (1) {
         ValkeyModuleString *field, *value;
+        char *cfield = NULL;
         /* Get the field and value objects. */
         if (flags & VALKEYMODULE_HASH_CFIELDS) {
-            char *cfield = va_arg(ap, char *);
+            cfield = va_arg(ap, char *);
             if (cfield == NULL) break;
             field = createRawStringObject(cfield, strlen(cfield));
         } else {
@@ -5704,11 +5725,30 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
          * SDS object to the low level function that sets the field
          * to avoid a useless copy. */
         if (flags & VALKEYMODULE_HASH_CFIELDS) low_flags |= (HASH_SET_TAKE_FIELD);
+        if (flags & VALKEYMODULE_HASH_KEEPTTL) low_flags |= HASH_SET_KEEP_EXPIRY;
 
         robj *argv[2] = {field, value};
         hashTypeTryConversion(key->value, argv, 0, 1);
-        int updated = hashTypeSet(key->value, objectGetVal(field), objectGetVal(value), EXPIRY_NONE, low_flags, NULL);
+        bool expired = false;
+        int updated = hashTypeSet(key->value, objectGetVal(field), objectGetVal(value), EXPIRY_NONE, low_flags,
+                                  (flags & VALKEYMODULE_HASH_KEEPTTL) ? &expired : NULL);
         count += (flags & VALKEYMODULE_HASH_COUNT_ALL) ? 1 : updated;
+
+        /* Replicas and AOF loading never treat a field as expired, so with KEEPTTL
+         * they would keep the stale TTL on the new value. Delete it there first,
+         * like HSETEX KEEPTTL does. */
+        if (expired) {
+            robj *deleted_field;
+            if (cfield) {
+                deleted_field = createRawStringObject(cfield, strlen(cfield));
+            } else {
+                deleted_field = field;
+                incrRefCount(deleted_field);
+            }
+            propagateFieldsDeletion(key->db, key->value, 1, &deleted_field,
+                                    getKVStoreIndexForKey(objectGetVal(key->key)));
+            expired_overwritten++;
+        }
 
         /* If CFIELDS is active, SDS string ownership is now of hashTypeSet(),
          * however we still have to release the 'field' object shell. */
@@ -5720,6 +5760,7 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
     dbUpdateObjectWithVolatileItemsTracking(key->db, key->value);
     va_end(ap);
     moduleDelKeyIfEmpty(key);
+    hashTypeNotifyExpiredFields(key->db, key->key, expired_overwritten);
     if (count == 0) errno = ENOENT;
     return count;
 }

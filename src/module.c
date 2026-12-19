@@ -5613,10 +5613,12 @@ int VM_HashHasStringRef(ValkeyModuleKey *key, ValkeyModuleString *field) {
  *                               like HSET does. It has no effect on new fields
  *                               or deleted fields. An already expired field
  *                               is treated as new and has no expiration when
- *                               overwritten. In this case, an HDEL for it is
- *                               propagated to replicas and AOF, so a module
- *                               that replicates its command must do so after
- *                               calling this function. (Added in Valkey 9.2.)
+ *                               overwritten. Overwriting one or more expired
+ *                               fields emits one hexpired event per call and
+ *                               propagates an HDEL for each such field to
+ *                               replicas and AOF. A module that replicates its
+ *                               command must do so after calling this function.
+ *                               (Added in Valkey 9.2.)
  *
  * Unless NX is specified, the command overwrites the old field value with
  * the new one.
@@ -5665,6 +5667,7 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
     if (key->value == NULL) moduleCreateEmptyKey(key, VALKEYMODULE_KEYTYPE_HASH);
 
     int count = 0;
+    size_t expired_overwritten = 0;
     va_start(ap, flags);
     while (1) {
         ValkeyModuleString *field, *value;
@@ -5723,7 +5726,7 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
             }
             propagateFieldsDeletion(key->db, key->value, 1, &deleted_field,
                                     getKVStoreIndexForKey(objectGetVal(key->key)));
-            server.stat_expiredfields++;
+            expired_overwritten++;
         }
 
         /* If CFIELDS is active, SDS string ownership is now of hashTypeSet(),
@@ -5736,6 +5739,7 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
     dbUpdateObjectWithVolatileItemsTracking(key->db, key->value);
     va_end(ap);
     moduleDelKeyIfEmpty(key);
+    hashTypeNotifyExpiredFields(key->db, key->key, expired_overwritten);
     if (count == 0) errno = ENOENT;
     return count;
 }

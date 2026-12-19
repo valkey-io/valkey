@@ -88,6 +88,40 @@ start_server {tags {"modules"}} {
             }
         } {} {needs:debug needs:repl}
 
+        test "Module hash set KEEPTTL counts each expired field and emits hexpired once - $type" {
+            test_config_set r hash-max-listpack-entries $max_entries
+            test_config_set r notify-keyspace-events Eh
+            r debug set-active-expire 0
+            test_defer {r debug set-active-expire 1}
+            r del k
+            test_defer {r del k}
+            r hset k f1 v1 f2 v2 f3 v3
+            assert_encoding $type k
+            r hpexpire k 1 FIELDS 3 f1 f2 f3
+            wait_for_condition [expr {$::valgrind ? 500 : 50}] 10 {
+                [r httl k FIELDS 3 f1 f2 f3] eq {-2 -2 -2}
+            } else {
+                fail "Hash fields did not expire"
+            }
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            assert_equal 1 [psubscribe $rd __keyevent@*:hexpired]
+            set before [s expired_fields]
+            assert_equal 0 [r hash.set k "k" f1 new1 f2 new2]
+            assert_equal [expr {$before + 2}] [s expired_fields]
+
+            # Live fields, skipped fields and writes without KEEPTTL report no expirations.
+            assert_equal 1 [r hash.set k "xk" f1 newer1 f3 skipped]
+            assert_equal 0 [r hash.set k "" f3 new3]
+            assert_equal [expr {$before + 2}] [s expired_fields]
+
+            # The unsubscribe acknowledgement must follow exactly one notification.
+            $rd punsubscribe
+            assert_match {pmessage __keyevent@*:hexpired __keyevent@*:hexpired k} [$rd read]
+            assert_equal {punsubscribe __keyevent@*:hexpired 0} [$rd read]
+        } {} {needs:debug}
+
         test "Module hash set XX and KEEPTTL skips an expired field - $type" {
             r config set hash-max-listpack-entries $max_entries
             r debug set-active-expire 0

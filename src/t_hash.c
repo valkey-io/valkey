@@ -627,6 +627,13 @@ int hashTypeSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool 
     return update;
 }
 
+/* Count each overwritten expired field, but emit one notification per write. */
+void hashTypeNotifyExpiredFields(serverDb *db, robj *key, size_t count) {
+    if (count == 0) return;
+    server.stat_expiredfields += count;
+    notifyKeyspaceEvent(NOTIFY_HASH, "hexpired", key, db->id);
+}
+
 /* Set expiration on the specific HASH object 'o' item indicated by 'field'.
  * returns -2 in case the provided object is NULL or the specific field was not found.
  * returns 0 if the specified flag conditions has not been met.
@@ -1265,11 +1272,7 @@ void hincrbyCommand(client *c) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
     signalModifiedKey(c, c->db, c->argv[1]);
-    /* In case we overitten an expired field, we need to act as if it was just expired */
-    if (expired_overwritten) {
-        server.stat_expiredfields++;
-        notifyKeyspaceEvent(NOTIFY_HASH, "hexpired", c->argv[1], c->db->id);
-    }
+    hashTypeNotifyExpiredFields(c->db, c->argv[1], expired_overwritten);
     notifyKeyspaceEvent(NOTIFY_HASH, "hincrby", c->argv[1], c->db->id);
     server.dirty++;
     addReplyLongLong(c, value);
@@ -1349,11 +1352,7 @@ void hincrbyfloatCommand(client *c) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
     signalModifiedKey(c, c->db, c->argv[1]);
-    /* In case we overitten an expired field, we need to act as if it was just expired */
-    if (expired_overwritten) {
-        server.stat_expiredfields++;
-        notifyKeyspaceEvent(NOTIFY_HASH, "hexpired", c->argv[1], c->db->id);
-    }
+    hashTypeNotifyExpiredFields(c->db, c->argv[1], expired_overwritten);
     notifyKeyspaceEvent(NOTIFY_HASH, "hincrbyfloat", c->argv[1], c->db->id);
     server.dirty++;
     addReplyBulkCBuffer(c, buf, len);
@@ -1669,11 +1668,7 @@ void hsetnxCommand(client *c) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, o);
         }
         signalModifiedKey(c, c->db, c->argv[1]);
-        /* In case we overitten an expired field, we need to act as if it was just expired */
-        if (expired_overwritten) {
-            server.stat_expiredfields++;
-            notifyKeyspaceEvent(NOTIFY_HASH, "hexpired", c->argv[1], c->db->id);
-        }
+        hashTypeNotifyExpiredFields(c->db, c->argv[1], expired_overwritten);
         notifyKeyspaceEvent(NOTIFY_HASH, "hset", c->argv[1], c->db->id);
         server.dirty++;
         /* we always have to propagate the effect of the command when we have volatile items,
@@ -1709,11 +1704,7 @@ void hsetCommand(client *c) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
     signalModifiedKey(c, c->db, c->argv[1]);
-    /* In case we overitten an expired field, we need to act as if it was just expired */
-    if (expired_overwritten) {
-        server.stat_expiredfields += expired_overwritten;
-        notifyKeyspaceEvent(NOTIFY_HASH, "hexpired", c->argv[1], c->db->id);
-    }
+    hashTypeNotifyExpiredFields(c->db, c->argv[1], expired_overwritten);
     notifyKeyspaceEvent(NOTIFY_HASH, "hset", c->argv[1], c->db->id);
     server.dirty += (c->argc - 2) / 2;
 
@@ -1947,24 +1938,17 @@ void hsetexCommand(client *c) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, o);
         }
 
-        /* In case we overwritten fields which were expired we need to act as if we actively expired them */
-        if (expired_overwritten > 0) {
-            server.stat_expiredfields += expired_overwritten;
-            notifyKeyspaceEvent(NOTIFY_HASH, "hexpired", c->argv[1], c->db->id);
-            /* Propagate deletions for expired/non-existent fields in batches.
-             * When KEEPTTL is used the replica has noway telling if, at the time the primary was executing the command,
-             * the fields were expired or not. When the replica executes the command it will ALWAYS overwrite the field, so
-             * we need to propagate hdel explicitly to prevent the replica from keeping the TTL on it's side. */
-            if (keepttl_fields != NULL) {
-                /* Propagate individual fields deletions */
-                int idx = 0;
-                while (idx < expired_overwritten) {
-                    idx += propagateFieldsDeletion(c->db, o, expired_overwritten - idx,
-                                                   &keepttl_fields[idx], c->slot);
-                }
-                zfree(keepttl_fields);
-                keepttl_fields = NULL;
+        hashTypeNotifyExpiredFields(c->db, c->argv[1], expired_overwritten);
+        /* Replicas ignore field expiration during replay. Propagate HDEL first
+         * so KEEPTTL cannot retain an expired field's old deadline. */
+        if (keepttl_fields != NULL) {
+            int idx = 0;
+            while (idx < expired_overwritten) {
+                idx += propagateFieldsDeletion(c->db, o, expired_overwritten - idx,
+                                               &keepttl_fields[idx], c->slot);
             }
+            zfree(keepttl_fields);
+            keepttl_fields = NULL;
         }
 
         if (need_rewrite_argv) {

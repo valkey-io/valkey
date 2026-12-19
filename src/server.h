@@ -3004,6 +3004,7 @@ typedef struct {
     robj *subject;
     int encoding;
     hashIteratorType iterator_type;
+    bool include_expired;
     unsigned char *fptr, *vptr;
 
     hashtableIterator iter;
@@ -3500,7 +3501,7 @@ void updateFailoverStatus(void);
 void abortFailover(const char *err);
 const char *getFailoverStateString(void);
 sds getReplicaPortString(void);
-int sendCurrentOffsetToReplica(client *replica);
+int sendCurrentOffsetToReplica(client *replica, int dbid);
 int replicaRdbVersion(client *replica);
 /* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
 compressionAlgo replSelectFullSyncCompression(int replica_capa);
@@ -3855,7 +3856,7 @@ int hashTypeExists(robj *o, sds key);
 bool hashTypeDelete(robj *o, sds key);
 unsigned long hashTypeLength(const robj *o);
 void hashTypeInitIterator(robj *subject, hashTypeIterator *hi);
-void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi);
+void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi, bool include_expired);
 void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi);
 void hashTypeResetIterator(hashTypeIterator *hi);
 int hashTypeNext(hashTypeIterator *hi);

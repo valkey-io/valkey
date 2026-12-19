@@ -69,6 +69,10 @@ else
 	# Clang: disable warnings that are errors in gtest/gmock
 	MORE_WARNINGS += -Wno-deprecated-copy
 	MORE_WARNINGS += -Wno-keyword-macro
+	# -Wno-character-conversion silences a gtest 1.17 header warning on recent clang.
+	# Older clang does not know it and, with -Werror, rejects the unknown option.
+	MORE_WARNINGS += -Wno-unknown-warning-option
+	MORE_WARNINGS += -Wno-character-conversion
 endif
 
 # Enable -Werror=float-equal only for non-32bit builds.
@@ -213,6 +217,10 @@ make-prerequisites:
 
 # Read MALLOC / USE_JEMALLOC setting from parent Makefile
 JEMALLOC_CFLAGS := -DUSE_JEMALLOC -isystem../../deps/jemalloc/include
+ifeq ($(MALLOC),system-jemalloc)
+	JEMALLOC_CFLAGS := -DUSE_JEMALLOC -DJEMALLOC_NO_DEMANGLE
+	JEMALLOC_LIB := -ljemalloc
+endif
 ifeq ($(MALLOC),libc)
 	JEMALLOC_CFLAGS :=
 	JEMALLOC_LIB :=

@@ -1150,6 +1150,37 @@ start_server {
             assert_equal $n_consumers 3
             $rd close
         }
+
+        test {Empty XREADGROUP/XCLAIM/XAUTOCLAIM consumers persist after AOF load} {
+            r del mystream
+            r XADD mystream 1-0 f v
+            r XGROUP CREATE mystream mygroup $
+
+            r XREADGROUP GROUP mygroup c1 COUNT 10 STREAMS mystream >
+            r XCLAIM mystream mygroup c2 0 1-0
+            r XAUTOCLAIM mystream mygroup c3 0 0-0
+
+            r XADD mystream 2-0 f v
+            r XADD mystream 3-0 f v
+            r XREADGROUP GROUP mygroup c1 STREAMS mystream >
+            r XDEL mystream 2-0 3-0
+            assert_equal {} [r XCLAIM mystream mygroup c4 0 2-0]
+            assert_equal {0-0 {} 3-0} [r XAUTOCLAIM mystream mygroup c5 0 0-0]
+
+            set names {}
+            foreach c [r xinfo consumers mystream mygroup] {
+                lappend names [dict get $c name]
+            }
+            assert_equal [lsort $names] {c1 c2 c3 c4 c5}
+
+            r debug loadaof
+
+            set names {}
+            foreach c [r xinfo consumers mystream mygroup] {
+                lappend names [dict get $c name]
+            }
+            assert_equal [lsort $names] {c1 c2 c3 c4 c5}
+        }
     }
 
     test {Consumer group read counter and lag in empty streams} {
@@ -1223,6 +1254,38 @@ start_server {
         set reply [r XINFO STREAM x FULL]
         set group [lindex [dict get $reply groups] 0]
         assert_equal [dict get $group entries-read] 10
+        assert_equal [dict get $group lag] 0
+    }
+
+    test {Consumer group lag after XTRIM removes unread entries} {
+        r DEL x
+        for {set i 1} {$i <= 6} {incr i} {
+            r XADD x $i-0 data $i
+        }
+        r XGROUP CREATE x g1 0
+        r XREADGROUP GROUP g1 c1 COUNT 1 STREAMS x >
+        r XTRIM x MAXLEN 2
+        set reply [r XINFO STREAM x FULL]
+        set group [lindex [dict get $reply groups] 0]
+        assert_equal [dict get $group lag] 2
+
+        r XREADGROUP GROUP g1 c1 STREAMS x >
+        set reply [r XINFO STREAM x FULL]
+        set group [lindex [dict get $reply groups] 0]
+        assert_equal [dict get $group entries-read] 6
+        assert_equal [dict get $group lag] 0
+    }
+
+    test {Consumer group lag after XTRIM empties the stream} {
+        r DEL x
+        for {set i 1} {$i <= 6} {incr i} {
+            r XADD x $i-0 data $i
+        }
+        r XGROUP CREATE x g1 0
+        r XREADGROUP GROUP g1 c1 COUNT 1 STREAMS x >
+        r XTRIM x MAXLEN 0
+        set reply [r XINFO STREAM x FULL]
+        set group [lindex [dict get $reply groups] 0]
         assert_equal [dict get $group lag] 0
     }
 
@@ -1342,7 +1405,7 @@ start_server {
         set reply [r XINFO STREAM x FULL]
         set group [lindex [dict get $reply groups] 0]
         assert_equal [dict get $group entries-read] 5
-        assert_equal [dict get $group lag] 2
+        assert_equal [dict get $group lag] 1
         set group [lindex [dict get $reply groups] 1]
         assert_equal [dict get $group entries-read] {}
         assert_equal [dict get $group lag] 1
@@ -1405,7 +1468,7 @@ start_server {
         set reply [r XINFO STREAM x FULL]
         set group [lindex [dict get $reply groups] 0]
         assert_equal [dict get $group entries-read] 5
-        assert_equal [dict get $group lag] 3
+        assert_equal [dict get $group lag] 2
         set group [lindex [dict get $reply groups] 1]
         assert_equal [dict get $group entries-read] {}
         assert_equal [dict get $group lag] 2
@@ -1571,6 +1634,44 @@ start_server {
             set group [lindex [dict get $reply groups] 0]
             assert_equal [dict get $group entries-read] 3
             assert_equal [dict get $group lag] 0
+        }
+
+        test {Empty XREADGROUP/XCLAIM/XAUTOCLAIM consumers are propagated to replica} {
+            $replica replicaof $master_host $master_port
+            wait_for_condition 50 100 {
+                [s 0 master_link_status] eq {up}
+            } else {
+                fail "Replication not started."
+            }
+
+            $master DEL mystream
+            $master XADD mystream 1-0 f v
+            $master XGROUP CREATE mystream mygroup $
+            wait_for_ofs_sync $master $replica
+
+            $master XREADGROUP GROUP mygroup c1 COUNT 10 STREAMS mystream >
+            $master XCLAIM mystream mygroup c2 0 1-0
+            $master XAUTOCLAIM mystream mygroup c3 0 0-0
+
+            $master XADD mystream 2-0 f v
+            $master XADD mystream 3-0 f v
+            $master XREADGROUP GROUP mygroup c1 STREAMS mystream >
+            $master XDEL mystream 2-0 3-0
+            assert_equal {} [$master XCLAIM mystream mygroup c4 0 2-0]
+            assert_equal {0-0 {} 3-0} [$master XAUTOCLAIM mystream mygroup c5 0 0-0]
+            wait_for_ofs_sync $master $replica
+
+            set names {}
+            foreach c [$master xinfo consumers mystream mygroup] {
+                lappend names [dict get $c name]
+            }
+            assert_equal [lsort $names] {c1 c2 c3 c4 c5}
+
+            set names {}
+            foreach c [$replica xinfo consumers mystream mygroup] {
+                lappend names [dict get $c name]
+            }
+            assert_equal [lsort $names] {c1 c2 c3 c4 c5}
         }
     }
 
@@ -1957,6 +2058,31 @@ start_server {
             r debug loadaof
             assert {[dict get [r xinfo stream mystream] length] == 0}
             assert_equal [r xinfo groups mystream] $grpinfo
+        }
+
+        # rewritten AOF used to drop PEL entries of XDEL'd stream IDs.
+        test {AOF rewrite keeps PEL entries whose stream entry was deleted} {
+            r DEL mystream
+            r XADD mystream 0-3 f v
+            r XADD mystream 0-4 f w
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup consumer1 COUNT 10 STREAMS mystream >
+            r XDEL mystream 0-3
+            set pel [r XPENDING mystream mygroup - + 10]
+            assert_equal 2 [llength $pel]
+            assert_equal {0-3 0-4} [list [lindex $pel 0 0] [lindex $pel 1 0]]
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            set pel [r XPENDING mystream mygroup - + 10]
+            assert_equal 2 [llength $pel]
+            assert_equal {0-3 0-4} [list [lindex $pel 0 0] [lindex $pel 1 0]]
+            assert_equal consumer1 [lindex $pel 0 1]
+            assert_equal consumer1 [lindex $pel 1 1]
+            assert_equal 1 [lindex $pel 0 3]
+            assert_equal 1 [lindex $pel 1 3]
         }
     }
 }

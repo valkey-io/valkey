@@ -146,8 +146,9 @@ DEBUG=-g -ggdb
 ifneq (,$(findstring armv,$(uname_M)))
         FINAL_LIBS+=-latomic
 else
-# Linux POWER needs -latomic at linking time
-ifneq (,$(findstring ppc,$(uname_M)))
+# POWER needs -latomic at linking time. uname -m prints ppc* on Linux and the
+# BSDs, and "Power Macintosh" on Mac OS X.
+ifneq (,$(findstring ppc,$(uname_M))$(findstring Power Macintosh,$(uname_M)))
         FINAL_LIBS+=-latomic
 endif
 endif
@@ -376,6 +377,14 @@ ifeq ($(MALLOC),jemalloc)
 	FINAL_LIBS := ../deps/jemalloc/lib/libjemalloc.a $(FINAL_LIBS)
 endif
 
+# The jemalloc installed on the system, built without the je_ prefix.
+# JEMALLOC_NO_DEMANGLE keeps the je_* names that jemalloc.h maps to the
+# unprefixed functions, so the call sites stay unchanged.
+ifeq ($(MALLOC),system-jemalloc)
+	FINAL_CFLAGS+= -DUSE_JEMALLOC -DJEMALLOC_NO_DEMANGLE
+	FINAL_LIBS := -ljemalloc $(FINAL_LIBS)
+endif
+
 ifeq ($(USE_LTTNG),yes)
 	FINAL_CFLAGS+=-DUSE_LTTNG
 	FINAL_LIBS += -llttng-ust
@@ -595,6 +604,9 @@ ENGINE_SERVER_OBJ = \
     rdma.o \
     release.o \
     replication.o \
+    reply_blocking.o \
+    post_commit_task.o \
+    uncommitted_keys.o \
     resp_parser.o \
     rio.o \
     script.o \
@@ -798,8 +810,12 @@ $(RDMA_MODULE_NAME): $(SERVER_NAME)
 	$(QUIET_CC)$(CC) $(LDFLAGS) -o $@ rdma.c -shared -fPIC $(RDMA_MODULE_CFLAGS)
 
 # engine_lua.so
-$(LUA_MODULE_NAME): .make-prerequisites
+# FORCE runs the sub-make on every build so it can rebuild changed Lua sources.
+$(LUA_MODULE_NAME): .make-prerequisites FORCE
 	$(MAKE) -C modules/lua OPTIMIZATION="$(OPTIMIZATION)" BUILD_LUA="$(BUILD_LUA)"
+
+.PHONY: FORCE
+FORCE:
 
 # valkey-cli
 $(ENGINE_CLI_NAME): $(ENGINE_CLI_OBJ)
@@ -826,6 +842,7 @@ trace/%.o: trace/%.c .make-prerequisites
 ifneq (,$(PYTHON))
 $(COMMANDS_DEF_FILENAME).def: commands/*.json ../utils/generate-command-code.py
 	$(QUIET_GEN)$(PYTHON) ../utils/generate-command-code.py $(GEN_COMMANDS_FLAGS)
+	@touch $@
 
 fmtargs.h: ../utils/generate-fmtargs.py
 	$(QUITE_GEN)sed '/Everything below this line/,$$d' $@ > $@.tmp
@@ -853,7 +870,7 @@ distclean: clean
 .PHONY: distclean
 
 test: $(ALL_BUILD_PREREQUISITES)
-	@(cd ..; VALKEY_PROG_SUFFIX="$(PROG_SUFFIX)" ./runtest)
+	@(cd ..; VALKEY_PROG_SUFFIX="$(PROG_SUFFIX)" ./runtest $(TEST_OPTIONS))
 
 test-unit:
 	@(cd unit && $(MAKE) test-unit)
@@ -863,20 +880,20 @@ $(ENGINE_UNIT_GTESTS): $(ENGINE_LIB_NAME)
 	@(cd unit && $(MAKE) $(ENGINE_UNIT_GTESTS))
 
 test-modules: $(SERVER_NAME)
-	@(cd ..; ./runtest-moduleapi)
+	@(cd ..; ./runtest-moduleapi $(TEST_OPTIONS))
 
 test-sentinel: $(ENGINE_SENTINEL_NAME) $(ENGINE_CLI_NAME)
-	@(cd ..; ./runtest-sentinel)
+	@(cd ..; ./runtest-sentinel $(TEST_OPTIONS))
 
 test-cluster: $(SERVER_NAME) $(ENGINE_CLI_NAME)
-	@(cd ..; ./runtest-cluster)
+	@(cd ..; ./runtest-cluster $(TEST_OPTIONS))
 
 check: test
 
 lcov:
 	@lcov --version
 	$(MAKE) gcov
-	@(set -e; cd ..; ./runtest)
+	@(set -e; cd ..; ./runtest $(TEST_OPTIONS))
 	$(MAKE) test-unit COVERAGE=1 COVERAGE_CFLAGS="-fprofile-arcs -ftest-coverage"
 	@geninfo -o valkey.info .
 	@genhtml --legend -o lcov-html valkey.info

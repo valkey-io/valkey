@@ -439,6 +439,79 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
     }
 } my_slot_allocation cluster_allocate_replicas ;# start_cluster
 
+# R0 is an empty shard, R1 owns all the slots.
+proc my_slot_allocation2 {masters replicas} {
+    R 1 cluster ADDSLOTSRANGE 0 16383
+}
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
+    test "Empty shard will not be reconfigured after the cluster soft reset" {
+        # Wait for R0 to see R2 as its replica so the reconfiguration code path
+        # is actually exercised.
+        set RO_id [R 0 CLUSTER MYID]
+        set R2_id [R 2 CLUSTER MYID]
+        wait_for_condition 1000 50 {
+            [cluster_node_is_replica_of 0 $R2_id $RO_id]
+        } else {
+            fail "R 0 does not see R 2 as its replica"
+        }
+
+        R 2 cluster reset soft
+
+        wait_for_condition 1000 50 {
+            [llength [R 0 cluster shards]] == 3 &&
+            [llength [R 1 cluster shards]] == 3 &&
+            [llength [R 2 cluster shards]] == 3
+        } else {
+            fail "R 2 does not become a new shard"
+        }
+
+        # Make sure there is no reconfiguration
+        assert_equal [s 0 role] "master"
+        assert_equal [s -2 role] "master"
+    }
+} my_slot_allocation2 cluster_allocate_replicas ;# start_cluster
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
+    test "Empty shard will not be reconfigured after CLUSTER REPLICATE NO ONE" {
+        # Wait for R0 to see R2 as its replica so the reconfiguration code path
+        # is actually exercised.
+        set R0_id [R 0 CLUSTER MYID]
+        set R2_id [R 2 CLUSTER MYID]
+        wait_for_condition 1000 50 {
+            [cluster_node_is_replica_of 0 $R2_id $R0_id]
+        } else {
+            fail "R 0 does not see R 2 as its replica"
+        }
+
+        R 2 cluster replicate no one
+
+        wait_for_condition 1000 50 {
+            [llength [R 0 cluster shards]] == 3 &&
+            [llength [R 1 cluster shards]] == 3 &&
+            [llength [R 2 cluster shards]] == 3
+        } else {
+            fail "R 2 does not become a new shard"
+        }
+
+        # Make sure there is no reconfiguration
+        assert_equal [s 0 role] "master"
+        assert_equal [s -2 role] "master"
+    }
+} my_slot_allocation2 cluster_allocate_replicas ;# start_cluster
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
+    test "Empty shard can be reconfigured after the cluster failover" {
+        R 2 cluster failover
+        wait_for_condition 1000 50 {
+            [s 0 role] eq {slave} &&
+            [s -2 role] eq {master}
+        } else {
+            fail "The empty shard does not reconfigured after the failover"
+        }
+    }
+} my_slot_allocation2 cluster_allocate_replicas ;# start_cluster
+
 # Replica migration test.
 # Check that orphaned primaries are joined by replicas of primaries having
 # multiple replicas attached, according to the migration barrier settings.

@@ -529,6 +529,7 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-voter yes clu
         } else {
             fail "SETSLOT did not block or complete"
         }
+        if {$::cluster_raft} {assert_equal 1 [s 0 blocked_clients]}
         set redirect [expr {[s 0 blocked_clients] ? "ASK" : "MOVED"}]
         assert_error "$redirect $slot *" {R 0 SET bar value}
 

@@ -5642,6 +5642,8 @@ int VM_HashHasStringRef(ValkeyModuleKey *key, ValkeyModuleString *field) {
  * - EINVAL if any unknown flags are set or if key is NULL.
  * - ENOTSUP if the key is associated with a non Hash value.
  * - EBADF if the key was not opened for writing.
+ * - ENOSPC if VALKEYMODULE_HASH_KEEPTTL is set and replica traffic is paused.
+ *   In this case the hash is left unchanged.
  * - ENOENT if no fields were counted as described under Return value above.
  *   This is not actually an error. The return value can be zero if all fields
  *   were just created and the COUNT_ALL flag was unset, or if changes were held
@@ -5662,6 +5664,11 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
         return 0;
     } else if (!(key->mode & VALKEYMODULE_WRITE)) {
         errno = EBADF;
+        return 0;
+    } else if ((flags & VALKEYMODULE_HASH_KEEPTTL) && isPausedActions(PAUSE_ACTION_REPLICA)) {
+        /* KEEPTTL can propagate HDEL for an expired field. Reject the whole
+         * call before creating the hash or changing any fields. */
+        errno = ENOSPC;
         return 0;
     }
     if (key->value == NULL) moduleCreateEmptyKey(key, VALKEYMODULE_KEYTYPE_HASH);

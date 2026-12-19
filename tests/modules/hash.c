@@ -83,6 +83,8 @@ int hash_set(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     if (result == 0) {
         if (errno == ENOTSUP)
             return ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+        else if (errno == ENOSPC)
+            return ValkeyModule_ReplyWithError(ctx, "ERR replica traffic is paused");
         else
             ValkeyModule_Assert(errno == ENOENT);
     }

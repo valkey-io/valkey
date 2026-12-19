@@ -1197,11 +1197,12 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
         keyindex = result.keys;
 
         if (mcmd->proc == selectCommand) {
-            /* Failed SELECT is ignored since it doesn't modify the database. */
+            /* Failed SELECT is ignored since it doesn't modify the database.
+             * Do not create a missing database here: SELECT may later fail
+             * (including on maxmemory), and an unused database is empty. */
             long long id;
-            if (getLongLongFromObject(margv[1], &id) == C_OK && selectDb(c, id) == C_OK) {
-                currentDb = c->db;
-                selectDb(c, origDb->id);
+            if (getLongLongFromObject(margv[1], &id) == C_OK && id >= 0 && id < server.dbnum) {
+                currentDb = server.db[id];
             }
         }
 
@@ -1239,7 +1240,8 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
                 for (int k = 3; k + 1 < margc; k++) {
                     if (strcasecmp(objectGetVal(margv[k]), "db")) continue;
                     long long value;
-                    if (getLongLongFromObject(margv[k + 1], &value) != C_OK || value != currentDb->id) {
+                    if (getLongLongFromObject(margv[k + 1], &value) != C_OK || currentDb == NULL ||
+                        value != currentDb->id) {
                         if (error_code) *error_code = CLUSTER_REDIR_UNSTABLE;
                         getKeysFreeResult(&result);
                         return NULL;
@@ -1258,7 +1260,7 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
             if (!pubsubshard_included &&
                 (!c->flag.multi || (c->flag.multi && c->cmd->proc == execCommand))) {
                 /* Multi/Exec validation happens on exec */
-                if (lookupKeyReadWithFlags(currentDb, thiskey, flags) == NULL)
+                if (currentDb == NULL || lookupKeyReadWithFlags(currentDb, thiskey, flags) == NULL)
                     missing_keys++;
                 else
                     existing_keys++;

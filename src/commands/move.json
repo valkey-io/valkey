@@ -10,6 +10,10 @@
             [
                 "9.2.0",
                 "added REPLACE option."
+            ],
+            [
+                "9.2.0",
+                "Creating the destination database is refused with an OOM error if the allocation would exceed `maxmemory`."
             ]
         ],
         "command_flags": [

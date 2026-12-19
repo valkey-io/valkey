@@ -3080,6 +3080,10 @@ bool dbsHaveNoKeys(void) {
     return true;
 }
 
+/* Bytes allocated by the first empty database. Used to refuse creating another
+ * database when that allocation would exceed maxmemory. */
+static size_t empty_database_bytes = 0;
+
 serverDb *createDatabase(int id) {
     int slot_count_bits = 0;
     int flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND;
@@ -3088,6 +3092,7 @@ serverDb *createDatabase(int id) {
         slot_count_bits = CLUSTER_SLOT_MASK_BITS;
     }
 
+    size_t before = zmalloc_used_memory();
     serverDb *db = zmalloc(sizeof(serverDb));
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
@@ -3103,7 +3108,26 @@ serverDb *createDatabase(int id) {
 
     replyBlockingInitDatabase(db);
     resetDbExpiryState(db);
+
+    /* Record the allocator footprint of an empty database once, at startup,
+     * before client traffic can inflate the delta. */
+    if (empty_database_bytes == 0) {
+        size_t after = zmalloc_used_memory();
+        empty_database_bytes = after > before ? after - before : 0;
+    }
     return db;
+}
+
+/* Memory needed to create one more empty database, including growth of the
+ * created-database id list when that array is full. */
+size_t emptyDatabaseMemoryUsage(void) {
+    size_t mem = empty_database_bytes;
+    if (server.created_db_count == server.created_db_capacity) {
+        int cap = server.created_db_capacity ? server.created_db_capacity * 2 : 16;
+        if (cap > server.dbnum) cap = server.dbnum;
+        mem += (size_t)cap * sizeof(int);
+    }
+    return mem;
 }
 
 /* Adds id to server.created_db_ids. Databases are never freed while the

@@ -96,6 +96,7 @@ void resetManualFailover(void);
 void clusterCloseAllSlots(void);
 void clusterSetNodeAsPrimary(clusterNode *n);
 void clusterDelNode(clusterNode *delnode);
+static void clusterDiscardSyncFromReplicaIfActive(void);
 sds representClusterNodeFlags(sds ci, uint16_t flags);
 sds representSlotInfo(sds ci, uint16_t *slot_info_pairs, int slot_info_pairs_count);
 void clusterFreeNodesSlotsInfo(clusterNode *n);
@@ -1845,6 +1846,9 @@ void clusterReset(int hard) {
     dictEntry *de;
     int j;
     bool new_shard = false;
+
+    /* A sync from a replica depends on the primary node, which is forgotten below. */
+    clusterDiscardSyncFromReplicaIfActive();
 
     /* Close slots, reset manual failover state. */
     clusterCloseAllSlots();
@@ -6451,6 +6455,7 @@ void clusterLogCantFailover(int reason) {
         msg = "Replication offset is 0 and no data has been received from the primary. "
               "Please check the 'cluster-replica-no-failover' configuration option.";
         break;
+    case CLUSTER_CANT_FAILOVER_SYNC_FROM_REPLICA: msg = "Replica is still syncing from another replica."; break;
     default: serverPanic("Unknown cant failover reason code.");
     }
     lastlog_time = time(NULL);
@@ -6560,6 +6565,12 @@ void clusterHandleReplicaFailover(void) {
         /* There are no reasons to failover, so we set the reason why we
          * are returning without failing over to NONE. */
         server.cluster->cant_failover_reason = CLUSTER_CANT_FAILOVER_NONE;
+        return;
+    }
+
+    /* A replica still syncing from another replica cannot be promoted safely. */
+    if (server.cluster_syncing_from_replica) {
+        clusterLogCantFailover(CLUSTER_CANT_FAILOVER_SYNC_FROM_REPLICA);
         return;
     }
 
@@ -7784,11 +7795,30 @@ static inline void removeAllNotOwnedShardChannelSubscriptions(void) {
  * REPLICA nodes handling
  * -------------------------------------------------------------------------- */
 
+/* Discard a transient sync from a replica when a topology change
+ * supersedes it. Invoked from the cluster reconfiguration path
+ * (clusterSetPrimary), the CLUSTER REPLICATE NO ONE promotion path and
+ * CLUSTER RESET; each establishes its own replication target right after
+ * (replicationSetPrimary() or replicationUnsetPrimary()), so the state is
+ * discarded rather than redirected. Discarding here, before the topology
+ * changes, keeps the reason in the log. Safe to call when no sync from a
+ * replica is in progress. */
+static void clusterDiscardSyncFromReplicaIfActive(void) {
+    if (server.cluster_syncing_from_replica) {
+        serverLog(LL_NOTICE, "Sync-from-replica: discarding the sync because the topology changed");
+        replicationDiscardSyncFromReplica();
+    }
+}
+
 /* Set the specified node 'n' as primary for this node.
  * If this node is currently a primary, it is turned into a replica. */
 static void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required) {
     serverAssert(n != myself);
     serverAssert(myself->numslots == 0);
+
+    /* Topology changes supersede the transient sync-from-replica target;
+     * replicationSetPrimary() below establishes the new target. */
+    clusterDiscardSyncFromReplicaIfActive();
 
     if (clusterNodeIsPrimary(myself)) {
         myself->flags &= ~(CLUSTER_NODE_PRIMARY | CLUSTER_NODE_MIGRATE_TO);
@@ -9139,6 +9169,11 @@ int clusterCommandSpecial(client *c) {
             sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
             serverLog(LL_NOTICE, "Stop replication and turning myself into empty primary (request from '%s').", client);
             sdsfree(client);
+            /* Leaving replica mode: clear any transient sync-from-replica
+             * target. clusterSetNodeAsPrimary() below also clears it, through
+             * replicationUnsetPrimary(). Discarding it here first logs why
+             * the sync was dropped, before the topology changes. */
+            clusterDiscardSyncFromReplicaIfActive();
             clusterSetNodeAsPrimary(myself);
             flushAllDataAndResetRDB(server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
             verifyClusterConfigWithData();
@@ -9201,6 +9236,53 @@ int clusterCommandSpecial(client *c) {
                   humanNodename(n), client);
         sdsfree(client);
         clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
+
+        /* Try to seed this replica from another replica of n while keeping
+         * the cluster topology pointed at n. The final reconnect to n uses
+         * PSYNC with n's replication ID.
+         *
+         * Selection deterministically picks the replica with the greatest
+         * gossiped repl_offset, so several nodes joining around the same time
+         * converge on the same replica and serialize behind its BGSAVEs
+         * (e.g. fleet patching that replaces several replicas of one shard in
+         * quick succession). Joiners arriving within the
+         * repl-diskless-sync-delay window still share one fork. Spreading the
+         * load (randomized tie-breaking among near-tied offsets, or
+         * primary-side selection) is future work. */
+        if (server.cluster_prefer_sync_from_replica && n->num_replicas > 0 && n->replicas) {
+            clusterNode *best_replica = NULL;
+            long long best_offset = -1;
+
+            for (int j = 0; j < n->num_replicas; j++) {
+                clusterNode *s = n->replicas[j];
+                if (s == myself) continue;
+                if (nodeFailed(s) || nodeTimedOut(s)) continue;
+                if (s->repl_offset == 0) continue;
+
+                if (s->repl_offset > best_offset) {
+                    best_offset = s->repl_offset;
+                    best_replica = s;
+                }
+            }
+
+            if (best_replica) {
+                int replica_port = getNodeDefaultReplicationPort(best_replica);
+                serverLog(LL_NOTICE,
+                          "Sync-from-replica: selected replica %.40s (%s) at offset %lld "
+                          "(primary %.40s at offset %lld, gap %lld)",
+                          best_replica->name, humanNodename(best_replica), best_offset,
+                          n->name, (long long)n->repl_offset,
+                          (long long)(n->repl_offset - best_offset));
+
+                replicationStartSyncFromReplica(best_replica->ip, replica_port);
+            } else {
+                serverLog(LL_NOTICE,
+                          "Sync-from-replica: no eligible replica found for primary %.40s (%s), "
+                          "using normal full sync from primary",
+                          n->name, humanNodename(n));
+            }
+        }
+
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "count-failure-reports") && c->argc == 3) {
         /* CLUSTER COUNT-FAILURE-REPORTS <NODE ID> */
@@ -9240,6 +9322,13 @@ int clusterCommandSpecial(client *c) {
         if (replicaid != NULL && memcmp(objectGetVal(replicaid), myself->name, CLUSTER_NAMELEN) != 0) {
             /* Ignore this command, including the sanity check and the process. */
             addReply(c, shared.ok);
+            return 1;
+        }
+
+        /* A sync from a replica leaves this replica temporarily incomplete, so reject
+         * manual failover, including FORCE and TAKEOVER. */
+        if (server.cluster_syncing_from_replica) {
+            addReplyError(c, "Node is syncing from another replica, cannot failover");
             return 1;
         }
 

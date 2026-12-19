@@ -1929,7 +1929,9 @@ void clusterCommandSetSlot(client *c) {
             clusterSlotChange(&range, 1, n, h, clusterCommandCompletion);
         }
 
-        /* Keep returning ASK until the handoff takes effect locally. */
+        /* Clear MIGRATING here unless a Raft handoff is still pending.
+         * In that case, keep returning ASK until clusterRaftUpdateLocalSlotState()
+         * clears the marker on apply. */
         clusterNode *owner = getNodeBySlot(slot);
         if (getMigratingSlotDest(slot) && (owner == n || owner != clusterNodeGetPrimary(myself)) &&
             countKeysInSlot(slot) == 0) {

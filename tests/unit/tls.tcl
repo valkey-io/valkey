@@ -1055,6 +1055,89 @@ start_server {tags {"tls"}} {
             }
         }
 
+        # Subject of the certificate the server presents in a new handshake, or the
+        # error if the handshake fails, for example because it is expired.
+        proc tls_served_cert_subject {} {
+            set s [valkey [srv 0 host] [srv 0 port] 0 1]
+            if {[catch {$s PING} e]} {
+                catch {$s close}
+                return "handshake failed: $e"
+            }
+            set subject [dict get [::tls::status [$s channel]] subject]
+            $s close
+            return $subject
+        }
+
+        test {TLS: Synchronous configuration discards a pending background reload} {
+            if {$::tls_module} {
+                # Auto-reload requires built-in TLS
+                skip "Not supported with TLS built as a module"
+            }
+            set tlsdir [file normalize ./tests/tls]
+            set cert [file normalize [tmpfile reload-server.crt]]
+            file copy -force $tlsdir/server.crt $cert
+
+            test_config_set r tls-cert-validation off
+            test_config_set r tls-cert-file $cert
+            set valid_serial [tls_server_cert_serial]
+
+            # Let a background reload prepare the expired certificate. The cron
+            # applies it on its next run, up to a second later.
+            set loglines [count_log_lines 0]
+            test_config_set r tls-auto-reload-interval 1
+            file copy -force $tlsdir/server-expired.crt $cert
+            wait_for_log_messages 0 {"*TLS materials changed, reloading in background*"} $loglines 100 20
+
+            # A synchronous configuration in that window must win over the pending
+            # reload, which was built from the previous settings.
+            r CONFIG SET tls-cert-file $tlsdir/server.crt
+            set served [tls_served_cert_subject]
+            assert_no_match {*expired*} $served
+
+            # INFO reports the configured files, so check the certificate the server
+            # presents in new handshakes. Poll across two cron reload runs: there is
+            # no event for a discarded reload.
+            for {set i 0} {$i < 25} {incr i} {
+                assert_equal $served [tls_served_cert_subject]
+                after 100
+            }
+            assert_equal $valid_serial [tls_server_cert_serial]
+        }
+
+        test {TLS: Enabling the TLS port applies settings changed while TLS was disabled} {
+            set tlsdir [file normalize ./tests/tls]
+            start_server {} {
+                set host [srv 0 host]
+                set tls_port [srv 0 port]
+                set plain_port [srv 0 pport]
+                if {$plain_port == 0} {
+                    fail "Plaintext port not available for TLS test harness"
+                }
+                set plain_client [valkey $host $plain_port 0 0]
+
+                $plain_client CONFIG SET tls-replication no
+                $plain_client CONFIG SET tls-cluster no
+                $plain_client CONFIG SET tls-port 0
+
+                # With TLS disabled these are accepted without building a TLS context.
+                $plain_client CONFIG SET tls-cert-validation off
+                $plain_client CONFIG SET tls-cert-file $tlsdir/server-expired.crt
+                $plain_client CONFIG SET tls-cert-validation leaf
+
+                # Enabling the port builds the context under leaf, which rejects the
+                # expired certificate instead of serving a context built earlier.
+                catch {$plain_client CONFIG SET tls-port $tls_port} err
+                assert_match {*Unable to update TLS*} $err
+
+                $plain_client CONFIG SET tls-cert-file $tlsdir/server.crt
+                assert_equal OK [$plain_client CONFIG SET tls-port $tls_port]
+                set tls_client [valkey $host $tls_port 0 1]
+                assert_equal PONG [$tls_client PING]
+                $tls_client close
+                $plain_client close
+            }
+        }
+
         test {TLS: CA directory is used alongside a CA file} {
             set tlsdir [file normalize ./tests/tls]
             set ca_dir $tlsdir/ca-dir

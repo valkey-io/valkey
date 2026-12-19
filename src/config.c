@@ -3034,14 +3034,18 @@ static int applyTlsCfg(const char **err) {
 }
 
 static int applyTLSPort(const char **err) {
-    /* Configure TLS in case it wasn't enabled */
-    if (connTypeConfigure(connectionTypeTls(), &server.tls_ctx_config, 0) == C_ERR) {
+    connListener *listener = listenerByType(CONN_TYPE_TLS);
+    serverAssert(listener != NULL);
+
+    /* Configure TLS in case it wasn't enabled. When the TLS listener is being
+     * enabled, rebuild the context: TLS settings changed while TLS was disabled
+     * were not applied (see applyTlsCfg). */
+    int reconfigure = server.tls_port && listener->count == 0;
+    if (connTypeConfigure(connectionTypeTls(), &server.tls_ctx_config, reconfigure) == C_ERR) {
         *err = "Unable to update TLS configuration. Check server logs.";
         return 0;
     }
 
-    connListener *listener = listenerByType(CONN_TYPE_TLS);
-    serverAssert(listener != NULL);
     listener->bindaddr = server.bindaddr;
     listener->bindaddr_count = server.bindaddr_count;
     listener->port = server.tls_port;

@@ -1074,6 +1074,19 @@ static int metadataChanged(const tlsMaterialsMetadata *old, const tlsMaterialsMe
 static _Atomic long long lastTlsConfigureTime = 0;
 static tlsPendingReload pending_reload = {0};
 static pthread_mutex_t pending_reload_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Incremented by every synchronous configuration, protected by pending_reload_mutex.
+ * A background reload that started before a synchronous configuration was built
+ * from older settings or files, so it is discarded instead of applied. */
+static unsigned long long tls_config_generation = 0;
+
+/* Free the pending reload, if any. Must be called with pending_reload_mutex held. */
+static void tlsDiscardPendingReloadLocked(void) {
+    if (!pending_reload.ctx) return;
+    SSL_CTX_free(pending_reload.ctx);
+    SSL_CTX_free(pending_reload.client_ctx);
+    tlsClearServerCertInfo(&pending_reload.cert_info);
+    memset(&pending_reload, 0, sizeof(pending_reload));
+}
 
 /* Attempt to configure/reconfigure TLS. This operation is atomic and will
  * leave the SSL_CTX unchanged if it fails.
@@ -1100,6 +1113,10 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
     }
 
     if (background && reconfigure) {
+        pthread_mutex_lock(&pending_reload_mutex);
+        unsigned long long start_generation = tls_config_generation;
+        pthread_mutex_unlock(&pending_reload_mutex);
+
         tlsMaterialsMetadata new_metadata;
         captureMetadata(ctx_config, &new_metadata);
 
@@ -1117,12 +1134,16 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         }
 
         pthread_mutex_lock(&pending_reload_mutex);
-        if (pending_reload.ctx) {
-            SSL_CTX_free(pending_reload.ctx);
-            SSL_CTX_free(pending_reload.client_ctx);
-            tlsClearServerCertInfo(&pending_reload.cert_info);
-            serverLog(LL_DEBUG, "Replacing previous pending TLS reload");
+        if (start_generation != tls_config_generation) {
+            pthread_mutex_unlock(&pending_reload_mutex);
+            SSL_CTX_free(ctx);
+            SSL_CTX_free(client_ctx);
+            tlsClearServerCertInfo(&cert_info);
+            serverLog(LL_DEBUG, "Discarding background TLS reload superseded by a synchronous configuration");
+            return C_OK;
         }
+        if (pending_reload.ctx) serverLog(LL_DEBUG, "Replacing previous pending TLS reload");
+        tlsDiscardPendingReloadLocked();
         pending_reload.ctx = ctx;
         pending_reload.client_ctx = client_ctx;
         pending_reload.metadata = new_metadata;
@@ -1144,6 +1165,13 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         active_cert_info = cert_info;
         captureMetadata(ctx_config, &active_metadata);
         tlsRefreshAllCertInfo();
+
+        /* A pending or in-flight background reload was built from older settings or
+         * files: drop it so that it can't replace what was just configured. */
+        pthread_mutex_lock(&pending_reload_mutex);
+        tls_config_generation++;
+        tlsDiscardPendingReloadLocked();
+        pthread_mutex_unlock(&pending_reload_mutex);
     }
 
     atomic_store_explicit(&lastTlsConfigureTime, server.ustime, memory_order_relaxed);

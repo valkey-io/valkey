@@ -525,20 +525,17 @@ static bool isCertValid(X509 *cert) {
     return true;
 }
 
-/* Load all certificates from a directory into the X509_STORE
- * Returns true on success, false on failure */
-static bool loadCaCertDir(SSL_CTX *ctx, const char *ca_cert_dir) {
+/* Check that every certificate in the CA directory is valid, and that the directory
+ * holds at least one. The certificates are not added to the X509_STORE, so the
+ * check doesn't change which CAs are trusted: OpenSSL still looks them up in the
+ * directory by subject hash during the handshake.
+ * Returns true on success, false on failure. */
+static bool areAllCaDirCertsValid(const char *ca_cert_dir) {
     if (!ca_cert_dir) return true;
 
     DIR *dir;
     struct dirent *entry;
     char full_path[PATH_MAX];
-    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
-
-    if (!store) {
-        serverLog(LL_WARNING, "Failed to get X509_STORE from SSL_CTX");
-        return false;
-    }
 
     dir = opendir(ca_cert_dir);
     if (!dir) {
@@ -546,7 +543,8 @@ static bool loadCaCertDir(SSL_CTX *ctx, const char *ca_cert_dir) {
         return false;
     }
 
-    int loaded = 0;
+    int found = 0;
+    bool valid = true;
     while ((entry = readdir(dir)) != NULL) {
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
 
@@ -556,31 +554,25 @@ static bool loadCaCertDir(SSL_CTX *ctx, const char *ca_cert_dir) {
 
         X509 *cert = PEM_read_X509(fp, NULL, NULL, NULL);
         fclose(fp);
+        if (!cert) continue;
 
-        if (cert) {
-            if (X509_STORE_add_cert(store, cert) != 1) {
-                unsigned long err = ERR_peek_last_error();
-                if (ERR_GET_REASON(err) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
-                    serverLog(LL_WARNING, "Failed to add CA certificate from %s to store", full_path);
-                    X509_free(cert);
-                    closedir(dir);
-                    return false;
-                }
-                ERR_clear_error();
-            }
-            X509_free(cert);
-            loaded++;
+        found++;
+        if (!isCertValid(cert)) {
+            serverLog(LL_WARNING, "CA certificate %s is invalid", full_path);
+            valid = false;
         }
+        X509_free(cert);
+        if (!valid) break;
     }
 
     closedir(dir);
 
-    if (loaded == 0) {
+    if (valid && found == 0) {
         serverLog(LL_WARNING, "No CA certificates loaded from directory: %s", ca_cert_dir);
         return false;
     }
 
-    return true;
+    return valid;
 }
 
 /* Iterate over all CA certs in the SSL_CTX and fail-fast if any are invalid */
@@ -661,7 +653,7 @@ static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protoco
         goto error;
     }
 
-    if (!isCertValid(SSL_CTX_get0_certificate(ctx))) {
+    if (ctx_config->cert_validation >= TLS_CERT_VALIDATION_LEAF && !isCertValid(SSL_CTX_get0_certificate(ctx))) {
         serverLog(LL_WARNING, "%s TLS certificate is invalid. Aborting TLS configuration.", client ? "Client" : "Server");
         goto error;
     }
@@ -683,7 +675,7 @@ static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protoco
             goto error;
         }
 
-        if (!isCertValid(SSL_CTX_get0_certificate(ctx))) {
+        if (ctx_config->cert_validation >= TLS_CERT_VALIDATION_LEAF && !isCertValid(SSL_CTX_get0_certificate(ctx))) {
             serverLog(LL_WARNING, "Alternate server TLS certificate is invalid. Aborting TLS configuration.");
             goto error;
         }
@@ -722,14 +714,18 @@ static SSL_CTX *createSSLContext(serverTLSContextConfig *ctx_config, int protoco
             goto error;
         }
 
-        if (!loadCaCertDir(ctx, ctx_config->ca_cert_dir)) {
-            serverLog(LL_WARNING, "Failed to load CA certificates from directory: %s", ctx_config->ca_cert_dir);
-            goto error;
-        }
+        if (ctx_config->cert_validation == TLS_CERT_VALIDATION_ALL) {
+            if (!areAllCaDirCertsValid(ctx_config->ca_cert_dir)) {
+                serverLog(LL_WARNING, "Failed to validate CA certificates in directory: %s. Aborting TLS configuration.",
+                          ctx_config->ca_cert_dir);
+                goto error;
+            }
 
-        if (!areAllCaCertsValid(ctx)) {
-            serverLog(LL_WARNING, "One or more loaded CA certificates are invalid. Aborting TLS configuration.");
-            goto error;
+            /* The store holds the certificates from tls-ca-cert-file. */
+            if (!areAllCaCertsValid(ctx)) {
+                serverLog(LL_WARNING, "One or more loaded CA certificates are invalid. Aborting TLS configuration.");
+                goto error;
+            }
         }
     }
 
@@ -1078,6 +1074,19 @@ static int metadataChanged(const tlsMaterialsMetadata *old, const tlsMaterialsMe
 static _Atomic long long lastTlsConfigureTime = 0;
 static tlsPendingReload pending_reload = {0};
 static pthread_mutex_t pending_reload_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Incremented by every synchronous configuration, protected by pending_reload_mutex.
+ * A background reload that started before a synchronous configuration was built
+ * from older settings or files, so it is discarded instead of applied. */
+static unsigned long long tls_config_generation = 0;
+
+/* Free the pending reload, if any. Must be called with pending_reload_mutex held. */
+static void tlsDiscardPendingReloadLocked(void) {
+    if (!pending_reload.ctx) return;
+    SSL_CTX_free(pending_reload.ctx);
+    SSL_CTX_free(pending_reload.client_ctx);
+    tlsClearServerCertInfo(&pending_reload.cert_info);
+    memset(&pending_reload, 0, sizeof(pending_reload));
+}
 
 /* Attempt to configure/reconfigure TLS. This operation is atomic and will
  * leave the SSL_CTX unchanged if it fails.
@@ -1104,6 +1113,10 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
     }
 
     if (background && reconfigure) {
+        pthread_mutex_lock(&pending_reload_mutex);
+        unsigned long long start_generation = tls_config_generation;
+        pthread_mutex_unlock(&pending_reload_mutex);
+
         tlsMaterialsMetadata new_metadata;
         captureMetadata(ctx_config, &new_metadata);
 
@@ -1121,12 +1134,16 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         }
 
         pthread_mutex_lock(&pending_reload_mutex);
-        if (pending_reload.ctx) {
-            SSL_CTX_free(pending_reload.ctx);
-            SSL_CTX_free(pending_reload.client_ctx);
-            tlsClearServerCertInfo(&pending_reload.cert_info);
-            serverLog(LL_DEBUG, "Replacing previous pending TLS reload");
+        if (start_generation != tls_config_generation) {
+            pthread_mutex_unlock(&pending_reload_mutex);
+            SSL_CTX_free(ctx);
+            SSL_CTX_free(client_ctx);
+            tlsClearServerCertInfo(&cert_info);
+            serverLog(LL_DEBUG, "Discarding background TLS reload superseded by a synchronous configuration");
+            return C_OK;
         }
+        if (pending_reload.ctx) serverLog(LL_DEBUG, "Replacing previous pending TLS reload");
+        tlsDiscardPendingReloadLocked();
         pending_reload.ctx = ctx;
         pending_reload.client_ctx = client_ctx;
         pending_reload.metadata = new_metadata;
@@ -1148,6 +1165,13 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         active_cert_info = cert_info;
         captureMetadata(ctx_config, &active_metadata);
         tlsRefreshAllCertInfo();
+
+        /* A pending or in-flight background reload was built from older settings or
+         * files: drop it so that it can't replace what was just configured. */
+        pthread_mutex_lock(&pending_reload_mutex);
+        tls_config_generation++;
+        tlsDiscardPendingReloadLocked();
+        pthread_mutex_unlock(&pending_reload_mutex);
     }
 
     atomic_store_explicit(&lastTlsConfigureTime, server.ustime, memory_order_relaxed);

@@ -123,9 +123,27 @@ preventing Valkey from using invalid TLS materials.
 
 The validation ensures that:
 
-- TLS files or directories are not empty or malformed
+- TLS files are not empty or malformed
 - Certificates match their corresponding private keys
-- Certificates are within their valid time period
+- Certificates are within their valid time period, as configured by
+  `tls-cert-validation`
+
+`tls-cert-validation` selects which certificates must be within their valid
+time period when TLS materials are loaded:
+
+- `off`: skips these additional validity checks.
+- `leaf` (default): validates the configured leaf certificates
+  (`tls-cert-file`, `tls-alt-cert-file` and `tls-client-cert-file`).
+- `all`: validates the configured leaf certificates and every CA certificate
+  in `tls-ca-cert-file` and `tls-ca-cert-dir`. Every certificate file in the
+  directory is checked, and an empty directory is rejected. With this option,
+  an expired CA left in the trust store, for example after a CA rotation,
+  prevents Valkey from starting.
+
+These checks only decide whether certificates are accepted at load time. They
+don't change which CAs are trusted. Even with `off`, OpenSSL still verifies
+peer certificates during the TLS handshake as usual, including their validity
+periods.
 
 ## Client certificate authentication
 

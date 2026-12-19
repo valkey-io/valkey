@@ -4654,6 +4654,17 @@ void discardCommandQueue(client *c) {
     queue->off = queue->len = queue->cap = 0;
 }
 
+/* Returns true if the client's pipeline can be deferred */
+static inline bool isPipelineDeferralAllowed(client *c) {
+    int type = getClientType(c);
+    if (type != CLIENT_TYPE_NORMAL && type != CLIENT_TYPE_PUBSUB) return false;
+    /* processEventsWhileBlocked() runs only file events, so a client deferred while
+     * ProcessingEventsWhileBlocked is set will not be resumed until the blocking event ends, and
+     * deferring it is also wasted work, since its commands will get error replies such as -BUSY
+     * anyway. */
+    return !ProcessingEventsWhileBlocked;
+}
+
 /* Deferred pipeline timer that resumes only one client per invocation, so multiple deferred pipelines don't hog the event loop at once. */
 static long long deferredPipelineTimeProc(struct aeEventLoop *eventLoop, long long id, void *clientData) {
     UNUSED(eventLoop);
@@ -4818,11 +4829,9 @@ int processInputBuffer(client *c) {
         c->read_flags = isReplicatedClient(c) ? READ_FLAGS_REPLICATED : 0;
         c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
 
-        if (getClientType(c) == CLIENT_TYPE_NORMAL && cmd_processed) {
-            if (elapsedUs(startTime) >= PIPELINED_LIMIT_US) {
-                deferPipelineClient(c);
-                break;
-            }
+        if (cmd_processed && isPipelineDeferralAllowed(c) && elapsedUs(startTime) >= PIPELINED_LIMIT_US) {
+            deferPipelineClient(c);
+            break;
         }
 
         bool popped_from_queue;

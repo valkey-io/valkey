@@ -676,9 +676,12 @@ start_server {overrides {forkless-infrastructure-enabled yes forkless-policy pre
     test "forkless bgsave does not leak post-snapshot keys unshared without modification" {
         r select 0
         r flushall
-        # Keep the iterator on db 0 for the writes below. The feeder stops once
-        # its queue is full, and the per-key delay holds the save open.
-        r debug populate 150 pre 10
+        # The feeder's queue target starts at 100 and the first feed raises it
+        # to 200. A db 0 smaller than that target is drained, the scan walks
+        # the later empty databases, and the iterator can finish before the
+        # writes below. The test would then pass even if metadata were dropped.
+        # Stay well above that target so the iterator is still on db 0.
+        r debug populate 1000 pre 10
 
         test_config_set r rdb-key-save-delay 100000
         r bgsave
@@ -720,7 +723,7 @@ start_server {overrides {forkless-infrastructure-enabled yes forkless-policy pre
         assert_equal 0 [r dbsize]
         r select 0
         assert_equal 1 [r exists pre:0]
-        assert_equal 150 [r dbsize]
+        assert_equal 1000 [r dbsize]
     } {} {needs:debug}
 }
 

@@ -381,6 +381,8 @@ start_cluster 2 0 {overrides {cluster-node-timeout 1000}} {
         # Verify module can be loaded normally before migration
         assert_equal {OK} [R 0 MODULE LOAD $testmodule]
         assert_equal {OK} [R 0 MODULE UNLOAD test]
+        assert_equal {OK} [R 1 MODULE LOAD $testmodule]
+        assert_equal {OK} [R 1 MODULE UNLOAD test]
 
         # Prevent migration from completing so we can test during migration
         R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1

@@ -663,6 +663,70 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     } {} {needs:debug}
 }
 
+start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless save ""}} {
+    # Regression test for https://github.com/valkey-io/valkey/issues/5997.
+    #
+    # dbSetValue()'s reallocation path preserved LRU and expire but not the
+    # robj metadata trailer. objectSetKeyAndExpire() only copies metadata from
+    # the new value, which has none, so the forkless iterator epoch became 0.
+    # Paths that unshare an embstr and then skip signalModifiedKey therefore
+    # looked like pre-snapshot keys to a consistent forkless BGSAVE:
+    #   - PFCOUNT on a valid-cache embstr HyperLogLog
+    #   - BITFIELD OVERFLOW FAIL on an embstr string (no write, no length change)
+    test "forkless bgsave does not leak post-snapshot keys unshared without modification" {
+        r select 0
+        r flushall
+        # The feeder's queue target starts at 100 and the first feed raises it
+        # to 200. A db 0 smaller than that target is drained, the scan walks
+        # the later empty databases, and the iterator can finish before the
+        # writes below. The test would then pass even if metadata were dropped.
+        # Stay well above that target so the iterator is still on db 0.
+        r debug populate 1000 pre 10
+
+        test_config_set r rdb-key-save-delay 100000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+        assert_equal forkless [s rdb_current_bgsave_type]
+
+        r select 1
+        # 18-byte valid-cache sparse HLL (card MSB clear). Small enough to be embstr.
+        set hll "HYLL[binary format c* {1 0 0 0 0 0 0 0 0 0 0 0 127 255}]"
+        r set k $hll
+        r set k_clean $hll
+        assert_encoding embstr k
+        assert_equal 0 [r pfcount k]
+
+        r set b A
+        r set b_clean A
+        assert_encoding embstr b
+        assert_equal {{}} [r bitfield b OVERFLOW FAIL INCRBY u8 0 256]
+        assert_equal A [r get b]
+
+        # These commands must run while the snapshot is still open. A save that
+        # already finished would exclude the keys even without the metadata copy.
+        assert_equal 1 [s rdb_bgsave_in_progress]
+
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+        assert_equal ok [s rdb_last_bgsave_status]
+
+        assert_equal OK [r debug reload nosave]
+        r select 1
+        assert_equal 0 [r exists k]
+        assert_equal 0 [r exists k_clean]
+        assert_equal 0 [r exists b]
+        assert_equal 0 [r exists b_clean]
+        assert_equal 0 [r dbsize]
+        r select 0
+        assert_equal 1 [r exists pre:0]
+        assert_equal 1000 [r dbsize]
+    } {} {needs:debug}
+}
+
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     test "FLUSHDB during single-db forkless bgsave aborts the save without failing it" {
         

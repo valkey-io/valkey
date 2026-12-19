@@ -4927,6 +4927,7 @@ int VM_ZsetAdd(ValkeyModuleKey *key, double score, ValkeyModuleString *ele, int 
         moduleDelKeyIfEmpty(key);
         return VALKEYMODULE_ERR;
     }
+    moduleDelKeyIfEmpty(key); /* Ensure we don't end up adding the key with XX */
     if (flagsptr) *flagsptr = moduleZsetAddFlagsFromCoreFlags(out_flags);
     return VALKEYMODULE_OK;
 }
@@ -4956,6 +4957,7 @@ int VM_ZsetIncrby(ValkeyModuleKey *key, double score, ValkeyModuleString *ele, i
         moduleDelKeyIfEmpty(key);
         return VALKEYMODULE_ERR;
     }
+    moduleDelKeyIfEmpty(key); /* Ensure we don't end up adding the key with XX */
     if (flagsptr) *flagsptr = moduleZsetAddFlagsFromCoreFlags(out_flags);
     return VALKEYMODULE_OK;
 }

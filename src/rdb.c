@@ -1974,10 +1974,7 @@ static int rdbLoadRedisStreamIdmpLen(rio *rdb, uint64_t *value) {
     return C_OK;
 }
 
-/* Redis stream type 26 appends IDMP configuration, producer/IID mappings and
- * two counters to the type 21 payload. Valkey has no IDMP implementation.
- * Consume the trailer and report whether any state is discarded. No allocation
- * is based on the untrusted producer or entry counts. */
+/* Warn that a Redis stream's IDMP state was discarded on import. */
 void rdbLogDiscardedRedisStreamIdmp(sds key) {
     if (server.hide_user_data_from_log) {
         serverLog(LL_WARNING,
@@ -2025,6 +2022,10 @@ static int rdbLoadRedisStreamIdmpString(rio *rdb) {
     return C_OK;
 }
 
+/* Redis stream type 26 appends IDMP configuration, producer/IID mappings and
+ * two counters to the type 21 payload. Valkey has no IDMP implementation.
+ * Consume the trailer and report whether any state is discarded. No allocation
+ * is based on the untrusted producer or entry counts. */
 static int rdbLoadRedisStreamIdmp(rio *rdb, bool *discarded) {
     uint64_t duration, max_entries, producers, added, duplicates;
     *discarded = false;

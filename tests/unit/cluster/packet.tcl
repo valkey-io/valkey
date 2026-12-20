@@ -518,3 +518,79 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
         assert_equal 1 [regexp -all {myself} [R 0 cluster nodes]]
     }
 }
+
+set ::bus_hdr_len 2256 ;# CLUSTERMSG_MIN_LEN
+
+proc unknown_sender_ping {} {
+    # sig totlen ver port type count currentEpoch configEpoch offset sender
+    # myslots replicaof myip extensions notused1 pport cport flags state mflags
+    binary format a4ISSSSWWWa40x2048x40x46Sx30SSScccc \
+        RCmb $::bus_hdr_len 1 0 0 0 0 0 0 [string repeat f 40] 0 0 0 1 0 4 0 0
+}
+
+proc read_pong {sock} {
+    set msg [read $sock $::bus_hdr_len]
+    assert_equal [string length $msg] $::bus_hdr_len "link closed before a full PONG header"
+    binary scan $msg a4Iu@12Su@14Su@2214Su sig totlen type count exts
+    assert_equal $sig RCmb "bad signature, totlen $totlen"
+    assert_equal $type 1 "not a PONG"
+    append msg [read $sock [expr {104 * $count}]]
+    for {set i 0} {$i < $exts} {incr i} {
+        set ext [read $sock 8]
+        assert_equal [string length $ext] 8 "link closed inside the extensions"
+        binary scan $ext IuSu extlen exttype
+        if {$extlen < 8 || $extlen % 8 || [string length $msg] + $extlen > $totlen} {
+            fail "PONG extension $i of $exts has length $extlen type $exttype (totlen $totlen)"
+        }
+        append msg $ext [read $sock [expr {$extlen - 8}]]
+    }
+    assert_equal $totlen [string length $msg] "PONG totlen does not match its gossip and extensions"
+    return $msg
+}
+
+start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
+    test "PONG fits its send block when the node knows only itself and has many forgotten nodes" {
+        set cport [expr {[srv 0 port] + 10000}]
+        set n 51
+
+        set sock [socket 127.0.0.1 $cport]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock [unknown_sender_ping]
+        set pong [read_pong $sock]
+
+        set names {}
+        set gossip ""
+        set forget ""
+        for {set i 0} {$i < $n} {incr i} {
+            set name [format %040x [expr {0xc0ffee00 + $i}]]
+            lappend names $name
+            # nodename ping_sent pong_received ip port cport flags(PRIMARY) pport notused1
+            append gossip [binary format a40IIa46SSSSS $name 0 0 127.0.0.1 1 2 1 0 0]
+            # length type(FORGOTTEN_NODE) unused name ttl
+            append forget [binary format ISSa40W 56 2 0 $name 300]
+        }
+        binary scan $pong @2214Su pong_exts
+        set ping [string range $pong 0 [expr {$::bus_hdr_len - 1}]]
+        set ping [string replace $ping 12 15 [binary format SS 0 $n]] ;# type PING, count
+        set ping [string replace $ping 2214 2215 [binary format S [expr {$pong_exts + $n}]]]
+        append ping $gossip [string range $pong $::bus_hdr_len end] $forget
+        set ping [string replace $ping 4 7 [binary format I [string length $ping]]]
+        puts -nonewline $sock $ping
+        read_pong $sock
+        close $sock
+
+        assert_equal [llength [split [string trim [R 0 cluster nodes]] "\n"]] 1
+        assert_equal [R 0 cluster forget [lindex $names end]] OK
+
+        set burst 200
+        set sock [socket 127.0.0.1 $cport]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock [string repeat [unknown_sender_ping] $burst]
+        for {set i 0} {$i < $burst} {incr i} {
+            read_pong $sock
+        }
+        close $sock
+
+        assert_equal [R 0 ping] PONG
+    }
+}

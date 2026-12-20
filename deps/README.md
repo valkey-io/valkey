@@ -93,7 +93,7 @@ CRoaring is imported as the single-file amalgamation (`roaring.c` and
 which hides the CRoaring symbols to avoid conflicts with modules loaded by
 Valkey.
 
-The vendored copy is release 5.6.0.
+The vendored copy is release 5.7.1.
 
 To upgrade CRoaring to a release:
 

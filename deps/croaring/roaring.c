@@ -1,5 +1,5 @@
 // !!! DO NOT EDIT - THIS IS AN AUTO-GENERATED FILE !!!
-// Created by amalgamation.sh on 2026-12-03T02:21:55Z
+// Created by amalgamation.sh on 2026-12-20T01:43:57Z
 
 /*
  * The CRoaring project is under a dual license (Apache/MIT).
@@ -711,6 +711,22 @@ static const uint8_t shuffle_mask16[] = {
     0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,   11,
     12,   13,   14,   15};
 
+CROARING_TARGET_AVX2
+/**
+ * Writes the values of v_a that are also in v_b to out and returns their
+ * number. Always stores eight values. Neither vector may contain a zero.
+ */
+static inline size_t intersect_block16(__m128i v_a, __m128i v_b,
+                                       uint16_t *out) {
+    const __m128i res_v = _mm_cmpistrm(
+        v_b, v_a, _SIDD_UWORD_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_BIT_MASK);
+    const int r = _mm_extract_epi32(res_v, 0);
+    const __m128i sm16 = _mm_loadu_si128((const __m128i *)shuffle_mask16 + r);
+    _mm_storeu_si128((__m128i *)out, _mm_shuffle_epi8(v_a, sm16));
+    return _mm_popcnt_u32(r);
+}
+CROARING_UNTARGET_AVX2
+
 /**
  * From Schlegel et al., Fast Sorted-Set Intersection using SIMD Instructions
  * Optimized by D. Lemire on May 3rd 2013
@@ -750,31 +766,39 @@ int32_t intersect_vector16(const uint16_t *A, size_t s_a, const uint16_t *B,
                 v_b = _mm_lddqu_si128((__m128i *)&B[i_b]);
             }
         }
-        if ((i_a < st_a) && (i_b < st_b))
+        // No zeros are left, so we can use the faster _mm_cmpistrm.
+        //
+        // On random data, the comparison between a_max and b_max is hard to
+        // predict. With a single loop, how often it is mispredicted depends on
+        // the address of the branch: on some Intel processors, moving the code
+        // by 16 bytes can make the function 1.7 times slower. We have one copy
+        // of the loop body for when A advanced last, and one for when B did, so
+        // that the branch predictor can always tell the two cases apart.
+        if ((i_a < st_a) && (i_b < st_b)) {
             while (true) {
-                const __m128i res_v = _mm_cmpistrm(
-                    v_b, v_a,
-                    _SIDD_UWORD_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_BIT_MASK);
-                const int r = _mm_extract_epi32(res_v, 0);
-                __m128i sm16 =
-                    _mm_loadu_si128((const __m128i *)shuffle_mask16 + r);
-                __m128i p = _mm_shuffle_epi8(v_a, sm16);
-                _mm_storeu_si128((__m128i *)&C[count], p);  // can overflow
-                count += _mm_popcnt_u32(r);
-                const uint16_t a_max = A[i_a + vectorlength - 1];
-                const uint16_t b_max = B[i_b + vectorlength - 1];
-                if (a_max <= b_max) {
-                    i_a += vectorlength;
-                    if (i_a == st_a) break;
-                    v_a = _mm_lddqu_si128((__m128i *)&A[i_a]);
-                }
-                if (b_max <= a_max) {
+                count += intersect_block16(v_a, v_b, &C[count]);
+                uint16_t a_max = A[i_a + vectorlength - 1];
+                uint16_t b_max = B[i_b + vectorlength - 1];
+                while (b_max < a_max) {
                     i_b += vectorlength;
-                    if (i_b == st_b) break;
+                    if (i_b == st_b) goto tail;
+                    v_b = _mm_lddqu_si128((__m128i *)&B[i_b]);
+                    count += intersect_block16(v_a, v_b, &C[count]);
+                    a_max = A[i_a + vectorlength - 1];
+                    b_max = B[i_b + vectorlength - 1];
+                }
+                i_a += vectorlength;
+                if (i_a == st_a) goto tail;
+                v_a = _mm_lddqu_si128((__m128i *)&A[i_a]);
+                if (a_max == b_max) {
+                    i_b += vectorlength;
+                    if (i_b == st_b) goto tail;
                     v_b = _mm_lddqu_si128((__m128i *)&B[i_b]);
                 }
             }
+        }
     }
+tail:
     // intersect the tail using scalar intersection
     while (i_a < s_a && i_b < s_b) {
         uint16_t a = A[i_a];
@@ -6992,9 +7016,9 @@ size_t bitset_extract_setbits_sse_uint16(const uint64_t *words, size_t length,
     __m128i incVec = _mm_set1_epi16(64);
     __m128i add8 = _mm_set1_epi16(8);
     uint16_t *safeout = out + outcapacity;
-    const int numberofbytes = 2;  // process two bytes at a time
     size_t i = 0;
-    for (; (i < length) && (out + numberofbytes * 8 <= safeout); ++i) {
+    // Empty bytes still store eight lanes, so a word needs a full 64 slots.
+    for (; (i < length) && ((size_t)(safeout - out) >= 64); ++i) {
         uint64_t w = words[i];
         if (w == 0) {
             baseVec = _mm_add_epi16(baseVec, incVec);
@@ -7072,6 +7096,7 @@ static inline uint64_t _asm_bitset_set_list_withcard(uint64_t *words,
     if (!length) return card;
     // TODO: could unroll for performance, see bitset_set_list
     // bts is not available as an intrinsic in GCC
+    // "memory": these stores are the writes a caller later reads.
     __asm volatile(
         "1:\n"
         "movzwq (%[list]), %[pos]\n"
@@ -7085,7 +7110,9 @@ static inline uint64_t _asm_bitset_set_list_withcard(uint64_t *words,
         "jnz 1b"
         : [card] "+&r"(card), [list] "+&r"(list), [load] "=&r"(load),
           [pos] "=&r"(pos), [offset] "=&r"(offset)
-        : [end] "r"(end), [words] "r"(words), [shift] "r"(shift));
+        : [end] "r"(end), [words] "r"(words), [shift] "r"(shift)
+        :
+        /* clobbers */ "memory");
     return card;
 }
 
@@ -7097,6 +7124,7 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
     uint64_t shift = 6;
     uint64_t offset;
     uint64_t load;
+    // "memory": these stores are the writes a caller later reads.
     for (; list + 3 < end; list += 4) {
         pos = list[0];
         __asm volatile(
@@ -7105,7 +7133,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
         pos = list[1];
         __asm volatile(
             "shrx %[shift], %[pos], %[offset]\n"
@@ -7113,7 +7143,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
         pos = list[2];
         __asm volatile(
             "shrx %[shift], %[pos], %[offset]\n"
@@ -7121,7 +7153,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
         pos = list[3];
         __asm volatile(
             "shrx %[shift], %[pos], %[offset]\n"
@@ -7129,7 +7163,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
     }
 
     while (list != end) {
@@ -7140,7 +7176,9 @@ static inline void _asm_bitset_set_list(uint64_t *words, const uint16_t *list,
             "bts %[pos], %[load]\n"
             "mov %[load], (%[words],%[offset],8)"
             : [load] "=&r"(load), [offset] "=&r"(offset)
-            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos));
+            : [words] "r"(words), [shift] "r"(shift), [pos] "r"(pos)
+            :
+            /* clobbers */ "memory");
         list++;
     }
 }
@@ -7646,9 +7684,10 @@ void array_container_intersection(const array_container_t *array1,
             min_card = minimum_int32(card_1, card_2);
     const int threshold = 64;  // subject to tuning
 #if CROARING_IS_X64
-    if (out->capacity < min_card) {
-        array_container_grow(out, min_card + sizeof(__m128i) / sizeof(uint16_t),
-                             false);
+    // intersect_vector16 stores eight lanes on a partial match.
+    const int32_t spare = (int32_t)(sizeof(__m128i) / sizeof(uint16_t));
+    if (out->capacity < min_card + spare) {
+        array_container_grow(out, min_card + spare, false);
     }
 #else
     if (out->capacity < min_card) {
@@ -7706,6 +7745,47 @@ int array_container_intersection_cardinality(const array_container_t *array1,
     }
 }
 
+#if CROARING_IS_X64
+// Compares blocks of eight values and sets *index1 and *index2 to the first
+// values not yet compared.
+// We add 1 to the values because pcmpistr treats a zero as the end of the
+// block: only 65535 becomes zero, and it can only be the last value of an
+// array, so it hides no other value. If it is in both arrays, the maxima are
+// equal.
+CROARING_TARGET_AVX2
+CROARING_ALLOW_UNALIGNED
+static bool array_container_intersect_vector16_nonempty(
+    const uint16_t *array1, size_t size1, const uint16_t *array2, size_t size2,
+    size_t *index1, size_t *index2) {
+    size_t i = 0, j = 0;
+    const __m128i one = _mm_set1_epi16(1);
+    const size_t lanes = sizeof(__m128i) / sizeof(uint16_t);
+    while (i + lanes <= size1 && j + lanes <= size2) {
+        const __m128i a = _mm_loadu_si128((const __m128i *)(array1 + i));
+        const __m128i b = _mm_loadu_si128((const __m128i *)(array2 + j));
+        // The carry flag is set when there is at least one match.
+        if (_mm_cmpistrc(_mm_add_epi16(b, one), _mm_add_epi16(a, one),
+                         _SIDD_UWORD_OPS | _SIDD_CMP_EQUAL_ANY)) {
+            return true;
+        }
+
+        const uint16_t max1 = array1[i + lanes - 1];
+        const uint16_t max2 = array2[j + lanes - 1];
+        if (max1 == max2) return true;
+        if (max1 < max2) {
+            i += lanes;
+        } else {
+            j += lanes;
+        }
+    }
+    *index1 = i;
+    *index2 = j;
+    return false;
+}
+CROARING_UNTARGET_AVX2
+#endif
+
+CROARING_ALLOW_UNALIGNED
 bool array_container_intersect(const array_container_t *array1,
                                const array_container_t *array2) {
     int32_t card_1 = array1->cardinality, card_2 = array2->cardinality;
@@ -7717,7 +7797,23 @@ bool array_container_intersect(const array_container_t *array1,
         return intersect_skewed_uint16_nonempty(array2->array, card_2,
                                                 array1->array, card_1);
     } else {
-        // we do not bother vectorizing
+#if CROARING_IS_X64
+        if (card_1 >= 8 && card_2 >= 8) {
+            // Keep an immediate hit on the scalar path, before the feature
+            // gate.
+            if (array1->array[0] == array2->array[0]) return true;
+            if (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) {
+                size_t i = 0, j = 0;
+                if (array_container_intersect_vector16_nonempty(
+                        array1->array, card_1, array2->array, card_2, &i, &j))
+                    return true;
+                if (i == (size_t)card_1 || j == (size_t)card_2) return false;
+                return intersect_uint16_nonempty(
+                    array1->array + i, (size_t)card_1 - i, array2->array + j,
+                    (size_t)card_2 - j);
+            }
+        }
+#endif
         return intersect_uint16_nonempty(array1->array, card_1, array2->array,
                                          card_2);
     }
@@ -7882,17 +7978,115 @@ bool array_container_validate(const array_container_t *v, const char **reason) {
 
 /* Compute the number of runs */
 int32_t array_container_number_of_runs(const array_container_t *ac) {
+    return array_container_number_of_runs_up_to(ac, INT32_MAX);
+}
+
+// The limit is checked every ARRAY_RUNS_CHUNK values.
+#define ARRAY_RUNS_CHUNK 256
+
+// Every value starts a run unless it follows its predecessor. The values are
+// strictly increasing, so array[i - 1] + 1 cannot wrap around to a match.
+// Counts the runs started by array[start..card), adding them to runs. The
+// loop has no branch on the data and compilers vectorize it.
+static int32_t scalar_array_number_of_runs_up_to(const uint16_t *array,
+                                                 int32_t card, int32_t start,
+                                                 int32_t runs, int32_t limit) {
+    for (int32_t i = start; i < card;) {
+        int32_t end = card - i > ARRAY_RUNS_CHUNK ? i + ARRAY_RUNS_CHUNK : card;
+        int32_t continuing = 0;
+        for (int32_t j = i; j < end; ++j) {
+            continuing += (array[j] == (uint16_t)(array[j - 1] + 1));
+        }
+        runs += (end - i) - continuing;
+        i = end;
+        if (runs > limit) return runs;
+    }
+    return runs;
+}
+
+#if CROARING_IS_X64
+CROARING_TARGET_AVX2
+// Compilers vectorize the scalar loop, but counting continuations in 16-bit
+// lanes, as here, is 2 to 4 times faster.
+static int32_t avx2_array_number_of_runs_up_to(const uint16_t *array,
+                                               int32_t card, int32_t limit) {
+    const __m256i one = _mm256_set1_epi16(1);
+    int32_t runs = 1;
+    int32_t i = 1;
+    while (card - i >= 16) {
+        int32_t n = card - i;
+        if (n > ARRAY_RUNS_CHUNK) n = ARRAY_RUNS_CHUNK;
+        n &= ~15;
+        // each lane counts at most ARRAY_RUNS_CHUNK / 16 continuations
+        __m256i continuing = _mm256_setzero_si256();
+        for (int32_t j = i; j < i + n; j += 16) {
+            __m256i cur = _mm256_loadu_si256((const __m256i *)(array + j));
+            __m256i prev = _mm256_loadu_si256((const __m256i *)(array + j - 1));
+            continuing = _mm256_sub_epi16(
+                continuing,
+                _mm256_cmpeq_epi16(cur, _mm256_add_epi16(prev, one)));
+        }
+        // the lanes fit in their low bytes
+        __m256i sums = _mm256_sad_epu8(continuing, _mm256_setzero_si256());
+        __m128i t = _mm_add_epi64(_mm256_castsi256_si128(sums),
+                                  _mm256_extracti128_si256(sums, 1));
+        runs += n - (int32_t)(_mm_cvtsi128_si64(t) + _mm_extract_epi64(t, 1));
+        i += n;
+        if (runs > limit) return runs;
+    }
+    return scalar_array_number_of_runs_up_to(array, card, i, runs, limit);
+}
+CROARING_UNTARGET_AVX2
+#elif defined(CROARING_USENEON)
+static int32_t neon_array_number_of_runs_up_to(const uint16_t *array,
+                                               int32_t card, int32_t limit) {
+    const uint16x8_t one = vdupq_n_u16(1);
+    int32_t runs = 1;
+    int32_t i = 1;
+    while (card - i >= 8) {
+        int32_t n = card - i;
+        if (n > ARRAY_RUNS_CHUNK) n = ARRAY_RUNS_CHUNK;
+        n &= ~7;
+        // each lane counts at most ARRAY_RUNS_CHUNK / 8 continuations
+        uint16x8_t continuing = vdupq_n_u16(0);
+        for (int32_t j = i; j < i + n; j += 8) {
+            uint16x8_t cur = vld1q_u16(array + j);
+            uint16x8_t prev = vld1q_u16(array + j - 1);
+            continuing =
+                vsubq_u16(continuing, vceqq_u16(cur, vaddq_u16(prev, one)));
+        }
+        uint64x2_t sums = vpaddlq_u32(vpaddlq_u16(continuing));
+        runs +=
+            n - (int32_t)(vgetq_lane_u64(sums, 0) + vgetq_lane_u64(sums, 1));
+        i += n;
+        if (runs > limit) return runs;
+    }
+    return scalar_array_number_of_runs_up_to(array, card, i, runs, limit);
+}
+#endif
+
+int32_t array_container_number_of_runs_up_to(const array_container_t *ac,
+                                             int32_t limit) {
     const uint16_t *array = ac->array;
     const int32_t card = ac->cardinality;
-    if (card == 0) return 0;
-    // Every value starts a run unless it follows its predecessor. The values
-    // are strictly increasing, so array[i - 1] + 1 cannot wrap around to a
-    // match. The loop has no branch on the data and compilers vectorize it.
-    int32_t continuing = 0;
-    for (int32_t i = 1; i < card; ++i) {
-        continuing += (array[i] == (uint16_t)(array[i - 1] + 1));
+    if (card < 16) {
+        // Too short for vectors; many containers are tiny, so this path
+        // skips the dispatch.
+        if (card == 0) return 0;
+        int32_t runs = card;
+        for (int32_t i = 1; i < card; ++i) {
+            runs -= (array[i] == (uint16_t)(array[i - 1] + 1));
+        }
+        return runs;
     }
-    return card - continuing;
+#if CROARING_IS_X64
+    if (croaring_hardware_support() & ROARING_SUPPORTS_AVX2) {
+        return avx2_array_number_of_runs_up_to(array, card, limit);
+    }
+#elif defined(CROARING_USENEON)
+    return neon_array_number_of_runs_up_to(array, card, limit);
+#endif
+    return scalar_array_number_of_runs_up_to(array, card, 1, 1, limit);
 }
 
 /**
@@ -9033,22 +9227,153 @@ bool bitset_container_validate(const bitset_container_t *v, const char **reason)
 }
 
 
-// TODO: use the fast lower bound, also
-int bitset_container_number_of_runs(bitset_container_t *bc) {
-  int num_runs = 0;
-  uint64_t next_word = bc->words[0];
+int bitset_container_number_of_runs(const bitset_container_t *bc) {
+    return bitset_container_number_of_runs_up_to(bc, INT32_MAX);
+}
 
-  for (int i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS-1; ++i) {
-    uint64_t word = next_word;
-    next_word = bc->words[i+1];
-    num_runs += roaring_hamming((~word) & (word << 1)) + ( (word >> 63) & ~next_word);
-  }
+// Counts run starts: set bits whose preceding bit (possibly the top bit of
+// the previous word) is clear. Blocks of 8 empty words are skipped: OR-ing 8
+// words is cheaper than counting them and, unlike a per-word check, adds no
+// unpredictable branch. The limit is checked once per block, so the exact
+// count does not get slower.
+static int32_t scalar_bitset_container_number_of_runs_up_to(
+    const bitset_container_t *bc, int32_t limit) {
+    const uint64_t *words = bc->words;
+    int32_t num_runs = 0;
+    uint64_t carry = 0;  // top bit of the previous word
+    for (int i = 0; i < BITSET_CONTAINER_SIZE_IN_WORDS; i += 8) {
+        const uint64_t *b = words + i;
+        if ((b[0] | b[1] | b[2] | b[3] | b[4] | b[5] | b[6] | b[7]) == 0) {
+            carry = 0;
+            continue;
+        }
+        for (int j = 0; j < 8; j++) {
+            uint64_t word = b[j];
+            num_runs += roaring_hamming(word & ~((word << 1) | carry));
+            carry = word >> 63;
+        }
+        if (num_runs > limit) return num_runs;
+    }
+    return num_runs;
+}
 
-  uint64_t word = next_word;
-  num_runs += roaring_hamming((~word) & (word << 1));
-  if((word & 0x8000000000000000ULL) != 0)
-    num_runs++;
-  return num_runs;
+#if CROARING_IS_X64
+// The SIMD versions below load the words preceding each vector by an
+// unaligned load one word back, so that the carry (the top bit of the
+// previous word) needs no state; only the first vector, which has no
+// preceding word, builds its predecessors by a permutation. The limit is
+// checked every 64 words.
+
+CROARING_TARGET_AVX2
+// Run starts of v, given the words p that precede each of its words.
+static inline __m256i avx2_run_starts(__m256i v, __m256i p) {
+    return _mm256_andnot_si256(
+        _mm256_or_si256(_mm256_slli_epi64(v, 1), _mm256_srli_epi64(p, 63)), v);
+}
+
+// Number of set bits of each byte of v (at most 8).
+static inline __m256i avx2_popcount_bytes(__m256i v) {
+    const __m256i lookup =
+        _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1,
+                         1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+    const __m256i low_mask = _mm256_set1_epi8(0x0f);
+    const __m256i lo = _mm256_and_si256(v, low_mask);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
+    return _mm256_add_epi8(_mm256_shuffle_epi8(lookup, lo),
+                           _mm256_shuffle_epi8(lookup, hi));
+}
+
+// Like the scalar version, it skips blocks of 8 empty words: with AVX2 this
+// remains a win on sparse bitsets and costs about 10% on dense ones.
+static int32_t avx2_bitset_container_number_of_runs_up_to(
+    const bitset_container_t *bc, int32_t limit) {
+    const uint64_t *words = bc->words;
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)words);
+    __m256i p0 =
+        _mm256_blend_epi32(_mm256_permute4x64_epi64(v0, 0x90), zero, 0x03);
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(words + 4));
+    __m256i p1 = _mm256_loadu_si256((const __m256i *)(words + 3));
+    // byte counters: each block adds at most 16 to a byte, so 8 blocks fit
+    __m256i counts = _mm256_add_epi8(avx2_popcount_bytes(avx2_run_starts(v0, p0)),
+                                     avx2_popcount_bytes(avx2_run_starts(v1, p1)));
+    __m256i total = zero;
+    int32_t num_runs = 0;
+    for (int i = 8; i < BITSET_CONTAINER_SIZE_IN_WORDS; i += 64) {
+        int end = i + 64 < BITSET_CONTAINER_SIZE_IN_WORDS
+                      ? i + 64
+                      : BITSET_CONTAINER_SIZE_IN_WORDS;
+        for (int j = i; j < end; j += 8) {
+            v0 = _mm256_loadu_si256((const __m256i *)(words + j));
+            v1 = _mm256_loadu_si256((const __m256i *)(words + j + 4));
+            __m256i any = _mm256_or_si256(v0, v1);
+            if (_mm256_testz_si256(any, any)) continue;
+            p0 = _mm256_loadu_si256((const __m256i *)(words + j - 1));
+            p1 = _mm256_loadu_si256((const __m256i *)(words + j + 3));
+            counts = _mm256_add_epi8(
+                counts,
+                _mm256_add_epi8(avx2_popcount_bytes(avx2_run_starts(v0, p0)),
+                                avx2_popcount_bytes(avx2_run_starts(v1, p1))));
+        }
+        total = _mm256_add_epi64(total, _mm256_sad_epu8(counts, zero));
+        counts = zero;
+        __m128i t = _mm_add_epi64(_mm256_castsi256_si128(total),
+                                  _mm256_extracti128_si256(total, 1));
+        num_runs = (int32_t)(_mm_cvtsi128_si64(t) + _mm_extract_epi64(t, 1));
+        if (num_runs > limit) return num_runs;
+    }
+    return num_runs;
+}
+CROARING_UNTARGET_AVX2
+
+#if CROARING_COMPILER_SUPPORTS_AVX512
+CROARING_TARGET_AVX512
+static inline __m512i avx512_run_starts(__m512i v, __m512i p) {
+    return _mm512_andnot_si512(
+        _mm512_or_si512(_mm512_slli_epi64(v, 1), _mm512_srli_epi64(p, 63)), v);
+}
+
+static int32_t avx512_bitset_container_number_of_runs_up_to(
+    const bitset_container_t *bc, int32_t limit) {
+    const uint64_t *words = bc->words;
+    __m512i v = _mm512_loadu_si512(words);
+    // words[-1..6], with zero for words[-1]
+    __m512i p = _mm512_alignr_epi64(v, _mm512_setzero_si512(), 7);
+    __m512i total = _mm512_popcnt_epi64(avx512_run_starts(v, p));
+    int32_t num_runs = 0;
+    for (int i = 8; i < BITSET_CONTAINER_SIZE_IN_WORDS; i += 64) {
+        int end = i + 64 < BITSET_CONTAINER_SIZE_IN_WORDS
+                      ? i + 64
+                      : BITSET_CONTAINER_SIZE_IN_WORDS;
+        for (int j = i; j < end; j += 8) {
+            v = _mm512_loadu_si512(words + j);
+            p = _mm512_loadu_si512(words + j - 1);
+            total = _mm512_add_epi64(total,
+                                     _mm512_popcnt_epi64(avx512_run_starts(v, p)));
+        }
+        num_runs = (int32_t)simd_sum_epu64(total);
+        if (num_runs > limit) return num_runs;
+    }
+    return num_runs;
+}
+CROARING_UNTARGET_AVX512
+#endif  // CROARING_COMPILER_SUPPORTS_AVX512
+#endif  // CROARING_IS_X64
+
+int32_t bitset_container_number_of_runs_up_to(const bitset_container_t *bc,
+                                              int32_t limit) {
+#if CROARING_IS_X64
+    int support = croaring_hardware_support();
+#if CROARING_COMPILER_SUPPORTS_AVX512
+    if (support & ROARING_SUPPORTS_AVX512) {
+        return avx512_bitset_container_number_of_runs_up_to(bc, limit);
+    }
+#endif  // CROARING_COMPILER_SUPPORTS_AVX512
+    if (support & ROARING_SUPPORTS_AVX2) {
+        return avx2_bitset_container_number_of_runs_up_to(bc, limit);
+    }
+#endif  // CROARING_IS_X64
+    return scalar_bitset_container_number_of_runs_up_to(bc, limit);
 }
 
 
@@ -10764,10 +11089,19 @@ container_t *convert_run_optimize(container_t *c, uint8_t typecode_original,
     } else if (typecode_original == ARRAY_CONTAINER_TYPE) {
         // it might need to be converted to a run container.
         array_container_t *c_qua_array = CAST_array(c);
-        int32_t n_runs = array_container_number_of_runs(c_qua_array);
+        int32_t card = array_container_cardinality(c_qua_array);
+        // A run container (2 + 4 * n_runs bytes, with n_runs >= 1) cannot be
+        // smaller than the array (2 * card bytes) if card <= 3, which is
+        // common, or if there are more than card / 2 runs: then the exact
+        // count is not needed (sparse arrays have many runs).
+        if (card <= 3) {
+            *typecode_after = ARRAY_CONTAINER_TYPE;
+            return c;
+        }
+        int32_t n_runs =
+            array_container_number_of_runs_up_to(c_qua_array, card / 2);
         int32_t size_as_run_container =
             run_container_serialized_size_in_bytes(n_runs);
-        int32_t card = array_container_cardinality(c_qua_array);
         int32_t size_as_array_container =
             array_container_serialized_size_in_bytes(card);
 
@@ -10800,11 +11134,15 @@ container_t *convert_run_optimize(container_t *c, uint8_t typecode_original,
                BITSET_CONTAINER_TYPE) {  // run conversions on bitset
         // does bitset need conversion to run?
         bitset_container_t *c_qua_bitset = CAST_bitset(c);
-        int32_t n_runs = bitset_container_number_of_runs(c_qua_bitset);
-        int32_t size_as_run_container =
-            run_container_serialized_size_in_bytes(n_runs);
         int32_t size_as_bitset_container =
             bitset_container_serialized_size_in_bytes();
+        // With more than size_as_bitset_container / sizeof(rle16_t) runs, a
+        // run container cannot be smaller, so the exact count is not needed
+        // (dense bitsets that stay bitsets have many runs).
+        int32_t n_runs = bitset_container_number_of_runs_up_to(
+            c_qua_bitset, size_as_bitset_container / (int32_t)sizeof(rle16_t));
+        int32_t size_as_run_container =
+            run_container_serialized_size_in_bytes(n_runs);
 
         if (size_as_bitset_container <= size_as_run_container) {
             // no conversion needed.
@@ -14963,6 +15301,16 @@ static inline void add_bulk_impl(roaring_bitmap_t *r,
         // no need to seek the container, it is at hand
         // because we already have the container at hand, we can do the
         // insertion directly, bypassing the roaring_bitmap_add call
+        //
+        // contains_bulk caches a shared wrapper. container_add releases that
+        // wrapper, so unshare it first and keep the container this bitmap owns.
+        if (context->typecode == SHARED_CONTAINER_TYPE) {
+            ra_unshare_container_at_index(&r->high_low_container,
+                                          (uint16_t)context->idx);
+            context->container = ra_get_container_at_index(
+                &r->high_low_container, (uint16_t)context->idx,
+                &context->typecode);
+        }
         uint8_t new_typecode;
         container_t *container2 = container_add(
             context->container, val & 0xFFFF, context->typecode, &new_typecode);
@@ -15811,9 +16159,73 @@ roaring_bitmap_t *roaring_bitmap_or(const roaring_bitmap_t *x1,
     return answer;
 }
 
+// How roaring_inplace_merge_bulk combines a pair of containers with the same
+// key.
+typedef enum {
+    ROARING_MERGE_OR,
+    ROARING_MERGE_XOR,
+    ROARING_MERGE_LAZY_OR,         // lazy union, no bitset conversion
+    ROARING_MERGE_LAZY_OR_BITSET,  // lazy union, converting to bitsets first
+    ROARING_MERGE_LAZY_XOR,
+} roaring_merge_op_t;
+
+// Lazy in-place union of c2 into c1, which must not be full. Takes ownership
+// of c1 and returns the result, as roaring_bitmap_lazy_or_inplace does.
+static container_t *roaring_lazy_ior_pair(container_t *c1, uint8_t type1,
+                                          const container_t *c2, uint8_t type2,
+                                          bool bitsetconversion,
+                                          uint8_t *result_type) {
+    if ((bitsetconversion == false) ||
+        (get_container_type(c1, type1) == BITSET_CONTAINER_TYPE)) {
+        c1 = get_writable_copy_if_shared(c1, &type1);
+    } else {
+        // convert to bitset
+        container_t *old_c1 = c1;
+        uint8_t old_type1 = type1;
+        c1 = container_mutable_unwrap_shared(c1, &type1);
+        c1 = container_to_bitset(c1, type1);
+        container_free(old_c1, old_type1);
+        type1 = BITSET_CONTAINER_TYPE;
+    }
+    container_t *c = container_lazy_ior(c1, type1, c2, type2, result_type);
+    if (c != c1) {  // in this instance a new container was created,
+                    // and we need to free the old one
+        container_free(c1, type1);
+    }
+    return c;
+}
+
+// Lazy in-place symmetric difference of c1 and c2. Takes ownership of c1 and
+// returns the result, which may be empty.
+static container_t *roaring_lazy_ixor_pair(container_t *c1, uint8_t type1,
+                                           const container_t *c2, uint8_t type2,
+                                           uint8_t *result_type) {
+    // We do the computation "in place" only when c1 is not a shared
+    // container. Rationale: using a shared container safely with in
+    // place computation would require making a copy and then doing the
+    // computation in place which is likely less efficient than avoiding
+    // in place entirely and always generating a new container.
+    container_t *c;
+    if (type1 == SHARED_CONTAINER_TYPE) {
+        c = container_lazy_xor(c1, type1, c2, type2, result_type);
+        shared_container_free(CAST_shared(c1));  // release
+    } else {
+        c = container_lazy_ixor(c1, type1, c2, type2, result_type);
+    }
+    return c;
+}
+
+// Finishes an in-place union or symmetric difference (op) once the structure
+// of x1 must change: a key of x2 must be inserted, or (xor) a pair of
+// containers cancelled out. Doing so in place would move the rest of x1 once
+// per changed key, which is quadratic when many keys are interleaved, so the
+// rest is merged into a new array in one pass instead. [0, dst) of x1 is
+// final; left and right are the positions in x1 and x2 where the merge
+// resumes. Xor may pass dst < left to drop the emptied container at dst.
 static void roaring_inplace_merge_bulk(roaring_bitmap_t *x1,
                                        const roaring_bitmap_t *x2, int dst,
-                                       int left, int right, bool is_xor) {
+                                       int left, int right,
+                                       roaring_merge_op_t op) {
     roaring_array_t *ra1 = &x1->high_low_container;
     const roaring_array_t *ra2 = &x2->high_low_container;
     const bool cow2 = is_cow(x2);
@@ -15868,9 +16280,12 @@ static void roaring_inplace_merge_bulk(roaring_bitmap_t *x1,
             container_t *c1 = ra1->containers[left];
             uint8_t type2 = ra2->typecodes[right];
             container_t *c2 = ra2->containers[right];
-            if (is_xor) {
+            if (op == ROARING_MERGE_XOR || op == ROARING_MERGE_LAZY_XOR) {
                 container_t *c;
-                if (type1 == SHARED_CONTAINER_TYPE) {
+                if (op == ROARING_MERGE_LAZY_XOR) {
+                    c = roaring_lazy_ixor_pair(c1, type1, c2, type2,
+                                               &result_type);
+                } else if (type1 == SHARED_CONTAINER_TYPE) {
                     c = container_xor(c1, type1, c2, type2, &result_type);
                     shared_container_free(CAST_shared(c1));
                 } else {
@@ -15881,19 +16296,22 @@ static void roaring_inplace_merge_bulk(roaring_bitmap_t *x1,
                 } else {
                     container_free(c, result_type);
                 }
-            } else {
-                if (container_is_full(c1, type1)) {
-                    ra_append(&merged, k1, c1, type1);
-                } else {
-                    container_t *c =
-                        (type1 == SHARED_CONTAINER_TYPE)
-                            ? container_or(c1, type1, c2, type2, &result_type)
-                            : container_ior(c1, type1, c2, type2, &result_type);
-                    if (c != c1) {
-                        container_free(c1, type1);
-                    }
-                    ra_append(&merged, k1, c, result_type);
+            } else if (container_is_full(c1, type1)) {
+                ra_append(&merged, k1, c1, type1);
+            } else if (op == ROARING_MERGE_OR) {
+                container_t *c =
+                    (type1 == SHARED_CONTAINER_TYPE)
+                        ? container_or(c1, type1, c2, type2, &result_type)
+                        : container_ior(c1, type1, c2, type2, &result_type);
+                if (c != c1) {
+                    container_free(c1, type1);
                 }
+                ra_append(&merged, k1, c, result_type);
+            } else {
+                container_t *c = roaring_lazy_ior_pair(
+                    c1, type1, c2, type2, op == ROARING_MERGE_LAZY_OR_BITSET,
+                    &result_type);
+                ra_append(&merged, k1, c, result_type);
             }
             left++;
             right++;
@@ -16038,12 +16456,13 @@ void roaring_bitmap_or_inplace(roaring_bitmap_t *x1,
             s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
 
         } else if (s1 < s2) {  // s1 < s2
-            pos1++;
+            pos1 = ra_advance_until(&x1->high_low_container, s2, pos1);
             if (pos1 == length1) break;
             s1 = ra_get_key_at_index(&x1->high_low_container, (uint16_t)pos1);
 
         } else {  // s1 > s2
-            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2, false);
+            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2,
+                                       ROARING_MERGE_OR);
             return;
         }
     }
@@ -16185,7 +16604,7 @@ void roaring_bitmap_xor_inplace(roaring_bitmap_t *x1,
             } else {
                 container_free(c, result_type);
                 roaring_inplace_merge_bulk(x1, x2, pos1, pos1 + 1, pos2 + 1,
-                                           true);
+                                           ROARING_MERGE_XOR);
                 return;
             }
 
@@ -16196,12 +16615,13 @@ void roaring_bitmap_xor_inplace(roaring_bitmap_t *x1,
             s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
 
         } else if (s1 < s2) {  // s1 < s2
-            pos1++;
+            pos1 = ra_advance_until(&x1->high_low_container, s2, pos1);
             if (pos1 == length1) break;
             s1 = ra_get_key_at_index(&x1->high_low_container, (uint16_t)pos1);
 
         } else {  // s1 > s2
-            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2, true);
+            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2,
+                                       ROARING_MERGE_XOR);
             return;
         }
     }
@@ -17522,29 +17942,10 @@ void roaring_bitmap_lazy_or_inplace(roaring_bitmap_t *x1,
             container_t *c1 = ra_get_container_at_index(&x1->high_low_container,
                                                         (uint16_t)pos1, &type1);
             if (!container_is_full(c1, type1)) {
-                if ((bitsetconversion == false) ||
-                    (get_container_type(c1, type1) == BITSET_CONTAINER_TYPE)) {
-                    c1 = get_writable_copy_if_shared(c1, &type1);
-                } else {
-                    // convert to bitset
-                    container_t *old_c1 = c1;
-                    uint8_t old_type1 = type1;
-                    c1 = container_mutable_unwrap_shared(c1, &type1);
-                    c1 = container_to_bitset(c1, type1);
-                    container_free(old_c1, old_type1);
-                    type1 = BITSET_CONTAINER_TYPE;
-                }
-
                 container_t *c2 = ra_get_container_at_index(
                     &x2->high_low_container, (uint16_t)pos2, &type2);
-                container_t *c =
-                    container_lazy_ior(c1, type1, c2, type2, &result_type);
-
-                if (c != c1) {  // in this instance a new container was created,
-                                // and we need to free the old one
-                    container_free(c1, type1);
-                }
-
+                container_t *c = roaring_lazy_ior_pair(
+                    c1, type1, c2, type2, bitsetconversion, &result_type);
                 ra_set_container_at_index(&x1->high_low_container, pos1, c,
                                           result_type);
             }
@@ -17556,26 +17957,16 @@ void roaring_bitmap_lazy_or_inplace(roaring_bitmap_t *x1,
             s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
 
         } else if (s1 < s2) {  // s1 < s2
-            pos1++;
+            pos1 = ra_advance_until(&x1->high_low_container, s2, pos1);
             if (pos1 == length1) break;
             s1 = ra_get_key_at_index(&x1->high_low_container, (uint16_t)pos1);
 
         } else {  // s1 > s2
-            container_t *c2 = ra_get_container_at_index(&x2->high_low_container,
-                                                        (uint16_t)pos2, &type2);
-            // container_t *c2_clone = container_clone(c2, type2);
-            c2 = get_copy_of_container(c2, &type2, is_cow(x2));
-            if (is_cow(x2)) {
-                ra_set_container_at_index(&x2->high_low_container, pos2, c2,
-                                          type2);
-            }
-            ra_insert_new_key_value_at(&x1->high_low_container, pos1, s2, c2,
-                                       type2);
-            pos1++;
-            length1++;
-            pos2++;
-            if (pos2 == length2) break;
-            s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
+            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2,
+                                       bitsetconversion
+                                           ? ROARING_MERGE_LAZY_OR_BITSET
+                                           : ROARING_MERGE_LAZY_OR);
+            return;
         }
     }
     if (pos1 == length1) {
@@ -17691,28 +18082,17 @@ void roaring_bitmap_lazy_xor_inplace(roaring_bitmap_t *x1,
             container_t *c2 = ra_get_container_at_index(&x2->high_low_container,
                                                         (uint16_t)pos2, &type2);
 
-            // We do the computation "in place" only when c1 is not a shared
-            // container. Rationale: using a shared container safely with in
-            // place computation would require making a copy and then doing the
-            // computation in place which is likely less efficient than avoiding
-            // in place entirely and always generating a new container.
-
-            container_t *c;
-            if (type1 == SHARED_CONTAINER_TYPE) {
-                c = container_lazy_xor(c1, type1, c2, type2, &result_type);
-                shared_container_free(CAST_shared(c1));  // release
-            } else {
-                c = container_lazy_ixor(c1, type1, c2, type2, &result_type);
-            }
-
+            container_t *c =
+                roaring_lazy_ixor_pair(c1, type1, c2, type2, &result_type);
             if (container_nonzero_cardinality(c, result_type)) {
                 ra_set_container_at_index(&x1->high_low_container, pos1, c,
                                           result_type);
                 ++pos1;
             } else {
                 container_free(c, result_type);
-                ra_remove_at_index(&x1->high_low_container, pos1);
-                --length1;
+                roaring_inplace_merge_bulk(x1, x2, pos1, pos1 + 1, pos2 + 1,
+                                           ROARING_MERGE_LAZY_XOR);
+                return;
             }
             ++pos2;
             if (pos1 == length1) break;
@@ -17721,26 +18101,14 @@ void roaring_bitmap_lazy_xor_inplace(roaring_bitmap_t *x1,
             s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
 
         } else if (s1 < s2) {  // s1 < s2
-            pos1++;
+            pos1 = ra_advance_until(&x1->high_low_container, s2, pos1);
             if (pos1 == length1) break;
             s1 = ra_get_key_at_index(&x1->high_low_container, (uint16_t)pos1);
 
         } else {  // s1 > s2
-            container_t *c2 = ra_get_container_at_index(&x2->high_low_container,
-                                                        (uint16_t)pos2, &type2);
-            // container_t *c2_clone = container_clone(c2, type2);
-            c2 = get_copy_of_container(c2, &type2, is_cow(x2));
-            if (is_cow(x2)) {
-                ra_set_container_at_index(&x2->high_low_container, pos2, c2,
-                                          type2);
-            }
-            ra_insert_new_key_value_at(&x1->high_low_container, pos1, s2, c2,
-                                       type2);
-            pos1++;
-            length1++;
-            pos2++;
-            if (pos2 == length2) break;
-            s2 = ra_get_key_at_index(&x2->high_low_container, (uint16_t)pos2);
+            roaring_inplace_merge_bulk(x1, x2, pos1, pos1, pos2,
+                                       ROARING_MERGE_LAZY_XOR);
+            return;
         }
     }
     if (pos1 == length1) {
@@ -19106,6 +19474,17 @@ roaring64_bitmap_t *roaring64_bitmap_create(void) {
     return r;
 }
 
+// Frees every container of `r`, leaving the slots and the ART as they are.
+// Scans the slots rather than walking the ART: the arrays are sequential and
+// the ART is not. Every slot at or above end is free, and free slots are NULL.
+static void free_containers(roaring64_bitmap_t *r) {
+    for (uint64_t i = 0; i < r->end; ++i) {
+        if (r->containers[i] != NULL) {
+            container_free(r->containers[i], r->typecodes[i]);
+        }
+    }
+}
+
 void roaring64_bitmap_free(roaring64_bitmap_t *r) {
     if (!r) {
         return;
@@ -19119,12 +19498,7 @@ void roaring64_bitmap_free(roaring64_bitmap_t *r) {
         roaring_free(r);
         return;
     }
-    art_iterator_t it = art_init_iterator(&r->art, /*first=*/true);
-    while (it.value != NULL) {
-        leaf_t leaf = (leaf_t)*it.value;
-        container_free(get_container(r, leaf), get_typecode(leaf));
-        art_iterator_next(&it);
-    }
+    free_containers(r);
     art_free(&r->art);
     roaring_free(r->containers);
     roaring_free(r->typecodes);
@@ -19210,19 +19584,13 @@ void roaring64_bitmap_overwrite(roaring64_bitmap_t *dest,
         return;
     }
 
-    // Free dest's containers.
-    art_iterator_t it = art_init_iterator(&dest->art, /*first=*/true);
-    while (it.value != NULL) {
-        leaf_t leaf = (leaf_t)*it.value;
-        container_free(get_container(dest, leaf), get_typecode(leaf));
-        art_iterator_next(&it);
-    }
+    free_containers(dest);
     art_free(&dest->art);
 
     dest->flags = 0;
-    if (dest->capacity > 0) {
-        memset(dest->containers, 0,
-               sizeof(dest->containers[0]) * dest->capacity);
+    // Slots at or above end are already NULL.
+    if (dest->end > 0) {
+        memset(dest->containers, 0, sizeof(dest->containers[0]) * dest->end);
     }
     copy_into_empty(dest, src);
 }
@@ -19658,10 +20026,12 @@ static inline bool containerptr_roaring64_bitmap_remove(roaring64_bitmap_t *r,
     }
     if (!container_nonzero_cardinality(container2, typecode2)) {
         container_free(container2, typecode2);
-        bool erased = art_erase(&r->art, high48, (art_val_t *)leaf);
+        // art_erase writes through this pointer after freeing the node.
+        leaf_t erased_leaf = 0;
+        bool erased = art_erase(&r->art, high48, (art_val_t *)&erased_leaf);
         assert(erased);
         (void)erased;
-        remove_container(r, *leaf);
+        remove_container(r, erased_leaf);
         return true;
     }
     return false;
@@ -19765,10 +20135,11 @@ static inline void remove_range_closed_at(roaring64_bitmap_t *r, art_t *art,
         if (container2 != NULL) {
             replace_container(r, leaf, container2, typecode2);
         } else {
-            bool erased = art_erase(art, high48, NULL);
+            leaf_t erased_leaf = 0;
+            bool erased = art_erase(art, high48, (art_val_t *)&erased_leaf);
             assert(erased);
             (void)erased;
-            remove_container(r, *leaf);
+            remove_container(r, erased_leaf);
         }
     }
 }
@@ -19821,9 +20192,10 @@ void roaring64_bitmap_clear(roaring64_bitmap_t *r) {
 uint64_t roaring64_bitmap_get_cardinality(const roaring64_bitmap_t *r) {
     // Scan the pointer array rather than the ART: the arrays are sequential
     // and the ART is not. first_free is a free-list head, not a size, so
-    // after deletes live containers can sit above it; skip NULL slots.
+    // after deletes live containers can sit above it; skip NULL slots. Every
+    // slot at or above end is free.
     uint64_t cardinality = 0;
-    for (uint64_t i = 0; i < r->capacity; ++i) {
+    for (uint64_t i = 0; i < r->end; ++i) {
         if (r->containers[i] != NULL) {
             cardinality +=
                 container_get_cardinality(r->containers[i], r->typecodes[i]);
@@ -20154,8 +20526,9 @@ bool roaring64_bitmap_internal_validate(const roaring64_bitmap_t *r,
     if (!roaring64_slots_internal_validate(r, reason)) {
         return false;
     }
-    // Every container must belong to exactly one leaf: copies keep the slot
-    // indices, and freeing goes through the leaves.
+    // Every container must belong to exactly one leaf, and every leaf to its
+    // own slot: copies keep the slot indices, and freeing and the cardinality
+    // scan the slots, so a slot outside the ART would be freed or counted.
     roaring64_validate_context_t ctx;
     ctx.r = r;
     ctx.num_leaves = 0;
@@ -20348,8 +20721,9 @@ void roaring64_bitmap_and_inplace(roaring64_bitmap_t *r1,
                 }
                 if (!container_nonzero_cardinality(container2, typecode2)) {
                     container_free(container2, typecode2);
-                    art_iterator_erase(&it1, NULL);
-                    remove_container(r1, *leaf1);
+                    leaf_t erased_leaf = 0;
+                    art_iterator_erase(&it1, (art_val_t *)&erased_leaf);
+                    remove_container(r1, erased_leaf);
                 } else {
                     if (container2 != container) {
                         replace_container(r1, leaf1, container2, typecode2);
@@ -20659,10 +21033,12 @@ void roaring64_bitmap_xor_inplace(roaring64_bitmap_t *r1,
 
                 if (!container_nonzero_cardinality(container2, typecode2)) {
                     container_free(container2, typecode2);
-                    bool erased = art_iterator_erase(&it1, NULL);
+                    leaf_t erased_leaf = 0;
+                    bool erased =
+                        art_iterator_erase(&it1, (art_val_t *)&erased_leaf);
                     assert(erased);
                     (void)erased;
-                    remove_container(r1, *leaf1);
+                    remove_container(r1, erased_leaf);
                 } else {
                     if (container2 != container1) {
                         replace_container(r1, leaf1, container2, typecode2);
@@ -20786,10 +21162,12 @@ void roaring64_bitmap_andnot_inplace(roaring64_bitmap_t *r1,
 
                 if (!container_nonzero_cardinality(container2, typecode2)) {
                     container_free(container2, typecode2);
-                    bool erased = art_iterator_erase(&it1, NULL);
+                    leaf_t erased_leaf = 0;
+                    bool erased =
+                        art_iterator_erase(&it1, (art_val_t *)&erased_leaf);
                     assert(erased);
                     (void)erased;
-                    remove_container(r1, *leaf1);
+                    remove_container(r1, erased_leaf);
                 } else {
                     if (container2 != container1) {
                         replace_container(r1, leaf1, container2, typecode2);
@@ -20873,11 +21251,12 @@ static void roaring64_flip_leaf_inplace(roaring64_bitmap_t *r, uint8_t high48[],
     if (container_nonzero_cardinality(container2, typecode2)) {
         replace_container(r, leaf, container2, typecode2);
     } else {
-        bool erased = art_erase(&r->art, high48, NULL);
+        leaf_t erased_leaf = 0;
+        bool erased = art_erase(&r->art, high48, (art_val_t *)&erased_leaf);
         assert(erased);
         (void)erased;
         container_free(container2, typecode2);
-        remove_container(r, *leaf);
+        remove_container(r, erased_leaf);
     }
 }
 

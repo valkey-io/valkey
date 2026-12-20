@@ -1474,7 +1474,9 @@ sds createStreamIDString(streamID *id) {
  * in the standard <ms>-<seq> format, using the simple string protocol
  * of REPL. */
 void addReplyStreamID(client *c, streamID *id) {
-    addReplyBulkSds(c, createStreamIDString(id));
+    char buf[STREAM_ID_STR_LEN];
+    int len = streamID2string(buf, id);
+    addReplyBulkCBuffer(c, buf, len);
 }
 
 void setDeferredReplyStreamID(client *c, void *dr, streamID *id) {

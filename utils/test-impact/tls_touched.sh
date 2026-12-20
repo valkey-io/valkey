@@ -25,18 +25,19 @@ guarded() {
 
 # the changed lines: "+ path line" in head, "- path line" in base (a pure deletion: the line it follows)
 changed=$(awk '
-  /^\+\+\+ / { f = ($2 == "/dev/null") ? $2 : substr($2, 3); next }
-  /^--- /     { g = ($2 == "/dev/null") ? $2 : substr($2, 3); next }
+  # the whole name (git ends one that has a space with a tab)
+  /^\+\+\+ / { f = ($0 == "+++ /dev/null") ? "/dev/null" : substr($0, 7); sub(/\t$/, "", f); next }
+  /^--- /     { g = ($0 == "--- /dev/null") ? "/dev/null" : substr($0, 7); sub(/\t$/, "", g); next }
   /^@@/ {
     split($2, o, ","); split($3, p, ",")
     os = substr(o[1], 2); oc = (2 in o) ? o[2] : 1
     ps = substr(p[1], 2); pc = (2 in p) ? p[2] : 1
-    for (i = 0; i < oc; i++) print "-", g, os + i
-    for (i = 0; i < pc; i++) print "+", f, ps + i
-    if (pc == 0) print "+", f, ps
+    for (i = 0; i < oc; i++) print "-\t" g "\t" os + i
+    for (i = 0; i < pc; i++) print "+\t" f "\t" ps + i
+    if (pc == 0) print "+\t" f "\t" ps
   }' <<< "$diff")
 
-while read -r side path _; do
+while IFS=$'\t' read -r side path _; do
   case $path in src/tls.c | src/tls.h) echo true; exit 0 ;; esac
 done <<< "$changed"
 
@@ -44,12 +45,14 @@ for side in + -; do
   rev=$head; [ "$side" = - ] && rev=$base
   while read -r path; do
     [ -z "$path" ] || [ "$path" = /dev/null ] && continue
+    # a path it can't read there (git quotes unusual names): can't tell
+    git cat-file -e "$rev:$path" 2>/dev/null || { echo true; exit 0; }
     lines=$(guarded "$rev" "$path")
     [ -n "$lines" ] || continue
-    if awk -v s="$side" -v p="$path" '$1 == s && $2 == p { print $3 }' <<< "$changed" \
+    if awk -F'\t' -v s="$side" -v p="$path" '$1 == s && $2 == p { print $3 }' <<< "$changed" \
          | grep -qxF -f <(echo "$lines"); then
       echo true; exit 0
     fi
-  done < <(awk -v s="$side" '$1 == s { print $2 }' <<< "$changed" | sort -u)
+  done < <(awk -F'\t' -v s="$side" '$1 == s { print $2 }' <<< "$changed" | sort -u)
 done
 echo false

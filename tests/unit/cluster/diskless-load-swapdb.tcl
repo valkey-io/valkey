@@ -92,3 +92,60 @@ test "Main db not affected when fail to diskless load" {
 }
 
 } ;# start_cluster
+
+# Start a full sync with the same replication ID, so that replica R 1
+# async loads it, and wait until the load is in progress.
+proc start_async_loading {} {
+    R 1 config set repl-diskless-load swapdb
+    R 1 config set dual-channel-replication-enabled no
+    R 1 config set loading-process-events-interval-bytes 1024
+    R 1 config set key-load-delay 1000
+    R 0 config set repl-diskless-sync yes
+    R 0 config set repl-diskless-sync-delay 0
+    R 0 config set rdbcompression no
+    R 0 debug populate 2000 key 1000
+    wait_for_ofs_sync [Rn 0] [Rn 1]
+
+    R 0 multi
+    R 0 client kill type replica
+    R 0 config set repl-backlog-size 16384
+    for {set j 0} {$j < 10} {incr j} {
+        R 0 set "{big}$j" [string repeat A 16384]
+    }
+    R 0 exec
+
+    wait_for_condition 100 100 {
+        [s -1 async_loading] eq 1
+    } else {
+        fail "Replica didn't get into async_loading mode"
+    }
+}
+
+proc finish_async_loading {} {
+    R 1 config set key-load-delay 0
+    wait_for_condition 100 100 {
+        [s -1 async_loading] eq 0
+    } else {
+        fail "Replica didn't finish async loading"
+    }
+}
+
+start_cluster 1 1 {tags {external:skip cluster}} {
+    test "CLUSTER RESET is refused during async loading" {
+        start_async_loading
+        assert_error {*LOADING*} {R 1 cluster reset soft}
+        finish_async_loading
+        assert_equal PONG [R 1 ping]
+    }
+}
+
+start_cluster 1 1 {tags {external:skip cluster}} {
+    test "Replica survives its replication link being closed during async loading" {
+        start_async_loading
+        # Scripts skip the NO_ASYNC_LOADING check, so this takeover closes
+        # the connection the load is reading from.
+        R 1 eval {return server.call('cluster', 'failover', 'takeover')} 0
+        finish_async_loading
+        assert_equal PONG [R 1 ping]
+    }
+}

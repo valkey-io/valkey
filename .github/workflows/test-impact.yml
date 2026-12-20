@@ -25,21 +25,33 @@ permissions:
 
 jobs:
   record:
-    if: vars.TEST_IMPACT != 'off'
+    # the daily run, as the other scheduled workflows, in valkey-io/valkey only
+    if: vars.TEST_IMPACT != 'off' && (github.event_name != 'schedule' || github.repository == 'valkey-io/valkey')
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
       - name: Checkout Valkey
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install build and test tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q lcov tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
+        run: sudo apt-get update -q && sudo apt-get install -y -q lcov tcl8.6 tclx pkg-config libgtest-dev libgmock-dev libssl-dev libzstd-dev
       - name: Build with coverage
-        # gcc and gcov, as `make lcov`
+        # gcc and gcov, as `make lcov`, built as the pull request jobs build (TLS, zstd), with
+        # coverage in deps/lua (LUA_COVERAGE) too. The Lua module's Makefile doesn't read
+        # SERVER_CFLAGS: it is rebuilt with coverage, and the second make relinks against it.
         run: |
-          make -j"$(nproc)" all-with-unit-tests \
-            SERVER_CFLAGS='--coverage -DCOVERAGE_TEST' SERVER_LDFLAGS='--coverage' LDFLAGS='--coverage'
+          build() {
+            make -j"$(nproc)" all-with-unit-tests BUILD_TLS=yes BUILD_ZSTD=yes LUA_COVERAGE=yes \
+              SERVER_CFLAGS='--coverage -DCOVERAGE_TEST' SERVER_LDFLAGS='--coverage' LDFLAGS='--coverage'
+          }
+          build
+          make -C src/modules/lua clean
+          make -C src/modules/lua OPTIMIZATION='-O3 -fno-omit-frame-pointer' CFLAGS='--coverage'
+          build
+          for f in src/compression_zstd.gcno src/modules/lua/script_lua.gcno deps/lua/src/lapi.gcno; do
+            [ -f "$f" ] || { echo "::error::no $f: coverage doesn't reach it"; exit 1; }
+          done
       - name: Record coverage
-        uses: FalkorDB/auryn-test-impact@b0c803c698ff989de28f8e8b612b76d00b8fc0b2 # v1.5.1
+        uses: FalkorDB/auryn-test-impact@ff6f8d1b5afb2afb31495ace2a9c9f3cf30a960e # v1.5.2
         with:
           auryn-version: 1.8.0
           default-branch: unstable

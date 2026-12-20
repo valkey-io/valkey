@@ -24,6 +24,8 @@ tail -5 "$prof/gtest.log" >&2
 if [ $rc -ne 0 ]; then
   mkdir -p "$work/failed"; cp "$prof/gtest.log" "$work/failed/$(basename "$id").log"
 fi
-"$root/utils/test-impact/lcov_from.sh" "$prof/gcov" "$out"
+if ! lerr=$("$root/utils/test-impact/lcov_from.sh" "$prof/gcov" "$out" 2>&1); then  # coverage lost: record it as failed
+  mkdir -p "$work/failed"; printf 'coverage extraction failed:\n%s\n' "$lerr" >> "$work/failed/$(basename "$id").log"; [ $rc -ne 0 ] || rc=1
+fi
 rm -rf "$prof"
 exit $rc

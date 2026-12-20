@@ -19,18 +19,24 @@ case $kind in
   tcl)
     files=(); for id in ${ids[@]+"${ids[@]}"}; do case $id in tests/*.tcl) files+=("$id") ;; esac; done
     echo "test impact: ${#files[@]} of $(ls tests/unit/*.tcl tests/unit/type/*.tcl tests/unit/cluster/*.tcl tests/integration/*.tcl | wc -l) test files selected"
-    [ ${#files[@]} -eq 0 ] && exit 0
+    # the `always` tests are in every selection: none at all means the handoff broke
+    [ ${#files[@]} -eq 0 ] && exec "${TIA_RUNTEST:-./runtest}" "$@"
     single=(); for f in "${files[@]}"; do f=${f#tests/}; single+=(--single "${f%.tcl}"); done
     exec "${TIA_RUNTEST:-./runtest}" "$@" "${single[@]}"
     ;;
   unit)
     files=(); for id in ${ids[@]+"${ids[@]}"}; do case $id in src/unit/*) files+=("$id") ;; esac; done
     echo "test impact: ${#files[@]} of $(ls src/unit/test_*.cpp src/unit/example_tests.cpp | wc -l) unit test files selected"
-    [ ${#files[@]} -eq 0 ] && exit 0
-    # their TEST* suites, each test in a process of its own as `make test-unit` runs them
-    filter=$(grep -hoE '^\s*(TYPED_)?TEST(_F|_P)?\(\s*[A-Za-z0-9_]+' "${files[@]}" | sed -E 's/.*\(\s*//' | sort -u \
-             | while read -r s; do printf '%s.*:*/%s.*:' "$s" "$s"; done)
-    [ -n "$filter" ] || exit 0
+    [ ${#files[@]} -eq 0 ] && exit 0   # no unit test runs the changed code
+    # their TEST* suites, each test in a process of its own as `make test-unit` runs them; a file
+    # that can't be read or names no suite runs them all
+    suites=()
+    for f in "${files[@]}"; do
+      s=$(grep -hoE '^\s*(TYPED_)?TEST(_F|_P)?\(\s*[A-Za-z0-9_]+' "$f" | sed -E 's/.*\(\s*//') || exec make test-unit
+      [ -n "$s" ] || exec make test-unit
+      while read -r x; do suites+=("$x"); done <<< "$s"
+    done
+    filter=$(printf '%s\n' "${suites[@]}" | sort -u | while read -r s; do printf '%s.*:*/%s.*:' "$s" "$s"; done)
     cd src/unit && exec python3 ../../deps/gtest-parallel/gtest_parallel.py ./valkey-unit-gtests \
       --timeout_per_test 300 --gtest_filter="${filter%:}"
     ;;

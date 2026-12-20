@@ -40,7 +40,8 @@ jobs:
   # Coverage is recorded without TLS, so it can't see TLS-only code: a change to it runs the whole
   # suite in the TLS job (tls-run-all).
   test-impact:
-    if: github.event_name == 'pull_request' && vars.TEST_IMPACT != 'off'
+    # coverage is recorded on unstable only: a pull request to another branch runs everything
+    if: github.event_name == 'pull_request' && github.base_ref == 'unstable' && vars.TEST_IMPACT != 'off'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: true
@@ -54,28 +55,20 @@ jobs:
     steps:
       - name: Checkout Valkey
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2 # the pull request merged into its base, and that base (HEAD^1)
+      - name: TLS-only code changed?
+        id: tls
+        # a change to src/tls.[ch], or inside a USE_OPENSSL / BUILD_TLS block; true when it can't tell
+        run: echo "run-all=$(utils/test-impact/tls_touched.sh HEAD^1 HEAD)" >> "$GITHUB_OUTPUT"
       - name: Select tests
         id: select
-        uses: FalkorDB/auryn-test-impact@b0c803c698ff989de28f8e8b612b76d00b8fc0b2 # v1.5.1
+        uses: FalkorDB/auryn-test-impact@ff6f8d1b5afb2afb31495ace2a9c9f3cf30a960e # v1.5.2
         with:
           auryn-version: 1.8.0
           default-branch: unstable
           graph: valkey
           comment: true
-      - name: TLS-only code changed?
-        id: tls
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FILES_URL: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
-        run: |
-          # when the files can't be listed, the TLS job runs everything
-          if ! files=$(gh api "$FILES_URL" --paginate --jq '.[].filename'); then
-            echo "run-all=true" >> "$GITHUB_OUTPUT"
-          elif grep -qE '^src/tls\.[ch]$' <<< "$files"; then
-            echo "run-all=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run-all=false" >> "$GITHUB_OUTPUT"
-          fi
 
   test-ubuntu-latest:
     needs: test-impact

@@ -3,7 +3,8 @@
 #   lcov_from.sh <prefix dir> <lcov out>
 # The run wrote its .gcda files under <prefix dir> (GCOV_PREFIX), at their objects' absolute
 # paths; their .gcno files, from the build, are copied beside them and lcov reads the pair.
-# No data -> an empty LCOV ("ran, covered nothing").
+# No data -> an empty LCOV ("ran, covered nothing"). lcov failing -> exit 1, so the test is recorded
+# as failed (and runs on every pull request until a recording succeeds), never as covering nothing.
 set -u
 d=$1 out=$2
 found=0
@@ -18,5 +19,5 @@ if TMPDIR=$t lcov -q --capture --directory "$d" --output-file "$t/out.info" \
      --ignore-errors mismatch,mismatch,negative,unused,source,gcov,inconsistent > "$t/lcov.log" 2>&1; then
   cp "$t/out.info" "$out"
 else
-  tail -3 "$t/lcov.log" >&2; printf 'TN:\n' > "$out"
+  grep -E 'ERROR|error' "$t/lcov.log" | tail -5 >&2; tail -3 "$t/lcov.log" >&2; printf 'TN:\n' > "$out"; exit 1
 fi

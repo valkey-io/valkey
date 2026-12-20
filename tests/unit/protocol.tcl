@@ -473,6 +473,7 @@ start_server {tags {"protocol network external:skip"} overrides {loglevel verbos
         # while the query buffer itself holds only that command. The log
         # must not print bytes past the end of the query buffer, which can
         # be leftovers from another connection in the shared buffer.
+        reconnect
         test_config_set r client-query-buffer-limit 1048576
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
@@ -493,14 +494,19 @@ start_server {tags {"protocol network external:skip"} overrides {loglevel verbos
         }
         set info [lsearch -inline [split [r client list] "\r\n"] "*name=qbuf-victim *"]
         regexp {multi-mem=(\d+)} $info -> multi_mem
-        # Land the queued total 3 bytes below the limit; the 6-byte PING
-        # below then crosses it with only its own bytes in the query buffer.
-        set final_len [expr {1048576 - 3 - $multi_mem - 4 - $overhead}]
+        # Land the queued total 32 bytes below the limit. While the final
+        # SET is being read, its wire form (final_len + 30 bytes) sits in
+        # the query buffer on top of the queued total, so the peak is
+        # limit + 23 - overhead - 32: below the limit even where a pointer
+        # is 4 bytes and overhead is only 12. The 40-byte inline PING below
+        # then crosses it with only its own bytes in the query buffer,
+        # still shorter than the 64 bytes the log samples.
+        set final_len [expr {1048576 - 32 - $multi_mem - 4 - $overhead}]
         $rd set k [string repeat b $final_len]
         assert_equal QUEUED [$rd read]
-        $rd write "PING\r\n"
+        $rd write "PING [string repeat x 33]\r\n"
         $rd flush
-        wait_for_log_messages 0 {"*max query buffer length:*qbuf initial bytes: \"PING\\\\r\\\\n\")"} 0 50 100
+        wait_for_log_messages 0 {"*max query buffer length:*qbuf initial bytes: \"PING xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\\r\\\\n\")"} 0 50 100
     }
 }
 

@@ -274,7 +274,7 @@ void restoreCommand(client *c) {
     }
 
     bool discarded_idmp = false;
-    unsigned long long discarded_nack = 0;
+    unsigned long long reassigned_nack = 0;
     obj = rdbLoadObject(type,
                         rdbIsForeignVersion(rdbver) ? rdbver : 0,
                         &payload,
@@ -284,7 +284,7 @@ void restoreCommand(client *c) {
                         RDBFLAGS_NONE,
                         0,
                         &discarded_idmp,
-                        &discarded_nack);
+                        &reassigned_nack);
     /* Every foreign payload is re-serialized to a native DUMP below, so a
      * truncated or trailing-byte payload must not slip through: the object must
      * consume exactly up to the 10-byte DUMP footer. This applies to every
@@ -311,7 +311,7 @@ void restoreCommand(client *c) {
         return;
     }
     if (discarded_idmp) rdbLogDiscardedRedisStreamIdmp(objectGetVal(key));
-    if (discarded_nack) rdbLogDiscardedRedisStreamNackZone(objectGetVal(key), discarded_nack);
+    if (reassigned_nack) rdbLogReassignedRedisStreamNackZone(objectGetVal(key), reassigned_nack);
 
     /* Remove the old key if needed. */
     int deleted = 0;

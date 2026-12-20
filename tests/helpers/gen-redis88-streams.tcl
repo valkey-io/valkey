@@ -54,8 +54,9 @@ $r xgroup createconsumer no-entries group inactive
 
 # "nacked": the type-27 NACK zone. "owner" owns 1-1; 2-2 and 3-3 are forced
 # into the group PEL with no consumer (the NACK zone); 4-4 stays undelivered.
-# Valkey cannot represent unowned pending entries, so it drops 2-2 and 3-3 on
-# import and keeps 1-1 owned by "owner".
+# Valkey cannot represent unowned pending entries, so on import it assigns 2-2
+# and 3-3 to the placeholder consumer __redis_nack_zone__ and keeps 1-1 owned
+# by "owner".
 $r xadd nacked 1-1 f a
 $r xadd nacked 2-2 f b
 $r xadd nacked 3-3 f c

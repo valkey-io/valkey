@@ -245,9 +245,24 @@ tags {"rdb stream external:skip"} {
 
 # Redis 8.8+ saves streams as RDB type 27 (RDB_TYPE_STREAM_LISTPACKS_5). These
 # fixtures are genuine Redis 8.8.4 SAVE/DUMP outputs. Type 27 adds a per-group
-# NACK zone of pending entries with no consumer owner; Valkey has no such state
-# and drops those entries on import (as XGROUP DELCONSUMER would), keeping the
-# stream entries and every consumer-owned pending entry.
+# NACK zone of pending entries with no consumer owner; Valkey has no such state,
+# so on import those entries are assigned to a placeholder consumer
+# (__redis_nack_zone__). They stay pending and claimable, so a message returned
+# for redelivery is not silently acknowledged.
+
+# The "nacked" fixture's pending entries after import: 1-1 is still owned by
+# "owner" with its delivery count, and the unowned 2-2 and 3-3 belong to the
+# placeholder with Redis' delivery count of 0.
+proc assert_nacked_pending {pending} {
+    assert_equal 3 [llength $pending]
+    assert_equal {1-1 owner} [lrange [lindex $pending 0] 0 1]
+    assert_equal 1 [lindex $pending 0 3]
+    foreach i {1 2} id {2-2 3-3} {
+        assert_equal [list $id __redis_nack_zone__] [lrange [lindex $pending $i] 0 1]
+        assert_equal 0 [lindex $pending $i 3]
+    }
+}
+
 tags {"rdb stream external:skip"} {
     set path88 [tmpdir redis-rdb-streams-88]
     file copy tests/assets/redis-8.8-streams.rdb [file join $path88 dump.rdb]
@@ -265,20 +280,18 @@ tags {"rdb stream external:skip"} {
             assert_equal 21 $type
         }
 
-        test {Type-27 NACK zone is dropped on import; owned pending and entries kept} {
+        test {Type-27 NACK zone is assigned to a placeholder consumer on import} {
             # "nacked": owner owns 1-1; 2-2 and 3-3 were unowned (XNACK FORCE);
-            # 4-4 was never delivered. All four entries survive, but the two
-            # unowned pending entries lose their pending status.
+            # 4-4 was never delivered. All four entries survive, and the two
+            # unowned pending entries stay pending under the placeholder.
             assert_equal [dict get $expected88 nacked entries] [r xrange nacked - +]
-            # exactly one pending entry remains: 1-1, still owned by "owner",
-            # with its delivery count preserved -- not merely a count of one.
-            set pending [r xpending nacked g - + 10]
-            assert_equal 1 [llength $pending]
-            assert_equal {1-1 owner} [lrange [lindex $pending 0] 0 1]
-            assert_equal 1 [lindex $pending 0 3]
+            assert_nacked_pending [r xpending nacked g - + 10]
+            set consumers [r xinfo consumers nacked g]
+            assert_equal 2 [llength $consumers]
+            assert_equal {name __redis_nack_zone__ pending 2} [lrange [lindex $consumers 0] 0 3]
             # One per-key warning plus the end-of-load summary both match.
             assert_equal 2 [count_log_message 0 "unowned pending entries"]
-            verify_log_message 0 "*discarded unowned pending entries from 1 Redis streams*" 0
+            verify_log_message 0 "*assigned unowned pending entries to consumer '__redis_nack_zone__' in 1 Redis streams*" 0
         }
 
         test {Imported type-27 streams remain writable and persist in Valkey format} {
@@ -286,14 +299,21 @@ tags {"rdb stream external:skip"} {
             r save
             r debug reload
             assert_equal 5 [r xlen nacked]
-            # exactly one pending entry remains: 1-1, still owned by "owner",
-            # with its delivery count preserved -- not merely a count of one.
-            set pending [r xpending nacked g - + 10]
-            assert_equal 1 [llength $pending]
-            assert_equal {1-1 owner} [lrange [lindex $pending 0] 0 1]
-            assert_equal 1 [lindex $pending 0 3]
+            assert_nacked_pending [r xpending nacked g - + 10]
             assert_equal after-streams [r get sentinel]
         } {} {needs:debug}
+
+        test {Imported NACK zone entries can be claimed with XAUTOCLAIM} {
+            # The placeholder's entries carry Redis' zero delivery time, so any
+            # min-idle-time claims them; their delivery count then becomes 1.
+            set claimed [r xautoclaim nacked g worker 0 2-2 count 2]
+            assert_equal {2-2 3-3} [list [lindex $claimed 1 0 0] [lindex $claimed 1 1 0]]
+            set pending [r xpending nacked g - + 10]
+            foreach i {1 2} id {2-2 3-3} {
+                assert_equal [list $id worker] [lrange [lindex $pending $i] 0 1]
+                assert_equal 1 [lindex $pending $i 3]
+            }
+        }
     }
 
     start_server {overrides {rdb-version-check relaxed}} {
@@ -306,16 +326,11 @@ tags {"rdb stream external:skip"} {
             assert_equal 21 $type
         }
 
-        test {RESTORE of a type-27 stream drops the NACK zone and warns} {
+        test {RESTORE of a type-27 stream assigns the NACK zone and warns} {
             set warnings [count_log_message 0 "unowned pending entries"]
             assert_equal OK [r restore nacked 0 [binary format H* [dict get $dumps88 nacked]]]
             assert_equal [dict get $expected88 nacked entries] [r xrange nacked - +]
-            # exactly one pending entry remains: 1-1, still owned by "owner",
-            # with its delivery count preserved -- not merely a count of one.
-            set pending [r xpending nacked g - + 10]
-            assert_equal 1 [llength $pending]
-            assert_equal {1-1 owner} [lrange [lindex $pending 0] 0 1]
-            assert_equal 1 [lindex $pending 0 3]
+            assert_nacked_pending [r xpending nacked g - + 10]
             assert_equal [expr {$warnings + 1}] [count_log_message 0 "unowned pending entries"]
         }
 

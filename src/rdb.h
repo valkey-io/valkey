@@ -170,6 +170,9 @@ enum RdbType {
  *     trailer. Redis 8.8 and later always save streams as type 27, never 26. */
 #define RDB_TYPE_REDIS_STREAM_LISTPACKS_4 26
 #define RDB_TYPE_REDIS_STREAM_LISTPACKS_5 27
+/* Consumer that owns a Redis type-27 stream's unowned (NACK zone) pending
+ * entries after import; Valkey has no pending entry without an owner. */
+#define RDB_REDIS_NACK_ZONE_CONSUMER "__redis_nack_zone__"
 
 static inline bool rdbIsSupportedForeignType(int rdbver, int type) {
     /* A Redis type number is only meaningful under a Redis RDB version;
@@ -269,9 +272,9 @@ robj *rdbLoadObject(int rdbtype,
                     int rdbflags,
                     mstime_t now,
                     bool *idmp_discarded,
-                    unsigned long long *nack_discarded);
+                    unsigned long long *nack_reassigned);
 void rdbLogDiscardedRedisStreamIdmp(sds key);
-void rdbLogDiscardedRedisStreamNackZone(sds key, unsigned long long entries);
+void rdbLogReassignedRedisStreamNackZone(sds key, unsigned long long entries);
 void backgroundSaveDoneHandler(int exitcode, int bysignal);
 int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid, int rdbver);
 ssize_t rdbSaveSingleModuleAux(rio *rdb, int when, moduleType *mt);

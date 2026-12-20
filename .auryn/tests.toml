@@ -13,8 +13,11 @@ jobs = 8
 timeout = 2400
 # --no-latency: latency limits are for the real build, not the slower coverage one (PR runs keep them)
 env = { RUNTEST_ARGS = "--tags -slow --no-latency" }
-# random commands: what they reach changes from run to run, so every pull request runs them
-always = ["tests/unit/fuzzer.tcl", "tests/integration/corrupt-dump-fuzzer.tcl"]
+# Every pull request runs these: the fuzzers send random commands, so what they reach changes from
+# run to run; logging.tcl tests the crash report, whose server dies before gcov writes its data;
+# tls.tcl tests code that runs only with --tls, which the recording doesn't use. All take seconds.
+always = ["tests/unit/fuzzer.tcl", "tests/integration/corrupt-dump-fuzzer.tcl",
+          "tests/integration/logging.tcl", "tests/unit/tls.tcl"]
 
 # The C++ unit tests (`make test-unit`): one test per src/unit file, its TEST* suites.
 [[runner]]

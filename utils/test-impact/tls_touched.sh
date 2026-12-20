@@ -10,10 +10,17 @@ diff=$(git diff -U0 --no-color "$base" "$head" -- '*.c' '*.h') || { echo true; e
 
 # guarded <rev> <path>: the line numbers inside a TLS-conditional block, one per line
 guarded() {
+  # a directive continued with \ is read whole; an #elif naming TLS marks the rest of its block
   git show "$1:$2" 2>/dev/null | awk '
-    /^[ \t]*#[ \t]*if/   { t = (n > 0 && s[n]) || ($0 ~ /USE_OPENSSL|BUILD_TLS/); s[++n] = t }
-    { if (n > 0 && s[n]) print NR }
-    /^[ \t]*#[ \t]*endif/ { if (n > 0) n-- }'
+    { if (l != "") { l = l " " $0 } else { l = $0; first = NR } }
+    l ~ /^[ \t]*#/ && /\\$/ { next }
+    {
+      if (l ~ /^[ \t]*#[ \t]*if/) { t = (n > 0 && s[n]) || (l ~ /USE_OPENSSL|BUILD_TLS/); s[++n] = t }
+      else if (n > 0 && l ~ /^[ \t]*#[ \t]*elif/ && l ~ /USE_OPENSSL|BUILD_TLS/) s[n] = 1
+      if (n > 0 && s[n]) for (i = first; i <= NR; i++) print i
+      if (n > 0 && l ~ /^[ \t]*#[ \t]*endif/) n--
+      l = ""
+    }'
 }
 
 # the changed lines: "+ path line" in head, "- path line" in base (a pure deletion: the line it follows)

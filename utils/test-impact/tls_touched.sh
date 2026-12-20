@@ -10,9 +10,18 @@ diff=$(git diff -U0 --no-color "$base" "$head" -- '*.c' '*.h') || { echo true; e
 
 # guarded <rev> <path>: the line numbers inside a TLS-conditional block, one per line
 guarded() {
-  # a directive continued with \ is read whole; an #elif naming TLS marks the rest of its block
+  # a directive continued with \ is read whole; an #elif naming TLS marks the rest of its block;
+  # what's inside a /* */ comment is no directive
   git show "$1:$2" 2>/dev/null | awk '
-    { if (l != "") { l = l " " $0 } else { l = $0; first = NR } }
+    function code(x,   out, i) {
+      out = ""
+      while (x != "") {
+        if (inc) { i = index(x, "*/"); if (!i) return out; x = substr(x, i + 2); inc = 0; out = out " " }
+        else { i = index(x, "/*"); if (!i) return out x; out = out substr(x, 1, i - 1); x = substr(x, i + 2); inc = 1 }
+      }
+      return out
+    }
+    { c = code($0); if (l != "") { l = l " " c } else { l = c; first = NR } }
     l ~ /^[ \t]*#/ && /\\$/ { next }
     {
       if (l ~ /^[ \t]*#[ \t]*if/) { t = (n > 0 && s[n]) || (l ~ /USE_OPENSSL|BUILD_TLS/); s[++n] = t }

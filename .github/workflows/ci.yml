@@ -40,8 +40,9 @@ jobs:
   # Coverage is recorded without TLS, so it can't see TLS-only code: a change to it runs the whole
   # suite in the TLS job (tls-run-all).
   test-impact:
-    # coverage is recorded on unstable only: a pull request to another branch runs everything
-    if: github.event_name == 'pull_request' && github.base_ref == 'unstable' && vars.TEST_IMPACT != 'off'
+    # coverage is recorded on unstable only: a pull request to another branch runs everything, as
+    # does one labeled run-extra-tests (a flaky-test fix wants the full load)
+    if: github.event_name == 'pull_request' && github.base_ref == 'unstable' && vars.TEST_IMPACT != 'off' && !contains(github.event.pull_request.labels.*.name, 'run-extra-tests')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: true

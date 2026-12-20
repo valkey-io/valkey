@@ -188,10 +188,9 @@ tags {"benchmark network external:skip logreqres:skip"} {
 
         test {benchmark: a write to a closed connection exits instead of spinning} {
             r flushall
-            set old_bulk [lindex [r config get proto-max-bulk-len] 1]
             # The server rejects the first bulk header and closes the connection
             # while each client is still writing its 12 MB pipeline.
-            r config set proto-max-bulk-len 1mb
+            test_config_set r proto-max-bulk-len 1mb
             set cmd [valkeybenchmark $master_host $master_port "-c 2 -P 8 -d 1500000 -n 100 -t set"]
             set out [tmpfile bench_out]
             set rcfile [tmpfile bench_rc]
@@ -216,7 +215,6 @@ tags {"benchmark network external:skip logreqres:skip"} {
                     catch {exec kill -9 $pid}
                 }
                 file delete $out $rcfile
-                r config set proto-max-bulk-len $old_bulk
                 r flushall
             }
         }

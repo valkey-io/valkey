@@ -104,7 +104,7 @@ static void writeBaseCrc(FILE *fp, char *filename, off_t pos) {
 
 int consumeNewline(char *buf) {
     if (buf[0] != '\r' || buf[1] != '\n') {
-        ERROR("Expected \\r\\n, got: %02x%02x", buf[0], buf[1]);
+        ERROR("Expected \\r\\n, got: %02x%02x", (unsigned char)buf[0], (unsigned char)buf[1]);
         return 0;
     }
     line += 1;
@@ -112,7 +112,7 @@ int consumeNewline(char *buf) {
 }
 
 int readLong(FILE *fp, char prefix, long *target) {
-    char buf[128], *eptr;
+    char buf[128];
     epos = ftello(fp);
     if (fgets(buf, sizeof(buf), fp) == NULL) {
         return 0;
@@ -121,8 +121,17 @@ int readLong(FILE *fp, char prefix, long *target) {
         ERROR("Expected prefix '%c', got: '%c'", prefix, buf[0]);
         return 0;
     }
-    *target = strtol(buf + 1, &eptr, 10);
-    return consumeNewline(eptr);
+    char *newline = strchr(buf, '\n');
+    if (!newline || newline == buf + 1 || newline[-1] != '\r') {
+        ERROR("Expected \\r\\n at end of line");
+        return 0;
+    }
+    if (!string2l(buf + 1, newline - buf - 2, target)) {
+        ERROR("Invalid integer after '%c'", prefix);
+        return 0;
+    }
+    line += 1;
+    return 1;
 }
 
 int readBytes(FILE *fp, char *target, long length) {
@@ -181,6 +190,10 @@ int processRESP(FILE *fp, char *filename, int *out_multi) {
     char *str;
 
     if (!readArgc(fp, &argc)) return 0;
+    if (argc < 1 || argc > INT_MAX) {
+        ERROR("Invalid argument count %ld in AOF %s", argc, filename);
+        return 0;
+    }
 
     for (int i = 0; i < argc; i++) {
         if (!readString(fp, &str)) return 0;

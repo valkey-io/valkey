@@ -33,8 +33,57 @@ jobs:
           git diff --exit-code -- src/commands.def
           git ls-files --error-unmatch src/commands.def > /dev/null
 
-  test-ubuntu-latest:
+  # Test-impact analysis: picks the tests a pull request's change can affect, from the coverage
+  # .github/workflows/test-impact.yml records. On unless the repository variable TEST_IMPACT is "off".
+  # The jobs that run the Tcl suite and the unit tests run only those; when the change can't be
+  # bounded (a build file, say), or this job is off or fails, they run everything as before.
+  # Coverage is recorded without TLS, so it can't see TLS-only code: a change to it runs the whole
+  # suite in the TLS job (tls-run-all).
+  test-impact:
+    if: github.event_name == 'pull_request' && vars.TEST_IMPACT != 'off'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write # the one-line report comment; a fork's pull request gets only the step summary
+    outputs:
+      run-all: ${{ steps.select.outputs.run-all }}
+      tests: ${{ steps.select.outputs.tests }}
+      tls-run-all: ${{ steps.tls.outputs.run-all }}
+    steps:
+      - name: Checkout Valkey
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Select tests
+        id: select
+        uses: FalkorDB/auryn-test-impact@b0c803c698ff989de28f8e8b612b76d00b8fc0b2 # v1.5.1
+        with:
+          auryn-version: 1.8.0
+          default-branch: unstable
+          graph: valkey
+          comment: true
+      - name: TLS-only code changed?
+        id: tls
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES_URL: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
+        run: |
+          # when the files can't be listed, the TLS job runs everything
+          if ! files=$(gh api "$FILES_URL" --paginate --jq '.[].filename'); then
+            echo "run-all=true" >> "$GITHUB_OUTPUT"
+          elif grep -qE '^src/tls\.[ch]$' <<< "$files"; then
+            echo "run-all=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run-all=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test-ubuntu-latest:
+    needs: test-impact
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      TIA_RUN_ALL: ${{ needs.test-impact.result == 'success' && needs.test-impact.outputs.run-all || 'true' }}
+      TIA_TESTS: ${{ needs.test-impact.outputs.tests }}
     steps:
       - name: Install libbacktrace
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -54,12 +103,11 @@ jobs:
       - name: test
         run: |
           sudo apt-get install tcl8.6 tclx
-          ./runtest --verbose --tags -slow --dump-logs
+          utils/test-impact/run_selected.sh tcl --verbose --tags -slow --dump-logs
       - name: module api test
         run: CFLAGS='-Werror' ./runtest-moduleapi --verbose --dump-logs
       - name: unit tests
-        run: |
-          make test-unit
+        run: utils/test-impact/run_selected.sh unit
 
   test-ubuntu-latest-compatibility:
     runs-on: ubuntu-latest
@@ -107,7 +155,13 @@ jobs:
             --other-server-path tests/tmp/valkey-${{ matrix.server.version }}-noble-x86_64/bin/valkey-server
 
   test-ubuntu-latest-cmake-tls:
+    needs: test-impact
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      TIA_RUN_ALL: ${{ needs.test-impact.result == 'success' && needs.test-impact.outputs.tls-run-all == 'false' && needs.test-impact.outputs.run-all || 'true' }}
+      TIA_TESTS: ${{ needs.test-impact.outputs.tests }}
+      TIA_RUNTEST: ./build-release/runtest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: cmake and make
@@ -121,12 +175,17 @@ jobs:
         run: |
           sudo apt-get install -y tcl8.6 tclx tcl-tls
           ./utils/gen-test-certs.sh
-          ./build-release/runtest --verbose --tags -slow --dump-logs --tls
+          utils/test-impact/run_selected.sh tcl --verbose --tags -slow --dump-logs --tls
       - name: unit tests
         run: make -C build-release test-unit
 
   test-sanitizer-address:
+    needs: test-impact
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      TIA_RUN_ALL: ${{ needs.test-impact.result == 'success' && needs.test-impact.outputs.run-all || 'true' }}
+      TIA_TESTS: ${{ needs.test-impact.outputs.tests }}
     steps:
       - name: Install libbacktrace
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -145,12 +204,11 @@ jobs:
       - name: testprep
         run: sudo apt-get install tcl8.6 tclx -y
       - name: test
-        run: ./runtest --verbose --tags -slow --dump-logs
+        run: utils/test-impact/run_selected.sh tcl --verbose --tags -slow --dump-logs
       - name: module api test
         run: CFLAGS='-Werror' ./runtest-moduleapi --verbose --dump-logs
       - name: unit tests
-        run: |
-          make test-unit
+        run: utils/test-impact/run_selected.sh unit
 
   test-rdma:
     runs-on: ubuntu-latest

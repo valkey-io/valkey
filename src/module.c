@@ -331,6 +331,11 @@ static size_t moduleTempClientMinCount = 0; /* Min client count in pool since
  * allow thread safe contexts to execute commands at a safe moment. */
 static pthread_mutex_t moduleGIL = PTHREAD_MUTEX_INITIALIZER;
 
+/* Module threads hold this from VM_ThreadSafeContextLock to VM_ThreadSafeContextUnlock, so that no
+ * other thread locks a thread safe context while VM_Yield releases the GIL. Lock order:
+ * moduleThreadGIL, then moduleGIL. */
+static pthread_mutex_t moduleThreadGIL = PTHREAD_MUTEX_INITIALIZER;
+
 /* Function pointer type for keyspace event notification subscriptions from modules. */
 typedef int (*ValkeyModuleNotificationFunc)(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key);
 
@@ -2592,6 +2597,10 @@ int VM_BlockedClientMeasureTimeEnd(ValkeyModuleBlockedClient *bc) {
  * This API can also be used in thread safe context (while locked), and during
  * loading (in the `rdb_load` callback, in which case it'll reject commands with
  * the -LOADING error)
+ *
+ * If the caller has locked a thread safe context, the main thread can process
+ * events and change the dataset during this call, but no other thread can lock
+ * a thread safe context until the caller unlocks it.
  */
 void VM_Yield(ValkeyModuleCtx *ctx, int flags, const char *busy_reply) {
     static int yield_nesting = 0;
@@ -9623,12 +9632,16 @@ void moduleGILAfterLock(void) {
  * a blocked client connected to the thread safe context. */
 void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
     UNUSED(ctx);
+    pthread_mutex_lock(&moduleThreadGIL);
     moduleAcquireGIL();
     moduleGILAfterLock();
 }
 
 /* Similar to VM_ThreadSafeContextLock but this function
- * would not block if the server lock is already acquired.
+ * would not block if the server lock is already acquired. It also fails
+ * while another thread has a thread safe context locked, and it can fail
+ * while another thread is in VM_ThreadSafeContextLock or
+ * VM_ThreadSafeContextUnlock. In all these cases errno is EBUSY.
  *
  * If successful (lock acquired) VALKEYMODULE_OK is returned,
  * otherwise VALKEYMODULE_ERR is returned and errno is set
@@ -9636,7 +9649,11 @@ void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
 int VM_ThreadSafeContextTryLock(ValkeyModuleCtx *ctx) {
     UNUSED(ctx);
 
-    int res = moduleTryAcquireGIL();
+    int res = pthread_mutex_trylock(&moduleThreadGIL);
+    if (res == 0) {
+        res = moduleTryAcquireGIL();
+        if (res != 0) pthread_mutex_unlock(&moduleThreadGIL);
+    }
     if (res != 0) {
         errno = res;
         return VALKEYMODULE_ERR;
@@ -9662,6 +9679,7 @@ void VM_ThreadSafeContextUnlock(ValkeyModuleCtx *ctx) {
     UNUSED(ctx);
     moduleGILBeforeUnlock();
     moduleReleaseGIL();
+    pthread_mutex_unlock(&moduleThreadGIL);
 }
 
 void moduleAcquireGIL(void) {

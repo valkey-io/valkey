@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <strings.h>
+#include <errno.h>
+#include <stdatomic.h>
 
 #define UNUSED(V) ((void) V)
 
@@ -23,7 +25,7 @@ extern int VM_ReplyRaw(ValkeyModuleCtx *ctx, const char *proto, size_t proto_len
 /* used to test processing events during slow bg operation
  * accessed in main thread via yield */
 static int g_slow_bg_operation = 0;
-static int g_is_in_slow_bg_operation = 0;
+static _Atomic int g_is_in_slow_bg_operation = 0;
 
 void *sub_worker(void *arg) {
     // Get module context
@@ -137,6 +139,106 @@ int postponed_unmatched_free(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, in
     ValkeyModule_FreeThreadSafeContext(postponed_unmatched_ctx);
     postponed_unmatched_ctx = NULL;
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* Replies and returns 1 if the command runs inside MULTI or the context denies blocking. */
+static int reply_if_blocking_denied(ValkeyModuleCtx *ctx) {
+    int flags = ValkeyModule_GetContextFlags(ctx);
+    int allFlags = ValkeyModule_GetContextFlagsAll();
+    if ((allFlags & VALKEYMODULE_CTX_FLAGS_MULTI) && (flags & VALKEYMODULE_CTX_FLAGS_MULTI)) {
+        ValkeyModule_ReplyWithSimpleString(ctx, "Blocked client is not supported inside multi");
+        return 1;
+    }
+    if ((allFlags & VALKEYMODULE_CTX_FLAGS_DENY_BLOCKING) && (flags & VALKEYMODULE_CTX_FLAGS_DENY_BLOCKING)) {
+        ValkeyModule_ReplyWithSimpleString(ctx, "Blocked client is not allowed");
+        return 1;
+    }
+    return 0;
+}
+
+/* Progress of the thread of lock_gil_thread or trylock_gil_thread: 1 when it
+ * is about to lock, plus the number of TryLock calls that failed with EBUSY. */
+static _Atomic long long g_gil_thread_progress = 0;
+
+/* Locks a thread safe context from a thread. Replies with an error if it got
+ * the lock while the thread of do_bg_rm_call was in its slow operation, which
+ * keeps its own thread safe context locked. */
+void *lock_gil_worker(void *arg) {
+    ValkeyModuleBlockedClient *bc = arg;
+    ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(bc);
+    g_gil_thread_progress = 1;
+    ValkeyModule_ThreadSafeContextLock(ctx);
+    int during_slow = g_is_in_slow_bg_operation;
+    ValkeyModule_ThreadSafeContextUnlock(ctx);
+    if (during_slow)
+        ValkeyModule_ReplyWithError(ctx, "ERR got the lock during the slow operation of another thread");
+    else
+        ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    ValkeyModule_UnblockClient(bc, NULL);
+    ValkeyModule_FreeThreadSafeContext(ctx);
+    return NULL;
+}
+
+/* Calls ValkeyModule_ThreadSafeContextTryLock from a thread until it gets the
+ * lock. Replies with an error if a call got the lock during the slow operation
+ * of do_bg_rm_call, failed without EBUSY, or no call got it in 10 seconds. The
+ * 10 seconds start again while that slow operation runs. */
+void *trylock_gil_worker(void *arg) {
+    ValkeyModuleBlockedClient *bc = arg;
+    ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(bc);
+    const char *err = "ERR TryLock did not get the lock";
+    uint64_t start = ValkeyModule_MonotonicMicroseconds();
+    g_gil_thread_progress = 1;
+    while (ValkeyModule_MonotonicMicroseconds() - start < 10 * 1000 * 1000) {
+        int res = ValkeyModule_ThreadSafeContextTryLock(ctx);
+        if (res == VALKEYMODULE_OK) {
+            err = g_is_in_slow_bg_operation ? "ERR got the lock during the slow operation of another thread" : NULL;
+            ValkeyModule_ThreadSafeContextUnlock(ctx);
+            break;
+        }
+        if (res != VALKEYMODULE_ERR || errno != EBUSY) {
+            err = "ERR TryLock failed without EBUSY";
+            break;
+        }
+        g_gil_thread_progress++;
+        if (g_is_in_slow_bg_operation) start = ValkeyModule_MonotonicMicroseconds();
+    }
+    if (err)
+        ValkeyModule_ReplyWithError(ctx, err);
+    else
+        ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    ValkeyModule_UnblockClient(bc, NULL);
+    ValkeyModule_FreeThreadSafeContext(ctx);
+    return NULL;
+}
+
+static int start_gil_thread(ValkeyModuleCtx *ctx, int argc, void *(*worker)(void *)) {
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    if (reply_if_blocking_denied(ctx)) return VALKEYMODULE_OK;
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClient(ctx, NULL, NULL, NULL, 0);
+    if (bc == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR the client cannot be blocked");
+    g_gil_thread_progress = 0;
+    pthread_t tid;
+    int res = pthread_create(&tid, NULL, worker, bc);
+    assert(res == 0);
+    pthread_detach(tid);
+    return VALKEYMODULE_OK;
+}
+
+int lock_gil_thread(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    return start_gil_thread(ctx, argc, lock_gil_worker);
+}
+
+int trylock_gil_thread(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    return start_gil_thread(ctx, argc, trylock_gil_worker);
+}
+
+int gil_thread_progress(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    UNUSED(argc);
+    return ValkeyModule_ReplyWithLongLong(ctx, g_gil_thread_progress);
 }
 
 typedef struct {
@@ -1081,6 +1183,15 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_HANDLE_FORKLESS);
 
     if (ValkeyModule_CreateCommand(ctx, "acquire_gil", acquire_gil, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "lock_gil_thread", lock_gil_thread, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "trylock_gil_thread", trylock_gil_thread, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "gil_thread_progress", gil_thread_progress, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "do_rm_call", do_rm_call,

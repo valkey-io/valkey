@@ -2402,7 +2402,6 @@ void createSharedObjects(void) {
     shared.name = createSharedString("NAME");
     shared.message = createSharedString("MESSAGE");
     shared.prepare = createSharedString("PREPARE");
-    shared.commit = createSharedString("COMMIT");
     shared.role = createSharedString("ROLE");
     shared.target = createSharedString("TARGET");
     shared.targetshard = createSharedString("TARGETSHARD");

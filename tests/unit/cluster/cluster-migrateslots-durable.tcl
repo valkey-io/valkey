@@ -183,8 +183,8 @@ proc key_tag_for_slot {slot} {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Mode "no" legacy ASM, preconditions, happy path 3-record AOF, observability,
-#    and client postpone / -TRYAGAIN fencing
+# 1. Mode "no" legacy ASM, preconditions, happy path PREPARE->FINISH AOF,
+#    observability, and client postpone / -TRYAGAIN fencing
 # ---------------------------------------------------------------------------
 start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
     appendonly yes
@@ -195,7 +195,7 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
     cluster-slot-migration-durable-handover yes
     enable-debug-command yes
 }} {
-    test "Mode no: pure legacy ASM skips PREPARE/COMMIT records (even under appendfsync no)" {
+    test "Mode no: pure legacy ASM skips PREPARE records (even under appendfsync no)" {
         config_set_all_nodes cluster-slot-migration-durable-handover no
         config_set_all_nodes appendfsync no
         set tag [durable_populate_slot 0 3 30 "legacyno"]
@@ -216,7 +216,6 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         foreach n {0 1} {
             set aof [durable_read_all_incr_aof $n]
             assert_equal -1 [string first "PREPARE" $aof]
-            assert_equal -1 [string first "COMMIT" $aof]
         }
 
         config_set_all_nodes appendfsync always
@@ -251,11 +250,6 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         assert_error "*no-appendfsync-on-rewrite no*" {R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 5 5 NODE $target_id}
         R 0 CONFIG SET no-appendfsync-on-rewrite no
 
-        # Reject aof-use-rdb-preamble no on source.
-        R 0 CONFIG SET aof-use-rdb-preamble no
-        assert_error "*aof-use-rdb-preamble yes*" {R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 5 5 NODE $target_id}
-        R 0 CONFIG SET aof-use-rdb-preamble yes
-
         # Mixed mode: source yes, target no -> ESTABLISH fails cleanly.
         R 1 CONFIG SET cluster-slot-migration-durable-handover no
         assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 5 5 NODE $target_id]
@@ -278,7 +272,7 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         R 1 CONFIG SET appendfsync always
     }
 
-    test "Happy path writes explicit 3-record AOF (PREPARE -> COMMIT -> FINISH) and updates observability" {
+    test "Happy path writes explicit PREPARE -> FINISH AOF and updates observability" {
         set tag [durable_populate_slot 0 10 35 "happy10"]
         set target_id [R 1 CLUSTER MYID]
 
@@ -303,13 +297,13 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         assert {![dict exists $sjob waiting_on_replicas]}
         assert {![dict exists $tjob waiting_on_replicas]}
 
-        # Verify Target AOF contains PREPARE -> COMMIT -> FINISH success in exact order.
+        # Verify Target AOF contains PREPARE -> FINISH success (no COMMIT) in exact order.
         set taof [durable_read_all_incr_aof 1]
         set t_prep [string first "PREPARE" $taof]
-        set t_comm [string first "COMMIT" $taof $t_prep]
-        set t_fin [string first "FINISH" $taof $t_comm]
-        assert {$t_prep != -1 && $t_comm > $t_prep && $t_fin > $t_comm}
-        assert {[string first $job_name $taof $t_comm] != -1}
+        set t_fin [string first "FINISH" $taof $t_prep]
+        assert {$t_prep != -1 && $t_fin > $t_prep}
+        assert {[string first $job_name $taof $t_prep] != -1}
+        assert_equal -1 [string first "COMMIT" $taof]
 
         # Verify Source AOF contains PREPARE (ROLE SOURCE) -> FINISH success in exact order.
         set saof [durable_read_all_incr_aof 0]
@@ -421,7 +415,7 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         durable_assert_single_owner 3 21 0
     }
 
-    test "Crash after Source PREPARE before Target COMMIT (both S and T crash): resumes via RESOLVE without re-copy" {
+    test "Crash after Source PREPARE before nodes.conf sync (both S and T crash): resumes via RESOLVE without re-copy" {
         set tag [durable_populate_slot 0 22 30 "crashmid22"]
         set target_id [R 1 CLUSTER MYID]
 
@@ -436,7 +430,7 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         durable_restart_node 0
         durable_restart_node 1
 
-        # T boots into recovering-prepared, probes S, receives PREPARED, executes Target COMMIT -> FINISH.
+        # T boots into recovering-prepared, probes S, receives PREPARED, syncs nodes.conf -> FINISH.
         durable_wait_for_slot 1 22
         durable_wait_slot_job_state 0 22 EXPORT success
         durable_wait_slot_job_state 1 22 IMPORT success
@@ -448,40 +442,31 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         durable_assert_single_owner 3 22 1
     }
 
-    test "T crashes after Target COMMIT before nodes.conf: unconditionally claims slot even while S is down" {
-        set tag [durable_populate_slot 0 23 30 "commit23"]
+    test "T crashes after FAILOVER-GRANTED before nodes.conf: recovers via RESOLVE PREPARED without re-copy" {
+        set tag [durable_populate_slot 0 23 30 "takeover23"]
         set target_id [R 1 CLUSTER MYID]
 
-        R 1 DEBUG SLOTMIGRATION CRASH-AT AFTER_TARGET_COMMIT_BEFORE_NODES_CONF
+        R 1 DEBUG SLOTMIGRATION CRASH-AT AFTER_TARGET_PREPARE_BEFORE_TAKEOVER
         assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 23 23 NODE $target_id]
         durable_wait_node_dead 1
 
-        # Also stop S BEFORE restarting T, proving T finishes from Target COMMIT without talking to S!
-        durable_kill_node 0
+        # S stays forward-only in prepared; T restarts with open Target PREPARE,
+        # probes S via RESOLVE -> gets PREPARED -> syncs nodes.conf -> FINISH success.
+        durable_wait_slot_job_state 0 23 EXPORT prepared
         durable_restart_node 1
 
-        # T must already own slot 23 and serve all 30 keys immediately upon boot (even while S is dead).
         durable_wait_for_slot 1 23
-        assert_equal "success" [dict get [durable_get_job 1 23 IMPORT] state]
-        assert_equal OK [R 1 CONFIG SET cluster-require-full-coverage no]
-        wait_for_condition 100 100 {
-            [CI 1 cluster_state] eq "ok"
-        } else {
-            fail "Node 1 did not reach cluster_state ok with node 2 while S is down"
-        }
-        durable_verify_slot_keys 1 23 30 "commit23" $tag
-        assert_equal OK [R 1 CONFIG SET cluster-require-full-coverage yes]
-
-        # Now restart S -> S sees T owns slot 23 and completes cleanup.
-        durable_restart_node 0
+        durable_wait_slot_job_state 1 23 IMPORT success
         durable_wait_slot_job_state 0 23 EXPORT success
         wait_for_cluster_propagation
         wait_for_cluster_state ok
+
+        durable_verify_slot_keys 1 23 30 "takeover23" $tag
         assert_equal 0 [R 0 CLUSTER COUNTKEYSINSLOT 23]
         durable_assert_single_owner 3 23 1
     }
 
-    test "T crashes after nodes.conf before FINISH success: finishes without extra epoch bump" {
+    test "T crashes after nodes.conf before FINISH success: finishes even while S is down without extra epoch bump" {
         set tag [durable_populate_slot 0 24 25 "tnc24"]
         set target_id [R 1 CLUSTER MYID]
         set t_dir [lindex [R 1 CONFIG GET dir] 1]
@@ -505,16 +490,29 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         }
         assert {$saved_epoch > 0}
 
+        # Kill S BEFORE restarting T, proving T finishes from nodes.conf + open Target PREPARE without talking to S.
+        durable_kill_node 0
         durable_restart_node 1
         durable_wait_for_slot 1 24
         durable_wait_slot_job_state 1 24 IMPORT success
+        assert_equal $saved_epoch [durable_node_config_epoch 1]
+
+        assert_equal OK [R 1 CONFIG SET cluster-require-full-coverage no]
+        wait_for_condition 100 100 {
+            [CI 1 cluster_state] eq "ok"
+        } else {
+            fail "Node 1 did not reach cluster_state ok with node 2 while S is down"
+        }
+        durable_verify_slot_keys 1 24 25 "tnc24" $tag
+        assert_equal OK [R 1 CONFIG SET cluster-require-full-coverage yes]
+
+        # Restart S -> S sees T owns slot 24 and finishes cleanup.
+        durable_restart_node 0
         durable_wait_slot_job_state 0 24 EXPORT success
         wait_for_cluster_propagation
         wait_for_cluster_state ok
-
-        assert_equal $saved_epoch [durable_node_config_epoch 1]
-        durable_verify_slot_keys 1 24 25 "tnc24" $tag
         assert_equal 0 [R 0 CLUSTER COUNTKEYSINSLOT 24]
+        durable_assert_single_owner 3 24 1
     }
 
     test "T crashes after FINISH success before PONG leaves: restarts serving and S cleans up" {
@@ -598,6 +596,56 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         durable_assert_single_owner 3 27 1
     }
 
+    test "Pure-RESP BGREWRITEAOF (aof-use-rdb-preamble no) preserves Target & Source PREPARE across restart" {
+        config_set_all_nodes aof-use-rdb-preamble no
+        set tag [durable_populate_slot 0 29 25 "respaof29"]
+        set target_id [R 1 CLUSTER MYID]
+
+        R 0 DEBUG SLOTMIGRATION HOLD-AT AFTER_PREPARE_BEFORE_GRANT
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 29 29 NODE $target_id]
+        durable_wait_slot_job_state 0 29 EXPORT prepared
+        durable_wait_slot_job_state 1 29 IMPORT prepared
+
+        assert_match "*Background append only file rewriting*" [R 0 BGREWRITEAOF]
+        assert_match "*Background append only file rewriting*" [R 1 BGREWRITEAOF]
+        wait_for_condition 100 100 {
+            [status [Rn 0] aof_rewrite_in_progress] == 0 &&
+            [status [Rn 0] aof_rewrite_scheduled] == 0 &&
+            [status [Rn 1] aof_rewrite_in_progress] == 0 &&
+            [status [Rn 1] aof_rewrite_scheduled] == 0
+        } else {
+            fail "Pure-RESP BGREWRITEAOF did not finish"
+        }
+
+        # Verify rewritten pure-RESP base.aof files contain CLUSTER SYNCSLOTS PREPARE.
+        foreach {idx role} {0 SOURCE 1 TARGET} {
+            set dir [lindex [R $idx CONFIG GET dir] 1]
+            set base_files [lsort [glob -nocomplain [file join $dir "appendonlydir" "*.base.aof"]]]
+            assert {[llength $base_files] > 0}
+            set fp [open [lindex $base_files end] r]
+            fconfigure $fp -translation binary
+            set base_data [read $fp]
+            close $fp
+            assert {[string first "PREPARE" $base_data] != -1}
+            assert {[string first $role $base_data] != -1}
+        }
+
+        durable_kill_node 0
+        durable_kill_node 1
+        durable_restart_node 0
+        durable_restart_node 1
+        durable_wait_for_slot 1 29
+        durable_wait_slot_job_state 0 29 EXPORT success
+        durable_wait_slot_job_state 1 29 IMPORT success
+        wait_for_cluster_propagation
+        wait_for_cluster_state ok
+
+        durable_verify_slot_keys 1 29 25 "respaof29" $tag
+        assert_equal 0 [R 0 CLUSTER COUNTKEYSINSLOT 29]
+        durable_assert_single_owner 3 29 1
+        config_set_all_nodes aof-use-rdb-preamble yes
+    }
+
     test "Double migration S -> T -> U and DEBUG LOADAOF / restart on T never reclaims moved slot" {
         set tag [durable_populate_slot 0 28 20 "dbl28"]
         set id1 [R 1 CLUSTER MYID]
@@ -615,7 +663,7 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         durable_wait_slot_job_state 2 28 IMPORT success
         wait_for_cluster_propagation
 
-        # Replay T's AOF (which contains S->T Target COMMIT + FINISH success and T->U Source PREPARE + FINISH).
+        # Replay T's AOF (which contains S->T Target PREPARE + FINISH success and T->U Source PREPARE + FINISH).
         assert_equal OK [R 1 DEBUG LOADAOF]
         durable_restart_node 1
         wait_for_cluster_propagation
@@ -691,7 +739,8 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
             assert_error "*appendfsync*" {R $n CONFIG SET appendfsync everysec}
             assert_error "*appendfsync*" {R $n CONFIG SET appendfsync no}
             assert_error "*no-appendfsync-on-rewrite*" {R $n CONFIG SET no-appendfsync-on-rewrite yes}
-            assert_error "*aof-use-rdb-preamble*" {R $n CONFIG SET aof-use-rdb-preamble no}
+            assert_equal OK [R $n CONFIG SET aof-use-rdb-preamble no]
+            assert_equal OK [R $n CONFIG SET aof-use-rdb-preamble yes]
             assert_error "*CANCELSLOTMIGRATIONS*" {R $n CLUSTER CANCELSLOTMIGRATIONS}
         }
         assert_error "*TRYAGAIN*" {R 0 MIGRATE 127.0.0.1 [srv -2 port] "blk40:{${tag}}:0" 0 1000}
@@ -705,7 +754,7 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         durable_verify_slot_keys 1 40 15 "blk40" $tag
     }
 
-    test "External CLIENT PAUSE WRITE defers Target COMMIT and FINISH without crashing" {
+    test "External CLIENT PAUSE WRITE defers Target takeover and FINISH without crashing" {
         set tag [durable_populate_slot 0 41 20 "pause41"]
         set id1 [R 1 CLUSTER MYID]
 
@@ -836,7 +885,7 @@ start_cluster 3 3 {tags {external:skip cluster durable_handover} overrides {
     cluster-slot-migration-durable-handover yes
     enable-debug-command yes
 }} {
-    test "Replicas passively replicate PREPARE/COMMIT/FINISH without blocking primary and allow disabling AOF" {
+    test "Replicas passively replicate PREPARE/FINISH without blocking primary and allow disabling AOF" {
         set s [durable_find_slot_owner 6 50]
         set t [durable_find_slot_owner 6 6000]
         set sr [durable_find_replica_of 6 $s]
@@ -923,20 +972,26 @@ start_cluster 3 3 {tags {external:skip cluster durable_handover} overrides {
         set t2_id [R $t2 CLUSTER MYID]
         set tag2 [durable_populate_slot $s2 56 10 "mf56"]
 
-        R $t2 DEBUG SLOTMIGRATION HOLD-AT AFTER_TARGET_COMMIT_BEFORE_NODES_CONF
+        R $t2 DEBUG SLOTMIGRATION HOLD-AT AFTER_NODES_CONF_BEFORE_FINISH
         assert_equal OK [R $s2 CLUSTER MIGRATESLOTS SLOTSRANGE 56 56 NODE $t2_id]
         durable_wait_slot_job_state $t2 56 IMPORT committing
-        durable_wait_slot_job_state $t2r 56 IMPORT committed-on-primary
 
-        # Manual failover must be rejected while Target COMMIT is open (transitional state).
-        assert_error "*transitional state*" {R $t2r CLUSTER FAILOVER}
+        # Primary must ignore MFSTART while in transitional SLOT_IMPORT_COMMITTING.
+        assert_equal OK [R $t2r CLUSTER FAILOVER]
+        wait_for_condition 100 50 {
+            [durable_count_log_matches $t2 "Ignoring MFSTART message"] >= 1
+        } else {
+            fail "Target primary did not ignore MFSTART during transitional COMMITTING"
+        }
         assert {[cluster_has_flag [get_myself $t2] master]}
 
         R $t2 DEBUG SLOTMIGRATION HOLD-AT NONE
-        durable_wait_for_slot $t2 56
-        durable_wait_slot_job_state $t2 56 IMPORT success
         durable_wait_slot_job_state $s2 56 EXPORT success
         wait_for_cluster_propagation
-        durable_verify_slot_keys $t2 56 10 "mf56" $tag2
+        # After FINISH completes, either t2 or t2r (if the pending failover retried) owns slot 56 with all keys intact.
+        set owner56 [durable_find_slot_owner 6 56]
+        assert {$owner56 == $t2 || $owner56 == $t2r}
+        durable_verify_slot_keys $owner56 56 10 "mf56" $tag2
+        assert_equal 0 [R $s2 CLUSTER COUNTKEYSINSLOT 56]
     }
 }

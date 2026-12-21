@@ -498,12 +498,12 @@ TEST_F(EntryTest, entryStringRef) {
 
     // Additional bounds checks on stringRef around sds type boundaries
     size_t bounds[] = {
-        31,     // Max string in sdshdr5 (32 bytes less 1 byte of flags: 3 lsb type, 5 msb string length)
-        32,     // String belongs in sdshdr8
-        252,    // Max string in sdshdr8 (256 bytes less 1 byte of length, 1 byte of alloc, 1 byte of flags, and the null terminator)
-        253,    // String belongs in sdshdr16
-        65530,  // Max string in sdshdr16 (65535 bytes less 2 bytes of length, 2 bytes of alloc, 1 byte of flags, and the null terminator)
-        65531   // String belongs in sdshdr32
+        31,    // Max string in sdshdr5 (32 bytes less 1 byte of flags: 3 lsb type, 5 msb string length)
+        32,    // String belongs in sdshdr8
+        252,   // Max string in sdshdr8 (256 bytes less 1 byte of length, 1 byte of alloc, 1 byte of flags, and the null terminator)
+        253,   // String belongs in sdshdr16
+        65530, // Max string in sdshdr16 (65535 bytes less 2 bytes of length, 2 bytes of alloc, 1 byte of flags, and the null terminator)
+        65531  // String belongs in sdshdr32
     };
     for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
         size_t len = bounds[i];

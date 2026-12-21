@@ -54,7 +54,10 @@ accomplish and why. Focus on the end user experience, and leave out low-level
 technical details unless they affect it. Use cases are important for features
 to be accepted. Some large features also need a design document, which follows
 the process in [design-docs/README.md](design-docs/README.md). The project
-maintainers will let you know if that step is necessary.
+maintainers will let you know if that step is necessary. Design documents are
+reviewed in the
+[weekly online meeting](https://github.com/valkey-io/valkey/wiki/Weekly-meetings)
+on Mondays, and you should join it and present the design yourself.
 
 Once you get an acknowledgment from the project maintainers, submit a patch using the
 procedure in [Submitting a patch](#submitting-a-patch).

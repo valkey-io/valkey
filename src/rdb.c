@@ -1991,22 +1991,24 @@ void rdbLogDiscardedRedisStreamIdmp(sds key) {
 /* Redis stream type 27 keeps a per-group "NACK zone" of pending entries that
  * were returned to the group with no consumer owner. Valkey has no unowned
  * pending state (every PEL entry belongs to a consumer), so on import these
- * entries are assigned to a placeholder consumer, RDB_REDIS_NACK_ZONE_CONSUMER.
+ * entries are assigned to a placeholder consumer, RDB_REDIS_NACK_ZONE_CONSUMER
+ * (with a numeric suffix if a loaded consumer already has that name).
  * They stay pending, with their delivery count and time, and can be taken over
  * with XCLAIM or XAUTOCLAIM. Dropping them instead would acknowledge messages a
  * consumer had returned for redelivery. Report how many entries were reassigned. */
 void rdbLogReassignedRedisStreamNackZone(sds key, unsigned long long entries) {
     if (server.hide_user_data_from_log) {
         serverLog(LL_WARNING,
-                  "Assigned %llu unowned pending entries from a Redis stream to consumer "
-                  "'" RDB_REDIS_NACK_ZONE_CONSUMER "': Valkey does not track pending "
-                  "entries without a consumer owner",
+                  "Assigned %llu unowned pending entries from a Redis stream to placeholder "
+                  "consumer '" RDB_REDIS_NACK_ZONE_CONSUMER "' (numbered if the name is "
+                  "taken): Valkey does not track pending entries without a consumer owner",
                   entries);
     } else {
         serverLog(LL_WARNING,
                   "Assigned %llu unowned pending entries from Redis stream key '%s' to "
-                  "consumer '" RDB_REDIS_NACK_ZONE_CONSUMER "': Valkey does not track "
-                  "pending entries without a consumer owner",
+                  "placeholder consumer '" RDB_REDIS_NACK_ZONE_CONSUMER "' (numbered if "
+                  "the name is taken): Valkey does not track pending entries without a "
+                  "consumer owner",
                   entries, key);
     }
 }
@@ -3471,13 +3473,18 @@ robj *rdbLoadObject(int rdbtype,
                         return NULL;
                     }
                     if (nack_owner == NULL) {
-                        /* Created only for a non-empty NACK zone. A consumer
-                         * loaded under this name already is reused. */
+                        /* Created only for a non-empty NACK zone. Never reuse
+                         * a consumer loaded from the RDB: its owner could
+                         * receive these entries as its own history, and
+                         * deleting it would drop them. If the name is taken,
+                         * append the first free numeric suffix. */
                         sds owner_name = sdsnew(RDB_REDIS_NACK_ZONE_CONSUMER);
-                        nack_owner = streamLookupConsumer(cgroup, owner_name);
-                        if (nack_owner == NULL)
-                            nack_owner = streamCreateConsumer(cgroup, owner_name, NULL, 0,
-                                                              SCC_NO_NOTIFY | SCC_NO_DIRTIFY);
+                        for (unsigned long suffix = 1; streamLookupConsumer(cgroup, owner_name); suffix++) {
+                            sdsclear(owner_name);
+                            owner_name = sdscatprintf(owner_name, RDB_REDIS_NACK_ZONE_CONSUMER "-%lu", suffix);
+                        }
+                        nack_owner = streamCreateConsumer(cgroup, owner_name, NULL, 0,
+                                                          SCC_NO_NOTIFY | SCC_NO_DIRTIFY);
                         sdsfree(owner_name);
                     }
                     /* A repeated ID is caught above: its consumer is now set. */
@@ -4473,8 +4480,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
     }
     if (rdb_stream_nack_reassigned_count) {
         serverLog(LL_NOTICE,
-                  "Done loading RDB, assigned unowned pending entries to consumer "
-                  "'" RDB_REDIS_NACK_ZONE_CONSUMER "' in %llu Redis streams.",
+                  "Done loading RDB, assigned unowned pending entries to placeholder "
+                  "consumer '" RDB_REDIS_NACK_ZONE_CONSUMER "' in %llu Redis streams.",
                   rdb_stream_nack_reassigned_count);
     }
     ret = RDB_OK;

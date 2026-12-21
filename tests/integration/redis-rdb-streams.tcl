@@ -291,7 +291,7 @@ tags {"rdb stream external:skip"} {
             assert_equal {name __redis_nack_zone__ pending 2} [lrange [lindex $consumers 0] 0 3]
             # One per-key warning plus the end-of-load summary both match.
             assert_equal 2 [count_log_message 0 "unowned pending entries"]
-            verify_log_message 0 "*assigned unowned pending entries to consumer '__redis_nack_zone__' in 1 Redis streams*" 0
+            verify_log_message 0 "*assigned unowned pending entries to placeholder consumer '__redis_nack_zone__' in 1 Redis streams*" 0
         }
 
         test {Imported type-27 streams remain writable and persist in Valkey format} {
@@ -333,6 +333,33 @@ tags {"rdb stream external:skip"} {
             assert_nacked_pending [r xpending nacked g - + 10]
             assert_equal [expr {$warnings + 1}] [count_log_message 0 "unowned pending entries"]
         }
+
+        test {NACK zone placeholder does not reuse an imported consumer with its name} {
+            # Rename the "nacked" fixture's consumer "owner" (length-prefixed
+            # in the payload) to the placeholder name. This breaks the DUMP
+            # checksum, so skip checksum validation for this RESTORE.
+            set hex [dict get $dumps88 nacked]
+            binary scan __redis_nack_zone__ H* name_hex
+            set patched [string map [list 056f776e6572 13$name_hex] $hex]
+            assert_equal [expr {[string length $hex] + 28}] [string length $patched]
+            r debug set-skip-checksum-validation 1
+            assert_equal OK [r restore nacked-taken 0 [binary format H* $patched]]
+            r debug set-skip-checksum-validation 0
+
+            # The imported consumer keeps only its own entry; the unowned
+            # entries go to a fresh, suffixed placeholder.
+            set pending [r xpending nacked-taken g - + 10]
+            assert_equal {1-1 __redis_nack_zone__} [lrange [lindex $pending 0] 0 1]
+            assert_equal {2-2 __redis_nack_zone__-1} [lrange [lindex $pending 1] 0 1]
+            assert_equal {3-3 __redis_nack_zone__-1} [lrange [lindex $pending 2] 0 1]
+
+            # Retiring the imported consumer must not drop the unowned entries.
+            assert_equal 1 [r xgroup delconsumer nacked-taken g __redis_nack_zone__]
+            set pending [r xpending nacked-taken g - + 10]
+            assert_equal 2 [llength $pending]
+            assert_equal {2-2 __redis_nack_zone__-1} [lrange [lindex $pending 0] 0 1]
+            assert_equal {3-3 __redis_nack_zone__-1} [lrange [lindex $pending 1] 0 1]
+        } {} {needs:debug}
 
         test {RESTORE does not warn for a type-27 stream without a NACK zone} {
             set warnings [count_log_message 0 "unowned pending entries"]
@@ -377,6 +404,9 @@ tags {"rdb stream external:skip"} {
     }
 }
 
+# Full syncs run much slower under valgrind.
+set sync_retries [expr {$::valgrind ? 500 : 100}]
+
 tags {"repl external:skip"} {
     start_server {overrides {appendonly yes aof-use-rdb-preamble no save "" rdb-version-check relaxed}} {
         set primary [srv 0 client]
@@ -391,7 +421,7 @@ tags {"repl external:skip"} {
 
                 set dump [binary format H* [dict get $dumps idmp]]
                 assert_equal OK [$primary restore imported 0 $dump]
-                wait_for_condition 100 50 {
+                wait_for_condition $sync_retries 50 {
                     [$replica exists imported] &&
                     [status $replica master_link_status] eq {up}
                 } else {
@@ -438,7 +468,7 @@ tags {"repl external:skip tls:skip"} {
 
             set replica [srv 0 client]
             $replica replicaof 127.0.0.1 $port
-            wait_for_condition 100 50 {
+            wait_for_condition $sync_retries 50 {
                 [string match {*assuming connection error*} [exec cat [srv 0 stdout]]]
             } else {
                 fail "IDMP allocation failure did not report a recoverable read error: [exec cat [srv 0 stdout]]"
@@ -470,7 +500,7 @@ tags {"repl external:skip tls:skip"} {
             $replica select 0
             set loglines [count_log_lines 0]
             $replica replicaof 127.0.0.1 $port
-            wait_for_log_messages 0 {"*Redis stream IDMP metadata loading failed*"} $loglines 100 50
+            wait_for_log_messages 0 {"*Redis stream IDMP metadata loading failed*"} $loglines $sync_retries 50
             assert_equal PONG [$replica ping]
             catch {exec kill $pid}
 
@@ -486,7 +516,7 @@ tags {"repl external:skip tls:skip"} {
                 fail "Failed to start fake primary for retry full sync"
             }
             $replica replicaof 127.0.0.1 $port
-            wait_for_condition 100 50 {
+            wait_for_condition $sync_retries 50 {
                 [$replica dbsize] == 1
             } else {
                 fail "Replica did not load the complete Redis stream after retry (dbsize=[$replica dbsize], keys=[$replica keys *]): [exec cat [srv 0 stdout]]"

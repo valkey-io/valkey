@@ -212,7 +212,7 @@ start_cluster 2 0 {tags {external:skip cluster}} {
 # primary accepts and replicates the command. If the replica rejected it, the
 # primary would apply the slot change and the replica would not, splitting the
 # shard's view of slot ownership.
-start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 3000}} {
+start_cluster 2 1 {tags {external:skip cluster}} {
     set CLUSTER_PACKET_TYPE_PONG 1
     set CLUSTER_PACKET_TYPE_NONE -1
 

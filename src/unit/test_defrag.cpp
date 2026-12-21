@@ -328,7 +328,7 @@ static robj *buildBigSet(void) {
 }
 
 static robj *buildBigZset(void) {
-    robj *o = createZsetObject(); /* skiplist-encoded */
+    robj *o = createZsetObject(); /* B+tree-encoded */
     for (int i = 0; i < BIGKEY_FIELDS; i++) {
         char buf[48];
         snprintf(buf, sizeof(buf), "element-payload-aaaaaaaaaaaa:%d", i);
@@ -484,7 +484,7 @@ INSTANTIATE_TEST_SUITE_P(
     DefragBigKeyTest,
     ::testing::Values(DefragBigKeyParam{"hash", buildBigHash, OBJ_ENCODING_HASHTABLE, bigKeyLenHash, 0},
                       DefragBigKeyParam{"set", buildBigSet, OBJ_ENCODING_HASHTABLE, bigKeyLenSet, 0},
-                      DefragBigKeyParam{"zset", buildBigZset, OBJ_ENCODING_SKIPLIST, bigKeyLenZset, BIGKEY_FIELDS},
+                      DefragBigKeyParam{"zset", buildBigZset, OBJ_ENCODING_BTREE, bigKeyLenZset, BIGKEY_FIELDS},
                       DefragBigKeyParam{"list", buildBigList, OBJ_ENCODING_QUICKLIST, bigKeyLenList,
                                         BIGKEY_FIELDS / BIGLIST_FILL},
                       DefragBigKeyParam{"stream", buildBigStream, OBJ_ENCODING_STREAM, bigKeyLenStream,

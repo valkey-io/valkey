@@ -63,6 +63,9 @@
 #include <immintrin.h>
 #endif
 
+/* Deepest '*' nesting stringmatchlen() follows before reporting no match. */
+#define STRINGMATCH_MAX_NESTING 1000
+
 /* Glob-style pattern matching. */
 static int stringmatchlen_impl(const char *pattern,
                                int patternLen,
@@ -72,7 +75,7 @@ static int stringmatchlen_impl(const char *pattern,
                                int *skipLongerMatches,
                                int nesting) {
     /* Protection against abusive patterns. */
-    if (nesting > 1000) return 0;
+    if (nesting > STRINGMATCH_MAX_NESTING) return 0;
 
     while (patternLen && stringLen) {
         switch (pattern[0]) {
@@ -213,6 +216,60 @@ int prefixmatchlen(const char *pattern, int patternLen, const char *string, int 
         /* Call existing string match algorithm */
         return stringmatchlen(pattern, patternLen, string, stringLen, nocase);
     }
+}
+
+/* Analyze a case-sensitive glob pattern once to speed up repeated matching.
+ * The pattern must outlive g. */
+void globPatternInit(globPattern *g, const char *pattern, size_t plen) {
+    const char *special = mempbrk(pattern, plen, "*?[\\", 4);
+    *g = (globPattern){.pattern = pattern, .plen = plen, .prefix_len = plen};
+    if (!special) return;
+    g->prefix_len = special - pattern;
+    if (mempbrk(special, plen - g->prefix_len, "?[\\", 3)) return;
+    size_t stars = 0;
+    for (size_t i = g->prefix_len; i < plen; i++) stars += pattern[i] == '*';
+    /* Leave patterns that can reach the nesting limit to stringmatchlen(). */
+    if (stars > STRINGMATCH_MAX_NESTING) return;
+    g->stars_only = 1;
+    g->min_len = plen - stars;
+    while (pattern[plen - 1 - g->suffix_len] != '*') g->suffix_len++;
+    /* stringmatchlen() never matches an empty string against "*". */
+    if (g->min_len == 0) g->min_len = 1;
+}
+
+/* Return the same result as stringmatchlen(pattern, plen, s, slen, 0). */
+int globPatternMatch(const globPattern *g, const char *s, size_t slen) {
+    if (slen < g->prefix_len || memcmp(s, g->pattern, g->prefix_len)) return 0;
+    if (!g->stars_only) {
+        /* stringmatchlen() rejects an empty string even when only stars remain,
+         * so skip the prefix only if the string continues past it. */
+        size_t skip = slen > g->prefix_len ? g->prefix_len : 0;
+        return stringmatchlen(g->pattern + skip, g->plen - skip, s + skip, slen - skip, 0);
+    }
+    if (slen < g->min_len) return 0;
+    const char *send = s + slen - g->suffix_len;
+    const char *pend = g->pattern + g->plen - g->suffix_len;
+    if (memcmp(send, pend, g->suffix_len)) return 0;
+    /* Find each literal between stars at its leftmost position. The pattern
+     * between prefix and suffix starts and ends with '*'. */
+    const char *p = g->pattern + g->prefix_len;
+    s += g->prefix_len;
+    while (p < pend) {
+        if (*p == '*') {
+            p++;
+            continue;
+        }
+        size_t n = (const char *)memchr(p, '*', pend - p) - p;
+        for (;; s++) {
+            if ((size_t)(send - s) < n) return 0;
+            s = memchr(s, *p, send - s - n + 1);
+            if (!s) return 0;
+            if (memcmp(s, p, n) == 0) break;
+        }
+        s += n;
+        p += n;
+    }
+    return 1;
 }
 
 /* Fuzz stringmatchlen() trying to crash it with bad input. */

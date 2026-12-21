@@ -1014,6 +1014,8 @@ void keysCommand(client *c) {
             return;
         }
     }
+    globPattern glob;
+    globPatternInit(&glob, pattern, sdslen(pattern));
     kvstoreHashtableIterator *kvs_di = NULL;
     kvstoreIterator *kvs_it = NULL;
     if (pslot != -1) {
@@ -1025,7 +1027,7 @@ void keysCommand(client *c) {
     while (kvs_di ? kvstoreHashtableIteratorNext(kvs_di, &next) : kvstoreIteratorNext(kvs_it, &next)) {
         robj *val = next;
         sds key = objectGetKey(val);
-        if (allkeys || stringmatchlen(pattern, plen, key, sdslen(key), 0)) {
+        if (allkeys || globPatternMatch(&glob, key, sdslen(key))) {
             if (!objectIsExpired(val)) {
                 addReplyBulkCBuffer(c, key, sdslen(key));
                 numkeys++;
@@ -1048,13 +1050,13 @@ void keysCommand(client *c) {
 
 /* Data used by the dict scan callback. */
 typedef struct {
-    vector *result; /* elements that collect from dict */
-    robj *o;        /* o must be a hash/set/zset object, NULL means current db */
-    serverDb *db;   /* database currently being scanned */
-    long long type; /* the particular type when scan the db */
-    sds pattern;    /* pattern string, NULL means no pattern */
-    long sampled;   /* cumulative number of keys sampled */
-    int only_keys;  /* set to 1 means to return keys only */
+    vector *result;    /* elements that collect from dict */
+    robj *o;           /* o must be a hash/set/zset object, NULL means current db */
+    serverDb *db;      /* database currently being scanned */
+    long long type;    /* the particular type when scan the db */
+    globPattern *glob; /* analyzed pattern, NULL means no pattern */
+    long sampled;      /* cumulative number of keys sampled */
+    int only_keys;     /* set to 1 means to return keys only */
 } scanData;
 
 /* Helper function to compare key type in scan commands */
@@ -1093,8 +1095,8 @@ void keysScanCallback(void *privdata, void *entry, int didx) {
     sds key = objectGetKey(obj);
 
     /* Filter object if its key does not match the pattern. */
-    if (data->pattern) {
-        if (!stringmatchlen(data->pattern, sdslen(data->pattern), key, sdslen(key), 0)) {
+    if (data->glob) {
+        if (!globPatternMatch(data->glob, key, sdslen(key))) {
             return;
         }
     }
@@ -1138,8 +1140,8 @@ void hashtableScanCallback(void *privdata, void *entry) {
     }
 
     /* Filter element if it does not match the pattern. */
-    if (data->pattern) {
-        if (!stringmatchlen(data->pattern, sdslen(data->pattern), key, sdslen(key), 0)) {
+    if (data->glob) {
+        if (!globPatternMatch(data->glob, key, sdslen(key))) {
             return;
         }
     }
@@ -1155,11 +1157,11 @@ void hashtableScanCallback(void *privdata, void *entry) {
 static void zsetScanReferenceCallback(void *privdata, void *entry) {
     scanData *data = privdata;
     data->sampled++;
-    if (data->pattern) {
+    if (data->glob) {
         const char *element;
         size_t len;
         orderedIndexItemGetElement(entry, &element, &len);
-        if (data->pattern && !stringmatchlen(data->pattern, sdslen(data->pattern), element, len, 0)) return;
+        if (!globPatternMatch(data->glob, element, len)) return;
     } else {
         /* Warm the item for the reply without loading its length twice. */
         valkey_prefetch(entry);
@@ -1325,6 +1327,9 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
     }
     vectorInit(&result, SCAN_VECTOR_INITIAL_ALLOC, use_zset_item_refs ? sizeof(OrderedIndexItem *) : sizeof(stringRef));
 
+    globPattern glob;
+    if (opts->use_pattern) globPatternInit(&glob, opts->pat, sdslen(opts->pat));
+
     /* For main hash table scan or scannable data structure. */
     if (!o || ht) {
         /* We set the max number of iterations to ten times the specified
@@ -1339,7 +1344,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
          * it is possible to fetch more data in a type-dependent way;
          * 3. data.type: the specified type scan in the db, LLONG_MAX means
          * type matching is no needed;
-         * 4. data.pattern: the pattern string;
+         * 4. data.glob: the analyzed pattern;
          * 5. data.sampled: the maxiteration limit is there in case we're
          * working on an empty dict, one with a lot of empty buckets, and
          * for the buckets are not empty, we need to limit the sampled number
@@ -1351,7 +1356,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
             .db = c->db,
             .o = o,
             .type = opts->type,
-            .pattern = opts->use_pattern ? opts->pat : NULL,
+            .glob = opts->use_pattern ? &glob : NULL,
             .sampled = 0,
             .only_keys = opts->only_keys,
         };
@@ -1387,7 +1392,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
                 len = ll2string(buf, sizeof(buf), llele);
             }
             char *key = str ? str : buf;
-            if (opts->use_pattern && !stringmatchlen(opts->pat, opts->patlen, key, len, 0)) {
+            if (opts->use_pattern && !globPatternMatch(&glob, key, len)) {
                 continue;
             }
             sds item = sdsnewlen(key, len);
@@ -1412,7 +1417,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
             int is_valid = hashTypeListpackFieldIsValid(expiry);
             p = lpNext(zl, vptr);
             if (!is_valid) continue;
-            if (opts->use_pattern && !stringmatchlen(opts->pat, opts->patlen, (char *)str, len, 0)) {
+            if (opts->use_pattern && !globPatternMatch(&glob, (char *)str, len)) {
                 continue;
             }
             /* add key object */

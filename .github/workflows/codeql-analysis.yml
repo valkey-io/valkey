@@ -6,11 +6,13 @@ on:
       - '**/*.md'
       - '**/00-RELEASENOTES'
       - '**/COPYING'
+      - 'docs/**'
   pull_request:
     paths-ignore:
       - '**/*.md'
       - '**/00-RELEASENOTES'
       - '**/COPYING'
+      - 'docs/**'
   schedule:
     # run weekly new vulnerability was added to the database
     - cron: '0 3 * * 0'

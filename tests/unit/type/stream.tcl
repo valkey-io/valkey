@@ -1600,6 +1600,63 @@ start_server {
         }
     }
 
+    # The first entry to return is searched from the start or from the end of the
+    # stream node, so try all the positions in nodes with different shapes.
+    foreach {shape samefields bigfirst skewed} {
+        "same fields"       1 0 0
+        "different fields"  0 0 0
+        "big first entries" 0 1 0
+        "skewed IDs"        1 0 1
+    } {
+        test "XRANGE and XREAD starting from every position of a node - $shape" {
+            r del mystream
+            set ids {}
+            set ms 1000
+            for {set i 0} {$i < 250} {incr i} {
+                # A few entries share the same ms. There are always free IDs
+                # before and after each entry.
+                if {$i % 3 == 0} {
+                    incr ms [expr {$skewed && $i % 100 > 90 ? 100000 : 2}]
+                    set seq 1
+                } else {
+                    incr seq 2
+                }
+                set fields [list item $i]
+                if {!$samefields} {
+                    for {set j 0} {$j < $i % 5} {incr j} { lappend fields "f$j" "v$j" }
+                }
+                if {$bigfirst && $i % 100 < 10} { lappend fields big [string repeat x 300] }
+                lappend ids [r xadd mystream $ms-$seq {*}$fields]
+            }
+
+            foreach delete {0 1} {
+                if {$delete} {
+                    # Leave some tombstones, also at both ends of the nodes.
+                    for {set i 0} {$i < 250} {incr i} {
+                        if {$i % 100 in {0 1 50 97 99} || $i % 7 == 0} { r xdel mystream [lindex $ids $i] }
+                    }
+                }
+                set entries [r xrange mystream - +]
+                set first 0
+                foreach id $ids {
+                    lassign [split $id -] ms seq
+                    set exists [expr {[lindex $entries $first 0] eq $id}]
+                    set next [expr {$first + $exists}]
+                    set from_id [lrange $entries $first [expr {$first + 2}]]
+                    set after_id [lrange $entries $next [expr {$next + 2}]]
+                    assert_equal $from_id [r xrange mystream $ms-[expr {$seq - 1}] + count 3]
+                    assert_equal $from_id [r xrange mystream $id + count 3]
+                    assert_equal $after_id [r xrange mystream ($id + count 3]
+                    assert_equal $after_id [r xrange mystream $ms-[expr {$seq + 1}] + count 3]
+                    assert_equal [lrange $entries $first [expr {$next - 1}]] [r xrange mystream $id $id]
+                    assert_equal [lrange $entries $next $next] [lindex [r xread count 1 streams mystream $id] 0 1]
+                    set first $next
+                }
+                assert_equal [llength $entries] $first
+            }
+        }
+    }
+
     test {XREVRANGE regression test for issue #5006} {
         # Add non compressed entries
         r xadd teststream 1234567891230 key1 value1

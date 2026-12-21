@@ -1267,19 +1267,26 @@ proc init_large_mem_vars {} {
 }
 
 # Utility function to write big argument into a server client connection
-proc write_big_bulk {size {prefix ""} {skip_read no}} {
+proc write_big_bulk {size {prefix ""} {skip_read no} {filler x}} {
     init_large_mem_vars
 
     assert {[string length prefix] <= $size}
+    # The cached 500mb string is made of "x". Any other filler gets a local
+    # string, which is released when the proc returns.
+    if {$filler eq "x"} {
+        set chunk $::str500
+    } else {
+        set chunk [string repeat $filler 500000000]
+    }
     r write "\$$size\r\n"
     r write $prefix
     incr size -[string length $prefix]
     while {$size >= 500000000} {
-        r write $::str500
+        r write $chunk
         incr size -500000000
     }
     if {$size > 0} {
-        r write [string repeat x $size]
+        r write [string repeat $filler $size]
     }
     r write "\r\n"
     if {!$skip_read} {

@@ -3161,8 +3161,10 @@ int clusterProcessGossipSection(clusterMsg *hdr, clusterLink *link) {
              * we see a different address in the gossip section of a node that
              * can talk with this other node, update the address, disconnect
              * the old link if any, so that we'll attempt to connect with the
-             * new address. */
-            if (node->flags & (CLUSTER_NODE_FAIL | CLUSTER_NODE_PFAIL) && !(flags & CLUSTER_NODE_NOADDR) &&
+             * new address. Skip it if the packet arrived on node->link, since
+             * freeing that link would free the buffer we are still reading. */
+            if (node->link != link &&
+                node->flags & (CLUSTER_NODE_FAIL | CLUSTER_NODE_PFAIL) && !(flags & CLUSTER_NODE_NOADDR) &&
                 !(flags & (CLUSTER_NODE_FAIL | CLUSTER_NODE_PFAIL)) &&
                 (strcasecmp(node->ip, g->ip) || node->tls_port != msg_tls_port ||
                  node->tcp_port != msg_tcp_port || node->cport != ntohs(g->cport))) {

@@ -84,6 +84,7 @@ int clusterDelNodeSlots(clusterNode *node);
 void clusterMoveNodeSlots(clusterNode *from_node, clusterNode *to_node, int *slots, int *importing_slots, int *migrating_slots);
 void clusterNodeSetSlotBit(clusterNode *n, int slot);
 static void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required);
+static int clusterReplicaChainReaches(clusterNode *node, clusterNode *target);
 void clusterHandleReplicaFailover(void);
 void clusterHandleReplicaMigration(int max_replicas);
 int bitmapTestBit(unsigned char *bitmap, int pos);
@@ -693,6 +694,23 @@ static clusterMsg *getMessageFromSendBlock(clusterMsgSendBlock *msgblock) {
  * Initialization
  * -------------------------------------------------------------------------- */
 
+/* Returns a node whose replicaof chain leads back to itself, or NULL if the
+ * loaded config has no replicaof cycle (for example A -> B -> A). */
+static clusterNode *clusterFindReplicaofCycle(void) {
+    clusterNode *found = NULL;
+    dictIterator *di = dictGetIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        clusterNode *n = dictGetVal(de);
+        if (n->replicaof && clusterReplicaChainReaches(n->replicaof, n)) {
+            found = n;
+            break;
+        }
+    }
+    dictReleaseIterator(di);
+    return found;
+}
+
 /* Load the cluster config from 'filename'.
  *
  * If the file does not exist or is zero-length (this may happen because
@@ -1065,6 +1083,17 @@ int clusterLoadConfig(char *filename) {
     }
     /* Config sanity check */
     if (server.cluster->myself == NULL) goto fmterr;
+
+    /* A replicaof cycle cannot be resolved from the file alone, since there is
+     * no way to tell which link is stale, and it can make
+     * clusterNodeGetPrimary() loop forever. Refuse to load it. */
+    clusterNode *cycle_node = clusterFindReplicaofCycle();
+    if (cycle_node) {
+        serverLog(LL_WARNING,
+                  "Replicaof cycle detected: node %.40s replicates node %.40s, whose replicaof chain leads back to it",
+                  cycle_node->name, cycle_node->replicaof->name);
+        goto fmterr;
+    }
 
     zfree(line);
     fclose(fp);
@@ -1530,6 +1559,27 @@ static inline int areInSameShard(clusterNode *node1, clusterNode *node2) {
     return memcmp(node1->shard_id, node2->shard_id, CLUSTER_NAMELEN) == 0;
 }
 
+/* Purge `slot`'s hot-key entries only if it is leaving this node's shard.
+ * `from` is the previous owner, `to` the new one (NULL = unassigned). A
+ * failover inside the shard changes the owning node but not the shard, so
+ * every node keeps its entries; a bystander's shard never served the slot
+ * and has nothing to scan.
+ *
+ * Two reassignments do not reach the right answer through `from`/`to`, so
+ * they are handled outside this helper:
+ *  - A slot we were importing that is reassigned to a third shard: `from` is
+ *    the import source, in another shard, so this returns early. The caller
+ *    (clusterUpdateSlotsConfigWith) purges it explicitly instead.
+ *  - A shard-mate primary that announces it joined another shard as a replica
+ *    tears down its slots via clusterDelNodeSlots() -> clusterDelSlot(), which
+ *    no longer purges. Its former replicas keep those entries until they age
+ *    out (at most two windows); this is tolerated. */
+static void clusterHotkeysSlotReassigned(int slot, clusterNode *from, clusterNode *to) {
+    if (from == NULL || !areInSameShard(from, myself)) return;
+    if (to != NULL && areInSameShard(to, myself)) return;
+    hotkeysPurgeSlot(slot);
+}
+
 static inline uint64_t nodeEpoch(clusterNode *n) {
     return n->replicaof ? n->replicaof->configEpoch : n->configEpoch;
 }
@@ -1800,8 +1850,9 @@ void clusterReset(int hard) {
     clusterCloseAllSlots();
     resetManualFailover();
 
-    /* Unassign all the slots. */
-    hotkeysPurgeAll(); /* Bulk purge before individual clusterDelSlot calls */
+    /* Unassign all the slots. clusterDelSlot() does not touch hot-key state,
+     * so this is where it is dropped: the node stops serving everything. */
+    hotkeysPurgeAll();
     for (j = 0; j < CLUSTER_SLOTS; j++) clusterDelSlot(j);
 
     /* Recreate shards dict */
@@ -2850,6 +2901,12 @@ void markNodeAsFailingIfNeeded(clusterNode *node) {
     clusterSendFail(node->name);
 }
 
+/* The age of a FAIL flag after which a voting primary clears it, when it can
+ * reach the failed node again and nobody has taken over its slots. */
+static mstime_t clusterFailUndoTime(void) {
+    return server.cluster_node_timeout * CLUSTER_FAIL_UNDO_TIME_MULT;
+}
+
 /* This function is called only if a node is marked as FAIL, but we are able
  * to reach it again. It checks if there are the conditions to undo the FAIL
  * state. */
@@ -2875,8 +2932,7 @@ void clearNodeFailureIfNeeded(clusterNode *node) {
      * 1) The FAIL state is old enough.
      * 2) It is yet serving slots from our point of view (not failed over).
      * Apparently no one is going to fix these slots, clear the FAIL flag. */
-    if (clusterNodeIsVotingPrimary(node) &&
-        (now - node->fail_time) > (server.cluster_node_timeout * CLUSTER_FAIL_UNDO_TIME_MULT)) {
+    if (clusterNodeIsVotingPrimary(node) && (now - node->fail_time) > clusterFailUndoTime()) {
         serverLog(
             LL_NOTICE,
             "Clear FAIL state for node %.40s (%s): is reachable again and nobody is serving its slots after some time.",
@@ -3281,8 +3337,18 @@ static void clusterLogSlotRangeMigration(int first_slot,
  *
  * The 'sender' is the node for which we received a configuration update.
  * Sometimes it is not actually the "Sender" of the information, like in the
- * case we receive the info via an UPDATE packet. */
-void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots) {
+ * case we receive the info via an UPDATE packet.
+ *
+ * The 'advertised_shard_id' is the shard id carried by the PING/PONG that
+ * reported these slots, or NULL when it is unavailable. It is used only by the
+ * empty-shard special case below, where the sender may have deliberately
+ * changed its shard id, for example after CLUSTER RESET or CLUSTER REPLICATE
+ * NO ONE. Do not apply it to sender->shard_id before calling this function:
+ * shard ids may still be diverged after a rolling upgrade, and a node that
+ * owns slots must keep following its locally known shard mate after a failover.
+ * With divergent shard ids, e.g. during an upgrade from a version without shard
+ * ids, a failover in an empty shard is not followed automatically. */
+void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoch, unsigned char *slots, const char *advertised_shard_id) {
     int j;
     clusterNode *cur_primary = NULL, *new_primary = NULL;
     /* The dirty slots list is a list of slots for which we lose the ownership
@@ -3339,11 +3405,11 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
              * possible the epoch on the target after bumping is <= our epoch.
              * This would normally cause our node to prevent the topology change
              * from being accepted. To counter this, if our node is aware of the
-             * migration, we will accept the topology update regardless of the
-             * epoch. */
+             * migration, we will accept the topology update from the target
+             * regardless of the epoch. */
             if (isSlotUnclaimed(j) ||
                 server.cluster->slots[j]->configEpoch < senderConfigEpoch ||
-                clusterSlotFailoverGranted(j)) {
+                clusterSlotFailoverGranted(j, sender)) {
                 if (!isSlotUnclaimed(j) && !areInSameShard(server.cluster->slots[j], sender)) {
                     if (first_migrated_slot == -1) {
                         /* Delay-initialize the range of migrated slots. */
@@ -3415,11 +3481,18 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                         serverLog(LL_NOTICE, "Slot %d is no longer being imported from node %.40s (%s) in shard %.40s.",
                                   j, in->name, humanNodename(in), in->shard_id);
                         setImportingSlotSource(j, NULL);
+                        /* The slot left our shard, so purge its now-stale hot-key
+                         * entries. clusterHotkeysSlotReassigned() below misses this:
+                         * our previous owner is the import source, in another shard.
+                         * Skip when the new owner is in our shard (entries stay valid). */
+                        if (!are_in_same_shard) hotkeysPurgeSlot(j);
                     }
                 }
 
+                clusterNode *prev_owner = server.cluster->slots[j];
                 clusterDelSlot(j);
                 clusterAddSlot(sender, j);
+                clusterHotkeysSlotReassigned(j, prev_owner, sender);
                 bitmapClearBit(server.cluster->owner_not_claiming_slot, j);
                 clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_FSYNC_CONFIG);
             }
@@ -3513,8 +3586,15 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
      * the new primary if my current config epoch is lower than the
      * sender's. */
     if (!new_primary && myself->replicaof != sender && sender_slots == 0 && myself->numslots == 0 &&
-        nodeEpoch(myself) < senderConfigEpoch && are_in_same_shard) {
-        new_primary = sender;
+        nodeEpoch(myself) < senderConfigEpoch) {
+        /* The sender may have deliberately changed its shard id, for example
+         * after CLUSTER RESET or CLUSTER REPLICATE NO ONE. Prefer the advertised
+         * id here, falling back to the local view; slot-owning failover above
+         * still uses the local view. */
+        int sender_in_my_shard = are_in_same_shard;
+        if (advertised_shard_id != NULL)
+            sender_in_my_shard = memcmp(advertised_shard_id, myself->shard_id, CLUSTER_NAMELEN) == 0;
+        if (sender_in_my_shard) new_primary = sender;
     }
 
     /* If the shard to which this node (myself) belongs loses all of
@@ -3773,6 +3853,46 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
     return totlen;
 }
 
+/* Read the shard_id advertised in a PING/PONG message for the empty-shard
+ * check in clusterUpdateSlotsConfigWith(), where it distinguishes a deliberate
+ * shard change from a failover within the local shard.
+ *
+ * The value is deliberately not written to sender->shard_id. Shard ids can be
+ * temporarily divergent after a rolling upgrade; applying the advertised id
+ * before clusterUpdateSlotsConfigWith() would change which shard a node that
+ * still owns slots belongs to, and could break failover handling. Normal
+ * extension processing below remains responsible for converging shard ids.
+ *
+ * NULL means the sender did not advertise a shard_id. Returns 1 if the link is
+ * still valid, or 0 if it was freed after receiving an invalid shard_id. */
+static int getMessageAdvertisedShardId(clusterMsg *hdr, clusterNode *sender, clusterLink *link, const char **shard_id) {
+    *shard_id = NULL;
+    uint16_t extensions = ntohs(hdr->extensions);
+    clusterMsgPingExt *ext = getInitialPingExt(hdr, ntohs(hdr->count));
+    while (extensions--) {
+        uint16_t type = ntohs(ext->type);
+        if (type == CLUSTERMSG_EXT_TYPE_SHARDID) {
+            clusterMsgPingExtShardId *shardid_ext = (clusterMsgPingExtShardId *)&(ext->ext[0].shard_id);
+            const char *ext_shardid = shardid_ext->shard_id;
+            /* Validate the shard_id received from the network before using it.
+             * A corrupted shard_id indicates either memory corruption or a bug on
+             * the sender side, so we drop the link to protect cluster state. */
+            if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
+                serverLog(LL_WARNING,
+                          "Received invalid shard_id from node %.40s (%s) via ping extension. "
+                          "Dropping the link to protect cluster state.",
+                          sender->name, humanNodename(sender));
+                freeClusterLink(link);
+                return 0;
+            }
+            *shard_id = ext_shardid;
+            break;
+        }
+        ext = getNextPingExt(ext);
+    }
+    return 1;
+}
+
 /* Values received from peers are persisted to nodes.conf, so ignore any that
  * clusterLoadConfig() would reject. */
 static char *getLoadableStringExtension(char *value) {
@@ -3829,6 +3949,13 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_FORGOTTEN_NODE) {
             clusterMsgPingExtForgottenNode *forgotten_node_ext = &(ext->ext[0].forgotten_node);
             clusterNode *n = clusterLookupNode(forgotten_node_ext->name, CLUSTER_NAMELEN);
+            if (n == sender) {
+                serverLog(LL_WARNING,
+                          "Received invalid FORGOTTEN_NODE extension from node %.40s naming itself; closing link",
+                          sender->name);
+                freeClusterLink(link);
+                return 0;
+            }
             if (n && n != myself && !(nodeIsReplica(myself) && myself->replicaof == n)) {
                 sds id = sdsnewlen(forgotten_node_ext->name, CLUSTER_NAMELEN);
                 dictEntry *de = dictAddOrFind(server.cluster->nodes_black_list, id);
@@ -3844,6 +3971,17 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_SHARDID) {
             clusterMsgPingExtShardId *shardid_ext = (clusterMsgPingExtShardId *)&(ext->ext[0].shard_id);
             ext_shardid = shardid_ext->shard_id;
+            /* Validate the shard_id received from the network before applying it.
+             * A corrupted shard_id indicates either memory corruption or a bug on
+             * the sender side, so we drop the link to protect cluster state. */
+            if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
+                serverLog(LL_WARNING,
+                          "Received invalid shard_id from node %.40s (%s) via ping extension. "
+                          "Dropping the link to protect cluster state.",
+                          sender->name, humanNodename(sender));
+                freeClusterLink(link);
+                return 0;
+            }
         } else if (type == CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE) {
             clusterMsgPingExtAvailabilityZone *availability_zone_ext =
                 (clusterMsgPingExtAvailabilityZone *)&(ext->ext[0].availability_zone);
@@ -3884,20 +4022,8 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
      * If sender is a replica, set the shard_id to the shard_id of its primary.
      * Otherwise, we'll set it now. */
     if (ext_shardid == NULL) ext_shardid = clusterNodeGetPrimary(sender)->shard_id;
-
-    /* Validate the shard_id received from the network before applying it.
-     * A corrupted shard_id indicates either memory corruption or a bug on
-     * the sender side, so we drop the link to protect cluster state. */
-    if (ext_shardid && verifyClusterNodeId(ext_shardid, CLUSTER_NAMELEN) != C_OK) {
-        serverLog(LL_WARNING,
-                  "Received invalid shard_id from node %.40s (%s) via ping extension. "
-                  "Dropping the link to protect cluster state.",
-                  sender->name, humanNodename(sender));
-        freeClusterLink(link);
-        return 0;
-    }
-
     updateShardId(sender, ext_shardid);
+
     return 1;
 }
 
@@ -4160,6 +4286,20 @@ static inline int clusterExtractSlotFromWord(uint64_t *slot_word, size_t slot_wo
     const int slot = (int)((slot_word_index << 6) | bit);
     *slot_word &= *slot_word - 1; /* clear that bit */
     return slot;
+}
+
+/* Returns 1 if `target` is on the replicaof chain starting at `node`. Making
+ * `target` the replica of `node` would then close a cycle in our view. The
+ * walk is bounded by the node count because the chain may already contain a
+ * cycle that does not include `target`. */
+static int clusterReplicaChainReaches(clusterNode *node, clusterNode *target) {
+    unsigned long hops = dictSize(server.cluster->nodes);
+    clusterNode *n = node;
+    while (n != NULL && hops-- > 0) {
+        if (n == target) return 1;
+        n = n->replicaof;
+    }
+    return 0;
 }
 
 /* When this function is called, there is a packet to process starting
@@ -4563,8 +4703,11 @@ int clusterProcessPacket(clusterLink *link) {
 
                     /* Primary turned into a replica! Reconfigure the node. */
                     if (sender_claimed_primary && areInSameShard(sender_claimed_primary, sender)) {
-                        /* `sender` was a primary and was in the same shard as its new primary */
-                        if (nodeEpoch(sender) > sender_claimed_config_epoch ||
+                        /* `sender` was a primary in the same shard as its new primary. Its own
+                         * epoch shows the claim is stale only while it owns slots. Without slots,
+                         * that epoch can come from collision handling or a stale primary claim,
+                         * and its replica claims never carry a higher one. */
+                        if ((sender->numslots > 0 && nodeEpoch(sender) > sender_claimed_config_epoch) ||
                             nodeEpoch(sender_claimed_primary) > sender_claimed_config_epoch) {
                             serverLog(LL_NOTICE,
                                       "Ignore stale message from %.40s (%s) in shard %.40s;"
@@ -4649,8 +4792,22 @@ int clusterProcessPacket(clusterLink *link) {
                     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE);
                 }
 
-                /* Primary node changed for this replica? */
-                if (sender_claimed_primary && sender->replicaof != sender_claimed_primary) {
+                /* Primary node changed for this replica?
+                 *
+                 * Skip the update if the claimed primary is still a replica of
+                 * `sender` in our view. That view is stale, because `sender` now
+                 * claims it as its primary. Adopting the claim would close a
+                 * replicaof cycle and trip the assertion in clusterNodeGetPrimary().
+                 * We keep the current link and let the claimed primary's own
+                 * packet, which announces its primary role, correct our view. */
+                int primary_changed = sender_claimed_primary && sender->replicaof != sender_claimed_primary;
+                if (primary_changed && clusterReplicaChainReaches(sender_claimed_primary, sender)) {
+                    serverLog(LL_NOTICE,
+                              "Ignoring claim of node %.40s (%s) that it replicates node %.40s (%s): in our view the claimed "
+                              "primary replicates it, directly or through a chain, so adopting the claim would close a replicaof cycle",
+                              sender->name, humanNodename(sender), sender_claimed_primary->name,
+                              humanNodename(sender_claimed_primary));
+                } else if (primary_changed) {
                     if (sender->replicaof) clusterNodeRemoveReplica(sender->replicaof, sender);
                     serverLog(LL_NOTICE, "Node %.40s (%s) is now a replica of node %.40s (%s) in shard %.40s",
                               sender->name, humanNodename(sender), sender_claimed_primary->name,
@@ -4722,7 +4879,9 @@ int clusterProcessPacket(clusterLink *link) {
             /* 1) If the sender of the message is a primary, and we detected that
              *    the set of slots it claims changed, scan the slots to see if we
              *    need to update our configuration. */
-            clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, msg->myslots);
+            const char *advertised_shard_id = NULL;
+            if (!getMessageAdvertisedShardId(msg, sender, link, &advertised_shard_id)) return 0;
+            clusterUpdateSlotsConfigWith(sender, sender_claimed_config_epoch, msg->myslots, advertised_shard_id);
 
             /* 2) We also check for the reverse condition, that is, the sender
              *    claims to serve slots we know are served by a primary with a
@@ -4879,7 +5038,7 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Check the bitmap of served slots and update our
          * config accordingly. */
-        clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, msg->data.update.nodecfg.slots);
+        clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, msg->data.update.nodecfg.slots, NULL);
     } else if (type == CLUSTERMSG_TYPE_MODULE) {
         clusterProcessModulePacket(&msg->data.module.msg, sender);
     } else {
@@ -5677,6 +5836,16 @@ static inline bool nodeSupportsLightMsgHdrForModule(clusterNode *n) {
            (n->flags & CLUSTER_NODE_LIGHT_HDR_MODULE_SUPPORTED);
 }
 
+/* Return whether the payload fits in the cluster bus's 32-bit length field,
+ * including the normal message header and the in-memory send-block prefix.
+ * The normal header is larger than the light header, so this limit is safe
+ * regardless of the destination node's negotiated message format. */
+int clusterModuleMessageLengthValid(uint32_t len) {
+    size_t overhead = offsetof(clusterMsgSendBlock, data) + CLUSTERMSG_MIN_LEN +
+                      offsetof(clusterMsgModule, bulk_data);
+    return (size_t)len <= (size_t)UINT32_MAX - overhead;
+}
+
 /* Create a MODULE message block.
  *
  * If is_light is 1, then build a message block with `clusterMsgLight` struct else `clusterMsg`. */
@@ -5760,6 +5929,7 @@ int clusterSendModuleMessageToTarget(const char *target,
         if (node == NULL || node->link == NULL) return C_ERR;
     }
 
+    if (!clusterModuleMessageLengthValid(len)) return C_ERR;
     clusterSendModule(target ? node->link : NULL, module_id, type, payload, len);
     return C_OK;
 }
@@ -5827,8 +5997,13 @@ void clusterRequestFailoverAuth(void) {
      * set the CLUSTERMSG_FLAG0_FORCEACK bit in the header as well.
      *
      * In this case, we hope that other primary nodes will not refuse to vote because
-     * they did not receive the FAIL message in time. */
-    if (server.cluster->mf_end == 0 && myselfIsBestRankedReplica()) {
+     * they did not receive the FAIL message in time. That is only a propagation delay,
+     * so we don't force the vote once our FAIL is older than the time after which a
+     * voting primary clears it when it can reach the failed primary again (see
+     * clearNodeFailureIfNeeded). A primary that does not see the failure by then
+     * knows more than we do, for example when only we lost contact with the primary. */
+    if (server.cluster->mf_end == 0 && myselfIsBestRankedReplica() &&
+        mstime() - myself->replicaof->fail_time <= clusterFailUndoTime()) {
         msgblock->data[0].msg.mflags[0] |= CLUSTERMSG_FLAG0_FORCEACK;
     }
 
@@ -7297,7 +7472,6 @@ int clusterDelSlot(int slot) {
     /* Make owner_not_claiming_slot flag consistent with slot ownership information. */
     bitmapClearBit(server.cluster->owner_not_claiming_slot, slot);
     clusterSlotStatReset(slot);
-    hotkeysPurgeSlot(slot);
     return C_OK;
 }
 
@@ -7552,11 +7726,12 @@ int verifyClusterConfigWithData(void) {
      * entry in the cluster table. Otherwise, fix the table. */
     for (j = 0; j < CLUSTER_SLOTS; j++) {
         if (!countKeysInSlot(j)) continue; /* No keys in this slot. */
-        /* Check if we are assigned to this slot or if we are importing it.
-         * In both cases check the next slot as the configuration makes
-         * sense. */
+        /* Check if we are assigned to this slot or if we are importing it
+         * (including unfinished atomic imports scheduled for cleanup above).
+         * In those cases check the next slot so we neither claim an unassigned
+         * importing slot nor interfere with deferred import cleanup. */
         clusterNode *slot_owner = server.cluster->slots[j];
-        if (slot_owner == myself || getImportingSlotSource(j) != NULL) continue;
+        if (slot_owner == myself || getImportingSlotSource(j) != NULL || clusterIsSlotImporting(j)) continue;
 
         /* If we are here data and cluster config don't agree, and we have
          * slot 'j' populated even if we are not importing it, nor we are
@@ -8001,6 +8176,7 @@ void clusterUpdateSlots(client *c, unsigned char *slots, int del) {
 
             retval = del ? clusterDelSlot(j) : clusterAddSlot(myself, j);
             serverAssertWithInfo(c, NULL, retval == C_OK);
+            if (del) hotkeysPurgeSlot(j);
         }
     }
 }
@@ -8268,11 +8444,10 @@ unsigned int delKeysInSlot(unsigned int hashslot, int lazy, bool propagate_del, 
     unsigned int j = 0;
     int before_execution_nesting = server.execution_nesting;
 
-    for (int i = 0; i < server.dbnum; i++) {
+    serverDb *db;
+    forEachCreatedDb(db) {
         kvstoreHashtableIterator *kvs_di = NULL;
         void *next;
-        serverDb *db = server.db[i];
-        if (db == NULL) continue;
         kvs_di = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE);
         while (kvstoreHashtableIteratorNext(kvs_di, &next)) {
             robj *valkey = next;
@@ -8708,9 +8883,11 @@ void clusterCommandSetSlot(client *c) {
         }
 
         clusterNode *my_primary = clusterNodeGetPrimary(myself);
-        int slot_was_mine = server.cluster->slots[slot] == my_primary;
+        clusterNode *prev_owner = server.cluster->slots[slot];
+        int slot_was_mine = prev_owner == my_primary;
         clusterDelSlot(slot);
         clusterAddSlot(n, slot);
+        clusterHotkeysSlotReassigned(slot, prev_owner, n);
         int shard_is_empty = my_primary->numslots == 0;
 
         /* If replica migration is allowed, check if the primary of this shard
@@ -8822,6 +8999,10 @@ int clusterCommandSpecial(client *c) {
             return 1;
         }
         clusterDelNodeSlots(myself);
+        /* The node now owns no slots, and clusterDelSlot() no longer purges.
+         * The DB is empty by the check above, so anything left describes a key
+         * that was looked up but never existed. */
+        hotkeysPurgeAll();
         clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG);
         addReply(c, shared.ok);
     } else if ((!strcasecmp(objectGetVal(c->argv[1]), "addslots") || !strcasecmp(objectGetVal(c->argv[1]), "delslots")) && c->argc >= 3) {
@@ -9015,6 +9196,10 @@ int clusterCommandSpecial(client *c) {
          * If the instance is a replica, it had a totally different replication history.
          * In these both cases, myself as a replica has to do a full sync. */
         clusterSetPrimary(n, 1, 1);
+        sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
+        serverLog(LL_NOTICE, "Cluster replicate %.40s (%s) enabled (user request from '%s')", n->name,
+                  humanNodename(n), client);
+        sdsfree(client);
         clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "count-failure-reports") && c->argc == 3) {
@@ -9188,7 +9373,7 @@ const char **clusterCommandExtendedHelp(void) {
     static const char *help[] = {
         "ADDSLOTS <slot> [<slot> ...]",
         "    Assign slots to current node.",
-        "ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
+        "ADDSLOTSRANGE <start-slot> <end-slot> [<start-slot> <end-slot> ...]",
         "    Assign slots which are between <start-slot> and <end-slot> to current node.",
         "BUMPEPOCH",
         "    Advance the cluster config epoch.",
@@ -9196,32 +9381,34 @@ const char **clusterCommandExtendedHelp(void) {
         "    Return number of failure reports for <node-id>.",
         "DELSLOTS <slot> [<slot> ...]",
         "    Delete slots information from current node.",
-        "DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
+        "DELSLOTSRANGE <start-slot> <end-slot> [<start-slot> <end-slot> ...]",
         "    Delete slots information which are between <start-slot> and <end-slot> from current node.",
         "FAILOVER [FORCE|TAKEOVER]",
-        "    Promote current replica node to being a master.",
+        "    Promote current replica node to being a primary.",
         "FORGET <node-id>",
         "    Remove a node from the cluster.",
         "FLUSHSLOTS",
         "    Delete current node own slots information.",
+        "FLUSHSLOT <slot> [ASYNC|SYNC]",
+        "    Delete all keys in <slot> from the current node.",
         "MEET <ip> <port> [<bus-port>]",
         "    Connect nodes into a working cluster.",
-        "REPLICATE <node-id>",
-        "    Configure current node as replica to <node-id>.",
+        "REPLICATE (<node-id>|NO ONE)",
+        "    Configure current node as replica to <node-id>. NO ONE stops replication and deletes the replica's data, making it an empty primary in a new shard.",
         "RESET [HARD|SOFT]",
         "    Reset current node (default: soft).",
         "SET-CONFIG-EPOCH <epoch>",
         "    Set config epoch of current node.",
-        "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)",
+        "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>) [TIMEOUT <timeout-milliseconds>]",
         "    Set slot state.",
         "SAVECONFIG",
         "    Force saving cluster configuration on disk.",
         "LINKS",
         "    Return information about all network links between this node and its peers.",
         "    Output format is an array where each array element is a map containing attributes of a link",
-        "MIGRATESLOTS SLOTSRANGE start-slot end-slot [start-slot end-slot ...] NODE node-id [AUTH username password] [SLOTSRANGE start-slot end-slot [start-slot end-slot ...] NODE node-id [AUTH username password] ...]",
+        "MIGRATESLOTS SLOTSRANGE <start-slot> <end-slot> [<start-slot> <end-slot> ...] NODE <node-id> [AUTH <username> <password>] [SLOTSRANGE <start-slot> <end-slot> [<start-slot> <end-slot> ...] NODE <node-id> [AUTH <username> <password>] ...]",
         "    Migrate the specified slot ranges from this node to the specified node.",
-        "CANCELSLOTMIGRATIONS ALL",
+        "CANCELSLOTMIGRATIONS",
         "    Cancel all migrations.",
         "GETSLOTMIGRATIONS",
         "    Get information about ongoing and recently finished slot imports and exports.",

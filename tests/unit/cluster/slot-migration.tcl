@@ -524,14 +524,13 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-voter yes clu
         set rd [valkey_deferring_client]
         pause_process [srv -1 pid]
         $rd CLUSTER SETSLOT $slot NODE $target
-        wait_for_condition 100 10 {
-            [s 0 blocked_clients] == 1 || [get_open_slots 0] eq {}
+        if {$::cluster_raft} {
+            wait_for_blocked_clients_count 1
+            assert_error "ASK $slot *" {R 0 SET bar value}
         } else {
-            fail "SETSLOT did not block or complete"
+            wait_for_slot_state 0 {}
+            assert_error "MOVED $slot *" {R 0 SET bar value}
         }
-        if {$::cluster_raft} {assert_equal 1 [s 0 blocked_clients]}
-        set redirect [expr {[s 0 blocked_clients] ? "ASK" : "MOVED"}]
-        assert_error "$redirect $slot *" {R 0 SET bar value}
 
         resume_process [srv -1 pid]
         assert_equal OK [$rd read]

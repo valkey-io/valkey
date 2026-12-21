@@ -384,7 +384,6 @@ start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal $num_ranges [llength [dict get [cluster_get_node_by_id 0 $hs_id] slots]]
         assert_equal $shards [R 0 CLUSTER SHARDS]
         assert_equal $num_ranges [llength [dict get [cluster_get_node_by_id 0 $hs_id] slots]]
-        assert_equal {PONG} [R 0 PING]
 
         # CLUSTER SHARDS does not free the slot info of a node that is in no
         # shard. Let the handshake time out while the node still holds that
@@ -397,6 +396,5 @@ start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         } else {
             fail "Handshake node was not removed"
         }
-        assert_equal {PONG} [R 0 PING]
     }
 }

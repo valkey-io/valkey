@@ -205,8 +205,9 @@ merged quickly tend to share these traits:
   Keep refactoring, formatting and functional changes in separate pull
   requests. For bug fixes, keep the diff as small as the fix allows: bug,
   security and test fixes are backported to release branches, and every extra
-  line is a potential merge conflict there. Enhancements and new features are
-  not backported, so size matters less, but each pull request must still leave
+  line is a potential merge conflict there. Once a release is generally
+  available, enhancements and new features are not backported, so size matters
+  less, but each pull request must still leave
   `unstable` in a complete, working state with a benefit of its own. Do not
   split a feature into a series of pull requests where the early ones only make
   sense once the later ones land. To make a large change easier to review, use
@@ -220,18 +221,10 @@ merged quickly tend to share these traits:
   Before/after output or a short code excerpt is worth more than a long prose
   explanation.
 
-* **A description a reviewer can read in a minute.** Leave out what the diff
-  already shows, how the change evolved during development, pasted test output,
-  and full benchmark tables (link them or put them in a comment). A long
-  description costs every reviewer time; a short one that misses something
-  costs one question.
-
-* **Compatibility impact stated up front, even when there is none.** Call out
-  anything that touches the RDB or AOF format, the replication stream, command
-  replies (RESP2 and RESP3), `INFO` fields, configuration names or defaults,
-  the module API, cluster bus messages, or ACL behavior. Reviewers check these
-  surfaces on every pull request; saying "no compatibility impact" saves them
-  the search.
+* **A description a reviewer can read in a minute.** A PR description should
+  include a short summary that fully describes the change. Additional
+  supporting information such as test output or benchmarks tables should be
+  clearly labeled outside of the summary or as the first PR comment.
 
 * **Tests, and a sentence about what they cover.** See
   [DEVELOPMENT_GUIDE.md](DEVELOPMENT_GUIDE.md#test-coverage) for where tests
@@ -243,15 +236,14 @@ merged quickly tend to share these traits:
   `auto`, lambdas or templates). Reviewers will ask for changes to tests that
   do not follow these.
 
-* **Numbers for performance or memory claims.** Name the workload (command mix,
-  key count and value size, pipelining, threads, build flags, machine), run it
-  more than once and report the spread, and show both sides of any tradeoff.
-  A reviewer may apply the `run-benchmark` label to run the project's benchmark
-  workflow on your branch.
+* **For a performance or memory change, say what improves and how it would
+  show.** Name the metric and the workload that should show it (command mix,
+  key count and value size, pipelining, threads), and what a reviewer should
+  expect to see. Reviewers may also run benchmarks independently to verify it.
 
 * **A linked issue.** `Fixes #xyz` closes the issue on merge and gives the
-  reviewer the discussion that led here. For a major feature, link the issue
-  where the design was agreed.
+  reviewer the discussion that led here. Link other relevant issues with
+  `Related #xyz` such as designs or alternative implementations.
 
 ## What to expect during review
 
@@ -278,9 +270,8 @@ merged quickly tend to share these traits:
   and right about details, so a short "not applicable because X" is a
   legitimate and useful answer.
 
-* **Review happens in inline threads.** Reviewers rarely use GitHub's "request
-  changes" state; an open thread on your pull request is the signal that
-  something needs to be addressed. Reply to every thread. If you applied the
+* **Review happens in inline threads.** An open thread on your pull request is
+  the signal that something needs to be addressed. Reply to every thread. If you applied the
   suggestion as written, say so and resolve the thread yourself; that is the
   normal flow and it keeps the reviewer's next pass short. If you did something
   different from what was asked, or you are declining the suggestion, reply
@@ -299,8 +290,8 @@ merged quickly tend to share these traits:
   still be complete on its own.
 
 * **Major decisions go to the TSC.** Changes to core data structures, new
-  commands or APIs, backward-incompatible behavior, new user-visible fields and
-  new external dependencies require Technical Steering Committee consensus (see
+  commands, command arguments, configs or APIs, backward-incompatible behavior, new user-visible fields and
+  new external dependencies require a Technical Steering Committee vote (see
   [GOVERNANCE.md](GOVERNANCE.md)). A maintainer will apply the
   `major-decision-pending` label and the decision is tracked on the linked
   issue; review of the code itself continues in parallel. The TSC also holds a
@@ -315,25 +306,22 @@ Labels you may see on your pull request:
 
 | Label | Meaning |
 | ----- | ------- |
-| `needs-review` | Waiting for a maintainer to pick it up. |
-| `pending-missing-dco` | A commit is missing the `Signed-off-by` line. |
 | `major-decision-pending` / `-approved` / `-deferred` | TSC decision status, see above. |
-| `needs-doc-pr` | The change needs a matching [valkey-doc](https://github.com/valkey-io/valkey-doc) pull request. Open it and the label is removed. |
+| `major-decision-pending-auto-approve` | TSC decision status; flips to approved after two weeks. |
 | `release-notes` / `no-release-notes` | Whether the change gets a line in the release notes. |
 | `run-extra-tests`, `run-valgrind-tests`, `run-benchmark` | A maintainer has asked CI to run the extended suites or the benchmark on your branch. |
 | `to-be-merged` | Approved and waiting for a maintainer to merge. |
-| `stalled` | No activity for a long time. Comment or push to reactivate. |
 
 ## Finding a reviewer
 
 There is no automatic reviewer assignment. Maintainers watch the incoming
-queue, and most pull requests get a first look within a day or two, but some
-wait considerably longer when the queue is busy. To help your pull request
-find the right reviewer:
+queue, and some pull requests wait weeks for a first look. To help your pull
+request find the right reviewer:
 
-* Request review from people who recently changed the files you touched, for
-  example `git log --since=1.year --format=%an -- path/to/file | sort |
-  uniq -c | sort -rn | head`.
+* Mention (`@name`) people who recently changed the files you touched in a
+  comment, for example with `git log --since=1.year --format=%an -- path/to/file
+  | sort | uniq -c | sort -rn | head`. Only people with write access can
+  request reviewers.
   Reviewers listed in [MAINTAINERS.md](MAINTAINERS.md) can approve and merge;
   anyone may review.
 * If nothing has happened after two weeks, leave a comment on the pull request
@@ -360,6 +348,7 @@ Pull requests are squash-merged, so you do not need to squash or rewrite your
 own commits during review; the pull request title and description become the
 commit message, so keep them up to date as the change evolves. After the merge,
 a maintainer decides whether the change is backported to release branches;
-only bug, security and test fixes are eligible.
+after a release is generally available, only bug, security and test fixes are
+eligible.
 
 Thanks!

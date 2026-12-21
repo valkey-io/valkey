@@ -466,4 +466,67 @@ tags {"repl external:skip"} {
             }
         }
     }
+
+    # Test 8: Trailing bytes after the RDB EOF in a disk-based full sync must
+    # prevent reusing the synced RDB as the AOF base; otherwise restart replays
+    # those bytes as AOF commands through cmd->proc(), bypassing processCommand()
+    # checks such as enable-debug-command.
+    test "Disk-based sync with trailing bytes after RDB EOF falls back to bgrewriteaof" {
+        start_server {overrides {save ""}} {
+            set source [srv 0 client]
+            $source set legit value
+            $source save
+            set rdb [read_binary_file [server_rdb_path $source]]
+            set trailing "*3\r\n\$3\r\nSET\r\n\$8\r\ninjected\r\n\$3\r\nyes\r\n*2\r\n\$5\r\nDEBUG\r\n\$14\r\nCHANGE-REPL-ID\r\n"
+            set payload "$rdb$trailing"
+            set payload_file [tmpfile rdb-trailing-payload]
+            write_binary_file $payload_file $payload
+            set stream_file [tmpfile rdb-trailing-stream]
+            write_binary_file $stream_file "*1\r\n\$4\r\nPING\r\n"
+
+            start_server {overrides {appendonly yes aof-use-rdb-preamble yes aof-integrity-check no repl-diskless-load disabled enable-debug-command no save ""}} {
+                set replica [srv 0 client]
+                set replica_log [srv 0 stdout]
+                set port [find_available_port $::baseport $::portcount]
+                set pid [exec [info nameofexecutable] tests/helpers/fake_primary.tcl \
+                             $port $payload_file [string length $payload] $stream_file &]
+                test_defer [list catch [list exec kill $pid]]
+                wait_for_condition 50 50 {
+                    [ping_server 127.0.0.1 $port]
+                } else {
+                    fail "Failed to start fake primary"
+                }
+
+                set loglines [count_log_lines 0]
+                $replica replicaof 127.0.0.1 $port
+                wait_for_log_messages 0 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines 100 100
+
+                # The sync load stops at RDB EOF, so trailing commands are not executed.
+                assert_equal value [$replica get legit]
+                assert_equal {} [$replica get injected]
+
+                # The synced RDB must not be reused as the AOF base; a rewrite runs instead.
+                waitForBgrewriteaof $replica
+                assert {![log_file_matches $replica_log "*Reused RDB file from primary sync as AOF base file*"]}
+                assert {[count_message_lines $replica_log "Background append only file rewriting started"] >= 1}
+
+                # The generated AOF base must not contain the trailing payload.
+                set manifest_path [get_aof_manifest_path $replica]
+                set base_name [get_cur_base_aof_name $manifest_path]
+                assert {$base_name ne ""}
+                set base_content [read_binary_file [file join [file dirname $manifest_path] $base_name]]
+                assert {[string first "injected" $base_content] == -1}
+                assert {[string first "CHANGE-REPL-ID" $base_content] == -1}
+
+                # Restarting the replica must not replay any trailing command.
+                $replica replicaof no one
+                restart_server 0 true false
+                set replica [srv 0 client]
+                wait_done_loading $replica
+                assert_equal value [$replica get legit]
+                assert_equal {} [$replica get injected]
+                assert_equal 0 [count_message_lines $replica_log "Changing replication IDs after receiving DEBUG change-repl-id"]
+            }
+        }
+    } {} {tls:skip}
 }

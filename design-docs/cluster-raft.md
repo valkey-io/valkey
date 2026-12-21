@@ -29,25 +29,22 @@ MEET fresh|cluster
     Sent after HELLO on CLUSTER MEET-initiated connections. Declares
     the sender's cluster status: "fresh" means it's in a fresh
     cluster, the one it created, which no other node has been in, and
-    "cluster" means that it's been in a cluster with other nodes. The
-    receiver decides based on its own status (see Cluster Formation
-    below).
+    "cluster" means that it's in a cluster with other nodes (or was, if
+    the others have been removed). The receiver decides based on its own
+    status (see Cluster Formation below).
 
 ADD_ME
     Reply to MEET: "I stepped down to joiner, please add me to your
-    cluster." Sent by a node in a fresh cluster that received MEET.
+    cluster." Typically sent by a new node that received MEET.
 
 WELCOME
-    Reply to MEET: "I'll add you to my cluster." Sent by a node that
-    isn't in a fresh cluster to a sender that is. A joiner also sends
-    it, once it has joined, to a sender that is already in the cluster
-    it joined. A receiver in a fresh cluster steps down to joiner.
+    Reply to MEET: "I'll add you to my cluster." The receiver, typically
+    a new node, steps down to joiner and waits for the leader to add it.
 
 MEET_REJECTED [forgotten]
-    Reply to MEET: neither side is in a fresh cluster, and merging
-    clusters is not supported. The CLUSTER MEET client
-    receives an error. With "forgotten", the receiver was removed from
-    its cluster and needs CLUSTER RESET first (see Cluster ID).
+    Reply to MEET: "We're both in a cluster, and I can't merge them."
+    With "forgotten": "I was removed from my cluster, reset me first."
+    The CLUSTER MEET client receives an error.
 
 JOINED <cluster-id>
     Sent on all links by a node that joins another cluster and takes
@@ -320,11 +317,9 @@ leader election and commit. Resending restarts this timeout, up to a
 total of 5T from proposal creation. If a proposal expires, the client
 receives a timeout error.
 
-The `NODE_JOIN` of a node that we invited after its MEET or ADD_ME
-only expires at the 5T cap. No client waits for it,
-and the node doesn't ask again, so it must survive an election that
-takes longer, e.g. when the leader is a node that was reset and MEETs
-a member to join again.
+The `NODE_JOIN` of an invited node is kept until the cap. No client waits
+for it and the node doesn't ask again, so it's kept as long as the node
+waits to join.
 
 ## Link Identification (HELLO/HI)
 
@@ -350,7 +345,7 @@ blocks until the target node has stepped down (can't form a competing
 cluster) or until the node is committed in the raft log.
 
 MEET is sent immediately after HELLO on CLUSTER MEET-initiated
-connections. The reply is either ADD_ME or WELCOME:
+connections. The reply is ADD_ME, WELCOME or MEET_REJECTED:
 
 - **MEET → ADD_ME**: The receiver is the singleton leader of a fresh
   cluster (see Cluster ID). It steps down to joiner and replies ADD_ME.
@@ -358,6 +353,7 @@ connections. The reply is either ADD_ME or WELCOME:
 - **MEET → WELCOME**: The receiver is in a cluster, or was in one with
   other nodes. It replies WELCOME immediately and invites the sender.
   The sender steps down to joiner on receiving WELCOME.
+- **MEET → MEET_REJECTED**: The two nodes can't form a cluster right now.
 
 ### Unblock conditions for CLUSTER MEET
 
@@ -850,10 +846,6 @@ On load:
 The leader will send AE after reconnection, updating `commit_index`.
 Entries between `lastApplied + 1` and the new `commit_index` are then
 applied.
-
-A node that has applied entries but has no `clusterId`, e.g. saved by a
-version without cluster IDs, doesn't start, since it doesn't know its
-cluster (see Cluster ID).
 
 ### Integrity checks
 

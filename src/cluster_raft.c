@@ -245,7 +245,7 @@ typedef struct {
     unsigned int todo_persist_log : 1;
     unsigned int todo_save_config : 1;
     unsigned int todo_send_ae_ack : 1;
-    unsigned int fresh_cluster : 1; /* In the cluster we created, which no other node has been in. Saved in vars */
+    unsigned int fresh_cluster : 1; /* In the cluster we created, which no other node has been in. Persisted. */
     unsigned int todo_send_vote_response : 1;
     unsigned int todo_broadcast_vote_request : 1;
     unsigned int slot_change_pending : 1;

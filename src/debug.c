@@ -757,7 +757,7 @@ void debugCommand(client *c) {
                 nextra += used;
                 remaining -= used;
             }
-        } else if (val->encoding == OBJ_ENCODING_BTREE) {
+        } else if (objectGetEncoding(val) == OBJ_ENCODING_BTREE) {
             /* Leaf count of the B+tree index, read by tests that check leaf
              * compaction. */
             zset *zs = objectGetVal(val);

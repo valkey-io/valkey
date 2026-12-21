@@ -121,7 +121,7 @@ static void pathHashSetRehashingPaused(pathHashObject *path_hash, bool pause) {
     raxSeek(&ri, "^", NULL, 0);
     while (raxNext(&ri)) {
         robj *payload = ri.data;
-        if (payload->encoding != OBJ_ENCODING_HASHTABLE) continue;
+        if (objectGetEncoding(payload) != OBJ_ENCODING_HASHTABLE) continue;
         if (pause)
             hashtablePauseRehashing(objectGetVal(payload));
         else

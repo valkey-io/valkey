@@ -1606,7 +1606,7 @@ void addReplyBulk(client *c, robj *obj) {
     if (sdsEncodedObject(obj)) {
         _addReplyBulkCBufferFused(c, objectGetVal(obj), sdslen(objectGetVal(obj)));
     } else {
-        serverAssert(obj->encoding == OBJ_ENCODING_INT);
+        serverAssert(objectGetEncoding(obj) == OBJ_ENCODING_INT);
         char buf[LONG_STR_SIZE];
         size_t len = ll2string(buf, sizeof(buf), (long)objectGetVal(obj));
         _addReplyBulkCBufferFused(c, buf, len);

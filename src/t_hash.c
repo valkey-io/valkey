@@ -2715,7 +2715,7 @@ void httlGenericCommand(client *c, mstime_t basetime, int unit) {
     /* From this point we would return array reply */
     addReplyArrayLen(c, num_fields);
 
-    if (hash && hash->encoding == OBJ_ENCODING_HASHTABLE && num_fields > 1) {
+    if (hash && objectGetEncoding(hash) == OBJ_ENCODING_HASHTABLE && num_fields > 1) {
         httlReplyWithHashtable(c, objectGetVal(hash), c->argv + fields_index, num_fields, basetime, unit);
         return;
     }

@@ -123,6 +123,10 @@ class Response(object):
 
         line = f.readline()[:-2]
         line_counter[0] += 1
+        if not line:
+            raise EOFError("expected a RESP reply")
+        self.push = line[0] == '>'
+
         if line[0] == '+':
             self.json = line[1:]
             if self.json == "QUEUED":
@@ -199,11 +203,22 @@ def process_file(docs, path):
     with io.StringIO(content) as fakefile:
         while True:
             try:
+                # A push can appear between a reply and the next logged request.
+                offset = fakefile.tell()
+                prefix = fakefile.read(1)
+                fakefile.seek(offset)
+                if prefix in ('>', '|'):
+                    if not Response(fakefile, line_counter).push:
+                        raise ValueError("expected a request or RESP push")
+                    continue
+
                 req = Request(fakefile, docs, line_counter)
                 if not req.argv:
                     # EOF
                     break
                 res = Response(fakefile, line_counter)
+                while res.push:
+                    res = Response(fakefile, line_counter)
             except json.decoder.JSONDecodeError as err:
                 print(f"JSON decoder error while processing {path}:{line_counter[0]}: {err}")
                 print(traceback.format_exc())

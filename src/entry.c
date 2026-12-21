@@ -394,7 +394,7 @@ entry *entryUpdateAsStringRef(entry *e, const char *buf, size_t len, mstime_t ex
 
     size_t expiry_size = 0;
     if (expiry != EXPIRY_NONE) expiry_size = sizeof(expiry);
-    entry *new_entry = entryConstruct(alloc_size, field, NULL, value, expiry, false, field_size, expiry_size, sizeof(value), field_size);
+    entry *new_entry = entryConstruct(alloc_size, field, NULL, value, expiry, false, field_sds_type, expiry_size, sizeof(value), field_size);
     entryFree(e);
 
     sdsSetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_STRING_REF, 1);

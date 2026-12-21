@@ -278,11 +278,6 @@ merged quickly tend to share these traits:
   with the reason and leave the thread open for the reviewer to close. A
   comment marked `nit:` or `(non-blocking)` is a suggestion you may decline.
 
-* **Questions are feedback.** Reviewers often phrase a concern as "why not X?"
-  or "shouldn't this be Y?". Treat these as requests to either change the code
-  or explain the reasoning in the thread, since the explanation is what the
-  next reader will need.
-
 * **Expect to be asked to trim or defer.** A reviewer may ask for an unrelated
   improvement, a refactor, or a nice-to-have to come out of the pull request
   and land as its own change later. That is about keeping each change

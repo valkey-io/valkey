@@ -3715,20 +3715,7 @@ static void clusterRaftDetectFailures(mstime_t now) {
         clusterNode *node = dictGetVal(de);
         if (node == myself) continue;
 
-        if (nodeFailed(node)) {
-            /* For failed nodes, drop stale links periodically so
-             * clusterConnectNodes can establish a fresh connection.
-             * This allows the leader to detect recovery via AE_ACK. */
-            if (node->link) {
-                clusterNodeRaftData *rd = RAFT_NODE(node);
-                if (rd->last_ack_time > 0 &&
-                    now - rd->last_ack_time > node_timeout) {
-                    freeClusterLink(node->link);
-                    rd->last_ack_time = now;
-                }
-            }
-            continue;
-        }
+        if (nodeFailed(node)) continue;
         clusterNodeRaftData *rd = RAFT_NODE(node);
         if (rd->pending_fail_change) continue;
         if (rd->last_ack_time > 0 &&

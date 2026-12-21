@@ -54,6 +54,18 @@ start_cluster 2 2 {tags {external:skip cluster}} {
         assert_match "*@$base_bus_port *" [R 0 CLUSTER NODES]
     }
 
+    test "Reject a runtime port change that would overflow the announced bus port" {
+        set port_cfg [expr {$::tls ? "tls-port" : "port"}]
+        set original_port [lindex [R 0 CONFIG GET $port_cfg] 1]
+        set id [R 0 CLUSTER MYID]
+        set original_addr [dict get [cluster_get_node_by_id 0 $id] addr]
+        assert_error "*Cluster bus port number is out of range*" {
+            R 0 CONFIG SET $port_cfg 55536
+        }
+        assert_equal $original_port [lindex [R 0 CONFIG GET $port_cfg] 1]
+        assert_equal $original_addr [dict get [cluster_get_node_by_id 0 $id] addr]
+    }
+
     test "Test change port and tls-port on runtime" {
         if {$::tls} {
             set baseport [lindex [R 0 config get tls-port] 1]

@@ -71,6 +71,7 @@ void clusterScheduleUpdateState(void);
 void clusterUpdateMyselfClientIpV4(void);
 void clusterUpdateMyselfClientIpV6(void);
 void clusterUpdateMyselfHostname(void);
+int clusterAnnouncedBusPort(void);
 void clusterUpdateMyselfAnnouncedPorts(void);
 void clusterUpdateMyselfHumanNodename(void);
 void clusterUpdateMyselfAvailabilityZone(void);

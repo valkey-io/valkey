@@ -496,19 +496,13 @@ TEST_F(EntryTest, entryStringRef) {
     verify_entry_properties(e7, field1, value_copy3, expiry1, false, true);
     ASSERT_FALSE(entryHasStringRef(e7));
 
-    entryFree(e7);
-    sdsfree(value_copy1);
-    sdsfree(value_copy2);
-    sdsfree(value_copy3);
-    sdsfree(field1);
-
     // Additional bounds checks on stringRef around sds type boundaries
     size_t bounds[] = {
         31,     // Max string in sdshdr5 (32 bytes less 1 byte of flags: 3 lsb type, 5 msb string length)
         32,     // String belongs in sdshdr8
-        252,    // Max string in sdshdr8 (256 bytes less 1 byte of length, 1 byte of alloc, 1 byte of flags)
+        252,    // Max string in sdshdr8 (256 bytes less 1 byte of length, 1 byte of alloc, 1 byte of flags, and the null terminator)
         253,    // String belongs in sdshdr16
-        65530,  // Max string in sdshdr16 (65535 bytes less 2 bytes of length, 2 bytes of alloc, 1 byte of flags)
+        65530,  // Max string in sdshdr16 (65535 bytes less 2 bytes of length, 2 bytes of alloc, 1 byte of flags, and the null terminator)
         65531   // String belongs in sdshdr32
     };
     for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
@@ -533,6 +527,7 @@ TEST_F(EntryTest, entryStringRef) {
         EXPECT_EQ(sdsType(entryGetField(e10)), expected_type) << "field length " << len << ", expiry added";
 
         // Expect length to match when expiry is removed
+        // Also expect the type to match
         entry *e11 = entryUpdateAsStringRef(e10, value_copy1, sdslen(value_copy1), expiry1);
         ASSERT_NE(e10, e11) << "field length " << len;
         verify_entry_properties(e11, field2, value_copy1, expiry1, false, true);
@@ -542,4 +537,10 @@ TEST_F(EntryTest, entryStringRef) {
         entryFree(e11);
         sdsfree(field2);
     }
+
+    entryFree(e7);
+    sdsfree(value_copy1);
+    sdsfree(value_copy2);
+    sdsfree(value_copy3);
+    sdsfree(field1);
 }

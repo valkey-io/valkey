@@ -260,7 +260,7 @@ typedef struct {
     /* Election */
     int votes_received;
     int pre_votes_received;
-    mstime_t election_timeout;            /* Randomized timeout */
+    int election_random;                  /* Random draw for the current election timeout */
     mstime_t election_timer_start;        /* Follower or candidate */
     mstime_t last_heartbeat_sent;         /* Leader: last AE broadcast */
     mstime_t last_leader_contact;         /* Last AE or snapshot from a leader, for the lease */
@@ -544,10 +544,30 @@ static uint64_t raftQuorumChangeRetryIndex(void);
 static void clusterRaftScheduleRetryAfter(void);
 static void clusterRaftReconcileVoters(mstime_t now);
 
+static mstime_t clusterRaftNodeTimeout(void) {
+    return max(server.cluster_node_timeout, 1000);
+}
+
+/* cluster-node-timeout accepts values up to LLONG_MAX. */
+static mstime_t clusterRaftScaledTimeout(mstime_t node_timeout, int factor) {
+    return node_timeout > LLONG_MAX / factor ? LLONG_MAX : node_timeout * factor;
+}
+
+/* A joiner waits this long to be added before it reverts to singleton
+ * leader. It outlasts the proposal cap (5T) so a retried NODE_JOIN can
+ * still reach it. */
+static mstime_t clusterRaftJoinerTimeout(void) {
+    return clusterRaftScaledTimeout(clusterRaftNodeTimeout(), 6);
+}
+
+/* Round down to whole cron ticks to fit four heartbeats in the minimum election timeout. */
+static mstime_t clusterRaftHeartbeatInterval(mstime_t node_timeout) {
+    mstime_t ticks = node_timeout / 8 / CLUSTER_CRON_PERIOD_MS;
+    return max(ticks, 1) * CLUSTER_CRON_PERIOD_MS;
+}
+
 static void clusterRaftRandomizeElectionTimeout(void) {
-    mstime_t base = server.cluster_node_timeout;
-    if (base < 1000) base = 1000;
-    RAFT_STATE()->election_timeout = base + (rand() % base);
+    RAFT_STATE()->election_random = rand();
 }
 
 static int clusterRaftQuorum(void) {
@@ -645,6 +665,9 @@ static int clusterRaftLeaderHasFreshQuorum(mstime_t now) {
     clusterRaftState *rs = RAFT_STATE();
     if (rs->role != RAFT_ROLE_LEADER || server.cluster->size <= 1) return 1;
 
+    /* Leave one heartbeat interval for ACK latency before the earliest election. */
+    mstime_t node_timeout = clusterRaftNodeTimeout();
+    mstime_t quorum_timeout = node_timeout / 2 - clusterRaftHeartbeatInterval(node_timeout);
     int fresh = 1; /* Self */
     int quorum = clusterRaftQuorum();
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
@@ -654,8 +677,7 @@ static int clusterRaftLeaderHasFreshQuorum(mstime_t now) {
         if (node == myself) continue;
         if (!nodeIsVoter(node)) continue;
         clusterNodeRaftData *rd = RAFT_NODE(node);
-        if (rd->last_ack_time > 0 &&
-            now - rd->last_ack_time <= server.cluster_node_timeout) {
+        if (rd->last_ack_time > 0 && now - rd->last_ack_time < quorum_timeout) {
             fresh++;
             if (fresh >= quorum) break;
         }
@@ -3201,13 +3223,11 @@ static int clusterRaftCanGrantVote(clusterRaftState *rs, uint64_t candidate_last
     /* Deny vote if we are the leader or recently heard from it (leader
      * lease, Raft thesis 4.2.3). Only contact with the leader counts, not
      * our own election timer, which also restarts on startup and after a
-     * pre-vote round. Use the base node-timeout, not the randomized election
-     * timeout — the randomization is for staggering elections, not for lease
-     * duration. */
+     * pre-vote round. Match the minimum election timeout so the lease
+     * can expire in time for the first pre-vote. */
     if (rs->role == RAFT_ROLE_LEADER) return 0;
     mstime_t now = monotonicMs();
-    mstime_t lease = server.cluster_node_timeout;
-    if (lease < 1000) lease = 1000;
+    mstime_t lease = clusterRaftNodeTimeout() / 2;
     if (rs->leader[0] != '\0' && rs->last_leader_contact != 0 &&
         now - rs->last_leader_contact < lease) {
         return 0;
@@ -3539,7 +3559,7 @@ static void clusterRaftProposeNodeFail(clusterNode *node) {
 
 /* Leader: detect node failures and propose NODE_FAIL. */
 static void clusterRaftDetectFailures(mstime_t now) {
-    mstime_t node_timeout = server.cluster_node_timeout;
+    mstime_t node_timeout = clusterRaftNodeTimeout();
 
     /* Check individual nodes. */
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
@@ -3548,20 +3568,7 @@ static void clusterRaftDetectFailures(mstime_t now) {
         clusterNode *node = dictGetVal(de);
         if (node == myself) continue;
 
-        if (nodeFailed(node)) {
-            /* For failed nodes, drop stale links periodically so
-             * clusterConnectNodes can establish a fresh connection.
-             * This allows the leader to detect recovery via AE_ACK. */
-            if (node->link) {
-                clusterNodeRaftData *rd = RAFT_NODE(node);
-                if (rd->last_ack_time > 0 &&
-                    now - rd->last_ack_time > node_timeout) {
-                    freeClusterLink(node->link);
-                    rd->last_ack_time = now;
-                }
-            }
-            continue;
-        }
+        if (nodeFailed(node)) continue;
         clusterNodeRaftData *rd = RAFT_NODE(node);
         if (rd->pending_fail_change) continue;
         if (rd->last_ack_time > 0 &&
@@ -3688,7 +3695,8 @@ static void clusterRaftAssertLearnerRole(void) {
  * node timeout as we do. */
 static void clusterRaftReapJoiningStubs(void) {
     mstime_t now = mstime();
-    mstime_t timeout = max(server.cluster_node_timeout, 1000);
+    mstime_t timeout = clusterRaftNodeTimeout();
+    mstime_t joiner_timeout = clusterRaftJoinerTimeout();
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
@@ -3697,7 +3705,7 @@ static void clusterRaftReapJoiningStubs(void) {
         if (node->inbound_link && node->link && now - node->link->ctime > timeout)
             freeClusterLink(node->link);
         if (node->link || node->inbound_link) continue;
-        mstime_t max_age = (node->flags & CLUSTER_NODE_MEET) ? 4 * timeout : timeout;
+        mstime_t max_age = (node->flags & CLUSTER_NODE_MEET) ? joiner_timeout : timeout;
         if (now - node->ctime > max_age) clusterDelNode(node);
     }
     dictReleaseIterator(di);
@@ -3875,6 +3883,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
 static void clusterRaftCron(void) {
     clusterRaftState *rs = RAFT_STATE();
     mstime_t now = monotonicMs();
+    mstime_t node_timeout = clusterRaftNodeTimeout();
 
     clusterRaftAssertLearnerRole();
     /* Synchronize the handoff hold after slot-migration timeout handling. */
@@ -3891,7 +3900,7 @@ static void clusterRaftCron(void) {
      *   to get an AE_ACK through, so it isn't freed again on every cron tick
      *   while last_ack_time is still stale. */
     {
-        mstime_t stale = server.cluster_node_timeout / 2;
+        mstime_t stale = node_timeout / 2;
         dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
@@ -3913,8 +3922,7 @@ static void clusterRaftCron(void) {
 
     /* Joiner timeout: if we stepped down to join a cluster but never
      * received AE, revert to singleton leader so the admin can retry. */
-    if (rs->role == RAFT_ROLE_JOINER &&
-        now - rs->joiner_since > server.cluster_node_timeout * 4) {
+    if (rs->role == RAFT_ROLE_JOINER && now - rs->joiner_since > clusterRaftJoinerTimeout()) {
         serverLog(LL_NOTICE, "Joiner timed out waiting to be added, reverting to singleton leader.");
         rs->role = RAFT_ROLE_LEADER;
         rs->current_term++;
@@ -3923,15 +3931,16 @@ static void clusterRaftCron(void) {
     }
 
     if (dictSize(server.cluster->nodes) > 1) {
-        /* Follower/candidate: check election timeout. */
+        /* Keep the random draw stable but follow CONFIG SET just like the heartbeat interval. */
+        mstime_t election_timeout = node_timeout / 2 + rs->election_random % (node_timeout / 4);
         if (nodeIsVoter(myself) &&
             (rs->role == RAFT_ROLE_FOLLOWER || rs->role == RAFT_ROLE_CANDIDATE) &&
-            now - rs->election_timer_start > rs->election_timeout) {
+            now - rs->election_timer_start > election_timeout) {
             clusterRaftStartPreVote();
         }
 
         if (rs->role == RAFT_ROLE_PRE_CANDIDATE &&
-            now - rs->pre_vote_started > rs->election_timeout) {
+            now - rs->pre_vote_started > election_timeout) {
             rs->role = RAFT_ROLE_FOLLOWER;
             clusterRaftRandomizeElectionTimeout();
             rs->election_timer_start = now;
@@ -3955,12 +3964,12 @@ static void clusterRaftCron(void) {
 
         /* Expire stale pending proposals to prevent unbounded buildup
          * during prolonged partitions. The timeout covers failure detection
-         * (1-2x node_timeout), the election and the commit after the last
+         * and allows time for the election and commit after the last
          * time the proposal was sent; a resend to a new leader restarts it.
          * The cap bounds the total time if the leader keeps changing. */
         if (listLength(rs->pending_proposals) > 0) {
-            mstime_t timeout = server.cluster_node_timeout * 3;
-            mstime_t cap = server.cluster_node_timeout * 10;
+            mstime_t timeout = clusterRaftScaledTimeout(node_timeout, 2);
+            mstime_t cap = clusterRaftScaledTimeout(node_timeout, 5);
             listIter ei;
             listNode *eln;
             listRewind(rs->pending_proposals, &ei);
@@ -3994,10 +4003,7 @@ static void clusterRaftCron(void) {
 
         /* Leader */
         if (rs->role == RAFT_ROLE_LEADER) {
-            /* Send periodic heartbeats. */
-            mstime_t heartbeat_interval = rs->election_timeout / 10;
-            if (heartbeat_interval < 100) heartbeat_interval = 100;
-            if (now - rs->last_heartbeat_sent > heartbeat_interval) {
+            if (now - rs->last_heartbeat_sent >= clusterRaftHeartbeatInterval(node_timeout)) {
                 rs->last_heartbeat_sent = now;
                 clusterRaftBroadcastAppendEntries();
             }

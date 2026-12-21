@@ -47,6 +47,21 @@ start_server {tags {"modules acl"}} {
         assert_equal [r aclcheck.rm_call.check.cmd.module.user set y 5] OK
     }
 
+    test {test module user keeps alldbs when a db list is rejected} {
+        # The invalid list must leave the user's databases as they were: all of
+        # them, so the client authenticated as the module user can still select
+        # any database.
+        set rd [valkey_deferring_client]
+        $rd aclcheck.module.user.rejected.db.list
+        assert_equal [$rd read] OK
+        $rd select 5
+        catch {$rd read} reply
+        $rd aclcheck.module.user.rejected.db.list.free
+        assert_equal OK [$rd read]
+        $rd close
+        assert_equal OK $reply
+    }
+
     test {test module check acl for channel perm} {
         # block all channels but ch1
         r acl setuser default resetchannels &ch1

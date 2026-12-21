@@ -840,7 +840,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
         size_t oldalloc = rax_ptr_alloc_size(h);
 
         /* If this node is going to have a single child, and there
-         * are other characters, so that that would result in a chain
+         * are other characters, so that would result in a chain
          * of single-childed nodes, turn it into a compressed node. */
         if (h->size == 0 && len - i > 1) {
             debugf("Inserting compressed node\n");
@@ -960,28 +960,6 @@ size_t raxForEachPrefix(rax *rax,
         }
     }
     return matches;
-}
-
-typedef struct raxLongestPrefixContext {
-    size_t matched_len;
-    void *value;
-} raxLongestPrefixContext;
-
-static int raxRememberLongestPrefix(size_t key_len, void *data, void *context) {
-    raxLongestPrefixContext *longest = context;
-    longest->matched_len = key_len;
-    longest->value = data;
-    return 1;
-}
-
-/* Find the deepest stored key that is an ancestor of the query. */
-int raxFindLongestPrefix(rax *rax, unsigned char *s, size_t len, size_t *matched_len, void **value) {
-    raxLongestPrefixContext longest = {0, NULL};
-    size_t matches = raxForEachPrefix(rax, s, len, raxRememberLongestPrefix, &longest);
-    if (matches == 0) return 0;
-    if (matched_len) *matched_len = longest.matched_len;
-    if (value) *value = longest.value;
-    return 1;
 }
 
 /* Return the memory address where the 'parent' node stores the specified
@@ -1112,7 +1090,7 @@ int raxRemove(rax *rax, unsigned char *s, size_t len, void **old) {
             rax_free(child);
             rax->numnodes--;
             h = raxStackPop(&ts);
-            /* If this node has more then one child, or actually holds
+            /* If this node has more than one child, or actually holds
              * a key, stop here. */
             if (h->iskey || (!h->iscompr && h->size != 1)) break;
         }

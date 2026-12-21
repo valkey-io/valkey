@@ -493,6 +493,15 @@ ConnectionType *connectionTypeTls(void);
 /* Fast path to get Unix connection type */
 ConnectionType *connectionTypeUnix(void);
 
+/* Shut down only the underlying socket, skipping any connection-type
+ * teardown such as the TLS close_notify handshake. Use this when a fork
+ * child may still be writing to the connection: a TLS shutdown would write
+ * on a socket the child has put in blocking mode (see connBlock() in
+ * rdbSaveToReplicasSockets), hanging the main process. */
+static inline void connShutdownTransport(connection *conn) {
+    connectionTypeTcp()->shutdown(conn);
+}
+
 /* Create a connection of specified type */
 static inline connection *connCreate(ConnectionType *ct) {
     return ct->conn_create();

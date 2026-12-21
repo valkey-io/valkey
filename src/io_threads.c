@@ -48,12 +48,26 @@ static mpscQueue io_shared_outbox[JOB_PRIORITY_COUNT] = {0};
 // Main -> IO (Thread-Specific) for tasks that must run on specific IO thread where IO threads check their private inbox before the shared queue
 static spscQueue io_private_inbox[IO_THREADS_MAX_NUM] = {0};
 static size_t io_jobs_submitted;
-static _Atomic(size_t) io_jobs_finished;
+/* Every IO thread adds to io_jobs_finished after each busy loop iteration. The wrapper gives
+ * it a cache line of its own, so those updates don't invalidate the line holding the
+ * main-thread-only state next to it (e.g. io_jobs_submitted). */
+typedef struct {
+    _Alignas(CACHE_LINE_SIZE) _Atomic(size_t) value;
+} io_jobs_finished_counter;
+static_assert(sizeof(io_jobs_finished_counter) == CACHE_LINE_SIZE, "io_jobs_finished must occupy exactly one cache line");
+static io_jobs_finished_counter io_jobs_finished;
 static size_t cluster_io_pending_responses;
 static int io_threads_initialized = 0;
 /* Set during process exit to stop worker response retries. */
 static _Atomic int io_threads_exiting = 0;
-_Atomic long long used_active_time_io_thread[IO_THREADS_MAX_NUM] = {0};
+/* Each IO thread adds to its own slot on every busy loop iteration, so each slot gets a cache
+ * line of its own to keep one thread's update from invalidating its neighbours' slots
+ * (false sharing). Only INFO reads these. */
+typedef struct {
+    _Alignas(CACHE_LINE_SIZE) _Atomic long long value;
+} io_thread_active_time;
+static_assert(sizeof(io_thread_active_time) == CACHE_LINE_SIZE, "each used_active_time_io_thread slot must occupy exactly one cache line");
+static io_thread_active_time used_active_time_io_thread[IO_THREADS_MAX_NUM];
 
 /* Job Types for Tagged Pointers
  * We use the lower 3 bits of the pointer to store the job type.
@@ -97,7 +111,7 @@ void commitIOJobs(void) {
 
 /* Jobs sent but not yet processed by IO threads. */
 static size_t getPendingIOThreadsJobs(void) {
-    return io_jobs_submitted - atomic_load_explicit(&io_jobs_finished, memory_order_acquire);
+    return io_jobs_submitted - atomic_load_explicit(&io_jobs_finished.value, memory_order_acquire);
 }
 
 /* Read/write jobs awaiting response from IO threads. */
@@ -255,6 +269,10 @@ void IOThreadsAfterSleep(int numevents) {
 
         pthread_mutex_lock(&io_threads_mutex[tid]);
         server.active_io_threads_num--;
+        if (server.active_io_threads_num == 1) {
+            memset(&server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME], 0,
+                   sizeof(server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME]));
+        }
         serverLog(LL_DEBUG, "IO threads decreased from %zu to %d", active, server.active_io_threads_num);
     }
 }
@@ -381,7 +399,7 @@ static void *IOThreadMain(void *myid) {
         monotime prev_work_start_time = work_start_time;
         work_start_time = getMonotonicUs();
         if (processed != 0) {
-            atomic_fetch_add_explicit(&used_active_time_io_thread[id],
+            atomic_fetch_add_explicit(&used_active_time_io_thread[id].value,
                                       work_start_time - prev_work_start_time,
                                       memory_order_relaxed);
         }
@@ -421,7 +439,7 @@ static void *IOThreadMain(void *myid) {
         }
 
         if (processed) {
-            atomic_fetch_add_explicit(&io_jobs_finished, processed, memory_order_release);
+            atomic_fetch_add_explicit(&io_jobs_finished.value, processed, memory_order_release);
         }
 
         /* If both queues were empty (no processing done), wait for signal. */
@@ -444,7 +462,7 @@ static void *IOThreadMain(void *myid) {
 }
 
 long long getIOThreadActiveTimeMicroseconds(int id) {
-    return atomic_load_explicit(&used_active_time_io_thread[id], memory_order_relaxed);
+    return atomic_load_explicit(&used_active_time_io_thread[id].value, memory_order_relaxed);
 }
 
 static void createIOThread(int id) {
@@ -484,7 +502,7 @@ static void shutdownIOThread(int id) {
     pthread_cancel(tid);
 
     if ((err = pthread_join(tid, NULL)) != 0) {
-        serverLog(LL_WARNING, "IO thread(tid:%lu) can not be joined: %s", (unsigned long)tid, strerror(err));
+        serverLog(LL_WARNING, "IO thread(tid:%lu) cannot be joined: %s", (unsigned long)tid, strerror(err));
     } else {
         serverLog(LL_NOTICE, "IO thread(tid:%lu) terminated", (unsigned long)tid);
         if (!server.crashed) debugServerAssert(!isSharedQueryBufRegistered(id));
@@ -515,7 +533,7 @@ static void shutdownIOThread(int id) {
             }
             drained += batch_count;
         }
-        if (drained) atomic_fetch_add_explicit(&io_jobs_finished, drained, memory_order_release);
+        if (drained) atomic_fetch_add_explicit(&io_jobs_finished.value, drained, memory_order_release);
     }
 
     spscFree(&io_private_inbox[id]);
@@ -566,14 +584,18 @@ int updateIOThreads(const char **err) {
     for (int i = 1; i < server.active_io_threads_num; i++) {
         pthread_mutex_lock(&io_threads_mutex[i]);
     }
+    if (server.active_io_threads_num > 1) {
+        /* Not sampled while workers run; a stale ring re-ignites on the next loop. */
+        memset(&server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME], 0,
+               sizeof(server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME]));
+    }
     server.active_io_threads_num = 1;
 
     if (server.io_threads_num > prev_threads_num) {
         initIOThreads(prev_threads_num);
     } else {
         for (int i = prev_threads_num - 1; i >= server.io_threads_num; i--) {
-            /* Unblock inactive thread. */
-            pthread_mutex_unlock(&io_threads_mutex[i]);
+            /* The thread is inactive, shutdownIOThread unlocks its mutex. */
             shutdownIOThread(i);
             io_threads[i] = 0;
         }
@@ -598,7 +620,7 @@ void initIOThreads(int prev_threads_num) {
             mpscInit(&io_shared_outbox[p], IO_MPSC_QUEUE_SIZE);
         }
         io_jobs_submitted = 0;
-        atomic_init(&io_jobs_finished, 0);
+        atomic_init(&io_jobs_finished.value, 0);
         cluster_io_pending_responses = 0;
         prefetchCommandsBatchInit();
         io_threads_initialized = 1;
@@ -623,7 +645,7 @@ void testOnlyInitIOThreadQueues(void) {
         io_thread_ticket[p] = (mpscTicket){0};
     }
     io_jobs_submitted = 0;
-    atomic_store_explicit(&io_jobs_finished, 0, memory_order_relaxed);
+    atomic_store_explicit(&io_jobs_finished.value, 0, memory_order_relaxed);
     cluster_io_pending_responses = 0;
 }
 
@@ -638,7 +660,7 @@ void testOnlyFreeIOThreadQueues(void) {
         io_thread_ticket[p] = (mpscTicket){0};
     }
     io_jobs_submitted = 0;
-    atomic_store_explicit(&io_jobs_finished, 0, memory_order_relaxed);
+    atomic_store_explicit(&io_jobs_finished.value, 0, memory_order_relaxed);
     cluster_io_pending_responses = 0;
 }
 
@@ -656,6 +678,19 @@ void testOnlyFillIOThreadInbox(void) {
  * or completed dispatch leaves no response outstanding. */
 size_t testOnlyGetClusterIOPendingResponses(void) {
     return cluster_io_pending_responses;
+}
+
+/* Addresses of the IO thread counters, so unit tests can check their cache line layout. */
+const void *testOnlyGetIOThreadActiveTimeSlot(int id) {
+    return &used_active_time_io_thread[id].value;
+}
+
+const void *testOnlyGetIOJobsFinishedCounter(void) {
+    return &io_jobs_finished.value;
+}
+
+const void *testOnlyGetIOJobsSubmittedCounter(void) {
+    return &io_jobs_submitted;
 }
 
 /* This function attempts to offload the client's read to an I/O thread.
@@ -684,9 +719,12 @@ int trySendReadToIOThreads(client *c) {
     /* For simplicity let the main-thread handle the blocked clients */
     if (c->flag.blocked || c->flag.unblocked) return C_ERR;
     if (c->flag.close_asap) return C_ERR;
-    /* Avoid offloading reads to IO thread for the slot migration export job while snapshotting.
-     * During this phase, the main thread writes snapshot data directly via connWrite(). */
-    if (c->slot_migration_job && !clusterSlotMigrationShouldInstallWriteHandler(c)) return C_ERR;
+    /* Don't offload reads for slot migration export clients. While snapshotting, the main thread
+     * writes snapshot data directly via connWrite(). And while a script is busy, their commands must
+     * be held back (see canParseCommand()), which is only decided right before execution on the main
+     * thread. A read parsed by an IO thread before the script became busy would get -BUSY instead.
+     * Read traffic from the target is negligible (mostly ACKs). */
+    if (getClientType(c) == CLIENT_TYPE_SLOT_EXPORT) return C_ERR;
 
     c->read_flags = canParseCommand(c) ? 0 : READ_FLAGS_DONT_PARSE;
     c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
@@ -733,9 +771,10 @@ int trySendWriteToIOThreads(client *c) {
     int is_replica = getClientType(c) == CLIENT_TYPE_REPLICA;
     clientReplyBlock *block = NULL;
     if (is_replica) {
-        c->io_last_reply_block = listLast(server.repl_buffer_blocks);
-        replBufBlock *o = listNodeValue(c->io_last_reply_block);
-        c->io_last_bufpos = o->used;
+        /* Snapshot the send limit rather than the buffer tail: under reply
+         * blocking the IO thread must stop at the last durable byte too. No
+         * limit means nothing to send; let the main thread handle it. */
+        if (!getReplicationSendLimit(&c->io_last_reply_block, &c->io_last_bufpos)) return C_ERR;
     } else {
         /* Save the last block of the reply list to io_last_reply_block and the used
          * position to io_last_bufpos. The I/O thread will write only up to
@@ -748,9 +787,24 @@ int trySendWriteToIOThreads(client *c) {
         } else {
             c->io_last_bufpos = (size_t)c->bufpos;
         }
+        /* Under reply blocking, stop the snapshot at the first held reply. The
+         * I/O thread must not read blocked_responses: the main thread frees its
+         * entries when an fsync completes, which can happen while this write is
+         * in flight. */
+        if (isClientReplyBufferLimited(c)) {
+            const blockedResponse *br = listNodeValue(listFirst(c->reply_blocking_state.blocked_responses));
+            if (br->disallowed_reply_block == NULL) {
+                /* The boundary is in c->buf; every reply block comes after it. */
+                c->io_last_reply_block = NULL;
+                c->io_last_bufpos = min(br->disallowed_byte_offset, (size_t)c->bufpos);
+            } else {
+                c->io_last_reply_block = br->disallowed_reply_block;
+                c->io_last_bufpos = br->disallowed_byte_offset;
+            }
+        }
     }
 
-    serverAssert(c->bufpos > 0 || c->io_last_bufpos > 0 || is_replica);
+    serverAssert(c->bufpos > 0 || c->io_last_bufpos > 0 || c->io_last_reply_block || is_replica);
 
     /* The main-thread will update the client state after the I/O thread completes the write. */
     c->write_flags = is_replica ? WRITE_FLAGS_IS_REPLICA : 0;

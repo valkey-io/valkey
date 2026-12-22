@@ -629,13 +629,13 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         R 0 FLUSHALL
         R 0 SET $key VALUE
         R 0 CONFIG RESETSTAT
-        R 0 CONFIG SET maxmemory-policy allkeys-lru
-        R 0 CONFIG SET maxmemory 1
+        # With the default noeviction policy, lowering maxmemory doesn't evict anything yet.
+        test_config_set {R 0} maxmemory 1
+        test_config_set {R 0} maxmemory-policy allkeys-lru
 
-        # The key is evicted before a command for another slot runs.
+        # The key is evicted before this command for another slot runs.
         assert_equal [R 0 GET BAR] {}
         assert_equal [s 0 evicted_keys] 1
-        R 0 CONFIG SET maxmemory 0
 
         # Local client) $-1\r\n --> 5 bytes, for the slot of BAR.
         # Replication stream) *2\r\n$6\r\nUNLINK\r\n$3\r\nFOO\r\n --> 25 bytes, for the slot of FOO.
@@ -644,6 +644,41 @@ start_cluster 1 1 {tags {external:skip cluster}} {
             dict create \
                 [R 0 CLUSTER KEYSLOT BAR] [dict create network-bytes-out 5] \
                 $key_slot [dict create network-bytes-out 25]
+        ]
+        assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
+    }
+
+    test "CLUSTER SLOT-STATS network-bytes-out, eviction without a current client." {
+        R 0 FLUSHALL
+        R 0 SET $key VALUE
+        R 0 CONFIG RESETSTAT
+        # Lowering maxmemory evicts the key from a time event.
+        test_config_set {R 0} maxmemory-policy allkeys-lru
+        test_config_set {R 0} maxmemory 1
+        wait_for_condition 50 100 {
+            [s 0 evicted_keys] == 1
+        } else {
+            fail "Key was not evicted"
+        }
+
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set expected_slot_stats [dict create $key_slot [dict create network-bytes-out 25]]
+        assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
+    }
+
+    test "CLUSTER SLOT-STATS network-bytes-out, writes of a cross-slot script are accounted to their own slots." {
+        R 0 FLUSHALL
+        R 0 CONFIG RESETSTAT
+        R 0 EVAL "#!lua flags=allow-cross-slot-keys
+            redis.call('SET', 'FOO', 'VALUE'); redis.call('SET', 'BAR', 'VALUES')" 0
+
+        # Reply of each nested call) +OK\r\n --> 5 bytes.
+        # Replication stream) 33 bytes for the SET of FOO and 34 bytes for the SET of BAR.
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set expected_slot_stats [
+            dict create \
+                $key_slot [dict create network-bytes-out 38] \
+                [R 0 CLUSTER KEYSLOT BAR] [dict create network-bytes-out 39]
         ]
         assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
     }

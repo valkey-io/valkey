@@ -370,7 +370,8 @@ sds scriptGetRunningEngineName(void) {
 }
 
 /* For cross-slot scripting, its caller client's slot must be invalidated,
- * such that its slot-stats aggregation is bypassed. */
+ * such that its slot-stats aggregation is bypassed. The replication stream of
+ * its writes is still accounted, to the slot of each written key. */
 void scriptClusterSlotStatsInvalidateSlotIfApplicable(void) {
     if (!scriptAllowsCrossSlot()) return;
     curr_run_ctx->original_client->slot = -1;

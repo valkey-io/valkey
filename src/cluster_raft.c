@@ -671,22 +671,8 @@ static int clusterRaftLeaderHasFreshQuorum(mstime_t now) {
     /* Leave one heartbeat interval for ACK latency before the earliest election. */
     mstime_t node_timeout = clusterRaftNodeTimeout();
     mstime_t quorum_timeout = node_timeout / 2 - clusterRaftHeartbeatInterval(node_timeout);
-    int fresh = 1; /* Self */
-    int quorum = clusterRaftQuorum();
-    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        clusterNode *node = dictGetVal(de);
-        if (node == myself) continue;
-        if (!nodeIsVoter(node)) continue;
-        clusterNodeRaftData *rd = RAFT_NODE(node);
-        if (rd->last_ack_time > 0 && now - rd->last_ack_time < quorum_timeout) {
-            fresh++;
-            if (fresh >= quorum) break;
-        }
-    }
-    dictReleaseIterator(di);
-    return fresh >= quorum;
+    mstime_t last_ack = clusterRaftQuorumAckTime();
+    return last_ack > 0 && now - last_ack < quorum_timeout;
 }
 
 /* Singleton leader steps down to joiner when joining another cluster. */

@@ -85,7 +85,7 @@ test "Raft: an isolated old leader stops writes before its replica takes over" {
         assert_equal OK [R 3 SET key new]
         assert_error {CLUSTERDOWN*} {R 0 SET key old}
     }
-}
+} {} {needs:debug}
 
 test "Raft: concurrent CLUSTER FORGET requests for the same learner both return OK" {
     start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {

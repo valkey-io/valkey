@@ -66,7 +66,7 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         } else {
             fail "Cluster established links counters are not as expected"
         }
-    } {} {cluster-raft:skip}
+    }
 
     test "fail reason changed" {
         # Wait for NODE_FAIL in Raft even if the election briefly lost quorum.

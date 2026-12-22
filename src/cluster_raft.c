@@ -849,14 +849,11 @@ static void clusterRaftGetNodeConnectAddress(clusterNode *node, char *ip, int *c
     *cport = rd->use_hint ? rd->hint_cport : node->cport;
 }
 
-/* True if addr, "ip:cport", is the node's committed address or its hint. */
-static bool clusterRaftIsNodeAddress(clusterNode *node, const char *addr) {
+/* "ip:cport" from the node's latest HELLO, to find its pending CLUSTER MEET. */
+static sds clusterRaftMeetAddress(clusterNode *node) {
     clusterNodeRaftData *rd = RAFT_NODE(node);
-    char buf[NET_HOST_PORT_STR_LEN];
-    snprintf(buf, sizeof(buf), "%s:%d", node->ip, node->cport);
-    if (strcmp(addr, buf) == 0) return true;
-    snprintf(buf, sizeof(buf), "%s:%d", rd->hint_ip, rd->hint_cport);
-    return strcmp(addr, buf) == 0;
+    if (rd->hint_cport) return sdscatfmt(sdsempty(), "%s:%i", rd->hint_ip, rd->hint_cport);
+    return sdscatfmt(sdsempty(), "%s:%i", node->ip, node->cport);
 }
 
 /* Set the hint from the address string in a HELLO, "ip:port@cport[,...]". */
@@ -867,8 +864,9 @@ static int clusterRaftSetAddressHint(clusterNode *node, const char *addr) {
     const char *colon = at;
     while (colon > addr && *colon != ':') colon--;
     size_t iplen = colon - addr;
-    int cport = atoi(at + 1);
-    if (*colon != ':' || iplen >= sizeof(rd->hint_ip) || cport <= 0 || cport > 65535) return C_ERR;
+    long cport;
+    if (*colon != ':' || iplen >= sizeof(rd->hint_ip)) return C_ERR;
+    if (!string2l(at + 1, strcspn(at + 1, ","), &cport) || cport <= 0 || cport > 65535) return C_ERR;
     memcpy(rd->hint_ip, addr, iplen);
     rd->hint_ip[iplen] = '\0';
     rd->hint_cport = cport;
@@ -1173,12 +1171,14 @@ static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_meets) == 0) return 1;
     /* Unblock with error. Find by address. */
+    sds addr = clusterRaftMeetAddress(sender);
     listIter li;
     listNode *ln;
     listRewind(rs->pending_meets, &li);
     while ((ln = listNext(&li)) != NULL) {
         raftPendingMeet *pm = listNodeValue(ln);
-        if (clusterRaftIsNodeAddress(sender, pm->addr)) {
+        if (!sdscmp(pm->addr, addr)) {
+            sdsfree(addr);
             listDelNode(rs->pending_meets, ln);
             pm->callback(pm->ctx, "Cannot merge two existing clusters");
             sdsfree(pm->addr);
@@ -1186,6 +1186,7 @@ static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv
             return 1;
         }
     }
+    sdsfree(addr);
     return 1;
 }
 
@@ -2322,6 +2323,7 @@ static void raftLogApply(raftLogEntry *e) {
                 }
             } else if (existing != myself) {
                 /* Update address for existing node. */
+                clusterRaftClearOptionalNodeInfo(existing);
                 clusterRaftUpdateNodeAddress(existing, argv[1]);
             }
             /* On first official join, clear JOINING and mark voter/learner. */
@@ -4582,12 +4584,14 @@ done:
 static void clusterRaftUnblockMeet(clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_meets) == 0) return;
+    sds addr = clusterRaftMeetAddress(node);
     listIter li;
     listNode *ln;
     listRewind(rs->pending_meets, &li);
     while ((ln = listNext(&li)) != NULL) {
         raftPendingMeet *pm = listNodeValue(ln);
-        if (clusterRaftIsNodeAddress(node, pm->addr)) {
+        if (!sdscmp(pm->addr, addr)) {
+            sdsfree(addr);
             listDelNode(rs->pending_meets, ln);
             pm->callback(pm->ctx, NULL);
             sdsfree(pm->addr);
@@ -4595,6 +4599,7 @@ static void clusterRaftUnblockMeet(clusterNode *node) {
             return;
         }
     }
+    sdsfree(addr);
 }
 
 /* The AEs and INSTALL_SNAPSHOTs sent to a follower on its outbound link are

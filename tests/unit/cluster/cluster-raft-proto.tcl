@@ -2904,9 +2904,10 @@ test "Raft proto: the leader reaches a voter that has moved to commit its new ad
         set fd [raft_accept [raft_listen port $new_cport]]
         assert_match "HELLO *" [raft_recv $fd]
         raft_send $fd "HI $f_id $new_addr"
-        while {![string match "*@$new_cport*" [dict get [cluster_get_node_by_id 0 $f_id] addr]]} {
-            raft_reply_ae_ack $fd [raft_recv_until $fd "AE *"] 0
-        }
+        raft_reply_ae_ack $fd [raft_recv_until $fd "AE *NODE_INFO $f_id *"] 0
+        wait_for_condition 50 100 {
+            [string match "*@$new_cport*" [dict get [cluster_get_node_by_id 0 $f_id] addr]]
+        } else {fail "The new address wasn't committed"}
         close $fd
         close $in_fd
     }
@@ -2950,7 +2951,13 @@ test "Raft proto: CLUSTER MEET with a member that has moved is answered" {
         set f_id [string repeat "f" 40]
         set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
         raft_ack_until_idle $fd
+        set f_cport [lindex [fconfigure $fd -sockname] 2]
         close $fd
+
+        # Nothing answers at F's committed address.
+        set rd_old [valkey_deferring_client]
+        $rd_old cluster meet 127.0.0.1 [expr {$f_cport - 10000}]
+        wait_for_blocked_clients_count 1
 
         # The leader connects to F's new address, which isn't committed.
         set listen [raft_listen new_cport]
@@ -2958,7 +2965,7 @@ test "Raft proto: CLUSTER MEET with a member that has moved is answered" {
         set in_fd [raft_connect_fake_node 127.0.0.1 [expr {[srv 0 port] + 10000}] $f_id $new_addr]
         set fd [raft_accept $listen]
 
-        # F answers the MEET first.
+        # F answers a MEET there.
         set listen [raft_listen port $new_cport]
         set rd [valkey_deferring_client]
         $rd cluster meet 127.0.0.1 [expr {$new_cport - 10000}]
@@ -2966,7 +2973,11 @@ test "Raft proto: CLUSTER MEET with a member that has moved is answered" {
         raft_recv_until $meet_fd "MEET cluster"
         raft_send $meet_fd "HI $f_id $new_addr"
         raft_send $meet_fd "MEET_REJECTED"
-        wait_for_blocked_clients_count 0 500 10
+
+        # Only the client that gave the new address gets the answer.
+        wait_for_blocked_clients_count 1 100 20
+        $rd_old close
+        wait_for_blocked_clients_count 0 100 20
         assert_error "*Cannot merge two existing clusters*" {$rd read}
         $rd close
         foreach f [list $fd $meet_fd $in_fd] { close $f }
@@ -3656,7 +3667,8 @@ test "Raft proto: HELLO from a member doesn't change its shard or address" {
         set r_shard [string repeat e 40]
         set r_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=$r_shard"
 
-        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        # Once L is a member, only its address in NODE_JOIN counts
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id "$l_addr,availability-zone=old"]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
 
@@ -3673,6 +3685,8 @@ test "Raft proto: HELLO from a member doesn't change its shard or address" {
         set n [llength $entries]
         raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
         assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
+
+        assert_no_match "*availability-zone*" [R 0 CLUSTER SHARDS]
 
         # R reconnects, saying it's in P's shard and at another address
         set r_fd [raft_connect_fake_node 127.0.0.1 $cport $r_id \

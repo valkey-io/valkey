@@ -2633,8 +2633,9 @@ static void clusterRaftSendAppendEntriesResponse(clusterLink *link, uint64_t ter
     clusterRaftSendMsg(link, msg);
 }
 
-/* Stop writes at 3T/4, before failure detection at T. On entry, the caller
- * must drop the leader's link so a delayed heartbeat can't resume writes. */
+/* Stop writes at 3T/4, before failure detection at T. Returns true if we
+ * just entered the minority state. Then the caller must drop the leader's
+ * link, so a delayed heartbeat can't resume writes. */
 static bool clusterRaftEnterMinorityIfNeeded(mstime_t now) {
     clusterRaftState *rs = RAFT_STATE();
     if (rs->in_minority || rs->role == RAFT_ROLE_LEADER || server.cluster->size == 0) return false;

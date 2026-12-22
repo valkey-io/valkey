@@ -4411,6 +4411,8 @@ void clusterSendPing(clusterLink *link, int type) {
      * message to). However practically there may be less valid nodes since
      * nodes in handshake state, disconnected, are not considered. */
     int freshnodes = dictSize(server.cluster->nodes) - 2;
+    /* Negative when we only know ourselves, e.g. replying to a node we don't know yet. */
+    if (freshnodes < 0) freshnodes = 0;
 
     /* How many gossip sections we want to add? 1/10 of the number of nodes
      * and anyway at least 3. Why 1/10?

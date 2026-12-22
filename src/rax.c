@@ -233,10 +233,10 @@ rax *raxNew(void) {
     return rax;
 }
 
-/* realloc the node to make room for auxiliary data in order
- * to store an item in that node. On out of memory NULL is returned. */
-static raxNode *raxReallocForData(raxNode *n, void *data, size_t *usable) {
-    if (data == NULL) return n; /* No reallocation needed, setting isnull=1 */
+/* Reallocate the node to make room for an auxiliary data pointer and store
+ * its usable allocation size in '*usable' if non-NULL. On out of memory
+ * NULL is returned. */
+static raxNode *raxReallocForData(raxNode *n, size_t *usable) {
     size_t curlen = raxNodeCurrentLength(n);
     return rax_realloc_usable(n, curlen + sizeof(void *), usable);
 }
@@ -551,7 +551,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
         if ((!h->iskey || (h->isnull && overwrite)) && data != NULL) {
             size_t oldalloc = rax_ptr_alloc_size(h);
             size_t newalloc;
-            h = raxReallocForData(h, data, &newalloc);
+            h = raxReallocForData(h, &newalloc);
             if (h) {
                 memcpy(parentlink, &h, sizeof(h));
                 rax->alloc_size = rax->alloc_size - oldalloc + newalloc;
@@ -914,7 +914,7 @@ int raxGenericInsert(rax *rax, unsigned char *s, size_t len, void *data, void **
     }
     if (data != NULL) {
         size_t newalloc;
-        raxNode *newh = raxReallocForData(h, data, &newalloc);
+        raxNode *newh = raxReallocForData(h, &newalloc);
         if (newh == NULL) goto oom;
         h = newh;
         memcpy(parentlink, &h, sizeof(h));

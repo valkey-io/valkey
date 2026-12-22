@@ -158,6 +158,8 @@ static void clusterCleanupSlotMigrationLog(size_t max_len);
 static void populateJobSlotsBitmap(slotMigrationJob *job);
 static bool isDurableHandoverOpenState(slotMigrationJob *job);
 static bool isDurableExportHiddenState(slotMigrationJob *job);
+static bool isSlotPreservedByOtherMigration(int slot, const slotMigrationJob *exclude);
+static bool isSlotImportedByOtherJob(int slot, const slotMigrationJob *exclude);
 static void propagateSyncSlotsPrepare(slotMigrationJob *job);
 static void propagateSyncSlotsFinishWithState(slotMigrationJob *job, slotMigrationJobState final_state);
 static void performDurableSlotImportTakeover(slotMigrationJob *job);
@@ -413,17 +415,19 @@ bool doSlotRangeListsOverlap(list *ranges1, list *ranges2) {
     return false;
 }
 
-/* Remove all the keys in the hash slots that are in the given slot range list
- * and not owned by myself now. */
-void delKeysNotOwnedByMyself(list *slot_ranges) {
+/* Remove all the keys in the hash slots that are in the given job's slot range
+ * list, not owned by myself now, and not preserved by another open durable
+ * migration. */
+static void delKeysNotOwnedByMyself(const slotMigrationJob *job) {
     listNode *ln;
     listIter li;
-    listRewind(slot_ranges, &li);
+    listRewind(job->slot_ranges, &li);
 
     while ((ln = listNext(&li)) != NULL) {
         slotRange *range = ln->value;
         for (int i = range->start_slot; i <= range->end_slot; i++) {
-            if (server.cluster->slots[i] != server.cluster->myself) {
+            if (server.cluster->slots[i] != server.cluster->myself &&
+                !isSlotPreservedByOtherMigration(i, job)) {
                 delKeysInSlot(i, 1, true, false);
             }
         }
@@ -452,6 +456,26 @@ void setSlotImportingStateInAllDbs(list *slot_ranges, int is_importing) {
     serverDb *db;
     forEachCreatedDb(db) {
         setSlotImportingStateInDb(db, slot_ranges, is_importing);
+    }
+}
+
+/* Clear the kvstore importing flag for a finishing/aborting import job,
+ * skipping any slot still covered by another unfinished import job. */
+static void clearSlotImportingStateInAllDbs(const slotMigrationJob *job) {
+    serverDb *db;
+    forEachCreatedDb(db) {
+        listNode *ln;
+        listIter li;
+        listRewind(job->slot_ranges, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotRange *range = ln->value;
+            for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+                if (isSlotImportedByOtherJob(slot, job)) continue;
+                kvstoreSetIsImporting(db->keys, slot, 0);
+                kvstoreSetIsImporting(db->expires, slot, 0);
+                kvstoreSetIsImporting(db->keys_with_volatile_items, slot, 0);
+            }
+        }
     }
 }
 
@@ -726,7 +750,7 @@ bool clusterSlotMigrationOverlapsSlot(int slot) {
     return false;
 }
 
-bool clusterIsSlotPreservedByMigration(int slot) {
+static bool isSlotPreservedByOtherMigration(int slot, const slotMigrationJob *exclude) {
     if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
     if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
     refreshSlotMigrationIndex();
@@ -737,6 +761,7 @@ bool clusterIsSlotPreservedByMigration(int slot) {
     listRewind(server.cluster->slot_migration_jobs, &li);
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
+        if (job == exclude) continue;
         if (!job->durable_handover) continue;
         if (job->state == SLOT_IMPORT_PREPARED ||
             job->state == SLOT_IMPORT_RECOVERING_PREPARED ||
@@ -749,6 +774,28 @@ bool clusterIsSlotPreservedByMigration(int slot) {
         }
     }
     return false;
+}
+
+static bool isSlotImportedByOtherJob(int slot, const slotMigrationJob *exclude) {
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_imports == 0 || !slot_migration_index.slot_importing[slot]) return false;
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (job == exclude) continue;
+        if (job->type != SLOT_MIGRATION_IMPORT || isSlotMigrationJobFinished(job)) continue;
+        if (bitmapTestBit(job->slots_bitmap, slot)) return true;
+    }
+    return false;
+}
+
+bool clusterIsSlotPreservedByMigration(int slot) {
+    return isSlotPreservedByOtherMigration(slot, NULL);
 }
 
 bool clusterIsSlotDurableExporting(int slot) {
@@ -3769,8 +3816,8 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             }
             if (slotMigrationCheckFault("AFTER_TARGET_ABORT_FINISH_BEFORE_DELETE")) return;
 
-            delKeysNotOwnedByMyself(job->slot_ranges);
-            setSlotImportingStateInAllDbs(job->slot_ranges, 0);
+            delKeysNotOwnedByMyself(job);
+            clearSlotImportingStateInAllDbs(job);
             finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, NULL, false);
             return;
         }
@@ -3816,7 +3863,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
         case SLOT_IMPORT_FINISHED_CLEANING_UP:
             serverLog(LL_NOTICE, "Cleaning up slot migration %s after %s", job->description,
                       slotMigrationJobStateToString(job->post_cleanup_state));
-            delKeysNotOwnedByMyself(job->slot_ranges);
+            delKeysNotOwnedByMyself(job);
             finishSlotMigrationJob(job, job->post_cleanup_state, job->status_msg);
             return;
         case SLOT_IMPORT_OCCURRING_ON_PRIMARY:
@@ -3992,7 +4039,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
 
             /* 3) Delete old keys THIRD, lift block (-MOVED), and execute any
              *    deferred full-shard replica migration. */
-            delKeysNotOwnedByMyself(job->slot_ranges);
+            delKeysNotOwnedByMyself(job);
             bool do_deferred_mig = job->deferred_replica_migration;
             char deferred_target[CLUSTER_NAMELEN];
             if (do_deferred_mig) {
@@ -4576,7 +4623,7 @@ void finishSlotMigrationJob(slotMigrationJob *job,
               job->status_msg ? job->status_msg : "none");
 
     if (job->type == SLOT_MIGRATION_IMPORT) {
-        setSlotImportingStateInAllDbs(job->slot_ranges, 0);
+        clearSlotImportingStateInAllDbs(job);
         if (nodeIsPrimary(server.cluster->myself) && !server.loading) propagateSyncSlotsFinish(job);
     }
 

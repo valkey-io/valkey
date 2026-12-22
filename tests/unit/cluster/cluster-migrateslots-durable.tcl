@@ -415,6 +415,64 @@ start_cluster 3 0 {tags {external:skip cluster durable_handover} overrides {
         durable_assert_single_owner 3 21 0
     }
 
+    test "Failed import receipt in AOF does not purge keys of a later prepared import on the same slot" {
+        set tag_a [durable_populate_slot 0 31 15 "jobA31"]
+        set target_id [R 1 CLUSTER MYID]
+
+        # Job A reaches Target PREPARE, then S rejects failover before Source PREPARE ->
+        # T fsyncs FINISH failed and deletes Job A's hidden keys, leaving Job A's closed
+        # FINISH failed receipt in T's incremental AOF.
+        R 0 DEBUG SLOTMIGRATION HOLD-AT BEFORE_SOURCE_PREPARE
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 31 31 NODE $target_id]
+        durable_wait_slot_job_state 1 31 IMPORT prepared
+        set job_a_name [dict get [durable_get_job 1 31 IMPORT] name]
+
+        R 0 CONFIG SET appendfsync everysec
+        R 0 DEBUG SLOTMIGRATION HOLD-AT NONE
+        durable_wait_slot_job_state 0 31 EXPORT failed
+        durable_wait_slot_job_state 1 31 IMPORT failed
+        R 0 CONFIG SET appendfsync always
+        assert_equal 0 [R 1 CLUSTER COUNTKEYSINSLOT 31]
+
+        # Add more keys on S and start Job B on the same slot 31 without BGREWRITEAOF,
+        # so both Job A's FINISH failed and Job B's open Target PREPARE sit in T's AOF.
+        set tag_b [durable_populate_slot 0 31 20 "jobB31"]
+        R 0 DEBUG SLOTMIGRATION HOLD-AT AFTER_PREPARE_BEFORE_GRANT
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 31 31 NODE $target_id]
+        durable_wait_slot_job_state 0 31 EXPORT prepared
+        durable_wait_slot_job_state 1 31 IMPORT prepared
+        set job_b_name [dict get [durable_get_job 1 31 IMPORT] name]
+        assert {$job_a_name ne $job_b_name}
+
+        set aof_t [durable_read_all_incr_aof 1]
+        assert {[string first $job_a_name $aof_t] != -1}
+        assert {[string first $job_b_name $aof_t] != -1}
+
+        # Crash and restart T: startup replays Job A (FINISH failed) + Job B (open Target
+        # PREPARE). Job A's closed receipt must NOT purge Job B's hidden keys.
+        durable_kill_node 1
+        durable_restart_node 1
+        durable_wait_slot_job_state 1 31 IMPORT recovering-prepared
+
+        # Release S -> Job B resolves PREPARED from S and commits with all 35 keys intact.
+        R 0 DEBUG SLOTMIGRATION HOLD-AT NONE
+        durable_wait_for_slot 1 31
+        durable_wait_slot_job_state 0 31 EXPORT success
+        durable_wait_slot_job_state 1 31 IMPORT success
+        wait_for_cluster_propagation
+        wait_for_cluster_state ok
+
+        assert_equal 35 [R 1 CLUSTER COUNTKEYSINSLOT 31]
+        for {set i 0} {$i < 15} {incr i} {
+            assert_equal "val-31-$i" [R 1 GET "jobA31:{${tag_a}}:$i"]
+        }
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal "val-31-$i" [R 1 GET "jobB31:{${tag_b}}:$i"]
+        }
+        assert_equal 0 [R 0 CLUSTER COUNTKEYSINSLOT 31]
+        durable_assert_single_owner 3 31 1
+    }
+
     test "Crash after Source PREPARE before nodes.conf sync (both S and T crash): resumes via RESOLVE without re-copy" {
         set tag [durable_populate_slot 0 22 30 "crashmid22"]
         set target_id [R 1 CLUSTER MYID]

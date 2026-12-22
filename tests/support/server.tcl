@@ -620,7 +620,8 @@ proc start_server {options {code undefined}} {
     }
 
     # socket path is limited to 104 on MacOS/BSD; 107 on Linux, so use relative
-    # path to ensure it's always below that limit.
+    # path to ensure it's always below that limit. The port suffix keeps the
+    # name unique because some tests share a dir override across servers.
     dict set config "unixsocket" "socket.$port"
 
     # apply overrides from global space and arguments

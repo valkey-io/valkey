@@ -2799,7 +2799,7 @@ test "Raft proto: an isolated primary waits for the leader's commit index before
             fail "Cron did not close the old leader's link"
         }
     }
-}
+} {} {needs:debug}
 
 proc raft_test_rejoining_primary {restart} {
     # On restart, keep 3T/4 above the host uptime so cron can't mask a missing

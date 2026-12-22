@@ -51,21 +51,23 @@ static inline void prefetchLeaf(const leafNode *leaf) {
 /* Each item is its own allocation, so a walk over items that are not in the
  * cache waits on memory once per item. Each step prefetches the item
  * ITER_PREFETCH_DISTANCE ahead in this leaf, or the next leaf when that item is
- * just past the end of this one. */
+ * just past the end of this one. A leaf with fewer than ITER_PREFETCH_DISTANCE
+ * items has no such step, so the step on its first item prefetches the next
+ * leaf. */
 static inline void prefetchAheadNext(const leafNode *leaf, int index, int count) {
     int i = index + ITER_PREFETCH_DISTANCE;
     if (i < count)
         valkey_prefetch(leaf->values[i]);
-    else if (i == count && leaf->next)
+    else if ((i == count || index == 0) && leaf->next)
         prefetchLeaf(leaf->next);
 }
 
 /* Same as prefetchAheadNext, in the other direction. */
-static inline void prefetchAheadPrev(const leafNode *leaf, int index) {
+static inline void prefetchAheadPrev(const leafNode *leaf, int index, int count) {
     int i = index - ITER_PREFETCH_DISTANCE;
     if (i >= 0)
         valkey_prefetch(leaf->values[i]);
-    else if (i == -1 && leaf->prev)
+    else if ((i == -1 || index == count - 1) && leaf->prev)
         prefetchLeaf(leaf->prev);
 }
 
@@ -1489,7 +1491,7 @@ const_sds fbtreePrev(fbtreeIterator *iterator) {
              * yields this element instead of early-returning NULL. */
             it->state = ITER_AT_POSITION;
             it->current_index--;
-            prefetchAheadPrev(it->current_leaf, it->current_index);
+            prefetchAheadPrev(it->current_leaf, it->current_index, it->leaf_count);
             return it->current_leaf->values[it->current_index];
         }
         it->current_leaf = it->current_leaf->prev;

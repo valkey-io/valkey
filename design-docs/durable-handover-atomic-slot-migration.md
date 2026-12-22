@@ -129,7 +129,7 @@ Handover records replay passively during AOF/RDB load (even if the config was la
 
 * **Open `Source PREPARE`:** If **S** still owns any moving slot, enter `SLOT_EXPORT_PREPARED` (fencing & hiding moving slots and polling **T** via `RESOLVE`); if slots already moved, finish cleanup (`FINISH success` + delete old keys).
 * **Open `Target PREPARE` (no `FINISH`):** If **T** already owns all moving slots in `nodes.conf`, fsync `FINISH success`, unhide keys, and broadcast `PONG`; otherwise keep keys hidden and enter `SLOT_IMPORT_RECOVERING_PREPARED` to probe **S** via `RESOLVE`.
-* **Closed receipts (`FINISH success` / `FINISH failed`, or `ESTABLISH` only):** Mark closed and purge any leftover keys in unowned moving slots.
+* **Closed receipts (`FINISH success` / `FINISH failed`) and unclosed `ESTABLISH`:** Closed jobs are skipped during startup reconciliation; unclosed pre-`PREPARE` `ESTABLISH` jobs are failed and cleaned up. Unowned-slot key purging in `verifyClusterConfigWithData()` (and per-job cleanup) excludes any slot covered by a later open import (`clusterIsSlotImporting()` / `clusterIsSlotPreservedByMigration()`), so an earlier failed job's receipt in the same AOF can never delete or unhide keys belonging to a later prepared import.
 
 ## 4. Configuration and Operational Rules
 
@@ -141,7 +141,7 @@ Handover records replay passively during AOF/RDB load (even if the config was la
   * `cluster_state:ok`
   * Any attached replica advertises `REPLICA_CAPA_DURABLE_HANDOVER` (so replicated `PREPARE`/`FINISH` commands are recognized; primary does not wait on replicas)
 * **Blocked commands while a durable handover is open on a primary:** `FLUSHALL`/`FLUSHDB`, `MIGRATE`, `CLUSTER FLUSHSLOTS`, `CLUSTER RESET SOFT`, `CLUSTER BUMPEPOCH` (returns `STILL`), overlapping `CLUSTER SETSLOT`/`DELSLOTS`, and changing `appendonly no`, `appendfsync != always`, or `no-appendfsync-on-rewrite yes`. `CLUSTER CANCELSLOTMIGRATIONS` skips open durable handovers; `CLUSTER RESET HARD` clears them with a warning.
-* **Manual failover & full-shard drain:** Graceful manual `CLUSTER FAILOVER` is allowed on stably `PREPARED` **S** and **T** and refused during transitional states. Full-shard drain (`cluster-allow-replica-migration yes`) completes source cleanup before stepping down to a replica.
+* **Manual failover & full-shard drain:** Graceful manual `CLUSTER FAILOVER` is allowed on stably `PREPARED` **S** and **T** and refused during transitional states. On promotion (`clusterFailoverReplaceYourPrimary()` → `clusterSetNodeAsPrimary()` → `replicationUnsetPrimary()`), `clusterCleanSlotImportsOnPromotion()` explicitly exempts open durable handover states (including `SLOT_IMPORT_PREPARED_ON_PRIMARY`) instead of failing them, and `verifyClusterConfigWithData()` → `clusterCleanSlotImportsAfterLoad()` restores them into active recovery (`SLOT_IMPORT_RECOVERING_PREPARED` to resolve with **S**, or `SLOT_IMPORT_COMMITTING` if the promoted primary already owns the slots) while keeping imported keys hidden. Full-shard drain (`cluster-allow-replica-migration yes`) completes source cleanup before stepping down to a replica.
 * **Manual repair (permanent target loss):** Because **S** never cancels after `Source PREPARE`, permanent loss of **T**'s shard leaves moving slots returning `-TRYAGAIN`. After confirming **T**'s shard no longer exists or owns the slots, an operator stops **S**, appends `CLUSTER SYNCSLOTS FINISH STATE failed NAME <job>` (RESP) to **S**'s active incremental AOF, and restarts **S**.
 
 ## 5. Cluster-Bus Recovery and Observability

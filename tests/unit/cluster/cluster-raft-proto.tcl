@@ -1617,6 +1617,9 @@ test "Raft proto: proposal waits for a new leader and ignores the old leader's R
         # Cross the original deadline. Applying B's demotion must still
         # wake the proposal after A's late reply.
         after 1250
+        # B was silent for more than 3T/4, so it needs to reconnect.
+        close $fd_b
+        set fd_b [raft_connect_fake_node 127.0.0.1 $cport $b_id $b_addr]
         raft_send $fd_b "AE $b_id 2 5 2 5 0 0"
         assert_equal $propose [raft_recv_until $out_b "PROPOSE NODE_FORGET *" 1000]
         raft_send $fd_b "AE $b_id 2 5 2 6 0 1\n2 $entry"
@@ -2760,12 +2763,22 @@ test "Raft proto: an isolated primary waits for the leader's commit index before
         assert_match "AE_ACK 1 1 4 *" [raft_recv_until $fd "AE_ACK *"]
         assert_equal OK [R 0 SET key before]
 
-        # Queue the first batch during a stall so it can arrive before cron
-        # checks the timeout. It triggers a coverage check but lacks entry 6.
-        pause_process [srv 0 pid]
+        # Let the delayed heartbeat reach us before cron notices the timeout.
+        # Its old commit index must not let us resume writes.
+        R 0 DEBUG PAUSE-CRON 1
         after 1000
+        raft_send $fd "AE $leader_id 1 4 1 4 1 0"
+        wait_for_condition 50 20 {[catch {read $fd}] || [eof $fd]} else {
+            R 0 DEBUG PAUSE-CRON 0
+            fail "The delayed heartbeat's link stayed open"
+        }
+        R 0 DEBUG PAUSE-CRON 0
+        assert_error {CLUSTERDOWN*} {R 0 SET key late}
+
+        # On a fresh link, the first batch triggers a coverage check but lacks entry 6.
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr]
+        test_defer [list close $fd]
         raft_send $fd "AE $leader_id 1 4 1 6 0 1\n1 SLOT_CHANGE - 0 $leader_id 0 1"
-        resume_process [srv 0 pid]
         assert_match "AE_ACK 1 1 5 *" [raft_recv_until $fd "AE_ACK *"]
         assert_equal 5 [CI 0 cluster_raft_last_applied]
         assert_error {CLUSTERDOWN*} {R 0 SET key behind}
@@ -2782,6 +2795,9 @@ test "Raft proto: an isolated primary waits for the leader's commit index before
             fail "The isolated primary stayed up without a leader"
         }
         assert_error {CLUSTERDOWN*} {R 0 SET key isolated}
+        wait_for_condition 50 20 {[catch {read $fd}] || [eof $fd]} else {
+            fail "Cron did not close the old leader's link"
+        }
     }
 }
 

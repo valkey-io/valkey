@@ -2633,27 +2633,35 @@ static void clusterRaftSendAppendEntriesResponse(clusterLink *link, uint64_t ter
     clusterRaftSendMsg(link, msg);
 }
 
-/* Stop writes at 3T/4, before failure detection at T. */
-static void clusterRaftCheckMinority(mstime_t now) {
+/* Stop writes at 3T/4, before failure detection at T. On entry, the caller
+ * must drop the leader's link so a delayed heartbeat can't resume writes. */
+static bool clusterRaftEnterMinorityIfNeeded(mstime_t now) {
     clusterRaftState *rs = RAFT_STATE();
-    if (rs->role == RAFT_ROLE_LEADER || server.cluster->size == 0) return;
+    if (rs->in_minority || rs->role == RAFT_ROLE_LEADER || server.cluster->size == 0) return false;
     mstime_t timeout = clusterRaftNodeTimeout();
-    if (now - rs->last_leader_contact >= timeout - timeout / 4) rs->in_minority = 1;
+    if (now - rs->last_leader_contact < timeout - timeout / 4) return false;
+    rs->in_minority = 1;
+    return true;
 }
 
-static void clusterRaftRecordLeaderContact(const char *leader_id) {
+static bool clusterRaftRecordLeaderContact(clusterLink *link, const char *leader_id) {
     clusterRaftState *rs = RAFT_STATE();
+    mstime_t now = monotonicMs();
+    /* After a stall, an AE or snapshot can arrive before cron notices the timeout. */
+    if (clusterRaftEnterMinorityIfNeeded(now)) {
+        freeClusterLink(link);
+        return false;
+    }
     if (rs->role != RAFT_ROLE_JOINER && rs->role != RAFT_ROLE_LEARNER) rs->role = RAFT_ROLE_FOLLOWER;
-    rs->election_timer_start = monotonicMs();
-    /* After a stall, an AE can arrive before cron notices the timeout. */
-    clusterRaftCheckMinority(rs->election_timer_start);
-    rs->last_leader_contact = rs->election_timer_start;
+    rs->election_timer_start = now;
+    rs->last_leader_contact = now;
 
     /* On a leader change, resend proposals the previous leader may have dropped. */
-    if (memcmp(rs->leader, leader_id, CLUSTER_NAMELEN) == 0) return;
+    if (memcmp(rs->leader, leader_id, CLUSTER_NAMELEN) == 0) return true;
     memcpy(rs->leader, leader_id, CLUSTER_NAMELEN);
     rs->leader_round = 0; /* Rounds are per leader. */
     if (listLength(rs->pending_proposals) > 0) rs->todo_retry_proposals = 1;
+    return true;
 }
 
 /* Store the maximum log index that we have verified, and no more, for sending
@@ -2693,7 +2701,7 @@ static int clusterRaftProcessAppendEntries(clusterLink *link, int argc, sds *arg
     }
 
     clusterRaftMaybeStepDown(msg_term);
-    clusterRaftRecordLeaderContact(argv[1]);
+    if (!clusterRaftRecordLeaderContact(link, argv[1])) return 0;
     rs->leader_round = round;
 
     /* Log consistency check: verify prev_log_index/term match. Entries have
@@ -2948,7 +2956,7 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
         return 1;
     }
     clusterRaftMaybeStepDown(msg_term);
-    clusterRaftRecordLeaderContact(argv[1]);
+    if (!clusterRaftRecordLeaderContact(link, argv[1])) return 0;
     /* The snapshot may move myself to another shard, see todo_full_sync. */
     char old_shard_id[CLUSTER_NAMELEN];
     memcpy(old_shard_id, myself->shard_id, CLUSTER_NAMELEN);
@@ -3967,7 +3975,10 @@ static void clusterRaftCron(void) {
             clusterRaftStepDown(now, "lost quorum freshness");
         }
 
-        clusterRaftCheckMinority(now);
+        if (clusterRaftEnterMinorityIfNeeded(now)) {
+            clusterNode *leader = clusterLookupNode(rs->leader, CLUSTER_NAMELEN);
+            if (leader && leader->inbound_link) freeClusterLink(leader->inbound_link);
+        }
 
         /* Give up and stay leader. The proposer retries or times out. */
         if (rs->transfer_deadline && now > rs->transfer_deadline) {

@@ -699,7 +699,7 @@ proc start_one_key_write_load {host port seconds key} {
 
 # Stop a process generating write load executed with start_write_load.
 proc stop_write_load {handle} {
-    catch {exec /bin/kill -9 $handle}
+    catch {exec kill -9 $handle}
 }
 
 proc wait_load_handlers_disconnected {{level 0}} {
@@ -735,7 +735,7 @@ proc start_bg_complex_data {host port db ops} {
 
 # Stop a process generating write load executed with start_bg_complex_data.
 proc stop_bg_complex_data {handle} {
-    catch {exec /bin/kill -9 $handle}
+    catch {exec kill -9 $handle}
 }
 
 # Write num keys with the given key prefix and value size (in bytes). If idx is
@@ -799,6 +799,22 @@ proc process_is_alive pid {
     } else {
         if {[string match "*<defunct>*" $err]} { return 0 }
         return 1
+    }
+}
+
+# Wait for a process to exit, and fail if it is still alive after
+# maxtries * delay milliseconds.
+#
+# Call it for a server that exits on its own, or that the test has signalled,
+# before kill_server runs (also at the end of a start_server block).
+# kill_server signals a process that is still alive, and a signal that lands
+# while the server runs its exit-time leak check (sanitizer builds) makes that
+# check fail. The process is polled with is_alive, the check kill_server makes.
+proc wait_for_process_exit {pid {maxtries 100} {delay 100}} {
+    wait_for_condition $maxtries $delay {
+        ![is_alive $pid]
+    } else {
+        fail "process $pid did not exit"
     }
 }
 
@@ -1168,7 +1184,11 @@ proc wait_for_watched_clients_count {count {maxtries 100} {delay 10} {idx 0}} {
 
 proc read_from_aof {fp} {
     # Input fp is a blocking binary file descriptor of an opened AOF file.
-    if {[gets $fp count] == -1} return ""
+    # Annotations, such as integrity headers, are skipped.
+    while {1} {
+        if {[gets $fp count] == -1} return ""
+        if {[string index $count 0] ne "#"} break
+    }
     set count [string range $count 1 end]
 
     # Return a list of arguments for the command.
@@ -1267,19 +1287,26 @@ proc init_large_mem_vars {} {
 }
 
 # Utility function to write big argument into a server client connection
-proc write_big_bulk {size {prefix ""} {skip_read no}} {
+proc write_big_bulk {size {prefix ""} {skip_read no} {filler x}} {
     init_large_mem_vars
 
     assert {[string length prefix] <= $size}
+    # The cached 500mb string is made of "x". Any other filler gets a local
+    # string, which is released when the proc returns.
+    if {$filler eq "x"} {
+        set chunk $::str500
+    } else {
+        set chunk [string repeat $filler 500000000]
+    }
     r write "\$$size\r\n"
     r write $prefix
     incr size -[string length $prefix]
     while {$size >= 500000000} {
-        r write $::str500
+        r write $chunk
         incr size -500000000
     }
     if {$size > 0} {
-        r write [string repeat x $size]
+        r write [string repeat $filler $size]
     }
     r write "\r\n"
     if {!$skip_read} {

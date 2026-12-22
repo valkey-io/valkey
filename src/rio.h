@@ -44,8 +44,9 @@
 #define RIO_FLAG_CLOSE_ASAP (1 << 2) /* Rio was closed asynchronously during the current rio operation. */
 #define RIO_FLAG_SKIP_RDB_CHECKSUM (1 << 3)
 #define RIO_FLAG_STREAMING_COMPRESSION (1 << 4) /* Input uses whole-stream compression. */
-#define RIO_FLAG_RETURN_ON_ERROR (1 << 5)       /* Return load errors instead of exiting. */
-#define RIO_FLAG_DATA_CLEARED (1 << 6)          /* A load with RIO_FLAG_RETURN_ON_ERROR cleared the dataset. */
+#define RIO_FLAG_AOF_INTEGRITY (1 << 5)         /* Input is an AOF preamble protected by AOF integrity. */
+#define RIO_FLAG_RETURN_ON_ERROR (1 << 6)       /* Return load errors instead of exiting. */
+#define RIO_FLAG_DATA_CLEARED (1 << 7)          /* A load with RIO_FLAG_RETURN_ON_ERROR cleared the dataset. */
 
 #define RIO_TYPE_FILE (1 << 0)
 #define RIO_TYPE_BUFFER (1 << 1)
@@ -119,6 +120,14 @@ struct _rio {
             off_t buffered;             /* Bytes written since last fsync. */
             off_t autosync;             /* fsync after 'autosync' bytes written. */
             unsigned reclaim_cache : 1; /* A flag to indicate reclaim cache after fsync */
+            /* Optional buffer, see rioSetFileBuffer(). Reads: bytes [buf_pos,
+             * buf_len) are read from the FILE but not consumed yet. Writes
+             * (buf_writing): bytes [0, buf_len) are not handed to the FILE yet. */
+            char *buf;
+            size_t buf_size;
+            size_t buf_pos;
+            size_t buf_len;
+            unsigned buf_writing : 1;
         } file;
         /* Connection object (used to read from socket) */
         struct {
@@ -288,6 +297,10 @@ void rioGenericUpdateChecksum(rio *r, const void *buf, size_t len);
 ssize_t rioReadRawPartial(rio *r, void *buf, size_t len);
 void rioSetAutoSync(rio *r, off_t bytes);
 void rioSetReclaimCache(rio *r, int enabled);
+#define RIO_FILE_BUFFER_SIZE (64 * 1024)
+void rioSetFileBuffer(rio *r, size_t size);
+int rioReleaseFileBuffer(rio *r);
+int rioFileRewind(rio *r, off_t len);
 uint8_t rioCheckType(rio *r);
 void rioInitWithConnset(rio *r, connection **conns, int numconns);
 void rioFreeConnset(rio *r);

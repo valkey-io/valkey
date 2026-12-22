@@ -1,9 +1,11 @@
 #!/bin/sh
-# Ask git only inside a work tree. Outside one, such as a release tarball,
-# "git diff -- ../src ../deps" falls back to --no-index and compares src/
-# with deps/, which marked every tarball build made with git installed as
-# dirty.
-if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+# Ask git only when src/ sits directly under the top of a work tree, that is,
+# in a checkout of Valkey itself. Outside any work tree, such as a release
+# tarball, "git diff -- ../src ../deps" falls back to --no-index and compares
+# src/ with deps/, which marked every tarball build made with git installed as
+# dirty. Inside an unrelated repository, such as a monorepo that vendors the
+# sources, git would report that repository's HEAD and changes instead.
+if [ "$(git rev-parse --show-prefix 2>/dev/null)" = "src/" ]; then
     GIT_SHA1=`(git show-ref --head --hash=8 2> /dev/null || echo 00000000) | head -n1`
     GIT_DIRTY=`git diff --no-ext-diff -- ../src ../deps 2> /dev/null | wc -l`
 else

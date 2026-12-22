@@ -990,7 +990,7 @@ void debugCommand(client *c) {
         server.aof_flush_sleep = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "replicate") && c->argc >= 3) {
-        replicationFeedReplicas(-1, c->argv + 2, c->argc - 2);
+        replicationFeedReplicas(-1, c->argv + 2, c->argc - 2, -1);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "error") && c->argc == 3) {
         sds errstr = sdsnewlen("-", 1);

@@ -794,8 +794,6 @@ void feedReplicationBuffer(char *s, size_t len) {
 
     if (server.repl_backlog == NULL) return;
 
-    clusterSlotStatsIncrNetworkBytesOutForReplication(len);
-
     while (len > 0) {
         size_t start_pos = 0;        /* The position of referenced block to start sending. */
         listNode *start_node = NULL; /* Replica/backlog starts referenced node. */
@@ -897,8 +895,8 @@ void feedReplicationBuffer(char *s, size_t len) {
 /* Bulk values larger than this threshold bypass the staging buffer in
  * replicationFeedReplicas() and are handed to feedReplicationBuffer() directly.
  * Below it, the extra memcpy through the staging buffer is cheaper than the
- * fixed per-call cost of feedReplicationBuffer (replica-list walk, slot stats
- * accounting, backlog tail lookup, output-buffer-limit checks). */
+ * fixed per-call cost of feedReplicationBuffer (replica-list walk, backlog
+ * tail lookup, output-buffer-limit checks). */
 #define REPL_BULK_INLINE_THRESHOLD 256
 
 /* Append the RESP bulk-length prefix `$<len>\r\n` for a payload of `len` bytes.
@@ -920,12 +918,6 @@ static void replicationFeedSelectDb(int dictid) {
 
     robj *selectcmd = generateSelectCommand(dictid);
     feedReplicationBufferWithObject(selectcmd);
-
-    /* Although the SELECT command is not associated with any slot,
-     * its per-slot network-bytes-out accumulation is made by the above function call.
-     * To cancel-out this accumulation, below adjustment is made. */
-    clusterSlotStatsDecrNetworkBytesOutForReplication(sdslen(objectGetVal(selectcmd)));
-
     decrRefCount(selectcmd);
 
     server.replicas_eldb = dictid;
@@ -936,8 +928,11 @@ static void replicationFeedSelectDb(int dictid) {
  * This function is used if the instance is a primary: we use the commands
  * received by our clients in order to create the replication stream.
  * Instead if the instance is a replica and has sub-replicas attached, we use
- * replicationFeedStreamFromPrimaryStream() */
-void replicationFeedReplicas(int dictid, robj **argv, int argc) {
+ * replicationFeedStreamFromPrimaryStream()
+ *
+ * 'slot' is the slot the command is accounted to in CLUSTER SLOT-STATS, or -1
+ * to use the slot of the current client. */
+void replicationFeedReplicas(int dictid, robj **argv, int argc, int slot) {
     /* In case we propagate a command that doesn't touch keys (PING, REPLCONF) we
      * pass dbid=-1 that indicate there is no need to replicate `select` command. */
     serverAssert(dictid == -1 || (dictid >= 0 && dictid < server.dbnum));
@@ -968,6 +963,7 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
 
     /* Send SELECT command to every replica if needed. */
     if (dictid != -1) replicationFeedSelectDb(dictid);
+    long long start_offset = server.primary_repl_offset;
 
     /* Build the RESP frame for this command in a staging buffer, then push it
      * to feedReplicationBuffer in as few calls as possible. Collapses the
@@ -1007,6 +1003,7 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
     }
     feedReplicationBuffer(frame, sdslen(frame));
     sdsfree(frame);
+    clusterSlotStatsAddNetworkBytesOutForReplication(slot, server.primary_repl_offset - start_offset);
 }
 
 /* This is a debugging function that gets called when we detect something
@@ -1090,6 +1087,7 @@ void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf
         prepareReplicasToWrite();
         replicationFeedSelectDb(start_dbid);
         feedReplicationBuffer(buf, buflen);
+        clusterSlotStatsAddNetworkBytesOutForReplication(-1, buflen);
         server.replicas_eldb = end_dbid;
     } else if (server.aof_state != AOF_OFF) {
         /* As in replicationFeedReplicas(): without a backlog the offset still
@@ -2178,7 +2176,7 @@ static void replicaStartCommandStream(client *replica) {
      * reported as available in CLUSTER SLOTS/SHARDS right away. */
     if (server.primary_repl_offset == 0) {
         robj *ping_argv[1] = {shared.ping};
-        replicationFeedReplicas(-1, ping_argv, 1);
+        replicationFeedReplicas(-1, ping_argv, 1, -1);
     }
 
     putClientInPendingWriteQueue(replica);
@@ -6208,7 +6206,7 @@ void replicationCron(void) {
 
         if (!manual_failover_in_progress) {
             ping_argv[0] = shared.ping;
-            replicationFeedReplicas(-1, ping_argv, 1);
+            replicationFeedReplicas(-1, ping_argv, 1, -1);
         }
     }
 

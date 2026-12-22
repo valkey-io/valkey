@@ -624,6 +624,29 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         ]
         assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
     }
+
+    test "CLUSTER SLOT-STATS network-bytes-out, eviction is accounted to the slot of the evicted key." {
+        R 0 FLUSHALL
+        R 0 SET $key VALUE
+        R 0 CONFIG RESETSTAT
+        R 0 CONFIG SET maxmemory-policy allkeys-lru
+        R 0 CONFIG SET maxmemory 1
+
+        # The key is evicted before a command for another slot runs.
+        assert_equal [R 0 GET BAR] {}
+        assert_equal [s 0 evicted_keys] 1
+        R 0 CONFIG SET maxmemory 0
+
+        # Local client) $-1\r\n --> 5 bytes, for the slot of BAR.
+        # Replication stream) *2\r\n$6\r\nUNLINK\r\n$3\r\nFOO\r\n --> 25 bytes, for the slot of FOO.
+        set slot_stats [R 0 CLUSTER SLOT-STATS SLOTSRANGE 0 16383]
+        set expected_slot_stats [
+            dict create \
+                [R 0 CLUSTER KEYSLOT BAR] [dict create network-bytes-out 5] \
+                $key_slot [dict create network-bytes-out 25]
+        ]
+        assert_empty_slot_stats_with_exception $slot_stats $expected_slot_stats $metrics_to_assert
+    }
 }
 
 start_cluster 1 1 {tags {external:skip cluster}} {

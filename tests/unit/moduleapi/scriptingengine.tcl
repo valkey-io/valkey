@@ -554,3 +554,48 @@ start_server {tags {"modules external:skip tls:skip"}} {
         assert_equal 1 [r hello.debugread]
     }
 }
+
+start_server {tags {"modules"}} {
+    r module load $testmodule
+    r module load [file normalize tests/modules/blockedclient.so]
+
+    test {Thread safe context lock waits while a background thread that frees scripts yields} {
+        test_config_set r busy-reply-threshold 5
+        # More scripts than the lazy free threshold, so that a background
+        # thread frees them.
+        for {set i 0} {$i < 70} {incr i} {
+            r script load "#!hello\nFUNCTION foo\nCONSTI $i\nRETURN"
+        }
+        set rd [valkey_deferring_client]
+        test_defer {catch {$rd close}}
+        set busy 1
+        test_defer_fail {if {$busy} {catch {r stop_slow_fg_command}}}
+
+        # The first free_function call runs a command that yields until it
+        # is stopped.
+        r hello.freecommand slow_fg_command 0
+        r script flush async
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1 && [string match {*BUSY*} $e]
+        } else {
+            fail "Failed waiting for the busy command"
+        }
+
+        # A module thread asks for the lock while the background thread yields.
+        $rd lock_gil_thread
+        $rd flush
+        wait_for_condition 50 100 {
+            [r gil_thread_progress] >= 1
+        } else {
+            fail "Failed waiting for the thread of lock_gil_thread"
+        }
+        for {set i 0} {$i < 10} {incr i} {
+            assert_error {*BUSY*} {r ping}
+            after 25
+        }
+
+        r stop_slow_fg_command
+        set busy 0
+        assert_equal {OK} [$rd read]
+    }
+}

@@ -331,9 +331,10 @@ static size_t moduleTempClientMinCount = 0; /* Min client count in pool since
  * allow thread safe contexts to execute commands at a safe moment. */
 static pthread_mutex_t moduleGIL = PTHREAD_MUTEX_INITIALIZER;
 
-/* Module threads hold this from VM_ThreadSafeContextLock to VM_ThreadSafeContextUnlock, so that no
- * other thread locks a thread safe context while VM_Yield releases the GIL. Lock order:
- * moduleThreadGIL, then moduleGIL. */
+/* A thread other than the main thread takes this before moduleGIL: a module thread from
+ * VM_ThreadSafeContextLock to VM_ThreadSafeContextUnlock, and a background thread that frees scripts
+ * or functions, around the free_function callback of the engine. So no other such thread gets the
+ * GIL while VM_Yield releases it. Lock order: moduleThreadGIL, then moduleGIL. */
 static pthread_mutex_t moduleThreadGIL = PTHREAD_MUTEX_INITIALIZER;
 
 /* Function pointer type for keyspace event notification subscriptions from modules. */
@@ -9618,18 +9619,6 @@ void VM_FreeThreadSafeContext(ValkeyModuleCtx *ctx) {
     zfree(ctx);
 }
 
-static void moduleAcquireThreadGIL(void) {
-    pthread_mutex_lock(&moduleThreadGIL);
-}
-
-static int moduleTryAcquireThreadGIL(void) {
-    return pthread_mutex_trylock(&moduleThreadGIL);
-}
-
-static void moduleReleaseThreadGIL(void) {
-    pthread_mutex_unlock(&moduleThreadGIL);
-}
-
 void moduleGILAfterLock(void) {
     /* We should never get here if we already inside a module
      * code block which already opened a context. */
@@ -9651,9 +9640,10 @@ void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
 
 /* Similar to VM_ThreadSafeContextLock but this function
  * would not block if the server lock is already acquired. It also fails
- * while another thread has a thread safe context locked, and it can fail
- * while another thread is in VM_ThreadSafeContextLock or
- * VM_ThreadSafeContextUnlock. In all these cases errno is EBUSY.
+ * while another thread has a thread safe context locked or a background
+ * thread frees a script or a function, and it can fail while another thread
+ * is in VM_ThreadSafeContextLock or VM_ThreadSafeContextUnlock. In all these
+ * cases errno is EBUSY.
  *
  * If successful (lock acquired) VALKEYMODULE_OK is returned,
  * otherwise VALKEYMODULE_ERR is returned and errno is set
@@ -9704,6 +9694,18 @@ int moduleTryAcquireGIL(void) {
 
 void moduleReleaseGIL(void) {
     pthread_mutex_unlock(&moduleGIL);
+}
+
+void moduleAcquireThreadGIL(void) {
+    pthread_mutex_lock(&moduleThreadGIL);
+}
+
+int moduleTryAcquireThreadGIL(void) {
+    return pthread_mutex_trylock(&moduleThreadGIL);
+}
+
+void moduleReleaseThreadGIL(void) {
+    pthread_mutex_unlock(&moduleThreadGIL);
 }
 
 

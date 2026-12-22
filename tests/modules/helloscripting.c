@@ -581,12 +581,23 @@ static size_t engineFunctionMemoryOverhead(ValkeyModuleCtx *module_ctx,
     return ValkeyModule_MallocSize(func->name);
 }
 
+/* Test only. HELLO.FREECOMMAND sets a command that the next call of
+ * engineFreeFunction runs before it frees the function. */
+static char free_command[64];
+static char free_command_arg[64];
+
 static void engineFreeFunction(ValkeyModuleCtx *module_ctx,
 			                   ValkeyModuleScriptingEngineCtx *engine_ctx,
                                ValkeyModuleScriptingEngineSubsystemType type,
                                ValkeyModuleScriptingEngineCompiledFunction *compiled_function) {
-    VALKEYMODULE_NOT_USED(module_ctx);
     VALKEYMODULE_NOT_USED(type);
+    if (free_command[0] != '\0') {
+        char cmd[sizeof(free_command)];
+        memcpy(cmd, free_command, sizeof(cmd));
+        free_command[0] = '\0';
+        ValkeyModuleCallReply *reply = ValkeyModule_Call(module_ctx, cmd, "c", free_command_arg);
+        if (reply) ValkeyModule_FreeCallReply(reply);
+    }
     HelloLangCtx *ctx = (HelloLangCtx *)engine_ctx;
     HelloFunc *func = (HelloFunc *)compiled_function->function;
 
@@ -916,6 +927,20 @@ static int helloDebugReadCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv
     return ValkeyModule_ReplyWithLongLong(ctx, client_disconnected);
 }
 
+static int helloFreeCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    size_t name_len, arg_len;
+    const char *name = ValkeyModule_StringPtrLen(argv[1], &name_len);
+    const char *arg = ValkeyModule_StringPtrLen(argv[2], &arg_len);
+    if (name_len >= sizeof(free_command) || arg_len >= sizeof(free_command_arg))
+        return ValkeyModule_ReplyWithError(ctx, "ERR argument too long");
+    memcpy(free_command_arg, arg, arg_len);
+    free_command_arg[arg_len] = '\0';
+    memcpy(free_command, name, name_len);
+    free_command[name_len] = '\0';
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx,
                         ValkeyModuleString **argv,
                         int argc) {
@@ -993,7 +1018,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx,
                                          methods);
 
     if (ValkeyModule_CreateCommand(ctx, "hello.debugflush", helloDebugFlushCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR ||
-        ValkeyModule_CreateCommand(ctx, "hello.debugread", helloDebugReadCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR) {
+        ValkeyModule_CreateCommand(ctx, "hello.debugread", helloDebugReadCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR ||
+        ValkeyModule_CreateCommand(ctx, "hello.freecommand", helloFreeCommand, "fast", 0, 0, 0) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }
 

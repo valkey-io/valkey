@@ -26,6 +26,8 @@ extern int VM_ReplyRaw(ValkeyModuleCtx *ctx, const char *proto, size_t proto_len
  * accessed in main thread via yield */
 static int g_slow_bg_operation = 0;
 static _Atomic int g_is_in_slow_bg_operation = 0;
+/* set while slow_fg_command runs, on the main thread or on another thread */
+static _Atomic int g_is_in_slow_fg_command = 0;
 
 void *sub_worker(void *arg) {
     // Get module context
@@ -163,13 +165,13 @@ static _Atomic long long g_gil_thread_progress = 0;
 
 /* Locks a thread safe context from a thread. Replies with an error if it got
  * the lock while the thread of do_bg_rm_call was in its slow operation, which
- * keeps its own thread safe context locked. */
+ * keeps its own thread safe context locked, or while slow_fg_command ran. */
 void *lock_gil_worker(void *arg) {
     ValkeyModuleBlockedClient *bc = arg;
     ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(bc);
     g_gil_thread_progress = 1;
     ValkeyModule_ThreadSafeContextLock(ctx);
-    int during_slow = g_is_in_slow_bg_operation;
+    int during_slow = g_is_in_slow_bg_operation || g_is_in_slow_fg_command;
     ValkeyModule_ThreadSafeContextUnlock(ctx);
     if (during_slow)
         ValkeyModule_ReplyWithError(ctx, "ERR got the lock during the slow operation of another thread");
@@ -183,8 +185,9 @@ void *lock_gil_worker(void *arg) {
 
 /* Calls ValkeyModule_ThreadSafeContextTryLock from a thread until it gets the
  * lock. Replies with an error if a call got the lock during the slow operation
- * of do_bg_rm_call, failed without EBUSY, or no call got it in 10 seconds. The
- * 10 seconds start again while that slow operation runs. */
+ * of do_bg_rm_call or while slow_fg_command ran, failed without EBUSY, or no
+ * call got it in 10 seconds. The 10 seconds start again while the slow
+ * operation of do_bg_rm_call runs. */
 void *trylock_gil_worker(void *arg) {
     ValkeyModuleBlockedClient *bc = arg;
     ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(bc);
@@ -194,7 +197,10 @@ void *trylock_gil_worker(void *arg) {
     while (ValkeyModule_MonotonicMicroseconds() - start < 10 * 1000 * 1000) {
         int res = ValkeyModule_ThreadSafeContextTryLock(ctx);
         if (res == VALKEYMODULE_OK) {
-            err = g_is_in_slow_bg_operation ? "ERR got the lock during the slow operation of another thread" : NULL;
+            if (g_is_in_slow_bg_operation || g_is_in_slow_fg_command)
+                err = "ERR got the lock during the slow operation of another thread";
+            else
+                err = NULL;
             ValkeyModule_ThreadSafeContextUnlock(ctx);
             break;
         }
@@ -1074,12 +1080,14 @@ int slow_fg_command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     uint64_t start_time = ValkeyModule_MonotonicMicroseconds();
     /* when not blocking indefinitely, we don't process client commands in this test. */
     int yield_flags = block_time? VALKEYMODULE_YIELD_FLAG_NONE: VALKEYMODULE_YIELD_FLAG_CLIENTS;
+    g_is_in_slow_fg_command = 1;
     while (!abort_flag) {
         ValkeyModule_Yield(ctx, yield_flags, "Slow module operation");
         usleep(1000);
         if (block_time && ValkeyModule_MonotonicMicroseconds() - start_time > (uint64_t)block_time)
             break;
     }
+    g_is_in_slow_fg_command = 0;
 
     abort_flag = 0;
     ValkeyModule_ReplyWithLongLong(ctx, 1);

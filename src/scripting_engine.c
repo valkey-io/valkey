@@ -311,8 +311,10 @@ void scriptingEngineCallFreeFunction(scriptingEngine *engine,
     int is_async = !onServerMainThread();
 
     /* We need to acquire the module GIL when running from an async thread while
-     * flushing the script functions. */
+     * flushing the script functions. Like a module thread, take moduleThreadGIL
+     * first, because the callback can run a command that yields. */
     if (is_async) {
+        moduleAcquireThreadGIL();
         moduleAcquireGIL();
     }
 
@@ -326,6 +328,7 @@ void scriptingEngineCallFreeFunction(scriptingEngine *engine,
 
     if (is_async) {
         moduleReleaseGIL();
+        moduleReleaseThreadGIL();
     }
 }
 

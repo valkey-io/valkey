@@ -213,6 +213,8 @@ void moduleReleaseGIL(void);
 void moduleAcquireThreadGIL(void);
 int moduleTryAcquireThreadGIL(void);
 void moduleReleaseThreadGIL(void);
+void moduleReleaseGILInUnit(void);
+void moduleAcquireGILInUnit(void);
 void moduleNotifyKeyspaceEvent(int type, const char *event, robj *key, int dbid);
 unsigned long moduleNotifyKeyspaceSubscribersCnt(void);
 void firePostExecutionUnitJobs(void);

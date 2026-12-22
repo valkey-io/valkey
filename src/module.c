@@ -337,6 +337,10 @@ static pthread_mutex_t moduleGIL = PTHREAD_MUTEX_INITIALIZER;
  * GIL while VM_Yield releases it. Lock order: moduleThreadGIL, then moduleGIL. */
 static pthread_mutex_t moduleThreadGIL = PTHREAD_MUTEX_INITIALIZER;
 
+/* Set while the main thread has released the GIL inside an execution unit.
+ * Written and read with the GIL held. */
+static int moduleGILReleasedInUnit = 0;
+
 /* Function pointer type for keyspace event notification subscriptions from modules. */
 typedef int (*ValkeyModuleNotificationFunc)(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key);
 
@@ -9628,11 +9632,11 @@ void moduleGILAfterLock(void) {
     enterExecutionUnit(1, 0);
 }
 
-/* Called by a thread that holds moduleThreadGIL and the GIL. The main thread
- * can release the GIL inside an execution unit, to wait for a background
- * thread. Then this releases both locks and returns 0. */
+/* Called by a thread that holds moduleThreadGIL and the GIL. While the main
+ * thread has released the GIL inside an execution unit, this releases both
+ * locks and returns 0. */
 static int moduleThreadGILAdmitted(void) {
-    if (server.execution_nesting == 0) return 1;
+    if (!moduleGILReleasedInUnit) return 1;
     moduleReleaseGIL();
     moduleReleaseThreadGIL();
     return 0;
@@ -9724,6 +9728,19 @@ int moduleTryAcquireThreadGIL(void) {
 
 void moduleReleaseThreadGIL(void) {
     pthread_mutex_unlock(&moduleThreadGIL);
+}
+
+/* Release the GIL inside an execution unit, so that a background thread can
+ * take it. Module threads wait until moduleAcquireGILInUnit. */
+void moduleReleaseGILInUnit(void) {
+    serverAssert(!moduleGILReleasedInUnit);
+    moduleGILReleasedInUnit = 1;
+    moduleReleaseGIL();
+}
+
+void moduleAcquireGILInUnit(void) {
+    moduleAcquireGIL();
+    moduleGILReleasedInUnit = 0;
 }
 
 

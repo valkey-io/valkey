@@ -185,11 +185,10 @@ int scriptingEngineManagerUnregister(const char *engine_name) {
      * functions have completed before freeing the engine resources, which
      * may be used by the async jobs. Release the GIL first since the lazy
      * free jobs need to acquire it to call scriptingEngineCallFreeFunction.
-     * Module threads wait in VM_ThreadSafeContextLock until the execution unit
-     * of this call ends. */
-    moduleReleaseGIL();
+     * Module threads wait in VM_ThreadSafeContextLock meanwhile. */
+    moduleReleaseGILInUnit();
     bioDrainWorker(BIO_LAZY_FREE);
-    moduleAcquireGIL();
+    moduleAcquireGILInUnit();
 
     sdsfree(e->name);
 

@@ -2264,6 +2264,14 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
      * we appended. To issue a SELECT command is needed. */
     aofSelectDb(dictid);
 
+    /* The buffer can grow to hundreds of MBs while a slow fsync delays the write.
+     * sds adds only SDS_MAX_PREALLOC at a time to a big string, and each of these
+     * steps may copy the whole buffer, so grow it by half of its size instead. */
+    size_t buf_len = sdslen(server.aof_buf);
+    if (buf_len >= 2 * SDS_MAX_PREALLOC && sdsavail(server.aof_buf) < SDS_MAX_PREALLOC) {
+        server.aof_buf = sdsMakeRoomFor(server.aof_buf, buf_len / 2);
+    }
+
     /* All commands should be propagated the same way in AOF as in replication.
      * No need for AOF-specific translation. */
     server.aof_buf = catAppendOnlyGenericCommand(server.aof_buf, argc, argv);

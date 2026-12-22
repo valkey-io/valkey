@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "sds.h"
+#include "endianconv.h"
 
 #define FBTREE_ITEM_ESC 0xFF
 #define FBTREE_ITEM_TYPE_SHORT 5
@@ -120,7 +121,7 @@ static inline int fbtreeItemIsStored(const char *p) {
 static inline uint64_t fbtLoadBE8(const char *p) {
     uint64_t v;
     memcpy(&v, p, 8);
-    return __builtin_bswap64(v);
+    return ntohu64(v); /* the inverse of htonu64 in scoreToSortable (ordered_index.c) */
 }
 
 /* ---- record access ---- */

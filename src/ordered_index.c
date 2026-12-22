@@ -58,7 +58,7 @@ static inline uint64_t scoreToSortable(double score) {
 /* The 8 big-endian sortable score bytes of an item, as the uint64_t a packed
  * key starts with (memcpy of this value gives the key's first 8 bytes). */
 static inline uint64_t itemScoreBE(fbtreeItem it) {
-    return __builtin_bswap64(fbtreeItemSortable((const char *)it));
+    return htonu64(fbtreeItemSortable((const char *)it));
 }
 
 static inline const char *unpackElement(fbtreeItem item, size_t *len) {

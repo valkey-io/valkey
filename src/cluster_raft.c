@@ -2645,6 +2645,9 @@ static bool clusterRaftEnterMinorityIfNeeded(mstime_t now) {
     return true;
 }
 
+/* Record contact with the leader from an AE or snapshot received on 'link'.
+ * Returns false if we just entered the minority state. The message may be a
+ * delayed one, so it's discarded and 'link' is freed. */
 static bool clusterRaftRecordLeaderContact(clusterLink *link, const char *leader_id) {
     clusterRaftState *rs = RAFT_STATE();
     mstime_t now = monotonicMs();

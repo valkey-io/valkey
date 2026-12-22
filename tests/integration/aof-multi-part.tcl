@@ -1545,6 +1545,51 @@ tags {"external:skip"} {
             assert {$d1 eq $d2}
         }
 
+        start_server {overrides {appendonly {yes} auto-aof-rewrite-percentage {1} auto-aof-rewrite-min-size {1kb} save {}}} {
+            test "AOF will trigger limit when AOFRW fails to open a new INCR AOF" {
+                # A directory with the name of the next INCR AOF makes the open fail.
+                set next_incr "[lindex [r config get dir] 1]/appendonlydir/appendonly.aof.2$::incr_aof_suffix$::aof_format_suffix"
+                file mkdir $next_incr
+                r set k [string repeat x 2048]
+                wait_for_condition 100 100 {
+                    [count_log_message 0 "triggered the limit"] == 1
+                } else {
+                    fail "aof rewrite did not trigger limit"
+                }
+                assert_equal 3 [s aof_rewrites_consecutive_failures]
+
+                file delete $next_incr
+                r bgrewriteaof
+                waitForBgrewriteaof r
+                assert_equal 0 [s aof_rewrites_consecutive_failures]
+            }
+
+            test "AOF will trigger limit when AOFRW fails to fork" {
+                # The process limit doesn't apply to root.
+                if {[exec id -u] == 0 || [catch {exec prlimit --version}]} {
+                    skip "Needs prlimit and a non-root user"
+                }
+                set pid [srv 0 pid]
+                set rewrites [s aof_rewrites]
+                exec prlimit --pid $pid --nproc=1:
+                r set k [string repeat x 2048]
+                wait_for_condition 100 100 {
+                    [count_log_message 0 "triggered the limit"] == 2
+                } else {
+                    fail "aof rewrite did not trigger limit"
+                }
+                assert_equal 3 [s aof_rewrites_consecutive_failures]
+                # Each failed attempt leaves a new INCR AOF behind.
+                assert_equal 3 [expr {[s aof_rewrites] - $rewrites}]
+
+                set hard_limit [string trim [exec prlimit --pid $pid --nproc --noheadings --output=HARD]]
+                exec prlimit --pid $pid --nproc=$hard_limit:
+                r bgrewriteaof
+                waitForBgrewriteaof r
+                assert_equal 0 [s aof_rewrites_consecutive_failures]
+            }
+        }
+
         start_server {overrides {aof-use-rdb-preamble {yes} appendonly {no} save {}}} {
             set dir [get_valkey_dir]
             set aof_basename "appendonly.aof"

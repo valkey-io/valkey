@@ -157,7 +157,8 @@ static int reply_if_blocking_denied(ValkeyModuleCtx *ctx) {
 }
 
 /* Progress of the thread of lock_gil_thread or trylock_gil_thread: 1 when it
- * is about to lock, plus the number of TryLock calls that failed with EBUSY. */
+ * is about to lock, plus the number of TryLock calls that failed with EBUSY.
+ * The thread sets it back to 0 before it unblocks its client. */
 static _Atomic long long g_gil_thread_progress = 0;
 
 /* Locks a thread safe context from a thread. Replies with an error if it got
@@ -174,6 +175,7 @@ void *lock_gil_worker(void *arg) {
         ValkeyModule_ReplyWithError(ctx, "ERR got the lock during the slow operation of another thread");
     else
         ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    g_gil_thread_progress = 0;
     ValkeyModule_UnblockClient(bc, NULL);
     ValkeyModule_FreeThreadSafeContext(ctx);
     return NULL;
@@ -207,6 +209,7 @@ void *trylock_gil_worker(void *arg) {
         ValkeyModule_ReplyWithError(ctx, err);
     else
         ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    g_gil_thread_progress = 0;
     ValkeyModule_UnblockClient(bc, NULL);
     ValkeyModule_FreeThreadSafeContext(ctx);
     return NULL;

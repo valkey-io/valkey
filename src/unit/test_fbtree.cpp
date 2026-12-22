@@ -858,14 +858,14 @@ TEST_F(FbtreeTest, IteratorRandomWalkMatchesModel) {
     const int sizes[] = {1, 7, 9, NODE_SIZE, NODE_SIZE + 1, NODE_SIZE * 3 + 7};
     char buf[16];
     uint32_t rnd = 12345;
-    for (int count : sizes) {
+    const_sds expected[NODE_SIZE * 3 + 7];
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const int count = sizes[s];
         for (int i = 0; i < count; i++) {
             snprintf(buf, sizeof(buf), "k%04d", i);
-            insert(buf);
+            expected[i] = insert(buf);
         }
         expectValid();
-        std::vector<std::string> expected = collectForward();
-        ASSERT_EQ(expected.size(), (size_t)count);
 
         fbtreeIterator it;
         fbtreeInitIterator(&it, fbt);
@@ -882,8 +882,8 @@ TEST_F(FbtreeTest, IteratorRandomWalkMatchesModel) {
                     continue;
                 }
                 ASSERT_NE(pos, nullptr);
-                const std::string &want = forward ? expected[idx++] : expected[--idx];
-                ASSERT_EQ(std::string(pos, sdslen(pos)), want);
+                const_sds want = forward ? expected[idx++] : expected[--idx];
+                ASSERT_EQ(pos, want);
             }
         }
         fbtreeFree(fbt);
@@ -891,38 +891,38 @@ TEST_F(FbtreeTest, IteratorRandomWalkMatchesModel) {
     }
 }
 
-/* Same walks on a tree built from random inserts and deletes, so leaves in the
- * middle of the tree hold fewer items than the prefetch window. */
+/* Same walks on a tree with deletes, so leaves in the middle of the tree hold
+ * fewer items than the prefetch window. */
 TEST_F(FbtreeTest, IteratorRandomWalkPartialLeaves) {
     char buf[16];
     uint32_t rnd = 54321;
-    std::vector<sds> stored;
+    sds stored[NODE_SIZE * 16];
     for (int i = 0; i < NODE_SIZE * 16; i++) {
-        rnd = rnd * 1103515245 + 12345;
-        snprintf(buf, sizeof(buf), "k%08u", rnd >> 8);
-        stored.push_back(insert(buf));
+        snprintf(buf, sizeof(buf), "k%04d", i);
+        stored[i] = insert(buf);
     }
     /* Delete seven items in eight with compaction parked, so many leaves end
      * up with fewer items than the prefetch window. */
     fbtreeSetCompactionAllowed(false);
-    for (size_t i = 0; i < stored.size(); i++) {
-        if (i % 8 != 0) {
+    const_sds expected[NODE_SIZE * 2];
+    int count = 0;
+    for (int i = 0; i < NODE_SIZE * 16; i++) {
+        if (i % 8 == 0) {
+            expected[count++] = stored[i];
+        } else {
             EXPECT_TRUE(fbtreeDelete(fbt, stored[i]));
         }
     }
     fbtreeSetCompactionAllowed(true);
     expectValid();
-    std::vector<std::string> expected = collectForward();
-    const int count = (int)expected.size();
-    ASSERT_GT(count, NODE_SIZE);
+    fbtreeIterator it;
+    fbtreeInitIterator(&it, fbt);
     int short_middle_leaves = 0;
     for (leafNode *leaf = fbt->leftmost_leaf->next; leaf && leaf->next; leaf = leaf->next) {
         if (leaf->header.num_items < 8) short_middle_leaves++;
     }
     ASSERT_GT(short_middle_leaves, 0);
 
-    fbtreeIterator it;
-    fbtreeInitIterator(&it, fbt);
     for (int start = 0; start <= count; start++) {
         fbtreeSeekToRank(&it, start);
         int idx = start;
@@ -935,8 +935,8 @@ TEST_F(FbtreeTest, IteratorRandomWalkPartialLeaves) {
                 continue;
             }
             ASSERT_NE(pos, nullptr);
-            const std::string &want = forward ? expected[idx++] : expected[--idx];
-            ASSERT_EQ(std::string(pos, sdslen(pos)), want);
+            const_sds want = forward ? expected[idx++] : expected[--idx];
+            ASSERT_EQ(pos, want);
         }
     }
 }

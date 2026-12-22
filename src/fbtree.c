@@ -36,24 +36,12 @@ typedef struct __attribute__((may_alias)) {
     leafNode *current_leaf;
     uint8_t current_index;
     uint8_t leaf_count;
-    uint8_t next_prefetch; /* PrefetchState of fbtreeNext in current_leaf */
-    uint8_t prev_prefetch; /* PrefetchState of fbtreePrev in current_leaf */
     IterState state;
 } iter;
 
-/* A walk that starts at a seek often stops after one step, so its first step
- * only prefetches the next item. Most walks that cross into a new leaf go on,
- * so the first step there fills the window. */
-typedef enum {
-    PREFETCH_START, /* Next step prefetches one item */
-    PREFETCH_FILL,  /* Next step prefetches ITER_PREFETCH_DISTANCE items */
-    PREFETCH_SLIDE, /* Window is full, each step adds one item */
-} PrefetchState;
-
 static_assert(sizeof(fbtreeIterator) >= sizeof(iter), "Opaque iterator size check");
 
-/* Number of items ahead of the returned one that the iterator prefetches,
- * within the current leaf. */
+/* Number of items ahead of the returned one that the iterator prefetches. */
 #define ITER_PREFETCH_DISTANCE 8
 
 static inline void prefetchLeaf(const leafNode *leaf) {
@@ -61,59 +49,24 @@ static inline void prefetchLeaf(const leafNode *leaf) {
 }
 
 /* Each item is its own allocation, so a walk over items that are not in the
- * cache waits on memory once per item. Once the window is full, each step
- * prefetches the item ITER_PREFETCH_DISTANCE ahead in this leaf, and the next
- * leaf when the window reaches the end of this one. The first item of the next
- * leaf is not prefetched, because its pointer is in that leaf. Called before
- * values[current_index] is returned. */
-static inline void prefetchAheadNext(iter *it) {
-    leafNode *leaf = it->current_leaf;
-    int i = it->current_index + ITER_PREFETCH_DISTANCE;
-    if (it->next_prefetch == PREFETCH_SLIDE) {
-        if (i < it->leaf_count)
-            valkey_prefetch(leaf->values[i]);
-        else if (i == it->leaf_count && leaf->next)
-            prefetchLeaf(leaf->next);
-        return;
-    }
-    if (it->next_prefetch == PREFETCH_START) {
-        it->next_prefetch = PREFETCH_FILL;
-        if (it->current_index + 1 < it->leaf_count) valkey_prefetch(leaf->values[it->current_index + 1]);
-        return;
-    }
-    it->next_prefetch = PREFETCH_SLIDE;
-    int last = i < it->leaf_count ? i : it->leaf_count - 1;
-    for (int j = it->current_index + 1; j <= last; j++) valkey_prefetch(leaf->values[j]);
-    if (i >= it->leaf_count && leaf->next) prefetchLeaf(leaf->next);
+ * cache waits on memory once per item. Each step prefetches the item
+ * ITER_PREFETCH_DISTANCE ahead in this leaf, or the next leaf when that item is
+ * just past the end of this one. */
+static inline void prefetchAheadNext(const leafNode *leaf, int index, int count) {
+    int i = index + ITER_PREFETCH_DISTANCE;
+    if (i < count)
+        valkey_prefetch(leaf->values[i]);
+    else if (i == count && leaf->next)
+        prefetchLeaf(leaf->next);
 }
 
-/* Same as prefetchAheadNext, in the other direction. Called after
- * current_index is decremented, before values[current_index] is returned. */
-static inline void prefetchAheadPrev(iter *it) {
-    leafNode *leaf = it->current_leaf;
-    int i = it->current_index - ITER_PREFETCH_DISTANCE;
-    if (it->prev_prefetch == PREFETCH_SLIDE) {
-        if (i >= 0)
-            valkey_prefetch(leaf->values[i]);
-        else if (i == -1 && leaf->prev)
-            prefetchLeaf(leaf->prev);
-        return;
-    }
-    if (it->prev_prefetch == PREFETCH_START) {
-        it->prev_prefetch = PREFETCH_FILL;
-        if (it->current_index > 0) valkey_prefetch(leaf->values[it->current_index - 1]);
-        return;
-    }
-    it->prev_prefetch = PREFETCH_SLIDE;
-    int first = i > 0 ? i : 0;
-    for (int j = it->current_index - 1; j >= first; j--) valkey_prefetch(leaf->values[j]);
-    if (i < 0 && leaf->prev) prefetchLeaf(leaf->prev);
-}
-
-/* Call when a seek, init or reset positions the iterator. */
-static inline void resetPrefetch(iter *it) {
-    it->next_prefetch = PREFETCH_START;
-    it->prev_prefetch = PREFETCH_START;
+/* Same as prefetchAheadNext, in the other direction. */
+static inline void prefetchAheadPrev(const leafNode *leaf, int index) {
+    int i = index - ITER_PREFETCH_DISTANCE;
+    if (i >= 0)
+        valkey_prefetch(leaf->values[i]);
+    else if (i == -1 && leaf->prev)
+        prefetchLeaf(leaf->prev);
 }
 
 typedef struct {
@@ -1469,7 +1422,6 @@ void fbtreeResetIterator(fbtreeIterator *iterator) {
     it->current_index = 0;
     it->leaf_count = 0;
     it->state = ITER_AT_POSITION;
-    resetPrefetch(it);
 }
 
 void fbtreeInitIterator(fbtreeIterator *iterator, fbtreeIndex *fbt) {
@@ -1479,7 +1431,6 @@ void fbtreeInitIterator(fbtreeIterator *iterator, fbtreeIndex *fbt) {
     it->current_index = 0;
     it->leaf_count = 0;
     it->state = ITER_AT_POSITION;
-    resetPrefetch(it);
 }
 
 fbtreeIndex *fbtreeIteratorGetIndex(fbtreeIterator *iterator) {
@@ -1497,7 +1448,6 @@ const_sds fbtreeNext(fbtreeIterator *iterator) {
         it->current_index = 0;
         it->leaf_count = it->current_leaf ? it->current_leaf->header.num_items : 0;
         it->state = ITER_AT_POSITION;
-        resetPrefetch(it);
     }
 
     while (it->current_leaf) {
@@ -1506,14 +1456,14 @@ const_sds fbtreeNext(fbtreeIterator *iterator) {
              * seek that landed at rank 0, so a subsequent fbtreePrev() yields
              * this element instead of early-returning NULL. */
             it->state = ITER_AT_POSITION;
-            prefetchAheadNext(it);
+            prefetchAheadNext(it->current_leaf, it->current_index, it->leaf_count);
             return it->current_leaf->values[it->current_index++];
         }
         it->current_leaf = it->current_leaf->next;
         it->current_index = 0;
         it->leaf_count = it->current_leaf ? it->current_leaf->header.num_items : 0;
-        it->next_prefetch = PREFETCH_FILL;
-        it->prev_prefetch = PREFETCH_START;
+        /* The first step here prefetches item ITER_PREFETCH_DISTANCE, so prefetch the items before it. */
+        for (int i = 1; i < ITER_PREFETCH_DISTANCE && i < it->leaf_count; i++) valkey_prefetch(it->current_leaf->values[i]);
     }
     it->state = ITER_PAST_END;
     return NULL;
@@ -1530,7 +1480,6 @@ const_sds fbtreePrev(fbtreeIterator *iterator) {
         it->leaf_count = it->current_leaf ? it->current_leaf->header.num_items : 0;
         it->current_index = it->leaf_count;
         it->state = ITER_AT_POSITION;
-        resetPrefetch(it);
     }
 
     while (it->current_leaf) {
@@ -1540,14 +1489,14 @@ const_sds fbtreePrev(fbtreeIterator *iterator) {
              * yields this element instead of early-returning NULL. */
             it->state = ITER_AT_POSITION;
             it->current_index--;
-            prefetchAheadPrev(it);
+            prefetchAheadPrev(it->current_leaf, it->current_index);
             return it->current_leaf->values[it->current_index];
         }
         it->current_leaf = it->current_leaf->prev;
         it->leaf_count = it->current_leaf ? it->current_leaf->header.num_items : 0;
         it->current_index = it->leaf_count;
-        it->prev_prefetch = PREFETCH_FILL;
-        it->next_prefetch = PREFETCH_START;
+        /* Same as in fbtreeNext, from the end of the leaf. */
+        for (int i = it->leaf_count - 2; i >= 0 && i >= it->leaf_count - ITER_PREFETCH_DISTANCE; i--) valkey_prefetch(it->current_leaf->values[i]);
     }
     it->state = ITER_BEFORE_START;
     return NULL;
@@ -1617,7 +1566,6 @@ void fbtreeSeekToRank(fbtreeIterator *iterator, unsigned long rank) {
     it->current_leaf = leaf;
     it->leaf_count = leaf->header.num_items;
     it->current_index = (uint8_t)remaining;
-    resetPrefetch(it);
     it->state = (rank == 0) ? ITER_BEFORE_START : ITER_AT_POSITION;
 }
 
@@ -1713,7 +1661,6 @@ long fbtreeSeekToScore(const char *score, fbtreeIterator *iterator) {
     it->current_leaf = leaf;
     it->leaf_count = leaf->header.num_items;
     it->current_index = pos;
-    resetPrefetch(it);
 
     if (pos >= leaf->header.num_items) {
         /* Score beyond tree max */
@@ -1764,7 +1711,6 @@ long fbtreeSeekToValue(const_sds value, fbtreeIterator *iterator) {
     it->current_leaf = leaf;
     it->leaf_count = leaf->header.num_items;
     it->current_index = pos;
-    resetPrefetch(it);
 
     if (pos >= leaf->header.num_items) {
         /* Value beyond tree max */

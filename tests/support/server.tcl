@@ -625,8 +625,10 @@ proc start_server {options {code undefined}} {
     dict set config "unixsocket" "socket.$port"
 
     # apply overrides from global space and arguments
+    set unixsocket_overridden 0
     foreach {directive arguments} [concat $::global_overrides $overrides] {
         dict set config $directive $arguments
+        if {$directive eq "unixsocket"} {set unixsocket_overridden 1}
     }
 
     # remove directives that are marked to be omitted
@@ -690,6 +692,9 @@ proc start_server {options {code undefined}} {
                 dict set config "tls-port" $port
             } else {
                 dict set config port $port
+            }
+            if {!$unixsocket_overridden && [dict exists $config "unixsocket"]} {
+                dict set config "unixsocket" "socket.$port"
             }
             create_server_config_file $config_file $config $config_lines
 

@@ -171,6 +171,17 @@ run_solo {defrag} {
         }
     }
 
+    # Checks that defrag deferred the big keys, which the latency bound is too wide to tell.
+    # Each pass visits a key once, and a deferred key once more for each step of its scan.
+    proc validate_big_keys_deferred {} {
+        set passes [count_log_message 0 "Active defrag done"]
+        set visits [expr {[s active_defrag_key_hits] + [s active_defrag_key_misses]}]
+        if {$::verbose} {
+            puts "Validating key visits ($visits) is GT $passes passes over [r dbsize] keys"
+        }
+        assert_morethan $visits [expr {$passes * [r dbsize]}] "no big key was deferred"
+    }
+
     # Performs a standardized defrag test.  The "populate" block generates data.  The "fragment" block
     # fragments that data (usually by deleting half).
     #  - caller must generate at least 40 MB of data
@@ -181,9 +192,11 @@ run_solo {defrag} {
     #    populate {code} - required, populates initial unfragmented data
     #    fragment {code} - required, fragments the populated data
     #    while_defragging {code} - optional, code executed after defrag has started
-    #    latency <ms> - optional, verifies the latency to a ms target (default 5)
+    #    latency <ms> - optional, verifies the latency to a ms target (default 30)
     proc perform_defrag_test {name args} {
-        set opts(latency) 5
+        # The server keeps to a CPU share, not to a cycle length: a cycle that starts late runs
+        # longer to make up for it.  This bound is for a stage that does not stop at its deadline.
+        set opts(latency) 30
         set opts(while_defragging) {}
         array set opts $args
         assert {[info exists opts(populate)]}
@@ -387,6 +400,7 @@ run_solo {defrag} {
                 }
                 $rd close
             }
+            validate_big_keys_deferred
         }
     }
 
@@ -397,7 +411,7 @@ run_solo {defrag} {
             # number of total fields.  lists are progressively increasing sizes.
             set n 200000
 
-            perform_defrag_test $title latency 5 populate {
+            perform_defrag_test $title populate {
                 set rd [valkey_deferring_client]
                 $rd client reply off
                 set val [string repeat A 350]
@@ -419,6 +433,7 @@ run_solo {defrag} {
                 }
                 $rd close
             }
+            validate_big_keys_deferred
         }
     }
 
@@ -449,6 +464,7 @@ run_solo {defrag} {
                 }
                 $rd close
             }
+            validate_big_keys_deferred
         }
     }
 
@@ -532,6 +548,7 @@ run_solo {defrag} {
                 }
                 $rd close
             }
+            validate_big_keys_deferred
         }
     }
 

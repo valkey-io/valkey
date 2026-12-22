@@ -15297,6 +15297,9 @@ int VM_RdbLoad(ValkeyModuleCtx *ctx, ValkeyModuleRdbStream *stream, int flags) {
     if (server.aof_enabled && server.aof_state == AOF_OFF) {
         if (ret != RDB_OK && cleared) {
             server.aof_enabled = 0;
+            /* Like CONFIG SET appendonly no, release the replies held until the
+             * AOF is synced, since nothing else does once it's off. */
+            replyBlockingReset();
             serverLog(LL_WARNING, "AOF stays disabled after the failed load of the module stream, so that it keeps the "
                                   "previous dataset.");
         } else {

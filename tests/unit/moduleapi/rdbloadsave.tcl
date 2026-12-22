@@ -373,6 +373,43 @@ start_server {tags {"modules"}} {
         }
     }
 
+    test "Module rdbload with callback stream releases the held replies when it disables the AOF" {
+        start_server [list overrides [list loadmodule $testmodule appendonly yes appendfsync always bio-aof-offload-enabled yes]] {
+            set dir [lindex [r config get dir] 1]
+            waitForBgrewriteaof r
+            populate 1000 held 10
+            assert_equal OK [r test.rdbsave_cb $dir/held.rdb]
+            set size [file size $dir/held.rdb]
+
+            # Hold the reply of a write, as if the AOF wasn't synced yet.
+            r debug reply-blocking-pause aof
+            set rd [valkey_deferring_client]
+            $rd set k v
+            wait_for_condition 50 100 {
+                [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+            } else {
+                fail "The reply wasn't held"
+            }
+
+            # The AOF is disabled since the dataset was cleared, so the reply
+            # can't wait for it anymore.
+            set rd2 [valkey_deferring_client]
+            $rd2 test.rdbload_cb $dir/held.rdb limit [expr {$size / 2}]
+            assert_error {*Input/output error*} {$rd2 read}
+            assert_equal {appendonly no} [r config get appendonly]
+            set fd [$rd channel]
+            fconfigure $fd -blocking 0
+            set reply ""
+            wait_for_condition 50 100 {
+                [append reply [read $fd]] eq "+OK\r\n"
+            } else {
+                fail "The held reply wasn't released"
+            }
+            $rd close
+            $rd2 close
+        }
+    }
+
     test "Module rdbload with callback stream keeps the AOF the close callback enabled" {
         set dir [lindex [r config get dir] 1]
         r flushdb

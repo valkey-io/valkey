@@ -152,11 +152,6 @@ enum raftRole {
     RAFT_ROLE_LEADER = 5,
 };
 
-enum raftAckMetric {
-    RAFT_ACK_ROUND,
-    RAFT_ACK_TIME
-};
-
 /* --------------------------------------------------------------------------
  * Helper types for pending operations
  * -------------------------------------------------------------------------- */
@@ -543,7 +538,7 @@ static int clusterRaftRequestLeaderTransfer(void);
 static void clusterRaftMaybeSendTimeoutNow(void);
 static void raftSetVerifiedIndex(uint64_t msg_term, uint64_t verified_index, bool force);
 static int clusterRaftLeaderHasFreshQuorum(mstime_t now);
-static uint64_t clusterRaftQuorumAck(enum raftAckMetric metric);
+static mstime_t clusterRaftQuorumAckTime(void);
 static bool raftEntryAffectsQuorum(int type, sds data);
 static raftQuorumChangeStatus clusterRaftQuorumChangeStatus(int type, sds data, uint64_t *same_index);
 static uint64_t raftQuorumChangeRetryIndex(void);
@@ -654,7 +649,7 @@ static void clusterRaftStepDown(mstime_t now, const char *reason) {
     clusterRaftState *rs = RAFT_STATE();
     enum raftRole old_role = rs->role;
     /* Preserve the last quorum contact across step-down and election retries. */
-    if (old_role == RAFT_ROLE_LEADER) rs->last_leader_contact = clusterRaftQuorumAck(RAFT_ACK_TIME);
+    if (old_role == RAFT_ROLE_LEADER) rs->last_leader_contact = clusterRaftQuorumAckTime();
     clusterRaftDeferPendingProposals();
     if (rs->role != RAFT_ROLE_LEARNER && rs->role != RAFT_ROLE_JOINER)
         rs->role = RAFT_ROLE_FOLLOWER;
@@ -1737,32 +1732,51 @@ static int compareU64Desc(const void *a, const void *b) {
     return (x < y) - (x > y);
 }
 
-/* The quorum-th highest ACK gives the latest round or time backed by a majority. */
-static uint64_t clusterRaftQuorumAck(enum raftAckMetric metric) {
-    int quorum = clusterRaftQuorum();
-    uint64_t self = metric == RAFT_ACK_TIME ? (uint64_t)monotonicMs() : UINT64_MAX;
-    if (quorum == 1 && nodeIsVoter(myself)) return self;
+/* Pick the voter whose ACK completes the quorum. The leader counts first
+ * for both rounds and timestamps, so only the other voters need sorting. */
+static clusterNode *clusterRaftQuorumVoter(int (*compare)(const void *, const void *)) {
+    size_t needed = clusterRaftQuorum() - nodeIsVoter(myself);
+    if (needed == 0) return myself;
 
-    uint64_t *acks = zmalloc(dictSize(server.cluster->nodes) * sizeof(*acks));
+    clusterNode **voters = zmalloc(dictSize(server.cluster->nodes) * sizeof(*voters));
     size_t count = 0;
     dictIterator di;
     dictInitIterator(&di, server.cluster->nodes);
     dictEntry *de;
     while ((de = dictNext(&di)) != NULL) {
         clusterNode *node = dictGetVal(de);
-        if (!nodeIsVoter(node)) continue;
-        if (node == myself) {
-            acks[count++] = self;
-        } else {
-            clusterNodeRaftData *rd = RAFT_NODE(node);
-            acks[count++] = metric == RAFT_ACK_TIME ? (uint64_t)rd->last_ack_time : rd->acked_round;
-        }
+        if (node != myself && nodeIsVoter(node)) voters[count++] = node;
     }
     dictResetIterator(&di);
-    qsort(acks, count, sizeof(*acks), compareU64Desc);
-    uint64_t confirmed = count >= (size_t)quorum ? acks[quorum - 1] : 0;
-    zfree(acks);
-    return confirmed;
+    qsort(voters, count, sizeof(*voters), compare);
+    clusterNode *voter = count >= needed ? voters[needed - 1] : NULL;
+    zfree(voters);
+    return voter;
+}
+
+static int compareAckedRoundDesc(const void *a, const void *b) {
+    uint64_t x = RAFT_NODE(*(clusterNode *const *)a)->acked_round;
+    uint64_t y = RAFT_NODE(*(clusterNode *const *)b)->acked_round;
+    return (x < y) - (x > y);
+}
+
+/* The quorum-th highest voter round confirms every read up to that round. */
+static uint64_t clusterRaftConfirmedRound(void) {
+    clusterNode *voter = clusterRaftQuorumVoter(compareAckedRoundDesc);
+    if (voter == myself) return UINT64_MAX;
+    return voter ? RAFT_NODE(voter)->acked_round : 0;
+}
+
+static int compareAckTimeDesc(const void *a, const void *b) {
+    mstime_t x = RAFT_NODE(*(clusterNode *const *)a)->last_ack_time;
+    mstime_t y = RAFT_NODE(*(clusterNode *const *)b)->last_ack_time;
+    return (x < y) - (x > y);
+}
+
+static mstime_t clusterRaftQuorumAckTime(void) {
+    clusterNode *voter = clusterRaftQuorumVoter(compareAckTimeDesc);
+    if (voter == myself) return monotonicMs();
+    return voter ? RAFT_NODE(voter)->last_ack_time : 0;
 }
 
 /* Resolve the reads that a quorum has confirmed. If we're no longer the
@@ -1784,7 +1798,7 @@ static void clusterRaftProcessPendingReads(void) {
             continue;
         }
         if (!have_confirmed_round) {
-            confirmed_round = clusterRaftQuorumAck(RAFT_ACK_ROUND);
+            confirmed_round = clusterRaftConfirmedRound();
             have_confirmed_round = true;
         }
         if (r->round > confirmed_round) break;

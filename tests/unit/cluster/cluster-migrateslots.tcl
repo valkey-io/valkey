@@ -2985,7 +2985,10 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
 
 }
 
-start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} overrides {appendonly yes auto-aof-rewrite-percentage 0}} {
+# Slow primary restarts (especially under Valgrind) can exceed the default
+# node timeout and trigger a failover, changing the topology these AOF tests
+# depend on. Use the same timeout as the other restart tests in this file.
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} overrides {appendonly yes auto-aof-rewrite-percentage 0 cluster-node-timeout 15000}} {
     set node0_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
     set node2_id [R 2 CLUSTER MYID]

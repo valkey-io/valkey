@@ -9618,6 +9618,18 @@ void VM_FreeThreadSafeContext(ValkeyModuleCtx *ctx) {
     zfree(ctx);
 }
 
+static void moduleAcquireThreadGIL(void) {
+    pthread_mutex_lock(&moduleThreadGIL);
+}
+
+static int moduleTryAcquireThreadGIL(void) {
+    return pthread_mutex_trylock(&moduleThreadGIL);
+}
+
+static void moduleReleaseThreadGIL(void) {
+    pthread_mutex_unlock(&moduleThreadGIL);
+}
+
 void moduleGILAfterLock(void) {
     /* We should never get here if we already inside a module
      * code block which already opened a context. */
@@ -9632,7 +9644,7 @@ void moduleGILAfterLock(void) {
  * a blocked client connected to the thread safe context. */
 void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
     UNUSED(ctx);
-    pthread_mutex_lock(&moduleThreadGIL);
+    moduleAcquireThreadGIL();
     moduleAcquireGIL();
     moduleGILAfterLock();
 }
@@ -9649,10 +9661,10 @@ void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
 int VM_ThreadSafeContextTryLock(ValkeyModuleCtx *ctx) {
     UNUSED(ctx);
 
-    int res = pthread_mutex_trylock(&moduleThreadGIL);
+    int res = moduleTryAcquireThreadGIL();
     if (res == 0) {
         res = moduleTryAcquireGIL();
-        if (res != 0) pthread_mutex_unlock(&moduleThreadGIL);
+        if (res != 0) moduleReleaseThreadGIL();
     }
     if (res != 0) {
         errno = res;
@@ -9679,7 +9691,7 @@ void VM_ThreadSafeContextUnlock(ValkeyModuleCtx *ctx) {
     UNUSED(ctx);
     moduleGILBeforeUnlock();
     moduleReleaseGIL();
-    pthread_mutex_unlock(&moduleThreadGIL);
+    moduleReleaseThreadGIL();
 }
 
 void moduleAcquireGIL(void) {

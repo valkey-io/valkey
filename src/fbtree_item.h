@@ -52,9 +52,10 @@ static_assert(FBTREE_EMBED_MAX_KEY >= FBTREE_ITEM_SHORT_MAX_KEY && FBTREE_EMBED_
  * pointer is not 8-aligned, so a sanitizer build, whose leak scan only sees
  * aligned pointers, keeps it at the first 8-aligned address instead (15 B,
  * offset 0..7 from the handle): then the record is 17 B. The leak scanner
- * (LeakSanitizer) has the same limit, so the aligned layout is also used when
- * it runs alone. gcc has no predefined macro for -fsanitize=leak: build with
- * -DFBTREE_ESC_ALIGNED=1 (make SANITIZER=leak does this). */
+ * (LeakSanitizer) and valgrind memcheck have the same limit, so the aligned
+ * layout is also used when they run alone. gcc has no predefined macro for
+ * -fsanitize=leak, and valgrind has none: build with -DFBTREE_ESC_ALIGNED=1
+ * (make SANITIZER=leak and make valgrind do this). */
 #if defined(__SANITIZE_ADDRESS__)
 #ifndef FBTREE_ESC_ALIGNED
 #define FBTREE_ESC_ALIGNED 1

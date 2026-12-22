@@ -100,6 +100,12 @@ ifeq ($(USE_JEMALLOC),no)
 	MALLOC=libc
 endif
 
+# The valgrind target sets this: memcheck's leak scan reads only 8-aligned pointers, so the
+# escape record keeps its pointer aligned (see fbtree_item.h).
+ifdef FBTREE_ESC_ALIGNED
+	CFLAGS+=-DFBTREE_ESC_ALIGNED=1
+endif
+
 ifdef SANITIZER
 ifeq ($(SANITIZER),address)
 	MALLOC=libc
@@ -920,7 +926,7 @@ noopt:
 	$(MAKE) OPTIMIZATION="-O0"
 
 valgrind:
-	$(MAKE) OPTIMIZATION="-O0" MALLOC="libc"
+	$(MAKE) OPTIMIZATION="-O0" MALLOC="libc" FBTREE_ESC_ALIGNED=1
 
 helgrind:
 	$(MAKE) OPTIMIZATION="-O0" MALLOC="libc" CFLAGS="-D__ATOMIC_VAR_FORCE_SYNC_MACROS" SERVER_CFLAGS="-I/usr/local/include" SERVER_LDFLAGS="-L/usr/local/lib"

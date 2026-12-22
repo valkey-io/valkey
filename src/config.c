@@ -3039,8 +3039,9 @@ static int applyTLSPort(const char **err) {
 
     /* Configure TLS in case it wasn't enabled. When the TLS listener is being
      * enabled, rebuild the context: TLS settings changed while TLS was disabled
-     * were not applied (see applyTlsCfg). */
-    int reconfigure = server.tls_port && listener->count == 0;
+     * were not applied (see applyTlsCfg). listener->port still holds the previous
+     * port, so a port change or the rollback of a failed one reuses the context. */
+    int reconfigure = server.tls_port && listener->port == 0;
     if (connTypeConfigure(connectionTypeTls(), &server.tls_ctx_config, reconfigure) == C_ERR) {
         *err = "Unable to update TLS configuration. Check server logs.";
         return 0;

@@ -876,7 +876,8 @@ start_server {tags {"tls"}} {
 
         proc test_tls_cert_accepted_runtime {r config_name cert_path} {
             set orig [lindex [$r CONFIG GET $config_name] 1]
-            assert_equal OK [$r CONFIG SET $config_name $cert_path]
+            # test_config_set restores the original even if an assertion fails.
+            test_config_set $r $config_name $cert_path
             assert_equal OK [$r CONFIG SET $config_name $orig]
         }
 
@@ -925,6 +926,7 @@ start_server {tags {"tls"}} {
             set fd [open $bundle w]
             puts -nonewline $fd [exec cat $tlsdir/ca.crt $tlsdir/ca-expired.crt]
             close $fd
+            test_defer [list file delete -force $bundle]
             return $bundle
         }
 
@@ -990,7 +992,7 @@ start_server {tags {"tls"}} {
             }
             foreach mode {off leaf all} {
                 # The directory is the only trust store, so client certificates must
-                # verify through it: lazy hash lookup in off and leaf, eager load in all.
+                # verify through it. OpenSSL finds the CA by its hash link in every mode.
                 start_server [list overrides [list tls-ca-cert-dir $ca_dir tls-cert-validation $mode] \
                                    omit [list tls-ca-cert-file]] {
                     assert_equal $mode [lindex [r CONFIG GET tls-cert-validation] 1]
@@ -1039,6 +1041,7 @@ start_server {tags {"tls"}} {
             # hash link that OpenSSL uses to find it during the handshake.
             set plain_dir [file normalize [tmpfile ca-plain-dir]]
             file mkdir $plain_dir
+            test_defer [list file delete -force $plain_dir]
             file copy -force $tlsdir/ca.crt $plain_dir/ca.pem
 
             # In every mode the directory is accepted at load time, and client
@@ -1076,6 +1079,7 @@ start_server {tags {"tls"}} {
             set tlsdir [file normalize ./tests/tls]
             set cert [file normalize [tmpfile reload-server.crt]]
             file copy -force $tlsdir/server.crt $cert
+            test_defer [list file delete -force $cert]
 
             test_config_set r tls-cert-validation off
             test_config_set r tls-cert-file $cert
@@ -1086,7 +1090,9 @@ start_server {tags {"tls"}} {
             set loglines [count_log_lines 0]
             test_config_set r tls-auto-reload-interval 1
             file copy -force $tlsdir/server-expired.crt $cert
-            wait_for_log_messages 0 {"*TLS materials changed, reloading in background*"} $loglines 100 20
+            # The reload can start up to about 2 s after the interval is set. Keep the
+            # 20 ms poll so the CONFIG SET below lands before the next cron run.
+            wait_for_log_messages 0 {"*TLS materials changed, reloading in background*"} $loglines 250 20
 
             # A synchronous configuration in that window must win over the pending
             # reload, which was built from the previous settings.
@@ -1138,6 +1144,38 @@ start_server {tags {"tls"}} {
             }
         }
 
+        test {TLS: Rollback of a failed tls-port change reuses the current TLS context} {
+            set tlsdir [file normalize ./tests/tls]
+            set busy_port [srv 0 port]
+            start_server {} {
+                set host [srv 0 host]
+                set tls_port [srv 0 port]
+                set plain_port [srv 0 pport]
+                if {$plain_port == 0} {
+                    fail "Plaintext port not available for TLS test harness"
+                }
+                set plain_client [valkey $host $plain_port 0 0]
+
+                # Load a valid certificate, then let it expire on disk without a reload.
+                set cert [file normalize [tmpfile rollback-server.crt]]
+                file copy -force $tlsdir/server.crt $cert
+                $plain_client CONFIG SET tls-cert-file $cert
+                file copy -force $tlsdir/server-expired.crt $cert
+
+                # Moving to a port in use fails. The rollback must reopen the original
+                # port with the loaded context instead of rebuilding from disk, which
+                # leaf would reject.
+                catch {$plain_client CONFIG SET tls-port $busy_port} err
+                assert_match {*Unable to listen*} $err
+                assert_equal $tls_port [lindex [$plain_client CONFIG GET tls-port] 1]
+                set tls_client [valkey $host $tls_port 0 1]
+                assert_equal PONG [$tls_client PING]
+                $tls_client close
+                $plain_client close
+                file delete -force $cert
+            }
+        }
+
         test {TLS: CA directory is used alongside a CA file} {
             set tlsdir [file normalize ./tests/tls]
             set ca_dir $tlsdir/ca-dir
@@ -1159,8 +1197,8 @@ start_server {tags {"tls"}} {
                 }
             }
 
-            # With all, the directory is loaded in full next to the CA file. It links to
-            # the same CA as the file, and the duplicate is accepted.
+            # With all, every certificate in the directory is checked next to the CA
+            # file, and the directory still works as a trust source.
             start_server [list overrides [list tls-ca-cert-file $tlsdir/ca.crt \
                                                tls-ca-cert-dir $ca_dir \
                                                tls-cert-validation all]] {

@@ -613,6 +613,9 @@ An isolated primary may never receive its own NODE_FAIL entry.
 It rejects writes 3T/4 after its last AE or snapshot. A former
 leader counts from its last quorum ACK.
 
+This ensures the primary stops accepting writes before a replica
+takes over, assuming bounded clock drift and no process stalls.
+
 On rejoin, the node keeps writes blocked until it has caught up with
 the committed Raft log, including any failover that occurred while it was isolated.
 

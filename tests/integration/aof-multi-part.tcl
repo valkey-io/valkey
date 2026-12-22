@@ -1550,6 +1550,7 @@ tags {"external:skip"} {
                 # A directory with the name of the next INCR AOF makes the open fail.
                 set next_incr "[lindex [r config get dir] 1]/appendonlydir/appendonly.aof.2$::incr_aof_suffix$::aof_format_suffix"
                 file mkdir $next_incr
+                test_defer_fail {if {[file isdirectory $next_incr]} {file delete $next_incr}}
                 r set k [string repeat x 2048]
                 wait_for_condition 100 100 {
                     [count_log_message 0 "triggered the limit"] == 1
@@ -1564,6 +1565,33 @@ tags {"external:skip"} {
                 assert_equal 0 [s aof_rewrites_consecutive_failures]
             }
 
+            test "AOF will trigger limit when AOFRW fails to create the AOF directory" {
+                # A file in place of the directory makes the mkdir fail.
+                set aof_dir "[lindex [r config get dir] 1]/appendonlydir"
+                set limit_logs [count_log_message 0 "triggered the limit"]
+                file rename $aof_dir $aof_dir.moved
+                close [open $aof_dir w]
+                test_defer_fail {
+                    if {[file exists $aof_dir.moved]} {
+                        file delete $aof_dir
+                        file rename $aof_dir.moved $aof_dir
+                    }
+                }
+                r set k [string repeat x 2048]
+                wait_for_condition 100 100 {
+                    [count_log_message 0 "triggered the limit"] == $limit_logs + 1
+                } else {
+                    fail "aof rewrite did not trigger limit"
+                }
+                assert_equal 3 [s aof_rewrites_consecutive_failures]
+
+                file delete $aof_dir
+                file rename $aof_dir.moved $aof_dir
+                r bgrewriteaof
+                waitForBgrewriteaof r
+                assert_equal 0 [s aof_rewrites_consecutive_failures]
+            }
+
             test "AOF will trigger limit when AOFRW fails to fork" {
                 # The process limit doesn't apply to root.
                 if {[exec id -u] == 0 || [catch {exec prlimit --version}]} {
@@ -1571,10 +1599,13 @@ tags {"external:skip"} {
                 }
                 set pid [srv 0 pid]
                 set rewrites [s aof_rewrites]
+                set limit_logs [count_log_message 0 "triggered the limit"]
+                set hard_limit [string trim [exec prlimit --pid $pid --nproc --noheadings --output=HARD]]
                 exec prlimit --pid $pid --nproc=1:
+                test_defer {exec prlimit --pid $pid --nproc=$hard_limit:}
                 r set k [string repeat x 2048]
                 wait_for_condition 100 100 {
-                    [count_log_message 0 "triggered the limit"] == 2
+                    [count_log_message 0 "triggered the limit"] == $limit_logs + 1
                 } else {
                     fail "aof rewrite did not trigger limit"
                 }
@@ -1582,7 +1613,6 @@ tags {"external:skip"} {
                 # Each failed attempt leaves a new INCR AOF behind.
                 assert_equal 3 [expr {[s aof_rewrites] - $rewrites}]
 
-                set hard_limit [string trim [exec prlimit --pid $pid --nproc --noheadings --output=HARD]]
                 exec prlimit --pid $pid --nproc=$hard_limit:
                 r bgrewriteaof
                 waitForBgrewriteaof r

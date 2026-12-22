@@ -2377,7 +2377,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             }
             znode = orderedIndexInsert(zs->oi, score, sdsele, sdslen(sdsele));
             sdsfree(sdsele);
-            serverAssert(hashtableAdd(zs->ht, znode));
+            bool added = hashtableAdd(zs->ht, znode);
+            serverAssert(added);
         }
         /* Descending load order fills prepend leaves of the largest class. */
         orderedIndexShrinkToFit(zs->oi);

@@ -799,7 +799,8 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
             }
 
             node = orderedIndexInsert(zs->oi, score, ele_ptr, ele_len);
-            serverAssert(hashtableAdd(zs->ht, node));
+            bool added = hashtableAdd(zs->ht, node);
+            serverAssert(added);
             zzlNext(zl, &eptr, &sptr);
         }
         /* Sorted appends fill edge leaves of the largest class: fit them. */
@@ -1026,7 +1027,8 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
             return 1;
         } else if (!xx) {
             OrderedIndexItem *new_node = orderedIndexInsert(zs->oi, score, ele, sdslen(ele));
-            serverAssert(hashtableAdd(zs->ht, new_node));
+            bool added = hashtableAdd(zs->ht, new_node);
+            serverAssert(added);
             *out_flags |= ZADD_OUT_ADDED;
             if (newscore) *newscore = score;
             return 1;
@@ -1417,7 +1419,8 @@ static void zsetIndexDeleteCallback(const OrderedIndexItem *item, void *privdata
     /* Runs while the item is still valid and before any record moves. The
      * record handle is the hashtable entry, so it is also the lookup key. */
     hashtable *ht = privdata;
-    serverAssert(hashtableDelete(ht, item));
+    bool deleted = hashtableDelete(ht, item);
+    serverAssert(deleted);
 }
 
 /* Implements ZREMRANGEBYRANK, ZREMRANGEBYSCORE, ZREMRANGEBYLEX commands. */
@@ -2299,7 +2302,8 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
         void *next;
         while (hashtableNext(&iter, &next)) {
             OrderedIndexItem *node = orderedIndexInsertItem(dstzset->oi, (OrderedIndexItem *)next);
-            serverAssert(hashtableAdd(dstzset->ht, node));
+            bool added = hashtableAdd(dstzset->ht, node);
+            serverAssert(added);
         }
         hashtableCleanupIterator(&iter);
         hashtableRelease(acc);
@@ -3466,7 +3470,8 @@ void genericZpopCommand(client *c,
              * (the entry IS the embedded item), then pop a copy of it. */
             OrderedIndexItem *top = (where == ZSET_MAX ? orderedIndexGetLast(oi) : orderedIndexGetFirst(oi));
             serverAssertWithInfo(c, zobj, top != NULL);
-            serverAssertWithInfo(c, zobj, hashtableDelete(zs->ht, top));
+            bool deleted = hashtableDelete(zs->ht, top);
+            serverAssertWithInfo(c, zobj, deleted);
             popped = (where == ZSET_MAX ? orderedIndexPopLast(oi, popbuf) : orderedIndexPopFirst(oi, popbuf));
             serverAssertWithInfo(c, zobj, popped != NULL);
             orderedIndexItemGetElement(popped, &reply_ele, &reply_ele_len);

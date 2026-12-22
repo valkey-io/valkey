@@ -50,7 +50,7 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         } else {
             fail "R 0 cluster bus byte stats are not as expected"
         }
-    } {} {cluster-raft:skip}
+    }
 
     test "Cluster info reports established links counters" {
         # After the cluster is up, both peers must have (re)established

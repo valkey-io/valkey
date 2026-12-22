@@ -79,8 +79,10 @@ typedef struct {
     uint16_t bytes; /* allocation size */
 } innerClass;
 
-/* Largest inline prefix any class holds (the full-size class). */
-#define EMBED_PREFIX_LEN 240
+/* Largest inline prefix any class holds (the full-size class). Derived from the
+ * layout, so it is right for 4-byte and 8-byte pointers (IC_EMBED is defined
+ * below). */
+#define EMBED_PREFIX_LEN IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES)
 
 /* Leaf node: one block sized to a natural allocator size class, at most
  * LEAF_MAX_BYTES (variable, class-fitted leaves).
@@ -102,7 +104,7 @@ typedef struct {
  * A rebuild copies the records into a NEW block and reports all of them before
  * the old block is freed. */
 #define LEAF_MAX_BYTES 2048
-#define LEAF_HDR 26
+#define LEAF_HDR offsetof(leafNode, offs) /* 26 with 8-byte pointers, 18 with 4-byte pointers */
 #define LEAF_MAX_ITEMS 128
 #define LEAF_MAX_PAYLOAD (LEAF_MAX_BYTES - LEAF_HDR)
 #define LEAF_NUM_CLASSES 22
@@ -135,7 +137,6 @@ struct fbtreeIndex {
     const char *tracked; /* Handle kept current across moves (see fbtreeTrack) */
 };
 
-static_assert(offsetof(leafNode, offs) == LEAF_HDR, "leaf header size");
 static_assert(LEAF_HDR + LEAF_MAX_ITEMS * 2 < LEAF_MAX_BYTES, "offset array must fit");
 static_assert(LEAF_MAX_BYTES <= 65535, "offsets are 16 bit");
 static_assert(NODE_SIZE <= FEATURE_ROW_SIZE, "NODE_SIZE must fit in feature row");
@@ -220,8 +221,6 @@ static_assert(IC_EMBED(8, 16, INNER_CLASS_0_BYTES) >= sizeof(char *), "class 0 p
 static_assert(IC_EMBED(16, 16, INNER_CLASS_1_BYTES) >= sizeof(char *), "class 1 prefix buffer must hold a pointer");
 static_assert(IC_EMBED(32, 32, INNER_CLASS_2_BYTES) >= sizeof(char *), "class 2 prefix buffer must hold a pointer");
 static_assert(IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) >= sizeof(char *), "top class prefix buffer must hold a pointer");
-static_assert(IC_EMBED(NODE_SIZE, FEATURE_ROW_SIZE, INNER_CLASS_3_BYTES) <= EMBED_PREFIX_LEN,
-              "EMBED_PREFIX_LEN is the top class inline prefix size");
 static_assert(IC_CNI(8, 16, INNER_CLASS_0_BYTES) + 8 <= INNER_CLASS_0_BYTES, "class 0 overflows");
 static_assert(IC_CNI(16, 16, INNER_CLASS_1_BYTES) + 16 <= INNER_CLASS_1_BYTES, "class 1 overflows");
 static_assert(IC_CNI(32, 32, INNER_CLASS_2_BYTES) + 32 <= INNER_CLASS_2_BYTES, "class 2 overflows");

@@ -599,3 +599,39 @@ start_server {tags {"modules"}} {
         assert_equal {OK} [$rd read]
     }
 }
+
+start_server {tags {"modules"}} {
+    r module load [file normalize tests/modules/blockedclient.so]
+
+    foreach mode {lock trylock} {
+        test "Unload a scripting engine module while a module thread locks thread safe contexts - $mode" {
+            r module load $testmodule
+            # Background frees that keep the unload waiting with the GIL
+            # released: keys, which take a while, and scripts, whose frees
+            # need moduleThreadGIL.
+            r debug populate 1000000
+            r flushall async
+            for {set i 0} {$i < 70} {incr i} {
+                r script load "#!hello\nFUNCTION foo\nCONSTI $i\nRETURN"
+            }
+            r script flush async
+            r gil_spin_start $mode
+            test_defer {catch {r gil_spin_stop}}
+            assert_equal {OK} [r module unload helloengine]
+
+            # The thread still gets the lock after the unload.
+            set locks [r gil_spin_count]
+            wait_for_condition 50 100 {
+                [r gil_spin_count] > $locks
+            } else {
+                fail "The thread of gil_spin_start got no lock after the unload"
+            }
+            r gil_spin_stop
+            wait_for_condition 50 100 {
+                [r gil_spin_running] == 0
+            } else {
+                fail "Failed waiting for the thread of gil_spin_start to end"
+            }
+        } {} {needs:debug}
+    }
+}

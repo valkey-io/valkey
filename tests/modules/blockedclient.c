@@ -250,6 +250,72 @@ int gil_thread_progress(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     return ValkeyModule_ReplyWithLongLong(ctx, g_gil_thread_progress);
 }
 
+/* A thread that locks and unlocks a thread safe context in a loop until
+ * gil_spin_stop, with Lock or with TryLock. */
+static _Atomic int g_gil_spin_stop = 0;
+static _Atomic int g_gil_spin_running = 0;
+static _Atomic long long g_gil_spin_locks = 0;
+static int g_gil_spin_trylock = 0;
+
+static void *gil_spin_worker(void *arg) {
+    ValkeyModuleCtx *ctx = arg;
+    while (!g_gil_spin_stop) {
+        if (g_gil_spin_trylock) {
+            if (ValkeyModule_ThreadSafeContextTryLock(ctx) != VALKEYMODULE_OK) {
+                usleep(100);
+                continue;
+            }
+        } else {
+            ValkeyModule_ThreadSafeContextLock(ctx);
+        }
+        g_gil_spin_locks++;
+        ValkeyModule_ThreadSafeContextUnlock(ctx);
+    }
+    ValkeyModule_FreeThreadSafeContext(ctx);
+    g_gil_spin_running = 0;
+    return NULL;
+}
+
+/* GIL_SPIN_START LOCK|TRYLOCK */
+int gil_spin_start(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    const char *mode = ValkeyModule_StringPtrLen(argv[1], NULL);
+    if (strcasecmp(mode, "lock") && strcasecmp(mode, "trylock"))
+        return ValkeyModule_ReplyWithError(ctx, "ERR mode must be LOCK or TRYLOCK");
+    if (g_gil_spin_running) return ValkeyModule_ReplyWithError(ctx, "ERR already running");
+    g_gil_spin_trylock = !strcasecmp(mode, "trylock");
+    g_gil_spin_stop = 0;
+    g_gil_spin_locks = 0;
+    g_gil_spin_running = 1;
+    pthread_t tid;
+    int res = pthread_create(&tid, NULL, gil_spin_worker, ValkeyModule_GetDetachedThreadSafeContext(ctx));
+    assert(res == 0);
+    pthread_detach(tid);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* The number of locks the thread of gil_spin_start got so far. */
+int gil_spin_count(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    UNUSED(argc);
+    return ValkeyModule_ReplyWithLongLong(ctx, g_gil_spin_locks);
+}
+
+/* Asks the thread of gil_spin_start to stop. gil_spin_running replies 0 once
+ * it has ended. */
+int gil_spin_stop(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    UNUSED(argc);
+    g_gil_spin_stop = 1;
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+int gil_spin_running(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    UNUSED(argc);
+    return ValkeyModule_ReplyWithLongLong(ctx, g_gil_spin_running);
+}
+
 typedef struct {
     ValkeyModuleString **argv;
     int argc;
@@ -1203,6 +1269,18 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "gil_thread_progress", gil_thread_progress, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "gil_spin_start", gil_spin_start, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "gil_spin_stop", gil_spin_stop, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "gil_spin_count", gil_spin_count, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "gil_spin_running", gil_spin_running, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "do_rm_call", do_rm_call,

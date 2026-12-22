@@ -9628,22 +9628,37 @@ void moduleGILAfterLock(void) {
     enterExecutionUnit(1, 0);
 }
 
+/* Called by a thread that holds moduleThreadGIL and the GIL. The main thread
+ * can release the GIL inside an execution unit, to wait for a background
+ * thread. Then this releases both locks and returns 0. */
+static int moduleThreadGILAdmitted(void) {
+    if (server.execution_nesting == 0) return 1;
+    moduleReleaseGIL();
+    moduleReleaseThreadGIL();
+    return 0;
+}
+
 /* Acquire the server lock before executing a thread safe API call.
  * This is not needed for `ValkeyModule_Reply*` calls when there is
  * a blocked client connected to the thread safe context. */
 void VM_ThreadSafeContextLock(ValkeyModuleCtx *ctx) {
     UNUSED(ctx);
-    moduleAcquireThreadGIL();
-    moduleAcquireGIL();
+    for (;;) {
+        moduleAcquireThreadGIL();
+        moduleAcquireGIL();
+        if (moduleThreadGILAdmitted()) break;
+        usleep(1000);
+    }
     moduleGILAfterLock();
 }
 
 /* Similar to VM_ThreadSafeContextLock but this function
  * would not block if the server lock is already acquired. It also fails
- * while another thread has a thread safe context locked or a background
- * thread frees a script or a function, and it can fail while another thread
- * is in VM_ThreadSafeContextLock or VM_ThreadSafeContextUnlock. In all these
- * cases errno is EBUSY.
+ * while another thread has a thread safe context locked, while a background
+ * thread frees a script or a function, or while the main thread has released
+ * the GIL inside an execution unit, and it can fail while another thread is in
+ * VM_ThreadSafeContextLock or VM_ThreadSafeContextUnlock. In all these cases
+ * errno is EBUSY.
  *
  * If successful (lock acquired) VALKEYMODULE_OK is returned,
  * otherwise VALKEYMODULE_ERR is returned and errno is set
@@ -9654,7 +9669,10 @@ int VM_ThreadSafeContextTryLock(ValkeyModuleCtx *ctx) {
     int res = moduleTryAcquireThreadGIL();
     if (res == 0) {
         res = moduleTryAcquireGIL();
-        if (res != 0) moduleReleaseThreadGIL();
+        if (res != 0)
+            moduleReleaseThreadGIL();
+        else if (!moduleThreadGILAdmitted())
+            res = EBUSY;
     }
     if (res != 0) {
         errno = res;

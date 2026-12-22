@@ -381,6 +381,8 @@ start_cluster 2 0 {overrides {cluster-node-timeout 1000}} {
         # Verify module can be loaded normally before migration
         assert_equal {OK} [R 0 MODULE LOAD $testmodule]
         assert_equal {OK} [R 0 MODULE UNLOAD test]
+        assert_equal {OK} [R 1 MODULE LOAD $testmodule]
+        assert_equal {OK} [R 1 MODULE UNLOAD test]
 
         # Prevent migration from completing so we can test during migration
         R 0 DEBUG SLOTMIGRATION PREVENT-PAUSE 1
@@ -389,9 +391,10 @@ start_cluster 2 0 {overrides {cluster-node-timeout 1000}} {
         # Start atomic slot migration from node 0 to node 1
         assert_match "OK" [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 100 100 NODE $node1_id]
 
-        # Wait for migration to be in progress
+        # Wait for migration to be in progress on both nodes
         wait_for_condition 100 100 {
-            [llength [R 0 CLUSTER GETSLOTMIGRATIONS]] > 0
+            [llength [R 0 CLUSTER GETSLOTMIGRATIONS]] > 0 &&
+            [llength [R 1 CLUSTER GETSLOTMIGRATIONS]] > 0
         } else {
             fail "Migration did not start"
         }
@@ -422,6 +425,8 @@ start_cluster 2 0 {overrides {cluster-node-timeout 1000}} {
         # Verify module can be loaded after migration completes
         assert_equal {OK} [R 0 MODULE LOAD $testmodule]
         assert_equal {OK} [R 0 MODULE UNLOAD test]
+        assert_equal {OK} [R 1 MODULE LOAD $testmodule]
+        assert_equal {OK} [R 1 MODULE UNLOAD test]
     }
 
     test "Module VM_OpenKey cross-slot undeclared key access" {

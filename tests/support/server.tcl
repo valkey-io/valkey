@@ -620,8 +620,8 @@ proc start_server {options {code undefined}} {
     }
 
     # socket path is limited to 104 on MacOS/BSD; 107 on Linux, so use relative
-    # path "{tempdir}/socket" to ensure it's always below that limit.
-    dict set config "unixsocket" "socket"
+    # path to ensure it's always below that limit.
+    dict set config "unixsocket" "socket.$port"
 
     # apply overrides from global space and arguments
     foreach {directive arguments} [concat $::global_overrides $overrides] {
@@ -736,7 +736,9 @@ proc start_server {options {code undefined}} {
     dict set srv "port" $port
     dict set srv "stdout" $stdout
     dict set srv "stderr" $stderr
-    dict set srv "unixsocket" [file join [dict get $config "dir"] [dict get $config "unixsocket"]]
+    if {[dict exists $config "unixsocket"]} {
+        dict set srv "unixsocket" [file join [dict get $config "dir"] [dict get $config "unixsocket"]]
+    }
     if {$::tls} {
         dict set srv "pport" $pport
     }

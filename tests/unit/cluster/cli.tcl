@@ -771,4 +771,43 @@ start_multiple_servers 3 [list overrides $base_conf] {
     }
 } ;# stop servers
 
+set base_conf [list cluster-enabled yes cluster-node-timeout 1000]
+start_multiple_servers 3 [list overrides $base_conf] {
+    test {valkey-cli --cluster create joins the nodes after a handshake timeout} {
+        set CLUSTER_PACKET_TYPE_MEET 2
+        set CLUSTER_PACKET_TYPE_NONE -1
+
+        # The first node drops the MEET packets of the other two, so that the
+        # handshakes valkey-cli makes them start can only time out.
+        R 0 debug drop-cluster-packet-filter $CLUSTER_PACKET_TYPE_MEET
+
+        set cmd [list $::VALKEY_CLI_BIN --cluster-yes --cluster create \
+                      127.0.0.1:[srv 0 port] \
+                      127.0.0.1:[srv -1 port] \
+                      127.0.0.1:[srv -2 port]]
+        set fd [open "|$cmd 2>@1" r]
+        test_defer_fail {
+            catch {exec kill [pid $fd]}
+            catch {close $fd}
+        }
+
+        wait_for_condition 1000 50 {
+            [CI 0 cluster_stats_messages_meet_received] >= 2
+        } else {
+            fail "The first node did not receive the MEET packets"
+        }
+        R 0 debug drop-cluster-packet-filter $CLUSTER_PACKET_TYPE_NONE
+
+        # The nodes join only if valkey-cli sends CLUSTER MEET again, and it
+        # returns once they agree about the configuration.
+        set output [read $fd]
+        if {[catch {close $fd} err]} {
+            fail "valkey-cli --cluster create failed: $err\n$output"
+        }
+
+        wait_for_cluster_state ok
+        wait_for_cluster_size 3
+    } {} {needs:debug}
+} ;# stop servers
+
 }

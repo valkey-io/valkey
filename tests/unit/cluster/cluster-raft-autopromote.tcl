@@ -120,14 +120,19 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel de
         raft_assert_no_voter_change 6 $loglines
         assert_equal leader [CI 0 cluster_raft_role]
 
-        # Let both learners ACK R1's policy change before the leader chooses between B and C.
+        # Both learners must ACK R1's policy change before R0 chooses a zone.
+        config_set_all_nodes cluster-node-timeout 30000
         R 0 DEBUG PAUSE-CRON 1
         test_defer {R 0 DEBUG PAUSE-CRON 0}
-        set index [expr {[CI 0 cluster_raft_last_applied] + 1}]
+        set loglines [count_log_lines 0]
         raft_set_voter 1 auto
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        set index [CI 0 cluster_raft_last_applied]
         foreach i {5 6} {
-            set id [R $i CLUSTER MYID]
-            wait_for_log_messages 0 [list "*Received AE_ACK: *success=1 last_index=$index from $id"] $loglines 100 50
+            set ack [format {Received AE_ACK: term=\d+ success=1 last_index=(\d+) from %s} [R $i CLUSTER MYID]]
+            wait_for_condition 100 50 {
+                [regexp -all $ack [read_file [srv 0 stdout]] -> last] && $last >= $index
+            } else {fail "Leader did not receive an ACK through index $index from R$i"}
         }
         R 0 DEBUG PAUSE-CRON 0
         wait_for_condition 100 50 {

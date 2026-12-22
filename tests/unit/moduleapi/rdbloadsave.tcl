@@ -440,7 +440,7 @@ start_server {tags {"modules"}} {
             verify_log_message 0 "*Can't load DB 12 from the stream, this server has only 10 databases*" $loglines
             assert_equal 0 [count_log_message 0 "Exiting"]
         }
-    }
+    } {} {singledb:skip}
 
     test "Unload the module - rdbloadsave" {
         assert_equal {OK} [r module unload rdbloadsave]

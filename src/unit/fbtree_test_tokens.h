@@ -26,11 +26,8 @@
 #ifndef FBTREE_TEST_TOKENS_H
 #define FBTREE_TEST_TOKENS_H
 
+#include "ptr_test_utils.h"
 #include <cstring>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 extern "C" {
 #include "fbtree.h"
@@ -38,45 +35,50 @@ extern "C" {
 #include "zmalloc.h"
 }
 
-struct FbtTokMap {
-    std::unordered_map<const void *, sds> rev;        /* handle -> token */
-    std::unordered_map<const void *, fbtreeItem> fwd; /* token -> handle */
-    unsigned long moves = 0;
-    unsigned long bad_moves = 0;
-    std::unordered_set<sds> tokens; /* owned, freed with the tree */
-};
+typedef struct FbtTokMap {
+    PtrMap *rev;    /* handle -> token */
+    PtrMap *fwd;    /* token -> handle */
+    PtrMap *tokens; /* owned tokens (the key is the token), freed with the tree */
+    unsigned long moves;
+    unsigned long bad_moves;
+} FbtTokMap;
 
-static std::unordered_map<fbtreeIndex *, FbtTokMap *> g_fbt_maps;
-static std::vector<sds> g_fbt_tokens;
+/* fbtreeIndex * -> FbtTokMap *. Created with the first tree and released with
+ * the last one, so a test that checks zmalloc_used_memory sees no leftover. */
+static PtrMap *g_fbt_maps = NULL;
+static PtrVec g_fbt_tokens = {NULL, 0, 0};
 
 static FbtTokMap *fbtMap(fbtreeIndex *fbt) {
-    auto it = g_fbt_maps.find(fbt);
-    return it == g_fbt_maps.end() ? nullptr : it->second;
+    if (!g_fbt_maps) return NULL;
+    return (FbtTokMap *)ptrMapGet(g_fbt_maps, fbt);
 }
 
 static void fbtTokMoved(const char *old_item, const char *new_item, void *ctx) {
     FbtTokMap *m = (FbtTokMap *)ctx;
     m->moves++;
-    auto it = m->rev.find(old_item);
-    if (it == m->rev.end()) {
+    sds tok = (sds)ptrMapGet(m->rev, old_item);
+    if (!tok) {
         m->bad_moves++;
         ADD_FAILURE() << "moved callback for a handle the adapter does not know";
         return;
     }
-    if (m->rev.count(new_item)) {
+    if (ptrMapGet(m->rev, new_item)) {
         m->bad_moves++;
         ADD_FAILURE() << "record moved onto the address of another live handle (move order bug)";
     }
-    sds tok = it->second;
-    m->rev.erase(it);
-    m->rev[new_item] = tok;
-    m->fwd[tok] = (fbtreeItem)(const void *)new_item;
+    ptrMapDel(m->rev, old_item);
+    ptrMapSet(m->rev, new_item, tok);
+    ptrMapSet(m->fwd, tok, (void *)new_item);
 }
 
 static fbtreeIndex *tw_fbtreeCreate(void) {
     fbtreeIndex *fbt = fbtreeCreate();
-    FbtTokMap *m = new FbtTokMap();
-    g_fbt_maps[fbt] = m;
+    FbtTokMap *m = (FbtTokMap *)zcalloc(sizeof(FbtTokMap));
+    m->rev = ptrMapCreate();
+    m->fwd = ptrMapCreate();
+    m->tokens = ptrMapCreate();
+    if (!g_fbt_maps) g_fbt_maps = ptrMapCreate();
+    ptrMapSet(g_fbt_maps, fbt, m);
     fbtreeSetMovedCallback(fbt, fbtTokMoved, m);
     return fbt;
 }
@@ -84,8 +86,8 @@ static fbtreeIndex *tw_fbtreeCreate(void) {
 static void fbtTokForgetAll(fbtreeIndex *fbt) {
     FbtTokMap *m = fbtMap(fbt);
     if (m) {
-        m->rev.clear();
-        m->fwd.clear();
+        hashtableEmpty(m->rev, NULL);
+        hashtableEmpty(m->fwd, NULL);
     }
 }
 
@@ -96,47 +98,57 @@ static void tw_fbtreeEmpty(fbtreeIndex *fbt) {
 
 static void tw_fbtreeFree(fbtreeIndex *fbt) {
     fbtreeFree(fbt);
-    auto it = g_fbt_maps.find(fbt);
-    if (it != g_fbt_maps.end()) {
-        for (sds t : it->second->tokens) sdsfree(t);
-        delete it->second;
-        g_fbt_maps.erase(it);
+    FbtTokMap *m = fbtMap(fbt);
+    if (m) {
+        hashtableIterator iter;
+        PtrMapEntry *e;
+        ptrMapIterInit(&iter, m->tokens);
+        while ((e = ptrMapIterNext(&iter)) != NULL) sdsfree((sds)e->key);
+        ptrMapIterCleanup(&iter);
+        ptrMapRelease(m->tokens);
+        ptrMapRelease(m->rev);
+        ptrMapRelease(m->fwd);
+        zfree(m);
+        ptrMapDel(g_fbt_maps, fbt);
+        if (ptrMapSize(g_fbt_maps) == 0) {
+            ptrMapRelease(g_fbt_maps);
+            g_fbt_maps = NULL;
+        }
     }
 }
 
 /* Free all tokens (call after the trees are freed, before a leak check). */
 static void fbtTokensReleaseAll(void) {
-    for (sds t : g_fbt_tokens) sdsfree(t);
-    g_fbt_tokens.clear();
+    for (size_t i = 0; i < g_fbt_tokens.len; i++) sdsfree((sds)g_fbt_tokens.items[i]);
+    ptrVecClear(&g_fbt_tokens);
 }
 
 static sds fbtTok(fbtreeIndex *fbt, fbtreeItem h) {
-    if (!h) return nullptr;
+    if (!h) return NULL;
     FbtTokMap *m = fbtMap(fbt);
     if (!m) {
         ADD_FAILURE() << "tree without token map";
-        return nullptr;
+        return NULL;
     }
-    auto it = m->rev.find(h);
-    if (it == m->rev.end()) {
+    sds tok = (sds)ptrMapGet(m->rev, h);
+    if (!tok) {
         ADD_FAILURE() << "handle without token";
-        return nullptr;
+        return NULL;
     }
-    return it->second;
+    return tok;
 }
 
 static fbtreeItem fbtHandle(fbtreeIndex *fbt, const char *tok) {
     FbtTokMap *m = fbtMap(fbt);
-    if (!m || !tok) return nullptr;
-    auto it = m->fwd.find(tok);
-    return it == m->fwd.end() ? nullptr : it->second;
+    if (!m || !tok) return NULL;
+    return (fbtreeItem)ptrMapGet(m->fwd, tok);
 }
 
 static void fbtForget(FbtTokMap *m, fbtreeItem h) {
-    auto it = m->rev.find(h);
-    if (it == m->rev.end()) return;
-    m->fwd.erase(it->second);
-    m->rev.erase(it);
+    sds tok = (sds)ptrMapGet(m->rev, h);
+    if (!tok) return;
+    ptrMapDel(m->fwd, tok);
+    ptrMapDel(m->rev, h);
 }
 
 static sds tw_fbtreeInsert(fbtreeIndex *fbt, sds s) {
@@ -145,14 +157,14 @@ static sds tw_fbtreeInsert(fbtreeIndex *fbt, sds s) {
      * and the tree gets a copy. */
     sds tok = s;
     if (m)
-        m->tokens.insert(tok);
+        ptrMapSet(m->tokens, tok, tok);
     else
-        g_fbt_tokens.push_back(tok);
+        ptrVecPush(&g_fbt_tokens, tok);
     fbtreeItem h = fbtreeInsert(fbt, sdsnewlen(s, sdslen(s)));
     if (m) {
-        if (m->rev.count(h)) ADD_FAILURE() << "insert returned a handle that is still live";
-        m->rev[h] = tok;
-        m->fwd[tok] = h;
+        if (ptrMapGet(m->rev, h)) ADD_FAILURE() << "insert returned a handle that is still live";
+        ptrMapSet(m->rev, h, tok);
+        ptrMapSet(m->fwd, tok, (void *)h);
     }
     return tok;
 }
@@ -175,10 +187,10 @@ static sds tw_popEnd(fbtreeIndex *fbt, bool min) {
     fbtreeItem h = min ? fbtreePeekMin(fbt) : fbtreePeekMax(fbt);
     FbtTokMap *m = fbtMap(fbt);
     if (!h || !m) return min ? fbtreePopMin(fbt) : fbtreePopMax(fbt);
-    sds tok = m->rev.count(h) ? m->rev[h] : nullptr;
+    sds tok = (sds)ptrMapGet(m->rev, h);
     fbtForget(m, h);
     sds key = min ? fbtreePopMin(fbt) : fbtreePopMax(fbt);
-    if (tok && m->tokens.erase(tok)) {
+    if (tok && ptrMapDel(m->tokens, tok)) {
         sdsfree(key);
         return tok;
     }
@@ -248,9 +260,9 @@ struct FbtDefragCtx {
 static void fbtDefragCb(const char *old_item, const char *new_item, void *c) {
     FbtDefragCtx *dc = (FbtDefragCtx *)c;
     FbtTokMap *m = fbtMap(dc->fbt);
-    sds tok = nullptr;
+    sds tok = NULL;
     if (m) {
-        tok = m->rev.count(old_item) ? m->rev[old_item] : nullptr;
+        tok = (sds)ptrMapGet(m->rev, old_item);
         fbtTokMoved(old_item, new_item, m);
     }
     if (dc->cb) dc->cb(tok, tok, dc->ctx);
@@ -264,21 +276,34 @@ static unsigned long tw_fbtreeDefragScan(fbtreeIndex *fbt, unsigned long cursor,
 static ::testing::AssertionResult fbtreeTokensCheck(fbtreeIndex *fbt) {
     FbtTokMap *m = fbtMap(fbt);
     if (!m) return ::testing::AssertionSuccess();
-    if (m->fwd.size() != fbtreeLength(fbt))
-        return ::testing::AssertionFailure() << "token count " << m->fwd.size() << " != tree length " << fbtreeLength(fbt);
+    if (ptrMapSize(m->fwd) != fbtreeLength(fbt))
+        return ::testing::AssertionFailure() << "token count " << ptrMapSize(m->fwd) << " != tree length " << fbtreeLength(fbt);
     if (m->bad_moves) return ::testing::AssertionFailure() << m->bad_moves << " bad moves";
-    for (auto &kv : m->fwd) {
-        sds tok = (sds)kv.first;
-        fbtreeItem h = kv.second;
+    ::testing::AssertionResult result = ::testing::AssertionSuccess();
+    hashtableIterator iter;
+    PtrMapEntry *e;
+    ptrMapIterInit(&iter, m->fwd);
+    while ((e = ptrMapIterNext(&iter)) != NULL) {
+        sds tok = (sds)e->key;
+        fbtreeItem h = (fbtreeItem)e->val;
         size_t len;
         const char *k = fbtreeItemGetKey(h, &len);
-        if (len != sdslen(tok) || memcmp(k, tok, len) != 0)
-            return ::testing::AssertionFailure() << "handle does not decode to its key";
+        if (len != sdslen(tok) || memcmp(k, tok, len) != 0) {
+            result = ::testing::AssertionFailure() << "handle does not decode to its key";
+            break;
+        }
         long r = fbtreeGetIndexOfItem(fbt, h);
-        if (r < 0) return ::testing::AssertionFailure() << "handle not found in the tree";
-        if (fbtreeGetAtRank(fbt, (unsigned long)r) != h) return ::testing::AssertionFailure() << "rank lookup returns another handle";
+        if (r < 0) {
+            result = ::testing::AssertionFailure() << "handle not found in the tree";
+            break;
+        }
+        if (fbtreeGetAtRank(fbt, (unsigned long)r) != h) {
+            result = ::testing::AssertionFailure() << "rank lookup returns another handle";
+            break;
+        }
     }
-    return ::testing::AssertionSuccess();
+    ptrMapIterCleanup(&iter);
+    return result;
 }
 
 /* Real-API access for the adapter-aware tests. */

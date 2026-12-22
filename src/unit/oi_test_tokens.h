@@ -16,22 +16,23 @@
 #ifndef OI_TEST_TOKENS_H
 #define OI_TEST_TOKENS_H
 
+#include "ptr_test_utils.h"
 #include <cstring>
-#include <unordered_map>
-#include <vector>
 
-struct OiTokMap {
-    std::unordered_map<const void *, OrderedIndexItem *> rev; /* item -> token */
-    std::unordered_map<const void *, OrderedIndexItem *> fwd; /* token -> item */
-    unsigned long bad_moves = 0;
-};
+typedef struct OiTokMap {
+    PtrMap *rev; /* item -> token */
+    PtrMap *fwd; /* token -> item */
+    unsigned long bad_moves;
+} OiTokMap;
 
-static std::unordered_map<const OrderedIndex *, OiTokMap *> g_oi_maps;
-static std::vector<OrderedIndexItem *> g_oi_tokens;
+/* OrderedIndex -> OiTokMap. Created with the first index and released with
+ * the last one. */
+static PtrMap *g_oi_maps = NULL;
+static PtrVec g_oi_tokens = {NULL, 0, 0};
 
 static OiTokMap *oiMap(const OrderedIndex *oi) {
-    auto it = g_oi_maps.find(oi);
-    return it == g_oi_maps.end() ? nullptr : it->second;
+    if (!g_oi_maps) return NULL;
+    return (OiTokMap *)ptrMapGet(g_oi_maps, oi);
 }
 
 static OrderedIndexItem *oiDetachedCopy(const OrderedIndexItem *item) {
@@ -43,85 +44,92 @@ static OrderedIndexItem *oiDetachedCopy(const OrderedIndexItem *item) {
 
 static void oiTokMoved(const OrderedIndexItem *old_item, const OrderedIndexItem *new_item, void *ctx) {
     OiTokMap *m = (OiTokMap *)ctx;
-    auto it = m->rev.find(old_item);
-    if (it == m->rev.end()) {
+    OrderedIndexItem *tok = (OrderedIndexItem *)ptrMapGet(m->rev, old_item);
+    if (!tok) {
         m->bad_moves++;
         ADD_FAILURE() << "moved callback for an item the adapter does not know";
         return;
     }
-    if (m->rev.count(new_item)) {
+    if (ptrMapGet(m->rev, new_item)) {
         m->bad_moves++;
         ADD_FAILURE() << "item moved onto the address of another live item (move order bug)";
     }
-    OrderedIndexItem *tok = it->second;
-    m->rev.erase(it);
-    m->rev[new_item] = tok;
-    m->fwd[tok] = (OrderedIndexItem *)new_item;
+    ptrMapDel(m->rev, old_item);
+    ptrMapSet(m->rev, new_item, tok);
+    ptrMapSet(m->fwd, tok, (void *)new_item);
 }
 
 static OrderedIndexItem *oiRegister(const OrderedIndex *oi, OrderedIndexItem *h, OrderedIndexItem *tok) {
     OiTokMap *m = oiMap(oi);
     if (!m) return h;
-    if (m->rev.count(h)) ADD_FAILURE() << "new item at the address of a live item";
-    m->rev[h] = tok;
-    m->fwd[tok] = h;
+    if (ptrMapGet(m->rev, h)) ADD_FAILURE() << "new item at the address of a live item";
+    ptrMapSet(m->rev, h, tok);
+    ptrMapSet(m->fwd, tok, h);
     return tok;
 }
 
 static OrderedIndexItem *oiNewToken(OrderedIndexItem *h) {
     OrderedIndexItem *tok = oiDetachedCopy(h);
-    g_oi_tokens.push_back(tok);
+    ptrVecPush(&g_oi_tokens, tok);
     return tok;
 }
 
 static OrderedIndexItem *oiTok(const OrderedIndex *oi, OrderedIndexItem *h) {
-    if (!h) return nullptr;
+    if (!h) return NULL;
     OiTokMap *m = oiMap(oi);
     if (!m) return h;
-    auto it = m->rev.find(h);
-    if (it == m->rev.end()) {
+    OrderedIndexItem *tok = (OrderedIndexItem *)ptrMapGet(m->rev, h);
+    if (!tok) {
         ADD_FAILURE() << "item without token";
-        return nullptr;
+        return NULL;
     }
-    return it->second;
+    return tok;
 }
 
 static OrderedIndexItem *oiItem(const OrderedIndex *oi, const OrderedIndexItem *tok) {
     OiTokMap *m = oiMap(oi);
     if (!m) return (OrderedIndexItem *)tok;
-    auto it = m->fwd.find(tok);
-    return it == m->fwd.end() ? nullptr : it->second;
+    return (OrderedIndexItem *)ptrMapGet(m->fwd, tok);
 }
 
 static void oiForget(const OrderedIndex *oi, const OrderedIndexItem *h) {
     OiTokMap *m = oiMap(oi);
     if (!m) return;
-    auto it = m->rev.find(h);
-    if (it == m->rev.end()) return;
-    m->fwd.erase(it->second);
-    m->rev.erase(it);
+    OrderedIndexItem *tok = (OrderedIndexItem *)ptrMapGet(m->rev, h);
+    if (!tok) return;
+    ptrMapDel(m->fwd, tok);
+    ptrMapDel(m->rev, h);
 }
 
 static OrderedIndex *tw_orderedIndexCreate(void) {
     OrderedIndex *oi = orderedIndexCreate();
-    OiTokMap *m = new OiTokMap();
-    g_oi_maps[oi] = m;
+    OiTokMap *m = (OiTokMap *)zcalloc(sizeof(OiTokMap));
+    m->rev = ptrMapCreate();
+    m->fwd = ptrMapCreate();
+    if (!g_oi_maps) g_oi_maps = ptrMapCreate();
+    ptrMapSet(g_oi_maps, oi, m);
     orderedIndexSetMovedCallback(oi, oiTokMoved, m);
     return oi;
 }
 
 static void tw_orderedIndexFree(OrderedIndex *oi) {
     orderedIndexFree(oi);
-    auto it = g_oi_maps.find(oi);
-    if (it != g_oi_maps.end()) {
-        delete it->second;
-        g_oi_maps.erase(it);
+    OiTokMap *m = oiMap(oi);
+    if (m) {
+        ptrMapRelease(m->rev);
+        ptrMapRelease(m->fwd);
+        zfree(m);
+        ptrMapDel(g_oi_maps, oi);
+        if (ptrMapSize(g_oi_maps) == 0) {
+            ptrMapRelease(g_oi_maps);
+            g_oi_maps = NULL;
+        }
     }
 }
 
 static void oiTokensReleaseAll(void) {
-    for (OrderedIndexItem *t : g_oi_tokens) orderedIndexItemFree(t);
-    g_oi_tokens.clear();
+    for (size_t i = 0; i < g_oi_tokens.len; i++) orderedIndexItemFree((OrderedIndexItem *)g_oi_tokens.items[i]);
+    ptrVecClear(&g_oi_tokens);
 }
 
 static OrderedIndexItem *tw_orderedIndexInsert(OrderedIndex *oi, double score, const char *ele, size_t len) {
@@ -143,7 +151,7 @@ static OrderedIndexItem *tw_orderedIndexUpdateScore(OrderedIndex *oi, OrderedInd
     OrderedIndexItem *h = oiItem(oi, tok);
     if (!h) {
         ADD_FAILURE() << "update of an unknown item";
-        return nullptr;
+        return NULL;
     }
     /* The moved callback is called once with (old, new) during the update and
      * re-keys the token; give the updated item a fresh token afterwards. */
@@ -154,7 +162,7 @@ static OrderedIndexItem *tw_orderedIndexUpdateScore(OrderedIndex *oi, OrderedInd
 
 static OrderedIndexItem *tw_popEnd(OrderedIndex *oi, bool first) {
     OrderedIndexItem *h = first ? orderedIndexGetFirst(oi) : orderedIndexGetLast(oi);
-    if (!h) return nullptr;
+    if (!h) return NULL;
     oiForget(oi, h);
     uint64_t buf[ORDERED_INDEX_ITEM_BUF_SIZE / sizeof(uint64_t)];
     OrderedIndexItem *p = first ? orderedIndexPopFirst(oi, buf) : orderedIndexPopLast(oi, buf);
@@ -172,7 +180,7 @@ static OrderedIndexItem *tw_orderedIndexPopLast(OrderedIndex *oi) {
 static OrderedIndexItem *tw_orderedIndexInsertItem(OrderedIndex *oi, OrderedIndexItem *item) {
     /* The test's detached item becomes the token (it keeps its identity). */
     OrderedIndexItem *h = orderedIndexInsertItem(oi, oiDetachedCopy(item));
-    g_oi_tokens.push_back(item);
+    ptrVecPush(&g_oi_tokens, item);
     return oiRegister(oi, h, item);
 }
 
@@ -231,11 +239,10 @@ static unsigned long tw_orderedIndexDeleteRangeByLex(OrderedIndex *oi, const_sds
 static OrderedIndex *tw_orderedIndexDefragInternals(OrderedIndex *oi, void *(*defragfn)(void *)) {
     OrderedIndex *n = orderedIndexDefragInternals(oi, defragfn);
     if (n != oi) {
-        auto it = g_oi_maps.find(oi);
-        if (it != g_oi_maps.end()) {
-            OiTokMap *m = it->second;
-            g_oi_maps.erase(it);
-            g_oi_maps[n] = m;
+        OiTokMap *m = oiMap(oi);
+        if (m) {
+            ptrMapDel(g_oi_maps, oi);
+            ptrMapSet(g_oi_maps, n, m);
         }
     }
     return n;
@@ -249,9 +256,9 @@ struct OiDefragCtx {
 static void oiDefragCb(OrderedIndexItem *old_item, OrderedIndexItem *new_item, void *c) {
     OiDefragCtx *dc = (OiDefragCtx *)c;
     OiTokMap *m = oiMap(dc->oi);
-    OrderedIndexItem *tok = nullptr;
+    OrderedIndexItem *tok = NULL;
     if (m) {
-        tok = m->rev.count(old_item) ? m->rev[old_item] : nullptr;
+        tok = (OrderedIndexItem *)ptrMapGet(m->rev, old_item);
         oiTokMoved(old_item, new_item, m);
     }
     if (dc->cb) dc->cb(tok ? tok : old_item, tok ? tok : new_item, dc->priv);
@@ -264,21 +271,32 @@ static unsigned long tw_orderedIndexScanDefrag(OrderedIndex *oi, unsigned long c
 static ::testing::AssertionResult oiTokensCheck(const OrderedIndex *oi) {
     OiTokMap *m = oiMap(oi);
     if (!m) return ::testing::AssertionSuccess();
-    if (m->fwd.size() != orderedIndexLength(oi))
-        return ::testing::AssertionFailure() << "token count " << m->fwd.size() << " != length " << orderedIndexLength(oi);
+    if (ptrMapSize(m->fwd) != orderedIndexLength(oi))
+        return ::testing::AssertionFailure() << "token count " << ptrMapSize(m->fwd) << " != length " << orderedIndexLength(oi);
     if (m->bad_moves) return ::testing::AssertionFailure() << m->bad_moves << " bad moves";
-    for (auto &kv : m->fwd) {
-        const OrderedIndexItem *tok = (const OrderedIndexItem *)kv.first;
-        OrderedIndexItem *h = kv.second;
+    ::testing::AssertionResult result = ::testing::AssertionSuccess();
+    hashtableIterator iter;
+    PtrMapEntry *e;
+    ptrMapIterInit(&iter, m->fwd);
+    while ((e = ptrMapIterNext(&iter)) != NULL) {
+        const OrderedIndexItem *tok = (const OrderedIndexItem *)e->key;
+        OrderedIndexItem *h = (OrderedIndexItem *)e->val;
         const char *e1, *e2;
         size_t l1, l2;
         orderedIndexItemGetElement(tok, &e1, &l1);
         orderedIndexItemGetElement(h, &e2, &l2);
-        if (l1 != l2 || memcmp(e1, e2, l1) != 0) return ::testing::AssertionFailure() << "item does not decode to its element";
+        if (l1 != l2 || memcmp(e1, e2, l1) != 0) {
+            result = ::testing::AssertionFailure() << "item does not decode to its element";
+            break;
+        }
         unsigned long r = orderedIndexGetIndex(oi, h);
-        if (orderedIndexGetByIndex(oi, r) != h) return ::testing::AssertionFailure() << "rank round trip failed";
+        if (orderedIndexGetByIndex(oi, r) != h) {
+            result = ::testing::AssertionFailure() << "rank round trip failed";
+            break;
+        }
     }
-    return ::testing::AssertionSuccess();
+    ptrMapIterCleanup(&iter);
+    return result;
 }
 
 #define orderedIndexCreate tw_orderedIndexCreate

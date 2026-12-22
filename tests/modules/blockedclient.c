@@ -158,23 +158,104 @@ static int reply_if_blocking_denied(ValkeyModuleCtx *ctx) {
     return 0;
 }
 
-/* Progress of the thread of lock_gil_thread or trylock_gil_thread: 1 when it
- * is about to lock, plus the number of TryLock calls that failed with EBUSY.
- * The thread sets it back to 0 before it unblocks its client. */
+/* Progress of the thread of trylock_gil_thread or lock_after_slow: 1 when it
+ * is about to lock or waits for a slow operation, plus the number of TryLock
+ * calls that failed with EBUSY. The thread sets it back to 0 before it unblocks
+ * its client. */
 static _Atomic long long g_gil_thread_progress = 0;
 
-/* Locks a thread safe context from a thread. Replies with an error if it got
- * the lock while the thread of do_bg_rm_call was in its slow operation, which
- * keeps its own thread safe context locked, or while slow_fg_command ran. */
-void *lock_gil_worker(void *arg) {
-    ValkeyModuleBlockedClient *bc = arg;
-    ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(bc);
-    g_gil_thread_progress = 1;
+/* Set while the thread of yield_race is in its slow operation. */
+static _Atomic int g_race_in_slow = 0;
+/* Counts the starts of the slow operations of yield_race and slow_fg_command.
+ * A thread that waits for a start compares it with the value it saw before,
+ * so it cannot miss a start, however late it runs. */
+static _Atomic long long g_slow_epoch = 0;
+
+typedef struct {
+    ValkeyModuleCtx *ctx;
+    long long ms;
+} RaceSlowArgs;
+
+/* Thread A of yield_race: locks a thread safe context and yields for a fixed
+ * time. It ends on its own, so no client command has to stop it. */
+static void *race_slow_worker(void *arg) {
+    RaceSlowArgs *a = arg;
+    ValkeyModuleCtx *ctx = a->ctx;
+    uint64_t limit = (uint64_t)a->ms * 1000;
+    ValkeyModule_Free(a);
     ValkeyModule_ThreadSafeContextLock(ctx);
-    int during_slow = g_is_in_slow_bg_operation || g_is_in_slow_fg_command;
+    g_race_in_slow = 1;
+    g_slow_epoch++;
+    uint64_t start = ValkeyModule_MonotonicMicroseconds();
+    while (ValkeyModule_MonotonicMicroseconds() - start < limit) {
+        ValkeyModule_Yield(ctx, VALKEYMODULE_YIELD_FLAG_CLIENTS, "Slow module operation");
+        usleep(1000);
+    }
+    g_race_in_slow = 0;
     ValkeyModule_ThreadSafeContextUnlock(ctx);
-    if (during_slow)
-        ValkeyModule_ReplyWithError(ctx, "ERR got the lock during the slow operation of another thread");
+    ValkeyModule_FreeThreadSafeContext(ctx);
+    return NULL;
+}
+
+typedef struct {
+    ValkeyModuleBlockedClient *bc;
+    int trylock;
+    long long epoch;    /* g_slow_epoch before the slow operation started */
+    int has_slow;       /* 1: slow_tid is thread A of yield_race */
+    pthread_t slow_tid;
+} RaceWaiterArgs;
+
+/* Thread B: waits, holding no lock, until thread A of yield_race or a
+ * slow_fg_command on another thread starts its slow operation. Then it locks a
+ * thread safe context. Replies with an error if it got the lock during that
+ * operation. It joins thread A before it replies, so that no thread runs module
+ * code once the client has its reply. */
+static void *race_waiter_worker(void *arg) {
+    RaceWaiterArgs *a = arg;
+    ValkeyModuleBlockedClient *bc = a->bc;
+    int trylock = a->trylock;
+    long long epoch = a->epoch;
+    int has_slow = a->has_slow;
+    pthread_t slow_tid = a->slow_tid;
+    ValkeyModule_Free(a);
+    ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(bc);
+    const char *err = NULL;
+    uint64_t start = ValkeyModule_MonotonicMicroseconds();
+    g_gil_thread_progress = 1;
+    while (g_slow_epoch == epoch) {
+        if (ValkeyModule_MonotonicMicroseconds() - start > 10 * 1000 * 1000) {
+            err = "ERR the slow operation did not start";
+            break;
+        }
+        usleep(100);
+    }
+    if (err == NULL && trylock) {
+        start = ValkeyModule_MonotonicMicroseconds();
+        for (;;) {
+            int res = ValkeyModule_ThreadSafeContextTryLock(ctx);
+            if (res == VALKEYMODULE_OK) break;
+            if (res != VALKEYMODULE_ERR || errno != EBUSY) {
+                err = "ERR TryLock failed without EBUSY";
+                break;
+            }
+            g_gil_thread_progress++;
+            if (ValkeyModule_MonotonicMicroseconds() - start > 30 * 1000 * 1000) {
+                err = "ERR TryLock did not get the lock";
+                break;
+            }
+            usleep(100);
+        }
+    } else if (err == NULL) {
+        ValkeyModule_ThreadSafeContextLock(ctx);
+    }
+    if (err == NULL) {
+        if (g_race_in_slow || g_is_in_slow_fg_command)
+            err = "ERR got the lock during the slow operation of another thread";
+        ValkeyModule_ThreadSafeContextUnlock(ctx);
+    }
+    if (has_slow) pthread_join(slow_tid, NULL);
+    if (err)
+        ValkeyModule_ReplyWithError(ctx, err);
     else
         ValkeyModule_ReplyWithSimpleString(ctx, "OK");
     g_gil_thread_progress = 0;
@@ -183,11 +264,63 @@ void *lock_gil_worker(void *arg) {
     return NULL;
 }
 
+/* Starts thread B, and thread A of yield_race when ms > 0. Replies and
+ * returns 0 on an error. */
+static int start_race(ValkeyModuleCtx *ctx, ValkeyModuleString *mode_arg, long long ms) {
+    const char *mode = ValkeyModule_StringPtrLen(mode_arg, NULL);
+    if (strcasecmp(mode, "lock") && strcasecmp(mode, "trylock")) {
+        ValkeyModule_ReplyWithError(ctx, "ERR mode must be LOCK or TRYLOCK");
+        return 0;
+    }
+    if (reply_if_blocking_denied(ctx)) return 0;
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClient(ctx, NULL, NULL, NULL, 0);
+    if (bc == NULL) {
+        ValkeyModule_ReplyWithError(ctx, "ERR the client cannot be blocked");
+        return 0;
+    }
+    g_gil_thread_progress = 0;
+    RaceWaiterArgs *a = ValkeyModule_Alloc(sizeof(*a));
+    a->bc = bc;
+    a->trylock = !strcasecmp(mode, "trylock");
+    a->epoch = g_slow_epoch;
+    a->has_slow = ms > 0;
+    int res;
+    if (a->has_slow) {
+        RaceSlowArgs *s = ValkeyModule_Alloc(sizeof(*s));
+        s->ctx = ValkeyModule_GetDetachedThreadSafeContext(ctx);
+        s->ms = ms;
+        res = pthread_create(&a->slow_tid, NULL, race_slow_worker, s);
+        assert(res == 0);
+    }
+    pthread_t tid;
+    res = pthread_create(&tid, NULL, race_waiter_worker, a);
+    assert(res == 0);
+    pthread_detach(tid);
+    return 1;
+}
+
+/* YIELD_RACE LOCK|TRYLOCK <ms> */
+int yield_race(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    long long ms;
+    if (ValkeyModule_StringToLongLong(argv[2], &ms) != VALKEYMODULE_OK || ms <= 0)
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid time");
+    start_race(ctx, argv[1], ms);
+    return VALKEYMODULE_OK;
+}
+
+/* LOCK_AFTER_SLOW LOCK|TRYLOCK: thread B of yield_race alone, for a
+ * slow_fg_command that runs on another thread. */
+int lock_after_slow(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    start_race(ctx, argv[1], 0);
+    return VALKEYMODULE_OK;
+}
+
 /* Calls ValkeyModule_ThreadSafeContextTryLock from a thread until it gets the
  * lock. Replies with an error if a call got the lock during the slow operation
  * of do_bg_rm_call or while slow_fg_command ran, failed without EBUSY, or no
- * call got it in 10 seconds. The 10 seconds start again while the slow
- * operation of do_bg_rm_call runs. */
+ * call got it in 10 seconds. */
 void *trylock_gil_worker(void *arg) {
     ValkeyModuleBlockedClient *bc = arg;
     ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(bc);
@@ -209,7 +342,6 @@ void *trylock_gil_worker(void *arg) {
             break;
         }
         g_gil_thread_progress++;
-        if (g_is_in_slow_bg_operation) start = ValkeyModule_MonotonicMicroseconds();
     }
     if (err)
         ValkeyModule_ReplyWithError(ctx, err);
@@ -232,11 +364,6 @@ static int start_gil_thread(ValkeyModuleCtx *ctx, int argc, void *(*worker)(void
     assert(res == 0);
     pthread_detach(tid);
     return VALKEYMODULE_OK;
-}
-
-int lock_gil_thread(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    UNUSED(argv);
-    return start_gil_thread(ctx, argc, lock_gil_worker);
 }
 
 int trylock_gil_thread(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -1147,6 +1274,7 @@ int slow_fg_command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     /* when not blocking indefinitely, we don't process client commands in this test. */
     int yield_flags = block_time? VALKEYMODULE_YIELD_FLAG_NONE: VALKEYMODULE_YIELD_FLAG_CLIENTS;
     g_is_in_slow_fg_command = 1;
+    g_slow_epoch++;
     while (!abort_flag) {
         ValkeyModule_Yield(ctx, yield_flags, "Slow module operation");
         usleep(1000);
@@ -1262,7 +1390,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx, "acquire_gil", acquire_gil, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
-    if (ValkeyModule_CreateCommand(ctx, "lock_gil_thread", lock_gil_thread, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
+    if (ValkeyModule_CreateCommand(ctx, "yield_race", yield_race, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "lock_after_slow", lock_after_slow, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "trylock_gil_thread", trylock_gil_thread, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)

@@ -220,53 +220,27 @@ foreach call_type {nested normal} {
         $rd close
     }
 
-    # Start a thread that locks a thread safe context and calls RM_Yield in a loop.
-    proc start_slow_bg_operation {rd} {
-        r set_slow_bg_operation 1
-        $rd do_bg_rm_call ping
-        $rd flush
+    # Wait until the thread of trylock_gil_thread got EBUSY from TryLock.
+    proc wait_for_gil_thread {} {
         wait_for_condition 50 100 {
-            [r is_in_slow_bg_operation] eq 1
+            [r gil_thread_progress] >= 2
         } else {
-            fail "Failed waiting for slow operation to start"
+            fail "Failed waiting for the thread of trylock_gil_thread"
         }
     }
 
-    # Wait until the thread of lock_gil_thread is about to call Lock, or the
-    # thread of trylock_gil_thread got EBUSY from TryLock.
-    proc wait_for_gil_thread {cmd} {
-        set min [expr {$cmd eq "lock_gil_thread" ? 1 : 2}]
-        wait_for_condition 50 100 {
-            [r gil_thread_progress] >= $min
-        } else {
-            fail "Failed waiting for the thread of $cmd"
-        }
-    }
-
-    foreach cmd {lock_gil_thread trylock_gil_thread} {
-        test "Thread safe context of a yielding thread stays locked - $cmd" {
+    foreach mode {lock trylock} {
+        test "Thread safe context of a yielding thread stays locked - $mode" {
             test_config_set r busy-reply-threshold 5
-            set rd_slow [valkey_deferring_client]
-            test_defer {catch {$rd_slow close}}
             set rd [valkey_deferring_client]
             test_defer {catch {$rd close}}
-            test_defer_fail {catch {r set_slow_bg_operation 0}}
-            start_slow_bg_operation $rd_slow
-
-            # A second thread asks for the lock while the slow thread yields.
-            # The slow thread releases the GIL in a yield only when the main
-            # thread waits for it, and the commands below make it wait.
-            $rd $cmd
-            $rd flush
-            wait_for_gil_thread $cmd
-            for {set i 0} {$i < 10} {incr i} {
-                assert_equal 1 [r is_in_slow_bg_operation]
-                after 25
-            }
-
-            r set_slow_bg_operation 0
-            assert_equal {PONG} [$rd_slow read]
+            # Thread A locks a thread safe context and yields for 1 s.
+            # Thread B asks for the lock while A yields. The test sends no
+            # command while A runs, so it does not depend on the main thread
+            # getting the GIL from A.
+            $rd yield_race $mode 1000
             assert_equal {OK} [$rd read]
+            assert_equal {PONG} [r ping]
         }
     }
 
@@ -288,7 +262,7 @@ foreach call_type {nested normal} {
 
         $rd trylock_gil_thread
         $rd flush
-        wait_for_gil_thread trylock_gil_thread
+        wait_for_gil_thread
         r stop_slow_fg_command
         set fg_running 0
         assert_equal 1 [$rd_slow read]

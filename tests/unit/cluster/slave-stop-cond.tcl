@@ -3,7 +3,7 @@
 # to failover its master.
 
 # Create a cluster with 5 master and 5 slaves.
-start_cluster 5 5 {tags {external:skip cluster cluster-raft:skip}} {
+start_cluster 5 5 {tags {external:skip cluster}} {
 
 test "Cluster is up" {
     wait_for_cluster_state ok
@@ -77,6 +77,15 @@ test "Cluster should be down" {
         } else {
             fail "Cluster node $j cluster_state:[CI $j cluster_state]"
         }
+    }
+}
+
+test "Slave #5 can failover after the validity factor is set to 0" {
+    R 5 config set cluster-slave-validity-factor 0
+    wait_for_condition 1000 50 {
+        [s -5 role] eq {master}
+    } else {
+        fail "Instance #5 did not fail over"
     }
 }
 

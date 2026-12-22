@@ -318,6 +318,11 @@ the same link. This exchange identifies both sides and occurs on
 every connection: initial joins, reconnections, and new links to
 nodes learned via AE.
 
+A member's address comes from the Raft log. Its HELLO is only a hint for
+where to connect, which the leader needs to reach a node that has moved:
+committing the new address can require an ACK from that node. For a node
+that isn't a member yet, NODE_JOIN has the address from its HELLO or HI.
+
 The leader waits for HI before sending AE or INSTALL_SNAPSHOT on a new
 outbound link. A follower retries any deferred proposals when it receives
 HI from the leader.

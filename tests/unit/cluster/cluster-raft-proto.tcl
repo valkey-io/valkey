@@ -2868,7 +2868,7 @@ test "Raft proto: the link to a member's old address is dropped when the address
         set in_fd [raft_connect 127.0.0.1 [expr {[srv 0 port] + 10000}]]
         raft_send $in_fd "HELLO $f_id $new_addr"
         assert_match "HI *" [raft_recv $in_fd]
-        assert_match "*@$new_cport*" [dict get [cluster_get_node_by_id 0 $f_id] addr]
+        assert_equal $f_addr [dict get [cluster_get_node_by_id 0 $f_id] addr]
 
         # The link to the old address is closed right away, before the cron
         # would drop it for not getting a HI, and the leader connects to the
@@ -2883,6 +2883,93 @@ test "Raft proto: the link to a member's old address is dropped when the address
         set fd2 [raft_accept $new_listen]
         assert_match "HELLO *" [raft_recv $fd2]
         foreach f [list $fd $fd2 $in_fd] { close $f }
+    }
+}
+
+test "Raft proto: the leader reaches a voter that has moved to commit its new address" {
+    # F is one of two voters, so its new address can't be committed without it.
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set f_id [string repeat "f" 40]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40] yes 0]
+        raft_wait_for_fake_voters $fd 2
+        close $fd
+
+        # The leader can't connect to the address in F's HELLO at first.
+        close [raft_listen new_cport]
+        set new_addr "127.0.0.1:[expr {$new_cport - 10000}]@$new_cport,,tls-port=0"
+        set in_fd [raft_connect_fake_node 127.0.0.1 [expr {[srv 0 port] + 10000}] $f_id $new_addr]
+        raft_send $in_fd "PROPOSE NODE_INFO $f_id $new_addr noflags"
+        wait_for_log_messages 0 [list "*at 127.0.0.1:$new_cport failed*"] 0 50 100
+
+        set fd [raft_accept [raft_listen port $new_cport]]
+        assert_match "HELLO *" [raft_recv $fd]
+        raft_send $fd "HI $f_id $new_addr"
+        while {![string match "*@$new_cport*" [dict get [cluster_get_node_by_id 0 $f_id] addr]]} {
+            raft_reply_ae_ack $fd [raft_recv_until $fd "AE *"] 0
+        }
+        close $fd
+        close $in_fd
+    }
+}
+
+test "Raft proto: another node at the address in an outdated HELLO doesn't fail the member" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set f_id [string repeat "f" 40]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
+        raft_ack_until_idle $fd
+        set f_addr [dict get [cluster_get_node_by_id 0 $f_id] addr]
+        set f_cport [lindex [split [lindex [split $f_addr "@"] 1] ","] 0]
+
+        # The leader gets a HELLO with F's previous address, where Y is now.
+        set listen [raft_listen y_cport]
+        set y_addr "127.0.0.1:[expr {$y_cport - 10000}]@$y_cport,,tls-port=0"
+        set in_fd [raft_connect_fake_node 127.0.0.1 [expr {[srv 0 port] + 10000}] $f_id $y_addr]
+        set y_fd [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $y_fd]
+        set listen [raft_listen port $f_cport]
+        raft_send $y_fd "HI [string repeat e 40] $y_addr"
+
+        # It goes back to F's committed address.
+        set fd2 [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $fd2]
+        assert_equal 0 [count_log_message 0 "proposing NODE_FAIL"]
+
+        # F answers there. When Y answers there later, it has replaced F.
+        raft_send $fd2 "HI $f_id $f_addr"
+        set listen [raft_listen port $f_cport]
+        close $fd2
+        set fd2 [raft_accept $listen]
+        raft_send $fd2 "HI [string repeat e 40] $f_addr"
+        wait_for_log_messages 0 [list "*answers at the address of $f_id, proposing NODE_FAIL*"] 0 20 100
+        foreach f [list $fd $fd2 $y_fd $in_fd] { close $f }
+    }
+}
+
+test "Raft proto: CLUSTER MEET with a member that has moved is answered" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set f_id [string repeat "f" 40]
+        set fd [raft_join_fake_follower $f_id [string repeat "9" 40]]
+        raft_ack_until_idle $fd
+        close $fd
+
+        # The leader connects to F's new address, which isn't committed.
+        set listen [raft_listen new_cport]
+        set new_addr "127.0.0.1:[expr {$new_cport - 10000}]@$new_cport,,tls-port=0"
+        set in_fd [raft_connect_fake_node 127.0.0.1 [expr {[srv 0 port] + 10000}] $f_id $new_addr]
+        set fd [raft_accept $listen]
+
+        # F answers the MEET first.
+        set listen [raft_listen port $new_cport]
+        set rd [valkey_deferring_client]
+        $rd cluster meet 127.0.0.1 [expr {$new_cport - 10000}]
+        set meet_fd [raft_accept $listen]
+        raft_recv_until $meet_fd "MEET cluster"
+        raft_send $meet_fd "HI $f_id $new_addr"
+        raft_send $meet_fd "MEET_REJECTED"
+        wait_for_blocked_clients_count 0 500 10
+        assert_error "*Cannot merge two existing clusters*" {$rd read}
+        $rd close
+        foreach f [list $fd $meet_fd $in_fd] { close $f }
     }
 }
 
@@ -3534,7 +3621,7 @@ test "Raft proto: outbound reconnect to a dead peer is throttled" {
     }
 }
 
-test "Raft proto: HELLO from a member doesn't change its shard" {
+test "Raft proto: HELLO from a member doesn't change its shard or address" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         # --------------------------------------------------------------------------
         # L leads a cluster of L and us (voters), and Q, P and R (learners)
@@ -3587,12 +3674,13 @@ test "Raft proto: HELLO from a member doesn't change its shard" {
         raft_send $fd "AE $l_id 1 0 0 $n 0 $n\n[join $entries \n]"
         assert_match "AE_ACK 1 1 $n *" [raft_recv_until $fd "AE_ACK *"]
 
-        # R reconnects, saying it's in P's shard
+        # R reconnects, saying it's in P's shard and at another address
         set r_fd [raft_connect_fake_node 127.0.0.1 $cport $r_id \
-            "127.0.0.1:9994@19994,,tls-port=0,shard-id=$p_shard"]
+            "127.0.0.1:9995@19995,old.host,tls-port=0,shard-id=$p_shard"]
 
-        # R should actually stay in Q's shard
+        # R should actually stay in Q's shard and at its committed address
         assert_equal $q_shard [shard_of 0 $r_id]
+        assert_equal "127.0.0.1:9994@19994" [dict get [cluster_get_node_by_id 0 $r_id] addr]
 
         # L commits R taking over from Q, then Q taking back over
         set entries [list \

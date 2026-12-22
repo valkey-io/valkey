@@ -319,6 +319,9 @@ typedef struct {
     unsigned int hi_received : 1;         /* Received HI on the current outbound link */
     unsigned int replicating : 1;         /* Acked an AE: pipeline the next ones */
     unsigned int needs_offsets : 1;       /* Leader: send it the known offsets in beforeSleep */
+    unsigned int use_hint : 1;            /* Connect to the hint, not to the committed address */
+    int hint_cport;                       /* Cluster port from its HELLO, 0 = no hint */
+    char hint_ip[NET_IP_STR_LEN];         /* IP from its HELLO */
 } clusterNodeRaftData;
 
 #define RAFT_NODE(n) ((clusterNodeRaftData *)(n)->protocol_data)
@@ -838,27 +841,74 @@ static bool clusterRaftReplicationTargetChanged(const char *ip, int port) {
     return !server.primary_host || strcmp(server.primary_host, ip) != 0 || server.primary_port != port;
 }
 
-/* Free a node's outbound link if its IP or cluster port changed, so we
+/* The address in a member's HELLO can be newer than the committed one, or
+ * outdated, so we try them in turn until the node answers. */
+static void clusterRaftGetNodeConnectAddress(clusterNode *node, char *ip, int *cport) {
+    clusterNodeRaftData *rd = RAFT_NODE(node);
+    memcpy(ip, rd->use_hint ? rd->hint_ip : node->ip, NET_IP_STR_LEN);
+    *cport = rd->use_hint ? rd->hint_cport : node->cport;
+}
+
+/* True if addr, "ip:cport", is the node's committed address or its hint. */
+static bool clusterRaftIsNodeAddress(clusterNode *node, const char *addr) {
+    clusterNodeRaftData *rd = RAFT_NODE(node);
+    char buf[NET_HOST_PORT_STR_LEN];
+    snprintf(buf, sizeof(buf), "%s:%d", node->ip, node->cport);
+    if (strcmp(addr, buf) == 0) return true;
+    snprintf(buf, sizeof(buf), "%s:%d", rd->hint_ip, rd->hint_cport);
+    return strcmp(addr, buf) == 0;
+}
+
+/* Set the hint from the address string in a HELLO, "ip:port@cport[,...]". */
+static int clusterRaftSetAddressHint(clusterNode *node, const char *addr) {
+    clusterNodeRaftData *rd = RAFT_NODE(node);
+    const char *at = memchr(addr, '@', strcspn(addr, ","));
+    if (!at) return C_ERR;
+    const char *colon = at;
+    while (colon > addr && *colon != ':') colon--;
+    size_t iplen = colon - addr;
+    int cport = atoi(at + 1);
+    if (*colon != ':' || iplen >= sizeof(rd->hint_ip) || cport <= 0 || cport > 65535) return C_ERR;
+    memcpy(rd->hint_ip, addr, iplen);
+    rd->hint_ip[iplen] = '\0';
+    rd->hint_cport = cport;
+    rd->use_hint = 1;
+    return C_OK;
+}
+
+/* Free a node's outbound link if the address we connect to changed, so we
  * reconnect to the new address, like gossip. Then a node's link is always to
  * its current address, and a HI from another node on it means that another
  * node has that address. The link of the message being processed is kept. */
 static void clusterRaftNodeAddressUpdated(clusterNode *node, const char *old_ip, int old_cport) {
+    clusterNodeRaftData *rd = RAFT_NODE(node);
+    char ip[NET_IP_STR_LEN];
+    int cport;
+
     /* The replication port can change independently of the cluster port. */
     if (nodeIsReplica(myself) && myself->replicaof == node) {
         RAFT_STATE()->todo_check_replication_address = 1;
     }
 
+    /* The hint is the committed address now. */
+    if (rd->hint_cport == node->cport && strcmp(rd->hint_ip, node->ip) == 0) {
+        rd->hint_cport = 0;
+        rd->use_hint = 0;
+    }
+
+    clusterRaftGetNodeConnectAddress(node, ip, &cport);
     if (!node->link || node->link == RAFT_STATE()->processing_link) return;
-    if (node->cport == old_cport && strcmp(node->ip, old_ip) == 0) return;
-    serverLog(LL_NOTICE, "Address of node %.40s changed to %s:%d, dropping the link.", node->name, node->ip,
-              node->cport);
+    if (cport == old_cport && strcmp(ip, old_ip) == 0) return;
+    serverLog(LL_NOTICE, "Address of node %.40s changed to %s:%d, dropping the link.", node->name, ip, cport);
+    int use_hint = rd->use_hint;
     freeClusterLink(node->link);
+    rd->use_hint = use_hint; /* This wasn't a failed attempt. */
 }
 
 static void clusterRaftUpdateNodeAddress(clusterNode *node, char *addr) {
     char old_ip[NET_IP_STR_LEN];
-    int old_cport = node->cport;
-    memcpy(old_ip, node->ip, sizeof(old_ip));
+    int old_cport;
+    clusterRaftGetNodeConnectAddress(node, old_ip, &old_cport);
     if (clusterNodeParseAddressString(node, addr) == C_OK) clusterRaftNodeAddressUpdated(node, old_ip, old_cport);
 }
 
@@ -883,24 +933,27 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
         clusterAddNode(sender);
     }
 
-    /* Update sender address. A member's shard comes from the log. Its HELLO
-     * may say otherwise, e.g. after a restart with an old nodes.conf, or
-     * after a CLUSTER RESET whose NODE_FORGET we haven't applied yet. */
+    /* A member's address, shard etc. come from the log. Its HELLO is only a
+     * hint for where to connect. For a node that isn't a member yet, NODE_JOIN
+     * is built from its HELLO. */
     char old_ip[NET_IP_STR_LEN];
-    int old_cport = sender->cport;
+    int old_cport;
+    clusterRaftGetNodeConnectAddress(sender, old_ip, &old_cport);
+    char *sender_ip;
     int parsed;
-    memcpy(old_ip, sender->ip, sizeof(old_ip));
     if (sender->flags & CLUSTER_NODE_JOINING) {
         parsed = clusterNodeParseAddressString(sender, argv[2]);
+        sender_ip = sender->ip;
     } else {
-        parsed = clusterNodeParseAddressStringNoShardId(sender, argv[2]);
+        parsed = clusterRaftSetAddressHint(sender, argv[2]);
+        sender_ip = RAFT_NODE(sender)->hint_ip;
     }
     if (parsed == C_ERR) {
         serverLog(LL_WARNING, "Bad address in HELLO from %.40s", sender_name);
         return 1;
     }
-    if (sender->ip[0] == '\0') {
-        connAddrPeerName(link->conn, sender->ip, sizeof(sender->ip), NULL);
+    if (sender_ip[0] == '\0') {
+        connAddrPeerName(link->conn, sender_ip, NET_IP_STR_LEN, NULL);
     }
     clusterRaftNodeAddressUpdated(sender, old_ip, old_cport);
 
@@ -957,18 +1010,21 @@ static int clusterRaftProcessHi(clusterLink *link, int argc, sds *argv) {
         /* Another node answers at this node's address, e.g. a replacement
          * that reuses its IP without its nodes.conf. Its messages must not
          * count as the old node's, such as its ACKs and votes. The leader
-         * fails the old node. */
+         * fails the old node, unless it has another address to try. */
         clusterNode *node = link->node;
         serverLog(LL_VERBOSE, "Node %.40s answered on the link to %.40s, dropping the link.", sender_name,
                   node->name);
         if (RAFT_STATE()->role == RAFT_ROLE_LEADER && !(node->flags & CLUSTER_NODE_JOINING) && !nodeFailed(node) &&
-            !RAFT_NODE(node)->pending_fail_change) {
+            !RAFT_NODE(node)->pending_fail_change && !RAFT_NODE(node)->hint_cport) {
             serverLog(LL_NOTICE, "Node %.40s answers at the address of %.40s, proposing NODE_FAIL.", sender_name,
                       node->name);
             clusterRaftProposeNodeFail(node);
         }
         freeClusterLink(link);
         return 0;
+    } else if (!RAFT_NODE(link->node)->use_hint) {
+        /* It answers at its committed address, so the hint was outdated. */
+        RAFT_NODE(link->node)->hint_cport = 0;
     }
 
     RAFT_NODE(link->node)->hi_received = 1;
@@ -1117,14 +1173,12 @@ static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_meets) == 0) return 1;
     /* Unblock with error. Find by address. */
-    sds addr = sdscatfmt(sdsempty(), "%s:%i", sender->ip, sender->cport);
     listIter li;
     listNode *ln;
     listRewind(rs->pending_meets, &li);
     while ((ln = listNext(&li)) != NULL) {
         raftPendingMeet *pm = listNodeValue(ln);
-        if (!sdscmp(pm->addr, addr)) {
-            sdsfree(addr);
+        if (clusterRaftIsNodeAddress(sender, pm->addr)) {
             listDelNode(rs->pending_meets, ln);
             pm->callback(pm->ctx, "Cannot merge two existing clusters");
             sdsfree(pm->addr);
@@ -1132,7 +1186,6 @@ static int clusterRaftProcessMeetRejected(clusterLink *link, int argc, sds *argv
             return 1;
         }
     }
-    sdsfree(addr);
     return 1;
 }
 
@@ -3032,8 +3085,7 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
             if (node != myself && clusterRaftIsLocalOnlyNode(node, seen)) continue;
             if (node != myself) {
                 old_addrs[num_old_addrs].node = node;
-                memcpy(old_addrs[num_old_addrs].ip, node->ip, NET_IP_STR_LEN);
-                old_addrs[num_old_addrs].cport = node->cport;
+                clusterRaftGetNodeConnectAddress(node, old_addrs[num_old_addrs].ip, &old_addrs[num_old_addrs].cport);
                 num_old_addrs++;
             }
             int keep = CLUSTER_NODE_MYSELF;
@@ -4530,14 +4582,12 @@ done:
 static void clusterRaftUnblockMeet(clusterNode *node) {
     clusterRaftState *rs = RAFT_STATE();
     if (listLength(rs->pending_meets) == 0) return;
-    sds addr = sdscatfmt(sdsempty(), "%s:%i", node->ip, node->cport);
     listIter li;
     listNode *ln;
     listRewind(rs->pending_meets, &li);
     while ((ln = listNext(&li)) != NULL) {
         raftPendingMeet *pm = listNodeValue(ln);
-        if (!sdscmp(pm->addr, addr)) {
-            sdsfree(addr);
+        if (clusterRaftIsNodeAddress(node, pm->addr)) {
             listDelNode(rs->pending_meets, ln);
             pm->callback(pm->ctx, NULL);
             sdsfree(pm->addr);
@@ -4545,7 +4595,6 @@ static void clusterRaftUnblockMeet(clusterNode *node) {
             return;
         }
     }
-    sdsfree(addr);
 }
 
 /* The AEs and INSTALL_SNAPSHOTs sent to a follower on its outbound link are
@@ -4555,6 +4604,8 @@ static void clusterRaftUnblockMeet(clusterNode *node) {
 static void clusterRaftOnLinkFree(struct clusterLink *link) {
     if (link->node->link != link) return;
     clusterNodeRaftData *rd = RAFT_NODE(link->node);
+    /* It didn't answer, so try its other address next. */
+    if (!rd->hi_received && rd->hint_cport) rd->use_hint = !rd->use_hint;
     rd->hi_received = 0;
     rd->last_snapshot_time = 0;
     if (rd->replicating) {
@@ -6017,6 +6068,7 @@ clusterBusType clusterRaftBus = {
     .handleServerShutdown = clusterRaftHandleServerShutdown,
     .validateMessageHeader = clusterRaftValidateMessageHeader,
     .processMessage = clusterRaftProcessMessage,
+    .getNodeConnectAddress = clusterRaftGetNodeConnectAddress,
     .postConnect = clusterRaftPostConnect,
     .onLinkFree = clusterRaftOnLinkFree,
     .publishMessageLengthValid = clusterRaftPublishMessageLengthValid,

@@ -126,9 +126,10 @@ start_server {tags {"modules"}} {
     }
 
     test "Client tracking does not leak the keys of a readonly pubsub module command" {
-        # More than 256 keys makes the key lookup allocate on the heap.
+        # More than 256 keys makes the key lookup allocate on the heap. The keys
+        # share a hash tag so they all map to the same slot in cluster mode.
         set keys {}
-        for {set i 0} {$i < 300} {incr i} {lappend keys key$i}
+        for {set i 0} {$i < 300} {incr i} {lappend keys "{tracking}key$i"}
         set rr [valkey_client]
         test_defer [list $rr close]
         $rr HELLO 3

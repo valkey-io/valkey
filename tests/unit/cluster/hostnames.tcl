@@ -143,7 +143,7 @@ test "Verify the nodes configured with prefer hostname only show hostname for ne
     R 6 DEBUG DROP-CLUSTER-PACKET-FILTER 0
 
     # Have a replica meet the isolated node
-    R 3 cluster meet 127.0.0.1 [srv -6 port]
+    cluster_meet_and_wait 3 6
 
     # Wait for the isolated node to learn about the rest of the cluster,
     # which correspond to a single entry in cluster nodes. Note this

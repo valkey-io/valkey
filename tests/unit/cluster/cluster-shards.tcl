@@ -251,6 +251,8 @@ test "Regression test for a crash when calling SHARDS during handshake" {
     # This line would previously crash, since all the outbound
     # connections were in handshake state.
     R 8 CLUSTER SHARDS
+    # The tests below need R 8 back in the cluster.
+    cluster_meet_and_wait 8 0
 }
 
 test "Cluster is up" {

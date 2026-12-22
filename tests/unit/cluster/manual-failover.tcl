@@ -530,12 +530,7 @@ start_cluster 3 2 {tags {external:skip cluster}} {
         set R4_nodeid [R 4 cluster myid]
 
         # Add R4 and wait for R4 to become a replica of R0.
-        R 4 cluster meet [srv 0 host] [srv 0 port]
-        wait_for_condition 50 100 {
-            [cluster_get_node_by_id 4 $R0_nodeid] != {}
-        } else {
-            fail "Node R4 never learned about node R0"
-        }
+        cluster_meet_and_wait 4 0
         R 4 cluster replicate $R0_nodeid
         wait_for_sync [srv -4 client]
 
@@ -641,12 +636,7 @@ start_cluster 3 2 {tags {external:skip cluster}} {
         }
 
         # Add R4 and wait for R4 to become a replica of R3.
-        R 4 cluster meet [srv -3 host] [srv -3 port]
-        wait_for_condition 50 100 {
-            [cluster_get_node_by_id 4 [R 3 cluster myid]] != {}
-        } else {
-            fail "Node R4 never learned about node R3"
-        }
+        cluster_meet_and_wait 4 3
         R 4 cluster replicate [R 3 cluster myid]
         wait_for_sync [srv -4 client]
 

@@ -57,6 +57,41 @@ proc join_nodes_in_cluster {} {
     return 1
 }
 
+# Returns 1 when node 'from' knows every node in 'targets' by its node id.
+# Otherwise it sends CLUSTER MEET for the nodes it does not know, unless one
+# of its handshakes is still in progress, and returns 0.
+proc cluster_meet_unknown_nodes {from targets port_property} {
+    set known_ids {}
+    set handshaking 0
+    foreach n [get_cluster_nodes $from] {
+        if {[cluster_has_flag $n handshake]} {
+            set handshaking 1
+        } else {
+            lappend known_ids [dict get $n id]
+        }
+    }
+    set all_known 1
+    foreach to $targets {
+        if {[lsearch -exact $known_ids [R $to CLUSTER MYID]] != -1} continue
+        set all_known 0
+        if {!$handshaking} {
+            R $from CLUSTER MEET [srv -$to host] [srv -$to $port_property]
+        }
+    }
+    return $all_known
+}
+
+# Have node 'from' meet the nodes in 'targets' and wait until it knows them
+# all. CLUSTER MEET only starts a handshake, which a node drops when it does
+# not complete within the handshake timeout: the command is sent again then.
+proc cluster_meet_and_wait {from targets {port_property port}} {
+    wait_for_condition 1000 50 {
+        [cluster_meet_unknown_nodes $from $targets $port_property]
+    } else {
+        fail "Node $from did not complete the handshake with nodes $targets: [R $from CLUSTER NODES]"
+    }
+}
+
 # Search the first node starting from ID $first that is not
 # already configured as a replica.
 proc cluster_find_available_replica {first} {
@@ -240,14 +275,15 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
         set tls_cluster [lindex [R 0 CONFIG GET tls-cluster] 1]
     }
     if {$::tls && !$tls_cluster} {
-        for {set i 1} {$i < $node_count} {incr i} {
-            R 0 CLUSTER MEET [srv -$i host] [srv -$i pport]
-        }
+        set meet_port pport
     } else {
-        for {set i 1} {$i < $node_count} {incr i} {
-            R 0 CLUSTER MEET [srv -$i host] [srv -$i port]
-        }
+        set meet_port port
     }
+    set others {}
+    for {set i 1} {$i < $node_count} {incr i} {
+        lappend others $i
+    }
+    cluster_meet_and_wait 0 $others $meet_port
 
     $slot_allocator $masters $replicas
 

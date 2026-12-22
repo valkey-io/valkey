@@ -60,18 +60,16 @@ tags {external:skip tls:skip cluster singledb network} {
     set base_conf [list cluster-enabled yes cluster-ping-interval 100 cluster-node-timeout 3000 save ""]
     start_multiple_servers 5 [list overrides $base_conf] {
         test "Only primary with slots has the right to mark a node as failed" {
-            set primary_host [srv 0 host]
-            set primary_port [srv 0 port]
             set primary_pid [srv 0 pid]
             set primary_id [R 0 CLUSTER MYID]
             set replica_id [R 1 CLUSTER MYID]
             set replica_pid [srv -1 pid]
 
             # Meet others nodes.
-            R 1 CLUSTER MEET $primary_host $primary_port
-            R 2 CLUSTER MEET $primary_host $primary_port
-            R 3 CLUSTER MEET $primary_host $primary_port
-            R 4 CLUSTER MEET $primary_host $primary_port
+            cluster_meet_and_wait 1 0
+            cluster_meet_and_wait 2 0
+            cluster_meet_and_wait 3 0
+            cluster_meet_and_wait 4 0
 
             # Build a single primary cluster.
             cluster_allocate_slots 1 1

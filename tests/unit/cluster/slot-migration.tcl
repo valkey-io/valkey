@@ -528,6 +528,33 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     }
 }
 
+start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-voter yes cluster-node-timeout 10000}} {
+    test "SETSLOT keeps redirecting writes until the slot moves" {
+        set slot [R 0 CLUSTER KEYSLOT bar]
+        set target [R 1 CLUSTER MYID]
+        R 0 CLUSTER SETSLOT $slot MIGRATING $target
+
+        assert_error "ASK $slot *" {R 0 SET bar value}
+
+        set rd [valkey_deferring_client]
+        pause_process [srv -1 pid]
+        $rd CLUSTER SETSLOT $slot NODE $target
+        if {$::cluster_raft} {
+            wait_for_blocked_clients_count 1
+            assert_error "ASK $slot *" {R 0 SET bar value}
+        } else {
+            wait_for_slot_state 0 {}
+            assert_error "MOVED $slot *" {R 0 SET bar value}
+        }
+
+        resume_process [srv -1 pid]
+        assert_equal OK [$rd read]
+        $rd close
+        assert_equal {} [get_open_slots 0]
+        assert_error "MOVED $slot *" {R 0 SET bar value}
+    }
+}
+
 start_cluster 2 0 {tags {tls:skip external:skip cluster regression} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {
     # Issue #563 regression test
     test "Client blocked on XREADGROUP while stream's slot is migrated" {

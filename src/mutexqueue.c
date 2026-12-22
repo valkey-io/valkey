@@ -26,7 +26,8 @@ mutexQueue *mutexQueueCreate(void) {
 
     int ret = pthread_mutex_init(&mq->mutex, NULL);
     assert(ret == 0);
-    assert(pthread_cond_init(&mq->notify_cv, NULL) == 0);
+    ret = pthread_cond_init(&mq->notify_cv, NULL);
+    assert(ret == 0);
     mq->priority_fifo = fifoCreate();
     mq->normal_fifo = fifoCreate();
     return mq;

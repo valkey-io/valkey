@@ -270,7 +270,9 @@ size_t reqresAppendResponse(client *c) {
     /* Flush both request and response to file */
     FILE *fp = fopen(server.req_res_logfile, "a");
     serverAssert(fp);
-    fwrite(c->reqres.buf, c->reqres.used, 1, fp);
+    if (fwrite(c->reqres.buf, 1, c->reqres.used, fp) != c->reqres.used) {
+        serverLog(LL_WARNING, "Failed to write req/res log file: %s", strerror(errno));
+    }
     if (fclose(fp)) serverLog(LL_WARNING, "Failed to close req/res log file: %s", strerror(errno));
 
     return ret;

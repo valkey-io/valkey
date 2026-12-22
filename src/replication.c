@@ -1087,7 +1087,6 @@ void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf
         prepareReplicasToWrite();
         replicationFeedSelectDb(start_dbid);
         feedReplicationBuffer(buf, buflen);
-        clusterSlotStatsAddNetworkBytesOutForReplication(-1, buflen);
         server.replicas_eldb = end_dbid;
     } else if (server.aof_state != AOF_OFF) {
         /* As in replicationFeedReplicas(): without a backlog the offset still

@@ -162,3 +162,59 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         assert_equal {slave} [lindex [R 1 ROLE] 0]
     }
 }
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless}} {
+    test "Forkless full sync to a sub-replica survives CLUSTER REPLICATE to another shard" {
+        # Node 2 replicates node 0 and is moved to the shard of node 1. The
+        # "key_977613" hash tag is in slot 0, owned by node 0, and "foo" hashes
+        # to a slot owned by node 1.
+        set node [Rn 2]
+        set node_host [srv -2 host]
+        set node_port [srv -2 port]
+        set new_primary [Rn 1]
+        set new_primary_id [R 1 CLUSTER MYID]
+        wait_for_sync $node
+        for {set i 0} {$i < 100} {incr i} {
+            R 0 SET "{key_977613}:$i" $i
+        }
+        R 1 SET foo bar
+        wait_for_ofs_sync [Rn 0] $node
+        assert_equal 100 [$node DBSIZE]
+
+        start_server {overrides {save ""}} {
+            set subreplica [srv 0 client]
+
+            # Hold the scan of the node's keyspace open (1s * 100 keys).
+            test_config_set $node rdb-key-save-delay 1000000
+            $subreplica REPLICAOF $node_host $node_port
+            wait_for_condition 100 100 {
+                [status $node rdb_bgsave_in_progress] == 1 &&
+                [status $subreplica master_sync_in_progress] == 1
+            } else {
+                fail "Full sync to the sub-replica didn't start"
+            }
+            assert_equal forkless [status $node rdb_current_bgsave_type]
+
+            # Hold the node's own full sync, so that it has no link to its new
+            # primary when the scan ends.
+            test_config_set $new_primary repl-diskless-sync-delay 3600
+            assert_equal OK [$node CLUSTER REPLICATE $new_primary_id]
+            $node CONFIG SET rdb-key-save-delay 0
+            wait_for_condition 300 100 {
+                [status $subreplica master_sync_in_progress] == 0
+            } else {
+                fail "Full sync to the sub-replica didn't end"
+            }
+
+            $new_primary CONFIG SET repl-diskless-sync-delay 0
+            wait_for_sync $node [expr {$::valgrind ? 500 : 100}]
+            assert_equal 1 [$node DBSIZE]
+            wait_for_condition 300 100 {
+                [catch {$subreplica GET foo} value] == 0 && $value eq {bar}
+            } else {
+                fail "Sub-replica didn't get the dataset of the node's new primary (GET foo: '$value')"
+            }
+            assert_equal 1 [$subreplica DBSIZE]
+        }
+    }
+}

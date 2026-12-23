@@ -929,10 +929,17 @@ static long long replicationMonitorTimeProc(struct aeEventLoop *eventLoop, long 
 static int renderForklessRdbTail(forklessSaveInfo *saveInfo) {
     serverAssert(onServerMainThread());
 
+    /* A replica with neither a primary nor a cached one has no replication
+     * info, e.g. after it was moved to another shard. As when a sync starts,
+     * the RDB can't be generated then: the replica would miss repl-stream-db. */
+    rdbSaveInfo rsi, *rsiptr = rdbPopulateSaveInfo(&rsi);
+    if (!rsiptr) {
+        serverLog(LL_WARNING, "forkless-save: replication information not available, can't render the RDB tail");
+        return C_ERR;
+    }
+
     rio tail;
     rioInitWithBuffer(&tail, sdsempty());
-    rdbSaveInfo rsi, *rsiptr = rdbPopulateSaveInfo(&rsi);
-    serverAssert(rsiptr);
 
     if (rdbSaveInfoReplAuxFields(&tail, rsiptr) == -1 ||
         rdbWriteModulesAuxAfter(&tail, saveInfo->u.repl.req) == C_ERR) {

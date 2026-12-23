@@ -851,6 +851,96 @@ TEST_F(FbtreeTest, MultilevelCrossLeafIteration) {
     }
 }
 
+/* Random Next/Prev walks from every rank, checked against a cursor model, on
+ * trees from one partial leaf to several leaves. This runs the iterator's
+ * prefetch window across leaf edges, ends and seeks in both directions. */
+TEST_F(FbtreeTest, IteratorRandomWalkMatchesModel) {
+    const int sizes[] = {1, 7, 9, NODE_SIZE, NODE_SIZE + 1, NODE_SIZE * 3 + 7};
+    char buf[16];
+    uint32_t rnd = 12345;
+    const_sds expected[NODE_SIZE * 3 + 7];
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const int count = sizes[s];
+        for (int i = 0; i < count; i++) {
+            snprintf(buf, sizeof(buf), "k%04d", i);
+            expected[i] = insert(buf);
+        }
+        expectValid();
+
+        fbtreeIterator it;
+        fbtreeInitIterator(&it, fbt);
+        for (int start = 0; start <= count; start++) {
+            fbtreeSeekToRank(&it, start);
+            int idx = start; /* Number of elements before the cursor. */
+            for (int step = 0; step < 3 * NODE_SIZE; step++) {
+                rnd = rnd * 1103515245 + 12345;
+                /* Three steps in four go one way; odd starts walk backward. */
+                bool forward = ((rnd >> 16) % 4 != 0) != (start % 2 == 1);
+                const_sds pos = forward ? fbtreeNext(&it) : fbtreePrev(&it);
+                if (forward ? idx == count : idx == 0) {
+                    ASSERT_EQ(pos, nullptr);
+                    continue;
+                }
+                ASSERT_NE(pos, nullptr);
+                const_sds want = forward ? expected[idx++] : expected[--idx];
+                ASSERT_EQ(pos, want);
+            }
+        }
+        fbtreeFree(fbt);
+        fbt = fbtreeCreate();
+    }
+}
+
+/* Same walks on a tree with deletes, so leaves in the middle of the tree hold
+ * fewer items than the prefetch window. */
+TEST_F(FbtreeTest, IteratorRandomWalkPartialLeaves) {
+    char buf[16];
+    uint32_t rnd = 54321;
+    sds stored[NODE_SIZE * 16];
+    for (int i = 0; i < NODE_SIZE * 16; i++) {
+        snprintf(buf, sizeof(buf), "k%04d", i);
+        stored[i] = insert(buf);
+    }
+    /* Delete seven items in eight with compaction parked, so many leaves end
+     * up with fewer items than the prefetch window. */
+    fbtreeSetCompactionAllowed(false);
+    const_sds expected[NODE_SIZE * 2];
+    int count = 0;
+    for (int i = 0; i < NODE_SIZE * 16; i++) {
+        if (i % 8 == 0) {
+            expected[count++] = stored[i];
+        } else {
+            EXPECT_TRUE(fbtreeDelete(fbt, stored[i]));
+        }
+    }
+    fbtreeSetCompactionAllowed(true);
+    expectValid();
+    fbtreeIterator it;
+    fbtreeInitIterator(&it, fbt);
+    int short_middle_leaves = 0;
+    for (leafNode *leaf = fbt->leftmost_leaf->next; leaf && leaf->next; leaf = leaf->next) {
+        if (leaf->header.num_items < 8) short_middle_leaves++;
+    }
+    ASSERT_GT(short_middle_leaves, 0);
+
+    for (int start = 0; start <= count; start++) {
+        fbtreeSeekToRank(&it, start);
+        int idx = start;
+        for (int step = 0; step < 40; step++) {
+            rnd = rnd * 1103515245 + 12345;
+            bool forward = ((rnd >> 16) % 4 != 0) != (start % 2 == 1);
+            const_sds pos = forward ? fbtreeNext(&it) : fbtreePrev(&it);
+            if (forward ? idx == count : idx == 0) {
+                ASSERT_EQ(pos, nullptr);
+                continue;
+            }
+            ASSERT_NE(pos, nullptr);
+            const_sds want = forward ? expected[idx++] : expected[--idx];
+            ASSERT_EQ(pos, want);
+        }
+    }
+}
+
 /* ========== Inner Node Split Tests (3+ Level Trees) ========== */
 
 TEST_F(FbtreeTest, InnerSplitSequential) {

@@ -172,6 +172,10 @@ static struct config {
     int template_argc;
     sds *template_argv;
     int has_field_placeholders;
+    /* Open-loop load generation (--open-loop). */
+    int openloop;                       /* Arrivals follow a schedule, independent of replies. */
+    struct openLoopScheduler *ol_sched; /* Scheduler of config.el when --threads is not used. */
+    int ol_arrival_size;                /* Commands per open-loop arrival (pipeline x sequence). */
 } config;
 
 /* Locations of the placeholders __rand_int__, __rand_1st__,
@@ -207,6 +211,9 @@ typedef struct _client {
     uint64_t paused : 1;
     uint64_t reuse : 1;
     uint64_t request_started : 1; /* Request initialized, even if no bytes were written. */
+    uint64_t ol_idle : 1;         /* Open-loop: waiting in the scheduler's idle list. */
+    uint64_t ol_queued : 1;       /* Open-loop: arrival queued behind busy connections. */
+    long long ol_start;           /* Open-loop: intended send time of the next request (ustime). */
 } *client;
 
 /* Threads. */
@@ -223,7 +230,32 @@ typedef struct benchmarkThread {
      * and the main thread folds them after join for the final report. */
     struct hdr_histogram *latency_histogram;
     struct hdr_histogram *current_sec_latency_histogram;
+    struct openLoopScheduler *ol_sched;
 } benchmarkThread;
+
+/* Open-loop arrival scheduler, one per event loop.
+ *
+ * Arrivals are generated as a Poisson process whose schedule does not
+ * depend on how fast the server replies. Each arrival is one pipeline of
+ * commands and is handed to an idle connection. If no connection is idle when
+ * an arrival is due, it waits until one frees up, and its latency is measured
+ * from the intended send time rather than from the time it was actually
+ * written. This avoids coordinated omission: a slow reply cannot suppress the
+ * requests that would have been sent while it was outstanding. */
+typedef struct openLoopScheduler {
+    aeEventLoop *el;
+    list *idle_clients;
+    long long timer_id;
+    int started;
+    long long next_ns;    /* Intended send time of the next arrival (CLOCK_MONOTONIC). */
+    double mean_gap_ns;   /* Mean time between arrivals on this event loop. */
+    uint64_t rng;         /* splitmix64 state, private to the event loop. */
+    long long arrivals;   /* Arrivals dispatched. */
+    long long queued;     /* Arrivals that were due while no connection was idle. */
+    long long stopped_ns; /* When the run ended, 0 while running. */
+    int warmup_cleared;   /* Counters were reset at the end of warmup. */
+    int timer_sleeping;   /* Timer returned 1 while overdue with no idle client. */
+} openLoopScheduler;
 
 /* Cluster. */
 typedef struct clusterNode {
@@ -599,6 +631,196 @@ static void releasePausedClient(client c) {
     }
 }
 
+static openLoopScheduler *olGetScheduler(client c) {
+    return c->thread_id >= 0 ? config.threads[c->thread_id]->ol_sched : config.ol_sched;
+}
+
+static uint64_t olRand(openLoopScheduler *s) {
+    uint64_t z = (s->rng += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static long long olNextGap(openLoopScheduler *s) {
+    /* Exponential inter-arrival times give a Poisson arrival process. u is
+     * uniform in (0, 1], so log(u) is finite. */
+    double u = ((double)(olRand(s) >> 11) + 1.0) / 9007199254740992.0;
+    return llround(-log(u) * s->mean_gap_ns);
+}
+
+static void olMaybeClearWarmup(openLoopScheduler *s) {
+    if (!s->warmup_cleared &&
+        atomic_load_explicit(&config.current_warmup_duration, memory_order_relaxed) <= 0) {
+        /* Each loop clears its own counters, so the warmup reset in
+         * showThroughput() does not race with this thread. */
+        s->arrivals = 0;
+        s->queued = 0;
+        s->warmup_cleared = 1;
+    }
+}
+
+/* Hand the arrival intended for 'intended_ns' to client 'c' and start writing
+ * it. The client's start time is back-dated by however late the arrival is,
+ * so that the recorded latency includes the time spent waiting for a free
+ * connection. Arrival counters and next_ns are updated in writeHandler() once
+ * the request passes admission. */
+static void olDispatch(openLoopScheduler *s, client c, long long intended_ns, int queued) {
+    /* Read the clock per dispatch: in a burst, earlier writes delay later
+     * arrivals, and that delay is part of their latency. */
+    c->ol_start = ustime() - (nstime() - intended_ns) / 1000;
+    c->ol_queued = queued;
+    if (config.ct == VALKEY_CONN_RDMA) {
+        createFileEvent(s->el, c->context->fd, AE_WRITABLE, writeHandler, c);
+    } else {
+        aeCreateFileEvent(s->el, c->context->fd, AE_WRITABLE, writeHandler, c);
+        /* Write right away instead of waiting for the next poll: the arrival
+         * is already due. */
+        writeHandler(s->el, c->context->fd, c, AE_WRITABLE);
+    }
+}
+
+static void olAddIdleClient(openLoopScheduler *s, client c) {
+    listAddNodeTail(s->idle_clients, c);
+    c->ol_idle = 1;
+}
+
+static void olRemoveIdleClient(client c) {
+    openLoopScheduler *s = olGetScheduler(c);
+    listNode *ln = s ? listSearchKey(s->idle_clients, c) : NULL;
+    if (ln) listDelNode(s->idle_clients, ln);
+    c->ol_idle = 0;
+}
+
+/* True once the run is over and no more arrivals should be sent. With -n
+ * that is as soon as all requests are issued: the remaining arrivals could
+ * not be sent anyway and must not be reported as backlog. */
+static int olStopped(openLoopScheduler *s, long long now) {
+    if (atomic_load_explicit(&config.current_warmup_duration, memory_order_relaxed) > 0) return 0;
+    int done = isBenchmarkFinished(atomic_load_explicit(&config.requests_finished, memory_order_relaxed)) ||
+               (config.duration <= 0 &&
+                atomic_load_explicit(&config.requests_issued, memory_order_relaxed) >= config.requests);
+    if (done) {
+        if (!s->stopped_ns) s->stopped_ns = now;
+    } else {
+        /* Clear any stale latch from a transient warmup-boundary race. */
+        s->stopped_ns = 0;
+    }
+    return done;
+}
+
+static long long olTimer(struct aeEventLoop *eventLoop, long long id, void *clientData);
+
+/* Called when a client received all its replies. Take the next arrival if it
+ * is already due, otherwise park the client until the timer hands it one. */
+static void olClientDone(client c) {
+    aeEventLoop *el = CLIENT_GET_EVENTLOOP(c);
+    openLoopScheduler *s = olGetScheduler(c);
+    aeDeleteFileEvent(el, c->context->fd, AE_WRITABLE);
+    aeDeleteFileEvent(el, c->context->fd, AE_READABLE);
+    c->written = 0;
+    c->request_started = 0;
+    c->pending = config.pipeline * c->seqlen;
+
+    long long now = nstime();
+    olMaybeClearWarmup(s);
+    if (s->started && s->next_ns <= now && !olStopped(s, now)) {
+        olDispatch(s, c, s->next_ns, listLength(s->idle_clients) == 0);
+    } else {
+        olAddIdleClient(s, c);
+        /* If olTimer() went to sleep for 1 ms while all connections were busy,
+         * wake it so the next arrival is not delayed until that sleep ends. */
+        if (s->timer_sleeping && !olStopped(s, now)) {
+            aeDeleteTimeEvent(s->el, s->timer_id);
+            s->timer_id = aeCreateTimeEvent(s->el, 0, olTimer, s, NULL);
+            s->timer_sleeping = 0;
+        }
+    }
+}
+
+/* Timer that releases due arrivals to idle connections. ae timers have
+ * millisecond resolution, which is far too coarse when arrivals are tens of
+ * microseconds apart and latency is measured from the intended send time. So
+ * the timer sleeps only while the next arrival is more than 2 ms away and
+ * otherwise re-arms with a zero delay, which makes the event loop poll without
+ * blocking until the arrival is due. */
+static long long olTimer(struct aeEventLoop *eventLoop, long long id, void *clientData) {
+    UNUSED(eventLoop);
+    UNUSED(id);
+    openLoopScheduler *s = clientData;
+    s->timer_sleeping = 0;
+    long long now = nstime();
+    if (!s->started) {
+        /* Sample the first arrival from the same exponential distribution so
+         * each worker does not force an immediate burst at t = 0. */
+        s->next_ns = now + olNextGap(s);
+        s->started = 1;
+    }
+    if (olStopped(s, now)) return 1;
+    olMaybeClearWarmup(s);
+
+    while (listLength(s->idle_clients) && s->next_ns <= now && !olStopped(s, now)) {
+        listNode *ln = listFirst(s->idle_clients);
+        client c = ln->value;
+        listDelNode(s->idle_clients, ln);
+        c->ol_idle = 0;
+        olDispatch(s, c, s->next_ns, 0);
+    }
+    if (olStopped(s, nstime())) return 1;
+
+    long long wait_ns = s->next_ns - nstime();
+    /* Overdue with no idle connection: a completing request takes the arrival
+     * in olClientDone(), and its reply wakes the poll, so no need to spin.
+     * Remember that we slept so olClientDone() wakes us if a connection later
+     * parks with next_ns in the future. */
+    if (wait_ns <= 0 && listLength(s->idle_clients) == 0) {
+        s->timer_sleeping = 1;
+        return 1;
+    }
+    if (wait_ns < 2000000) return 0;
+    return wait_ns / 1000000 - 1;
+}
+
+static openLoopScheduler *olCreateScheduler(aeEventLoop *el, double rate) {
+    openLoopScheduler *s = zcalloc(sizeof(*s));
+    s->el = el;
+    s->idle_clients = listCreate();
+    s->rng = genrand64_int64();
+    s->timer_id = -1;
+    if (rate <= 0) return s; /* Owns no clients. */
+    s->mean_gap_ns = 1e9 * config.ol_arrival_size / rate;
+    s->timer_id = aeCreateTimeEvent(el, 0, olTimer, s, NULL);
+    return s;
+}
+
+/* Estimated number of arrivals that were due but never sent when a duration
+ * run ended. Counts the already-scheduled overdue arrival at next_ns plus the
+ * expected additional arrivals over the remaining overdue interval. These
+ * requests are missing from the latency histogram, so a large backlog means
+ * the recorded tail understates the real one. With -n the run is defined by
+ * the requests issued, so arrivals past the last one are not backlog. */
+static long long olBacklog(openLoopScheduler *s) {
+    if (!s || !s->started || s->mean_gap_ns <= 0 || config.duration <= 0) return 0;
+    long long late = (s->stopped_ns ? s->stopped_ns : nstime()) - s->next_ns;
+    if (late < 0) return 0;
+    return 1 + (long long)(late / s->mean_gap_ns);
+}
+
+static void olFreeScheduler(openLoopScheduler *s) {
+    if (!s) return;
+    aeDeleteTimeEvent(s->el, s->timer_id);
+    listRelease(s->idle_clients);
+    zfree(s);
+}
+
+/* Per-loop share of the offered rate. Clients are assigned to threads round
+ * robin, so a thread's share is proportional to the clients it owns. */
+static double olThreadRate(int thread_index) {
+    if (config.num_threads == 0) return config.rps;
+    int owned = config.numclients / config.num_threads + (thread_index < config.numclients % config.num_threads);
+    return (double)config.rps * owned / config.numclients;
+}
+
 static void freeClient(client c) {
     aeEventLoop *el = CLIENT_GET_EVENTLOOP(c);
     listNode *ln;
@@ -612,6 +834,7 @@ static void freeClient(client c) {
     }
     valkeyFree(c->context);
     if (c->paused) releasePausedClient(c);
+    if (c->ol_idle) olRemoveIdleClient(c);
     sdsfree(c->obuf);
     zfree(c->stagptr);
     zfree(c);
@@ -754,6 +977,10 @@ static void clientDone(client c) {
     if (isBenchmarkFinished(requests_finished)) {
         freeClient(c);
         if (!config.num_threads && config.el) aeStop(config.el);
+        return;
+    }
+    if (config.openloop) {
+        olClientDone(c);
         return;
     }
     if (config.keepalive) {
@@ -930,7 +1157,7 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
     UNUSED(mask);
 
     /* Acquire a token only for a new request not already resumed by the timer. */
-    if (config.rps > 0 && c->reuse == 0 && !c->request_started) {
+    if (config.rps > 0 && !config.openloop && c->reuse == 0 && !c->request_started) {
         /* Acquire a token from the token bucket. */
         long long delay = acquireTokenOrWait(config.pipeline);
 
@@ -968,6 +1195,11 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
                                                         config.pipeline * c->seqlen,
                                                         memory_order_relaxed);
         if (isBenchmarkFinished(requests_issued)) {
+            if (config.openloop) {
+                aeDeleteFileEvent(el, c->context->fd, AE_WRITABLE);
+                c->ol_queued = 0;
+                olAddIdleClient(olGetScheduler(c), c);
+            }
             return;
         }
 
@@ -1000,7 +1232,19 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
 
         if (config.cluster_mode && c->staglen > 0) setClusterKeyHashTag(c);
         c->slots_last_update = atomic_load_explicit(&config.slots_last_update, memory_order_relaxed);
-        c->start = ustime();
+        if (config.openloop) {
+            openLoopScheduler *s = olGetScheduler(c);
+            olMaybeClearWarmup(s);
+            s->arrivals++;
+            if (c->ol_queued) s->queued++;
+            c->ol_queued = 0;
+            /* Advance the schedule only on admission so an arrival rejected
+             * at the duration boundary remains counted in backlog. */
+            s->next_ns += olNextGap(s);
+            c->start = c->ol_start;
+        } else {
+            c->start = ustime();
+        }
         c->latency = -1;
         c->request_started = 1;
     }
@@ -1102,6 +1346,9 @@ static client createClient(char *cmd, int len, int seqlen, client from, int thre
     c->paused = 0;
     c->reuse = 0;
     c->request_started = 0;
+    c->ol_idle = 0;
+    c->ol_queued = 0;
+    c->ol_start = 0;
     c->thread_id = thread_id;
     /* Suppress libvalkey cleanup of unused buffers for max speed. */
     c->context->reader->maxbuf = 0;
@@ -1202,7 +1449,11 @@ static client createClient(char *cmd, int len, int seqlen, client from, int thre
         el = thread->el;
     }
     if (config.idlemode == 0) {
-        createFileEvent(el, c->context->fd, AE_WRITABLE, writeHandler, c);
+        if (config.openloop)
+            /* The scheduler decides when the first request is sent. */
+            olAddIdleClient(thread_id < 0 ? config.ol_sched : config.threads[thread_id]->ol_sched, c);
+        else
+            createFileEvent(el, c->context->fd, AE_WRITABLE, writeHandler, c);
     } else
         /* In idle mode, clients still need to register readHandler for catching errors */
         aeCreateFileEvent(el, c->context->fd, AE_READABLE, readHandler, c);
@@ -1228,6 +1479,15 @@ static void createMissingClients(client c) {
         }
     }
 }
+
+/* Open-loop summary counters collected at the end of a run. */
+typedef struct openLoopStats {
+    long long arrivals; /* Open-loop arrivals dispatched (after warmup). */
+    long long queued;   /* Arrivals that found no idle connection. */
+    long long backlog;  /* Arrivals due but never sent at the end. */
+} openLoopStats;
+
+static openLoopStats ol_stats;
 
 static void showRPSReport(void) {
     if (config.rps_histogram && config.rps_histogram->total_count > 0) {
@@ -1259,6 +1519,7 @@ static void showReport(void) {
     const float p999 = hdr_value_at_percentile(config.latency_histogram, 99.9) / 1000.0f;
     const float p100 = ((float)hdr_max(config.latency_histogram)) / 1000.0f;
     const float avg = hdr_mean(config.latency_histogram) / 1000.0f;
+    const double queued_pct = ol_stats.arrivals ? 100.0 * ol_stats.queued / ol_stats.arrivals : 0.0;
 
     if (!config.quiet && !config.csv) {
         printf("%*s\r", config.last_printed_bytes, " "); // ensure there is a clean line
@@ -1337,11 +1598,15 @@ static void showReport(void) {
         printf("    %9s %9s %9s %9s %9s %9s %9s\n", "avg", "min", "p50", "p95", "p99", "p99.9", "max");
         printf("    %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f %9.3f\n", avg, p0, p50, p95, p99, p999, p100);
     } else if (config.csv) {
-        printf("\"%s\",\"%.2f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\"\n", config.title, reqpersec,
+        printf("\"%s\",\"%.2f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\",\"%.3f\"", config.title, reqpersec,
                avg, p0, p50, p95, p99, p999, p100);
+        if (config.openloop) printf(",\"%.2f\",\"%lld\"", queued_pct, ol_stats.backlog);
+        printf("\n");
     } else {
         printf("%*s\r", config.last_printed_bytes, " "); // ensure there is a clean line
-        printf("%s: %.2f requests per second, p50=%.3f msec\n", config.title, reqpersec, p50);
+        printf("%s: %.2f requests per second, p50=%.3f msec", config.title, reqpersec, p50);
+        if (config.openloop) printf(", queued=%.2f%%, backlog=%lld", queued_pct, ol_stats.backlog);
+        printf("\n");
     }
 }
 
@@ -1374,6 +1639,19 @@ static void startBenchmarkThreads(void) {
     }
 }
 
+
+static void collectOpenLoopStats(openLoopStats *r) {
+    r->arrivals = r->queued = r->backlog = 0;
+    openLoopScheduler *s = config.ol_sched;
+    for (int i = -1; i < config.num_threads; i++) {
+        if (i >= 0) s = config.threads[i]->ol_sched;
+        if (!s) continue;
+        r->arrivals += s->arrivals;
+        r->queued += s->queued;
+        r->backlog += olBacklog(s);
+    }
+}
+
 /* Benchmark a sequence of commands. The cmd is RESP encoded of length len and
  * seqlen is the number of commands included in cmd. */
 static void benchmarkSequence(const char *title, char *cmd, int len, int seqlen) {
@@ -1402,7 +1680,9 @@ static void benchmarkSequence(const char *title, char *cmd, int len, int seqlen)
     }
 
     initPlaceholders(cmd, len);
+    config.ol_arrival_size = config.pipeline * seqlen;
     if (config.num_threads) initBenchmarkThreads();
+    if (config.openloop && !config.num_threads) config.ol_sched = olCreateScheduler(config.el, config.rps);
 
     if (config.rps > 0) {
         config.time_per_token = 1000000000 / config.rps;
@@ -1417,15 +1697,29 @@ static void benchmarkSequence(const char *title, char *cmd, int len, int seqlen)
     config.start = mstime();
     if (!config.num_threads) {
         aeMain(config.el);
+        if (config.ol_sched && !config.ol_sched->stopped_ns) config.ol_sched->stopped_ns = nstime();
     } else
         startBenchmarkThreads();
     config.totlatency = mstime() - config.start;
+
+    memset(&ol_stats, 0, sizeof(ol_stats));
+    if (config.openloop) collectOpenLoopStats(&ol_stats);
     showReport();
+    if (config.openloop && !config.quiet && !config.csv) {
+        printf("  open-loop: offered %d requests per second (poisson arrivals), latency measured from\n"
+               "  intended send time; %.2f%% of arrivals queued for a connection, backlog %lld\n",
+               config.rps, ol_stats.arrivals ? 100.0 * ol_stats.queued / ol_stats.arrivals : 0.0, ol_stats.backlog);
+    }
     freeAllClients();
     if (config.threads) freeBenchmarkThreads();
+    olFreeScheduler(config.ol_sched);
+    config.ol_sched = NULL;
     if (config.current_sec_latency_histogram) hdr_close(config.current_sec_latency_histogram);
     if (config.latency_histogram) hdr_close(config.latency_histogram);
     if (config.rps_histogram) hdr_close(config.rps_histogram);
+    config.current_sec_latency_histogram = NULL;
+    config.latency_histogram = NULL;
+    config.rps_histogram = NULL;
 }
 
 /* Benchmark a single RESP-encoded command of length len. */
@@ -1450,10 +1744,12 @@ static benchmarkThread *createBenchmarkThread(int index) {
              config.precision,                           // Number of significant figures
              &thread->current_sec_latency_histogram);    // Pointer to initialise
     aeCreateTimeEvent(thread->el, 1, showThroughput, (void *)thread, NULL);
+    thread->ol_sched = config.openloop ? olCreateScheduler(thread->el, olThreadRate(index)) : NULL;
     return thread;
 }
 
 static void freeBenchmarkThread(benchmarkThread *thread) {
+    olFreeScheduler(thread->ol_sched);
     if (thread->el) aeDeleteEventLoop(thread->el);
     if (thread->latency_histogram) hdr_close(thread->latency_histogram);
     if (thread->current_sec_latency_histogram) hdr_close(thread->current_sec_latency_histogram);
@@ -1474,6 +1770,10 @@ static void freeBenchmarkThreads(void) {
 static void *execBenchmarkThread(void *ptr) {
     benchmarkThread *thread = (benchmarkThread *)ptr;
     aeMain(thread->el);
+    /* The loop can stop before the scheduler saw the end (e.g. freeClient()
+     * stopped it while the timer slept); do not count the time until join
+     * as backlog. */
+    if (thread->ol_sched && !thread->ol_sched->stopped_ns) thread->ol_sched->stopped_ns = nstime();
     /* Publish any batched completion residue: the final report reads
      * config.requests_finished after all threads are joined. */
     flushRequestsFinished();
@@ -1867,6 +2167,8 @@ int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--rps")) {
             if (lastarg) goto invalid;
             config.rps = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--open-loop")) {
+            config.openloop = 1;
         } else if (!strcmp(argv[i], "-u") && !lastarg) {
             parseUri(argv[++i], "valkey-benchmark", &config.conn_info, &config.tls);
             if (config.conn_info.hostport < 0 || config.conn_info.hostport > 65535) {
@@ -2099,7 +2401,7 @@ usage:
 
 
     printf(
-        "%s%s%s%s%s%s", /* Split to avoid strings longer than 4095 (-Woverlength-strings). */
+        "%s%s%s%s%s%s%s", /* Split to avoid strings longer than 4095 (-Woverlength-strings). */
         "Usage: valkey-benchmark [OPTIONS] [--] [COMMAND ARGS...]\n\n"
         "Simulates sending commands using multiple clients. The utility provides a\n"
         "default set of tests. You can run a subset of the tests using the -t option or\n"
@@ -2212,6 +2514,15 @@ usage:
         "                    All fields auto-detected with natural content lengths.\n"
         " --maxdocs <num>    Maximum number of documents to load from dataset file.\n"
         "                    Default: unlimited.\n",
+        " --open-loop        Make --rps open-loop: requests arrive as a Poisson process\n"
+        "                    that does not wait for replies, and latency is measured\n"
+        "                    from each request's intended send time, so queueing behind\n"
+        "                    slow replies is counted (no coordinated omission). Use\n"
+        "                    enough clients to cover rate x latency (Little's law).\n"
+        "                    To time arrivals to the microsecond, each event loop busy-\n"
+        "                    polls (100% of a core) whenever the next arrival is under\n"
+        "                    2 ms away, i.e. above ~500 rps per thread. Avoid running\n"
+        "                    it on the server's cores, or the spinning skews results.\n",
         tls_usage,
         rdma_usage,
         " --mptcp            Enable an MPTCP connection.\n"
@@ -2464,6 +2775,8 @@ int main(int argc, char **argv) {
     config.template_argc = 0;
     config.template_argv = NULL;
     config.has_field_placeholders = 0;
+    config.openloop = 0;
+    config.ol_sched = NULL;
     resetPlaceholders();
 
     i = parseOptions(argc, argv);
@@ -2519,6 +2832,15 @@ int main(int argc, char **argv) {
 
     if (config.mptcp && (config.ct != VALKEY_CONN_TCP)) {
         fprintf(stderr, "Options --mptcp is only supported by TCP\n");
+        exit(1);
+    }
+
+    if (config.openloop && config.rps <= 0) {
+        fprintf(stderr, "Option --open-loop requires --rps.\n");
+        exit(1);
+    }
+    if (config.openloop && (!config.keepalive || config.idlemode || config.fuzz_mode)) {
+        fprintf(stderr, "Option --open-loop cannot be used with -k 0, -I or --fuzz.\n");
         exit(1);
     }
 
@@ -2700,7 +3022,8 @@ int main(int argc, char **argv) {
     }
     if (config.csv) {
         printf("\"test\",\"rps\",\"avg_latency_ms\",\"min_latency_ms\",\"p50_latency_ms\",\"p95_latency_ms\",\"p99_"
-               "latency_ms\",\"p999_latency_ms\",\"max_latency_ms\"\n");
+               "latency_ms\",\"p999_latency_ms\",\"max_latency_ms\"%s\n",
+               config.openloop ? ",\"queued_pct\",\"backlog\"" : "");
     }
 
     if (config.fuzz_mode) {

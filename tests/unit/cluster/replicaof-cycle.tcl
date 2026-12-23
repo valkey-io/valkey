@@ -226,7 +226,7 @@ start_cluster 2 6 {tags {external:skip cluster tls:skip}} {
 # The same-shard stale check must not drop the current claims of a replica
 # without slots after a stale primary claim from it, such as a MEET built
 # before CLUSTER REPLICATE. It must still drop a stale replica claim from a
-# node that owns the shard's slots.
+# node that owns the shard's slots. A stale MEET primary claim is ignored.
 proc send_msg_from {obs type from_idx config_epoch primary_name} {
     set port [srv -$from_idx port]
     send_to_cluster_bus $obs [create_cluster_msg $type $::cid($from_idx) $port \
@@ -254,13 +254,23 @@ start_cluster 1 2 {tags {external:skip cluster tls:skip}} {
             # sends it after a configEpoch collision before CLUSTER REPLICATE.
             set epoch [expr {[CI $p cluster_current_epoch] + 5}]
             pause_process [srv -$x pid]
+            set loglines [count_log_lines -$p]
             send_msg_from $p $type $x $epoch {}
-            wait_for_condition 100 50 {
-                [view_has_flag $p $x master]
+            if {$type == $::CLUSTERMSG_TYPE_MEET} {
+                # A MEET with no slots and no shard id from a replica of the
+                # shard's slot owner is the handshake MEET X built while it
+                # was still a primary: P ignores its claim.
+                wait_for_log_messages -$p [list "*Ignore stale primary claim from $::cid($x)*"] $loglines 100 50
+                assert_equal $::cid($p) [view_primary_of $p $x]
+                assert_not_equal $epoch [dict get [cluster_get_node_by_id $p $::cid($x)] config_epoch]
             } else {
-                fail "stale primary claim was not applied"
+                wait_for_condition 100 50 {
+                    [view_has_flag $p $x master]
+                } else {
+                    fail "stale primary claim was not applied"
+                }
+                assert_equal $epoch [dict get [cluster_get_node_by_id $p $::cid($x)] config_epoch]
             }
-            assert_equal $epoch [dict get [cluster_get_node_by_id $p $::cid($x)] config_epoch]
             resume_process [srv -$x pid]
 
             # X's own replica claims carry P's epoch, which is lower.

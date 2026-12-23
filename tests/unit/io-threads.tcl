@@ -276,3 +276,52 @@ start_server {config "minimal.conf" tags {"scripting" "external:skip" "valgrind:
         assert_equal {PONG} [r ping]
     }
 }
+
+start_server {config "minimal.conf" tags {"scripting" "external:skip" "valgrind:skip"} overrides {enable-debug-command {yes} io-threads 5 io-threads-always-active yes busy-reply-threshold 1}} {
+    test {A command batched behind a busy script is answered before the script ends} {
+        set server_pid [s process_id]
+        set blocker [valkey_deferring_client]
+        set ev [valkey_deferring_client]
+        set rd [valkey_deferring_client]
+        test_defer_fail {catch {r script kill}}
+
+        for {set round 0} {$round < 20} {incr round} {
+            # Suspend the server so that the three commands are read at once. The
+            # sleep keeps the main thread away until the script and the ping are
+            # both read, so that they are processed as one batch.
+            pause_process $server_pid
+            $blocker debug sleep 0.02
+            $ev eval {while true do end} 0
+            $rd ping
+            resume_process $server_pid
+
+            # A ping ahead of the script in the batch gets PONG, and one behind
+            # it gets -BUSY. Read without blocking, since a ping left in the
+            # batch is only answered after the script ends.
+            set fd [$rd channel]
+            fconfigure $fd -blocking 0
+            wait_for_condition 100 50 {[gets $fd reply] > 0} else {
+                fail "No reply to a ping batched with a busy script at round $round"
+            }
+            fconfigure $fd -blocking 1
+            if {![string match {+PONG*} $reply]} {
+                assert_match {-BUSY*} $reply
+            }
+
+            wait_for_condition 50 100 {
+                [catch {r ping} e] == 1 && [string match {BUSY*} $e]
+            } else {
+                fail "Script did not become busy at round $round"
+            }
+            assert_equal {OK} [r script kill]
+            assert_error {*killed by user*} {$ev read}
+            # The sleep is rejected with -BUSY when it is behind the script.
+            catch {$blocker read}
+        }
+
+        foreach client [list $blocker $ev $rd] {
+            $client close
+        }
+        assert_equal {PONG} [r ping]
+    }
+}

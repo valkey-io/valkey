@@ -1376,6 +1376,7 @@ typedef struct ClientReplicationData {
     _Atomic(int) forkless_pending_close; /* Main thread asks the forkless save to hand this replica
                                           * back for closing. Atomic (relaxed) since both threads access it without a lock. */
     short replica_req;                   /* Replica requirements: REPLICA_REQ_* */
+    bool sync_from_replica;              /* Asked for a sync-from-replica snapshot. */
     uint64_t associated_rdb_client_id;   /* The client id of this replica's rdb connection */
     time_t rdb_client_disconnect_time;   /* Time of the first freeClient call on this client. Used for delaying free. */
     listNode *ref_repl_buf_node;         /* Referenced node of replication buffer blocks,
@@ -2407,6 +2408,8 @@ struct valkeyServer {
     int repl_serve_stale_data;            /* Serve stale data when link is down? */
     int repl_replica_ro;                  /* Replica is read only? */
     int repl_replica_ignore_maxmemory;    /* If true replicas do not evict. */
+    bool repl_dataset_authoritative;      /* Dataset established by an authoritative full sync. */
+    bool repl_full_sync_authoritative;    /* No unsafe settings during the current full sync. */
     time_t repl_down_since;               /* Unix time at which link with primary went down */
     int repl_disable_tcp_nodelay;         /* Disable TCP_NODELAY after SYNC? */
     int repl_mptcp;                       /* Use Multipath TCP for replica on client side */
@@ -2418,6 +2421,12 @@ struct valkeyServer {
                                            * when it receives an error on the replication stream */
     int repl_ignore_disk_write_error;     /* Configures whether replicas panic when unable to
                                            * persist writes to AOF. */
+
+    /* Sync-from-replica state of the joining replica. */
+    bool cluster_syncing_from_replica;                  /* Transient sync-from-replica is in progress. */
+    long long cluster_sync_from_replica_initial_offset; /* Offset applied when the RDB load ended. */
+    long long cluster_sync_from_replica_target_offset;  /* Offset to reach before the switch. */
+    time_t cluster_sync_from_replica_target_time;       /* When the target offset was reached, 0 before. */
 
     int repl_compression_advertised;             /* Compression algorithm advertised in the current upstream
                                                   * handshake, or REPL_COMPRESSION_CAPA_UNKNOWN before REPLCONF capa. */
@@ -2518,6 +2527,7 @@ struct valkeyServer {
     int cluster_require_full_coverage;                     /* If true, put the cluster down if
                                                               there is at least an uncovered slot.*/
     int cluster_replica_no_failover;                       /* Replica failover policy (NO/YES/IF_EMPTY). */
+    int cluster_prefer_sync_from_replica;                  /* Seed new cluster replicas from another replica. */
     char *cluster_announce_ip;                             /* IP address to announce on cluster bus. */
     char *cluster_announce_client_ipv4;                    /* IPv4 for clients, to announce on cluster bus. */
     char *cluster_announce_client_ipv6;                    /* IPv6 for clients, to announce on cluster bus. */
@@ -3548,6 +3558,13 @@ void freeReplicaReferencedReplBuffer(client *replica);
 void replicationFeedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc);
 void updateReplicasWaitingBgsave(int bgsaveerr, int type);
 void replicationCron(void);
+/* Start a sync from the replica at ip:port. */
+void replicationStartSyncFromReplica(char *ip, int port);
+/* Forget sync-from-replica state when the caller establishes its own target. */
+void replicationDiscardSyncFromReplica(void);
+void replicationStopServingSyncFromReplica(void);
+/* Switch from the replica to the primary after the replica's stream drains. */
+void replicationMaybeSwitchToPrimaryAfterSyncFromReplica(void);
 void replicationStartPendingFork(void);
 void replicationHandlePrimaryDisconnection(void);
 void replicationCachePrimary(client *c);

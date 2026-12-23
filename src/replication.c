@@ -473,18 +473,21 @@ int replicaRdbVersion(client *replica) {
     }
     /* Search the version map backwards to select the highest RDB version the
      * replica understands. */
+    int rdbver = 11;
     const int n = sizeof(RDB_VERSION_MAP) / sizeof(RDB_VERSION_MAP[0]);
     for (int i = n - 1; i >= 0; i--) {
         if (replica->repl_data->replica_version >= RDB_VERSION_MAP[i][1]) {
-            return RDB_VERSION_MAP[i][0];
+            rdbver = RDB_VERSION_MAP[i][0];
+            break;
         }
     }
-    /* Fallback to RDB 11, which was introduced in 7.2.
-     *
-     * 7.2 and older don't report their version. If no version was provided, we
-     * assume it's 7.2. We don't currently produce RDB 10 (7.0) and RDB 9
-     * (5.0--6.2). */
-    return 11;
+    /* A replica advertising REPLICA_CAPA_DURABLE_HANDOVER supports RDB 82
+     * durable handover opcodes even when its reported version precedes the
+     * RDB_VERSION_MAP entry (e.g. a backported 9.2.x replica). */
+    if ((replica->repl_data->replica_capa & REPLICA_CAPA_DURABLE_HANDOVER) && rdbver < 82) {
+        rdbver = 82;
+    }
+    return rdbver;
 }
 
 /* Replication: Primary side - connections association.

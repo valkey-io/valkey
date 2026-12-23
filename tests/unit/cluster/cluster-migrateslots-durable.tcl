@@ -1052,4 +1052,132 @@ start_cluster 3 3 {tags {external:skip cluster durable_handover} overrides {
         durable_verify_slot_keys $owner56 56 10 "mf56" $tag2
         assert_equal 0 [R $s2 CLUSTER COUNTKEYSINSLOT 56]
     }
+
+    if {!$::tls} {
+        test "RDB v82 is negotiated on REPLICA_CAPA_DURABLE_HANDOVER even for version 9.2.0" {
+            set s [durable_find_slot_owner 6 57]
+            set t [durable_find_slot_owner 6 6000]
+            set t_id [R $t CLUSTER MYID]
+            R $s CONFIG SET repl-diskless-sync yes
+            R $s CONFIG SET repl-diskless-sync-delay 0
+
+            proc durable_read_psync_rdb_magic {host port capa_cmd} {
+                set sock [socket $host $port]
+                fconfigure $sock -translation binary -buffering full
+                foreach cmd [list $capa_cmd "REPLCONF version 9.2.0"] {
+                    puts -nonewline $sock "$cmd\r\n"
+                    flush $sock
+                    assert_equal {+OK} [string trim [gets $sock]]
+                }
+                puts -nonewline $sock "PSYNC ? -1\r\n"
+                flush $sock
+                set line [string trim [gets $sock]]
+                assert_match "+FULLRESYNC *" $line
+                # Skip empty newline keepalives until the $EOF:<marker> or $<len> header.
+                while {1} {
+                    set hdr [string trim [gets $sock]]
+                    if {$hdr ne ""} break
+                }
+                assert_match {$*} $hdr
+                set magic [read $sock 9]
+                close $sock
+                return $magic
+            }
+
+            set host [srv [expr {-1 * $s}] host]
+            set port [srv [expr {-1 * $s}] port]
+
+            # Without durable-handover capability, a 9.2.0 replica still gets RDB 81.
+            assert_equal "VALKEY081" [durable_read_psync_rdb_magic $host $port "REPLCONF capa eof capa psync2"]
+
+            # With durable-handover capability, a 9.2.0 replica negotiates RDB 82
+            # and succeeds during an open Source PREPARE.
+            set tag [durable_populate_slot $s 57 10 "rdb82"]
+            R $s DEBUG SLOTMIGRATION HOLD-AT AFTER_PREPARE_BEFORE_GRANT
+            assert_equal OK [R $s CLUSTER MIGRATESLOTS SLOTSRANGE 57 57 NODE $t_id]
+            durable_wait_slot_job_state $s 57 EXPORT prepared
+
+            assert_equal "VALKEY082" [durable_read_psync_rdb_magic $host $port "REPLCONF capa eof capa psync2 capa durable-handover"]
+
+            R $s DEBUG SLOTMIGRATION HOLD-AT NONE
+            durable_wait_for_slot $t 57
+            durable_wait_slot_job_state $s 57 EXPORT success
+            durable_wait_slot_job_state $t 57 IMPORT success
+            wait_for_cluster_propagation
+            durable_verify_slot_keys $t 57 10 "rdb82" $tag
+        }
+    }
+
+    test "AOF replay of FINISH deletes stale keys for crashed export and aborted import even if slot is unassigned" {
+        set s [durable_find_slot_owner 6 58]
+        set t [durable_find_slot_owner 6 6000]
+        set s_id [R $s CLUSTER MYID]
+        set t_id [R $t CLUSTER MYID]
+
+        # 1) Source crashes at AFTER_SOURCE_FINISH_BEFORE_DELETE (keys still in AOF,
+        #    followed by FINISH success). Even if target's slot ownership is missing
+        #    from S's nodes.conf, replaying FINISH success deletes the exported keys
+        #    so S never adopts slot 58 back.
+        set tag1 [durable_populate_slot $s 58 15 "expdel58"]
+        set s_conf [file join [lindex [R $s CONFIG GET dir] 1] [lindex [R $s CONFIG GET cluster-config-file] 1]]
+        R $s DEBUG SLOTMIGRATION CRASH-AT AFTER_SOURCE_FINISH_BEFORE_DELETE
+        assert_equal OK [R $s CLUSTER MIGRATESLOTS SLOTSRANGE 58 58 NODE $t_id]
+        durable_wait_node_dead $s
+        durable_wait_slot_job_state $t 58 IMPORT success
+
+        # Strip target's slots from S's nodes.conf so slot 58 is unassigned on S.
+        set fp [open $s_conf r]; set lines [split [read $fp] "\n"]; close $fp
+        set out {}
+        foreach line $lines {
+            if {[string match "$t_id *" $line]} {
+                set line [join [lrange [split $line " "] 0 7] " "]
+            }
+            lappend out $line
+        }
+        set fp [open $s_conf w]; puts -nonewline $fp [join $out "\n"]; close $fp
+
+        durable_restart_node $s
+        assert_equal 0 [R $s CLUSTER COUNTKEYSINSLOT 58]
+        assert {![durable_is_slot_on_node $s 58]}
+        wait_for_cluster_propagation
+        wait_for_cluster_state ok
+        durable_verify_slot_keys $t 58 15 "expdel58" $tag1
+
+        # 2) Target crashes at AFTER_TARGET_ABORT_FINISH_BEFORE_DELETE (hidden keys
+        #    still in AOF, followed by FINISH failed). Even if S's slot ownership is
+        #    missing from T's nodes.conf, replaying FINISH failed deletes the aborted
+        #    import's keys so T never adopts slot 59.
+        set s2 [durable_find_slot_owner 6 59]
+        set s2_id [R $s2 CLUSTER MYID]
+        set t_conf [file join [lindex [R $t CONFIG GET dir] 1] [lindex [R $t CONFIG GET cluster-config-file] 1]]
+        set tag2 [durable_populate_slot $s2 59 15 "impdel59"]
+
+        R $s2 DEBUG SLOTMIGRATION HOLD-AT BEFORE_SOURCE_PREPARE
+        R $t DEBUG SLOTMIGRATION CRASH-AT AFTER_TARGET_ABORT_FINISH_BEFORE_DELETE
+        assert_equal OK [R $s2 CLUSTER MIGRATESLOTS SLOTSRANGE 59 59 NODE $t_id]
+        durable_wait_slot_job_state $t 59 IMPORT prepared
+
+        R $s2 CONFIG SET appendfsync everysec
+        R $s2 DEBUG SLOTMIGRATION HOLD-AT NONE
+        durable_wait_node_dead $t
+        R $s2 CONFIG SET appendfsync always
+
+        # Strip source's slots from T's nodes.conf so slot 59 is unassigned on T.
+        set fp [open $t_conf r]; set lines [split [read $fp] "\n"]; close $fp
+        set out {}
+        foreach line $lines {
+            if {[string match "$s2_id *" $line]} {
+                set line [join [lrange [split $line " "] 0 7] " "]
+            }
+            lappend out $line
+        }
+        set fp [open $t_conf w]; puts -nonewline $fp [join $out "\n"]; close $fp
+
+        durable_restart_node $t
+        assert_equal 0 [R $t CLUSTER COUNTKEYSINSLOT 59]
+        assert {![durable_is_slot_on_node $t 59]}
+        wait_for_cluster_propagation
+        wait_for_cluster_state ok
+        durable_verify_slot_keys $s2 59 15 "impdel59" $tag2
+    }
 }

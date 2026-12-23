@@ -1962,6 +1962,32 @@ void clusterCommandSyncSlotsFinish(client *c) {
 
     if (job->state == target_state) return;
 
+    /* Replaying a successful durable export or failed durable import from the
+     * AOF:
+     * - Successful durable export: the shard gave these slots away at this
+     *   point of the log, so keys loaded for them so far are not ours (still
+     *   in the AOF only if the process died between the FINISH fsync and
+     *   flushing the deletions).
+     * - Failed durable import: the import aborted and any hidden keys loaded
+     *   for it are stale (still in the AOF only if the process died between
+     *   FINISH failed fsync and deleting those keys). Without this, if the
+     *   slot has no owner in nodes.conf on restart, startup verification would
+     *   adopt the leftover keys.
+     * Nothing is propagated while loading. */
+    if (job->durable_handover && c->id == CLIENT_ID_AOF &&
+        ((target_state == SLOT_MIGRATION_JOB_SUCCESS && job->type == SLOT_MIGRATION_EXPORT) ||
+         (target_state == SLOT_MIGRATION_JOB_FAILED && job->type == SLOT_MIGRATION_IMPORT))) {
+        listIter li;
+        listNode *ln;
+        listRewind(job->slot_ranges, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotRange *range = ln->value;
+            for (int i = range->start_slot; i <= range->end_slot; i++) {
+                if (!isSlotPreservedByOtherMigration(i, job)) delKeysInSlot(i, 0, false, false);
+            }
+        }
+    }
+
     finishSlotMigrationJob(job, target_state, message);
 }
 
@@ -4036,6 +4062,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                 propagateSyncSlotsFinishWithState(job, SLOT_MIGRATION_JOB_SUCCESS);
                 job->finish_propagated = true;
             }
+            if (slotMigrationCheckFault("AFTER_SOURCE_FINISH_BEFORE_DELETE")) return;
 
             /* 3) Delete old keys THIRD, lift block (-MOVED), and execute any
              *    deferred full-shard replica migration. */

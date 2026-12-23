@@ -538,6 +538,10 @@ test "Raft proto: a leader that applies DEL_VOTER for itself steps down" {
         assert_equal "learner" [CI 0 cluster_raft_role]
         assert_equal 1 [CI 0 cluster_size]
 
+        # Entering a minority partition may have closed the old leader's link.
+        close $leader_fd
+        set leader_fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr $cid]
+
         # Without that commit, we still need its vote, but only once per term.
         raft_send $leader_fd "VOTE_REQ $fake_id 3 4 3"
         assert_equal "VOTE 3 0" [raft_recv_until $leader_fd "VOTE *"]

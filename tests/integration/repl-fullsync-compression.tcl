@@ -779,6 +779,41 @@ start_server {overrides {save "" rdbcompression lz4}} {
 start_server {overrides {save "" rdbcompression lz4 repl-diskless-load swapdb}} {
     set replica [srv 0 client]
 
+    # The announced size is untrusted input from the primary. A malformed,
+    # negative or overflowing bulk header must abort the sync with an explicit
+    # protocol error instead of being turned into a plausible size (a negative
+    # size used to crash the in-memory load and to issue a huge read on the
+    # disk path).
+    foreach {name announced} [list \
+        "empty size"       "" \
+        "non-numeric size" "x" \
+        "trailing garbage" "12x" \
+        "negative size"    "-1" \
+        "embedded NUL"     "12<NUL>x" \
+        "overflowing size" "99999999999999999999" \
+    ] {
+        test "Replica rejects bulk header with $name" {
+            set fake_pid ""
+            with_cleanup {
+                $replica replicaof no one
+                $replica flushall
+                set replica_loglines [count_log_lines 0]
+                lassign [start_fake_primary $compressed_payload $announced] fake_pid fake_port
+
+                $replica replicaof 127.0.0.1 $fake_port
+                wait_for_log_messages 0 {"*invalid RDB transfer size*"} \
+                    $replica_loglines 100 100
+
+                # The replica must stay alive and must not load the payload.
+                assert_equal {PONG} [$replica ping]
+                assert_equal 0 [$replica dbsize]
+            } {
+                $replica replicaof no one
+                if {$fake_pid ne ""} {catch {exec kill $fake_pid}}
+            }
+        }
+    }
+
     # Both size-framing mismatches decode a complete frame but fail the
     # consumed-equals-announced check: either fewer bytes arrive than announced,
     # or trailing bytes remain after the frame boundary.

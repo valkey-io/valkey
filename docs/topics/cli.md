@@ -164,6 +164,8 @@ This topic covers the different aspects of `valkey-cli`, starting from the simpl
 
 **`--json`**
 : Output in JSON format (default RESP3, use -2 if you want to use with RESP2).
+  RESP3 big numbers are printed as JSON numbers, or as JSON strings if they are
+  not valid JSON numbers (such as `007`).
 
 **`--quoted-json`**
 : Same as --json, but produce ASCII-safe quoted strings, not Unicode.

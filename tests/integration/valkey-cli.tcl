@@ -360,6 +360,28 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal "\"$reply\"" [run_cli -3 --json debug protocol attrib]
     } {} {needs:debug}
 
+    # A Lua table with a big_number field is sent as a RESP3 big number reply.
+    test_nontty_cli "RESP3 big number reply" {
+        set bignum "-1234567999999999999999999999999999999"
+        set bignum_script "return {big_number='$bignum'}"
+        set nested_bignum_script "return {1, {big_number='$bignum'}}"
+        assert_equal $bignum [run_cli -3 eval $bignum_script 0]
+        assert_equal $bignum [run_cli -3 --csv eval $bignum_script 0]
+        assert_equal $bignum [run_cli -3 --json eval $bignum_script 0]
+        assert_equal $bignum [run_cli -3 --quoted-json eval $bignum_script 0]
+        assert_equal "1\n$bignum" [run_cli -3 eval $nested_bignum_script 0]
+        assert_equal "1,$bignum" [run_cli -3 --csv eval $nested_bignum_script 0]
+        assert_equal "\[1,$bignum\]" [run_cli -3 --json eval $nested_bignum_script 0]
+    }
+
+    test_tty_cli "RESP3 big number reply" {
+        set bignum "-1234567999999999999999999999999999999"
+        set bignum_script "return {big_number='$bignum'}"
+        set nested_bignum_script "return {1, {big_number='$bignum'}}"
+        assert_equal "(big number) $bignum" [run_cli -3 eval $bignum_script 0]
+        assert_equal "1) (integer) 1\n2) (big number) $bignum" [run_cli -3 eval $nested_bignum_script 0]
+    }
+
     test_nontty_cli "--eval should not crash valkey-cli" {
         set scriptfile [write_tmpfile "return { 1 }"]
         assert_equal "1" [run_cli --eval $scriptfile]

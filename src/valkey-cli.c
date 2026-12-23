@@ -1779,6 +1779,7 @@ static sds cliFormatReplyTTY(valkeyReply *r, char *prefix) {
         break;
     case VALKEY_REPLY_INTEGER: out = sdscatprintf(out, "(integer) %lld\n", r->integer); break;
     case VALKEY_REPLY_DOUBLE: out = sdscatprintf(out, "(double) %s\n", r->str); break;
+    case VALKEY_REPLY_BIGNUM: out = sdscatprintf(out, "(big number) %s\n", r->str); break;
     case VALKEY_REPLY_STRING:
     case VALKEY_REPLY_VERB:
         /* If you are producing output for the standard output we want
@@ -1981,7 +1982,8 @@ static sds cliFormatReplyRaw(valkeyReply *r) {
         break;
     case VALKEY_REPLY_BOOL: out = sdscat(out, r->integer ? "(true)" : "(false)"); break;
     case VALKEY_REPLY_INTEGER: out = sdscatprintf(out, "%lld", r->integer); break;
-    case VALKEY_REPLY_DOUBLE: out = sdscatprintf(out, "%s", r->str); break;
+    case VALKEY_REPLY_DOUBLE:
+    case VALKEY_REPLY_BIGNUM: out = sdscatprintf(out, "%s", r->str); break;
     case VALKEY_REPLY_SET:
     case VALKEY_REPLY_ARRAY:
     case VALKEY_REPLY_PUSH:
@@ -2021,7 +2023,8 @@ static sds cliFormatReplyCSV(valkeyReply *r) {
         break;
     case VALKEY_REPLY_STATUS: out = sdscatrepr(out, r->str, r->len); break;
     case VALKEY_REPLY_INTEGER: out = sdscatprintf(out, "%lld", r->integer); break;
-    case VALKEY_REPLY_DOUBLE: out = sdscatprintf(out, "%s", r->str); break;
+    case VALKEY_REPLY_DOUBLE:
+    case VALKEY_REPLY_BIGNUM: out = sdscatprintf(out, "%s", r->str); break;
     case VALKEY_REPLY_STRING:
     case VALKEY_REPLY_VERB: out = sdscatrepr(out, r->str, r->len); break;
     case VALKEY_REPLY_NIL: out = sdscat(out, "NULL"); break;
@@ -2079,7 +2082,8 @@ static sds cliFormatReplyJson(sds out, valkeyReply *r, int mode) {
         break;
     case VALKEY_REPLY_STATUS: out = jsonStringOutput(out, r->str, r->len, mode); break;
     case VALKEY_REPLY_INTEGER: out = sdscatprintf(out, "%lld", r->integer); break;
-    case VALKEY_REPLY_DOUBLE: out = sdscatprintf(out, "%s", r->str); break;
+    case VALKEY_REPLY_DOUBLE:
+    case VALKEY_REPLY_BIGNUM: out = sdscatprintf(out, "%s", r->str); break;
     case VALKEY_REPLY_STRING:
     case VALKEY_REPLY_VERB: out = jsonStringOutput(out, r->str, r->len, mode); break;
     case VALKEY_REPLY_NIL: out = sdscat(out, "null"); break;

@@ -1516,6 +1516,7 @@ static void freeClusterNodes(void) {
     }
     zfree(config.cluster_nodes);
     config.cluster_nodes = NULL;
+    config.cluster_node_count = 0;
 }
 
 static clusterNode **addClusterNode(clusterNode *node) {
@@ -1599,6 +1600,7 @@ static int fetchClusterConfiguration(void) {
             }
             if (node->slots_count == 0) {
                 fprintf(stderr, "WARNING: Node %s:%d has no slots, skipping...\n", node->ip, node->port);
+                if (entry == NULL) freeClusterNode(node);
                 continue;
             }
             if (entry == NULL) {

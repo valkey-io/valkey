@@ -487,7 +487,8 @@ void sortCommandGeneric(client *c, int readonly) {
                     char *eptr;
                     errno = 0;
                     vector[j].u.score = valkey_strtod_sds(objectGetVal(byval), &eptr);
-                    if (eptr[0] != '\0' || errno == ERANGE || errno == EINVAL || isnan(vector[j].u.score)) {
+                    /* EINVAL is not an error here: it also means an empty string, which counts as 0. */
+                    if (eptr[0] != '\0' || errno == ERANGE || isnan(vector[j].u.score)) {
                         int_conversion_error = 1;
                     }
                 } else if (byval->encoding == OBJ_ENCODING_INT) {

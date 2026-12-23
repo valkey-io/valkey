@@ -1,0 +1,15 @@
+# An OpenSSL configuration that activates only the "null" provider, so no
+# algorithm implementation is reachable and EVP_MD_fetch("SHA256") fails. Used
+# to test that the server denies rather than falls back when the configured
+# provider cannot compute SHA-256.
+
+openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+
+[provider_sect]
+null = null_sect
+
+[null_sect]
+activate = 1

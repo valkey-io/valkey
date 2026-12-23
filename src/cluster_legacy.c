@@ -1178,16 +1178,19 @@ static int clusterSaveConfigImpl(sds content, bool from_bio, bool do_fsync) {
     latencyEndMonitor(latency);
     if (!from_bio) latencyAddSampleIfNeeded("cluster-config-write", latency);
     if (!from_bio) latencyTraceIfNeeded(cluster, cluster_config_write, latency);
-    if (do_fsync) {
-        latencyStartMonitor(latency);
-        if (valkey_fsync(fd) == -1) {
-            serverLog(LL_WARNING, "Could not sync tmp cluster config file: %s", strerror(errno));
-            goto cleanup;
-        }
-        latencyEndMonitor(latency);
-        if (!from_bio) latencyAddSampleIfNeeded("cluster-config-fsync", latency);
-        if (!from_bio) latencyTraceIfNeeded(cluster, cluster_config_fsync, latency);
+    /* Always sync the temp file before publishing it with rename(), whatever do_fsync says.
+     * A file system may commit the rename before the file's data, so after a crash or power
+     * loss nodes.conf can be empty or zero-filled: the node then starts with a new identity,
+     * or refuses to start at all. do_fsync only decides whether the rename itself is made
+     * durable below. */
+    latencyStartMonitor(latency);
+    if (valkey_fsync(fd) == -1) {
+        serverLog(LL_WARNING, "Could not sync tmp cluster config file: %s", strerror(errno));
+        goto cleanup;
     }
+    latencyEndMonitor(latency);
+    if (!from_bio) latencyAddSampleIfNeeded("cluster-config-fsync", latency);
+    if (!from_bio) latencyTraceIfNeeded(cluster, cluster_config_fsync, latency);
 
     /* Close the temp file before publishing it with rename(). A write error the
      * kernel deferred is reported by close() and by nothing before it, so a
@@ -1257,7 +1260,8 @@ static int clusterSaveConfig(bool use_bio, bool do_fsync) {
     /* The subsequent function will take ownership of the string and be responsible for freeing it. */
     sds content = clusterGenNodesConfContent();
     if (use_bio) {
-        /* We can actually always fsync the file in bio, but anyway lets follow the old code. */
+        /* clusterSaveConfigImpl() always syncs the temp file before the rename; do_fsync only
+         * decides whether the directory is synced after it. */
         bioCreateClusterConfigSaveJob(content, do_fsync);
         return C_OK;
     } else {

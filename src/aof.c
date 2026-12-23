@@ -2113,7 +2113,8 @@ void flushAppendOnlyFile(int force) {
                     size_t data_written = nwritten - hdr_len;
                     server.aof_retry_buf = sdscatlen(server.aof_retry_buf, server.aof_buf + data_written, sdslen(server.aof_buf) - data_written);
                 }
-                sdsclear(server.aof_buf);
+                sdsfree(server.aof_buf);
+                server.aof_buf = sdsempty();
                 if (integrity) server.aof_running_checksum = checksum;
                 if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
             }

@@ -554,6 +554,11 @@ enum {
 #define TLS_CLIENT_FIELD_CN 1
 #define TLS_CLIENT_FIELD_URI 2
 
+/* TLS certificate validation when TLS materials are loaded */
+#define TLS_CERT_VALIDATION_OFF 0  /* Skip load-time validity checks; handshake verification is unchanged */
+#define TLS_CERT_VALIDATION_LEAF 1 /* Check the configured leaf certificates */
+#define TLS_CERT_VALIDATION_ALL 2  /* Also check all CA certificates from the CA file/dir */
+
 /* Enable protected config/command */
 #define PROTECTED_ACTION_ALLOWED_NO 0
 #define PROTECTED_ACTION_ALLOWED_YES 1
@@ -1810,6 +1815,7 @@ typedef struct serverTLSContextConfig {
     char *alt_key_file;         /* Private key filename for alt_cert_file */
     char *alt_key_file_pass;    /* Optional password for alt_key_file */
     int client_auth_user;       /* Field to be used for automatic TLS authentication based on client TLS certificate */
+    int cert_validation;        /* TLS_CERT_VALIDATION_* checks applied when TLS materials are loaded */
     char *dh_params_file;
     char *ca_cert_file;
     char *ca_cert_dir;

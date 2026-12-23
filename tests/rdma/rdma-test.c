@@ -1002,6 +1002,70 @@ static void *test_routine(void *arg) {
     }
     printf("Valkey Over RDMA test thread[%d] GET %d KVs [OK]\n", tid, keys);
 
+    /* # round 5, test pipelined large replies + BLPOP + trailing PING.
+     * Exercises connRdmaEventHandler() when RX data arrives while a client is
+     * blocked and an IO-thread write is still pending or completed (regression
+     * test for read-loop livelock and ensuring trailing RX is not stranded). */
+    const size_t bigsize = 256 * 1024;
+    char bigkey[48];
+    snprintf(bigkey, sizeof(bigkey), "BIGVAL-%d", tid);
+    char *bigval = malloc(bigsize);
+    assert(bigval != NULL);
+    memset(bigval, 'B', bigsize);
+
+    size_t setcap = bigsize + 128;
+    char *setbuf = malloc(setcap);
+    assert(setbuf != NULL);
+    int setlen = snprintf(setbuf, setcap, "*3\r\n$3\r\nSET\r\n$%zu\r\n%s\r\n$%zu\r\n",
+                          strlen(bigkey), bigkey, bigsize);
+    memcpy(setbuf + setlen, bigval, bigsize);
+    memcpy(setbuf + setlen + bigsize, "\r\n", 2);
+    valkeyRdmaWrite(ctx, setbuf, setlen + bigsize + 2);
+    inbytes = valkeyRdmaReadFull(ctx, inbuf, strlen(okresp));
+    assert(inbytes == (int)strlen(okresp));
+    assert(!strncmp(okresp, inbuf, inbytes));
+
+    char *bigresp = malloc(bigsize + 32);
+    assert(bigresp != NULL);
+    char bigprex[32];
+    int bigprexlen = snprintf(bigprex, sizeof(bigprex), "$%zu\r\n", bigsize);
+    char blpopkey[48];
+    snprintf(blpopkey, sizeof(blpopkey), "NO_SUCH_LIST_%d", tid);
+    char pipebuf[2048];
+    int pipelen = 0;
+    for (int j = 0; j < 8; j++) {
+        pipelen += snprintf(pipebuf + pipelen, sizeof(pipebuf) - pipelen,
+                            "*2\r\n$3\r\nGET\r\n$%zu\r\n%s\r\n",
+                            strlen(bigkey), bigkey);
+    }
+    pipelen += snprintf(pipebuf + pipelen, sizeof(pipebuf) - pipelen,
+                        "*3\r\n$5\r\nBLPOP\r\n$%zu\r\n%s\r\n$4\r\n0.05\r\n",
+                        strlen(blpopkey), blpopkey);
+
+    const char *nilresp = "*-1\r\n";
+    for (int iter = 0; iter < 5; iter++) {
+        valkeyRdmaWrite(ctx, pipebuf, pipelen);
+        usleep((iter * 50) % 250);
+        valkeyRdmaWrite(ctx, pingcmd, strlen(pingcmd));
+
+        for (int j = 0; j < 8; j++) {
+            inbytes = valkeyRdmaReadFull(ctx, bigresp, bigprexlen + bigsize + 2);
+            assert(inbytes == (int)(bigprexlen + bigsize + 2));
+            assert(!strncmp(bigprex, bigresp, bigprexlen));
+            assert(bigresp[bigprexlen + bigsize] == '\r' && bigresp[bigprexlen + bigsize + 1] == '\n');
+        }
+        inbytes = valkeyRdmaReadFull(ctx, inbuf, strlen(nilresp));
+        assert(inbytes == (int)strlen(nilresp));
+        assert(!strncmp(nilresp, inbuf, inbytes));
+        inbytes = valkeyRdmaReadFull(ctx, inbuf, strlen(pingresp));
+        assert(inbytes == (int)strlen(pingresp));
+        assert(!strncmp(pingresp, inbuf, inbytes));
+    }
+    free(bigresp);
+    free(setbuf);
+    free(bigval);
+    printf("Valkey Over RDMA test thread[%d] pipelined GET+BLPOP+PING [OK]\n", tid);
+
     return NULL;
 }
 

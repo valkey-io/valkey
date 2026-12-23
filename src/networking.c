@@ -4640,9 +4640,12 @@ void parseInputBuffer(client *c) {
     /* The command queue must be emptied before parsing. */
     serverAssert(c->cmd_queue.len == 0);
 
-    /* Hold off transport read handlers for the duration of parsing (RDMA update_state
-     * may otherwise re-enter readQueryFromClient and corrupt cmd_queue). */
-    connection *conn = c->conn;
+    /* Hold off transport read handlers for the duration of parsing on the main
+     * thread (RDMA update_state may otherwise re-enter readQueryFromClient and
+     * corrupt cmd_queue). When parsing on an I/O thread, the main thread already
+     * set CONN_POSTPONE_READ before enqueueing the job and restores it on
+     * completion, so workers must not write postpone state concurrently. */
+    connection *conn = inMainThread() ? c->conn : NULL;
     if (conn) connSetPostponeUpdateState(conn, clientConnPostponeMaskFromIOState(c) | CONN_POSTPONE_READ);
 
     /* Determine request type when unknown. */

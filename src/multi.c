@@ -313,7 +313,7 @@ static int checkExecConditions(client *c) {
 void execCommand(client *c) {
     int j;
     robj **orig_argv;
-    int orig_argc, orig_argv_len;
+    int orig_argc, orig_argv_len, orig_slot, last_slot = -1;
     struct serverCommand *orig_cmd;
 
     if (!c->flag.multi) {
@@ -366,6 +366,7 @@ void execCommand(client *c) {
     orig_argv_len = c->argv_len;
     orig_argc = c->argc;
     orig_cmd = c->cmd;
+    orig_slot = c->slot;
     c->mstate->transaction_db_id = c->db->id;
     addReplyArrayLen(c, c->mstate->count);
     for (j = 0; j < c->mstate->count; j++) {
@@ -373,6 +374,11 @@ void execCommand(client *c) {
         c->argv = c->mstate->commands[j].argv;
         c->argv_len = c->mstate->commands[j].argv_len;
         c->cmd = c->realcmd = c->mstate->commands[j].cmd;
+        /* A script overwrites the caller's slot with the slot of the last
+         * command it called, so each command starts from the transaction's slot.
+         * Clients we must obey have no transaction slot and keep the one their
+         * commands backfill, the same as after the loop. */
+        if (!mustObeyClient(c)) c->slot = orig_slot;
 
         /* ACL permissions are also checked at the time of execution in case
          * they were changed after the commands were queued. */
@@ -404,6 +410,7 @@ void execCommand(client *c) {
 
             serverAssert(c->flag.blocked == 0);
         }
+        if (c->slot != -1) last_slot = c->slot;
 
         /* Commands may alter argc/argv, restore mstate. */
         c->mstate->commands[j].argc = c->argc;
@@ -423,6 +430,9 @@ void execCommand(client *c) {
     c->argv_len = orig_argv_len;
     c->argc = orig_argc;
     c->cmd = c->realcmd = orig_cmd;
+    /* A transaction with no slot takes the last one its commands set, which is
+     * how clients we must obey and keyless transactions running a script get theirs. */
+    c->slot = orig_slot != -1 ? orig_slot : last_slot;
     discardTransaction(c);
 
     server.in_exec = 0;

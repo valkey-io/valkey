@@ -246,7 +246,20 @@ start_server {tags {"acl external:skip"}} {
         catch {$rd read} e
         set e
     } {*NOPERM*channel*}
-    
+
+    test {PSUBSCRIBE pattern with an embedded NUL byte does not bypass channel permissions} {
+        r ACL setuser nulpsuser on nopass resetchannels &foo:1 +psubscribe
+        test_defer {r ACL deluser nulpsuser}
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd AUTH nulpsuser pass
+        assert_equal {OK} [$rd read]
+        $rd PSUBSCRIBE foo:1
+        assert_match {psubscribe foo:1 1} [$rd read]
+        $rd PSUBSCRIBE "foo:1\x00*"
+        assert_error {*NOPERM*channel*} {$rd read}
+    }
+
     test {Subscribers are killed when revoked of channel permission} {
         set rd [valkey_deferring_client]
         r ACL setuser psuser resetchannels &foo:1
@@ -302,6 +315,21 @@ start_server {tags {"acl external:skip"}} {
         assert_no_match {*deathrow*} [r CLIENT LIST]
         $rd close
     } {0}
+
+    test {Subscribers to a pattern with an embedded NUL byte are killed when revoked of permission} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        r ACL setuser psuser allchannels
+        test_defer {r ACL setuser psuser resetchannels}
+        $rd AUTH psuser pspass
+        assert_equal {OK} [$rd read]
+        $rd CLIENT SETNAME deathrow
+        assert_equal {OK} [$rd read]
+        $rd PSUBSCRIBE "foo:1\x00*"
+        assert_match "psubscribe foo:1\x00\\* 1" [$rd read]
+        r ACL setuser psuser resetchannels &foo:1
+        assert_no_match {*deathrow*} [r CLIENT LIST]
+    }
 
     test {Subscribers are pardoned if literal permissions are retained and/or gaining allchannels} {
         set rd [valkey_deferring_client]

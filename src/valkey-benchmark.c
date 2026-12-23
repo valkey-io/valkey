@@ -1516,13 +1516,14 @@ static void freeClusterNodes(void) {
     }
     zfree(config.cluster_nodes);
     config.cluster_nodes = NULL;
+    config.cluster_node_count = 0;
 }
 
 static clusterNode **addClusterNode(clusterNode *node) {
     int count = config.cluster_node_count + 1;
-    config.cluster_nodes =
-        zrealloc(config.cluster_nodes, count * sizeof(*config.cluster_nodes));
-    if (!config.cluster_nodes) return NULL;
+    clusterNode **nodes = zrealloc(config.cluster_nodes, count * sizeof(*config.cluster_nodes));
+    if (!nodes) return NULL;
+    config.cluster_nodes = nodes;
     config.cluster_nodes[config.cluster_node_count++] = node;
     return config.cluster_nodes;
 }
@@ -1532,6 +1533,7 @@ static int fetchClusterConfiguration(void) {
     valkeyContext *ctx = NULL;
     valkeyReply *reply = NULL;
     dict *nodes = NULL;
+    sds primary = NULL;
     const char *errmsg = "Failed to fetch cluster configuration";
     size_t i, j;
     ctx = getValkeyContext(config.ct, config.conn_info.hostip, config.conn_info.hostport);
@@ -1553,7 +1555,6 @@ static int fetchClusterConfiguration(void) {
         assert(r->elements >= 3);
         int from = r->element[0]->integer;
         int to = r->element[1]->integer;
-        sds primary = NULL;
         for (j = 2; j < r->elements; j++) {
             valkeyReply *nr = r->element[j];
             assert(nr->type == VALKEY_REPLY_ARRAY && nr->elements >= 3);
@@ -1561,7 +1562,10 @@ static int fetchClusterConfiguration(void) {
             assert(nr->element[2]->str != NULL);
 
             int is_primary = (j == 2);
-            if (is_primary) primary = sdsnew(nr->element[2]->str);
+            if (is_primary) {
+                sdsfree(primary);
+                primary = sdsnew(nr->element[2]->str);
+            }
             int is_cluster_option_only = (config.read_from_replica == FROM_PRIMARY_ONLY);
             if ((config.read_from_replica == FROM_REPLICA_ONLY && is_primary) || (is_cluster_option_only && !is_primary)) continue;
 
@@ -1599,19 +1603,23 @@ static int fetchClusterConfiguration(void) {
             }
             if (node->slots_count == 0) {
                 fprintf(stderr, "WARNING: Node %s:%d has no slots, skipping...\n", node->ip, node->port);
+                if (entry == NULL) freeClusterNode(node);
                 continue;
             }
             if (entry == NULL) {
-                dictReplace(nodes, node->name, node);
                 if (!addClusterNode(node)) {
+                    freeClusterNode(node);
                     success = 0;
                     goto cleanup;
                 }
+                dictReplace(nodes, node->name, node);
             }
         }
         sdsfree(primary);
+        primary = NULL;
     }
 cleanup:
+    sdsfree(primary);
     if (ctx) valkeyFree(ctx);
     if (!success) {
         if (config.cluster_nodes) freeClusterNodes();

@@ -4,9 +4,15 @@ require to be stored in RAM.
 The reported usage is the total of memory allocations for data and
 administrative overheads that a key and its value require.
 
-For nested data types, the optional `SAMPLES` option can be provided, where
-`count` is the number of sampled nested values. The samples are averaged to estimate the total size.
-By default, this option is set to `5`. To sample the all of the nested values, use `SAMPLES 0`.
+For aggregate data types (lists, sets, hashes, path hashes, sorted sets, and
+streams), the optional `SAMPLES` option can be provided, where `count` is the
+number of samples. Sets, hashes, path hashes, and sorted sets sample elements.
+Lists and streams sample internal nodes, each of which can hold many elements.
+The samples are averaged to estimate the total size. By default, this option is
+set to `5`. To sample everything, use `SAMPLES 0`. Module data types that
+implement the `mem_usage2` callback receive `count`, with `SAMPLES 0` passed as
+`LLONG_MAX`, and decide how to use it. The `SAMPLES` option has no effect on
+strings, whose size is always measured exactly.
 
 ## Reply
 

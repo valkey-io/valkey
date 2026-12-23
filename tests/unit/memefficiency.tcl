@@ -86,12 +86,28 @@ run_solo {defrag} {
         }
     }
 
+    # Adds a sample to the named list, all of it from one INFO reply: the event loop cycles the
+    # server has run, the allocations defrag has examined (moved or not) and the server's clock.
+    # Returns the CPU share that defrag runs at, which is 0 once it has stopped.
+    proc sample_defrag {samples_var} {
+        upvar 1 $samples_var samples
+        set info [r info]
+        lappend samples [list [getInfoProperty $info eventloop_cycles] \
+            [expr {[getInfoProperty $info active_defrag_hits] + [getInfoProperty $info active_defrag_misses]}] \
+            [getInfoProperty $info server_time_usec]]
+        return [getInfoProperty $info active_defrag_running]
+    }
+
     # Start defrag and wait for it to stop
     # The optional code block is executed after defrag has started
-    proc perform_defrag {{code_block {}}} {
+    # When sampling, returns a sample_defrag from before defrag starts, and then one per
+    # millisecond from when the code block ends until defrag stops
+    proc perform_defrag {{code_block {}} {sampling 0}} {
         r config set latency-monitor-threshold 5
         r latency reset
 
+        set samples {}
+        if {$sampling} {sample_defrag samples}
         set old_defrag_time [s total_active_defrag_time]
         r config set activedefrag yes
 
@@ -109,6 +125,12 @@ run_solo {defrag} {
         # Execute the passed in code block
         uplevel 1 $code_block
 
+        # A sample per millisecond leaves a cycle that does not yield in a step with few
+        # others.  The wait below reports a defrag that does not stop.
+        if {$sampling} {
+            wait_for_condition 200000 1 {[sample_defrag samples] == 0} else {}
+        }
+
         # Wait for the active defrag to stop working.
         wait_for_condition 150 200 {
             [s active_defrag_running] eq 0
@@ -123,6 +145,7 @@ run_solo {defrag} {
 
         r config set activedefrag no
         after 120 ;# ensure memory stats are current when function exits
+        return $samples
     }
 
     # Checks for any significant latency events
@@ -145,6 +168,40 @@ run_solo {defrag} {
             }
             assert {$max_latency <= $limit_ms}
         }
+    }
+
+    # Checks that defrag kept yielding: in the step between two samples it examined, for each
+    # cycle that it could run, at most 1/min_steps of what the pass examined.  It can run one
+    # cycle per event loop cycle, and the server lengthens the cycle that follows a wait.
+    proc validate_steps {samples min_steps} {
+        set cycle_us [lindex [r config get active-defrag-cycle-us] 1]
+        set share [lindex [r config get active-defrag-cycle-max] 1]
+        set examined [expr {[lindex $samples end 1] - [lindex $samples 0 1]}]
+        set max_step 0
+        set detail ""
+        lassign [lindex $samples 0] prev_cycles prev_examined prev_time
+        set wait_start $prev_time
+        foreach sample [lrange $samples 1 end] {
+            lassign $sample cycles total time
+            set step [expr {$total - $prev_examined}]
+            if {$step > 0} {
+                # The wait began no earlier than the sample before the last step with work.
+                # computeDefragCycleUs gives the cycle after it share * wait / (100 - share).
+                set waited [expr {max(0, $time - $wait_start)}]
+                set stretch [expr {double($share) * $waited / ((100 - $share) * $cycle_us)}]
+                set allowed [expr {$cycles - $prev_cycles + $stretch}]
+                if {$step / $allowed > $max_step} {
+                    set max_step [expr {$step / $allowed}]
+                    set detail "$step examined in [expr {$cycles - $prev_cycles}] event loop cycles, after at most $waited us"
+                }
+                set wait_start $prev_time
+            }
+            lassign $sample prev_cycles prev_examined prev_time
+        }
+        if {$::verbose} {
+            puts "Validating largest step ($max_step: $detail) is LT 1/$min_steps of the examined allocations ($examined)"
+        }
+        assert_lessthan_equal [expr {$max_step * $min_steps}] $examined $detail
     }
 
     # Validate expected fragmentation ratio
@@ -181,17 +238,28 @@ run_solo {defrag} {
     #    populate {code} - required, populates initial unfragmented data
     #    fragment {code} - required, fragments the populated data
     #    while_defragging {code} - optional, code executed after defrag has started
-    #    latency <ms> - optional, verifies the latency to a ms target (default 5)
+    #    latency <ms> - optional, verifies the latency to a ms target, and not the steps
+    #    steps <n> - optional, verifies that one cycle examines at most 1/n of the allocations
+    #                that defrag examines, see validate_steps (default 20)
     proc perform_defrag_test {name args} {
-        set opts(latency) 5
+        set opts(steps) 20
         set opts(while_defragging) {}
         array set opts $args
         assert {[info exists opts(populate)]}
         assert {[info exists opts(fragment)]}
+        set check_steps [expr {!$::no_latency && ![info exists opts(latency)]}]
 
         r config set active-defrag-threshold-lower 5
         r config set active-defrag-cycle-min 40
         r config set active-defrag-cycle-max 60
+        if {$check_steps} {
+            # At the lowest CPU share a cycle runs about every 10 ms, so that a sample per
+            # millisecond has it in a step of its own.  The short cycle keeps one cycle a
+            # small part of the tests that have the least to defrag.
+            r config set active-defrag-cycle-min 1
+            r config set active-defrag-cycle-max 1
+            r config set active-defrag-cycle-us 100
+        }
         r config set active-defrag-ignore-bytes 2500kb
         r config set maxmemory 0
 
@@ -229,11 +297,15 @@ run_solo {defrag} {
 
         set digest [debug_digest]
 
-        perform_defrag $opts(while_defragging)
+        set samples [perform_defrag $opts(while_defragging) $check_steps]
 
         log_frag "after defragging"
         validate_frag_ratio < 1.1
-        validate_latency $opts(latency)
+        if {$check_steps} {
+            validate_steps $samples $opts(steps)
+        } elseif {[info exists opts(latency)]} {
+            validate_latency $opts(latency)
+        }
 
         # verify the data isn't corrupted or changed
         set newdigest [debug_digest]
@@ -246,7 +318,7 @@ run_solo {defrag} {
         test $title {
             set n 200000
 
-            perform_defrag_test $title populate {
+            perform_defrag_test $title steps 50 populate {
                 # add a mass of string keys
                 set rd [valkey_deferring_client]
                 $rd client reply off
@@ -266,7 +338,7 @@ run_solo {defrag} {
                 }
                 $rd close
 
-                # use custom slower defrag speed to start so that while_defragging has time
+                # start in a CPU range of its own, so that while_defragging can verify changing it
                 r config set active-defrag-cycle-min 2
                 r config set active-defrag-cycle-max 3
             } while_defragging {
@@ -274,16 +346,18 @@ run_solo {defrag} {
                 set current_cpu [s active_defrag_running]
                 assert_range $current_cpu 2 3
 
-                # alter the CPU limits and check that they took effect
+                # alter the CPU limits, which take effect when the server cron runs next
                 r config set active-defrag-cycle-min 1
                 r config set active-defrag-cycle-max 1
                 after 120
                 # it's possible that defrag has already completed
                 assert {[s active_defrag_running] == 1}
 
-                # now bump up the CPU to finish quickly
-                r config set active-defrag-cycle-min 40
-                r config set active-defrag-cycle-max 60
+                if {$::no_latency} {
+                    # the steps are not validated, so bump up the CPU to finish quickly
+                    r config set active-defrag-cycle-min 40
+                    r config set active-defrag-cycle-max 60
+                }
             }
 
             # in standalone mode, test AOF loading too (using the remaining data from the section above)
@@ -299,6 +373,7 @@ run_solo {defrag} {
                 #       should expect longer latency measurements.
                 r config set active-defrag-cycle-min 50
                 r config set active-defrag-cycle-max 50
+                r config set active-defrag-cycle-us 500 ;# the default, which perform_defrag_test may lower
                 r config set activedefrag yes
                 # MULTI/EXEC so no defrag cycle starts between the load and disabling defrag
                 r multi
@@ -397,7 +472,7 @@ run_solo {defrag} {
             # number of total fields.  lists are progressively increasing sizes.
             set n 200000
 
-            perform_defrag_test $title latency 5 populate {
+            perform_defrag_test $title populate {
                 set rd [valkey_deferring_client]
                 $rd client reply off
                 set val [string repeat A 350]
@@ -550,7 +625,7 @@ run_solo {defrag} {
             # shrink the node size - it's hard to create frag with 4k nodes!
             r config set stream-node-max-bytes 128
 
-            perform_defrag_test $title populate {
+            perform_defrag_test $title steps 100 populate {
                 set rd [valkey_deferring_client]
                 $rd client reply off
                 set val [string repeat A 50]
@@ -733,7 +808,7 @@ run_solo {defrag} {
             set n_keys 40000
             set n_clients 24
 
-            perform_defrag_test $title populate {
+            perform_defrag_test $title steps 50 populate {
                 # Seed the keys that will be tracked. The values are sized so
                 # the main dictionary contributes some data, but the bulk of
                 # the retained memory is the tracking table itself.

@@ -371,11 +371,11 @@ proc spawn_server {executable config_file stdout stderr args} {
     return $pid
 }
 
-# Wait for actual startup, return 1 if port is busy, 0 otherwise
+# Wait for actual startup, return 1 if the server failed to listen, 0 otherwise.
 proc wait_server_started {executable config_file stdout stderr pid} {
     set checkperiod 100; # Milliseconds
     set maxiter [expr {120*1000/$checkperiod}] ; # Wait up to 2 minutes.
-    set port_busy 0
+    set listen_failed 0
     while 1 {
         if {[regexp -- " PID: $pid.*Server initialized" [exec cat $stdout]]} {
             break
@@ -390,10 +390,9 @@ proc wait_server_started {executable config_file stdout stderr pid} {
             break
         }
 
-        # Check if the port is actually busy and the server failed
-        # for this reason.
+        # This message also covers bind failures other than port collisions.
         if {[regexp {Failed listening on port} [exec cat $stdout]]} {
-            set port_busy 1
+            set listen_failed 1
             break
         }
 
@@ -404,7 +403,7 @@ proc wait_server_started {executable config_file stdout stderr pid} {
             break
         }
     }
-    return $port_busy
+    return $listen_failed
 }
 
 proc dump_server_log {srv} {
@@ -661,9 +660,12 @@ proc start_server {options {code undefined}} {
     # to get the current count of ready logs
     set previous_ready_count [count_message_lines $stdout "Ready to accept"]
 
-    # We need a loop here to retry with different ports.
-    set server_started 0
-    while {$server_started == 0} {
+    # A port can be taken after the availability check. Limit retries because
+    # a listening failure can also be caused by a persistent bind error.
+    set max_startup_attempts 5
+    set serverisup 0
+    set err {}
+    for {set attempt 1} {$attempt <= $max_startup_attempts} {incr attempt} {
         if {$::verbose} {
             puts -nonewline "=== ($tags) Starting server on ${::host}:${port} "
         }
@@ -672,18 +674,24 @@ proc start_server {options {code undefined}} {
 
         set pid [spawn_server $executable $config_file $stdout $stderr $args]
 
-        # check that the server actually started
-        set port_busy [wait_server_started $executable $config_file $stdout $stderr $pid]
+        if {[wait_server_started $executable $config_file $stdout $stderr $pid]} {
+            if {$attempt == $max_startup_attempts} {
+                set err "Server failed to listen after $attempt attempts.\n"
+                break
+            }
+            if {[catch {
+                set port [find_available_port $::baseport $::portcount]
+                if {$::tls} {
+                    set pport [find_available_port $::baseport $::portcount]
+                }
+            } port_error]} {
+                set err "$port_error\n"
+                break
+            }
 
-        # Sometimes we have to try a different port, even if we checked
-        # for availability. Other test clients may grab the port before we
-        # are able to do it for example.
-        if {$port_busy} {
             set previous_ready_count 0
-            puts "Port $port was already busy, trying another port..."
-            set port [find_available_port $::baseport $::portcount]
+            puts "Server failed to listen, trying port $port..."
             if {$::tls} {
-                set pport [find_available_port $::baseport $::portcount]
                 dict set config port $pport
                 dict set config "tls-port" $port
             } else {
@@ -695,7 +703,7 @@ proc start_server {options {code undefined}} {
             # output of the failed server.
             close [open $stdout "w"]
 
-            continue; # Try again
+            continue
         }
 
         if {$::valgrind} {set retrynum 1000} else {set retrynum 100}
@@ -709,15 +717,15 @@ proc start_server {options {code undefined}} {
             puts ""
         }
 
-        if {!$serverisup} {
-            set err {}
-            append err [exec cat $stdout] "\n" [exec cat $stderr]
-            start_server_error $executable $config_file $err
-            set ::singledb $old_singledb
-            set ::tags [lrange $::tags 0 end-[llength $tags]]
-            return
-        }
-        set server_started 1
+        break
+    }
+
+    if {!$serverisup} {
+        append err [exec cat $stdout] "\n" [exec cat $stderr]
+        start_server_error $executable $config_file $err
+        set ::singledb $old_singledb
+        set ::tags [lrange $::tags 0 end-[llength $tags]]
+        return
     }
 
     # setup properties to be able to initialize a client object

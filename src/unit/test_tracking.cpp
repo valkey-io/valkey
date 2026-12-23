@@ -42,9 +42,12 @@ static uint64_t sweep_checks_per_clock;
 
 /* Fake monotonic clock installed for the whole suite. The scheduler test
  * advances it explicitly; the step tests rely on EXPIRED_DEADLINE always
- * being in the past. */
+ * being in the past. A test in which work has to take time sets
+ * fakeMonotimeStepUs: the clock then advances by that much on every read. */
 static monotime fakeMonotimeUs;
+static monotime fakeMonotimeStepUs;
 static monotime fakeGetMonotonicUs(void) {
+    fakeMonotimeUs += fakeMonotimeStepUs;
     return fakeMonotimeUs;
 }
 static monotime (*origGetMonotonicUs)(void);
@@ -180,6 +183,7 @@ class TrackingTest : public ::testing::Test {
 
     void SetUp() override {
         fakeMonotimeUs = 1000000;
+        fakeMonotimeStepUs = 0;
         sweep_checks_per_clock = (uint64_t)unitTestOnly_trackingSweepChecksPerClock();
         num_fake_clients = 0;
         test_clients_index = raxNew();
@@ -725,4 +729,97 @@ TEST_F(TrackingTest, SweeperPreservesLiveIds) {
     uint64_t actual = countIdsAndCheckLive(tt, &all_live);
     EXPECT_EQ(actual, (uint64_t)5);
     EXPECT_EQ(all_live, 1);
+}
+
+/* tracking-table-max-keys when every command reads more new keys than one
+ * eviction time slice evicts. Each round is one command as the server runs
+ * it: processCommand() limits the table, then call() remembers the keys the
+ * command read. The clock advances 10 microseconds per read, so that is what
+ * one eviction takes. The table may overshoot the limit by a few commands'
+ * worth of keys while eviction catches up, but it must not grow with the
+ * number of commands. */
+TEST_F(TrackingTest, MaxKeysBoundsTableWhenReadsOutpaceEviction) {
+    const int keys_per_cmd = 100;
+    const int num_cmds = 200;
+    const size_t max_keys = 100;
+    size_t saved_max_keys = server.tracking_table_max_keys;
+    server.tracking_table_max_keys = max_keys;
+
+    /* A read command whose arguments are all keys, declared as MGET's are. */
+    keySpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.flags = CMD_KEY_RO | CMD_KEY_ACCESS;
+    spec.begin_search_type = KSPEC_BS_INDEX;
+    spec.bs.index.pos = 1;
+    spec.find_keys_type = KSPEC_FK_RANGE;
+    spec.fk.range.lastkey = -1;
+    spec.fk.range.keystep = 1;
+    struct serverCommand cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.arity = -2;
+    cmd.key_specs = &spec;
+    cmd.key_specs_num = 1;
+
+    /* The reader's tracking flag stays clear, so evicting its keys sends no
+     * invalidation: it has no connection to send one to. */
+    client *reader = newLiveClient(1);
+    robj *argv[keys_per_cmd + 1];
+    reader->cmd = &cmd;
+    reader->argv = argv;
+    reader->argc = keys_per_cmd + 1;
+
+    fakeMonotimeStepUs = 10;
+    uint64_t peak_keys = 0;
+    for (int j = 0; j < num_cmds; j++) {
+        trackingLimitUsedSlots();
+        argv[0] = createStringObject("mget", 4);
+        for (int i = 1; i <= keys_per_cmd; i++) {
+            char name[32];
+            int len = snprintf(name, sizeof(name), "key:%d:%d", j, i);
+            argv[i] = createStringObject(name, (size_t)len);
+        }
+        trackingRememberKeys(reader, reader);
+        for (int i = 0; i <= keys_per_cmd; i++) decrRefCount(argv[i]);
+        if (trackingGetTotalKeys() > peak_keys) peak_keys = trackingGetTotalKeys();
+    }
+
+    /* EXPECT (not ASSERT) so the limit below is restored on failure. */
+    EXPECT_LE(peak_keys, (uint64_t)max_keys + 10 * (uint64_t)keys_per_cmd);
+
+    server.tracking_table_max_keys = saved_max_keys;
+}
+
+/* tracking-table-max-keys when the table is over the limit and no command
+ * read a new key since the last call, as after the limit is lowered: every
+ * call stops on time, however far over the limit the table is. One clock
+ * read takes a second here, longer than a call may spend, so a call evicts
+ * one key. */
+TEST_F(TrackingTest, MaxKeysEvictionStopsOnTimeWhenNoKeysWereAdded) {
+    rax *tt = *unitTestOnly_getTrackingTable();
+    const int total_keys = 300;
+    const int num_calls = 5;
+    size_t saved_max_keys = server.tracking_table_max_keys;
+    server.tracking_table_max_keys = 100;
+
+    /* The table is empty, so this call only forgets what earlier calls left
+     * in the function's state. */
+    trackingLimitUsedSlots();
+
+    uint64_t dead_id = 1; /* no client -> evicting the key sends nothing */
+    for (int i = 0; i < total_keys; i++) {
+        char kn[16];
+        snprintf(kn, sizeof(kn), "key%03d", i);
+        trackKeyIds(tt, kn, &dead_id, 1);
+    }
+    EXPECT_EQ(trackingGetTotalKeys(), (uint64_t)total_keys);
+
+    /* EXPECT (not ASSERT) so the limit below is restored on failure. */
+    fakeMonotimeStepUs = 1000000;
+    for (int j = 1; j <= num_calls; j++) {
+        trackingLimitUsedSlots();
+        EXPECT_EQ(trackingGetTotalKeys(), (uint64_t)(total_keys - j));
+    }
+    EXPECT_EQ(trackingGetTotalItems(), (uint64_t)(total_keys - num_calls));
+
+    server.tracking_table_max_keys = saved_max_keys;
 }

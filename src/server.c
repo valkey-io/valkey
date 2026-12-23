@@ -4278,6 +4278,10 @@ void call(client *c, int flags) {
 
     long long dirty;
     struct ClientFlags client_old_flags = c->flag;
+    static_assert(CMD_CALL_PROPAGATE_AOF == PROPAGATE_AOF && CMD_CALL_PROPAGATE_REPL == PROPAGATE_REPL,
+                  "call() flags must match the propagation targets");
+    int old_call_propagate_flags = server.call_propagate_flags;
+    server.call_propagate_flags = flags & CMD_CALL_PROPAGATE;
 
     struct serverCommand *real_cmd = c->realcmd;
     if (server.bio_aof_offload_enabled) recordReplOffsetBaseline(c);
@@ -4558,6 +4562,7 @@ void call(client *c, int flags) {
     }
 
     server.executing_client = prev_client;
+    server.call_propagate_flags = old_call_propagate_flags;
     server.in_call--;
 }
 

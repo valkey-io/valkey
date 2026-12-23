@@ -12287,6 +12287,13 @@ float VM_GetUsedMemoryRatio(void) {
     return level;
 }
 
+/* Return the amount of memory remaining before hitting the maxmemory limit.
+ * The amount returned might be negative if we are already over the limit. */
+long long VM_GetRemainingMemory(void) {
+    if (!server.maxmemory) return LLONG_MAX; /* No limit. */
+    return (long long)server.maxmemory - (long long)zmalloc_used_memory();
+}
+
 /* --------------------------------------------------------------------------
  * ## Scanning keyspace and hashes
  * -------------------------------------------------------------------------- */
@@ -16148,6 +16155,7 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(SignalKeyAsReady);
     REGISTER_API(GetBlockedClientReadyKey);
     REGISTER_API(GetUsedMemoryRatio);
+    REGISTER_API(GetRemainingMemory);
     REGISTER_API(MallocSize);
     REGISTER_API(MallocUsableSize);
     REGISTER_API(MallocSizeString);

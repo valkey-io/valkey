@@ -791,7 +791,7 @@ static void clusterLegacyHandleServerShutdown(void) {
  * 6) The new configuration is saved and the cluster state updated.
  * 7) If the node was a replica, the whole data set is flushed away.
  * 8) If it is a hard reset or the node was a replica: a new Shard ID is generated. */
-static void clusterLegacyReset(int hard) {
+static void clusterLegacyReset(int hard, void *ctx, void (*callback)(void *ctx, const char *error)) {
     dictIterator *di;
     dictEntry *de;
     int j;
@@ -867,6 +867,7 @@ static void clusterLegacyReset(int hard) {
 
     /* Make sure to persist the new config and update the state. */
     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_FSYNC_CONFIG);
+    callback(ctx, NULL);
 }
 
 /* -----------------------------------------------------------------------------

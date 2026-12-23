@@ -3293,8 +3293,9 @@ test "Raft proto: a reset node still ignores its old cluster after a restart" {
         set a_cid 00000000000000aa
         raft_join_fake_cluster $cport $a_id $a_addr $a_cid $node_addr
 
-        # The new cluster ID is saved, and that the node is new.
-        R 0 cluster reset
+        # The new cluster ID is saved, and that the node is new. Its leader
+        # is gone, so only a hard reset goes ahead.
+        R 0 cluster reset hard
         set node_id [R 0 CLUSTER MYID]
         set node_cid [CI 0 cluster_raft_cluster_id]
         restart_server 0 true false
@@ -3759,6 +3760,41 @@ test "Raft proto: CLUSTER MEET of a node removed from its cluster fails" {
         assert_equal leader [CI 0 cluster_raft_role]
         $rd close
         close $fd_p
+    }
+}
+
+test "Raft proto: CLUSTER RESET goes on when the leader says the node isn't a member" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set a_id [string repeat "d" 40]
+        set a_cid 00000000000000aa
+        set listen_a [raft_listen a_cport]
+        set a_addr "127.0.0.1:[expr {$a_cport - 10000}]@$a_cport,,tls-port=0,shard-id=[string repeat b 40]"
+
+        # A forms a 2-node cluster and leads it.
+        set fd_a [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr $a_cid]
+        raft_send $fd_a "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd_a]
+        raft_send $fd_a "AE $a_id 1 0 0 2 0 2\n1 NODE_JOIN $a_id $a_addr voter\n1 NODE_JOIN $node_id $node_addr voter"
+        assert_equal "JOINED $a_cid" [raft_recv $fd_a]
+        assert_match "AE_ACK *" [raft_recv $fd_a]
+        set out_a [raft_accept $listen_a]
+        assert_match "HELLO *" [raft_recv $out_a]
+        raft_send $out_a "HI $a_id $a_addr $a_cid"
+
+        # A already removed the node, which missed the commit.
+        set rd [valkey_deferring_client]
+        $rd CLUSTER RESET
+        set propose [raft_recv_until $out_a "PROPOSE NODE_FORGET *"]
+        set entry [string range $propose [string length "PROPOSE "] end]
+        raft_send $out_a "UNCHANGED 5 $entry"
+        assert_equal {OK} [$rd read]
+        assert_equal 1 [CI 0 cluster_known_nodes]
+        assert_not_equal $node_id [R 0 CLUSTER MYID]
+        $rd close
+        foreach fd [list $fd_a $out_a] {close $fd}
     }
 }
 

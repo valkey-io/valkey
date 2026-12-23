@@ -192,6 +192,15 @@ typedef struct {
     void (*callback)(void *ctx, const char *error);
 } raftPendingMeet;
 
+/* CLUSTER RESET waiting for our NODE_FORGET to commit. */
+typedef struct {
+    int hard;
+    bool was_replica;
+    bool left; /* Reset in beforeSleep. */
+    void *ctx;
+    void (*callback)(void *ctx, const char *error);
+} raftPendingReset;
+
 /* --------------------------------------------------------------------------
  * Protocol-specific state (stored in clusterState.protocol_data)
  * -------------------------------------------------------------------------- */
@@ -229,6 +238,8 @@ typedef struct {
     list *deferred_meets; /* MEETs we answer once we're in a multi-member cluster, "<node-id> fresh|cluster" (sds) */
 
     clusterLink *processing_link; /* Link whose message is being processed, or NULL */
+
+    raftPendingReset *pending_reset; /* CLUSTER RESET leaving the cluster, or NULL */
 
     /* Deferred work for beforeSleep. */
     unsigned int todo_update_slot_coverage : 1;
@@ -279,6 +290,7 @@ typedef struct {
     uint64_t transfer_term;
     mstime_t transfer_deadline; /* 0 = no transfer in progress */
     int transfer_sent;          /* TIMEOUT_NOW was sent, wait for the election */
+    uint64_t transfer_received_term; /* Term of the election we started on TIMEOUT_NOW */
 
     /* Manual failover state (on the replica side) */
     mstime_t mf_end;             /* Timeout for manual failover, 0 = not in progress */
@@ -558,6 +570,7 @@ static uint64_t raftLogLastTerm(void);
 static int clusterRaftCanGrantVote(clusterRaftState *rs, uint64_t candidate_last_index, uint64_t candidate_last_term);
 static void clusterRaftStartElection(void);
 static int clusterRaftRequestLeaderTransfer(void);
+static void clusterRaftFinishReset(void);
 static void clusterRaftMaybeSendTimeoutNow(void);
 static void raftSetVerifiedIndex(uint64_t msg_term, uint64_t verified_index, bool force);
 static int clusterRaftLeaderHasFreshQuorum(mstime_t now);
@@ -1328,7 +1341,9 @@ static raftPendingProposal *clusterRaftPropose(sds entry, void *ctx, void (*call
     if (rs->role == RAFT_ROLE_LEADER && clusterRaftQuorumChangeStatus(type, data, &same_index) != RAFT_QC_SAME) {
         /* Pre-validate on the leader to reject obviously stale/invalid proposals. */
         pre_result = clusterRaftPreValidate(type, data, &prevalidation);
-        if (!prevalidation.retry_after && pre_result != RAFT_RESULT_OK && pre_result != RAFT_RESULT_UNCHANGED) {
+        if (pre_result == RAFT_RESULT_LEADER_TRANSFER && clusterRaftRequestLeaderTransfer()) {
+            /* Kept pending, and sent to the new leader. */
+        } else if (!prevalidation.retry_after && pre_result != RAFT_RESULT_OK && pre_result != RAFT_RESULT_UNCHANGED) {
             if (callback) callback(ctx, raftProposalResultMsg(pre_result));
             sdsfree(data);
             return NULL;
@@ -1362,7 +1377,7 @@ static raftPendingProposal *clusterRaftPropose(sds entry, void *ctx, void (*call
         if (pp->retry_after) clusterRaftScheduleRetryAfter();
     }
 
-    if (rs->role == RAFT_ROLE_LEADER && clusterRaftTransferSent()) {
+    if (rs->role == RAFT_ROLE_LEADER && (clusterRaftTransferSent() || pre_result == RAFT_RESULT_LEADER_TRANSFER)) {
         /* Kept pending, and retried after the transfer. */
         sdsfree(data);
     } else if (pre_result == RAFT_RESULT_UNCHANGED) {
@@ -1976,6 +1991,11 @@ static int clusterRaftProcessUnchanged(clusterLink *link, int argc, sds *argv) {
     if (type < 0 || index == 0) return 1;
     if (index > rs->max_unchanged_index) rs->max_unchanged_index = index;
     sds data = (argc > 3) ? sdsjoinsds(argv + 3, argc - 3, " ", 1) : sdsempty();
+    /* Our own NODE_FORGET: we aren't a member anymore, so there is nothing
+     * more for us to apply. */
+    if (type == RAFT_ENTRY_NODE_FORGET && sdslen(data) >= CLUSTER_NAMELEN &&
+        memcmp(data, myself->name, CLUSTER_NAMELEN) == 0 && rs->last_applied > 0)
+        index = rs->last_applied;
     listIter li;
     listNode *ln;
     listRewind(rs->pending_proposals, &li);
@@ -3869,6 +3889,7 @@ static void clusterRaftRetryProposals(int include_pending) {
                     clusterRaftScheduleRetryAfter();
                     continue;
                 }
+                if (pre_result == RAFT_RESULT_LEADER_TRANSFER && clusterRaftRequestLeaderTransfer()) continue;
                 clusterRaftFinishPendingProposal(ln, raftProposalResultMsg(pre_result));
                 continue;
             }
@@ -4354,6 +4375,7 @@ static void clusterRaftUpdateState(void) {
 
 static void clusterRaftBeforeSleep(bool blocked) {
     clusterRaftState *rs = RAFT_STATE();
+    clusterRaftFinishReset();
     clusterRaftSyncSlotChangePending();
 
     if (rs->todo_connect_nodes) {
@@ -4567,6 +4589,7 @@ static void clusterRaftHandleServerShutdown(void) {
     }
     listRelease(rs->pending_meets);
     listRelease(rs->deferred_meets);
+    zfree(rs->pending_reset);
     listRelease(rs->pending_reads);
     /* Free raft log. */
     for (uint64_t i = 0; i < rs->log_count; i++) {
@@ -4671,6 +4694,7 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
             serverLog(LL_NOTICE, "Received TIMEOUT_NOW (term %llu), starting election.",
                       (unsigned long long)term);
             clusterRaftStartElection();
+            rs->transfer_received_term = rs->current_term;
         }
     } else if (!strcasecmp(argv[0], "FAILOVER_PREPARE")) {
         /* Primary side: pause writes for coordinated failover. */
@@ -5829,9 +5853,34 @@ static RaftProposalResult clusterRaftApplyDelVoter(sds data, int validate_only) 
     return RAFT_RESULT_OK;
 }
 
+/* Queue a commit AE to a node that we delete next. Flush it unless this is
+ * processing_link: WriteHandler may free that link while the packet handler
+ * still holds it. */
+static void clusterRaftSendCommitBeforeDelete(clusterNode *node) {
+    clusterRaftState *rs = RAFT_STATE();
+    clusterLink *out = node->link && RAFT_NODE(node)->hi_received ? node->link : node->inbound_link;
+    if (!out || !out->conn) return;
+    /* Deleted next: also resend the entries in flight. */
+    if (RAFT_NODE(node)->replicating) RAFT_NODE(node)->next_index = RAFT_NODE(node)->match_index + 1;
+    clusterRaftSendAppendEntries(out, node);
+    if (out != rs->processing_link) clusterWriteHandler(out->conn);
+}
+
 /* Become a learner and drop all peers so we do not campaign or HELLO back. */
 static void clusterRaftForgetMyself(void) {
     clusterRaftState *rs = RAFT_STATE();
+
+    /* A leader leaves once its removal is committed (Raft thesis 4.2.2). Tell
+     * the others, so they elect a new leader without it. */
+    if (rs->role == RAFT_ROLE_LEADER) {
+        dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            clusterNode *node = dictGetVal(de);
+            if (node != myself && !(node->flags & CLUSTER_NODE_JOINING)) clusterRaftSendCommitBeforeDelete(node);
+        }
+        dictReleaseIterator(di);
+    }
 
     myself->flags |= CLUSTER_NODE_LEARNER;
     rs->role = RAFT_ROLE_LEARNER;
@@ -5911,10 +5960,22 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidation
         goto reject;
     }
 
-    if (prevalidation) {
-        if (node == myself) result = RAFT_RESULT_LEADER_TRANSFER;
-        goto done;
+    if (prevalidation && node == myself) {
+        if (rs->pending_reset && (server.cluster->size > 2 || !clusterRaftHasPeerMembers())) {
+            /* Our own CLUSTER RESET: commit it, then step down. */
+        } else if (rs->pending_reset && server.cluster->size == 2 &&
+                   rs->transfer_received_term == rs->current_term) {
+            /* The other voter handed leadership to us, so it is leaving too.
+             * Handing it back would go on forever. Wait for its removal. */
+            prevalidation->retry_after = rs->last_applied + 1;
+            result = RAFT_RESULT_RETRY_AFTER;
+        } else {
+            /* With one other voter, it would need the commit of our removal
+             * to win an election, so hand off leadership first. */
+            result = RAFT_RESULT_LEADER_TRANSFER;
+        }
     }
+    if (prevalidation) goto done;
 
     if (node == myself) {
         clusterRaftForgetMyself();
@@ -5926,18 +5987,7 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidation
     memcpy(shard_id, node->shard_id, CLUSTER_NAMELEN);
     bool was_voter = nodeIsVoter(node);
 
-    /* Queue a commit AE. Flush it unless this is processing_link: WriteHandler
-     * may free that link while the packet handler still holds it. */
-    clusterLink *out = NULL;
-    if (rs->role == RAFT_ROLE_LEADER) {
-        out = node->link && RAFT_NODE(node)->hi_received ? node->link : node->inbound_link;
-        if (out && out->conn) {
-            /* Deleted next: also resend the entries in flight. */
-            if (RAFT_NODE(node)->replicating) RAFT_NODE(node)->next_index = RAFT_NODE(node)->match_index + 1;
-            clusterRaftSendAppendEntries(out, node);
-            if (out != rs->processing_link) clusterWriteHandler(out->conn);
-        }
-    }
+    if (rs->role == RAFT_ROLE_LEADER) clusterRaftSendCommitBeforeDelete(node);
 
     /* clusterDelNode() frees the node's links. If we're processing a message
      * from one of them, detach it instead, so the message handler can detect
@@ -6153,7 +6203,7 @@ static void clusterRaftMeet(const char *ip, int port, int cport, void *ctx, void
 
 /* Reset the cluster to a clean state. Much of this is similar to
  * clusterLegacyReset and could be de-duplicated into common code. */
-static void clusterRaftResetCluster(int hard) {
+static void clusterRaftResetLocal(int hard, bool was_replica) {
     clusterRaftState *rs = RAFT_STATE();
 
     /* Unassign all slots. */
@@ -6204,6 +6254,7 @@ static void clusterRaftResetCluster(int hard) {
     rs->max_unchanged_index = 0;
     rs->current_term = 1;
     rs->transfer_deadline = 0;
+    rs->transfer_received_term = 0;
     rs->ae_ack_index = 0;
     rs->ae_ack_term = 0;
     memset(rs->leader, 0, CLUSTER_NAMELEN);
@@ -6235,7 +6286,7 @@ static void clusterRaftResetCluster(int hard) {
     clusterAddNodeToShard(myself->shard_id, myself);
 
     /* If replica, promote to primary and flush data. */
-    if (nodeIsReplica(myself)) {
+    if (was_replica || nodeIsReplica(myself)) {
         myself->flags &= ~CLUSTER_NODE_REPLICA;
         myself->flags |= CLUSTER_NODE_PRIMARY;
         myself->replicaof = NULL;
@@ -6250,6 +6301,68 @@ static void clusterRaftResetCluster(int hard) {
     rs->todo_save_config = 1;
     serverLog(LL_NOTICE, "Cluster %s reset, now I'm %.40s",
               hard ? "hard" : "soft", myself->name);
+}
+
+#define RAFT_RESET_NO_QUORUM_MSG "-TIMEOUT Cluster consensus not reached in time, use CLUSTER RESET HARD to reset anyway"
+
+/* Our NODE_FORGET for CLUSTER RESET was committed or failed. The reset runs
+ * in beforeSleep, since this runs while the log and the pending proposals
+ * are in use. */
+static void clusterRaftResetLeft(void *ctx, const char *error) {
+    raftPendingReset *pr = ctx;
+    /* A timeout doesn't tell us that the cluster has lost its quorum for
+     * good. If we reset anyway, the cluster keeps our old ID as a member that
+     * never comes back, and without that voter it may never get a quorum
+     * again. So only a hard reset goes ahead. A node that has become a primary
+     * with slots or replicas meanwhile stays. */
+    bool timeout = error && !strncmp(error, "-TIMEOUT", 8);
+    bool primary = nodeIsPrimary(myself) && (myself->numslots > 0 || myself->num_replicas > 0);
+    if (error && !(timeout && pr->hard && !primary)) {
+        RAFT_STATE()->pending_reset = NULL;
+        pr->callback(pr->ctx, timeout && !pr->hard ? RAFT_RESET_NO_QUORUM_MSG : error);
+        zfree(pr);
+        return;
+    }
+    if (error) serverLog(LL_WARNING, "CLUSTER RESET: couldn't leave the cluster (%s). Resetting anyway.", error);
+    pr->left = true;
+}
+
+static void clusterRaftFinishReset(void) {
+    clusterRaftState *rs = RAFT_STATE();
+    raftPendingReset *pr = rs->pending_reset;
+    if (!pr || !pr->left) return;
+    rs->pending_reset = NULL;
+    clusterRaftResetLocal(pr->hard, pr->was_replica);
+    pr->callback(pr->ctx, NULL);
+    zfree(pr);
+}
+
+/* CLUSTER RESET. A member leaves the cluster first. Otherwise the leader
+ * keeps sending it the log, which adds it back with its old role. */
+static void clusterRaftResetCluster(int hard, void *ctx, void (*callback)(void *ctx, const char *error)) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (rs->pending_reset) {
+        callback(ctx, "CLUSTER RESET is already in progress");
+        return;
+    }
+    /* Not a member, or a primary that NODE_FORGET can't remove. */
+    if (!clusterRaftHasPeerMembers() || (myself->flags & CLUSTER_NODE_JOINING) ||
+        (nodeIsPrimary(myself) && (myself->num_replicas > 0 || myself->numslots > 0))) {
+        clusterRaftResetLocal(hard, false);
+        callback(ctx, NULL);
+        return;
+    }
+    if (nodeIsVoter(myself) && server.cluster->size <= 1) {
+        callback(ctx, "CLUSTER RESET can't remove the only voter of the cluster");
+        return;
+    }
+    raftPendingReset *pr = zcalloc(sizeof(*pr));
+    pr->hard = hard;
+    pr->was_replica = nodeIsReplica(myself);
+    pr->ctx = ctx;
+    pr->callback = callback;
+    rs->pending_reset = pr;
+    clusterRaftForgetNode(myself->name, CLUSTER_NAMELEN, pr, clusterRaftResetLeft);
 }
 
 static int clusterRaftSpecialCommand(client *c) {

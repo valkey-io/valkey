@@ -2249,8 +2249,8 @@ void clusterCommand(client *c) {
         sds cl = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
         serverLog(LL_NOTICE, "Cluster reset (user request from '%s').", cl);
         sdsfree(cl);
-        clusterCurrentBus->resetCluster(hard);
-        addReply(c, shared.ok);
+        void *h = blockClientAsync(c);
+        clusterCurrentBus->resetCluster(hard, h, clusterCommandCompletion);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "failover") &&
                c->argc >= 2) {
         /* CLUSTER FAILOVER [FORCE|TAKEOVER] [REPLICAID <NODE ID>] */

@@ -412,6 +412,28 @@ start_server {tags {"hotkey external:skip"}} {
         assert_equal [dict get $ref_entry qps] [dict get $spop_entry qps]
     }
 
+    test "XREAD and XREADGROUP count each stream as one key access" {
+        hk_enable
+        r del "xread_key" "xreadgroup_key" "ref_key"
+        r xadd "xread_key" 1-0 f v
+        r xadd "xreadgroup_key" 1-0 f v
+        r xgroup create "xreadgroup_key" g 0
+        r hotkeys reset
+
+        r multi
+        for {set i 0} {$i < 300} {incr i} {
+            r xread streams "xread_key" 0
+            r xreadgroup group g c streams "xreadgroup_key" 0
+            r get "ref_key"
+        }
+        r exec
+
+        set hotkeys [hk_wait_hotkeys]
+        set ref_qps [dict get [hk_entry $hotkeys "ref_key"] qps]
+        assert_equal $ref_qps [dict get [hk_entry $hotkeys "xread_key"] qps]
+        assert_equal $ref_qps [dict get [hk_entry $hotkeys "xreadgroup_key"] qps]
+    }
+
     test "OBJECT ENCODING is introspection and is not counted" {
         # OBJECT looks keys up with LOOKUP_NOHOTKEY. Drive it in a tight loop
         # alongside a real GET on another key in the SAME window: the real

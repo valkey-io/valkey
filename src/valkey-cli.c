@@ -2072,6 +2072,20 @@ static sds jsonStringOutput(sds out, const char *p, int len, int mode) {
     return NULL;
 }
 
+/* Returns 1 if a big number reply is a valid JSON number. libvalkey also
+ * accepts leading zeros, an empty number and a lone minus sign. */
+static int isJsonBigNumber(const char *p, size_t len) {
+    if (len > 0 && p[0] == '-') {
+        p++;
+        len--;
+    }
+    if (len == 0 || (p[0] == '0' && len > 1)) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (!isdigit((unsigned char)p[i])) return 0;
+    }
+    return 1;
+}
+
 static sds cliFormatReplyJson(sds out, valkeyReply *r, int mode) {
     unsigned int i;
 
@@ -2082,8 +2096,13 @@ static sds cliFormatReplyJson(sds out, valkeyReply *r, int mode) {
         break;
     case VALKEY_REPLY_STATUS: out = jsonStringOutput(out, r->str, r->len, mode); break;
     case VALKEY_REPLY_INTEGER: out = sdscatprintf(out, "%lld", r->integer); break;
-    case VALKEY_REPLY_DOUBLE:
-    case VALKEY_REPLY_BIGNUM: out = sdscatprintf(out, "%s", r->str); break;
+    case VALKEY_REPLY_DOUBLE: out = sdscatprintf(out, "%s", r->str); break;
+    case VALKEY_REPLY_BIGNUM:
+        if (isJsonBigNumber(r->str, r->len))
+            out = sdscatlen(out, r->str, r->len);
+        else
+            out = jsonStringOutput(out, r->str, r->len, mode);
+        break;
     case VALKEY_REPLY_STRING:
     case VALKEY_REPLY_VERB: out = jsonStringOutput(out, r->str, r->len, mode); break;
     case VALKEY_REPLY_NIL: out = sdscat(out, "null"); break;

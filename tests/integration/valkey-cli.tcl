@@ -372,6 +372,12 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal "1\n$bignum" [run_cli -3 eval $nested_bignum_script 0]
         assert_equal "1,$bignum" [run_cli -3 --csv eval $nested_bignum_script 0]
         assert_equal "\[1,$bignum\]" [run_cli -3 --json eval $nested_bignum_script 0]
+        # libvalkey accepts big numbers that are not valid JSON numbers, print them as strings.
+        foreach num {007 -01 - {}} {
+            assert_equal "\"$num\"" [run_cli -3 --json eval "return {big_number='$num'}" 0]
+        }
+        assert_equal "\"007\"" [run_cli -3 --quoted-json eval "return {big_number='007'}" 0]
+        assert_equal "-0" [run_cli -3 --json eval "return {big_number='-0'}" 0]
     }
 
     test_tty_cli "RESP3 big number reply" {

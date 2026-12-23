@@ -2377,13 +2377,13 @@ struct valkeyServer {
     list *repl_buffer_blocks;                   /* Replication buffers blocks list
                                                  * (serving replica clients and repl backlog) */
     /* Replication (replica) */
-    char *primary_user;     /* AUTH with this user and primary_auth with primary */
-    sds primary_auth;       /* AUTH with this password with primary */
-    char *primary_host;     /* Hostname of primary */
-    int primary_port;       /* Port of primary */
-    int repl_timeout;       /* Timeout after N seconds of primary idle */
-    client *primary;        /* Client that is primary for this replica */
-    uint64_t rdb_client_id; /* Rdb client id as it defined at primary side */
+    char *primary_user;           /* AUTH with this user and primary_auth with primary */
+    sds primary_auth;             /* AUTH with this password with primary */
+    _Atomic(char *) primary_host; /* Hostname of primary */
+    int primary_port;             /* Port of primary */
+    int repl_timeout;             /* Timeout after N seconds of primary idle */
+    client *primary;              /* Client that is primary for this replica */
+    uint64_t rdb_client_id;       /* Rdb client id as it defined at primary side */
     struct {
         connection *conn;
         char replid[CONFIG_RUN_ID_SIZE + 1];
@@ -3620,6 +3620,7 @@ sds writeCommandsGetDiskErrorMessage(int);
 /* RDB persistence */
 #include "rdb.h"
 void killRDBChild(void);
+void killRDBChildAndWait(void);
 int bg_unlink(const char *filename);
 
 /* AOF persistence */

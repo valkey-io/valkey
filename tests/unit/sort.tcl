@@ -313,6 +313,25 @@ foreach command {SORT SORT_RO} {
         set e
     } {*ERR*double*} {cluster:skip}
 
+    test "SORT treats an empty element as 0" {
+        r del mylist
+        r rpush mylist 3 {} -1
+        r sort mylist
+    } {-1 {} 3}
+
+    test "SORT fails if an element has only spaces" {
+        r del mylist
+        r rpush mylist 3 " " -1
+        assert_error "*double*" {r sort mylist}
+    }
+
+    test "SORT BY treats an empty weight as 0" {
+        r del mylist
+        r rpush mylist 1 2 3
+        r mset score:1 10 score:2 {} score:3 -5
+        r sort mylist by score:*
+    } {3 2 1} {cluster:skip}
+
     test "SORT BY sub-sorts lexicographically if score is the same" {
         r del myset
         r sadd myset a b c d e f g h i l m n o p q r s t u v z aa aaa azz

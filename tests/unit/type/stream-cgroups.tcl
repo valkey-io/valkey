@@ -577,6 +577,15 @@ start_server {
         set rd1 [valkey_deferring_client]
         set rd2 [valkey_deferring_client]
         set rd3 [valkey_deferring_client]
+        test_defer {
+            $rd1 close
+            $rd2 close
+            $rd3 close
+            # rd2 and rd3 are still blocked on mystream when they are closed.
+            # Wait until the server has dropped them, so that a later test
+            # that deletes mystream does not unblock them.
+            wait_for_blocked_clients_count 0
+        }
 
         $rd1 xreadgroup GROUP mygroup myuser COUNT 10 BLOCK 10000 STREAMS mystream >
         $rd2 xreadgroup GROUP mygroup myuser COUNT 10 BLOCK 10000 STREAMS mystream >
@@ -585,10 +594,6 @@ start_server {
         wait_for_blocked_clients_count 3
 
         r xadd mystream MAXLEN 5000 * field1 value1 field2 value2 field3 value3
-
-        $rd1 close
-        $rd2 close
-        $rd3 close
 
         assert_equal [r ping] {PONG}
     }

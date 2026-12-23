@@ -217,6 +217,10 @@ ifeq ($(MALLOC),libc)
 	JEMALLOC_CFLAGS :=
 	JEMALLOC_LIB :=
 endif
+ifeq ($(MALLOC),system-jemalloc)
+	JEMALLOC_CFLAGS := -DUSE_JEMALLOC -DJEMALLOC_NO_DEMANGLE
+	JEMALLOC_LIB := -ljemalloc
+endif
 
 LD_LIBS := $(HIREDIS_LIB) \
 	$(JEMALLOC_LIB) \

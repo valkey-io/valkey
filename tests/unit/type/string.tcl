@@ -1226,6 +1226,13 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
 
 if {[string match {*jemalloc*} [s mem_allocator]]} {
     test {Memory usage of embedded string value} {
+        # Only a jemalloc with an 8 byte quantum, like the vendored one, has a
+        # 24 byte size class. Another one rounds the allocation up to 32 bytes,
+        # and the server uses the spare 8 bytes for an expire field.
+        if {[r debug mallctl arenas.quantum] != 8} {
+            skip "This allocator has no 24 byte size class"
+        }
+
         # Check that we can fit 9 bytes of key + value into a 24 byte
         # allocation, including the serverObject itself.
         r set quux xyzzy

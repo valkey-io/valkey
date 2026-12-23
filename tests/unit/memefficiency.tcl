@@ -843,7 +843,11 @@ run_solo {defrag} {
     set have_defrag 0
     start_server [list tags $standalone_tags overrides $std_overrides] {
         if {[string match {*jemalloc*} [s mem_allocator]] && [r debug mallctl arenas.page] <= 8192} {
-            set have_defrag 1
+            # try to enable active defrag, it will fail if the server was compiled without it
+            catch {r config set activedefrag yes}
+            if {[r config get activedefrag] eq "activedefrag yes"} {
+                set have_defrag 1
+            }
         }
     }
 
@@ -864,6 +868,6 @@ run_solo {defrag} {
             }
         }
     } else {
-        puts "Jemalloc not available.  Defrag tests skipped."
+        puts "Active defrag not available.  Defrag tests skipped."
     }
 } ;# run_solo

@@ -377,6 +377,14 @@ ifeq ($(MALLOC),jemalloc)
 	FINAL_LIBS := ../deps/jemalloc/lib/libjemalloc.a $(FINAL_LIBS)
 endif
 
+# The jemalloc installed on the system instead of the vendored one. Its public
+# symbols usually have no prefix: JEMALLOC_NO_DEMANGLE keeps the je_ names the
+# source uses as aliases for them.
+ifeq ($(MALLOC),system-jemalloc)
+	FINAL_CFLAGS+= -DUSE_JEMALLOC -DJEMALLOC_NO_DEMANGLE
+	FINAL_LIBS := -ljemalloc $(FINAL_LIBS)
+endif
+
 ifeq ($(USE_LTTNG),yes)
 	FINAL_CFLAGS+=-DUSE_LTTNG
 	FINAL_LIBS += -llttng-ust

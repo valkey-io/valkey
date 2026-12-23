@@ -146,6 +146,14 @@ To compile against jemalloc on Mac OS X systems, use:
 
     % make MALLOC=jemalloc
 
+To link against the jemalloc installed on the system instead of the bundled
+copy, use:
+
+    % make MALLOC=system-jemalloc
+
+Active defragmentation requires the bundled jemalloc, so it is not available in
+such a build.
+
 ## Monotonic clock
 
 By default, Valkey uses the processor's internal instruction clock (TSC on x86,

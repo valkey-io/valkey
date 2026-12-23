@@ -2434,6 +2434,7 @@ struct valkeyServer {
     size_t set_max_listpack_value;
     size_t zset_max_listpack_entries;
     size_t zset_max_listpack_value;
+    size_t zset_max_listpack_bytes;
     size_t hll_sparse_max_bytes;
     size_t stream_node_max_bytes;
     long long stream_node_max_entries;

@@ -2378,10 +2378,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         }
 
         /* Convert *after* loading, since sorted sets are not stored ordered. */
-        if (zsetLength(o) <= server.zset_max_listpack_entries && maxelelen <= server.zset_max_listpack_value &&
-            lpSafeToAdd(NULL, totelelen)) {
-            zsetConvert(o, OBJ_ENCODING_LISTPACK);
-        }
+        zsetConvertToListpackIfNeeded(o, maxelelen, totelelen);
     } else if (rdbtype == RDB_TYPE_HASH || rdbtype == RDB_TYPE_HASH_2) {
         uint64_t len;
         sds field, value;
@@ -2908,7 +2905,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                 goto emptykey;
             }
 
-            if (zsetLength(o) > server.zset_max_listpack_entries)
+            if (zsetLength(o) > server.zset_max_listpack_entries || lpBytes(objectGetVal(o)) > server.zset_max_listpack_bytes)
                 zsetConvert(o, OBJ_ENCODING_BTREE);
             else
                 objectSetVal(o, lpShrinkToFit(objectGetVal(o)));
@@ -2942,7 +2939,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                 goto emptykey;
             }
 
-            if (zsetLength(o) > server.zset_max_listpack_entries) zsetConvert(o, OBJ_ENCODING_BTREE);
+            if (zsetLength(o) > server.zset_max_listpack_entries || lpBytes(objectGetVal(o)) > server.zset_max_listpack_bytes)
+                zsetConvert(o, OBJ_ENCODING_BTREE);
             break;
         case RDB_TYPE_HASH_ZIPLIST: {
             unsigned char *lp = lpNew(encoded_len);

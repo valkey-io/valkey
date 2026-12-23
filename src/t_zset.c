@@ -712,7 +712,11 @@ unsigned long zsetLength(const robj *zobj) {
  * If the hints are not known, and underestimation or 0 is suitable.
  * We should never pass a negative value because it will convert to a very large unsigned number. */
 robj *zsetTypeCreate(size_t size_hint, size_t val_len_hint) {
-    if (size_hint <= server.zset_max_listpack_entries && val_len_hint <= server.zset_max_listpack_value) {
+    /* The member bytes alone are a lower bound of the listpack size, so this
+     * only rejects sets that can never fit the byte limit. The exact check is
+     * done when elements are added. */
+    int too_big = val_len_hint && size_hint > server.zset_max_listpack_bytes / val_len_hint;
+    if (size_hint <= server.zset_max_listpack_entries && val_len_hint <= server.zset_max_listpack_value && !too_big) {
         return createZsetListpackObject();
     }
 
@@ -823,9 +827,14 @@ void zsetConvertToListpackIfNeeded(robj *zobj, size_t maxelelen, size_t totelele
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) return;
     zset *zset = objectGetVal(zobj);
 
-    if (orderedIndexLength(zset->oi) <= server.zset_max_listpack_entries &&
-        maxelelen <= server.zset_max_listpack_value && lpSafeToAdd(NULL, totelelen)) {
+    size_t len = orderedIndexLength(zset->oi);
+    /* Each entry takes at least 2 bytes for the member header and 2 for the
+     * score, so this lower bound avoids useless conversions of big sets. */
+    if (len <= server.zset_max_listpack_entries && maxelelen <= server.zset_max_listpack_value &&
+        lpSafeToAdd(NULL, totelelen) && totelelen + len * 4 <= server.zset_max_listpack_bytes) {
         zsetConvert(zobj, OBJ_ENCODING_LISTPACK);
+        /* The exact size is only known now. */
+        if (lpBytes(objectGetVal(zobj)) > server.zset_max_listpack_bytes) zsetConvert(zobj, OBJ_ENCODING_BTREE);
     }
 }
 
@@ -945,6 +954,8 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
             if (score != curscore) {
                 objectSetVal(zobj, zzlUpdateScore(objectGetVal(zobj), eptr, ele, score, curscore));
                 *out_flags |= ZADD_OUT_UPDATED;
+                /* A longer score text can grow the listpack. */
+                if (lpBytes(objectGetVal(zobj)) > server.zset_max_listpack_bytes) zsetConvert(zobj, OBJ_ENCODING_BTREE);
             }
             return 1;
         } else if (!xx) {
@@ -957,6 +968,8 @@ int zsetAdd(robj *zobj, double score, sds ele, int in_flags, int *out_flags, dou
                 objectSetVal(zobj, zzlInsert(objectGetVal(zobj), ele, score));
                 if (newscore) *newscore = score;
                 *out_flags |= ZADD_OUT_ADDED;
+                /* The exact size is known only after the insert. */
+                if (lpBytes(objectGetVal(zobj)) > server.zset_max_listpack_bytes) zsetConvert(zobj, OBJ_ENCODING_BTREE);
                 return 1;
             }
         } else {

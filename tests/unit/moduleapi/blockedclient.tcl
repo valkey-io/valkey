@@ -298,19 +298,22 @@ foreach call_type {nested normal} {
     }
 
     test {block time is shorter than timer period} {
-        # This command does not have the reply.
+        # No reply is expected without a timeout callback.
         set rd [valkey_deferring_client]
+        test_defer {$rd close}
         $rd unblock_by_timer 100 10
-        # Wait for the client to unlock.
         after 120
-        $rd close
     }
 
     test {block time is equal to timer period} {
-        # These time is equal, they will be unlocked in the same event loop,
-        # when the client is unlock, we will get the OK reply from timer.
-        assert_match "OK" [r unblock_by_timer 100 100]
+        # The timer and timeout can run in either order.
+        set reply [r unblock_by_timer 100 100 1]
+        assert {$reply eq "OK" || $reply eq "TIMEOUT"}
+        # Let the timer finish if the timeout won.
+        after 100
+        assert_equal PONG [r ping]
     }
+
     
     test {Unmatched POSTPONED_LEN reply from a thread safe context does not crash the server} {
         assert_equal {} [r postponed_unmatched_thread]

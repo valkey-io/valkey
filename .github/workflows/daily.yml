@@ -1142,6 +1142,9 @@ jobs:
           sudo apt-get install tcl8.6 tclx -y
       - name: test
         if: true && !contains(github.event.inputs.skiptests, 'valkey')
+        env:
+          # Run each test in tests/unit/fuzzer.tcl for this many seconds.
+          FUZZ_DURATION: 300
         run: ./runtest --accurate --failures-output test-failures/valkey.json --verbose --dump-logs ${{github.event.inputs.test_args}}
       - name: module api test
         if: true && !contains(github.event.inputs.skiptests, 'modules')
@@ -1297,6 +1300,9 @@ jobs:
           sudo apt-get install tcl8.6 tclx -y
       - name: test
         if: true && !contains(github.event.inputs.skiptests, 'valkey')
+        env:
+          # Run each test in tests/unit/fuzzer.tcl for this many seconds.
+          FUZZ_DURATION: 300
         run: ./runtest --accurate --failures-output test-failures/valkey.json --verbose --dump-logs ${{github.event.inputs.test_args}}
       - name: module api test
         if: true && !contains(github.event.inputs.skiptests, 'modules')

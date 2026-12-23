@@ -294,6 +294,8 @@ typedef struct {
     long long stats_module_messages_received;
     long long stats_publish_messages_sent;
     long long stats_publish_messages_received;
+    uint64_t stats_messages_sent;
+    uint64_t stats_messages_received;
     uint64_t stats_bytes_sent;
     uint64_t stats_bytes_received;
     uint64_t stats_pubsub_bytes_sent;
@@ -387,9 +389,10 @@ static sds wireFinishMsg(sds buf) {
     return buf;
 }
 
-/* Count the bytes for each link, even when a block is shared across peers. */
+/* Count messages and bytes for each link, even when a block is shared across peers. */
 static void clusterRaftSendBlock(clusterLink *link, clusterMsgSendBlock *block) {
     clusterLinkSendBlock(link, block);
+    RAFT_STATE()->stats_messages_sent++;
     RAFT_STATE()->stats_bytes_sent += block->len;
 }
 
@@ -4594,6 +4597,7 @@ static uint32_t clusterRaftValidateMessageHeader(char *header) {
 }
 
 static int clusterRaftProcessMessage(struct clusterLink *link) {
+    RAFT_STATE()->stats_messages_received++;
     RAFT_STATE()->stats_bytes_received += link->rcvbuf_len;
 
     /* Track data received on outbound links only. Each node manages its own
@@ -5180,6 +5184,8 @@ static void clusterRaftResetStats(void) {
     rs->stats_module_messages_received = 0;
     rs->stats_publish_messages_sent = 0;
     rs->stats_publish_messages_received = 0;
+    rs->stats_messages_sent = 0;
+    rs->stats_messages_received = 0;
     rs->stats_bytes_sent = 0;
     rs->stats_bytes_received = 0;
     rs->stats_pubsub_bytes_sent = 0;
@@ -5246,6 +5252,8 @@ static sds clusterRaftAppendInfoFields(sds info) {
                         "cluster_stats_messages_module_received:%lld\r\n"
                         "cluster_stats_messages_publish_sent:%lld\r\n"
                         "cluster_stats_messages_publish_received:%lld\r\n"
+                        "cluster_stats_messages_sent:%llu\r\n"
+                        "cluster_stats_messages_received:%llu\r\n"
                         "cluster_stats_bytes_sent:%llu\r\n"
                         "cluster_stats_bytes_received:%llu\r\n"
                         "cluster_stats_pubsub_bytes_sent:%llu\r\n"
@@ -5265,6 +5273,8 @@ static sds clusterRaftAppendInfoFields(sds info) {
                         (unsigned long long)rs->cluster_id,
                         rs->stats_module_messages_sent, rs->stats_module_messages_received,
                         rs->stats_publish_messages_sent, rs->stats_publish_messages_received,
+                        (unsigned long long)rs->stats_messages_sent,
+                        (unsigned long long)rs->stats_messages_received,
                         (unsigned long long)rs->stats_bytes_sent,
                         (unsigned long long)rs->stats_bytes_received,
                         (unsigned long long)rs->stats_pubsub_bytes_sent,

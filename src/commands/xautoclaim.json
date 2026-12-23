@@ -28,6 +28,7 @@
             {
                 "flags": [
                     "RW",
+                    "ACCESS",
                     "DELETE"
                 ],
                 "begin_search": {

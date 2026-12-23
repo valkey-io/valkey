@@ -6995,6 +6995,11 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         c->flag.readonly = ctx->client->flag.readonly;
         c->flag.asking = ctx->client->flag.asking;
         c->slot = clusterSlotByCommand(c->cmd, c->argv, c->argc, &c->read_flags);
+        /* processCommand() checks for a stall before each client command. A
+         * call made outside of one, from a thread safe context or an event
+         * callback, can run before the event loop does, so check here and let
+         * getNodeByQuery() refuse its keys after a stall. */
+        if (server.executing_client == NULL) clusterCheckCommandStall();
         /* A write without keys skips the cluster state check in
          * getNodeByQuery(), so refuse it here after a stall, as processCommand()
          * does for a top level command. */

@@ -543,4 +543,38 @@ start_cluster 1 0 [list config_lines $modules] {
     }
 }
 
+set testmodule [file normalize tests/modules/cluster.so]
+set modules [list loadmodule $testmodule]
+start_cluster 3 0 [list config_lines $modules] {
+    test "Module call made outside of a client command is refused after a stall" {
+        # {06S} hashes to slot 0, which belongs to primary 0.
+        set key "{06S}key"
+
+        # The SET runs from the first event loop wakeup after the DEBUG SLEEP,
+        # before the event loop checks for the stall, as a call from a thread
+        # safe context that takes the lock first does.
+        set rd [valkey_deferring_client 0]
+        $rd write [format_command test.call_after_sleep set $key v]
+        $rd write [format_command debug sleep 4]
+        $rd flush
+        assert_equal {OK} [$rd read]
+        assert_equal {OK} [$rd read]
+        $rd close
+
+        wait_for_condition 50 100 {
+            [R 0 test.after_sleep_reply] ne {}
+        } else {
+            fail "The call after the sleep did not run"
+        }
+        assert_match {*cluster is down*} [R 0 test.after_sleep_reply]
+
+        wait_for_condition 1000 50 {
+            [CI 0 cluster_state] eq {ok}
+        } else {
+            fail "Primary 0 did not recover cluster_state ok"
+        }
+        assert_equal 0 [R 0 exists $key]
+    }
+}
+
 } ;# end tag

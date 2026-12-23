@@ -7436,17 +7436,18 @@ void clusterCheckStall(void) {
     clusterUpdateState();
 }
 
-/* Called before a client command is admitted. Links are only dropped from the
- * event loop, so the next clusterCheckStall() does it.
+/* Called before a command is admitted. Links are only dropped from the event
+ * loop, so the next clusterCheckStall() does it.
  *
  * Returns 1 on a primary from a stall until the cluster state is ok again.
  * Keyed queries are then refused by getNodeByQuery(), and the callers refuse
  * the writes that have no keys. A primary that was demoted meanwhile answers
  * as a replica does.
  *
- * The check runs before each top level command and before a keyless write that
- * a script or module makes. The other writes that a MULTI/EXEC or a script
- * makes after its own slow part still run and are acked. */
+ * The check runs before each top level command, including a call that a module
+ * makes outside of a client command, and before a keyless write that a script
+ * or module makes. The other writes that a MULTI/EXEC or a script makes after
+ * its own slow part still run and are acked. */
 int clusterCheckCommandStall(void) {
     if (clusterStallDetected(0)) {
         server.cluster->stall_time = getMonotonicUs();

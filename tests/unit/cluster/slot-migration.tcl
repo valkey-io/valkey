@@ -553,6 +553,30 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-voter yes clu
         assert_equal {} [get_open_slots 0]
         assert_error "MOVED $slot *" {R 0 SET bar value}
     }
+
+    test "SETSLOT keeps accepting redirected writes until the slot moves" {
+        set slot [R 0 CLUSTER KEYSLOT foo]
+        migrate_slot 1 0 $slot
+        assert_error "ASK $slot *" {R 1 SET foo value}
+
+        set rd [valkey_deferring_client]
+        pause_process [srv -1 pid]
+        $rd CLUSTER SETSLOT $slot NODE [R 0 CLUSTER MYID]
+        if {$::cluster_raft} {
+            wait_for_blocked_clients_count 1
+            assert_error "MOVED $slot *" {R 0 SET foo value}
+            assert_equal OK [R 0 ASKING]
+        } else {
+            wait_for_slot_state 0 {}
+        }
+        assert_equal OK [R 0 SET foo value]
+
+        resume_process [srv -1 pid]
+        assert_equal OK [$rd read]
+        $rd close
+        assert_equal {} [get_open_slots 0]
+        assert_equal value [R 0 GET foo]
+    }
 }
 
 start_cluster 2 0 {tags {tls:skip external:skip cluster regression} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {

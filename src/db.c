@@ -775,6 +775,26 @@ int selectDb(client *c, int id) {
     return C_OK;
 }
 
+/* Return 1 if creating `count` previously unused databases would push used
+ * memory past maxmemory. Existing databases, unlimited memory, replication,
+ * AOF loading, and OOM-allowed scripts are never denied. */
+int newDatabaseCreationDenied(client *c, int count) {
+    if (count <= 0 || !server.maxmemory) return 0;
+    if (c != NULL && mustObeyClient(c)) return 0;
+    if (c != NULL && c->flag.allow_oom) return 0;
+    if (scriptIsRunning() && scriptAllowsOOM()) return 0;
+    return overMaxmemoryAfterAlloc(emptyDatabaseMemoryUsage() * (size_t)count);
+}
+
+/* If `id` is in range, not yet created, and creating it would exceed
+ * maxmemory, reply with the standard OOM error and return 1. */
+int rejectNewDatabaseIfOOM(client *c, int id) {
+    if (id < 0 || id >= server.dbnum || server.db[id] != NULL) return 0;
+    if (!newDatabaseCreationDenied(c, 1)) return 0;
+    addReply(c, shared.oomerr);
+    return 1;
+}
+
 long long dbTotalServerKeyCount(void) {
     long long total = 0;
     serverDb *db;
@@ -976,10 +996,17 @@ void selectCommand(client *c) {
 
     if (getIntFromObjectOrReply(c, c->argv[1], &id, NULL) != C_OK) return;
 
-    if (selectDb(c, id) == C_ERR) {
+    if (id < 0 || id >= server.dbnum) {
         addReplyError(c, "DB index is out of range");
         return;
     }
+
+    /* Creating a database allocates per-slot kvstore arrays in cluster mode
+     * and is never undone. Refuse that allocation when it would exceed
+     * maxmemory; selecting an already created database still succeeds. */
+    if (rejectNewDatabaseIfOOM(c, id)) return;
+
+    serverAssert(selectDb(c, id) == C_OK);
 
     if (c->flag.multi) {
         serverAssert(c->mstate != NULL);
@@ -1649,10 +1676,13 @@ void moveCommand(client *c) {
 
     if (getIntFromObjectOrReply(c, c->argv[2], &dbid, NULL) != C_OK) return;
 
-    if (selectDb(c, dbid) == C_ERR) {
+    if (dbid < 0 || dbid >= server.dbnum) {
         addReplyError(c, "DB index is out of range");
         return;
     }
+    if (rejectNewDatabaseIfOOM(c, dbid)) return;
+
+    serverAssert(selectDb(c, dbid) == C_OK);
     dst = c->db;
     selectDb(c, srcid); /* Back to the source DB */
 
@@ -1714,10 +1744,13 @@ void copyCommand(client *c) {
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "db") && additional >= 1) {
             if (getIntFromObjectOrReply(c, c->argv[j + 1], &dbid, NULL) != C_OK) return;
 
-            if (selectDb(c, dbid) == C_ERR) {
+            if (dbid < 0 || dbid >= server.dbnum) {
                 addReplyError(c, "DB index is out of range");
                 return;
             }
+            if (rejectNewDatabaseIfOOM(c, dbid)) return;
+
+            serverAssert(selectDb(c, dbid) == C_OK);
             dst = c->db;
             selectDb(c, srcid); /* Back to the source DB */
             j++;                /* Consume additional arg. */
@@ -1978,6 +2011,15 @@ void swapdbCommand(client *c) {
     if (getIntFromObjectOrReply(c, c->argv[1], &id1, "invalid first DB index") != C_OK) return;
 
     if (getIntFromObjectOrReply(c, c->argv[2], &id2, "invalid second DB index") != C_OK) return;
+
+    /* SWAPDB creates either database if it does not exist yet. */
+    int missing = 0;
+    if (id1 >= 0 && id1 < server.dbnum && server.db[id1] == NULL) missing++;
+    if (id2 >= 0 && id2 < server.dbnum && id2 != id1 && server.db[id2] == NULL) missing++;
+    if (missing && newDatabaseCreationDenied(c, missing)) {
+        addReply(c, shared.oomerr);
+        return;
+    }
 
     /* Swap... */
     if (dbSwapDatabases(id1, id2) == C_ERR) {

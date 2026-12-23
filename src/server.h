@@ -174,7 +174,7 @@ struct ValkeyModule;
 #define CONFIG_DEFAULT_PID_FILE "/var/run/valkey.pid"
 #define CONFIG_DEFAULT_BINDADDR_COUNT 2
 #define CONFIG_DEFAULT_BINDADDR \
-    {"*", "-::*"}
+    { "*", "-::*" }
 #define CONFIG_BINDADDR_MAX 16
 #define CONFIG_MIN_RESERVED_FDS 32
 #define CONFIG_DEFAULT_PROC_TITLE_TEMPLATE "{title} {listen-addr} {server-mode}"
@@ -1771,7 +1771,8 @@ typedef struct rdbSaveInfo {
     long long repl_offset;                /* Replication offset. */
 } rdbSaveInfo;
 
-#define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1}
+#define RDB_SAVE_INFO_INIT \
+    { -1, 0, "0000000000000000000000000000000000000000", -1 }
 
 struct malloc_stats {
     size_t zmalloc_used;
@@ -4179,6 +4180,8 @@ long long dbTotalServerKeyCount(void);
 serverDb *initTempDb(int id);
 void discardTempDb(serverDb **tempDb);
 int selectDb(client *c, int id);
+int newDatabaseCreationDenied(client *c, int count);
+int rejectNewDatabaseIfOOM(client *c, int id);
 void signalModifiedKey(client *c, serverDb *db, robj *key);
 void signalFlushedDb(int dbid, int async);
 int parseScanOptionsOrReply(client *c, robj *o, int start_idx, bool allow_slot, scanOptions *opts);
@@ -4699,6 +4702,7 @@ bool dbsHaveNoKeys(void);
 serverDb *createDatabaseIfNeeded(int id);
 serverDb *createDatabaseInArrayIfNeeded(serverDb **dbarray, int id);
 void trackCreatedDatabase(int id);
+size_t emptyDatabaseMemoryUsage(void);
 
 /* Returns the first position at or after pos in server.created_db_ids that
  * holds an id greater than last_id, or created_db_count when there is none. */

@@ -4331,7 +4331,8 @@ int VM_AvoidReplicaTraffic(void) {
 }
 
 /* Change the currently selected DB. Returns an error if the id
- * is out of range.
+ * is out of range, or if selecting it would create a new database that
+ * exceeds maxmemory.
  *
  * Note that the client will retain the currently selected DB even after
  * the command implemented by the module calling this function
@@ -4341,6 +4342,10 @@ int VM_AvoidReplicaTraffic(void) {
  * returns back to the original one, it should call ValkeyModule_GetSelectedDb()
  * before in order to restore the old DB number before returning. */
 int VM_SelectDb(ValkeyModuleCtx *ctx, int newid) {
+    if (newid >= 0 && newid < server.dbnum && server.db[newid] == NULL &&
+        newDatabaseCreationDenied(ctx->client, 1)) {
+        return VALKEYMODULE_ERR;
+    }
     int retval = selectDb(ctx->client, newid);
     return (retval == C_OK) ? VALKEYMODULE_OK : VALKEYMODULE_ERR;
 }

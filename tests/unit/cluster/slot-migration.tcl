@@ -563,6 +563,9 @@ start_cluster 2 0 {tags {external:skip cluster} overrides {cluster-voter yes clu
         pause_process [srv -1 pid]
         $rd CLUSTER SETSLOT $slot NODE [R 0 CLUSTER MYID]
         if {$::cluster_raft} {
+            # CLUSTER SETSLOT NODE blocks until the ownership change is
+            # committed. Both nodes are voters, so the commit needs R 1
+            # and happens once it's unpaused.
             wait_for_blocked_clients_count 1
             assert_error "MOVED $slot *" {R 0 SET foo value}
             assert_equal OK [R 0 ASKING]

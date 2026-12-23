@@ -6,6 +6,8 @@
 #define _BSD_SOURCE
 #define _DEFAULT_SOURCE
 #include <unistd.h>
+#include <math.h>
+#include <strings.h>
 
 #include "valkeymodule.h"
 
@@ -21,6 +23,7 @@ static int is_in_slow_loading = 0;
 
 typedef struct {
     long long intval;
+    long double ldval;
     ValkeyModuleString *strval;
 } DataType;
 
@@ -29,12 +32,16 @@ static void *datatype_load(ValkeyModuleIO *io, int encver) {
     int intval = ValkeyModule_LoadSigned(io);
     if (ValkeyModule_IsIOError(io)) return NULL;
 
+    long double ldval = ValkeyModule_LoadLongDouble(io);
+    if (ValkeyModule_IsIOError(io)) return NULL;
+
     ValkeyModuleString *strval = ValkeyModule_LoadString(io);
     if (ValkeyModule_IsIOError(io)) return NULL;
 
     DataType *dt = (DataType *) ValkeyModule_Alloc(sizeof(DataType));
     dt->intval = intval;
     dt->strval = strval;
+    dt->ldval = ldval;
 
     if (slow_loading) {
         ValkeyModuleCtx *ctx = ValkeyModule_GetContextFromIO(io);
@@ -52,6 +59,7 @@ static void *datatype_load(ValkeyModuleIO *io, int encver) {
 static void datatype_save(ValkeyModuleIO *io, void *value) {
     DataType *dt = (DataType *) value;
     ValkeyModule_SaveSigned(io, dt->intval);
+    ValkeyModule_SaveLongDouble(io, dt->ldval);
     ValkeyModule_SaveString(io, dt->strval);
 }
 
@@ -74,6 +82,7 @@ static void *datatype_copy(ValkeyModuleString *fromkey, ValkeyModuleString *toke
     DataType *new = (DataType *) ValkeyModule_Alloc(sizeof(DataType));
 
     new->intval = old->intval;
+    new->ldval = old->ldval;
     new->strval = ValkeyModule_CreateStringFromString(NULL, old->strval);
 
     /* Breaking the rules here! We return a copy that also includes traces
@@ -158,6 +167,58 @@ static int datatype_get(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_ReplyWithArray(ctx, 2);
         ValkeyModule_ReplyWithLongLong(ctx, dt->intval);
         ValkeyModule_ReplyWithString(ctx, dt->strval);
+    }
+    return VALKEYMODULE_OK;
+}
+
+/* DATATYPE.SETLD <key> <value>
+ *
+ * Sets the long double of a key created with DATATYPE.SET. The value "nan" is
+ * accepted, which ValkeyModule_StringToLongDouble() refuses. */
+static int datatype_setld(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) {
+        ValkeyModule_WrongArity(ctx);
+        return VALKEYMODULE_OK;
+    }
+
+    long double ldval;
+    size_t len;
+    const char *str = ValkeyModule_StringPtrLen(argv[2], &len);
+    if (len == 3 && !strncasecmp(str, "nan", 3)) {
+        ldval = NAN;
+    } else if (ValkeyModule_StringToLongDouble(argv[2], &ldval) != VALKEYMODULE_OK) {
+        ValkeyModule_ReplyWithError(ctx, "Invalid long double value");
+        return VALKEYMODULE_OK;
+    }
+
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_WRITE);
+    DataType *dt = ValkeyModule_ModuleTypeGetValue(key);
+    if (dt) dt->ldval = ldval;
+    ValkeyModule_CloseKey(key);
+
+    if (!dt) {
+        ValkeyModule_ReplyWithError(ctx, "No such key");
+    } else {
+        ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    }
+    return VALKEYMODULE_OK;
+}
+
+/* DATATYPE.GETLD <key> */
+static int datatype_getld(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) {
+        ValkeyModule_WrongArity(ctx);
+        return VALKEYMODULE_OK;
+    }
+
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ);
+    DataType *dt = ValkeyModule_ModuleTypeGetValue(key);
+    ValkeyModule_CloseKey(key);
+
+    if (!dt) {
+        ValkeyModule_ReplyWithNull(ctx);
+    } else {
+        ValkeyModule_ReplyWithLongDouble(ctx, dt->ldval);
     }
     return VALKEYMODULE_OK;
 }
@@ -290,6 +351,13 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx,"datatype.get", datatype_get,"",1,1,1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx,"datatype.setld", datatype_setld,
+                                  "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx,"datatype.getld", datatype_getld,"",1,1,1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx,"datatype.restore", datatype_restore,

@@ -607,12 +607,8 @@ start_server {
         $rd2 xreadgroup GROUP mygroup myuser BLOCK 1000 STREAMS mystream >
         wait_for_blocked_clients_count 2
 
-        # Halfway through rd2's timeout call xadd and let rd2 re-process the command.
-        wait_for_condition 100 10 {
-            [clock milliseconds] - $start >= 500
-        } else {
-            fail "Only [expr {[clock milliseconds] - $start}]ms passed since rd2 blocked"
-        }
+        # After a while call xadd and let rd2 re-process the command.
+        after 500
         set xadd_time [clock milliseconds]
         r xadd mystream * field value
         assert_equal {} [$rd2 read]

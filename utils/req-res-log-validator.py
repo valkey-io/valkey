@@ -222,7 +222,7 @@ def process_file(docs, path):
             if res.error or res.queued:
                 continue
 
-            if req.command in IGNORED_COMMANDS:
+            if req.command in IGNORED_COMMANDS or "reply_schema" not in docs[req.command]:
                 continue
 
             try:

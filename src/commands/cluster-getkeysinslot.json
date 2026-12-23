@@ -33,6 +33,7 @@
             }
         },
         "acl_categories": [
+            "KEYSPACE",
             "SLOW"
         ]
     }

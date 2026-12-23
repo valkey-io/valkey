@@ -615,6 +615,28 @@ start_server {tags {"hashexpire"}} {
         assert_range [r HTTL fields FIELDS 1 f2] 1 100
     }
 
+    test {HMGET and HTTL of many fields in a listpack with expired fields} {
+        r DEBUG SET-ACTIVE-EXPIRE 0
+        test_defer {r DEBUG SET-ACTIVE-EXPIRE 1}
+        r DEL myhash
+        r HSET myhash f1 v1 f2 v2 f3 v3 f4 v4 f5 v5
+        r HEXPIRE myhash 10000 FIELDS 1 f2
+        r HPEXPIRE myhash 1 FIELDS 2 f3 f5
+        wait_for_condition 100 10 {
+            [r HGET myhash f3] eq {} && [r HGET myhash f5] eq {}
+        } else {
+            fail "Fields did not expire"
+        }
+        assert_encoding listpack myhash
+        assert_equal 5 [r HLEN myhash]
+        assert_equal {v1 v2 {} v4 {} {}} [r HMGET myhash f1 f2 f3 f4 f5 nofield]
+        set ttls [r HTTL myhash FIELDS 6 f1 f2 f3 f4 f5 nofield]
+        assert_range [lindex $ttls 1] 9000 10000
+        assert_equal {-1 -2 -1 -2 -2} [lreplace $ttls 1 1]
+        set time [r HPEXPIRETIME myhash FIELDS 1 f2]
+        assert_equal "-1 $time -2 -1 -2 -2" [r HPEXPIRETIME myhash FIELDS 6 f1 f2 f3 f4 f5 nofield]
+    } {} {needs:debug}
+
     foreach command {EX PX EXAT PXAT} {
         test "HSETEX $command 0/past time works correctly with 2 fields" {
             r FLUSHALL

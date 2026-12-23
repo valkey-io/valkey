@@ -727,6 +727,21 @@ static void smismemberReplyWithHashtable(client *c, hashtable *ht, robj **member
     }
 }
 
+static void smismemberReplyWithListpack(client *c, unsigned char *lp, robj **members, size_t count) {
+    sds keys[LP_FIND_BATCH_MAX_SIZE];
+    unsigned char *found[LP_FIND_BATCH_MAX_SIZE];
+    while (count) {
+        size_t batch = count > LP_FIND_BATCH_MAX_SIZE ? LP_FIND_BATCH_MAX_SIZE : count;
+
+        for (size_t i = 0; i < batch; i++) keys[i] = objectGetVal(members[i]);
+        lpFindBatch(lp, keys, (int)batch, 0, found);
+        for (size_t i = 0; i < batch; i++) addReply(c, found[i] ? shared.cone : shared.czero);
+
+        members += batch;
+        count -= batch;
+    }
+}
+
 void sismemberCommand(client *c) {
     robj *set;
     int xx = 0;
@@ -775,6 +790,11 @@ void smismemberCommand(client *c) {
     /* Prefer hashtable batch lookup to improve performance. */
     if (set->encoding == OBJ_ENCODING_HASHTABLE && count > 1) {
         smismemberReplyWithHashtable(c, objectGetVal(set), c->argv + 2, count);
+        return;
+    }
+    /* Likewise, look up many members in a single pass over a listpack. */
+    if (set->encoding == OBJ_ENCODING_LISTPACK && count >= LP_FIND_BATCH_MIN_SIZE) {
+        smismemberReplyWithListpack(c, objectGetVal(set), c->argv + 2, count);
         return;
     }
 

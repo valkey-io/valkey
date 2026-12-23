@@ -630,6 +630,20 @@ tags {"aof external:skip logreqres:skip"} {
         assert_match "*Start checking Old-Style AOF*is valid*" $result
     }
 
+    test {Test valkey-check-aof rejects invalid RESP argument counts and bulk lengths} {
+        foreach invalid_aof [list "*\r\n" "*0\r\n" "*-1\r\n" "*1\r\n\$\r\n\r\n" "* 1\r\n\$4\r\nping\r\n" "*+1\r\n\$4\r\nping\r\n" "*1" "*[string repeat 1 126]"] {
+            create_aof $aof_dirpath $aof_file {
+                append_to_aof $invalid_aof
+            }
+
+            set failed [catch {
+                exec $::VALKEY_CHECK_AOF_BIN $aof_file
+            } result]
+            assert_equal 1 $failed
+            assert_match "*is not valid*" $result
+        }
+    }
+
     test {Test valkey-check-aof for old style resp AOF - has data in the same format as manifest} {
         create_aof $aof_dirpath $aof_file {
             append_to_aof [formatCommand set file file]

@@ -33,7 +33,15 @@
  * This file is used in order to change the Rax allocator at compile time.
  * Just define the following defines to what you want to use. Also add
  * the include of your alternate allocator if needed (not needed in order
- * to use the default libc allocator). */
+ * to use the default libc allocator).
+ *
+ * Optional usable-size hooks (rax_malloc_usable, rax_realloc_usable,
+ * rax_free_with_size) must share the exact same size units as
+ * rax_ptr_alloc_size(): on success, '*usable' (if non-NULL) must equal
+ * rax_ptr_alloc_size(ptr), rax_free_with_size(ptr, size) is only called
+ * with non-NULL pointers and must accept that size for blocks from any
+ * allocation path, a failed non-zero realloc must leave the original block
+ * valid, and macro definitions must evaluate each argument only once. */
 
 #ifndef RAX_ALLOC_H
 #define RAX_ALLOC_H
@@ -42,4 +50,16 @@
 #define rax_realloc zrealloc
 #define rax_free zfree
 #define rax_ptr_alloc_size zmalloc_size
+#ifdef HAVE_MALLOC_SIZE
+/* When HAVE_MALLOC_SIZE is defined, zmalloc_usable()/zrealloc_usable() return
+ * the same total allocation size as zmalloc_size(), and zfree_with_size()
+ * expects that exact size. Without HAVE_MALLOC_SIZE, zmalloc prepends a
+ * PREFIX_SIZE header that is included in zmalloc_size() and
+ * zmalloc_used_memory(), but excluded from zmalloc_usable() and added
+ * internally by zfree_with_size(); in that case rax.c falls back to
+ * rax_malloc/rax_realloc/rax_free with rax_ptr_alloc_size. */
+#define rax_malloc_usable zmalloc_usable
+#define rax_realloc_usable zrealloc_usable
+#define rax_free_with_size zfree_with_size
+#endif
 #endif

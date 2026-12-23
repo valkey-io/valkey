@@ -1714,24 +1714,24 @@ void syncCommand(client *c) {
              * resync on purpose when they are not able to partially
              * resync. */
             if (primary_replid[0] != '?') server.stat_sync_partial_err++;
-            if ((c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) && replicaCanUseForklessSync(c)) {
-                /* A forkless sync is preferred over dual channel. Fall through to
-                 * a single-channel full sync. */
-                dualChannelServerLog(LL_NOTICE,
-                                     "Replica %s is capable of dual channel synchronization, but a forkless full "
-                                     "sync is preferred.",
-                                     replicationGetReplicaName(c));
-            } else if (c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) {
-                dualChannelServerLog(LL_NOTICE,
-                                     "Replica %s is capable of dual channel synchronization, and partial sync "
-                                     "isn't possible. "
-                                     "Full sync will continue with dedicated RDB channel.",
-                                     replicationGetReplicaName(c));
-                const char *buf = "+DUALCHANNELSYNC\r\n";
-                if (connWrite(c->conn, buf, strlen(buf)) != (int)strlen(buf)) {
-                    freeClientAsync(c);
+            if (c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) {
+                if (replicaCanUseForklessSync(c)) {
+                    dualChannelServerLog(LL_NOTICE,
+                                         "Replica %s is capable of dual channel synchronization, but a forkless "
+                                         "full sync is preferred.",
+                                         replicationGetReplicaName(c));
+                } else {
+                    dualChannelServerLog(LL_NOTICE,
+                                         "Replica %s is capable of dual channel synchronization, and partial sync "
+                                         "isn't possible. "
+                                         "Full sync will continue with dedicated RDB channel.",
+                                         replicationGetReplicaName(c));
+                    const char *buf = "+DUALCHANNELSYNC\r\n";
+                    if (connWrite(c->conn, buf, strlen(buf)) != (int)strlen(buf)) {
+                        freeClientAsync(c);
+                    }
+                    return;
                 }
-                return;
             }
         }
     } else {

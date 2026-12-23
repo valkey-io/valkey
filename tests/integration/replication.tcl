@@ -971,10 +971,13 @@ proc test_fake_primary_bulk_length {bulk_payload expect_rejection {diskless_load
         set fullresync_reply "+FULLRESYNC [string repeat a 40] 0\n$bulk_payload"
         binary scan $fullresync_reply H* encoded_reply
         set encoded_reply "hex:$encoded_reply"
+        # A replica that does not load with swapdb also advertises inband-repl.
+        set capa "REPLCONF capa eof capa psync2"
+        if {$diskless_load ne "swapdb"} {append capa " capa inband-repl"}
         set fake_pid [exec $tclsh $script $fake_port \
             "PING" "+PONG" \
             "REPLCONF listening-port [srv 0 port]" "+OK" \
-            "REPLCONF capa eof capa psync2" "+OK" \
+            $capa "+OK" \
             "REPLCONF version [s 0 valkey_version]" "+OK" \
             "glob:PSYNC *" $encoded_reply &]
 

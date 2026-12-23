@@ -1023,10 +1023,12 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
                 return;
             }
 
-            if (nwritten == -1 && errno != EAGAIN) {
-                if (errno != EPIPE) fprintf(stderr, "Error writing to the server: %s\n", strerror(errno));
-                freeClient(c);
-                return;
+            /* On a nonblocking context cliWriteConn returns -1 only after setting
+             * the context error, with errno forced to EAGAIN. A freed client's
+             * requests are never resent, so exit like readHandler does. */
+            if (nwritten == -1) {
+                fprintf(stderr, "Error writing to the server: %s\n", c->context->errstr);
+                exit(1);
             }
 
             /* cliWriteConn reports a nonblocking would-block as zero. Leave

@@ -259,8 +259,6 @@ TEST(AofHeaderTest, ChecksumBlock) {
     fclose(fp);
 }
 
-extern "C" ssize_t aofWrite(int fd, const char *buf, size_t len);
-
 /* A write that stops early, e.g. on a full disk, returns how much was written, so
  * that flushAppendOnlyFile() can deal with the partial block. */
 TEST(AofHeaderTest, WriteReturnsThePartialCountBeforeAnError) {
@@ -275,4 +273,172 @@ TEST(AofHeaderTest, WriteReturnsThePartialCountBeforeAnError) {
     zfree(buf);
     close(fds[0]);
     close(fds[1]);
+}
+
+TEST(AofHeaderTest, WritevReturnsTheCountAcrossIovecs) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    ASSERT_EQ(fcntl(fds[1], F_SETFL, O_NONBLOCK), 0);
+
+    const char *hdr = "#HDR:v1;len:5;checksum:123;\r\n";
+    const char *payload = "hello";
+    struct iovec iov[2];
+    iov[0].iov_base = (void *)hdr;
+    iov[0].iov_len = strlen(hdr);
+    iov[1].iov_base = (void *)payload;
+    iov[1].iov_len = strlen(payload);
+    size_t expected = strlen(hdr) + strlen(payload);
+    ssize_t n = aofWritev(fds[1], iov, 2);
+    EXPECT_EQ(n, (ssize_t)expected);
+
+    char readbuf[64];
+    ssize_t r = read(fds[0], readbuf, expected);
+    EXPECT_EQ(r, (ssize_t)expected);
+    EXPECT_EQ(memcmp(readbuf, hdr, strlen(hdr)), 0);
+    EXPECT_EQ(memcmp(readbuf + strlen(hdr), payload, strlen(payload)), 0);
+
+    /* Partial write spanning across iov[0] into a 4 MiB iov[1]. */
+    size_t big_len = 4 * 1024 * 1024;
+    char *big = (char *)zcalloc(big_len);
+    iov[0].iov_base = (void *)hdr;
+    iov[0].iov_len = strlen(hdr);
+    iov[1].iov_base = big;
+    iov[1].iov_len = big_len;
+    ssize_t partial = aofWritev(fds[1], iov, 2);
+    EXPECT_GT(partial, (ssize_t)strlen(hdr));
+    EXPECT_LT((size_t)partial, strlen(hdr) + big_len);
+
+    zfree(big);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+TEST(AofHeaderTest, FormatHeaderChainsChecksumsAndReplFields) {
+    crc64_init();
+    const char *p1 = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char *p2 = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv2\r\n";
+    char hdr1[AOF_HDR_BUF_SIZE], hdr2[AOF_HDR_BUF_SIZE];
+
+    /* No header if no field is set. */
+    aofHeader empty_spec = {};
+    EXPECT_EQ(aofFormatHeader(hdr1, sizeof(hdr1), p1, strlen(p1), &empty_spec), 0);
+
+    /* Block 1: integrity + replid + reploff starting from seed 0. */
+    aofHeader spec1 = {};
+    spec1.has_reploff = 1;
+    spec1.reploff = 128;
+    spec1.has_replid = 1;
+    memcpy(spec1.replid, TEST_REPLID, sizeof(spec1.replid));
+    spec1.has_checksum = 1;
+    spec1.checksum = 0;
+    int len1 = aofFormatHeader(hdr1, sizeof(hdr1), p1, strlen(p1), &spec1);
+    ASSERT_GT(len1, 0);
+    aofHeader parsed1;
+    const char *err = nullptr;
+    ASSERT_EQ(aofParseHeader(hdr1, (size_t)len1, &parsed1, &err), C_OK);
+    ASSERT_EQ(parsed1.len, (long long)strlen(p1));
+    ASSERT_TRUE(parsed1.has_replid);
+    ASSERT_STREQ(parsed1.replid, TEST_REPLID);
+    ASSERT_TRUE(parsed1.has_reploff);
+    ASSERT_EQ(parsed1.reploff, 128);
+    ASSERT_TRUE(parsed1.has_checksum);
+    ASSERT_EQ(parsed1.checksum, spec1.checksum);
+
+    FILE *fp = tmpfile();
+    ASSERT_NE(fp, nullptr);
+    fputs(p1, fp);
+    rewind(fp);
+    uint64_t check1 = aofChecksumHeader(0, hdr1, (size_t)len1, &parsed1);
+    EXPECT_EQ(aofChecksumBlock(fp, parsed1.len, nullptr, &check1), C_OK);
+    EXPECT_EQ(check1, spec1.checksum);
+    fclose(fp);
+
+    /* Block 2: chained from spec1.checksum, reploff only (no replid). */
+    aofHeader spec2 = {};
+    spec2.has_reploff = 1;
+    spec2.reploff = 256;
+    spec2.has_checksum = 1;
+    spec2.checksum = spec1.checksum;
+    int len2 = aofFormatHeader(hdr2, sizeof(hdr2), p2, strlen(p2), &spec2);
+    ASSERT_GT(len2, 0);
+    aofHeader parsed2;
+    ASSERT_EQ(aofParseHeader(hdr2, (size_t)len2, &parsed2, &err), C_OK);
+    ASSERT_FALSE(parsed2.has_replid);
+    ASSERT_TRUE(parsed2.has_reploff);
+    ASSERT_EQ(parsed2.reploff, 256);
+    ASSERT_TRUE(parsed2.has_checksum);
+    ASSERT_EQ(parsed2.checksum, spec2.checksum);
+
+    fp = tmpfile();
+    ASSERT_NE(fp, nullptr);
+    fputs(p2, fp);
+    rewind(fp);
+    uint64_t check2 = aofChecksumHeader(spec1.checksum, hdr2, (size_t)len2, &parsed2);
+    EXPECT_EQ(aofChecksumBlock(fp, parsed2.len, nullptr, &check2), C_OK);
+    EXPECT_EQ(check2, spec2.checksum);
+    fclose(fp);
+
+    /* Integrity-only (no repl fields) with a 0-byte payload. */
+    char hdr3[AOF_HDR_BUF_SIZE];
+    aofHeader spec3 = {};
+    spec3.has_checksum = 1;
+    spec3.checksum = spec2.checksum;
+    int len3 = aofFormatHeader(hdr3, sizeof(hdr3), "", 0, &spec3);
+    ASSERT_GT(len3, 0);
+    aofHeader parsed3;
+    ASSERT_EQ(aofParseHeader(hdr3, (size_t)len3, &parsed3, &err), C_OK);
+    ASSERT_EQ(parsed3.len, 0);
+    ASSERT_FALSE(parsed3.has_replid);
+    ASSERT_FALSE(parsed3.has_reploff);
+    ASSERT_TRUE(parsed3.has_checksum);
+    ASSERT_EQ(parsed3.checksum, spec3.checksum);
+    ASSERT_EQ(aofChecksumHeader(spec2.checksum, hdr3, (size_t)len3, &parsed3), spec3.checksum);
+
+    /* Offset-only (no integrity). */
+    char hdr4[AOF_HDR_BUF_SIZE];
+    aofHeader spec4 = {};
+    spec4.has_reploff = 1;
+    spec4.reploff = 512;
+    spec4.has_replid = 1;
+    memcpy(spec4.replid, TEST_REPLID, sizeof(spec4.replid));
+    int len4 = aofFormatHeader(hdr4, sizeof(hdr4), p1, strlen(p1), &spec4);
+    ASSERT_GT(len4, 0);
+    aofHeader parsed4;
+    ASSERT_EQ(aofParseHeader(hdr4, (size_t)len4, &parsed4, &err), C_OK);
+    ASSERT_TRUE(parsed4.has_replid);
+    ASSERT_STREQ(parsed4.replid, TEST_REPLID);
+    ASSERT_TRUE(parsed4.has_reploff);
+    ASSERT_EQ(parsed4.reploff, 512);
+    ASSERT_FALSE(parsed4.has_checksum);
+
+    /* A payload that is large enough for crc64() to split it and combine the parts. */
+    size_t big_len = 128 * 1024;
+    char *big = (char *)zmalloc(big_len);
+    for (size_t i = 0; i < big_len; i++) big[i] = (char)('a' + (i % 26));
+    char hdr5[AOF_HDR_BUF_SIZE];
+    aofHeader spec5 = {};
+    spec5.has_checksum = 1;
+    spec5.checksum = spec3.checksum;
+    int len5 = aofFormatHeader(hdr5, sizeof(hdr5), big, big_len, &spec5);
+    EXPECT_GT(len5, 0);
+    aofHeader parsed5;
+    if (len5 > 0 && aofParseHeader(hdr5, (size_t)len5, &parsed5, &err) == C_OK) {
+        EXPECT_EQ(parsed5.len, (long long)big_len);
+        EXPECT_TRUE(parsed5.has_checksum);
+        EXPECT_EQ(parsed5.checksum, spec5.checksum);
+
+        fp = tmpfile();
+        EXPECT_NE(fp, nullptr);
+        if (fp != nullptr) {
+            EXPECT_EQ(fwrite(big, 1, big_len, fp), big_len);
+            rewind(fp);
+            uint64_t check5 = aofChecksumHeader(spec3.checksum, hdr5, (size_t)len5, &parsed5);
+            EXPECT_EQ(aofChecksumBlock(fp, parsed5.len, nullptr, &check5), C_OK);
+            EXPECT_EQ(check5, spec5.checksum);
+            fclose(fp);
+        }
+    } else {
+        ADD_FAILURE() << "failed to format or parse large payload header";
+    }
+    zfree(big);
 }

@@ -1466,7 +1466,7 @@ cleanup:
  *
  * Returns the total number of bytes written, or -1 on error.
  */
-static ssize_t aofWritev(int fd, struct iovec *iov, int iovcnt) {
+ssize_t aofWritev(int fd, struct iovec *iov, int iovcnt) {
     ssize_t nwritten = 0, totwritten = 0;
 
     while (iovcnt > 0) {
@@ -1591,55 +1591,74 @@ static rdbSaveInfo *aofPopulateReplSaveInfo(rdbSaveInfo *rsi) {
     return aofPopulateBaseReplSaveInfo(rsi);
 }
 
-/* Formats a v1 AOF metadata header for the given payload into 'hdr' (which must
- * have room for the longest header, 256 bytes). Sets *replid_recorded if replid
- * was included, and *checksum_out to the running CRC64 if 'integrity' is set.
- * Returns the length of the formatted header. */
-static int aofFormatHeader(char *hdr,
-                           size_t hdr_size,
-                           const char *payload,
-                           size_t payload_len,
-                           int record_repl,
-                           int integrity,
-                           int *replid_recorded,
-                           uint64_t *checksum_out) {
-    char *p = hdr;
-    *replid_recorded = 0;
+/* Formats a v1 AOF header for the given payload into 'buf', which must have room
+ * for AOF_HDR_BUF_SIZE bytes, with the fields set in 'hdr'. If hdr->has_checksum is
+ * set, hdr->checksum is the running checksum before the block, and is replaced by the
+ * one after it. Returns the length of the header, or 0 if no field is set and the
+ * block needs no header. Also called by the BIO thread, so it can't use 'server'. */
+int aofFormatHeader(char *buf, size_t buf_size, const char *payload, size_t payload_len, aofHeader *hdr) {
+    if (!hdr->has_reploff && !hdr->has_checksum) return 0;
+    serverAssert(buf_size >= AOF_HDR_BUF_SIZE);
+    char *p = buf;
     memcpy(p, "#HDR:v1;len:", 12);
     p += 12;
-    p += ull2string(p, hdr_size - (p - hdr), (unsigned long long)payload_len);
+    p += ull2string(p, buf_size - (p - buf), (unsigned long long)payload_len);
     *p++ = ';';
-    if (record_repl) {
-        /* The replication ID is recorded in the first header of each INCR file,
-         * and whenever it changes. */
-        if (strcmp(server.replid, server.aof_last_replid)) {
+    if (hdr->has_reploff) {
+        if (hdr->has_replid) {
             memcpy(p, "replid:", 7);
             p += 7;
-            memcpy(p, server.replid, CONFIG_RUN_ID_SIZE);
+            memcpy(p, hdr->replid, CONFIG_RUN_ID_SIZE);
             p += CONFIG_RUN_ID_SIZE;
             *p++ = ';';
-            *replid_recorded = 1;
         }
         memcpy(p, "reploff:", 8);
         p += 8;
-        p += ll2string(p, hdr_size - (p - hdr), server.primary_repl_offset);
+        p += ll2string(p, buf_size - (p - buf), hdr->reploff);
         *p++ = ';';
     }
-    if (integrity) {
+    if (hdr->has_checksum) {
         memcpy(p, "checksum:", 9);
         p += 9;
         /* The checksum covers the whole block except its own value. The running
          * checksum is only updated once the block is on disk. */
-        uint64_t checksum = crc64(server.aof_running_checksum, (unsigned char *)hdr, p - hdr);
+        uint64_t checksum = crc64(hdr->checksum, (unsigned char *)buf, p - buf);
         checksum = crc64(checksum, (unsigned char *)";\r\n", 3);
         checksum = crc64(checksum, (unsigned char *)payload, payload_len);
-        p += ull2string(p, hdr_size - (p - hdr), (unsigned long long)checksum);
+        p += ull2string(p, buf_size - (p - buf), (unsigned long long)checksum);
         *p++ = ';';
-        *checksum_out = checksum;
+        hdr->checksum = checksum;
     }
     memcpy(p, "\r\n", 2);
     p += 2;
-    return p - hdr;
+    return p - buf;
+}
+
+/* Sets the header fields that the next block of the AOF needs. */
+static void aofPopulateHeader(aofHeader *hdr, int record_repl, int integrity) {
+    memset(hdr, 0, sizeof(*hdr));
+    if (record_repl) {
+        hdr->has_reploff = 1;
+        hdr->reploff = server.primary_repl_offset;
+        /* The replication ID is recorded in the first header of each INCR file,
+         * and whenever it changes. */
+        if (strcmp(server.replid, server.aof_last_replid) != 0) {
+            hdr->has_replid = 1;
+            memcpy(hdr->replid, server.replid, sizeof(hdr->replid));
+        }
+    }
+    if (integrity) {
+        hdr->has_checksum = 1;
+        hdr->checksum = server.aof_running_checksum;
+    }
+}
+
+/* Called once the block with this header is in the AOF file, or part of it is and
+ * the rest will follow: the next block continues from its checksum, and doesn't
+ * need to repeat its replication ID. */
+static void aofHeaderWritten(const aofHeader *hdr) {
+    if (hdr->has_checksum) server.aof_running_checksum = hdr->checksum;
+    if (hdr->has_replid) memcpy(server.aof_last_replid, hdr->replid, sizeof(server.aof_last_replid));
 }
 
 /* With aof-replication-offset, writes a best-effort block to record the
@@ -1658,14 +1677,13 @@ void aofRecordReplicationOffset(void) {
     int seldb_len = ll2string(seldb, sizeof(seldb), rsi.repl_stream_db);
     int payload_len = snprintf(payload, sizeof(payload), "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", seldb_len, seldb);
 
-    char hdr[256];
-    int integrity = server.aof_integrity_active;
-    int replid_recorded = 0;
-    uint64_t checksum = 0;
-    int hdr_len = aofFormatHeader(hdr, sizeof(hdr), payload, payload_len, 1, integrity, &replid_recorded, &checksum);
+    char hdr_buf[AOF_HDR_BUF_SIZE];
+    aofHeader hdr;
+    aofPopulateHeader(&hdr, 1, server.aof_integrity_active);
+    int hdr_len = aofFormatHeader(hdr_buf, sizeof(hdr_buf), payload, payload_len, &hdr);
 
     struct iovec iov[2] = {
-        {.iov_base = hdr, .iov_len = hdr_len},
+        {.iov_base = hdr_buf, .iov_len = hdr_len},
         {.iov_base = payload, .iov_len = payload_len},
     };
     size_t expected_len = (size_t)hdr_len + (size_t)payload_len;
@@ -1689,21 +1707,19 @@ void aofRecordReplicationOffset(void) {
         server.aof_current_size += nwritten;
         server.aof_last_incr_size += nwritten;
         if ((size_t)nwritten < (size_t)hdr_len) {
-            server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr + nwritten, hdr_len - nwritten);
+            server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr_buf + nwritten, hdr_len - nwritten);
             server.aof_retry_buf = sdscatlen(server.aof_retry_buf, payload, payload_len);
         } else {
             size_t data_written = nwritten - hdr_len;
             server.aof_retry_buf = sdscatlen(server.aof_retry_buf, payload + data_written, payload_len - data_written);
         }
-        if (integrity) server.aof_running_checksum = checksum;
-        if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+        aofHeaderWritten(&hdr);
         server.aof_selected_db = rsi.repl_stream_db;
         return;
     }
     server.aof_current_size += nwritten;
     server.aof_last_incr_size += nwritten;
-    if (integrity) server.aof_running_checksum = checksum;
-    if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+    aofHeaderWritten(&hdr);
     server.aof_selected_db = rsi.repl_stream_db;
 }
 
@@ -1769,6 +1785,8 @@ static void processAofBioFlushResult(void) {
         server.aof_last_incr_size += nwritten;
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
+        server.aof_bio_flush_hdr.checksum = atomic_load_explicit(&server.aof_bio_flush_checksum, memory_order_relaxed);
+        aofHeaderWritten(&server.aof_bio_flush_hdr);
         /* Like the synchronous path: a write that succeeds clears an earlier
          * write error, so writes stop failing with MISCONF. */
         if (server.aof_last_write_status == C_ERR) {
@@ -1786,7 +1804,7 @@ static void processAofBioFlushResult(void) {
         server.aof_last_write_errno = err;
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
 
-        /* Like the synchronous path: remove a partial command left by a short
+        /* Like the synchronous path: remove a partial block left by a short
          * write, so the AOF still loads with aof-load-truncated no. */
         if (partial > 0) {
             serverLog(LL_WARNING, "Short write while writing to the AOF file: (nwritten=%lld)", (long long)partial);
@@ -1824,27 +1842,14 @@ static int tryOffloadAofFlushToBio(void) {
         return C_ERR;
     }
 
-    /* With aof-replication-offset, prepend the #HDR:v1 offset header (and any
-     * trailing SELECT needed to match the replication stream DB) before handing
-     * the buffer to the BIO thread. Callers skip offload when integrity is active. */
+    /* Like the synchronous path, a block that records the replication offset ends
+     * with the DB of the replication stream selected. The BIO thread adds the
+     * header, see bioProcessAofFlushOffload(). */
     rdbSaveInfo rsi;
     rdbSaveInfo *rsiptr = aofPopulateReplSaveInfo(&rsi);
+    if (rsiptr) aofSelectDb(rsi.repl_stream_db);
     sds buf = server.aof_buf;
-    if (rsiptr) {
-        serverAssert(!server.aof_integrity_active);
-        aofSelectDb(rsi.repl_stream_db);
-        buf = server.aof_buf;
-        char hdr[256];
-        int replid_recorded = 0;
-        uint64_t checksum = 0;
-        int hdr_len = aofFormatHeader(hdr, sizeof(hdr), buf, sdslen(buf), 1, 0, &replid_recorded, &checksum);
-        sds framed = sdsnewlen(SDS_NOINIT, (size_t)hdr_len + sdslen(buf));
-        memcpy(framed, hdr, hdr_len);
-        memcpy(framed + hdr_len, buf, sdslen(buf));
-        sdsfree(buf);
-        buf = framed;
-        if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
-    }
+    aofPopulateHeader(&server.aof_bio_flush_hdr, rsiptr != NULL, server.aof_integrity_active);
 
     atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
@@ -1855,7 +1860,7 @@ static int tryOffloadAofFlushToBio(void) {
     /* The buffer still uses memory until the write completes; like aof_buf,
      * it is not counted against maxmemory (freeMemoryGetNotCountedMemory()). */
     server.aof_bio_flush_buf_alloc = sdsAllocSize(buf);
-    bioCreateAofFsyncNotifyJob(server.aof_fd, buf, server.primary_repl_offset);
+    bioCreateAofFsyncNotifyJob(server.aof_fd, buf, server.primary_repl_offset, &server.aof_bio_flush_hdr);
     server.aof_buf = sdsempty();
     server.aof_flush_postponed_start = 0;
     return C_OK;
@@ -1969,9 +1974,6 @@ void flushAppendOnlyFile(int force) {
                 * dirty key tracking. A pending offloaded write is always
                 * completed above before the synchronous path runs, so a role change loses nothing. */
                iAmPrimary() &&
-               /* aof-integrity-check is not supported with the offloaded write, which writes no
-                * integrity header or checksum, so it is skipped while that is active. */
-               !server.aof_integrity_active &&
                tryOffloadAofFlushToBio() == C_OK) {
         /* The offloaded job always fsyncs, even with no-appendfsync-on-rewrite
          * yes and a child running: replies are held until the fsync, so
@@ -2000,20 +2002,17 @@ void flushAppendOnlyFile(int force) {
     if (rsiptr) aofSelectDb(rsi.repl_stream_db);
 
     size_t expected_len = sdslen(server.aof_buf);
-    int integrity = server.aof_integrity_active;
-    int replid_recorded = 0;
-    uint64_t checksum = 0;
-    char hdr[256];
-    int hdr_len = 0;
+    char hdr_buf[AOF_HDR_BUF_SIZE];
+    aofHeader hdr;
+    aofPopulateHeader(&hdr, rsiptr != NULL, server.aof_integrity_active);
+    int hdr_len = aofFormatHeader(hdr_buf, sizeof(hdr_buf), server.aof_buf, sdslen(server.aof_buf), &hdr);
     struct iovec iov[2];
     int iovcnt = 0;
 
-    if (integrity || rsiptr) {
-        hdr_len = aofFormatHeader(hdr, sizeof(hdr), server.aof_buf, sdslen(server.aof_buf), rsiptr != NULL, integrity,
-                                  &replid_recorded, &checksum);
+    if (hdr_len > 0) {
         expected_len += hdr_len;
 
-        iov[iovcnt].iov_base = hdr;
+        iov[iovcnt].iov_base = hdr_buf;
         iov[iovcnt].iov_len = hdr_len;
         iovcnt++;
     }
@@ -2116,7 +2115,7 @@ void flushAppendOnlyFile(int force) {
                  * block from this one. */
                 if ((size_t)nwritten < (size_t)hdr_len) {
                     /* Failed during header write. Save remaining header and all data. */
-                    server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr + nwritten, hdr_len - nwritten);
+                    server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr_buf + nwritten, hdr_len - nwritten);
                     server.aof_retry_buf = sdscatlen(server.aof_retry_buf, server.aof_buf, sdslen(server.aof_buf));
                 } else {
                     /* Header fully written, failed during data write. */
@@ -2124,8 +2123,7 @@ void flushAppendOnlyFile(int force) {
                     server.aof_retry_buf = sdscatlen(server.aof_retry_buf, server.aof_buf + data_written, sdslen(server.aof_buf) - data_written);
                 }
                 sdsclear(server.aof_buf);
-                if (integrity) server.aof_running_checksum = checksum;
-                if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+                aofHeaderWritten(&hdr);
             }
             return; /* We'll try again on the next call... */
         }
@@ -2136,8 +2134,7 @@ void flushAppendOnlyFile(int force) {
             serverLog(LL_NOTICE, "AOF write error looks solved. The server can write again.");
             server.aof_last_write_status = C_OK;
         }
-        if (integrity) server.aof_running_checksum = checksum;
-        if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
+        aofHeaderWritten(&hdr);
     }
     server.aof_current_size += nwritten;
     server.aof_last_incr_size += nwritten;

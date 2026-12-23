@@ -876,6 +876,15 @@ void trackingBroadcastInvalidationMessages(void) {
             while (raxNext(&ri2)) {
                 client *c;
                 memcpy(&c, ri2.key, sizeof(c));
+                /* The keys can be of any database, so they are sent only
+                 * while the user of the client is allowed to enable the BCAST
+                 * mode. A client that lost the permission is closed, as a
+                 * client left tracking would trust a cache that is no longer
+                 * invalidated. */
+                if (ACLCheckBcastTrackingPerm(c) != ACL_OK) {
+                    freeClientAsync(c);
+                    continue;
+                }
                 if (c->flag.tracking_noloop) {
                     /* This client may have certain keys excluded. */
                     sds adhoc = trackingBuildBroadcastReply(c, bs->keys);

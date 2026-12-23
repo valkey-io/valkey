@@ -2107,14 +2107,16 @@ void replconfCommand(client *c) {
                 return;
             }
 
-            clusterNode *n = clusterLookupNode(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])));
-            if (!n) {
-                addReplyErrorFormat(c, "Unknown node %s", (char *)objectGetVal(c->argv[j + 1]));
+            /* Replication can start before gossip introduces the replica.
+             * Check membership when selecting a failover target at shutdown. */
+            sds nodeid = objectGetVal(c->argv[j + 1]);
+            if (verifyClusterNodeId(nodeid, sdslen(nodeid)) != C_OK) {
+                addReplyErrorFormat(c, "Unknown node %s", nodeid);
                 return;
             }
 
             if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
-            c->repl_data->replica_nodeid = sdsdup(objectGetVal(c->argv[j + 1]));
+            c->repl_data->replica_nodeid = sdsdup(nodeid);
         } else {
             addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
             return;

@@ -97,6 +97,54 @@ start_cluster 3 4 {tags {external:skip cluster}} {
     test_auto_failover "sigterm" 10
 }
 
+start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-node-timeout 120000 repl-ping-replica-period 3600}} {
+    test "REPLCONF accepts unknown node IDs but rejects malformed IDs" {
+        assert_equal OK [R 0 replconf set-cluster-node-id [string repeat a 40]]
+        assert_error "ERR Unknown node *" {R 0 replconf set-cluster-node-id short}
+        assert_error "ERR Unknown node *" {R 0 replconf set-cluster-node-id [string repeat ! 40]}
+    }
+
+    test "Shutdown targets a replica learned after its replication handshake" {
+        set primary [srv 0 client]
+        set replica_id [R 1 cluster myid]
+        set host [srv -1 host]
+        set port [srv -1 port]
+        set tries [expr {$::valgrind ? 6000 : 600}]
+        wait_for_condition $tries 50 {
+            [check_replica_acked_ofs $primary $host $port]
+        } else {
+            fail "Replica did not sync initially"
+        }
+
+        # With no other peers, gossip cannot reintroduce the replica.
+        set old_client_id [lindex [R 0 client list type replica] 0]
+        R 0 cluster forget $replica_id
+        assert_equal 1 [R 0 client kill type replica]
+        wait_for_condition $tries 50 {
+            [s -1 master_link_status] eq "up" &&
+            [check_replica_acked_ofs $primary $host $port] &&
+            [lindex [R 0 client list type replica] 0] ne $old_client_id
+        } else {
+            fail "Replica did not reconnect"
+        }
+        assert_equal {} [cluster_get_node_by_id 0 $replica_id]
+        set client_id [lindex [R 0 client list type replica] 0]
+        assert_match "id=*" $client_id
+
+        R 0 cluster meet $host $port
+        wait_for_condition $tries 50 {
+            [cluster_get_node_by_id 0 $replica_id] ne {}
+        } else {
+            fail "Primary did not rediscover the replica"
+        }
+        assert_equal $client_id [lindex [R 0 client list type replica] 0]
+
+        # A single shard has no election quorum. Verify the handoff request itself.
+        shutdown_how 0 shutdown
+        wait_for_log_messages -1 {"*Forced failover primary request accepted*"} 0 $tries 50
+    }
+}
+
 proc test_shutdown_respects_nofailover {how {all_nofailover 0}} {
     test "Shutdown respects nofailover - $how - all nofailover: $all_nofailover" {
         set primary [srv 0 client]

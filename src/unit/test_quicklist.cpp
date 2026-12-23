@@ -1703,6 +1703,32 @@ TEST_F(QuicklistTest, quicklistBookmarkGetUpdatedToNextItem) {
     quicklistRelease(ql);
 }
 
+TEST_F(QuicklistTest, quicklistBookmarkUpdatedOnReplaceNode) {
+    quicklist *ql = quicklistNew(1, 0);
+    quicklistPushTail(ql, (char *)("1"), 1);
+    quicklistPushTail(ql, (char *)("2"), 1);
+    quicklistPushTail(ql, (char *)("3"), 1);
+    ASSERT_EQ(ql->len, 3u);
+    quicklistNode *old_node = ql->head->next;
+    quicklistNode *other_node = ql->head;
+    /* Active defrag relocates a node without deleting it. The bookmark must
+     * follow the node to its new address, like the delete path does. */
+    ASSERT_TRUE(quicklistBookmarkCreate(&ql, "_AD", old_node));
+    ASSERT_TRUE(quicklistBookmarkCreate(&ql, "_other", other_node));
+    ASSERT_EQ(quicklistBookmarkFind(ql, "_AD"), old_node);
+    /* Replace retargets the bookmark that held the old node. */
+    quicklistNode *new_node = ql->tail;
+    quicklistBookmarksReplaceNode(ql, old_node, new_node);
+    ASSERT_EQ(quicklistBookmarkFind(ql, "_AD"), new_node);
+    /* A bookmark on a different node is untouched. */
+    ASSERT_EQ(quicklistBookmarkFind(ql, "_other"), other_node);
+    /* An old node that no bookmark holds changes nothing. */
+    quicklistBookmarksReplaceNode(ql, old_node, ql->head);
+    ASSERT_EQ(quicklistBookmarkFind(ql, "_AD"), new_node);
+    ASSERT_EQ(quicklistBookmarkFind(ql, "_other"), other_node);
+    quicklistRelease(ql);
+}
+
 TEST_F(QuicklistTest, quicklistBookmarkLimit) {
     int i;
     quicklist *ql = quicklistNew(1, 0);

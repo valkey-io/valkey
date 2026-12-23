@@ -313,7 +313,11 @@ static void activeDefragSdsHashtableCallback(void *privdata, void *entry_ref) {
 static void activeDefragQuickListNode(quicklist *ql, quicklistNode **node_ref) {
     quicklistNode *newnode, *node = *node_ref;
     unsigned char *newzl;
-    if ((newnode = activeDefragAlloc(node))) {
+    size_t allocation_size;
+    if ((newnode = activeDefragAllocWithoutFree(node, &allocation_size))) {
+        /* Bookmarks and links still point to the old node. Update them before
+         * freeing it. */
+        quicklistBookmarksReplaceNode(ql, node, newnode);
         if (newnode->prev)
             newnode->prev->next = newnode;
         else
@@ -322,6 +326,7 @@ static void activeDefragQuickListNode(quicklist *ql, quicklistNode **node_ref) {
             newnode->next->prev = newnode;
         else
             ql->tail = newnode;
+        allocatorDefragFree(node, allocation_size);
         *node_ref = node = newnode;
     }
     if ((newzl = activeDefragAlloc(node->entry))) node->entry = newzl;

@@ -1181,3 +1181,81 @@ start_cluster 3 3 {tags {external:skip cluster durable_handover} overrides {
         durable_verify_slot_keys $s2 59 15 "impdel59" $tag2
     }
 }
+
+# ---------------------------------------------------------------------------
+# 6. Promotion of a replica that never learned the owner of the moving slot
+# ---------------------------------------------------------------------------
+proc durable_slot_owner_in_view {view_idx slot} {
+    foreach n [get_cluster_nodes $view_idx] {
+        if {[durable_slot_ranges_contains_slot [dict get $n slots] $slot]} {
+            return [dict get $n id]
+        }
+    }
+    return ""
+}
+
+start_cluster 3 3 {tags {external:skip cluster durable_handover} overrides {
+    appendonly yes
+    appendfsync always
+    no-appendfsync-on-rewrite no
+    aof-use-rdb-preamble yes
+    cluster-node-timeout 2000
+    cluster-allow-replica-migration no
+    cluster-slot-migration-durable-handover yes
+    enable-debug-command yes
+}} {
+    test "Replica that joined during open Source PREPARE keeps the handover open when promoted" {
+        set s [durable_find_slot_owner 6 60]
+        set t [durable_find_slot_owner 6 6000]
+        set other [durable_find_slot_owner 6 12000]
+        set sr [durable_find_replica_of 6 $s]
+        set j [durable_find_replica_of 6 $other]
+        set s_id [R $s CLUSTER MYID]
+        set t_id [R $t CLUSTER MYID]
+
+        set tag [durable_populate_slot $s 60 20 "join60"]
+        R $s DEBUG SLOTMIGRATION HOLD-AT AFTER_PREPARE_BEFORE_GRANT
+        assert_equal OK [R $s CLUSTER MIGRATESLOTS SLOTSRANGE 60 60 NODE $t_id]
+        durable_wait_slot_job_state $s 60 EXPORT prepared
+        durable_wait_slot_job_state $t 60 IMPORT prepared
+
+        # S no longer announces slot 60, so a node that joins the cluster now
+        # learns the owner of every other slot of S but not of slot 60.
+        assert_equal OK [R $j CLUSTER RESET HARD]
+        R $j CLUSTER MEET [srv [expr {-1 * $s}] host] [srv [expr {-1 * $s}] port]
+        wait_for_condition 100 100 {
+            [durable_slot_owner_in_view $j 61] eq $s_id
+        } else {
+            fail "Joining node did not learn the slots of S: [R $j CLUSTER NODES]"
+        }
+        assert_equal "" [durable_slot_owner_in_view $j 60]
+
+        # It becomes a replica of S and receives the open Source PREPARE.
+        assert_equal OK [R $j CLUSTER REPLICATE $s_id]
+        durable_wait_slot_job_state $j 60 EXPORT prepared-on-primary
+        wait_for_condition 100 100 {
+            [status [Rn $j] master_link_status] eq {up} &&
+            [R $j CLUSTER COUNTKEYSINSLOT 60] == 20
+        } else {
+            fail "Joining node did not sync from S"
+        }
+        assert_equal "" [durable_slot_owner_in_view $j 60]
+
+        # S dies before the grant, and the joined node is the one promoted.
+        assert_equal OK [R $sr CONFIG SET cluster-replica-no-failover yes]
+        exec kill -9 [srv [expr {-1 * $s}] pid]
+        wait_for_condition 200 100 {
+            [cluster_has_flag [get_myself $j] master]
+        } else {
+            fail "Joined replica was not promoted: [R $j CLUSTER NODES]"
+        }
+
+        # The promoted node must not treat the unassigned slot as moved. It
+        # keeps Source PREPARE open, T takes over, and no key is lost.
+        durable_wait_slot_job_state $t 60 IMPORT success
+        durable_wait_for_slot $t 60
+        durable_wait_slot_job_state $j 60 EXPORT success
+        durable_verify_slot_keys $t 60 20 "join60" $tag
+        assert_equal 0 [R $j CLUSTER COUNTKEYSINSLOT 60]
+    }
+}

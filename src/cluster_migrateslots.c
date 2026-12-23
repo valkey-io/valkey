@@ -164,6 +164,7 @@ static void propagateSyncSlotsPrepare(slotMigrationJob *job);
 static void propagateSyncSlotsFinishWithState(slotMigrationJob *job, slotMigrationJobState final_state);
 static void performDurableSlotImportTakeover(slotMigrationJob *job);
 static void enterSourceCommitting(slotMigrationJob *job, bool already_synced);
+static bool durableExportSlotsMovedToOtherShard(slotMigrationJob *job);
 static void enterTargetImportAborting(slotMigrationJob *job, const char *reason);
 static bool slotMigrationCheckFault(const char *point);
 static bool validateDurableHandoverPreconditions(sds *err_out);
@@ -2442,18 +2443,40 @@ void clusterCleanSlotImportsAfterLoad(void) {
         }
 
         if (job->type == SLOT_MIGRATION_EXPORT) {
-            /* Compute whether any moving slot is still owned by myself. */
-            bool any_mine = false;
-            listIter ri;
-            listNode *rn;
-            listRewind(job->slot_ranges, &ri);
-            while ((rn = listNext(&ri)) != NULL && !any_mine) {
-                slotRange *r = rn->value;
-                for (int s = r->start_slot; s <= r->end_slot; s++) {
-                    if (server.cluster->slots[s] == myself) {
-                        any_mine = true;
-                        break;
+            /* The export is done only if another shard owns all moving slots
+             * in our view, the same test the live path uses. Otherwise take
+             * every moving slot that is unassigned or bound to a node of our
+             * shard, so the export stays PREPARED and T decides the outcome.
+             *
+             * A moving slot can be unassigned here because S stops announcing
+             * it after Source PREPARE: a node that joined the shard later, or
+             * that lost its record of the owner, never learned it. Treating
+             * such a slot as moved would delete its keys and answer T's
+             * RESOLVE with UNKNOWN, making T drop its copy as well. */
+            bool moved = durableExportSlotsMovedToOtherShard(job);
+            if (!moved) {
+                int taken = 0;
+                listIter ri;
+                listNode *rn;
+                listRewind(job->slot_ranges, &ri);
+                while ((rn = listNext(&ri)) != NULL) {
+                    slotRange *r = rn->value;
+                    for (int s = r->start_slot; s <= r->end_slot; s++) {
+                        clusterNode *owner = server.cluster->slots[s];
+                        if (owner == myself) continue;
+                        if (owner != NULL && !areInSameShard(owner, myself)) continue;
+                        if (owner != NULL) clusterDelSlot(s);
+                        clusterAddSlot(myself, s);
+                        taken++;
                     }
+                }
+                if (taken) {
+                    serverLog(LL_NOTICE,
+                              "Durable slot migration %s: took %d moving slot(s) that no other shard owns, "
+                              "keeping Source PREPARE open.",
+                              job->description, taken);
+                    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG |
+                                         CLUSTER_TODO_UPDATE_STATE);
                 }
             }
 
@@ -2461,7 +2484,7 @@ void clusterCleanSlotImportsAfterLoad(void) {
             job->postpone_deadline = 0;
             job->prepared_since = server.unixtime;
             memcpy(job->source_node_name, myself->name, CLUSTER_NAMELEN);
-            if (!any_mine) {
+            if (moved) {
                 /* Open Source PREPARE, slots already moved -> finish cleanup. */
                 enterSourceCommitting(job, true);
                 if (server.execution_nesting == 0) proceedWithSlotMigration(job);

@@ -550,6 +550,8 @@ Here is the meaning of all fields in the **stats** section:
 *   `current_eviction_exceeded_time`: The time passed since `used_memory` last rose above `maxmemory`, in milliseconds
 *   `keyspace_hits`: Number of successful lookup of keys in the main dictionary
 *   `keyspace_misses`: Number of failed lookup of keys in the main dictionary
+*   `keyspace_write_hits`: Number of successful lookups of keys for writing in the main dictionary. Lookups made while the server is loading data, such as AOF replay at startup, are not counted
+*   `keyspace_write_misses`: Number of failed lookups of keys for writing in the main dictionary. Lookups made while the server is loading data, such as AOF replay at startup, are not counted
 *   `pubsub_channels`: Global number of pub/sub channels with client
      subscriptions
 *   `pubsub_patterns`: Global number of pub/sub pattern with client

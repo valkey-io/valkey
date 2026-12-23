@@ -7,6 +7,7 @@
 
 import argparse
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -40,6 +41,35 @@ def split_filter(test_filter):
     return regular, ":".join(solo)
 
 
+def validate_solo_tests(binary, test_args):
+    """Fail before executing tests if the isolation list is out of date."""
+    command = [binary, *test_args, "--gtest_list_tests", "--gtest_filter=*",
+               "--gtest_also_run_disabled_tests"]
+    try:
+        output = subprocess.check_output(command, text=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"Could not list unit tests: {error}", file=sys.stderr)
+        return False
+
+    names = set()
+    suite = ""
+    for line in output.splitlines():
+        name = line.split("#", 1)[0].strip()
+        if not name:
+            continue
+        if not line[0].isspace():
+            suite = name if name.endswith(".") else ""
+        elif suite:
+            names.add(suite + name)
+
+    missing = sorted(set(SOLO_TESTS) - names)
+    if missing:
+        print("Update SOLO_TESTS in run-unit-tests.py; missing tests: "
+              + ", ".join(missing), file=sys.stderr)
+        return False
+    return True
+
+
 def main():
     # Keep arguments after -- for the test binary, not gtest-parallel.
     args = sys.argv[1:]
@@ -61,13 +91,18 @@ def main():
     if "--large-memory" not in test_args:
         return run(options.gtest_filter)
 
+    if not validate_solo_tests(options.binary, test_args):
+        return 1
+
     regular, solo = split_filter(options.gtest_filter)
     if not solo:
         return run(options.gtest_filter)
 
     # Wait for the parallel group to finish before starting the solo group.
     result = run(regular)
-    if result < 0 or result >= 128:
+    # gtest-parallel returns -SIGINT for an interrupted run, encoded as
+    # 254 by the OS. Other nonzero statuses can be individual test failures.
+    if result < 0 or result == 256 - signal.SIGINT:
         return result
     solo_result = run(solo, ("--workers", "1"))
     return result or solo_result

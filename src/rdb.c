@@ -2710,6 +2710,12 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     decrRefCount(o);
                     return NULL;
                 }
+                /* Convert to hash table if the listpack size limit would be
+                 * exceeded: hashTypeSet() only checks the length of each string. */
+                if (objectGetEncoding(payload) == OBJ_ENCODING_LISTPACK &&
+                    !lpSafeToAdd(objectGetVal(payload), sdslen(field) + sdslen(value))) {
+                    hashTypeConvert(payload, OBJ_ENCODING_HASHTABLE);
+                }
                 /* hashTypeSet() reports whether it updated an existing field, which
                  * detects duplicates without a second lookup. It takes ownership of
                  * both strings, so there is nothing left to free here. */

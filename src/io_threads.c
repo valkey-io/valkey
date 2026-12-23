@@ -726,7 +726,7 @@ int trySendReadToIOThreads(client *c) {
      * Read traffic from the target is negligible (mostly ACKs). */
     if (getClientType(c) == CLIENT_TYPE_SLOT_EXPORT) return C_ERR;
 
-    c->read_flags = canParseCommand(c) ? 0 : READ_FLAGS_DONT_PARSE;
+    c->read_flags = canParseCommand(c) && c->cmd_queue.len == 0 ? 0 : READ_FLAGS_DONT_PARSE;
     c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
     c->read_flags |= isReplicatedClient(c) ? READ_FLAGS_REPLICATED : 0;
 

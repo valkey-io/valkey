@@ -185,4 +185,59 @@ start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}}
     }
 }
 
+start_multiple_servers 1 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+    test "Raft MEET: all clients get an error if no node answers" {
+        set port [find_available_port $::baseport $::portcount]
+        set clients {}
+        for {set i 0} {$i < 2} {incr i} {
+            set rd [valkey_deferring_client]
+            $rd CLUSTER MEET 127.0.0.1 $port
+            lappend clients $rd
+        }
+        # A node that MEETs itself doesn't get an answer either.
+        set rd [valkey_deferring_client]
+        $rd CLUSTER MEET [srv 0 host] [srv 0 port]
+        lappend clients $rd
+
+        wait_for_blocked_clients_count 0 100 100
+        foreach rd $clients {
+            assert_error "ERR No answer from the node" {$rd read}
+            $rd close
+        }
+        assert_equal leader [CI 0 cluster_raft_role]
+    }
+}
+
+start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}} {
+    test "Raft MEET: all clients that MEET the same node get an answer" {
+        # The node only answers once all clients wait for it.
+        pause_process [srv -1 pid]
+        set clients {}
+        for {set i 0} {$i < 3} {incr i} {
+            set rd [valkey_deferring_client]
+            $rd CLUSTER MEET [srv -1 host] [srv -1 port]
+            lappend clients $rd
+        }
+        wait_for_blocked_clients_count 3
+        resume_process [srv -1 pid]
+        foreach rd $clients {
+            assert_equal OK [$rd read]
+            $rd close
+        }
+        raft_wait_for_same_cluster_id {0 1}
+    }
+}
+
+start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}} {
+    test "Raft MEET: the client gets an answer if the node announces another address" {
+        # Nobody has to connect to this address. The MEET is answered on the
+        # link that it was sent on.
+        R 1 CONFIG SET cluster-announce-ip 127.0.0.2
+        set rd [valkey_deferring_client]
+        $rd CLUSTER MEET [srv -1 host] [srv -1 port]
+        assert_equal OK [$rd read]
+        $rd close
+    }
+}
+
 } ;# tags

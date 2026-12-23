@@ -266,13 +266,42 @@ test "Raft proto: reconnect to a node until it answers our MEET" {
         after 4500
         close $fd
 
-        # The node reconnects, and the MEET returns once it's answered.
+        # The node reconnects and sends the MEET again, since the answer may
+        # have been lost. The MEET returns once it's answered.
         set fd [raft_accept $listen]
         assert_match "HELLO *" [raft_recv $fd]
+        assert_equal "MEET fresh" [raft_recv $fd]
         raft_send $fd "ADD_ME"
         assert_equal OK [$meet read]
         $meet close
         close $fd
+    }
+}
+
+test "Raft proto: a MEET from a node completes our CLUSTER MEET before its HI" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set listen [raft_listen l_cport]
+        set peer_id [string repeat "b" 40]
+        set peer_addr "127.0.0.1:[expr {$l_cport - 10000}]@$l_cport,,tls-port=0,shard-id=[string repeat 2 40]"
+
+        # The peer doesn't answer our HELLO yet, so we don't know who it is.
+        set meet [valkey_deferring_client]
+        $meet CLUSTER MEET 127.0.0.1 [expr {$l_cport - 10000}] $l_cport
+        set out [raft_accept $listen]
+        assert_match "HELLO *" [raft_recv $out]
+        wait_for_blocked_clients_count 1
+
+        # It MEETs us first. We step down, so our own MEET is done too.
+        set in [raft_connect_fake_node 127.0.0.1 $cport $peer_id $peer_addr 00000000000000bb]
+        raft_send $in "MEET fresh"
+        assert_equal "ADD_ME" [raft_recv $in]
+        wait_for_blocked_clients_count 0 20 100
+        assert_equal OK [$meet read]
+
+        $meet close
+        close $in
+        close $out
     }
 }
 
@@ -887,7 +916,7 @@ test "Raft proto: MEET deferred by a joiner is answered after a snapshot" {
         set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr $cid]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
-        set fd_d [raft_connect_fake_node 127.0.0.1 $cport $d_id $d_addr $cid]
+        set fd_d [raft_connect_fake_node 127.0.0.1 $cport $d_id $d_addr 00000000000000dd]
         raft_send $fd_d "MEET fresh"
         wait_for_condition 50 100 {
             [count_log_message 0 "Deferring MEET from $d_id"] == 1
@@ -932,13 +961,14 @@ test "Raft proto: a joiner answers deferred MEETs like any MEET once it joins" {
         set p_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat 7 40]"
 
         # The node steps down to join the leader's cluster. It defers the MEETs
-        # of another member M of that cluster, of X, which is in another
+        # of M, which joins that cluster meanwhile, of X, which is in another
         # cluster, and of P, which is a new node.
         set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr $cid]
         raft_send $fd "MEET cluster"
         assert_equal "ADD_ME" [raft_recv $fd]
-        set fd_m [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr $cid]
-        raft_send $fd_m "MEET cluster"
+        set fd_m [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr 00000000000000dd]
+        raft_send $fd_m "MEET fresh"
+        raft_send $fd_m "JOINED $cid"
         set fd_x [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_addr 00000000000000bb]
         raft_send $fd_x "MEET cluster"
         set fd_p [raft_connect_fake_node 127.0.0.1 $cport $p_id $p_addr 00000000000000ee]
@@ -961,6 +991,100 @@ test "Raft proto: a joiner answers deferred MEETs like any MEET once it joins" {
         assert_equal "WELCOME" [raft_recv_until $fd_p "WELCOME"]
 
         foreach f [list $fd_p $fd_x $fd_m $fd] {close $f}
+    }
+}
+
+test "Raft proto: a joiner answers a repeated MEET from the node or cluster it waits for" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set a_id [string repeat "a" 40]
+        set a_addr "127.0.0.1:9995@19995,,tls-port=0,shard-id=[string repeat 1 40]"
+        set m_id [string repeat "b" 40]
+        set m_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=[string repeat 2 40]"
+        set x_id [string repeat "c" 40]
+        set x_addr "127.0.0.1:9993@19993,,tls-port=0,shard-id=[string repeat 3 40]"
+
+        # The node steps down for the new node A, which loses the answer.
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr 00000000000000aa]
+        raft_send $fd "MEET fresh"
+        assert_equal "ADD_ME" [raft_recv $fd]
+        close $fd
+
+        # Meanwhile A has joined another cluster. The node still knows A by its
+        # node ID, and learns the ID of that cluster from A's HELLO.
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr 00000000000000cc]
+        raft_send $fd "MEET cluster"
+        assert_equal "ADD_ME" [raft_recv $fd]
+        close $fd
+
+        # Another member of that cluster can add the node too.
+        set fd_m [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr 00000000000000cc]
+        raft_send $fd_m "MEET cluster"
+        assert_equal "ADD_ME" [raft_recv $fd_m]
+        close $fd_m
+
+        # A node in any other cluster has to wait.
+        set fd_x [raft_connect_fake_node 127.0.0.1 $cport $x_id $x_addr 00000000000000aa]
+        raft_send $fd_x "MEET cluster"
+        wait_for_condition 50 100 {
+            [count_log_message 0 "Deferring MEET from $x_id"] == 1
+        } else {
+            fail "The MEET from X was not deferred"
+        }
+        close $fd_x
+    }
+}
+
+test "Raft proto: a joiner that has taken a cluster ID defers a repeated MEET" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat 1 40]"
+        set a_id [string repeat "a" 40]
+        set a_addr "127.0.0.1:9995@19995,,tls-port=0,shard-id=[string repeat 2 40]"
+        set leader_id [string repeat "b" 40]
+        set leader_addr "127.0.0.1:9994@19994,,tls-port=0,shard-id=[string repeat 3 40]"
+        set cid 00000000000000cc
+
+        # The node steps down for A, but the leader of another cluster adds it.
+        # Its NODE_JOIN isn't committed yet, so it's still a joiner.
+        set fd_a [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr 00000000000000aa]
+        raft_send $fd_a "MEET fresh"
+        assert_equal "ADD_ME" [raft_recv $fd_a]
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr $cid]
+        set ae "AE $leader_id 1 0 0 1 0 2\n1 NODE_JOIN $leader_id $leader_addr voter"
+        append ae "\n1 NODE_JOIN $node_id $node_addr learner"
+        raft_send $fd $ae
+        assert_equal "JOINED $cid" [raft_recv $fd]
+        assert_match "AE_ACK 1 1 2 *" [raft_recv $fd]
+        assert_equal "joiner" [CI 0 cluster_raft_role]
+
+        # A can't add it anymore.
+        raft_send $fd_a "MEET cluster"
+        wait_for_condition 50 100 {
+            [count_log_message 0 "Deferring MEET from $a_id"] == 1
+        } else {
+            fail "The MEET from A was not deferred"
+        }
+        close $fd_a
+        close $fd
+    }
+}
+
+test "Raft proto: repeated MEETs don't extend the joiner timeout" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set a_id [string repeat "a" 40]
+        set a_addr "127.0.0.1:9995@19995,,tls-port=0,shard-id=[string repeat 1 40]"
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr 00000000000000aa]
+
+        # The sender may be a joiner too, so the node must revert after 6T.
+        wait_for_condition 60 250 {
+            [raft_send $fd "MEET fresh"; count_log_message 0 "Joiner timed out waiting to be added"] >= 1
+        } else {
+            fail "The joiner didn't revert to singleton leader"
+        }
+        close $fd
     }
 }
 

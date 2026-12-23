@@ -8,9 +8,13 @@
  * Note: Ends without at semicolon, so that
  *     EMAP_DECLARE_RTREE_CTX;
  * in uses will avoid empty-statement warnings.
+ *
+ * rtree_ctx_fallback is only used when tsdn is NULL, and tsdn_rtree_ctx()
+ * initializes it then.  Don't let -ftrivial-auto-var-init clear its 384 bytes
+ * on every free and size lookup.
  */
 #define EMAP_DECLARE_RTREE_CTX						\
-    rtree_ctx_t rtree_ctx_fallback;					\
+    rtree_ctx_t rtree_ctx_fallback JEMALLOC_NO_AUTO_INIT;		\
     rtree_ctx_t *rtree_ctx = tsdn_rtree_ctx(tsdn, &rtree_ctx_fallback)
 
 typedef struct emap_s emap_t;

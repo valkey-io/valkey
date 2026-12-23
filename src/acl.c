@@ -2459,8 +2459,10 @@ int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct serverCommand *cmd,
     if (u == NULL) return 1;
 
     /* For multiple selectors, we cache the key result in between selector
-     * calls to prevent duplicate lookups. */
-    aclKeyResultCache cache;
+     * calls to prevent duplicate lookups. Its keys are only read after
+     * getKeysFromCommandWithSpecs() filled them (keys_init), so don't clear
+     * the 2 KB buffer on every command. */
+    aclKeyResultCache cache VALKEY_NO_AUTO_INIT;
     initACLKeyResultCache(&cache);
 
     aclSelectorIterator it;
@@ -2515,8 +2517,10 @@ int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, 
     int local_idxptr = 0, last_idx = 0;
 
     /* For multiple selectors, we cache the key result in between selector
-     * calls to prevent duplicate lookups. */
-    aclKeyResultCache cache;
+     * calls to prevent duplicate lookups. Its keys are only read after
+     * getKeysFromCommandWithSpecs() filled them (keys_init), so don't clear
+     * the 2 KB buffer on every command. */
+    aclKeyResultCache cache VALKEY_NO_AUTO_INIT;
     initACLKeyResultCache(&cache);
 
     /* Check each selector sequentially */

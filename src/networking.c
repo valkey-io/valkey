@@ -3701,7 +3701,7 @@ void handleQbLimitReached(client *c) {
     if (server.hide_user_data_from_log) {
         serverLog(LL_WARNING, "Closing client that reached max query buffer length: %s", ci);
     } else {
-        bytes = sdscatrepr(bytes, c->querybuf, 64);
+        bytes = sdscatrepr(bytes, c->querybuf, min(sdslen(c->querybuf), 64));
         serverLog(LL_WARNING, "Closing client that reached max query buffer length: %s (qbuf initial bytes: %s)", ci,
                   bytes);
     }

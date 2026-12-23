@@ -466,6 +466,48 @@ start_server {tags {"protocol network external:skip"} overrides {loglevel verbos
         # The line must end with the closing quote of the tail, i.e. not be truncated.
         wait_for_log_messages 0 {"*Protocol error*Query buffer: \"foo*x00\" (... more 144 bytes ...) \"*x00bar*r*n\""} 0 10 100
     }
+
+    test "Query buffer limit log only includes the client's own buffered bytes" {
+        # Queue commands in MULTI until the queued arguments alone are just
+        # below the limit, so that a short final command trips the limit
+        # while the query buffer itself holds only that command. The log
+        # must not print bytes past the end of the query buffer, which can
+        # be leftovers from another connection in the shared buffer.
+        reconnect
+        test_config_set r client-query-buffer-limit 1048576
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd client setname qbuf-victim
+        $rd read
+        $rd multi
+        $rd read
+        set value [string repeat a 60000]
+        $rd set k $value
+        assert_equal QUEUED [$rd read]
+        set info [lsearch -inline [split [r client list] "\r\n"] "*name=qbuf-victim *"]
+        regexp {multi-mem=(\d+)} $info -> multi_mem
+        # Per-command accounting beyond the argument bytes themselves.
+        set overhead [expr {$multi_mem - 60004}]
+        for {set i 0} {$i < 16} {incr i} {
+            $rd set k $value
+            assert_equal QUEUED [$rd read]
+        }
+        set info [lsearch -inline [split [r client list] "\r\n"] "*name=qbuf-victim *"]
+        regexp {multi-mem=(\d+)} $info -> multi_mem
+        # Land the queued total 32 bytes below the limit. While the final
+        # SET is being read, its wire form (final_len + 30 bytes) sits in
+        # the query buffer on top of the queued total, so the peak is
+        # limit + 23 - overhead - 32: below the limit even where a pointer
+        # is 4 bytes and overhead is only 12. The 40-byte inline PING below
+        # then crosses it with only its own bytes in the query buffer,
+        # still shorter than the 64 bytes the log samples.
+        set final_len [expr {1048576 - 32 - $multi_mem - 4 - $overhead}]
+        $rd set k [string repeat b $final_len]
+        assert_equal QUEUED [$rd read]
+        $rd write "PING [string repeat x 33]\r\n"
+        $rd flush
+        wait_for_log_messages 0 {"*max query buffer length:*qbuf initial bytes: \"PING xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\\r\\\\n\")"} 0 50 100
+    }
 }
 
 start_server {tags {"regression"}} {

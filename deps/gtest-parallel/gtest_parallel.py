@@ -92,9 +92,8 @@ class SigintHandler(object):
     try:
       code = p.wait(timeout_per_test)
     except subprocess.TimeoutExpired :
-      # Reap the timed-out child before another task can start.
-      p.kill()
-      p.wait()
+      p.terminate()
+      self.__processes.remove(p)
       code = -errno.ETIME
     with self.__lock:
       self.__processes.discard(p)

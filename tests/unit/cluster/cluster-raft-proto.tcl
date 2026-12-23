@@ -1706,7 +1706,7 @@ test "Raft proto: proposal waits for a new leader and ignores the old leader's R
         after 1250
         # B was silent for more than 3T/4, so it needs to reconnect.
         close $fd_b
-        set fd_b [raft_connect_fake_node 127.0.0.1 $cport $b_id $b_addr]
+        set fd_b [raft_connect_fake_node 127.0.0.1 $cport $b_id $b_addr $cid]
         raft_send $fd_b "AE $b_id 2 5 2 5 0 0"
         assert_equal $propose [raft_recv_until $out_b "PROPOSE NODE_FORGET *" 1000]
         raft_send $fd_b "AE $b_id 2 5 2 6 0 1\n2 $entry"
@@ -2902,11 +2902,12 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 15000}}
 test "Raft proto: an isolated primary waits for the leader's commit index before resuming writes" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000 cluster-require-full-coverage no}} {
         set cport [expr {[srv 0 port] + 10000}]
+        set cid [CI 0 cluster_raft_cluster_id]
         set self_id [R 0 CLUSTER MYID]
         set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
         set leader_id [string repeat "1" 40]
         set leader_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
-        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr]
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr $cid]
         test_defer [list close $fd]
         raft_send $fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $fd]
@@ -2934,7 +2935,7 @@ test "Raft proto: an isolated primary waits for the leader's commit index before
         assert_error {CLUSTERDOWN*} {R 0 SET key late}
 
         # On a fresh link, the first batch triggers a coverage check but lacks entry 6.
-        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr]
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr $cid]
         test_defer [list close $fd]
         raft_send $fd "AE $leader_id 1 4 1 6 0 1\n1 SLOT_CHANGE - 0 $leader_id 0 1"
         assert_match "AE_ACK 1 1 5 *" [raft_recv_until $fd "AE_ACK *"]
@@ -2965,6 +2966,7 @@ proc raft_test_rejoining_primary {restart} {
     set timeout [expr {$restart ? 1000000000000 : 1000}]
     start_server [list overrides [list cluster-enabled yes cluster-protocol raft cluster-node-timeout $timeout]] {
         set cport [expr {[srv 0 port] + 10000}]
+        set cid [CI 0 cluster_raft_cluster_id]
         set self_id [R 0 CLUSTER MYID]
         set shard [R 0 CLUSTER MYSHARDID]
         set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$shard"
@@ -2975,7 +2977,7 @@ proc raft_test_rejoining_primary {restart} {
         set new_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat c 40]"
 
         # The old Raft leader is our data replica. We own all slots.
-        set old_fd [raft_connect_fake_node 127.0.0.1 $cport $old_leader $old_addr]
+        set old_fd [raft_connect_fake_node 127.0.0.1 $cport $old_leader $old_addr $cid]
         test_defer [list close $old_fd]
         raft_send $old_fd "MEET cluster"
         assert_match "ADD_ME*" [raft_recv $old_fd]
@@ -2997,7 +2999,7 @@ proc raft_test_rejoining_primary {restart} {
 
         # The old leader promoted itself before it died. The new leader has
         # that entry at 7 but advertises commit=6 until its NOOP at 8 commits.
-        set new_fd [raft_connect_fake_node 127.0.0.1 $cport $new_leader $new_addr]
+        set new_fd [raft_connect_fake_node 127.0.0.1 $cport $new_leader $new_addr $cid]
         test_defer [list close $new_fd]
         raft_send $new_fd "AE $new_leader 2 5 1 6 1 3\n1 NODE_FAIL $self_id\n1 FAILOVER $old_leader $self_id $shard 1\n2 NOOP -"
         assert_match "AE_ACK 2 1 8 *" [raft_recv_until $new_fd "AE_ACK *"]

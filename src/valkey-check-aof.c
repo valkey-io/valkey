@@ -233,6 +233,7 @@ int processAnnotations(FILE *fp, char *filename, int last_file, off_t size) {
         return -1;
     }
 
+    long long hdr_ts = -1; /* The timestamp in a header, or -1. */
     if (integrity_chain_active && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
         aofHeader hdr;
         const char *err;
@@ -268,19 +269,21 @@ int processAnnotations(FILE *fp, char *filename, int last_file, off_t size) {
         block_end = current_pos + hdr.len;
 
         expected_running_checksum = computed_checksum;
-    } else if (last_file && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
+        if (hdr.has_ts) hdr_ts = hdr.ts;
+    } else if ((last_file || to_timestamp) && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
         /* Without integrity, the server still uses the headers for the replication
-         * offset with aof-replication-offset, and then truncates a torn last block
+         * offset with aof-replication-alignment, and then truncates a torn last block
          * as a whole. Check the same way, which is also fine without that config. */
         aofHeader hdr;
         const char *err;
         off_t current_pos = ftello(fp);
         if (aofParseHeader(buf, strlen(buf), &hdr, &err) == C_OK) {
-            if (hdr.len > size - current_pos) {
+            if (hdr.has_ts) hdr_ts = hdr.ts;
+            if (last_file && hdr.len > size - current_pos) {
                 ERROR("AOF block of %lld bytes extends past the end of the file", hdr.len);
                 return -1;
             }
-            if (epos >= block_end) {
+            if (last_file && epos >= block_end) {
                 block_start = epos;
                 block_payload_start = current_pos;
                 block_end = current_pos + hdr.len;
@@ -288,13 +291,16 @@ int processAnnotations(FILE *fp, char *filename, int last_file, off_t size) {
         }
     }
 
-    if (to_timestamp && strncmp(buf, "#TS:", 4) == 0) {
-        char *endptr;
-        errno = 0;
-        time_t ts = strtol(buf + 4, &endptr, 10);
-        if (errno != 0 || *endptr != '\r') {
-            printf("Invalid timestamp annotation\n");
-            exit(1);
+    if (to_timestamp && (hdr_ts != -1 || strncmp(buf, "#TS:", 4) == 0)) {
+        time_t ts = hdr_ts;
+        if (hdr_ts == -1) {
+            char *endptr;
+            errno = 0;
+            ts = strtol(buf + 4, &endptr, 10);
+            if (errno != 0 || *endptr != '\r') {
+                printf("Invalid timestamp annotation\n");
+                exit(1);
+            }
         }
         if (ts <= to_timestamp) return 1;
         /* A timestamp inside a block is truncated together with its block. */

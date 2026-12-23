@@ -388,7 +388,7 @@ foreach persistence {rdb aof} {
         # with a SELECT.
         set overrides {appendonly no save {900 1}}
     } else {
-        set overrides {appendonly yes aof-replication-offset yes}
+        set overrides {appendonly yes aof-replication-alignment offset}
     }
     set ::multidb_persistence $persistence
     start_cluster 1 1 [list tags {external:skip cluster} overrides $overrides] {

@@ -22,9 +22,14 @@ typedef enum slotMigrationJobState {
     SLOT_IMPORT_RECEIVE_SNAPSHOT,
     SLOT_IMPORT_WAITING_FOR_PAUSED,
     SLOT_IMPORT_FAILOVER_REQUESTED,
+    SLOT_IMPORT_PREPARED,
+    SLOT_IMPORT_RECOVERING_PREPARED,
+    SLOT_IMPORT_ABORTING,
     SLOT_IMPORT_FAILOVER_GRANTED,
+    SLOT_IMPORT_COMMITTING,
     SLOT_IMPORT_FINISHED_CLEANING_UP,
     SLOT_IMPORT_OCCURRING_ON_PRIMARY,
+    SLOT_IMPORT_PREPARED_ON_PRIMARY,
 
     /* Exporting states */
     SLOT_EXPORT_CONNECTING,
@@ -37,7 +42,10 @@ typedef enum slotMigrationJobState {
     SLOT_EXPORT_STREAMING,
     SLOT_EXPORT_WAITING_TO_PAUSE,
     SLOT_EXPORT_FAILOVER_PAUSED,
+    SLOT_EXPORT_PREPARED,
+    SLOT_EXPORT_COMMITTING,
     SLOT_EXPORT_FAILOVER_GRANTED,
+    SLOT_EXPORT_PREPARED_ON_PRIMARY,
 
     /* Terminal states */
     SLOT_MIGRATION_JOB_FAILED,
@@ -94,6 +102,24 @@ typedef struct slotMigrationJob {
     sds response_buf;
     sds auth_user;     /* User used for AUTH of the export job. */
     sds auth_password; /* Password used for AUTH of the export job */
+
+    /* Durable handover state */
+    bool durable_handover;                           /* True if durable handover protocol is active for this job. */
+    char source_shard_id[CLUSTER_NAMELEN];           /* Shard ID of source primary. */
+    char target_shard_id[CLUSTER_NAMELEN];           /* Shard ID of target primary. */
+    mstime_t postpone_deadline;                      /* Client postpone deadline on S before returning -TRYAGAIN. */
+    time_t prepared_since;                           /* Unix time when handover entered Target/Source PREPARE. */
+    mstime_t last_resolve_sent;                      /* Timestamp of last SLOT_MIGRATION_RESOLVE sent. */
+    unsigned long long resolve_attempts;             /* Count of RESOLVE messages sent. */
+    bool target_prepare_pending;                     /* True on T after PAUSED until Target PREPARE is fsynced. */
+    bool request_failover_pending;                   /* True on T if held after Target PREPARE before REQUEST-FAILOVER. */
+    bool durable_prepare_pending;                    /* True on S after REQUEST-FAILOVER until Source PREPARE is fsynced. */
+    bool finish_propagated;                          /* True once FINISH was fsynced in COMMITTING / IMPORT_ABORTING. */
+    bool nodes_conf_synced;                          /* True once nodes.conf synced in COMMITTING. */
+    bool deferred_replica_migration;                 /* True on S if full-shard drain deferred clusterSetPrimary(). */
+    char deferred_migration_target[CLUSTER_NAMELEN]; /* Target primary ID for deferred replica migration. */
+    bool started_event_fired;                        /* True once module STARTED event fired for this job. */
+    unsigned char slots_bitmap[CLUSTER_SLOTS / 8];   /* Precomputed bitmap of moving slots. */
 } slotMigrationJob;
 
 static bool isSlotMigrationJobFinished(slotMigrationJob *job);
@@ -119,12 +145,29 @@ static void resetSlotMigrationJob(slotMigrationJob *job);
 static void finishSlotMigrationJob(slotMigrationJob *job,
                                    slotMigrationJobState state,
                                    char *message);
+static void finishDurableSlotMigrationJob(slotMigrationJob *job,
+                                          slotMigrationJobState state,
+                                          char *message,
+                                          bool propagate_finish);
 static void freeSlotMigrationJob(void *o);
 static sds generateSlotMigrationJobDescription(slotMigrationJob *job, clusterNode *other_node);
 static void slotExportTryUnpause(void);
-static slotMigrationJob *clusterLookupMigrationJob(sds name);
+static slotMigrationJob *clusterLookupMigrationJobById(const char *name);
 static sds generateSyncSlotsEstablishCommand(slotMigrationJob *job);
 static void clusterCleanupSlotMigrationLog(size_t max_len);
+static void populateJobSlotsBitmap(slotMigrationJob *job);
+static bool isDurableHandoverOpenState(slotMigrationJob *job);
+static bool isDurableExportHiddenState(slotMigrationJob *job);
+static bool isSlotPreservedByOtherMigration(int slot, const slotMigrationJob *exclude);
+static bool isSlotImportedByOtherJob(int slot, const slotMigrationJob *exclude);
+static void propagateSyncSlotsPrepare(slotMigrationJob *job);
+static void propagateSyncSlotsFinishWithState(slotMigrationJob *job, slotMigrationJobState final_state);
+static void performDurableSlotImportTakeover(slotMigrationJob *job);
+static void enterSourceCommitting(slotMigrationJob *job, bool already_synced);
+static bool durableExportSlotsMovedToOtherShard(slotMigrationJob *job);
+static void enterTargetImportAborting(slotMigrationJob *job, const char *reason);
+static bool slotMigrationCheckFault(const char *point);
+static bool validateDurableHandoverPreconditions(sds *err_out);
 
 /* Index of the slot migration jobs that have not reached a terminal state.
  *
@@ -373,17 +416,19 @@ bool doSlotRangeListsOverlap(list *ranges1, list *ranges2) {
     return false;
 }
 
-/* Remove all the keys in the hash slots that are in the given slot range list
- * and not owned by myself now. */
-void delKeysNotOwnedByMyself(list *slot_ranges) {
+/* Remove all the keys in the hash slots that are in the given job's slot range
+ * list, not owned by myself now, and not preserved by another open durable
+ * migration. */
+static void delKeysNotOwnedByMyself(const slotMigrationJob *job) {
     listNode *ln;
     listIter li;
-    listRewind(slot_ranges, &li);
+    listRewind(job->slot_ranges, &li);
 
     while ((ln = listNext(&li)) != NULL) {
         slotRange *range = ln->value;
         for (int i = range->start_slot; i <= range->end_slot; i++) {
-            if (server.cluster->slots[i] != server.cluster->myself) {
+            if (server.cluster->slots[i] != server.cluster->myself &&
+                !isSlotPreservedByOtherMigration(i, job)) {
                 delKeysInSlot(i, 1, true, false);
             }
         }
@@ -412,6 +457,26 @@ void setSlotImportingStateInAllDbs(list *slot_ranges, int is_importing) {
     serverDb *db;
     forEachCreatedDb(db) {
         setSlotImportingStateInDb(db, slot_ranges, is_importing);
+    }
+}
+
+/* Clear the kvstore importing flag for a finishing/aborting import job,
+ * skipping any slot still covered by another unfinished import job. */
+static void clearSlotImportingStateInAllDbs(const slotMigrationJob *job) {
+    serverDb *db;
+    forEachCreatedDb(db) {
+        listNode *ln;
+        listIter li;
+        listRewind(job->slot_ranges, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotRange *range = ln->value;
+            for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+                if (isSlotImportedByOtherJob(slot, job)) continue;
+                kvstoreSetIsImporting(db->keys, slot, 0);
+                kvstoreSetIsImporting(db->expires, slot, 0);
+                kvstoreSetIsImporting(db->keys_with_volatile_items, slot, 0);
+            }
+        }
     }
 }
 
@@ -509,6 +574,371 @@ cleanup:
     return NULL;
 }
 
+/* ------------------ DURABLE HANDOVER HELPERS & HOOKS --------------------- */
+
+static inline int areInSameShard(clusterNode *node1, clusterNode *node2) {
+    return memcmp(node1->shard_id, node2->shard_id, CLUSTER_NAMELEN) == 0;
+}
+
+static void populateJobSlotsBitmap(slotMigrationJob *job) {
+    memset(job->slots_bitmap, 0, sizeof(job->slots_bitmap));
+    if (!job->slot_ranges) return;
+    listIter li;
+    listNode *ln;
+    listRewind(job->slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *r = ln->value;
+        for (int s = r->start_slot; s <= r->end_slot; s++) {
+            bitmapSetBit(job->slots_bitmap, s);
+        }
+    }
+}
+
+static bool slotMigrationCheckFault(const char *point) {
+    if (server.debug_slot_migration_crash_at &&
+        !strcasecmp(server.debug_slot_migration_crash_at, point)) {
+        serverLog(LL_WARNING, "DEBUG SLOTMIGRATION CRASH-AT %s triggered", point);
+        _exit(1);
+    }
+    if (server.debug_slot_migration_hold_at &&
+        !strcasecmp(server.debug_slot_migration_hold_at, point)) {
+        return true;
+    }
+    return false;
+}
+
+static bool isDurableHandoverOpenState(slotMigrationJob *job) {
+    if (!job->durable_handover) return false;
+    switch (job->state) {
+    case SLOT_IMPORT_PREPARED:
+    case SLOT_IMPORT_RECOVERING_PREPARED:
+    case SLOT_IMPORT_ABORTING:
+    case SLOT_IMPORT_FAILOVER_GRANTED:
+    case SLOT_IMPORT_COMMITTING:
+    case SLOT_IMPORT_PREPARED_ON_PRIMARY:
+    case SLOT_EXPORT_PREPARED:
+    case SLOT_EXPORT_COMMITTING:
+    case SLOT_EXPORT_PREPARED_ON_PRIMARY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool isDurableExportHiddenState(slotMigrationJob *job) {
+    if (!job->durable_handover || job->type != SLOT_MIGRATION_EXPORT) return false;
+    return job->state == SLOT_EXPORT_PREPARED || job->state == SLOT_EXPORT_COMMITTING;
+}
+
+bool clusterIsSlotImportControlCommand(client *c) {
+    if (!c || !c->slot_migration_job || !isImportSlotMigrationJob(c->slot_migration_job)) return false;
+    if (!c->slot_migration_job->durable_handover) return false;
+    if (c->argc < 3) return false;
+    if (strcasecmp(objectGetVal(c->argv[0]), "cluster") != 0 ||
+        strcasecmp(objectGetVal(c->argv[1]), "syncslots") != 0) {
+        return false;
+    }
+    const char *sub = objectGetVal(c->argv[2]);
+    return !strcasecmp(sub, "paused") ||
+           !strcasecmp(sub, "failover-granted") ||
+           !strcasecmp(sub, "failover-rejected");
+}
+
+static bool validateDurableHandoverPreconditions(sds *err_out) {
+    if (!server.cluster_slot_migration_durable_handover) {
+        if (err_out) *err_out = sdsnew("Durable handover is disabled");
+        return false;
+    }
+    if (server.aof_state != AOF_ON) {
+        if (err_out) *err_out = sdsnew("Durable handover requires appendonly yes (AOF_ON)");
+        return false;
+    }
+    if (server.aof_fsync != AOF_FSYNC_ALWAYS) {
+        if (err_out) *err_out = sdsnew("Durable handover requires appendfsync always");
+        return false;
+    }
+    if (server.aof_no_fsync_on_rewrite) {
+        if (err_out) *err_out = sdsnew("Durable handover requires no-appendfsync-on-rewrite no");
+        return false;
+    }
+    if (server.cluster->state != CLUSTER_OK) {
+        if (err_out) *err_out = sdsnew("Durable handover requires cluster state OK");
+        return false;
+    }
+
+    /* Check all attached non-RDB-only replicas recognize replicated PREPARE/FINISH. */
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *r = ln->value;
+        if (!r->repl_data || r->flag.repl_rdbonly) continue;
+        if (!(r->repl_data->replica_capa & REPLICA_CAPA_DURABLE_HANDOVER)) {
+            if (err_out) *err_out = sdsnew("Attached replica does not support durable slot migration handover");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool clusterHasOpenDurableHandover(void) {
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_imports == 0 && slot_migration_index.num_exports == 0) {
+        return false;
+    }
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (isDurableHandoverOpenState(job)) return true;
+    }
+    return false;
+}
+
+bool clusterSlotMigrationBlocksDisablingAof(void) {
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    return nodeIsPrimary(server.cluster->myself) && clusterHasOpenDurableHandover();
+}
+
+bool clusterSlotMigrationBlocksManualFailover(void) {
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_imports == 0 && slot_migration_index.num_exports == 0) {
+        return false;
+    }
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!job->durable_handover) continue;
+        switch (job->state) {
+        case SLOT_IMPORT_RECOVERING_PREPARED:
+        case SLOT_IMPORT_ABORTING:
+        case SLOT_IMPORT_FAILOVER_GRANTED:
+        case SLOT_IMPORT_COMMITTING:
+        case SLOT_EXPORT_COMMITTING:
+            return true;
+        default:
+            /* Stably PREPARED S/T allow manual failover. */
+            break;
+        }
+    }
+    return false;
+}
+
+bool clusterSlotMigrationOverlapsSlot(int slot) {
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_imports == 0 && slot_migration_index.num_exports == 0) {
+        return false;
+    }
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!isDurableHandoverOpenState(job)) continue;
+        if (bitmapTestBit(job->slots_bitmap, slot)) return true;
+    }
+    return false;
+}
+
+static bool isSlotPreservedByOtherMigration(int slot, const slotMigrationJob *exclude) {
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_imports == 0 && slot_migration_index.num_exports == 0) return false;
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (job == exclude) continue;
+        if (!job->durable_handover) continue;
+        if (job->state == SLOT_IMPORT_PREPARED ||
+            job->state == SLOT_IMPORT_RECOVERING_PREPARED ||
+            job->state == SLOT_IMPORT_ABORTING ||
+            job->state == SLOT_IMPORT_FAILOVER_GRANTED ||
+            job->state == SLOT_IMPORT_COMMITTING ||
+            job->state == SLOT_IMPORT_PREPARED_ON_PRIMARY ||
+            job->state == SLOT_EXPORT_COMMITTING) {
+            if (bitmapTestBit(job->slots_bitmap, slot)) return true;
+        }
+    }
+    return false;
+}
+
+static bool isSlotImportedByOtherJob(int slot, const slotMigrationJob *exclude) {
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_imports == 0 || !slot_migration_index.slot_importing[slot]) return false;
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (job == exclude) continue;
+        if (job->type != SLOT_MIGRATION_IMPORT || isSlotMigrationJobFinished(job)) continue;
+        if (bitmapTestBit(job->slots_bitmap, slot)) return true;
+    }
+    return false;
+}
+
+bool clusterIsSlotPreservedByMigration(int slot) {
+    return isSlotPreservedByOtherMigration(slot, NULL);
+}
+
+bool clusterIsSlotDurableExporting(int slot) {
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_exports == 0) return false;
+
+    listIter li;
+    listNode *ln;
+    listRewind(slot_migration_index.exports, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!job->durable_handover) continue;
+        if (isDurableHandoverOpenState(job) && bitmapTestBit(job->slots_bitmap, slot)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool clusterShouldDeferFullShardReplicaMigration(clusterNode *new_primary) {
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    if (!new_primary) return false;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_exports == 0) return false;
+
+    listIter li;
+    listNode *ln;
+    listRewind(slot_migration_index.exports, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!job->durable_handover) continue;
+        if (job->state == SLOT_EXPORT_PREPARED ||
+            job->state == SLOT_EXPORT_COMMITTING) {
+            job->deferred_replica_migration = true;
+            memcpy(job->deferred_migration_target, new_primary->name, CLUSTER_NAMELEN);
+            return true;
+        }
+    }
+    return false;
+}
+
+void clusterMaskOmittedSlots(unsigned char *bitmap, bool is_failover_auth_req) {
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_exports == 0) return;
+
+    listIter li;
+    listNode *ln;
+    listRewind(slot_migration_index.exports, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!job->durable_handover) continue;
+        bool should_mask = is_failover_auth_req ? (job->state == SLOT_EXPORT_PREPARED_ON_PRIMARY)
+                                                : isDurableExportHiddenState(job);
+        if (should_mask) {
+            for (size_t i = 0; i < sizeof(job->slots_bitmap); i++) {
+                bitmap[i] &= ~job->slots_bitmap[i];
+            }
+        }
+    }
+}
+
+/* Returns 0 (allow), 1 (postpone client), or 2 (return -TRYAGAIN). */
+int clusterGetSlotHandoverClientAction(int slot) {
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return 0;
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return 0;
+    if (!nodeIsPrimary(server.cluster->myself)) return 0;
+    refreshSlotMigrationIndex();
+    if (slot_migration_index.num_exports == 0) return 0;
+
+    mstime_t now = mstime();
+    listIter li;
+    listNode *ln;
+    listRewind(slot_migration_index.exports, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!job->durable_handover) continue;
+        if (!bitmapTestBit(job->slots_bitmap, slot)) continue;
+        if (job->state == SLOT_EXPORT_PREPARED || job->state == SLOT_EXPORT_COMMITTING) {
+            if (job->postpone_deadline > 0 && now < job->postpone_deadline) {
+                return 1; /* Postpone cleanly -> wakes with -MOVED on healthy handoff */
+            }
+            return 2; /* Past postpone_deadline or after restart -> -TRYAGAIN */
+        }
+    }
+    return 0;
+}
+
+void clusterGetDurableHandoverStats(long long *source_prepared_out, long long *target_prepared_out) {
+    long long source_prepared = 0, target_prepared = 0;
+    if (server.cluster_enabled && server.cluster && server.cluster->slot_migration_jobs) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.cluster->slot_migration_jobs, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotMigrationJob *job = ln->value;
+            if (!job->durable_handover) continue;
+            if (job->state == SLOT_EXPORT_PREPARED ||
+                job->state == SLOT_EXPORT_COMMITTING ||
+                job->state == SLOT_EXPORT_PREPARED_ON_PRIMARY) {
+                source_prepared++;
+            } else if (job->state == SLOT_IMPORT_PREPARED ||
+                       job->state == SLOT_IMPORT_RECOVERING_PREPARED ||
+                       job->state == SLOT_IMPORT_ABORTING ||
+                       job->state == SLOT_IMPORT_FAILOVER_GRANTED ||
+                       job->state == SLOT_IMPORT_COMMITTING ||
+                       job->state == SLOT_IMPORT_PREPARED_ON_PRIMARY) {
+                target_prepared++;
+            }
+        }
+    }
+    if (source_prepared_out) *source_prepared_out = source_prepared;
+    if (target_prepared_out) *target_prepared_out = target_prepared;
+}
+
+void clusterResetSlotMigrationsOnClusterReset(int hard) {
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return;
+    if (!hard) return;
+    bool had_open = false;
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (isDurableHandoverOpenState(job)) {
+            had_open = true;
+            if (job->type == SLOT_MIGRATION_IMPORT) {
+                setSlotImportingStateInAllDbs(job->slot_ranges, 0);
+            }
+            updateSlotMigrationJobState(job, SLOT_MIGRATION_JOB_FAILED);
+            resetSlotMigrationJob(job);
+        }
+    }
+    if (had_open) {
+        serverLog(LL_WARNING, "Cleared open durable slot migration handover state due to CLUSTER RESET HARD.");
+        unblockPostponedClients();
+    }
+    clusterCleanupSlotMigrationLog(0);
+}
+
 void fireModuleSlotMigrationEvent(slotMigrationJob *job, int subevent) {
     ValkeyModuleAtomicSlotMigrationInfo info = VALKEYMODULE_ATOMICSLOTMIGRATIONINFO_INITIALIZER_V1;
     info.num_slot_ranges = job->slot_ranges->len;
@@ -524,9 +954,8 @@ void fireModuleSlotMigrationEvent(slotMigrationJob *job, int subevent) {
     zfree(info.slot_ranges);
 }
 
-/* Save the active slot imports to the AOF file using CLUSTER SYNCSLOTS ESTABLISH.
- * The import job name and slot ranges are saved; SOURCE is omitted because AOF
- * replay creates a tracking-only import job and does not require it. */
+/* Save active slot imports and open durable handover PREPARE receipts to the
+ * AOF file (for pure-RESP AOF rewrites when aof-use-rdb-preamble is no). */
 int clusterAOFSaveSlotImports(rio *aof) {
     if (!server.cluster_enabled) return C_OK;
     if (listLength(server.cluster->slot_migration_jobs) == 0) return C_OK;
@@ -538,6 +967,39 @@ int clusterAOFSaveSlotImports(rio *aof) {
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
         if (isSlotMigrationJobFinished(job)) continue;
+
+        if (isDurableHandoverOpenState(job)) {
+            /* CLUSTER SYNCSLOTS PREPARE ROLE <TARGET|SOURCE> NAME <name>
+             *   SOURCE <S> SOURCESHARD <SS> TARGET <T> TARGETSHARD <TS>
+             *   SLOTSRANGE <start> <end> ... */
+            const char *role = (job->type == SLOT_MIGRATION_EXPORT) ? "SOURCE" : "TARGET";
+            long argc = 16 + (long)listLength(job->slot_ranges) * 2;
+            if (rioWriteBulkCount(aof, '*', argc) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "CLUSTER", 7) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "SYNCSLOTS", 9) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "PREPARE", 7) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "ROLE", 4) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, role, 6) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "NAME", 4) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, job->name, CLUSTER_NAMELEN) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "SOURCE", 6) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, job->source_node_name, CLUSTER_NAMELEN) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "SOURCESHARD", 11) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, job->source_shard_id, CLUSTER_NAMELEN) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "TARGET", 6) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, job->target_node_name, CLUSTER_NAMELEN) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "TARGETSHARD", 11) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, job->target_shard_id, CLUSTER_NAMELEN) == 0) return C_ERR;
+            if (rioWriteBulkString(aof, "SLOTSRANGE", 10) == 0) return C_ERR;
+            listRewind(job->slot_ranges, &li2);
+            while ((ln2 = listNext(&li2)) != NULL) {
+                slotRange *range = ln2->value;
+                if (rioWriteBulkLongLong(aof, range->start_slot) == 0) return C_ERR;
+                if (rioWriteBulkLongLong(aof, range->end_slot) == 0) return C_ERR;
+            }
+            continue;
+        }
+
         if (job->type == SLOT_MIGRATION_EXPORT) continue;
 
         /* CLUSTER SYNCSLOTS ESTABLISH NAME <name> SLOTSRANGE <start> <end> ... */
@@ -559,8 +1021,7 @@ int clusterAOFSaveSlotImports(rio *aof) {
     return C_OK;
 }
 
-/* Save the active slot imports to the RDB file. The import job name and the
- * slot ranges are saved. */
+/* Save the active slot imports and durable handover receipts to the RDB file. */
 int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
     if (!server.cluster_enabled) return C_OK;
     if (listLength(server.cluster->slot_migration_jobs) == 0) return C_OK;
@@ -572,7 +1033,50 @@ int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
         if (isSlotMigrationJobFinished(job)) continue;
-        if (job->type == SLOT_MIGRATION_EXPORT) continue;
+
+        if (job->type == SLOT_MIGRATION_IMPORT && isDurableHandoverOpenState(job)) {
+            if (rdbver < 82) {
+                serverLog(LL_WARNING, "Can't store durable slot import PREPARE state in RDB version %d", rdbver);
+                return C_ERR;
+            }
+            if (rdbSaveType(rdb, RDB_OPCODE_SLOT_IMPORT_PREPARE) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->name, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->source_node_name, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->source_shard_id, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->target_node_name, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->target_shard_id, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveLen(rdb, listLength(job->slot_ranges)) < 0) return C_ERR;
+            listRewind(job->slot_ranges, &li2);
+            while ((ln2 = listNext(&li2)) != NULL) {
+                slotRange *range = ln2->value;
+                if (rdbSaveLen(rdb, range->start_slot) < 0) return C_ERR;
+                if (rdbSaveLen(rdb, range->end_slot) < 0) return C_ERR;
+            }
+            continue;
+        }
+
+        if (job->type == SLOT_MIGRATION_EXPORT) {
+            if (!isDurableHandoverOpenState(job)) continue;
+            if (rdbver < 82) {
+                serverLog(LL_WARNING, "Can't store durable slot export PREPARE state in RDB version %d", rdbver);
+                return C_ERR;
+            }
+            if (rdbSaveType(rdb, RDB_OPCODE_SLOT_EXPORT_PREPARE) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->name, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->source_node_name, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->source_shard_id, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->target_node_name, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveRawString(rdb, (unsigned char *)job->target_shard_id, CLUSTER_NAMELEN) < 0) return C_ERR;
+            if (rdbSaveLen(rdb, listLength(job->slot_ranges)) < 0) return C_ERR;
+            listRewind(job->slot_ranges, &li2);
+            while ((ln2 = listNext(&li2)) != NULL) {
+                slotRange *range = ln2->value;
+                if (rdbSaveLen(rdb, range->start_slot) < 0) return C_ERR;
+                if (rdbSaveLen(rdb, range->end_slot) < 0) return C_ERR;
+            }
+            continue;
+        }
+
         if (rdbver < 80) {
             serverLog(LL_WARNING, "Can't store slot migrations in RDB version %d", rdbver);
             return C_ERR;
@@ -624,6 +1128,162 @@ int clusterRDBLoadSlotImport(rio *rdb, serverDb **dbarray) {
 
 err:
     if (job_name) decrRefCount(job_name);
+    if (slot_ranges) listRelease(slot_ranges);
+    return C_ERR;
+}
+
+/* Load a durable slot import PREPARE record (RDB_OPCODE_SLOT_IMPORT_PREPARE, v82). */
+int clusterRDBLoadSlotImportPrepare(rio *rdb, serverDb **dbarray) {
+    robj *job_name = NULL, *source_id = NULL, *source_shard = NULL;
+    robj *target_id = NULL, *target_shard = NULL;
+    list *slot_ranges = createSlotRangeList();
+    uint64_t num_slot_ranges;
+
+    if ((job_name = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if ((source_id = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if ((source_shard = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if ((target_id = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if ((target_shard = rdbLoadStringObject(rdb)) == NULL) goto err;
+
+    if (sdslen(objectGetVal(job_name)) != CLUSTER_NAMELEN ||
+        sdslen(objectGetVal(source_id)) != CLUSTER_NAMELEN ||
+        sdslen(objectGetVal(source_shard)) != CLUSTER_NAMELEN ||
+        sdslen(objectGetVal(target_id)) != CLUSTER_NAMELEN ||
+        sdslen(objectGetVal(target_shard)) != CLUSTER_NAMELEN) {
+        serverLog(LL_WARNING, "Invalid slot import PREPARE identifier length in RDB");
+        goto err;
+    }
+
+    if ((num_slot_ranges = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
+    for (uint64_t i = 0; i < num_slot_ranges; i++) {
+        uint64_t start_slot, end_slot;
+        if ((start_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
+        if ((end_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
+        if (start_slot >= CLUSTER_SLOTS || end_slot >= CLUSTER_SLOTS || start_slot > end_slot) {
+            serverLog(LL_WARNING, "Invalid slot import PREPARE range in RDB: start=%llu end=%llu",
+                      (unsigned long long)start_slot, (unsigned long long)end_slot);
+            goto err;
+        }
+        slotRange *slot_range = zmalloc(sizeof(slotRange));
+        slot_range->start_slot = start_slot;
+        slot_range->end_slot = end_slot;
+        listAddNodeTail(slot_ranges, slot_range);
+    }
+
+    /* Ignore records belonging to a different shard. */
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->myself ||
+        (server.cluster->myself->shard_id[0] != '\0' &&
+         memcmp(objectGetVal(target_shard), server.cluster->myself->shard_id, CLUSTER_NAMELEN) != 0)) {
+        listRelease(slot_ranges);
+        goto done;
+    }
+
+    slotMigrationJob *job = createSlotImportJob(NULL, NULL, objectGetVal(job_name), slot_ranges, dbarray);
+    job->durable_handover = true;
+    memcpy(job->source_node_name, objectGetVal(source_id), CLUSTER_NAMELEN);
+    memcpy(job->source_shard_id, objectGetVal(source_shard), CLUSTER_NAMELEN);
+    memcpy(job->target_node_name, objectGetVal(target_id), CLUSTER_NAMELEN);
+    memcpy(job->target_shard_id, objectGetVal(target_shard), CLUSTER_NAMELEN);
+    job->state = SLOT_IMPORT_PREPARED_ON_PRIMARY;
+    slotMigrationJobListAdd(job, false);
+
+done:
+    decrRefCount(job_name);
+    decrRefCount(source_id);
+    decrRefCount(source_shard);
+    decrRefCount(target_id);
+    decrRefCount(target_shard);
+    return C_OK;
+
+err:
+    if (job_name) decrRefCount(job_name);
+    if (source_id) decrRefCount(source_id);
+    if (source_shard) decrRefCount(source_shard);
+    if (target_id) decrRefCount(target_id);
+    if (target_shard) decrRefCount(target_shard);
+    if (slot_ranges) listRelease(slot_ranges);
+    return C_ERR;
+}
+
+/* Load a durable slot export PREPARE record (RDB_OPCODE_SLOT_EXPORT_PREPARE, v82). */
+int clusterRDBLoadSlotExportPrepare(rio *rdb) {
+    robj *job_name = NULL, *source_id = NULL, *source_shard = NULL;
+    robj *target_id = NULL, *target_shard = NULL;
+    list *slot_ranges = createSlotRangeList();
+    uint64_t num_slot_ranges;
+
+    if ((job_name = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if ((source_id = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if ((source_shard = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if ((target_id = rdbLoadStringObject(rdb)) == NULL) goto err;
+    if ((target_shard = rdbLoadStringObject(rdb)) == NULL) goto err;
+
+    if (sdslen(objectGetVal(job_name)) != CLUSTER_NAMELEN ||
+        sdslen(objectGetVal(source_id)) != CLUSTER_NAMELEN ||
+        sdslen(objectGetVal(source_shard)) != CLUSTER_NAMELEN ||
+        sdslen(objectGetVal(target_id)) != CLUSTER_NAMELEN ||
+        sdslen(objectGetVal(target_shard)) != CLUSTER_NAMELEN) {
+        serverLog(LL_WARNING, "Invalid slot export PREPARE identifier length in RDB");
+        goto err;
+    }
+
+    if ((num_slot_ranges = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
+    for (uint64_t i = 0; i < num_slot_ranges; i++) {
+        uint64_t start_slot, end_slot;
+        if ((start_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
+        if ((end_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto err;
+        if (start_slot >= CLUSTER_SLOTS || end_slot >= CLUSTER_SLOTS || start_slot > end_slot) {
+            serverLog(LL_WARNING, "Invalid slot export PREPARE range in RDB: start=%llu end=%llu",
+                      (unsigned long long)start_slot, (unsigned long long)end_slot);
+            goto err;
+        }
+        slotRange *slot_range = zmalloc(sizeof(slotRange));
+        slot_range->start_slot = start_slot;
+        slot_range->end_slot = end_slot;
+        listAddNodeTail(slot_ranges, slot_range);
+    }
+
+    /* Ignore records belonging to a different shard. */
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->myself ||
+        (server.cluster->myself->shard_id[0] != '\0' &&
+         memcmp(objectGetVal(source_shard), server.cluster->myself->shard_id, CLUSTER_NAMELEN) != 0)) {
+        listRelease(slot_ranges);
+        goto done;
+    }
+
+    slotMigrationJob *job = zcalloc(sizeof(slotMigrationJob));
+    job->ctime = server.unixtime;
+    job->last_update = job->ctime;
+    job->last_ack = job->ctime;
+    job->type = SLOT_MIGRATION_EXPORT;
+    job->is_tracking_only = true;
+    job->durable_handover = true;
+    memcpy(job->name, objectGetVal(job_name), CLUSTER_NAMELEN);
+    memcpy(job->source_node_name, objectGetVal(source_id), CLUSTER_NAMELEN);
+    memcpy(job->source_shard_id, objectGetVal(source_shard), CLUSTER_NAMELEN);
+    memcpy(job->target_node_name, objectGetVal(target_id), CLUSTER_NAMELEN);
+    memcpy(job->target_shard_id, objectGetVal(target_shard), CLUSTER_NAMELEN);
+    job->slot_ranges = slot_ranges;
+    job->slot_ranges_str = representSlotRangeList(slot_ranges);
+    populateJobSlotsBitmap(job);
+    job->description = generateSlotMigrationJobDescription(job, NULL);
+    job->state = SLOT_EXPORT_PREPARED_ON_PRIMARY;
+    slotMigrationJobListAdd(job, false);
+
+done:
+    decrRefCount(job_name);
+    decrRefCount(source_id);
+    decrRefCount(source_shard);
+    decrRefCount(target_id);
+    decrRefCount(target_shard);
+    return C_OK;
+
+err:
+    if (job_name) decrRefCount(job_name);
+    if (source_id) decrRefCount(source_id);
+    if (source_shard) decrRefCount(source_shard);
+    if (target_id) decrRefCount(target_id);
+    if (target_shard) decrRefCount(target_shard);
     if (slot_ranges) listRelease(slot_ranges);
     return C_ERR;
 }
@@ -740,6 +1400,8 @@ void clusterCommandSyncSlotsEstablish(client *c) {
     clusterNode *source_node = NULL;
     clusterNode *owning_node = NULL;
     char *source_node_name = NULL;
+    char *source_shard_arg = NULL;
+    bool durable_requested = false;
     list *slot_ranges = NULL;
 
     if (c->slot_migration_job) {
@@ -757,20 +1419,18 @@ void clusterCommandSyncSlotsEstablish(client *c) {
     int i = 3;
     while (i < c->argc) {
         if (!strcasecmp(objectGetVal(c->argv[i]), "source")) {
-            if (source_node || i + 1 >= c->argc ||
+            if (source_node || source_node_name || i + 1 >= c->argc ||
                 sdslen(objectGetVal(c->argv[i + 1])) != CLUSTER_NAMELEN) {
                 addReplyErrorObject(c, shared.syntaxerr);
                 goto cleanup;
             }
+            source_node_name = objectGetVal(c->argv[i + 1]);
             if (is_tracking_only) {
-                /* If this is a primary or AOF client, we don't process the
-                 * source node. There is no guarantee the replica will have the
-                 * same view as the primary, and cluster configuration may have
-                 * changed since AOF save. */
+                /* If this is a primary or AOF client, we don't require looking up
+                 * the source node in cluster topology (cluster config may differ). */
                 i += 2;
                 continue;
             }
-            source_node_name = objectGetVal(c->argv[i + 1]);
             source_node = clusterLookupNode(source_node_name, CLUSTER_NAMELEN);
             i += 2;
 
@@ -794,6 +1454,25 @@ void clusterCommandSyncSlotsEstablish(client *c) {
             i += 2;
             continue;
         }
+        if (!strcasecmp(objectGetVal(c->argv[i]), "durable-handover")) {
+            if (durable_requested) {
+                addReplyErrorObject(c, shared.syntaxerr);
+                goto cleanup;
+            }
+            durable_requested = true;
+            i += 1;
+            continue;
+        }
+        if (!strcasecmp(objectGetVal(c->argv[i]), "sourceshard")) {
+            if (source_shard_arg || i + 1 >= c->argc ||
+                sdslen(objectGetVal(c->argv[i + 1])) != CLUSTER_NAMELEN) {
+                addReplyErrorObject(c, shared.syntaxerr);
+                goto cleanup;
+            }
+            source_shard_arg = objectGetVal(c->argv[i + 1]);
+            i += 2;
+            continue;
+        }
         if (!strcasecmp(objectGetVal(c->argv[i]), "slotsrange")) {
             if (slot_ranges) {
                 addReplyErrorObject(c, shared.syntaxerr);
@@ -805,16 +1484,18 @@ void clusterCommandSyncSlotsEstablish(client *c) {
                 goto cleanup;
             }
 
-            listIter li;
-            listNode *ln;
-            listRewind(slot_ranges, &li);
-            while ((ln = listNext(&li)) != NULL) {
-                slotRange *range = ln->value;
-                for (int i = range->start_slot; i <= range->end_slot; i++) {
-                    if (clusterIsSlotImporting(i)) {
-                        addReplyError(c, "Slot is already being imported on "
-                                         "the target by a different migration");
-                        goto cleanup;
+            if (!is_tracking_only) {
+                listIter li;
+                listNode *ln;
+                listRewind(slot_ranges, &li);
+                while ((ln = listNext(&li)) != NULL) {
+                    slotRange *range = ln->value;
+                    for (int s = range->start_slot; s <= range->end_slot; s++) {
+                        if (clusterIsSlotImporting(s) || clusterSlotMigrationOverlapsSlot(s)) {
+                            addReplyError(c, "Slot is already being imported on "
+                                             "the target by a different migration");
+                            goto cleanup;
+                        }
                     }
                 }
             }
@@ -837,8 +1518,56 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         goto cleanup;
     }
 
+    bool durable_enabled = false;
+    if (!is_tracking_only) {
+        durable_enabled = server.cluster_slot_migration_durable_handover;
+        if (durable_requested && !durable_enabled) {
+            addReplyError(c, "Source requested durable handover, but cluster-slot-migration-durable-handover is disabled on target");
+            goto cleanup;
+        }
+        if (!durable_requested && durable_enabled) {
+            addReplyError(c, "Target has cluster-slot-migration-durable-handover enabled, but source did not request durable handover");
+            goto cleanup;
+        }
+        if (durable_requested) {
+            if (!source_shard_arg) {
+                addReplyError(c, "DURABLE-HANDOVER requires SOURCESHARD");
+                goto cleanup;
+            }
+            if (source_node->shard_id[0] != '\0' &&
+                memcmp(source_shard_arg, source_node->shard_id, CLUSTER_NAMELEN) != 0) {
+                addReplyError(c, "Source shard ID mismatch");
+                goto cleanup;
+            }
+            if (source_node->data_received > 0 && !nodeSupportsDurableHandover(source_node)) {
+                addReplyError(c, "Source node does not support durable slot migration handover");
+                goto cleanup;
+            }
+            sds err = NULL;
+            if (!validateDurableHandoverPreconditions(&err)) {
+                addReplyError(c, err);
+                sdsfree(err);
+                goto cleanup;
+            }
+        }
+    }
+
     slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
-    fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
+    if (durable_requested) {
+        job->durable_handover = true;
+        if (source_shard_arg) memcpy(job->source_shard_id, source_shard_arg, CLUSTER_NAMELEN);
+        if (source_node_name) memcpy(job->source_node_name, source_node_name, CLUSTER_NAMELEN);
+        if (server.cluster->myself->shard_id[0] != '\0') {
+            memcpy(job->target_shard_id, server.cluster->myself->shard_id, CLUSTER_NAMELEN);
+        }
+    }
+    if (!is_tracking_only) {
+        job->started_event_fired = true;
+        fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
+    } else if (!server.loading) {
+        job->started_event_fired = true;
+        fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
+    }
     slotMigrationJobListAdd(job, true);
     /* A forkless sync that is still scanning would drop the migration's
      * SYNCSLOTS commands, so stop it. The replicas retry with a fork. */
@@ -864,24 +1593,27 @@ void clusterCommandSyncSlotsSnapshotEof(client *c) {
                          "by slot migration clients");
         return;
     }
-    serverAssert(isSlotMigrationJobInProgress(c->slot_migration_job));
-    if (c->slot_migration_job->state != SLOT_IMPORT_RECEIVE_SNAPSHOT) {
+    slotMigrationJob *job = c->slot_migration_job;
+    serverAssert(isSlotMigrationJobInProgress(job));
+    if (job->state != SLOT_IMPORT_RECEIVE_SNAPSHOT) {
         serverLog(LL_WARNING,
                   "Received CLUSTER SYNCSLOTS SNAPSHOT-EOF from slot migration "
                   "%s, but not currently loading an AOF snapshot. Failing "
                   "migration.",
-                  c->slot_migration_job->description);
-        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                  job->description);
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                "Unexpected state machine transition");
         return;
     }
     serverLog(LL_NOTICE,
               "Slot migration %s successfully received slot snapshot. "
               "Beginning incremental stream...",
-              c->slot_migration_job->description);
-    sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-PAUSE");
-    updateSlotMigrationJobState(c->slot_migration_job,
-                                SLOT_IMPORT_WAITING_FOR_PAUSED);
+              job->description);
+
+    /* Under appendfsync always, snapshot keys are fsynced as they arrive, and
+     * any buffered tail keys are flushed together with Target PREPARE. */
+    sendSyncSlotsMessage(job, "REQUEST-PAUSE");
+    updateSlotMigrationJobState(job, SLOT_IMPORT_WAITING_FOR_PAUSED);
 }
 
 /* Sent by the source to the target as a marker of when the pause
@@ -892,19 +1624,28 @@ void clusterCommandSyncSlotsPaused(client *c) {
                          "migration clients");
         return;
     }
-    serverAssert(isSlotMigrationJobInProgress(c->slot_migration_job));
-    if (c->slot_migration_job->state != SLOT_IMPORT_WAITING_FOR_PAUSED) {
+    slotMigrationJob *job = c->slot_migration_job;
+    serverAssert(isSlotMigrationJobInProgress(job));
+    if (job->state != SLOT_IMPORT_WAITING_FOR_PAUSED) {
         serverLog(LL_WARNING,
                   "Received unexpected CLUSTER SYNCSLOTS PAUSED from slot "
                   "migration %s, . Failing migration.",
-                  c->slot_migration_job->description);
-        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                  job->description);
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                "Unexpected state machine transition");
         return;
     }
-    sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-FAILOVER");
-    updateSlotMigrationJobState(c->slot_migration_job,
-                                SLOT_IMPORT_FAILOVER_REQUESTED);
+    if (job->durable_handover) {
+        /* Defer Target PREPARE propagation + synchronous fsync to beforeSleep
+         * (execution_nesting == 0) so AOF propagation runs immediately before
+         * flushAppendOnlyFile(1) and REQUEST-FAILOVER. */
+        job->target_prepare_pending = true;
+        clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+        return;
+    }
+    /* Mode "no": pure legacy ASM flow. */
+    sendSyncSlotsMessage(job, "REQUEST-FAILOVER");
+    updateSlotMigrationJobState(job, SLOT_IMPORT_FAILOVER_REQUESTED);
 }
 
 /* Sent by the source to the target to grant final authorization for
@@ -915,28 +1656,233 @@ void clusterCommandSyncSlotsFailoverGranted(client *c) {
                          "used by slot migration clients");
         return;
     }
-    serverAssert(isSlotMigrationJobInProgress(c->slot_migration_job));
-    if (c->slot_migration_job->state != SLOT_IMPORT_FAILOVER_REQUESTED) {
+    slotMigrationJob *job = c->slot_migration_job;
+    serverAssert(isSlotMigrationJobInProgress(job));
+    if (job->state == SLOT_IMPORT_ABORTING) {
+        /* Reject late grants once target abort has begun. */
+        serverLog(LL_NOTICE,
+                  "Ignoring late FAILOVER-GRANTED for aborting durable slot migration %s",
+                  job->description);
+        return;
+    }
+    if (job->durable_handover) {
+        if (job->state != SLOT_IMPORT_PREPARED) {
+            serverLog(LL_WARNING,
+                      "Received unexpected CLUSTER SYNCSLOTS FAILOVER-GRANTED for durable slot migration %s in state %s",
+                      job->description, slotMigrationJobStateToString(job->state));
+            return;
+        }
+        job->request_failover_pending = false;
+        updateSlotMigrationJobState(job, SLOT_IMPORT_FAILOVER_GRANTED);
+        clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+        return;
+    }
+
+    if (job->state != SLOT_IMPORT_FAILOVER_REQUESTED) {
         serverLog(LL_WARNING,
                   "Received CLUSTER SYNCSLOTS FAILOVER-GRANTED from slot "
                   "migration %s, but we never sent a failover request. Failing "
                   "migration.",
-                  c->slot_migration_job->description);
-        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                  job->description);
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                "Unexpected state machine transition");
         return;
     }
-    updateSlotMigrationJobState(c->slot_migration_job,
-                                SLOT_IMPORT_FAILOVER_GRANTED);
+    updateSlotMigrationJobState(job, SLOT_IMPORT_FAILOVER_GRANTED);
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
 }
 
-/* Sent by a target primary to a replica in its shard to inform that an ongoing
- * slot import is now finished. */
+/* Sent by the source to the target when rejecting REQUEST-FAILOVER before
+ * Source PREPARE is persisted. */
+void clusterCommandSyncSlotsFailoverRejected(client *c) {
+    if (!c->slot_migration_job) {
+        addReplyError(c, "CLUSTER SYNCSLOTS FAILOVER-REJECTED should only be "
+                         "used by slot migration clients");
+        return;
+    }
+    slotMigrationJob *job = c->slot_migration_job;
+    if (!isSlotMigrationJobInProgress(job)) return;
+    if (job->durable_handover) {
+        if (job->state == SLOT_IMPORT_PREPARED) {
+            enterTargetImportAborting(job, "Failover rejected by source");
+            return;
+        }
+        if (job->state == SLOT_IMPORT_ABORTING) return;
+    }
+    finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Failover rejected by source");
+}
+
+static void recordDurableHandoverReplOffset(client *c) {
+    if (c && c->flag.primary && c->repl_data) {
+        long long cmd_end_off =
+            c->repl_data->read_reploff - (long long)sdslen(c->querybuf) + (long long)c->qb_pos;
+        if (cmd_end_off > server.last_durable_handover_repl_offset) {
+            server.last_durable_handover_repl_offset = cmd_end_off;
+        }
+    }
+    if (server.primary_repl_offset > server.last_durable_handover_repl_offset) {
+        server.last_durable_handover_repl_offset = server.primary_repl_offset;
+    }
+}
+
+static void sendFailoverRejectedAndCloseAfterReply(slotMigrationJob *job) {
+    if (!job->client) return;
+    client *c = job->client;
+    sendSyncSlotsMessage(job, "FAILOVER-REJECTED");
+    c->slot_migration_job = NULL;
+    c->flag.close_after_reply = 1;
+    job->client = NULL;
+}
+
+/* Replicated / AOF-replayed unified Target or Source PREPARE receipt:
+ * CLUSTER SYNCSLOTS PREPARE ROLE <TARGET|SOURCE> NAME <job>
+ *   SOURCE <S-id> SOURCESHARD <S-shard-id>
+ *   TARGET <T-id> TARGETSHARD <T-shard-id> SLOTSRANGE <s1 e1 ...> */
+void clusterCommandSyncSlotsPrepare(client *c) {
+    if (!mustObeyClient(c)) {
+        addReplyError(c, "CLUSTER SYNCSLOTS PREPARE should only be used by replication or AOF");
+        return;
+    }
+
+    char *role = NULL;
+    char *name = NULL, *source_id = NULL, *source_shard = NULL;
+    char *target_id = NULL, *target_shard = NULL;
+    list *slot_ranges = NULL;
+
+    int i = 3;
+    while (i < c->argc) {
+        if (!strcasecmp(objectGetVal(c->argv[i]), "role") && i + 1 < c->argc) {
+            role = objectGetVal(c->argv[i + 1]);
+            i += 2;
+        } else if (!strcasecmp(objectGetVal(c->argv[i]), "name") && i + 1 < c->argc &&
+                   sdslen(objectGetVal(c->argv[i + 1])) == CLUSTER_NAMELEN) {
+            name = objectGetVal(c->argv[i + 1]);
+            i += 2;
+        } else if (!strcasecmp(objectGetVal(c->argv[i]), "source") && i + 1 < c->argc &&
+                   sdslen(objectGetVal(c->argv[i + 1])) == CLUSTER_NAMELEN) {
+            source_id = objectGetVal(c->argv[i + 1]);
+            i += 2;
+        } else if (!strcasecmp(objectGetVal(c->argv[i]), "sourceshard") && i + 1 < c->argc &&
+                   sdslen(objectGetVal(c->argv[i + 1])) == CLUSTER_NAMELEN) {
+            source_shard = objectGetVal(c->argv[i + 1]);
+            i += 2;
+        } else if (!strcasecmp(objectGetVal(c->argv[i]), "target") && i + 1 < c->argc &&
+                   sdslen(objectGetVal(c->argv[i + 1])) == CLUSTER_NAMELEN) {
+            target_id = objectGetVal(c->argv[i + 1]);
+            i += 2;
+        } else if (!strcasecmp(objectGetVal(c->argv[i]), "targetshard") && i + 1 < c->argc &&
+                   sdslen(objectGetVal(c->argv[i + 1])) == CLUSTER_NAMELEN) {
+            target_shard = objectGetVal(c->argv[i + 1]);
+            i += 2;
+        } else if (!strcasecmp(objectGetVal(c->argv[i]), "slotsrange")) {
+            if (slot_ranges) {
+                addReplyErrorObject(c, shared.syntaxerr);
+                goto cleanup;
+            }
+            slot_ranges = parseSlotRangesOrReply(c, i + 1, &i, NULL);
+            if (!slot_ranges) goto cleanup;
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            goto cleanup;
+        }
+    }
+
+    if (!role || !name || !source_id || !source_shard || !target_id || !target_shard || !slot_ranges) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        goto cleanup;
+    }
+
+    bool is_target = !strcasecmp(role, "target");
+    bool is_source = !strcasecmp(role, "source");
+    if (!is_target && !is_source) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        goto cleanup;
+    }
+
+    if (c->flag.primary) {
+        recordDurableHandoverReplOffset(c);
+    }
+
+    const char *expected_shard = is_target ? target_shard : source_shard;
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->myself ||
+        (server.cluster->myself->shard_id[0] != '\0' &&
+         memcmp(expected_shard, server.cluster->myself->shard_id, CLUSTER_NAMELEN) != 0)) {
+        listRelease(slot_ranges);
+        addReply(c, shared.ok);
+        return;
+    }
+
+    if (is_target) {
+        slotMigrationJob *job = clusterLookupMigrationJobById(name);
+        if (job && job->type == SLOT_MIGRATION_IMPORT && !isSlotMigrationJobFinished(job)) {
+            listRelease(slot_ranges);
+            slot_ranges = NULL;
+            job->durable_handover = true;
+            job->is_tracking_only = true;
+            memcpy(job->target_node_name, target_id, CLUSTER_NAMELEN);
+            memcpy(job->target_shard_id, target_shard, CLUSTER_NAMELEN);
+            memcpy(job->source_node_name, source_id, CLUSTER_NAMELEN);
+            memcpy(job->source_shard_id, source_shard, CLUSTER_NAMELEN);
+            updateSlotMigrationJobState(job, SLOT_IMPORT_PREPARED_ON_PRIMARY);
+        } else {
+            job = createSlotImportJob(c, NULL, name, slot_ranges, server.db);
+            slot_ranges = NULL;
+            job->durable_handover = true;
+            job->is_tracking_only = true;
+            memcpy(job->target_node_name, target_id, CLUSTER_NAMELEN);
+            memcpy(job->target_shard_id, target_shard, CLUSTER_NAMELEN);
+            memcpy(job->source_node_name, source_id, CLUSTER_NAMELEN);
+            memcpy(job->source_shard_id, source_shard, CLUSTER_NAMELEN);
+            job->state = SLOT_IMPORT_PREPARED_ON_PRIMARY;
+            slotMigrationJobListAdd(job, true);
+        }
+    } else {
+        slotMigrationJob *job = clusterLookupMigrationJobById(name);
+        if (job && job->type == SLOT_MIGRATION_EXPORT && !isSlotMigrationJobFinished(job)) {
+            listRelease(slot_ranges);
+            slot_ranges = NULL;
+            job->is_tracking_only = true;
+            job->durable_handover = true;
+            memcpy(job->source_node_name, source_id, CLUSTER_NAMELEN);
+            memcpy(job->source_shard_id, source_shard, CLUSTER_NAMELEN);
+            memcpy(job->target_node_name, target_id, CLUSTER_NAMELEN);
+            memcpy(job->target_shard_id, target_shard, CLUSTER_NAMELEN);
+            updateSlotMigrationJobState(job, SLOT_EXPORT_PREPARED_ON_PRIMARY);
+        } else {
+            job = zcalloc(sizeof(slotMigrationJob));
+            job->ctime = server.unixtime;
+            job->last_update = job->ctime;
+            job->last_ack = job->ctime;
+            job->type = SLOT_MIGRATION_EXPORT;
+            job->is_tracking_only = true;
+            job->durable_handover = true;
+            memcpy(job->name, name, CLUSTER_NAMELEN);
+            memcpy(job->source_node_name, source_id, CLUSTER_NAMELEN);
+            memcpy(job->source_shard_id, source_shard, CLUSTER_NAMELEN);
+            memcpy(job->target_node_name, target_id, CLUSTER_NAMELEN);
+            memcpy(job->target_shard_id, target_shard, CLUSTER_NAMELEN);
+            job->slot_ranges = slot_ranges;
+            slot_ranges = NULL;
+            job->slot_ranges_str = representSlotRangeList(job->slot_ranges);
+            populateJobSlotsBitmap(job);
+            job->description = generateSlotMigrationJobDescription(job, NULL);
+            job->state = SLOT_EXPORT_PREPARED_ON_PRIMARY;
+            slotMigrationJobListAdd(job, true);
+        }
+    }
+
+    forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
+    addReply(c, shared.ok);
+    return;
+
+cleanup:
+    if (slot_ranges) listRelease(slot_ranges);
+}
+
+/* Sent by a primary to replicas / AOF to record slot migration completion. */
 void clusterCommandSyncSlotsFinish(client *c) {
-    /* FINISH is sent within the slot migration replication stream, so it must
-     * originate from a slot migration client (primary/AOF). Reject any other
-     * client to prevent driving the import state machine to a terminal state. */
+    /* FINISH is sent within the replication / AOF stream, so it must
+     * originate from a primary or AOF client. */
     if (!mustObeyClient(c)) {
         addReplyError(c, "CLUSTER SYNCSLOTS FINISH should only be used "
                          "by slot migration clients");
@@ -986,12 +1932,6 @@ void clusterCommandSyncSlotsFinish(client *c) {
         return;
     }
 
-    slotMigrationJob *job = clusterLookupMigrationJob(name);
-    if (!job) {
-        addReplyError(c, "No such slot migration job");
-        return;
-    }
-
     slotMigrationJobState target_state;
     if (!strcasecmp(state, "success")) {
         target_state = SLOT_MIGRATION_JOB_SUCCESS;
@@ -1002,12 +1942,53 @@ void clusterCommandSyncSlotsFinish(client *c) {
         return;
     }
 
+    slotMigrationJob *job = clusterLookupMigrationJobById(name);
+    if (!job) {
+        /* Idempotent during AOF load / replication (e.g. mismatched shard or pruned job). */
+        if (server.loading || c->id == CLIENT_ID_AOF || c->flag.primary) {
+            if (c->flag.primary) recordDurableHandoverReplOffset(c);
+            addReply(c, shared.ok);
+            forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
+            return;
+        }
+        addReplyError(c, "No such slot migration job");
+        return;
+    }
+
+    if (c->flag.primary && job->durable_handover) {
+        recordDurableHandoverReplOffset(c);
+    }
     addReply(c, shared.ok);
     forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
-    /* Avoid duplicate events when a replicated FLUSHALL has already failed the
-     * job. Otherwise follow the primary's outcome, which is authoritative for
-     * the replica's tracking job. */
+
     if (job->state == target_state) return;
+
+    /* Replaying a successful durable export or failed durable import from the
+     * AOF:
+     * - Successful durable export: the shard gave these slots away at this
+     *   point of the log, so keys loaded for them so far are not ours (still
+     *   in the AOF only if the process died between the FINISH fsync and
+     *   flushing the deletions).
+     * - Failed durable import: the import aborted and any hidden keys loaded
+     *   for it are stale (still in the AOF only if the process died between
+     *   FINISH failed fsync and deleting those keys). Without this, if the
+     *   slot has no owner in nodes.conf on restart, startup verification would
+     *   adopt the leftover keys.
+     * Nothing is propagated while loading. */
+    if (job->durable_handover && c->id == CLIENT_ID_AOF &&
+        ((target_state == SLOT_MIGRATION_JOB_SUCCESS && job->type == SLOT_MIGRATION_EXPORT) ||
+         (target_state == SLOT_MIGRATION_JOB_FAILED && job->type == SLOT_MIGRATION_IMPORT))) {
+        listIter li;
+        listNode *ln;
+        listRewind(job->slot_ranges, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotRange *range = ln->value;
+            for (int i = range->start_slot; i <= range->end_slot; i++) {
+                if (!isSlotPreservedByOtherMigration(i, job)) delKeysInSlot(i, 0, false, false);
+            }
+        }
+    }
+
     finishSlotMigrationJob(job, target_state, message);
 }
 
@@ -1024,6 +2005,7 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->type = SLOT_MIGRATION_IMPORT;
     job->slot_ranges = slot_ranges;
     job->slot_ranges_str = representSlotRangeList(slot_ranges);
+    populateJobSlotsBitmap(job);
     job->description = generateSlotMigrationJobDescription(job, source_node);
 
     /* Mark all the slots as importing in the kvstore. During a swapdb load,
@@ -1112,6 +2094,65 @@ void performSlotImportJobFailover(slotMigrationJob *job) {
     clusterDoBeforeSleep(CLUSTER_TODO_BROADCAST_ALL);
 }
 
+/* Durable handover Target Takeover:
+ *   1. Bump configEpoch, claim slots, and sync nodes.conf (skipped if already owned)
+ *   2. Fsync FINISH success
+ *   3. Unhide keys, mark job SUCCESS, and broadcast PONG */
+static void performDurableSlotImportTakeover(slotMigrationJob *job) {
+    serverAssert(job->type == SLOT_MIGRATION_IMPORT && job->durable_handover);
+    clusterNode *myself = server.cluster->myself;
+
+    /* 1) Claim all moving slots onto myself and sync nodes.conf (unless already owned). */
+    if (!job->nodes_conf_synced) {
+        if (getClusterNodeBySlotRanges(job->slot_ranges, NULL) != myself) {
+            clusterBumpConfigEpochWithoutConsensus();
+
+            listNode *ln;
+            listIter li;
+            listRewind(job->slot_ranges, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                slotRange *range = ln->value;
+                for (int s = range->start_slot; s <= range->end_slot; s++) {
+                    clusterDelSlot(s);
+                    clusterAddSlot(myself, s);
+                    bitmapClearBit(server.cluster->owner_not_claiming_slot, s);
+                }
+            }
+
+            clearCachedClusterSlotsResponse();
+            clusterUpdateState();
+            bioDrainWorker(BIO_CLUSTER_SAVE);
+            clusterSaveConfigOrDie(true);
+        }
+        job->nodes_conf_synced = true;
+        if (job->state != SLOT_IMPORT_COMMITTING) {
+            updateSlotMigrationJobState(job, SLOT_IMPORT_COMMITTING);
+        }
+        if (slotMigrationCheckFault("AFTER_NODES_CONF_BEFORE_FINISH")) return;
+    }
+
+    /* 2) Persist and fsync FINISH success before unhiding keys and serving. */
+    if (!job->finish_propagated) {
+        if (server.execution_nesting > 0 || isPausedActions(PAUSE_ACTION_REPLICA)) {
+            clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+            return;
+        }
+        propagateSyncSlotsFinishWithState(job, SLOT_MIGRATION_JOB_SUCCESS);
+        job->finish_propagated = true;
+    }
+
+    /* 3) Unhide keys and mark job SUCCESS. */
+    setSlotImportingStateInAllDbs(job->slot_ranges, 0);
+    finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL, false);
+
+    /* Fault-injection hook for simulating a crash after FINISH success is fsynced
+     * and before PONG leaves the cluster bus. */
+    if (slotMigrationCheckFault("AFTER_FINISH_FSYNC_BEFORE_PONG")) return;
+
+    /* 4) Broadcast PONG to the cluster. */
+    clusterDoBeforeSleep(CLUSTER_TODO_BROADCAST_ALL);
+}
+
 bool clusterIsAnySlotImporting(void) {
     if (!server.cluster_enabled || !server.cluster) return false;
     refreshSlotMigrationIndex();
@@ -1131,9 +2172,9 @@ void clusterMarkImportingSlotsInDb(serverDb *db) {
 }
 
 /* Called within topology updates to update any slot imports immediately
- * when the ownership changes. Will fail import if any of our imports are no
- * longer valid. */
+ * when the ownership changes. */
 void clusterUpdateSlotImportsOnOwnershipChange(void) {
+    clusterNode *myself = server.cluster->myself;
     listNode *ln;
     listIter li;
     listRewind(server.cluster->slot_migration_jobs, &li);
@@ -1141,35 +2182,63 @@ void clusterUpdateSlotImportsOnOwnershipChange(void) {
         slotMigrationJob *job = (slotMigrationJob *)ln->value;
         if (job->type != SLOT_MIGRATION_IMPORT) continue;
         if (!isSlotMigrationJobInProgress(job)) continue;
-        if (!nodeIsPrimary(server.cluster->myself)) {
-            /* Performing the cleanup once we are demoted would cause desync
-             * with the primary. Instead, we reset the job (closing the outgoing
-             * client) and leave the job in "occurring on primary" state to
-             * track that the replication stream had a slot import ongoing at
-             * the last point we were aware of. Once promotion completes, there
-             * are two possible scenarios:
-             *
-             * 1) If the new primary is fully caught up, it will cancel the slot
-             *    import upon promotion.
-             * 2) If the new primary is not caught up and is unaware of the
-             *    import, we will need to full resync anyways, which will remove
-             *    this tracking job.
-             */
+        if (!nodeIsPrimary(myself)) {
+            if (job->durable_handover && isDurableHandoverOpenState(job)) {
+                if (job->state == SLOT_IMPORT_ABORTING && job->finish_propagated) {
+                    setSlotImportingStateInAllDbs(job->slot_ranges, 0);
+                    finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                                  "Target primary demoted after writing abort FINISH failed", false);
+                    continue;
+                }
+                if (job->state == SLOT_IMPORT_COMMITTING && job->finish_propagated) {
+                    setSlotImportingStateInAllDbs(job->slot_ranges, 0);
+                    finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL, false);
+                    continue;
+                }
+                if (job->state != SLOT_IMPORT_PREPARED_ON_PRIMARY) {
+                    updateSlotMigrationJobState(job, SLOT_IMPORT_PREPARED_ON_PRIMARY);
+                }
+                job->is_tracking_only = true;
+                if (job->client) job->client->slot_migration_job = NULL;
+                resetSlotMigrationJob(job);
+                continue;
+            }
             if (job->state != SLOT_IMPORT_OCCURRING_ON_PRIMARY) {
                 updateSlotMigrationJobState(job, SLOT_IMPORT_OCCURRING_ON_PRIMARY);
                 job->is_tracking_only = true;
-                /* Close the client, but first unlink this migration to prevent it from being
-                 * treated as a slot migration client from here on (e.g. preventing proxying
-                 * of any pending commands to our old replicas). */
-                job->client->slot_migration_job = NULL;
+                if (job->client) job->client->slot_migration_job = NULL;
                 resetSlotMigrationJob(job);
             }
             continue;
         }
+
+        /* Primary side: durable Target PREPARE states do NOT auto-fail on source
+         * failover or hidden slots — they confirm via RESOLVE or finish committing. */
+        if (job->durable_handover && isDurableHandoverOpenState(job)) {
+            if (job->state == SLOT_IMPORT_COMMITTING) continue;
+            clusterNode *n = getClusterNodeBySlotRanges(job->slot_ranges, NULL);
+            if (n == myself) {
+                /* Already owned by myself! Complete FINISH success & unhide via COMMITTING. */
+                job->is_tracking_only = false;
+                job->nodes_conf_synced = true;
+                job->finish_propagated = false;
+                updateSlotMigrationJobState(job, SLOT_IMPORT_COMMITTING);
+                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+                continue;
+            }
+            /* If a 3rd shard (neither source_shard_id nor target_shard_id) took all slots, clean up. */
+            if (n != NULL && !areInSameShard(n, myself) &&
+                memcmp(n->shard_id, job->source_shard_id, CLUSTER_NAMELEN) != 0 &&
+                job->state != SLOT_IMPORT_ABORTING) {
+                enterTargetImportAborting(job, "Slots claimed by a third shard");
+            }
+            continue;
+        }
+
         if (strlen(job->source_node_name) == 0) continue;
         clusterNode *n = getClusterNodeBySlotRanges(job->slot_ranges, NULL);
         if (n && !memcmp(n->name, job->source_node_name, CLUSTER_NAMELEN)) continue;
-        if (n == server.cluster->myself) {
+        if (n == myself) {
             finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                    "Slots were unexpectedly assigned to myself "
                                    "during import");
@@ -1189,19 +2258,90 @@ void clusterHandleFlushDuringSlotMigration(void) {
     while ((ln = listNext(&li))) {
         slotMigrationJob *job = (slotMigrationJob *)ln->value;
         if (!isSlotMigrationJobInProgress(job)) continue;
-        /* Since the data is now empty, the operator should retry and the next
-         * attempt will complete quickly. */
+        /* Live user FLUSHALL/FLUSHDB is rejected while a durable handover is open;
+         * only internal emptyData() (e.g. replica full sync / DEBUG LOADAOF) can
+         * reach here while durable handover is open. */
+        if (isDurableHandoverOpenState(job)) {
+            if (job->type == SLOT_MIGRATION_IMPORT) {
+                setSlotImportingStateInAllDbs(job->slot_ranges, 0);
+            }
+            finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Data was flushed", false);
+            continue;
+        }
         finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Data was flushed");
     }
 }
 
-/* As the final step of a slot import, once all cleanup is done (if needed), we
- * ensure that replicas track the state transition through propagating SYNCSLOTS
- * FINISH with the final state.
- *
- * Also note, we propagate to AOF as well in this function, allowing us to know
- * the latest slot import states after restoring from just AOF. */
-void propagateSyncSlotsFinish(slotMigrationJob *job) {
+static void propagateDurableCommand(robj **argv, int argc, bool allow_during_pause) {
+    if (allow_during_pause) server.server_del_keys_in_slot = 1;
+    enterExecutionUnit(1, 0);
+    alsoPropagate(-1, argv, argc, PROPAGATE_REPL | PROPAGATE_AOF, -1);
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+    if (allow_during_pause) server.server_del_keys_in_slot = 0;
+}
+
+static void propagateAndFsyncDurableCommand(robj **argv, int argc, bool allow_during_pause) {
+    serverAssert(server.execution_nesting == 0);
+    propagateDurableCommand(argv, argc, allow_during_pause);
+    if (server.aof_state != AOF_OFF) flushAppendOnlyFile(1);
+}
+
+static void propagateSyncSlotsPrepare(slotMigrationJob *job) {
+    /* CLUSTER SYNCSLOTS PREPARE ROLE <TARGET|SOURCE> NAME <job>
+     *   SOURCE <S> SOURCESHARD <SS> TARGET <T> TARGETSHARD <TS>
+     *   SLOTSRANGE <s1 e1 ...> */
+    bool is_source = (job->type == SLOT_MIGRATION_EXPORT);
+    int num_ranges = listLength(job->slot_ranges);
+    int argc = 16 + num_ranges * 2;
+    robj **argv = zmalloc(sizeof(robj *) * argc);
+    int idx = 0;
+
+    argv[idx++] = shared.cluster;
+    argv[idx++] = shared.syncslots;
+    argv[idx++] = shared.prepare;
+    argv[idx++] = shared.role;
+    argv[idx++] = is_source ? shared.source : shared.target;
+    argv[idx++] = shared.name;
+    robj *name_obj = createStringObject(job->name, CLUSTER_NAMELEN);
+    argv[idx++] = name_obj;
+    argv[idx++] = shared.source;
+    robj *source_obj = createStringObject(job->source_node_name, CLUSTER_NAMELEN);
+    argv[idx++] = source_obj;
+    argv[idx++] = shared.sourceshard;
+    robj *sshard_obj = createStringObject(job->source_shard_id, CLUSTER_NAMELEN);
+    argv[idx++] = sshard_obj;
+    argv[idx++] = shared.target;
+    robj *target_obj = createStringObject(job->target_node_name, CLUSTER_NAMELEN);
+    argv[idx++] = target_obj;
+    argv[idx++] = shared.targetshard;
+    robj *tshard_obj = createStringObject(job->target_shard_id, CLUSTER_NAMELEN);
+    argv[idx++] = tshard_obj;
+    argv[idx++] = shared.slotsrange;
+
+    int first_slot_idx = idx;
+    listIter li;
+    listNode *ln;
+    listRewind(job->slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *r = ln->value;
+        argv[idx++] = createStringObjectFromLongLong(r->start_slot);
+        argv[idx++] = createStringObjectFromLongLong(r->end_slot);
+    }
+
+    propagateAndFsyncDurableCommand(argv, argc, false);
+    recordDurableHandoverReplOffset(NULL);
+
+    decrRefCount(name_obj);
+    decrRefCount(source_obj);
+    decrRefCount(sshard_obj);
+    decrRefCount(target_obj);
+    decrRefCount(tshard_obj);
+    for (int j = first_slot_idx; j < argc; j++) decrRefCount(argv[j]);
+    zfree(argv);
+}
+
+static void propagateSyncSlotsFinishWithState(slotMigrationJob *job, slotMigrationJobState final_state) {
     /* CLUSTER SYNCSLOTS FINISH STATE <state> NAME <name> [MESSAGE <message>] */
     robj *name_obj = NULL, *message_obj = NULL;
     int argc = job->status_msg ? 9 : 7;
@@ -1210,7 +2350,7 @@ void propagateSyncSlotsFinish(slotMigrationJob *job) {
     argv[1] = shared.syncslots;
     argv[2] = shared.finish;
     argv[3] = shared.state;
-    if (job->state == SLOT_MIGRATION_JOB_SUCCESS) {
+    if (final_state == SLOT_MIGRATION_JOB_SUCCESS) {
         argv[4] = shared.success;
     } else {
         argv[4] = shared.failed;
@@ -1224,22 +2364,19 @@ void propagateSyncSlotsFinish(slotMigrationJob *job) {
         argv[8] = message_obj;
     }
 
-    /* Perform the propagation. Notably, we may not already be in an execution
-     * unit (cron, beforeSleep).
-     *
-     * The import can finish from cron or beforeSleep while writes are paused,
-     * e.g. a failed import right after delKeysInSlot() propagated its DELs.
-     * The FINISH only settles slot ownership for replicas, like those DELs, so
-     * it gets the same exemption in propagateNow(). */
-    server.server_del_keys_in_slot = 1;
-    enterExecutionUnit(1, 0);
-    alsoPropagate(-1, argv, argc, PROPAGATE_REPL | PROPAGATE_AOF, -1);
-    exitExecutionUnit();
-    postExecutionUnitOperations();
-    server.server_del_keys_in_slot = 0;
+    if (job->durable_handover) {
+        propagateAndFsyncDurableCommand(argv, argc, false);
+        recordDurableHandoverReplOffset(NULL);
+    } else {
+        propagateDurableCommand(argv, argc, true);
+    }
 
     if (name_obj) decrRefCount(name_obj);
     if (message_obj) decrRefCount(message_obj);
+}
+
+void propagateSyncSlotsFinish(slotMigrationJob *job) {
+    propagateSyncSlotsFinishWithState(job, job->state);
 }
 
 void cleanupSlotImportsWithReason(char *reason) {
@@ -1251,33 +2388,132 @@ void cleanupSlotImportsWithReason(char *reason) {
         slotMigrationJob *job = (slotMigrationJob *)ln->value;
         if (job->type != SLOT_MIGRATION_IMPORT) continue;
         if (!isSlotMigrationJobInProgress(job)) continue;
+        if (job->durable_handover && isDurableHandoverOpenState(job)) continue;
         finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, reason);
     }
 }
 
-/* Cleanup all active slot imports on becoming primary. Notably, this primary
- * will perform any necessary key deletions in the importing slots, and only
- * afterwards will it send a FINISH notification to its replicas. */
+/* Cleanup non-durable slot imports on becoming primary. Durable PREPARE /
+ * ABORTING tracking jobs are preserved for clusterCleanSlotImportsAfterLoad(),
+ * which runs right after myself claims old_primary->slots in
+ * clusterFailoverReplaceYourPrimary(). */
 void clusterCleanSlotImportsOnPromotion(void) {
     cleanupSlotImportsWithReason("A failover occurred during slot import");
 }
 
-/* Remove all slot migrations in anticipation for a load. */
+/* Remove all slot migrations in anticipation for a full RDB/AOF load. */
 void clusterCleanSlotImportsBeforeLoad(void) {
-    /* Fail them first for a clean error message in the log */
-    cleanupSlotImportsWithReason("A new RDB is being loaded");
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!isSlotMigrationJobFinished(job)) {
+            if (job->type == SLOT_MIGRATION_IMPORT) {
+                setSlotImportingStateInAllDbs(job->slot_ranges, 0);
+            }
+            updateSlotMigrationJobState(job, SLOT_MIGRATION_JOB_FAILED);
+            resetSlotMigrationJob(job);
+        }
+    }
     serverLog(LL_NOTICE, "Cleaning slot migration log in anticipation of a load operation.");
-    /* Also cleanup all the slot migrations so that we have a clean state. */
     clusterCleanupSlotMigrationLog(0);
 }
 
-/* Cleanup all active imports after reloading from disk, if I am a primary. */
+/* Reconcile loaded / promoted slot migrations against nodes.conf (myself->slots). */
 void clusterCleanSlotImportsAfterLoad(void) {
-    /* Only primaries should clean up slot imports when loading. Replicas may
-     * need to know about previously ongoing slot imports in order to properly
-     * PSYNC with primaries. */
-    if (!clusterNodeIsPrimary(server.cluster->myself)) return;
-    cleanupSlotImportsWithReason("Process restarted");
+    /* Only primaries reconcile after load or promotion. Replicas keep tracking
+     * jobs open for PSYNC and future failover. */
+    clusterNode *myself = server.cluster->myself;
+    if (!clusterNodeIsPrimary(myself)) return;
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (!isSlotMigrationJobInProgress(job)) continue;
+
+        if (!job->durable_handover || job->state == SLOT_IMPORT_OCCURRING_ON_PRIMARY) {
+            if (job->type == SLOT_MIGRATION_IMPORT) {
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Process restarted");
+            }
+            continue;
+        }
+
+        if (job->type == SLOT_MIGRATION_EXPORT) {
+            /* The export is done only if another shard owns all moving slots
+             * in our view, the same test the live path uses. Otherwise take
+             * every moving slot that is unassigned or bound to a node of our
+             * shard, so the export stays PREPARED and T decides the outcome.
+             *
+             * A moving slot can be unassigned here because S stops announcing
+             * it after Source PREPARE: a node that joined the shard later, or
+             * that lost its record of the owner, never learned it. Treating
+             * such a slot as moved would delete its keys and answer T's
+             * RESOLVE with UNKNOWN, making T drop its copy as well. */
+            bool moved = durableExportSlotsMovedToOtherShard(job);
+            if (!moved) {
+                int taken = 0;
+                listIter ri;
+                listNode *rn;
+                listRewind(job->slot_ranges, &ri);
+                while ((rn = listNext(&ri)) != NULL) {
+                    slotRange *r = rn->value;
+                    for (int s = r->start_slot; s <= r->end_slot; s++) {
+                        clusterNode *owner = server.cluster->slots[s];
+                        if (owner == myself) continue;
+                        if (owner != NULL && !areInSameShard(owner, myself)) continue;
+                        if (owner != NULL) clusterDelSlot(s);
+                        clusterAddSlot(myself, s);
+                        taken++;
+                    }
+                }
+                if (taken) {
+                    serverLog(LL_NOTICE,
+                              "Durable slot migration %s: took %d moving slot(s) that no other shard owns, "
+                              "keeping Source PREPARE open.",
+                              job->description, taken);
+                    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG |
+                                         CLUSTER_TODO_UPDATE_STATE);
+                }
+            }
+
+            job->is_tracking_only = false;
+            job->postpone_deadline = 0;
+            job->prepared_since = server.unixtime;
+            memcpy(job->source_node_name, myself->name, CLUSTER_NAMELEN);
+            if (moved) {
+                /* Open Source PREPARE, slots already moved -> finish cleanup. */
+                enterSourceCommitting(job, true);
+                if (server.execution_nesting == 0) proceedWithSlotMigration(job);
+            } else {
+                /* Open Source PREPARE, owns slots -> PREPARED (fence & omit slots, poll T). */
+                updateSlotMigrationJobState(job, SLOT_EXPORT_PREPARED);
+                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION | CLUSTER_TODO_BROADCAST_ALL);
+            }
+            continue;
+        }
+
+        if (job->type == SLOT_MIGRATION_IMPORT && job->state == SLOT_IMPORT_PREPARED_ON_PRIMARY) {
+            bool all_mine = (getClusterNodeBySlotRanges(job->slot_ranges, NULL) == myself);
+            job->is_tracking_only = false;
+            job->prepared_since = server.unixtime;
+            memcpy(job->target_node_name, myself->name, CLUSTER_NAMELEN);
+            if (all_mine) {
+                /* Open Target PREPARE, already owns all moving slots -> fsync FINISH success & unhide. */
+                job->nodes_conf_synced = true;
+                job->finish_propagated = false;
+                updateSlotMigrationJobState(job, SLOT_IMPORT_COMMITTING);
+                performDurableSlotImportTakeover(job);
+            } else {
+                /* Open Target PREPARE, does not own slots -> keep hidden keys and probe S via RESOLVE. */
+                updateSlotMigrationJobState(job, SLOT_IMPORT_RECOVERING_PREPARED);
+                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+            }
+        }
+    }
 }
 
 /* ---------------------------------- SOURCE -----------------------------------
@@ -1357,8 +2593,8 @@ bool clusterIsSlotExporting(int slot) {
     return slot_migration_index.slot_exporting[slot];
 }
 
-/* Returns true if the given slot is being exported to the given node, and we
- * already granted the failover to it. */
+/* Returns true if the given slot is being exported to the given node (or to
+ * target_shard_id for a prepared durable export) and failover has been granted. */
 bool clusterSlotFailoverGranted(int slot, clusterNode *sender) {
     listNode *ln;
     listIter li;
@@ -1367,7 +2603,12 @@ bool clusterSlotFailoverGranted(int slot, clusterNode *sender) {
         slotMigrationJob *job = ln->value;
         if (job->type != SLOT_MIGRATION_EXPORT) continue;
         if (!isSlotMigrationJobInProgress(job)) continue;
-        if (!isSlotInSlotRanges(slot, job->slot_ranges)) continue;
+        if (!bitmapTestBit(job->slots_bitmap, slot)) continue;
+        if (job->durable_handover) {
+            return job->state == SLOT_EXPORT_PREPARED &&
+                   job->target_shard_id[0] != '\0' &&
+                   memcmp(sender->shard_id, job->target_shard_id, CLUSTER_NAMELEN) == 0;
+        }
         return job->state == SLOT_EXPORT_FAILOVER_GRANTED &&
                !memcmp(sender->name, job->target_node_name, CLUSTER_NAMELEN);
     }
@@ -1389,6 +2630,16 @@ void clusterCommandMigrateSlots(client *c) {
     }
 
     if (validateSlotMigrationCanStartOrReply(c) == C_ERR) return;
+
+    bool durable_enabled = server.cluster_slot_migration_durable_handover;
+    if (durable_enabled) {
+        sds err = NULL;
+        if (!validateDurableHandoverPreconditions(&err)) {
+            addReplyError(c, err);
+            sdsfree(err);
+            return;
+        }
+    }
 
     int curr_index = 2;
     list *new_slot_migrations = listCreate();
@@ -1421,7 +2672,7 @@ void clusterCommandMigrateSlots(client *c) {
         while ((ln = listNext(&li))) {
             slotRange *range = (slotRange *)ln->value;
             for (int j = range->start_slot; j <= range->end_slot; j++) {
-                if (clusterIsSlotExporting(j)) {
+                if (clusterIsSlotExporting(j) || clusterSlotMigrationOverlapsSlot(j)) {
                     addReplyErrorFormat(c,
                                         "I am already migrating slot %d.", j);
                     goto cleanup;
@@ -1460,6 +2711,20 @@ void clusterCommandMigrateSlots(client *c) {
             addReplyError(c, "Target node can not be this node.");
             goto cleanup;
         }
+        if (durable_enabled) {
+            if (!nodeIsPrimary(target_node)) {
+                addReplyError(c, "Target node must be a primary for durable handover.");
+                goto cleanup;
+            }
+            if (areInSameShard(target_node, server.cluster->myself)) {
+                addReplyError(c, "Target node cannot be in the same shard.");
+                goto cleanup;
+            }
+            if (target_node->data_received > 0 && !nodeSupportsDurableHandover(target_node)) {
+                addReplyError(c, "Target node does not support durable slot migration handover.");
+                goto cleanup;
+            }
+        }
         curr_index++;
 
         if (curr_index < c->argc) {
@@ -1495,6 +2760,7 @@ void clusterCommandMigrateSlots(client *c) {
                   "Slot migration initiated through CLUSTER MIGRATESLOTS "
                   "command: %s (user request from '%s')",
                   job->description, client_info);
+        job->started_event_fired = true;
         fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_STARTED);
         proceedWithSlotMigration(job);
     }
@@ -1514,10 +2780,10 @@ cleanup:
     }
 }
 
-slotMigrationJob *clusterLookupMigrationJob(sds name) {
+static slotMigrationJob *clusterLookupMigrationJobById(const char *name) {
     listNode *ln;
     listIter li;
-    if (sdslen(name) != CLUSTER_NAMELEN) return NULL;
+    if (!server.cluster || !server.cluster->slot_migration_jobs) return NULL;
     listRewind(server.cluster->slot_migration_jobs, &li);
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
@@ -1526,25 +2792,44 @@ slotMigrationJob *clusterLookupMigrationJob(sds name) {
     return NULL;
 }
 
-/* Cancels all ongoing migrations. */
+/* Cancels ongoing non-handover migrations. Open durable handovers are left
+ * untouched. */
 void clusterCommandCancelSlotMigrations(client *c) {
     listNode *ln;
     listIter li;
 
-    if (!clusterIsAnySlotExporting()) {
+    if (!clusterIsAnySlotExporting() && !clusterHasOpenDurableHandover()) {
         addReplyError(c, "No migrations ongoing");
         return;
     }
 
+    int cancelled = 0;
+    int skipped_durable = 0;
     listRewind(server.cluster->slot_migration_jobs, &li);
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
-        if (!isSlotMigrationJobInProgress(job) ||
-            job->type == SLOT_MIGRATION_IMPORT) {
+        if (!isSlotMigrationJobInProgress(job)) continue;
+        if (isDurableHandoverOpenState(job)) {
+            skipped_durable++;
             continue;
         }
+        if (job->type == SLOT_MIGRATION_IMPORT) continue;
         finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_CANCELLED, NULL);
+        cancelled++;
     }
+
+    if (skipped_durable > 0) {
+        addReplyErrorFormat(c,
+                            "Cannot cancel %d open durable handover migration(s) with CANCELSLOTMIGRATIONS "
+                            "(cancelled %d non-handover export(s))",
+                            skipped_durable, cancelled);
+        return;
+    }
+    if (cancelled == 0) {
+        addReplyError(c, "No migrations ongoing");
+        return;
+    }
+
     sds client_info = catClientInfoShortString(sdsempty(), c,
                                                server.hide_user_data_from_log);
     serverLog(LL_NOTICE,
@@ -1684,12 +2969,13 @@ void initSlotExportJobClient(slotMigrationJob *job) {
  * the job. */
 sds generateSyncSlotsEstablishCommand(slotMigrationJob *job) {
     serverAssert(strlen(job->source_node_name) > 0);
+    long extra_args = job->durable_handover ? 3 : 0;
     sds result = sdscatprintf(sdsempty(),
                               "*%ld\r\n$7\r\nCLUSTER\r\n$9\r\nSYNCSLOTS\r\n"
                               "$9\r\nESTABLISH\r\n$6\r\nSOURCE\r\n$40\r\n"
                               "%.40s\r\n$4\r\nNAME\r\n$40\r\n%.40s\r\n"
                               "$10\r\nSLOTSRANGE\r\n",
-                              8 + listLength(job->slot_ranges) * 2,
+                              8 + extra_args + (long)listLength(job->slot_ranges) * 2,
                               job->source_node_name,
                               job->name);
     listIter li;
@@ -1700,6 +2986,12 @@ sds generateSyncSlotsEstablishCommand(slotMigrationJob *job) {
         result = sdscatfmt(result, "$%i\r\n%i\r\n$%i\r\n%i\r\n",
                            digits10(range->start_slot), range->start_slot,
                            digits10(range->end_slot), range->end_slot);
+    }
+    if (job->durable_handover) {
+        result = sdscatprintf(result,
+                              "$16\r\nDURABLE-HANDOVER\r\n"
+                              "$11\r\nSOURCESHARD\r\n$40\r\n%.40s\r\n",
+                              job->source_shard_id);
     }
     return result;
 }
@@ -1739,7 +3031,7 @@ int slotExportTryDoPause(slotMigrationJob *job) {
               job->client->reply_bytes, job->description);
     job->mf_end = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
     pauseActions(PAUSE_DURING_SLOT_MIGRATION, job->mf_end,
-                 PAUSE_ACTIONS_CLIENT_WRITE_SET);
+                 job->durable_handover ? PAUSE_ACTIONS_SLOT_MIGRATION : PAUSE_ACTIONS_CLIENT_WRITE_SET);
     sendSyncSlotsMessage(job, "PAUSED");
     return C_OK;
 }
@@ -1778,9 +3070,102 @@ void clusterCommandSyncSlotsRequestPause(client *c) {
                                 SLOT_EXPORT_FAILOVER_PAUSED);
 }
 
+static void targetTryStartDurablePrepare(slotMigrationJob *job) {
+    if (slotMigrationCheckFault("BEFORE_TARGET_PREPARE")) return;
+    if (isPausedActions(PAUSE_ACTION_REPLICA)) return;
+    if (!job->client) {
+        job->target_prepare_pending = false;
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Connection lost before Target PREPARE");
+        return;
+    }
+    sds pre_err = NULL;
+    if (!validateDurableHandoverPreconditions(&pre_err)) {
+        job->target_prepare_pending = false;
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, pre_err);
+        sdsfree(pre_err);
+        return;
+    }
+
+    job->target_prepare_pending = false;
+    job->prepared_since = server.unixtime;
+
+    /* Propagate and synchronously fsync Target PREPARE (covering any buffered
+     * tail keys + Target PREPARE in one flushAppendOnlyFile(1) call). */
+    propagateSyncSlotsPrepare(job);
+    if (forklessIteratorOwnsIncomingReplication()) forklessSaveCancel();
+
+    updateSlotMigrationJobState(job, SLOT_IMPORT_PREPARED);
+    if (slotMigrationCheckFault("AFTER_TARGET_PREPARE_BEFORE_REQUEST_FAILOVER")) {
+        job->request_failover_pending = true;
+        return;
+    }
+    sendSyncSlotsMessage(job, "REQUEST-FAILOVER");
+}
+
+static void rejectFailoverPrePrepare(slotMigrationJob *job, char *reason) {
+    sendFailoverRejectedAndCloseAfterReply(job);
+    job->durable_prepare_pending = false;
+    job->mf_end = 0;
+    slotExportTryUnpause();
+    finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, reason);
+}
+
+static void slotExportTryStartDurablePrepare(slotMigrationJob *job) {
+    if (isSlotExportPauseTimedOut(job)) {
+        rejectFailoverPrePrepare(job, "Unpaused before failover completed");
+        return;
+    }
+
+    /* Defer while an external PAUSE_ACTION_REPLICA pause is active. */
+    if (isPausedActions(PAUSE_ACTION_REPLICA)) return;
+
+    /* Re-verify preconditions, slot ownership, and that T is still the unique
+     * healthy highest-configEpoch primary of target_shard_id. */
+    sds pre_err = NULL;
+    if (!validateDurableHandoverPreconditions(&pre_err)) {
+        rejectFailoverPrePrepare(job, pre_err);
+        sdsfree(pre_err);
+        return;
+    }
+    if (getClusterNodeBySlotRanges(job->slot_ranges, NULL) != server.cluster->myself) {
+        rejectFailoverPrePrepare(job, "Source no longer owns all moving slots before PREPARE");
+        return;
+    }
+    bool amb = false;
+    clusterNode *uniq_target = clusterFindUniqueHighestEpochPrimaryInShard(job->target_shard_id, true, &amb);
+    if (!uniq_target || memcmp(uniq_target->name, job->target_node_name, CLUSTER_NAMELEN) != 0) {
+        rejectFailoverPrePrepare(job, "Target node is no longer the unique healthy primary of its shard");
+        return;
+    }
+
+    if (slotMigrationCheckFault("BEFORE_SOURCE_PREPARE")) return;
+    job->durable_prepare_pending = false;
+
+    /* Lift node-wide write pause so unrelated slots continue serving; moving
+     * slots are now fenced via clusterGetSlotHandoverClientAction(). */
+    job->mf_end = 0;
+    slotExportTryUnpause();
+
+    mstime_t postpone_ms = min((mstime_t)server.cluster_mf_timeout,
+                               max((mstime_t)server.cluster_node_timeout, (mstime_t)1000));
+    job->postpone_deadline = mstime() + postpone_ms;
+    job->prepared_since = server.unixtime;
+
+    /* Point of No Return: propagate and synchronously fsync Source PREPARE. */
+    propagateSyncSlotsPrepare(job);
+    if (forklessIteratorOwnsIncomingReplication()) forklessSaveCancel();
+
+    updateSlotMigrationJobState(job, SLOT_EXPORT_PREPARED);
+    clusterDoBeforeSleep(CLUSTER_TODO_BROADCAST_ALL);
+    if (slotMigrationCheckFault("AFTER_PREPARE_BEFORE_GRANT")) return;
+    if (job->client) {
+        sendSyncSlotsMessage(job, "FAILOVER-GRANTED");
+    }
+}
+
 /* Sent by the target to the source to request final authorization for
  * failover. Authorization could be denied if the source has unpaused itself by
- * now. */
+ * now, or (in durable mode) if preconditions fail before PREPARE. */
 void clusterCommandSyncSlotsRequestFailover(client *c) {
     if (!c->slot_migration_job) {
         addReplyError(c,
@@ -1788,42 +3173,57 @@ void clusterCommandSyncSlotsRequestFailover(client *c) {
                       "by slot migration clients");
         return;
     }
-    serverAssert(isSlotMigrationJobInProgress(c->slot_migration_job));
-    if (c->slot_migration_job->state != SLOT_EXPORT_FAILOVER_PAUSED) {
+    slotMigrationJob *job = c->slot_migration_job;
+    serverAssert(isSlotMigrationJobInProgress(job));
+    if (job->state != SLOT_EXPORT_FAILOVER_PAUSED) {
         serverLog(LL_WARNING,
                   "Received CLUSTER SYNCSLOTS REQUEST-FAILOVER for slot "
                   "migration %s, but the client was not in the paused state. "
                   "Failing migration.",
-                  c->slot_migration_job->description);
-        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
-                               "Unexpected state machine transition");
+                  job->description);
+        if (job->durable_handover) {
+            rejectFailoverPrePrepare(job, "Unexpected state machine transition");
+        } else {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Unexpected state machine transition");
+        }
         return;
     }
 
     /* Do one last check, since we could have unpaused in the background. */
-    if (isSlotExportPauseTimedOut(c->slot_migration_job)) {
+    if (isSlotExportPauseTimedOut(job)) {
         serverLog(LL_WARNING,
                   "Received CLUSTER SYNCSLOTS REQUEST-FAILOVER on slot "
                   "migration %s, but we are not paused. Denying failover.",
-                  c->slot_migration_job->description);
-        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
-                               "Unpaused before failover completed");
+                  job->description);
+        if (job->durable_handover) {
+            rejectFailoverPrePrepare(job, "Unpaused before failover completed");
+        } else {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Unpaused before failover completed");
+        }
         return;
     }
 
-    /* Renew our pause to help ensure we don't unpause before the gossip is
-     * propagated. If the existing pause is longer than this, it will be
-     * honored */
-    mstime_t prop_deadline = mstime() + CLUSTER_OPERATION_TIMEOUT;
-    if (c->slot_migration_job->mf_end < prop_deadline) {
-        c->slot_migration_job->mf_end = prop_deadline;
-        pauseActions(PAUSE_DURING_SLOT_MIGRATION, prop_deadline,
-                     PAUSE_ACTIONS_CLIENT_WRITE_SET);
+    if (!job->durable_handover) {
+        /* Legacy non-durable path. */
+        mstime_t prop_deadline = mstime() + CLUSTER_OPERATION_TIMEOUT;
+        if (job->mf_end < prop_deadline) {
+            job->mf_end = prop_deadline;
+            pauseActions(PAUSE_DURING_SLOT_MIGRATION, prop_deadline,
+                         PAUSE_ACTIONS_CLIENT_WRITE_SET);
+        }
+
+        sendSyncSlotsMessage(job, "FAILOVER-GRANTED");
+        updateSlotMigrationJobState(job, SLOT_EXPORT_FAILOVER_GRANTED);
+        return;
     }
 
-    sendSyncSlotsMessage(c->slot_migration_job, "FAILOVER-GRANTED");
-    updateSlotMigrationJobState(c->slot_migration_job,
-                                SLOT_EXPORT_FAILOVER_GRANTED);
+    /* Defer Source PREPARE propagation + synchronous fsync to beforeSleep
+     * (execution_nesting == 0) so AOF propagation runs immediately before
+     * flushAppendOnlyFile(1) and FAILOVER-GRANTED. */
+    job->durable_prepare_pending = true;
+    clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
 }
 
 /* Predicate function supplied to rewriteAppendOnlyFileRio to filter to only
@@ -2034,9 +3434,11 @@ void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
         slotMigrationJob *job = (slotMigrationJob *)ln->value;
         serverAssert(job->type == SLOT_MIGRATION_EXPORT);
         if (!job->client) continue;
-        if (!isSlotMigrationJobInProgress(job) ||
-            job->state < SLOT_EXPORT_SNAPSHOTTING) continue;
-        if (!isSlotInSlotRanges(slot, job->slot_ranges)) continue;
+        if (job->state != SLOT_EXPORT_SNAPSHOTTING &&
+            job->state != SLOT_EXPORT_STREAMING &&
+            job->state != SLOT_EXPORT_WAITING_TO_PAUSE &&
+            job->state != SLOT_EXPORT_FAILOVER_PAUSED) continue;
+        if (!bitmapTestBit(job->slots_bitmap, slot)) continue;
 
         if (dbid != job->client->db->id) {
             serverAssert(selectDb(job->client, dbid) == C_OK);
@@ -2090,10 +3492,30 @@ int checkSlotExportOwnership(slotMigrationJob *job, bool *migration_done) {
     return C_ERR;
 }
 
+/* Helper: returns true when ALL moving slots in job are owned by a shard
+ * outside myself's shard (target_shard_id or a 3rd shard). */
+static bool durableExportSlotsMovedToOtherShard(slotMigrationJob *job) {
+    clusterNode *myself = server.cluster->myself;
+    listIter li;
+    listNode *ln;
+    listRewind(job->slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *r = ln->value;
+        for (int s = r->start_slot; s <= r->end_slot; s++) {
+            clusterNode *owner = server.cluster->slots[s];
+            if (!owner || owner == myself || areInSameShard(owner, myself)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /* Called within topology updates to update any slot exports immediately
  * when the ownership changes. Will unpause if all paused slot migration jobs
  * are now done. */
 void clusterUpdateSlotExportsOnOwnershipChange(void) {
+    clusterNode *myself = server.cluster->myself;
     listNode *ln;
     listIter li;
     int paused = 0;
@@ -2101,6 +3523,42 @@ void clusterUpdateSlotExportsOnOwnershipChange(void) {
     while ((ln = listNext(&li))) {
         slotMigrationJob *job = (slotMigrationJob *)ln->value;
         if (job->type != SLOT_MIGRATION_EXPORT) continue;
+        if (!isSlotMigrationJobInProgress(job)) continue;
+
+        if (job->durable_handover && isDurableHandoverOpenState(job)) {
+            if (!nodeIsPrimary(myself)) {
+                if (job->state == SLOT_EXPORT_PREPARED_ON_PRIMARY) {
+                    /* Replica tracking stays open until replicated FINISH or full sync. */
+                } else if (job->state == SLOT_EXPORT_COMMITTING && job->finish_propagated) {
+                    finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL, false);
+                    unblockPostponedClients();
+                } else if (myself->replicaof && areInSameShard(myself, myself->replicaof)) {
+                    /* Same-shard demotion: preserve open Source PREPARE as replica tracking. */
+                    job->mf_end = 0;
+                    slotExportTryUnpause();
+                    job->is_tracking_only = true;
+                    job->postpone_deadline = 0;
+                    resetSlotMigrationJob(job);
+                    updateSlotMigrationJobState(job, SLOT_EXPORT_PREPARED_ON_PRIMARY);
+                    unblockPostponedClients();
+                } else {
+                    finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                                  "Source primary demoted to replica", false);
+                    unblockPostponedClients();
+                }
+                continue;
+            }
+
+            /* Primary S with open durable handover: if T (or another shard) now
+             * owns all moving slots -> enter source cleanup (COMMITTING). */
+            if (job->state == SLOT_EXPORT_PREPARED) {
+                if (durableExportSlotsMovedToOtherShard(job)) {
+                    enterSourceCommitting(job, false);
+                }
+            }
+            continue;
+        }
+
         bool migration_done;
         if (checkSlotExportOwnership(job, &migration_done) == C_ERR) {
             finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
@@ -2131,6 +3589,11 @@ void clusterFailAllSlotExportsWithMessage(char *message) {
         slotMigrationJob *job = ln->value;
         if (job->type != SLOT_MIGRATION_EXPORT) continue;
         if (!isSlotMigrationJobInProgress(job)) continue;
+        if (job->durable_handover && isDurableHandoverOpenState(job)) {
+            finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, message, false);
+            unblockPostponedClients();
+            continue;
+        }
         finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, message);
     }
 }
@@ -2167,9 +3630,17 @@ slotMigrationJob *createSlotExportJob(clusterNode *target_node,
     job->state = SLOT_EXPORT_CONNECTING;
     job->slot_ranges = slot_ranges;
     job->slot_ranges_str = representSlotRangeList(slot_ranges);
+    populateJobSlotsBitmap(job);
     getRandomHexChars(job->name, sizeof(job->name));
     memcpy(job->target_node_name, target_node->name, CLUSTER_NAMELEN);
     memcpy(job->source_node_name, server.cluster->myself->name, CLUSTER_NAMELEN);
+    job->durable_handover = server.cluster_slot_migration_durable_handover;
+    if (server.cluster->myself->shard_id[0] != '\0') {
+        memcpy(job->source_shard_id, server.cluster->myself->shard_id, CLUSTER_NAMELEN);
+    }
+    if (target_node->shard_id[0] != '\0') {
+        memcpy(job->target_shard_id, target_node->shard_id, CLUSTER_NAMELEN);
+    }
     job->description = generateSlotMigrationJobDescription(job, target_node);
     job->auth_user = auth_user;
     job->auth_password = auth_password;
@@ -2255,6 +3726,67 @@ void updateSlotMigrationJobStatusMessage(slotMigrationJob *job, char *message) {
     if (old_status) sdsfree(old_status);
 }
 
+static mstime_t getResolveRetryIntervalMs(void) {
+    mstime_t half_timeout = server.cluster_node_timeout / 2;
+    if (half_timeout < 200) half_timeout = 200;
+    return min((mstime_t)1000, half_timeout);
+}
+
+static void enterSourceCommitting(slotMigrationJob *job, bool already_synced) {
+    job->mf_end = 0;
+    slotExportTryUnpause();
+    job->nodes_conf_synced = already_synced;
+    job->finish_propagated = false;
+    updateSlotMigrationJobState(job, SLOT_EXPORT_COMMITTING);
+    clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+}
+
+static void enterTargetImportAborting(slotMigrationJob *job, const char *reason) {
+    if (reason) updateSlotMigrationJobStatusMessage(job, (char *)reason);
+    job->finish_propagated = false;
+    updateSlotMigrationJobState(job, SLOT_IMPORT_ABORTING);
+    /* Close migration socket now so late messages cannot arrive. */
+    resetSlotMigrationJob(job);
+    clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+}
+
+static void finishDurableSlotMigrationJob(slotMigrationJob *job,
+                                          slotMigrationJobState state,
+                                          char *message,
+                                          bool propagate_finish) {
+    if (message) updateSlotMigrationJobStatusMessage(job, message);
+    if (job->type == SLOT_MIGRATION_EXPORT) {
+        job->mf_end = 0;
+        slotExportTryUnpause();
+    }
+    updateSlotMigrationJobState(job, state);
+    resetSlotMigrationJob(job);
+
+    serverLog(state == SLOT_MIGRATION_JOB_FAILED ? LL_WARNING : LL_NOTICE,
+              "Durable slot migration %s finished. State: %s, Message: %s",
+              job->description,
+              slotMigrationJobStateToString(state),
+              job->status_msg ? job->status_msg : "none");
+
+    if (propagate_finish && nodeIsPrimary(server.cluster->myself)) {
+        propagateSyncSlotsFinishWithState(job, state);
+    }
+
+    if (job->type == SLOT_MIGRATION_EXPORT) {
+        if (state == SLOT_MIGRATION_JOB_SUCCESS) {
+            fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_COMPLETED);
+        } else {
+            fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_EXPORT_ABORTED);
+        }
+    } else {
+        if (state == SLOT_MIGRATION_JOB_SUCCESS) {
+            fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_COMPLETED);
+        } else {
+            fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_ABORTED);
+        }
+    }
+}
+
 /* proceedWithSlotMigration contains the main logic for driving the slot
  * migration state machine. */
 void proceedWithSlotMigration(slotMigrationJob *job) {
@@ -2269,29 +3801,122 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             /* Waiting for SNAPSHOT-EOF marker */
             return;
         case SLOT_IMPORT_WAITING_FOR_PAUSED:
-            /* Waiting for PAUSED marker */
+            if (job->durable_handover && job->target_prepare_pending) {
+                targetTryStartDurablePrepare(job);
+            }
             return;
         case SLOT_IMPORT_FAILOVER_REQUESTED:
             /* Waiting for FAILOVER-GRANTED response */
             return;
-        case SLOT_IMPORT_FAILOVER_GRANTED:
-            if (!server.debug_slot_migration_prevent_failover) {
-                performSlotImportJobFailover(job);
+        case SLOT_IMPORT_PREPARED: {
+            if (job->request_failover_pending) {
+                if (!job->client) {
+                    job->request_failover_pending = false;
+                } else if (slotMigrationCheckFault("AFTER_TARGET_PREPARE_BEFORE_REQUEST_FAILOVER")) {
+                    return;
+                } else {
+                    job->request_failover_pending = false;
+                    sendSyncSlotsMessage(job, "REQUEST-FAILOVER");
+                    return;
+                }
+            }
+            /* Live T waiting for FAILOVER-GRANTED over migration socket; if the
+             * socket closed (e.g. S crashed), probe source shard via RESOLVE. */
+            if (!job->client) {
+                mstime_t now = mstime();
+                if (now - job->last_resolve_sent >= getResolveRetryIntervalMs()) {
+                    bool amb = false;
+                    clusterNode *src = clusterFindUniqueHighestEpochPrimaryInShard(job->source_shard_id, false, &amb);
+                    if (src && src->link && !amb && nodeSupportsDurableHandover(src)) {
+                        clusterSendSlotMigrationResolve(src, job->name, job->slots_bitmap,
+                                                        CLUSTERMSG_SLOT_MIGRATION_ROLE_TARGET);
+                        job->last_resolve_sent = now;
+                        job->resolve_attempts++;
+                    }
+                }
+            }
+            return;
+        }
+        case SLOT_IMPORT_RECOVERING_PREPARED: {
+            /* Restarted/promoted T with open Target PREPARE (slots not owned):
+             * probe source shard via RESOLVE. */
+            mstime_t now = mstime();
+            if (now - job->last_resolve_sent >= getResolveRetryIntervalMs()) {
+                bool amb = false;
+                clusterNode *src = clusterFindUniqueHighestEpochPrimaryInShard(job->source_shard_id, false, &amb);
+                if (src && src->link && !amb && nodeSupportsDurableHandover(src)) {
+                    clusterSendSlotMigrationResolve(src, job->name, job->slots_bitmap,
+                                                    CLUSTERMSG_SLOT_MIGRATION_ROLE_TARGET);
+                    job->last_resolve_sent = now;
+                    job->resolve_attempts++;
+                }
+            }
+            return;
+        }
+        case SLOT_IMPORT_ABORTING: {
+            /* Persist and fsync FINISH failed BEFORE deleting hidden keys so a
+             * crash mid-abort can never leave T able to claim a partially deleted
+             * copy; if T crashes between FINISH failed and deletes, startup or
+             * promotion verifyClusterConfigWithData() removes leftover unowned keys. */
+            if (!job->finish_propagated) {
+                if (isPausedActions(PAUSE_ACTION_REPLICA)) return;
+                propagateSyncSlotsFinishWithState(job, SLOT_MIGRATION_JOB_FAILED);
+                job->finish_propagated = true;
+            }
+            if (slotMigrationCheckFault("AFTER_TARGET_ABORT_FINISH_BEFORE_DELETE")) return;
 
+            delKeysNotOwnedByMyself(job);
+            clearSlotImportingStateInAllDbs(job);
+            finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, NULL, false);
+            return;
+        }
+        case SLOT_IMPORT_FAILOVER_GRANTED:
+            if (server.debug_slot_migration_prevent_failover) return;
+            if (job->durable_handover) {
+                if (slotMigrationCheckFault("AFTER_TARGET_PREPARE_BEFORE_TAKEOVER")) return;
+                if (isPausedActions(PAUSE_ACTION_REPLICA) || server.cluster->mf_end) return;
+                clusterNode *owner = getClusterNodeBySlotRanges(job->slot_ranges, NULL);
+                if (owner && !areInSameShard(owner, server.cluster->myself) &&
+                    memcmp(owner->shard_id, job->source_shard_id, CLUSTER_NAMELEN) != 0) {
+                    enterTargetImportAborting(job, "Slots claimed by third shard before takeover");
+                    continue;
+                }
+                performDurableSlotImportTakeover(job);
+                if (job->state == SLOT_MIGRATION_JOB_SUCCESS) {
+                    serverLog(LL_NOTICE,
+                              "Durable slot migration %s completed successfully. "
+                              "This node is now the owner of the slots",
+                              job->description);
+                }
+                return;
+            }
+            performSlotImportJobFailover(job);
+            serverLog(LL_NOTICE,
+                      "Slot migration %s completed successfully. "
+                      "This node is now the owner of the slots",
+                      job->description);
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
+            return;
+        case SLOT_IMPORT_COMMITTING:
+            if (job->nodes_conf_synced && isPausedActions(PAUSE_ACTION_REPLICA)) return;
+            if (job->nodes_conf_synced && !job->finish_propagated &&
+                slotMigrationCheckFault("AFTER_NODES_CONF_BEFORE_FINISH")) return;
+            performDurableSlotImportTakeover(job);
+            if (job->state == SLOT_MIGRATION_JOB_SUCCESS) {
                 serverLog(LL_NOTICE,
-                          "Slot migration %s completed successfully. "
+                          "Durable slot migration %s completed successfully. "
                           "This node is now the owner of the slots",
                           job->description);
-                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
             }
             return;
         case SLOT_IMPORT_FINISHED_CLEANING_UP:
             serverLog(LL_NOTICE, "Cleaning up slot migration %s after %s", job->description,
                       slotMigrationJobStateToString(job->post_cleanup_state));
-            delKeysNotOwnedByMyself(job->slot_ranges);
+            delKeysNotOwnedByMyself(job);
             finishSlotMigrationJob(job, job->post_cleanup_state, job->status_msg);
             return;
         case SLOT_IMPORT_OCCURRING_ON_PRIMARY:
+        case SLOT_IMPORT_PREPARED_ON_PRIMARY:
             /* Waiting for the primary to inform us of the result */
             return;
 
@@ -2343,16 +3968,6 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             /* We are still reading back the response, nothing to do in cron */
             return;
         case SLOT_EXPORT_WAITING_TO_SNAPSHOT:
-            /* Perform the snapshot whenever there is no child process.
-             *
-             * We also check that there are no pending writes here. Since we are
-             * sending ACKs at this time, we could have unfortunate timing where
-             * an ACK is added to the output buffer just before snapshotting,
-             * adding the client to the pending write queue. This write might be
-             * flushed after some other command is enqueued during the snapshot,
-             * resulting in premature flush of the output buffer and data
-             * consistency issues. To prevent this, we defer snapshot until
-             * there are no pending writes. */
             if (hasActiveChildProcess() || job->client->flag.pending_write ||
                 job->client->io_write_state != CLIENT_IDLE ||
                 job->client->io_read_state != CLIENT_IDLE) {
@@ -2398,29 +4013,109 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                 serverLog(LL_WARNING, "Slot migration %s timed out during slot "
                                       "failover.",
                           job->description);
+                job->durable_prepare_pending = false;
                 job->mf_end = 0;
                 updatePausedActions();
                 finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                        "Timed out before streaming completed");
+                return;
             }
+            if (job->durable_handover && job->durable_prepare_pending) {
+                slotExportTryStartDurablePrepare(job);
+            }
+            return;
+        case SLOT_EXPORT_PREPARED: {
+            if (job->postpone_deadline > 0 && mstime() >= job->postpone_deadline) {
+                job->postpone_deadline = 0;
+                unblockPostponedClients();
+            }
+            if (durableExportSlotsMovedToOtherShard(job)) {
+                enterSourceCommitting(job, false);
+                continue;
+            }
+            if (server.debug_slot_migration_hold_at &&
+                !strcasecmp(server.debug_slot_migration_hold_at, "AFTER_PREPARE_BEFORE_GRANT")) {
+                return;
+            }
+            /* Periodically probe target shard via RESOLVE when migration socket
+             * is closed or handover has stayed prepared past retry interval. */
+            mstime_t now = mstime();
+            if (now - job->last_resolve_sent >= getResolveRetryIntervalMs()) {
+                bool amb = false;
+                clusterNode *target = clusterFindUniqueHighestEpochPrimaryInShard(job->target_shard_id, false, &amb);
+                if (target && target->link && !amb && nodeSupportsDurableHandover(target)) {
+                    clusterSendSlotMigrationResolve(target, job->name, job->slots_bitmap,
+                                                    CLUSTERMSG_SLOT_MIGRATION_ROLE_SOURCE);
+                    job->last_resolve_sent = now;
+                    job->resolve_attempts++;
+                }
+            }
+            return;
+        }
+        case SLOT_EXPORT_COMMITTING: {
+            if (job->postpone_deadline > 0 && mstime() >= job->postpone_deadline) {
+                job->postpone_deadline = 0;
+                unblockPostponedClients();
+            }
+            clusterNode *myself = server.cluster->myself;
+            /* 1) Sync nodes.conf FIRST (with moving slots removed from myself). */
+            if (!job->nodes_conf_synced) {
+                listIter ri;
+                listNode *rn;
+                listRewind(job->slot_ranges, &ri);
+                while ((rn = listNext(&ri)) != NULL) {
+                    slotRange *r = rn->value;
+                    for (int s = r->start_slot; s <= r->end_slot; s++) {
+                        if (server.cluster->slots[s] == myself) {
+                            clusterDelSlot(s);
+                        }
+                    }
+                }
+                clearCachedClusterSlotsResponse();
+                clusterUpdateState();
+                bioDrainWorker(BIO_CLUSTER_SAVE);
+                clusterSaveConfigOrDie(true);
+                job->nodes_conf_synced = true;
+            }
+            if (slotMigrationCheckFault("AFTER_NODES_CONF_BEFORE_FINISH")) return;
+
+            /* 2) Fsync SYNCSLOTS FINISH STATE success SECOND. */
+            if (!job->finish_propagated) {
+                if (isPausedActions(PAUSE_ACTION_REPLICA)) return;
+                propagateSyncSlotsFinishWithState(job, SLOT_MIGRATION_JOB_SUCCESS);
+                job->finish_propagated = true;
+            }
+            if (slotMigrationCheckFault("AFTER_SOURCE_FINISH_BEFORE_DELETE")) return;
+
+            /* 3) Delete old keys THIRD, lift block (-MOVED), and execute any
+             *    deferred full-shard replica migration. */
+            delKeysNotOwnedByMyself(job);
+            bool do_deferred_mig = job->deferred_replica_migration;
+            char deferred_target[CLUSTER_NAMELEN];
+            if (do_deferred_mig) {
+                memcpy(deferred_target, job->deferred_migration_target, CLUSTER_NAMELEN);
+            }
+            finishDurableSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL, false);
+            unblockPostponedClients();
+
+            if (do_deferred_mig && nodeIsPrimary(myself) && myself->numslots == 0 &&
+                server.cluster_allow_replica_migration) {
+                clusterNode *target = clusterLookupNode(deferred_target, CLUSTER_NAMELEN);
+                if (target && target != myself && nodeIsPrimary(target) && !areInSameShard(target, myself)) {
+                    serverLog(LL_NOTICE,
+                              "Completing deferred replica migration to %.40s after durable slot migration cleanup.",
+                              target->name);
+                    clusterSetPrimary(target, 1, 1);
+                    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE |
+                                         CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
+                }
+            }
+            return;
+        }
+        case SLOT_EXPORT_PREPARED_ON_PRIMARY:
             return;
         case SLOT_EXPORT_FAILOVER_GRANTED:
             if (isSlotExportPauseTimedOut(job)) {
-                /* Although we make strong efforts to ensure all data is
-                 * transferred, we do need to eventually unpause if the target
-                 * node does not claim ownership in time. Some scenarios that
-                 * could cause this are:
-                 *
-                 * 1. The target node crashed during finalization
-                 * 2. A network partition formed as the finalization was
-                 *    occurring
-                 * 3. This node is suffering performance issues and hasn't yet
-                 *    processed the topology update.
-                 *
-                 * Depending on when such an issue happens, the topology change
-                 * may still propagate to us after we unpause. In this case, we
-                 * would lose the slot (as our epoch is lower) and any writes we
-                 * have since accepted will be reverted. */
                 serverLog(LL_WARNING, "Write loss risk! During slot migration "
                                       "%s, new owner did not broadcast "
                                       "ownership before we unpaused ourselves. "
@@ -2451,6 +4146,295 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
         case SLOT_MIGRATION_JOB_FAILED:
             return;
         }
+    }
+}
+
+/* --------------------- CLUSTER-BUS RESOLVE PROTOCOL ---------------------- */
+
+/* Check if moving slots in 'slots_bitmap' indicate COMMITTED ownership on this
+ * node's slots[] map. Returns true and fills owner_out / epoch_out if so. */
+static bool checkSlotsBitmapCommitted(const unsigned char *slots_bitmap,
+                                      const char *source_shard_id,
+                                      bool is_target_side,
+                                      clusterNode **owner_out,
+                                      uint64_t *epoch_out) {
+    clusterNode *myself = server.cluster->myself;
+    int total = 0;
+    int outside_source = 0;
+    clusterNode *best_other = NULL;
+
+    for (int s = 0; s < CLUSTER_SLOTS; s++) {
+        if (!bitmapTestBit((unsigned char *)slots_bitmap, s)) continue;
+        total++;
+        clusterNode *owner = server.cluster->slots[s];
+        if (!owner) continue;
+
+        if (is_target_side && areInSameShard(owner, myself)) {
+            /* On T: target_shard_id owning ANY moving slot answers COMMITTED
+             * (covers partial/split ownership). */
+            if (owner_out) *owner_out = owner;
+            if (epoch_out) *epoch_out = owner->configEpoch;
+            return true;
+        }
+        bool in_source = (source_shard_id && source_shard_id[0] != '\0' &&
+                          memcmp(owner->shard_id, source_shard_id, CLUSTER_NAMELEN) == 0);
+        if (!in_source) {
+            outside_source++;
+            if (!best_other || owner->configEpoch > best_other->configEpoch) {
+                best_other = owner;
+            }
+        }
+    }
+
+    if (total > 0 && outside_source == total && best_other != NULL) {
+        if (owner_out) *owner_out = best_other;
+        if (epoch_out) *epoch_out = best_other->configEpoch;
+        return true;
+    }
+    return false;
+}
+
+void clusterHandleSlotMigrationResolve(clusterNode *sender,
+                                       const clusterMsgDataSlotMigrationResolve *req) {
+    clusterNode *myself = server.cluster->myself;
+    if (!sender || nodeInHandshake(sender) || !nodeIsPrimary(sender)) return;
+
+    /* Loading or demoted primary always replies PENDING. */
+    if (server.loading || !nodeIsPrimary(myself)) {
+        clusterSendSlotMigrationResolveReply(sender, req->job_name, myself->name,
+                                             myself->configEpoch,
+                                             CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING);
+        return;
+    }
+
+    slotMigrationJob *job = clusterLookupMigrationJobById(req->job_name);
+    if (job != NULL) {
+        if (job->type == SLOT_MIGRATION_EXPORT) {
+            bool from_target_shard = (job->target_shard_id[0] != '\0' &&
+                                      memcmp(sender->shard_id, job->target_shard_id, CLUSTER_NAMELEN) == 0);
+            /* Always check slots[] first for COMMITTED. */
+            clusterNode *owner = NULL;
+            uint64_t owner_epoch = 0;
+            if (checkSlotsBitmapCommitted(job->slots_bitmap, myself->shard_id, false, &owner, &owner_epoch)) {
+                clusterSendSlotMigrationResolveReply(sender, job->name, owner->name,
+                                                     owner_epoch,
+                                                     CLUSTERMSG_SLOT_MIGRATION_STATUS_COMMITTED);
+                return;
+            }
+            if (!from_target_shard) {
+                /* Non-target-shard primary: never disclose PREPARED; reply PENDING. */
+                clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                     myself->configEpoch,
+                                                     CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING);
+                return;
+            }
+            if (job->state == SLOT_EXPORT_PREPARED) {
+                if (server.debug_slot_migration_hold_at &&
+                    !strcasecmp(server.debug_slot_migration_hold_at, "AFTER_PREPARE_BEFORE_GRANT")) {
+                    clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                         myself->configEpoch,
+                                                         CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING);
+                    return;
+                }
+                /* Disclose PREPARED only to the unique healthy highest-epoch primary
+                 * of target_shard_id. */
+                bool amb = false;
+                clusterNode *uniq_t = clusterFindUniqueHighestEpochPrimaryInShard(job->target_shard_id, true, &amb);
+                if (uniq_t == sender) {
+                    clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                         myself->configEpoch,
+                                                         CLUSTERMSG_SLOT_MIGRATION_STATUS_PREPARED);
+                } else {
+                    clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                         myself->configEpoch,
+                                                         CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING);
+                }
+                return;
+            }
+            if (job->state == SLOT_MIGRATION_JOB_FAILED || job->state == SLOT_MIGRATION_JOB_CANCELLED) {
+                clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                     myself->configEpoch,
+                                                     CLUSTERMSG_SLOT_MIGRATION_STATUS_ABORTED);
+                return;
+            }
+            if (job->state == SLOT_MIGRATION_JOB_SUCCESS) {
+                clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                     myself->configEpoch,
+                                                     CLUSTERMSG_SLOT_MIGRATION_STATUS_UNKNOWN);
+                return;
+            }
+            /* Pre-PREPARE states reply PENDING. */
+            clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                 myself->configEpoch,
+                                                 CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING);
+            return;
+        }
+
+        /* job->type == SLOT_MIGRATION_IMPORT (T receiving RESOLVE). */
+        bool from_source_shard = (job->source_shard_id[0] != '\0' &&
+                                  memcmp(sender->shard_id, job->source_shard_id, CLUSTER_NAMELEN) == 0);
+        clusterNode *owner = NULL;
+        uint64_t owner_epoch = 0;
+        if (checkSlotsBitmapCommitted(job->slots_bitmap, job->source_shard_id, true, &owner, &owner_epoch)) {
+            clusterSendSlotMigrationResolveReply(sender, job->name, owner->name,
+                                                 owner_epoch,
+                                                 CLUSTERMSG_SLOT_MIGRATION_STATUS_COMMITTED);
+            return;
+        }
+
+        if (job->state == SLOT_MIGRATION_JOB_FAILED || job->state == SLOT_MIGRATION_JOB_CANCELLED) {
+            clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                 myself->configEpoch,
+                                                 CLUSTERMSG_SLOT_MIGRATION_STATUS_ABORTED);
+            return;
+        }
+
+        if (job->state == SLOT_MIGRATION_JOB_SUCCESS) {
+            /* slots[] did not show target_shard_id owning moving slots -> never
+             * send COMMITTED from history alone. */
+            clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                 myself->configEpoch,
+                                                 CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING);
+            return;
+        }
+
+        /* Pre-PREPARE open import -> ABORTED. */
+        if (!isDurableHandoverOpenState(job)) {
+            clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                                 myself->configEpoch,
+                                                 CLUSTERMSG_SLOT_MIGRATION_STATUS_ABORTED);
+            return;
+        }
+
+        /* Open durable Target PREPARE states reply PENDING; live T also probes S back. */
+        clusterSendSlotMigrationResolveReply(sender, job->name, myself->name,
+                                             myself->configEpoch,
+                                             CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING);
+        if (job->state == SLOT_IMPORT_PREPARED && from_source_shard && sender->link) {
+            clusterSendSlotMigrationResolve(sender, job->name, job->slots_bitmap,
+                                            CLUSTERMSG_SLOT_MIGRATION_ROLE_TARGET);
+            job->last_resolve_sent = mstime();
+            job->resolve_attempts++;
+        }
+        return;
+    }
+
+    /* Job unknown on this primary: check req->slots strictly according to caller_role. */
+    bool caller_is_target = (req->caller_role == CLUSTERMSG_SLOT_MIGRATION_ROLE_TARGET);
+    bool caller_is_source = (req->caller_role == CLUSTERMSG_SLOT_MIGRATION_ROLE_SOURCE);
+    if (!caller_is_target && !caller_is_source) {
+        clusterSendSlotMigrationResolveReply(sender, req->job_name, myself->name,
+                                             myself->configEpoch,
+                                             CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING);
+        return;
+    }
+
+    clusterNode *owner = NULL;
+    uint64_t owner_epoch = 0;
+    const char *src_shard = caller_is_target ? myself->shard_id : sender->shard_id;
+    bool is_target_side = caller_is_source;
+    if (checkSlotsBitmapCommitted(req->slots, src_shard, is_target_side, &owner, &owner_epoch)) {
+        clusterSendSlotMigrationResolveReply(sender, req->job_name, owner->name,
+                                             owner_epoch,
+                                             CLUSTERMSG_SLOT_MIGRATION_STATUS_COMMITTED);
+        return;
+    }
+
+    clusterSendSlotMigrationResolveReply(sender, req->job_name, myself->name,
+                                         myself->configEpoch,
+                                         CLUSTERMSG_SLOT_MIGRATION_STATUS_UNKNOWN);
+}
+
+void clusterHandleSlotMigrationResolveReply(clusterNode *sender,
+                                            const clusterMsgDataSlotMigrationResolveReply *reply) {
+    clusterNode *myself = server.cluster->myself;
+    if (!sender || nodeInHandshake(sender) || !nodeIsPrimary(sender)) return;
+    if (!nodeIsPrimary(myself)) return;
+
+    uint64_t rep_epoch = ntohu64(reply->epoch);
+    slotMigrationJob *job = clusterLookupMigrationJobById(reply->job_name);
+    if (!job || isSlotMigrationJobFinished(job) || !job->durable_handover) return;
+
+    if (job->type == SLOT_MIGRATION_IMPORT) {
+        if (job->source_shard_id[0] != '\0' &&
+            memcmp(sender->shard_id, job->source_shard_id, CLUSTER_NAMELEN) != 0) {
+            return;
+        }
+        if (job->state != SLOT_IMPORT_PREPARED && job->state != SLOT_IMPORT_RECOVERING_PREPARED) return;
+
+        switch (reply->status) {
+        case CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING:
+            return;
+        case CLUSTERMSG_SLOT_MIGRATION_STATUS_PREPARED:
+            memcpy(job->source_node_name, sender->name, CLUSTER_NAMELEN);
+            updateSlotMigrationJobState(job, SLOT_IMPORT_FAILOVER_GRANTED);
+            clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+            return;
+        case CLUSTERMSG_SLOT_MIGRATION_STATUS_COMMITTED: {
+            clusterNode *owner = clusterLookupNode(reply->owner_id, CLUSTER_NAMELEN);
+            if (!owner) return;
+            if (areInSameShard(owner, myself)) {
+                updateSlotMigrationJobState(job, SLOT_IMPORT_FAILOVER_GRANTED);
+                clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+            } else if (job->source_shard_id[0] != '\0' &&
+                       memcmp(owner->shard_id, job->source_shard_id, CLUSTER_NAMELEN) == 0) {
+                /* Defensive guard: source shard owning the slots is never a 3rd-shard takeover. */
+                return;
+            } else {
+                enterTargetImportAborting(job, "Slots claimed by third shard (RESOLVE COMMITTED)");
+            }
+            return;
+        }
+        case CLUSTERMSG_SLOT_MIGRATION_STATUS_ABORTED:
+            enterTargetImportAborting(job, "Source confirmed migration aborted (RESOLVE ABORTED)");
+            return;
+        case CLUSTERMSG_SLOT_MIGRATION_STATUS_UNKNOWN:
+            if (job->client == NULL) {
+                enterTargetImportAborting(job, "Source has no PREPARE record for migration (RESOLVE UNKNOWN)");
+            }
+            return;
+        default:
+            return;
+        }
+    }
+
+    /* job->type == SLOT_MIGRATION_EXPORT (S receiving RESOLVE_REPLY):
+     * Forward-only after Source PREPARE; only accept COMMITTED from target_shard_id. */
+    if (job->target_shard_id[0] != '\0' &&
+        memcmp(sender->shard_id, job->target_shard_id, CLUSTER_NAMELEN) != 0) {
+        return;
+    }
+
+    if (reply->status == CLUSTERMSG_SLOT_MIGRATION_STATUS_COMMITTED) {
+        if (job->state != SLOT_EXPORT_PREPARED) return;
+        clusterNode *owner = clusterLookupNode(reply->owner_id, CLUSTER_NAMELEN);
+        if (!owner || !nodeIsPrimary(owner) || owner == myself || areInSameShard(owner, myself)) return;
+        if (job->target_shard_id[0] != '\0' &&
+            memcmp(owner->shard_id, job->target_shard_id, CLUSTER_NAMELEN) != 0) {
+            return;
+        }
+
+        /* Apply ownership update locally before entering source cleanup. */
+        if (owner->configEpoch < rep_epoch) owner->configEpoch = rep_epoch;
+        if (server.cluster->currentEpoch < rep_epoch) server.cluster->currentEpoch = rep_epoch;
+        listIter ri;
+        listNode *rn;
+        listRewind(job->slot_ranges, &ri);
+        while ((rn = listNext(&ri)) != NULL) {
+            slotRange *r = rn->value;
+            for (int s = r->start_slot; s <= r->end_slot; s++) {
+                clusterDelSlot(s);
+                clusterAddSlot(owner, s);
+                bitmapClearBit(server.cluster->owner_not_claiming_slot, s);
+            }
+        }
+        if (myself->numslots == 0 && server.cluster_allow_replica_migration &&
+            clusterShouldDeferFullShardReplicaMigration(owner)) {
+            serverLog(LL_NOTICE,
+                      "Deferring replica migration to %.40s until durable slot migration cleanup completes.",
+                      owner->name);
+        }
+        enterSourceCommitting(job, false);
     }
 }
 
@@ -2510,9 +4494,14 @@ const char *slotMigrationJobStateToString(slotMigrationJobState state) {
     case SLOT_IMPORT_RECEIVE_SNAPSHOT: return "receiving-snapshot";
     case SLOT_IMPORT_WAITING_FOR_PAUSED: return "waiting-for-paused";
     case SLOT_IMPORT_FAILOVER_REQUESTED: return "failover-requested";
+    case SLOT_IMPORT_PREPARED: return "prepared";
+    case SLOT_IMPORT_RECOVERING_PREPARED: return "recovering-prepared";
+    case SLOT_IMPORT_ABORTING: return "aborting";
     case SLOT_IMPORT_FAILOVER_GRANTED: return "failover-granted";
+    case SLOT_IMPORT_COMMITTING: return "committing";
     case SLOT_IMPORT_FINISHED_CLEANING_UP: return "cleaning-up";
     case SLOT_IMPORT_OCCURRING_ON_PRIMARY: return "occurring-on-primary";
+    case SLOT_IMPORT_PREPARED_ON_PRIMARY: return "prepared-on-primary";
 
     case SLOT_EXPORT_CONNECTING: return "connecting";
     case SLOT_EXPORT_SEND_AUTH: return "sending-auth-command";
@@ -2525,7 +4514,10 @@ const char *slotMigrationJobStateToString(slotMigrationJobState state) {
     case SLOT_EXPORT_STREAMING: return "replicating";
     case SLOT_EXPORT_WAITING_TO_PAUSE: return "waiting-to-pause";
     case SLOT_EXPORT_FAILOVER_PAUSED: return "failover-paused";
+    case SLOT_EXPORT_PREPARED: return "prepared";
+    case SLOT_EXPORT_COMMITTING: return "committing";
     case SLOT_EXPORT_FAILOVER_GRANTED: return "failover-granted";
+    case SLOT_EXPORT_PREPARED_ON_PRIMARY: return "prepared-on-primary";
 
     case SLOT_MIGRATION_JOB_SUCCESS: return "success";
     case SLOT_MIGRATION_JOB_CANCELLED: return "cancelled";
@@ -2575,11 +4567,13 @@ void updateSlotMigrationJobState(slotMigrationJob *job,
     job->last_update = server.unixtime;
     bool was_finished = isSlotMigrationJobFinished(job);
     job->state = state;
-    if (was_finished != isSlotMigrationJobFinished(job)) markSlotMigrationIndexDirty();
+    if (was_finished != isSlotMigrationJobFinished(job)) {
+        markSlotMigrationIndexDirty();
+    }
 }
 
 void clusterHandleSlotMigrationErrorResponse(slotMigrationJob *job) {
-    if (!job || !isSlotMigrationJobInProgress(job)) {
+    if (!job || !isSlotMigrationJobInProgress(job) || isDurableHandoverOpenState(job)) {
         return;
     }
     finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
@@ -2594,6 +4588,14 @@ void clusterHandleSlotMigrationClientClose(slotMigrationJob *job) {
         return;
     }
     serverLog(LL_NOTICE, "Slot migration %s connection lost", job->description);
+
+    /* Once a durable handover has reached Target or Source PREPARE, ignore
+     * socket closure and recover via cluster-bus RESOLVE. */
+    if (isDurableHandoverOpenState(job)) {
+        job->last_resolve_sent = 0; /* Trigger immediate RESOLVE probe. */
+        clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+        return;
+    }
 
     /* If we have granted failover, the failover may have happened, but we don't
      * know. We keep the slot export around so that we remain paused until we
@@ -2644,8 +4646,10 @@ void finishSlotMigrationJob(slotMigrationJob *job,
 
     /* Imports that are not successful on primaries need to be cleaned up (if
      * they haven't already). The only exception is if we finish a migration
-     * during our loading job (e.g. during AOF load). SYNCSLOTS FINISH in the
-     * AOF always means the keys have been cleaned up. */
+     * during our loading job (e.g. during AOF load): legacy SYNCSLOTS FINISH
+     * in the AOF follows key cleanup, while durable SLOT_IMPORT_ABORTING writes
+     * FINISH failed before deleting hidden keys and relies on startup/promotion
+     * verifyClusterConfigWithData() to purge any leftover keys in unowned slots. */
     bool cleanup_needed = job->type == SLOT_MIGRATION_IMPORT &&
                           nodeIsPrimary(server.cluster->myself) &&
                           job->state != SLOT_IMPORT_FINISHED_CLEANING_UP &&
@@ -2669,8 +4673,8 @@ void finishSlotMigrationJob(slotMigrationJob *job,
               job->status_msg ? job->status_msg : "none");
 
     if (job->type == SLOT_MIGRATION_IMPORT) {
-        setSlotImportingStateInAllDbs(job->slot_ranges, 0);
-        if (nodeIsPrimary(server.cluster->myself)) propagateSyncSlotsFinish(job);
+        clearSlotImportingStateInAllDbs(job);
+        if (nodeIsPrimary(server.cluster->myself) && !server.loading) propagateSyncSlotsFinish(job);
     }
 
     if (job->type == SLOT_MIGRATION_EXPORT) {
@@ -2720,7 +4724,7 @@ void clusterCommandGetSlotMigrations(client *c) {
     listRewind(server.cluster->slot_migration_jobs, &li);
     while ((ln = listNext(&li)) != NULL) {
         slotMigrationJob *job = ln->value;
-        addReplyMapLen(c, job->is_tracking_only ? 10 : 12);
+        addReplyMapLen(c, job->is_tracking_only ? 13 : 15);
         addReplyBulkCString(c, "name");
         addReplyBulkCBuffer(c, job->name, CLUSTER_NAMELEN);
         addReplyBulkCString(c, "operation");
@@ -2753,6 +4757,12 @@ void clusterCommandGetSlotMigrations(client *c) {
         } else {
             addReplyLongLong(c, 0);
         }
+        addReplyBulkCString(c, "durable_handover");
+        addReplyBulkCString(c, job->durable_handover ? "yes" : "no");
+        addReplyBulkCString(c, "prepared_since");
+        addReplyLongLong(c, job->prepared_since);
+        addReplyBulkCString(c, "resolve_attempts");
+        addReplyLongLong(c, (long long)job->resolve_attempts);
     }
 }
 
@@ -2791,12 +4801,7 @@ void clusterCleanupSlotMigrationLog(size_t max_len) {
 /* Returns true if the slot migration is okay to periodically send ACKs, or
  * false otherwise. */
 bool canSlotMigrationJobSendAck(slotMigrationJob *job) {
-    /* 1. We cannot send ACK from parent process while child is snapshotting
-     * 2. We don't send an ACK from the import side until the export has first
-     *    sent one (thus taking us out of SLOT_IMPORT_WAIT_ACK). This simplifies
-     *    parsing of the response to CLUSTER SYNCSLOTS ESTABLISH.
-     * 3. We can't send ACK if we are still connecting or sending establish
-     *    job. */
+    if (!job->client || isDurableHandoverOpenState(job)) return false;
     return job->state != SLOT_EXPORT_SNAPSHOTTING &&
            job->state != SLOT_IMPORT_WAIT_ACK &&
            job->state != SLOT_EXPORT_CONNECTING &&
@@ -2816,17 +4821,13 @@ void clusterSlotMigrationCron(void) {
     while ((ln = listNext(&li)) != NULL) {
         job = ln->value;
 
-        /* Note that after granting failover, we no longer care about the
-         * connection timeout, since we will use pause timeout. */
+        /* Note that after granting failover (or entering an open durable
+         * handover state), we no longer apply the migration-socket repl_timeout. */
         if (isSlotMigrationJobInProgress(job) &&
+            !isDurableHandoverOpenState(job) &&
             job->state != SLOT_EXPORT_FAILOVER_GRANTED &&
             job->state != SLOT_IMPORT_OCCURRING_ON_PRIMARY) {
             serverAssert(job->type == SLOT_MIGRATION_EXPORT || job->client);
-            /* For imports, last interaction will be set to the last
-             * incoming command, as replicated clients don't set
-             * last_interaction when a reply is sent. However, for exports,
-             * we have to use the last ack time to avoid counting sending
-             * data/ACKs as an interaction here. */
             time_t last_interaction = job->type == SLOT_MIGRATION_EXPORT
                                           ? job->last_ack
                                           : job->client->last_interaction;
@@ -2849,8 +4850,6 @@ void clusterSlotMigrationCron(void) {
         if (isSlotMigrationJobInProgress(job) &&
             job->state != SLOT_EXPORT_FAILOVER_GRANTED &&
             canSlotMigrationJobSendAck(job)) {
-            /* For slot exports, the timer is refreshed on any interaction, so we
-             * don't need to send an ACK if we wrote this cron loop already. */
             bool timer_already_refreshed = (job->type != SLOT_MIGRATION_IMPORT && job->client->flag.pending_write);
             if (!timer_already_refreshed) {
                 run_with_period(1000) sendSyncSlotsMessage(job, "ACK");
@@ -2901,10 +4900,15 @@ void clusterCommandSyncSlotsCapa(client *c) {
 /* Sent by either the target or the source as a control message for progressing
  * with slot import. */
 void clusterCommandSyncSlots(client *c) {
-    /* Commands used by primary and replica */
+    /* Commands used by primary, replica, and AOF replay */
     if (!strcasecmp(objectGetVal(c->argv[2]), "establish")) {
         /* CLUSTER SYNCSLOTS ESTABLISH <args> */
         clusterCommandSyncSlotsEstablish(c);
+        return;
+    }
+    if (!strcasecmp(objectGetVal(c->argv[2]), "prepare")) {
+        /* CLUSTER SYNCSLOTS PREPARE <args> */
+        clusterCommandSyncSlotsPrepare(c);
         return;
     }
     if (!strcasecmp(objectGetVal(c->argv[2]), "finish")) {
@@ -2938,6 +4942,11 @@ void clusterCommandSyncSlots(client *c) {
     if (!strcasecmp(objectGetVal(c->argv[2]), "failover-granted")) {
         /* CLUSTER SYNCSLOTS FAILOVER-GRANTED */
         clusterCommandSyncSlotsFailoverGranted(c);
+        return;
+    }
+    if (!strcasecmp(objectGetVal(c->argv[2]), "failover-rejected")) {
+        /* CLUSTER SYNCSLOTS FAILOVER-REJECTED */
+        clusterCommandSyncSlotsFailoverRejected(c);
         return;
     }
     if (!strcasecmp(objectGetVal(c->argv[2]), "ack")) {

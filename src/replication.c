@@ -473,18 +473,21 @@ int replicaRdbVersion(client *replica) {
     }
     /* Search the version map backwards to select the highest RDB version the
      * replica understands. */
+    int rdbver = 11;
     const int n = sizeof(RDB_VERSION_MAP) / sizeof(RDB_VERSION_MAP[0]);
     for (int i = n - 1; i >= 0; i--) {
         if (replica->repl_data->replica_version >= RDB_VERSION_MAP[i][1]) {
-            return RDB_VERSION_MAP[i][0];
+            rdbver = RDB_VERSION_MAP[i][0];
+            break;
         }
     }
-    /* Fallback to RDB 11, which was introduced in 7.2.
-     *
-     * 7.2 and older don't report their version. If no version was provided, we
-     * assume it's 7.2. We don't currently produce RDB 10 (7.0) and RDB 9
-     * (5.0--6.2). */
-    return 11;
+    /* A replica advertising REPLICA_CAPA_DURABLE_HANDOVER supports RDB 82
+     * durable handover opcodes even when its reported version precedes the
+     * RDB_VERSION_MAP entry (e.g. a backported 9.2.x replica). */
+    if ((replica->repl_data->replica_capa & REPLICA_CAPA_DURABLE_HANDOVER) && rdbver < 82) {
+        rdbver = 82;
+    }
+    return rdbver;
 }
 
 /* Replication: Primary side - connections association.
@@ -1316,6 +1319,20 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         goto need_full_resync;
     }
 
+    /* Do not partially resync a replica lacking durable-handover capability if
+     * the requested backlog range still includes any durable handover record. */
+    if (server.cluster_enabled && !c->flag.repl_rdbonly &&
+        !(c->repl_data->replica_capa & REPLICA_CAPA_DURABLE_HANDOVER) &&
+        server.last_durable_handover_repl_offset > 0 &&
+        psync_offset <= server.last_durable_handover_repl_offset) {
+        serverLog(LL_NOTICE,
+                  "Unable to partial resync with replica %s: replica lacks durable-handover "
+                  "capability and backlog contains durable handover records up to offset %lld "
+                  "(requested offset %lld).",
+                  replicationGetReplicaName(c), server.last_durable_handover_repl_offset, psync_offset);
+        goto need_full_resync;
+    }
+
     /* There are two scenarios that lead to this point. One is that we are able
      * to perform a partial resync with the replica. The second is that the replica
      * is using dual-channel-replication, while loading the snapshot in the background.
@@ -1643,6 +1660,15 @@ void syncCommand(client *c) {
      * use of a socket is handled, if needed, in `startBgsaveForReplication`. */
     if (c->repl_data->replica_req & REPLICA_REQ_RDB_MASK && !(c->repl_data->replica_capa & REPLICA_CAPA_EOF)) {
         addReplyError(c, "Filtered replica requires EOF capability");
+        return;
+    }
+
+    /* Reject replicas that do not support durable handover records while a
+     * durable PREPARE handover is open. */
+    if (server.cluster_enabled && !c->flag.repl_rdbonly &&
+        !(c->repl_data->replica_capa & REPLICA_CAPA_DURABLE_HANDOVER) &&
+        clusterHasOpenDurableHandover()) {
+        addReplyError(c, "Replica does not support durable slot migration handover");
         return;
     }
 
@@ -1994,6 +2020,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_ZSTD;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_INBAND_REPL_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_INBAND_REPL;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_DURABLE_HANDOVER_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_DURABLE_HANDOVER;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -2851,6 +2879,7 @@ void replicationAttachToNewPrimary(void) {
 
     disconnectReplicas();     /* Force our replicas to resync with us as well. */
     freeReplicationBacklog(); /* Don't allow our chained replicas to PSYNC. */
+    server.last_durable_handover_repl_offset = -1;
 
     /* The dataset is being replaced, so nothing tracked as not yet durable in
      * the old one can still hold reads after a later promotion. */
@@ -4642,9 +4671,15 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[15] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    size_t lens[15] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    char *argv[17] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL};
+    size_t lens[17] = {8, 4, 3, 4, 6, 0};
     int argc = 5;
+    argv[argc] = "capa";
+    lens[argc] = strlen("capa");
+    argc++;
+    argv[argc] = REPLICA_CAPA_DURABLE_HANDOVER_STR;
+    lens[argc] = strlen(REPLICA_CAPA_DURABLE_HANDOVER_STR);
+    argc++;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");

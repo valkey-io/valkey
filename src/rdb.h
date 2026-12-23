@@ -73,7 +73,7 @@ typedef enum {
  * In an RDB file/stream, we also check the magic string REDIS or VALKEY but in
  * the DUMP/RESTORE format, there is only the RDB version number and no magic
  * string. */
-#define RDB_VERSION 81
+#define RDB_VERSION 82
 
 /* Mapping between RDB version and the Valkey version where it was added. */
 static const int RDB_VERSION_MAP[][2] = {
@@ -81,6 +81,7 @@ static const int RDB_VERSION_MAP[][2] = {
     {11, 0x070200},
     {80, 0x090000},
     {81, 0x090200},
+    {82, 0x090300},
 };
 
 /* Reserved range for foreign (unsupported, non-OSS) RDB format. */
@@ -168,21 +169,23 @@ enum RdbType {
 
 /* Special RDB opcodes (saved/loaded with rdbSaveType/rdbLoadType).
  * These are special RDB types, but they start from 255 and grow down. */
-#define RDB_OPCODE_UPDATE 242          /* Inline replication command during forkless sync. \
-                                        * Followed by a RESP-encoded command name and arguments. */
-#define RDB_OPCODE_SLOT_IMPORT 243     /* Slot import state (9.0). */
-#define RDB_OPCODE_SLOT_INFO 244       /* Foreign slot info, safe to ignore. */
-#define RDB_OPCODE_FUNCTION2 245       /* function library data */
-#define RDB_OPCODE_FUNCTION_PRE_GA 246 /* old function library data for 7.0 rc1 and rc2 */
-#define RDB_OPCODE_MODULE_AUX 247      /* Module auxiliary data. */
-#define RDB_OPCODE_IDLE 248            /* LRU idle time. */
-#define RDB_OPCODE_FREQ 249            /* LFU frequency. */
-#define RDB_OPCODE_AUX 250             /* RDB aux field. */
-#define RDB_OPCODE_RESIZEDB 251        /* Hash table resize hint. */
-#define RDB_OPCODE_EXPIRETIME_MS 252   /* Expire time in milliseconds. */
-#define RDB_OPCODE_EXPIRETIME 253      /* Old expire time in seconds. */
-#define RDB_OPCODE_SELECTDB 254        /* DB number of the following keys. */
-#define RDB_OPCODE_EOF 255             /* End of the RDB file. */
+#define RDB_OPCODE_SLOT_IMPORT_PREPARE 240 /* Durable slot import PREPARE state (9.3). */
+#define RDB_OPCODE_SLOT_EXPORT_PREPARE 241 /* Durable slot export PREPARE state (9.3). */
+#define RDB_OPCODE_UPDATE 242              /* Inline replication command during forkless sync. \
+                                            * Followed by a RESP-encoded command name and arguments. */
+#define RDB_OPCODE_SLOT_IMPORT 243         /* Slot import state (9.0). */
+#define RDB_OPCODE_SLOT_INFO 244           /* Foreign slot info, safe to ignore. */
+#define RDB_OPCODE_FUNCTION2 245           /* function library data */
+#define RDB_OPCODE_FUNCTION_PRE_GA 246     /* old function library data for 7.0 rc1 and rc2 */
+#define RDB_OPCODE_MODULE_AUX 247          /* Module auxiliary data. */
+#define RDB_OPCODE_IDLE 248                /* LRU idle time. */
+#define RDB_OPCODE_FREQ 249                /* LFU frequency. */
+#define RDB_OPCODE_AUX 250                 /* RDB aux field. */
+#define RDB_OPCODE_RESIZEDB 251            /* Hash table resize hint. */
+#define RDB_OPCODE_EXPIRETIME_MS 252       /* Expire time in milliseconds. */
+#define RDB_OPCODE_EXPIRETIME 253          /* Old expire time in seconds. */
+#define RDB_OPCODE_SELECTDB 254            /* DB number of the following keys. */
+#define RDB_OPCODE_EOF 255                 /* End of the RDB file. */
 
 /* Module serialized values sub opcodes */
 #define RDB_MODULE_OPCODE_EOF 0    /* End of module value. */

@@ -25,10 +25,18 @@ RDMA on your server and client machines.
 
 ## Running manually
 
-To run a Valkey server with RDMA mode only (when built with `make BUILD_RDMA=module`;
-omit `--loadmodule` if built with `make BUILD_RDMA=yes`):
+The examples below assume RDMA was built as a module (`make BUILD_RDMA=module`).
+If Valkey was built with built-in RDMA (`make BUILD_RDMA=yes`), omit
+`--loadmodule src/valkey-rdma.so` from the command-line examples and
+`loadmodule src/valkey-rdma.so` from `valkey.conf`.
 
-    ./src/valkey-server --protected-mode no \
+Protected mode is enabled by default and rejects connections from remote hosts
+when the default user has no password configured. Configure authentication via
+`requirepass` or [ACL](acl.md) before accepting remote RDMA connections.
+
+To run a Valkey server with RDMA mode only:
+
+    ./src/valkey-server \
          --loadmodule src/valkey-rdma.so \
          --rdma-bind 192.168.122.100 --rdma-port 6379 --port 0
 
@@ -38,7 +46,7 @@ Bind address/port of RDMA can be modified at runtime using the following command
 
 Valkey can run both RDMA and TCP/IP concurrently on the same port:
 
-    ./src/valkey-server --protected-mode no \
+    ./src/valkey-server \
          --loadmodule src/valkey-rdma.so \
          --rdma-bind 192.168.122.100 --rdma-port 6379 \
          --port 6379
@@ -53,7 +61,8 @@ Then start the server with:
 
     ./src/valkey-server valkey.conf
 
-Starting from version 9.0, `valkey-cli` and `valkey-benchmark` support the `--rdma` parameter.
+Starting from version 9.0, `valkey-cli` and `valkey-benchmark` support the `--rdma` parameter
+(pass credentials such as `-a <password>` when authentication is enabled):
 
     ./src/valkey-cli -h 192.168.122.100 --rdma
 
@@ -256,12 +265,11 @@ bears similarities to several mechanisms introduced in academic papers with some
 
 ## How does Valkey use RDMA
 Valkey supports a connection abstraction framework that hides listen/connect/accept/shutdown/read/write,
-and so on. This allows the connection types to register into Valkey core during startup time.
-What's more, a connection type is either Valkey built-in (Ex, TCP/IP and Unix domain socket) or
-Valkey module (Ex, TLS).
-Enabling RDMA support needs to link additional libraries, rather than valkey-server's additional dependence
-on the shared libraries, build Valkey Over RDMA into Valkey module,
-Then a user starts valkey-server with RDMA module, valkey-server loads the additional shared libraries on demand.
+and so on. This allows connection types to register into Valkey core during startup.
+TCP/IP and Unix domain sockets are always built in, while optional transports such as TLS and RDMA
+can be built either into the `valkey-server` binary (`BUILD_RDMA=yes`) or as modules (`BUILD_RDMA=module`).
+Building RDMA as a module avoids linking `valkey-server` directly against `librdmacm` and `libibverbs`,
+so those shared libraries are loaded on demand only when `valkey-rdma.so` is loaded at startup.
 
 
 ## Limitations

@@ -93,6 +93,7 @@ test "Restart killed slave and test replication of slaves again..." {
 test "A replica that does not reply does not delay the other replicas" {
     test_defer {
         foreach_sentinel_id id {
+            S $id SENTINEL SET mymaster parallel-syncs 10
             S $id SENTINEL SET mymaster failover-timeout 10000
             S $id SENTINEL DEBUG slave-reconf-timeout 10000
             S $id SENTINEL DEBUG publish-period 100

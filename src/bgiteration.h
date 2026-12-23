@@ -27,6 +27,7 @@
 typedef struct serverObject dbEntry; // An object with key/value inserted into main dictionary
 typedef struct serverObject robj;    // An object with a value used for command parameters
 typedef struct client client;
+typedef struct _kvstore kvstore;
 
 /* The bgIterator is an opaque structure.  */
 typedef struct bgIterator bgIterator;
@@ -363,6 +364,12 @@ size_t bgIteration_memoryInuseForReplication(void);
 
 /* Check if a dbEntry is currently in-use/locked by bgIteration. */
 bool bgIteration_isEntryInuse(dbEntry *de);
+
+/* Must be called before a keyspace is handed to a background thread to be freed.
+ * Removes each entry that is in use by an iterator from the keyspace, and releases the keyspace's
+ * reference to it.  The entry is freed when the last iterator returns it.  This way only the main
+ * thread changes the refcount of an in-use entry. */
+void bgIteration_removeInuseEntries(kvstore *keys);
 
 
 /* Notify bgIteration that a dbEntry has been added/modified.

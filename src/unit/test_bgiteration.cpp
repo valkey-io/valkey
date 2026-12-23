@@ -2819,6 +2819,47 @@ TEST_F(BgIterationTest, flushDB_flushOne) {
 }
 
 
+/* FLUSHDB ASYNC hands the old keyspace to a background thread, which releases every entry in it.
+ * Entries still in use by an iterator are removed from the keyspace first, so the background
+ * thread and the main thread never change the same refcount. */
+TEST_F(BgIterationTest, flushDB_asyncSkipsInuseEntries) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1);
+
+    kvstore *keys = server.db[0]->keys;
+    dbEntry *de = getItem(1);
+    ASSERT_TRUE(bgIteration_isEntryInuse(de));
+    EXPECT_EQ(de->refcount, 2u);
+
+    bgIteration_removeInuseEntries(keys);
+
+    // Only the iterator holds key 1 now
+    EXPECT_EQ(getItem(1), nullptr);
+    EXPECT_TRUE(bgIteration_isEntryInuse(de));
+    EXPECT_EQ(de->refcount, 1u);
+
+    // Nothing the background thread would release is in use
+    kvstoreIterator *kvs_it = kvstoreIteratorInit(keys, HASHTABLE_ITER_SAFE);
+    void *next;
+    while (kvstoreIteratorNext(kvs_it, &next)) {
+        EXPECT_FALSE(bgIteration_isEntryInuse(static_cast<dbEntry *>(next)));
+    }
+    kvstoreIteratorRelease(kvs_it);
+
+    simulateFlushDB(0);
+
+    // DB0 is half the data, so the iterator continues.  Key 2 was already queued.
+    expectReadKey(it, 2);
+    expectReadFlushDB(it, 0, true);
+    expectReadKeySequence(it, ITEMS_PER_DB, LAST_ITEM);
+    expectReadComplete(it);
+    EXPECT_EQ(cleanupCount, 1);
+    EXPECT_FALSE(cleanupTerminated);
+}
+
+
 /* The client stops reading at COMPLETE, so a limited FLUSHDB must not queue
  * another item behind it. */
 TEST_F(BgIterationTest, flushDB_flushOneAfterComplete) {

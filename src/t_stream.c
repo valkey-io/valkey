@@ -1097,12 +1097,14 @@ void streamIteratorStart(streamIterator *si, stream *s, streamID *start, streamI
             raxSeek(&si->ri, "^", NULL, 0);
         }
     } else {
-        if (end && (end->ms || end->seq)) {
+        if (end) {
             uint64_t end_key[2];
             end_key[0] = htonu64(end->ms);
             end_key[1] = htonu64(end->seq);
+            /* A node's key is a lower bound for the IDs of its entries. If no
+             * node is at or before 'end', no entry is in range, so leave the
+             * iterator at EOF. */
             raxSeek(&si->ri, "<=", (unsigned char *)end_key, sizeof(end_key));
-            if (raxEOF(&si->ri)) raxSeek(&si->ri, "$", NULL, 0);
         } else {
             raxSeek(&si->ri, "$", NULL, 0);
         }

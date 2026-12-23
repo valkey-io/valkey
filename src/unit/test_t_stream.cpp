@@ -10,6 +10,7 @@
 
 extern "C" {
 #include "listpack.h"
+#include "server.h"
 #include "stream.h"
 }
 
@@ -102,7 +103,75 @@ TEST_F(StreamListpackIntegrityTest, TestRejectsAllRecordsDeletedWithLiveHeader) 
     lpFree(lp);
 }
 
+TEST_F(StreamListpackIntegrityTest, TestTrimCleansEmptyNodeWithTombstones) {
+    stream *s = streamNew();
+    streamID node_id = {5, 0};
+    unsigned char key[16];
+    streamEncodeID(key, &node_id);
+    unsigned char *lp = buildTwoRecordStreamListpack(0, 2, 1, 1);
+    uint64_t valid_count = 0;
+    ASSERT_EQ(streamValidateListpackIntegrity(lp, lpBytes(lp), &valid_count), 1);
+    ASSERT_EQ(valid_count, 0u);
+    ASSERT_EQ(raxInsert(s->rax, key, sizeof(key), lp, NULL), 1);
+    s->last_id = node_id;
+    ASSERT_EQ(raxSize(s->rax), 1u);
+
+    streamID minid = {6, 0};
+    ASSERT_EQ(streamTrimByID(s, minid, 0), 0);
+    ASSERT_EQ(raxSize(s->rax), 0u);
+    freeStream(s);
+}
+
+/* A restored node may contain only its primary entry. The edge-ID helper
+ * does not write an ID for this listpack, so MINID must handle it safely. */
+TEST_F(StreamListpackIntegrityTest, TestTrimPrimaryOnlyNode) {
+    stream *s = streamNew();
+    streamID node_id = {5, 0};
+    unsigned char key[16];
+    streamEncodeID(key, &node_id);
+
+    unsigned char *lp = lpNew(0);
+    lp = lpAppendInteger(lp, 0); /* live */
+    lp = lpAppendInteger(lp, 0); /* deleted */
+    lp = lpAppendInteger(lp, 1); /* primary fields */
+    lp = lpAppend(lp, (unsigned char *)"f", 1);
+    lp = lpAppendInteger(lp, 0); /* primary terminator */
+
+    uint64_t valid_count = 0;
+    ASSERT_EQ(streamValidateListpackIntegrity(lp, lpBytes(lp), &valid_count), 1);
+    ASSERT_EQ(valid_count, 0u);
+    ASSERT_EQ(raxInsert(s->rax, key, sizeof(key), lp, NULL), 1);
+    s->last_id = node_id;
+
+    streamID minid = {6, 0};
+    ASSERT_EQ(streamTrimByID(s, minid, 0), 0);
+    ASSERT_EQ(raxSize(s->rax), 0u);
+    freeStream(s);
+}
+
 class StreamIdTest : public ::testing::Test {};
+
+TEST_F(StreamIdTest, TestTrimAllRequiresEveryNodeToEndBeforeCutoff) {
+    stream *s = streamNew();
+    robj *fields[] = {createStringObject("f", 1), createStringObject("v", 1)};
+    streamID first = {5, 0}, last = {5, 3}, added;
+    const long long previous_max_entries = server.stream_node_max_entries;
+    server.stream_node_max_entries = 2;
+    for (uint64_t seq = first.seq; seq <= last.seq; seq++) {
+        streamID id = {first.ms, seq};
+        EXPECT_EQ(streamAppendItem(s, fields, 1, &added, &id, 1), C_OK);
+    }
+    server.stream_node_max_entries = previous_max_entries;
+    decrRefCount(fields[0]);
+    decrRefCount(fields[1]);
+
+    EXPECT_EQ(raxSize(s->rax), 2u);
+    streamID after = {5, 4};
+    EXPECT_FALSE(streamAllNodesBeforeID(s, &first));
+    EXPECT_FALSE(streamAllNodesBeforeID(s, &last));
+    EXPECT_TRUE(streamAllNodesBeforeID(s, &after));
+    freeStream(s);
+}
 
 TEST_F(StreamIdTest, TestStreamEncodeDecodeRoundtrip) {
     streamID id = {0x0102030405060708ULL, 0x090a0b0c0d0e0f10ULL};

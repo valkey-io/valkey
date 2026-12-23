@@ -1929,7 +1929,7 @@ static void sendGetackToReplicas(void) {
     argv[0] = shared.replconf;
     argv[1] = shared.getack;
     argv[2] = shared.special_asterisk; /* Not used argument. */
-    replicationFeedReplicas(-1, argv, 3);
+    replicationFeedReplicas(-1, argv, 3, -1);
 }
 
 extern int ProcessingEventsWhileBlocked;
@@ -3953,7 +3953,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
     int propagate_to_slot_migration = target & PROPAGATE_REPL && clusterIsAnySlotExporting();
 
     if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
-    if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
+    if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc, slot);
     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
 }
 

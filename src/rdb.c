@@ -2513,7 +2513,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     argv[0] = shared.hdel;
                     argv[1] = &keyobj;
                     argv[2] = &fieldobj;
-                    replicationFeedReplicas(dbid, argv, 3);
+                    replicationFeedReplicas(dbid, argv, 3, -1);
                 }
                 sdsfree(field);
                 sdsfree(value);
@@ -2631,7 +2631,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     argv[0] = shared.hdel;
                     argv[1] = &keyobj;
                     argv[2] = &fieldobj;
-                    replicationFeedReplicas(dbid, argv, 3);
+                    replicationFeedReplicas(dbid, argv, 3, -1);
                 }
                 sdsfree(field);
                 sdsfree(value);
@@ -4222,7 +4222,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 robj *argv[2];
                 argv[0] = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
                 argv[1] = &keyobj;
-                replicationFeedReplicas(dbid, argv, 2);
+                replicationFeedReplicas(dbid, argv, 2, -1);
             }
             sdsfree(key);
             decrRefCount(val);

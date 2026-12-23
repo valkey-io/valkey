@@ -103,3 +103,47 @@ test "SDOWN is triggered if we rename PING to PONG" {
     S $::alive_sentinel SENTINEL SET mymaster rename-command PING PING
     ensure_master_up
 }
+
+test "SDOWN is triggered when the pending commands limit is reached" {
+    ensure_master_up
+    set master_addr [S $::alive_sentinel SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster]
+    set master_id [get_instance_id_by_port valkey [lindex $master_addr 1]]
+    set pid [get_instance_attrib valkey $master_id pid]
+
+    # Queue INFO and PUBLISH on every timer tick but PING only every 10
+    # seconds, so the pending commands limit is reached before the next PING
+    # is due. Keep the links open, so only a PING can detect the outage.
+    S $::alive_sentinel SENTINEL SET mymaster down-after-milliseconds 10000
+    S $::alive_sentinel SENTINEL DEBUG min-link-reconnect-period 1000000
+    S $::alive_sentinel SENTINEL DEBUG ping-period 10000
+    S $::alive_sentinel SENTINEL DEBUG info-period 1
+    S $::alive_sentinel SENTINEL DEBUG publish-period 1
+
+    # Pause the primary right after a PONG, while no PING is pending.
+    wait_for_condition 2000 10 {
+        [dict get [S $::alive_sentinel SENTINEL primary mymaster] last-ping-sent] == 0 &&
+        [dict get [S $::alive_sentinel SENTINEL primary mymaster] last-ok-ping-reply] < 1000
+    } else {
+        fail "No fresh PONG from the primary"
+    }
+    pause_process $pid
+
+    wait_for_condition 100 100 {
+        [dict get [S $::alive_sentinel SENTINEL primary mymaster] link-pending-commands] >= 100
+    } else {
+        resume_process $pid
+        fail "The pending commands limit was not reached"
+    }
+
+    wait_for_condition 300 100 {
+        [string match *s_down* [dict get [S $::alive_sentinel SENTINEL primary mymaster] flags]]
+    } else {
+        resume_process $pid
+        fail "Primary is not flagged SDOWN with the pending commands limit reached"
+    }
+
+    resume_process $pid
+    S $::alive_sentinel SENTINEL SET mymaster down-after-milliseconds 2000
+    S $::alive_sentinel SENTINEL DEBUG min-link-reconnect-period 15000
+    ensure_master_up
+}

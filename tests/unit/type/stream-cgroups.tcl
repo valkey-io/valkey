@@ -2086,3 +2086,57 @@ start_server {
         }
     }
 }
+
+start_server {tags {"stream external:skip"}} {
+    test {XREADGROUP is denied to a user with only read permission on the key} {
+        r DEL mystream
+        r XADD mystream 1-0 f v
+        r XGROUP CREATE mystream mygroup 0
+
+        r ACL SETUSER xreadgroup-ro on nopass +@stream %R~mystream
+        set r2 [valkey_client]
+        test_defer {$r2 close}
+        $r2 auth xreadgroup-ro password
+
+        # Read permission lets the user read the entries, but not change the
+        # consumer group.
+        assert_equal {{1-0 {f v}}} [$r2 XRANGE mystream - +]
+        assert_error {*NOPERM*key*} {$r2 XGROUP CREATECONSUMER mystream mygroup thief}
+
+        # XREADGROUP creates the consumer, moves the group's last delivered ID
+        # and, without NOACK, adds the entry to the pending entries list.
+        assert_error {*NOPERM*key*} {$r2 XREADGROUP GROUP mygroup thief STREAMS mystream >}
+        assert_error {*NOPERM*key*} {$r2 XREADGROUP GROUP mygroup thief NOACK STREAMS mystream >}
+        assert_equal "User xreadgroup-ro has no permissions to access the 'mystream' key" \
+            [r ACL DRYRUN xreadgroup-ro XREADGROUP GROUP mygroup thief STREAMS mystream >]
+
+        set group [lindex [r XINFO GROUPS mystream] 0]
+        assert_equal 0 [dict get $group consumers]
+        assert_equal 0 [dict get $group pending]
+        assert_equal 0-0 [dict get $group last-delivered-id]
+    }
+}
+
+start_server {tags {"stream external:skip"}} {
+    test {XREADGROUP needs both read and write permission on the key} {
+        r DEL mystream
+        r XADD mystream 1-0 f v
+        r XGROUP CREATE mystream mygroup 0
+
+        # The reply holds the entries, so write permission alone is not enough.
+        r ACL SETUSER xreadgroup-wo on nopass +@stream %W~mystream
+        assert_equal "User xreadgroup-wo has no permissions to access the 'mystream' key" \
+            [r ACL DRYRUN xreadgroup-wo XREADGROUP GROUP mygroup worker STREAMS mystream >]
+
+        r ACL SETUSER xreadgroup-rw on nopass +@stream %RW~mystream
+        set r2 [valkey_client]
+        test_defer {$r2 close}
+        $r2 auth xreadgroup-rw password
+        assert_equal {{mystream {{1-0 {f v}}}}} [$r2 XREADGROUP GROUP mygroup worker STREAMS mystream >]
+
+        set group [lindex [r XINFO GROUPS mystream] 0]
+        assert_equal 1 [dict get $group consumers]
+        assert_equal 1 [dict get $group pending]
+        assert_equal 1-0 [dict get $group last-delivered-id]
+    }
+}

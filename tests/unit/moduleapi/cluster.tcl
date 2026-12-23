@@ -577,4 +577,27 @@ start_cluster 3 0 [list config_lines $modules] {
     }
 }
 
+set testmodule [file normalize tests/modules/blockonkeys.so]
+set modules [list loadmodule $testmodule]
+start_cluster 3 0 [list config_lines $modules] {
+    test "Writes without keys are not refused after a stall with NO_REDIRECTION" {
+        R 0 blockonkeys.set_no_redirection
+
+        # getNodeByQuery() skips the cluster state check in this mode, so after
+        # the DEBUG SLEEP the writes without keys run like the keyed one.
+        set rd [valkey_deferring_client 0]
+        $rd write [format_command debug sleep 4]
+        $rd write [format_command set "{06S}key" v]
+        $rd write [format_command flushall]
+        $rd write [format_command eval "return server.call('flushall')" 0]
+        $rd flush
+        for {set j 0} {$j < 4} {incr j} {
+            catch {$rd read} reply
+            assert_equal {OK} $reply
+        }
+        $rd close
+        verify_log_message 0 "*longer than cluster-node-timeout*" 0
+    }
+}
+
 } ;# end tag

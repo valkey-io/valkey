@@ -7442,7 +7442,8 @@ void clusterCheckStall(void) {
  * Returns 1 on a primary from a stall until the cluster state is ok again.
  * Keyed queries are then refused by getNodeByQuery(), and the callers refuse
  * the writes that have no keys. A primary that was demoted meanwhile answers
- * as a replica does.
+ * as a replica does. Returns 0 when a module disabled cluster redirections, as
+ * getNodeByQuery() then skips the cluster state check too.
  *
  * The check runs before each top level command, including a call that a module
  * makes outside of a client command, and before a keyless write that a script
@@ -7454,7 +7455,8 @@ int clusterCheckCommandStall(void) {
         server.cluster->stall_links_pending = 1;
         clusterUpdateState();
     }
-    return server.cluster->stall_time != 0 && clusterNodeIsPrimary(myself);
+    return server.cluster->stall_time != 0 && clusterNodeIsPrimary(myself) &&
+           !(server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION);
 }
 
 /* -----------------------------------------------------------------------------

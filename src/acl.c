@@ -2196,7 +2196,7 @@ static int ACLCheckChannelAgainstList(list *reference, const char *channel, size
         size_t plen = sdslen(pattern);
         /* Channel patterns are matched literally against the channels in
          * the list. Regular channels perform pattern matching. */
-        if ((is_pattern && !strcmp(pattern, channel)) ||
+        if ((is_pattern && plen == channellen && !memcmp(pattern, channel, plen)) ||
             (!is_pattern && stringmatchlen(pattern, plen, channel, channellen, 0))) {
             return ACL_OK;
         }

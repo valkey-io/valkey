@@ -547,6 +547,36 @@ start_server {tags {"modules"}} {
         r cmdresult.unsubscribe
     }
 
+    test {Module commandresult - acl_rejected: EXEC after ACL DELUSER of the calling user (NOAUTH)} {
+        cleanup_callback
+        r cmdresult.register acl_rejected
+        test_defer {r cmdresult.unsubscribe}
+
+        r acl setuser testuser_exec on >testpass allcommands allkeys
+        test_defer {r acl deluser testuser_exec}
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        # With a password on default, deleting the calling user leaves it unauthenticated.
+        test_config_set r requirepass testpass
+        $rd auth testuser_exec testpass
+        $rd multi
+        $rd acl deluser testuser_exec
+        $rd get somekey
+        $rd exec
+        assert_equal {OK OK QUEUED QUEUED} [list [$rd read] [$rd read] [$rd read] [$rd read]]
+        # The client is closed after the ACL DELUSER reply, so EXEC reads EOF.
+        catch {$rd read}
+
+        set stats [r cmdresult.stats]
+        assert_equal 1 [dict get $stats acl_denied_count]
+
+        set entry [lindex [r cmdresult.getlog 1] 0]
+        assert_equal "get" [dict get $entry command]
+        assert_equal "acl_rejected" [dict get $entry status]
+        # VALKEYMODULE_ACL_LOG_AUTH = 0
+        assert_equal 0 [dict get $entry subevent]
+    }
+
     test {Module commandresult - Reset clears acl_denied_count} {
         cleanup_callback
         r cmdresult.register acl_rejected

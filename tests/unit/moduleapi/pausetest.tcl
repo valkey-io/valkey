@@ -3,11 +3,12 @@ set testmodule [file normalize tests/modules/pausetest.so]
 # Each test gets its own server pair since the crash kills the server.
 
 # Map each API to its command suffix (differs from the VM_ name for verbatim)
-# and expected result: VM_Call rejects with a NULL reply, VM_Replicate* error.
+# and the expected result when replica traffic is paused.
 foreach {apiname cmdsuffix expected} {
     Call CALL NULL
     Replicate REPLICATE ERROR
     ReplicateVerbatim VERBATIM ERROR
+    HashSet HASHSET ENOSPC
 } {
     start_server {tags {"modules needs:repl"}} {
         r module load $testmodule
@@ -28,17 +29,15 @@ foreach {apiname cmdsuffix expected} {
                 # TIMER_* is not a write command, so it can be scheduled after the
                 # pause; the write runs inside the timer callback while paused.
                 $primary CLIENT PAUSE 60000 WRITE
+                test_defer [list $primary CLIENT UNPAUSE]
                 $primary PAUSETEST.TIMER_$cmdsuffix 1
-                # Without fix: server crashes (assertion in propagateNow)
-                # With fix: the write is rejected (result != OK)
-                wait_for_condition 50 20 {
+                wait_for_condition [expr {$::valgrind ? 500 : 50}] 20 {
                     [$primary PAUSETEST.GET_RESULT] ne "NONE"
                 } else {
                     fail "Timer result not ready"
                 }
-                set result [$primary PAUSETEST.GET_RESULT]
-                $primary CLIENT UNPAUSE
-                assert_equal $expected $result
+                assert_equal $expected [$primary PAUSETEST.GET_RESULT]
+                assert_equal 0 [$primary exists pause_timer_key]
             }
         }
     }

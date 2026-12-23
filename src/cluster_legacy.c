@@ -4289,6 +4289,20 @@ static inline int clusterExtractSlotFromWord(uint64_t *slot_word, size_t slot_wo
     return slot;
 }
 
+/* Clear the owner_not_claiming_slot mark of every slot set in `claimed_slots`,
+ * the slots bitmap of a node that claims exactly the slots we have bound to it. */
+static void clusterClearOwnerNotClaimingSlots(const unsigned char *claimed_slots) {
+    unsigned char *unclaimed_slots = server.cluster->owner_not_claiming_slot;
+    for (size_t w = 0; w < CLUSTER_SLOT_WORDS; w++) {
+        uint64_t claimed, unclaimed;
+        memcpy(&claimed, claimed_slots + SLOT_WORD_OFFSET(w), sizeof(claimed));
+        memcpy(&unclaimed, unclaimed_slots + SLOT_WORD_OFFSET(w), sizeof(unclaimed));
+        if (!(claimed & unclaimed)) continue;
+        unclaimed &= ~claimed;
+        memcpy(unclaimed_slots + SLOT_WORD_OFFSET(w), &unclaimed, sizeof(unclaimed));
+    }
+}
+
 /* Returns 1 if `target` is on the replicaof chain starting at `node`. Making
  * `target` the replica of `node` would then close a cycle in our view. The
  * walk is bounded by the node count because the chain may already contain a
@@ -4928,6 +4942,14 @@ int clusterProcessPacket(clusterLink *link) {
                     }
                 }
             }
+        } else if (sender && sender_claims_to_be_primary) {
+            /* The sender claims exactly the slots we have bound to it. One of
+             * them can still be marked as not claimed by its owner, when the
+             * last packet that differed from our view did not claim it, for
+             * example a packet that arrived out of order after the sender took
+             * the slot. The mark makes us accept any claim on the slot
+             * regardless of the config epoch, so clear it. */
+            clusterClearOwnerNotClaimingSlots(msg->myslots);
         }
 
         /* If our config epoch collides with the sender's try to fix

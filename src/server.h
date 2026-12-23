@@ -1527,11 +1527,12 @@ typedef struct client {
      * before adding it the new value. */
     size_t last_memory_usage;
     /* Fields after this point are less frequently used */
-    listNode *client_list_node;        /* list node in client list */
-    mstime_t buf_peak_last_reset_time; /* keeps the last time the buffer peak value was reset */
-    size_t querybuf_peak;              /* Recent (100ms or more) peak of querybuf size. */
-    dictEntry *cur_script;             /* Cached pointer to the dictEntry of the script being executed. */
-    user *user;                        /* User associated with this connection */
+    listNode *client_list_node;           /* list node in client list */
+    mstime_t buf_peak_last_reset_time;    /* keeps the last time the buffer peak value was reset */
+    size_t querybuf_peak;                 /* Recent (100ms or more) peak of querybuf size. */
+    dictEntry *cur_script;                /* Cached pointer to the dictEntry of the script being executed. */
+    struct scriptingEngine *debug_engine; /* Scripting engine selected via SCRIPT DEBUG, or NULL. */
+    user *user;                           /* User associated with this connection */
     time_t obuf_soft_limit_reached_time;
     list *deferred_reply_errors;             /* Used for module thread safe contexts. */
     robj *name;                              /* As set by CLIENT SETNAME. */

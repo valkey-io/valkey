@@ -12,6 +12,7 @@
  */
 
 #include "fmacros.h"
+#include "config.h"
 #include <stdint.h>
 #include <unistd.h>
 
@@ -21,8 +22,20 @@
  * with other types of time.*/
 typedef uint64_t monotime;
 
+/* What getMonotonicUs() needs: the clock source and its scale factor. Every
+ * I/O thread reads it on each loop iteration, so it gets a cache line of its
+ * own; otherwise main-thread writes to whatever globals the linker places next
+ * to it keep invalidating the line in all the I/O threads. */
+typedef struct __attribute__((aligned(CACHE_LINE_SIZE))) monotonicClock {
+    monotime (*getUs)(void);   /* Set by monotonicInit(). */
+    uint64_t x86_ticks_speed;  /* x86 TSC, fixed-point: (1 << 24) / ticks_per_us. */
+    long aarch64_ticks_per_us; /* aarch64 CNTVCT. */
+} monotonicClock;
+
+extern monotonicClock monotonic_clock;
+
 /* Retrieve counter of micro-seconds relative to an arbitrary point in time.  */
-extern monotime (*getMonotonicUs)(void);
+#define getMonotonicUs (monotonic_clock.getUs)
 
 typedef enum monotonic_clock_type {
     MONOTONIC_CLOCK_POSIX,

@@ -681,6 +681,10 @@ proc start_server {options {code undefined}} {
         if {$port_busy} {
             set previous_ready_count 0
             puts "Port $port was already busy, trying another port..."
+
+            # Wait for the failed server to exit before reusing its dir.
+            wait_for_process_exit $pid
+
             set port [find_available_port $::baseport $::portcount]
             if {$::tls} {
                 set pport [find_available_port $::baseport $::portcount]

@@ -4284,3 +4284,194 @@ start_server {tags {"zset" "needs:debug" "external:skip"} overrides {save ""}} {
         assert_lessthan $leaves1 [expr {$leaves - 32}]
     } {} {needs:debug needs:local-process}
 }
+
+start_server {tags {"zset"}} {
+    # Members of 100 bytes with the score 1 take 105 bytes each in a
+    # listpack (2 byte header + 100 + 1 byte backlen, then 1 + 1 for the
+    # score). The listpack header and the end mark take 7 bytes.
+    proc lpb_member {i} {
+        return [format "%0100d" $i]
+    }
+
+    proc lpb_fill {key n {score 1}} {
+        r del $key
+        for {set i 0} {$i < $n} {incr i} {
+            r zadd $key $score [lpb_member $i]
+        }
+    }
+
+    test {zset-max-listpack-bytes and zset-max-listpack-value defaults} {
+        assert_equal {zset-max-listpack-bytes 12288} [r config get zset-max-listpack-bytes]
+        assert_equal {zset-max-listpack-value 1024} [r config get zset-max-listpack-value]
+        assert_equal {zset-max-listpack-entries 128} [r config get zset-max-listpack-entries]
+        assert_equal {zset-max-ziplist-value 1024} [r config get zset-max-ziplist-value]
+        r config set zset-max-listpack-bytes 12kb
+        assert_equal {zset-max-listpack-bytes 12288} [r config get zset-max-listpack-bytes]
+    }
+
+    test {ZADD converts a listpack zset when the total bytes exceed the limit} {
+        r config set zset-max-listpack-bytes [expr {7 + 10*105}]
+        lpb_fill z 10
+        assert_encoding listpack z
+        r zadd z 1 [lpb_member 10]
+        assert_encoding btree z
+        assert_equal 11 [r zcard z]
+        # A smaller limit by one byte converts one add earlier.
+        r config set zset-max-listpack-bytes [expr {7 + 10*105 - 1}]
+        lpb_fill z 9
+        assert_encoding listpack z
+        r zadd z 1 [lpb_member 9]
+        assert_encoding btree z
+        assert_equal 10 [r zcard z]
+        r config set zset-max-listpack-bytes 12288
+    }
+
+    test {ZADD with many members at once uses the byte limit} {
+        r config set zset-max-listpack-bytes 1000
+        r del z
+        set args {}
+        for {set i 0} {$i < 11} {incr i} { lappend args 1 [lpb_member $i] }
+        r zadd z {*}$args
+        assert_encoding btree z
+        assert_equal 11 [r zcard z]
+        r config set zset-max-listpack-bytes 12288
+    }
+
+    test {zset-max-listpack-bytes can be raised and lowered at runtime} {
+        r config set zset-max-listpack-bytes 12288
+        lpb_fill z 100
+        assert_encoding listpack z
+        r config set zset-max-listpack-bytes 2000
+        # Existing keys keep their encoding until written to.
+        assert_encoding listpack z
+        r zadd z 1 new
+        assert_encoding btree z
+        r config set zset-max-listpack-bytes 12288
+        lpb_fill z 100
+        assert_encoding listpack z
+    }
+
+    test {Entries and member length limits still apply} {
+        r config set zset-max-listpack-bytes 1000000
+        r del z
+        for {set i 0} {$i < 128} {incr i} { r zadd z $i m$i }
+        assert_encoding listpack z
+        r zadd z 1 extra
+        assert_encoding btree z
+        r del z
+        r zadd z 1 [string repeat a 1024]
+        assert_encoding listpack z
+        r zadd z 2 [string repeat a 1025]
+        assert_encoding btree z
+        r del z
+        r zadd z 1 [string repeat a 1025]
+        assert_encoding btree z
+        r config set zset-max-listpack-bytes 12288
+    }
+
+    test {zset-max-listpack-value 64 restores the previous behavior} {
+        r config set zset-max-listpack-value 64
+        r del z
+        r zadd z 1 [string repeat a 64]
+        assert_encoding listpack z
+        r zadd z 1 [string repeat b 65]
+        assert_encoding btree z
+        # The largest possible listpack with the old limits has 128 members of
+        # 64 bytes and full precision scores. It must stay below the default
+        # byte limit, so the byte limit never decides.
+        r del z
+        for {set i 0} {$i < 128} {incr i} {
+            r zadd z [expr {rand() * 1e15 + 0.123456789012345}] [format "%064d" $i]
+        }
+        assert_encoding listpack z
+        r zadd z 1 x
+        assert_encoding btree z
+        r config set zset-max-listpack-value 1024
+        r del z
+        r zadd z 1 [string repeat b 65]
+        assert_encoding listpack z
+    }
+
+    test {ZINCRBY converts when a longer score grows the listpack past the limit} {
+        r config set zset-max-listpack-bytes [expr {7 + 10*105}]
+        lpb_fill z 10
+        assert_encoding listpack z
+        r zincrby z 0.1234567890123456 [lpb_member 3]
+        assert_encoding btree z
+        assert_equal 10 [r zcard z]
+        assert_equal 1.1234567890123457 [r zscore z [lpb_member 3]]
+        r config set zset-max-listpack-bytes 12288
+    }
+
+    test {ZUNIONSTORE ZINTERSTORE ZDIFFSTORE respect the byte limit} {
+        r config set zset-max-listpack-bytes [expr {7 + 10*105}]
+        lpb_fill a{t} 10
+        r del b{t}
+        for {set i 5} {$i < 15} {incr i} { r zadd b{t} 2 [lpb_member $i] }
+        assert_encoding listpack a{t}
+        assert_encoding listpack b{t}
+        assert_equal 15 [r zunionstore u{t} 2 a{t} b{t}]
+        assert_encoding btree u{t}
+        assert_equal 5 [r zinterstore i{t} 2 a{t} b{t}]
+        assert_encoding listpack i{t}
+        assert_equal 5 [r zdiffstore d{t} 2 a{t} i{t}]
+        assert_encoding listpack d{t}
+        # The result of a store converts back to a listpack when it fits.
+        r del e{t}
+        for {set i 10} {$i < 15} {incr i} { r zadd e{t} 1 [lpb_member $i] }
+        assert_equal 10 [r zdiffstore d{t} 2 u{t} e{t}]
+        assert_encoding listpack d{t}
+        assert_equal 15 [r zunionstore u2{t} 1 u{t}]
+        assert_encoding btree u2{t}
+        # Between the cheap lower bound and the real size: stays a tree.
+        r config set zset-max-listpack-bytes [expr {7 + 10*105 - 1}]
+        assert_equal 10 [r zdiffstore d{t} 2 u{t} e{t}]
+        assert_encoding btree d{t}
+        assert_equal 10 [r zcard d{t}]
+        r config set zset-max-listpack-bytes 12288
+    } {OK}
+
+    test {Listpack and tree zsets survive DEBUG RELOAD across a changed byte limit} {
+        r config set zset-max-listpack-bytes 12288
+        lpb_fill z 50
+        assert_encoding listpack z
+        set digest [debug_digest_value z]
+        # Saved as a listpack, loaded with a smaller limit.
+        r config set zset-max-listpack-bytes 2000
+        r debug reload
+        assert_encoding btree z
+        assert_equal $digest [debug_digest_value z]
+        # Saved as a tree, loaded with a larger limit.
+        r config set zset-max-listpack-bytes 12288
+        r debug reload
+        assert_encoding listpack z
+        assert_equal $digest [debug_digest_value z]
+        assert_equal 50 [r zcard z]
+    } {} {needs:debug}
+
+    test {DUMP and RESTORE of zsets across a changed byte limit} {
+        r config set zset-max-listpack-bytes 12288
+        lpb_fill z 50
+        set lp_dump [r dump z]
+        r config set zset-max-listpack-bytes 1000
+        r del z
+        r restore z 0 $lp_dump
+        assert_encoding btree z
+        assert_equal 50 [r zcard z]
+        set tree_dump [r dump z]
+        r config set zset-max-listpack-bytes 12288
+        r del z
+        r restore z 0 $tree_dump
+        assert_encoding listpack z
+        assert_equal 50 [r zcard z]
+        assert_equal 1 [r zscore z [lpb_member 49]]
+    }
+
+    test {zset-max-listpack-bytes is written by CONFIG REWRITE} {
+        r config set zset-max-listpack-bytes 4096
+        r config rewrite
+        restart_server 0 true false
+        assert_equal {zset-max-listpack-bytes 4096} [r config get zset-max-listpack-bytes]
+        r config set zset-max-listpack-bytes 12288
+    } {OK} {external:skip}
+}

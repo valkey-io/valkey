@@ -131,15 +131,16 @@ start_server {tags {"modules"}} {
         set keys {}
         for {set i 0} {$i < 300} {incr i} {lappend keys "{tracking}key$i"}
         set rr [valkey_client]
-        test_defer [list $rr close]
         $rr HELLO 3
         $rr CLIENT TRACKING on
         set before [s used_memory]
         for {set i 0} {$i < 1000} {incr i} {
             $rr kspec.pubsubreadonly {*}$keys
         }
+        set after [s used_memory]
+        $rr close
         # The leak is about 2.4MB, other allocations stay well below 1MB.
-        assert_lessthan [expr {[s used_memory] - $before}] 1000000
+        assert_lessthan [expr {$after - $before}] 1000000
     }
 
     test {COMMAND GETKEYSANDFLAGS correctly reports module key-spec without flags} {

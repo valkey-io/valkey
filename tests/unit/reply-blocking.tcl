@@ -2120,6 +2120,41 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         $rd exec
     }
 
+    foreach {target command options invalidated} {
+        other {SET rd:k new} {}     rd:k
+        self  {SET rd:k new} {}     rd:k
+        other FLUSHDB        NOLOOP {}
+        other FLUSHALL       NOLOOP {}
+    } {
+        test "The writer's [lindex $command 0] reply and invalidation wait for durability (REDIRECT $target)" {
+            set writer [valkey_client]
+            test_defer {$writer close}
+            set receiver $writer
+            if {$target eq "other"} {
+                set receiver [valkey_client]
+                test_defer {$receiver close}
+            }
+            $receiver hello 3
+            rb_prepare {
+                r set rd:k old
+                $writer client tracking on redirect [$receiver client id] {*}$options
+                assert_equal old [$writer get rd:k]
+            }
+            test_defer_fail {r DEBUG reply-blocking-resume aof}
+            $writer deferred 1
+            $writer {*}$command
+            rb_assert_held $writer 1
+            assert_equal "" [rb_raw_reply $receiver 50]
+
+            rb_resume
+            assert_equal OK [$writer read]
+            $receiver deferred 1
+            $receiver ping
+            assert_equal [list invalidate $invalidated] [$receiver read]
+            assert_equal PONG [$receiver read]
+        }
+    }
+
     test "MGET of a lazily expired key and a dirty key is held" {
         rb_prepare {
             r debug set-active-expire 0

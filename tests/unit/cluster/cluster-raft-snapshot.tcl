@@ -271,17 +271,16 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
             # Here, R 0 is the new server and the others have shifted.
             R 0 CLUSTER MEET 127.0.0.1 $leader_port
 
+            # HELLO can make all four nodes known before the snapshot arrives.
             wait_for_condition 100 200 {
-                [CI 0 cluster_known_nodes] == 4
+                [CI 0 cluster_known_nodes] == 4 && [CI 0 cluster_raft_last_applied] >= $leader_applied
             } else {
-                fail "new node did not join (known_nodes=[CI 0 cluster_known_nodes])"
+                fail "new node did not catch up: [R 0 CLUSTER INFO]"
             }
 
-            # Verify snapshot was used and the new node caught up. New nodes
-            # join as learners.
+            # Verify snapshot was used. New nodes join as learners.
             assert {[count_log_message 0 "Installed snapshot"] > 0}
             assert {[count_log_message 0 "Promoted from joiner to learner"] > 0}
-            assert {[CI 0 cluster_raft_last_applied] >= $leader_applied}
             # The snapshot includes the slot assignments.
             assert_equal 16384 [CI 0 cluster_slots_assigned]
         }

@@ -3,6 +3,7 @@
 # more information.
 
 set tcl_precision 17
+source tests/support/tcl_compat.tcl
 source tests/support/stacktrace.tcl
 source tests/support/valkey.tcl
 source tests/support/aofmanifest.tcl

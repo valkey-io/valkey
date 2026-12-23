@@ -121,7 +121,7 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal [getInfoProperty $info total_cluster_links_established_outbound] 0
 
         R 0 config set cluster-link-sendbuf-limit 0
-    } {OK} {cluster-raft:skip}
+    } {OK}
 }
 
 start_cluster 3 0 {tags {external:skip cluster cluster-raft:skip} overrides {cluster-node-timeout 1000}} {

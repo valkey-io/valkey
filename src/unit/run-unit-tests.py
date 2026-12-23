@@ -88,11 +88,11 @@ def main():
     def run(test_filter, workers=()):
         return subprocess.call(command + list(workers) + ["--gtest_filter=" + test_filter, "--"] + test_args)
 
-    if "--large-memory" not in test_args:
-        return run(options.gtest_filter)
-
     if not validate_solo_tests(options.binary, test_args):
         return 1
+
+    if "--large-memory" not in test_args:
+        return run(options.gtest_filter)
 
     regular, solo = split_filter(options.gtest_filter)
     if not solo:

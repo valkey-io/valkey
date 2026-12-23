@@ -931,6 +931,68 @@ foreach type {single multiple single_multiple} {
         assert_equal {0} [s keyspace_hits]
     } {} {needs:config-resetstat}
 
+    test "SPOP with <count> from a hashtable pops random distinct elements" {
+        # Keep adding and removing elements, in different proportions, so that
+        # the hashtable is sometimes rehashing when the elements are popped.
+        r del myset
+        set content {}
+        set id 0
+        foreach count {1 400 10 250 40 333 600 5 100 700 25} {
+            set new {}
+            for {set i 0} {$i < 400} {incr i} { lappend new "m[incr id]" }
+            r sadd myset {*}$new
+            lappend content {*}$new
+            assert_encoding hashtable myset
+
+            set res [r spop myset $count]
+            assert_equal $count [llength $res]
+            assert_equal [expr {[llength $content] - $count}] [r scard myset]
+            set left [r smembers myset]
+            assert_equal [lsort $content] [lsort [concat $left $res]]
+            set content $left
+        }
+    }
+
+    test "SPOP with <count> distribution on a hashtable" {
+        set content {}
+        for {set i 0} {$i < 200} {incr i} { lappend content "m$i" }
+        foreach count {100 20} {
+            set allkey {}
+            for {set i 0} {$i < 8000 / $count} {incr i} {
+                r del myset
+                r sadd myset {*}$content
+                lappend allkey {*}[r spop myset $count]
+            }
+            assert_equal [lsort $content] [lsort -unique $allkey]
+            # df = 199, 300 means 0.00001 probability
+            assert_lessthan [chi_square_value $allkey] 300
+        }
+    }
+
+    test "SPOP with <count> from a hashtable is propagated as SREM" {
+        r del myset
+        for {set i 0} {$i < 3000} {incr i} { r sadd myset "m$i" }
+        assert_encoding hashtable myset
+        set repl [attach_to_replication_stream]
+        test_defer [list close_replication_stream $repl]
+        set res [r spop myset 1500]
+        r set done 1
+
+        # The elements are removed in batches of 1024, in a transaction.
+        set cmds {}
+        set removed {}
+        while {[set cmd [read_from_replication_stream $repl]] ni {{} {set done 1}}} {
+            if {$cmd eq {ping} || [string match {select *} $cmd]} continue
+            if {[lindex $cmd 0] eq {srem}} {
+                lappend removed {*}[lrange $cmd 2 end]
+                set cmd [list srem [lindex $cmd 1] [expr {[llength $cmd] - 2}]]
+            }
+            lappend cmds $cmd
+        }
+        assert_equal {multi {srem myset 1024} {srem myset 476} exec} $cmds
+        assert_equal [lsort $res] [lsort $removed]
+    } {} {needs:repl}
+
     test "SPOP new implementation: code path #1 propagate as DEL or UNLINK" {
         r del myset1{t} myset2{t}
         r sadd myset1{t} 1 2 3 4 5
@@ -971,21 +1033,22 @@ foreach type {single multiple single_multiple} {
         r del ordinary{t} variants{t}
         set ordinary {}
         set variants {}
-        # The variants are 10000 distinct spellings of "aaaaaaaaaaaaaa" in mixed case.
-        for {set i 0} {$i < 10000} {incr i} {
+        # The variants are 200000 distinct spellings of "aaaaaaaaaaaaaaaaaa" in mixed case.
+        for {set i 0} {$i < 200000} {incr i} {
             binary scan [binary format I $i] B32 bits
-            lappend ordinary x[format %013d $i]
-            lappend variants [string map {0 a 1 A} [string range $bits 18 end]]
+            lappend ordinary x[format %017d $i]
+            lappend variants [string map {0 a 1 A} [string range $bits 14 end]]
         }
         r sadd ordinary{t} {*}$ordinary
         r sadd variants{t} {*}$variants
 
+        # The count is small enough to collect the members in a temporary table.
         # Take the fastest of several runs so one stall on a slow host does not fail the test.
         foreach key {ordinary variants} {
             set ${key}_usec {}
             for {set j 0} {$j < 3} {incr j} {
                 r config resetstat
-                r srandmember $key{t} 5000
+                r srandmember $key{t} 10000
                 regexp {usec=(\d+)} [cmdrstat srandmember r] _ usec
                 lappend ${key}_usec $usec
             }
@@ -993,7 +1056,7 @@ foreach type {single multiple single_multiple} {
         set ordinary_usec [tcl::mathfunc::min {*}$ordinary_usec]
         set variants_usec [tcl::mathfunc::min {*}$variants_usec]
         r del ordinary{t} variants{t}
-        assert_lessthan $variants_usec [expr {10 * $ordinary_usec + 100000}]
+        assert_lessthan $variants_usec [expr {10 * $ordinary_usec + 50000}]
     } {} {needs:config-resetstat}
 
     # Make sure we can distinguish between an empty array and a null response
@@ -1089,15 +1152,12 @@ foreach type {single multiple single_multiple} {
                 assert_equal [lsort $res] [lsort [array names myset]]
             }
 
-            # PATH 3: Ask almost as elements as there are in the set.
-            # In this case the implementation will duplicate the original
-            # set and will remove random elements up to the requested size.
+            # PATH 3: Ask a sizeable share of the elements of the set. In this
+            # case the implementation visits the elements one by one and
+            # decides for each of them if it's returned.
             #
-            # PATH 4: Ask a number of elements definitely smaller than
-            # the set size.
-            #
-            # We can test both the code paths just changing the size but
-            # using the same code.
+            # The path for a number of elements much smaller than the set size
+            # needs a bigger set. It has a test of its own.
 
             foreach size {45 5} {
                 set res [r srandmember myset $size]
@@ -1156,7 +1216,7 @@ foreach type {single multiple single_multiple} {
             set res [r srandmember myset -1000]
             assert_lessthan [chi_square_value $res] 40
 
-            # Use positive count (both PATH 3 and PATH 4).
+            # Use positive count.
             foreach size {8 2} {
                 unset -nocomplain allkey
                 set iterations [expr {1000 / $size}]
@@ -1169,6 +1229,31 @@ foreach type {single multiple single_multiple} {
                 }
                 # df = 9, 40 means 0.00001 probability
                 assert_lessthan [chi_square_value $allkey] 40
+            }
+        }
+    }
+
+    foreach {enc prefix} {hashtable m intset {}} {
+        test "SRANDMEMBER with <count> distribution on a big set - $enc" {
+            r del myset
+            for {set i 0} {$i < 200} {incr i} {
+                r sadd myset "$prefix$i"
+            }
+            assert_encoding $enc myset
+            set members [lsort [r smembers myset]]
+
+            # Use a count that visits all the elements, and a small one that picks
+            # random elements one by one.
+            foreach count {150 20 5} {
+                set allkey {}
+                for {set i 0} {$i < 8000 / $count} {incr i} {
+                    set res [r srandmember myset $count]
+                    assert_equal $count [llength [lsort -unique $res]]
+                    lappend allkey {*}$res
+                }
+                assert_equal $members [lsort -unique $allkey]
+                # df = 199, 300 means 0.00001 probability
+                assert_lessthan [chi_square_value $allkey] 300
             }
         }
     }

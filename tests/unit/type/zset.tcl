@@ -3303,15 +3303,12 @@ start_server {tags {"zset"}} {
                 check_member_and_score $mydict $res
             }
 
-            # PATH 3: Ask almost as elements as there are in the set.
-            # In this case the implementation will duplicate the original
-            # set and will remove random elements up to the requested size.
+            # PATH 3: Ask a sizeable share of the elements of the zset. In this
+            # case the implementation visits the elements one by one and
+            # decides for each of them if it's returned.
             #
-            # PATH 4: Ask a number of elements definitely smaller than
-            # the set size.
-            #
-            # We can test both the code paths just changing the size but
-            # using the same code.
+            # The path for a number of elements much smaller than the zset size
+            # needs a bigger zset. It has a test of its own.
             foreach size {1 2 8} {
                 # 1) Check that all the elements actually belong to the
                 # original set.
@@ -3356,6 +3353,29 @@ start_server {tags {"zset"}} {
             }
         }
         r config set zset-max-ziplist-value $original_max_value
+    }
+
+    test "ZRANDMEMBER with <count> distribution on a big zset" {
+        r del myzset
+        for {set i 0} {$i < 200} {incr i} {
+            r zadd myzset $i "m$i"
+        }
+        assert_encoding btree myzset
+        set members [lsort [r zrange myzset 0 -1]]
+
+        # Use a count that visits all the elements, and a small one that picks
+        # random elements one by one.
+        foreach count {150 20 5} {
+            set allkey {}
+            for {set i 0} {$i < 8000 / $count} {incr i} {
+                set res [r zrandmember myzset $count]
+                assert_equal $count [llength [lsort -unique $res]]
+                lappend allkey {*}$res
+            }
+            assert_equal $members [lsort -unique $allkey]
+            # df = 199, 300 means 0.00001 probability
+            assert_lessthan [chi_square_value $allkey] 300
+        }
     }
 
     test {zset score double range} {

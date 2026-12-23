@@ -1396,15 +1396,6 @@ compressionAlgo replSelectFullSyncCompression(int replica_capa) {
     return replicaAcceptsCompressionAlgorithm(replica_capa, disk_algo) ? disk_algo : ALGO_NONE;
 }
 
-/* Why a forkless save can't serve a sync cohort, on top of the reasons in
- * forklessSaveFallbackReason(). */
-static forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr) {
-    if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) return FORKLESS_FALLBACK_EXCLUDE_DATA;
-    if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) return FORKLESS_FALLBACK_MISSING_INBAND_REPL;
-    if (compr != ALGO_NONE) return FORKLESS_FALLBACK_COMPRESSION;
-    return FORKLESS_FALLBACK_NONE;
-}
-
 /* Whether a full sync to this replica can be a forkless sync. Assumes a socket
  * target, as dual channel is only negotiated with diskless sync. */
 static bool replicaCanUseForklessSync(client *c) {

@@ -21,6 +21,7 @@ typedef enum {
 int forklessSaveToDisk(const char *filename);
 int forklessSaveToSockets(int req, int rdbver);
 forklessFallbackReason forklessSaveFallbackReason(void);
+forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr);
 void forklessSaveCancel(void);
 void forklessSaveCancelReplicaSync(void);
 int isForklessSaveInProgress(void);

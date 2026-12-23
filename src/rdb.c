@@ -1889,14 +1889,6 @@ int resolveBgsaveType(void) {
     }
 }
 
-/* Why a forkless save can't be used right now, for any save or sync. */
-forklessFallbackReason forklessSaveFallbackReason(void) {
-    if (!moduleAllModulesHandleForkless()) return FORKLESS_FALLBACK_MODULE;
-    /* A forkless save currently doesn't include slot import state or importing keys. */
-    if (clusterIsAnySlotImporting()) return FORKLESS_FALLBACK_SLOT_IMPORT;
-    return FORKLESS_FALLBACK_NONE;
-}
-
 /* Start a background save, choosing fork or forkless based on bgsave_type. */
 int rdbStartBgsave(int bgsave_type) {
     if (bgsave_type == RDB_BGSAVE_TYPE_FORKLESS) {

@@ -4,6 +4,8 @@
 #include "mutexqueue.h"
 #include "rdb.h"
 #include "bio.h"
+#include "module.h"
+#include "cluster_migrateslots.h"
 
 static const void *PROCESS_COMPLETE_ITEM = (void *)-1;
 static const int SNAPSHOT_FILE_CLOSE_MONITOR_INTERVAL_MS = 200;
@@ -879,6 +881,23 @@ void forklessSaveCancelReplicaSync(void) {
     if (currentForklessSave == NULL || currentForklessSave->write_target != RDB_WRITE_TARGET_SOCKET) return;
     serverLog(LL_NOTICE, "forkless-save: cancelling the replica sync");
     forklessSaveCancel();
+}
+
+/* Why a forkless save can't be used right now, for any save or sync. */
+forklessFallbackReason forklessSaveFallbackReason(void) {
+    if (!moduleAllModulesHandleForkless()) return FORKLESS_FALLBACK_MODULE;
+    /* A forkless save currently doesn't include slot import state or importing keys. */
+    if (clusterIsAnySlotImporting()) return FORKLESS_FALLBACK_SLOT_IMPORT;
+    return FORKLESS_FALLBACK_NONE;
+}
+
+/* Why a forkless save can't serve a sync cohort, on top of the reasons in
+ * forklessSaveFallbackReason(). */
+forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr) {
+    if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) return FORKLESS_FALLBACK_EXCLUDE_DATA;
+    if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) return FORKLESS_FALLBACK_MISSING_INBAND_REPL;
+    if (compr != ALGO_NONE) return FORKLESS_FALLBACK_COMPRESSION;
+    return FORKLESS_FALLBACK_NONE;
 }
 
 int isForklessSaveInProgress(void) {

@@ -1321,6 +1321,9 @@ static int rdbFileHasChecksum(const char *path) {
 
 /* Try to restart AOF after replica full sync by adopting `server.rdb_filename`
  * as the new BASE file (RDB preamble mode), avoiding a redundant AOFRW.
+ * The caller must ensure `server.rdb_filename` ends at the exact loaded RDB
+ * boundary; otherwise trailing bytes would be replayed as AOF commands on
+ * restart without processCommand() checks.
  * Returns C_OK on success; on C_ERR caller should fallback to
  * restartAOFAfterSYNC(). */
 int restartAOFWithSyncRdb(void) {

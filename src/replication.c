@@ -68,7 +68,7 @@ static void replicaStartCommandStream(client *replica);
 int cancelReplicationHandshake(int reconnect);
 void replicationSteadyStateInit(void);
 void dualChannelSetupMainConnForPsync(connection *conn);
-int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync);
+int dualChannelSyncHandleRdbLoadCompletion(bool can_reuse_sync_rdb);
 static void dualChannelFullSyncWithPrimary(connection *conn);
 void syncWithPrimary(connection *conn);
 
@@ -2965,7 +2965,7 @@ static int replicaCheckFullSyncOffsetFromRdb(rdbSaveInfo *rsi) {
 
 /* Sets up the replication state and restarts the AOF after a full sync, while
  * the data matches the RDB received from the primary. */
-static void replicaSetupAfterRdbLoad(int disk_based_sync) {
+static void replicaSetupAfterRdbLoad(bool can_reuse_sync_rdb) {
     if (server.repl_state == REPL_STATE_CONNECTED) {
         /* After a full resynchronization we use the replication ID and
          * offset of the primary. The secondary ID / offset are cleared since
@@ -2986,23 +2986,23 @@ static void replicaSetupAfterRdbLoad(int disk_based_sync) {
 
     /* Restart the AOF subsystem now that we finished the sync.
      *
-     * When disk-based sync was used and aof-use-rdb-preamble is enabled,
-     * reuse the RDB file received from the primary as the AOF base file
-     * directly, avoiding a redundant bgrewriteaof. Otherwise (diskless
-     * sync or rdb-preamble disabled), fall back to bgrewriteaof. */
+     * When disk-based sync produced an RDB file ending at the exact RDB
+     * boundary and aof-use-rdb-preamble is enabled, reuse that file directly
+     * as the AOF base file, avoiding a redundant bgrewriteaof. Otherwise, fall
+     * back to bgrewriteaof. */
     if (server.aof_enabled) {
-        bool aof_rdb_base_candidate = disk_based_sync && server.aof_use_rdb_preamble;
+        bool aof_rdb_base_candidate = can_reuse_sync_rdb && server.aof_use_rdb_preamble;
         if (!aof_rdb_base_candidate || restartAOFWithSyncRdb() == C_ERR) {
             restartAOFAfterSYNC();
         }
     }
 }
 
-void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_based_sync) {
+void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, bool can_reuse_sync_rdb) {
     bool set_up = false;
     /* Final setup of the connected replica <- primary link */
     if (conn == server.repl_rdb_transfer_s) {
-        if (dualChannelSyncHandleRdbLoadCompletion(disk_based_sync) == C_ERR) return;
+        if (dualChannelSyncHandleRdbLoadCompletion(can_reuse_sync_rdb) == C_ERR) return;
         /* Unless it waits for PSYNC, dual channel sync did the setup before
          * applying the replication data it buffered. */
         set_up = server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_RDB_LOADED;
@@ -3026,7 +3026,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
 
     /* Fire the primary link modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
-    if (!set_up) replicaSetupAfterRdbLoad(disk_based_sync);
+    if (!set_up) replicaSetupAfterRdbLoad(can_reuse_sync_rdb);
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Finished with success");
 
     if (server.supervised_mode == SUPERVISED_SYSTEMD) {
@@ -3167,7 +3167,8 @@ int replicaLoadPrimaryRDBFromSocket(connection *conn, char *buf, char *eofmark, 
     return C_OK;
 }
 
-int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
+int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi, bool *rdb_ends_at_eof) {
+    if (rdb_ends_at_eof) *rdb_ends_at_eof = false;
     int empty_db_flags = server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS;
     /* Make sure the new file (also used for persistence) is fully synced
      * (not covered by earlier calls to rdb_fsync_range). */
@@ -3209,7 +3210,9 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
      * and before loading the data from the RDB */
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Loading DB in memory");
     unsigned long long cancellations = repl_handshake_cancellations;
-    int retval = rdbLoad(server.rdb_filename, rsi, RDBFLAGS_REPLICATION | RDBFLAGS_EMPTY_DATA);
+    bool ends_at_eof = false;
+    int retval =
+        rdbLoadWithEofCheck(server.rdb_filename, rsi, RDBFLAGS_REPLICATION | RDBFLAGS_EMPTY_DATA, &ends_at_eof);
     if (retval == RDB_OK && cancellations != repl_handshake_cancellations) {
         /* The sync was cancelled during the load. Its transfer state is gone
          * or belongs to a newer sync, so don't finalize it. */
@@ -3241,6 +3244,14 @@ int replicaLoadPrimaryRDBFromDisk(rdbSaveInfo *rsi) {
          * it'll be restarted when sync succeeds or replica promoted. */
         return C_ERR;
     }
+
+    if (!ends_at_eof && server.aof_enabled && server.aof_use_rdb_preamble) {
+        serverLog(LL_WARNING,
+                  "PRIMARY <-> REPLICA sync: RDB file %s does not end at the loaded "
+                  "RDB boundary; rewriting AOF instead of reusing it as the AOF base",
+                  server.rdb_filename);
+    }
+    if (rdb_ends_at_eof) *rdb_ends_at_eof = ends_at_eof;
 
     /* Cleanup. When aof-use-rdb-preamble is enabled and AOF is on, keep the
      * RDB file so it can be reused as the AOF base file, avoiding a redundant
@@ -3312,7 +3323,7 @@ read_from_socket:
         cancelReplicationHandshake(1);
         return;
     }
-    replicaAfterLoadPrimaryRDB(conn, &rsi, 0);
+    replicaAfterLoadPrimaryRDB(conn, &rsi, false);
 }
 
 int tryReadBulkPayload(connection *conn, char *buf, int usemark, ssize_t *nread_out) {
@@ -4158,12 +4169,12 @@ int streamReplDataBufToDb(client *c) {
  * as after any RDB load: the buffered data then goes to the backlog and the AOF
  * like the rest of the stream, and the RDB file can still be the AOF base. If PSYNC
  * was established after the load, that was already done. */
-int dualChannelSyncSuccess(bool rdb_just_loaded, int disk_based_sync) {
+int dualChannelSyncSuccess(bool rdb_just_loaded, bool can_reuse_sync_rdb) {
     server.primary_initial_offset = server.repl_provisional_primary.reploff;
     replicationResurrectProvisionalPrimary();
     /* Finalize full sync duration here to exclude backlog draining/streaming time to be consistent with single channel. */
     captureReplFullSyncCompleteDuration();
-    if (rdb_just_loaded) replicaSetupAfterRdbLoad(disk_based_sync);
+    if (rdb_just_loaded) replicaSetupAfterRdbLoad(can_reuse_sync_rdb);
     /* Wait for the accumulated buffer to be processed before reading any more replication updates */
     if (server.pending_repl_data.blocks && streamReplDataBufToDb(server.primary) == C_ERR) {
         /* Sync session aborted during repl data streaming. */
@@ -4203,13 +4214,13 @@ int dualChannelSyncHandlePsync(void) {
     serverAssert(server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOADED);
     /* RDB is loaded */
     dualChannelServerLog(LL_DEBUG, "Psync established after rdb load");
-    return dualChannelSyncSuccess(false, 0);
+    return dualChannelSyncSuccess(false, false);
 }
 
 /* Replication: Replica side.
  * RDB channel done loading the RDB. Check whether the main channel has completed its part
  * and act accordingly. */
-int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync) {
+int dualChannelSyncHandleRdbLoadCompletion(bool can_reuse_sync_rdb) {
     serverAssert(server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOAD);
     if (server.repl_state < REPL_STATE_TRANSFER) {
         /* Main psync channel hasn't been established yet */
@@ -4218,7 +4229,7 @@ int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync) {
     }
     serverAssert(server.repl_state == REPL_STATE_TRANSFER);
     connSetReadHandler(server.repl_transfer_s, NULL);
-    return dualChannelSyncSuccess(true, disk_based_sync);
+    return dualChannelSyncSuccess(true, can_reuse_sync_rdb);
 }
 
 /* Handles the initial step of the partial resynchronization process by
@@ -6126,15 +6137,17 @@ void handleBioThreadFinishedRDBDownload(void) {
      * gotten here in the first place */
     debugServerAssert(conn);
 
+    bool rdb_ends_at_eof = false;
     replicaBeforeLoadPrimaryRDB(conn, 0);
-    if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
+    if (replicaLoadPrimaryRDBFromDisk(&rsi, &rdb_ends_at_eof) == C_ERR ||
+        replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");
         cancelReplicationHandshake(1);
         return;
     }
     server.repl_transfer_size = bio_repl_transfer_size;
     server.repl_transfer_read = bio_repl_transfer_read;
-    replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
+    replicaAfterLoadPrimaryRDB(conn, &rsi, rdb_ends_at_eof);
 }
 
 /* --------------------------- REPLICATION CRON  ---------------------------- */

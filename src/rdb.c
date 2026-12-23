@@ -4361,13 +4361,18 @@ cleanup:
  * output is initialized and finalized.
  *
  * If you pass an 'rsi' structure initialized with RDB_SAVE_INFO_INIT, the
- * loading code will fill the information fields in the structure. */
-int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
+ * loading code will fill the information fields in the structure.
+ *
+ * If 'ends_at_eof' is non-NULL, it is set to true only when loading succeeds
+ * and the file ends exactly at the loaded RDB boundary. */
+int rdbLoadWithEofCheck(char *filename, rdbSaveInfo *rsi, int rdbflags, bool *ends_at_eof) {
     FILE *fp;
     rio rdb;
     int retval = RDB_FAILED;
     struct stat sb;
     int rdb_fd;
+
+    if (ends_at_eof) *ends_at_eof = false;
 
     fp = fopen(filename, "r");
     if (fp == NULL) {
@@ -4377,7 +4382,8 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
         return RDB_FAILED;
     }
 
-    if (fstat(fileno(fp), &sb) == -1) sb.st_size = 0;
+    bool stat_ok = (fstat(fileno(fp), &sb) == 0);
+    if (!stat_ok) sb.st_size = 0;
 
     startLoadingFile(sb.st_size, filename, rdbflags);
     rioInitWithFile(&rdb, fp);
@@ -4385,7 +4391,11 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
 
     retval = rdbLoadRio(&rdb, rdbflags, rsi, filename);
 
-    rioReleaseFileBuffer(&rdb);
+    int released = rioReleaseFileBuffer(&rdb);
+    if (ends_at_eof && retval == RDB_OK && stat_ok && released) {
+        off_t end_pos = ftello(fp);
+        *ends_at_eof = (end_pos != -1 && end_pos == sb.st_size);
+    }
     fclose(fp);
     stopLoading(retval == RDB_OK);
     /* Reclaim the cache backed by rdb */
@@ -4396,6 +4406,10 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
     }
 
     return retval;
+}
+
+int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
+    return rdbLoadWithEofCheck(filename, rsi, rdbflags, NULL);
 }
 
 /* A background saving child (BGSAVE) terminated its work. Handle this.

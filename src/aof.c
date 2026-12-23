@@ -2821,6 +2821,24 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
         return AOF_EMPTY;
     }
 
+    /* Load what is really on the disk. When an fsync fails, Linux keeps the new contents in the page cache but marks them clean, so
+     * a later fsync succeeds without writing them and a read can't tell. With appendfsync always the server exits on such a
+     * failure. Restarted without a reboot, it would load the part that never reached the disk, append after it, and everything
+     * acknowledged from then on would be behind a hole in the file at the next reboot. The fsync keeps what is still dirty. */
+    if (last_file && server.aof_fsync != AOF_FSYNC_NO) {
+        if (valkey_fsync(fileno(fp)) == -1 && !(errno == EBADF || errno == EINVAL)) {
+            serverLog(LL_WARNING, "Fatal error: can't fsync the append log file %s before loading it: %s", filename,
+                      strerror(errno));
+            fclose(fp);
+            sdsfree(aof_filepath);
+            return AOF_OPEN_ERR;
+        }
+        if (reclaimFilePageCache(fileno(fp), 0, 0) == -1) {
+            /* A minor error. Just log to know what happens */
+            serverLog(LL_NOTICE, "Unable to reclaim page cache: %s", strerror(errno));
+        }
+    }
+
     /* Temporarily disable AOF, to prevent EXEC from feeding a MULTI
      * to the same file we're about to read. */
     server.aof_state = AOF_OFF;

@@ -383,6 +383,12 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         objectSetLRU(val, objectGetLRU(old));
         long long expire = objectGetExpire(old);
         new = objectSetKeyAndExpire(val, objectGetVal(key), expire);
+        /* objectSetKeyAndExpire() copies metadata from val. val was just
+         * allocated, so that leaves new's metadata zeroed (forkless iterator
+         * epoch 0). The key's metadata lives on old. Copy it before publishing
+         * the new pointer to bgiteration or the keyspace: a later
+         * signalModifiedKey() is not guaranteed (read-only embstr unshare). */
+        objectCopyMetadata(new, old);
         bgIteration_updateDbEntryPtr(old, new);
         *oldref = new;
         /* Replace the old value at its location in the expire space. */

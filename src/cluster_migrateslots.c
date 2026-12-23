@@ -1885,7 +1885,7 @@ void killSlotMigrationChild(void) {
 
 /* Begin the snapshot for the provided job in a child process. */
 int slotExportJobBeginSnapshotToTargetSocket(slotMigrationJob *job) {
-    if (hasActiveChildProcess()) return C_ERR;
+    if (hasActiveSaveOrChild()) return C_ERR;
 
     pid_t childpid;
     int pipefds[2], slot_migration_pipe_write = -1, safe_to_exit_pipe = -1;
@@ -2343,7 +2343,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             /* We are still reading back the response, nothing to do in cron */
             return;
         case SLOT_EXPORT_WAITING_TO_SNAPSHOT:
-            /* Perform the snapshot whenever there is no child process.
+            /* Perform the snapshot once any background save or child finishes.
              *
              * We also check that there are no pending writes here. Since we are
              * sending ACKs at this time, we could have unfortunate timing where
@@ -2353,19 +2353,24 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
              * resulting in premature flush of the output buffer and data
              * consistency issues. To prevent this, we defer snapshot until
              * there are no pending writes. */
-            if (hasActiveChildProcess() || job->client->flag.pending_write ||
+            if (hasActiveSaveOrChild() || job->client->flag.pending_write ||
                 job->client->io_write_state != CLIENT_IDLE ||
                 job->client->io_read_state != CLIENT_IDLE) {
                 run_with_period(5000) {
+                    const char *reason;
+                    if (hasActiveChildProcess())
+                        reason = "active child process";
+                    else if (isSaveInProgress())
+                        reason = "save in progress";
+                    else if (job->client->flag.pending_write)
+                        reason = "pending writes in output buffer";
+                    else
+                        reason = "pending IO operations";
                     serverLog(LL_NOTICE,
                               "Slot migration %s waiting before snapshotting "
                               "due to %s.",
                               job->description,
-                              hasActiveChildProcess()
-                                  ? "active child process"
-                                  : (job->client->flag.pending_write
-                                         ? "pending writes in output buffer"
-                                         : "pending IO operations"));
+                              reason);
                 }
                 return;
             }

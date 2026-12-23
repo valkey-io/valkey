@@ -527,10 +527,7 @@ foreach mdl {no yes} dualchannel {no yes} {
             $master config set repl-diskless-sync $mdl
             $master config set repl-diskless-sync-delay 5
             $master config set repl-diskless-sync-max-replicas 3
-            # Forkless cannot serve a dual-channel sync (its RDB channel
-            # has no inline-replication capability), so use forkless only
-            # when dual-channel is off.
-            $master config set forkless-policy [expr {$forkless eq "yes" ? ($dualchannel eq "yes" ? "require-fork" : "prefer-forkless") : "require-fork"}]
+            $master config set forkless-policy [expr {$forkless eq "yes" ? "prefer-forkless" : "require-fork"}]
             set master_host [srv 0 host]
             set master_port [srv 0 port]
             set slaves {}
@@ -550,6 +547,7 @@ foreach mdl {no yes} dualchannel {no yes} {
                             after 5000 ;# wait for some data to accumulate so that we have RDB part for the fork
 
                             $master config set dual-channel-replication-enabled $dualchannel
+                            set loglines [count_log_lines -3]
                             # Send SLAVEOF commands to slaves
                             [lindex $slaves 0] config set dual-channel-replication-enabled $dualchannel
                             [lindex $slaves 1] config set dual-channel-replication-enabled $dualchannel
@@ -613,8 +611,13 @@ foreach mdl {no yes} dualchannel {no yes} {
                             assert {$digest eq $digest0}
                             assert {$digest eq $digest1}
                             assert {$digest eq $digest2}
-                            if {$forkless eq "yes" && $dualchannel eq "no"} {
+                            # A swapdb replica lacks inband-repl, so a socket sync to it forks.
+                            if {$forkless eq "yes" && !($mdl eq "yes" && $sdl eq "swapdb")} {
                                 assert_equal 0 [s -3 total_forks]
+                            }
+                            # A full sync that can't be forkless still uses dual channel.
+                            if {$forkless eq "yes" && $dualchannel eq "yes" && $sdl eq "swapdb"} {
+                                verify_log_message -3 "*Full sync will continue with dedicated RDB channel*" $loglines
                             }
                         }
                    }

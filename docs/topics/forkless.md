@@ -64,6 +64,8 @@ For full syncs, the conditions above apply, and Valkey additionally uses `fork()
 - **A client requests an RDB file that contains only functions**, for example with `valkey-cli --functions-rdb`.
   Counted in `forkless_fallbacks_exclude_data`.
 
+Forkless full sync sends the writes made during the sync inline with the snapshot, so Valkey uses it even when dual-channel replication is enabled, rather than buffering the replication stream via dual-channel.
+
 ### Events that cancel forkless operations
 
 Some events that do not affect a fork-based save or full sync cancel a forkless one:

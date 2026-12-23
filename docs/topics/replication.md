@@ -233,6 +233,11 @@ replica. The primary must also have `repl-diskless-sync` enabled, since the
 snapshot is streamed over the connection. Changing the setting does not affect a
 synchronization that is already running; it applies to subsequent ones.
 
+When the primary uses `forkless-policy prefer-forkless` and a full sync can be
+forkless, a [forkless full sync](forkless.md) is used, since it sends the writes made
+during the sync inline with the snapshot, rather than buffering the replication
+stream via dual-channel.
+
 ## Compressing the replication stream
 
 *Available since Valkey 9.2.*

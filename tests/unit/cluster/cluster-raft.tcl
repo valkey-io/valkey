@@ -797,4 +797,91 @@ start_cluster 5 5 {tags {needs:debug} overrides {cluster-protocol raft}} {
 } ;# start_cluster
 
 
+test "Raft: CLUSTER RESET of a primary hands its slots over to a replica first" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 4
+        set id1 [R 1 CLUSTER MYID]
+        set id3 [R 3 CLUSTER MYID]
+        assert_equal OK [R 3 CLUSTER ADDSLOTSRANGE 0 16383]
+        assert_equal OK [R 1 CLUSTER REPLICATE $id3]
+        wait_for_condition 50 100 {[s -1 master_link_status] eq "up"} else {fail "Replica didn't sync"}
+
+        assert_equal OK [R 3 CLUSTER RESET]
+        foreach i {0 1 2} {
+            wait_for_condition 50 100 {
+                [CI $i cluster_known_nodes] == 3 &&
+                [dict get [cluster_get_node_by_id $i $id1] slots] eq {0-16383}
+            } else {
+                fail "Node $i doesn't have the slots on the replica: [R $i CLUSTER NODES]"
+            }
+        }
+        assert_equal OK [R 1 SET foo bar]
+    }
+}
+
+test "Raft: CLUSTER RESET of a primary without replicas unassigns its slots first" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 4
+        assert_equal OK [R 3 CLUSTER ADDSLOTSRANGE 0 100]
+
+        assert_equal OK [R 3 CLUSTER RESET]
+        foreach i {0 1 2} {
+            wait_for_condition 50 100 {
+                [CI $i cluster_known_nodes] == 3 &&
+                [CI $i cluster_slots_assigned] == 0
+            } else {
+                fail "Node $i still has the slots: [R $i CLUSTER NODES]"
+            }
+        }
+    }
+}
+
+test "Raft: CLUSTER RESET of a primary fails if no replica catches up" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 4
+        set id3 [R 3 CLUSTER MYID]
+        assert_equal OK [R 3 CLUSTER ADDSLOTSRANGE 0 16383]
+        assert_equal OK [R 1 CLUSTER REPLICATE $id3]
+        wait_for_condition 50 100 {[s -1 master_link_status] eq "up"} else {fail "Replica didn't sync"}
+        R 3 CONFIG SET cluster-manual-failover-timeout 1000
+
+        # The replica has acked everything. It must still answer the reset.
+        after 1500
+        pause_process [srv -1 pid]
+        catch {R 3 CLUSTER RESET} err
+        resume_process [srv -1 pid]
+        assert_match "*No replica caught up*" $err
+
+        # It's still the primary, and takes writes again
+        assert_equal 4 [CI 0 cluster_known_nodes]
+        assert_equal 16384 [CI 3 cluster_slots_assigned]
+        assert_equal OK [R 3 SET foo bar]
+    }
+}
+
+test "Raft: CLUSTER RESET of the leader as a primary hands over, then leaves" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 3
+        set id0 [R 0 CLUSTER MYID]
+        set id1 [R 1 CLUSTER MYID]
+        assert_equal $id0 [CI 0 cluster_raft_leader]
+        assert_equal OK [R 0 CLUSTER ADDSLOTSRANGE 0 16383]
+        assert_equal OK [R 1 CLUSTER REPLICATE $id0]
+        wait_for_condition 50 100 {[s -1 master_link_status] eq "up"} else {fail "Replica didn't sync"}
+
+        assert_equal OK [R 0 CLUSTER RESET]
+        foreach i {1 2} {
+            wait_for_condition 50 100 {
+                [CI $i cluster_known_nodes] == 2 &&
+                [dict get [cluster_get_node_by_id $i $id1] slots] eq {0-16383} &&
+                [CI $i cluster_raft_leader] ne "" &&
+                [CI $i cluster_raft_leader] ne $id0
+            } else {
+                fail "Node $i: [R $i CLUSTER NODES]"
+            }
+        }
+        assert_equal OK [R 1 SET foo bar]
+    }
+}
+
 } ;# tags

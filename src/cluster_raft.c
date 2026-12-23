@@ -192,11 +192,14 @@ typedef struct {
     void (*callback)(void *ctx, const char *error);
 } raftPendingMeet;
 
-/* CLUSTER RESET waiting for our NODE_FORGET to commit. */
+/* CLUSTER RESET handing over our slots, then waiting for our NODE_FORGET. */
 typedef struct {
     int hard;
     bool was_replica;
-    bool left; /* Reset in beforeSleep. */
+    bool paused;           /* We paused writes for the handover. */
+    bool next;             /* Take the next step in beforeSleep. */
+    mstime_t failover_end; /* Waiting for a replica to catch up, or 0. */
+    bool left;             /* Reset in beforeSleep. */
     void *ctx;
     void (*callback)(void *ctx, const char *error);
 } raftPendingReset;
@@ -4698,7 +4701,8 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
         }
     } else if (!strcasecmp(argv[0], "FAILOVER_PREPARE")) {
         /* Primary side: pause writes for coordinated failover. */
-        if (link->node && nodeIsReplica(link->node) && link->node->replicaof == myself) {
+        if (link->node && nodeIsReplica(link->node) && link->node->replicaof == myself &&
+            !RAFT_STATE()->pending_reset) {
             clusterRaftState *rs = RAFT_STATE();
             rs->mf_end = monotonicMs() + server.cluster_mf_timeout;
             /* The pause end is compared with server.mstime, not the monotonic clock. */
@@ -6305,6 +6309,44 @@ static void clusterRaftResetLocal(int hard, bool was_replica) {
 
 #define RAFT_RESET_NO_QUORUM_MSG "-TIMEOUT Cluster consensus not reached in time, use CLUSTER RESET HARD to reset anyway"
 
+static void clusterRaftEndReset(raftPendingReset *pr, const char *error) {
+    RAFT_STATE()->pending_reset = NULL;
+    if (pr->paused) unpauseActions(PAUSE_DURING_FAILOVER);
+    pr->callback(pr->ctx, error);
+    zfree(pr);
+}
+
+/* Our FAILOVER or SLOT_CHANGE for CLUSTER RESET was committed or failed. */
+static void clusterRaftResetHandedOver(void *ctx, const char *error) {
+    raftPendingReset *pr = ctx;
+    if (!error) {
+        pr->next = true;
+    } else if (strncmp(error, "-TIMEOUT", 8)) {
+        clusterRaftEndReset(pr, error);
+    } else if (pr->hard) {
+        /* As when leaving without a quorum. */
+        serverLog(LL_WARNING, "CLUSTER RESET: couldn't hand over the slots (%s). Resetting anyway.", error);
+        pr->left = true;
+    } else {
+        clusterRaftEndReset(pr, RAFT_RESET_NO_QUORUM_MSG);
+    }
+}
+
+/* A replica that has acked all our writes, or NULL. */
+static clusterNode *clusterRaftCaughtUpReplica(void) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *r = listNodeValue(ln);
+        if (r->repl_data->repl_state != REPLICA_STATE_ONLINE ||
+            r->repl_data->repl_ack_off != server.primary_repl_offset || !r->repl_data->replica_nodeid) continue;
+        clusterNode *n = clusterLookupNode(r->repl_data->replica_nodeid, sdslen(r->repl_data->replica_nodeid));
+        if (n && n->replicaof == myself) return n;
+    }
+    return NULL;
+}
+
 /* Our NODE_FORGET for CLUSTER RESET was committed or failed. The reset runs
  * in beforeSleep, since this runs while the log and the pending proposals
  * are in use. */
@@ -6318,23 +6360,58 @@ static void clusterRaftResetLeft(void *ctx, const char *error) {
     bool timeout = error && !strncmp(error, "-TIMEOUT", 8);
     bool primary = nodeIsPrimary(myself) && (myself->numslots > 0 || myself->num_replicas > 0);
     if (error && !(timeout && pr->hard && !primary)) {
-        RAFT_STATE()->pending_reset = NULL;
-        pr->callback(pr->ctx, timeout && !pr->hard ? RAFT_RESET_NO_QUORUM_MSG : error);
-        zfree(pr);
+        clusterRaftEndReset(pr, timeout && !pr->hard ? RAFT_RESET_NO_QUORUM_MSG : error);
         return;
     }
     if (error) serverLog(LL_WARNING, "CLUSTER RESET: couldn't leave the cluster (%s). Resetting anyway.", error);
     pr->left = true;
 }
 
+/* As with gossip, a primary ends up without slots and replicas: a replica
+ * that has all our writes takes over, or without replicas, our slots are
+ * unassigned. Then we leave the cluster. */
+static void clusterRaftResetNextStep(raftPendingReset *pr) {
+    if (nodeIsPrimary(myself) && myself->num_replicas > 0) {
+        pr->failover_end = monotonicMs() + server.cluster_mf_timeout;
+    } else if (nodeIsPrimary(myself) && myself->numslots > 0) {
+        slotRange all = {0, CLUSTER_SLOTS - 1};
+        clusterRaftSlotChange(&all, 1, NULL, pr, clusterRaftResetHandedOver);
+    } else {
+        clusterRaftForgetNode(myself->name, CLUSTER_NAMELEN, pr, clusterRaftResetLeft);
+    }
+}
+
 static void clusterRaftFinishReset(void) {
     clusterRaftState *rs = RAFT_STATE();
     raftPendingReset *pr = rs->pending_reset;
-    if (!pr || !pr->left) return;
-    rs->pending_reset = NULL;
-    clusterRaftResetLocal(pr->hard, pr->was_replica);
-    pr->callback(pr->ctx, NULL);
-    zfree(pr);
+    if (!pr) return;
+    if (pr->failover_end && !nodeIsPrimary(myself)) {
+        /* A replica took over meanwhile. */
+        pr->failover_end = 0;
+        pr->next = true;
+    } else if (pr->failover_end) {
+        clusterNode *replica = clusterRaftCaughtUpReplica();
+        if (replica) {
+            pr->failover_end = 0;
+            sds entry = sdsnew("FAILOVER ");
+            entry = sdscatlen(entry, replica->name, CLUSTER_NAMELEN);
+            entry = sdscatlen(entry, " ", 1);
+            entry = sdscatlen(entry, myself->name, CLUSTER_NAMELEN);
+            entry = sdscatlen(entry, " ", 1);
+            entry = sdscatlen(entry, myself->shard_id, CLUSTER_NAMELEN);
+            entry = sdscatfmt(entry, " %U", (unsigned long long)clusterGetShardEpoch(myself->shard_id));
+            clusterRaftPropose(entry, pr, clusterRaftResetHandedOver);
+            sdsfree(entry);
+        } else if (monotonicMs() > pr->failover_end) {
+            clusterRaftEndReset(pr, "No replica caught up in time to take over");
+        }
+    } else if (pr->next) {
+        pr->next = false;
+        clusterRaftResetNextStep(pr);
+    } else if (pr->left) {
+        clusterRaftResetLocal(pr->hard, pr->was_replica);
+        clusterRaftEndReset(pr, NULL);
+    }
 }
 
 /* CLUSTER RESET. A member leaves the cluster first. Otherwise the leader
@@ -6345,9 +6422,8 @@ static void clusterRaftResetCluster(int hard, void *ctx, void (*callback)(void *
         callback(ctx, "CLUSTER RESET is already in progress");
         return;
     }
-    /* Not a member, or a primary that NODE_FORGET can't remove. */
-    if (!clusterRaftHasPeerMembers() || (myself->flags & CLUSTER_NODE_JOINING) ||
-        (nodeIsPrimary(myself) && (myself->num_replicas > 0 || myself->numslots > 0))) {
+    /* Not a member. */
+    if (!clusterRaftHasPeerMembers() || (myself->flags & CLUSTER_NODE_JOINING)) {
         clusterRaftResetLocal(hard, false);
         callback(ctx, NULL);
         return;
@@ -6362,7 +6438,19 @@ static void clusterRaftResetCluster(int hard, void *ctx, void (*callback)(void *
     pr->ctx = ctx;
     pr->callback = callback;
     rs->pending_reset = pr;
-    clusterRaftForgetNode(myself->name, CLUSTER_NAMELEN, pr, clusterRaftResetLeft);
+
+    /* As with gossip, cancel a manual failover and slot exports. Pause
+     * writes, so that no key is written to a slot we hand over. Ask the
+     * replicas to ack before the pause, which holds the request back. */
+    clusterRaftCancelManualFailover();
+    clusterCloseAllSlots();
+    clusterFailAllSlotExportsWithMessage("cluster reset");
+    if (nodeIsPrimary(myself) && (myself->num_replicas > 0 || myself->numslots > 0)) {
+        if (!isPausedActions(PAUSE_ACTION_REPLICA)) sendGetackToReplicas();
+        pauseActions(PAUSE_DURING_FAILOVER, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
+        pr->paused = true;
+    }
+    clusterRaftResetNextStep(pr);
 }
 
 static int clusterRaftSpecialCommand(client *c) {

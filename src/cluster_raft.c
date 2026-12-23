@@ -4822,8 +4822,9 @@ static void clusterRaftUpdateMyself(int old_flags) {
      * has already changed in the config layer. */
     clearCachedClusterSlotsResponse();
     /* Don't propose NODE_INFO before our own NODE_JOIN is in the log,
-     * or if our IP is not yet known. */
-    if ((myself->flags & CLUSTER_NODE_JOINING) || myself->ip[0] == '\0') return;
+     * or if our IP is not yet known. At startup, the config is applied before
+     * a new node is marked JOINING, so check last_applied too. */
+    if (RAFT_STATE()->last_applied == 0 || (myself->flags & CLUSTER_NODE_JOINING) || myself->ip[0] == '\0') return;
     /* Propose NODE_INFO to propagate the change to other nodes. */
     sds data = clusterRaftBuildMyNodeInfo();
     sds entry = sdsnew("NODE_INFO ");

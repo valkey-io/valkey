@@ -1,6 +1,7 @@
 # Test CLUSTER MEET scenarios for the Raft cluster protocol.
 
 source tests/support/cluster_raft.tcl
+source tests/support/cli.tcl
 
 tags {external:skip cluster singledb} {
 
@@ -182,6 +183,25 @@ start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft}}
         assert_match "ERR Cannot merge*" $err
         raft_wait_for_same_cluster_id {0 1}
         raft_wait_for_same_cluster_id {2 3}
+    }
+}
+
+start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-announce-ip 127.0.0.1}} {
+    test "Raft MEET: new nodes with cluster-announce-ip" {
+        [srv 0 client] CLUSTER MEET [srv -1 host] [srv -1 port]
+        [srv -1 client] CLUSTER MEET [srv -2 host] [srv -2 port]
+        wait_for_cluster_size 3
+        wait_for_raft_cluster_size 3
+        raft_wait_for_same_cluster_id {0 1 2}
+    }
+}
+
+start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-announce-ip 127.0.0.1}} {
+    test "Raft MEET: valkey-cli --cluster create with cluster-announce-ip" {
+        exec $::VALKEY_CLI_BIN {*}[valkeycli_tls_config "./tests"] --cluster-yes --cluster create \
+            127.0.0.1:[srv 0 port] 127.0.0.1:[srv -1 port] 127.0.0.1:[srv -2 port]
+        wait_for_raft_cluster_size 3
+        wait_for_cluster_state ok
     }
 }
 

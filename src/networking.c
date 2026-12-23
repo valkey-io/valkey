@@ -4641,9 +4641,13 @@ void parseInputBuffer(client *c) {
     serverAssert(c->cmd_queue.len == 0);
 
     /* Hold off transport read handlers for the duration of parsing (RDMA update_state
-     * may otherwise re-enter readQueryFromClient and corrupt cmd_queue). */
+     * may otherwise re-enter readQueryFromClient and corrupt cmd_queue).
+     * When running on an I/O thread, the main thread already holds CONN_POSTPONE_READ
+     * for the entire offloaded read job, so keep postpone_mask updates on the main thread. */
     connection *conn = c->conn;
-    if (conn) connSetPostponeUpdateState(conn, clientConnPostponeMaskFromIOState(c) | CONN_POSTPONE_READ);
+    int main_thread = inMainThread();
+    if (conn && main_thread)
+        connSetPostponeUpdateState(conn, clientConnPostponeMaskFromIOState(c) | CONN_POSTPONE_READ);
 
     /* Determine request type when unknown. */
     if (!c->reqtype) {
@@ -4665,7 +4669,7 @@ void parseInputBuffer(client *c) {
     /* Restore only IO-state postpone; do not hold READ for cmd_queue here.
      * Pipeline commands are drained by processInputBuffer; leaving READ postponed
      * without a later handleReadJobs/connUpdateState clear stalls RDMA rx. */
-    if (conn) connSetPostponeUpdateState(conn, clientConnPostponeMaskFromIOState(c));
+    if (conn && main_thread) connSetPostponeUpdateState(conn, clientConnPostponeMaskFromIOState(c));
 }
 
 /* Free unused memory in a client's queue of parsed commands. */

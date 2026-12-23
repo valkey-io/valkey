@@ -17,6 +17,7 @@
 #include "server.h" // Include server.h to use serverLog.
 #include "serverassert.h"
 #include "connection.h"
+#include "io_threads.h"
 
 #if defined __linux__ && defined USE_RDMA /* currently RDMA is only supported on Linux */
 #if (USE_RDMA == 1 /* BUILD_YES */) || \
@@ -117,6 +118,7 @@ typedef struct RdmaContext {
     uint32_t tx_length; /* remote transfer buffer length */
     uint32_t tx_offset; /* remote transfer buffer offset */
     uint32_t tx_ops;    /* operations on remote transfer */
+    uint32_t max_msg_sz; /* port max message size per WR (0 if unknown) */
 
     /* RX */
     RdmaXfer rx;
@@ -324,6 +326,7 @@ destroy_iobuf:
 static int rdmaCreateResource(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
     int ret = C_OK;
     struct ibv_device_attr device_attr;
+    struct ibv_port_attr port_attr;
     struct ibv_qp_init_attr init_attr;
     struct ibv_comp_channel *comp_channel = NULL;
     struct ibv_cq *cq = NULL;
@@ -334,6 +337,11 @@ static int rdmaCreateResource(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
     if (ret) {
         serverLog(LL_WARNING, "RDMA: ibv query device failed: %s (%d)", strerror(ret), ret);
         return C_ERR;
+    }
+
+    if (cm_id->port_num > 0 && ibv_query_port(cm_id->verbs, cm_id->port_num, &port_attr) == 0 &&
+        port_attr.max_msg_sz > 0) {
+        ctx->max_msg_sz = port_attr.max_msg_sz;
     }
 
     pd = ibv_alloc_pd(cm_id->verbs);
@@ -674,7 +682,6 @@ static int connRdmaAccept(connection *conn, ConnectionCallbackFunc accept_handle
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     struct rdma_cm_id *cm_id = rdma_conn->cm_id;
     RdmaContext *ctx = cm_id->context;
-    struct ibv_device_attr device_attr;
     int ret = C_OK;
 
     if (conn->state != CONN_STATE_ACCEPTING) return C_ERR;
@@ -685,12 +692,6 @@ static int connRdmaAccept(connection *conn, ConnectionCallbackFunc accept_handle
     if (!callHandler(conn, accept_handler)) ret = C_ERR;
     connDecrRefs(conn);
 
-    if (ibv_query_device(cm_id->verbs, &device_attr)) {
-        serverLog(LL_WARNING, "RDMA: ibv ibv query device failed");
-        return C_ERR;
-    }
-
-    conn->iovcnt = min(device_attr.max_sge, IOV_MAX);
     ctx->conn = conn; /* save conn into RdmaContext */
 
     return ret;
@@ -700,7 +701,10 @@ static connection *connCreateRdma(void) {
     rdma_connection *rdma_conn = zcalloc(sizeof(rdma_connection));
     rdma_conn->c.type = &CT_RDMA;
     rdma_conn->c.fd = -1;
-    rdma_conn->c.iovcnt = 1; /* at least 1, overwrite this on connect */
+    /* connRdmaWritev() coalesces the writable iovec prefix into the pre-registered
+     * TX buffer and posts a single num_sge=1 RDMA write WR per call, independent of
+     * device_attr.max_sge. */
+    rdma_conn->c.iovcnt = IOV_MAX;
 
     return (connection *)rdma_conn;
 }
@@ -1298,7 +1302,7 @@ static void connRdmaClose(connection *conn) {
     zfree(conn);
 }
 
-static size_t connRdmaSend(connection *conn, const void *data, size_t data_len) {
+static int connRdmaPostSend(connection *conn, uint32_t data_len) {
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     struct rdma_cm_id *cm_id = rdma_conn->cm_id;
     RdmaContext *ctx = cm_id->context;
@@ -1306,14 +1310,12 @@ static size_t connRdmaSend(connection *conn, const void *data, size_t data_len) 
     struct ibv_sge sge;
     uint32_t off = ctx->tx.offset;
     char *addr = ctx->tx.addr + off;
-    char *remote_addr = ctx->tx_addr + ctx->tx.offset;
+    char *remote_addr = ctx->tx_addr + off;
     int ret;
 
     if (connRdmaAllowCommand()) {
         return C_ERR;
     }
-
-    memcpy(addr, data, data_len);
 
     sge.addr = (uint64_t)(uintptr_t)addr;
     sge.lkey = ctx->tx.mr->lkey;
@@ -1337,21 +1339,44 @@ static size_t connRdmaSend(connection *conn, const void *data, size_t data_len) 
 
     ctx->tx.offset += data_len;
 
-    return data_len;
+    return (int)data_len;
+}
+
+static size_t connRdmaSend(connection *conn, const void *data, size_t data_len) {
+    rdma_connection *rdma_conn = (rdma_connection *)conn;
+    struct rdma_cm_id *cm_id = rdma_conn->cm_id;
+    RdmaContext *ctx = cm_id->context;
+    int ret;
+
+    if (connRdmaAllowCommand()) {
+        return C_ERR;
+    }
+
+    memcpy(ctx->tx.addr + ctx->tx.offset, data, data_len);
+    ret = connRdmaPostSend(conn, data_len);
+    if (ret == C_ERR) {
+        return C_ERR;
+    }
+
+    return (size_t)ret;
 }
 
 static int connRdmaWrite(connection *conn, const void *data, size_t data_len) {
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     struct rdma_cm_id *cm_id = rdma_conn->cm_id;
     RdmaContext *ctx = cm_id->context;
-    uint32_t towrite;
+    uint32_t avail, towrite;
 
     if (connRdmaAllowRW(conn)) {
         return C_ERR;
     }
 
     assert(ctx->tx.offset <= ctx->tx.length);
-    towrite = MIN(ctx->tx.length - ctx->tx.offset, data_len);
+    avail = ctx->tx.length - ctx->tx.offset;
+    if (ctx->max_msg_sz && avail > ctx->max_msg_sz) {
+        avail = ctx->max_msg_sz;
+    }
+    towrite = MIN(avail, data_len);
     if (!towrite) {
         return 0;
     }
@@ -1360,15 +1385,43 @@ static int connRdmaWrite(connection *conn, const void *data, size_t data_len) {
 }
 
 static int connRdmaWritev(connection *conn, const struct iovec *iov, int iovcnt) {
-    int ret, nwritten = 0;
+    rdma_connection *rdma_conn = (rdma_connection *)conn;
+    struct rdma_cm_id *cm_id = rdma_conn->cm_id;
+    RdmaContext *ctx = cm_id->context;
+    uint32_t avail, nwritten = 0;
 
-    for (int i = 0; i < iovcnt; i++) {
-        ret = connRdmaWrite(conn, iov[i].iov_base, iov[i].iov_len);
-        if (ret == C_ERR) return C_ERR;
-        nwritten += ret;
+    if (connRdmaAllowRW(conn)) {
+        return C_ERR;
+    }
+    if (connRdmaAllowCommand()) {
+        return C_ERR;
     }
 
-    return nwritten;
+    assert(ctx->tx.offset <= ctx->tx.length);
+    avail = ctx->tx.length - ctx->tx.offset;
+    if (ctx->max_msg_sz && avail > ctx->max_msg_sz) {
+        avail = ctx->max_msg_sz;
+    }
+    if (!avail) {
+        return 0;
+    }
+
+    /* Coalesce the writable prefix of iov[] directly into the pre-registered
+     * TX buffer and post a single RDMA WRITE_WITH_IMM WR (capped by port max_msg_sz). */
+    char *dst = ctx->tx.addr + ctx->tx.offset;
+    for (int i = 0; i < iovcnt && avail > 0; i++) {
+        uint32_t towrite = MIN(avail, iov[i].iov_len);
+        if (!towrite) continue;
+        memcpy(dst + nwritten, iov[i].iov_base, towrite);
+        nwritten += towrite;
+        avail -= towrite;
+    }
+
+    if (!nwritten) {
+        return 0;
+    }
+
+    return connRdmaPostSend(conn, nwritten);
 }
 
 static inline uint32_t rdmaRead(RdmaContext *ctx, void *buf, size_t buf_len) {
@@ -1770,12 +1823,50 @@ static void rdmaInit(void) {
 }
 
 static int rdmaHasPendingData(void) {
-    if (!pending_list) return 0;
+    debugServerAssert(inMainThread());
+    if (!pending_list || listLength(pending_list) == 0) return 0;
 
-    return listLength(pending_list) > 0;
+    listIter li;
+    listNode *ln;
+    listRewind(pending_list, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        rdma_connection *rdma_conn = listNodeValue(ln);
+        connection *conn = &rdma_conn->c;
+        int postpone_mask = rdma_conn->postpone_mask;
+
+        /* Do not read conn->state or TX state while an I/O write job owns TX
+         * (a failed ibv_post_send on a worker updates conn->state); the write
+         * completion path will handle any error or remaining output. */
+        if (!(postpone_mask & CONN_POSTPONE_WRITE)) {
+            if (conn->state == CONN_STATE_ERROR || conn->state == CONN_STATE_CLOSED) {
+                return 1;
+            }
+            if (conn->state != CONN_STATE_CONNECTED) continue;
+        }
+
+        struct rdma_cm_id *cm_id = rdma_conn->cm_id;
+        if (!cm_id || !cm_id->context) continue;
+        RdmaContext *ctx = cm_id->context;
+
+        if (!(postpone_mask & CONN_POSTPONE_WRITE) && conn->write_handler &&
+            ctx->tx.offset < ctx->tx.length) {
+            return 1;
+        }
+
+        if (!(postpone_mask & CONN_POSTPONE_READ) && conn->read_handler &&
+            ctx->rx.pos < ctx->rx.offset) {
+            client *c = connGetOwnerKind(conn) == CONN_OWNER_CLIENT ? connGetPrivateData(conn) : NULL;
+            if (!c || c->io_read_state != CLIENT_COMPLETED_IO) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
 }
 
 static int rdmaProcessPendingData(void) {
+    debugServerAssert(inMainThread());
     listNode *ln;
     rdma_connection *rdma_conn;
     connection *conn;
@@ -1788,8 +1879,10 @@ static int rdmaProcessPendingData(void) {
         conn = &rdma_conn->c;
 
         /* a connection can be disconnected by remote peer, CM event mark state as CONN_STATE_CLOSED, kick connection
-         * read/write handler to close connection */
-        if (conn->state == CONN_STATE_ERROR || conn->state == CONN_STATE_CLOSED) {
+         * read/write handler to close connection. Skip while an I/O write job owns TX to avoid racing with
+         * conn->state updates in connRdmaPostSend(). */
+        if (!(rdma_conn->postpone_mask & CONN_POSTPONE_WRITE) &&
+            (conn->state == CONN_STATE_ERROR || conn->state == CONN_STATE_CLOSED)) {
             /* Unlink before callHandler: read_handler may schedule close and
              * free the connection when refs drop to 0 */
             listDelNode(pending_list, ln);
@@ -1818,6 +1911,7 @@ static int rdmaProcessPendingData(void) {
 }
 
 static void postPoneUpdateRdmaState(struct connection *conn, int postpone_mask) {
+    debugServerAssert(inMainThread());
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     rdma_conn->postpone_mask = postpone_mask;
 }

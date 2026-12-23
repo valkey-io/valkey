@@ -2163,7 +2163,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     }
 
     /* Don't sleep at all before the next beforeSleep() if needed (e.g. a
-     * connection has pending data) */
+     * connection has pending data, including RDMA write handlers installed
+     * during handleClientsWithPendingWrites() above). */
+    if (!dont_sleep && connTypeHasPendingData()) dont_sleep = 1;
     aeSetDontWait(server.el, dont_sleep);
 
     IOThreadsBeforeSleep(current_time);

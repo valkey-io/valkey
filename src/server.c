@@ -4897,6 +4897,21 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    /* Reject scripting and MULTI commands on slot import clients. A slot import
+     * client retains its caller's ACL user while commandProcessed() forwards
+     * the raw command stream to replicas, where the primary link has no ACL
+     * user. Scripting commands whose inner calls fail ACL checks via
+     * server.pcall() return normally on the primary and would execute
+     * unchecked on replicas, and MULTI/EXEC transactions can diverge if ACLs
+     * change between queueing and execution. */
+    if (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job) &&
+        (IS_SCRIPT_CALL_CMD(c->cmd) || c->cmd->proc == multiCommand)) {
+        rejectCommandFormat(c, 1,
+                            "Command '%s' is not allowed on a slot import client",
+                            c->cmd->fullname);
+        return C_OK;
+    }
+
     /* If cluster is enabled perform the cluster redirection here.
      * However we don't perform the redirection if:
      * 1) The sender of this command is our primary.

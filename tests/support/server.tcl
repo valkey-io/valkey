@@ -619,12 +619,16 @@ proc start_server {options {code undefined}} {
         dict set config port $port
     }
 
-    set unixsocket [file normalize [format "%s/%s" [dict get $config "dir"] "socket"]]
-    dict set config "unixsocket" $unixsocket
+    # socket path is limited to 104 on MacOS/BSD; 107 on Linux, so use relative
+    # path to ensure it's always below that limit. The port suffix keeps the
+    # name unique because some tests share a dir override across servers.
+    dict set config "unixsocket" "socket.$port"
 
     # apply overrides from global space and arguments
+    set unixsocket_overridden 0
     foreach {directive arguments} [concat $::global_overrides $overrides] {
         dict set config $directive $arguments
+        if {$directive eq "unixsocket"} {set unixsocket_overridden 1}
     }
 
     # remove directives that are marked to be omitted
@@ -689,6 +693,9 @@ proc start_server {options {code undefined}} {
             } else {
                 dict set config port $port
             }
+            if {!$unixsocket_overridden && [dict exists $config "unixsocket"]} {
+                dict set config "unixsocket" "socket.$port"
+            }
             create_server_config_file $config_file $config $config_lines
 
             # Truncate log so wait_server_started will not be looking at
@@ -735,7 +742,9 @@ proc start_server {options {code undefined}} {
     dict set srv "port" $port
     dict set srv "stdout" $stdout
     dict set srv "stderr" $stderr
-    dict set srv "unixsocket" $unixsocket
+    if {[dict exists $config "unixsocket"]} {
+        dict set srv "unixsocket" [file join [dict get $config "dir"] [dict get $config "unixsocket"]]
+    }
     if {$::tls} {
         dict set srv "pport" $pport
     }

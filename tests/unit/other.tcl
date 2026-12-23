@@ -623,7 +623,7 @@ start_server {tags {"other external:skip"}} {
             assert_equal "$::host:$port" [lindex $cmdline 2]
             assert_equal $expect_port [lindex $cmdline 3]
             assert_equal $expect_tls_port [lindex $cmdline 4]
-            assert_match "*/tests/tmp/server.*/socket" [lindex $cmdline 5]
+            assert_equal [lindex [r config get unixsocket] 1] [lindex $cmdline 5]
             assert_match "*/tests/tmp/valkey.conf.*" [lindex $cmdline 6]
 
             # Try setting a bad template
@@ -745,7 +745,7 @@ if {$group != ""} {
     set escaped_group "\"[string map {"\\" "\\\\"} $group]\""
     start_server [list tags {"repl external:skip"} overrides [list unixsocketgroup $escaped_group unixsocketperm 744]] {
         test {test unixsocket options are set correctly} {
-            set socketpath [lindex [r config get unixsocket] 1]
+            set socketpath [file join [dict get [srv 0 config] "dir"] [lindex [r config get unixsocket] 1]]
             set attributes [file attributes $socketpath]
             set permissions [string range [dict get $attributes -permissions] end-2 end]
             assert_equal [dict get $attributes -group] $group

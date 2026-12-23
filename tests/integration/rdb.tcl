@@ -402,7 +402,9 @@ start_server {overrides {forkless-infrastructure-enabled yes save "" enable-prot
                 fail "$bgsave_type bgsave did not start"
             }
 
-            r config set dir $new_dir
+            # test_config_set restores dir even if the test fails, so we can
+            # still unlink the socket in the original dir at shutdown
+            test_config_set r dir $new_dir
             r debug log "dir changed mid-save"
             r config set rdb-key-save-delay 0
             waitForBgsave r
@@ -424,8 +426,6 @@ start_server {overrides {forkless-infrastructure-enabled yes save "" enable-prot
                 set new_dir_files [lsearch -all -inline -not -exact $new_dir_files stdout.reqres]
             }
             assert_equal {} $new_dir_files
-
-            r config set dir $old_dir
         }
     }
 }

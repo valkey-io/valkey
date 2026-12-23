@@ -679,8 +679,8 @@ TEST_F(SdsTest, TestSdsnsplitargs) {
     sdsfree(complex_str);
 }
 
-#if (LONG_MAX == LLONG_MAX)
 TEST_F(SdsTest, TestSdsnsplitargsLargerThanUINT32MAX) {
+#if (LONG_MAX == LLONG_MAX)
     if (!large_memory) GTEST_SKIP() << "Skipping large memory test";
 
 #ifdef VALKEY_ADDRESS_SANITIZER
@@ -700,8 +700,10 @@ TEST_F(SdsTest, TestSdsnsplitargsLargerThanUINT32MAX) {
     ASSERT_EQ(arg_len, sdslen(sargv[0]));
     sdsfreesplitres(sargv, len);
     sdsfree(line);
-}
+#else
+    GTEST_SKIP() << "Requires a 64-bit long";
 #endif
+}
 
 /* This test is disabled by default because it takes a long time to run (1M iterations).
  * It's used for performance comparison between sdsnsplitargs and sdssplitargs.

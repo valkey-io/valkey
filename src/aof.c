@@ -2113,7 +2113,8 @@ void flushAppendOnlyFile(int force) {
                     size_t data_written = nwritten - hdr_len;
                     server.aof_retry_buf = sdscatlen(server.aof_retry_buf, server.aof_buf + data_written, sdslen(server.aof_buf) - data_written);
                 }
-                sdsclear(server.aof_buf);
+                sdsfree(server.aof_buf);
+                server.aof_buf = sdsempty();
                 if (integrity) server.aof_running_checksum = checksum;
                 if (replid_recorded) memcpy(server.aof_last_replid, server.replid, sizeof(server.aof_last_replid));
             }
@@ -2263,6 +2264,14 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
     /* The DB this command was targeting is not the same as the last command
      * we appended. To issue a SELECT command is needed. */
     aofSelectDb(dictid);
+
+    /* The buffer can grow to hundreds of MBs while a slow fsync delays the write.
+     * sds adds only SDS_MAX_PREALLOC at a time to a big string, and each of these
+     * steps may copy the whole buffer, so grow it by half of its size instead. */
+    size_t buf_len = sdslen(server.aof_buf);
+    if (buf_len >= 2 * SDS_MAX_PREALLOC && sdsavail(server.aof_buf) < SDS_MAX_PREALLOC) {
+        server.aof_buf = sdsMakeRoomFor(server.aof_buf, buf_len / 2);
+    }
 
     /* All commands should be propagated the same way in AOF as in replication.
      * No need for AOF-specific translation. */

@@ -55,8 +55,8 @@
  * However, if the key contains the {...} pattern, only the part between
  * { and } is hashed. This may be useful in the future to force certain
  * keys to be in the same node (assuming no resharding is in progress). */
-unsigned int keyHashSlot(const char *key, int keylen) {
-    int s, e; /* start-end indexes of { and } */
+unsigned int keyHashSlot(const char *key, size_t keylen) {
+    size_t s, e; /* start-end indexes of { and } */
 
     for (s = 0; s < keylen; s++)
         if (key[s] == '{') break;
@@ -79,10 +79,10 @@ unsigned int keyHashSlot(const char *key, int keylen) {
 /* If it can be inferred that the given glob-style pattern, as implemented in
  * stringmatchlen() in util.c, only can match keys belonging to a single slot,
  * that slot is returned. Otherwise, -1 is returned. */
-int patternHashSlot(char *pattern, int length) {
-    int s = -1; /* index of the first '{' */
+int patternHashSlot(char *pattern, size_t length) {
+    ssize_t s = -1; /* index of the first '{' */
 
-    for (int i = 0; i < length; i++) {
+    for (size_t i = 0; i < length; i++) {
         if (pattern[i] == '*' || pattern[i] == '?' || pattern[i] == '[') {
             /* Wildcard or character class found. Keys can be in any slot. */
             return -1;
@@ -93,7 +93,7 @@ int patternHashSlot(char *pattern, int length) {
         } else if (s == -1 && pattern[i] == '{') {
             /* Opening brace '{' found. */
             s = i;
-        } else if (s >= 0 && pattern[i] == '}' && i == s + 1) {
+        } else if (s >= 0 && pattern[i] == '}' && i == (size_t)(s + 1)) {
             /* Empty tag '{}' found. The whole key is hashed. Ignore braces. */
             s = -2;
         } else if (s >= 0 && pattern[i] == '}') {
@@ -849,8 +849,9 @@ unsigned int countKeysInSlotForDb(unsigned int hashslot, serverDb *db) {
 
 unsigned int countKeysInSlot(unsigned int slot) {
     unsigned int result = 0;
-    for (int i = 0; i < server.dbnum; i++) {
-        result += server.db[i] ? countKeysInSlotForDb(slot, server.db[i]) : 0;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        result += countKeysInSlotForDb(slot, db);
     }
     return result;
 }
@@ -877,8 +878,11 @@ void clusterCommandHelp(client *c) {
         "SLOTS",
         "    Return information about slots range mappings. Each range is made of:",
         "    start, end, primary and replicas IP addresses, ports and ids",
-        "SLOT-STATS",
-        "    Return an array of slot usage statistics for slots assigned to the current node.",
+        "SLOT-STATS SLOTSRANGE <start-slot> <end-slot>",
+        "    Return an array of slot usage statistics for the slots in the range assigned to the current node.",
+        "SLOT-STATS ORDERBY <metric> [LIMIT <limit>] [ASC|DESC]",
+        "    Return an array of slot usage statistics for slots assigned to the current node, sorted by <metric>.",
+        "    <metric> is key-count, cpu-usec, network-bytes-in or network-bytes-out (all but key-count need cluster-slot-stats-enabled).",
         "SHARDS",
         "    Return information about slot range mappings and the nodes associated with them.",
         NULL};
@@ -1383,6 +1387,11 @@ void clusterRedirectClient(client *c, clusterNode *n, int hashslot, int error_co
  * returns 1. Otherwise, 0 is returned and no operation is performed. */
 int clusterRedirectBlockedClientIfNeeded(client *c) {
     clusterNode *myself = getMyClusterNode();
+
+    /* getNodeByQuery() accepts any key when a module disabled cluster
+     * redirections, skip the slot check here as well. */
+    if (server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION) return 0;
+
     if (c->flag.blocked && (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET ||
                             c->bstate->btype == BLOCKED_STREAM || c->bstate->btype == BLOCKED_MODULE)) {
         dictEntry *de;

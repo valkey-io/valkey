@@ -545,7 +545,7 @@ static int evalRegisterNewScript(client *c, robj *body, char **sha) {
     char *engine_name = NULL;
     if (evalExtractShebangFlags(objectGetVal(body), &engine_name, &script_flags, &shebang_len, &err) == C_ERR) {
         if (c != NULL) {
-            addReplyErrorSds(c, err);
+            addReplyErrorSdsSafe(c, err);
         }
         if (engine_name) {
             zfree(engine_name);
@@ -788,7 +788,9 @@ void scriptCommand(client *c) {
     } else if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "kill")) {
         scriptKill(c, 1);
     } else if ((c->argc == 3 || c->argc == 4) && !strcasecmp(objectGetVal(c->argv[1]), "debug")) {
-        if (clientHasPendingReplies(c)) {
+        /* Includes replies held by reply blocking: the debugger writes to the
+         * socket directly, bypassing the reply buffers. */
+        if (clientHasUnsentOutput(c)) {
             addReplyError(c, "SCRIPT DEBUG must be called outside a pipeline");
             return;
         }

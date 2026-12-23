@@ -3,8 +3,9 @@ title: "RDMA experimental support"
 description: Valkey Over RDMA experimental support
 ---
 
-Valkey supports the Remote Direct Memory Access (RDMA) connection type via a
-Valkey module that can be dynamically loaded on demand.
+Valkey supports the Remote Direct Memory Access (RDMA) connection type as an
+optional feature enabled at compile time, built either as a dynamically loaded
+module (`make BUILD_RDMA=module`) or into the server binary (`make BUILD_RDMA=yes`).
 
 For bulk transfer of large objects between server memory and client memory with the large object module, see [Valkey Large Object - RDMA Transfers](https://valkey.io/topics/large-object-rdma/).
 That module uses its own RDMA path, which is independent of the connection type on this page.
@@ -24,10 +25,12 @@ RDMA on your server and client machines.
 
 ## Running manually
 
-To run a Valkey server with RDMA mode:
+To run a Valkey server with RDMA mode only (when built with `make BUILD_RDMA=module`;
+omit `--loadmodule` if built with `make BUILD_RDMA=yes`):
 
     ./src/valkey-server --protected-mode no \
-         --loadmodule src/valkey-rdma.so bind=192.168.122.100 port=6379
+         --loadmodule src/valkey-rdma.so \
+         --rdma-bind 192.168.122.100 --rdma-port 6379 --port 0
 
 Bind address/port of RDMA can be modified at runtime using the following command:
 
@@ -36,10 +39,17 @@ Bind address/port of RDMA can be modified at runtime using the following command
 Valkey can run both RDMA and TCP/IP concurrently on the same port:
 
     ./src/valkey-server --protected-mode no \
-         --loadmodule src/valkey-rdma.so bind=192.168.122.100 port=6379 \
+         --loadmodule src/valkey-rdma.so \
+         --rdma-bind 192.168.122.100 --rdma-port 6379 \
          --port 6379
 
-Or append `loadmodule src/valkey-rdma.so bind=192.168.122.100 port=6379` in valkey.conf, then:
+Or configure RDMA directives in `valkey.conf`:
+
+    loadmodule src/valkey-rdma.so
+    rdma-bind 192.168.122.100
+    rdma-port 6379
+
+Then start the server with:
 
     ./src/valkey-server valkey.conf
 
@@ -61,7 +71,7 @@ Or:
 ## Performance tuning
 The RDMA completion queue will use the completion vector to signal completion events
 via hardware interrupts. A large number of hardware interrupts can affect CPU performance.
-It is possible to tune the performance using `rdma-comp-vector`.
+It is possible to tune the performance using `rdma-completion-vector`.
 
 See [RDMA CQ completion vector](https://man7.org/linux/man-pages/man3/ibv_create_cq.3.html)
 

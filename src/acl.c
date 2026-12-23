@@ -4338,6 +4338,7 @@ void authCommand(client *c) {
     int result = ACLAuthenticateUser(c, username, password, &err);
     if (result == AUTH_OK) {
         addReply(c, shared.ok);
+        pubsubRemoveUnauthorizedSubscriptions(c);
     } else if (result == AUTH_ERR) {
         addAuthErrReply(c, err);
     }

@@ -1051,6 +1051,8 @@ typedef struct multiState {
     hashtable **watched_keys_by_db; /* Per-db hashtable for O(1) watched key lookup.
                                        Array of size server.dbnum, lazily allocated.
                                        Each hashtable stores watchedKey* directly. */
+    hashtable *pending_pubsub_auth_unsub[3]; /* Channel, pattern, and shard names removed by
+                                               authentication during EXEC. */
     int transaction_db_id;          /* Currently SELECTed DB id in transaction context */
 } multiState;
 
@@ -1263,6 +1265,7 @@ typedef struct ClientFlags {
     uint64_t in_to_table : 1;              /* This client is in the timeout table. */
     uint64_t protocol_error : 1;           /* Protocol error chatting with it. */
     uint64_t close_after_command : 1;      /* Close after executing commands and writing entire reply. */
+    uint64_t pubsub_resp2_auth_close : 1;   /* Close after RESP2 auth removed subscriptions. */
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t repl_rdbonly : 1;             /* This client is a replica that only wants RDB without replication buffer. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
@@ -4002,6 +4005,7 @@ int pubsubUnsubscribeAllChannels(client *c, int notify);
 int pubsubUnsubscribeShardAllChannels(client *c, int notify);
 void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot);
 int pubsubUnsubscribeAllPatterns(client *c, int notify);
+void pubsubFlushAuthUnsubscribeNotifications(client *c);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
 int pubsubPublishMessageHeld(robj *channel, robj *message, int sharded, long long offset);
@@ -4011,6 +4015,7 @@ int serverPubsubShardSubscriptionCount(void);
 size_t pubsubMemOverhead(client *c);
 void unmarkClientAsPubSub(client *c);
 int pubsubTotalSubscriptions(void);
+void pubsubRemoveUnauthorizedSubscriptions(client *c);
 hashtable *getClientPubSubChannels(client *c);
 hashtable *getClientPubSubShardChannels(client *c);
 void initClientPubSubData(client *c);

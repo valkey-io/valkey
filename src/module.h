@@ -215,6 +215,10 @@ unsigned long moduleNotifyKeyspaceSubscribersCnt(void);
 void firePostExecutionUnitJobs(void);
 bool moduleHasPostExecUnitJobs(void);
 void moduleCallCommandFilters(client *c);
+extern int module_command_result_listeners;
+static inline bool moduleHasCommandResultListeners(void) {
+    return module_command_result_listeners > 0;
+}
 void moduleFireCommandResultEvent(client *c,
                                   struct serverCommand *cmd,
                                   int command_failed,

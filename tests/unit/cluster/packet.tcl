@@ -247,6 +247,15 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
             assert_equal 0 [file_has_pattern $nodes_conf forged]
         }
 
+        # Hostname, human nodename and availability zone of 256 characters.
+        # Save before checking, since the next PING clears an accepted value.
+        foreach ext_type {0 1 8} {
+            send_forged_ping [create_cluster_ping_packet_with_ext $sender $sender_port [expr {$sender_port + 10000}] \
+                $ext_type "forged[string repeat x 250]"] $cluster_port
+            R 0 CLUSTER SAVECONFIG
+            assert_equal 0 [file_has_pattern $nodes_conf forged]
+        }
+
         resume_process [srv -1 pid]
     }
 }

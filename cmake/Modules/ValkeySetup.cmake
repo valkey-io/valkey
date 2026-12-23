@@ -344,6 +344,20 @@ endif()
 # -------------------------------------------------
 # Code Generation section
 # -------------------------------------------------
+# Generated files go to <build>/generated, not src/, so builds leave the source
+# tree unchanged.
+set(VALKEY_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${VALKEY_GENERATED_DIR}")
+
+# Targets that use release.h link valkey_release_header, which carries the
+# include path and the release_header dependency. The sources use <release.h>,
+# so a src/release.h left by the Makefile build is never picked up.
+add_library(valkey_release_header INTERFACE)
+target_include_directories(valkey_release_header INTERFACE "${VALKEY_GENERATED_DIR}")
+# release.h includes "version.h", which lives in src/.
+file(WRITE "${VALKEY_GENERATED_DIR}/version.h.in" "#include \"${CMAKE_SOURCE_DIR}/src/version.h\"\n")
+configure_file("${VALKEY_GENERATED_DIR}/version.h.in" "${VALKEY_GENERATED_DIR}/version.h" COPYONLY)
+
 find_program(PYTHON_EXE python3)
 if (PYTHON_EXE)
     # Python based code generation
@@ -386,8 +400,9 @@ endif ()
 # Generate release.h file (always)
 add_custom_target(
     release_header
-    COMMAND sh -c '${CMAKE_SOURCE_DIR}/src/mkreleasehdr.sh'
+    COMMAND ${CMAKE_COMMAND} -E env "RELEASE_H_DIR=${VALKEY_GENERATED_DIR}" sh "${CMAKE_SOURCE_DIR}/src/mkreleasehdr.sh"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
+add_dependencies(valkey_release_header release_header)
 
 # -------------------------------------------------
 # Code Generation section - end

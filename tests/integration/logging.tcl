@@ -34,8 +34,7 @@ proc check_log_backtrace_for_debug {log_pattern} {
             # Search for thread names (bio_*) which appear on all systems, including Alpine where
             # function names may not be resolved
             assert_equal [count_log_message 0 "bio_"] 5
-            # Verify at least one stack frame was emitted (format: #<n> 0x...)
-            # This format is specific to libbacktrace; execinfo.h uses a different format
+            # Both symbolized and raw libbacktrace frames start with #<n> 0x.
             if {[catch {exec grep -a "initLibbacktraceFrameState" $::VALKEY_SERVER_BIN}] == 0} {
                 assert_range [count_log_message 0 "#. 0x"] 1 999
             }
@@ -47,6 +46,17 @@ proc check_log_backtrace_for_debug {log_pattern} {
 proc check_crash_log {log_pattern} {
     set res [wait_for_log_messages 0 \"$log_pattern\" 0 50 100]
     if {$::verbose} { puts $res }
+}
+
+start_server {} {
+    test "DEBUG LIBBACKTRACE-WAIT-ITERATIONS validates its range" {
+        foreach value {-1 2147483648 9223372036854775808 invalid 1.5} {
+            assert_error "*out of range*" {r debug libbacktrace-wait-iterations $value}
+        }
+        foreach value {0 2147483647 50} {
+            assert_equal OK [r debug libbacktrace-wait-iterations $value]
+        }
+    }
 }
 
 # test the watchdog and the stack trace report from multiple threads
@@ -110,6 +120,31 @@ tags {"valgrind:skip"} {
             r deferred 0
             # make sure the server is still alive
             assert_equal "PONG" [r ping]
+        }
+    }
+
+    if {[catch {exec grep -a "initLibbacktraceFrameState" $::VALKEY_SERVER_BIN}] == 0} {
+        set server_path [tmpdir server4.log]
+        start_server [list overrides [list dir $server_path]] {
+            test "Raw stacktrace generated when libbacktrace symbolization times out" {
+                set pid [s process_id]
+                r debug libbacktrace-wait-iterations 0
+                exec kill -SIGALRM $pid
+                check_log_backtrace_for_debug "*Received SIGALRM*"
+                wait_for_log_messages 0 [list "*libbacktrace symbolization timed out*"] 0 100 100
+                # On musl, unwinding the logging thread (*) can stop before
+                # any frames remain after writeStacktraces skips the handlers.
+                set musl [expr {![catch {exec ldd $::VALKEY_SERVER_BIN} ldd] && [string match {*libc.*musl*} $ldd]}]
+                set lines [split [read_file [srv 0 stdout]] "\n"]
+                foreach i [lsearch -all -glob $lines "*libbacktrace symbolization timed out*"] {
+                    set next [lindex $lines $i+1]
+                    if {$musl && [string match {* \*} [lindex $lines $i-1]] && $next eq ""} {
+                        continue
+                    }
+                    assert_match "#0 0x* <unresolved>" $next
+                }
+                assert_equal "PONG" [r ping]
+            }
         }
     }
 

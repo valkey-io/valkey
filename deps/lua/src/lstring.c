@@ -82,9 +82,9 @@ uint32_t murmur32(const uint8_t* key, size_t len, uint32_t seed) {
   uint32_t hash = seed;
 
   const size_t nblocks = len / 4;
-  const uint32_t* blocks = (const uint32_t*) key;
   for (size_t i = 0; i < nblocks; i++) {
-    uint32_t k = blocks[i];
+    uint32_t k;
+    memcpy(&k, key + i * 4, sizeof(k));
     k *= c1;
     k = (k << r1) | (k >> (32 - r1));
     k *= c2;

@@ -140,6 +140,129 @@ start_server {tags {"introspection"}} {
         assert_match {*calls=1,*} [cmdstat geoadd]
     } {} {needs:config-resetstat}
 
+    test {INCR on a missing key increments keyspace_write_misses} {
+        r flushdb
+        test_defer {r del counter{t}}
+        r config resetstat
+
+        assert_equal 1 [r incr counter{t}]
+        set stats [r info stats]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_hits]
+        assert_equal 1 [getInfoProperty $stats keyspace_write_misses]
+        assert_equal 0 [getInfoProperty $stats keyspace_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_misses]
+    } {} {needs:config-resetstat}
+
+    test {INCR on an existing key increments keyspace_write_hits} {
+        r flushdb
+        test_defer {r del counter{t}}
+        r set counter{t} 10
+        r config resetstat
+
+        assert_equal 11 [r incr counter{t}]
+        set stats [r info stats]
+        assert_equal 1 [getInfoProperty $stats keyspace_write_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_misses]
+        assert_equal 0 [getInfoProperty $stats keyspace_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_misses]
+    } {} {needs:config-resetstat}
+
+    test {GET does not affect keyspace_write_hits or keyspace_write_misses} {
+        r flushdb
+        test_defer {r del k1{t} missing{t}}
+        r set k1{t} v1
+        r config resetstat
+
+        assert_equal v1 [r get k1{t}]
+        assert_equal {} [r get missing{t}]
+        set stats [r info stats]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_misses]
+        assert_equal 1 [getInfoProperty $stats keyspace_hits]
+        assert_equal 1 [getInfoProperty $stats keyspace_misses]
+    } {} {needs:config-resetstat}
+
+    test {Write to an expired key increments keyspace_write_misses} {
+        r flushdb
+        test_defer {r del expkey{t}}
+        r debug set-active-expire 0
+        test_defer {r debug set-active-expire 1}
+
+        r set expkey{t} 10 px 1100
+        lassign [r time] start_sec start_usec
+        set deadline_ms [expr {$start_sec * 1000 + $start_usec / 1000 + 1100}]
+
+        wait_for_condition 50 50 {
+            [eval {
+                lassign [r time] now_sec now_usec
+                expr {$now_sec * 1000 + $now_usec / 1000 > $deadline_ms}
+            }]
+        } else {
+            fail "Server time did not pass expiration deadline"
+        }
+
+
+        r config resetstat
+
+        assert_equal 1 [r incr expkey{t}]
+        set stats [r info stats]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_hits]
+        assert_equal 1 [getInfoProperty $stats keyspace_write_misses]
+        assert_equal 0 [getInfoProperty $stats keyspace_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_misses]
+    } {} {needs:debug needs:config-resetstat}
+
+    test {CONFIG RESETSTAT clears write lookup statistics} {
+        r flushdb
+        test_defer {r del counter{t}}
+        r config resetstat
+
+        r incr counter{t}
+        r incr counter{t}
+
+        set stats [r info stats]
+        assert_equal 1 [getInfoProperty $stats keyspace_write_hits]
+        assert_equal 1 [getInfoProperty $stats keyspace_write_misses]
+
+        r config resetstat
+
+        set stats [r info stats]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_misses]
+    } {} {needs:config-resetstat}
+
+    test {AOF loading does not increment keyspace_write_hits or keyspace_write_misses} {
+        r flushdb
+        test_defer {r del aofkey{t}}
+        test_config_set r appendonly yes
+        wait_for_condition 50 100 {
+            [eval {
+                set info [r info persistence]
+                expr {[getInfoProperty $info aof_rewrite_scheduled] == 0 &&
+                      [getInfoProperty $info aof_rewrite_in_progress] == 0}
+            }]
+        } else {
+            fail "Initial AOF rewrite did not finish"
+        }
+
+
+        r incr aofkey{t}
+        r incr aofkey{t}
+        r config resetstat
+
+        set stats [r info stats]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_misses]
+
+        r debug loadaof
+
+        set stats [r info stats]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_write_misses]
+        assert_equal 0 [getInfoProperty $stats keyspace_hits]
+        assert_equal 0 [getInfoProperty $stats keyspace_misses]
+    } {} {needs:debug needs:config-resetstat}
+
     test {COMMAND COUNT get total number of commands} {
         assert_morethan [r command count] 0
     }

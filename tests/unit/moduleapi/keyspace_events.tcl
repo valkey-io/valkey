@@ -112,6 +112,79 @@ tags "modules" {
             assert_match {*db=0*} [r client info]
         } {} {singledb:skip}
 
+        test {EXEC fires a module-only exec notification} {
+            r del testkeyspace:exec testkeyspace:exec_in_multi
+            r multi
+            r set execnotify 1
+            assert_equal {OK} [r exec]
+            assert_equal 1 [r get testkeyspace:exec]
+            # Transaction state is already cleared when the event is delivered.
+            assert_equal {} [r get testkeyspace:exec_in_multi]
+        }
+
+        test {Empty EXEC still fires exec notification} {
+            r del testkeyspace:exec
+            r multi
+            assert_equal {} [r exec]
+            assert_equal 1 [r get testkeyspace:exec]
+        }
+
+        test {Deferred EXEC replies respect the hard output buffer limit} {
+            set disconnected [s client_output_buffer_limit_disconnections]
+            set client [valkey_client]
+            test_defer [list $client close]
+            with_config client-output-buffer-limit {normal 4096 0 0} {
+                $client multi
+                assert_equal QUEUED [$client echo [string repeat x 8192]]
+                assert_error {I/O error reading reply} {$client exec}
+            }
+            assert_equal [expr {$disconnected + 1}] [s client_output_buffer_limit_disconnections]
+        } {} {logreqres:skip}
+
+        test {DISCARD does not fire exec notification} {
+            r del testkeyspace:exec
+            r multi
+            r set execnotify 1
+            assert_equal {OK} [r discard]
+            assert_equal {} [r get testkeyspace:exec]
+        }
+
+        test {EXECABORT does not fire exec notification} {
+            r del testkeyspace:exec
+            r multi
+            r set execnotify 1
+            catch {r non-existing-command}
+            assert_error {EXECABORT*} {r exec}
+            assert_equal {} [r get testkeyspace:exec]
+        }
+
+        test {WATCH failure does not fire exec notification} {
+            r del testkeyspace:exec
+            r set watched 1
+            r watch watched
+            r set watched 2
+            r multi
+            r incr watched
+            assert_equal {} [r exec]
+            assert_equal {} [r get testkeyspace:exec]
+        }
+
+        test {AOF load does not fire exec notification} {
+            test_config_set r appendonly yes
+            test_config_set r auto-aof-rewrite-percentage 0
+            waitForBgrewriteaof r
+
+            r del testkeyspace:exec
+            r multi
+            r set execnotify 1
+            assert_equal {OK} [r exec]
+            assert_equal 1 [r get testkeyspace:exec]
+
+            r debug loadaof
+            # Replay must not deliver a second exec notification.
+            assert_equal 1 [r get testkeyspace:exec]
+        } {} {needs:debug}
+
         test {COPY restores client DB after module keyspace notification} {
             # COPY fires a copy_to notification on the destination DB. The
             # module subscribes to NOTIFY_GENERIC, and the bug left the client

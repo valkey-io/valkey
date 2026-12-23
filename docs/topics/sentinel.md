@@ -670,6 +670,11 @@ When using the `SENTINEL FAILOVER` command with the `COORDINATED` option, Sentin
 supervises an orderly handover using the `FAILOVER` command between the current
 primary and its selected successor.
 
+Sentinel only selects a replica that the primary lists as online in its `INFO`
+output, because the primary refuses to hand over to any other replica. If the
+primary refuses the handover anyway, Sentinel aborts the failover and lifts the
+write pause right away, and logs a `-failover-abort-refused` event.
+
 Since coordinated failovers can complete very quickly, client libraries must fully implement
 the [Sentinel client protocol](sentinel-clients.md) to handle role changes reliably. Clients
 that rely only on Sentinel pub/sub messages risk reconnecting to the old primary after it has

@@ -160,7 +160,7 @@ int clusterSaveConfigFromBio(sds content, bool do_fsync);
 void clusterSaveConfigOrDie(bool do_fsync);
 int clusterDelSlot(int slot);
 int clusterAddSlot(clusterNode *n, int slot);
-int clusterBumpConfigEpochWithoutConsensus(void);
+int clusterBumpConfigEpochWithoutConsensus(uint64_t epoch_floor);
 void clusterDoBeforeSleep(int flags);
 
 #endif /* __CLUSTER_H */

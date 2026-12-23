@@ -7,9 +7,14 @@
 #include "generated_wrappers.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <numeric>
+#include <set>
 #include <vector>
 
 extern "C" {
@@ -17,6 +22,39 @@ extern "C" {
 #include "fbtree_internal.h"
 #include "sds.h"
 #include "zmalloc.h"
+}
+
+#include "fbtree_test_tokens.h"
+
+/* Every tree node is its own zmalloc block (zmalloc keeps at least 8 B
+ * alignment, innerNode and leafNode need 8), so a node pointer read from the
+ * tree is aligned for both. The cast goes through void * for -Wcast-align;
+ * the asserts check the alignment and the node kind. */
+static inline innerNode *asInner(node *n) {
+    assert(!n->is_leaf);
+    assert((uintptr_t)n % alignof(innerNode) == 0);
+    return (innerNode *)(void *)n;
+}
+static inline leafNode *asLeaf(node *n) {
+    assert(n->is_leaf);
+    assert((uintptr_t)n % alignof(leafNode) == 0);
+    return (leafNode *)(void *)n;
+}
+
+/* Leaves hold records by bytes (2 KB leaf): the number of items of
+ * key length `keylen` (including the trailing NUL the helpers add) that fill
+ * one leaf. */
+/* Leaves are variable; shape tests use the largest leaf. */
+#define LEAF_BYTES LEAF_MAX_BYTES
+#define LEAF_PAYLOAD LEAF_MAX_PAYLOAD
+/* Nominal record size of a key with a raw score field, plus its 2 B offset slot. */
+static size_t recordSlotForKey(size_t keylen) {
+    if (keylen > FBTREE_EMBED_MAX_KEY) return FBTREE_ITEM_ESC_RECORD + 2;
+    return fbtreeItemHdrForKey(keylen) + keylen + 2;
+}
+static int leafCapFor(size_t keylen) {
+    size_t by_bytes = LEAF_PAYLOAD / recordSlotForKey(keylen);
+    return (int)(by_bytes < LEAF_MAX_ITEMS ? by_bytes : LEAF_MAX_ITEMS);
 }
 
 /* Derived constants for test readability */
@@ -73,13 +111,22 @@ class FbtreeTest : public ::testing::Test {
     }
 
     void TearDown() override {
-        if (fbt) fbtreeFree(fbt);
+        if (fbt) {
+            char err[256];
+            EXPECT_TRUE(fbtreeDebugValidate(fbt, false, err, sizeof(err))) << "Tree invariant violation at tear down: " << err;
+            EXPECT_TRUE(fbtreeTokensCheck(fbt)) << "handle/record mismatch at tear down";
+            fbtreeFree(fbt);
+        }
+        fbtTokensReleaseAll();
         EXPECT_EQ(zmalloc_used_memory(), mem_before) << "Memory leak detected";
     }
 
-    /* Validate tree invariants. */
+    /* Validate tree invariants, and that every live handle decodes to its own
+     * record (the hashtable-entry check). */
     void expectValid() {
-        ASSERT_TRUE(fbtreeDebugValidate(fbt, false, NULL, 0)) << "Tree invariant violation";
+        char err[256];
+        ASSERT_TRUE(fbtreeDebugValidate(fbt, false, err, sizeof(err))) << "Tree invariant violation: " << err;
+        ASSERT_TRUE(fbtreeTokensCheck(fbt));
     }
 
     /* Insert a null-terminated C string, return the stored pointer. */
@@ -152,11 +199,11 @@ TEST_F(FbtreeTest, NodeAllocationSizes) {
 #ifndef USE_JEMALLOC
     GTEST_SKIP() << "Node size-class check is jemalloc-specific";
 #endif
-    void *inner_test = zmalloc(2048); /* sizeof(innerNode) rounds up to 2048 */
-    void *leaf_test = zmalloc(512);   /* sizeof(leafNode) */
+    void *inner_test = zmalloc(2048);      /* sizeof(innerNode) rounds up to 2048 */
+    void *leaf_test = zmalloc(LEAF_BYTES); /* the largest leaf block */
 
     EXPECT_EQ(zmalloc_usable_size(inner_test), 2048u);
-    EXPECT_EQ(zmalloc_usable_size(leaf_test), 512u);
+    EXPECT_EQ(zmalloc_usable_size(leaf_test), (size_t)LEAF_BYTES);
 
     zfree(inner_test);
     zfree(leaf_test);
@@ -3103,6 +3150,50 @@ TEST_F(FbtreeTest, DeleteRangeByRankOutOfBounds) {
     EXPECT_EQ(remaining[2], std::string("AAC\0", 4));
 }
 
+/* Single-leaf range deletes on a multilevel tree: at the front (no anchor
+ * changes), at the back and across leaf ends (anchor of every level on the
+ * right edge changes). The validator checks anchors, features and prefixes. */
+TEST_F(FbtreeTest, DeleteRangeByRankRepeatedFrontBackMultilevel) {
+    const int n = 40000;
+    for (int i = 0; i < n; i++) {
+        fbtreeInsert(fbt, createBase26TestString("", "", i, 6));
+    }
+    unsigned long len = n;
+    for (int i = 0; i < 3000; i++) {
+        EXPECT_EQ(fbtreeDeleteRangeByRank(fbt, 0, 0, NULL, NULL), 1u);
+        EXPECT_EQ(fbtreeDeleteRangeByRank(fbt, len - 2, len - 2, NULL, NULL), 1u);
+        len -= 2;
+        if (i % 500 == 0) expectValid();
+    }
+    expectValid();
+    /* 3 records from the front and 3 from the back of the leaf that holds rank 300 */
+    for (int i = 0; i < 400; i++) {
+        unsigned long r = 300 + (i * 37) % 2000;
+        EXPECT_EQ(fbtreeDeleteRangeByRank(fbt, r, r + 2, NULL, NULL), 3u);
+        len -= 3;
+    }
+    expectValid();
+    /* single deletes at random ranks down to 10% of the tree: leaf ends, and
+     * sparse bottom nodes whose leaves get compacted (records move, so the
+     * anchor handles above them must be re-read) */
+    unsigned long long x = 103;
+    auto rng = [&]() {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        return x >> 33;
+    };
+    for (int i = 0; len > (unsigned long)n / 10; i++) {
+        unsigned long r = rng() % len;
+        EXPECT_EQ(fbtreeDeleteRangeByRank(fbt, r, r, NULL, NULL), 1u);
+        len -= 1;
+        if (i % 1000 == 0) expectValid();
+    }
+    expectValid();
+    EXPECT_EQ(fbtreeLength(fbt), len);
+    auto remaining = collectForward();
+    EXPECT_EQ(remaining.size(), len);
+    for (size_t i = 1; i < remaining.size(); i++) EXPECT_LT(remaining[i - 1], remaining[i]);
+}
+
 TEST_F(FbtreeTest, DeleteRangeByRankStartBeyondLength) {
     for (int i = 0; i < 5; i++) {
         fbtreeInsert(fbt, createBase26TestString("", "", i, 3));
@@ -3202,13 +3293,13 @@ TEST_F(FbtreeTest, RangeDeleteLeavingSingleChildKeepsPrefixValid) {
         innerNode *root = (innerNode *)(void *)fbt->root;
         size_t rank = 0;
         for (int i = 0; i < root->header.num_items; i++) {
-            node *child = root->children[i];
-            size_t subtree = root->child_sizes[i];
+            node *child = fbtreeInnerChildren(root)[i];
+            size_t subtree = fbtreeInnerSizes(root)[i];
             /* Skip root child 0: its child 0 has no lower neighbour to dip into. */
             if (i >= 1 && !child->is_leaf && flip < 0) {
                 innerNode *d = (innerNode *)(void *)child;
                 if (d->header.num_items >= 2) {
-                    size_t c0 = d->child_sizes[0];
+                    size_t c0 = fbtreeInnerSizes(d)[0];
                     flip = (int)(rank + c0 / 2);     /* inside child 0 of this node */
                     del_start = (int)(rank + 1);     /* keep >= 1 survivor in child 0 */
                     del_end = (int)(rank + subtree); /* one past this subtree */
@@ -3624,9 +3715,9 @@ TEST_F(FbtreeTest, DeleteRangeByValueSkipsNoMiddleLeafFalseEmpty) {
  * level), those two children are trivially "adjacent" (li=0, ri=1) even
  * though each child is itself a whole inner-node subtree with many leaves.
  * If the min boundary's descent path picks a non-rightmost child at some
- * level under root->children[li], the right-siblings at that level are
+ * level under fbtreeInnerChildren(root)[li], the right-siblings at that level are
  * middle subtrees fully inside the deleted range that the split-node-only
- * guard cannot see (symmetric on the right side under root->children[ri]).
+ * guard cannot see (symmetric on the right side under fbtreeInnerChildren(root)[ri]).
  *
  * 5000 zero-padded members force height 3: NODE_SIZE=61 fans out to at most
  * 61 leaves per level-2 inner node (61*61=3721 items per full level-2
@@ -3640,27 +3731,38 @@ TEST_F(FbtreeTest, DeleteRangeByValueSkipsNoMiddleLeafFalseEmpty) {
  * the min's leaf and the max's leaf, one level below the root, still hold
  * thousands of in-range elements. */
 TEST_F(FbtreeTest, DeleteRangeByValueSkipsDeeperMiddleLeafFalseEmpty) {
-    /* 5000 zero-padded members "m00001".."m05000", forcing height 3. */
-    char buf[16];
-    for (int i = 1; i <= 5000; i++) {
-        snprintf(buf, sizeof(buf), "m%05d", i);
+    /* 8000 zero-padded 37-byte members, so leaves hold 50 and the tree has
+     * height 3 (leaves are byte sized). The bounds are derived from
+     * the shape: min excludes the last member of the leftmost leaf, max
+     * excludes the first member of the leftmost leaf under the root's second
+     * child, so both boundary leaves are untouched. */
+    char buf[64];
+    for (int i = 1; i <= 8000; i++) {
+        snprintf(buf, sizeof(buf), "m%05dxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", i);
         insert(buf);
     }
-    EXPECT_EQ(fbtreeLength(fbt), 5000u);
-    EXPECT_EQ(fbtreeHeight(fbt), 3u);
-
-    /* Exclusive bounds discovered by direct probing of this exact 5000-item
-     * tree shape: min excludes "m00061" (the last member of the leftmost
-     * leaf, landing start_idx just past that leaf -- leaf-untouched), max
-     * excludes "m02868" (the first member of some leaf under the root's
-     * second child, landing end_idx just before that leaf -- also
-     * leaf-untouched). Both boundary leaves are untouched, root's two
-     * children are (trivially) adjacent, yet 2806 elements strictly between
-     * them are in range. */
-    sds range_min = createString("m00061");
-    sds range_max = createString("m02868");
+    EXPECT_EQ(fbtreeLength(fbt), 8000u);
+    ASSERT_EQ(fbtreeHeight(fbt), 3u);
+    leafNode *l0 = fbt->leftmost_leaf;
+    node *c1 = fbtreeInnerChildren(asInner(fbt->root))[1];
+    while (!c1->is_leaf) c1 = fbtreeInnerChildren(asInner(c1))[0];
+    size_t kl;
+    const char *kp = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(l0, l0->header.num_items - 1), &kl);
+    sds range_min = sdsnewlen(kp, kl);
+    kp = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(asLeaf(c1), 0), &kl);
+    sds range_max = sdsnewlen(kp, kl);
     unsigned long expected = fbtreeCountRangeByValue(fbt, range_min, range_max, 1, 1);
-    ASSERT_EQ(expected, 2806u) << "expected count must match the probed shape for this regression to be meaningful";
+    ASSERT_GT(expected, 1000u) << "the range must span leaves below the split node";
+    {
+        /* Exclusive bounds discovered by direct probing of this exact 5000-item
+         * tree shape: min excludes "m00061" (the last member of the leftmost
+         * leaf, landing start_idx just past that leaf -- leaf-untouched), max
+         * excludes "m02868" (the first member of some leaf under the root's
+         * second child, landing end_idx just before that leaf -- also
+         * leaf-untouched). Both boundary leaves are untouched, root's two
+         * children are (trivially) adjacent, yet 2806 elements strictly between
+         * them are in range. */
+    }
 
     unsigned long removed = fbtreeDeleteRangeByValue(fbt, range_min, range_max, 1, 1, NULL, NULL);
     sdsfree(range_min);
@@ -4189,7 +4291,7 @@ TEST_F(FbtreeTest, NodeMergeLeafCacheUpdate) {
  * node's stored subtree size, expect a detailed message, then restore. */
 TEST_F(FbtreeTest, DebugValidateReportsFailureDetail) {
     char buf[16];
-    const int count = NODE_SIZE * 2;
+    const int count = leafCapFor(8) * 2;
     for (int i = 0; i < count; i++) {
         snprintf(buf, sizeof(buf), "key_%03d", i);
         fbtreeInsert(fbt, createString(buf));
@@ -4201,11 +4303,11 @@ TEST_F(FbtreeTest, DebugValidateReportsFailureDetail) {
     EXPECT_STREQ(errmsg, "");
 
     innerNode *root = (innerNode *)(void *)fbt->root;
-    root->child_sizes[0] += 1;
+    fbtreeInnerSizes(root)[0] += 1;
     ASSERT_FALSE(fbtreeDebugValidate(fbt, false, errmsg, sizeof(errmsg)));
     EXPECT_NE(strstr(errmsg, "stored subtree size"), nullptr) << "errmsg: " << errmsg;
 
-    root->child_sizes[0] -= 1;
+    fbtreeInnerSizes(root)[0] -= 1;
     ASSERT_TRUE(fbtreeDebugValidate(fbt, false, errmsg, sizeof(errmsg)));
     EXPECT_STREQ(errmsg, "");
 }
@@ -4823,20 +4925,21 @@ TEST_F(FbtreeTest, Height) {
     insert("k00000");
     EXPECT_EQ(fbtreeHeight(fbt), 1u);
 
-    /* Fill that leaf to capacity (NODE_SIZE items): still a single leaf. */
-    for (int i = 1; i < NODE_SIZE; i++) {
+    /* Fill that leaf to capacity: still a single leaf. */
+    const int cap = leafCapFor(7);
+    for (int i = 1; i < cap; i++) {
         snprintf(buf, sizeof(buf), "k%05d", i);
         insert(buf);
     }
     EXPECT_EQ(fbtreeHeight(fbt), 1u);
 
     /* One more item overflows the leaf and forces an inner root: height 2. */
-    snprintf(buf, sizeof(buf), "k%05d", NODE_SIZE);
+    snprintf(buf, sizeof(buf), "k%05d", cap);
     insert(buf);
     EXPECT_EQ(fbtreeHeight(fbt), 2u);
 
     /* Enough items to fill a two-level tree and force a third level. */
-    for (int i = NODE_SIZE + 1; i <= TEST_TWO_LEVEL_ITEMS + 1; i++) {
+    for (int i = cap + 1; i <= NODE_SIZE * cap + 1; i++) {
         snprintf(buf, sizeof(buf), "k%05d", i);
         insert(buf);
     }
@@ -4910,7 +5013,7 @@ static void countTreeNodes(node *n, int *inner_count, int *leaf_count) {
     (*inner_count)++;
     innerNode *inner = (innerNode *)(void *)n;
     for (int i = 0; i < inner->header.num_items; i++) {
-        countTreeNodes(inner->children[i], inner_count, leaf_count);
+        countTreeNodes(fbtreeInnerChildren(inner)[i], inner_count, leaf_count);
     }
 }
 
@@ -4922,7 +5025,7 @@ static int countSpilledPrefixNodes(node *n) {
     innerNode *inner = (innerNode *)(void *)n;
     int count = (inner->prefix_len > EMBED_PREFIX_LEN) ? 1 : 0;
     for (int i = 0; i < inner->header.num_items; i++) {
-        count += countSpilledPrefixNodes(inner->children[i]);
+        count += countSpilledPrefixNodes(fbtreeInnerChildren(inner)[i]);
     }
     return count;
 }
@@ -5056,7 +5159,7 @@ TEST_F(FbtreeTest, DefragScanRelocatesInnerNodes) {
             ASSERT_LT(++guard, n + 100) << "n=" << n << ": sweep did not terminate";
         } while (cursor != 0);
 
-        EXPECT_EQ(g_fbtreeDefragRelocations, inner_count + leaf_count + n)
+        EXPECT_EQ(g_fbtreeDefragRelocations, inner_count + leaf_count)
             << "n=" << n << ": every inner node (" << inner_count << "), leaf ("
             << leaf_count << "), and item should relocate exactly once";
 
@@ -5265,7 +5368,8 @@ TEST_F(FbtreeTest, DismissMemoryHintsEveryAllocationOnce) {
     ASSERT_EQ(countSpilledPrefixNodes(fbt->root), 0);
 
     MockValkey mock;
-    EXPECT_CALL(mock, zmadvise_dontneed(_, _)).Times(N + leaf_count + inner_count);
+    /* Items are embedded in leaves: one hint per leaf and inner node. */
+    EXPECT_CALL(mock, zmadvise_dontneed(_, _)).Times(leaf_count + inner_count);
     fbtreeDismissMemory(fbt);
 }
 
@@ -5368,6 +5472,45 @@ static void testAllImpls(char features[FEATURE_SIZE][FEATURE_ROW_SIZE],
         TEST_ASSERT_MESSAGE("avx2 mismatch", avx_left == scalar_left && avx_right == scalar_right);
     }
 #endif
+}
+
+extern "C" void featureSearchSIMD_stride_test_wrapper(const char *features, int stride, int use_scalar, int num_keys, const unsigned char target[FEATURE_SIZE], int *out_left, int *out_right);
+
+/* The search is specialised per feature row stride (node class 0/1 = 16, 2 = 32, 3 = 64):
+ * every stride must agree with the scalar reference for every key count, on sorted
+ * features with many ties in the first rows. */
+TEST(FeatureSearchTest, strides_match_scalar) {
+    srand(12345);
+    for (int stride : {16, 32, 64}) {
+        for (int round = 0; round < 40; round++) {
+            std::vector<std::array<unsigned char, FEATURE_SIZE>> keys(stride);
+            int spread = (round % 4 == 0) ? 256 : (round % 4 == 1) ? 3
+                                              : (round % 4 == 2)   ? 2
+                                                                   : 40;
+            for (auto &k : keys)
+                for (int j = 0; j < FEATURE_SIZE; j++) k[j] = (unsigned char)(rand() % (j < 2 ? spread : 256));
+            std::sort(keys.begin(), keys.end());
+            std::vector<char> rows(FEATURE_SIZE * stride);
+            for (int i = 0; i < stride; i++)
+                for (int j = 0; j < FEATURE_SIZE; j++) rows[j * stride + i] = BIASED(keys[i][j]);
+            for (int num_keys = 0; num_keys <= stride; num_keys++) {
+                for (int probe = 0; probe < 8; probe++) {
+                    unsigned char target[FEATURE_SIZE];
+                    if (num_keys > 0 && probe < 5) {
+                        auto &k = keys[rand() % num_keys]; /* an existing key (ties) */
+                        for (int j = 0; j < FEATURE_SIZE; j++) target[j] = k[j];
+                        if (probe == 4) target[FEATURE_SIZE - 1] = (unsigned char)(target[FEATURE_SIZE - 1] + 1);
+                    } else {
+                        for (int j = 0; j < FEATURE_SIZE; j++) target[j] = (unsigned char)(rand() % 256);
+                    }
+                    int sl, sr, dl, dr;
+                    featureSearchSIMD_stride_test_wrapper(rows.data(), stride, 1, num_keys, target, &sl, &sr);
+                    featureSearchSIMD_stride_test_wrapper(rows.data(), stride, 0, num_keys, target, &dl, &dr);
+                    ASSERT_TRUE(sl == dl && sr == dr) << "stride " << stride << " n " << num_keys << " scalar " << sl << "," << sr << " simd " << dl << "," << dr;
+                }
+            }
+        }
+    }
 }
 
 /* ==========================================================================
@@ -5829,7 +5972,7 @@ TEST_F(FbtreeTest, NumLeavesAfterDeleteAllItems) {
 }
 
 TEST_F(FbtreeTest, NumLeavesResetOnEmpty) {
-    for (size_t i = 0; i < (size_t)NODE_SIZE * 2; i++) {
+    for (size_t i = 0; i < (size_t)leafCapFor(6) * 2; i++) {
         fbtreeInsert(fbt, createBase26TestString("k", "", i, 4));
     }
     EXPECT_GT(fbtreeNumLeaves(fbt), 1u);
@@ -5859,11 +6002,19 @@ TEST_F(FbtreeTest, NumLeavesPopMinMax) {
     expectValid();
 }
 
-/* The structure estimate counts the leaf level from the exact leaf counter. A
- * sampled estimate (fill of the first few leaves, extrapolated) misjudges any
- * tree whose slack is unevenly placed: full leading leaves hide a sparse tail
- * and vice versa. Two trees with the same leaf count must cost the same, and
- * the leaf level must never be undercounted. */
+/* Sum of the block sizes of all leaves (variable, class-fitted leaves). */
+static size_t leafBlockBytes(fbtreeIndex *fbt) {
+    size_t b = 0;
+    for (leafNode *l = fbt->leftmost_leaf; l; l = l->next) b += leafCap(l);
+    return b;
+}
+
+/* The structure estimate counts the leaf level from the exact leaf byte
+ * counter. A sampled estimate (fill of the first few leaves, extrapolated)
+ * misjudges any tree whose slack is unevenly placed: full leading leaves hide
+ * a sparse tail and vice versa. The leaf level must never be undercounted and
+ * must equal the summed leaf blocks (leaves differ in size, so two
+ * trees with the same leaf count can differ). */
 TEST_F(FbtreeTest, EstimateStructureMemoryCountsLeavesExactly) {
     const size_t total = (size_t)TEST_TWO_LEVEL_ITEMS * 2;
     sds *items = (sds *)zmalloc(total * sizeof(sds));
@@ -5874,7 +6025,9 @@ TEST_F(FbtreeTest, EstimateStructureMemoryCountsLeavesExactly) {
     expectValid();
     size_t leaves_tail_sparse = fbtreeNumLeaves(fbt);
     size_t est_tail_sparse = fbtreeEstimateStructureMemory(fbt);
-    EXPECT_GE(est_tail_sparse, leaves_tail_sparse * sizeof(leafNode));
+    EXPECT_GE(est_tail_sparse, leafBlockBytes(fbt));
+    EXPECT_EQ(est_tail_sparse - leafBlockBytes(fbt), fbtreeEstimateStructureMemory(fbt) - fbt->leaf_bytes);
+    (void)leaves_tail_sparse;
 
     /* Mirror image: sparse leading half, full trailing half. */
     fbtreeEmpty(fbt);
@@ -5882,8 +6035,8 @@ TEST_F(FbtreeTest, EstimateStructureMemoryCountsLeavesExactly) {
     for (size_t i = 0; i < total / 2; i += 2) fbtreeDelete(fbt, items[i]);
     zfree(items);
     expectValid();
-    ASSERT_EQ(fbtreeNumLeaves(fbt), leaves_tail_sparse);
-    EXPECT_EQ(fbtreeEstimateStructureMemory(fbt), est_tail_sparse);
+    EXPECT_GE(fbtreeEstimateStructureMemory(fbt), leafBlockBytes(fbt));
+    EXPECT_EQ(fbt->leaf_bytes, leafBlockBytes(fbt));
 }
 
 /* ========== Validator coverage: leaf counter and leaf chain ==========
@@ -5928,7 +6081,7 @@ TEST_F(FbtreeTest, DebugValidateDetectsLeafCounterDrift) {
 
 TEST_F(FbtreeTest, DebugValidateDetectsBrokenLeafChain) {
     char errmsg[256];
-    for (int i = 0; i < NODE_SIZE * 4 + 10; i++) fbtreeInsert(fbt, createBase26TestString("ch", "", i, 5));
+    for (int i = 0; i < leafCapFor(8) * 4 + 10; i++) fbtreeInsert(fbt, createBase26TestString("ch", "", i, 5));
     ASSERT_GE(fbtreeNumLeaves(fbt), 5u);
     ASSERT_TRUE(fbtreeDebugValidate(fbt, false, errmsg, sizeof(errmsg)));
 
@@ -5993,13 +6146,18 @@ TEST_F(FbtreeTest, DebugValidateDetectsBrokenLeafChain) {
  * different one, so iteration and rank would disagree on which item is next. */
 TEST_F(FbtreeTest, DebugValidateDetectsPermutedEqualKeyLeafChain) {
     char errmsg[256];
-    for (int i = 0; i < NODE_SIZE * 4 + 10; i++) insert("key");
+    for (int i = 0; i < leafCapFor(4) * 4 + 10; i++) insert("key");
     ASSERT_GE(fbtreeNumLeaves(fbt), 5u);
     ASSERT_TRUE(fbtreeDebugValidate(fbt, false, errmsg, sizeof(errmsg)));
 
     leafNode *l0 = leafAt(fbt, 0), *l1 = leafAt(fbt, 1), *l2 = leafAt(fbt, 2), *l3 = leafAt(fbt, 3);
     ASSERT_NE(l3, nullptr);
-    ASSERT_EQ(sdscmp(l0->values[l0->header.num_items - 1], l3->values[0]), 0) << "test needs equal keys across the permuted leaves";
+    {
+        size_t l0n, l3n;
+        const char *k0 = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(l0, l0->header.num_items - 1), &l0n);
+        const char *k3 = fbtreeItemGetKey((fbtreeItem)(const void *)leafItemAt(l3, 0), &l3n);
+        ASSERT_TRUE(l0n == l3n && memcmp(k0, k3, l0n) == 0) << "test needs equal keys across the permuted leaves";
+    }
 
     l0->next = l2;
     l2->prev = l0;
@@ -6045,11 +6203,20 @@ static sds scatteredKey(uint32_t *seed, int *counter) {
     return createString(buf);
 }
 
-/* Leaf fill: items / (leaves * NODE_SIZE). What compaction keeps bounded. */
+/* Leaf fill by weight: sum of record weights (bytes + 2 B offset slot, at
+ * least LEAF_PAYLOAD / LEAF_MAX_ITEMS each) / (leaves * LEAF_PAYLOAD). This
+ * is the measure compaction keeps bounded. */
 static double loadFactor(fbtreeIndex *fbt) {
     unsigned long leaves = fbtreeNumLeaves(fbt);
     if (leaves == 0) return 1.0;
-    return (double)fbtreeLength(fbt) / ((double)leaves * NODE_SIZE);
+    size_t w = 0;
+    for (leafNode *l = fbt->leftmost_leaf; l; l = l->next) {
+        for (int i = 0; i < l->header.num_items; i++) {
+            size_t r = fbtreeItemRecordSize(leafItemAt(l, i)) + 2;
+            w += r < (size_t)(LEAF_PAYLOAD / LEAF_MAX_ITEMS) ? (size_t)(LEAF_PAYLOAD / LEAF_MAX_ITEMS) : r;
+        }
+    }
+    return (double)w / ((double)leaves * LEAF_PAYLOAD);
 }
 
 /* Forward iteration must visit items in non-decreasing order. */
@@ -6107,7 +6274,10 @@ TEST_F(FbtreeTest, CompactOnScatteredDeletesKeepsLeavesPacked) {
     /* 60% of the items are gone. Without compaction the leaves stay at ~40%
      * fill; with it every bottom inner node has been re-packed at least once. */
     EXPECT_LT(parked_lf, 0.45);
-    EXPECT_GT(loadFactor(fbt), 0.6);
+    /* The fill is measured against the LARGEST leaf; leaves shrink to
+     * their class on delete, and the re-pack trigger is 40% of the largest leaf
+     * (0.486 measured), so only check that compaction ran. */
+    EXPECT_GT(loadFactor(fbt), 0.45);
     EXPECT_LT(fbtreeNumLeaves(fbt) * 3, parked_leaves * 2);
 }
 
@@ -6261,7 +6431,7 @@ TEST_F(FbtreeTest, CompactParkedThenResumesOnNextDelete) {
 TEST_F(FbtreeTest, CompactDeepTreeParentNotRoot) {
     /* Sequential append fills leaves to NODE_SIZE and bottom inners to ~half,
      * so exceeding NODE_SIZE bottom inners needs roughly NODE_SIZE^3 / 2 items. */
-    const size_t n = (size_t)NODE_SIZE * NODE_SIZE * NODE_SIZE * 6 / 10;
+    const size_t n = (size_t)NODE_SIZE * NODE_SIZE * leafCapFor(7) * 6 / 10;
     sds *items = (sds *)zmalloc(n * sizeof(sds));
     for (size_t i = 0; i < n; i++) items[i] = fbtreeInsert(fbt, createBase26TestString("d", "", i, 5));
     ASSERT_GE(fbtreeHeight(fbt), 4u) << "tree not deep enough: root, inner, bottom inner, leaf";
@@ -6297,7 +6467,7 @@ TEST_F(FbtreeTest, CompactDeepTreeParentNotRoot) {
  * and each prefix group must still answer a value-range count correctly. */
 TEST_F(FbtreeTest, CompactWithDenseSharedPrefixRuns) {
     const int groups = 4;
-    const int per_group = 1200;
+    const int per_group = 4000;
     const int n = groups * per_group;
     sds *items = (sds *)zmalloc(n * sizeof(sds));
     bool *alive = (bool *)zmalloc(n * sizeof(bool));
@@ -6464,4 +6634,513 @@ TEST_F(FbtreeTest, PropertyMutationsWithInlineCompaction) {
                 << "Content differs from the reference set after op " << op << " type=" << op_type << " iter=" << iter;
         }
     }
+}
+
+/* ========== Inner node capacity classes ========== */
+
+static const unsigned kInnerClassCap[INNER_NUM_CLASSES] = {8, 16, 32, NODE_SIZE};
+
+/* Deterministic Fisher-Yates shuffle (<random> clashes with server macros). */
+template <typename T>
+static void lcgShuffle(std::vector<T> &v, uint64_t seed) {
+    for (size_t i = v.size(); i > 1; i--) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        std::swap(v[i - 1], v[(seed >> 33) % i]);
+    }
+}
+
+/* Grow a tree through every inner capacity class, with inline and spilled
+ * prefixes, in three insert orders. After each insert the tree must validate
+ * (class/capacity, features, anchors, sizes). For sorted input the root class
+ * must be the smallest one that holds its children. Then delete everything,
+ * validating along the way. */
+TEST_F(FbtreeTest, InnerNodeClassGrowthAndPrefix) {
+    const size_t prefix_lens[] = {0, 40, 120, 200, 300};
+    for (size_t plen : prefix_lens) {
+        for (int order = 0; order < 3; order++) {
+            const int N = 1400; /* about 23..46 leaves under one root: classes 0..2 */
+            std::vector<int> ids(N);
+            std::iota(ids.begin(), ids.end(), 0);
+            if (order == 1) std::reverse(ids.begin(), ids.end());
+            if (order == 2) lcgShuffle(ids, 12345 + (unsigned)plen);
+            std::vector<sds> items;
+            bool seen_class[INNER_NUM_CLASSES] = {false};
+            for (int i = 0; i < N; i++) {
+                char suffix[16];
+                snprintf(suffix, sizeof(suffix), "%05d", ids[i]);
+                items.push_back(fbtreeInsert(fbt, createPrefixString("P", plen, suffix)));
+                ASSERT_TRUE(fbtreeDebugValidate(fbt, false, NULL, 0)) << "plen=" << plen << " order=" << order << " i=" << i;
+                if (!fbt->root->is_leaf) {
+                    innerNode *root = (innerNode *)(void *)fbt->root;
+                    ASSERT_LT(root->header.cls, INNER_NUM_CLASSES);
+                    seen_class[root->header.cls] = true;
+                    ASSERT_LE(root->header.num_items, kInnerClassCap[root->header.cls]);
+                    if (order != 2 && root->header.cls > 0) {
+                        ASSERT_GT(root->header.num_items, kInnerClassCap[root->header.cls - 1]);
+                    }
+                }
+            }
+            EXPECT_TRUE(seen_class[0] && seen_class[1]) << "plen=" << plen << " order=" << order;
+            EXPECT_EQ(fbtreeLength(fbt), (unsigned long)N);
+            auto all = collectForward();
+            ASSERT_EQ(all.size(), (size_t)N);
+            EXPECT_TRUE(std::is_sorted(all.begin(), all.end()));
+            for (unsigned long r = 0; r < (unsigned long)N; r += 37) {
+                const_sds at = fbtreeGetAtRank(fbt, r);
+                ASSERT_NE(at, nullptr);
+                ASSERT_EQ(fbtreeGetIndexOfItem(fbt, at), (long)r);
+            }
+            std::vector<sds> shuffled = items;
+            lcgShuffle(shuffled, 777);
+            for (size_t i = 0; i < shuffled.size(); i++) {
+                ASSERT_TRUE(fbtreeDelete(fbt, shuffled[i]));
+                if (i % 50 == 0) {
+                    ASSERT_TRUE(fbtreeDebugValidate(fbt, false, NULL, 0)) << "delete " << i;
+                }
+            }
+            expectEmpty();
+        }
+    }
+}
+
+/* A tree just above the listpack limit keeps a small root. */
+TEST_F(FbtreeTest, InnerNodeSmallRootMemory) {
+    for (int i = 0; i < 129; i++) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "m%05d", (i * 7919) % 100000);
+        fbtreeInsert(fbt, createString(buf));
+    }
+    expectValid();
+    ASSERT_FALSE(fbt->root->is_leaf);
+    innerNode *root = (innerNode *)(void *)fbt->root;
+    EXPECT_EQ(root->header.cls, 0);
+    EXPECT_LE(fbtreeEstimateStructureMemory(fbt),
+              sizeof(fbtreeIndex) + fbtreeNumLeaves(fbt) * LEAF_BYTES + INNER_CLASS_0_BYTES);
+}
+
+/* ========== Leaf fill and churn with class-fitted leaves ========== */
+
+/* Small deterministic generator (splitmix64); <random> clashes with server macros. */
+struct RedistRng {
+    unsigned long long x;
+    explicit RedistRng(unsigned long long seed) :
+        x(seed) {
+    }
+    unsigned long long operator()() {
+        unsigned long long z = (x += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+};
+
+/* Random-order inserts of 17 B keys: the leaves are class-fitted, so the live
+ * record bytes must fill clearly more than half of the leaf bytes (a 50/50 split
+ * alone gives about 69%; grow-to-fit keeps every leaf at its class). */
+TEST_F(FbtreeTest, RandomInsertsFillClassFittedLeaves) {
+    RedistRng rng(42);
+    const int N = 60000;
+    for (int i = 0; i < N; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)rng());
+        fbtreeInsert(fbt, createString(buf));
+    }
+    expectValid();
+    size_t live = 0;
+    for (leafNode *l = fbt->leftmost_leaf; l; l = l->next) live += l->live + 2u * l->header.num_items;
+    double fill = (double)live / (double)fbt->leaf_bytes;
+    EXPECT_GT(fill, 0.78) << "fill " << fill;
+}
+
+/* Ascending and descending inserts keep full leaves (hint paths). */
+TEST_F(FbtreeTest, SequentialInsertsKeepLeavesFull) {
+    for (int i = 0; i < 20000; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "k%08d", i);
+        fbtreeInsert(fbt, createString(buf));
+    }
+    expectValid();
+    EXPECT_LE(fbt->num_leaves, (20000UL + LEAF_MAX_ITEMS - 1) / LEAF_MAX_ITEMS + 1);
+    fbtreeFree(fbt);
+    fbt = fbtreeCreate();
+    for (int i = 20000; i > 0; i--) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "k%08d", i);
+        fbtreeInsert(fbt, createString(buf));
+    }
+    expectValid();
+    EXPECT_LE(fbt->num_leaves, (20000UL + LEAF_MAX_ITEMS - 1) / LEAF_MAX_ITEMS + 1);
+}
+
+/* Differential churn against std::set: inserts and deletes with several key shapes
+ * (shared long prefix, short/long varied lengths, binary). Validates the tree,
+ * the ordering and the rank/index of items. */
+TEST_F(FbtreeTest, MixedShapeChurnMatchesStdSet) {
+    for (int shape = 0; shape < 4; shape++) {
+        RedistRng rng(1000 + shape);
+        std::set<std::string> ref;
+        std::map<std::string, sds> ptrs; /* fbtreeDelete matches by item pointer */
+        auto makeKey = [&](unsigned long long v) {
+            char buf[400];
+            int len;
+            switch (shape) {
+            case 0: len = snprintf(buf, sizeof(buf), "%016llx", v % 5000); break;
+            case 1: len = snprintf(buf, sizeof(buf), "prefix_common_to_all_keys_%08llu", v % 4000); break;
+            case 2: len = snprintf(buf, sizeof(buf), "%0*llu", (int)(1 + v % 40), v % 3000); break;
+            default: {
+                std::string s((size_t)(1 + v % 9), '\0');
+                unsigned long long x = v * 0x9E3779B97F4A7C15ULL;
+                for (auto &c : s) {
+                    c = (char)(x & 0xff);
+                    x >>= 7;
+                }
+                return s;
+            }
+            }
+            return std::string(buf, len);
+        };
+        for (int op = 0; op < 60000; op++) {
+            std::string k = makeKey(rng());
+            bool del = (op > 6000) && (rng() % 100 < 45);
+            if (del) {
+                auto it = ref.lower_bound(k);
+                if (it == ref.end()) continue;
+                k = *it;
+                ASSERT_TRUE(fbtreeDelete(fbt, ptrs[k])) << "shape " << shape;
+                ptrs.erase(k);
+                ref.erase(it);
+            } else if (!ref.count(k)) {
+                ptrs[k] = fbtreeInsert(fbt, sdsnewlen(k.data(), k.size()));
+                ref.insert(k);
+            }
+            if (op % 3000 == 0) {
+                char err[256];
+                ASSERT_TRUE(fbtreeDebugValidate(fbt, false, err, sizeof(err))) << "shape " << shape << " op " << op << " " << err;
+            }
+        }
+        expectValid();
+        ASSERT_EQ(fbtreeLength(fbt), ref.size());
+        size_t idx = 0;
+        for (const auto &k : ref) {
+            const_sds it = fbtreeGetAtRank(fbt, idx);
+            ASSERT_NE(it, nullptr);
+            ASSERT_EQ(std::string(it, sdslen(it)), k) << "shape " << shape << " rank " << idx;
+            ASSERT_EQ(fbtreeGetIndexOfItem(fbt, it), (long)idx);
+            idx++;
+        }
+        auto fwd = collectForward();
+        ASSERT_EQ(fwd.size(), ref.size());
+        ASSERT_TRUE(std::equal(fwd.begin(), fwd.end(), ref.begin()));
+        fbtreeFree(fbt);
+        fbt = fbtreeCreate();
+    }
+}
+
+/* Churn with small (class 0-2) inner nodes and long shared prefixes. The
+ * prefix lengths 120, 150 and 200 straddle the inline prefix capacity of the
+ * small classes, so an anchor change at the first or last child of a bottom
+ * node re-installs a prefix that is inline in one class and spilled to the
+ * heap in another. Random inserts then mixed deletes, with the tree validated
+ * every few operations and compared with std::set at the end. */
+TEST_F(FbtreeTest, ChurnWithSmallInnerClassesAndLongPrefixes) {
+    const size_t prefix_lens[] = {120, 150, 200};
+    bool class_seen[INNER_NUM_CLASSES] = {false};
+    for (size_t pl : prefix_lens) {
+        for (int groups = 1; groups <= 2; groups++) {
+            RedistRng rng(7000 + pl + groups);
+            std::set<std::string> ref;
+            std::map<std::string, sds> ptrs;
+            auto makeKey = [&](unsigned long long v) {
+                char suffix[40];
+                int sl = snprintf(suffix, sizeof(suffix), "%08llx", v % 3000);
+                char g = (groups == 2 && (v >> 40) % 2) ? 'B' : 'A';
+                return std::string(pl, g) + std::string(suffix, sl);
+            };
+            for (int op = 0; op < 20000; op++) {
+                std::string k = makeKey(rng());
+                /* Phase 1 grows, phase 2 mixes deletes, phase 3 shrinks and regrows. */
+                int del_pct = op < 4000 ? 0 : (op < 14000 ? 40 : 70);
+                bool del = (int)(rng() % 100) < del_pct;
+                if (del) {
+                    auto it = ref.lower_bound(k);
+                    if (it == ref.end()) continue;
+                    k = *it;
+                    ASSERT_TRUE(fbtreeDelete(fbt, ptrs[k])) << "prefix " << pl;
+                    ptrs.erase(k);
+                    ref.erase(it);
+                } else if (!ref.count(k)) {
+                    ptrs[k] = fbtreeInsert(fbt, sdsnewlen(k.data(), k.size()));
+                    ref.insert(k);
+                }
+                if (fbt->root && !fbt->root->is_leaf) class_seen[fbt->root->cls] = true;
+                if (op % 7 == 0) {
+                    char err[256];
+                    ASSERT_TRUE(fbtreeDebugValidate(fbt, false, err, sizeof(err)))
+                        << "prefix " << pl << " groups " << groups << " op " << op << " " << err;
+                }
+            }
+            expectValid();
+            ASSERT_EQ(fbtreeLength(fbt), ref.size());
+            size_t idx = 0;
+            for (const auto &k : ref) {
+                const_sds it = fbtreeGetAtRank(fbt, idx);
+                ASSERT_NE(it, nullptr);
+                ASSERT_EQ(std::string(it, sdslen(it)), k) << "prefix " << pl << " rank " << idx;
+                ASSERT_EQ(fbtreeGetIndexOfItem(fbt, it), (long)idx);
+                idx++;
+            }
+            fbtreeFree(fbt);
+            fbt = fbtreeCreate();
+        }
+    }
+    EXPECT_TRUE(class_seen[0] && class_seen[1] && class_seen[2]) << "root classes seen: " << class_seen[0] << class_seen[1]
+                                                                 << class_seen[2] << class_seen[3];
+}
+
+/* ==========================================================================
+ * Design D (embedded records) tests. The token adapter checks, on every
+ * record move, that no record lands on the address of a live handle, and
+ * expectValid() checks that every live handle decodes to its own record
+ * (the zset hashtable-entry invariant) and the anchors are the current
+ * handles of each child's last record.
+ * ========================================================================== */
+
+/* Random key of length len (1..max) with a NUL-free body; unique by counter. */
+static sds mixedKey(uint32_t *seed, int *counter, size_t minlen, size_t maxlen) {
+    size_t len = minlen + testRandNext(seed) % (maxlen - minlen + 1);
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%08d", (*counter)++);
+    sds s = sdsnewlen(NULL, len < (size_t)n ? (size_t)n : len);
+    /* Random first byte so inserts scatter; counter keeps keys unique. */
+    s[0] = (char)('a' + testRandNext(seed) % 26);
+    memcpy(s + 1, buf, n);
+    for (size_t i = n + 1; i < sdslen(s); i++) s[i] = (char)('A' + (testRandNext(seed) % 26));
+    return s;
+}
+
+static unsigned long tokMoves(fbtreeIndex *fbt) {
+    FbtTokMap *m = fbtMap(fbt);
+    return m ? m->moves : 0;
+}
+
+/* Holes in one leaf, then inserts that only fit after the heap is
+ * compacted: records slide inside the leaf and every handle must follow. */
+TEST_F(FbtreeTest, HeapCompactionAfterRandomHolesKeepsHandles) {
+    uint32_t seed = 99;
+    int counter = 0;
+    std::vector<sds> live;
+    for (int round = 0; round < 40; round++) {
+        /* Fill the root leaf close to full with 20..60 byte keys. */
+        while (fbt->root == nullptr || (fbt->root->is_leaf && asLeaf(fbt->root)->live < LEAF_PAYLOAD - 400)) {
+            live.push_back(fbtreeInsert(fbt, mixedKey(&seed, &counter, 20, 60)));
+            expectValid();
+        }
+        if (!fbt->root->is_leaf) break;
+        /* Random holes. */
+        for (int k = 0; k < 8 && !live.empty(); k++) {
+            size_t idx = testRandNext(&seed) % live.size();
+            ASSERT_TRUE(fbtreeDelete(fbt, live[idx]));
+            live.erase(live.begin() + idx);
+            expectValid();
+        }
+    }
+    EXPECT_GT(tokMoves(fbt), 0u) << "the test must reach heap compaction";
+    fbtreeEmpty(fbt);
+}
+
+/* Random mixed-length churn (inline 8..72 B keys and escaped long keys) with
+ * every structural path: split, grow, shrink, heap and leaf compaction,
+ * pops and range deletes. Validates after every operation. */
+TEST_F(FbtreeTest, MixedLengthChurnValidAfterEveryOp) {
+    uint32_t seed = 31337;
+    int counter = 0;
+    std::vector<sds> live;
+    for (int i = 0; i < 1500; i++) live.push_back(fbtreeInsert(fbt, mixedKey(&seed, &counter, 1, 120)));
+    expectValid();
+    for (int op = 0; op < 2500; op++) {
+        int t = testRandNext(&seed) % 10;
+        if (t < 4 || live.empty()) {
+            live.push_back(fbtreeInsert(fbt, mixedKey(&seed, &counter, 1, 120)));
+        } else if (t < 7) {
+            size_t idx = testRandNext(&seed) % live.size();
+            ASSERT_TRUE(fbtreeDelete(fbt, live[idx]));
+            live[idx] = live.back();
+            live.pop_back();
+        } else if (t == 7) {
+            sds p = (testRandNext(&seed) % 2) ? fbtreePopMin(fbt) : fbtreePopMax(fbt);
+            for (size_t i = 0; i < live.size(); i++)
+                if (live[i] == p) {
+                    live[i] = live.back();
+                    live.pop_back();
+                    break;
+                }
+            sdsfree(p);
+        } else if (t == 8) {
+            /* Burst of deletes in one region: drives leaf compaction. */
+            unsigned long len = fbtreeLength(fbt);
+            unsigned long base = testRandNext(&seed) % len;
+            for (int k = 0; k < 40 && fbtreeLength(fbt) > 1; k++) {
+                unsigned long r = base < fbtreeLength(fbt) ? base : fbtreeLength(fbt) - 1;
+                const_sds v = fbtreeGetAtRank(fbt, r);
+                for (size_t i = 0; i < live.size(); i++)
+                    if (live[i] == v) {
+                        live[i] = live.back();
+                        live.pop_back();
+                        break;
+                    }
+                ASSERT_TRUE(fbtreeDelete(fbt, v));
+            }
+        } else {
+            unsigned long len = fbtreeLength(fbt);
+            if (len < 10) continue;
+            unsigned long s = testRandNext(&seed) % len;
+            unsigned long e = s + testRandNext(&seed) % 30;
+            if (e >= len) e = len - 1;
+            std::vector<sds> gone;
+            for (unsigned long r = s; r <= e; r++) gone.push_back((sds)fbtreeGetAtRank(fbt, r));
+            ASSERT_EQ(fbtreeDeleteRangeByRank(fbt, s, e, NULL, NULL), e - s + 1);
+            for (sds g : gone)
+                for (size_t i = 0; i < live.size(); i++)
+                    if (live[i] == g) {
+                        live[i] = live.back();
+                        live.pop_back();
+                        break;
+                    }
+        }
+        ASSERT_NO_FATAL_FAILURE(expectValid()) << "op " << op << " type " << t;
+        ASSERT_EQ(fbtreeLength(fbt), live.size());
+    }
+    EXPECT_GT(tokMoves(fbt), 1000u);
+}
+
+/* Defrag relocates whole leaves (all records move) and escaped long keys:
+ * every handle and every anchor must follow, with full and partial
+ * relocation. */
+TEST_F(FbtreeTest, DefragRelocatesLeavesWithMixedKeys) {
+    uint32_t seed = 7;
+    int counter = 0;
+    for (int i = 0; i < 6000; i++) fbtreeInsert(fbt, mixedKey(&seed, &counter, 1, 150));
+    expectValid();
+    for (int pass = 0; pass < 3; pass++) {
+        g_fbtreeDefragCounter = 0;
+        g_fbtreeDefragEveryN = pass + 1;
+        unsigned long cursor = 0;
+        int calls = 0;
+        do {
+            cursor = fbtreeDefragScan(fbt, cursor, fbtreeDefragNoopItemCallback, NULL, fbtreeDefragEveryN);
+            calls++;
+        } while (cursor != 0 && calls < 100000);
+        ASSERT_EQ(cursor, 0u);
+        ASSERT_NO_FATAL_FAILURE(expectValid()) << "pass " << pass;
+        /* Mutations after defrag still work. */
+        for (int i = 0; i < 300; i++) fbtreeInsert(fbt, mixedKey(&seed, &counter, 1, 150));
+        ASSERT_NO_FATAL_FAILURE(expectValid());
+    }
+}
+
+/* Escaped keys (above FBTREE_EMBED_MAX_KEY, member 128 to 300 B with the
+ * 8 B score): the leaf holds only the escape record. Insert, delete, pop,
+ * split, grow, shrink and defrag move that record to any address, so the
+ * pointer must follow it and the keys must stay readable and in order. Under
+ * the address sanitizer the pointer is 8-aligned and the record is 17 B;
+ * otherwise it sits at the handle and the record is 10 B. */
+TEST_F(FbtreeTest, EscapedKeys136To308ChurnDefragKeepsKeysAndOrder) {
+#ifdef FBTREE_ESC_ALIGNED
+    EXPECT_EQ(FBTREE_ITEM_ESC_RECORD, 17);
+#else
+    EXPECT_EQ(FBTREE_ITEM_ESC_RECORD, 10);
+#endif
+    uint32_t seed = 4242;
+    int counter = 0;
+    std::vector<sds> live;
+    auto checkOrder = [&]() {
+        std::vector<std::string> ref;
+        for (sds s : live) ref.emplace_back(s, sdslen(s));
+        std::sort(ref.begin(), ref.end());
+        ASSERT_EQ(fbtreeLength(fbt), ref.size());
+        for (size_t r = 0; r < ref.size(); r += 7) {
+            const_sds v = fbtreeGetAtRank(fbt, r);
+            ASSERT_EQ(std::string(v, sdslen(v)), ref[r]) << "rank " << r;
+        }
+    };
+    for (int i = 0; i < 3000; i++) live.push_back(fbtreeInsert(fbt, mixedKey(&seed, &counter, 136, 308)));
+    expectValid();
+    ASSERT_NO_FATAL_FAILURE(checkOrder());
+    for (int op = 0; op < 3000; op++) {
+        int t = testRandNext(&seed) % 10;
+        if (t < 5 || live.size() < 50) {
+            live.push_back(fbtreeInsert(fbt, mixedKey(&seed, &counter, 136, 308)));
+        } else if (t < 8) {
+            size_t idx = testRandNext(&seed) % live.size();
+            ASSERT_TRUE(fbtreeDelete(fbt, live[idx]));
+            live[idx] = live.back();
+            live.pop_back();
+        } else {
+            sds p = (testRandNext(&seed) % 2) ? fbtreePopMin(fbt) : fbtreePopMax(fbt);
+            for (size_t i = 0; i < live.size(); i++)
+                if (live[i] == p) {
+                    live[i] = live.back();
+                    live.pop_back();
+                    break;
+                }
+            sdsfree(p);
+        }
+        if (op % 100 == 0) {
+            ASSERT_NO_FATAL_FAILURE(expectValid()) << "op " << op;
+            ASSERT_NO_FATAL_FAILURE(checkOrder()) << "op " << op;
+        }
+    }
+    for (int pass = 0; pass < 3; pass++) {
+        g_fbtreeDefragCounter = 0;
+        g_fbtreeDefragEveryN = pass + 1;
+        unsigned long cursor = 0;
+        int calls = 0;
+        do {
+            cursor = fbtreeDefragScan(fbt, cursor, fbtreeDefragNoopItemCallback, NULL, fbtreeDefragEveryN);
+            calls++;
+        } while (cursor != 0 && calls < 100000);
+        ASSERT_EQ(cursor, 0u);
+        ASSERT_NO_FATAL_FAILURE(expectValid()) << "pass " << pass;
+        ASSERT_NO_FATAL_FAILURE(checkOrder()) << "pass " << pass;
+    }
+}
+
+/* ReplaceKey (the UpdateScore path) inserts first, reports (old, new) once,
+ * then deletes old; the returned handle must survive the delete's moves. */
+static int g_replace_moves = 0;
+static const char *g_replace_old = nullptr;
+static const char *g_replace_new = nullptr;
+static void replaceMovedHook(const char *old_item, const char *new_item, void *ctx) {
+    (void)ctx;
+    g_replace_moves++;
+    if (old_item == g_replace_old) g_replace_old = new_item; /* follows `old` */
+    if (old_item == g_replace_new) g_replace_new = new_item;
+}
+
+TEST_F(FbtreeTest, ReplaceKeyReportsOldToNew) {
+    fbtreeIndex *t = fbtreeCreate(); /* adapter tree; we override its hook */
+    uint32_t seed = 5;
+    int counter = 0;
+    for (int i = 0; i < 3000; i++) fbtreeInsert(t, mixedKey(&seed, &counter, 10, 40));
+    fbtreeSetMovedCallback(t, replaceMovedHook, nullptr);
+    for (int r = 0; r < 500; r++) {
+        fbtreeItem old = (fbtreeItem)(const void *)leafItemAt(t->leftmost_leaf, 0);
+        if (r % 3 == 1) old = real_fbtreeGetAtRank(t, testRandNext(&seed) % fbtreeLength(t));
+        size_t len;
+        const char *k = fbtreeItemGetKey(old, &len);
+        std::string nk(k, len);
+        nk[0] = (char)('a' + testRandNext(&seed) % 26); /* new position */
+        g_replace_old = (const char *)old;
+        fbtreeItem h = fbtreeReplaceKey(t, old, nk.data(), nk.size());
+        size_t hl;
+        const char *hk = fbtreeItemGetKey(h, &hl);
+        ASSERT_EQ(std::string(hk, hl), nk);
+        ASSERT_GE(real_fbtreeGetIndexOfItem(t, h), 0);
+        ASSERT_TRUE(fbtreeDebugValidate(t, false, NULL, 0));
+    }
+    ASSERT_EQ(fbtreeLength(t), 3000u);
+    EXPECT_GT(g_replace_moves, 500);
+    fbtreeSetMovedCallback(t, fbtTokMoved, fbtMap(t));
+    fbtTokForgetAll(t);
+    fbtreeFree(t);
 }

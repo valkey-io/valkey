@@ -71,21 +71,46 @@ OrderedIndexItem *orderedIndexInsert(OrderedIndex *oi, double score, const char 
 /* Remove an item from the index and free it. */
 void orderedIndexDelete(OrderedIndex *oi, OrderedIndexItem *item);
 
-/* Update the score of an existing item. May reposition it in the index.
- * Returns the (possibly new) item pointer  -- the old pointer may be invalid
- * if the item was repositioned. Always returns a valid pointer; callers can
- * compare old vs returned to detect whether the item moved. */
+/* Update the score of an existing item. Returns the new item pointer; the
+ * old pointer is invalid afterwards. The new item is inserted before the old
+ * one is removed, and the moved callback (if set) is called once with
+ * (old, new) in between, so a companion table entry for this element follows
+ * it. The caller may also store the returned pointer in a slot it holds. */
 OrderedIndexItem *orderedIndexUpdateScore(OrderedIndex *oi, OrderedIndexItem *item, double newscore);
 
-/* Remove and return the first (lowest-score) item without freeing it. */
-OrderedIndexItem *orderedIndexPopFirst(OrderedIndex *oi);
+/* Bytes of caller buffer needed by orderedIndexPopFirst/PopLast. */
+#define ORDERED_INDEX_ITEM_BUF_SIZE 144
 
-/* Remove and return the last (highest-score) item without freeing it. */
-OrderedIndexItem *orderedIndexPopLast(OrderedIndex *oi);
+/* Remove the first (lowest-score) item, copying it into buf (at least
+ * ORDERED_INDEX_ITEM_BUF_SIZE bytes, aligned to 8). Returns the copied item
+ * (inside buf), or NULL if empty. Release it with orderedIndexItemRelease.
+ * A companion hashtable entry must be removed BEFORE the pop (the popped
+ * copy is not the stored entry). */
+OrderedIndexItem *orderedIndexPopFirst(OrderedIndex *oi, void *buf);
 
-/* Free a detached item (one that is not in any index). Typically used after
- * orderedIndexPopFirst/PopLast which return items removed from the index. */
+/* Same as orderedIndexPopFirst for the last (highest-score) item. */
+OrderedIndexItem *orderedIndexPopLast(OrderedIndex *oi, void *buf);
+
+/* Release an item returned by orderedIndexPopFirst/PopLast. */
+void orderedIndexItemRelease(OrderedIndexItem *item);
+
+/* Free a detached item made by orderedIndexItemCreate. */
 void orderedIndexItemFree(OrderedIndexItem *item);
+
+/* Items are embedded in index nodes. Any index operation may MOVE other items
+ * (split, redistribution, compaction, UpdateScore). When set, `moved` is
+ * called after each move with the old and new pointers, before anything else
+ * changes, so a companion table can follow (zsets use
+ * hashtableReplaceReallocatedEntry, which matches by old pointer and never
+ * steps a rehash). It is not called for the item being inserted. Item
+ * pointers held across an index mutation are otherwise invalid. */
+typedef void (*OrderedIndexMovedCallback)(const OrderedIndexItem *old_item, const OrderedIndexItem *new_item, void *privdata);
+void orderedIndexSetMovedCallback(OrderedIndex *oi, OrderedIndexMovedCallback moved, void *privdata);
+/* Fit every leaf to its content (call at the end of a bulk load). */
+void orderedIndexShrinkToFit(OrderedIndex *oi);
+
+/* Heap bytes an item holds outside the index nodes (a long element), else 0. */
+size_t orderedIndexItemExtraMemory(const OrderedIndexItem *item);
 
 /* Create an item not yet inserted into any index.
  *
@@ -104,10 +129,10 @@ OrderedIndexItem *orderedIndexItemCreate(double score, const char *ele, size_t l
  * repositioning). */
 void orderedIndexItemSetScore(OrderedIndexItem *item, double score);
 
-/* Insert a pre-created item into the index (the final step of the
- * batch-insert workflow). The index takes ownership of the item.
- * Returns the item pointer (same as input -- for API consistency with
- * orderedIndexInsert so callers can use either path uniformly). */
+/* Insert a pre-created item into the index. The index copies it and frees
+ * the detached item. Returns the NEW (embedded) item pointer. A detached item
+ * and an embedded one are different pointers: never keep both in one
+ * hashtable (ZUNIONSTORE builds a temporary table of detached items). */
 OrderedIndexItem *orderedIndexInsertItem(OrderedIndex *oi, OrderedIndexItem *item);
 
 /* Delete all items with score in [min, max] (or exclusive if min_ex/max_ex).
@@ -235,7 +260,8 @@ OrderedIndex *orderedIndexDefragInternals(OrderedIndex *oi, void *(*defragfn)(vo
 
 /* Incremental defrag scan over rank order, one leaf per call. Relocates the
  * leaf and its items via defragfn; when an item is relocated, callback is
- * invoked to update external refs. Inner nodes are relocated by the call that
+ * invoked to update external refs (NULL: the moved hook is used). Inner
+ * nodes are relocated by the call that
  * visits their leftmost descendant leaf, bounding per-call work to at most
  * tree-depth node relocations. Returns the next cursor, or 0 when complete. */
 unsigned long orderedIndexScanDefrag(OrderedIndex *oi, unsigned long cursor, OrderedIndexDefragCallback callback, void *privdata, void *(*defragfn)(void *));

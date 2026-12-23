@@ -216,12 +216,11 @@ void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o)
             }
         } else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
             zset *zs = objectGetVal(o);
-            hashtableIterator iter;
-            hashtableInitIterator(&iter, zs->ht, 0);
+            OrderedIndexIterator iter;
+            orderedIndexInitIterator(&iter, zs->oi);
 
-            void *next;
-            while (hashtableNext(&iter, &next)) {
-                OrderedIndexItem *node = next;
+            OrderedIndexItem *node;
+            while ((node = orderedIndexNext(&iter)) != NULL) {
                 const char *ele;
                 size_t ele_len;
                 orderedIndexItemGetElement(node, &ele, &ele_len);
@@ -232,7 +231,6 @@ void xorObjectDigest(serverDb *db, robj *keyobj, unsigned char *digest, robj *o)
                 mixDigest(eledigest, buf, strlen(buf));
                 xorDigest(digest, eledigest, 20);
             }
-            hashtableCleanupIterator(&iter);
         } else {
             serverPanic("Unknown sorted set encoding");
         }

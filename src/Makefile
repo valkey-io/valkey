@@ -100,6 +100,12 @@ ifeq ($(USE_JEMALLOC),no)
 	MALLOC=libc
 endif
 
+# The valgrind target sets this: memcheck's leak scan reads only 8-aligned pointers, so the
+# escape record keeps its pointer aligned (see fbtree_item.h).
+ifdef FBTREE_ESC_ALIGNED
+	CFLAGS+=-DFBTREE_ESC_ALIGNED=1
+endif
+
 ifdef SANITIZER
 ifeq ($(SANITIZER),address)
 	MALLOC=libc
@@ -115,7 +121,14 @@ ifeq ($(SANITIZER),thread)
 	CFLAGS+=-fsanitize=thread -fno-sanitize-recover=all -fno-omit-frame-pointer
 	LDFLAGS+=-fsanitize=thread
 else
+ifeq ($(SANITIZER),leak)
+	# gcc has no macro for -fsanitize=leak, so name the layout that the leak scan needs.
+	MALLOC=libc
+	CFLAGS+=-fsanitize=leak -fno-omit-frame-pointer -DFBTREE_ESC_ALIGNED=1
+	LDFLAGS+=-fsanitize=leak
+else
     $(error "unknown sanitizer=${SANITIZER}")
+endif
 endif
 endif
 endif
@@ -558,6 +571,8 @@ ENGINE_SERVER_OBJ = \
     evict.o \
     expire.o \
     fbtree.o \
+    fbtree_search.o \
+    fbtree_debug.o \
     fifo.o \
 	forkless.o \
     functions.o \
@@ -916,7 +931,7 @@ noopt:
 	$(MAKE) OPTIMIZATION="-O0"
 
 valgrind:
-	$(MAKE) OPTIMIZATION="-O0" MALLOC="libc"
+	$(MAKE) OPTIMIZATION="-O0" MALLOC="libc" FBTREE_ESC_ALIGNED=1
 
 helgrind:
 	$(MAKE) OPTIMIZATION="-O0" MALLOC="libc" CFLAGS="-D__ATOMIC_VAR_FORCE_SYNC_MACROS" SERVER_CFLAGS="-I/usr/local/include" SERVER_LDFLAGS="-L/usr/local/lib"

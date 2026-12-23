@@ -3530,17 +3530,15 @@ int rewriteSortedSetObject(rio *r, robj *key, robj *o) {
         }
     } else if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(o);
-        hashtableIterator iter;
-        hashtableInitIterator(&iter, zs->ht, 0);
-        void *next;
-        while (hashtableNext(&iter, &next)) {
-            OrderedIndexItem *node = next;
+        OrderedIndexIterator iter;
+        orderedIndexInitIterator(&iter, zs->oi);
+        OrderedIndexItem *node;
+        while ((node = orderedIndexNext(&iter)) != NULL) {
             if (count == 0) {
                 int cmd_items = (items > AOF_REWRITE_ITEMS_PER_CMD) ? AOF_REWRITE_ITEMS_PER_CMD : items;
 
                 if (!rioWriteBulkCount(r, '*', 2 + cmd_items * 2) || !rioWriteBulkString(r, "ZADD", 4) ||
                     !rioWriteBulkObject(r, key)) {
-                    hashtableCleanupIterator(&iter);
                     return 0;
                 }
             }
@@ -3548,13 +3546,11 @@ int rewriteSortedSetObject(rio *r, robj *key, robj *o) {
             size_t ele_len;
             orderedIndexItemGetElement(node, &ele, &ele_len);
             if (!rioWriteBulkDouble(r, orderedIndexItemGetScore(node)) || !rioWriteBulkString(r, ele, ele_len)) {
-                hashtableCleanupIterator(&iter);
                 return 0;
             }
             if (++count == AOF_REWRITE_ITEMS_PER_CMD) count = 0;
             items--;
         }
-        hashtableCleanupIterator(&iter);
     } else {
         serverPanic("Unknown sorted zset encoding");
     }

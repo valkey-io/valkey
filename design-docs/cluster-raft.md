@@ -17,33 +17,39 @@ Multi-line messages use `\n` to separate the header line from entry lines.
 Messages:
 
 ```
-HELLO <node-id> <address>
-    First message on every outbound link. Identifies the sender.
+HELLO <node-id> <address> <cluster-id>
+    First message on every outbound link. Identifies the sender, and
+    the cluster it's in (see Cluster ID).
 
-HI <node-id> <address>
+HI <node-id> <address> <cluster-id>
     Immediate reply to HELLO, sent on the same inbound link.
     Identifies the sender and completes the identification handshake.
 
-MEET singleton|cluster
+MEET fresh|cluster
     Sent after HELLO on CLUSTER MEET-initiated connections. Declares
-    the sender's cluster status: "singleton" means it's alone and
-    "cluster" means that it's in a cluster with other nodes. The
-    receiver decides based on its own status (see Cluster Formation
-    below).
+    the sender's cluster status: "fresh" means it's in a fresh
+    cluster, the one it created, which no other node has been in, and
+    "cluster" means that it's in a cluster with other nodes (or was, if
+    the others have been removed). The receiver decides based on its own
+    status (see Cluster Formation below).
 
 ADD_ME
     Reply to MEET: "I stepped down to joiner, please add me to your
-    cluster." Sent by a singleton that received MEET.
+    cluster." Typically sent by a new node that received MEET.
 
 WELCOME
-    Reply to MEET: "I'm in a cluster and will add you." Sent by a
-    cluster member that received MEET from a singleton. The receiver
-    steps down to joiner on receiving WELCOME.
+    Reply to MEET: "I'll add you to my cluster." The receiver, typically
+    a new node, steps down to joiner and waits for the leader to add it.
 
-MEET_REJECTED
-    Reply to MEET: both sides are already in a non-singleton cluster.
-    Merging clusters is not supported. The CLUSTER MEET client
-    receives an error.
+MEET_REJECTED [forgotten]
+    Reply to MEET: "We're both in a cluster, and I can't merge them."
+    With "forgotten": "I was removed from my cluster, reset me first."
+    The CLUSTER MEET client receives an error.
+
+JOINED <cluster-id>
+    Sent on all links by a node that joins another cluster and takes
+    its cluster ID, since its peers got its old one in HELLO or HI
+    (see Cluster ID).
 
 AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count>
     AppendEntries. Carries log entries from leader to followers.
@@ -311,16 +317,26 @@ leader election and commit. Resending restarts this timeout, up to a
 total of 5T from proposal creation. If a proposal expires, the client
 receives a timeout error.
 
+The `NODE_JOIN` of an invited node is kept until the cap. No client waits
+for it and the node doesn't ask again, so it's kept as long as the node
+waits to join.
+
 ## Link Identification (HELLO/HI)
 
 HELLO is sent on every new outbound connection. HI is the reply on
 the same link. This exchange identifies both sides and occurs on
 every connection: initial joins, reconnections, and new links to
-nodes learned via AE.
+nodes learned via AE. HELLO is the first message on the link, since
+the receiver drops other messages until it knows the sender (see
+Cluster ID).
 
 The leader waits for HI before sending AE or INSTALL_SNAPSHOT on a new
 outbound link. A follower retries any deferred proposals when it receives
 HI from the leader.
+
+A HI with another node ID than the node the link is to comes from another
+node at its address, e.g. a node that was reset. The link is dropped, and
+the leader fails the node.
 
 ## Cluster Formation (MEET/ADD_ME/WELCOME)
 
@@ -329,13 +345,15 @@ blocks until the target node has stepped down (can't form a competing
 cluster) or until the node is committed in the raft log.
 
 MEET is sent immediately after HELLO on CLUSTER MEET-initiated
-connections. The reply is either ADD_ME or WELCOME:
+connections. The reply is ADD_ME, WELCOME or MEET_REJECTED:
 
-- **MEET → ADD_ME**: The receiver is a singleton leader. It steps
-  down to joiner and replies ADD_ME. The sender invites it.
-- **MEET → WELCOME**: The receiver is in a cluster (size > 1). It
-  replies WELCOME immediately and invites the sender. The sender
-  steps down to joiner on receiving WELCOME.
+- **MEET → ADD_ME**: The receiver is the singleton leader of a fresh
+  cluster (see Cluster ID). It steps down to joiner and replies ADD_ME.
+  The sender invites it.
+- **MEET → WELCOME**: The receiver is in a cluster, or was in one with
+  other nodes. It replies WELCOME immediately and invites the sender.
+  The sender steps down to joiner on receiving WELCOME.
+- **MEET → MEET_REJECTED**: The two nodes can't form a cluster right now.
 
 ### Unblock conditions for CLUSTER MEET
 
@@ -347,6 +365,9 @@ The client is unblocked when any of these occur:
 - **NODE_JOIN applied** (fallback): When the target node's NODE_JOIN
   entry is applied locally (e.g., for deferred meets forwarded via
   a follower).
+- **Joined through a snapshot**: When a joiner installs a snapshot
+  that has the target node (e.g., when the WELCOME was lost). Not for
+  a node that isn't in the snapshot, which hasn't answered.
 
 ### Why early unblock is safe
 
@@ -362,16 +383,53 @@ The worst case on crash is liveness failure (orphaned joiners), not
 safety violation (disjoint clusters). Joiners revert to singleton
 leader after 6T. This gives a retried NODE_JOIN up to its 5T proposal
 cap and leaves time for the joiner to receive the committed entry.
-If it reverts first, it bumps its term and rejects AE, potentially
-disrupting the cluster's leader.
+If it reverts first, it still joins: it's still in a fresh cluster,
+so it steps down and takes the cluster's ID and term from the AE
+instead of rejecting it for its higher term (see Cluster ID).
 
 ### Deferred MEET
 
 When a joiner receives MEET (e.g., in reverse star formation where
 multiple nodes MEET the same target), the MEET is deferred until the
 joiner promotes to follower (applies its own NODE_JOIN). At that
-point, the node has size > 1 and processes deferred meets by sending
-WELCOME and inviting the sender.
+point, the node is in a cluster and answers deferred meets like any
+MEET: a sender in a fresh cluster gets WELCOME and is invited, and a
+sender in another cluster gets MEET_REJECTED. A sender that is already
+in the cluster the node joined, e.g. another member that MEETs it too,
+gets WELCOME.
+
+### Cluster ID
+
+Every cluster has a random 64-bit cluster ID. It tells a node which cluster
+a message comes from: terms can't, since each cluster counts its own, and
+node IDs can't, since a reset node has forgotten all nodes. A new node
+creates one for the singleton cluster it starts as, and CLUSTER RESET
+creates a new one. Otherwise it's kept, also across restarts, until the
+node joins another cluster.
+
+Nodes send their cluster ID in HELLO and HI, and keep their peers' IDs.
+Messages from a peer in another cluster are dropped, except for the join
+handshake. So a node that left a cluster doesn't follow its old cluster.
+
+CLUSTER RESET, soft or hard, also gives the node a new node ID, so the old
+cluster can't mistake it for its old member, like a new member in etcd or
+a new directory ID in KRaft. The old member fails like any node that is
+gone.
+
+#### Joining another cluster
+
+A fresh cluster is the singleton cluster a node created, which no other
+node has been in. Only a node in a fresh cluster joins another cluster: it
+takes the cluster ID and term of the first leader that sends it AE or
+INSTALL_SNAPSHOT. That's safe because a leader only sends them to nodes in
+its log, after HI has confirmed the node ID, and a node only gets into the
+log through a MEET handshake with it. So no join state needs to be kept.
+The node tells its peers its new ID with JOINED.
+
+A node that isn't in a fresh cluster may still be in another cluster's log,
+e.g. after MEETing two clusters, so it needs CLUSTER RESET before it can
+join another cluster, as in etcd and KRaft. A node removed with NODE_FORGET
+is in that state: it rejects MEET until CLUSTER RESET.
 
 ### Two singletons meeting
 
@@ -382,7 +440,7 @@ WELCOME and inviting the sender.
     |--- CLUSTER MEET B --->|                     |
     |                       |--- HELLO ---------->|
     |                       |<------- HI ---------|
-    |                       |--- MEET singleton ->|
+    |                       |--- MEET fresh ----->|
     |                       |                     |  Step down to joiner
     |                       |<------ ADD_ME ------|
     |<------- OK -----------|                     |
@@ -391,8 +449,10 @@ WELCOME and inviting the sender.
     |             Commit (quorum=1)               |
     |             Apply: size=2                   |
     |                       |                     |
-    |                       |--- AE ------------->|  Apply: promote
-    |                       |<-- AE_ACK ----------|  to follower
+    |                       |--- AE ------------->|  Take A's cluster ID
+    |                       |<-- JOINED ----------|
+    |                       |<-- AE_ACK ----------|  Apply: promote
+    |                       |                     |  to follower
 ```
 
 ### Singleton joining an existing cluster
@@ -404,8 +464,8 @@ WELCOME and inviting the sender.
     |--- CLUSTER MEET B --->|                     |
     |                       |--- HELLO ---------->|
     |                       |<------- HI ---------|
-    |                       |--- MEET singleton ->|
-    |                       |                     |  size > 1
+    |                       |--- MEET fresh ----->|
+    |                       |                     |  Not a fresh cluster
     |                       |<----- WELCOME ------|  Invites A
     |                       |                     |
     |              Step down to joiner            |
@@ -413,6 +473,8 @@ WELCOME and inviting the sender.
     |                       |                     |  Leader commits
     |                       |                     |  NODE_JOIN(A)
     |                       |<---- AE ------------|
+    |              Take the cluster's ID          |
+    |                       |---- JOINED -------->|
     |                       |                     |
     |              Apply NODE_JOIN(A)             |
     |              promotes A to follower         |
@@ -607,12 +669,23 @@ primary can schedule automatic failover once they apply NODE_FAIL.
 When a failed node comes back and sends AE_ACK, the leader proposes
 a NODE_RECOVER entry to clear the FAIL flag on all nodes.
 
+### Writes in a minority partition
+
+An isolated primary may never receive its own NODE_FAIL entry.
+It rejects writes 3T/4 after its last AE or snapshot. A former
+leader counts from its last quorum ACK.
+
+This ensures the primary stops accepting writes before a replica
+takes over, assuming bounded clock drift and no process stalls.
+
+On rejoin, the node keeps writes blocked until it has caught up with
+the committed Raft log, including any failover that occurred while it was isolated.
+
 ### Backdating on leader election
 
-When a node wins an election, it backdates the old leader's
-`last_ack_time` to the last contact, including any vote replies.
-Only the remaining portion of T needs to elapse before the new
-leader can propose NODE_FAIL for the old leader.
+The new leader backdates the old leader's `last_ack_time` using its
+last contact, including any vote replies. It limits the backdate to
+T/2 because the old leader may have stayed in touch with a quorum.
 
 ### Multiple simultaneous failures
 
@@ -642,13 +715,13 @@ Raft protocol — sequential through new leader:
   T/2..3T/4   Fastest follower starts pre-vote.
               New leader (N) elected a few round trips later.
               |
-  T           N proposes NODE_FAIL(L), since it backdates L's last_ack_time.
+  T..5T/4     N proposes NODE_FAIL(L), T/2 after the election.
               Replica of L starts failover after commit.
               |
   3T/2..7T/4  N proposes NODE_FAIL(P), T after the election, since P's
               timer started then. Replica of P starts failover after commit.
 
-  A split vote delays the election, and NODE_FAIL(P) with it, by up to
+  A split vote delays the election and both NODE_FAIL proposals by up to
   3T/4 per round.
 ```
 
@@ -733,7 +806,7 @@ Raft state is persisted in `nodes.conf`. The file has three sections:
 1. **Node lines** — the cluster state snapshot (nodes, slots, replication
    topology) as of `lastApplied`.
 2. **Vars line** — `currentTerm`, `lastApplied`, `snapshotTerm`,
-   `votedFor`, `raftLeader`.
+   `votedFor`, `raftLeader`, `clusterId`, `freshCluster`.
 3. **Log lines** — entries with index > `lastApplied` appended at the end.
 
 Only `currentTerm`, `votedFor`, and the log require persistence for

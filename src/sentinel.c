@@ -5356,6 +5356,18 @@ void sentinelFailoverReconfNextReplica(sentinelValkeyInstance *primary) {
     while ((de = dictNext(di)) != NULL) {
         sentinelValkeyInstance *replica = dictGetVal(de);
 
+        /* If too much time elapsed without the replica moving forward to
+         * the next state, consider it reconfigured even if it is not.
+         * Sentinels will detect the replica as misconfigured and fix its
+         * configuration later. Check this before counting, otherwise replicas
+         * that never reply keep all the parallel-syncs slots. */
+        if ((replica->flags & SRI_RECONF_SENT) &&
+            (mstime() - replica->replica_reconf_sent_time) > sentinel_replica_reconf_timeout) {
+            sentinelEvent(LL_NOTICE, "-slave-reconf-sent-timeout", replica, "%@");
+            replica->flags &= ~SRI_RECONF_SENT;
+            replica->flags |= SRI_RECONF_DONE;
+        }
+
         if (replica->flags & (SRI_RECONF_SENT | SRI_RECONF_INPROG)) in_progress++;
     }
     dictReleaseIterator(di);
@@ -5367,17 +5379,6 @@ void sentinelFailoverReconfNextReplica(sentinelValkeyInstance *primary) {
 
         /* Skip the promoted replica, and already configured replicas. */
         if (replica->flags & (SRI_PROMOTED | SRI_RECONF_DONE)) continue;
-
-        /* If too much time elapsed without the replica moving forward to
-         * the next state, consider it reconfigured even if it is not.
-         * Sentinels will detect the replica as misconfigured and fix its
-         * configuration later. */
-        if ((replica->flags & SRI_RECONF_SENT) &&
-            (mstime() - replica->replica_reconf_sent_time) > sentinel_replica_reconf_timeout) {
-            sentinelEvent(LL_NOTICE, "-slave-reconf-sent-timeout", replica, "%@");
-            replica->flags &= ~SRI_RECONF_SENT;
-            replica->flags |= SRI_RECONF_DONE;
-        }
 
         /* Nothing to do for instances that are disconnected or already
          * in RECONF_SENT state. */

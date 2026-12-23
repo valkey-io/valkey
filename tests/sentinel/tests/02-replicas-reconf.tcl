@@ -89,3 +89,56 @@ test "Restart killed slave and test replication of slaves again..." {
 # Now we check if the slave rejoining the partition is reconfigured even
 # if the failover finished.
 02_test_slaves_replication
+
+test "A replica that does not reply does not delay the other replicas" {
+    test_defer {
+        foreach_sentinel_id id {
+            S $id SENTINEL SET mymaster parallel-syncs 10
+            S $id SENTINEL SET mymaster failover-timeout 10000
+            S $id SENTINEL DEBUG slave-reconf-timeout 10000
+            S $id SENTINEL DEBUG publish-period 100
+        }
+    }
+    foreach_sentinel_id id {
+        S $id SENTINEL SET mymaster parallel-syncs 1
+        S $id SENTINEL SET mymaster failover-timeout 180000
+        S $id SENTINEL DEBUG slave-reconf-timeout 1000
+        # The old primary stays up in this test. Give the other Sentinels time to
+        # learn about the promotion before they fix the role of the new primary.
+        S $id SENTINEL DEBUG publish-period 2000
+    }
+
+    # Sentinel 0 reconfigures the replicas in the order of SENTINEL REPLICAS.
+    # Pause the first one, and wait for +sdown so that it is not promoted.
+    set paused_port [dict get [lindex [S 0 SENTINEL REPLICAS mymaster] 0] port]
+    set paused_id [get_instance_id_by_port valkey $paused_port]
+    pause_process [get_instance_attrib valkey $paused_id pid]
+    wait_for_condition 1000 50 {
+        [string match "*s_down*" [dict get [lindex [S 0 SENTINEL REPLICAS mymaster] 0] flags]]
+    } else {
+        fail "The paused replica was not detected as down"
+    }
+
+    set old_master_id $master_id
+    set old_port [RPort $master_id]
+    S 0 SENTINEL FAILOVER mymaster
+    wait_for_condition 1000 50 {
+        [lindex [S 0 SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster] 1] != $old_port
+    } else {
+        fail "No failover happened"
+    }
+    set addr [S 0 SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster]
+    set master_id [get_instance_id_by_port valkey [lindex $addr 1]]
+
+    # The other replicas must not wait for the failover timeout.
+    foreach_valkey_id id {
+        if {$id in [list $master_id $old_master_id $paused_id]} continue
+        wait_for_condition 1000 50 {
+            [RI $id master_port] == [RPort $master_id]
+        } else {
+            fail "Valkey replica $id was not reconfigured"
+        }
+    }
+}
+
+02_test_slaves_replication

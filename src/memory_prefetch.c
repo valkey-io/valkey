@@ -342,6 +342,16 @@ void processClientsCommandsBatch(void) {
         /* Set the client to null immediately to avoid accessing it again recursively when ProcessingEventsWhileBlocked */
         batch->clients[i] = NULL;
         batch->executed_commands++;
+
+        /* A replicated client is not served while a script is busy (see canParseCommand()). Its
+         * command was parsed before that, so it waits for the script to end instead of being
+         * rejected with -BUSY. */
+        if (c->flag.pending_command && isInsideYieldingLongCommand() &&
+            (isReplicatedClient(c) || c->slot_migration_job)) {
+            queueClientForReprocessing(c);
+            continue;
+        }
+
         if (processPendingCommandAndInputBuffer(c) != C_ERR) beforeNextClient(c);
     }
 

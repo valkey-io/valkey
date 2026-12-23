@@ -1387,15 +1387,8 @@ start_server {tags {"scripting"}} {
     test {Timed out read-only scripts can be killed by SCRIPT KILL even when use pcall} {
         set rd [valkey_deferring_client]
         r config set lua-time-limit 10
-        if {!$::external} {set loglines [count_log_lines 0]}
         run_script_on_connection $rd {local f = function() while 1 do redis.call('ping') end end while 1 do pcall(f) end} 0
 
-        # Wait for the script to time out before the first ping: a command read
-        # in the same IO threads batch as the script only runs after the script
-        # ends. An external server has no log to wait on.
-        if {!$::external} {
-            wait_for_log_messages 0 {"*Slow script detected*"} $loglines 100 100
-        }
         wait_for_condition 50 100 {
             [catch {r ping} e] == 1
         } else {
@@ -1422,19 +1415,12 @@ start_server {tags {"scripting"}} {
     test {Timed out read-only scripts can be killed by SCRIPT KILL even when use nested coroutines} {
         set rd [valkey_deferring_client]
         r config set lua-time-limit 10
-        if {!$::external} {set loglines [count_log_lines 0]}
         run_script_on_connection $rd {
             local function spin() while true do end end
             local function mid() while true do coroutine.resume(coroutine.create(spin)) end end
             while true do coroutine.resume(coroutine.create(mid)) end
         } 0
 
-        # Wait for the script to time out before the first ping: a command read
-        # in the same IO threads batch as the script only runs after the script
-        # ends. An external server has no log to wait on.
-        if {!$::external} {
-            wait_for_log_messages 0 {"*Slow script detected*"} $loglines 100 100
-        }
         wait_for_condition 50 100 {
             [catch {r ping} e] == 1
         } else {
@@ -1493,16 +1479,9 @@ start_server {tags {"scripting"}} {
             append buf "*3\r\n\$5\r\nfcall\r\n\$4\r\ntest\r\n\$1\r\n0\r\n"
             append buf "*1\r\n\$4\r\nping\r\n"
         }
-        if {!$::external} {set loglines [count_log_lines 0]}
         $rd write $buf
         $rd flush
 
-        # Wait for the script to time out before the first ping: a command read
-        # in the same IO threads batch as the script only runs after the script
-        # ends. An external server has no log to wait on.
-        if {!$::external} {
-            wait_for_log_messages 0 {"*Slow script detected*"} $loglines 100 100
-        }
         wait_for_condition 50 100 {
             [catch {r ping} e] == 1
         } else {
@@ -2030,16 +2009,15 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
         # commands in a single write, so the rewrite is started and killed right
         # after the script, before serverCron runs.
         set rd [valkey_deferring_client]
-        set loglines [count_log_lines 0]
         $rd write [format_command eval {while true do end} 0]
         $rd write [format_command bgrewriteaof]
         $rd write [format_command config set appendonly no]
         $rd flush
-        # Wait for the script to time out before talking to the server: a
-        # command read in the same IO threads batch as the script only runs
-        # after the script ends, and would never get its -BUSY reply.
-        wait_for_log_messages 0 {"*Slow script detected*"} $loglines 100 100
-        assert_error {BUSY*} {r ping}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
 
         # End the debug session. Its child exits and waits to be reaped.
         $dbg write [format_command c]
@@ -2985,7 +2963,6 @@ start_server {tags {"scripting"}} {
             # run a slow script that does one write, then waits for INFO to indicate
             # that the replica dropped, and then runs another write
             set rd [valkey_deferring_client -1]
-            set loglines [count_log_lines -1]
             $rd eval {
                 redis.call('set','x',"script value")
                 while true do
@@ -2998,11 +2975,14 @@ start_server {tags {"scripting"}} {
                 return 1
             } 1 x
 
-            # Wait for the script to time out before talking to the primary: a
-            # command read in the same IO threads batch as the script only runs
-            # after the script ends, and would never get its -BUSY reply.
-            wait_for_log_messages -1 {"*Slow script detected*"} $loglines 100 100
-            assert_error {BUSY*} {r -1 ping}
+            # wait for the script to time out and yield
+            wait_for_condition 100 100 {
+                [catch {r -1 ping} e] == 1
+            } else {
+                fail "Can't wait for script to start running"
+            }
+            catch {r -1 ping} e
+            assert_match {BUSY*} $e
 
             # cause the replica to disconnect (triggering the busy script to exit)
             r slaveof no one

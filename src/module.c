@@ -3861,6 +3861,10 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
     if (!(flags & VALKEYMODULE_CALL_ARGV_NO_AOF)) target |= PROPAGATE_AOF;
     if (!(flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS)) target |= PROPAGATE_REPL;
 
+    if ((target & PROPAGATE_REPL) && !(target & PROPAGATE_AOF)) {
+        aofMarkReplOffsetDiverged();
+    }
+
     alsoPropagate(ctx->client->db->id, argv, argc, target, slot);
 
     /* Release the argv. */
@@ -5124,6 +5128,7 @@ int VM_ZsetAdd(ValkeyModuleKey *key, double score, ValkeyModuleString *ele, int 
         moduleDelKeyIfEmpty(key);
         return VALKEYMODULE_ERR;
     }
+    moduleDelKeyIfEmpty(key); /* Ensure we don't end up adding the key with XX */
     if (flagsptr) *flagsptr = moduleZsetAddFlagsFromCoreFlags(out_flags);
     return VALKEYMODULE_OK;
 }
@@ -5153,6 +5158,7 @@ int VM_ZsetIncrby(ValkeyModuleKey *key, double score, ValkeyModuleString *ele, i
         moduleDelKeyIfEmpty(key);
         return VALKEYMODULE_ERR;
     }
+    moduleDelKeyIfEmpty(key); /* Ensure we don't end up adding the key with XX */
     if (flagsptr) *flagsptr = moduleZsetAddFlagsFromCoreFlags(out_flags);
     return VALKEYMODULE_OK;
 }

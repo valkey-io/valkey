@@ -636,7 +636,7 @@ static size_t upsertPayloadHeader(char *buf,
     (*last_header)->slot = slot;
     (*last_header)->reply_len = 0;
     (*last_header)->track_bytes = track_bytes;
-    (*last_header)->tracked_for_cob = 0;
+    atomic_store_explicit(&(*last_header)->tracked_for_cob, 0, memory_order_relaxed);
     (*last_header)->reserved = 0;
 
     *bufpos += sizeof(payloadHeader);
@@ -5758,12 +5758,18 @@ static int clientMatchesIpFilter(client *c, sds ip) {
     const char *peerid = getClientPeerId(c);
     if (!peerid) return 0;
 
-    if (peerid[0] == '[') peerid++; /* IPv6 wrapped in square brackets */
+    int bracketed = peerid[0] == '['; /* IPv6 wrapped in square brackets */
+    if (bracketed) peerid++;
     size_t len = sdslen(ip);
     if (strncmp(peerid, ip, len) != 0) return 0;
 
     peerid += len;
-    if (peerid[0] == ']') peerid++; /* Skip trailing ] for IPv6 */
+    /* The whole bracketed address must match, not a part of it ending
+     * at one of its colons. */
+    if (bracketed) {
+        if (peerid[0] != ']') return 0;
+        peerid++;
+    }
 
     if (peerid[0] != ':') return 0; /* IP:port colon check */
     peerid++;

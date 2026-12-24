@@ -697,6 +697,37 @@ foreach type {single multiple single_multiple} {
         lsort [r sinter set1{t} set2{t}]
     } {1 2 3}
 
+    foreach {kind short long} [list listpack a [string repeat x 150] intset 7 1234567890123] {
+        test "SINTER/SINTERCARD/SDIFF of $kind members against a hashtable set" {
+            # Probe a hashtable set with members of a smaller set that are not
+            # sds strings. Cover a short member (stack lookup key) and, for
+            # listpack, a member longer than the stack buffer (heap key).
+            set orig [lindex [r config get set-max-listpack-value] 1]
+            r config set set-max-listpack-value 200
+            r del small{t} big{t} other{t}
+            r sadd small{t} $short $long 99
+            assert_encoding $kind small{t}
+            r sadd big{t} $short $long
+            for {set i 0} {$i < 200} {incr i} { r sadd big{t} m$i }
+            assert_encoding hashtable big{t}
+
+            # SINTER family uses setTypeIsMemberAux().
+            assert_equal [lsort [list $short $long]] [lsort [r sinter small{t} big{t}]]
+            assert_equal 2 [r sintercard 2 small{t} big{t}]
+            assert_equal 2 [r sinterstore dst{t} small{t} big{t}]
+            # SDIFF algorithm 1 uses setTypeIsMemberAux().
+            assert_equal {99} [r sdiff small{t} big{t}]
+            # SDIFF algorithm 2 (first set is large, others small) removes the
+            # small set members from a hashtable with setTypeRemoveAux().
+            r sadd other{t} m0
+            set expected {}
+            for {set i 1} {$i < 200} {incr i} { lappend expected m$i }
+            assert_equal [lsort $expected] [lsort [r sdiff big{t} small{t} other{t}]]
+
+            r config set set-max-listpack-value $orig
+        }
+    }
+
     test "SINTERSTORE against non-set should throw error" {
         r del set1{t} set2{t} set3{t} key1{t}
         r set key1{t} x

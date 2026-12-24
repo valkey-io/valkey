@@ -136,17 +136,26 @@ def print_server_log(logpath, label):
 def start_server(svrcmd, logpath):
     logfile = open(logpath, "w", buffering=1)
     svr = subprocess.Popen(svrcmd, shell=False, stdout=logfile, stderr=subprocess.STDOUT)
-    try:
-        svr.wait(1)
-    except subprocess.TimeoutExpired:
-        print("Valkey Over RDMA valkey-server start [OK]")
-        return (svr, logfile, logpath)
+    for _ in range(100):
+        if svr.poll() is not None:
+            logfile.flush()
+            logfile.close()
+            print("Valkey Over RDMA valkey-server exited during startup [FAILED]")
+            print_server_log(logpath, "startup")
+            svr.wait()
+            return None
+        try:
+            with open(logpath, "r") as fp:
+                if "Ready to accept connections rdma" in fp.read():
+                    print("Valkey Over RDMA valkey-server start [OK]")
+                    return (svr, logfile, logpath)
+        except OSError:
+            pass
+        time.sleep(0.1)
 
-    logfile.flush()
-    logfile.close()
-    print("Valkey Over RDMA valkey-server exited within 1s [FAILED]")
+    stop_server((svr, logfile, logpath))
+    print("Valkey Over RDMA valkey-server timed out waiting for readiness [FAILED]")
     print_server_log(logpath, "startup")
-    svr.wait()
     return None
 
 
@@ -222,6 +231,8 @@ def test_rdma(ipaddr):
         if svr is None:
             return 1
 
+        fd_dir = f"/proc/{svr[0].pid}/fd"
+        initial_fds = len(os.listdir(fd_dir))
         benchcmd = [benchpath, "-h", ipaddr, "-p", str(RDMA_PORT), "--rdma", "-q",
                     "-d", "256", "--threads", "16", "-c", "128", "-P", "384",
                     "-n", "200000", "-t", "set,get"]
@@ -230,7 +241,17 @@ def test_rdma(ipaddr):
         if retval:
             print_server_log(svr_log, "valkey-benchmark")
             return retval
-        return 0
+
+        # Wait for the server to close each disconnected client's completion channel fd.
+        for _ in range(100):
+            current_fds = len(os.listdir(fd_dir))
+            if current_fds == initial_fds:
+                print(f"Valkey Over RDMA server fd count returned to {initial_fds} [OK]")
+                return 0
+            time.sleep(0.1)
+        print(f"Valkey Over RDMA server fd count changed from {initial_fds} to {current_fds} [FAILED]")
+        print_server_log(svr_log, "fd check")
+        return 1
     finally:
         stop_server(svr)
         subprocess.Popen("rm -rf " + tmpdir, shell=True).wait()

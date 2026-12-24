@@ -101,6 +101,9 @@ The gtest framework supports several command-line flags to control test behavior
 
 * `accurate=1`: Indicates the test should use extra computation to more accurately validate the tests.
 * `large_memory=1`: Indicates whether tests should use more than 100mb of memory.
+  Tests that can allocate multiple GiB must be registered in `SOLO_TESTS` in
+  `src/unit/run-unit-tests.py` so they run sequentially, isolated from other
+  tests. Update the list when renaming or removing a registered test.
 * `valgrind=1`: A hint passed to tests to indicate that we are running under valgrind.
 * `seed=<number>`: Sets a specific random seed for reproducible test runs. All `rand()` calls will produce the same sequence with the same seed.
 

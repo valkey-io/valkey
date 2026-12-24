@@ -230,17 +230,16 @@ void trackingRememberKeys(client *tracking, client *executing) {
     uint64_t caching_given = tracking->flag.tracking_caching;
     if ((optin && !caching_given) || (optout && caching_given)) return;
 
+    /* Shard channels are treated as special keys for client
+     * library to rely on `COMMAND` command to discover the node
+     * to connect to. These channels doesn't need to be tracked. */
+    if (executing->cmd->flags & CMD_PUBSUB) return;
+
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommandWithSpecs(executing->cmd, executing->argv, executing->argc, GET_KEYSPEC_DEFAULT, &result);
     if (!numkeys) {
         getKeysFreeResult(&result);
-        return;
-    }
-    /* Shard channels are treated as special keys for client
-     * library to rely on `COMMAND` command to discover the node
-     * to connect to. These channels doesn't need to be tracked. */
-    if (executing->cmd->flags & CMD_PUBSUB) {
         return;
     }
 

@@ -436,11 +436,12 @@ test "Raft: replica reconnects after its primary restarts on new ports" {
             assert_equal $old_port [s -4 master_port]
             assert_equal fail [CI 4 cluster_state]
 
+            # An expired NODE_INFO is proposed again as soon as quorum returns.
+            wait_for_log_messages 0 {"*Expiring stale proposal NODE_INFO*"} 0 100 100
             foreach pid $paused_voters {
                 resume_process $pid
             }
-            # An expired NODE_INFO proposal is retried after up to 10 seconds.
-            wait_for_condition 200 100 {
+            wait_for_condition 50 100 {
                 [CI 4 cluster_state] eq "ok" &&
                 [string match "*:$new_port@$new_bus_port" [dict get [cluster_get_node_by_id 4 $primary_id] addr]] &&
                 [s -4 master_port] == $new_port && [s -4 master_link_status] eq "up"

@@ -4391,7 +4391,10 @@ static void clusterRaftUpdateState(void) {
             }
         }
     }
-    if (was_minority && !rs->in_minority) serverLog(LL_NOTICE, "No longer part of a minority partition.");
+    if (was_minority && !rs->in_minority) {
+        serverLog(LL_NOTICE, "No longer part of a minority partition.");
+        rs->last_node_info_check = 0; /* Our NODE_INFO proposal may have expired. Check in the next cron. */
+    }
     if (reason != server.cluster->fail_reason) clusterLogFailReason(reason);
     server.cluster->fail_reason = reason;
     server.cluster->state = reason == CLUSTER_FAIL_NONE ? CLUSTER_OK : CLUSTER_FAIL;

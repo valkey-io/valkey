@@ -7,6 +7,8 @@
 name = "tcl"
 kind = "command"
 list = "ls tests/unit/*.tcl tests/unit/type/*.tcl tests/unit/cluster/*.tcl tests/integration/*.tcl"
+# the same files as patterns: a pull request's new or changed test file runs itself
+tests = ["tests/unit/*.tcl", "tests/unit/type/*.tcl", "tests/unit/cluster/*.tcl", "tests/integration/*.tcl"]
 run = "utils/test-impact/run_one.sh {id} {coverage_out}"
 format = "lcov"
 jobs = 8
@@ -26,6 +28,7 @@ always = ["tests/unit/fuzzer.tcl", "tests/integration/corrupt-dump-fuzzer.tcl",
 name = "gtest"
 kind = "command"
 list = "ls src/unit/test_*.cpp src/unit/example_tests.cpp"
+tests = ["src/unit/test_*.cpp", "src/unit/example_tests.cpp"]
 run = "utils/test-impact/run_gtest.sh {id} {coverage_out}"
 format = "lcov"
 jobs = 8

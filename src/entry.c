@@ -385,13 +385,16 @@ entry *entryUpdateAsStringRef(entry *e, const char *buf, size_t len, mstime_t ex
     value->buf = buf;
     value->len = len;
     sds field = entryGetField(e);
-    size_t field_size = sdsReqSize(sdslen(field), SDS_TYPE_8);
+    // Allocate enough for longer fields
+    int field_sds_type = sdsReqType(sdslen(field));
+    if (field_sds_type == SDS_TYPE_5) field_sds_type = SDS_TYPE_8;
+    size_t field_size = sdsReqSize(sdslen(field), field_sds_type);
     size_t alloc_size = field_size + sizeof(void *);
     alloc_size += (expiry == EXPIRY_NONE) ? 0 : sizeof(expiry);
 
     size_t expiry_size = 0;
     if (expiry != EXPIRY_NONE) expiry_size = sizeof(expiry);
-    entry *new_entry = entryConstruct(alloc_size, field, NULL, value, expiry, false, SDS_TYPE_8, expiry_size, sizeof(value), field_size);
+    entry *new_entry = entryConstruct(alloc_size, field, NULL, value, expiry, false, field_sds_type, expiry_size, sizeof(value), field_size);
     entryFree(e);
 
     sdsSetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_STRING_REF, 1);

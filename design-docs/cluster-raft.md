@@ -342,7 +342,8 @@ the leader fails the node.
 
 CLUSTER MEET is synchronous from the client's perspective: the command
 blocks until the target node has stepped down (can't form a competing
-cluster) or until the node is committed in the raft log.
+cluster), until the node is committed in the raft log, or until the
+target node is dropped without an answer.
 
 MEET is sent immediately after HELLO on CLUSTER MEET-initiated
 connections. The reply is ADD_ME, WELCOME or MEET_REJECTED:
@@ -368,6 +369,11 @@ The client is unblocked when any of these occur:
 - **Joined through a snapshot**: When a joiner installs a snapshot
   that has the target node (e.g., when the WELCOME was lost). Not for
   a node that isn't in the snapshot, which hasn't answered.
+- **MEET_REJECTED received**: The client gets an error.
+- **Target node dropped**: Nobody is left to answer, e.g. when the
+  handshake timed out. The client gets an error.
+
+Several clients can wait for the same node, and all are unblocked.
 
 ### Why early unblock is safe
 
@@ -387,16 +393,29 @@ If it reverts first, it still joins: it's still in a fresh cluster,
 so it steps down and takes the cluster's ID and term from the AE
 instead of rejecting it for its higher term (see Cluster ID).
 
+### Repeated MEET
+
+If the link drops before a MEET is answered, the sender reconnects and
+sends it again, since the answer may have been lost.
+
+A joiner remembers the node it stepped down for and that node's cluster
+ID. If its ADD_ME was lost, or the NODE_JOIN proposed for it expired, it
+replies ADD_ME again to a MEET from that node, or from another node in the
+same cluster. So the admin can also repeat CLUSTER MEET without waiting for
+the joiner to revert to singleton leader. This doesn't extend its 6T: two
+nodes that MEET each other at the same time both become joiners, and have to
+revert before another MEET can join them. Once the joiner has taken a cluster
+ID, it defers these MEETs too.
+
 ### Deferred MEET
 
-When a joiner receives MEET (e.g., in reverse star formation where
+When a joiner receives any other MEET (e.g., in reverse star formation where
 multiple nodes MEET the same target), the MEET is deferred until the
 joiner promotes to follower (applies its own NODE_JOIN). At that
 point, the node is in a cluster and answers deferred meets like any
 MEET: a sender in a fresh cluster gets WELCOME and is invited, and a
 sender in another cluster gets MEET_REJECTED. A sender that is already
-in the cluster the node joined, e.g. another member that MEETs it too,
-gets WELCOME.
+in the cluster the node joined gets WELCOME.
 
 ### Cluster ID
 

@@ -295,6 +295,21 @@ ifeq ($(MALLOC),jemalloc)
 	FINAL_LIBS := ../deps/jemalloc/lib/libjemalloc.a $(FINAL_LIBS)
 endif
 
+# Link with the jemalloc installed on the system instead of the one in deps.
+# JEMALLOC_NO_DEMANGLE keeps the je_ names available when that library was
+# built without a symbol prefix. Active defrag needs the jemalloc in deps.
+ifeq ($(MALLOC),system-jemalloc)
+	LIBJEMALLOC_PKGCONFIG := $(shell $(PKG_CONFIG) --exists jemalloc && echo $$?)
+ifeq ($(LIBJEMALLOC_PKGCONFIG),0)
+	LIBJEMALLOC_CFLAGS := $(shell $(PKG_CONFIG) --cflags jemalloc)
+	LIBJEMALLOC_LIBS := $(shell $(PKG_CONFIG) --libs jemalloc)
+else
+	LIBJEMALLOC_LIBS := -ljemalloc
+endif
+	FINAL_CFLAGS+= -DUSE_JEMALLOC -DJEMALLOC_NO_DEMANGLE $(LIBJEMALLOC_CFLAGS)
+	FINAL_LIBS := $(LIBJEMALLOC_LIBS) $(FINAL_LIBS)
+endif
+
 # LIBSSL & LIBCRYPTO
 LIBSSL_LIBS=
 LIBSSL_PKGCONFIG := $(shell $(PKG_CONFIG) --exists libssl && echo $$?)

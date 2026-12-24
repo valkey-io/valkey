@@ -330,13 +330,18 @@ nodes learned via AE. HELLO is the first message on the link, since
 the receiver drops other messages until it knows the sender (see
 Cluster ID).
 
+A member's address comes from the Raft log. Its HELLO is only a hint for
+where to connect, which the leader needs to reach a node that has moved:
+committing the new address can require an ACK from that node. For a node
+that isn't a member yet, NODE_JOIN has the address from its HELLO or HI.
+
 The leader waits for HI before sending AE or INSTALL_SNAPSHOT on a new
 outbound link. A follower retries any deferred proposals when it receives
 HI from the leader.
 
 A HI with another node ID than the node the link is to comes from another
 node at its address, e.g. a node that was reset. The link is dropped, and
-the leader fails the node.
+the leader fails the node, unless it has another address to try.
 
 ## Cluster Formation (MEET/ADD_ME/WELCOME)
 

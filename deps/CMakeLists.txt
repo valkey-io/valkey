@@ -34,6 +34,10 @@ if (USE_RDMA) # Module or no module
         set(ENABLE_DLOPEN_RDMA ON CACHE BOOL "Build valkey_rdma with dynamic loading")
     endif()
 endif ()
+# Let libvalkey use the ffc implementation compiled into valkey (src/valkey_strtod.c).
+set(DISABLE_FFC_IMPL
+    ON
+    CACHE BOOL "Disable bundled ffc implementation (use external)")
 # Let libvalkey use sds provided by valkey.
 set(SDS_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/src)
 
@@ -49,3 +53,4 @@ unset(BUILD_SHARED_LIBS CACHE)
 unset(DISABLE_TESTS CACHE)
 unset(ENABLE_TLS CACHE)
 unset(ENABLE_RDMA CACHE)
+unset(DISABLE_FFC_IMPL CACHE)

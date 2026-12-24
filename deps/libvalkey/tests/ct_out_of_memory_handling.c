@@ -129,8 +129,17 @@ void test_alloc_failure_handling(void) {
         }
         // Skip iteration 100 to 159 since sdscatfmt give leak warnings during OOM.
 
-        successfulAllocations = 160;
-        cc = valkeyClusterConnectWithOptions(&options);
+        /* Discover the number of allocations required for a successful connect.
+         * Without c-ares this is 160, with c-ares it's ~205. */
+        for (int i = 200; i < 1000; ++i) {
+            successfulAllocations = i;
+            cc = valkeyClusterConnectWithOptions(&options);
+            assert(cc);
+            if (cc->err == 0)
+                break;
+            ASSERT_STR_EQ(cc->errstr, "Out of memory");
+            valkeyClusterFree(cc);
+        }
         assert(cc && cc->err == 0);
     }
 
@@ -150,7 +159,7 @@ void test_alloc_failure_handling(void) {
         }
         assert(n < 1000);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
     }
 
     // Command to node
@@ -158,7 +167,7 @@ void test_alloc_failure_handling(void) {
         valkeyReply *reply;
         const char *cmd = "SET key value";
 
-        valkeyClusterNode *node = valkeyClusterGetNodeByKey(cc, (char *)"key");
+        valkeyClusterNode *node = valkeyClusterGetNodeByKey(cc, (char *)"key", 3);
         assert(node);
 
         int n;
@@ -171,7 +180,7 @@ void test_alloc_failure_handling(void) {
         }
         assert(n < 1000);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
     }
 
     // Append command
@@ -209,7 +218,7 @@ void test_alloc_failure_handling(void) {
         }
         assert(ng < 1000);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
     }
 
     // Append command to node
@@ -217,7 +226,7 @@ void test_alloc_failure_handling(void) {
         valkeyReply *reply;
         const char *cmd = "SET foo one";
 
-        valkeyClusterNode *node = valkeyClusterGetNodeByKey(cc, (char *)"foo");
+        valkeyClusterNode *node = valkeyClusterGetNodeByKey(cc, (char *)"foo", 3);
         assert(node);
 
         /* Discover allocations needed for a successful append to node. */
@@ -248,7 +257,7 @@ void test_alloc_failure_handling(void) {
         }
         assert(ng < 1000);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
     }
 
     // Redirects
@@ -258,9 +267,13 @@ void test_alloc_failure_handling(void) {
          * in the testcase when we run commands that results in redirects. */
         prepare_allocation_test(cc, 1000);
 
+        /* Keep the original slotmap in a second client for the return migration. */
+        valkeyClusterContext *stale = valkeyClusterConnectWithOptions(&options);
+        assert(stale && !stale->err);
+
         /* Get the source information for the migration. */
-        unsigned int slot = valkeyClusterGetSlotByKey((char *)"foo");
-        valkeyClusterNode *srcNode = valkeyClusterGetNodeByKey(cc, (char *)"foo");
+        unsigned int slot = valkeyClusterGetSlotByKey((char *)"foo", 3);
+        valkeyClusterNode *srcNode = valkeyClusterGetNodeByKey(cc, (char *)"foo", 3);
         int srcPort = srcNode->port;
 
         /* Get a destination node to migrate the slot to. */
@@ -288,16 +301,16 @@ void test_alloc_failure_handling(void) {
                                            "CLUSTER SETSLOT %d MIGRATING %s",
                                            slot, replyDstId->str);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         reply = valkeyClusterCommandToNode(cc, dstNode,
                                            "CLUSTER SETSLOT %d IMPORTING %s",
                                            slot, replySrcId->str);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         reply = valkeyClusterCommandToNode(
             cc, srcNode, "MIGRATE 127.0.0.1 %d foo 0 5000", dstPort);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
 
         /* Test ASK reply handling with OOM */
         {
@@ -311,23 +324,23 @@ void test_alloc_failure_handling(void) {
             }
             assert(n < 1000);
             CHECK_REPLY_STR(cc, reply, "one");
-            freeReplyObject(reply);
+            valkeyFreeReplyObject(reply);
         }
 
         /* Finalize the migration. Skip OOM testing during these steps by
          * allowing a high number of allocations. */
         prepare_allocation_test(cc, 1000);
         /* Fetch the nodes again, in case the slotmap has been reloaded. */
-        srcNode = valkeyClusterGetNodeByKey(cc, (char *)"foo");
+        srcNode = valkeyClusterGetNodeByKey(cc, (char *)"foo", 3);
         dstNode = getNodeByPort(cc, dstPort);
         reply = valkeyClusterCommandToNode(
             cc, srcNode, "CLUSTER SETSLOT %d NODE %s", slot, replyDstId->str);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         reply = valkeyClusterCommandToNode(
             cc, dstNode, "CLUSTER SETSLOT %d NODE %s", slot, replyDstId->str);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
 
         /* Test MOVED reply handling with OOM */
         {
@@ -341,7 +354,7 @@ void test_alloc_failure_handling(void) {
             }
             assert(n < 1000);
             CHECK_REPLY_STR(cc, reply, "one");
-            freeReplyObject(reply);
+            valkeyFreeReplyObject(reply);
         }
 
         /* MOVED triggers a slotmap update which currently replaces all cluster_node
@@ -357,27 +370,35 @@ void test_alloc_failure_handling(void) {
                                            "CLUSTER SETSLOT %d MIGRATING %s",
                                            slot, replySrcId->str);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         reply = valkeyClusterCommandToNode(cc, srcNode,
                                            "CLUSTER SETSLOT %d IMPORTING %s",
                                            slot, replyDstId->str);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         reply = valkeyClusterCommandToNode(
             cc, dstNode, "MIGRATE 127.0.0.1 %d foo 0 5000", srcPort);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
+
+        /* MOVED to dstNode, then ASK back to srcNode. Only ASKING returns
+         * OK here, since foo already exists. */
+        reply = valkeyClusterCommand(stale, "SET foo two NX");
+        CHECK_REPLY_NIL(stale, reply);
+        valkeyFreeReplyObject(reply);
+        valkeyClusterFree(stale);
+
         reply = valkeyClusterCommandToNode(
             cc, dstNode, "CLUSTER SETSLOT %d NODE %s", slot, replySrcId->str);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
         reply = valkeyClusterCommandToNode(
             cc, srcNode, "CLUSTER SETSLOT %d NODE %s", slot, replySrcId->str);
         CHECK_REPLY_OK(cc, reply);
-        freeReplyObject(reply);
+        valkeyFreeReplyObject(reply);
 
-        freeReplyObject(replySrcId);
-        freeReplyObject(replyDstId);
+        valkeyFreeReplyObject(replySrcId);
+        valkeyFreeReplyObject(replyDstId);
     }
 
     valkeyClusterFree(cc);
@@ -457,8 +478,17 @@ void test_alloc_failure_handling_async(void) {
         }
         // Skip iteration 100 to 156 since sdscatfmt give leak warnings during OOM.
 
-        successfulAllocations = 157;
-        acc = valkeyClusterAsyncConnectWithOptions(&options);
+        /* Discover the number of allocations required for a successful async connect.
+         * Without c-ares this is 157, with c-ares it's ~205. */
+        for (int i = 200; i < 1000; ++i) {
+            successfulAllocations = i;
+            acc = valkeyClusterAsyncConnectWithOptions(&options);
+            assert(acc != NULL);
+            if (acc->err == 0)
+                break;
+            ASSERT_STR_EQ(acc->errstr, "Out of memory");
+            valkeyClusterAsyncFree(acc);
+        }
         assert(acc && acc->err == 0);
     }
 
@@ -467,19 +497,15 @@ void test_alloc_failure_handling_async(void) {
     {
         const char *cmd1 = "SET foo one";
 
-        for (int i = 0; i < 36; ++i) {
-            prepare_allocation_test_async(acc, i);
+        for (int n = 0; n < 1000; ++n) {
+            prepare_allocation_test_async(acc, n);
             result = valkeyClusterAsyncCommand(acc, commandCallback, &r1, cmd1);
+            if (result == VALKEY_OK)
+                break;
             assert(result == VALKEY_ERR);
-            if (i != 34) {
-                ASSERT_STR_EQ(acc->errstr, "Out of memory");
-            } else {
-                ASSERT_STR_EQ(acc->errstr, "Failed to attach event adapter");
-            }
+            assert(strcmp(acc->errstr, "Out of memory") == 0 ||
+                   strcmp(acc->errstr, "Failed to attach event adapter") == 0);
         }
-
-        prepare_allocation_test_async(acc, 35);
-        result = valkeyClusterAsyncCommand(acc, commandCallback, &r1, cmd1);
         ASSERT_MSG(result == VALKEY_OK, acc->errstr);
     }
 
@@ -489,17 +515,18 @@ void test_alloc_failure_handling_async(void) {
     {
         const char *cmd2 = "GET foo";
 
-        for (int i = 0; i < 12; ++i) {
-            prepare_allocation_test_async(acc, i);
+        for (int n = 0; n < 1000; ++n) {
+            /* Skip iteration 12, errstr not set by libvalkey when
+             * valkeyFormatSdsCommandArgv() fails. */
+            if (n == 12)
+                continue;
+            prepare_allocation_test_async(acc, n);
             result = valkeyClusterAsyncCommand(acc, commandCallback, &r2, cmd2);
+            if (result == VALKEY_OK)
+                break;
             assert(result == VALKEY_ERR);
             ASSERT_STR_EQ(acc->errstr, "Out of memory");
         }
-
-        /* Skip iteration 12, errstr not set by libvalkey when valkeyFormatSdsCommandArgv() fails. */
-
-        prepare_allocation_test_async(acc, 13);
-        result = valkeyClusterAsyncCommand(acc, commandCallback, &r2, cmd2);
         ASSERT_MSG(result == VALKEY_OK, acc->errstr);
     }
 

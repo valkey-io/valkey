@@ -50,7 +50,7 @@ typedef SSIZE_T ssize_t;
 #include <stdint.h> /* uintXX_t, etc */
 
 #define LIBVALKEY_VERSION_MAJOR 0
-#define LIBVALKEY_VERSION_MINOR 5
+#define LIBVALKEY_VERSION_MINOR 6
 #define LIBVALKEY_VERSION_PATCH 0
 
 /* Connection type can be blocking or non-blocking and is set in the
@@ -103,6 +103,9 @@ typedef SSIZE_T ssize_t;
 /* Flag specific to use Multipath TCP (MPTCP) */
 #define VALKEY_MPTCP 0x2000
 
+/* Flag indicating connect is deferred (endpoint info stored, connect later). */
+#define VALKEY_CONNECT_DEFERRED 0x4000
+
 #define VALKEY_KEEPALIVE_INTERVAL 15 /* seconds */
 
 /* number of times we retry to connect in the case of EADDRNOTAVAIL and
@@ -142,7 +145,12 @@ typedef struct valkeyReply {
 LIBVALKEY_API valkeyReader *valkeyReaderCreate(void);
 
 /* Function to free the reply objects hivalkey returns by default. */
-LIBVALKEY_API void freeReplyObject(void *reply);
+LIBVALKEY_API void valkeyFreeReplyObject(void *reply);
+
+/* Deprecated name, provided for backward compatibility. */
+#ifndef VALKEY_NO_DEPRECATED
+#define freeReplyObject valkeyFreeReplyObject
+#endif
 
 /* Functions to format a command according to the protocol. */
 LIBVALKEY_API int valkeyvFormatCommand(char **target, const char *format, va_list ap);
@@ -226,6 +234,21 @@ typedef struct {
     /* A user defined PUSH message callback */
     valkeyPushFn *push_cb;
     valkeyAsyncPushFn *async_push_cb;
+
+    /* Optional event-loop adapter. When set, valkeyAsyncConnectWithOptions
+     * attaches the adapter automatically, unless the connect fails immediately
+     * and ac->err is set. Ignored by valkeyConnectWithOptions. */
+    int (*attach_fn)(struct valkeyAsyncContext *ac, void *attach_data);
+    void *attach_data;
+
+    /* Optional async connect/disconnect callbacks, registered by
+     * valkeyAsyncConnectWithOptions before the adapter is attached.
+     * With attach_fn set, no connect event is missed even when the event loop
+     * is already running. Without it, the connect is only watched once a
+     * command is sent after attaching, as for valkeyAsyncSetConnectCallback
+     * called before attaching. */
+    void (*async_connect_callback)(struct valkeyAsyncContext *ac, int status);
+    void (*async_disconnect_callback)(const struct valkeyAsyncContext *ac, int status);
 } valkeyOptions;
 
 /**

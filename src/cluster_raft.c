@@ -200,6 +200,8 @@ typedef struct {
     bool next;             /* Take the next step in beforeSleep. */
     mstime_t failover_end; /* Waiting for a replica to catch up, or 0. */
     bool left;             /* Reset in beforeSleep. */
+    bool got_leadership;   /* The other voter handed leadership to us meanwhile. */
+    long long repl_offset; /* A replica that has acked this has all our writes. */
     void *ctx;
     void (*callback)(void *ctx, const char *error);
 } raftPendingReset;
@@ -293,7 +295,6 @@ typedef struct {
     uint64_t transfer_term;
     mstime_t transfer_deadline; /* 0 = no transfer in progress */
     int transfer_sent;          /* TIMEOUT_NOW was sent, wait for the election */
-    uint64_t transfer_received_term; /* Term of the election we started on TIMEOUT_NOW */
 
     /* Manual failover state (on the replica side) */
     mstime_t mf_end;             /* Timeout for manual failover, 0 = not in progress */
@@ -4378,7 +4379,8 @@ static void clusterRaftUpdateState(void) {
 
 static void clusterRaftBeforeSleep(bool blocked) {
     clusterRaftState *rs = RAFT_STATE();
-    clusterRaftFinishReset();
+    /* The reset frees what a busy script or module is using. */
+    if (!blocked) clusterRaftFinishReset();
     clusterRaftSyncSlotChangePending();
 
     if (rs->todo_connect_nodes) {
@@ -4697,7 +4699,7 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
             serverLog(LL_NOTICE, "Received TIMEOUT_NOW (term %llu), starting election.",
                       (unsigned long long)term);
             clusterRaftStartElection();
-            rs->transfer_received_term = rs->current_term;
+            if (rs->pending_reset) rs->pending_reset->got_leadership = true;
         }
     } else if (!strcasecmp(argv[0], "FAILOVER_PREPARE")) {
         /* Primary side: pause writes for coordinated failover. */
@@ -5967,10 +5969,10 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidation
     if (prevalidation && node == myself) {
         if (rs->pending_reset && (server.cluster->size > 2 || !clusterRaftHasPeerMembers())) {
             /* Our own CLUSTER RESET: commit it, then step down. */
-        } else if (rs->pending_reset && server.cluster->size == 2 &&
-                   rs->transfer_received_term == rs->current_term) {
-            /* The other voter handed leadership to us, so it is leaving too.
-             * Handing it back would go on forever. Wait for its removal. */
+        } else if (rs->pending_reset && server.cluster->size == 2 && rs->pending_reset->got_leadership) {
+            /* The other voter handed leadership to us while we were leaving,
+             * so it is leaving too. Handing it back would go on forever. Wait
+             * for its removal. */
             prevalidation->retry_after = rs->last_applied + 1;
             result = RAFT_RESULT_RETRY_AFTER;
         } else {
@@ -6004,6 +6006,11 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidation
     }
     clusterDelNode(node);
     if (was_voter && server.cluster->size > 0) server.cluster->size--;
+    /* A leadership transfer to it ends here. Retry what waited for it. */
+    if (rs->transfer_deadline && !memcmp(argv[0], rs->transfer_target, CLUSTER_NAMELEN)) {
+        rs->transfer_deadline = 0;
+        rs->todo_retry_proposals = 1;
+    }
     rs->todo_update_slot_coverage = 1;
     clearCachedClusterSlotsResponse();
     rs->todo_save_config = 1;
@@ -6258,7 +6265,6 @@ static void clusterRaftResetLocal(int hard, bool was_replica) {
     rs->max_unchanged_index = 0;
     rs->current_term = 1;
     rs->transfer_deadline = 0;
-    rs->transfer_received_term = 0;
     rs->ae_ack_index = 0;
     rs->ae_ack_term = 0;
     memset(rs->leader, 0, CLUSTER_NAMELEN);
@@ -6332,15 +6338,15 @@ static void clusterRaftResetHandedOver(void *ctx, const char *error) {
     }
 }
 
-/* A replica that has acked all our writes, or NULL. */
-static clusterNode *clusterRaftCaughtUpReplica(void) {
+/* A replica that has acked up to this offset, or NULL. */
+static clusterNode *clusterRaftCaughtUpReplica(long long offset) {
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *r = listNodeValue(ln);
         if (r->repl_data->repl_state != REPLICA_STATE_ONLINE ||
-            r->repl_data->repl_ack_off != server.primary_repl_offset || !r->repl_data->replica_nodeid) continue;
+            r->repl_data->repl_ack_off < offset || !r->repl_data->replica_nodeid) continue;
         clusterNode *n = clusterLookupNode(r->repl_data->replica_nodeid, sdslen(r->repl_data->replica_nodeid));
         if (n && n->replicaof == myself) return n;
     }
@@ -6371,6 +6377,9 @@ static void clusterRaftResetLeft(void *ctx, const char *error) {
  * that has all our writes takes over, or without replicas, our slots are
  * unassigned. Then we leave the cluster. */
 static void clusterRaftResetNextStep(raftPendingReset *pr) {
+    /* Also a primary that handed over to its replica: it may have data of the
+     * new primary by the time it leaves. */
+    if (nodeIsReplica(myself)) pr->was_replica = true;
     if (nodeIsPrimary(myself) && myself->num_replicas > 0) {
         pr->failover_end = monotonicMs() + server.cluster_mf_timeout;
     } else if (nodeIsPrimary(myself) && myself->numslots > 0) {
@@ -6390,7 +6399,7 @@ static void clusterRaftFinishReset(void) {
         pr->failover_end = 0;
         pr->next = true;
     } else if (pr->failover_end) {
-        clusterNode *replica = clusterRaftCaughtUpReplica();
+        clusterNode *replica = clusterRaftCaughtUpReplica(pr->repl_offset);
         if (replica) {
             pr->failover_end = 0;
             sds entry = sdsnew("FAILOVER ");
@@ -6402,6 +6411,11 @@ static void clusterRaftFinishReset(void) {
             entry = sdscatfmt(entry, " %U", (unsigned long long)clusterGetShardEpoch(myself->shard_id));
             clusterRaftPropose(entry, pr, clusterRaftResetHandedOver);
             sdsfree(entry);
+        } else if (monotonicMs() > pr->failover_end && pr->hard) {
+            /* As when leaving without a quorum. */
+            serverLog(LL_WARNING, "CLUSTER RESET: no replica caught up in time to take over. Resetting anyway.");
+            pr->failover_end = 0;
+            pr->left = true;
         } else if (monotonicMs() > pr->failover_end) {
             clusterRaftEndReset(pr, "No replica caught up in time to take over");
         }
@@ -6434,18 +6448,21 @@ static void clusterRaftResetCluster(int hard, void *ctx, void (*callback)(void *
     }
     raftPendingReset *pr = zcalloc(sizeof(*pr));
     pr->hard = hard;
-    pr->was_replica = nodeIsReplica(myself);
     pr->ctx = ctx;
     pr->callback = callback;
     rs->pending_reset = pr;
 
     /* As with gossip, cancel a manual failover and slot exports. Pause
      * writes, so that no key is written to a slot we hand over. Ask the
-     * replicas to ack before the pause, which holds the request back. */
+     * replicas to ack before the pause, which holds the request back. An ack
+     * doesn't count the GETACK it answers, so ask twice: the second ack
+     * covers all our writes, and shows that the replica is alive now. */
     clusterRaftCancelManualFailover();
     clusterCloseAllSlots();
     clusterFailAllSlotExportsWithMessage("cluster reset");
     if (nodeIsPrimary(myself) && (myself->num_replicas > 0 || myself->numslots > 0)) {
+        if (!isPausedActions(PAUSE_ACTION_REPLICA)) sendGetackToReplicas();
+        pr->repl_offset = server.primary_repl_offset;
         if (!isPausedActions(PAUSE_ACTION_REPLICA)) sendGetackToReplicas();
         pauseActions(PAUSE_DURING_FAILOVER, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
         pr->paused = true;

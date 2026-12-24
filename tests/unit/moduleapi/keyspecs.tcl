@@ -121,8 +121,25 @@ start_server {tags {"modules"}} {
     test "Module command list filtering" {
         ;# Note: we piggyback this tcl file to test the general functionality of command list filtering
         set reply [r command list filterby module keyspecs]
-        assert_equal [lsort $reply] {kspec.complex1 kspec.complex2 kspec.incompletewithgetkeys kspec.keynumoffset kspec.keyword kspec.none kspec.nonewithgetkeys kspec.tworanges kspec.tworangeswithgap}
+        assert_equal [lsort $reply] {kspec.complex1 kspec.complex2 kspec.incompletewithgetkeys kspec.keynumoffset kspec.keyword kspec.none kspec.nonewithgetkeys kspec.pubsubreadonly kspec.tworanges kspec.tworangeswithgap}
         assert_equal [r command getkeys kspec.complex2 foo bar 2 baz quux banana STORE dst dummy MOREKEYS hey ho] {dst foo bar baz quux hey ho}
+    }
+
+    test "Client tracking does not leak the keys of a readonly pubsub module command" {
+        # More than 256 keys makes the key lookup allocate on the heap. The keys
+        # share a hash tag so they all map to the same slot in cluster mode.
+        set keys {}
+        for {set i 0} {$i < 300} {incr i} {lappend keys "{tracking}key$i"}
+        set rr [valkey_client]
+        test_defer [list $rr close]
+        $rr HELLO 3
+        $rr CLIENT TRACKING on
+        set before [s used_memory]
+        for {set i 0} {$i < 1000} {incr i} {
+            $rr kspec.pubsubreadonly {*}$keys
+        }
+        # The leak is about 2.4MB, other allocations stay well below 1MB.
+        assert_lessthan [expr {[s used_memory] - $before}] 1000000
     }
 
     test {COMMAND GETKEYSANDFLAGS correctly reports module key-spec without flags} {

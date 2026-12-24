@@ -85,6 +85,7 @@ aeEventLoop *aeCreateEventLoop(int setsize) {
     if (eventLoop->events == NULL || eventLoop->fired == NULL) goto err;
     eventLoop->setsize = setsize;
     eventLoop->timeEventHead = NULL;
+    eventLoop->lastTime = getMonotonicUs();
     eventLoop->timeEventNextId = 1;
     eventLoop->stop = 0;
     eventLoop->maxfd = -1;
@@ -316,6 +317,10 @@ static int64_t usUntilEarliestTimer(aeEventLoop *eventLoop) {
     if (earliest == NULL) return -1;
 
     monotime now = getMonotonicUs();
+    /* If the clock went backwards since processTimeEvents() last ran,
+     * don't sleep until the old deadlines: return right away and let
+     * processTimeEvents() handle the jump. */
+    if (now < eventLoop->lastTime) return 0;
     return (now >= earliest->when) ? 0 : earliest->when - now;
 }
 
@@ -328,6 +333,15 @@ static int processTimeEvents(aeEventLoop *eventLoop) {
     te = eventLoop->timeEventHead;
     maxId = eventLoop->timeEventNextId - 1;
     monotime now = getMonotonicUs();
+
+    /* The processor clock can jump backwards, e.g. after a checkpoint/restore
+     * onto a host with a shorter uptime. Timers would then be scheduled far in
+     * the future, so process them all now. */
+    if (now < eventLoop->lastTime) {
+        for (aeTimeEvent *t = eventLoop->timeEventHead; t; t = t->next) t->when = 0;
+    }
+    eventLoop->lastTime = now;
+
     while (te) {
         long long id;
 

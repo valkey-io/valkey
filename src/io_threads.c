@@ -229,6 +229,10 @@ void IOThreadsAfterSleep(int numevents) {
 
         pthread_mutex_lock(&io_threads_mutex[tid]);
         server.active_io_threads_num--;
+        if (server.active_io_threads_num == 1) {
+            memset(&server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME], 0,
+                   sizeof(server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME]));
+        }
         serverLog(LL_DEBUG, "IO threads decreased from %zu to %d", active, server.active_io_threads_num);
     }
 }
@@ -465,6 +469,11 @@ int updateIOThreads(const char **err) {
     for (int i = 1; i < server.active_io_threads_num; i++) {
         pthread_mutex_lock(&io_threads_mutex[i]);
     }
+    if (server.active_io_threads_num > 1) {
+        /* Not sampled while workers run; a stale ring re-ignites on the next loop. */
+        memset(&server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME], 0,
+               sizeof(server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME]));
+    }
     server.active_io_threads_num = 1;
 
     if (server.io_threads_num > prev_threads_num) {
@@ -522,9 +531,12 @@ int trySendReadToIOThreads(client *c) {
     /* For simplicity let the main-thread handle the blocked clients */
     if (c->flag.blocked || c->flag.unblocked) return C_ERR;
     if (c->flag.close_asap) return C_ERR;
-    /* Avoid offloading reads to IO thread for the slot migration export job while snapshotting.
-     * During this phase, the main thread writes snapshot data directly via connWrite(). */
-    if (c->slot_migration_job && !clusterSlotMigrationShouldInstallWriteHandler(c)) return C_ERR;
+    /* Don't offload reads for slot migration export clients. While snapshotting, the main thread
+     * writes snapshot data directly via connWrite(). And while a script is busy, their commands must
+     * be held back (see canParseCommand()), which is only decided right before execution on the main
+     * thread. A read parsed by an IO thread before the script became busy would get -BUSY instead.
+     * Read traffic from the target is negligible (mostly ACKs). */
+    if (getClientType(c) == CLIENT_TYPE_SLOT_EXPORT) return C_ERR;
 
     c->read_flags = canParseCommand(c) ? 0 : READ_FLAGS_DONT_PARSE;
     c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;

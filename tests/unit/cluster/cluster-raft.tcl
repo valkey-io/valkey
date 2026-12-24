@@ -286,21 +286,18 @@ test "Raft: leader doesn't append after sending TIMEOUT_NOW" {
     }
 }
 
-test "Raft: CLUSTER RESET cancels a leader transfer" {
-    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+test "Raft: CLUSTER RESET during a leader transfer waits for the new leader" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 10000}} {
         raft_form_cluster 2 3
         set leader_id [R 0 CLUSTER MYID]
         set target_id [R 1 CLUSTER MYID]
         set loglines [count_log_lines 0]
 
-        # The paused target gets TIMEOUT_NOW but can't start the election yet
-        pause_process [srv -1 pid]
+        # The reset waits for our removal, which the new leader commits
+        # before the transfer deadline.
         set rd [valkey_deferring_client -2]
         $rd CLUSTER FORGET $leader_id
         wait_for_log_messages 0 [list "*sent TIMEOUT_NOW to $target_id*"] $loglines 50 100
-
-        # The other old node must not disturb the new cluster either
-        pause_process [srv -2 pid]
         R 0 CLUSTER RESET HARD
         R 0 CLUSTER MEET 127.0.0.1 [srv -3 port]
 
@@ -313,8 +310,168 @@ test "Raft: CLUSTER RESET cancels a leader transfer" {
         }
 
         $rd close
-        resume_process [srv -1 pid]
-        resume_process [srv -2 pid]
+    }
+}
+
+test "Raft: CLUSTER RESET leaves the cluster, and the node can join again" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 4
+        set id3 [R 3 CLUSTER MYID]
+
+        assert_equal OK [R 3 CLUSTER RESET]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_known_nodes] == 3 &&
+            [CI 1 cluster_known_nodes] == 3 &&
+            [CI 2 cluster_known_nodes] == 3
+        } else {
+            fail "The cluster still knows the reset node"
+        }
+
+        assert_not_equal $id3 [R 3 CLUSTER MYID]
+        assert_equal OK [R 3 CLUSTER MEET [srv 0 host] [srv 0 port]]
+        wait_for_condition 50 100 {
+            [CI 3 cluster_known_nodes] == 4 &&
+            [CI 3 cluster_raft_role] eq "learner"
+        } else {
+            fail "The node didn't rejoin: [R 3 CLUSTER NODES]"
+        }
+        after 1000
+        assert_equal 4 [CI 3 cluster_known_nodes]
+        assert_equal 4 [CI 0 cluster_known_nodes]
+    }
+}
+
+test "Raft: CLUSTER RESET of the leader removes it, then another node leads" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 3
+        set id0 [R 0 CLUSTER MYID]
+
+        assert_equal OK [R 0 CLUSTER RESET]
+        wait_for_condition 50 100 {
+            [CI 1 cluster_known_nodes] == 2 &&
+            [CI 1 cluster_size] == 2 &&
+            [CI 2 cluster_size] == 2 &&
+            [CI 1 cluster_raft_leader] ne "" &&
+            [CI 1 cluster_raft_leader] ne $id0 &&
+            [CI 1 cluster_raft_leader] eq [CI 2 cluster_raft_leader]
+        } else {
+            fail "No new leader without the reset node"
+        }
+    }
+}
+
+test "Raft: CLUSTER RESET of the leader with one other voter hands off leadership first" {
+    start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 2 2
+        set id1 [R 1 CLUSTER MYID]
+
+        assert_equal OK [R 0 CLUSTER RESET]
+        wait_for_condition 50 100 {
+            [CI 1 cluster_raft_leader] eq $id1 &&
+            [CI 1 cluster_size] == 1 &&
+            [CI 1 cluster_known_nodes] == 1
+        } else {
+            fail "The other voter didn't take over"
+        }
+    }
+}
+
+test "Raft: CLUSTER RESET of a leader that was handed leadership earlier" {
+    start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 2 2
+        set id1 [R 1 CLUSTER MYID]
+
+        # Node 0 hands leadership to node 1, leaves and joins again.
+        assert_equal OK [R 0 CLUSTER RESET]
+        wait_for_condition 50 100 {
+            [CI 1 cluster_raft_leader] eq $id1 &&
+            [CI 1 cluster_size] == 1 &&
+            [CI 1 cluster_known_nodes] == 1
+        } else {
+            fail "The other voter didn't take over"
+        }
+        assert_equal OK [R 1 CLUSTER MEET [srv 0 host] [srv 0 port]]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_size] == 2 && [CI 1 cluster_size] == 2
+        } else {
+            fail "Node 0 didn't join again as a voter"
+        }
+        set id0 [R 0 CLUSTER MYID]
+
+        # Node 1 still leads in the term it was handed. Node 0 isn't leaving
+        # now, so node 1 hands leadership back.
+        assert_equal OK [R 1 CLUSTER RESET]
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_leader] eq $id0 &&
+            [CI 0 cluster_size] == 1 &&
+            [CI 0 cluster_known_nodes] == 1
+        } else {
+            fail "Node 0 didn't take over"
+        }
+    }
+}
+
+foreach n {2 3} {
+    test "Raft: CLUSTER RESET of all $n voters at the same time" {
+        start_multiple_servers $n {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+            raft_form_cluster $n $n
+            set rds {}
+            for {set i 0} {$i < $n} {incr i} {
+                set rd [valkey_deferring_client [expr {-$i}]]
+                $rd CLUSTER RESET
+                lappend rds $rd
+            }
+            foreach rd $rds {
+                assert_equal OK [$rd read]
+                $rd close
+            }
+            # A node that was reset first may still know a node from its HELLO.
+            for {set i 0} {$i < $n} {incr i} {
+                wait_for_condition 50 100 {
+                    [CI $i cluster_known_nodes] == 1
+                } else {
+                    fail "Node $i still knows another node"
+                }
+            }
+        }
+    }
+}
+
+test "Raft: CLUSTER RESET of the only voter is refused while it has other members" {
+    start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 1 2
+        assert_error "*only voter*" {R 0 CLUSTER RESET}
+        assert_equal 2 [CI 0 cluster_known_nodes]
+    }
+}
+
+foreach slots {0 16384} {
+    test "Raft: CLUSTER RESET without a quorum fails if SOFT, and resets anyway if HARD ($slots slots)" {
+        start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+            raft_form_cluster 3 3
+            set id2 [R 2 CLUSTER MYID]
+            if {$slots} {
+                assert_equal OK [R 2 CLUSTER ADDSLOTSRANGE 0 16383]
+            }
+
+            pause_process [srv 0 pid]
+            pause_process [srv -1 pid]
+            set rd [valkey_deferring_client -2]
+            $rd CLUSTER RESET
+            wait_for_blocked_clients_count 1 100 10 -2
+            assert_error "*already in progress*" {R 2 CLUSTER RESET}
+            assert_error "*TIMEOUT*CLUSTER RESET HARD*" {$rd read}
+            $rd close
+            assert_equal $id2 [R 2 CLUSTER MYID]
+            assert_equal 3 [CI 2 cluster_known_nodes]
+            assert_equal $slots [CI 2 cluster_slots_assigned]
+            assert_equal none [s -2 paused_reason]
+            assert_equal OK [R 2 CLUSTER RESET HARD]
+            assert_not_equal $id2 [R 2 CLUSTER MYID]
+            assert_equal 1 [CI 2 cluster_known_nodes]
+            resume_process [srv 0 pid]
+            resume_process [srv -1 pid]
+        }
     }
 }
 
@@ -696,5 +853,145 @@ start_cluster 5 5 {tags {needs:debug} overrides {cluster-protocol raft}} {
     }
 } ;# start_cluster
 
+
+test "Raft: CLUSTER RESET of a primary hands its slots over to a replica first" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 4
+        set id1 [R 1 CLUSTER MYID]
+        set id3 [R 3 CLUSTER MYID]
+        assert_equal OK [R 3 CLUSTER ADDSLOTSRANGE 0 16383]
+        assert_equal OK [R 1 CLUSTER REPLICATE $id3]
+        wait_for_condition 50 100 {[s -1 master_link_status] eq "up"} else {fail "Replica didn't sync"}
+        wait_for_cluster_state ok
+
+        # The replica has just sent its periodic ack of a write. The reset
+        # doesn't wait a second for the next one.
+        R 3 CONFIG SET cluster-manual-failover-timeout 500
+        assert_equal OK [R 3 SET foo bar]
+        assert_equal 1 [R 3 DEL foo]
+        wait_for_condition 200 10 {
+            [regexp {offset=(\d+)} [s -3 slave0] -> ack] && $ack == [s -3 master_repl_offset]
+        } else {
+            fail "The replica didn't ack the write"
+        }
+        assert_equal OK [R 3 CLUSTER RESET]
+        foreach i {0 1 2} {
+            wait_for_condition 50 100 {
+                [CI $i cluster_known_nodes] == 3 &&
+                [dict get [cluster_get_node_by_id $i $id1] slots] eq {0-16383}
+            } else {
+                fail "Node $i doesn't have the slots on the replica: [R $i CLUSTER NODES]"
+            }
+        }
+        assert_equal OK [R 1 SET foo bar]
+    }
+}
+
+test "Raft: CLUSTER RESET of a primary without replicas unassigns its slots first" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 4
+        assert_equal OK [R 3 CLUSTER ADDSLOTSRANGE 0 100]
+
+        assert_equal OK [R 3 CLUSTER RESET]
+        foreach i {0 1 2} {
+            wait_for_condition 50 100 {
+                [CI $i cluster_known_nodes] == 3 &&
+                [CI $i cluster_slots_assigned] == 0
+            } else {
+                fail "Node $i still has the slots: [R $i CLUSTER NODES]"
+            }
+        }
+    }
+}
+
+test "Raft: CLUSTER RESET of a primary fails if no replica catches up, and resets anyway if HARD" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 4
+        set id3 [R 3 CLUSTER MYID]
+        assert_equal OK [R 3 CLUSTER ADDSLOTSRANGE 0 16383]
+        assert_equal OK [R 1 CLUSTER REPLICATE $id3]
+        wait_for_condition 50 100 {[s -1 master_link_status] eq "up"} else {fail "Replica didn't sync"}
+        R 3 CONFIG SET cluster-manual-failover-timeout 1000
+
+        # The replica has acked everything. It must still answer the reset.
+        wait_for_condition 200 10 {
+            [regexp {offset=(\d+)} [s -3 slave0] -> ack] && $ack == [s -3 master_repl_offset]
+        } else {
+            fail "The replica didn't ack everything"
+        }
+        pause_process [srv -1 pid]
+        assert_error "*No replica caught up*" {R 3 CLUSTER RESET}
+
+        # It's still the primary, and takes writes again
+        assert_equal 4 [CI 0 cluster_known_nodes]
+        assert_equal 16384 [CI 3 cluster_slots_assigned]
+        assert_equal OK [R 3 SET foo bar]
+        assert_equal 1 [R 3 DEL foo]
+
+        # A hard reset goes on without a replica.
+        assert_equal OK [R 3 CLUSTER RESET HARD]
+        assert_not_equal $id3 [R 3 CLUSTER MYID]
+        assert_equal 1 [CI 3 cluster_known_nodes]
+        resume_process [srv -1 pid]
+    }
+}
+
+test "Raft: CLUSTER RESET of the leader as a primary hands over, then leaves" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        raft_form_cluster 3 3
+        set id0 [R 0 CLUSTER MYID]
+        set id1 [R 1 CLUSTER MYID]
+        assert_equal $id0 [CI 0 cluster_raft_leader]
+        assert_equal OK [R 0 CLUSTER ADDSLOTSRANGE 0 16383]
+        assert_equal OK [R 1 CLUSTER REPLICATE $id0]
+        wait_for_condition 50 100 {[s -1 master_link_status] eq "up"} else {fail "Replica didn't sync"}
+
+        assert_equal OK [R 0 CLUSTER RESET]
+        foreach i {1 2} {
+            wait_for_condition 50 100 {
+                [CI $i cluster_known_nodes] == 2 &&
+                [dict get [cluster_get_node_by_id $i $id1] slots] eq {0-16383} &&
+                [CI $i cluster_raft_leader] ne "" &&
+                [CI $i cluster_raft_leader] ne $id0
+            } else {
+                fail "Node $i: [R $i CLUSTER NODES]"
+            }
+        }
+        assert_equal OK [R 1 SET foo bar]
+    }
+}
+
+test "Raft: CLUSTER RESET waits for a busy script to end" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 10000}} {
+        raft_form_cluster 3 3
+        assert_equal OK [R 0 CLUSTER ADDSLOTSRANGE 0 16383]
+        assert_equal OK [R 2 CLUSTER REPLICATE [R 0 CLUSTER MYID]]
+        wait_for_condition 50 100 {[s -2 master_link_status] eq "up"} else {fail "Replica didn't sync"}
+        wait_for_cluster_state ok
+        assert_equal OK [R 0 SET foo bar]
+        wait_for_condition 50 100 {[R 2 DBSIZE] == 1} else {fail "The key didn't reach the replica"}
+        R 2 CONFIG SET busy-reply-threshold 100
+
+        # The leader is stalled, so the replica's removal is committed while
+        # the script runs. The reset flushes a replica.
+        set rd [valkey_deferring_client -2]
+        set script [valkey_deferring_client -2]
+        set loglines [count_log_lines -2]
+        pause_process [srv 0 pid]
+        $rd CLUSTER RESET
+        $script EVAL {
+            local t0 = tonumber(redis.call('TIME')[1])
+            while tonumber(redis.call('TIME')[1]) - t0 < 3 do end
+            redis.log(redis.LOG_WARNING, 'Keys at the end of the script: ' .. redis.call('DBSIZE'))
+        } 0
+        after 1000
+        resume_process [srv 0 pid]
+        wait_for_log_messages -2 {"*Keys at the end of the script: 1*"} $loglines 50 100
+        assert_equal OK [$rd read]
+        assert_equal 0 [R 2 DBSIZE]
+        $rd close
+        $script close
+    }
+}
 
 } ;# tags

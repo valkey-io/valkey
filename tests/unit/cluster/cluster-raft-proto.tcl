@@ -3293,8 +3293,9 @@ test "Raft proto: a reset node still ignores its old cluster after a restart" {
         set a_cid 00000000000000aa
         raft_join_fake_cluster $cport $a_id $a_addr $a_cid $node_addr
 
-        # The new cluster ID is saved, and that the node is new.
-        R 0 cluster reset
+        # The new cluster ID is saved, and that the node is new. Its leader
+        # is gone, so only a hard reset goes ahead.
+        R 0 cluster reset hard
         set node_id [R 0 CLUSTER MYID]
         set node_cid [CI 0 cluster_raft_cluster_id]
         restart_server 0 true false
@@ -3759,6 +3760,41 @@ test "Raft proto: CLUSTER MEET of a node removed from its cluster fails" {
         assert_equal leader [CI 0 cluster_raft_role]
         $rd close
         close $fd_p
+    }
+}
+
+test "Raft proto: CLUSTER RESET goes on when the leader says the node isn't a member" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set node_id [R 0 CLUSTER MYID]
+        set node_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set a_id [string repeat "d" 40]
+        set a_cid 00000000000000aa
+        set listen_a [raft_listen a_cport]
+        set a_addr "127.0.0.1:[expr {$a_cport - 10000}]@$a_cport,,tls-port=0,shard-id=[string repeat b 40]"
+
+        # A forms a 2-node cluster and leads it.
+        set fd_a [raft_connect_fake_node 127.0.0.1 $cport $a_id $a_addr $a_cid]
+        raft_send $fd_a "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd_a]
+        raft_send $fd_a "AE $a_id 1 0 0 2 0 2\n1 NODE_JOIN $a_id $a_addr voter\n1 NODE_JOIN $node_id $node_addr voter"
+        assert_equal "JOINED $a_cid" [raft_recv $fd_a]
+        assert_match "AE_ACK *" [raft_recv $fd_a]
+        set out_a [raft_accept $listen_a]
+        assert_match "HELLO *" [raft_recv $out_a]
+        raft_send $out_a "HI $a_id $a_addr $a_cid"
+
+        # A already removed the node, which missed the commit.
+        set rd [valkey_deferring_client]
+        $rd CLUSTER RESET
+        set propose [raft_recv_until $out_a "PROPOSE NODE_FORGET *"]
+        set entry [string range $propose [string length "PROPOSE "] end]
+        raft_send $out_a "UNCHANGED 5 $entry"
+        assert_equal {OK} [$rd read]
+        assert_equal 1 [CI 0 cluster_known_nodes]
+        assert_not_equal $node_id [R 0 CLUSTER MYID]
+        $rd close
+        foreach fd [list $fd_a $out_a] {close $fd}
     }
 }
 
@@ -4369,6 +4405,106 @@ test "Raft proto: HELLO from a member doesn't change its shard" {
 
         close $r_fd
         close $fd
+    }
+}
+
+test "Raft proto: a leader that resets sends the commit of its removal before it leaves" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set a [raft_join_fake_follower [string repeat a 40] [string repeat b 40] yes 0]
+        set b [raft_join_fake_follower [string repeat c 40] [string repeat d 40] yes 0]
+        raft_wait_for_fake_voters [list $a $b] 3
+        set node_id [R 0 CLUSTER MYID]
+
+        # A's ACK commits the removal. B hasn't acked it.
+        set rd [valkey_deferring_client]
+        $rd CLUSTER RESET
+        set ae [raft_recv_until $a "AE *NODE_FORGET $node_id *"]
+        set index [raft_reply_ae_ack $a $ae 0]
+        assert_equal OK [$rd read]
+        foreach {name fd} [list A $a B $b] {
+            if {[catch {
+                while {[lindex [raft_ae_header [raft_recv_until $fd "AE *" 2000]] 5] < $index} {}
+            } err]} {
+                fail "$name didn't get the commit of the leader's removal: $err"
+            }
+        }
+        $rd close
+        foreach fd [list $a $b] {close $fd}
+    }
+}
+
+test "Raft proto: CLUSTER RESET of the leader goes on when its transfer target leaves first" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 3000}} {
+        set target [string repeat a 40]
+        set fd [raft_join_fake_follower $target [string repeat b 40] yes]
+        raft_wait_for_fake_voters $fd 2
+        set cport [lindex [fconfigure $fd -sockname] 2]
+        set addr "127.0.0.1:[expr {$cport - 10000}]@$cport,,voter=yes"
+        set forget "NODE_FORGET $target [dict get [cluster_get_node_by_id 0 $target] config_epoch]"
+        set node_id [R 0 CLUSTER MYID]
+        set loglines [count_log_lines 0]
+
+        # An entry is in flight, so the other voter isn't caught up when the
+        # leader's reset asks for the transfer.
+        raft_send $fd "PROPOSE NODE_INFO $target $addr -"
+        raft_recv_until $fd "*NODE_INFO $target *"
+        set rd [valkey_deferring_client]
+        $rd CLUSTER RESET
+        wait_for_blocked_clients_count 1
+        verify_log_message 0 "*Leadership transfer: waiting for $target to catch up*" $loglines
+
+        # The other voter resets too. Its proposal gets here before its ACK.
+        raft_send $fd "PROPOSE $forget"
+        catch {
+            while {[s blocked_clients] == 1} {
+                raft_reply_ae_ack $fd [raft_recv_until $fd "AE *" 1000] 0
+            }
+        }
+        wait_for_blocked_clients_count 0
+        assert_equal OK [$rd read]
+        assert_not_equal $node_id [R 0 CLUSTER MYID]
+        $rd close
+        catch {close $fd}
+    }
+}
+
+test "Raft proto: FAILOVER_PREPARE is ignored while CLUSTER RESET hands over" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000 cluster-manual-failover-timeout 1000}} {
+        set a_id [string repeat a 40]
+        set b_id [string repeat c 40]
+        set b_shard [string repeat d 40]
+        set a [raft_join_fake_follower $a_id [string repeat b 40] yes 0]
+        set b [raft_join_fake_follower $b_id $b_shard no 0]
+        raft_wait_for_fake_voters [list $a $b] 2
+        set node_id [R 0 CLUSTER MYID]
+        set shard [R 0 CLUSTER MYSHARDID]
+
+        # B becomes our replica.
+        raft_send $b "PROPOSE SET_REPLICA_OF $b_id $b_shard 0 $node_id $shard [dict get [cluster_get_myself 0] config_epoch]"
+        set deadline [expr {[clock milliseconds] + 5000}]
+        while {![cluster_has_flag [cluster_get_node_by_id 0 $b_id] slave]} {
+            if {[clock milliseconds] > $deadline} {fail "B didn't become a replica: [R 0 CLUSTER NODES]"}
+            foreach fd [list $a $b] {raft_reply_ae_ack $fd [raft_recv_until $fd "AE *"] 0}
+        }
+
+        # No replica can catch up, so the reset waits with writes paused.
+        set rd [valkey_deferring_client]
+        $rd CLUSTER RESET
+        wait_for_condition 50 100 {
+            [s paused_reason] eq "failover_in_progress"
+        } else {
+            fail "The reset didn't pause writes"
+        }
+        raft_send $b "FAILOVER_PREPARE"
+        assert_error "*No replica caught up*" {$rd read}
+        assert_equal none [s paused_reason]
+        set paused 0
+        while {![catch {raft_recv $b 300} msg]} {
+            if {[string match "FAILOVER_PAUSED *" $msg]} {set paused 1}
+        }
+        assert_equal 0 $paused
+        $rd close
+        foreach fd [list $a $b] {close $fd}
     }
 }
 

@@ -1907,7 +1907,7 @@ void whileBlockedCron(void) {
     }
 }
 
-static void sendGetackToReplicas(void) {
+void sendGetackToReplicas(void) {
     robj *argv[3];
     argv[0] = shared.replconf;
     argv[1] = shared.getack;

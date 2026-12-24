@@ -143,7 +143,9 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
     }
 }
 
-start_cluster 4 1 {overrides {cluster-protocol raft cluster-node-timeout 3000}} {
+# R4 can't connect to its primary after its restart, so without validity factor 0
+# its data would be too old for a failover.
+start_cluster 4 1 {overrides {cluster-protocol raft cluster-node-timeout 3000 cluster-replica-validity-factor 0}} {
 
     test "Raft snapshot: replica fails over after learning from a snapshot that its primary failed" {
         # R4 is down while its primary R0 fails, so it skips the NODE_FAIL

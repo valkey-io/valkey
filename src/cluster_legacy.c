@@ -4642,7 +4642,6 @@ void clusterFailoverReplaceYourPrimary(void) {
  */
 void clusterHandleReplicaFailover(void) {
     mstime_t now = mstime();
-    mstime_t data_age;
     mstime_t auth_age = now - LEGACY_STATE()->failover_auth_time;
     int needed_quorum = (server.cluster->size / 2) + 1;
     int manual_failover = LEGACY_STATE()->mf_end != 0 && LEGACY_STATE()->mf_can_start;
@@ -4681,30 +4680,13 @@ void clusterHandleReplicaFailover(void) {
         return;
     }
 
-    /* Set data_age to the number of milliseconds we are disconnected from
-     * the primary. */
-    if (server.repl_state == REPL_STATE_CONNECTED) {
-        data_age = (mstime_t)(server.unixtime - server.primary->last_interaction) * 1000;
-    } else {
-        data_age = (mstime_t)(server.unixtime - server.repl_down_since) * 1000;
-    }
-
-    /* Remove the node timeout from the data age as it is fine that we are
-     * disconnected from our primary at least for the time it was down to be
-     * flagged as FAIL, that's the baseline. */
-    if (data_age > server.cluster_node_timeout) data_age -= server.cluster_node_timeout;
-
     /* Check if our data is recent enough according to the replica validity
      * factor configured by the user.
      *
      * Check bypassed for manual failovers. */
-    if (server.cluster_replica_validity_factor &&
-        data_age > (((mstime_t)server.repl_ping_replica_period * 1000) +
-                    (server.cluster_node_timeout * server.cluster_replica_validity_factor))) {
-        if (!manual_failover) {
-            clusterLogCantFailover(CLUSTER_CANT_FAILOVER_DATA_AGE);
-            return;
-        }
+    if (!manual_failover && clusterReplicaDataTooOld()) {
+        clusterLogCantFailover(CLUSTER_CANT_FAILOVER_DATA_AGE);
+        return;
     }
 
     /* Refuse to start an automatic failover while we are still empty, when

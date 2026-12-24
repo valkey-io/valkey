@@ -164,5 +164,6 @@ void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required);
 void clusterHandleLostLastSlot(clusterNode *target);
 void clusterScheduleHandleSlotMigration(void);
 mstime_t clusterComputeMfPauseEnd(void);
+bool clusterReplicaDataTooOld(void);
 
 #endif /* __CLUSTER_H */

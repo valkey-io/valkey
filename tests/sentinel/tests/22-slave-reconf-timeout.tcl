@@ -4,17 +4,24 @@
 
 source "../tests/includes/init-tests.tcl"
 
-foreach_sentinel_id id {
-    S $id sentinel debug info-period 200
-    S $id sentinel debug publish-period 200
-    S $id sentinel debug default-down-after 2000
-    S $id sentinel debug slave-reconf-timeout 500
-    S $id sentinel set mymaster down-after-milliseconds 2000
-    S $id sentinel set mymaster parallel-syncs 1
-    S $id sentinel set mymaster failover-timeout 20000
-}
-
 test "Unresponsive replica does not block remaining replicas under parallel-syncs 1" {
+    foreach_sentinel_id id {
+        S $id sentinel debug info-period 200
+        S $id sentinel debug publish-period 200
+        S $id sentinel debug default-down-after 2000
+        S $id sentinel debug slave-reconf-timeout 500
+        S $id sentinel set mymaster down-after-milliseconds 2000
+        S $id sentinel set mymaster parallel-syncs 1
+        S $id sentinel set mymaster failover-timeout 20000
+        test_defer [list S $id sentinel debug info-period 10000]
+        test_defer [list S $id sentinel debug publish-period 2000]
+        test_defer [list S $id sentinel debug default-down-after 30000]
+        test_defer [list S $id sentinel debug slave-reconf-timeout 10000]
+        test_defer [list S $id sentinel set mymaster down-after-milliseconds 2000]
+        test_defer [list S $id sentinel set mymaster parallel-syncs 10]
+        test_defer [list S $id sentinel set mymaster failover-timeout 10000]
+    }
+
     # Pick a single replica eligible for promotion; mark the remaining replicas
     # non-promotable so failover deterministically promotes $promoted_id.
     set promoted_id -1
@@ -22,9 +29,9 @@ test "Unresponsive replica does not block remaining replicas under parallel-sync
         if {$id == $master_id} continue
         if {$promoted_id == -1} {
             set promoted_id $id
-            R $id config set replica-priority 100
+            test_config_set [list R $id] replica-priority 100
         } else {
-            R $id config set replica-priority 0
+            test_config_set [list R $id] replica-priority 0
         }
     }
     set promoted_port [RPort $promoted_id]
@@ -61,25 +68,21 @@ test "Unresponsive replica does not block remaining replicas under parallel-sync
     set healthy_id [lindex $non_promoted_ids end]
     set paused_pid [get_instance_attrib valkey $paused_id pid]
 
+    test_defer [list resume_process $paused_pid]
     pause_process $paused_pid
 
     wait_for_condition 300 50 {
         [catch {S 0 SENTINEL FAILOVER mymaster}] == 0
     } else {
-        resume_process $paused_pid
         fail "Sentinel manual failover could not start"
     }
 
-    set start_ms [clock milliseconds]
     wait_for_condition 160 50 {
         ([RI $healthy_id master_port] == $promoted_port) &&
         ([RI $healthy_id master_link_status] eq {up})
     } else {
-        resume_process $paused_pid
         fail "Healthy replica $healthy_id was blocked past slave-reconf-timeout"
     }
-    set elapsed_ms [expr {[clock milliseconds] - $start_ms}]
-    assert {$elapsed_ms < 10000}
 
     resume_process $paused_pid
 
@@ -90,12 +93,5 @@ test "Unresponsive replica does not block remaining replicas under parallel-sync
         fail "Resumed replica $paused_id did not reconfigure to new primary"
     }
 
-    # Update $master_id and restore defaults for subsequent tests.
     set master_id $promoted_id
-    foreach_valkey_id id {
-        R $id config set replica-priority 100
-    }
-    foreach_sentinel_id id {
-        S $id sentinel debug slave-reconf-timeout 10000
-    }
 }

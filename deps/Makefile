@@ -47,7 +47,8 @@ distclean:
 
 .PHONY: distclean
 
-LIBVALKEY_MAKE_FLAGS = SDS_INCLUDE_DIR=../../src/
+# The float parser (ffc) used by libvalkey is implemented by Valkey in src/valkey_strtod.c.
+LIBVALKEY_MAKE_FLAGS = SDS_INCLUDE_DIR=../../src/ LIBVALKEY_DISABLE_FFC_IMPL=1
 ifneq (,$(filter $(BUILD_TLS),yes module))
     LIBVALKEY_MAKE_FLAGS += USE_TLS=1
 endif

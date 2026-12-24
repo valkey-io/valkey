@@ -1,0 +1,35 @@
+# Test-impact analysis (Auryn, https://github.com/FalkorDB/Auryn): how to list Valkey's tests and
+# record which code each one runs. Used by .github/workflows/test-impact.yml, on a coverage build
+# (gcc --coverage, as `make lcov`) in src/.
+
+# The Tcl suite: one test per file, run alone (its own ports and tests/ copy), 8 at a time.
+[[runner]]
+name = "tcl"
+kind = "command"
+list = "ls tests/unit/*.tcl tests/unit/type/*.tcl tests/unit/cluster/*.tcl tests/integration/*.tcl"
+# the same files as patterns: a pull request's new or changed test file runs itself
+tests = ["tests/unit/*.tcl", "tests/unit/type/*.tcl", "tests/unit/cluster/*.tcl", "tests/integration/*.tcl"]
+run = "utils/test-impact/run_one.sh {id} {coverage_out}"
+format = "lcov"
+jobs = 8
+timeout = 2400
+# --no-latency: latency limits are for the real build, not the slower coverage one (PR runs keep them)
+env = { RUNTEST_ARGS = "--tags -slow --no-latency" }
+# Every pull request runs these: the fuzzers send random commands, so what they reach changes from
+# run to run; logging.tcl tests the crash report, whose server dies before gcov writes its data;
+# tls.tcl and cluster-response-tls.tcl do (almost) nothing without --tls, which the recording
+# doesn't use. All take seconds.
+always = ["tests/unit/fuzzer.tcl", "tests/integration/corrupt-dump-fuzzer.tcl",
+          "tests/integration/logging.tcl", "tests/unit/tls.tcl",
+          "tests/unit/cluster/cluster-response-tls.tcl"]
+
+# The C++ unit tests (`make test-unit`): one test per src/unit file, its TEST* suites.
+[[runner]]
+name = "gtest"
+kind = "command"
+list = "ls src/unit/test_*.cpp src/unit/example_tests.cpp"
+tests = ["src/unit/test_*.cpp", "src/unit/example_tests.cpp"]
+run = "utils/test-impact/run_gtest.sh {id} {coverage_out}"
+format = "lcov"
+jobs = 8
+timeout = 900

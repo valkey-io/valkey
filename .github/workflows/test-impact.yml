@@ -1,0 +1,65 @@
+# Test-impact analysis: records which code each test runs, so pull requests can run only the tests
+# their change can affect (see the test-impact job in ci.yml). On unless the repository variable
+# TEST_IMPACT is "off".
+#   push to unstable -> build with coverage, re-record the tests the push affects
+#   daily            -> re-record every test
+name: Test impact
+
+on:
+  push:
+    branches: [unstable]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: test-impact-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write # to replace the recorded graph's cache entry instead of piling them up
+
+jobs:
+  record:
+    # the daily run, as the other scheduled workflows, in valkey-io/valkey only
+    if: vars.TEST_IMPACT != 'off' && (github.event_name != 'schedule' || github.repository == 'valkey-io/valkey')
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout Valkey
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install build and test tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q lcov tcl8.6 tclx pkg-config libgtest-dev libgmock-dev libssl-dev libzstd-dev
+      - name: Build with coverage
+        # gcc and gcov, as `make lcov`, built as the pull request jobs build (TLS, zstd), with
+        # coverage in deps/lua (LUA_COVERAGE) too. The Lua module's Makefile doesn't read
+        # SERVER_CFLAGS: it is rebuilt with coverage, and the second make relinks against it.
+        run: |
+          build() {
+            make -j"$(nproc)" all-with-unit-tests BUILD_TLS=yes BUILD_ZSTD=yes LUA_COVERAGE=yes \
+              SERVER_CFLAGS='--coverage -DCOVERAGE_TEST' SERVER_LDFLAGS='--coverage' LDFLAGS='--coverage'
+          }
+          build
+          make -C src/modules/lua clean
+          make -C src/modules/lua OPTIMIZATION='-O3 -fno-omit-frame-pointer' CFLAGS='--coverage'
+          build
+          for f in src/compression_zstd.gcno src/modules/lua/script_lua.gcno deps/lua/src/lapi.gcno; do
+            [ -f "$f" ] || { echo "::error::no $f: coverage doesn't reach it"; exit 1; }
+          done
+      - name: Record coverage
+        uses: FalkorDB/auryn-test-impact@462a97ae73e6e697cc7a606d201c4cfdad04e4e0 # v1.9.0
+        with:
+          auryn-version: 1.9.5
+          default-branch: unstable
+          graph: valkey
+      - name: Keep the logs of tests that failed while recording
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: test-impact-failures
+          path: ${{ runner.temp }}/test-impact/failed
+          if-no-files-found: ignore

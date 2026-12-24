@@ -5902,7 +5902,7 @@ start_server {tags {"hashexpire aof needs:repl needs:debug external:skip"}} {
                 $replica bgrewriteaof
                 waitForBgrewriteaof $replica
                 assert_equal ok [status $replica aof_last_bgrewrite_status]
-                $replica debug loadaof
+                replica_debug_loadaof $primary $replica
 
                 assert_equal 3 [$replica hlen mixed]
                 assert_equal 1 [$replica exists only_expired]

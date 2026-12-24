@@ -413,8 +413,9 @@ handshake. So a node that left a cluster doesn't follow its old cluster.
 
 CLUSTER RESET, soft or hard, also gives the node a new node ID, so the old
 cluster can't mistake it for its old member, like a new member in etcd or
-a new directory ID in KRaft. The old member fails like any node that is
-gone.
+a new directory ID in KRaft. The node leaves its cluster first, see
+[Leaving with CLUSTER RESET](#leaving-with-cluster-reset). If it resets
+without leaving, the old member fails like any node that is gone.
 
 #### Joining another cluster
 
@@ -539,6 +540,35 @@ and the [etcd Raft implementation notes](https://github.com/etcd-io/raft#impleme
 two-voter cluster, both voters must participate to commit the removal.
 If one is down, the remaining voter cannot commit its removal or any
 other new entry.
+
+#### Leaving with CLUSTER RESET
+
+A member that is reset leaves its cluster first. It proposes `NODE_FORGET`
+for itself and resets when the entry is applied. Otherwise the leader
+keeps sending it the log, which adds it back with its old role.
+
+A primary can't be forgotten while it has slots or replicas, so it hands
+them over first, with writes paused. With replicas, it waits up to the
+manual failover timeout for a replica that has acked all its writes, and
+proposes `FAILOVER` to it. Without replicas, it proposes a `SLOT_CHANGE`
+that unassigns its slots. A reset primary ends up without slots and
+replicas with the gossip bus too.
+
+A leader commits its own removal and then steps down (Ongaro §4.2.2). It
+sends the commit to all nodes before it leaves, and they elect a new
+leader after an election timeout. With exactly two voters, the other
+voter can't win an election before it knows that the removal is
+committed, so the leader hands over leadership first, as for
+`CLUSTER FORGET`. If the other voter hands leadership over while the node
+itself is leaving, the other voter is leaving too. The node then keeps
+the leadership and waits for the other voter's removal. The only voter of
+a cluster with other members can't be reset.
+
+If the cluster doesn't answer in time, a soft reset fails and the node
+stays a member: a timeout doesn't tell that the quorum is lost for good,
+and without this voter the cluster may never get a quorum again. A hard
+reset goes on without leaving. It is the way out of a cluster that has
+lost its quorum.
 
 #### Voter management
 
@@ -753,7 +783,7 @@ order of seconds rather than a full `node_timeout`.
 ## Blocking Async Commands
 
 Commands that modify cluster metadata (MEET, ADDSLOTS, REPLICATE,
-FORGET, FAILOVER) block the client using `blockClientAsync` before
+FORGET, FAILOVER, RESET) block the client using `blockClientAsync` before
 calling the vtable callback. The callback receives an opaque handle
 that wraps the client ID.
 
@@ -1050,8 +1080,8 @@ Format errors and other terminal rejections are forwarded to the client immediat
 
 ## Leader Transfer
 
-For shutdown, `CLUSTER FORGET`, and voter reconciliation, the leader
-selects the voter with the highest `match_index` among peers with a
+For shutdown, `CLUSTER FORGET`, `CLUSTER RESET`, and voter reconciliation,
+the leader selects the voter with the highest `match_index` among peers with a
 connected link and a voter policy of `yes` or `auto`. It skips failed
 nodes and nodes in handshake.
 

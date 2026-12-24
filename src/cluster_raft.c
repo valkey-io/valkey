@@ -4079,26 +4079,6 @@ static void clusterRaftReconcileVoters(mstime_t now) {
     if (demote && responsive_voters >= new_quorum) clusterRaftAppendMembershipChange(RAFT_ENTRY_DEL_VOTER, demote);
 }
 
-/* Returns 1 if our data is too old for an automatic failover, according to
- * cluster-replica-validity-factor. Same check as in the gossip implementation,
- * see clusterHandleReplicaFailover(). */
-static int clusterRaftDataTooOld(void) {
-    if (server.cluster_replica_validity_factor == 0) return 0;
-
-    /* repl_down_since is 0 if we haven't connected to our primary since we
-     * started or became a replica. Then our data counts as too old. */
-    time_t last_contact = server.repl_state == REPL_STATE_CONNECTED ? server.primary->last_interaction
-                                                                    : server.repl_down_since;
-    mstime_t data_age = (mstime_t)(server.unixtime - last_contact) * 1000;
-
-    /* Don't count the time it took to mark the primary as failed. */
-    mstime_t node_timeout = clusterRaftNodeTimeout();
-    if (data_age > node_timeout) data_age -= node_timeout;
-
-    return data_age - (mstime_t)server.repl_ping_replica_period * 1000 >
-           clusterRaftScaledTimeout(node_timeout, server.cluster_replica_validity_factor);
-}
-
 static void clusterRaftCron(void) {
     clusterRaftState *rs = RAFT_STATE();
     mstime_t now = monotonicMs();
@@ -4314,7 +4294,7 @@ static void clusterRaftCron(void) {
                                      "been received from the primary. Please check the "
                                      "'cluster-replica-no-failover' configuration option.");
             }
-        } else if (!nodeCantFailover(myself) && clusterRaftDataTooOld()) {
+        } else if (!nodeCantFailover(myself) && clusterReplicaDataTooOld()) {
             /* Stay pending and check again on the next cron, since the factor
              * can be changed at runtime. */
             static mstime_t last_log_time = 0;

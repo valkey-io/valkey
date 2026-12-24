@@ -520,6 +520,27 @@ mstime_t clusterComputeMfPauseEnd(void) {
     return mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
 }
 
+/* Returns true if our data is too old for an automatic failover, according to
+ * cluster-replica-validity-factor. */
+bool clusterReplicaDataTooOld(void) {
+    mstime_t node_timeout = server.cluster_node_timeout;
+    int factor = server.cluster_replica_validity_factor;
+    if (factor == 0) return false;
+
+    /* repl_down_since is 0 if we haven't connected to our primary since we
+     * started or became a replica. Then our data counts as too old. */
+    time_t last_contact = server.repl_state == REPL_STATE_CONNECTED ? server.primary->last_interaction
+                                                                    : server.repl_down_since;
+    mstime_t data_age = (mstime_t)(server.unixtime - last_contact) * 1000;
+
+    /* Don't count the time it took to mark the primary as failed. */
+    if (data_age > node_timeout) data_age -= node_timeout;
+
+    /* cluster-node-timeout accepts values up to LLONG_MAX. */
+    mstime_t max_age = node_timeout > LLONG_MAX / factor ? LLONG_MAX : node_timeout * factor;
+    return data_age - (mstime_t)server.repl_ping_replica_period * 1000 > max_age;
+}
+
 /* Set the specified node 'n' as primary for this node.
  * If this node is currently a primary, it is turned into a replica.
  * This function does not persist or propagate the change. Callers are

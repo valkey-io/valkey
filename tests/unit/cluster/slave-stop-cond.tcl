@@ -80,8 +80,9 @@ test "Cluster should be down" {
     }
 }
 
-test "Slave #5 can failover after the validity factor is set to 0" {
-    R 5 config set cluster-slave-validity-factor 0
+test "Replica #5 can failover after the validity factor is set to 0" {
+    verify_log_message -5 "*Currently unable to failover: Disconnected from primary for longer than allowed*" 0
+    R 5 config set cluster-replica-validity-factor 0
     wait_for_condition 1000 50 {
         [s -5 role] eq {master}
     } else {

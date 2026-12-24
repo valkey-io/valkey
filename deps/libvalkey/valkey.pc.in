@@ -9,4 +9,6 @@ Name: valkey
 Description: C client library for Valkey.
 Version: @PROJECT_VERSION@
 Libs: -L${libdir} -lvalkey
+Requires.private: @VALKEY_PC_REQUIRES_PRIVATE@
+Libs.private: @VALKEY_PC_LIBS_PRIVATE@
 Cflags: -I${pkgincludedir} -I${includedir} -D_FILE_OFFSET_BITS=64

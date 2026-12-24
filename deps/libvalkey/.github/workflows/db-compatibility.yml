@@ -17,8 +17,10 @@ jobs:
           - valkey-version: '8.0.2'
           - valkey-version: '7.2.8'
     steps:
-      - name: Prepare
-        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+      - name: Refresh apt index
+        run: sudo apt-get update
+      - name: Install dependencies
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
         with:
           packages: libevent-dev
           version: 1.0
@@ -26,7 +28,7 @@ jobs:
         run: |
           git clone --depth 1 --branch ${{ matrix.valkey-version }} https://github.com/valkey-io/valkey.git
           cd valkey && BUILD_TLS=yes make install
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Create build folder
         run: cmake -E make_directory build
       - name: Generate makefiles
@@ -65,8 +67,10 @@ jobs:
           - redis-version: '7.0.15'
           - redis-version: '6.2.14'
     steps:
-      - name: Prepare
-        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+      - name: Refresh apt index
+        run: sudo apt-get update
+      - name: Install dependencies
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
         with:
           packages: libevent-dev
           version: 1.0
@@ -74,7 +78,7 @@ jobs:
         run: |
           git clone --depth 1 --branch ${{ matrix.redis-version }} https://github.com/redis/redis.git
           cd redis && BUILD_TLS=yes make install
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create build folder
         run: cmake -E make_directory build

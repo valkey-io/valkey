@@ -46,9 +46,9 @@
 #include "async_private.h"
 #include "dict.h"
 #include "net.h"
+#include "timer.h"
 #include "valkey_private.h"
 #include "vkutil.h"
-#include "dict.h"
 
 #include <sds.h>
 
@@ -104,6 +104,7 @@ static dictType callbackDict = {
 static valkeyAsyncContext *valkeyAsyncInitialize(valkeyContext *c) {
     valkeyAsyncContext *ac;
     dict *channels = NULL, *patterns = NULL, *schannels = NULL;
+    valkeyTimerList *timer_list = NULL;
 
     channels = dictCreate(&callbackDict);
     if (channels == NULL)
@@ -116,6 +117,11 @@ static valkeyAsyncContext *valkeyAsyncInitialize(valkeyContext *c) {
     schannels = dictCreate(&callbackDict);
     if (schannels == NULL)
         goto oom;
+
+    timer_list = vk_malloc(sizeof(*timer_list));
+    if (timer_list == NULL)
+        goto oom;
+    valkeyTimerListInit(timer_list);
 
     ac = vk_realloc(c, sizeof(valkeyAsyncContext));
     if (ac == NULL)
@@ -153,11 +159,17 @@ static valkeyAsyncContext *valkeyAsyncInitialize(valkeyContext *c) {
     ac->sub.schannels = schannels;
     ac->sub.pending_unsubs = 0;
 
+    ac->timer_list = timer_list;
+    ac->connect_timer = NULL;
+    ac->command_timer = NULL;
+    ac->timeout_reply_count = 0;
+
     return ac;
 oom:
     dictRelease(channels);
     dictRelease(patterns);
     dictRelease(schannels);
+    vk_free(timer_list);
     return NULL;
 }
 
@@ -178,12 +190,12 @@ valkeyAsyncContext *valkeyAsyncConnectWithOptions(const valkeyOptions *options) 
     valkeyAsyncContext *ac;
 
     /* Clear any erroneously set sync callback and flag that we don't want to
-     * use freeReplyObject by default. */
+     * use valkeyFreeReplyObject by default. */
     myOptions.push_cb = NULL;
     myOptions.options |= VALKEY_OPT_NO_PUSH_AUTOFREE;
 
     myOptions.options |= VALKEY_OPT_NONBLOCK;
-    c = valkeyConnectWithOptions(&myOptions);
+    c = valkeyConnectWithOptionsInternal(&myOptions, myOptions.attach_fn != NULL);
     if (c == NULL) {
         return NULL;
     }
@@ -193,9 +205,38 @@ valkeyAsyncContext *valkeyAsyncConnectWithOptions(const valkeyOptions *options) 
         valkeyFree(c);
         return NULL;
     }
+    c = &ac->c; /* c was reallocated by valkeyAsyncInitialize */
 
     /* Set any configured async push handler */
     valkeyAsyncSetPushCallback(ac, myOptions.async_push_cb);
+
+    /* Register connect/disconnect callbacks before connect is initiated. */
+    if (myOptions.async_connect_callback)
+        valkeyAsyncSetConnectCallback(ac, myOptions.async_connect_callback);
+    if (myOptions.async_disconnect_callback)
+        valkeyAsyncSetDisconnectCallback(ac, myOptions.async_disconnect_callback);
+
+    /* Attach adapter and initiate connect if adapter was provided. */
+    if (myOptions.attach_fn && c->err == 0) {
+        if (c->flags & VALKEY_CONNECT_DEFERRED) {
+            c->flags &= ~VALKEY_CONNECT_DEFERRED;
+            c->funcs->connect(c, &myOptions);
+            if (c->err) {
+                valkeyAsyncCopyError(ac);
+                return ac;
+            }
+            /* Non-blocking connect in progress, let the event loop
+             * complete it via valkeyAsyncHandleConnect. */
+            c->flags &= ~VALKEY_CONNECTED;
+        }
+
+        if (myOptions.attach_fn(ac, myOptions.attach_data) != VALKEY_OK) {
+            valkeySetError(c, VALKEY_ERR_OTHER, "Failed to attach event adapter");
+            valkeyAsyncCopyError(ac);
+            return ac;
+        }
+        _EL_ADD_WRITE(ac);
+    }
 
     valkeyAsyncCopyError(ac);
     return ac;
@@ -376,6 +417,16 @@ static void valkeyAsyncFreeInternal(valkeyAsyncContext *ac) {
         dictRelease(ac->sub.schannels);
     }
 
+    /* Free internal timers. */
+    if (ac->timer_list) {
+        valkeyTimerListFree(ac->timer_list);
+        vk_free(ac->timer_list);
+        ac->timer_list = NULL;
+        /* The disconnect callback may call valkeyAsyncSetTimeout(). */
+        ac->connect_timer = NULL;
+        ac->command_timer = NULL;
+    }
+
     /* Signal event lib to clean up */
     _EL_CLEANUP(ac);
 
@@ -473,9 +524,9 @@ static int valkeyGetSubscribeCallback(valkeyAsyncContext *ac, valkeyReply *reply
     /* Match reply with the expected format of a pushed message.
      * The type and number of elements (3 to 4) are specified at:
      * https://valkey.io/docs/topics/pubsub/#format-of-pushed-messages */
-    if ((reply->type == VALKEY_REPLY_ARRAY && !(c->flags & VALKEY_SUPPORTS_PUSH) && reply->elements >= 3) ||
-        reply->type == VALKEY_REPLY_PUSH) {
-        assert(reply->element[0]->type == VALKEY_REPLY_STRING);
+    if ((reply->type == VALKEY_REPLY_PUSH ||
+         (reply->type == VALKEY_REPLY_ARRAY && !(c->flags & VALKEY_SUPPORTS_PUSH))) &&
+        reply->elements >= 3 && reply->element[0]->type == VALKEY_REPLY_STRING) {
         stype = reply->element[0]->str;
         pvariant = (tolower(stype[0]) == 'p') ? 1 : 0;
         svariant = valkeyIsShardedVariant(stype);
@@ -498,18 +549,19 @@ static int valkeyGetSubscribeCallback(valkeyAsyncContext *ac, valkeyReply *reply
 
         /* If this is a subscribe reply decrease pending counter. */
         if (strcasecmp(stype + pvariant + svariant, "subscribe") == 0) {
-            assert(cb != NULL);
+            if (cb == NULL)
+                goto unknown_callback;
             cb->pending_subs -= 1;
             cb->subscribed = 1;
         } else if (strcasecmp(stype + pvariant + svariant, "unsubscribe") == 0) {
+            /* The third element is the number of remaining subscriptions. */
+            if (reply->element[2]->type != VALKEY_REPLY_INTEGER)
+                goto malformed_reply;
+
             if (cb == NULL)
                 ac->sub.pending_unsubs -= 1;
             else if (cb->pending_subs == 0)
                 dictDelete(callbacks, sname);
-
-            /* If this was the last unsubscribe message, revert to
-             * non-subscribe mode. */
-            assert(reply->element[2]->type == VALKEY_REPLY_INTEGER);
 
             /* Unset subscribed flag only when no pipelined pending subscribe
              * or pending unsubscribe replies. */
@@ -533,6 +585,16 @@ static int valkeyGetSubscribeCallback(valkeyAsyncContext *ac, valkeyReply *reply
         valkeyShiftCallback(&ac->sub.replies, dstcb);
     }
     return VALKEY_OK;
+unknown_callback:
+    sdsfree(sname);
+    valkeySetError(c, VALKEY_ERR_PROTOCOL, "Subscribe reply for an unknown subscription");
+    valkeyAsyncCopyError(ac);
+    return VALKEY_ERR;
+malformed_reply:
+    sdsfree(sname);
+    valkeySetError(c, VALKEY_ERR_PROTOCOL, "Malformed unsubscribe reply");
+    valkeyAsyncCopyError(ac);
+    return VALKEY_ERR;
 oom:
     valkeySetError(&(ac->c), VALKEY_ERR_OOM, "Out of memory");
     valkeyAsyncCopyError(ac);
@@ -546,8 +608,10 @@ static int valkeyIsSubscribeReply(valkeyReply *reply) {
     char *str;
     size_t len, off;
 
-    /* We will always have at least one string with the subscribe/message type */
-    if (reply->elements < 1 || reply->element[0]->type != VALKEY_REPLY_STRING ||
+    /* A subscribe reply (RESP2 ARRAY or RESP3 PUSH) has at least three elements,
+     * the first being a string with the subscribe/message type:
+     * https://valkey.io/docs/topics/pubsub/#format-of-pushed-messages */
+    if (reply->elements < 3 || reply->element[0]->type != VALKEY_REPLY_STRING ||
         reply->element[0]->len < sizeof("message") - 1) {
         return 0;
     }
@@ -583,6 +647,10 @@ void valkeyProcessCallbacks(valkeyAsyncContext *ac) {
         /* Keep track of push message support for subscribe handling */
         if (valkeyIsPushReply(reply))
             c->flags |= VALKEY_SUPPORTS_PUSH;
+
+        /* Any data from the server means it's alive. */
+        if (ac->command_timer != NULL)
+            ac->timeout_reply_count++;
 
         /* Send any non-subscribe related PUSH messages to our PUSH handler
          * while allowing subscribe related PUSH messages to pass through.
@@ -690,6 +758,10 @@ static int valkeyAsyncHandleConnect(valkeyAsyncContext *ac) {
          * to disconnect.  For that reason, permit the function
          * to delete the context here after callback return.
          */
+        if (ac->connect_timer) {
+            valkeyTimerDel(ac->timer_list, ac->connect_timer);
+            ac->connect_timer = NULL;
+        }
         c->flags |= VALKEY_CONNECTED;
         valkeyRunConnectCallback(ac, VALKEY_OK);
         if ((ac->c.flags & VALKEY_DISCONNECTING)) {
@@ -772,23 +844,66 @@ void valkeyAsyncHandleWrite(valkeyAsyncContext *ac) {
     c->funcs->async_write(ac);
 }
 
-void valkeyAsyncHandleTimeout(valkeyAsyncContext *ac) {
+/* Add a timer and notify the adapter if rescheduling is needed. */
+static valkeyTimer *valkeyAsyncAddTimer(valkeyAsyncContext *ac, struct timeval timeout,
+                                        valkeyTimerProc proc, void *privdata) {
+    valkeyTimerList *list = ac->timer_list;
+    valkeyTimer *old_head = list->head;
+    valkeyTimer *t = valkeyTimerAdd(list, timeout, proc, privdata);
+    if (t == NULL)
+        return NULL;
+
+    /* New timer has the earliest deadline, tell the adapter to wake sooner. */
+    if (list->head != old_head && ac->ev.scheduleTimer)
+        ac->ev.scheduleTimer(ac->ev.data, timeout);
+
+    return t;
+}
+
+#define VALKEY_TIMER_ISSET(tvp) \
+    (tvp && ((tvp)->tv_sec || (tvp)->tv_usec))
+
+/* Timer callback for connect timeout. */
+static void valkeyAsyncConnectTimeoutCallback(void *privdata) {
+    valkeyAsyncContext *ac = (valkeyAsyncContext *)privdata;
+    valkeyContext *c = &(ac->c);
+
+    ac->connect_timer = NULL;
+
+    if (c->flags & VALKEY_CONNECTED)
+        return; /* Connect completed before timer fired, ignore. */
+
+    if (!c->err) {
+        valkeySetError(c, VALKEY_ERR_TIMEOUT, "Timeout");
+        valkeyAsyncCopyError(ac);
+    }
+
+    valkeyRunConnectCallback(ac, VALKEY_ERR);
+    valkeyAsyncDisconnectInternal(ac);
+}
+
+/* Timer callback for command timeout. */
+static void valkeyAsyncCommandTimeoutCallback(void *privdata) {
+    valkeyAsyncContext *ac = (valkeyAsyncContext *)privdata;
     valkeyContext *c = &(ac->c);
     valkeyCallback cb;
-    /* must not be called from a callback */
-    assert(!(c->flags & VALKEY_IN_CALLBACK));
 
-    if ((c->flags & VALKEY_CONNECTED)) {
-        if (ac->replies.head == NULL && ac->sub.replies.head == NULL) {
-            /* Nothing to do - just an idle timeout */
-            return;
-        }
+    ac->command_timer = NULL;
 
-        if (!ac->c.command_timeout ||
-            (!ac->c.command_timeout->tv_sec && !ac->c.command_timeout->tv_usec)) {
-            /* A belated connect timeout arriving, ignore */
-            return;
-        }
+    if (!VALKEY_TIMER_ISSET(ac->c.command_timeout))
+        return;
+
+    if (ac->replies.head == NULL && ac->sub.replies.head == NULL) {
+        /* Nothing to do - just an idle timeout */
+        return;
+    }
+
+    /* If replies were received since the timer started, the server is
+     * alive. Restart the timer rather than timing out. */
+    if (ac->timeout_reply_count > 0) {
+        ac->timeout_reply_count = 0;
+        valkeyAsyncRefreshTimeout(ac);
+        return;
     }
 
     if (!c->err) {
@@ -796,19 +911,54 @@ void valkeyAsyncHandleTimeout(valkeyAsyncContext *ac) {
         valkeyAsyncCopyError(ac);
     }
 
-    if (!(c->flags & VALKEY_CONNECTED)) {
-        valkeyRunConnectCallback(ac, VALKEY_ERR);
-    }
-
     while (valkeyShiftCallback(&ac->replies, &cb) == VALKEY_OK) {
         valkeyRunCallback(ac, &cb, NULL);
     }
 
-    /**
-     * TODO: Don't automatically sever the connection,
-     * rather, allow to ignore <x> responses before the queue is clear
-     */
     valkeyAsyncDisconnectInternal(ac);
+}
+
+void valkeyAsyncRefreshTimeout(valkeyAsyncContext *ac) {
+    /* Without an adapter that can schedule timers nothing runs them. The timer
+     * is started by the first read or write request after such an adapter is attached. */
+    if (ac->ev.scheduleTimer == NULL)
+        return;
+
+    if (ac->c.flags & VALKEY_CONNECTED) {
+        struct timeval *tvp = ac->c.command_timeout;
+        if (!VALKEY_TIMER_ISSET(tvp))
+            return;
+
+        /* Don't reset the timer if already active, prevents the timeout from
+         * never firing when commands are written continuously. */
+        if (ac->command_timer != NULL)
+            return;
+
+        ac->command_timer = valkeyAsyncAddTimer(ac, *tvp,
+                                                valkeyAsyncCommandTimeoutCallback, ac);
+        ac->timeout_reply_count = 0;
+    } else {
+        struct timeval *tvp = ac->c.connect_timeout;
+        if (!VALKEY_TIMER_ISSET(tvp))
+            return;
+
+        if (ac->connect_timer != NULL)
+            return;
+
+        ac->connect_timer = valkeyAsyncAddTimer(ac, *tvp,
+                                                valkeyAsyncConnectTimeoutCallback, ac);
+    }
+}
+
+/* Called by adapters when the scheduled timer expires. Dispatches one internal
+ * timer and reschedules the adapter if more timers are pending. */
+void valkeyAsyncHandleTimeout(valkeyAsyncContext *ac) {
+    valkeyContext *c = &(ac->c);
+    /* must not be called from a callback */
+    assert(!(c->flags & VALKEY_IN_CALLBACK));
+    (void)c;
+
+    valkeyProcessTimers(ac->timer_list, ac->ev.scheduleTimer, ac->ev.data);
 }
 
 static inline int vk_isdigit_ascii(char c) {
@@ -907,7 +1057,7 @@ void valkeySsubscribeCallback(struct valkeyAsyncContext *ac, void *reply, void *
     if (r->type == VALKEY_REPLY_ERROR) {
         /*/ On CROSSSLOT, MOVED and other errors */
         p = nextArgument(data->command, data->len, &cstr, &clen);
-        while ((p = nextArgument(p, data->len - (p - data->command), &astr, &alen)) != NULL || astr != NULL) {
+        while (p != NULL && ((p = nextArgument(p, data->len - (p - data->command), &astr, &alen)) != NULL || astr != NULL)) {
             sname = sdsnewlen(astr, alen);
             if (sname == NULL)
                 goto oom;
@@ -924,9 +1074,10 @@ void valkeySsubscribeCallback(struct valkeyAsyncContext *ac, void *reply, void *
             sdsfree(sname);
         }
     } else {
-        if ((r->type == VALKEY_REPLY_ARRAY || r->type == VALKEY_REPLY_PUSH) && strncasecmp(r->element[0]->str, "ssubscribe", 10) == 0) {
+        if ((r->type == VALKEY_REPLY_ARRAY || r->type == VALKEY_REPLY_PUSH) && r->elements >= 1 &&
+            r->element[0]->type == VALKEY_REPLY_STRING && strncasecmp(r->element[0]->str, "ssubscribe", 10) == 0) {
             p = nextArgument(data->command, data->len, &cstr, &clen);
-            while ((p = nextArgument(p, data->len - (p - data->command), &astr, &alen)) != NULL || astr != NULL) {
+            while (p != NULL && ((p = nextArgument(p, data->len - (p - data->command), &astr, &alen)) != NULL || astr != NULL)) {
                 sname = sdsnewlen(astr, alen);
                 if (sname == NULL)
                     goto oom;
@@ -1005,7 +1156,7 @@ static int valkeyAsyncAppendCmdLen(valkeyAsyncContext *ac, valkeyCallbackFn *fn,
         c->flags |= VALKEY_SUBSCRIBED;
 
         /* Add every channel/pattern to the list of subscription callbacks. */
-        while ((p = nextArgument(p, len - (p - cmd), &astr, &alen)) != NULL || astr != NULL) {
+        while (p != NULL && ((p = nextArgument(p, len - (p - cmd), &astr, &alen)) != NULL || astr != NULL)) {
             sname = sdsnewlen(astr, alen);
             if (sname == NULL)
                 goto oom;
@@ -1074,7 +1225,7 @@ static int valkeyAsyncAppendCmdLen(valkeyAsyncContext *ac, valkeyCallbackFn *fn,
         if (hasnext) {
             /* Send an unsubscribe with specific channels/patterns.
              * Bookkeeping the number of expected replies */
-            while ((p = nextArgument(p, len - (p - cmd), &astr, &alen)) != NULL || astr != NULL) {
+            while (p != NULL && ((p = nextArgument(p, len - (p - cmd), &astr, &alen)) != NULL || astr != NULL)) {
                 sname = sdsnewlen(astr, alen);
                 if (sname == NULL)
                     goto oom;
@@ -1205,6 +1356,12 @@ int valkeyAsyncSetTimeout(valkeyAsyncContext *ac, struct timeval tv) {
     if (tv.tv_sec != ac->c.command_timeout->tv_sec ||
         tv.tv_usec != ac->c.command_timeout->tv_usec) {
         *ac->c.command_timeout = tv;
+    }
+
+    if (tv.tv_sec == 0 && tv.tv_usec == 0 && ac->command_timer != NULL) {
+        valkeyTimerDel(ac->timer_list, ac->command_timer);
+        ac->command_timer = NULL;
+        ac->timeout_reply_count = 0;
     }
 
     return VALKEY_OK;

@@ -40,6 +40,11 @@
 #include "win32.h"
 
 #include "alloc.h"
+#ifndef DISABLE_FFC_IMPL
+#define FFC_IMPL
+#endif
+#define FFC_DEBUG 0
+#include "ffc.h"
 #include "read.h"
 
 #include <sds.h>
@@ -308,40 +313,32 @@ static int processLineItem(valkeyReader *r) {
                 obj = (void *)VALKEY_REPLY_INTEGER;
             }
         } else if (cur->type == VALKEY_REPLY_DOUBLE) {
-            char buf[326], *eptr;
+            static const ffc_parse_options options = {
+                FFC_FORMAT_FLAG_NO_INFNAN | FFC_PRESET_GENERAL | FFC_FORMAT_FLAG_ALLOW_LEADING_PLUS,
+                '.'};
+
+            ffc_result res;
             double d;
 
-            if ((size_t)len >= sizeof(buf)) {
-                valkeyReaderSetError(r, VALKEY_ERR_PROTOCOL,
-                                     "Double value is too large");
-                return VALKEY_ERR;
-            }
-
-            memcpy(buf, p, len);
-            buf[len] = '\0';
-
-            if (len == 3 && strcasecmp(buf, "inf") == 0) {
+            if (len == 3 && strncasecmp(p, "inf", 3) == 0) {
                 d = INFINITY; /* Positive infinite. */
-            } else if (len == 4 && strcasecmp(buf, "-inf") == 0) {
+            } else if (len == 4 && strncasecmp(p, "-inf", 4) == 0) {
                 d = -INFINITY; /* Negative infinite. */
-            } else if ((len == 3 && strcasecmp(buf, "nan") == 0) ||
-                       (len == 4 && strcasecmp(buf, "-nan") == 0)) {
+            } else if ((len == 3 && strncasecmp(p, "nan", 3) == 0) ||
+                       (len == 4 && strncasecmp(p, "-nan", 4) == 0)) {
                 d = NAN; /* nan. */
             } else {
-                d = strtod((char *)buf, &eptr);
-                /* RESP3 only allows "inf", "-inf", and finite values, while
-                 * strtod() allows other variations on infinity,
-                 * etc. We explicitly handle our two allowed infinite cases and NaN
-                 * above, so strtod() should only result in finite values. */
-                if (buf[0] == '\0' || eptr != &buf[len] || !isfinite(d)) {
-                    valkeyReaderSetError(r, VALKEY_ERR_PROTOCOL,
-                                         "Bad double value");
+                res = ffc_from_chars_double_options(p, p + len, &d, options);
+                /* An underflow gives a finite value (zero), as with strtod(). */
+                if ((res.outcome != FFC_OUTCOME_OK && res.outcome != FFC_OUTCOME_OUT_OF_RANGE) ||
+                    res.ptr != p + len || !isfinite(d)) {
+                    valkeyReaderSetError(r, VALKEY_ERR_PROTOCOL, "Bad double value");
                     return VALKEY_ERR;
                 }
             }
 
             if (r->fn && r->fn->createDouble) {
-                obj = r->fn->createDouble(cur, d, buf, len);
+                obj = r->fn->createDouble(cur, d, p, len);
             } else {
                 obj = (void *)VALKEY_REPLY_DOUBLE;
             }
@@ -422,14 +419,14 @@ static int processBulkItem(valkeyReader *r) {
     void *obj = NULL;
     char *p, *s;
     long long len;
-    unsigned long bytelen;
+    size_t bytelen, itemlen;
     int success = 0;
 
     p = r->buf + r->pos;
     s = seekNewline(p, r->len - r->pos);
     if (s != NULL) {
         p = r->buf + r->pos;
-        bytelen = s - (r->buf + r->pos) + 2; /* include \r\n */
+        bytelen = (size_t)(s - p) + 2; /* include \r\n */
 
         if (string2ll(p, bytelen - 2, &len) == VALKEY_ERR) {
             valkeyReaderSetError(r, VALKEY_ERR_PROTOCOL,
@@ -449,11 +446,19 @@ static int processBulkItem(valkeyReader *r) {
                 obj = r->fn->createNil(cur);
             else
                 obj = (void *)VALKEY_REPLY_NIL;
+            itemlen = bytelen;
             success = 1;
         } else {
+            /* Protect against overflow when computing itemlen. */
+            if ((size_t)len > SIZE_MAX - bytelen - 2) {
+                valkeyReaderSetError(r, VALKEY_ERR_PROTOCOL,
+                                     "Bulk string length out of range");
+                return VALKEY_ERR;
+            }
+            itemlen = bytelen + (size_t)len + 2;
+
             /* Only continue when the buffer contains the entire bulk item. */
-            bytelen += len + 2; /* include \r\n */
-            if (r->pos + bytelen <= r->len) {
+            if (itemlen <= SIZE_MAX - r->pos && r->pos + itemlen <= r->len) {
                 if ((cur->type == VALKEY_REPLY_VERB && len < 4) ||
                     (cur->type == VALKEY_REPLY_VERB && s[5] != ':')) {
                     valkeyReaderSetError(r, VALKEY_ERR_PROTOCOL,
@@ -476,7 +481,7 @@ static int processBulkItem(valkeyReader *r) {
                 return VALKEY_ERR;
             }
 
-            r->pos += bytelen;
+            r->pos += itemlen;
 
             /* Set reply if this is the root object. */
             if (r->ridx == 0)
@@ -521,6 +526,12 @@ static int processAggregateItem(valkeyReader *r) {
     char *p;
     long long elements;
     int root = 0, len;
+
+    if (r->maxdepth > 0 && r->ridx >= r->maxdepth) {
+        valkeyReaderSetError(r, VALKEY_ERR_PROTOCOL,
+                             "Max nesting depth exceeded");
+        return VALKEY_ERR;
+    }
 
     if (r->ridx == r->tasks - 1) {
         if (valkeyReaderGrow(r) == VALKEY_ERR)
@@ -718,6 +729,7 @@ valkeyReader *valkeyReaderCreateWithFunctions(valkeyReplyObjectFunctions *fn) {
     r->fn = fn;
     r->maxbuf = VALKEY_READER_MAX_BUF;
     r->maxelements = VALKEY_READER_MAX_ARRAY_ELEMENTS;
+    r->maxdepth = VALKEY_READER_MAX_REPLY_DEPTH;
     r->ridx = -1;
 
     return r;

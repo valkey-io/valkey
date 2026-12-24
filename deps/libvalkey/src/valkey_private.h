@@ -38,6 +38,7 @@
 
 #include <sds.h>
 
+#include <assert.h>
 #include <limits.h>
 #include <string.h>
 
@@ -52,7 +53,8 @@ static inline int valkeyContextTimeoutMsec(const struct timeval *timeout, long *
 
     /* Only use timeout when not NULL. */
     if (timeout != NULL) {
-        if (timeout->tv_usec > 1000000 || timeout->tv_sec > max_msec) {
+        if (timeout->tv_sec < 0 || timeout->tv_sec > max_msec || timeout->tv_usec < 0 ||
+            timeout->tv_usec >= 1000000) {
             *result = msec;
             return VALKEY_ERR;
         }
@@ -98,6 +100,9 @@ static inline int valkeyContextUpdateConnectTimeout(valkeyContext *c,
     if (c->connect_timeout == timeout)
         return VALKEY_OK;
 
+    /* A NULL timeout is only valid when the context has no timeout either. */
+    assert(timeout != NULL);
+
     /* Allocate context timeval if we need to */
     if (c->connect_timeout == NULL) {
         c->connect_timeout = vk_malloc(sizeof(*c->connect_timeout));
@@ -114,6 +119,9 @@ static inline int valkeyContextUpdateCommandTimeout(valkeyContext *c,
     /* Same timeval struct, short circuit */
     if (c->command_timeout == timeout)
         return VALKEY_OK;
+
+    /* A NULL timeout is only valid when the context has no timeout either. */
+    assert(timeout != NULL);
 
     /* Allocate context timeval if we need to */
     if (c->command_timeout == NULL) {
@@ -133,6 +141,9 @@ void valkeyContextRegisterUnixFuncs(void);
 void valkeyContextRegisterUserfdFuncs(void);
 
 void valkeyContextSetFuncs(valkeyContext *c);
+
+valkeyContext *valkeyConnectWithOptionsInternal(const valkeyOptions *options,
+                                                int defer_connect);
 
 long long valkeyFormatSdsCommandArgv(sds *target, int argc, const char **argv, const size_t *argvlen);
 

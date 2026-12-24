@@ -287,14 +287,14 @@ static int rdmaSetupIoBuf(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
     ctx->cmd_mr = ibv_reg_mr(ctx->pd, ctx->cmd_buf, length, access);
     if (!ctx->cmd_mr) {
         serverLog(LL_WARNING, "RDMA: reg mr for CMD failed: %s", strerror(errno));
-        goto destroy_iobuf;
+        return C_ERR;
     }
 
     for (i = 0; i < VALKEY_RDMA_MAX_WQE; i++) {
         cmd = ctx->cmd_buf + i;
 
         if (rdmaPostRecv(ctx, cm_id, cmd) == C_ERR) {
-            goto destroy_iobuf;
+            return C_ERR;
         }
     }
 
@@ -311,14 +311,10 @@ static int rdmaSetupIoBuf(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
     ctx->rx.mr = ibv_reg_mr(ctx->pd, ctx->rx.addr, length, access);
     if (!ctx->rx.mr) {
         serverLog(LL_WARNING, "RDMA: reg mr for recv buffer failed: %s", strerror(errno));
-        goto destroy_iobuf;
+        return C_ERR;
     }
 
     return C_OK;
-
-destroy_iobuf:
-    rdmaDestroyIoBuf(ctx);
-    return C_ERR;
 }
 
 static int rdmaCreateResource(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
@@ -381,14 +377,17 @@ static int rdmaCreateResource(RdmaContext *ctx, struct rdma_cm_id *cm_id) {
         return C_ERR;
     }
 
-    if (rdmaSetupIoBuf(ctx, cm_id)) {
-        return C_ERR;
-    }
-
-    return C_OK;
+    return rdmaSetupIoBuf(ctx, cm_id);
 }
 
-static void rdmaReleaseResource(RdmaContext *ctx) {
+static void rdmaReleaseResource(struct rdma_cm_id *cm_id) {
+    RdmaContext *ctx = cm_id->context;
+
+    /* The QP references the CQ and PD and may still have receives posted to the buffers. */
+    if (cm_id->qp) {
+        rdma_destroy_qp(cm_id);
+    }
+
     rdmaDestroyIoBuf(ctx);
 
     if (ctx->cq) {
@@ -810,7 +809,7 @@ static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *e
 
     cm_id->context = ctx;
     if (rdmaCreateResource(ctx, cm_id) == C_ERR) {
-        goto reject;
+        goto free_rdma;
     }
 
     ret = rdma_accept(cm_id, &conn_param);
@@ -822,8 +821,7 @@ static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *e
     return C_OK;
 
 free_rdma:
-    rdmaReleaseResource(ctx);
-reject:
+    rdmaReleaseResource(cm_id);
     /* reject connect request if hitting error */
     rdma_reject(cm_id, NULL, 0);
 
@@ -1279,14 +1277,7 @@ static void connRdmaClose(connection *conn) {
     ctx = cm_id->context;
     rdmaDelKeepalive(server.el, ctx);
     rdma_disconnect(cm_id);
-
-    /* poll all CQ before close */
-    connRdmaHandleCq(rdma_conn);
-    rdmaReleaseResource(ctx);
-    if (cm_id->qp) {
-        ibv_destroy_qp(cm_id->qp);
-    }
-
+    rdmaReleaseResource(cm_id);
     rdma_destroy_id(cm_id);
     if (ctx->cm_channel) {
         aeDeleteFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE);

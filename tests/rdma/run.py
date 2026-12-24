@@ -222,6 +222,8 @@ def test_rdma(ipaddr):
         if svr is None:
             return 1
 
+        fd_dir = f"/proc/{svr[0].pid}/fd"
+        initial_fds = len(os.listdir(fd_dir))
         benchcmd = [benchpath, "-h", ipaddr, "-p", str(RDMA_PORT), "--rdma", "-q",
                     "-d", "256", "--threads", "16", "-c", "128", "-P", "384",
                     "-n", "200000", "-t", "set,get"]
@@ -230,7 +232,16 @@ def test_rdma(ipaddr):
         if retval:
             print_server_log(svr_log, "valkey-benchmark")
             return retval
-        return 0
+
+        # Wait for the server to close each disconnected client's completion channel fd.
+        for _ in range(100):
+            current_fds = len(os.listdir(fd_dir))
+            if current_fds == initial_fds:
+                print(f"Valkey Over RDMA server fd count returned to {initial_fds} [OK]")
+                return 0
+            time.sleep(0.1)
+        print(f"Valkey Over RDMA server fd count changed from {initial_fds} to {current_fds} [FAILED]")
+        return 1
     finally:
         stop_server(svr)
         subprocess.Popen("rm -rf " + tmpdir, shell=True).wait()

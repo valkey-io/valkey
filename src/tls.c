@@ -1884,6 +1884,7 @@ static int connTLSConnect(connection *conn_,
 /* Fail I/O on a connection whose SSL object was already freed by close or shutdown. */
 static int connTLSClosedIOError(tls_connection *conn) {
     conn->c.last_errno = EBADF;
+    if (conn->c.state == CONN_STATE_CONNECTED) conn->c.state = CONN_STATE_ERROR;
     errno = EBADF;
     return -1;
 }

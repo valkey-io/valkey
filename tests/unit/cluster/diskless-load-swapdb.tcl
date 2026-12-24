@@ -99,7 +99,9 @@ proc start_async_loading {} {
     R 1 config set repl-diskless-load swapdb
     R 1 config set dual-channel-replication-enabled no
     R 1 config set loading-process-events-interval-bytes 1024
-    R 1 config set key-load-delay 1000
+    # Keep the load in progress long enough for the test's assertions to run
+    # while async_loading is still 1; finish_async_loading resets this to 0.
+    R 1 config set key-load-delay 10000
     R 0 config set repl-diskless-sync yes
     R 0 config set repl-diskless-sync-delay 0
     R 0 config set rdbcompression no
@@ -114,7 +116,7 @@ proc start_async_loading {} {
     }
     R 0 exec
 
-    wait_for_condition 100 100 {
+    wait_for_condition [expr {$::valgrind ? 500 : 100}] 100 {
         [s -1 async_loading] eq 1
     } else {
         fail "Replica didn't get into async_loading mode"
@@ -123,7 +125,7 @@ proc start_async_loading {} {
 
 proc finish_async_loading {} {
     R 1 config set key-load-delay 0
-    wait_for_condition 100 100 {
+    wait_for_condition [expr {$::valgrind ? 500 : 100}] 100 {
         [s -1 async_loading] eq 0
     } else {
         fail "Replica didn't finish async loading"
@@ -146,6 +148,8 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         # the connection the load is reading from.
         R 1 eval {return server.call('cluster', 'failover', 'takeover')} 0
         finish_async_loading
+        # The takeover must have landed mid-load for this test to mean anything.
+        verify_log_message -1 "*Failed trying to load the PRIMARY synchronization DB*" 0
         assert_equal PONG [R 1 ping]
     }
 }

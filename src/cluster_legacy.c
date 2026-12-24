@@ -4048,6 +4048,29 @@ static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) {
     return sender;
 }
 
+/* Returns 1 if `msg` carries a shard id extension. */
+static int clusterMsgHasShardIdExt(clusterMsg *msg) {
+    clusterMsgPingExt *ext = getInitialPingExt(msg, ntohs(msg->count));
+    for (uint16_t i = ntohs(msg->extensions); i > 0; i--, ext = getNextPingExt(ext)) {
+        if (ntohs(ext->type) == CLUSTERMSG_EXT_TYPE_SHARDID) return 1;
+    }
+    return 0;
+}
+
+/* Returns 1 if `msg` is a stale primary claim: a MEET the sender built while it was still a
+ * primary, delivered late on another link. */
+static int clusterIsStalePrimaryClaim(clusterNode *sender, clusterMsg *msg, uint16_t type) {
+    static const unsigned char no_slots[sizeof(msg->myslots)];
+    return type == CLUSTERMSG_TYPE_MEET &&                                     /* A MEET */
+           sender && !nodeInHandshake(sender) &&                               /* from a node we know, */
+           nodeIsReplica(sender) &&                                            /* that we hold as a replica */
+           sender->replicaof && sender->replicaof->numslots > 0 &&             /* of a primary that owns slots, */
+           areInSameShard(sender, sender->replicaof) &&                        /* in the same shard, */
+           !memcmp(msg->replicaof, CLUSTER_NODE_NULL_NAME, CLUSTER_NAMELEN) && /* that claims to be a primary, */
+           !memcmp(msg->myslots, no_slots, sizeof(no_slots)) &&                /* with no slots, */
+           !clusterMsgHasShardIdExt(msg);                                      /* and no shard id. */
+}
+
 static void clusterProcessPublishPacket(clusterMsgDataPublish *publish_data, uint16_t type) {
     robj *channel, *message;
     uint32_t channel_len, message_len;
@@ -4355,6 +4378,16 @@ int clusterProcessPacket(clusterLink *link) {
     int sender_claims_to_be_primary = !memcmp(msg->replicaof, CLUSTER_NODE_NULL_NAME, CLUSTER_NAMELEN);
     int sender_last_reported_as_replica = sender && nodeIsReplica(sender);
     int sender_last_reported_as_primary = sender && nodeIsPrimary(sender);
+    /* Accepting a stale primary claim would flip the node back to primary at the epoch it had
+     * then, so ignore its epoch, role and slots. The MEET is still answered. */
+    int sender_claim_is_stale = clusterIsStalePrimaryClaim(sender, msg, type);
+    if (sender_claim_is_stale) {
+        serverLog(LL_NOTICE,
+                  "Ignore stale primary claim from %.40s (%s), a replica of %.40s (%s) in shard %.40s;"
+                  " claimed config epoch: %llu",
+                  sender->name, humanNodename(sender), sender->replicaof->name, humanNodename(sender->replicaof),
+                  sender->shard_id, (unsigned long long)ntohu64(msg->configEpoch));
+    }
 
     /* We store this information at the link layer so that we can send extensions
      * during the handshake even if we don't know the sender. */
@@ -4418,7 +4451,7 @@ int clusterProcessPacket(clusterLink *link) {
         if (sender_claimed_current_epoch > server.cluster->currentEpoch)
             server.cluster->currentEpoch = sender_claimed_current_epoch;
         /* Update the sender configEpoch if it is a primary publishing a newer one. */
-        if (sender_claims_to_be_primary && sender_claimed_config_epoch > sender->configEpoch) {
+        if (sender_claims_to_be_primary && !sender_claim_is_stale && sender_claimed_config_epoch > sender->configEpoch) {
             sender->configEpoch = sender_claimed_config_epoch;
             clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
 
@@ -4680,7 +4713,7 @@ int clusterProcessPacket(clusterLink *link) {
         }
 
         /* Check for role switch: replica -> primary or primary -> replica. */
-        if (sender) {
+        if (sender && !sender_claim_is_stale) {
             if (sender_claims_to_be_primary) {
                 /* Node is a primary. */
                 if (sender_last_reported_as_replica) {
@@ -4869,7 +4902,7 @@ int clusterProcessPacket(clusterLink *link) {
          * for it or if there was a failover in the sender's shard. Check
          * this ASAP to avoid other computational expensive checks later.*/
 
-        if (sender && sender_claims_to_be_primary &&
+        if (sender && sender_claims_to_be_primary && !sender_claim_is_stale &&
             (sender_last_reported_as_replica || memcmp(sender->slots, msg->myslots, sizeof(msg->myslots)))) {
             /* Make sure CLUSTER_NODE_PRIMARY has already been set by now on sender */
             serverAssert(nodeIsPrimary(sender));

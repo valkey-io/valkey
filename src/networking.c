@@ -2500,8 +2500,11 @@ int processClientIOWriteDone(client *c, int allow_async_writes) {
              * able to write everything in one go. */
             installClientWriteHandler(c);
         } else {
-            /* If we can send the client to the I/O thread, let it handle the write. */
-            if (allow_async_writes && trySendWriteToIOThreads(c) == C_OK) return 1;
+            /* If we can send the client to the I/O thread, let it handle the write,
+             * unless aof_fsync is set to always in which case we must wait until
+             * beforeSleep() flushes and fsyncs the AOF buffer. */
+            if (allow_async_writes && server.aof_fsync != AOF_FSYNC_ALWAYS && trySendWriteToIOThreads(c) == C_OK)
+                return 1;
             /* Try again in the next eventloop */
             putClientInPendingWriteQueue(c);
         }
@@ -2766,33 +2769,34 @@ void processInlineBuffer(client *c) {
 /* Helper function. Record protocol error details in server log,
  * and set the client as CLIENT_CLOSE_AFTER_REPLY and
  * CLIENT_PROTOCOL_ERROR. */
-#define PROTO_DUMP_LEN 128
+/* sdscatrepr() can expand each byte to 4 chars ("\x00"), so keep the sample
+ * small enough for the log line to stay well within LOG_MAX_LEN. */
+#define PROTO_DUMP_LEN 64
 static void setProtocolError(const char *errstr, client *c) {
     if (server.verbosity <= LL_VERBOSE || c->flag.primary) {
         sds client = catClientInfoString(sdsempty(), c, server.hide_user_data_from_log);
 
-        /* Sample some protocol to given an idea about what was inside. */
-        char buf[256];
-        buf[0] = '\0';
-        if (c->querybuf && sdslen(c->querybuf) - c->qb_pos < PROTO_DUMP_LEN) {
-            snprintf(buf, sizeof(buf), "Query buffer during protocol error: '%s'", c->querybuf + c->qb_pos);
-        } else if (c->querybuf) {
-            snprintf(buf, sizeof(buf), "Query buffer during protocol error: '%.*s' (... more %zu bytes ...) '%.*s'",
-                     PROTO_DUMP_LEN / 2, c->querybuf + c->qb_pos, sdslen(c->querybuf) - c->qb_pos - PROTO_DUMP_LEN,
-                     PROTO_DUMP_LEN / 2, c->querybuf + sdslen(c->querybuf) - PROTO_DUMP_LEN / 2);
-        }
-
-        /* Remove non printable chars. */
-        char *p = buf;
-        while (*p != '\0') {
-            if (!isprint(*p)) *p = '.';
-            p++;
+        /* Sample some protocol to give an idea about what was inside.
+         * Use sdscatrepr() so that binary data (e.g. null bytes) is escaped
+         * instead of truncating the sample. */
+        sds buf = sdsempty();
+        if (c->querybuf) {
+            size_t len = sdslen(c->querybuf) - c->qb_pos;
+            buf = sdscat(buf, "Query buffer during protocol error: ");
+            if (len <= PROTO_DUMP_LEN) {
+                buf = sdscatrepr(buf, c->querybuf + c->qb_pos, len);
+            } else {
+                buf = sdscatrepr(buf, c->querybuf + c->qb_pos, PROTO_DUMP_LEN / 2);
+                buf = sdscatprintf(buf, " (... more %zu bytes ...) ", len - PROTO_DUMP_LEN);
+                buf = sdscatrepr(buf, c->querybuf + sdslen(c->querybuf) - PROTO_DUMP_LEN / 2, PROTO_DUMP_LEN / 2);
+            }
         }
 
         /* Log all the client and protocol info. */
         int loglevel = (c->flag.primary) ? LL_WARNING : LL_VERBOSE;
         serverLog(loglevel, "Protocol error (%s) from client: %s. %s", errstr, client, buf);
         sdsfree(client);
+        sdsfree(buf);
     }
     c->flag.close_after_reply = 1;
     c->flag.protocol_error = 1;
@@ -2930,6 +2934,10 @@ void processMultibulkBuffer(client *c) {
                 return;
             } else if (ll > 16384 && auth_required) {
                 c->read_flags |= READ_FLAGS_ERROR_UNAUTHENTICATED_BULK_LEN;
+                return;
+            }
+            if (ll > LONG_MAX - 2) {
+                c->read_flags |= READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
                 return;
             }
 

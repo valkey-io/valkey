@@ -136,17 +136,26 @@ def print_server_log(logpath, label):
 def start_server(svrcmd, logpath):
     logfile = open(logpath, "w", buffering=1)
     svr = subprocess.Popen(svrcmd, shell=False, stdout=logfile, stderr=subprocess.STDOUT)
-    try:
-        svr.wait(1)
-    except subprocess.TimeoutExpired:
-        print("Valkey Over RDMA valkey-server start [OK]")
-        return (svr, logfile, logpath)
+    for _ in range(100):
+        if svr.poll() is not None:
+            logfile.flush()
+            logfile.close()
+            print("Valkey Over RDMA valkey-server exited during startup [FAILED]")
+            print_server_log(logpath, "startup")
+            svr.wait()
+            return None
+        try:
+            with open(logpath, "r") as fp:
+                if "Ready to accept connections rdma" in fp.read():
+                    print("Valkey Over RDMA valkey-server start [OK]")
+                    return (svr, logfile, logpath)
+        except OSError:
+            pass
+        time.sleep(0.1)
 
-    logfile.flush()
-    logfile.close()
-    print("Valkey Over RDMA valkey-server exited within 1s [FAILED]")
+    stop_server((svr, logfile, logpath))
+    print("Valkey Over RDMA valkey-server timed out waiting for readiness [FAILED]")
     print_server_log(logpath, "startup")
-    svr.wait()
     return None
 
 
@@ -241,6 +250,7 @@ def test_rdma(ipaddr):
                 return 0
             time.sleep(0.1)
         print(f"Valkey Over RDMA server fd count changed from {initial_fds} to {current_fds} [FAILED]")
+        print_server_log(svr_log, "fd check")
         return 1
     finally:
         stop_server(svr)

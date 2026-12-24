@@ -74,6 +74,10 @@ int test_writeToReplica(int argc, char **argv, int flags) {
     initClientReplicationData(c);
     server.repl_buffer_blocks = listCreate();
     createReplicationBacklog();
+    /* Freeing a replica client removes it from the psync-wait rax, which the
+     * server creates in initServer(). The fake client here never goes through
+     * that path, so create it here. */
+    server.replicas_waiting_psync = raxNew();
     c->reply = listCreate();
 
     /* Test 1: Single block write */
@@ -190,6 +194,8 @@ int test_writeToReplica(int argc, char **argv, int flags) {
     listRelease(server.repl_buffer_blocks);
     listRelease(c->reply);
     freeClientReplicationData(c);
+    raxFree(server.replicas_waiting_psync);
+    server.replicas_waiting_psync = NULL;
     zfree(c);
 
     return 0;
@@ -203,6 +209,10 @@ int test_postWriteToReplica(int argc, char **argv, int flags) {
     client *c = zcalloc(sizeof(client));
     initClientReplicationData(c);
     server.repl_buffer_blocks = listCreate();
+    /* Freeing a replica client removes it from the psync-wait rax, which the
+     * server creates in initServer(). The fake client here never goes through
+     * that path, so create it here. */
+    server.replicas_waiting_psync = raxNew();
     c->reply = listCreate();
 
     /* Test 1: No write case */
@@ -304,6 +314,8 @@ int test_postWriteToReplica(int argc, char **argv, int flags) {
 
     /* Cleanup */
     freeClientReplicationData(c);
+    raxFree(server.replicas_waiting_psync);
+    server.replicas_waiting_psync = NULL;
     raxFree(server.repl_backlog->blocks_index);
     zfree(server.repl_backlog);
     listRelease(server.repl_buffer_blocks);

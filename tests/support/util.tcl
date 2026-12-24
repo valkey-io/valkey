@@ -253,6 +253,20 @@ proc wait_for_ofs_sync {r1 r2 {maxtries 50} {delay 100}} {
     }
 }
 
+# Reload the AOF of a replica that stays attached to its primary. A loading
+# replica rejects what its primary sends, so stop the primary's PINGs and let
+# the replica apply the replication stream first.
+proc replica_debug_loadaof {primary replica} {
+    set old_ping_period [lindex [$primary config get repl-ping-replica-period] 1]
+    $primary config set repl-ping-replica-period 3600
+    with_cleanup {
+        wait_for_ofs_sync $primary $replica
+        $replica debug loadaof
+    } {
+        $primary config set repl-ping-replica-period $old_ping_period
+    }
+}
+
 proc wait_done_loading r {
     wait_for_condition 50 100 {
         [catch {{*}$r ping} e] == 0

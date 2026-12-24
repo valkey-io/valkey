@@ -3082,7 +3082,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         assert_match "500" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
 
         # Reload the data on the replica
-        R 3 DEBUG LOADAOF
+        replica_debug_loadaof [Rn 0] [Rn 3]
         assert_match "500" [R 3 CLUSTER COUNTKEYSINSLOT 16383]
 
         # Cleanup for next test
@@ -3136,7 +3136,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         assert_match "500" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
         assert_match "500" [R 0 DBSIZE]
 
-        R 3 DEBUG LOADAOF
+        replica_debug_loadaof [Rn 0] [Rn 3]
         assert_match "500" [R 3 CLUSTER COUNTKEYSINSLOT 16383]
         assert_match "500" [R 3 DBSIZE]
 

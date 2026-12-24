@@ -570,7 +570,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             # The AOF has everything.
             wait_for_ofs_sync $primary $replica
             assert_equal [$primary debug digest] [$replica debug digest]
-            $replica debug loadaof
+            replica_debug_loadaof $primary $replica
             assert_equal [$primary debug digest] [$replica debug digest]
         }
 
@@ -2198,7 +2198,7 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             # The AOF has the data applied before and after the link was lost.
             $replica config set key-load-delay 0
             set digest [$replica debug digest]
-            $replica debug loadaof
+            replica_debug_loadaof $primary $replica
             assert_equal $digest [$replica debug digest]
         }
     }

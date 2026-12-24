@@ -44,6 +44,29 @@ int zset_add(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR ZsetAdd failed");
 }
 
+/* ZSET.ADDXX key score member
+ *
+ * Like ZSET.ADD, but only updates a member that already exists (XX).
+ * Replies with null if the member doesn't exist.
+ */
+int zset_addxx(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    if (argc != 4) return RedisModule_WrongArity(ctx);
+    RedisModule_AutoMemory(ctx);
+    int keymode = REDISMODULE_READ | REDISMODULE_WRITE;
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], keymode);
+
+    double score;
+    if (RedisModule_StringToDouble(argv[2], &score) != REDISMODULE_OK)
+        return RedisModule_ReplyWithError(ctx, "value is not a valid float");
+
+    int flags = REDISMODULE_ZADD_XX;
+    if (RedisModule_ZsetAdd(key, score, argv[3], &flags) != REDISMODULE_OK)
+        return RedisModule_ReplyWithError(ctx, "ERR ZsetAdd failed");
+    if (flags & REDISMODULE_ZADD_NOP)
+        return RedisModule_ReplyWithNull(ctx);
+    return RedisModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 /* ZSET.INCRBY key member increment
  *
  * Increments the score stored at member in the sorted set stored at key by increment.
@@ -69,6 +92,29 @@ int zset_incrby(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
         return RedisModule_ReplyWithError(ctx, "ERR ZsetIncrby failed");
 }
 
+/* ZSET.INCRBYXX key member increment
+ *
+ * Like ZSET.INCRBY, but only updates a member that already exists (XX).
+ * Replies with null if the member doesn't exist.
+ */
+int zset_incrbyxx(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    if (argc != 4) return RedisModule_WrongArity(ctx);
+    RedisModule_AutoMemory(ctx);
+    int keymode = REDISMODULE_READ | REDISMODULE_WRITE;
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], keymode);
+
+    double score, newscore;
+    if (RedisModule_StringToDouble(argv[3], &score) != REDISMODULE_OK)
+        return RedisModule_ReplyWithError(ctx, "value is not a valid float");
+
+    int flags = REDISMODULE_ZADD_XX;
+    if (RedisModule_ZsetIncrby(key, score, argv[2], &flags, &newscore) != REDISMODULE_OK)
+        return RedisModule_ReplyWithError(ctx, "ERR ZsetIncrby failed");
+    if (flags & REDISMODULE_ZADD_NOP) /* newscore isn't set */
+        return RedisModule_ReplyWithNull(ctx);
+    return RedisModule_ReplyWithDouble(ctx, newscore);
+}
+
 int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     REDISMODULE_NOT_USED(argv);
     REDISMODULE_NOT_USED(argc);
@@ -83,7 +129,15 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
                                   1, 1, 1) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
 
+    if (RedisModule_CreateCommand(ctx, "zset.addxx", zset_addxx, "write",
+                                  1, 1, 1) == REDISMODULE_ERR)
+        return REDISMODULE_ERR;
+
     if (RedisModule_CreateCommand(ctx, "zset.incrby", zset_incrby, "write",
+                                  1, 1, 1) == REDISMODULE_ERR)
+        return REDISMODULE_ERR;
+
+    if (RedisModule_CreateCommand(ctx, "zset.incrbyxx", zset_incrbyxx, "write",
                                   1, 1, 1) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
 

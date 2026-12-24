@@ -1302,6 +1302,21 @@ static const char *raftEntryTypeName(uint8_t type) {
     }
 }
 
+/* Leader: append a proposal to our log and return its index. Takes ownership
+ * of data. If we're a singleton leader with an empty log, our own NODE_JOIN is
+ * added first. */
+static uint64_t clusterRaftAppendProposal(int type, sds data) {
+    if (raftLogLastIndex() == 0 &&
+        !(type == RAFT_ENTRY_NODE_JOIN &&
+          sdslen(data) >= CLUSTER_NAMELEN &&
+          memcmp(data, myself->name, CLUSTER_NAMELEN) == 0)) {
+        clusterRaftSelfJoin();
+    }
+    uint64_t idx = raftLogLastIndex() + 1;
+    raftLogAppend(raftLogCreate(RAFT_STATE()->current_term, idx, type, data));
+    return idx;
+}
+
 /* Propose a log entry. The entry is an sds containing the type name
  * followed by the data, e.g. "NODE_JOIN <id> <addr>" or
  * "SLOT_CHANGE <src-id> <src-epoch> <target-id> <target-epoch> 0-5460". On the leader, it's appended directly
@@ -1373,16 +1388,7 @@ static raftPendingProposal *clusterRaftPropose(sds entry, void *ctx, void (*call
         if (same_index || prevalidation.retry_after) {
             sdsfree(data);
         } else {
-            /* If we're a singleton leader with an empty log that hasn't committed
-             * its own NODE_JOIN yet, do it now before appending any other entry. */
-            if (raftLogLastIndex() == 0 &&
-                !(type == RAFT_ENTRY_NODE_JOIN &&
-                  sdslen(data) >= CLUSTER_NAMELEN &&
-                  memcmp(data, myself->name, CLUSTER_NAMELEN) == 0)) {
-                clusterRaftSelfJoin();
-            }
-            uint64_t idx = raftLogLastIndex() + 1;
-            raftLogAppend(raftLogCreate(rs->current_term, idx, type, data));
+            uint64_t idx = clusterRaftAppendProposal(type, data);
             serverLog(LL_NOTICE, "Leader appended %s (index %llu).",
                       raftEntryTypeName(type), (unsigned long long)idx);
 
@@ -3788,8 +3794,7 @@ static void clusterRaftSendProposal(raftPendingProposal *pp, clusterLink *leader
     if (clusterRaftTransferSent()) return;
     pp->propose_time = monotonicMs();
     if (rs->role == RAFT_ROLE_LEADER) {
-        uint64_t idx = raftLogLastIndex() + 1;
-        raftLogAppend(raftLogCreate(rs->current_term, idx, pp->type, sdsdup(pp->data)));
+        uint64_t idx = clusterRaftAppendProposal(pp->type, sdsdup(pp->data));
         pp->min_index = idx;
         serverLog(LL_NOTICE, "Leader appended retried %s (index %llu).",
                   raftEntryTypeName(pp->type), (unsigned long long)idx);

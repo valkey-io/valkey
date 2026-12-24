@@ -3660,6 +3660,7 @@ int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *k
 int aofIOFlushInProgress(void);
 long long aofOffloadFlushInFlightMs(void);
 void aofSyncNextFlush(void);
+void aofClearSyncNextFlush(void);
 void aofOffloadFlushCheckStuck(void);
 void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);

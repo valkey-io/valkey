@@ -1758,11 +1758,17 @@ void aofOffloadFlushCheckStuck(void) {
     }
 }
 
-/* Make the next flushAppendOnlyFile() write and fsync on the main thread, as
- * stock appendfsync always does, so replies queued before reply blocking was
- * on (which carry no boundary) are not sent before their data is on disk. */
+/* Make the next flushAppendOnlyFile() drain any in-flight BIO flush and write
+ * and fsync synchronously on the main thread (even with no-appendfsync-on-rewrite
+ * yes), as stock appendfsync always does. Used when reply blocking turns on (for
+ * replies queued without a boundary) and for AOF-only writes when a replication
+ * backlog is active (where primary_repl_offset cannot advance). */
 void aofSyncNextFlush(void) {
     aof_sync_next_flush = 1;
+}
+
+void aofClearSyncNextFlush(void) {
+    aof_sync_next_flush = 0;
 }
 
 static void processAofBioFlushResult(void) {
@@ -1891,21 +1897,25 @@ void flushAppendOnlyFile(int force) {
 
     processAofBioFlushResult();
     if (aofIOFlushInProgress()) {
-        /* If not forced, return now. The next beforeSleep iteration will flush
-         * the accumulated in-memory buffer once this offloaded flush completes. */
-        if (!force) return;
+        /* If not forced (and no synchronous flush was requested), return now.
+         * The next beforeSleep iteration will flush the accumulated in-memory
+         * buffer once this offloaded flush completes. */
+        if (!force && !aof_sync_next_flush) return;
 
-        /* Forced callers (shutdown, CONFIG appendonly no, AOF rewrite) need the
-         * data on disk now, so drain the bio worker synchronously. */
+        /* Forced callers (shutdown, CONFIG appendonly no, AOF rewrite, or
+         * aofSyncNextFlush()) need the data on disk now, so drain the bio
+         * worker synchronously. */
         bioDrainWorker(BIO_AOF_FSYNC);
         processAofBioFlushResult();
     }
+    int sync_this_flush = aof_sync_next_flush;
     /* The worker may have finished (DONE or ERR) after the reap above saw
      * PENDING and before aofIOFlushInProgress() saw it done. Reap it now:
      * the code below would otherwise treat a failed job as flushed and
      * publish its offset as fsynced. Only the main thread moves the state
      * out of IDLE, so it is IDLE after this. */
     processAofBioFlushResult();
+    if (aofIOFlushInProgress()) return;
     /* A partially written block must be completed before anything else is written. */
     if (sdslen(server.aof_retry_buf) > 0 && aofWriteRetryBuf() == C_ERR) return;
 
@@ -2150,8 +2160,9 @@ void flushAppendOnlyFile(int force) {
 
 try_fsync:
     /* Don't fsync if no-appendfsync-on-rewrite is set to yes and there are
-     * children doing I/O in the background. */
-    if (server.aof_no_fsync_on_rewrite && hasActiveChildProcess()) return;
+     * children doing I/O in the background, unless aofSyncNextFlush() asked
+     * for a synchronous durability barrier before sending replies. */
+    if (!sync_this_flush && server.aof_no_fsync_on_rewrite && hasActiveChildProcess()) return;
 
     /* Perform the fsync if needed. */
     if (server.aof_fsync == AOF_FSYNC_ALWAYS) {

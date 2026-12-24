@@ -185,12 +185,13 @@ static void handleDirtyDatabase(serverDb *db) {
             }
         }
     } else {
+        long long write_off = replyBlockingCurrentWriteOffset();
         if (db != NULL) {
-            db->dirty_repl_offset = server.primary_repl_offset;
+            db->dirty_repl_offset = write_off;
         } else {
             for (int i = 0; i < server.dbnum; i++) {
                 if (server.db[i] != NULL) {
-                    server.db[i]->dirty_repl_offset = server.primary_repl_offset;
+                    server.db[i]->dirty_repl_offset = write_off;
                 }
             }
         }

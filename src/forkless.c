@@ -1000,7 +1000,7 @@ static bool forklessDoneIteratingKeyspace(void *privdata) {
      * publish the current durable offset so the wait does not start from a
      * value left over from before reply blocking was enabled. */
     if (isPrimaryReplyBlockingEnabled()) {
-        saveInfo->u.repl.durable_cut_offset = server.primary_repl_offset;
+        saveInfo->u.repl.durable_cut_offset = replyBlockingCurrentWriteOffset();
         replyBlockingPublishDurableOffset();
     } else {
         saveInfo->u.repl.durable_cut_offset = -1;

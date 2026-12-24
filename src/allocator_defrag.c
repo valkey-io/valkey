@@ -93,7 +93,7 @@ static bool allocator_defrag_initialized = false;
  * this structure is initialized once when calling allocatorDefragInit. It does not change afterwards*/
 static jemallocCB je_cb = {0, NULL, {{0}, 0}};
 /* Holds the latest usage statistics for each bin. This structure is updated when calling
- * allocatorDefragGetFragSmallbins and later is used to make a defrag decision for a memory pointer. */
+ * allocatorDefragUpdateBinUsage and later is used to make a defrag decision for a memory pointer. */
 static jemallocBinUsageData *je_usage_info = NULL;
 
 
@@ -233,18 +233,11 @@ int allocatorDefragInit(void) {
     return 0;
 }
 
-/* Total size of consumed memory in unused regs in small bins (AKA external fragmentation).
- * The function copies the bin usage of the latest allocator stats sample into je_usage_info,
- * and returns the fragmentation of that sample. Callers hold the GIL, because
- * allocatorShouldDefrag() reads je_usage_info without a lock.
- *
- * return total fragmentation bytes
- */
-unsigned long allocatorDefragGetFragSmallbins(void) {
+/* Copy the bin usage of the latest allocator stats sample into je_usage_info. Callers hold
+ * the GIL, because allocatorShouldDefrag() reads je_usage_info without a lock. */
+void allocatorDefragUpdateBinUsage(void) {
     assert(allocator_defrag_initialized);
-    allocatorStats stats;
-    allocatorStatsGet(&stats, je_usage_info);
-    return stats.frag_smallbins_bytes;
+    allocatorStatsGet(NULL, je_usage_info);
 }
 
 /* The region size and regions per slab of each small bin. 'nbins' gets the number of small bins. */
@@ -366,8 +359,7 @@ __attribute__((malloc)) void *allocatorDefragAlloc(size_t size) {
     return zmalloc(size);
     return NULL;
 }
-unsigned long allocatorDefragGetFragSmallbins(void) {
-    return 0;
+void allocatorDefragUpdateBinUsage(void) {
 }
 const jeBinInfo *allocatorDefragGetBinInfo(unsigned *nbins) {
     *nbins = 0;
@@ -396,8 +388,7 @@ __attribute__((malloc)) void *allocatorDefragAlloc(size_t size) {
     UNUSED(size);
     return NULL;
 }
-unsigned long allocatorDefragGetFragSmallbins(void) {
-    return 0;
+void allocatorDefragUpdateBinUsage(void) {
 }
 const jeBinInfo *allocatorDefragGetBinInfo(unsigned *nbins) {
     *nbins = 0;

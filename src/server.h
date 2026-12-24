@@ -1765,6 +1765,7 @@ struct malloc_stats {
     size_t allocator_resident;
     size_t allocator_muzzy;
     size_t allocator_frag_smallbins_bytes;
+    monotime collection_time; /* When the allocator stats sample was taken. */
 };
 
 /*-----------------------------------------------------------------------------
@@ -3806,7 +3807,7 @@ void bytesToHuman(char *s, size_t size, unsigned long long n);
 void enterExecutionUnit(int update_cached_time, long long us);
 void exitExecutionUnit(void);
 void resetServerStats(void);
-monotime sampleAllocatorStats(void);
+void sampleAllocatorStats(void);
 void monitorActiveDefrag(void);
 void defragWhileBlocked(void);
 const char *evictPolicyToString(void);

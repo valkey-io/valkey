@@ -29,7 +29,7 @@ typedef struct jeBinInfo {
 int allocatorDefragInit(void);
 void allocatorDefragFree(void *ptr, size_t size);
 __attribute__((malloc)) void *allocatorDefragAlloc(size_t size);
-unsigned long allocatorDefragGetFragSmallbins(void);
+void allocatorDefragUpdateBinUsage(void);
 const jeBinInfo *allocatorDefragGetBinInfo(unsigned *nbins);
 int allocatorShouldDefrag(void *ptr);
 float getAllocatorFragmentation(size_t *out_frag_bytes);

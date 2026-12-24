@@ -36,7 +36,8 @@ static void allocatorStatsRefresh(void) {
     static size_t mib[1], miblen = 0;
     if (!miblen) {
         miblen = 1; /* The size of the mib array. */
-        serverAssert(!je_mallctlnametomib("epoch", mib, &miblen));
+        int rc = je_mallctlnametomib("epoch", mib, &miblen);
+        serverAssert(rc == 0);
     }
 
     uint64_t epoch = 1;
@@ -60,9 +61,9 @@ static void sampleAllocatorTotals(allocatorStats *stats) {
 
     /* Muzzy represents memory released with `madvised(..., MADV_FREE)`.
      * These pages will show as RSS for the process, until the OS decides to re-use them. */
-    size_t pmuzzy, page;
-    serverAssert(!je_mallctl("stats.arenas." STRINGIFY(MALLCTL_ARENAS_ALL) ".pmuzzy", &pmuzzy, &sz, NULL, 0));
-    serverAssert(!je_mallctl("arenas.page", &page, &sz, NULL, 0));
+    size_t pmuzzy = 0, page = 0;
+    je_mallctl("stats.arenas." STRINGIFY(MALLCTL_ARENAS_ALL) ".pmuzzy", &pmuzzy, &sz, NULL, 0);
+    je_mallctl("arenas.page", &page, &sz, NULL, 0);
     stats->muzzy = pmuzzy * page;
 }
 
@@ -90,35 +91,31 @@ static const jeBinInfo *stats_bin_info; /* The region size and regions per slab 
 static jeBinInfoKeys *stats_bin_keys;   /* The query keys of each small bin. */
 
 /* Extract key that corresponds to the given name for fast query. This should be called once for each key_name */
-static inline int jeQueryKeyInit(const char *key_name, jeMallctlKey *key_info) {
+static void jeQueryKeyInit(const char *key_name, jeMallctlKey *key_info) {
     key_info->keylen = sizeof(key_info->key) / sizeof(key_info->key[0]);
-    int res = je_mallctlnametomib(key_name, key_info->key, &key_info->keylen);
-    /* sanity check that returned value is not larger than provided */
-    serverAssert(key_info->keylen <= sizeof(key_info->key) / sizeof(key_info->key[0]));
-    return res;
+    int rc = je_mallctlnametomib(key_name, key_info->key, &key_info->keylen);
+    serverAssert(rc == 0);
 }
 
 /* Query jemalloc control interface using previously extracted key (with jeQueryKeyInit) instead of name string.
  * This interface (named MIB in jemalloc) is faster as it avoids string dict lookup at run-time. */
-static inline int jeQueryCtlInterface(const jeMallctlKey *key_info, void *value) {
-    size_t sz = sizeof(size_t);
+static int jeQueryCtlInterface(const jeMallctlKey *key_info, size_t *value) {
+    size_t sz = sizeof(*value);
     return je_mallctlbymib(key_info->key, key_info->keylen, value, &sz, NULL, 0);
 }
 
-static inline int binQueryHelperInitialization(jeBinInfoKeys *helper, unsigned bin_index) {
+static void binQueryHelperInitialization(jeBinInfoKeys *helper, unsigned bin_index) {
     char mallctl_name[128];
 
     /* Mib of fetch number of used regions in the bin */
     snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.curregs", bin_index);
-    if (jeQueryKeyInit(mallctl_name, &helper->curr_regs) != 0) return -1;
+    jeQueryKeyInit(mallctl_name, &helper->curr_regs);
     /* Mib of fetch number of current slabs in the bin */
     snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.curslabs", bin_index);
-    if (jeQueryKeyInit(mallctl_name, &helper->curr_slabs) != 0) return -1;
+    jeQueryKeyInit(mallctl_name, &helper->curr_slabs);
     /* Mib of fetch nonfull slabs */
     snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.nonfull_slabs", bin_index);
-    if (jeQueryKeyInit(mallctl_name, &helper->nonfull_slabs) != 0) return -1;
-
-    return 0;
+    jeQueryKeyInit(mallctl_name, &helper->nonfull_slabs);
 }
 
 /* Get the small bins from allocator_defrag, and look up the query keys of each bin. */
@@ -127,8 +124,7 @@ static void initBinSampling(void) {
     stats_bin_keys = zcalloc_num(stats_nbins, sizeof(jeBinInfoKeys));
     for (unsigned j = 0; j < stats_nbins; j++) {
         /* init bin specific fast query keys */
-        int je_res = binQueryHelperInitialization(&stats_bin_keys[j], j);
-        serverAssert(je_res == 0);
+        binQueryHelperInitialization(&stats_bin_keys[j], j);
     }
 }
 
@@ -185,10 +181,10 @@ static void *allocatorStatsThreadMain(void *arg) {
     sigaddset(&sigset, SIGALRM);
     pthread_sigmask(SIG_BLOCK, &sigset, NULL);
 
-    monotime start = getMonotonicUs();
     while (1) {
         /* Wake on a fixed 100 ms grid, so the time a sample takes doesn't add to the period. */
-        uint64_t delay_us = STATS_THREAD_PERIOD_US - (elapsedUs(start) % STATS_THREAD_PERIOD_US);
+        const uint64_t ONE_MS = 1000; // avoid double collection in a single us.
+        uint64_t delay_us = ONE_MS + STATS_THREAD_PERIOD_US - (getMonotonicUs() % STATS_THREAD_PERIOD_US);
         usleep(delay_us);
         takeStatsSample(stats_next);
 

@@ -1303,7 +1303,7 @@ static void updateDefragCpuPercent(void) {
 void monitorActiveDefrag(void) {
     /* Log a finished cycle, and decide on the next one, only with allocator stats sampled after it. */
     if (defrag.end_cycle) {
-        if (sampleAllocatorStats() <= defrag.end_cycle) return;
+        if (server.cron_malloc_stats.collection_time <= defrag.end_cycle) return;
         size_t frag_bytes;
         float frag_pct = getAllocatorFragmentation(&frag_bytes);
         serverLog(LL_VERBOSE, "Active defrag done in %dms, reallocated=%d, frag=%.0f%%, frag_bytes=%zu",

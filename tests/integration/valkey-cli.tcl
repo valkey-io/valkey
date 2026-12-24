@@ -543,6 +543,10 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
         # pattern matching with a quoted string
         assert_equal {key:2} [split [run_cli --scan --quoted-pattern {"*:\x32"}]]
+
+        # raw output keeps the bytes after a NUL
+        r set "bin\x00key" 1
+        assert_equal "bin\x00key" [run_cli --scan --pattern "bin*"]
     }
 
     proc test_valkey_cli_repl {} {

@@ -9829,7 +9829,8 @@ static void scanMode(void) {
                 printf("%s\n", out);
                 sdsfree(out);
             } else {
-                printf("%s\n", reply->element[1]->element[j]->str);
+                fwrite(reply->element[1]->element[j]->str, 1, reply->element[1]->element[j]->len, stdout);
+                putchar('\n');
             }
         }
         freeReplyObject(reply);

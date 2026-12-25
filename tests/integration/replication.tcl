@@ -2750,6 +2750,59 @@ start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastruc
     }
 }
 
+# A replica dropped for exceeding its output buffer limit leaves the forkless
+# sync without a reader. The writes made from then on must not pile up in the
+# inline queue, even while the save thread is still blocked on that replica.
+start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastructure-enabled yes forkless-policy prefer-forkless}} {
+    set primary [srv 0 client]
+    # One uncompressed value larger than the socket buffers: the save thread
+    # stays blocked writing it for as long as the replica reads nothing.
+    $primary config set rdbcompression no
+    $primary debug populate 1 big 33554432
+
+    start_server {overrides {save {}}} {
+        set replica [srv 0 client]
+        set replica_pid [srv 0 pid]
+
+        test "Forkless sync stops growing the inline queue once its last replica is dropped" {
+            test_config_set $primary client-output-buffer-limit "replica 1mb 0 0"
+            test_config_set $primary repl-backlog-size 1mb
+            # The save thread gives up on a replica that reads nothing for repl-timeout seconds.
+            test_config_set $primary repl-timeout 3600
+            # Hold the sync back until the replica is paused, so it reads none of it.
+            test_config_set $primary repl-diskless-sync-delay 1000
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_condition 100 100 {
+                [string match *state=wait_bgsave* [$primary info replication]]
+            } else {
+                fail "Replica didn't ask for a full sync"
+            }
+            pause_process $replica_pid
+            $primary config set repl-diskless-sync-delay 0
+            wait_for_condition 100 100 {
+                [getInfoProperty [$primary info debug] forkless_current_item_ms] > 0
+            } else {
+                fail "Forkless save didn't start writing the value"
+            }
+
+            for {set i 0} {$i < 20} {incr i} { $primary set key [string repeat x 100000] }
+            wait_for_condition 50 100 {
+                [s -1 client_output_buffer_limit_disconnections] == 1
+            } else {
+                fail "Primary didn't drop the replica"
+            }
+
+            set queued [getInfoProperty [$primary info debug] forkless_current_queue_length]
+            for {set i 0} {$i < 20} {incr i} { $primary set key [string repeat x 100000] }
+            wait_for_condition 50 100 {
+                [getInfoProperty [$primary info debug] forkless_current_queue_length] <= $queued
+            } else {
+                fail "Inline queue grew from $queued to [getInfoProperty [$primary info debug] forkless_current_queue_length] items after the last replica was dropped"
+            }
+        }
+    }
+}
+
 foreach kind {multi eval} {
     start_server {tags {"repl external:skip"} overrides {save {} forkless-infrastructure-enabled yes forkless-policy prefer-forkless repl-diskless-sync-delay 0}} {
         set primary [srv 0 client]

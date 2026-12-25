@@ -424,6 +424,8 @@ void debugCommand(client *c) {
             "    Output a hex signature representing the current DB content.",
             "DIGEST-VALUE <key> [<key> ...]",
             "    Output a hex signature of the values of all the specified keys.",
+            "DMITRY [<value>]",
+            "    Echo <value> as a bulk string, or return dmitry if omitted.",
             "ERROR <string>",
             "    Return a RESP protocol error with <string> as message. Useful for clients",
             "    unit tests to simulate error replies.",
@@ -564,6 +566,13 @@ void debugCommand(client *c) {
             "    Mark a client to be closed after its pending replies are written.",
             NULL};
         addExtendedReplyHelp(c, help, clusterDebugCommandExtendedHelp());
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "dmitry")) {
+        if (c->argc == 2)
+            addReplyBulkCString(c, "dmitry");
+        else if (c->argc == 3)
+            addReplyBulk(c, c->argv[2]);
+        else
+            addReplySubcommandSyntaxError(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "segfault")) {
         /* Compiler gives warnings about writing to a random address
          * e.g "*((char*)-1) = 'x';". As a workaround, we map a read-only area

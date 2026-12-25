@@ -491,6 +491,22 @@ start_server {tags {"other"}} {
         assert_error {*unknown subcommand*} {r CONFIG GET_XX}
     }
 
+    test "DEBUG DMITRY returns dmitry" {
+        assert_equal dmitry [r DEBUG DMITRY]
+    } {} {needs:debug}
+
+    test "DEBUG DMITRY echoes one value" {
+        set value "MiXeD text\x00with\r\nbytes"
+        assert_equal $value [r DEBUG DmItRy $value]
+        assert_equal "" [r DEBUG DMITRY ""]
+    } {} {needs:debug}
+
+    test "DEBUG DMITRY rejects extra arguments" {
+        assert_error {ERR unknown subcommand or wrong number of arguments for 'DMITRY'. Try DEBUG HELP.} {
+            r DEBUG DMITRY extra arg
+        }
+    } {} {needs:debug}
+
     test "DEBUG SLOTMIGRATION with missing arguments does not crash" {
         assert_error {ERR *} {r DEBUG SLOTMIGRATION}
         assert_error {ERR *} {r DEBUG SLOTMIGRATION PREVENT-PAUSE}

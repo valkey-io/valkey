@@ -3514,6 +3514,19 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
     }
 }
 
+# Crashes the server. Valgrind writes no leak report after SIGKILL, so there
+# the server panics, with the crash log off: its stack traces signal the bio
+# thread, which ends the sleep of an offloaded write.
+proc rb_crash_server {} {
+    if {$::valgrind} {
+        r config set crash-log-enabled no
+        r config set use-exit-on-panic yes
+        catch {r debug panic}
+    } else {
+        catch {exec kill -9 [srv 0 pid]}
+    }
+}
+
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes auto-aof-rewrite-percentage 0}} {
     foreach cmd {bgrewriteaof {config set appendonly no}} {
         test "Every write acknowledged around $cmd with an offloaded AOF write in flight survives kill -9" {
@@ -3559,7 +3572,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
             }
             $w close
             # Crash, then start again from the files on disk.
-            catch {exec kill -9 [srv 0 pid]}
+            rb_crash_server
             wait_for_condition 100 50 {
                 ![process_is_alive [srv 0 pid]]
             } else {
@@ -3603,7 +3616,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 
         $w close
         $s close
-        catch {exec kill -9 [srv 0 pid]}
+        rb_crash_server
         wait_for_condition 100 50 {
             ![process_is_alive [srv 0 pid]]
         } else {

@@ -6500,7 +6500,10 @@ ValkeyModuleString *VM_CreateStringFromCallReply(ValkeyModuleCallReply *reply) {
     switch (callReplyType(reply)) {
     case VALKEYMODULE_REPLY_STRING:
     case VALKEYMODULE_REPLY_SIMPLE_STRING:
-    case VALKEYMODULE_REPLY_ERROR: str = callReplyGetString(reply, &len); return VM_CreateString(ctx, str, len);
+    case VALKEYMODULE_REPLY_ERROR:
+        str = callReplyGetString(reply, &len);
+        if (!str) return NULL;
+        return VM_CreateString(ctx, str, len);
     case VALKEYMODULE_REPLY_INTEGER: {
         char buf[64];
         int len = ll2string(buf, sizeof(buf), callReplyGetLongLong(reply));

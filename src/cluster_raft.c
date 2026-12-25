@@ -3788,6 +3788,8 @@ static void clusterRaftRetryProposals(int include_pending, bool blocked) {
                 continue;
             }
             pp->retries--;
+            /* No entry means error (error != NULL) or that there is no work
+             * left (error == NULL). */
             sds error = NULL;
             sds entry = raftRebuildProposal(pp, &error);
             if (!entry) {

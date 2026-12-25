@@ -113,7 +113,7 @@ start_server {tags {"modules"}} {
     }
 
     test {Module list - list entry and index should be updated when deletion} {
-        set original_config [config_get_set list-max-listpack-size 1]
+        test_config_set r list-max-listpack-size 1
 
         # delete from start (index 0)
         r del l
@@ -152,14 +152,12 @@ start_server {tags {"modules"}} {
         assert_equal [r list.getall l] {z}
 
         # delete from the middle of a quicklist node with several entries
-        config_set list-max-listpack-size 3
+        test_config_set r list-max-listpack-size 3
         r del l
         r rpush l a b c d e f g
         assert_encoding quicklist l
         verify_list_edit_reply [r list.edit l reverse kdd] {d 2 index -2 entry d}
         assert_equal [r list.getall l] {a b c d g}
-
-        config_set list-max-listpack-size $original_config
     }
 
     test "Unload the module - list" {

@@ -33,7 +33,7 @@ The design rests on four ideas:
 3. **Spilling replaces eviction.** Over `maxmemory`, the server spills its coldest values instead of deleting keys, picked by the sampler eviction already uses.
 4. **The storage engine is pluggable.** The tiering logic lives in Valkey core. The storage engine sits behind one small interface: open, close, flush, asynchronous put, get and delete, and a poll for completions. One storage engine ships with the server as the default. Any other engine can be compiled in or loaded as a module through the same call path.
 
-Tiering is a compile-time option (`BUILD_EXT_STORAGE=yes`), off by default at runtime, and configured by a handful of `ext-storage-*` configs. A build without it behaves as upstream, verified by the three-binary benchmark in [Verification](#verification).
+Tiering is a compile-time option (`BUILD_EXT_STORAGE=yes`), on by default at runtime, and configured by a handful of `ext-storage-*` configs. A build without it behaves as upstream, verified by the three-binary benchmark in [Verification](#verification).
 
 The rest of this document gives the motivation, the requirements, the building blocks, how tiering interacts with the rest of the server, and the alternatives we considered. An interactive version of the flows is at [dt-flows.html](https://dubey02.github.io/valkey-data-tiering/design-docs/data-tiering/dt-flows.html).
 

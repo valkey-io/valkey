@@ -1395,8 +1395,10 @@ int bugReportStart(void) {
 
 #ifdef HAVE_BACKTRACE
 
-/* Returns the current eip and set it to the given new value (if its not NULL) */
-static void *getAndSetMcontextEip(ucontext_t *uc, void *eip) {
+/* Returns the current eip and sets it to the value 'eip' points to (if 'eip'
+ * itself is not NULL). The new value may be NULL, after a call to a NULL function
+ * pointer. */
+static void *getAndSetMcontextEip(ucontext_t *uc, void **eip) {
 #define NOT_SUPPORTED() \
     do {                \
         UNUSED(uc);     \
@@ -1408,7 +1410,7 @@ static void *getAndSetMcontextEip(ucontext_t *uc, void *eip) {
         void *old_val = (void *)target_var;     \
         if (new_val) {                          \
             void **temp = (void **)&target_var; \
-            *temp = new_val;                    \
+            *temp = *(new_val);                 \
         }                                       \
         return old_val;                         \
     } while (0)
@@ -1434,7 +1436,7 @@ static void *getAndSetMcontextEip(ucontext_t *uc, void *eip) {
     /* macOS ARM64 */
     void *old_val = (void *)arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
     if (eip) {
-        arm_thread_state64_set_pc_fptr(uc->uc_mcontext->__ss, eip);
+        arm_thread_state64_set_pc_fptr(uc->uc_mcontext->__ss, *eip);
     }
     return old_val;
 #endif
@@ -2515,7 +2517,7 @@ __attribute__((noinline)) static void sigsegvHandler(int sig, siginfo_t *info, v
         void *ptr;
         invalidFunctionWasCalledType *ptr_ptr = (invalidFunctionWasCalledType *)&ptr;
         *ptr_ptr = invalidFunctionWasCalled;
-        getAndSetMcontextEip(uc, ptr);
+        getAndSetMcontextEip(uc, &ptr);
     }
 
     /* When printing the reduced crash info, just print the current thread
@@ -2524,7 +2526,7 @@ __attribute__((noinline)) static void sigsegvHandler(int sig, siginfo_t *info, v
 
     if (eip == info->si_addr) {
         /* Restore old eip */
-        getAndSetMcontextEip(uc, eip);
+        getAndSetMcontextEip(uc, &eip);
     }
 
     logRegisters(uc);
@@ -2639,12 +2641,22 @@ void bugReportEnd(int killViaSignal, int sig) {
     }
 
     /* Make sure we exit with the right signal at the end. So for instance
-     * the core will be dumped if enabled. */
+     * the core will be dumped if enabled.
+     *
+     * The signal is blocked before it is raised, so it stays pending for this
+     * thread until the signal handler returns and the original signal mask is
+     * restored. This way the core shows the thread and the instruction that
+     * crashed, and not this function. */
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, sig);
+    pthread_sigmask(SIG_BLOCK, &mask, NULL);
+
     sigemptyset(&act.sa_mask);
     act.sa_flags = 0;
     act.sa_handler = SIG_DFL;
     sigaction(sig, &act, NULL);
-    kill(getpid(), sig);
+    raise(sig);
 }
 
 /* ==================== Logging functions for debugging ===================== */

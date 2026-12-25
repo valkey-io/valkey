@@ -1708,7 +1708,7 @@ static int zuiNext(zsetopsrc *op, zsetopval *val) {
             val->score = 1.0;
         } else if (op->encoding == OBJ_ENCODING_LISTPACK) {
             if (it->lp.p == NULL) return 0;
-            unsigned int lp_elen;
+            unsigned int lp_elen = 0;
             val->estr = lpGetValue(it->lp.p, &lp_elen, &val->ell);
             val->elen = lp_elen;
             val->score = 1.0;
@@ -1723,7 +1723,7 @@ static int zuiNext(zsetopsrc *op, zsetopval *val) {
         if (op->encoding == OBJ_ENCODING_LISTPACK) {
             /* No need to check both, but better be explicit. */
             if (it->zl.eptr == NULL || it->zl.sptr == NULL) return 0;
-            unsigned int lp_elen;
+            unsigned int lp_elen = 0;
             val->estr = lpGetValue(it->zl.eptr, &lp_elen, &val->ell);
             val->elen = lp_elen;
             val->score = zzlGetScore(it->zl.sptr);

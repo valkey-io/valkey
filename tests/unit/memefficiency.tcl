@@ -724,7 +724,7 @@ run_solo {defrag} {
             assert_equal [list unsubscribe $chan 0] [$listener read]
             assert_equal [list $chan 0] [r pubsub numsub $chan]
             $listener close
-        }
+        } {0} {logreqres:skip} ;# the req-res logger cannot log copy-avoided reply buffers
     }
 
     proc test_tracking_table {type} {

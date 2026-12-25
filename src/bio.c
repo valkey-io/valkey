@@ -73,6 +73,7 @@
 #include "mutexqueue.h"
 #include "tls.h"
 #include <stdatomic.h>
+#include <sys/uio.h>
 
 static unsigned int bio_job_to_worker[] = {
     [BIO_CLOSE_FILE] = 0,
@@ -121,11 +122,22 @@ typedef union bio_job {
     struct {
         int type;
         int fd;                          /* Fd for file based background jobs */
-        long long offset;                /* A job-specific offset, if applicable */
+        long long offset;                /* A job-specific offset, if applicable. For AOF fsync
+                                          * jobs this is the replication offset to publish via
+                                          * fsynced_reploff_pending once the fsync completes. */
+        sds buf;                         /* If non-NULL, the worker writes this buffer before
+                                          * fsyncing and notifies the main thread via
+                                          * server.aof_pipe[1] when done. Used for the
+                                          * appendfsync=always offload path. The worker owns
+                                          * the buffer and frees it. */
         unsigned need_fsync : 1;         /* A flag to indicate that a fsync is required before
                                           * the file is closed. */
         unsigned need_reclaim_cache : 1; /* A flag to indicate that reclaim cache is required before
                                           * the file is closed. */
+        int sleep_us;                    /* DEBUG aof-flush-sleep for the offloaded AOF write. */
+        size_t short_write;              /* DEBUG aof-offload-short-write: bytes to write, 0 = all. */
+        aofHeader aof_hdr[];             /* The header of the offloaded AOF write. Only a job with a
+                                          * buf has it, so that it doesn't make other jobs larger. */
     } fd_args;
 
     struct {
@@ -211,6 +223,7 @@ void bioCreateLazyFreeJob(lazy_free_fn free_fn, int arg_count, ...) {
 void bioCreateCloseJob(int fd, int need_fsync, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
+    job->fd_args.buf = NULL;
     job->fd_args.need_fsync = need_fsync;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
@@ -221,6 +234,7 @@ void bioCreateCloseAofJob(int fd, long long offset, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
     job->fd_args.offset = offset;
+    job->fd_args.buf = NULL;
     job->fd_args.need_fsync = 1;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
@@ -231,6 +245,7 @@ void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache) {
     bio_job *job = allocBioJob(0);
     job->fd_args.fd = fd;
     job->fd_args.offset = offset;
+    job->fd_args.buf = NULL;
     job->fd_args.need_reclaim_cache = need_reclaim_cache;
 
     bioSubmitJob(BIO_AOF_FSYNC, job);
@@ -247,6 +262,82 @@ void bioCreateSaveRDBToDiskJob(connection *conn, int is_dual_channel, compressio
 void bioCreateTlsReloadJob(void) {
     bio_job *job = allocBioJob(0);
     bioSubmitJob(BIO_TLS_RELOAD, job);
+}
+
+/* Submit an AOF fsync job that also writes the provided buffer and notifies
+ * the main thread through server.aof_pipe[1] when complete. Used by the
+ * appendfsync=always offload path. The worker takes ownership of `buf` and
+ * frees it after writing. The reploff is the replication offset to publish
+ * via server.fsynced_reploff_pending once write+fsync succeeds.
+ *
+ * The worker puts a header with the fields set in `hdr` in front of the buffer,
+ * or none if no field is set. It works on its own copy of `hdr`. If the header
+ * has a checksum, hdr->checksum is the running checksum before this write, and
+ * the worker publishes the one after it in server.aof_bio_flush_checksum. */
+void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff, const aofHeader *hdr) {
+    bio_job *job = allocBioJob(sizeof(*hdr));
+    job->fd_args.fd = fd;
+    job->fd_args.offset = reploff;
+    job->fd_args.buf = buf;
+    job->fd_args.need_reclaim_cache = 0;
+    job->fd_args.aof_hdr[0] = *hdr;
+    /* Read on the main thread, which DEBUG aof-flush-sleep writes. */
+    job->fd_args.sleep_us = server.aof_flush_sleep;
+    /* One-shot: the next offloaded write stops after this many bytes. */
+    job->fd_args.short_write = server.debug_aof_offload_short_write;
+    server.debug_aof_offload_short_write = 0;
+    bioSubmitJob(BIO_AOF_FSYNC, job);
+}
+
+/* appendfsync=always offload path: the main thread handed us an AOF buffer to
+ * write and fsync as one bio job (via bioCreateAofFsyncNotifyJob) and asked to
+ * be notified via server.aof_pipe[1] when done. Publishes the result through
+ * server.aof_bio_flush_state for the main thread to reap. */
+static void bioProcessAofFlushOffload(bio_job *job) {
+    sds buf = job->fd_args.buf;
+    aofHeader *hdr = &job->fd_args.aof_hdr[0];
+    int err = 0;
+    /* Like the synchronous path, DEBUG aof-flush-sleep delays the write. */
+    if (job->fd_args.sleep_us && sdslen(buf)) usleep(job->fd_args.sleep_us);
+
+    char hdr_buf[AOF_HDR_BUF_SIZE];
+    size_t hdr_len = aofFormatHeader(hdr_buf, sizeof(hdr_buf), buf, sdslen(buf), hdr);
+    size_t len = hdr_len + sdslen(buf);
+    struct iovec iov[2] = {
+        {.iov_base = hdr_buf, .iov_len = hdr_len},
+        {.iov_base = buf, .iov_len = sdslen(buf)},
+    };
+    /* DEBUG aof-offload-short-write: write only part of the block, as a full
+     * disk would, to exercise the short-write handling. */
+    size_t short_write = job->fd_args.short_write;
+    if (short_write && short_write < len) {
+        iov[0].iov_len = min(hdr_len, short_write);
+        iov[1].iov_len = short_write - iov[0].iov_len;
+    }
+    ssize_t nwritten = aofWritev(job->fd_args.fd, iov, 2);
+    if (nwritten != (ssize_t)len) {
+        err = (nwritten == -1) ? errno : ENOSPC;
+    } else if (valkey_fsync(job->fd_args.fd) == -1) {
+        err = errno;
+    }
+
+    if (err) {
+        /* On a short write, tell the main thread how much reached the file,
+         * so it can truncate the partial block (0 when nothing did, or
+         * when the write was complete and the fsync failed). */
+        off_t partial = (nwritten > 0 && nwritten != (ssize_t)len) ? (off_t)nwritten : 0;
+        atomic_store_explicit(&server.aof_bio_flush_size, partial, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_flush_errno, err, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_ERR, memory_order_release);
+    } else {
+        atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_flush_size, len, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_flush_checksum, hdr->checksum, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_DONE, memory_order_release);
+    }
+    sdsfree(buf);
+    if (write(server.aof_pipe[1], "x", 1) == -1) { /* best-effort wakeup */
+    }
 }
 
 void bioCreateClusterConfigSaveJob(sds content, bool do_fsync) {
@@ -294,28 +385,36 @@ void *bioProcessBackgroundJobs(void *arg) {
             }
             close(job->fd_args.fd);
         } else if (job_type == BIO_AOF_FSYNC || job_type == BIO_CLOSE_AOF) {
-            /* The fd may be closed by main thread and reused for another
-             * socket, pipe, or file. We just ignore these errno because
-             * aof fsync did not really fail. */
-            if (valkey_fsync(job->fd_args.fd) == -1 && errno != EBADF && errno != EINVAL) {
-                int last_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
-
-                atomic_store_explicit(&server.aof_bio_fsync_errno, errno, memory_order_relaxed);
-                atomic_store_explicit(&server.aof_bio_fsync_status, C_ERR, memory_order_release);
-                if (last_status == C_OK) {
-                    serverLog(LL_WARNING, "Fail to fsync the AOF file: %s", strerror(errno));
-                }
+            if (job->fd_args.buf != NULL) {
+                /* Only bioCreateAofFsyncNotifyJob attaches a buf, and it always
+                 * submits as BIO_AOF_FSYNC (never BIO_CLOSE_AOF); the buf pointer
+                 * is what distinguishes the offload job from a regular fsync. */
+                serverAssert(job_type == BIO_AOF_FSYNC);
+                bioProcessAofFlushOffload(job);
             } else {
-                atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
-                atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
-            }
+                /* The fd may be closed by main thread and reused for another
+                 * socket, pipe, or file. We just ignore these errno because
+                 * aof fsync did not really fail. */
+                if (valkey_fsync(job->fd_args.fd) == -1 && errno != EBADF && errno != EINVAL) {
+                    int last_status = atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_relaxed);
 
-            if (job->fd_args.need_reclaim_cache) {
-                if (reclaimFilePageCache(job->fd_args.fd, 0, 0) == -1) {
-                    serverLog(LL_NOTICE, "Unable to reclaim page cache: %s", strerror(errno));
+                    atomic_store_explicit(&server.aof_bio_fsync_errno, errno, memory_order_relaxed);
+                    atomic_store_explicit(&server.aof_bio_fsync_status, C_ERR, memory_order_release);
+                    if (last_status == C_OK) {
+                        serverLog(LL_WARNING, "Fail to fsync the AOF file: %s", strerror(errno));
+                    }
+                } else {
+                    atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
+                    atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
                 }
+
+                if (job->fd_args.need_reclaim_cache) {
+                    if (reclaimFilePageCache(job->fd_args.fd, 0, 0) == -1) {
+                        serverLog(LL_NOTICE, "Unable to reclaim page cache: %s", strerror(errno));
+                    }
+                }
+                if (job_type == BIO_CLOSE_AOF) close(job->fd_args.fd);
             }
-            if (job_type == BIO_CLOSE_AOF) close(job->fd_args.fd);
         } else if (job_type == BIO_LAZY_FREE) {
             job->free_args.free_fn(job->free_args.free_args);
         } else if (job_type == BIO_RDB_SAVE) {

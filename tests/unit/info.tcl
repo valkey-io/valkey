@@ -578,6 +578,71 @@ start_server {tags {"info" "external:skip"}} {
         assert_equal [dict get $mem_stats db.dict.rehashing.count] {1}
     }
 
+    test {memory: rehashing overhead is reset after shrinking rehashing is aborted} {
+        if {[s arch_bits] != 64} {
+            skip "This is only for 64-bit platforms"
+        }
+
+        # Growing a keyspace table to 4096 buckets while resizing is forbidden,
+        # leaving one key, then re-enabling resizing and deleting a dummy key
+        # makes it shrink to 1 bucket. The following 36 inserts abort the shrink.
+        # The retained key must not be rehashed before the abort threshold is
+        # reached. Use a random prefix per attempt and retry until HTSTATS
+        # confirms the shrink was aborted and rehashing completed.
+        set verified 0
+        for {set attempt 1} {$attempt <= 50 && !$verified} {incr attempt} {
+            r flushall
+            set prefix "sa[randstring 8 8 alpha]"
+            r debug dict-resizing 1
+            r debug populate 20000 $prefix 8
+            # Prevent shrinking while deleting keys, so the table keeps its
+            # 4096 buckets until only one key remains.
+            r debug dict-resizing 0
+            r eval {for i=1,19999 do redis.call('DEL', KEYS[1] .. ':' .. i) end} 1 $prefix
+            assert_equal 1 [r dbsize]
+
+            # Run in MULTI/EXEC so cron cannot shrink the table in between.
+            r multi
+            r debug dict-resizing 1
+            # Deleting a dummy key starts the shrink while the table is still
+            # non-empty; deleting the last key directly would skip rehashing.
+            r set dummy 1
+            r del dummy
+            # 1 bucket has 7 entries; abort triggers once the total exceeds
+            # 7 * 5 = 35 entries. The 35th insert aborts the shrink and the 36th
+            # completes the restarted rehashing.
+            for {set i 1} {$i <= 36} {incr i} { r set "${prefix}:new:$i" v }
+            r debug htstats 9 full
+            r info memory
+            set res [r exec]
+            # 28672 = 4096 buckets * 7 entries; 37 = 1 retained + 36 inserted.
+            # rehashing index -1 means the restarted rehashing has completed.
+            if {[string match "*table size: 28672\n number of entries: 37\n rehashing index: -1\n*" [lindex $res end-1]]} {
+                # Rehashing completed, so the abort path must not leave any
+                # stale rehashing overhead behind.
+                assert_equal 0 [getInfoProperty [lindex $res end] mem_overhead_db_hashtable_rehashing]
+                set verified 1
+            }
+        }
+        assert_equal 1 $verified
+
+        # Delete all keys one by one and flush the now empty database.
+        r eval {for _, k in ipairs(redis.call('KEYS', '*')) do redis.call('DEL', k) end} 0
+        assert_equal 0 [r dbsize]
+        # Deleting keys can start another shrink rehash; wait for it to finish
+        # so a non-zero value can only come from the leaked counter.
+        wait_for_condition 50 100 {
+            [dict get [r memory stats] db.dict.rehashing.count] == 0
+        } else {
+            fail "rehashing did not complete"
+        }
+        r debug dict-resizing 1
+        r flushdb sync
+        # FLUSHDB skips empty kvstores, so clearing the database does not mask
+        # the leak; the overhead must already be zero after deleting all keys.
+        assert_equal 0 [getInfoProperty [r info memory] mem_overhead_db_hashtable_rehashing]
+    } {} {needs:debug}
+
     test {memory: used_memory_dataset does not underflow when overhead exceeds used_memory} {
         r flushall
 

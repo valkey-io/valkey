@@ -365,6 +365,16 @@ size_t bgIteration_memoryInuseForReplication(void);
 bool bgIteration_isEntryInuse(dbEntry *de);
 
 
+/* Check if a dbEntry can't be modified right now by a write which is not a command (e.g. active
+ * expiry of hash fields).  Commands go through bgIteration_blockClientIfRequired(), but here there
+ * is no client to block, so the caller must leave the dbEntry as it is and retry later.
+ *
+ * This is the case when the dbEntry is in-use (bgIteration_isEntryInuse), and also when a
+ * consistent iterator has not provided it to the iteration client yet.  A consistent iterator
+ * skips the entries modified since it was created. */
+bool bgIteration_isEntryWriteBlocked(int dbid, dbEntry *de);
+
+
 /* Notify bgIteration that a dbEntry has been added/modified.
  *  - If caller has a dbEntry*, dbEntryModified is more efficient
  *  - If caller has a dbid/key, a lookup is performed to find the dbEntry */

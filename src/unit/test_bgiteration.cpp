@@ -2137,6 +2137,49 @@ TEST_F(BgIterationTest, fieldExpiry_eventual_AfterNewKeyWrite) {
 }
 
 
+// Active hash field expiry modifies a key outside of any client command, so there is no client to
+// block.  A consistent iteration skips the keys modified since it started, so a key which it has
+// not provided yet can't be modified.
+TEST_F(BgIterationTest, fieldExpiry_start_FutureKeyWriteBlocked) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_START, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1);
+
+    // At this point, key 1 is active, key 2 is in queue.
+
+    EXPECT_FALSE(bgIteration_isEntryWriteBlocked(getDbFromItemNum(0), getItem(0))); // Past
+    EXPECT_TRUE(bgIteration_isEntryWriteBlocked(getDbFromItemNum(2), getItem(2)));  // Current - it's inuse
+    EXPECT_TRUE(bgIteration_isEntryWriteBlocked(getDbFromItemNum(5), getItem(5)));  // Future
+    EXPECT_TRUE(bgIteration_isEntryWriteBlocked(getDbFromItemNum(8), getItem(8)));  // Future - in the next DB
+
+    expectReadKeySequence(it, 2, 6);
+    EXPECT_FALSE(bgIteration_isEntryWriteBlocked(getDbFromItemNum(5), getItem(5))); // Now it's past
+
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// A non-consistent iteration provides a key as it is when the scan reaches it, so only a key which
+// is in use can't be modified.
+TEST_F(BgIterationTest, fieldExpiry_eventual_FutureKeyNotWriteBlocked) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1);
+
+    // At this point, key 1 is active, key 2 is in queue.
+
+    EXPECT_FALSE(bgIteration_isEntryWriteBlocked(getDbFromItemNum(0), getItem(0))); // Past
+    EXPECT_TRUE(bgIteration_isEntryWriteBlocked(getDbFromItemNum(2), getItem(2)));  // Current - it's inuse
+    EXPECT_FALSE(bgIteration_isEntryWriteBlocked(getDbFromItemNum(5), getItem(5))); // Future
+
+    expectReadKeySequence(it, 2, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
 /////////////////////////////////////////////////////
 // THE REMAINING TESTS ARE GENERAL / UNCATEGORIZED
 /////////////////////////////////////////////////////

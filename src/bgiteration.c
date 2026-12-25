@@ -2733,6 +2733,32 @@ bool bgIteration_isEntryInuse(dbEntry *de) {
 
 
 // PUBLIC API
+bool bgIteration_isEntryWriteBlocked(int dbid, dbEntry *de) {
+    serverAssert(hasMainThreadExclusivity());
+    if (!bgIteration_iterationActive()) return false;
+    if (isEntryInuseByAnyIterator(de)) return true;
+
+    // For consistent iterators, the item must be provided as it is, before it gets modified
+    const_sds key = objectGetKey(de);
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (it->completed || it->terminated || !it->keyset_iter->isKeyInScope(it->keyset_iter, key)) continue;
+
+        if (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT &&
+            ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch <= it->consistent_modification_id &&
+            !iteratorHasPassedKey(it, dbid, key, de)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+// PUBLIC API
 void bgIteration_dbEntryModified(dbEntry *de) {
     if (bgIteration_iterationActive()) {
         bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);

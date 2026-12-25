@@ -1372,6 +1372,49 @@ TEST_F(QuicklistTest, quicklistLremTestAtCompress) {
     ASSERT_EQ(err, 0u);
 }
 
+TEST_F(QuicklistTest, quicklistIteratePositionAfterDelete) {
+    const long count = 12;
+    const int directions[] = {AL_START_HEAD, AL_START_TAIL};
+    const int fill_factors[] = {-2, 5, 1};
+    /* Start at each index, counted from the head and from the tail, in both
+     * directions, and delete the elements given by the bits in 'pattern'. */
+    for (int fill_factor : fill_factors) {
+        for (int direction : directions) {
+            for (long index = -count; index < count; index++) {
+                for (unsigned pattern = 1; pattern < 16; pattern++) {
+                    quicklist *ql = quicklistNew(fill_factor, 0);
+                    for (long i = 0; i < count; i++) {
+                        char buf[32];
+                        int len = snprintf(buf, sizeof(buf), "%ld", i);
+                        quicklistPushTail(ql, buf, len);
+                    }
+
+                    long expected = index >= 0 ? index : count + index;
+                    long step = direction == AL_START_HEAD ? 1 : -1;
+                    long num_deleted = 0;
+                    quicklistIter *iter = quicklistGetIteratorAtIdx(ql, direction, index);
+                    quicklistEntry entry;
+                    for (int visited = 0; quicklistNext(iter, &entry); visited++) {
+                        /* No element is skipped or visited twice. */
+                        ASSERT_EQ(entry.longval, expected);
+                        expected += step;
+                        /* The offset is the position of the element. */
+                        ASSERT_EQ(entry.zi, lpSeek(entry.node->entry, entry.offset));
+                        if (pattern & (1u << (visited % 4))) {
+                            quicklistDelEntry(iter, &entry);
+                            num_deleted++;
+                        }
+                    }
+                    ASSERT_EQ(expected, direction == AL_START_HEAD ? count : -1);
+                    ASSERT_EQ(quicklistCount(ql), (unsigned long)(count - num_deleted));
+                    ql_release_iterator(iter);
+                    quicklistRelease(ql);
+                }
+            }
+        }
+    }
+}
+
 TEST_F(QuicklistTest, quicklistIterateReverseDeleteAtCompress) {
     quicklistIter *iter;
     for (int _i = 0; _i < option_count; _i++) {

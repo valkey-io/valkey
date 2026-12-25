@@ -151,6 +151,14 @@ start_server {tags {"modules"}} {
         verify_list_edit_reply [r list.edit l reverse kdd] {d 2 index -2}
         assert_equal [r list.getall l] {z}
 
+        # delete from the middle of a quicklist node with several entries
+        config_set list-max-listpack-size 3
+        r del l
+        r rpush l a b c d e f g
+        assert_encoding quicklist l
+        verify_list_edit_reply [r list.edit l reverse kdd] {d 2 index -2 entry d}
+        assert_equal [r list.getall l] {a b c d g}
+
         config_set list-max-listpack-size $original_config
     }
 

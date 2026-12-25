@@ -186,6 +186,23 @@ start_server [list overrides [list save ""] tags {"large-memory"}] {
         assert_equal a [lindex $reply 1]
     }
 }
+
+# lpCompare() kept the searched length as uint32_t, so a string of
+# 2^32 + 10 bytes was compared as its first 10 bytes.
+start_server [list overrides [list save ""] tags {"large-memory"}] {
+    test {LPOS and ZRANK with a 4GiB argument do not match a shorter entry} {
+        r config set proto-max-bulk-len 10000000000 ;#10gb
+        r config set client-query-buffer-limit 10000000000 ;#10gb
+        r rpush mylist xxxxxxxxxx
+        assert_encoding listpack mylist
+        r write "*3\r\n\$4\r\nLPOS\r\n\$6\r\nmylist\r\n"
+        assert_equal {} [write_big_bulk 4294967306] ;#4gb+10
+        r zadd myzset 1 xxxxxxxxxx
+        assert_encoding listpack myzset
+        r write "*3\r\n\$5\r\nZRANK\r\n\$6\r\nmyzset\r\n"
+        assert_equal {} [write_big_bulk 4294967306] ;#4gb+10
+    }
+}
 } ;# run_solo
 
 # SORT which stores an integer encoded element into a list.

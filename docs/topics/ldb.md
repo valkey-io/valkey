@@ -35,6 +35,11 @@ introduction:
 Use a development server instead.
 Also note that using the synchronous debugging mode (which is NOT the default) results in the Valkey server blocking for all the time the debugging session lasts.
 
+The debugger is disabled by default.
+To use it, start the server with `enable-script-debug` set to `local`, which allows debugging from local connections only, or to `yes`, which allows it from any connection:
+
+    ./valkey-server --enable-script-debug local
+
 To start a new debugging session using `valkey-cli` do the following:
 
 1. Create your script in some file with your preferred editor. Let's assume you are editing your Valkey Lua script located at `/tmp/script.lua`.

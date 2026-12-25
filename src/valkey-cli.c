@@ -2476,6 +2476,12 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 }
             }
 
+            /* Don't debug the next eval if SCRIPT DEBUG was refused. */
+            if (!strcasecmp(command, "script") && argc > 1 && !strcasecmp(argv[1], "debug") &&
+                config.last_cmd_type == VALKEY_REPLY_ERROR) {
+                config.enable_ldb_on_eval = 0;
+            }
+
             /* Store database number when SELECT was successfully executed. */
             if (!strcasecmp(command, "select") && argc == 2 && config.last_cmd_type != VALKEY_REPLY_ERROR) {
                 config.conn_info.input_dbnum = config.dbnum = atoi(argv[1]);
@@ -3587,7 +3593,13 @@ static int evalMode(int argc, char **argv) {
                 context,
                 config.eval_ldb_sync ? "SCRIPT DEBUG sync %s" : "SCRIPT DEBUG yes %s",
                 engine_name ? engine_name : "");
-            if (reply) freeReplyObject(reply);
+            /* Don't run the script if it can't be debugged, since it would
+             * run normally and its changes would be retained. */
+            if (reply == NULL || reply->type == VALKEY_REPLY_ERROR) {
+                fprintf(stderr, "Can't start debugging session: %s\n", reply ? reply->str : context->errstr);
+                exit(1);
+            }
+            freeReplyObject(reply);
         }
 
         if (engine_name) {

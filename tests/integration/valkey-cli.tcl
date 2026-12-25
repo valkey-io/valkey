@@ -940,3 +940,15 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         close_cli $fd
     }
 }
+
+start_server {tags {"cli external:skip"} overrides {enable-script-debug no}} {
+    test "valkey-cli --ldb does not run the script if SCRIPT DEBUG is not allowed" {
+        set scriptfile [write_tmpfile "return server.call('set', KEYS\[1\], 'bar')"]
+        foreach opt {--ldb --ldb-sync-mode} {
+            catch {run_cli $opt --eval $scriptfile foo} err
+            assert_match "*Can't start debugging session: *enable-script-debug*" $err
+            assert_equal 0 [r exists foo]
+        }
+        file delete $scriptfile
+    }
+}

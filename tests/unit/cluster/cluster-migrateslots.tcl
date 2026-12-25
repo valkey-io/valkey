@@ -3800,3 +3800,78 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         }
     }
 }
+
+# Writes a 2000-member set to slot 0 on node 0 with one SADD, then starts
+# migrating slot 0 to node 1 with a slow snapshot. The snapshot sends the set as
+# SADDs of 64 members through a 16 KB write buffer and then waits 3 seconds
+# before the next key, so node 1 has only received part of the set. Returns
+# once node $idx (node 1 or its replica) has applied that part.
+proc migrate_large_set_slowly {key idx} {
+    set members {}
+    for {set i 0} {$i < 2000} {incr i} {lappend members [format member:%04d $i]}
+    assert_equal 2000 [R 0 SADD $key {*}$members]
+    R 0 CONFIG SET rdb-key-save-delay 3000000
+    R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE [R 1 CLUSTER MYID]
+    wait_for_countkeysinslot $idx 0 1
+    wait_for_ofs_sync [Rn 1] [Rn $idx]
+    return [get_job_name 0 0]
+}
+
+# Lets the snapshot of migrate_large_set_slowly finish, and waits until node 1
+# owns the slot.
+proc finish_slow_migration {jobname} {
+    assert_equal receiving-snapshot [dict get [get_migration_by_name 1 $jobname] state]
+    R 0 CONFIG SET rdb-key-save-delay 0
+    wait_for_migration_field 0 $jobname state success
+    wait_for_migration_field 1 $jobname state success
+}
+
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster}} {
+    test "Replica promoted during slot import does not expose a partially imported key" {
+        # Node 1 imports slot 0 from node 0. Node 4 is node 1's replica.
+        set key "{06S}set"
+        set jobname [migrate_large_set_slowly $key 4]
+
+        # The replica falls behind its primary and stops applying the
+        # replication stream.
+        R 4 CLIENT PAUSE 100000 WRITE
+        finish_slow_migration $jobname
+
+        # Node 1 fails, and its replica is promoted while still behind.
+        pause_process [srv -1 pid]
+        wait_for_condition 100 100 {[s -4 role] eq "master"} else {
+            fail "Replica was not promoted"
+        }
+        R 4 CLIENT UNPAUSE
+        resume_process [srv -1 pid]
+        wait_for_migration_field 4 $jobname state failed
+
+        # The new primary may have lost the set, but must not serve a set with
+        # only some of the members written by one SADD.
+        set card [R 4 SCARD $key]
+        assert {$card in {0 2000}}
+    }
+}
+
+start_cluster 2 0 {tags {logreqres:skip external:skip cluster}} {
+    test "Primary restarted from an RDB saved during slot import does not expose a partially imported key" {
+        # Node 1 imports slot 0 from node 0, and saves an RDB while it has
+        # received only part of the set.
+        set key "{06S}set"
+        set jobname [migrate_large_set_slowly $key 1]
+        R 1 BGSAVE
+        waitForBgsave [Rn 1]
+        finish_slow_migration $jobname
+        assert_equal 2000 [R 1 SCARD $key]
+
+        # Node 1 restarts without saving (save is disabled) and loads that RDB.
+        do_node_restart 1
+        wait_for_cluster_state ok
+        wait_for_migration_field 1 $jobname state failed
+
+        # Node 1 may have lost the set, but must not serve a set with only some
+        # of the members written by one SADD.
+        set card [R 1 SCARD $key]
+        assert {$card in {0 2000}}
+    }
+}

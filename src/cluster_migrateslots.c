@@ -373,9 +373,11 @@ bool doSlotRangeListsOverlap(list *ranges1, list *ranges2) {
     return false;
 }
 
-/* Remove all the keys in the hash slots that are in the given slot range list
- * and not owned by myself now. */
-void delKeysNotOwnedByMyself(list *slot_ranges) {
+/* Remove all the keys in the hash slots that are in the given slot range list.
+ * A failed or cancelled import can still leave this node owning the slot (for
+ * example after promoting a lagging replica or restarting from an RDB saved
+ * mid-import), so cleaning up only unowned slots would expose partial keys. */
+void delKeysInSlotRanges(list *slot_ranges) {
     listNode *ln;
     listIter li;
     listRewind(slot_ranges, &li);
@@ -383,9 +385,7 @@ void delKeysNotOwnedByMyself(list *slot_ranges) {
     while ((ln = listNext(&li)) != NULL) {
         slotRange *range = ln->value;
         for (int i = range->start_slot; i <= range->end_slot; i++) {
-            if (server.cluster->slots[i] != server.cluster->myself) {
-                delKeysInSlot(i, 1, true, false);
-            }
+            delKeysInSlot(i, 1, true, false);
         }
     }
 }
@@ -2288,7 +2288,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
         case SLOT_IMPORT_FINISHED_CLEANING_UP:
             serverLog(LL_NOTICE, "Cleaning up slot migration %s after %s", job->description,
                       slotMigrationJobStateToString(job->post_cleanup_state));
-            delKeysNotOwnedByMyself(job->slot_ranges);
+            delKeysInSlotRanges(job->slot_ranges);
             finishSlotMigrationJob(job, job->post_cleanup_state, job->status_msg);
             return;
         case SLOT_IMPORT_OCCURRING_ON_PRIMARY:

@@ -1468,6 +1468,53 @@ start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     } {} {needs:debug}
 }
 
+start_server {overrides {forkless-infrastructure-enabled yes forkless-policy prefer-forkless save ""}} {
+    test "active hash field expiry during forkless bgsave" {
+        # Keep the expired field in the hash until the save is open.
+        r debug set-active-expire 0
+
+        # The save scans db 0 first, and the delay holds it among the filler
+        # keys there, away from the hash in db 1.
+        r select 0
+        r debug populate 1000
+        r select 1
+        r hset myhash persistent v volatile v
+        r hpexpire myhash 1 FIELDS 1 volatile
+        # Expires after the field. One active expire cycle handles keys and
+        # fields, so the cycle that deletes this key has visited the hash.
+        r set sentinel v px 100
+
+        r config set rdb-key-save-delay 100000
+        r bgsave
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless bgsave did not start"
+        }
+
+        r debug set-active-expire 1
+        wait_for_condition 100 100 {
+            [s expired_keys] > 0
+        } else {
+            fail "active expiry did not delete the sentinel key, expired_keys: [s expired_keys]"
+        }
+        assert_equal [s rdb_bgsave_in_progress] 1
+
+        r config set rdb-key-save-delay 0
+        wait_for_condition 200 100 {
+            [s rdb_bgsave_in_progress] == 0
+        } else {
+            fail "forkless bgsave did not finish"
+        }
+        assert_equal [s rdb_last_bgsave_status] ok
+        assert_equal [s rdb_last_bgsave_type] forkless
+
+        # The snapshot holds the hash as it was when the save started.
+        assert_equal [r debug reload nosave] OK
+        assert_equal [r hget myhash persistent] v
+    } {} {needs:debug}
+}
+
 start_server {overrides {forkless-infrastructure-enabled yes save ""}} {
     test "evictions during forkless bgsave" {
         

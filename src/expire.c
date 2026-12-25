@@ -173,7 +173,7 @@ void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     data->has_more_expired_entries = false;
     data->sampled++;
 
-    if (bgIteration_isEntryInuse(o)) return;
+    if (bgIteration_isEntryWriteBlocked(data->db->id, o)) return;
 
     mstime_t now = server.mstime;
     size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries, didx);

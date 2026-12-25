@@ -233,11 +233,95 @@ foreach type {single multiple single_multiple} {
         assert_encoding listpack mysmallset
         assert_encoding hashtable myhashset
 
+        # A set that shrank keeps its hashtable encoding until it is reloaded.
+        r del myshrunkset
+        for {set i 0} {$i < 256} {incr i} { r sadd myshrunkset [format "i%03d" $i] }
+        for {set i 50} {$i < 256} {incr i} { r srem myshrunkset [format "i%03d" $i] }
+        assert_encoding hashtable myshrunkset
+        set shrunk_members [lsort [r smembers myshrunkset]]
+
         r debug reload
         assert_encoding intset myintset
         assert_encoding hashtable mylargeintset
         assert_encoding listpack mysmallset
         assert_encoding hashtable myhashset
+        assert_encoding listpack myshrunkset
+        assert_equal $shrunk_members [lsort [r smembers myshrunkset]]
+    } {} {needs:debug}
+
+    proc rdb_len {n} {
+        if {$n < 64} { return [binary format c $n] }
+        return [binary format cc [expr {0x40 | ($n >> 8)}] [expr {$n & 0xff}]]
+    }
+
+    # Builds a DUMP payload of an RDB_TYPE_SET with the given elements, in this
+    # order. Elements must be shorter than 64 bytes. The payload has a dummy
+    # checksum, so it needs set-skip-checksum-validation.
+    proc rdb_set_payload {elements} {
+        set payload "\x02[rdb_len [llength $elements]]"
+        foreach e $elements { append payload [rdb_len [string length $e]] $e }
+        # RDB version 9 and the dummy checksum.
+        append payload "\x09\x00" [string repeat "\x00" 8]
+    }
+
+    test "Set encoding and members after loading an RDB_TYPE_SET" {
+        set rdb_strings {}
+        set rdb_ints {}
+        for {set i 0} {$i < 200} {incr i} {
+            lappend rdb_strings "m$i"
+            lappend rdb_ints $i
+        }
+        set rdb_long [string repeat x 40]
+        # Larger than the sets checked for duplicates with lpFind().
+        set rdb_mixed [concat [lrange $rdb_ints 0 9] [lrange $rdb_strings 0 29]]
+        r debug set-skip-checksum-validation 1
+        test_defer { r debug set-skip-checksum-validation 0 }
+        foreach {rdb_elements rdb_encoding} [list \
+            $rdb_mixed listpack \
+            {1 2 3} intset \
+            {a b c} listpack \
+            {1 2 3 a b c} listpack \
+            {a 1 b 2} listpack \
+            [list 1 a $rdb_long b] hashtable \
+            $rdb_strings hashtable \
+            [concat [lrange $rdb_ints 0 99] [lrange $rdb_strings 0 99]] hashtable \
+            [concat [lrange $rdb_ints 0 0] [lrange $rdb_strings 0 126]] listpack \
+            [concat [lrange $rdb_ints 0 0] [lrange $rdb_strings 0 127]] hashtable \
+        ] {
+            r del myset
+            r restore myset 0 [rdb_set_payload $rdb_elements]
+            assert_encoding $rdb_encoding myset
+            assert_equal [lsort $rdb_elements] [lsort [r smembers myset]]
+        }
+    } {} {needs:debug}
+
+    test "Set with duplicate members in an RDB_TYPE_SET is rejected" {
+        set rdb_strings {}
+        set rdb_ints {}
+        for {set i 0} {$i < 200} {incr i} {
+            lappend rdb_strings "m$i"
+            lappend rdb_ints $i
+        }
+        set rdb_long [string repeat x 40]
+        set rdb_mixed [concat [lrange $rdb_ints 0 9] [lrange $rdb_strings 0 29]]
+        r debug set-skip-checksum-validation 1
+        test_defer { r debug set-skip-checksum-validation 0 }
+        foreach rdb_elements [list \
+            [concat $rdb_mixed 5] \
+            [concat $rdb_mixed m7] \
+            [concat $rdb_mixed [list $rdb_long m7]] \
+            {1 a 1} \
+            {1 2 a 2} \
+            {a 1 a} \
+            {a b a} \
+            [list 1 a $rdb_long a] \
+            [list 1 a $rdb_long 1] \
+            [concat $rdb_strings m0] \
+        ] {
+            r del myset
+            assert_error "*Bad data format*" {r restore myset 0 [rdb_set_payload $rdb_elements]}
+            assert_equal 0 [r exists myset]
+        }
     } {} {needs:debug}
 
     foreach type {listpack hashtable} {
@@ -833,6 +917,20 @@ foreach type {single multiple single_multiple} {
     }
     }
 
+    test "SPOP new implementation: code path #1 hashtable" {
+        r del myset
+        set content {}
+        for {set i 0} {$i < 200} {incr i} { lappend content "m$i" }
+        r sadd myset {*}$content
+        assert_encoding hashtable myset
+        r config resetstat
+        set res [r spop myset 1000]
+        assert_equal [lsort $content] [lsort $res]
+        assert_equal {0} [r exists myset]
+        # SPOP only does a write lookup, so it must not count a keyspace hit.
+        assert_equal {0} [s keyspace_hits]
+    } {} {needs:config-resetstat}
+
     test "SPOP new implementation: code path #1 propagate as DEL or UNLINK" {
         r del myset1{t} myset2{t}
         r sadd myset1{t} 1 2 3 4 5
@@ -868,6 +966,35 @@ foreach type {single multiple single_multiple} {
         r sadd myset a
         assert_error {*value is out of range*} {r srandmember myset -9223372036854775808}
     } {}
+
+    test "SRANDMEMBER with <count> on case variants of one member" {
+        r del ordinary{t} variants{t}
+        set ordinary {}
+        set variants {}
+        # The variants are 10000 distinct spellings of "aaaaaaaaaaaaaa" in mixed case.
+        for {set i 0} {$i < 10000} {incr i} {
+            binary scan [binary format I $i] B32 bits
+            lappend ordinary x[format %013d $i]
+            lappend variants [string map {0 a 1 A} [string range $bits 18 end]]
+        }
+        r sadd ordinary{t} {*}$ordinary
+        r sadd variants{t} {*}$variants
+
+        # Take the fastest of several runs so one stall on a slow host does not fail the test.
+        foreach key {ordinary variants} {
+            set ${key}_usec {}
+            for {set j 0} {$j < 3} {incr j} {
+                r config resetstat
+                r srandmember $key{t} 5000
+                regexp {usec=(\d+)} [cmdrstat srandmember r] _ usec
+                lappend ${key}_usec $usec
+            }
+        }
+        set ordinary_usec [tcl::mathfunc::min {*}$ordinary_usec]
+        set variants_usec [tcl::mathfunc::min {*}$variants_usec]
+        r del ordinary{t} variants{t}
+        assert_lessthan $variants_usec [expr {10 * $ordinary_usec + 100000}]
+    } {} {needs:config-resetstat}
 
     # Make sure we can distinguish between an empty array and a null response
     r readraw 1

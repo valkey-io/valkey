@@ -24,6 +24,9 @@ endif ()
 # malloc_usable_size variant (e.g. je_malloc_usable_size) as the C library.
 if (USE_JEMALLOC)
     list(APPEND COMPILE_DEFINITIONS "USE_JEMALLOC")
+    if (USE_SYSTEM_JEMALLOC_LIB)
+        list(APPEND COMPILE_DEFINITIONS "JEMALLOC_NO_DEMANGLE")
+    endif ()
 elseif (USE_TCMALLOC OR USE_TCMALLOC_MINIMAL)
     list(APPEND COMPILE_DEFINITIONS "USE_TCMALLOC")
 endif ()
@@ -335,12 +338,12 @@ gtest_discover_tests(valkey-unit-gtests)
 
 # Add custom test target using gtest-parallel
 add_custom_target(test-unit
-    COMMAND sh -c "TEST_ARGS=''; \
+    COMMAND sh -c "TEST_ARGS=''; WORKER_ARGS=''; \
         [ -n \"$accurate\" ] && TEST_ARGS=\"$TEST_ARGS --accurate\"; \
-        [ -n \"$large_memory\" ] && TEST_ARGS=\"$TEST_ARGS --large-memory\"; \
+        [ -n \"$large_memory\" ] && TEST_ARGS=\"$TEST_ARGS --large-memory\" && WORKER_ARGS='--workers 1'; \
         [ -n \"$valgrind\" ] && TEST_ARGS=\"$TEST_ARGS --valgrind\"; \
         [ -n \"$seed\" ] && TEST_ARGS=\"$TEST_ARGS --seed $seed\"; \
-        python3 ${CMAKE_SOURCE_DIR}/deps/gtest-parallel/gtest_parallel.py $<TARGET_FILE:valkey-unit-gtests> --timeout_per_test 300 --gtest_filter=\"$UNIT_TEST_PATTERN\"* -- $TEST_ARGS"
+        python3 ${CMAKE_SOURCE_DIR}/deps/gtest-parallel/gtest_parallel.py $<TARGET_FILE:valkey-unit-gtests> $WORKER_ARGS --timeout_per_test 300 --gtest_filter=\"$UNIT_TEST_PATTERN\"* -- $TEST_ARGS"
     DEPENDS valkey-unit-gtests
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     COMMENT "Running tests with gtest-parallel"

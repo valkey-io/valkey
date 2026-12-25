@@ -48,8 +48,13 @@ set ::next_test 0
 
 set ::host 127.0.0.1
 set ::port 6379; # port for external server
-set ::baseport 21111; # initial port for spawned servers
+set ::baseport 11111; # initial port for spawned servers
 set ::portcount 8000; # we don't wanna use more than 10000 to avoid collision with cluster bus ports
+# Cluster bus ports are client port + 10000, so baseport + portcount +
+# 10000 needs to stay below 32768 (Linux's ephemeral port floor).
+# Otherwise an unrelated outbound connection can grab a bus port as its
+# own ephemeral source port, leaving it in TIME_WAIT right when a test
+# tries to rebind it.
 set ::traceleaks 0
 set ::valgrind 0
 set ::durable 0
@@ -345,6 +350,7 @@ proc cleanup {} {
     catch {exec rm -rf {*}[glob tests/tmp/nodes.conf.*]}
     catch {exec rm -rf {*}[glob tests/tmp/server*.*]}
     catch {exec rm -rf {*}[glob tests/tmp/*.acl.*]}
+    catch {exec rm -rf {*}[glob tests/tmp/rdb-slot-import-*]}
     if {!$::quiet} {puts "OK"}
 }
 
@@ -845,6 +851,10 @@ for {set j 0} {$j < [llength $argv]} {incr j} {
         set ::leaks 0
     } elseif {$opt eq {--valgrind}} {
         set ::valgrind 1
+        # The crash report's fast memory test scribbles over every anonymous
+        # mapping, including Valgrind's own, which buries a real crash under
+        # bogus memcheck errors and can abort Valgrind itself.
+        lappend ::global_overrides crash-memcheck-enabled no
     } elseif {$opt eq {--stack-logging}} {
         if {[string match {*Darwin*} [exec uname -a]]} {
             set ::leaks 1

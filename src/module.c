@@ -547,6 +547,7 @@ int moduleVerifyResourceName(const char *name);
 
 int moduleCallArgv(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int flags, const ValkeyModuleReplyHandlers *resp_handlers, void *reply_ctx);
 static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv, int argc, int flags, sds *error, int *would_block);
+static void moduleDefragGlobalsUnlink(listNode *ln);
 
 /* --------------------------------------------------------------------------
  * ## Heap allocation raw functions
@@ -577,17 +578,23 @@ void *VM_TryAlloc(size_t bytes) {
     return ztrymalloc_usable(bytes, NULL);
 }
 
+static bool moduleCallocOverflows(size_t nmemb, size_t size) {
+    return size && nmemb > SIZE_MAX / size;
+}
+
 /* Use like calloc(). Memory allocated with this function is reported in
  * INFO memory, used for keys eviction according to maxmemory settings
  * and in general is taken into account as memory allocated by the server.
  * You should avoid using calloc() directly. */
 void *VM_Calloc(size_t nmemb, size_t size) {
+    if (moduleCallocOverflows(nmemb, size)) serverPanic("ValkeyModule_Calloc(%zu, %zu) overflows", nmemb, size);
     return zcalloc_usable(nmemb * size, NULL);
 }
 
 /* Similar to VM_Calloc, but returns NULL in case of allocation failure, instead
  * of panicking. */
 void *VM_TryCalloc(size_t nmemb, size_t size) {
+    if (moduleCallocOverflows(nmemb, size)) return NULL;
     return ztrycalloc_usable(nmemb * size, NULL);
 }
 
@@ -931,6 +938,14 @@ void moduleFreeContext(ValkeyModuleCtx *ctx) {
     autoMemoryCollect(ctx);
     poolAllocRelease(ctx);
     if (ctx->postponed_arrays) {
+        /* Fill the placeholders, since a NULL node left in the reply list
+         * crashes the server when the reply is written. A thread safe context
+         * may be freed after its client was unblocked, so its placeholders are
+         * filled in moduleHandleBlockedClients() instead. */
+        if (!(ctx->flags & VALKEYMODULE_CTX_THREAD_SAFE)) {
+            for (int i = 0; i < ctx->postponed_arrays_count; i++)
+                setDeferredArrayLen(ctx->client, ctx->postponed_arrays[i], 0);
+        }
         zfree(ctx->postponed_arrays);
         ctx->postponed_arrays_count = 0;
         serverLog(LL_WARNING,
@@ -3846,6 +3861,10 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
     if (!(flags & VALKEYMODULE_CALL_ARGV_NO_AOF)) target |= PROPAGATE_AOF;
     if (!(flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS)) target |= PROPAGATE_REPL;
 
+    if ((target & PROPAGATE_REPL) && !(target & PROPAGATE_AOF)) {
+        aofMarkReplOffsetDiverged();
+    }
+
     alsoPropagate(ctx->client->db->id, argv, argc, target, slot);
 
     /* Release the argv. */
@@ -3954,7 +3973,9 @@ int modulePopulateClientInfoStructure(void *ci, client *client, int structver) {
     if (client->flag.unix_socket) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_UNIXSOCKET;
     if (client->flag.tracking) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_TRACKING;
     if (client->flag.blocked) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_BLOCKED;
-    if (client->conn->type == connectionTypeTls()) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_SSL;
+    /* Fake clients, such as the one a script or VM_Call runs commands
+     * through, have no connection, so no TLS state, address or port. */
+    if (connIsTLS(client->conn)) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_SSL;
     if (client->flag.readonly) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_READONLY;
     if (client->flag.primary) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_PRIMARY;
     if (client->flag.replica) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_REPLICA;
@@ -3964,9 +3985,11 @@ int modulePopulateClientInfoStructure(void *ci, client *client, int structver) {
     if (client->flag.ever_authenticated) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_EVER_AUTHENTICATED;
     if (client->flag.fake) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_FAKE;
 
-    int port;
-    connAddrPeerName(client->conn, ci1->addr, sizeof(ci1->addr), &port);
-    ci1->port = port;
+    if (client->conn) {
+        int port;
+        connAddrPeerName(client->conn, ci1->addr, sizeof(ci1->addr), &port);
+        ci1->port = port;
+    }
     ci1->db = client->db->id;
     ci1->id = client->id;
     return VALKEYMODULE_OK;
@@ -4040,6 +4063,10 @@ int modulePopulateReplicationInfoStructure(void *ri, int structver) {
  *     VALKEYMODULE_CLIENTINFO_FLAG_FAKE         Fake clients are internal to valkey.
  *
  * Note: The flags VALKEYMODULE_CLIENTINFO_FLAG_PRIMARY and below were added in Valkey 9.1.
+ *
+ * Note: A client without a connection, such as the fake client a script or
+ *       ValkeyModule_Call() runs a command through, has an empty addr and
+ *       port 0.
  *
  * Passing NULL is a way to just check if the client exists in case
  * we are not interested in any additional information.
@@ -4399,7 +4426,7 @@ ValkeyModuleKey *VM_OpenKey(ValkeyModuleCtx *ctx, robj *keyname, int mode) {
     }
 
     /* Set up the key handle. */
-    kp = zmalloc(sizeof(*kp));
+    kp = zcalloc(sizeof(*kp));
     moduleInitKey(kp, ctx, keyname, value, mode);
     autoMemoryAdd(ctx, VALKEYMODULE_AM_KEY, kp);
     return kp;
@@ -4448,8 +4475,19 @@ void VM_CloseKey(ValkeyModuleKey *key) {
     zfree(key);
 }
 
-/* Return the type of the key. If the key pointer is NULL then
- * VALKEYMODULE_KEYTYPE_EMPTY is returned. */
+/* Return the type of the key as one of the following:
+ *
+ * - VALKEYMODULE_KEYTYPE_EMPTY
+ * - VALKEYMODULE_KEYTYPE_STRING
+ * - VALKEYMODULE_KEYTYPE_LIST
+ * - VALKEYMODULE_KEYTYPE_HASH
+ * - VALKEYMODULE_KEYTYPE_SET
+ * - VALKEYMODULE_KEYTYPE_ZSET
+ * - VALKEYMODULE_KEYTYPE_MODULE
+ * - VALKEYMODULE_KEYTYPE_STREAM
+ * - VALKEYMODULE_KEYTYPE_PATH_HASH
+ *
+ * If the key pointer is NULL then VALKEYMODULE_KEYTYPE_EMPTY is returned. */
 int VM_KeyType(ValkeyModuleKey *key) {
     if (key == NULL || key->value == NULL) return VALKEYMODULE_KEYTYPE_EMPTY;
     /* We map between defines so that we are free to change the internal
@@ -5090,6 +5128,7 @@ int VM_ZsetAdd(ValkeyModuleKey *key, double score, ValkeyModuleString *ele, int 
         moduleDelKeyIfEmpty(key);
         return VALKEYMODULE_ERR;
     }
+    moduleDelKeyIfEmpty(key); /* Ensure we don't end up adding the key with XX */
     if (flagsptr) *flagsptr = moduleZsetAddFlagsFromCoreFlags(out_flags);
     return VALKEYMODULE_OK;
 }
@@ -5119,6 +5158,7 @@ int VM_ZsetIncrby(ValkeyModuleKey *key, double score, ValkeyModuleString *ele, i
         moduleDelKeyIfEmpty(key);
         return VALKEYMODULE_ERR;
     }
+    moduleDelKeyIfEmpty(key); /* Ensure we don't end up adding the key with XX */
     if (flagsptr) *flagsptr = moduleZsetAddFlagsFromCoreFlags(out_flags);
     return VALKEYMODULE_OK;
 }
@@ -7032,7 +7072,9 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
             }
         }
 
-        if (server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
+        if (server.primary_host &&
+            ((server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0) ||
+             replyBlockingDeniesStaleReads()) &&
             !(cmd_flags & CMD_STALE)) {
             errno = ESPIPE;
             if (error_as_call_replies) {
@@ -7081,10 +7123,21 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_AOF)) call_flags |= CMD_CALL_PROPAGATE_AOF;
         if (!(flags & VALKEYMODULE_CALL_ARGV_NO_REPLICAS)) call_flags |= CMD_CALL_PROPAGATE_REPL;
     }
+
+    /* Module commands may observe dirty (not-yet-durably-committed) reads.
+     * When reply-blocking is enabled we withhold user-facing replies in the
+     * COB until the write is acked, but a module consumes a VM_Call reply
+     * synchronously here in C, so there is nothing left to hold once call()
+     * returns. This matches stock Valkey under `appendfsync always`, where a
+     * module's VM_Call reply is likewise returned before the fsync, so we
+     * neither reject nor block here. */
+
     /* Mirror processInputBuffer: set pending_command so that if the command
      * blocks on keys, unblockClientOnKey will reprocess it on unblock. */
     c->flag.pending_command = 1;
+    replyBlockingBeforeModuleCall(c);
     call(c, call_flags);
+    replyBlockingAfterModuleCall(c);
 
     /* Propagate database changes from the temporary client back to the context client
      * when running in script mode to make next commands execute in the correct db */
@@ -8629,8 +8682,10 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     /* We need to handle the invalid operation of calling modules blocking
      * commands from Lua or MULTI. We actually create an already aborted
      * (client set to NULL) blocked client handle, and actually reply with
-     * an error. */
-    bc->client = (islua || ismulti) ? NULL : c;
+     * an error. The same applies to the other error paths below: they must
+     * reset bc->client to NULL, otherwise a later VM_UnblockClient() would
+     * call unblockClient() on a client that was never blocked. */
+    bc->client = c;
     bc->module = ctx->module;
     bc->reply_callback = reply_callback;
     bc->auth_reply_cb = auth_reply_callback;
@@ -8651,6 +8706,7 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     if (timeout_ms) {
         mstime_t now = mstime();
         if (timeout_ms > LLONG_MAX - now) {
+            bc->client = NULL;
             c->bstate->module_blocked_handle = NULL;
             addReplyError(c, "timeout is out of range"); /* 'timeout_ms+now' would overflow */
             return bc;
@@ -8659,17 +8715,33 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     }
 
     if (islua || ismulti) {
+        bc->client = NULL;
         c->bstate->module_blocked_handle = NULL;
         addReplyError(c, islua ? "Blocking module command called from Lua script"
                                : "Blocking module command called from transaction");
     } else if (ctx->flags & VALKEYMODULE_CTX_BLOCKED_REPLY) {
+        bc->client = NULL;
         c->bstate->module_blocked_handle = NULL;
         addReplyError(c, "Blocking module command called from a Reply callback context");
     } else if (!auth_reply_callback && clientHasModuleAuthInProgress(c)) {
+        bc->client = NULL;
         c->bstate->module_blocked_handle = NULL;
         addReplyError(c, "Clients undergoing module based authentication can only be blocked on auth");
     } else {
         if (keys) {
+            /* In cluster mode, reject blocking on keys from different slots. */
+            if (server.cluster_enabled && !(server.cluster_module_flags & CLUSTER_MODULE_FLAG_NO_REDIRECTION)) {
+                for (int i = 0; i < numkeys; i++) {
+                    sds key = objectGetVal(keys[i]);
+                    int keyslot = keyHashSlot(key, sdslen(key));
+                    if (keyslot != c->slot) {
+                        bc->client = NULL;
+                        c->bstate->module_blocked_handle = NULL;
+                        addReplyError(c, "Blocking on keys outside the command slot is not allowed in cluster mode");
+                        return bc;
+                    }
+                }
+            }
             blockForKeys(c, BLOCKED_MODULE, keys, numkeys, timeout, flags & VALKEYMODULE_BLOCK_UNBLOCK_DELETED);
         } else {
             c->bstate->timeout = timeout;
@@ -8918,8 +8990,10 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
     ctx.blocked_privdata = bc->privdata;
     ctx.client = bc->client;
     ctx.blocked_client = bc;
+    replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->reply_callback(&ctx, (void **)c->argv, c->argc) == VALKEYMODULE_OK) served = 1;
     moduleFreeContext(&ctx);
+    replyBlockingHoldModuleReply(c);
     return served;
 }
 
@@ -8952,6 +9026,10 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
  * 2. If the client is executing a MULTI block.
  * 3. If the client is a temporary module client.
  * 4. If the client is already blocked.
+ *
+ * ValkeyModule_BlockClientOnKeys() has one additional refusal in cluster mode:
+ * keys must hash to the slot of the command's declared keys unless the module
+ * set VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION.
  *
  * In cases 1 and 2, a call to ValkeyModule_BlockClient() will **not** block the
  * client, but instead produce a specific error reply. Note that if the
@@ -9070,10 +9148,18 @@ void VM_BlockClientSetPrivateData(ValkeyModuleBlockedClient *blocked_client, voi
  * However the reply callback will be able to access the argument vector of
  * the command, so the private data is often not needed.
  *
+ * In cluster mode, all keys passed here must hash to the slot of the keys
+ * declared by the command, unless VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION is
+ * set. Otherwise the client is not blocked, an error reply is generated, and
+ * the returned handle is already aborted. The module must still call
+ * ValkeyModule_UnblockClient() on that handle to release it.
+ *
  * Note: Under normal circumstances ValkeyModule_UnblockClient should not be
  *       called for clients that are blocked on keys (Either the key will
- *       become ready or a timeout will occur). If for some reason you do want
- *       to call ValkeyModule_UnblockClient it is possible: Client will be
+ *       become ready or a timeout will occur). It must be called, however,
+ *       on an already-aborted handle returned when blocking is refused. If
+ *       for some reason you do want to call ValkeyModule_UnblockClient for
+ *       a live client blocked on keys, it is possible: Client will be
  *       handled as if it were timed-out (You must implement the timeout
  *       callback in that case).
  */
@@ -9161,7 +9247,7 @@ int moduleClientIsBlockedOnKeys(client *c) {
  * and `errno` is set as follows:
  *
  * - EINVAL if bc is NULL.
- * - ENOTSUP if bc contains `blocked on keys` but its timeout callback is NULL.
+ * - ENOTSUP if bc is attached to a client, is blocked on keys, and has no timeout callback.
  *
  * Note 1: this function can be called from threads spawned by the module.
  *
@@ -9179,8 +9265,11 @@ int VM_UnblockClient(ValkeyModuleBlockedClient *bc, void *privdata) {
     }
     if (bc->blocked_on_keys) {
         /* In theory the user should always pass the timeout handler as an
-         * argument, but better to be safe than sorry. */
-        if (bc->timeout_callback == NULL) {
+         * argument, but better to be safe than sorry.
+         *
+         * Only a client that is still attached needs it to produce a reply;
+         * a detached handle only needs to be queued for cleanup. */
+        if (bc->client && bc->timeout_callback == NULL) {
             errno = ENOTSUP;
             return VALKEYMODULE_ERR;
         }
@@ -9259,9 +9348,11 @@ void moduleHandleBlockedClients(void) {
             ctx.blocked_client = bc;
             monotime replyTimer;
             elapsedStart(&replyTimer);
+            replyBlockingSnapshotBeforeModuleReply(c);
             bc->reply_callback(&ctx, (void **)c->argv, c->argc);
             reply_us = elapsedUs(replyTimer);
             moduleFreeContext(&ctx);
+            replyBlockingHoldModuleReply(c);
         }
         /* Hold onto the blocked client if module auth is in progress. The reply callback is invoked
          * when the client is reprocessed. */
@@ -9281,7 +9372,17 @@ void moduleHandleBlockedClients(void) {
              * replies to send to the client in a thread safe context.
              * We need to glue such replies to the client output buffer and
              * free the temporary client we just used for the replies. */
+            listIter li;
+            listNode *reply_ln;
+            listRewind(bc->reply_client->reply, &li);
+            while ((reply_ln = listNext(&li))) {
+                /* The module can no longer set the length of a postponed
+                 * reply once it unblocked the client. */
+                if (!listNodeValue(reply_ln)) setDeferredArrayLen(bc->reply_client, reply_ln, 0);
+            }
+            replyBlockingSnapshotBeforeModuleReply(c);
             AddReplyFromClient(c, bc->reply_client);
+            replyBlockingHoldModuleReply(c);
         }
         moduleReleaseTempClient(bc->reply_client);
         moduleReleaseTempClient(bc->thread_safe_ctx_client);
@@ -9370,6 +9471,10 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     long long prev_error_replies;
     if (!from_module) prev_error_replies = server.stat_total_error_replies;
 
+    /* From a module thread (VM_UnblockClient on a keys-blocked client) the
+     * reply goes to bc->reply_client and is held when moduleHandleBlockedClients()
+     * glues it; reply-blocking state is main-thread only. */
+    if (!from_module) replyBlockingSnapshotBeforeModuleReply(c);
     if (bc->timeout_callback) {
         /* In theory, the user should always pass the timeout handler as an
          * argument, but better to be safe than sorry. */
@@ -9377,6 +9482,7 @@ void moduleBlockedClientTimedOut(client *c, int from_module) {
     }
 
     moduleFreeContext(&ctx);
+    if (!from_module) replyBlockingHoldModuleReply(c);
 
     if (!from_module) {
         updateStatsOnUnblock(c, bc->background_duration, 0,
@@ -9597,14 +9703,16 @@ void moduleReleaseGIL(void) {
  *  - VALKEYMODULE_NOTIFY_EVICTED: Eviction events
  *  - VALKEYMODULE_NOTIFY_STREAM: Stream events
  *  - VALKEYMODULE_NOTIFY_MODULE: Module types events
- *  - VALKEYMODULE_NOTIFY_KEYMISS: Key-miss events
+ *  - VALKEYMODULE_NOTIFY_PATH_HASH: Path hash events
+ *  - VALKEYMODULE_NOTIFY_NEW: New key events
+ *  - VALKEYMODULE_NOTIFY_KEY_MISS: Key-miss events
  *                                Notice, key-miss event is the only type
  *                                of event that is fired from within a read command.
  *                                Performing VM_Call with a write command from within
  *                                this notification is wrong and discourage. It will
  *                                cause the read command that trigger the event to be
  *                                replicated to the AOF/Replica.
- *  - VALKEYMODULE_NOTIFY_ALL: All events (Excluding VALKEYMODULE_NOTIFY_KEYMISS)
+ *  - VALKEYMODULE_NOTIFY_ALL: All events (Excluding VALKEYMODULE_NOTIFY_KEY_MISS and VALKEYMODULE_NOTIFY_NEW)
  *  - VALKEYMODULE_NOTIFY_LOADED: A special notification available only for modules,
  *                               indicates that the key was loaded from persistence.
  *                               Notice, when this event fires, the given key
@@ -9946,7 +10054,8 @@ void VM_RegisterClusterMessageReceiver(ValkeyModuleCtx *ctx,
  *
  * The function returns VALKEYMODULE_OK if the message was successfully sent,
  * otherwise if the node is not connected or such node ID does not map to any
- * known cluster node, VALKEYMODULE_ERR is returned. */
+ * known cluster node, or if the payload exceeds the cluster bus message size
+ * limit, VALKEYMODULE_ERR is returned. */
 int VM_SendClusterMessage(ValkeyModuleCtx *ctx, const char *target_id, uint8_t type, const char *msg, uint32_t len) {
     if (!server.cluster_enabled) return VALKEYMODULE_ERR;
     uint64_t module_id = moduleTypeEncodeId(ctx->module->name, 0);
@@ -10025,7 +10134,8 @@ int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
  * need to populate back certain info. If an `ip` and `primary_id` (only populated
  * if the instance is a replica) are specified, they point to buffers holding
  * at least VALKEYMODULE_NODE_ID_LEN bytes. The strings written back as `ip`
- * and `primary_id` are not null terminated.
+ * and `primary_id` are not null terminated. The `id` needs to be at least
+ * VALKEYMODULE_NODE_ID_LEN bytes long and doesn't need to be null terminated.
  *
  * The list of flags reported is the following:
  *
@@ -10066,7 +10176,7 @@ int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
                                       int *flags) {
     UNUSED(ctx);
 
-    clusterNode *node = clusterLookupNode(node_id, strlen(node_id));
+    clusterNode *node = clusterLookupNode(node_id, VALKEYMODULE_NODE_ID_LEN);
     if (node == NULL || clusterNodePending(node)) {
         return VALKEYMODULE_ERR;
     }
@@ -10104,8 +10214,8 @@ int moduleGetClusterNodeInfoForClient(ValkeyModuleCtx *ctx,
  * a different distributed system, but still want to use the Cluster
  * message bus. Flags that can be set:
  *
- * * CLUSTER_MODULE_FLAG_NO_FAILOVER
- * * CLUSTER_MODULE_FLAG_NO_REDIRECTION
+ * * VALKEYMODULE_CLUSTER_FLAG_NO_FAILOVER
+ * * VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION
  *
  * With the following effects:
  *
@@ -11497,20 +11607,28 @@ ValkeyModuleServerInfoData *VM_GetServerInfo(ValkeyModuleCtx *ctx, const char *s
     argv[0] = section ? createStringObject(section, strlen(section)) : NULL;
     dict *section_dict = genInfoSectionDict(argv, section ? 1 : 0, NULL, &all, &everything);
     sds info = genValkeyInfoString(section_dict, all, everything);
-    int totlines, i;
-    sds *lines = sdssplitlen(info, sdslen(info), "\r\n", 2, &totlines);
-    for (i = 0; i < totlines; i++) {
-        sds line = lines[i];
-        if (line[0] == '#') continue;
-        char *sep = strchr(line, ':');
-        if (!sep) continue;
-        unsigned char *key = (unsigned char *)line;
-        size_t keylen = (intptr_t)sep - (intptr_t)line;
-        sds val = sdsnewlen(sep + 1, sdslen(line) - ((intptr_t)sep - (intptr_t)line) - 1);
-        if (!raxTryInsert(d->rax, key, keylen, val, NULL)) sdsfree(val);
+    /* Parse the info string in place to avoid a per-line sds allocation. Each
+     * pass of the loop finds the end of one line and its first ':' together. */
+    char *p = info;
+    char *end = info + sdslen(info);
+    while (p < end) {
+        char *sep = NULL;
+        char *line_end = p;
+        while (line_end < end && !(line_end[0] == '\r' && line_end + 1 < end && line_end[1] == '\n')) {
+            if (!sep && *line_end == ':') sep = line_end;
+            line_end++;
+        }
+        char *next = (line_end < end) ? line_end + 2 : end;
+        /* Skip empty lines, comments and lines without a key separator. */
+        if (line_end == p || p[0] == '#' || !sep) {
+            p = next;
+            continue;
+        }
+        sds val = sdsnewlen(sep + 1, line_end - (sep + 1));
+        if (!raxTryInsert(d->rax, (unsigned char *)p, sep - p, val, NULL)) sdsfree(val);
+        p = next;
     }
     sdsfree(info);
-    sdsfreesplitres(lines, totlines);
     releaseInfoSectionDict(section_dict);
     if (argv[0]) decrRefCount(argv[0]);
     return d;
@@ -13889,6 +14007,14 @@ static int moduleInitPostOnLoadResolved(ModuleLoadFunc onload,
         handle = NULL;
     }
 
+    /* 'prefer-forkless' allows a non-forkless module but will always fall back to fork */
+    if (server.forkless_policy == FORKLESS_POLICY_PREFER_FORKLESS &&
+        !(ctx.module->options & VALKEYMODULE_OPTIONS_HANDLE_FORKLESS)) {
+        serverLog(LL_WARNING, "%sModule %s does not declare VALKEYMODULE_OPTIONS_HANDLE_FORKLESS; "
+                              "with forkless-policy 'prefer-forkless', forkless operations will fall back to fork.",
+                  is_static ? "Static " : "", display_name);
+    }
+
     /* Module loaded! Register it. */
     listAddNodeTail(modules, ctx.module);
     ctx.module->blocked_clients = 0;
@@ -14163,6 +14289,7 @@ static int moduleUnloadInternal(struct ValkeyModule *module, const char **errmsg
     serverLog(LL_NOTICE, "Module %s unloaded", module->name);
     listNode *ln = listSearchKey(modules, module->name);
     serverAssert(ln != NULL);
+    moduleDefragGlobalsUnlink(ln);
     listDelNode(modules, ln);
     moduleFreeModuleStructure(module);
 
@@ -15604,15 +15731,25 @@ int moduleDefragValue(robj *key, robj *value, int dbid) {
 }
 
 /* Global defrag walks the modules one at a time.  These two values are the whole resume state: the
- * module currently being defragged (by position, since a module can be unloaded between invocations)
- * and the cursor that module last stored.  Both are reset at the start of every cycle. */
-static long defrag_module_position = 0;
+ * list node of the module currently being defragged (NULL once the pass is complete) and the cursor
+ * that module last stored.  Both are reset at the start of every cycle, and MODULE UNLOAD moves the
+ * node off a module before deleting it (see moduleDefragGlobalsUnlink). */
+static listNode *defrag_module_node = NULL;
 static unsigned long defrag_module_cursor = 0;
 
 /* Begin a fresh pass from the first module.  Called internally when the stage starts (endtime==0);
  * a cycle that was aborted mid-pass leaves stale values here, which this discards. */
 static void moduleDefragGlobalsStart(void) {
-    defrag_module_position = 0;
+    defrag_module_node = listFirst(modules);
+    defrag_module_cursor = 0;
+}
+
+/* Called before 'ln' is removed from the modules list.  If global defrag stopped on that module, the
+ * pass resumes at the next module with a fresh cursor, since the stored one belonged to the module
+ * being removed. */
+static void moduleDefragGlobalsUnlink(listNode *ln) {
+    if (ln != defrag_module_node) return;
+    defrag_module_node = ln->next;
     defrag_module_cursor = 0;
 }
 
@@ -15627,10 +15764,7 @@ bool moduleDefragGlobals(monotime endtime) {
         return true;
     }
 
-    /* Resolve the resume position to a node once; walking with listIndex per step would be quadratic
-     * in the number of loaded modules.  The list can't change during a single call (defrag is
-     * single-threaded), so the node stays valid until we return. */
-    listNode *ln = listIndex(modules, defrag_module_position);
+    listNode *ln = defrag_module_node;
     while (ln != NULL) {
         if (getMonotonicUs() >= endtime) return true;
 
@@ -15641,9 +15775,8 @@ bool moduleDefragGlobals(monotime endtime) {
             if (defrag_module_cursor != 0) continue; /* more work on this module */
         }
         /* This module is done (or has no callback): advance and start the next one at cursor 0. */
-        defrag_module_position++;
+        ln = defrag_module_node = ln->next;
         defrag_module_cursor = 0;
-        ln = ln->next;
     }
     return false;
 }

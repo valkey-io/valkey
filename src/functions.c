@@ -562,7 +562,7 @@ void functionListCommand(client *c) {
             library_name = objectGetVal(c->argv[++i]);
             continue;
         }
-        addReplyErrorSds(c, sdscatfmt(sdsempty(), "Unknown argument %s", objectGetVal(next_arg)));
+        addReplyErrorSdsSafe(c, sdscatfmt(sdsempty(), "Unknown argument %s", objectGetVal(next_arg)));
         return;
     }
     size_t reply_len = 0;
@@ -844,7 +844,7 @@ void functionRestoreCommand(client *c) {
 
 load_error:
     if (err) {
-        addReplyErrorSds(c, err);
+        addReplyErrorSdsSafe(c, err);
     } else {
         addReply(c, shared.ok);
     }
@@ -1037,7 +1037,7 @@ sds functionsCreateWithLibraryCtx(sds code, int replace, sds *err, functionsLibC
         goto error;
     }
 
-    functionsAddEngineStats(md.engine);
+    functionsAddEngineStats(scriptingEngineGetName(engine));
 
     old_li = dictFetchValue(lib_ctx->libraries, md.name);
     if (old_li && !replace) {
@@ -1155,7 +1155,7 @@ void functionLoadCommand(client *c) {
     }
     if (!(library_name = functionsCreateWithLibraryCtx(objectGetVal(code), replace, &err, curr_functions_lib_ctx, timeout))) {
         serverAssert(err != NULL);
-        addReplyErrorSds(c, err);
+        addReplyErrorSdsSafe(c, err);
         return;
     }
     /* Indicate that the command changed the data so it will be replicated and

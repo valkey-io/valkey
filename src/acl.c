@@ -1382,10 +1382,6 @@ static int ACLSetSelectorDatabasePermissions(aclSelector *selector, const char *
     /* Initialize the database intset */
     intset *new_dbs = intsetNew();
 
-    if (selector->flags & SELECTOR_FLAG_ALLDBS) {
-        selector->flags &= ~SELECTOR_FLAG_ALLDBS;
-    }
-
     sds dblist = sdsnew(dbs_str);
     size_t len = sdslen(dblist);
 
@@ -1424,6 +1420,9 @@ static int ACLSetSelectorDatabasePermissions(aclSelector *selector, const char *
 
     sdsfreesplitres(tokens, count);
 
+    /* Only a valid list replaces the selector's databases: an invalid one
+     * leaves them, including the all databases permission, as they were. */
+    selector->flags &= ~SELECTOR_FLAG_ALLDBS;
     if (selector->dbs) {
         intsetFree(selector->dbs);
     }
@@ -2115,7 +2114,7 @@ user *ACLGetUserByName(const char *name, size_t namelen) {
  * This function returns ACL_OK if the key matches at least one pattern that allows the requested
  * operations; otherwise, ACL_DENIED_KEY.
  */
-static int ACLSelectorCheckKey(aclSelector *selector, const char *key, int keylen, int keyspec_flags, bool is_prefix) {
+static int ACLSelectorCheckKey(aclSelector *selector, const char *key, size_t keylen, int keyspec_flags, bool is_prefix) {
     /* The selector can access any key */
     if (selector->flags & SELECTOR_FLAG_ALLKEYS) return ACL_OK;
 
@@ -2187,7 +2186,7 @@ static int ACLSelectorHasUnrestrictedKeyAccess(aclSelector *selector, int flags)
  * Note that a plain channel name like in PUBLISH or SUBSCRIBE can be
  * matched against ACL channel patterns, but the pattern provided in PSUBSCRIBE
  * can only be matched as a literal against an ACL pattern (using plain string compare). */
-static int ACLCheckChannelAgainstList(list *reference, const char *channel, int channellen, int is_pattern) {
+static int ACLCheckChannelAgainstList(list *reference, const char *channel, size_t channellen, int is_pattern) {
     listIter li;
     listNode *ln;
 
@@ -2232,7 +2231,12 @@ static void cleanupACLKeyResultCache(aclKeyResultCache *cache) {
 }
 
 /* Inline func to check if command should be restricted */
-static inline int shouldRestrictCmd(struct serverCommand *cmd) {
+static inline int shouldRestrictCmd(struct serverCommand *cmd, int argc) {
+    /* EXEC only reads the active database through its condition keys. The
+     * queued commands are checked against their own database when they
+     * run, so a bare EXEC does not need access to the active database. */
+    if (cmd->proc == execCommand && argc == 1) return 0;
+
     return (cmd->acl_categories & ACL_CATEGORY_KEYSPACE) ||
            (cmd->acl_categories & ACL_CATEGORY_READ) ||
            (cmd->acl_categories & ACL_CATEGORY_WRITE) ||
@@ -2293,7 +2297,7 @@ static int ACLSelectorCheckCmd(aclSelector *selector,
                 return ACL_DENIED_DB;
             }
         }
-    } else if (shouldRestrictCmd(cmd) && !ACLSelectorCanAccessDb(selector, dbid)) {
+    } else if (shouldRestrictCmd(cmd, argc) && !ACLSelectorCanAccessDb(selector, dbid)) {
         if (keyidxptr) *keyidxptr = 0;
         return ACL_DENIED_DB;
     }
@@ -2427,7 +2431,7 @@ static aclSelector *ACLSelectorIteratorNext(aclSelectorIterator *it) {
  * NOTE: The function performs no modification of the  user structure or the key;
  *       it only evaluates read-only selectors.
  */
-int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags, bool is_prefix) {
+int ACLUserCheckKeyPerm(user *u, const char *key, size_t keylen, int flags, bool is_prefix) {
     /* If there is no associated user, the connection can run anything. */
     if (u == NULL) return ACL_OK;
 
@@ -3293,6 +3297,8 @@ static sds ACLLoadFromFile(const char *filename) {
             new_default = ACLCreateDefaultUser();
         }
 
+        /* The default user is special since after the copy its old and new rules are the same object. */
+        ACLKillPubsubClientsIfNeeded(new_default, DefaultUser);
         ACLCopyUser(DefaultUser, new_default);
         ACLFreeUser(new_default);
         raxInsert(Users, (unsigned char *)"default", 7, DefaultUser, NULL);
@@ -3587,6 +3593,7 @@ void addACLLogEntry(client *c, int reason, int context, int argpos, sds username
 
     if (server.acllog_max_len == 0) {
         trimACLLogEntriesToMaxLen();
+        sdsfree(object);
         return;
     }
 

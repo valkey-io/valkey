@@ -54,6 +54,8 @@ void clusterBeforeSleep(void);
 int verifyClusterConfigWithData(void);
 void clusterHandleServerShutdown(bool auto_failover);
 
+int clusterModuleMessageLengthValid(uint32_t len);
+
 int clusterSendModuleMessageToTarget(const char *target,
                                      uint64_t module_id,
                                      uint8_t type,
@@ -140,8 +142,8 @@ clusterNode *getNodeByQuery(client *c, int *error_code);
 int clusterRedirectBlockedClientIfNeeded(client *c);
 void clusterRedirectClient(client *c, clusterNode *n, int hashslot, int error_code);
 void migrateCloseTimedOutSockets(void);
-unsigned int keyHashSlot(const char *key, int keylen);
-int patternHashSlot(char *pattern, int length);
+unsigned int keyHashSlot(const char *key, size_t keylen);
+int patternHashSlot(char *pattern, size_t length);
 int isValidAuxString(char *s, unsigned int length);
 void migrateCommand(client *c);
 void clusterCommand(client *c);

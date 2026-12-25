@@ -173,6 +173,55 @@ tags {"aof external:skip logreqres:skip"} {
         }
     }
 
+    ## Test a torn annotation (a line without a newline) at the end of the AOF
+    create_aof $aof_dirpath $aof_file {
+        append_to_aof [formatCommand set foo hello]
+        append_to_aof "#TS:1700000000"
+    }
+
+    start_server_aof_ex [list dir $server_path aof-load-truncated no] [list wait_ready false] {
+        test "Torn annotation: Server should have logged an error" {
+            wait_for_log_messages 0 {"*Unexpected end of file reading the append only file*"} 0 10 1000
+        }
+    }
+
+    test "Torn annotation: Utility should confirm the AOF is not valid" {
+        catch {
+            exec $::VALKEY_CHECK_AOF_BIN $aof_manifest_file
+        } result
+        assert_match "*Torn annotation at the end of the file*not valid*" $result
+    }
+
+    test "Torn annotation: Utility should be able to fix the AOF" {
+        set result [exec $::VALKEY_CHECK_AOF_BIN --fix $aof_manifest_file << "y\n"]
+        assert_match "*Successfully truncated AOF*" $result
+        assert_equal [formatCommand set foo hello] [read_binary_file $aof_file]
+    }
+
+    create_aof $aof_dirpath $aof_file {
+        append_to_aof [formatCommand set foo hello]
+        append_to_aof "#TS:1700000000"
+    }
+
+    start_server_aof [list dir $server_path aof-load-truncated yes] {
+        test "Torn annotation: Server should start and truncate it if load-truncated is yes" {
+            set client [valkey [srv host] [srv port] 0 $::tls]
+            wait_done_loading $client
+            assert_equal "hello" [$client get foo]
+            $client set bar world
+        }
+    }
+
+    # The torn annotation was truncated, so the write after it starts on a new line.
+    start_server_aof [list dir $server_path aof-load-truncated no] {
+        test "Torn annotation: The write after the truncation is loaded" {
+            set client [valkey [srv host] [srv port] 0 $::tls]
+            wait_done_loading $client
+            assert_equal "hello" [$client get foo]
+            assert_equal "world" [$client get bar]
+        }
+    }
+
     ## Test that SPOP (that modifies the client's argc/argv) is correctly free'd
     create_aof $aof_dirpath $aof_file {
         append_to_aof [formatCommand sadd set foo]
@@ -266,6 +315,51 @@ tags {"aof external:skip logreqres:skip"} {
                 set size2 [file size $aof]
                 assert {$size1 != $size2}
             }
+        }
+    }
+
+    start_server {overrides {appendonly {yes} appendfsync always io-threads 4 io-threads-always-active yes}} {
+        test {AOF fsync always barrier with io-threads} {
+            # With io-threads > 1 and appendfsync always, a client reply must not
+            # be offloaded to an IO thread before flushAppendOnlyFile() writes and
+            # fsyncs the AOF buffer.
+            # When an IO thread finishes a partial write (64KB = NET_MAX_WRITES_PER_EVENT)
+            # and a write command in the same processIOThreadsResponses() appends to
+            # that client's output buffer (e.g. a tracking invalidation or a follow-up
+            # write reply), processClientIOWriteDone() must defer the next write until
+            # after flushAppendOnlyFile().
+            r debug aof-flush-sleep 0
+            r setrange big 70000 x
+            r set tracked 0
+            set aof [get_last_incr_aof_path r]
+            set rd [valkey_deferring_client]
+            set r2 [valkey_deferring_client]
+            $rd hello 3
+            $rd read
+            $rd client tracking on
+            assert_equal OK [$rd read]
+            r debug aof-flush-sleep 200000
+            for {set i 0} {$i < 20} {incr i} {
+                $rd get tracked
+                $rd read
+                set size1 [file size $aof]
+                $rd get big
+                $rd flush
+                # Vary tiny spin so INCR tracked lands in the event loop iteration
+                # right after GET big's first 64KB chunk is offloaded to an IO thread.
+                for {set j 0} {$j < $i * 50} {incr j} {}
+                $r2 incr tracked
+                $r2 flush
+                $rd read
+                # Read the tracking invalidation push message triggered by INCR tracked
+                $rd read
+                set size2 [file size $aof]
+                assert {$size1 != $size2}
+                $r2 read
+            }
+            assert {[s io_threaded_writes_processed] > 0}
+            $rd close
+            $r2 close
         }
     }
 
@@ -801,6 +895,54 @@ tags {"aof cluster external:skip singledb"} {
                 fail "AOF loading didn't fail"
             }
             assert_equal 1 [count_message_lines $server_path/stdout "wrong number of arguments for 'cluster|slots' command"]
+        }
+        clean_aof_persistence $aof_dirpath
+    }
+
+    # Older versions accepted a negative stream ID part and wrapped it, and
+    # an explicit XADD ID is propagated as given. Such a record must still
+    # load from an existing AOF, although clients now get an error.
+    create_aof $aof_dirpath $aof_file {
+        append_to_aof [formatCommand xadd s 1--18446744073709551615 f v]
+        append_to_aof [formatCommand xgroup create s g 0]
+        append_to_aof [formatCommand xreadgroup group g c1 streams s >]
+        append_to_aof [formatCommand xclaim s g c2 0 1--18446744073709551615]
+        append_to_aof [formatCommand eval {return server.call('xadd', 's2', '1--18446744073709551615', 'f', 'v')} 0]
+    }
+
+    create_aof_manifest $aof_dirpath $aof_manifest_file {
+        append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+    }
+
+    start_server_aof [list dir $server_path] {
+        test "AOF with a legacy negative stream ID sequence loads" {
+            set client [valkey [srv host] [srv port] 0 $::tls]
+            wait_done_loading $client
+            assert_equal {{1-1 {f v}}} [$client xrange s - +]
+            assert_equal {{1-1 c2}} [lmap e [$client xpending s g - + 10] {lrange $e 0 1}]
+            assert_equal {{1-1 {f v}}} [$client xrange s2 - +]
+            assert_error "*Invalid stream ID*" {$client xadd s 2--18446744073709551615 f v}
+            assert_error "*Invalid stream ID*" {$client eval {return server.call('xadd', 's', '3--18446744073709551615', 'f', 'v')} 0}
+        }
+        clean_aof_persistence $aof_dirpath
+    }
+
+    # A plain negative number was rejected by older versions as well, so such
+    # a record is not wrapped either; the error is ignored like any other.
+    create_aof $aof_dirpath $aof_file {
+        append_to_aof [formatCommand xadd s 1--3 f v]
+        append_to_aof [formatCommand xadd s 1-1 f v]
+    }
+
+    create_aof_manifest $aof_dirpath $aof_manifest_file {
+        append_to_manifest "file appendonly.aof.1.incr.aof seq 1 type i\n"
+    }
+
+    start_server_aof [list dir $server_path propagation-error-behavior ignore] {
+        test "AOF with a plain negative stream ID sequence does not wrap it" {
+            set client [valkey [srv host] [srv port] 0 $::tls]
+            wait_done_loading $client
+            assert_equal {{1-1 {f v}}} [$client xrange s - +]
         }
         clean_aof_persistence $aof_dirpath
     }

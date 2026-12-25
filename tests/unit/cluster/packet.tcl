@@ -183,6 +183,29 @@ proc create_cluster_ping_packet_with_ext {sender_name sender_port sender_cport e
     return $packet
 }
 
+# Create a cluster-bus PING containing a FORGOTTEN_NODE extension.
+proc create_cluster_forgotten_node_packet {sender_name sender_port sender_cport forgotten_node_name} {
+    set CLUSTERMSG_TYPE_PING 0
+    set CLUSTERMSG_EXT_TYPE_FORGOTTEN_NODE 2
+    set CLUSTERMSG_FLAG0_EXT_DATA 4
+    set CLUSTERMSG_EXT_HEADER_LEN 8
+    set CLUSTERMSG_EXT_FORGOTTEN_NODE_LEN 48
+
+    set packet [create_cluster_meet_packet \
+        $sender_name $sender_port $sender_cport 0 1 $CLUSTERMSG_FLAG0_EXT_DATA]
+    set packet [string replace $packet 12 13 [binary format S $CLUSTERMSG_TYPE_PING]]
+
+    set extension_len [expr {$CLUSTERMSG_EXT_HEADER_LEN + $CLUSTERMSG_EXT_FORGOTTEN_NODE_LEN}]
+    append packet [binary format I $extension_len]
+    append packet [binary format S $CLUSTERMSG_EXT_TYPE_FORGOTTEN_NODE]
+    append packet [binary format S 0]
+    append packet $forgotten_node_name
+    append packet [binary format W 60]
+
+    set packet [string replace $packet 4 7 [binary format I [string length $packet]]]
+    return $packet
+}
+
 # Send a forged PING to node 0 and wait until it has been received.
 proc send_forged_ping {packet cluster_port} {
     set pings [CI 0 cluster_stats_messages_ping_received]
@@ -228,6 +251,13 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
     }
 }
 
+proc cluster_bus_socket_is_closed {sock} {
+    if {[catch {read $sock}]} {
+        return 1
+    }
+    return [eof $sock]
+}
+
 start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
     test "Forged PUBLISH packet with wrapped length does not crash the server" {
         set base_port [srv 0 port]
@@ -271,6 +301,38 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
 
         unsubscribe $rd {attacker-channel}
         $rd close
+    }
+}
+
+start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
+    test "A node cannot forget itself through a PING extension" {
+        set sender_node_id [R 1 cluster myid]
+        set receiver_cluster_port [expr {[srv 0 port] + 10000}]
+        set sender_port [srv -1 port]
+        set ping_received [CI 0 cluster_stats_messages_ping_received]
+        set packet [create_cluster_forgotten_node_packet \
+            $sender_node_id $sender_port [expr {$sender_port + 10000}] $sender_node_id]
+
+        set sock [socket 127.0.0.1 $receiver_cluster_port]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock $packet
+        flush $sock
+        fconfigure $sock -blocking 0
+
+        wait_for_condition 1000 10 {
+            [CI 0 cluster_stats_messages_ping_received] > $ping_received
+        } else {
+            fail "Forged PING packet was never processed"
+        }
+        wait_for_condition 1000 10 {
+            [cluster_bus_socket_is_closed $sock]
+        } else {
+            fail "Link remained open after a self-forget PING extension"
+        }
+        catch {close $sock}
+
+        assert_equal "PONG" [R 0 ping]
+        assert_match "*$sender_node_id*" [R 0 cluster nodes]
     }
 }
 
@@ -341,6 +403,25 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
     }
 }
 
+start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
+    test "Oversized PING length is rejected before the body is buffered" {
+        set cluster_port [expr {[srv 0 port] + 10000}]
+
+        # Only the 14-byte header: signature, totlen of 256MB, ver, port, type PING.
+        set sock [socket 127.0.0.1 $cluster_port]
+        fconfigure $sock -translation binary -buffering none -blocking 0
+        puts -nonewline $sock "RCmb[binary format ISSS [expr {256 * 1024 * 1024}] 1 0 0]"
+
+        # The node must drop the link rather than wait for 256MB of body.
+        wait_for_condition 100 50 {
+            [read $sock] eq "" && [eof $sock]
+        } else {
+            fail "Node kept the link open waiting for an oversized packet"
+        }
+        close $sock
+    }
+}
+
 start_cluster 10 0 {tags {external:skip cluster tls:skip}} {
     test "Gossip count scales with higher percentage of `cluster-message-gossip-perc`" {
         R 0 config set cluster-message-gossip-perc 80
@@ -404,5 +485,125 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         close $sock
 
         assert_no_match "*$gossip_id*" [R 0 cluster nodes]
+    }
+}
+
+start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
+    test "Gossip entry with the MYSELF flag does not create a second myself node" {
+        set cluster_port [expr {[srv 0 port] + 10000}]
+        set gossip_id "0000000000000000000000000000000000c0ffee"
+
+        # A PING from a known node with one gossip entry: nodename, ping_sent,
+        # pong_received, ip, port, cport, flags (PRIMARY | MYSELF), pport, notused1.
+        set packet [create_cluster_meet_packet [R 1 cluster myid] [srv -1 port] [expr {[srv -1 port] + 10000}] 1]
+        set packet [string replace $packet 12 13 [binary format S 0]]
+        append packet $gossip_id [binary format II 0 0]
+        append packet "127.0.0.1" [string repeat "\x00" 37]
+        append packet [binary format SSSSS 1 2 0x11 0 0]
+        set packet [string replace $packet 4 7 [binary format I [string length $packet]]]
+
+        set sock [socket 127.0.0.1 $cluster_port]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock $packet
+        flush $sock
+        close $sock
+
+        wait_for_condition 1000 10 {
+            [string match "*$gossip_id*" [R 0 cluster nodes]]
+        } else {
+            fail "Gossiped node was never added"
+        }
+
+        # A second myself node is saved to nodes.conf and fails the next load.
+        assert_equal 1 [regexp -all {myself} [R 0 cluster nodes]]
+    }
+}
+
+proc create_unknown_sender_ping {} {
+    set CLUSTERMSG_MIN_LEN 2256 ;# clusterMsg header before the gossip array
+    # A minimal PING whose sender name (40 'f's) the node does not know, so it
+    # replies but does not add the sender to its table.
+    # sig totlen ver port type count currentEpoch configEpoch offset sender
+    # myslots replicaof myip extensions notused1 pport cport flags state mflags
+    binary format a4ISSSSWWWa40x2048x40x46Sx30SSScccc \
+        RCmb $CLUSTERMSG_MIN_LEN 1 0 0 0 0 0 0 [string repeat f 40] 0 0 0 1 0 4 0 0
+}
+
+proc read_cluster_bus_pong {sock} {
+    set CLUSTERMSG_MIN_LEN 2256 ;# clusterMsg header before the gossip array
+    set GOSSIP_LEN 104          ;# sizeof(clusterMsgDataGossip), one gossip entry
+    set msg [read $sock $CLUSTERMSG_MIN_LEN]
+    assert_equal [string length $msg] $CLUSTERMSG_MIN_LEN "link closed before a full PONG header"
+    # Header fields by byte offset: type @12, count @14, extensions @2214.
+    binary scan $msg a4Iu@12Su@14Su@2214Su sig totlen type count exts
+    assert_equal $sig RCmb "bad signature, totlen $totlen"
+    assert_equal $type 1 "not a PONG"
+    append msg [read $sock [expr {$GOSSIP_LEN * $count}]]
+    for {set i 0} {$i < $exts} {incr i} {
+        set ext [read $sock 8]
+        assert_equal [string length $ext] 8 "link closed inside the extensions"
+        binary scan $ext IuSu extlen exttype
+        if {$extlen < 8 || $extlen % 8 || [string length $msg] + $extlen > $totlen} {
+            fail "PONG extension $i of $exts has length $extlen type $exttype (totlen $totlen)"
+        }
+        append msg $ext [read $sock [expr {$extlen - 8}]]
+    }
+    assert_equal $totlen [string length $msg] "PONG totlen does not match its gossip and extensions"
+    return $msg
+}
+
+start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
+    test "PONG fits its send block when the node knows only itself and has many forgotten nodes" {
+        set CLUSTERMSG_MIN_LEN 2256 ;# clusterMsg header before the gossip array
+        set cport [expr {[srv 0 port] + 10000}]
+        set n 51
+
+        # Ping as an unknown sender and keep the node's PONG reply.
+        set sock [socket 127.0.0.1 $cport]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock [create_unknown_sender_ping]
+        set pong [read_cluster_bus_pong $sock]
+
+        # Build $n gossip entries for brand-new nodes, and a FORGOTTEN_NODE
+        # extension for each of the same names.
+        set names {}
+        set gossip ""
+        set forget ""
+        for {set i 0} {$i < $n} {incr i} {
+            set name [format %040x [expr {0xc0ffee00 + $i}]]
+            lappend names $name
+            # nodename ping_sent pong_received ip port cport flags(PRIMARY) pport notused1
+            append gossip [binary format a40IIa46SSSSS $name 0 0 127.0.0.1 1 2 1 0 0]
+            # length type(FORGOTTEN_NODE) unused name ttl
+            append forget [binary format ISSa40W 56 2 0 $name 300]
+        }
+
+        # Replay the PONG back to the node as a PING carrying those $n gossip
+        # nodes and $n FORGOTTEN_NODE extensions, so it adds then forgets them
+        # and is left knowing only itself while still sending extensions. Its
+        # next PONG exercises the small-table send-block sizing.
+        binary scan $pong @2214Su pong_exts ;# extensions count at offset 2214
+        set ping [string range $pong 0 [expr {$CLUSTERMSG_MIN_LEN - 1}]]
+        set ping [string replace $ping 12 15 [binary format SS 0 $n]] ;# type PING @12, count @14
+        set ping [string replace $ping 2214 2215 [binary format S [expr {$pong_exts + $n}]]] ;# extensions @2214
+        append ping $gossip [string range $pong $CLUSTERMSG_MIN_LEN end] $forget
+        set ping [string replace $ping 4 7 [binary format I [string length $ping]]] ;# totlen @4
+        puts -nonewline $sock $ping
+        read_cluster_bus_pong $sock
+        close $sock
+
+        assert_equal [llength [split [string trim [R 0 cluster nodes]] "\n"]] 1
+        assert_equal [R 0 cluster forget [lindex $names end]] OK
+
+        set burst 200
+        set sock [socket 127.0.0.1 $cport]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock [string repeat [create_unknown_sender_ping] $burst]
+        for {set i 0} {$i < $burst} {incr i} {
+            read_cluster_bus_pong $sock
+        }
+        close $sock
+
+        assert_equal [R 0 ping] PONG
     }
 }

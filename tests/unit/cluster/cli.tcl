@@ -768,4 +768,92 @@ start_multiple_servers 3 [list overrides $base_conf] {
     }
 } ;# stop servers
 
+# Test valkey-cli --cluster import. Servers 0-2 are the cluster, 3 is the source
+# and 4 is a standalone server that has nothing to do with the import.
+start_multiple_servers 2 {overrides {cluster-enabled no}} {
+start_multiple_servers 3 [list overrides $base_conf] {
+    test {Create cluster for import tests} {
+        exec $::VALKEY_CLI_BIN --cluster-yes --cluster create \
+                        127.0.0.1:[srv 0 port] \
+                        127.0.0.1:[srv -1 port] \
+                        127.0.0.1:[srv -2 port]
+
+        wait_for_condition 1000 50 {
+            [CI 0 cluster_state] eq {ok} &&
+            [CI 1 cluster_state] eq {ok} &&
+            [CI 2 cluster_state] eq {ok}
+        } else {
+            fail "Cluster doesn't stabilize"
+        }
+    }
+
+    test {valkey-cli --cluster import stops when the connection to the source is lost} {
+        R 3 set key source
+        R 4 set key other
+
+        # Hold MIGRATE on the source, so that the connection can be closed while
+        # the import waits for the reply.
+        R 3 client pause 100000 write
+        test_defer {R 3 client unpause}
+
+        # Make -h and -p point to the unrelated server.
+        set fd [open [list | $::VALKEY_CLI_BIN -h 127.0.0.1 -p [srv -4 port] \
+            --cluster import 127.0.0.1:[srv 0 port] \
+            --cluster-from 127.0.0.1:[srv -3 port] 2>@1]]
+        wait_for_condition 1000 50 {
+            [string match {*cmd=migrate*} [R 3 client list]]
+        } else {
+            fail "The import didn't send MIGRATE"
+        }
+        assert_equal 1 [R 3 client kill type normal skipme yes]
+
+        set output [read $fd]
+        set failed [catch {close $fd}]
+        assert_equal other [R 4 get key]
+        assert_equal source [R 3 get key]
+        assert_equal 1 $failed
+        assert_match {*Lost connection to source*} $output
+
+        # The keys that are left can be imported with a new run.
+        R 3 client unpause
+        exec $::VALKEY_CLI_BIN --cluster import 127.0.0.1:[srv 0 port] \
+            --cluster-from 127.0.0.1:[srv -3 port]
+        assert_equal 0 [R 3 dbsize]
+        assert_equal source [exec $::VALKEY_CLI_BIN -c -p [srv 0 port] get key]
+    }
+
+    test {valkey-cli --cluster import moves keys with null bytes} {
+        R 3 flushall
+        R 3 set "bin\x00x" x
+        R 3 set "bin\x00y" y
+
+        exec $::VALKEY_CLI_BIN --cluster import 127.0.0.1:[srv 0 port] \
+            --cluster-from 127.0.0.1:[srv -3 port]
+        assert_equal 0 [R 3 dbsize]
+
+        set keys {}
+        for {set i 0} {$i < 3} {incr i} {
+            lappend keys {*}[R $i keys bin*]
+        }
+        assert_equal [list "bin\x00x" "bin\x00y"] [lsort $keys]
+    }
+
+    foreach {auth user} {AUTH {} AUTH2 {--user default}} {
+        test "valkey-cli --cluster import with a space and '%' in the password ($auth)" {
+            set password {p%d w%s}
+            for {set i 0} {$i < 3} {incr i} {
+                test_config_set [Rn $i] requirepass $password
+            }
+            R 3 flushall
+            R 3 set auth-key value
+
+            exec $::VALKEY_CLI_BIN --no-auth-warning {*}$user -a $password \
+                --cluster import 127.0.0.1:[srv 0 port] \
+                --cluster-from 127.0.0.1:[srv -3 port] --cluster-replace
+            assert_equal 0 [R 3 dbsize]
+        }
+    }
+}
+} ;# stop servers
+
 }

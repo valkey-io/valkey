@@ -8191,7 +8191,7 @@ static int clusterManagerCommandImport(int argc, char **argv) {
     int port = 0, src_port = 0;
     char *ip = NULL, *src_ip = NULL;
     char *invalid_args_msg = NULL;
-    sds cmdfmt = NULL;
+    bool connected = false;
     if (!getClusterHostFromCmdArgs(argc, argv, &ip, &port)) {
         invalid_args_msg = CLUSTER_MANAGER_INVALID_HOST_ARG;
         goto invalid_args;
@@ -8228,8 +8228,11 @@ static int clusterManagerCommandImport(int argc, char **argv) {
         success = 0;
         goto cleanup;
     }
+    connected = true;
 
-    src_reply = reconnectingValkeyCommand(src_ctx, "INFO");
+    /* Don't use reconnectingValkeyCommand() here. It reconnects to the server
+     * given by -h and -p, not to the source node. */
+    src_reply = valkeyCommand(src_ctx, "INFO");
     if (!src_reply || src_reply->type == VALKEY_REPLY_ERROR) {
         if (src_reply && src_reply->str) reply_err = src_reply->str;
         success = 0;
@@ -8242,7 +8245,7 @@ static int clusterManagerCommandImport(int argc, char **argv) {
         goto cleanup;
     }
     freeReplyObject(src_reply);
-    src_reply = reconnectingValkeyCommand(src_ctx, "DBSIZE");
+    src_reply = valkeyCommand(src_ctx, "DBSIZE");
     if (!src_reply || src_reply->type == VALKEY_REPLY_ERROR) {
         if (src_reply && src_reply->str) reply_err = src_reply->str;
         success = 0;
@@ -8268,25 +8271,34 @@ static int clusterManagerCommandImport(int argc, char **argv) {
             }
         }
     }
-    cmdfmt = sdsnew("MIGRATE %s %d %s %d %d");
+    int cursor = -999, timeout = config.cluster_manager_command.timeout;
+
+    /* Build MIGRATE as an argument vector and not as a format string, since keys
+     * can contain null bytes and passwords can contain spaces and '%'. The target
+     * and the key are filled in for each key below. */
+    char portstr[12], timeoutstr[12];
+    snprintf(timeoutstr, sizeof(timeoutstr), "%d", timeout);
+    const char *migrate_argv[11] = {"MIGRATE", NULL, portstr, NULL, "0", timeoutstr};
+    size_t migrate_argvlen[11];
+    int migrate_argc = 6;
     if (config.conn_info.auth) {
         if (config.conn_info.user) {
-            cmdfmt = sdscatfmt(cmdfmt, " AUTH2 %s %s", config.conn_info.user, config.conn_info.auth);
+            migrate_argv[migrate_argc++] = "AUTH2";
+            migrate_argv[migrate_argc++] = config.conn_info.user;
         } else {
-            cmdfmt = sdscatfmt(cmdfmt, " AUTH %s", config.conn_info.auth);
+            migrate_argv[migrate_argc++] = "AUTH";
         }
+        migrate_argv[migrate_argc++] = config.conn_info.auth;
     }
-
-    if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_COPY) cmdfmt = sdscat(cmdfmt, " COPY");
-    if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_REPLACE) cmdfmt = sdscat(cmdfmt, " REPLACE");
+    if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_COPY) migrate_argv[migrate_argc++] = "COPY";
+    if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_REPLACE) migrate_argv[migrate_argc++] = "REPLACE";
 
     /* Use SCAN to iterate over the keys, migrating to the
      * right node as needed. */
-    int cursor = -999, timeout = config.cluster_manager_command.timeout;
     while (cursor != 0) {
         if (cursor < 0) cursor = 0;
         freeReplyObject(src_reply);
-        src_reply = reconnectingValkeyCommand(src_ctx, "SCAN %d COUNT %d", cursor, 1000);
+        src_reply = valkeyCommand(src_ctx, "SCAN %d COUNT %d", cursor, 1000);
         if (!src_reply || src_reply->type == VALKEY_REPLY_ERROR) {
             if (src_reply && src_reply->str) reply_err = src_reply->str;
             success = 0;
@@ -8307,7 +8319,12 @@ static int clusterManagerCommandImport(int argc, char **argv) {
             uint16_t slot = clusterManagerKeyHashSlot(key, kr->len);
             clusterManagerNode *target = slots_map[slot];
             printf("Migrating %s to %s:%d: ", key, target->ip, target->port);
-            valkeyReply *r = reconnectingValkeyCommand(src_ctx, cmdfmt, target->ip, target->port, key, 0, timeout);
+            snprintf(portstr, sizeof(portstr), "%d", target->port);
+            migrate_argv[1] = target->ip;
+            migrate_argv[3] = key;
+            for (int j = 0; j < migrate_argc; j++) migrate_argvlen[j] = strlen(migrate_argv[j]);
+            migrate_argvlen[3] = kr->len;
+            valkeyReply *r = valkeyCommandArgv(src_ctx, migrate_argc, migrate_argv, migrate_argvlen);
             if (!r || r->type == VALKEY_REPLY_ERROR) {
                 if (r && r->str) {
                     clusterManagerLogErr("Source %s:%d replied with "
@@ -8322,10 +8339,12 @@ static int clusterManagerCommandImport(int argc, char **argv) {
         }
     }
 cleanup:
+    if (connected && src_ctx->err) {
+        clusterManagerLogErr("Lost connection to source %s:%d: %s\n", src_ip, src_port, src_ctx->errstr);
+    }
     if (reply_err) clusterManagerLogErr("Source %s:%d replied with error:\n%s\n", src_ip, src_port, reply_err);
     if (src_ctx) valkeyFree(src_ctx);
     if (src_reply) freeReplyObject(src_reply);
-    if (cmdfmt) sdsfree(cmdfmt);
     return success;
 invalid_args:
     fprintf(stderr, "%s", invalid_args_msg);

@@ -586,8 +586,16 @@ int getBitOffsetFromArgument(client *c, robj *o, uint64_t *offset, int hash, int
         return C_ERR;
     }
 
-    /* Adjust the offset by 'bits' for #<offset> form. */
-    if (usehash) loffset *= bits;
+    /* Adjust the offset by 'bits' for #<offset> form. Reject negative
+     * offsets and values that would overflow when multiplied by 'bits',
+     * since signed overflow could wrap to a small in-range bit offset. */
+    if (usehash) {
+        if (loffset < 0 || loffset > LLONG_MAX / bits) {
+            addReplyError(c, err);
+            return C_ERR;
+        }
+        loffset *= bits;
+    }
 
     /* Limit offset to server.proto_max_bulk_len (512MB in bytes by default) */
     if (loffset < 0 || (!mustObeyClient(c) && (loffset >> 3) >= server.proto_max_bulk_len)) {

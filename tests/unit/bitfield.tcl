@@ -224,6 +224,25 @@ start_server {tags {"bitops"}} {
         catch {r bitfield_ro bits set u8 0 100 get u8 0} err
         assert_match {*ERR BITFIELD_RO only supports the GET subcommand*} $err
     }
+
+    test {BITFIELD overflowing #<idx> offsets are rejected without mutating the key} {
+        r del bits
+        r set bits AB
+        # (2^61 + 1) * 8 overflows 64 bits and would otherwise wrap to bit 8.
+        set overflow_idx 2305843009213693953
+        assert_error {*bit offset is not an integer or out of range} {r bitfield bits set u8 #$overflow_idx 255}
+        assert_equal "AB" [r get bits]
+        assert_error {*bit offset is not an integer or out of range} {r bitfield bits get u8 #$overflow_idx}
+        assert_error {*bit offset is not an integer or out of range} {r bitfield bits incrby u8 #$overflow_idx 1}
+        assert_equal "AB" [r get bits]
+        assert_error {*bit offset is not an integer or out of range} {r bitfield_ro bits get u8 #$overflow_idx}
+        assert_equal "AB" [r get bits]
+
+        # Also cover a 64-bit field width and ensure a missing key is not created.
+        r del bits
+        assert_error {*bit offset is not an integer or out of range} {r bitfield bits set i64 #144115188075855873 1}
+        assert_equal 0 [r exists bits]
+    }
 }
 
 start_server {tags {"repl external:skip"}} {

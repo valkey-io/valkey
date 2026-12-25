@@ -631,6 +631,28 @@ static long long snapshotEndMonitorTimeProc(struct aeEventLoop *eventLoop, long 
 }
 
 
+/* Cancels a socket save that has no replica left to stream to. The save thread
+ * may be blocked writing to a replica that was already dropped, and until that
+ * write returns the iterator would queue every live write for it. */
+static void cancelSaveWithoutReplicas(void) {
+    forklessSaveInfo *saveInfo = currentForklessSave;
+    if (saveInfo == NULL || saveInfo->write_target != RDB_WRITE_TARGET_SOCKET) return;
+    if (saveInfo->iterator == NULL || bgIteratorIsTerminating(saveInfo->iterator)) return;
+
+    listNode *ln;
+    listIter li;
+    /* Walk server.replicas rather than the save's client list, since the bg
+     * thread may still be removing replicas from the save's list. */
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (c->flag.forkless_managed) return;
+    }
+
+    serverLog(LL_NOTICE, "forkless-save: last replica dropped, cancelling the replica sync");
+    bgIteratorTerminate(saveInfo->iterator);
+}
+
 /* Retire a replica client that is owned by a forkless save from the server's
  * replication tracking. The client object is left alive (the forkless save is
  * still using its connection) and will be freed later by the save; this only
@@ -638,7 +660,7 @@ static long long snapshotEndMonitorTimeProc(struct aeEventLoop *eventLoop, long 
  * treating it as an attached replica: it is taken out of
  * server.replicas / server.monitors, the derived replica counters are
  * refreshed, its replica/monitor flags are cleared and its referenced
- * replication buffer is released. */
+ * replication buffer is released. A save left with no replica is cancelled. */
 void retireForklessManagedReplica(client *c) {
     list *client_list = (c->flag.monitor) ? server.monitors : server.replicas;
     listNode *ln = listSearchKey(client_list, c);
@@ -653,6 +675,7 @@ void retireForklessManagedReplica(client *c) {
     c->flag.monitor = 0;
 
     freeReplicaReferencedReplBuffer(c);
+    cancelSaveWithoutReplicas();
 }
 
 /* Free a replica the bg thread abandoned onto the foreground queue: clear the
@@ -665,6 +688,9 @@ static void freeAbandonedForklessReplica(client *c) {
         c->repl_data->repl_state = REPL_STATE_NONE;
     }
     freeClient(c);
+    /* Until now this replica counted as attached, so a replica retired in the
+     * meantime was not seen as the save's last one. */
+    cancelSaveWithoutReplicas();
 }
 
 static void forklessSaveComplete(bool terminated, void *privdata) {

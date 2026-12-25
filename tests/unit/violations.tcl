@@ -186,6 +186,21 @@ start_server [list overrides [list save ""] tags {"large-memory"}] {
         assert_equal a [lindex $reply 1]
     }
 }
+
+# Zset set operations kept a set member's length in an unsigned int, so a
+# member of 2^32 + 10 bytes was read as its first 10 bytes.
+start_server [list overrides [list save ""] tags {"large-memory"}] {
+    test {ZINTERCARD with a 4GiB set member does not match a shorter member} {
+        r config set proto-max-bulk-len 10000000000 ;#10gb
+        r config set client-query-buffer-limit 10000000000 ;#10gb
+        r write "*3\r\n\$4\r\nSADD\r\n\$9\r\nbigset{t}\r\n"
+        assert_equal 1 [write_big_bulk 4294967306] ;#4gb+10
+        assert_encoding hashtable bigset{t}
+        r sadd smallset{t} xxxxxxxxxx other
+        assert_encoding listpack smallset{t}
+        r zintercard 2 bigset{t} smallset{t}
+    } {0}
+}
 } ;# run_solo
 
 # SORT which stores an integer encoded element into a list.

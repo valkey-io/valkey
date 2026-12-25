@@ -707,7 +707,7 @@ unsigned char *lpGetValue(unsigned char *p, unsigned int *slen, long long *lval)
 
 /* Find pointer to the entry equal to the specified entry. Skip 'skip' entries
  * between every comparison. Returns NULL when the field could not be found. */
-unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uint32_t slen, unsigned int skip) {
+unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, size_t slen, unsigned int skip) {
     int skipcnt = 0;
     unsigned char vencoding = 0;
     unsigned char *value;
@@ -734,7 +734,7 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
             if (value) {
                 /* check the value doesn't reach outside the listpack before accessing it */
                 assert(p >= lp + LP_HDR_SIZE && p + entry_size < lp + lp_bytes);
-                if (slen == ll && memcmp(value, s, slen) == 0) {
+                if (slen == (size_t)ll && memcmp(value, s, slen) == 0) {
                     return p;
                 }
             } else {

@@ -42,6 +42,21 @@ proc assert_reads_after_emptying {enc setup triggers reads} {
     }
 }
 
+# Helper: Runs the trigger on a missing key and checks, from the "new"
+# notification, that the key has a type and at least one element
+proc assert_key_complete_on_new {setup trigger} {
+    set check {
+        local t = redis.call('type', KEYS[1])['ok']
+        local len = ({list = 'llen', set = 'scard', zset = 'zcard', hash = 'hlen'})[t]
+        if not len or redis.call(len, KEYS[1]) == 0 then
+            return redis.error_reply('incomplete ' .. t)
+        end
+    }
+    r flushdb
+    if {$setup ne {}} { r {*}$setup }
+    assert_equal 1 [trigger_cmd ks new [list EVAL $check 1 k] $trigger] $trigger
+}
+
 tags "modules" {
     start_server [list overrides [list loadmodule "$testmodule"]] {
 
@@ -301,6 +316,32 @@ tags "modules" {
                 assert_equal 1 [trigger_cmd kev * $read $trigger] "$trigger, then $read"
                 assert_equal 0 [r exists k]
             }
+        }
+    }
+
+    start_server [list overrides [list loadmodule $testmodule]] {
+        # New-key events: ensure module sees the key once it has elements
+        # Cases are checked from where keys can be added
+        test "Created collections: the key is complete in the new notification" {
+            assert_key_complete_on_new {} {RPUSH k a}
+            assert_key_complete_on_new {rpush src a} {LMOVE src k LEFT LEFT}
+            assert_key_complete_on_new {} {SADD k a}
+            assert_key_complete_on_new {sadd src a} {SMOVE src k a}
+            assert_key_complete_on_new {} {ZADD k 1 a}
+            assert_key_complete_on_new {} {HSET k f v}
+            assert_key_complete_on_new {} {HSETNX k f v}
+            assert_key_complete_on_new {} {HINCRBY k f 1}
+            assert_key_complete_on_new {} {HINCRBYFLOAT k f 1.5}
+            assert_key_complete_on_new {} {HSETEX k EX 100 FIELDS 1 f v}
+        }
+
+        # For coverage, ensure that an empty collection can't be seen
+        # Because of the expiry, fields are deleted as they are set
+        # The read must see a missing key, not crash
+        test "Created collections: HSETEX with a past expiry, reads from the new notification" {
+            r flushdb
+            assert_equal 1 [trigger_cmd ks new {HRANDFIELD k -2} {HSETEX k PXAT 1 FIELDS 1 f v}]
+            assert_equal 0 [r exists k]
         }
     }
 }

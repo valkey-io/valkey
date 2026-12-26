@@ -5862,10 +5862,6 @@ static void clusterRaftForgetMyself(void) {
     rs->todo_save_config = 1;
 }
 
-static bool raftCanForgetNode(clusterNode *node) {
-    return !(nodeIsPrimary(node) && (node->num_replicas > 0 || node->numslots > 0));
-}
-
 /* Apply (or validate) a NODE_FORGET entry. Format: "<node-id> <shard-epoch>"
  * Returns RAFT_RESULT_OK on success, or RAFT_RESULT_STALE_EPOCH /
  * RAFT_RESULT_REJECTED describing the failure. */
@@ -5890,7 +5886,7 @@ static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidation
         goto reject;
     }
 
-    if (!raftCanForgetNode(node)) {
+    if (nodeIsPrimary(node) && (node->num_replicas > 0 || node->numslots > 0)) {
         serverLog(LL_WARNING, "NODE_FORGET rejected: can't forget a primary with replicas or assigned slots.");
         goto reject;
     }
@@ -6076,10 +6072,6 @@ static sds raftRebuildProposal(raftPendingProposal *pp, sds *error) {
         if (!pp->recheck_forget) break;
         *error = pp->recheck_forget(target);
         if (*error) return NULL;
-        if (!raftCanForgetNode(target)) {
-            *error = sdsnew(GENERIC_PROPOSAL_REJECTION_MSG);
-            return NULL;
-        }
         return raftBuildForgetNode(target, error);
     case RAFT_ENTRY_FAILOVER:
         if (!target) break; /* Automatic failover is rescheduled by cron. */

@@ -1943,7 +1943,7 @@ test "Raft proto: a stale SET_REPLICA_OF fails if the requested primary was forg
     }
 }
 
-test "Raft proto: a stale FORGET fails if the target now owns slots" {
+test "Raft proto: a stale FORGET leaves slot ownership validation to the leader" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard
         raft_send $fd "AE $leader 1 3 1 4 0 1\n1 SET_REPLICA_OF $peer $peer_shard 0 $leader $leader_shard 0"
@@ -1958,6 +1958,8 @@ test "Raft proto: a stale FORGET fails if the target now owns slots" {
         # The replica became a primary and acquired a slot before the retry.
         set promote "SET_REPLICA_OF $peer $leader_shard 1 - [string repeat f 40] 0"
         raft_send $fd "AE $leader 1 4 1 6 0 2\n1 $promote\n1 SLOT_CHANGE - 0 $peer 1 3"
+        assert_equal "PROPOSE $original" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
+        raft_send $fd "REJECT rejected 6 $original"
         assert_error "*proposal rejected by raft leader*" {$rd read}
         assert_equal 3 [dict get [cluster_get_node_by_id 0 $peer] slots]
         $rd close

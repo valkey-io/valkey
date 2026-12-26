@@ -990,13 +990,16 @@ sds hashTypeCurrentObjectNewSds(hashTypeIterator *hi, int what) {
     serverPanic("Unknown hash encoding");
 }
 
-robj *hashTypeLookupWriteOrCreate(client *c, robj *key) {
+/* Returns the hash at 'key', or a new empty hash with '*created' set if the
+ * key doesn't exist. */
+robj *hashTypeLookupWriteOrCreate(client *c, robj *key, bool *created) {
     robj *o = lookupKeyWrite(c->db, key);
+    *created = false;
     if (checkType(c, o, OBJ_HASH)) return NULL;
 
     if (o == NULL) {
         o = createHashObject();
-        dbAdd(c->db, key, &o);
+        *created = true;
     }
     return o;
 }
@@ -1246,7 +1249,8 @@ void hincrbyCommand(client *c) {
     mstime_t expiry = EXPIRY_NONE;
 
     if (getLongLongFromObjectOrReply(c, c->argv[3], &incr, NULL) != C_OK) return;
-    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1])) == NULL) return;
+    bool created;
+    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1], &created)) == NULL) return;
     if (hashTypeGetValue(o, objectGetVal(c->argv[2]), &vstr, &vlen, &value, &expiry) == C_OK) {
         if (vstr) {
             if (string2ll((char *)vstr, vlen, &value) == 0) {
@@ -1269,6 +1273,7 @@ void hincrbyCommand(client *c) {
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
     bool expired_overwritten = false;
     hashTypeSet(o, objectGetVal(c->argv[2]), new, expiry, HASH_SET_TAKE_VALUE, &expired_overwritten);
+    if (created) dbAdd(c->db, c->argv[1], &o);
     if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
@@ -1324,7 +1329,8 @@ void hincrbyfloatCommand(client *c) {
         addReplyError(c, "value is NaN or Infinity");
         return;
     }
-    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1])) == NULL) return;
+    bool created;
+    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1], &created)) == NULL) return;
 
     if (hashTypeGetValue(o, objectGetVal(c->argv[2]), &vstr, &vlen, &ll, &expiry) == C_OK) {
         if (vstr) {
@@ -1351,6 +1357,7 @@ void hincrbyfloatCommand(client *c) {
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
     bool expired_overwritten = false;
     hashTypeSet(o, objectGetVal(c->argv[2]), new, expiry, HASH_SET_TAKE_VALUE, &expired_overwritten);
+    if (created) dbAdd(c->db, c->argv[1], &o);
     if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
@@ -1668,13 +1675,15 @@ static void addHashIteratorCursorToReply(writePreparedClient *wpc, hashTypeItera
 
 void hsetnxCommand(client *c) {
     robj *o;
-    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1])) == NULL) return;
+    bool created;
+    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1], &created)) == NULL) return;
     if (hashTypeExists(o, objectGetVal(c->argv[2]))) {
         addReply(c, shared.czero);
     } else {
         hashTypeTryConversion(o, c->argv, 2, 3);
         bool has_volatile_fields = hashTypeHasVolatileFields(o), expired_overwritten = false;
         hashTypeSet(o, objectGetVal(c->argv[2]), objectGetVal(c->argv[3]), EXPIRY_NONE, HASH_SET_COPY, &expired_overwritten);
+        if (created) dbAdd(c->db, c->argv[1], &o);
         if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, o);
         }
@@ -1704,7 +1713,8 @@ void hsetCommand(client *c) {
         return;
     }
 
-    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1])) == NULL) return;
+    bool key_created;
+    if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1], &key_created)) == NULL) return;
     hashTypeTryConversion(o, c->argv, 2, c->argc - 1);
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
     int expired_overwritten = 0;
@@ -1715,6 +1725,7 @@ void hsetCommand(client *c) {
          * we just need to remember that we had such items to report the keyspace notification and update the stats */
         if (expired) expired_overwritten++;
     }
+    if (key_created) dbAdd(c->db, c->argv[1], &o);
     if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
@@ -1867,9 +1878,10 @@ void hsetexCommand(client *c) {
         }
     }
 
+    bool created = false;
     if (o == NULL) {
         o = createHashObject();
-        dbAdd(c->db, c->argv[1], &o);
+        created = true;
     }
     /* Fields that are set with a past expiration time are only deleted. */
     if (!set_expired) hashTypeTryConversion(o, c->argv, fields_index, c->argc - 1);
@@ -1957,6 +1969,8 @@ void hsetexCommand(client *c) {
             }
         }
     }
+    /* We defer triggering events via dbAdd until the hash is populated */
+    if (created) dbAdd(c->db, c->argv[1], &o);
 
     if (changes) {
         if (has_volatile_fields != hashTypeHasVolatileFields(o)) {

@@ -3974,7 +3974,7 @@ void hashTypeCurrentFromListpack(hashTypeIterator *hi,
 char *hashTypeCurrentFromHashTable(hashTypeIterator *hi, int what, size_t *len);
 sds hashTypeCurrentObjectNewSds(hashTypeIterator *hi, int what);
 long long hashTypeCurrentExpiry(robj *o, hashTypeIterator *hi);
-robj *hashTypeLookupWriteOrCreate(client *c, robj *key);
+robj *hashTypeLookupWriteOrCreate(client *c, robj *key, bool *created);
 robj *hashTypeGetValueObject(robj *o, sds field);
 int hashTypeSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten);
 robj *hashTypeDup(robj *o);

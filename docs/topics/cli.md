@@ -22,6 +22,15 @@ To launch the program in special modes, you can use several options, including:
 
 This topic covers the different aspects of `valkey-cli`, starting from the simplest and ending with the more advanced features.
 
+## Installation
+
+`valkey-cli` is included in most Valkey installations, including the packages and
+containers listed in the [installation guide](installation.md).
+That guide covers Homebrew on macOS, package managers for Linux distributions,
+containers, and building from source.
+Latest releases are listed on the [download page](https://valkey.io/download).
+On Alpine Linux, the CLI can also be installed on its own with `sudo apk add valkey-cli`.
+
 ## Options
 
 **`-h`** _hostname_

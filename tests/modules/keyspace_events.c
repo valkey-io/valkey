@@ -49,6 +49,31 @@ ValkeyModuleDict *module_event_log = NULL;
 /** Counts how many deleted KSN we got on keys with a prefix of "count_dels_" **/
 static size_t dels = 0;
 
+/* Stores the command to call on notification, and its result */
+#define SET_EVENT_NONE 0
+#define SET_EVENT_KEYSPACE 1
+#define SET_EVENT_KEYEVENT 2
+
+#define EVENT_RESULT_NONE 0
+#define EVENT_RESULT_RUN 1
+#define EVENT_RESULT_FAIL -1
+
+static struct {
+    int channel;
+    char event[64];
+    ValkeyModuleString **argv;
+    int argc;
+    int result;
+} pending_cmd;
+
+static void clear_pending_cmd(void) {
+    for (int i = 0; i < pending_cmd.argc; i++) ValkeyModule_FreeString(NULL, pending_cmd.argv[i]);
+    if (pending_cmd.argv) ValkeyModule_Free(pending_cmd.argv);
+    pending_cmd.argv = NULL;
+    pending_cmd.argc = 0;
+    pending_cmd.channel = SET_EVENT_NONE;
+}
+
 static int KeySpace_NotificationLoaded(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key){
     VALKEYMODULE_NOT_USED(ctx);
     VALKEYMODULE_NOT_USED(type);
@@ -189,6 +214,36 @@ static int KeySpace_NotificationModule(ValkeyModuleCtx *ctx, int type, const cha
     return VALKEYMODULE_OK;
 }
 
+/* Runs the stored command and clears it from being stored.
+ * The server doesn't send us notifications that are triggered from this command.
+ * We avoid recursive calls and can clear our pending command safely. */
+static void runStoredCommand(ValkeyModuleCtx *ctx) {
+    const char *cmd = ValkeyModule_StringPtrLen(pending_cmd.argv[0], NULL);
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, cmd, "v!", pending_cmd.argv + 1, (size_t)(pending_cmd.argc - 1));
+    if (rep && ValkeyModule_CallReplyType(rep) != VALKEYMODULE_REPLY_ERROR) {
+        pending_cmd.result = EVENT_RESULT_RUN;
+    } else {
+        pending_cmd.result = EVENT_RESULT_FAIL;
+    }
+    if (rep) ValkeyModule_FreeCallReply(rep);
+    clear_pending_cmd();
+}
+
+static int KeySpace_NotificationTrigger(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
+    VALKEYMODULE_NOT_USED(type);
+    VALKEYMODULE_NOT_USED(key);
+    if (pending_cmd.channel != SET_EVENT_KEYSPACE || strcmp(pending_cmd.event, event)) return VALKEYMODULE_OK;
+    runStoredCommand(ctx);
+    return VALKEYMODULE_OK;
+}
+
+static void Server_NotificationTrigger(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data) {
+    VALKEYMODULE_NOT_USED(e);
+    VALKEYMODULE_NOT_USED(data);
+    if (pending_cmd.channel != SET_EVENT_KEYEVENT || sub != VALKEYMODULE_SUBEVENT_KEY_DELETED) return;
+    runStoredCommand(ctx);
+}
+
 static int cmdNotify(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc){
     if(argc != 2){
         return ValkeyModule_WrongArity(ctx);
@@ -316,6 +371,36 @@ static int cmdGetDels(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc)
     return ValkeyModule_ReplyWithLongLong(ctx, dels);
 }
 
+static int cmdSetTrigger(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 4) return ValkeyModule_WrongArity(ctx);
+
+    /* Confirm whether we are setting keyspace or keyevent triggers */
+    const char *ch = ValkeyModule_StringPtrLen(argv[1], NULL);
+    if (!strcasecmp(ch, "ks")) {
+        clear_pending_cmd();
+        pending_cmd.channel = SET_EVENT_KEYSPACE;
+    } else if (!strcasecmp(ch, "kev")) {
+        clear_pending_cmd();
+        pending_cmd.channel = SET_EVENT_KEYEVENT;
+    } else {
+        return ValkeyModule_ReplyWithError(ctx, "ERR channel must be ks or kev");
+    }
+
+    /* Populate details so we can pass the right args to the stored command */
+    snprintf(pending_cmd.event, sizeof(pending_cmd.event), "%s", ValkeyModule_StringPtrLen(argv[2], NULL));
+    pending_cmd.argc = argc - 3;
+    pending_cmd.argv = ValkeyModule_Alloc(sizeof(ValkeyModuleString *) * pending_cmd.argc);
+    for (int i = 0; i < pending_cmd.argc; i++) pending_cmd.argv[i] = ValkeyModule_CreateStringFromString(NULL, argv[i + 3]);
+    pending_cmd.result = EVENT_RESULT_NONE;
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+static int cmdGetTrigger(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    return ValkeyModule_ReplyWithLongLong(ctx, pending_cmd.result);
+}
+
 /* This function must be present on each module. It is used in order to
  * register the commands into the server. */
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -361,6 +446,14 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
+    if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_LIST | VALKEYMODULE_NOTIFY_SET | VALKEYMODULE_NOTIFY_ZSET | VALKEYMODULE_NOTIFY_HASH | VALKEYMODULE_NOTIFY_EXPIRED, KeySpace_NotificationTrigger) != VALKEYMODULE_OK) {
+        return VALKEYMODULE_ERR;
+    }
+
+    if (ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Key, Server_NotificationTrigger) != VALKEYMODULE_OK) {
+        return VALKEYMODULE_ERR;
+    }
+
     if (ValkeyModule_CreateCommand(ctx,"keyspace.notify", cmdNotify,"",0,0,0) == VALKEYMODULE_ERR){
         return VALKEYMODULE_ERR;
     }
@@ -403,6 +496,14 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
+    if (ValkeyModule_CreateCommand(ctx, "keyspace.set_trigger", cmdSetTrigger, "", 0, 0, 0) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
+    if (ValkeyModule_CreateCommand(ctx, "keyspace.get_trigger", cmdGetTrigger, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
     if (argc == 1) {
         const char *ptr = ValkeyModule_StringPtrLen(argv[0], NULL);
         if (!strcasecmp(ptr, "noload")) {
@@ -435,6 +536,8 @@ int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
     ValkeyModule_FreeDict(ctx, module_event_log);
     ValkeyModule_DictIteratorStop(iter);
     module_event_log = NULL;
+
+    clear_pending_cmd();
 
     return VALKEYMODULE_OK;
 }

@@ -531,6 +531,17 @@ int validateSlotMigrationCanStartOrReply(client *c) {
         addReplyError(c, "Slots are being manually migrated");
         return C_ERR;
     }
+
+#ifdef ENABLE_CLUSTERX_FEATURE
+    if (clusterIsAnySlotExporting()) {
+        addReplyError(c, "There is already a slot migration in progress on this noe.");
+        return C_ERR;
+    }
+    if (clusterIsAnySlotImporting()) {
+        addReplyError(c, "There is already a slot import in progress on this noe.");
+        return C_ERR;
+    }
+#endif
     return C_OK;
 }
 
@@ -808,6 +819,14 @@ slotMigrationJob *createSlotImportJob(client *c,
     job->slot_ranges = slot_ranges;
     job->slot_ranges_str = representSlotRangeList(slot_ranges);
     job->description = generateSlotMigrationJobDescription(job, source_node);
+
+#ifdef ENABLE_CLUSTERX_FEATURE
+    job->is_tracking_only = !c || c->flag.primary || c->id == CLIENT_ID_AOF;
+    if (!job->is_tracking_only) {
+        delKeysNotOwnedByMyself(slot_ranges);
+        serverLog(LL_NOTICE, "Clear keys in slots before receiving data: %s.", job->description);
+    }
+#endif
 
     /* Mark all the slots as importing in the kvstore */
     setSlotImportingStateInAllDbs(slot_ranges, 1);
@@ -1197,6 +1216,13 @@ void clusterCommandMigrateSlots(client *c) {
                                         "I am already migrating slot %d.", j);
                     goto cleanup;
                 }
+#ifdef ENABLE_CLUSTERX_FEATURE
+                clusterNode *migrated_dest = clusterxGetMigratedSlotDest(j);
+                if (migrated_dest) {
+                    addReplyErrorFormat(c, "Slot %d has been migrated to node %.40s", j, migrated_dest->name);
+                    goto cleanup;
+                }
+#endif
             }
         }
 
@@ -1236,6 +1262,10 @@ void clusterCommandMigrateSlots(client *c) {
         slotMigrationJob *job = createSlotExportJob(target_node, slot_ranges);
         listAddNodeHead(new_slot_migrations, job);
         slot_ranges = NULL;
+#ifdef ENABLE_CLUSTERX_FEATURE
+        /* only execute the first slot range migration job */
+        break;
+#endif
     }
 
     /* If we reach here, we have successfully parsed all arguments */
@@ -1472,8 +1502,25 @@ int slotExportTryDoPause(slotMigrationJob *job) {
               "Pausing writes (remaining_repl_size is %lld) to allow slot migration %s to finalize failover.",
               job->client->reply_bytes, job->description);
     job->mf_end = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
+#ifdef ENABLE_CLUSTERX_FEATURE
+    /* set global forbidden_slots */
+    listIter li;
+    listNode *ln;
+    listRewind(job->slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *range = ln->value;
+        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+            dictEntry *de = dictFind(server.cluster->forbidden_slots, (void *)(intptr_t)slot);
+            if (de) {
+                dictSetVal(server.cluster->forbidden_slots, (void *)(intptr_t)slot, server.cluster->myself);
+            }
+        }
+    }
+    serverLog(LL_NOTICE, "Write forbidden_slots set %s for slot migration %s", job->slot_ranges_str, job->description);
+#else
     pauseActions(PAUSE_DURING_SLOT_MIGRATION, job->mf_end,
                  PAUSE_ACTIONS_CLIENT_WRITE_SET);
+#endif
     sendSyncSlotsMessage(job, "PAUSED");
     return C_OK;
 }
@@ -1583,6 +1630,8 @@ int childSnapshotForSyncSlot(rio *aof, slotMigrationJob *job) {
             }
         }
     }
+    /* Restore the db the parent assumes, since it doesn't see the SELECTs above. */
+    if (rewriteSelectDbRio(aof, job->client->db->id) == C_ERR) return C_ERR;
     rioWrite(aof, "*3\r\n", 4);
     rioWriteBulkString(aof, "CLUSTER", 7);
     rioWriteBulkString(aof, "SYNCSLOTS", 9);
@@ -1786,8 +1835,12 @@ void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
 }
 
 bool isSlotExportPauseTimedOut(slotMigrationJob *job) {
+#ifdef ENABLE_CLUSTERX_FEATURE
+    return job->mf_end < mstime();
+#else
     return job->mf_end < mstime() ||
            !getPausedActionsWithPurpose(PAUSE_DURING_SLOT_MIGRATION);
+#endif
 }
 
 /* Revalidate that the migration's slots are still owned by ourselves, or fail
@@ -1983,6 +2036,108 @@ void updateSlotMigrationJobStatusMessage(slotMigrationJob *job, char *message) {
     if (old_status) sdsfree(old_status);
 }
 
+void clusterxCheckTargetImportResponse(connection *conn) {
+    client *c = (client *)connGetPrivateData(conn);
+    slotMigrationJob *job = c->slot_migration_job;
+    if (c->flag.close_asap || !isSlotMigrationJobInProgress(job)) {
+        return;
+    }
+
+    sds err = receiveSynchronousResponse(conn);
+    if (err == NULL) {
+        finishSlotMigrationJob(job,
+            SLOT_MIGRATION_JOB_FAILED,
+            "Target node did not respond to IMPORT-SUCCESS");
+        return;
+    }
+    if (err[0] == '-') {
+        sds status_msg = sdscatfmt(sdsempty(),
+            "Target node response error to IMPORT-SUCCESS cmd: %s", err);
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, status_msg);
+        sdsfree(err);
+        sdsfree(status_msg);
+        return;
+    }
+    sdsfree(err);
+
+    /* Record the exported slots as migrated so that getNodeByQuery()
+     * redirects clients to the new owner with MOVED until the controller
+     * refreshes the topology through CLUSTERX SETNODES.
+     * The recorded value is the target node, which is what getMigratedSlotDest() returns. */
+    clusterNode *target_node = clusterLookupNode(job->target_node_name, CLUSTER_NAMELEN);
+    listIter li;
+    listNode *ln;
+    listRewind(job->slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *range = ln->value;
+        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+            dictEntry *de = dictFind(server.cluster->migrated_slots, (void *)(intptr_t)slot);
+            if (de) {
+                dictSetVal(server.cluster->migrated_slots, de, target_node);
+            } else {
+                dictAdd(server.cluster->migrated_slots, (void *)(intptr_t)slot, target_node);
+            }
+        }
+    }
+    serverLog(LL_NOTICE, "Set the migrated_slots as %s on source node", job->slot_ranges_str);
+    connSetReadHandler(conn, readQueryFromClient);
+    finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
+    clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+}
+
+static void clusterxReplyAndFinishImportJob(client *c,
+    robj *reply, slotMigrationJobState state, char *message) {
+    slotMigrationJob *job = c->slot_migration_job;
+    int old_pushing = c->flag.pushing;
+    c->flag.pushing = 1;
+    addReply(c, reply);
+    c->flag.pushing = old_pushing;
+    if (clientHasPendingReplies(c)) {
+        writeToClient(c);
+    }
+
+    job->client = NULL;
+    c->slot_migration_job = NULL;
+    finishSlotMigrationJob(job, state, message);
+}
+
+/* Sent by the source to the target to finish the import job. */
+static void clusterxCommandSyncSlotsImportSuccess(client *c) {
+    if (!c->slot_migration_job) {
+        addReplyError(c, "CLUSTER SYNCSLOTS IMPORT-SUCCESS should only be used by slot migration clients");
+        return;
+    }
+    serverAssert(isSlotMigrationJobInProgress(c->slot_migration_job));
+    if (c->slot_migration_job->state != SLOT_IMPORT_FAILOVER_GRANTED) {
+        serverLog(LL_WARNING, "Received CLUSTER SYNCSLOTS IMPORT-SUCCESS from slot "
+            "migration %s, but we are not in the expected SLOT_IMPORT_FAILOVER_GRANTED state. Failing migration.",
+            c->slot_migration_job->description);
+        clusterxReplyAndFinishImportJob(c, shared.err, SLOT_MIGRATION_JOB_FAILED, "Unexpected state machine transition");
+        return;
+    }
+
+    /* Record the imported slots so a later CLUSTERX SETNODES ownership refresh
+     * can reconcile the migration outcome. The slots are now owned by us.*/
+    listIter li;
+    listNode *ln;
+    listRewind(c->slot_migration_job->slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *range = ln->value;
+        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+            dictEntry *de = dictFind(server.cluster->imported_slots, (void *)(intptr_t)slot);
+            if (de) {
+                dictSetVal(server.cluster->imported_slots, de, server.cluster->myself);
+            } else {
+                dictAdd(server.cluster->imported_slots, (void *)(intptr_t)slot, server.cluster->myself);
+            }
+        }
+    }
+
+    /* Reply with a single-line +OK so the source's synchronous reader can progress
+     * the export to success, then finish the import job. */
+    clusterxReplyAndFinishImportJob(c, shared.ok, SLOT_MIGRATION_JOB_SUCCESS, NULL);
+}
+
 /* proceedWithSlotMigration contains the main logic for driving the slot
  * migration state machine. */
 void proceedWithSlotMigration(slotMigrationJob *job) {
@@ -2003,6 +2158,10 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             /* Waiting for FAILOVER-GRANTED response */
             return;
         case SLOT_IMPORT_FAILOVER_GRANTED:
+#ifdef ENABLE_CLUSTERX_FEATURE
+            /* Waiting for the 'CLUSTER SYNCSLOTS IMPORT-SUCCESS' command from source node */
+            return;
+#else
             if (!server.debug_slot_migration_prevent_failover) {
                 performSlotImportJobFailover(job);
 
@@ -2013,6 +2172,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                 finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
             }
             return;
+#endif
         case SLOT_IMPORT_FINISHED_CLEANING_UP:
             serverLog(LL_NOTICE, "Cleaning up slot migration %s after %s", job->description,
                       slotMigrationJobStateToString(job->post_cleanup_state));
@@ -2134,6 +2294,14 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             return;
         case SLOT_EXPORT_FAILOVER_GRANTED:
             if (isSlotExportPauseTimedOut(job)) {
+#ifdef ENABLE_CLUSTERX_FEATURE
+                serverLog(LL_WARNING, "Timed out to request target to finish the slots migration %s",
+                          job->description);
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                       "Unpaused before migration completed "
+                                       "(target cannot reply ok to IMPORT-SUCCESS)");
+                return;
+#else
                 /* Although we make strong efforts to ensure all data is
                  * transferred, we do need to eventually unpause if the target
                  * node does not claim ownership in time. Some scenarios that
@@ -2161,7 +2329,17 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                                        "(migration may have succeeded with "
                                        "lost writes)");
                 return;
+#endif
             }
+#ifdef ENABLE_CLUSTERX_FEATURE
+            /* send "cluster syncslots IMPORT-SUCCESS" cmd to target, then check the response in
+             * clusterxCheckTargetImportResponse.
+             * If response OK, set the global migrated_slots as job->slot_ranges, then migrating success.
+             * If response ERR, release the global forbidden_slots, then migrating failed. */
+            sendSyncSlotsMessage(job, "IMPORT-SUCCESS");
+            connSetReadHandler(job->client->conn, clusterxCheckTargetImportResponse);
+            return;
+#else
             bool migration_done;
             if (checkSlotExportOwnership(job, &migration_done) == C_ERR) {
                 finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
@@ -2172,6 +2350,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                 finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
             }
             return;
+#endif
 
         /* Terminal states */
         case SLOT_MIGRATION_JOB_SUCCESS:
@@ -2353,6 +2532,26 @@ void finishSlotMigrationJob(slotMigrationJob *job,
         job->mf_end = 0;
         slotExportTryUnpause();
     }
+
+#ifdef ENABLE_CLUSTERX_FEATURE
+    if (job->type == SLOT_MIGRATION_EXPORT &&
+        (state == SLOT_MIGRATION_JOB_SUCCESS || state == SLOT_MIGRATION_JOB_FAILED)) {
+        listIter li;
+        listNode *ln;
+        listRewind(job->slot_ranges, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotRange *range = ln->value;
+            for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+                dictDelete(server.cluster->forbidden_slots, (void *)(intptr_t)slot);
+            }
+        }
+        serverLog(state == SLOT_MIGRATION_JOB_FAILED ? LL_WARNING : LL_NOTICE,
+              "Slot migration %s finished. State: %s, Released the forbidden_slots: %s",
+              job->description,
+              slotMigrationJobStateToString(state),
+              job->slot_ranges_str);
+    }
+#endif
 
     /* Imports that are not successful on primaries need to be cleaned up (if
      * they haven't already). The only exception is if we finish a migration
@@ -2662,6 +2861,11 @@ void clusterCommandSyncSlots(client *c) {
         clusterCommandSyncSlotsCapa(c);
         return;
     }
+    if (!strcasecmp(objectGetVal(c->argv[2]), "import-success")) {
+        /* CLUSTER SYNCSLOTS IMPORT-SUCCESS */
+        clusterxCommandSyncSlotsImportSuccess(c);
+        return;
+    }
     if (c->slot_migration_job &&
         isSlotMigrationJobInProgress(c->slot_migration_job)) {
         serverLog(LL_WARNING, "Received unknown SYNCSLOTS subcommand from "
@@ -2673,4 +2877,29 @@ void clusterCommandSyncSlots(client *c) {
         return;
     }
     addReplyErrorObject(c, shared.syntaxerr);
+}
+
+sds clusterxGenSlotMigrationInfoString(sds info) {
+    listNode *first = listFirst(server.cluster->slot_migration_jobs);
+    if (!first) return info;
+    slotMigrationJob *job = listNodeValue(first);
+    if (!job) return info;
+
+
+    if (job->type == SLOT_MIGRATION_EXPORT) {
+        info = sdscatprintf(info,
+            "migrating_job_name:%.40s\r\n"
+            "migrating_slot(s):%s\r\n"
+            "migrating_state:%s\r\n"
+            "destination_node:%.40s\r\n",
+            job->name, job->slot_ranges_str, slotMigrationJobStateToString(job->state), job->target_node_name);
+    } else {
+        info = sdscatprintf(info,
+            "migrating_job_name:%.40s\r\n"
+            "importing_slot(s):%s\r\n"
+            "import_state:%s\r\n"
+            "source_node:%.40s\r\n",
+            job->name, job->slot_ranges_str, slotMigrationJobStateToString(job->state), job->source_node_name);
+    }
+    return info;
 }

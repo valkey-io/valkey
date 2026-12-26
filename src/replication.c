@@ -1589,10 +1589,22 @@ void replconfCommand(client *c) {
             }
 
             clusterNode *n = clusterLookupNode(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])));
+#ifdef ENABLE_CLUSTERX_FEATURE
+            if (!n || !clusterNodeIsReplica(n) || n->replicaof != server.cluster->myself) {
+                serverLog(LL_NOTICE, "Rejecting replication from node %s: not a replica of me in the current topology",
+                    (char *)objectGetVal(c->argv[j + 1]));
+                addReplyErrorFormat(c, "Node %s is not a replica of me in the current cluster topology",
+                    (char *)objectGetVal(c->argv[j + 1]));
+                freeClientAsync(c);
+                return;
+            }
+#else
             if (!n) {
                 addReplyErrorFormat(c, "Unknown node %s", (char *)objectGetVal(c->argv[j + 1]));
                 return;
             }
+#endif
+
 
             if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
             c->repl_data->replica_nodeid = sdsdup(objectGetVal(c->argv[j + 1]));
@@ -3128,9 +3140,16 @@ static int dualChannelReplHandleHandshake(connection *conn, sds *err) {
     }
     /* Send replica listening port to primary for clarification */
     sds portstr = getReplicaPortString();
-    /* Also inform the primary of our (replica) version */
-    *err = sendCommand(conn, "REPLCONF", "capa", "eof", "rdb-only", "1", "rdb-channel", "1", "listening-port", portstr,
-                       "version", VALKEY_VERSION, NULL);
+    if (server.cluster_enabled) {
+        sds nodeid = sdsnewlen(server.cluster->myself->name, CLUSTER_NAMELEN);
+        *err = sendCommand(conn, "REPLCONF", "capa", "eof", "rdb-only", "1", "rdb-channel", "1", "listening-port", portstr,
+                           "version", VALKEY_VERSION, "set-cluster-node-id", nodeid, NULL);
+    } else {
+        /* Also inform the primary of our (replica) version */
+        *err = sendCommand(conn, "REPLCONF", "capa", "eof", "rdb-only", "1", "rdb-channel", "1", "listening-port", portstr,
+                           "version", VALKEY_VERSION, NULL);
+    }
+
     sdsfree(portstr);
     if (*err) {
         dualChannelServerLog(LL_WARNING, "Sending command to primary in dual channel replication handshake: %s", *err);

@@ -40,4 +40,6 @@ void clusterCleanSlotImportsAfterLoad(void);
 int clusterRDBSaveSlotImports(rio *rdb, int rdbver);
 int clusterRDBLoadSlotImport(rio *rdb);
 
+sds clusterxGenSlotMigrationInfoString(sds info);
+
 #endif /* __CLUSTER_MIGRATESLOTS_H */

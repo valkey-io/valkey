@@ -506,6 +506,9 @@ struct clusterState {
 
     /* ClusterX */
     uint64_t topologyVersion;
+    dict *migrated_slots;
+    dict *imported_slots;
+    dict *forbidden_slots;
 };
 
 #endif // CLUSTER_LEGACY_H

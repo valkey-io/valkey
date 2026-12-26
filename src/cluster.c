@@ -1100,20 +1100,35 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
         return NULL;
     }
 
+    uint64_t cmd_flags = getCommandFlags(c);
+
     /* If we are migrating or importing this slot, we need to check
      * if we have all the keys in the request (the only way we
      * can safely serve the request, otherwise we return a TRYAGAIN
      * error). To do so we set the importing/migrating state and
      * increment a counter for every missing key. */
     if (clusterNodeIsPrimary(myself) || c->flag.readonly) {
+#ifdef ENABLE_CLUSTERX_FEATURE
+        clusterNode *migrated_dest = (n == myself) ? clusterxGetMigratedSlotDest(c->slot) : NULL;
+        if (migrated_dest) {
+            if (error_code) *error_code = CLUSTER_REDIR_MOVED;
+            return migrated_dest;
+        }
+        if (clusterxGetImportedSlotSource(c->slot) != NULL) {
+            if (error_code) *error_code = CLUSTER_REDIR_NONE;
+            return myself;
+        }
+        if ((cmd_flags & CMD_WRITE) && isSlotWriteForbidden(c->slot)) {
+            if (error_code) *error_code = CLUSTER_REDIR_UNSTABLE;
+            return NULL;
+        }
+#endif
         if (n == clusterNodeGetPrimary(myself) && getMigratingSlotDest(c->slot) != NULL) {
             migrating_slot = 1;
         } else if (getImportingSlotSource(c->slot) != NULL) {
             importing_slot = 1;
         }
     }
-
-    uint64_t cmd_flags = getCommandFlags(c);
 
     /* Only valid for sharded pubsub as regular pubsub can operate on any node and bypasses this layer. */
     int pubsubshard_included =

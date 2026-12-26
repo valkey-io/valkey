@@ -160,7 +160,11 @@ int clusterAddSlot(clusterNode *n, int slot);
 int clusterBumpConfigEpochWithoutConsensus(void);
 void clusterDoBeforeSleep(int flags);
 
+/* ClusterX */
 int setClusterNodes(client *c, sds nodes_str, long long version);
 int parseClusterNodes(client *c, sds nodes_str, dict *new_nodes, char slots_nodes[][CLUSTER_NAMELEN]);
+clusterNode *clusterxGetMigratedSlotDest(int slot);
+clusterNode *clusterxGetImportedSlotSource(int slot);
+int isSlotWriteForbidden(int slot);
 
 #endif /* __CLUSTER_H */

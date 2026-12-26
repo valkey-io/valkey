@@ -1530,6 +1530,9 @@ void clusterInit(void) {
     server.cluster->currentEpoch = 0;
 #ifdef ENABLE_CLUSTERX_FEATURE
     server.cluster->state = CLUSTER_OK;
+    server.cluster->migrated_slots = dictCreate(&clusterSlotDictType);
+    server.cluster->imported_slots = dictCreate(&clusterSlotDictType);
+    server.cluster->forbidden_slots = dictCreate(&clusterSlotDictType);
 #else
     server.cluster->state = CLUSTER_FAIL;
 #endif
@@ -6792,6 +6795,9 @@ void clusterxCron(void) {
 
     clusterxDisconnectStaleReplicas();
 
+    /* Drive in progress slot import/export links. */
+    clusterSlotMigrationCron();
+
     /* Clear so clusterNodeCronHandleReconnect can count the number of nodes in PFAIL. */
     server.cluster->stats_pfail_nodes = 0;
     /* Run through some of the operations we want to do on each cluster node. */
@@ -6913,7 +6919,8 @@ void clusterxCron(void) {
 /* This is executed 10 times every second */
 void clusterCron(void) {
 #ifdef ENABLE_CLUSTERX_FEATURE
-    return clusterxCron();
+    clusterxCron();
+    return;
 #endif
 
     dictIterator *di;
@@ -8196,6 +8203,12 @@ sds genClusterInfoString(sds info) {
     info = sdscatfmt(info, "total_cluster_links_buffer_limit_exceeded:%U\r\n",
                      (unsigned long long)server.cluster->stat_cluster_links_buffer_limit_exceeded);
 
+#ifdef ENABLE_CLUSTERX_FEATURE
+    if (listLength(server.cluster->slot_migration_jobs) > 0) {
+        info = clusterxGenSlotMigrationInfoString(info);
+    }
+#endif
+
     return info;
 }
 
@@ -8722,8 +8735,7 @@ int clusterCommandSpecial(client *c) {
         !strcasecmp(objectGetVal(c->argv[1]), "forget") || !strcasecmp(objectGetVal(c->argv[1]), "replicate") ||
         !strcasecmp(objectGetVal(c->argv[1]), "failover") || !strcasecmp(objectGetVal(c->argv[1]), "set-config-epoch") ||
         !strcasecmp(objectGetVal(c->argv[1]), "reset") || !strcasecmp(objectGetVal(c->argv[1]), "flushslot") ||
-        !strcasecmp(objectGetVal(c->argv[1]), "migrateslots") || !strcasecmp(objectGetVal(c->argv[1]), "cancelslotmigrations") ||
-        !strcasecmp(objectGetVal(c->argv[1]), "syncslots")) {
+        !strcasecmp(objectGetVal(c->argv[1]), "cancelslotmigrations")) {
         addReplyError(c, "Command is not supported in clusterx feature mode");
         return 1;
     }
@@ -9487,6 +9499,40 @@ int setClusterNodes(client *c, sds nodes_str, long long version) {
         server.cluster->slots[i] = clusterLookupNode(slots_nodes[i], CLUSTER_NAMELEN);
     }
 
+    clusterUpdateSlotExportsOnOwnershipChange();
+    clusterUpdateSlotImportsOnOwnershipChange();
+    {
+        dictIterator *di = dictGetSafeIterator(server.cluster->migrated_slots);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            int slot = (int)(uintptr_t)dictGetKey(de);
+            if (server.cluster->slots[slot] == server.cluster->myself) {
+                clusterNode *old_dest = dictGetVal(de);
+                clusterNode *new_dest = old_dest ? clusterLookupNode(old_dest->name, CLUSTER_NAMELEN) : NULL;
+                dictSetVal(server.cluster->migrated_slots, de, new_dest);
+                continue;
+            }
+            serverLog(LL_NOTICE, "Deleting keys in migrated slot %d on node %.40s", slot, server.cluster->myself->name);
+            delKeysInSlot(slot, 1, true, false);
+            dictDelete(server.cluster->migrated_slots, (void *)(intptr_t)slot);
+        }
+        dictReleaseIterator(di);
+    }
+    /* resolve imported_slots */
+    {
+        dictIterator *di = dictGetSafeIterator(server.cluster->imported_slots);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            int slot = (int)(uintptr_t)dictGetKey(de);
+            if (server.cluster->slots[slot] == server.cluster->myself) {
+                dictDelete(server.cluster->imported_slots, (void *)(intptr_t)slot);
+                continue;
+            }
+            dictSetVal(server.cluster->imported_slots, de, server.cluster->myself);
+        }
+        dictReleaseIterator(di);
+    }
+
     clusterCloseAllSlots();
 
     if (old_nodes) {
@@ -9497,7 +9543,10 @@ int setClusterNodes(client *c, sds nodes_str, long long version) {
         replicationUnsetPrimary();
     } else {
         if (myself->replicaof) {
-            replicationSetPrimary(myself->replicaof->ip, getNodeDefaultReplicationPort(myself->replicaof), 0, true);
+            int repl_port = getNodeDefaultReplicationPort(myself->replicaof);
+            if (server.primary_host == NULL || server.primary_port != repl_port || strcmp(server.primary_host, myself->replicaof->ip) != 0) {
+                replicationSetPrimary(myself->replicaof->ip, repl_port, 0, true);
+            }
         }
     }
 
@@ -9686,4 +9735,18 @@ int parseClusterNodes(client *c, sds nodes_str, dict *new_nodes, char slots_node
 checkerr:
     sdsfreesplitres(lines, totlines);
     return C_ERR;
+}
+
+clusterNode *clusterxGetMigratedSlotDest(int slot) {
+    dictEntry *de = dictFind(server.cluster->migrated_slots, (void *)(intptr_t)slot);
+    return de ? dictGetVal(de) : NULL;
+}
+
+clusterNode *clusterxGetImportedSlotSource(int slot) {
+    dictEntry *de = dictFind(server.cluster->imported_slots, (void *)(intptr_t)slot);
+    return de ? dictGetVal(de) : NULL;
+}
+
+int isSlotWriteForbidden(int slot) {
+    return dictFind(server.cluster->forbidden_slots, (void *)(intptr_t)slot) != NULL;
 }

@@ -57,8 +57,9 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
 static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
 
 
-/* A list, set, sorted set or hash with no elements. Such a key exists only
- * while the command that emptied it notifies, before it deletes the key. */
+/* Identifies a list, set, sorted set or hash with no elements. Such a key is
+ * only in the database briefly, so this supports checks to prevent problems
+ * in accessing this key. */
 int isEmptyCollection(robj *o) {
     switch (o->type) {
     case OBJ_LIST: return listTypeLength(o) == 0;
@@ -119,8 +120,7 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         }
     }
 
-    /* A read from a module callback can see a collection that the command
-     * being notified has just emptied: treat it as missing. */
+    /* Read from a module callback should treat empty collections as missing */
     if (val && !(flags & LOOKUP_WRITE) && server.in_keyspace_notification && isEmptyCollection(val)) val = NULL;
 
     if (val) {

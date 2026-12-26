@@ -126,7 +126,9 @@ void notifyKeyspaceEvent(int type, char *event, robj *key, int dbid) {
          * so subscribers are notified for every write regardless of config or origin, and a
          * module that blocks the client from its callback can engage the deferred-reply buffer
          * before the reply is committed. */
+        server.in_keyspace_notification++;
         moduleNotifyKeyspaceEvent(type, event, key, dbid);
+        server.in_keyspace_notification--;
         if (c) {
             c->flag.keyspace_notified = 1;
             commitDeferredReplyBuffer(c, 1);

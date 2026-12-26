@@ -946,7 +946,8 @@ start_server {tags {"cli external:skip logreqres:skip"} overrides {enable-script
         set scriptfile [write_tmpfile "return server.call('set', KEYS\[1\], 'bar')"]
         test_defer [list file delete $scriptfile]
         foreach opt {--ldb --ldb-sync-mode} {
-            catch {run_cli $opt --eval $scriptfile foo} err
+            catch {run_cli $opt --eval $scriptfile foo} err options
+            assert_match "CHILDSTATUS * 1" [dict get $options -errorcode]
             assert_match "*Can't start debugging session: *enable-script-debug*" $err
             assert_equal 0 [r exists foo]
         }

@@ -48,6 +48,7 @@ tags {"benchmark network external:skip logreqres:skip"} {
             # The PUSH must not finish the request before its error reply.
             assert_equal 1 $result
             assert_match {*push-test-command-error*} $output
+            assert_no_match {*Could not fetch server CONFIG*} $output
         }
 
         test {benchmark: single request completes across write retries} {

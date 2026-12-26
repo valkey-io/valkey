@@ -42,22 +42,6 @@ proc assert_reads_after_emptying {enc setup triggers reads} {
     }
 }
 
-# Helper: Asserts that no list, set, sorted set or hash is stored without elements
-proc assert_no_empty_collections {context} {
-    foreach k [r keys *] {
-        switch [r type $k] {
-            list {set n [r llen $k]}
-            set {set n [r scard $k]}
-            zset {set n [r zcard $k]}
-            hash {set n [r hlen $k]}
-            default {set n 1}
-        }
-        if {$n == 0} {
-            fail "$context: '$k' is stored as an empty [r type $k]"
-        }
-    }
-}
-
 tags "modules" {
     start_server [list overrides [list loadmodule "$testmodule"]] {
 

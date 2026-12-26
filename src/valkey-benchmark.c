@@ -721,7 +721,8 @@ static long long acquireTokenOrWait(int tokens) {
         }
 
         next_epoch = now_epoch + 1000000;
-        min_time = next_epoch - time_per_burst;
+        // The clock can be lower than the burst time if the host has just booted.
+        min_time = next_epoch > time_per_burst ? next_epoch - time_per_burst : 0;
 
         if (min_time > last_time_ns) { // if the last time is too old, reset it
             new_time = min_time + (time_per_token * tokens);

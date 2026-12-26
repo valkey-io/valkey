@@ -284,16 +284,14 @@ changes are infrequent.
 ## PROPOSE and Leader Validation
 
 Followers forward proposals to the leader using the PROPOSE message,
-sent on the outbound link to the leader. The leader accepts
-proposals with best effort pre-validations — it appends them to the log and
-replicates them. Authoritative validation happens at apply time, where the apply
-function can detect conflicts and treat them as no-ops.
+sent on the outbound link to the leader. The leader pre-validates each
+proposal before appending it to the log. On a shard epoch conflict, the
+leader rejects the proposal and tells the proposer which log index to
+apply before retrying.
 
-This design simplifies the leader: it doesn't need to understand the
-semantics of each entry type. The leader is a pure log replication
-engine. The apply function on each node independently resolves
-conflicts using the same deterministic logic, ensuring all nodes
-converge to the same state.
+Apply-time validation remains authoritative. Each node resolves conflicts
+using the same deterministic logic, ensuring all nodes converge to the
+same state.
 
 ### Proposal retry on leader change
 
@@ -1014,11 +1012,12 @@ the entry is stale and is ignored.
 Epoch validation happens at two points:
 
 1. **Pre-validation on the leader** — before appending to the log.
-   This is a best-effort optimization that rejects obviously stale
-   proposals early, saving log space and replication bandwidth. It
-   performs a read-only check without bumping the applied epoch.
-   The leader also considers unapplied entries that would advance the
-   shard epoch (`FAILOVER`, `SET_REPLICA_OF`, `NODE_FORGET`).
+   A read-only check without bumping the applied epoch. The leader also
+   considers unapplied entries that would advance the shard epoch
+   (`FAILOVER`, `SET_REPLICA_OF`, `NODE_FORGET`), so it can reject a
+   proposal that would have applied if such an entry is later skipped.
+   The rejection tells the proposer which index to apply before it
+   retries (see Retry on stale epoch).
    `SLOT_CHANGE` only checks the epoch, so concurrent slot moves still pass.
 
 2. **Apply-time validation** — the authoritative check. Each apply

@@ -446,7 +446,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
-    if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_LIST | VALKEYMODULE_NOTIFY_SET | VALKEYMODULE_NOTIFY_ZSET | VALKEYMODULE_NOTIFY_HASH | VALKEYMODULE_NOTIFY_EXPIRED, KeySpace_NotificationTrigger) != VALKEYMODULE_OK) {
+    if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_LIST | VALKEYMODULE_NOTIFY_SET | VALKEYMODULE_NOTIFY_ZSET | VALKEYMODULE_NOTIFY_HASH | VALKEYMODULE_NOTIFY_EXPIRED | VALKEYMODULE_NOTIFY_NEW, KeySpace_NotificationTrigger) != VALKEYMODULE_OK) {
         return VALKEYMODULE_ERR;
     }
 

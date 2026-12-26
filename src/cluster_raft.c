@@ -6040,8 +6040,10 @@ static void clusterRaftSetReplicaOf(clusterNode *primary,
     sdsfree(entry);
 }
 
-/* Called only after applying the conflicting index. A NULL entry completes
- * the request, successfully if there is no work left, otherwise with *error. */
+/* Recheck a request and rebuild its entry after applying the conflicting
+ * index. Returns the entry to propose. If NULL is returned and *error
+ * is set to non-NULL, the request is no longer valid. If NULL is returned
+ * and *error is set to NULL, it's successful and there's no work left. */
 static sds raftRebuildProposal(raftPendingProposal *pp, sds *error) {
     clusterNode *target = NULL;
     if (pp->target[0]) {

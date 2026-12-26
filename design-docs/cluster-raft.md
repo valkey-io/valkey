@@ -1031,8 +1031,8 @@ Epoch validation happens at two points:
 After applying the conflicting index, the proposer rechecks the original
 request against its current state. For example, `ADDSLOTS 42` and
 `SETSLOT 42 NODE <myself>` can produce the same entry. If we now own slot
-42, the former reports a busy slot and the latter can succeed through
-the usual `UNCHANGED` path.
+42, the former reports a busy slot and the latter can succeed without
+a change, since the slot is already ours.
 
 If the checks pass, the proposer rebuilds the entry using the current
 source owner and shard epochs. A skipped or overwritten entry can leave

@@ -70,6 +70,11 @@ system-wide setting with the following commands:
 * `ulimit -Sn 100000 # This will only work if hard limit is big enough.`
 * `sysctl -w fs.file-max=100000`
 
+A valid file descriptor number can exceed the initially allocated event-loop
+capacity even when the client count is below `maxclients`. Valkey can grow the
+event loop on demand, subject to available memory and polling backend limits.
+This does not change the configured client limit.
+
 ### Reserved Connections for Priority Clients
 
 Starting with Valkey 9.2, you can reserve part of the `maxclients` capacity for critical administrative traffic, such as control plane or monitoring connections, so that operators are not locked out when the number of connections reaches `maxclients`.

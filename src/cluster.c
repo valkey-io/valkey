@@ -515,7 +515,6 @@ const char **clusterDebugCommandExtendedHelp(void) {
 
 /* Change slot ownerships. */
 void clusterSlotChange(slotRange *ranges, int numranges, clusterNode *target, clusterSlotChangeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error)) {
-    serverAssert(numranges > 0 || (!ranges && !target));
     clusterCurrentBus->slotChange(ranges, numranges, target, recheck, ctx, callback);
 }
 
@@ -2191,8 +2190,25 @@ void clusterCommand(client *c) {
         if (myself->numslots == 0) {
             addReply(c, shared.ok);
         } else {
+            /* Build ranges from all slots owned by myself. */
+            slotRange *ranges = zmalloc(sizeof(slotRange) * myself->numslots);
+            int numranges = 0, in_range = 0;
+            for (int j = 0; j < CLUSTER_SLOTS; j++) {
+                if (clusterNodeCoversSlot(myself, j)) {
+                    if (!in_range) {
+                        ranges[numranges].start_slot = j;
+                        in_range = 1;
+                    }
+                    ranges[numranges].end_slot = j;
+                } else if (in_range) {
+                    numranges++;
+                    in_range = 0;
+                }
+            }
+            if (in_range) numranges++;
             void *h = blockClientAsync(c);
-            clusterSlotChange(NULL, 0, NULL, checkFlushSlots, h, clusterCommandCompletion);
+            clusterSlotChange(ranges, numranges, NULL, checkFlushSlots, h, clusterCommandCompletion);
+            zfree(ranges);
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "setslot") && c->argc >= 4) {
         /* CLUSTER SETSLOT <slot> MIGRATING|IMPORTING|NODE <node-id>

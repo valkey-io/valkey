@@ -5259,7 +5259,6 @@ static void clusterLegacySlotChange(slotRange *ranges, int numranges, clusterNod
 
     clusterNode *my_primary = clusterNodeGetPrimary(myself);
     int num_slots_before = my_primary->numslots;
-    if (numranges == 0) clusterDelNodeSlots(myself);
     for (int i = 0; i < numranges; i++) {
         for (int j = ranges[i].start_slot; j <= ranges[i].end_slot; j++) {
             if (target) {

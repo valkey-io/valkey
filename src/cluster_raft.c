@@ -5344,11 +5344,6 @@ static sds raftBuildSlotChange(slotRange *ranges, int numranges, clusterNode *ta
 /* Invoked for slot assignments and slot migrations (ADDSLOTS, SETSLOT, etc.) */
 static void clusterRaftSlotChange(slotRange *ranges, int numranges, clusterNode *target, clusterSlotChangeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error)) {
     clusterRaftState *rs = RAFT_STATE();
-    slotRange all = {0, CLUSTER_SLOTS - 1};
-    if (!numranges) { /* Unassign every slot we own, including on retry. */
-        ranges = &all;
-        numranges = 1;
-    }
 
     /* Singleton with empty log: apply locally without proposing.
      * The entries will be proposed when the first node joins. Until then

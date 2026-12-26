@@ -120,8 +120,7 @@ typedef struct clusterBusType {
     /* Slot ownership changes — called from cluster commands and slot migration.
      * Assigns or unassigns slots specified by an array of slot ranges. If
      * target is non-NULL, slots are assigned to target. If target is NULL,
-     * slots are unassigned (zero ranges means all slots owned by myself).
-     * If the target is myself and the slots were being
+     * slots are unassigned. If the target is myself and the slots were being
      * imported, the implementation handles finalization (e.g. epoch bump and
      * broadcast in the legacy protocol). The ctx pointer is passed through
      * to the callback, which is called when the change is applied.

@@ -2051,7 +2051,7 @@ test "Raft proto: a stale SLOT_CHANGE rechecks the original command and ranges" 
     }
 }
 
-test "Raft proto: a stale FLUSHSLOTS includes newly acquired slots" {
+test "Raft proto: a stale FLUSHSLOTS only unassigns original slots we still own" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard
         raft_send $fd "AE $leader 1 3 1 5 0 2\n1 SLOT_CHANGE - 0 $leader 0 0\n1 SLOT_CHANGE - 0 $self 0 1-2"
@@ -2061,16 +2061,19 @@ test "Raft proto: a stale FLUSHSLOTS includes newly acquired slots" {
         $rd CLUSTER FLUSHSLOTS
         set original "SLOT_CHANGE $self 0 - 0 1-2"
         assert_equal "PROPOSE $original" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
-        raft_send $fd "REJECT conflict 7 $original"
+        raft_send $fd "REJECT conflict 8 $original"
 
-        # We gained slot 3 before a new replica bumped our shard epoch.
-        raft_send $fd "AE $leader 1 5 1 7 0 2\n1 SLOT_CHANGE - 0 $self 0 3\n1 SET_REPLICA_OF $peer $peer_shard 0 $self $shard 0"
-        set rebuilt "SLOT_CHANGE $self 1 - 0 1-3"
+        # We lost slot 1 and gained slot 3 before a new replica bumped our shard epoch.
+        set entries [list "1 SLOT_CHANGE $self 0 $leader 0 1" \
+                          "1 SLOT_CHANGE - 0 $self 0 3" \
+                          "1 SET_REPLICA_OF $peer $peer_shard 0 $self $shard 0"]
+        raft_send $fd "AE $leader 1 5 1 8 0 3\n[join $entries \n]"
+        set rebuilt "SLOT_CHANGE $self 1 - 0 2"
         assert_equal "PROPOSE $rebuilt" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
-        raft_send $fd "AE $leader 1 7 1 8 0 1\n1 $rebuilt"
+        raft_send $fd "AE $leader 1 8 1 9 0 1\n1 $rebuilt"
         assert_equal OK [$rd read]
-        assert_equal {} [dict get [cluster_get_myself 0] slots]
-        assert_equal 0 [dict get [cluster_get_node_by_id 0 $leader] slots]
+        assert_equal 3 [dict get [cluster_get_myself 0] slots]
+        assert_equal {0-1} [dict get [cluster_get_node_by_id 0 $leader] slots]
         $rd close
         close $fd
         close $out

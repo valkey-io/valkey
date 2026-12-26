@@ -175,7 +175,7 @@ struct ValkeyModule;
 #define CONFIG_DEFAULT_PID_FILE "/var/run/valkey.pid"
 #define CONFIG_DEFAULT_BINDADDR_COUNT 2
 #define CONFIG_DEFAULT_BINDADDR \
-    {"*", "-::*"}
+    { "*", "-::*" }
 #define CONFIG_BINDADDR_MAX 16
 #define CONFIG_MIN_RESERVED_FDS 32
 #define CONFIG_DEFAULT_PROC_TITLE_TEMPLATE "{title} {listen-addr} {server-mode}"
@@ -1772,7 +1772,8 @@ typedef struct rdbSaveInfo {
     long long repl_offset;                /* Replication offset. */
 } rdbSaveInfo;
 
-#define RDB_SAVE_INFO_INIT {-1, 0, "0000000000000000000000000000000000000000", -1}
+#define RDB_SAVE_INFO_INIT \
+    { -1, 0, "0000000000000000000000000000000000000000", -1 }
 
 struct malloc_stats {
     size_t zmalloc_used;
@@ -2151,13 +2152,13 @@ struct valkeyServer {
     durationStats duration_stats[EL_DURATION_TYPE_NUM];
 
     /* Configuration */
-    int verbosity;               /* Loglevel verbosity */
-    int hide_user_data_from_log; /* Hide or redact user data, or data that may contain user data, from the log. */
-    int maxidletime;             /* Client timeout in seconds */
-    int tcpkeepalive;            /* Set SO_KEEPALIVE if non-zero. */
-    int active_expire_enabled;   /* Can be disabled for testing purposes. */
-    int active_expire_effort;    /* From 1 (default) to 10, active effort. */
-    int lazy_expire_disabled;    /* If > 0, don't trigger lazy expire */
+    int verbosity;                /* Loglevel verbosity */
+    int hide_user_data_from_log;  /* Hide or redact user data, or data that may contain user data, from the log. */
+    int maxidletime;              /* Client timeout in seconds */
+    int tcpkeepalive;             /* Set SO_KEEPALIVE if non-zero. */
+    int active_expire_enabled;    /* Can be disabled for testing purposes. */
+    int active_expire_effort;     /* From 1 (default) to 10, active effort. */
+    int lazy_expire_disabled;     /* If > 0, don't trigger lazy expire */
     int in_keyspace_notification; /* > 0 while module keyspace callbacks or key events run */
     int active_defrag_enabled;
     int skip_checksum_validation;                /* Disable checksum validation for RDB and RESTORE payload. */

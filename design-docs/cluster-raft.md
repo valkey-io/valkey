@@ -284,16 +284,14 @@ changes are infrequent.
 ## PROPOSE and Leader Validation
 
 Followers forward proposals to the leader using the PROPOSE message,
-sent on the outbound link to the leader. The leader accepts
-proposals with best effort pre-validations — it appends them to the log and
-replicates them. Authoritative validation happens at apply time, where the apply
-function can detect conflicts and treat them as no-ops.
+sent on the outbound link to the leader. The leader pre-validates each
+proposal before appending it to the log. On a shard epoch conflict, the
+leader rejects the proposal and tells the proposer which log index to
+apply before retrying.
 
-This design simplifies the leader: it doesn't need to understand the
-semantics of each entry type. The leader is a pure log replication
-engine. The apply function on each node independently resolves
-conflicts using the same deterministic logic, ensuring all nodes
-converge to the same state.
+Apply-time validation remains authoritative. Each node resolves conflicts
+using the same deterministic logic, ensuring all nodes converge to the
+same state.
 
 ### Proposal retry on leader change
 
@@ -1014,11 +1012,12 @@ the entry is stale and is ignored.
 Epoch validation happens at two points:
 
 1. **Pre-validation on the leader** — before appending to the log.
-   This is a best-effort optimization that rejects obviously stale
-   proposals early, saving log space and replication bandwidth. It
-   performs a read-only check without bumping the applied epoch.
-   The leader also considers unapplied entries that would advance the
-   shard epoch (`FAILOVER`, `SET_REPLICA_OF`, `NODE_FORGET`).
+   A read-only check without bumping the applied epoch. The leader also
+   considers unapplied entries that would advance the shard epoch
+   (`FAILOVER`, `SET_REPLICA_OF`, `NODE_FORGET`), so it can reject a
+   proposal that would have applied if such an entry is later skipped.
+   The rejection tells the proposer which index to apply before it
+   retries (see Retry on stale epoch).
    `SLOT_CHANGE` only checks the epoch, so concurrent slot moves still pass.
 
 2. **Apply-time validation** — the authoritative check. Each apply
@@ -1028,20 +1027,23 @@ Epoch validation happens at two points:
 
 ### Retry on stale epoch
 
-Proposals rejected due to a stale shard epoch are automatically retried
-after applying the specified index (up to 10 retries):
+After applying the conflicting index, the proposer rechecks the original
+request against its current state. For example, `ADDSLOTS 42` and
+`SETSLOT 42 NODE <myself>` can produce the same entry. If we now own slot
+42, the former reports a busy slot and the latter can succeed without
+a change, since the slot is already ours.
 
-- **SET_REPLICA_OF / NODE_FORGET / FAILOVER (force) / SLOT_CHANGE** —
-  the proposal is rebuilt with current epoch(s) and re-submitted.
-  If an unapplied entry caused the conflict but was skipped on apply
-  or dropped on leader change, the proposal can retry at the same epoch.
+If the checks pass, the proposer rebuilds the entry using the current
+source owner and shard epochs. A skipped or overwritten entry can leave
+the epoch unchanged. The pending request keeps its original timeout and
+budget of ten conflict retries. A `retry-after` wait for a membership
+change resends the same entry without spending that budget.
 
-- **Automatic failover** — if the FAILOVER proposal is rejected, the
-  failover is re-scheduled (via `todo_schedule_failover`) as long as
-  the primary is still failed. The next attempt uses the current epoch.
-  For automatic failover, no cap on retry attempt to avoid leaderless shard.
-
-Format errors and other terminal rejections are forwarded to the client immediately.
+A stale atomic slot import fails because its handoff may no longer be
+valid. Automatic failover returns to the scheduler, which can try again
+if the primary is still failed. A manual failover requires the original
+primary and shard, and a coordinated failover must still be within its
+pause window at the agreed replication offset.
 
 ### Entries that don't carry an epoch
 

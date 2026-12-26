@@ -123,8 +123,9 @@ typedef struct clusterBusType {
      * slots are unassigned. If the target is myself and the slots were being
      * imported, the implementation handles finalization (e.g. epoch bump and
      * broadcast in the legacy protocol). The ctx pointer is passed through
-     * to the callback, which is called when the change is applied. */
-    void (*slotChange)(slotRange *ranges, int numranges, clusterNode *target, void *ctx, void (*callback)(void *ctx, const char *error));
+     * to the callback, which is called when the change is applied.
+     * For operations taking a recheck, NULL disables retries on conflict. */
+    void (*slotChange)(slotRange *ranges, int numranges, clusterNode *target, clusterSlotChangeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error));
 
     /* True while a slot change affecting our slots may still be applied, e.g.
      * after granting a slot handover whose outcome isn't decided yet. Callers
@@ -148,8 +149,11 @@ typedef struct clusterBusType {
      * change is committed. The ctx pointer is passed through to the completion
      * callback. On success, error is NULL. On failure, error points to an error
      * message string. */
-    void (*forgetNode)(const char *node_id, size_t id_len, void *ctx, void (*callback)(void *ctx, const char *error));
-    void (*setReplicaOf)(clusterNode *primary, void *ctx, void (*callback)(void *ctx, const char *error));
+    void (*forgetNode)(const char *node_id, size_t id_len, clusterForgetNodeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error));
+    void (*setReplicaOf)(clusterNode *primary,
+                         clusterSetReplicaOfRecheck recheck,
+                         void *ctx,
+                         void (*callback)(void *ctx, const char *error));
     void (*failover)(int force, int takeover, void *ctx, void (*callback)(void *ctx, const char *error));
     void (*meet)(const char *ip, int port, int cport, void *ctx, void (*callback)(void *ctx, const char *error));
     void (*resetCluster)(int hard);

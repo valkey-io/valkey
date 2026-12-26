@@ -1842,9 +1842,11 @@ test "Raft proto: a quorum wait preserves all ten epoch retries for FORGET" {
         set entry "NODE_FORGET $leader 0"
         assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
 
-        # FORGET waits for another voter change, then retries at the same shard epoch.
+        # FORGET waits for another voter to join, then retries at the same shard epoch.
+        set peer [string repeat c 40]
+        set peer_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat e 40]"
         raft_send $out "REJECT retry-after 3 $entry"
-        raft_send $fd "AE $leader 1 2 1 3 0 1\n1 DEL_VOTER $node_id"
+        raft_send $fd "AE $leader 1 2 1 3 0 1\n1 NODE_JOIN $peer $peer_addr voter"
         assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
 
         # Index 4 moves the target to a shard with epoch 1. All ten retries remain.
@@ -1856,6 +1858,222 @@ test "Raft proto: a quorum wait preserves all ten epoch retries for FORGET" {
             raft_send $out "REJECT conflict 4 $entry"
         }
         assert_error "*stale shard epoch*" {$rd read}
+        $rd close
+        close $fd
+        close $out
+    }
+}
+
+# Two voters (the fake leader and us) and a learner, through index 3.
+proc raft_join_fake_leader {} {
+    set cport [expr {[srv 0 port] + 10000}]
+    set self [R 0 CLUSTER MYID]
+    set shard [shard_of 0 $self]
+    set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=$shard"
+    set leader [string repeat d 40]
+    set leader_shard [string repeat b 40]
+    set listen [raft_listen leader_port]
+    set addr "127.0.0.1:[expr {$leader_port - 10000}]@$leader_port,,tls-port=0,shard-id=$leader_shard"
+    set cid [CI 0 cluster_raft_cluster_id]
+    set fd [raft_connect_fake_node 127.0.0.1 $cport $leader $addr $cid]
+    raft_send $fd "MEET cluster"
+    raft_recv_until $fd "ADD_ME*"
+    set peer [string repeat c 40]
+    set peer_shard [string repeat e 40]
+    set peer_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=$peer_shard"
+    set entries [list "1 NODE_JOIN $leader $addr voter" "1 NODE_JOIN $self $self_addr voter" \
+                      "1 NODE_JOIN $peer $peer_addr learner"]
+    raft_send $fd "AE $leader 1 0 0 3 0 3\n[join $entries \n]"
+    raft_recv_until $fd "AE_ACK 1 1 3 *"
+    set out [raft_accept $listen]
+    raft_recv_until $out "HELLO *"
+    raft_send $out "HI $leader $addr $cid"
+    return [list $fd $out $leader $leader_shard $self $shard $peer $peer_shard]
+}
+
+foreach side {source target} {
+    test "Raft proto: a stale SET_REPLICA_OF rebuilds the $side shard fields" {
+        start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+            lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard
+            set rd [valkey_deferring_client]
+            $rd CLUSTER REPLICATE $peer
+            set original "SET_REPLICA_OF $self $shard 0 $peer $peer_shard 0"
+            assert_equal "PROPOSE $original" [raft_recv_until $out "PROPOSE SET_REPLICA_OF *"]
+            raft_send $fd "REJECT conflict 4 $original"
+
+            if {$side eq "source"} {
+                # A concurrent REPLICATE moved us into the leader's shard.
+                set change "SET_REPLICA_OF $self $shard 0 $leader $leader_shard 0"
+                set rebuilt "SET_REPLICA_OF $self $leader_shard 1 $peer $peer_shard 0"
+            } else {
+                # Another replica joined the requested primary's shard.
+                set change "SET_REPLICA_OF $leader $leader_shard 0 $peer $peer_shard 0"
+                set rebuilt "SET_REPLICA_OF $self $shard 0 $peer $peer_shard 1"
+            }
+            raft_send $fd "AE $leader 1 3 1 4 0 1\n1 $change"
+            assert_equal "PROPOSE $rebuilt" [raft_recv_until $out "PROPOSE SET_REPLICA_OF *"]
+            raft_send $fd "AE $leader 1 4 1 5 0 1\n1 $rebuilt"
+            assert_equal OK [$rd read]
+            assert_equal $peer [dict get [cluster_get_myself 0] slaveof]
+            assert_equal $peer_shard [shard_of 0 $self]
+            $rd close
+            close $fd
+            close $out
+        }
+    }
+}
+
+test "Raft proto: a stale SET_REPLICA_OF fails if the requested primary was forgotten" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard
+        raft_send $fd "AE $leader 1 3 1 4 0 1\n1 SET_REPLICA_OF $self $shard 0 $leader $leader_shard 0"
+        raft_recv_until $fd "AE_ACK 1 1 4 *"
+
+        set rd [valkey_deferring_client]
+        $rd CLUSTER REPLICATE $peer
+        set original "SET_REPLICA_OF $self $leader_shard 1 $peer $peer_shard 0"
+        assert_equal "PROPOSE $original" [raft_recv_until $out "PROPOSE SET_REPLICA_OF *"]
+        raft_send $fd "REJECT conflict 5 $original"
+        raft_send $fd "AE $leader 1 4 1 5 0 1\n1 NODE_FORGET $peer 0"
+        assert_error "*Unknown node $peer*" {$rd read}
+        assert_equal $leader [dict get [cluster_get_myself 0] slaveof]
+        $rd close
+        close $fd
+        close $out
+    }
+}
+
+test "Raft proto: a stale FORGET leaves slot ownership validation to the leader" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard
+        raft_send $fd "AE $leader 1 3 1 4 0 1\n1 SET_REPLICA_OF $peer $peer_shard 0 $leader $leader_shard 0"
+        raft_recv_until $fd "AE_ACK 1 1 4 *"
+
+        set rd [valkey_deferring_client]
+        $rd CLUSTER FORGET $peer
+        set original "NODE_FORGET $peer 1"
+        assert_equal "PROPOSE $original" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
+        raft_send $fd "REJECT conflict 5 $original"
+
+        # The replica became a primary and acquired a slot before the retry.
+        set promote "SET_REPLICA_OF $peer $leader_shard 1 - [string repeat f 40] 0"
+        raft_send $fd "AE $leader 1 4 1 6 0 2\n1 $promote\n1 SLOT_CHANGE - 0 $peer 1 3"
+        assert_equal "PROPOSE $original" [raft_recv_until $out "PROPOSE NODE_FORGET *"]
+        raft_send $fd "REJECT rejected 6 $original"
+        assert_error "*proposal rejected by raft leader*" {$rd read}
+        assert_equal 3 [dict get [cluster_get_node_by_id 0 $peer] slots]
+        $rd close
+        close $fd
+        close $out
+    }
+}
+
+test "Raft proto: a recovered primary cancels stale automatic failover but FORCE can retry" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000 cluster-replica-no-failover no}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard
+        raft_send $out "AE $leader 1 3 1 5 0 2\n1 SET_REPLICA_OF $self $shard 0 $peer $peer_shard 0\n1 NODE_FAIL $peer"
+        set entry "FAILOVER $self $peer $peer_shard 1"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE FAILOVER *"]
+        raft_send $fd "REJECT conflict 6 $entry"
+        raft_send $fd "AE $leader 1 5 1 7 0 2\n1 SET_REPLICA_OF $leader $leader_shard 0 $peer $peer_shard 1\n1 NODE_RECOVER $peer"
+        raft_recv_until $fd "AE_ACK 1 1 7 *"
+
+        # Only FORCE should propose at epoch 2. A retry of the automatic
+        # failover would leave an extra proposal at epoch 2 on the link.
+        set rd [valkey_deferring_client]
+        $rd CLUSTER FAILOVER FORCE
+        set entry "FAILOVER $self $peer $peer_shard 2"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE *"]
+        raft_send $fd "REJECT conflict 8 $entry"
+        raft_send $fd "AE $leader 1 7 1 8 0 1\n1 SET_REPLICA_OF $leader $peer_shard 2 - [string repeat f 40] 0"
+        set entry "FAILOVER $self $peer $peer_shard 3"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE *"]
+        raft_send $fd "AE $leader 1 8 1 9 0 1\n1 $entry"
+        assert_equal OK [$rd read]
+        $rd close
+        close $fd
+        close $out
+    }
+}
+
+test "Raft proto: a stale SLOT_CHANGE rechecks the original command and ranges" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer
+        raft_send $fd "AE $leader 1 3 1 5 0 2\n1 SLOT_CHANGE - 0 $leader 0 0\n1 SLOT_CHANGE - 0 $self 0 1-2"
+        raft_recv_until $fd "AE_ACK 1 1 5 *"
+
+        # DELSLOTSRANGE initially filters out slot 0, owned by the leader.
+        # ADDSLOTS and SETSLOT produce identical proposals for slot 3.
+        set del [valkey_deferring_client]
+        set add [valkey_deferring_client]
+        set assign [valkey_deferring_client]
+        $del CLUSTER DELSLOTSRANGE 0 1
+        set entry "SLOT_CHANGE $self 0 - 0 1"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
+        raft_send $out "REJECT conflict 7 $entry"
+        set entry "SLOT_CHANGE - 0 $self 0 3"
+        foreach cmd [list [list $add CLUSTER ADDSLOTS 3] [list $assign CLUSTER SETSLOT 3 NODE $self]] {
+            {*}$cmd
+            assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
+            raft_send $out "REJECT conflict 7 $entry"
+        }
+
+        # A forgotten target must not turn this assignment into a deletion.
+        set move [valkey_deferring_client]
+        $move CLUSTER SETSLOT 2 NODE $peer
+        set entry "SLOT_CHANGE $self 0 $peer 0 2"
+        assert_equal "PROPOSE $entry" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
+        raft_send $out "REJECT conflict 8 $entry"
+
+        # The leader gives us slot 0, joins our shard and grants us slot 3.
+        set entries [list "1 SLOT_CHANGE $leader 0 $self 0 0" \
+                          "1 SET_REPLICA_OF $leader $leader_shard 0 $self $shard 0" \
+                          "1 NODE_FORGET $peer 0" \
+                          "1 SLOT_CHANGE - 0 $self 1 3"]
+        raft_send $fd "AE $leader 1 5 1 9 0 4\n[join $entries \n]"
+        set remove "SLOT_CHANGE $self 1 - 0 0-1"
+        set unchanged "SLOT_CHANGE $self 1 $self 1 3"
+        assert_equal "PROPOSE $remove" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
+        assert_equal "PROPOSE $unchanged" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
+        # An older reply matching the rebuilt payload cannot confirm it.
+        raft_send $fd "UNCHANGED 5 $unchanged"
+        raft_send $fd "AE $leader 1 9 1 10 0 1\n1 $remove"
+        assert_error "*Slot 3 is already busy*" {$add read}
+        assert_error "*Unknown node*" {$move read}
+        assert_equal OK [$del read]
+        assert_equal 1 [s 0 blocked_clients]
+        raft_send $out "UNCHANGED 9 $unchanged"
+        assert_equal OK [$assign read]
+        assert_equal {2-3} [dict get [cluster_get_myself 0] slots]
+        foreach c [list $add $assign $del $move] {$c close}
+        close $fd
+        close $out
+    }
+}
+
+test "Raft proto: a stale FLUSHSLOTS only unassigns original slots we still own" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard
+        raft_send $fd "AE $leader 1 3 1 5 0 2\n1 SLOT_CHANGE - 0 $leader 0 0\n1 SLOT_CHANGE - 0 $self 0 1-2"
+        raft_recv_until $fd "AE_ACK 1 1 5 *"
+
+        set rd [valkey_deferring_client]
+        $rd CLUSTER FLUSHSLOTS
+        set original "SLOT_CHANGE $self 0 - 0 1-2"
+        assert_equal "PROPOSE $original" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
+        raft_send $fd "REJECT conflict 8 $original"
+
+        # We lost slot 1 and gained slot 3 before a new replica bumped our shard epoch.
+        set entries [list "1 SLOT_CHANGE $self 0 $leader 0 1" \
+                          "1 SLOT_CHANGE - 0 $self 0 3" \
+                          "1 SET_REPLICA_OF $peer $peer_shard 0 $self $shard 0"]
+        raft_send $fd "AE $leader 1 5 1 8 0 3\n[join $entries \n]"
+        set rebuilt "SLOT_CHANGE $self 1 - 0 2"
+        assert_equal "PROPOSE $rebuilt" [raft_recv_until $out "PROPOSE SLOT_CHANGE *"]
+        raft_send $fd "AE $leader 1 8 1 9 0 1\n1 $rebuilt"
+        assert_equal OK [$rd read]
+        assert_equal 3 [dict get [cluster_get_myself 0] slots]
+        assert_equal {0-1} [dict get [cluster_get_node_by_id 0 $leader] slots]
         $rd close
         close $fd
         close $out
@@ -3857,10 +4075,10 @@ test "Raft proto: SET_REPLICA_OF is rejected when attempting to promote an exist
         # L leads a cluster of L and us (voters). L owns every slot and we
         # replicate L:
         # - We run CLUSTER REPLICATE NO ONE, proposing our promotion
-        # - L commits FAILOVER us to primary, then our proposal, now stale
-        # - We retry it, ack a write as the new primary, then L commits the retry
-        # The retry should be rejected: completing it would make the command flush
-        # the data we now serve
+        # - L commits FAILOVER us to primary and we accept a write
+        # - L commits our proposal, now stale
+        # Retrying the promotion should fail locally. Reporting success would
+        # make the command flush the data we now serve.
         # --------------------------------------------------------------------------
         set cport [expr {[srv 0 port] + 10000}]
 
@@ -3897,14 +4115,12 @@ test "Raft proto: SET_REPLICA_OF is rejected when attempting to promote an exist
         set propose [raft_recv_until $out_l "PROPOSE SET_REPLICA_OF *"]
         set entry [string range $propose [string length "PROPOSE "] end]
 
-        # L commits the FAILOVER (5) and our proposal (6), now stale; we retry it
+        # Write as the new primary before our stale promotion is applied.
+        raft_send $fd "AE $l_id 1 5 1 5 0 0"
+        assert_match "AE_ACK 1 1 5 *" [raft_recv_until $fd "AE_ACK *"]
+        assert_equal OK [R 0 SET foo bar]
         raft_send $fd "AE $l_id 1 5 1 6 0 1\n1 $entry"
         assert_match "AE_ACK 1 1 6 *" [raft_recv_until $fd "AE_ACK *"]
-        set propose [raft_recv_until $out_l "PROPOSE SET_REPLICA_OF *"]
-        set entry [string range $propose [string length "PROPOSE "] end]
-
-        assert_equal OK [R 0 SET foo bar]               ; # We ack a write as the new primary
-        raft_send $fd "AE $l_id 1 6 1 7 0 1\n1 $entry"  ; # L commits the retry (7)
         assert_error "*rejected*" {$rd read}            ; # The promotion fails
         assert_equal bar [R 0 GET foo]                  ; # Our data isn't flushed
 

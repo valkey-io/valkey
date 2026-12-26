@@ -5246,7 +5246,8 @@ void clusterDoBeforeSleep(int flags) {
     LEGACY_STATE()->todo_before_sleep |= flags;
 }
 
-static void clusterLegacySlotChange(slotRange *ranges, int numranges, clusterNode *target, void *ctx, void (*callback)(void *ctx, const char *error)) {
+static void clusterLegacySlotChange(slotRange *ranges, int numranges, clusterNode *target, clusterSlotChangeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error)) {
+    UNUSED(recheck);
     /* If we're claiming slots owned by someone else, bump the epoch to
      * propagate the ownership change authoritatively. Callers never mix
      * claimed and unclaimed slots, so checking the first slot suffices. */
@@ -5603,7 +5604,11 @@ static sds clusterLegacyAppendInfoFields(sds info) {
 }
 
 
-static void clusterLegacySetReplicaOf(clusterNode *primary, void *ctx, void (*callback)(void *ctx, const char *error)) {
+static void clusterLegacySetReplicaOf(clusterNode *primary,
+                                      clusterSetReplicaOfRecheck recheck,
+                                      void *ctx,
+                                      void (*callback)(void *ctx, const char *error)) {
+    UNUSED(recheck);
     if (primary) {
         clusterSetPrimary(primary, 1, 1);
     } else {
@@ -5620,7 +5625,8 @@ static void clusterLegacySetReplicaOf(clusterNode *primary, void *ctx, void (*ca
     if (callback) callback(ctx, NULL);
 }
 
-static void clusterLegacyForgetNode(const char *node_id, size_t id_len, void *ctx, void (*callback)(void *ctx, const char *error)) {
+static void clusterLegacyForgetNode(const char *node_id, size_t id_len, clusterForgetNodeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error)) {
+    UNUSED(recheck);
     clusterNode *n = clusterLookupNode(node_id, id_len);
     if (!n) {
         if (clusterBlacklistExists((char *)node_id, id_len)) {

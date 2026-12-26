@@ -109,6 +109,34 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-protocol raft
     }
 }
 
+start_cluster 2 2 {tags {external:skip cluster} overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 60000}} {
+    test "Raft: a stale import fails instead of retrying a granted handoff" {
+        set key "{6ZJ}:handoff"
+        raft_begin_handoff 1 0 16383 $key
+
+        # Hold a change to the destination shard in the log until the leader
+        # has rejected the import's SLOT_CHANGE against the pending epoch.
+        set attach [valkey_deferring_client -2]
+        test_defer [list $attach close]
+        set lines [count_log_lines 0]
+        foreach i {1 3} {pause_process [srv -$i pid]}
+        $attach CLUSTER REPLICATE [R 0 CLUSTER MYID]
+        wait_for_log_messages 0 {"*Leader appended proposed SET_REPLICA_OF*"} $lines 100 20
+        R 0 DEBUG SLOTMIGRATION PREVENT-FAILOVER 0
+        wait_for_log_messages 0 {"*rejecting SLOT_CHANGE*stale shard epoch*"} $lines 100 20
+        foreach i {1 3} {resume_process [srv -$i pid]}
+
+        assert_equal OK [$attach read]
+        wait_for_condition 100 50 {
+            [raft_migration_state 0] eq "failed"
+        } else {
+            fail "Unexpected import result: [R 0 CLUSTER GETSLOTMIGRATIONS]"
+        }
+        assert_equal "slot ownership commit failed" [dict get [lindex [R 0 CLUSTER GETSLOTMIGRATIONS] 0] message]
+        assert_equal before [R 1 GET $key]
+    }
+} continuous_slot_allocation no_replica_allocation
+
 start_cluster 4 0 {tags {external:skip cluster} overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 60000 cluster-manual-failover-timeout 500}} {
     assert_equal leader [CI 0 cluster_raft_role]
 

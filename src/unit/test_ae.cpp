@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <string.h>
+#include <sys/select.h>
 #include <unistd.h>
 
 extern "C" {
@@ -146,6 +148,44 @@ TEST_F(AeTest, GrowthAllocationFailurePreservesExistingEvents) {
     if (qos) {
         EXPECT_EQ(priority_calls, failures + 1);
     }
+}
+
+TEST_F(AeTest, OversizedResizePreservesExistingEvents) {
+    /* Exceed the allocator limit on 32-bit systems or the epoll/select
+     * backend limits on 64-bit systems, without allocating huge buffers. */
+    size_t allocator_limit = (SIZE_MAX / 2 - 1) / sizeof(aeFileEvent);
+    if (allocator_limit >= INT_MAX && strcmp(aeGetApiName(), "epoll") != 0 && strcmp(aeGetApiName(), "select") != 0) {
+        GTEST_SKIP();
+    }
+    int oversized = allocator_limit < INT_MAX ? (int)allocator_limit + 1 : INT_MAX;
+
+    int oldsize = aeGetSetSize(loop);
+    int calls = 0;
+    ASSERT_EQ(aeCreateFileEvent(loop, pipefds[0], AE_READABLE, aeCountFileProc, &calls), AE_OK);
+    MockValkey mock;
+    ON_CALL(mock, ztryrealloc(_, _)).WillByDefault(Return(nullptr));
+    EXPECT_CALL(mock, ztryrealloc(_, _)).Times(0);
+    EXPECT_EQ(aeResizeSetSize(loop, oversized), AE_ERR);
+    EXPECT_EQ(aeGetSetSize(loop), oldsize);
+    aeProcessEvents(loop, AE_FILE_EVENTS | AE_DONT_WAIT);
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(AeTest, SelectGrowthAtCapacity) {
+    if (strcmp(aeGetApiName(), "select") != 0) GTEST_SKIP();
+    highfd = fcntl(pipefds[0], F_DUPFD, FD_SETSIZE - 1);
+    if (highfd != FD_SETSIZE - 1) GTEST_SKIP();
+
+    int calls = 0;
+    /* Doubling would exceed FD_SETSIZE, so registration must fall back to
+     * the exact capacity needed by the last supported descriptor. */
+    ASSERT_EQ(aeResizeSetSize(loop, FD_SETSIZE - 2), AE_OK);
+    ASSERT_EQ(aeCreateFileEvent(loop, highfd, AE_READABLE, aeCountFileProc, &calls), AE_OK);
+    EXPECT_EQ(aeGetSetSize(loop), FD_SETSIZE);
+    EXPECT_EQ(aeResizeSetSize(loop, FD_SETSIZE + 1), AE_ERR);
+    EXPECT_EQ(aeGetSetSize(loop), FD_SETSIZE);
+    aeProcessEvents(loop, AE_FILE_EVENTS | AE_DONT_WAIT);
+    EXPECT_EQ(calls, 1);
 }
 
 TEST_F(AeTest, InvalidHighDescriptorDoesNotGrow) {

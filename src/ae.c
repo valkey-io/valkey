@@ -51,9 +51,15 @@
 #include "zmalloc.h"
 #include "config.h"
 
+/* zmalloc rejects sizes >= SIZE_MAX / 2 and frees an existing block on
+ * realloc in that case. Check before touching any allocation. */
+static bool aeResizeSizeFits(size_t count, size_t size) {
+    return count <= (SIZE_MAX / 2 - 1) / size;
+}
+
 /* Growth during registration must not invoke the fatal OOM handler. */
 static void *aeResizeBuffer(void *ptr, size_t count, size_t size, bool try_resize) {
-    if (count > SIZE_MAX / size) {
+    if (!aeResizeSizeFits(count, size)) {
         errno = ENOMEM;
         return NULL;
     }
@@ -163,7 +169,8 @@ void aeSetDontWait(aeEventLoop *eventLoop, int noWait) {
  * set size minus one, AE_ERR is returned and the operation is not
  * performed at all.
  *
- * Otherwise, AE_OK is returned and the operation is successful.
+ * Returns AE_ERR if the requested capacity is unsupported or growth fails.
+ * On success returns AE_OK.
  * Caller must hold the poll lock when poll protection is enabled. */
 static int aeResizeSetSizeInternal(aeEventLoop *eventLoop, int setsize) {
     int i;
@@ -171,6 +178,12 @@ static int aeResizeSetSizeInternal(aeEventLoop *eventLoop, int setsize) {
     if (setsize == eventLoop->setsize) return AE_OK;
     if (setsize <= 0 || eventLoop->maxfd >= setsize) {
         errno = ERANGE;
+        return AE_ERR;
+    }
+
+    /* Reject impossible sizes before any backend allocation. */
+    if (!aeResizeSizeFits(setsize, sizeof(aeFileEvent))) {
+        errno = ENOMEM;
         return AE_ERR;
     }
 

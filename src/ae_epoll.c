@@ -58,6 +58,13 @@ static aeApiState *aeApiCreate(int setsize) {
 }
 
 static int aeApiResize(aeApiState *state, int setsize, bool try_resize) {
+    /* epoll_wait rejects maxevents above INT_MAX / sizeof(struct epoll_event).
+     * Reject an oversized capacity before allocation so growth can retry at
+     * the minimum required size instead. */
+    if ((size_t)setsize > INT_MAX / sizeof(struct epoll_event)) {
+        errno = ERANGE;
+        return -1;
+    }
     struct epoll_event *events = aeResizeBuffer(state->events, setsize, sizeof(*events), try_resize);
     if (!events) return -1;
     state->events = events;

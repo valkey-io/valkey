@@ -13542,7 +13542,9 @@ void moduleNotifyKeyUnlink(robj *key, robj *val, int dbid, int flags) {
         subevent = VALKEYMODULE_SUBEVENT_KEY_OVERWRITTEN;
     }
     KeyInfo info = {dbid, key, val, VALKEYMODULE_READ};
+    server.in_keyspace_notification++;
     moduleFireServerEvent(VALKEYMODULE_EVENT_KEY, subevent, &info);
+    server.in_keyspace_notification--;
 
     if (val->type == OBJ_MODULE) {
         moduleValue *mv = objectGetVal(val);

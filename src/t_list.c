@@ -462,7 +462,7 @@ void listTypeDelRange(robj *subject, long start, long count) {
 /* Implements LPUSH/RPUSH/LPUSHX/RPUSHX.
  * 'xx': push if key exists. */
 void pushGenericCommand(client *c, int where, int xx) {
-    int j;
+    int j, created = 0;
 
     robj *lobj = lookupKeyWrite(c->db, c->argv[1]);
     if (checkType(c, lobj, OBJ_LIST)) return;
@@ -473,7 +473,7 @@ void pushGenericCommand(client *c, int where, int xx) {
         }
 
         lobj = createListListpackObject();
-        dbAdd(c->db, c->argv[1], &lobj);
+        created = 1;
     }
 
     listTypeTryConversionAppend(lobj, c->argv, 2, c->argc - 1, NULL, NULL);
@@ -482,6 +482,8 @@ void pushGenericCommand(client *c, int where, int xx) {
         server.dirty++;
     }
 
+    /* We defer triggering events via dbAdd until the listpack is populated */
+    if (created) dbAdd(c->db, c->argv[1], &lobj);
     signalModifiedKey(c, c->db, c->argv[1]);
     char *event = (where == LIST_HEAD) ? "lpush" : "rpush";
     notifyKeyspaceEvent(NOTIFY_LIST, event, c->argv[1], c->db->id);
@@ -1070,13 +1072,16 @@ void lremCommand(client *c) {
 }
 
 void lmoveHandlePush(client *c, robj *dstkey, robj *dstobj, robj *value, int where) {
-    /* Create the list if the key does not exist */
+    /* Create the list if the key does not exist, and add the key only once it
+     * has the element: dbAdd() fires the "new" event, and module subscribers run synchronously. */
+    int created = 0;
     if (!dstobj) {
         dstobj = createListListpackObject();
-        dbAdd(c->db, dstkey, &dstobj);
+        created = 1;
     }
     listTypeTryConversionAppend(dstobj, &value, 0, 0, NULL, NULL);
     listTypePush(dstobj, value, where);
+    if (created) dbAdd(c->db, dstkey, &dstobj);
     signalModifiedKey(c, c->db, dstkey);
     notifyKeyspaceEvent(NOTIFY_LIST, where == LIST_HEAD ? "lpush" : "rpush", dstkey, c->db->id);
     /* Always send the pushed value to the client. */

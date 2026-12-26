@@ -2151,13 +2151,14 @@ struct valkeyServer {
     durationStats duration_stats[EL_DURATION_TYPE_NUM];
 
     /* Configuration */
-    int verbosity;               /* Loglevel verbosity */
-    int hide_user_data_from_log; /* Hide or redact user data, or data that may contain user data, from the log. */
-    int maxidletime;             /* Client timeout in seconds */
-    int tcpkeepalive;            /* Set SO_KEEPALIVE if non-zero. */
-    int active_expire_enabled;   /* Can be disabled for testing purposes. */
-    int active_expire_effort;    /* From 1 (default) to 10, active effort. */
-    int lazy_expire_disabled;    /* If > 0, don't trigger lazy expire */
+    int verbosity;                /* Loglevel verbosity */
+    int hide_user_data_from_log;  /* Hide or redact user data, or data that may contain user data, from the log. */
+    int maxidletime;              /* Client timeout in seconds */
+    int tcpkeepalive;             /* Set SO_KEEPALIVE if non-zero. */
+    int active_expire_enabled;    /* Can be disabled for testing purposes. */
+    int active_expire_effort;     /* From 1 (default) to 10, active effort. */
+    int lazy_expire_disabled;     /* If > 0, don't trigger lazy expire */
+    int in_keyspace_notification; /* > 0 while module keyspace callbacks or key events run */
     int active_defrag_enabled;
     int skip_checksum_validation;                /* Disable checksum validation for RDB and RESTORE payload. */
     int rdb_version_check;                       /* Try to load RDB produced by a future version. */
@@ -3959,6 +3960,7 @@ void hashTypeTryConversion(robj *subject, robj **argv, int start, int end);
 int hashTypeExists(robj *o, sds key);
 bool hashTypeDelete(robj *o, sds key);
 unsigned long hashTypeLength(const robj *o);
+int isEmptyCollection(robj *o);
 void hashTypeInitIterator(robj *subject, hashTypeIterator *hi);
 void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi, bool include_expired);
 void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi);
@@ -3972,7 +3974,7 @@ void hashTypeCurrentFromListpack(hashTypeIterator *hi,
 char *hashTypeCurrentFromHashTable(hashTypeIterator *hi, int what, size_t *len);
 sds hashTypeCurrentObjectNewSds(hashTypeIterator *hi, int what);
 long long hashTypeCurrentExpiry(robj *o, hashTypeIterator *hi);
-robj *hashTypeLookupWriteOrCreate(client *c, robj *key);
+robj *hashTypeLookupWriteOrCreate(client *c, robj *key, bool *created);
 robj *hashTypeGetValueObject(robj *o, sds field);
 int hashTypeSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten);
 robj *hashTypeDup(robj *o);

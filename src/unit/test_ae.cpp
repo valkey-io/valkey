@@ -6,10 +6,10 @@
 
 #include "generated_wrappers.hpp"
 
-#include <unistd.h>
-#include <fcntl.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <unistd.h>
 
 extern "C" {
 #include "ae.h"
@@ -114,7 +114,8 @@ TEST_F(AeTest, GrowthAllocationFailurePreservesExistingEvents) {
     int low_calls = 0, high_calls = 0, priority_calls = 0;
     if (qos) {
         ASSERT_EQ(aeCreateFileEvent(loop, pipefds[1], AE_WRITABLE | AE_HIGH_PRIORITY, aeCountFileProc,
-                                    &priority_calls), AE_OK);
+                                    &priority_calls),
+                  AE_OK);
     }
     highfd = fcntl(pipefds[0], F_DUPFD, oldsize);
     ASSERT_GE(highfd, oldsize);
@@ -133,14 +134,18 @@ TEST_F(AeTest, GrowthAllocationFailurePreservesExistingEvents) {
         aeProcessEvents(loop, AE_FILE_EVENTS | AE_DONT_WAIT);
         EXPECT_EQ(low_calls, failures);
         EXPECT_EQ(high_calls, 0);
-        if (qos) EXPECT_EQ(priority_calls, failures);
+        if (qos) {
+            EXPECT_EQ(priority_calls, failures);
+        }
     }
     EXPECT_GE(failures, 2);
     ASSERT_GT(aeGetSetSize(loop), highfd);
     aeProcessEvents(loop, AE_FILE_EVENTS | AE_DONT_WAIT);
     EXPECT_EQ(low_calls, failures + 1);
     EXPECT_EQ(high_calls, 1);
-    if (qos) EXPECT_EQ(priority_calls, failures + 1);
+    if (qos) {
+        EXPECT_EQ(priority_calls, failures + 1);
+    }
 }
 
 TEST_F(AeTest, InvalidHighDescriptorDoesNotGrow) {

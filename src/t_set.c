@@ -594,14 +594,14 @@ robj *setTypeDup(robj *o) {
 
 void saddCommand(client *c) {
     robj *set;
-    int j, added = 0;
+    int j, added = 0, created = 0;
 
     set = lookupKeyWrite(c->db, c->argv[1]);
     if (checkType(c, set, OBJ_SET)) return;
 
     if (set == NULL) {
         set = setTypeCreate(objectGetVal(c->argv[2]), c->argc - 2);
-        dbAdd(c->db, c->argv[1], &set);
+        created = 1;
     } else {
         setTypeMaybeConvert(set, c->argc - 2);
     }
@@ -609,6 +609,8 @@ void saddCommand(client *c) {
     for (j = 2; j < c->argc; j++) {
         if (setTypeAdd(set, objectGetVal(c->argv[j]))) added++;
     }
+    /* We defer triggering events via dbAdd until the set is populated */
+    if (created) dbAdd(c->db, c->argv[1], &set);
     if (added) {
         signalModifiedKey(c, c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_SET, "sadd", c->argv[1], c->db->id);
@@ -680,17 +682,21 @@ void smoveCommand(client *c) {
         notifyKeyspaceEvent(NOTIFY_GENERIC, "del", c->argv[1], c->db->id);
     }
 
-    /* Create the destination set when it doesn't exist */
+    /* Create the destination set when it doesn't exist. We then call dbAdd
+     * afterwards to trigger events once the set is populated */
+    int created = 0;
     if (!dstset) {
         dstset = setTypeCreate(objectGetVal(ele), 1);
-        dbAdd(c->db, c->argv[2], &dstset);
+        created = 1;
     }
+    int added = setTypeAdd(dstset, objectGetVal(ele));
+    if (created) dbAdd(c->db, c->argv[2], &dstset);
 
     signalModifiedKey(c, c->db, c->argv[1]);
     server.dirty++;
 
     /* An extra key has changed when ele was successfully added to dstset */
-    if (setTypeAdd(dstset, objectGetVal(ele))) {
+    if (added) {
         server.dirty++;
         signalModifiedKey(c, c->db, c->argv[2]);
         notifyKeyspaceEvent(NOTIFY_SET, "sadd", c->argv[2], c->db->id);

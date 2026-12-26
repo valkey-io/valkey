@@ -5966,6 +5966,9 @@ static void clusterRaftAutoFailoverCallback(void *ctx, const char *error) {
     }
 }
 
+/* Returns the NODE_FORGET entry for node. Otherwise there's nothing to
+ * propose: with *error if the node can't be forgotten now, or successfully
+ * (*error set to NULL) if it's already forgotten. */
 static sds raftBuildForgetNode(clusterNode *node, sds *error) {
     if (!node) return NULL; /* Already forgotten. */
     /* The leader would need another voter to hand off to. */

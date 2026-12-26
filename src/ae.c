@@ -51,6 +51,17 @@
 #include "zmalloc.h"
 #include "config.h"
 
+/* Growth during registration must not invoke the fatal OOM handler. */
+static void *aeResizeBuffer(void *ptr, size_t count, size_t size, bool try_resize) {
+    if (count > SIZE_MAX / size) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    void *res = try_resize ? ztryrealloc(ptr, count * size) : zrealloc(ptr, count * size);
+    if (!res) errno = ENOMEM;
+    return res;
+}
+
 /* Include the best multiplexing layer supported by this system.
  * The following should be ordered by performances, descending. */
 #ifdef HAVE_EVPORT
@@ -158,16 +169,33 @@ static int aeResizeSetSizeInternal(aeEventLoop *eventLoop, int setsize) {
     int i;
 
     if (setsize == eventLoop->setsize) return AE_OK;
-    if (eventLoop->maxfd >= setsize) return AE_ERR;
-    if (aeApiResize(eventLoop->apidata, setsize) == -1) return AE_ERR;
-
-    if (eventLoop->priority_apidata) {
-        if (aeApiResize(eventLoop->priority_apidata, setsize) == -1) return AE_ERR;
-        eventLoop->priority_fired = zrealloc(eventLoop->priority_fired, sizeof(aeFiredEvent) * setsize);
+    if (setsize <= 0 || eventLoop->maxfd >= setsize) {
+        errno = ERANGE;
+        return AE_ERR;
     }
 
-    eventLoop->events = zrealloc(eventLoop->events, sizeof(aeFileEvent) * setsize);
-    eventLoop->fired = zrealloc(eventLoop->fired, sizeof(aeFiredEvent) * setsize);
+    /* On growth failure, buffers already enlarged remain usable at the old
+     * logical setsize. Never publish the new size until every resize succeeds.
+     * Preserve the existing fatal-allocation behavior for explicit shrinking,
+     * where a partial resize would otherwise leave undersized buffers. */
+    bool try_resize = setsize > eventLoop->setsize;
+    if (aeApiResize(eventLoop->apidata, setsize, try_resize) == -1) return AE_ERR;
+    if (eventLoop->priority_apidata &&
+        aeApiResize(eventLoop->priority_apidata, setsize, try_resize) == -1)
+        return AE_ERR;
+
+    void *buf;
+    if (eventLoop->priority_apidata) {
+        buf = aeResizeBuffer(eventLoop->priority_fired, setsize, sizeof(aeFiredEvent), try_resize);
+        if (!buf) return AE_ERR;
+        eventLoop->priority_fired = buf;
+    }
+    buf = aeResizeBuffer(eventLoop->events, setsize, sizeof(aeFileEvent), try_resize);
+    if (!buf) return AE_ERR;
+    eventLoop->events = buf;
+    buf = aeResizeBuffer(eventLoop->fired, setsize, sizeof(aeFiredEvent), try_resize);
+    if (!buf) return AE_ERR;
+    eventLoop->fired = buf;
     eventLoop->setsize = setsize;
 
     /* Make sure that if we created new slots, they are initialized with
@@ -232,7 +260,6 @@ int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeFileProc *proc
          * with a fixed capacity (select) may only support the smaller size. */
         if (aeResizeSetSizeInternal(eventLoop, setsize) == AE_ERR &&
             (setsize == fd + 1 || aeResizeSetSizeInternal(eventLoop, fd + 1) == AE_ERR)) {
-            errno = ERANGE;
             goto done;
         }
     }
@@ -794,12 +821,12 @@ int aeActuateQoSEventLoopIfSupported(aeEventLoop *eventLoop, uint64_t qosPreempt
 
     /* Registering the wakeup fd may have grown the main event loop. Keep
      * the new priority backend and its fired buffer at the same capacity. */
-    if (eventLoop->setsize != old_setsize && aeApiResize(priority_apidata, eventLoop->setsize) == -1) {
+    if (eventLoop->setsize != old_setsize && aeApiResize(priority_apidata, eventLoop->setsize, true) == -1) {
         aeDeleteFileEvent(eventLoop, priority_fd, AE_READABLE);
         aeApiFree(priority_apidata);
         return AE_ERR;
     }
-    aeFiredEvent *priority_fired = zmalloc(sizeof(aeFiredEvent) * eventLoop->setsize);
+    aeFiredEvent *priority_fired = aeResizeBuffer(NULL, eventLoop->setsize, sizeof(aeFiredEvent), true);
     if (priority_fired == NULL) {
         aeDeleteFileEvent(eventLoop, priority_fd, AE_READABLE);
         aeApiFree(priority_apidata);

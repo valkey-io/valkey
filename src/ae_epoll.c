@@ -57,8 +57,10 @@ static aeApiState *aeApiCreate(int setsize) {
     return state;
 }
 
-static int aeApiResize(aeApiState *state, int setsize) {
-    state->events = zrealloc(state->events, sizeof(struct epoll_event) * setsize);
+static int aeApiResize(aeApiState *state, int setsize, bool try_resize) {
+    struct epoll_event *events = aeResizeBuffer(state->events, setsize, sizeof(*events), try_resize);
+    if (!events) return -1;
+    state->events = events;
     state->events_size = setsize;
     return 0;
 }

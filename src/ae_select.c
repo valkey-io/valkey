@@ -51,10 +51,14 @@ static aeApiState *aeApiCreate(int setsize) {
     return state;
 }
 
-static int aeApiResize(aeApiState *state, int setsize) {
+static int aeApiResize(aeApiState *state, int setsize, bool try_resize) {
+    AE_NOTUSED(try_resize);
     AE_NOTUSED(state);
     /* Just ensure we have enough room in the fd_set type. */
-    if (setsize >= FD_SETSIZE) return -1;
+    if (setsize >= FD_SETSIZE) {
+        errno = ERANGE;
+        return -1;
+    }
     return 0;
 }
 

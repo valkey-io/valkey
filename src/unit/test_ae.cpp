@@ -6,10 +6,10 @@
 
 #include "generated_wrappers.hpp"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <limits.h>
 
 extern "C" {
 #include "ae.h"
@@ -95,6 +95,52 @@ TEST_F(AeTest, GrowForHighDescriptor) {
 TEST_F(AeTest, GrowForHighPriorityDescriptor) {
     if (aeActuateQoSEventLoopIfSupported(loop, 0, NULL) == AE_ERR) GTEST_SKIP();
     checkGrowth(AE_READABLE | AE_HIGH_PRIORITY);
+}
+
+/* Fail all resize allocations once the requested number of successful
+ * allocations has occurred, including any minimum-size retry. */
+static int aeResizeAllocationsBeforeFailure;
+static void *aeFailResizeAllocation(void *ptr, size_t size) {
+    if (aeResizeAllocationsBeforeFailure == 0) return NULL;
+    aeResizeAllocationsBeforeFailure--;
+    return __real_ztryrealloc(ptr, size);
+}
+
+TEST_F(AeTest, GrowthAllocationFailurePreservesExistingEvents) {
+    /* Exercise normal growth plus failures after partial growth, including
+     * both polling backends on systems supporting QoS. */
+    bool qos = aeActuateQoSEventLoopIfSupported(loop, 0, NULL) == AE_OK;
+    int oldsize = aeGetSetSize(loop);
+    int low_calls = 0, high_calls = 0, priority_calls = 0;
+    if (qos) {
+        ASSERT_EQ(aeCreateFileEvent(loop, pipefds[1], AE_WRITABLE | AE_HIGH_PRIORITY, aeCountFileProc,
+                                    &priority_calls), AE_OK);
+    }
+    highfd = fcntl(pipefds[0], F_DUPFD, oldsize);
+    ASSERT_GE(highfd, oldsize);
+    ASSERT_EQ(aeCreateFileEvent(loop, pipefds[0], AE_READABLE, aeCountFileProc, &low_calls), AE_OK);
+    MockValkey mock;
+    EXPECT_CALL(mock, ztryrealloc(_, _)).WillRepeatedly(Invoke(aeFailResizeAllocation));
+    int failures = 0;
+    for (int i = 0; i < 16; i++) {
+        aeResizeAllocationsBeforeFailure = i;
+        int ret = aeCreateFileEvent(loop, highfd, AE_READABLE, aeCountFileProc, &high_calls);
+        if (ret == AE_OK) break;
+        failures++;
+        EXPECT_EQ(errno, ENOMEM);
+        EXPECT_EQ(aeGetSetSize(loop), oldsize);
+        EXPECT_EQ(aeGetFileEvents(loop, highfd), AE_NONE);
+        aeProcessEvents(loop, AE_FILE_EVENTS | AE_DONT_WAIT);
+        EXPECT_EQ(low_calls, failures);
+        EXPECT_EQ(high_calls, 0);
+        if (qos) EXPECT_EQ(priority_calls, failures);
+    }
+    EXPECT_GE(failures, 2);
+    ASSERT_GT(aeGetSetSize(loop), highfd);
+    aeProcessEvents(loop, AE_FILE_EVENTS | AE_DONT_WAIT);
+    EXPECT_EQ(low_calls, failures + 1);
+    EXPECT_EQ(high_calls, 1);
+    if (qos) EXPECT_EQ(priority_calls, failures + 1);
 }
 
 TEST_F(AeTest, InvalidHighDescriptorDoesNotGrow) {

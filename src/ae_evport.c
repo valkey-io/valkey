@@ -94,7 +94,8 @@ static aeApiState *aeApiCreate(int setsize) {
     return state;
 }
 
-static int aeApiResize(aeApiState *state, int setsize) {
+static int aeApiResize(aeApiState *state, int setsize, bool try_resize) {
+    AE_NOTUSED(try_resize);
     AE_NOTUSED(state);
     AE_NOTUSED(setsize);
     /* Nothing to resize here. */

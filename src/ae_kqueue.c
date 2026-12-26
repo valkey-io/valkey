@@ -44,7 +44,7 @@ typedef struct aeApiState {
     char *eventsMask;
 } aeApiState;
 
-#define EVENT_MASK_MALLOC_SIZE(sz) (((sz) + 3) / 4)
+#define EVENT_MASK_MALLOC_SIZE(sz) (((size_t)(sz) + 3) / 4)
 #define EVENT_MASK_OFFSET(fd) ((fd) % 4 * 2)
 #define EVENT_MASK_ENCODE(fd, mask) (((mask) & 0x3) << EVENT_MASK_OFFSET(fd))
 
@@ -82,10 +82,14 @@ static aeApiState *aeApiCreate(int setsize) {
     return state;
 }
 
-static int aeApiResize(aeApiState *state, int setsize) {
-    state->events = zrealloc(state->events, sizeof(struct kevent) * setsize);
+static int aeApiResize(aeApiState *state, int setsize, bool try_resize) {
+    struct kevent *events = aeResizeBuffer(state->events, setsize, sizeof(*events), try_resize);
+    if (!events) return -1;
+    state->events = events;
+    char *mask = aeResizeBuffer(state->eventsMask, EVENT_MASK_MALLOC_SIZE(setsize), sizeof(*mask), try_resize);
+    if (!mask) return -1;
+    state->eventsMask = mask;
     state->events_size = setsize;
-    state->eventsMask = zrealloc(state->eventsMask, EVENT_MASK_MALLOC_SIZE(setsize));
     memset(state->eventsMask, 0, EVENT_MASK_MALLOC_SIZE(setsize));
     return 0;
 }

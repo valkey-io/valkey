@@ -2,7 +2,7 @@ set testmodule [file normalize tests/modules/helloscripting.so]
 
 set HELLO_PROGRAM "#!hello name=mylib\nRFUNCTION foo\nARGS 0\nRETURN\nFUNCTION bar\nCONSTI 432\nRETURN"
 
-start_server {tags {"modules"} overrides {enable-script-debug yes}} {
+start_server {tags {"modules"} args {--enable-script-debug yes}} {
     r module load $testmodule
 
     r function load $HELLO_PROGRAM

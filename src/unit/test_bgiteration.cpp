@@ -3981,6 +3981,123 @@ TEST_F(BgIterationTest, modulePropagationConditionalSetXXDefersCreatedKey_eventu
 }
 
 
+// IFNE consumes the following argument as a comparison value.  A value that spells XX is not the
+// SET XX option, and IFNE succeeds when the replica key is missing, so the command represents the
+// local creation without a second image.
+TEST_F(BgIterationTest, modulePropagationSetIfneComparisonValueXXCreatesKey_eventual) {
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *setArgs[] = {keyStr(0), "new", "IFNE", "XX"};
+    client *set = getCommandClient(0, "set", setArgs, 4);
+    simulateModulePropagation(set);
+    addKeyToDb(0, keyStr(0), "new");
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, set);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(set);
+}
+
+
+// SET KEEPTTL creates the right value on a missing replica key but cannot recreate its expiration.
+// Defer a cloned final image so the value and deadline are both delivered.
+TEST_F(BgIterationTest, modulePropagationSetKeepTtlDefersCreatedKey_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    addKeyToDb(0, keyStr(0), "old");
+    long long expireAt = mstime() + 60000;
+    robj *key = createStringObjectFromCString(keyStr(0));
+    setExpire(NULL, server.db[0], key, expireAt);
+    decrRefCount(key);
+
+    const char *setArgs[] = {keyStr(0), "new", "KEEPTTL"};
+    client *set = getCommandClient(0, "set", setArgs, 3);
+    simulateModulePropagation(set); // The replica is missing the key and has no TTL to keep.
+    robj *value = createStringObjectFromCString("new");
+    setKey(set, set->db, set->argv[1], &value, SETKEY_ADD_OR_UPDATE | SETKEY_KEEPTTL);
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    bgIteration_feedIterators();
+    bgIteratorItem *item = bgIteratorRead(it);
+    bgIteration_feedIterators();
+    ASSERT_EQ(item->type, BGITERATOR_ITEM_DBENTRY);
+    EXPECT_TRUE(item->u.dbe.is_cloned);
+    EXPECT_STREQ(objectGetKey(item->u.dbe.de), keyStr(0));
+    EXPECT_THAT(item->u.dbe.de, robjEqualsStr("new"));
+    EXPECT_EQ(objectGetExpire(item->u.dbe.de), expireAt);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(set);
+}
+
+
+// Replicate-before-create has the same requirement: SET KEEPTTL would make an unexpired replica
+// key, so suppress it and deliver the local key's final value and expiration as a snapshot.
+TEST_F(BgIterationTest, modulePropagationReplicateBeforeSetKeepTtlDefersCreatedKey_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *setArgs[] = {keyStr(0), "new", "KEEPTTL"};
+    client *set = getCommandClient(0, "set", setArgs, 3);
+    simulateModulePropagation(set); // Do not create an incomplete replica key.
+    addKeyToDb(0, keyStr(0), "new");
+    long long expireAt = mstime() + 60000;
+    robj *key = createStringObjectFromCString(keyStr(0));
+    setExpire(NULL, server.db[0], key, expireAt);
+    decrRefCount(key);
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    bgIteration_feedIterators();
+    bgIteratorItem *item = bgIteratorRead(it);
+    bgIteration_feedIterators();
+    ASSERT_EQ(item->type, BGITERATOR_ITEM_DBENTRY);
+    EXPECT_TRUE(item->u.dbe.is_cloned);
+    EXPECT_STREQ(objectGetKey(item->u.dbe.de), keyStr(0));
+    EXPECT_THAT(item->u.dbe.de, robjEqualsStr("new"));
+    EXPECT_EQ(objectGetExpire(item->u.dbe.de), expireAt);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(set);
+}
+
+
+// A non-creating command cannot erase uncertainty left by an earlier command whose create behavior
+// is unknown.  Terminate if the module later creates the key, rather than queueing a potentially
+// duplicate image to a replica that may already have the key.
+TEST_F(BgIterationTest, modulePropagationConditionalSetKeepsUnknownCreationState_eventual) {
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *getsetArgs[] = {keyStr(0), "from-getset"};
+    client *getset = getCommandClient(0, "getset", getsetArgs, 2);
+    simulateModulePropagation(getset); // GETSET is conservatively classified as unknown.
+
+    const char *setArgs[] = {keyStr(0), "new", "XX"};
+    client *set = getCommandClient(0, "set", setArgs, 3);
+    simulateModulePropagation(set); // SET XX must not clear the earlier uncertainty.
+    addKeyToDb(0, keyStr(0), "new");
+
+    expectTerminated(it);
+    freeTestClient(set);
+    freeTestClient(getset);
+}
+
+
 // A normal command invoked later in the same module callback must not overtake the image deferred
 // by an earlier propagation.  Since the image cannot be serialized before the callback ends,
 // terminate the sync rather than sending APPEND before a DBENTRY for the same key.

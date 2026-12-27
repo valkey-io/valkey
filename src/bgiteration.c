@@ -619,19 +619,29 @@ enum {
     MODULE_KEY_CREATE_UNKNOWN = -1,
     MODULE_KEY_DOES_NOT_CREATE = 0,
     MODULE_KEY_CREATES = 1,
+    MODULE_KEY_CREATES_REQUIRING_SNAPSHOT = 2,
 };
 
 
-/* Whether a replicated command is guaranteed to create a missing key on the replica.  Key-spec
- * RW/UPDATE flags describe the kind of access, not whether the command creates the key.  Use only
- * commands with known create semantics or the unambiguous OW/INSERT flags; unknown commands are
- * handled conservatively if the module later creates the key locally. */
+/* Whether a replicated command is guaranteed to create a complete key image on the replica.
+ * Key-spec RW/UPDATE flags describe the kind of access, not whether the command creates the key.
+ * Use only commands with known create semantics or the unambiguous OW/INSERT flags; unknown
+ * commands are handled conservatively if the module later creates the key locally. */
 static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, robj **argv, int argc) {
     if (cmd->proc == setCommand) {
         for (int i = 3; i < argc; i++) {
             const char *option = objectGetVal(argv[i]);
             if (!strcasecmp(option, "XX") || !strcasecmp(option, "IFEQ")) {
                 return MODULE_KEY_DOES_NOT_CREATE;
+            }
+            if (!strcasecmp(option, "IFNE") && i + 1 < argc) {
+                i++; // The comparison value may look like another SET option.
+                continue;
+            }
+            if (!strcasecmp(option, "KEEPTTL")) {
+                /* A missing replica key has no expiration to keep.  Its complete image must come
+                 * from the scan or a deferred snapshot instead of this command. */
+                return MODULE_KEY_CREATES_REQUIRING_SNAPSHOT;
             }
         }
         return MODULE_KEY_CREATES;
@@ -650,13 +660,19 @@ static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, 
 
 
 static void markMissingKey(bgIterator *it, int dbid, const_sds key, int createBehavior) {
-    recordDeletedKey(it, dbid, key, createBehavior == MODULE_KEY_CREATES);
     bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
+    if (createBehavior == MODULE_KEY_CREATES) {
+        recordDeletedKey(it, dbid, key, true);
+        deleted = findDeletedKey(it, dbid, key);
+    } else if (deleted == NULL) {
+        recordDeletedKey(it, dbid, key, false);
+        deleted = findDeletedKey(it, dbid, key);
+    }
     if (deleted != NULL) {
         deleted->flags |= BGITERATION_DELETED_KEY_KEEP;
         if (createBehavior == MODULE_KEY_CREATE_UNKNOWN) {
             deleted->flags |= BGITERATION_DELETED_KEY_CREATE_UNKNOWN;
-        } else {
+        } else if (createBehavior == MODULE_KEY_CREATES) {
             deleted->flags &= ~BGITERATION_DELETED_KEY_CREATE_UNKNOWN;
         }
     }
@@ -3271,6 +3287,8 @@ void bgIteration_handleCommandReplication(int dbid,
 
                 int setCreateBehavior =
                     numCommandKeys > 0 ? moduleKeyCreateBehaviors[commandKeyRefs[0].pos] : MODULE_KEY_CREATE_UNKNOWN;
+                bool setRequiresSnapshot = cmd->proc == setCommand &&
+                                           setCreateBehavior == MODULE_KEY_CREATES_REQUIRING_SNAPSHOT;
                 bool idempotentSet = cmd->proc == msetCommand ||
                                      (cmd->proc == setCommand && setCreateBehavior == MODULE_KEY_CREATES);
                 if (anyPresentNotRepresented && anyRepresented && !idempotentSet) {
@@ -3303,6 +3321,15 @@ void bgIteration_handleCommandReplication(int dbid,
                         }
                     }
                     replicate = true;
+                } else if (setRequiresSnapshot && anyMissingUnrepresented && !anyPresentStable) {
+                    /* SET KEEPTTL can create a key without transferring its primary-side expiry.
+                     * Do not let that command create an incomplete replica entry before the final
+                     * image is available. */
+                    for (int i = 0; i < numCommandKeys; i++) {
+                        sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                        if (dbFind(server.db[dbid], key) == NULL) deferModuleKey(it, dbid, key);
+                    }
+                    replicate = false;
                 } else if (anyPresentCreated) {
                     /* A created entry with no replica history is deferred to the end of the module
                      * execution unit.  All callback writes, in any order, are then included in the

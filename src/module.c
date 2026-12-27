@@ -3799,6 +3799,15 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
  * the AOF or the replicas from the propagation of the specified command.
  * Otherwise, by default, the command will be propagated in both channels.
  *
+ * #### Note about replication during a forkless sync:
+ *
+ * When called outside a module command (for example from a timer or callback) while a forkless
+ * full sync is running, a write command without keys is always replicated.  For a keyed write
+ * command, keys already sent to the replica are updated by replicating the command, while keys
+ * created or rewritten before they were sent may be serialized into the RDB stream instead.  If
+ * the command's keys mix sent and unsent state, the sync of that replica may be terminated so it
+ * retries, rather than risking divergence.
+ *
  * #### Note about calling this function from a thread safe context:
  *
  * Normally when you call this function from the callback implementing a
@@ -3865,7 +3874,10 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
         aofMarkReplOffsetDiverged();
     }
 
+    bool modulePropagation = !(ctx->flags & VALKEYMODULE_CTX_COMMAND);
+    bool previousModulePropagation = bgIteration_setModulePropagation(modulePropagation);
     alsoPropagate(ctx->client->db->id, argv, argc, target, slot);
+    bgIteration_setModulePropagation(previousModulePropagation);
 
     /* Release the argv. */
     for (j = 0; j < argc; j++) decrRefCount(argv[j]);
@@ -3891,7 +3903,10 @@ int VM_ReplicateVerbatim(ValkeyModuleCtx *ctx) {
     /* Reject replication when the server is paused for replica traffic. */
     if (isPausedActions(PAUSE_ACTION_REPLICA)) return VALKEYMODULE_ERR;
 
+    bool modulePropagation = !(ctx->flags & VALKEYMODULE_CTX_COMMAND);
+    bool previousModulePropagation = bgIteration_setModulePropagation(modulePropagation);
     alsoPropagate(ctx->client->db->id, ctx->client->argv, ctx->client->argc, PROPAGATE_AOF | PROPAGATE_REPL, ctx->client->slot);
+    bgIteration_setModulePropagation(previousModulePropagation);
     server.dirty++;
     return VALKEYMODULE_OK;
 }

@@ -21,6 +21,7 @@ void createSharedObjects(void);
 void hashtableDump(hashtable *ht);
 void bgIteration_unitTestDisableCloning(void);
 void bgIteration_unitTestEnableCloning(int item_bytes, int pool_bytes);
+size_t bgIteration_unitTestEarlyEntryCount(bgIterator *it);
 static size_t mockHashtableScan(hashtable *ht, size_t cursor, hashtableScanFunction fn, void *privdata);
 size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid);
 }
@@ -30,7 +31,7 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid);
 //  test that the correct value is passed through.
 #define PRIVDATA reinterpret_cast<void *>(12345)
 
-typedef int32_t bgIterationEntryMetadata; // opaque 4 bytes
+typedef int64_t bgIterationEntryMetadata; // opaque 8 bytes
 static_assert(sizeof(bgIterationEntryMetadata) == BGITERATION_ENTRY_METADATA_SIZE);
 
 // A bgIteration cleanup function used for testing.
@@ -1069,6 +1070,69 @@ class BgIterationTest : public ::testing::Test {
         server.in_call--;
 
         freeTestClient(c);
+    }
+
+    client *getCommandClient(int dbid, const char *cmdName, const std::vector<const char *> &args) {
+        client *cmdClient = static_cast<client *>(zcalloc(sizeof(client)));
+        cmdClient->cmd = lookupCommandByCString(cmdName);
+        assert(cmdClient->cmd != nullptr);
+        cmdClient->db = server.db[dbid];
+        cmdClient->argc = 1 + (int)args.size();
+        cmdClient->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * cmdClient->argc));
+        cmdClient->argv[0] = createStringObjectFromCString(cmdClient->cmd->fullname);
+        for (unsigned int i = 0; i < args.size(); i++) {
+            cmdClient->argv[i + 1] = createStringObjectFromCString(args[i]);
+        }
+        return cmdClient;
+    }
+
+
+    // Simulate a module propagating a write from a timer/callback outside call().
+    void simulateModulePropagation(client *cmdClient) {
+        ASSERT_EQ(server.in_call, 0);
+        bgIteration_setModulePropagation(true);
+        bgIteration_handleCommandReplication(cmdClient->db->id, cmdClient->cmd, cmdClient->argc, cmdClient->argv);
+        bgIteration_setModulePropagation(false);
+    }
+
+
+    // Simulate a module replacing a key via the key API (StringSet deletes and re-adds the key).
+    void simulateModuleStringSet(int itemNum, const char *value) {
+        int db = getDbFromItemNum(itemNum);
+        robj *key = createStringObjectFromCString(keyStr(itemNum));
+        bgIteration_keyDelete(db, static_cast<sds>(objectGetVal(key)));
+        simpleDelItem(itemNum);
+        decrRefCount(key);
+        addKeyToDb(db, keyStr(itemNum), value);
+    }
+
+
+    // Simulate a module modifying an existing key without replacing the dbEntry.
+    void simulateModuleInPlaceSet(client *cmdClient) {
+        ASSERT_EQ(server.in_call, 0);
+        robj *value = dupStringObject(cmdClient->argv[2]);
+        setKey(cmdClient, cmdClient->db, cmdClient->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+    }
+
+
+    // Simulate a module deleting a key via the key API.
+    void simulateModuleDelete(int itemNum) {
+        ASSERT_EQ(server.in_call, 0);
+        int db = getDbFromItemNum(itemNum);
+        robj *key = createStringObjectFromCString(keyStr(itemNum));
+        bgIteration_keyDelete(db, static_cast<sds>(objectGetVal(key)));
+        simpleDelItem(itemNum);
+        decrRefCount(key);
+    }
+
+
+    void expectTerminated(bgIterator *iter) {
+        bgIteratorItem *item = bgIteratorRead(iter);
+        EXPECT_EQ(item->type, BGITERATOR_ITEM_TERMINATED);
+        bgIteratorClose(iter);
+        bgIteration_feedIterators();
+        EXPECT_EQ(cleanupCount, 1);
+        EXPECT_TRUE(cleanupTerminated);
     }
 };
 
@@ -3517,6 +3581,361 @@ TEST_F(BgIterationTest, checkNoKeysWriteIsReplicated) {
 
     expectReadKeySequence(it, 3, LAST_ITEM);
     expectReadComplete(it);
+}
+
+
+/////////////////////////////////////////////////////
+// MODULE PROPAGATION OUTSIDE CALL
+/////////////////////////////////////////////////////
+
+// A module overwrites a key the iteration already sent.  The replacement dbEntry is marked
+// represented and the replicated command is sent; the scan must not emit it a second time.
+TEST_F(BgIterationTest, modulePropagationOverwritePassedKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past; key 2 is queued.
+
+    c = getCommandClient(0, "set", {keyStr(0), "xxx"});
+    simulateModuleStringSet(0, "xxx");
+    simulateModulePropagation(c);
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// A module overwrites a future key.  The replica does not have the key yet, so the final value is
+// sent early and the replicated command is not sent (it would be applied twice by the scan).
+TEST_F(BgIterationTest, modulePropagationOverwriteFutureKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Keys 1 & 2 are queued.  Key 6 is still in the future.
+
+    c = getCommandClient(0, "set", {keyStr(6), "xxx"});
+    simulateModuleStringSet(6, "xxx");
+    simulateModulePropagation(c);
+
+    // The changed key is expedited ahead of the already-queued keys.
+    expectReadKey(it, 6, "xxx");
+    expectReadKeySequence(it, 1, 2);
+    expectReadKeySequence(it, 3, 5);
+    expectReadKeySequence(it, 7, LAST_ITEM); // Key 6 was already sent early.
+    expectReadComplete(it);
+}
+
+
+// A module writes a future key and propagates a non-idempotent command (INCR).  The old value is
+// already gone on the primary, so the final value must be serialized early instead of replaying
+// INCR on a replica that has no value.  This must also work when the final value is not what INCR
+// on an empty key would produce.
+TEST_F(BgIterationTest, modulePropagationNonIdempotentFutureKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+
+    c = getCommandClient(0, "incr", {keyStr(6)});
+    simulateModuleStringSet(6, "6");
+    simulateModulePropagation(c);
+
+    expectReadKey(it, 6, "6");
+    expectReadKeySequence(it, 1, 2);
+    expectReadKeySequence(it, 3, 5);
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// An in-place module write to a future key leaves the dbEntry in place, so the scan will deliver
+// its new value.  Neither an early copy nor a replication item is needed.
+TEST_F(BgIterationTest, modulePropagationInPlaceFutureKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+
+    c = getWriteClient(6, "xxx");
+    simulateModuleInPlaceSet(c);
+    simulateModulePropagation(c);
+
+    expectReadKeySequence(it, 1, 5);
+    expectReadKey(it, 6, "xxx");
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// A module write that names no keys is always replicated.
+TEST_F(BgIterationTest, modulePropagationNoKeysReplicated) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+
+    c = getNoKeysWriteClient();
+    simulateModulePropagation(c);
+
+    expectReadKeySequence(it, 1, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// Deleting a passed key from a module timer must be replicated.
+TEST_F(BgIterationTest, modulePropagationDeletePassedKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1);
+
+    simulateModuleDelete(0);
+    c = getCommandClient(0, "del", {keyStr(0)});
+    simulateModulePropagation(c);
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// Deleting multiple keys, some passed and some not reached, replicates the delete command.  A
+// missing key on the replica makes DEL a no-op, and the scan will not emit the deleted future key.
+TEST_F(BgIterationTest, modulePropagationDeleteMixedKeys_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1);
+
+    simulateModuleDelete(0);
+    simulateModuleDelete(5);
+    c = getCommandClient(0, "del", {keyStr(0), keyStr(5)});
+    simulateModulePropagation(c);
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 4);
+    expectReadKeySequence(it, 6, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// A module timer rewriting a key that was sent early must keep the re-created entry marked early.
+// Otherwise the scan sends it a second time and the replica panics on a duplicate key.
+TEST_F(BgIterationTest, modulePropagationRewriteEarlyKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Also queues 1 & 2.
+
+    c = getWrite2KeysClient("sunionstore", 0, 7);
+    simulateBlockedWrite(c, 2); // Blocked on 0 and 7; 7 is expedited.
+    expectReadKeyWithUnblock(it, 7, 0);
+    expectReadKeyWithUnblock(it, 1, 7);
+    simulateUnblockedWriteWithModification(c);
+
+    client *c2 = getCommandClient(0, "set", {keyStr(7), "new"});
+    simulateModuleStringSet(7, "new");
+    simulateModulePropagation(c2);
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadReplication(it, c2);
+    expectReadKeySequence(it, 3, 6);
+    expectReadKeySequence(it, 8, LAST_ITEM); // Key 7 was already sent.
+    freeTestClient(c2);
+    expectReadComplete(it);
+}
+
+
+// A multi-key command whose keys span the scan position cannot be reconstructed after the module
+// already modified the keys.  Terminate this iterator's sync so the replica retries.
+TEST_F(BgIterationTest, modulePropagationMixedKeysTerminates_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past, key 2 is queued, key 5 is future.
+
+    c = getWrite2KeysClient("sunionstore", 0, 5);
+    simulateModulePropagation(c);
+
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    expectTerminated(it);
+}
+
+
+// MSET is idempotent, so a mixed past/future MSET can serialize the future keys early and still
+// replicate the command.
+TEST_F(BgIterationTest, modulePropagationMsetMixed_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past, key 2 is queued, key 6 is future.
+
+    c = getCommandClient(0, "mset", {keyStr(0), "xxx", keyStr(6), "xxx"});
+    simulateModuleStringSet(0, "xxx");
+    simulateModuleStringSet(6, "xxx");
+    simulateModulePropagation(c);
+
+    expectReadKey(it, 6, "xxx"); // Future key serialized early.
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 5);
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// A global command propagated outside call() cannot be safely merged into the stream after the
+// local change.  Terminate the iterator instead of risking divergence.
+TEST_F(BgIterationTest, modulePropagationFlushDbTerminates_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+
+    c = getCommandClient(0, "flushdb", {});
+    simulateModulePropagation(c);
+
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    expectTerminated(it);
+}
+
+// A client command can create a key whose scan position was already passed.  The replicated client
+// command creates it on the replica, so a later module overwrite must be classified as represented
+// and replicated, not serialized again as an early RDB entry.
+TEST_F(BgIterationTest, modulePropagationOverwriteClientCreatedPassedKey_eventual) {
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // The B bucket is passed, so B0 is now behind the cursor.  Key 2 is queued.
+
+    client *create = getWriteClient(0, "v1");
+    simulateUnblockedWriteWithModification(create); // Replicated command creates B0 on the replica.
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, create);
+
+    simulateModuleStringSet(0, "v2");
+    client *rewrite = getCommandClient(0, "set", {keyStr(0), "v2"});
+    simulateModulePropagation(rewrite);
+
+    expectReadKeySequence(it, 3, 4);
+    expectReadReplication(it, rewrite);
+    expectReadKeySequence(it, 5, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(create);
+    freeTestClient(rewrite);
+}
+
+
+// Same setup as above, but the module timer deletes the key created by the replicated client write.
+// The DEL must be replicated since the replica has the key.
+TEST_F(BgIterationTest, modulePropagationDeleteClientCreatedPassedKey_eventual) {
+    simpleDelItem(0);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1);
+
+    client *create = getWriteClient(0, "v1");
+    simulateUnblockedWriteWithModification(create);
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, create);
+
+    simulateModuleDelete(0);
+    client *del = getCommandClient(0, "del", {keyStr(0)});
+    simulateModulePropagation(del);
+
+    expectReadKeySequence(it, 3, 4);
+    expectReadReplication(it, del);
+    expectReadKeySequence(it, 5, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(create);
+    freeTestClient(del);
+}
+
+
+// Replacing a dbEntry pointer must preserve its bgIteration metadata.  Here a key created during
+// the iteration is modified in place in a passed scan position.  Its created_epoch must survive
+// the dbEntry replacement so the module propagation serializes its value early for the replica.
+TEST_F(BgIterationTest, modulePropagationInPlaceCreatedPassedKey_eventual) {
+    simpleDelItem(0);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    addKeyToDb(0, keyStr(0), "old"); // Created during iteration, not represented on the replica.
+    c = getCommandClient(0, "set", {keyStr(0), "6"});
+    simulateModuleInPlaceSet(c);
+    simulateModulePropagation(c);
+
+    expectReadKey(it, 0, "6"); // Early serialized value.
+    expectReadKey(it, 2);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+}
+
+
+// Two iterators at different scan positions must make independent decisions for the same module
+// write: the one that passed the key replicates the command, while the one that has not seen it
+// serializes the new value early.
+TEST_F(BgIterationTest, modulePropagationTwoIterators_eventual) {
+    bgIterator *it1 = bgIteratorCreateFullScanIter("iter1", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                   iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it1, 0);
+    expectReadKey(it1, 1); // Key 0 is past, key 2 is queued for iter1.
+
+    bgIterator *it2 = bgIteratorCreateFullScanIter("iter2", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                   iteratorCleanupFn, PRIVDATA);
+    // iter2 has not started scanning; key 0 is still in its future.
+
+    c = getCommandClient(0, "set", {keyStr(0), "new"});
+    simulateModuleStringSet(0, "new");
+    simulateModulePropagation(c);
+
+    // iter1: key 0 was passed, so replicate the SET.
+    expectReadKey(it1, 2);
+    expectReadReplication(it1, c);
+    expectReadKeySequence(it1, 3, LAST_ITEM);
+    expectReadComplete(it1);
+
+    // iter2: key 0 was future, so serialize the new value early and skip the command.
+    expectReadKey(it2, 0, "new");
+    expectReadKeySequence(it2, 1, LAST_ITEM);
+    expectReadComplete(it2);
+}
+
+
+// A non-terminating FLUSHDB must clear early_iterate_entries for the flushed DB across all scan
+// slices, so stale dbEntry pointers are not retained after the DB entries are freed.
+TEST_F(BgIterationTest, modulePropagationFlushDbClearsEarlyEntries_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // B bucket passed; keys 1 and 2 are queued.
+
+    // Serialize two future keys from different DB0 scan buckets early.
+    client *c1 = getCommandClient(0, "set", {keyStr(3), "x"});
+    simulateModuleStringSet(3, "x");
+    simulateModulePropagation(c1);
+    client *c2 = getCommandClient(0, "set", {keyStr(6), "x"});
+    simulateModuleStringSet(6, "x");
+    simulateModulePropagation(c2);
+    EXPECT_EQ(bgIteration_unitTestEarlyEntryCount(it), 2u);
+
+    // Flushing half the data (DB0) does not terminate this iterator, so it must clear only DB0's
+    // early entries instead of keeping pointers to entries the flush frees.
+    simulateFlushDB(0);
+    EXPECT_EQ(bgIteration_unitTestEarlyEntryCount(it), 0u);
+
+    freeTestClient(c1);
+    freeTestClient(c2);
+    bgIteratorTerminate(it);
+    bgIteratorItem *item = bgIteratorRead(it);
+    ASSERT_EQ(item->type, BGITERATOR_ITEM_TERMINATED);
+    bgIteratorClose(it);
+    bgIteration_feedIterators();
+    EXPECT_EQ(cleanupCount, 1);
+    EXPECT_TRUE(cleanupTerminated);
 }
 
 

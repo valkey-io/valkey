@@ -239,6 +239,16 @@ start_cluster 4 4 {tags {external:skip cluster} overrides {cluster-node-timeout 
     test_nonempty_replica "sigstop"
 } my_slot_allocation cluster_allocate_replicas ;# start_cluster
 
+# Read a key, returning "" if the node errors. A node that is in a minority
+# partition answers CLUSTERDOWN until it rejoins. wait_for_condition does not
+# retry a raised error, so the reads below return "" and the wait retries.
+proc get_key_or_empty {node key} {
+    if {[catch {R $node get $key} val]} {
+        return ""
+    }
+    return $val
+}
+
 proc test_sub_replica {type} {
     test "Sub-replica reports zero repl offset and rank, and fails to win election - $type" {
         # Write a key to primary 0, slot 1, make a small repl_offset.
@@ -338,9 +348,9 @@ proc test_sub_replica {type} {
         R 3 readonly
         R 7 readonly
         wait_for_condition 1000 50 {
-            [R 3 get key_991803] eq $small_value && [R 3 get key_977613] eq $large_value &&
-            [R 4 get key_991803] eq $small_value && [R 4 get key_977613] eq $large_value &&
-            [R 7 get key_991803] eq $small_value && [R 7 get key_977613] eq $large_value
+            [get_key_or_empty 3 key_991803] eq $small_value && [get_key_or_empty 3 key_977613] eq $large_value &&
+            [get_key_or_empty 4 key_991803] eq $small_value && [get_key_or_empty 4 key_977613] eq $large_value &&
+            [get_key_or_empty 7 key_991803] eq $small_value && [get_key_or_empty 7 key_977613] eq $large_value
         } else {
             catch {puts "R 3: [R 3 keys *]"}
             catch {puts "R 4: [R 4 keys *]"}

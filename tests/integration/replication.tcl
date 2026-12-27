@@ -2955,8 +2955,8 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save {} forkles
             test_config_set $primary forkless-policy prefer-forkless
             test_config_set $primary repl-diskless-sync yes
             test_config_set $primary repl-diskless-sync-delay 0
-            # Per-key delay keeps db 2 filling the scan window after db 0 is sent.
-            test_config_set $primary rdb-key-save-delay 2000
+            # Per-key delay keeps db 2 filling the scan window past the db 0 wait budget.
+            test_config_set $primary rdb-key-save-delay 5000
 
             set replica [srv 0 client]
             test_config_set $replica repl-diskless-load disabled
@@ -2969,36 +2969,41 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save {} forkles
 
             $primary set refreshed oldvalue
             $primary set counter 10
-            set initial_ttl [expr {$::valgrind ? 30000 : 6000}]
-            $primary pexpire refreshed $initial_ttl
-            $primary pexpire counter $initial_ttl
+            # Give initial_ttl clear headroom over the db 0 scan wait budget below
+            # (8 s normal / 30 s under valgrind) so a slow runner does not expire
+            # entries before the inline updates execute.
+            set initial_ttl [expr {$::valgrind ? 40000 : 10000}]
+            set initial_expire_at [expr {[clock milliseconds] + $initial_ttl}]
+            $primary pexpireat refreshed $initial_expire_at
+            $primary pexpireat counter $initial_expire_at
 
             # Long value (> hash-max-listpack-value) forces hashtable encoding.
             set longval [string repeat x 100]
             foreach {suffix fval} [list listpack v1 hashtable $longval] {
                 $primary hset hrenew:$suffix f1 $fval f2 v2
-                $primary hpexpire hrenew:$suffix $initial_ttl FIELDS 2 f1 f2
+                $primary hpexpireat hrenew:$suffix $initial_expire_at FIELDS 2 f1 f2
 
                 $primary hset hall:$suffix a 10 b $fval
-                $primary hpexpire hall:$suffix $initial_ttl FIELDS 2 a b
+                $primary hpexpireat hall:$suffix $initial_expire_at FIELDS 2 a b
 
                 $primary hset hmix:$suffix keep $fval
                 $primary hset hmix:$suffix gone 5 inc 10
-                $primary hpexpire hmix:$suffix $initial_ttl FIELDS 2 gone inc
+                $primary hpexpireat hmix:$suffix $initial_expire_at FIELDS 2 gone inc
             }
-            # Upper bound for every initial expire time set above.
-            set initial_deadline [expr {[clock milliseconds] + $initial_ttl}]
             set n_db0 [$primary dbsize]
             assert_equal 8 $n_db0
 
             $replica replicaof $primary_host $primary_port
             # current_save_keys_processed is published once per second; once all
             # db 0 keys are processed, later writes are inlined after them.
-            wait_for_condition [expr {$::valgrind ? 1000 : 300}] 50 {
+            wait_for_condition [expr {$::valgrind ? 600 : 160}] 50 {
                 [s -1 rdb_bgsave_in_progress] == 1 &&
                 [s -1 current_save_keys_processed] >= $n_db0
             } else {
                 fail "Forkless scan did not send db 0 while keeping the scan open"
+            }
+            if {[clock milliseconds] >= $initial_expire_at} {
+                fail "Initial TTL expired before inline updates could run"
             }
 
             # Future timestamps stay valid well past restart, even under valgrind.
@@ -3041,8 +3046,8 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save {} forkles
             assert_equal master [status $replica role]
 
             # Wait for initial TTLs (still on disk in dump.rdb) to expire naturally.
-            wait_for_condition [expr {$::valgrind ? 2000 : 500}] 50 {
-                [clock milliseconds] > $initial_deadline &&
+            wait_for_condition [expr {$::valgrind ? 2400 : 600}] 50 {
+                [clock milliseconds] > $initial_expire_at &&
                 [$replica exists counter] == 0
             } else {
                 fail "Initial TTLs did not expire naturally"

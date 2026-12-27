@@ -4048,8 +4048,9 @@ static clusterNode *getNodeFromLinkAndMsg(clusterLink *link, clusterMsg *hdr) {
     return sender;
 }
 
-/* Returns 1 if `msg` carries a shard id extension. */
+/* Returns 1 if `msg` is flagged as carrying extensions and one of them is a shard id. */
 static int clusterMsgHasShardIdExt(clusterMsg *msg) {
+    if (!(msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA)) return 0;
     clusterMsgPingExt *ext = getInitialPingExt(msg, ntohs(msg->count));
     for (uint16_t i = ntohs(msg->extensions); i > 0; i--, ext = getNextPingExt(ext)) {
         if (ntohs(ext->type) == CLUSTERMSG_EXT_TYPE_SHARDID) return 1;

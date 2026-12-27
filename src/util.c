@@ -1522,20 +1522,19 @@ static char *u2string_async_signal_safe(int _base, uint64_t val, char *buf) {
 static char *i2string_async_signal_safe(int base, int64_t val, char *buf) {
     char *orig_buf = buf;
     const int32_t is_neg = (val < 0);
+    uint64_t uval = is_neg ? (uint64_t)0 - (uint64_t)val : (uint64_t)val;
+    uint32_t ubase = (uint32_t)base;
     *buf-- = 0;
 
-    if (is_neg) {
-        val = -val;
-    }
     if (is_neg && base == 16) {
         int ix;
-        val -= 1;
+        uval -= 1;
         for (ix = 0; ix < 16; ++ix) buf[-ix] = '0';
     }
 
     do {
-        *buf-- = HEX[val % base];
-    } while ((val /= base) != 0);
+        *buf-- = HEX[uval % ubase];
+    } while ((uval /= ubase) != 0);
 
     if (is_neg && base == 10) {
         *buf-- = '-';

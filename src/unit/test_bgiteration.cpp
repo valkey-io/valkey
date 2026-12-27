@@ -698,7 +698,6 @@ class BgIterationTest : public ::testing::Test {
         commandStr = strtok_r(commandsCopy, ";", &commandStrSave);
         while (commandStr != NULL) {
             token = strtok_r(commandStr, " ", &tokenSave);
-            c->cmd = lookupCommandByCString(token);
 
             c->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * 5)); // command + 4 args
 
@@ -708,6 +707,7 @@ class BgIterationTest : public ::testing::Test {
                 token = strtok_r(NULL, " ", &tokenSave);
             }
 
+            c->cmd = lookupCommand(c->argv, c->argc);
             queueMultiCommand(c, 0);
             freeClientArgv(c);
 
@@ -2941,6 +2941,83 @@ TEST_F(BgIterationTest, multiTwoKeysFirstFuture) {
     // Key 11 was already read above (expedited)
     expectReadKeySequence(it, 12, LAST_ITEM);
     expectReadComplete(it);
+}
+
+// A queued script declares a future key but writes to a key already sent to the replica.
+TEST_F(BgIterationTest, multiScriptWritesPassedKey) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, 1); // B0 has been released.
+    bgIteration_unitTestEnableCloning(50, 100);
+    c = getMultiClient("EVAL server.call('SET','B0','new') 1 H1");
+    simulateUnblockedWrite_inCall(c);
+
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c); // EVAL
+    client *write = getWriteClient(0, "new");
+    write->flag.script = 1;
+    simulateUnblockedWriteWithModification(write);
+    server.in_call--;
+    server.in_exec = 0;
+    server.in_call--;
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_EQ(status.replication_queued, 1u); // The script's SET
+    freeTestClient(write);
+    expectAnythingCleanup(it);
+}
+
+// EXEC must expedite the earlier SET as well as any declared script keys before execution.
+TEST_F(BgIterationTest, multiExpeditesFutureKeysBeforeScriptOrKeylessWrite) {
+    const struct {
+        const char *commands;
+        unsigned long expedited;
+    } cases[] = {
+        {"SET H0 xxx; EVAL return 2 H1 H2", 3},
+        {"SET H0 xxx; EVALSHA sha 1 H1", 2},
+        {"SET H0 xxx; FCALL f 1 H1", 2},
+        {"SET H0 xxx; EVAL return 0", 1},
+        {"SET H0 xxx; EVALSHA sha 0", 1},
+        {"SET H0 xxx; FCALL f 0", 1},
+        {"SET H0 xxx; FUNCTION FLUSH", 1},
+        {"SET H0 xxx; FLUSHDB", 1},
+        {"SET H0 xxx; FLUSHALL", 1},
+        {"SET H0 xxx; SWAPDB 0 1", 1},
+        {"SET H0 xxx; SWAPDB 0 0", 0},
+        {"SET H0 xxx; EVAL_RO return 0", 0},
+        {"SET H0 xxx; SET H1 yyy", 0},
+    };
+    bgIteration_unitTestEnableCloning(50, 500);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        client *multi = getMultiClient(cases[i].commands);
+        simulateUnblockedWrite_inCall(multi);
+        server.in_call--;
+
+        bgIteratorStatus status;
+        bgIteratorGetStatus(it, &status);
+        EXPECT_EQ(status.dbentries_queued, cases[i].expedited) << cases[i].commands;
+        EXPECT_FALSE(bgIteratorIsTerminating(it));
+        EXPECT_EQ(status.swapdb_queued, 0u);
+        EXPECT_EQ(status.flushdb_queued, 0u);
+        freeTestClient(multi);
+        bgIteratorClose(it);
+        bgIteration_feedIterators();
+    }
+}
+
+TEST_F(BgIterationTest, multiDeniedSwapDoesNotExpediteFutureKey) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    EXPECT_CALL(mock, ACLCheckAllUserCommandPerm(_, _, _, _, _, _))
+        .WillOnce(Return(ACL_DENIED_CMD));
+    c = getMultiClient("SET H0 xxx; SWAPDB 0 1");
+    simulateUnblockedWrite_inCall(c);
+    server.in_call--;
+    expectAnythingCleanup(it);
 }
 
 // Multi blocking on future items.  Consistent.

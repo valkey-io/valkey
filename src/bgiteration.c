@@ -1351,24 +1351,15 @@ static bool expediteKeysForWrite(bgIterator *it,
              * will be expedited if needed. */
             if (listLength(curCmdMissingKeys) > 0) someIterated = true;
 
-            /* This command may be executing as part of a larger transaction.  If some parts of the
-             * transaction have already been identified to replicate, we must wait on all keys and
-             * replicate here as well.  (Take care not to set cur_cmd_may_replicate to false.) */
-            if (someIterated) {
-                if (server.in_exec) {
-                    /* We are now executing the commands in a multi-exec block.
-                     *
-                     * Regarding MULTI/EXEC:  Remember that this code is executed twice for commands
-                     * within a MULTI/EXEC block.  First, we parse all the commands when deciding
-                     * if the EXEC should be blocked.  Then, as each command is executed, it's
-                     * re-parsed so that we can maintain the early iterated list as the commands
-                     * execute.  In this second pass, as each command is executed, we can't change
-                     * the replication decision which was made earlier (when the EXEC was processed).
-                     * We don't want to get tricked (by a key being removed and recreated) into
-                     * starting to replicate in the middle of a MULTI/EXEC block. */
-                } else {
-                    it->cur_cmd_may_replicate = true;
-                }
+            /* An in-scope script can write undeclared keys or change DBs, even if all its
+             * declared keys are still ahead of the iterator. Decide this for a top-level
+             * script or while scanning EXEC, before expediting the declared keys.
+             *
+             * During execution we revisit each command to maintain the early iteration
+             * list. A key deleted and recreated inside EXEC must not change the decision. */
+            if (!server.in_exec && !it->completed && !it->terminated &&
+                (someIterated || isScriptCallWriteCmd(cmd))) {
+                it->cur_cmd_may_replicate = true;
             }
             if (it->cur_cmd_may_replicate) {
                 dictEntry *de;
@@ -1714,6 +1705,19 @@ void bgIteration_feedIterators(void) {
 }
 
 
+/* Clear the decision at the start of a command or enable replication for a keyless
+ * write, which has no key to check against the iterator's scope. */
+static void setReplicationFlagForIterators(bool replicate) {
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        it->cur_cmd_may_replicate = replicate && !it->completed && !it->terminated;
+    }
+}
+
+
 static void resetReplicationFlagForIterators(client *c) {
     /* For any given command, the command may or may not need to be replicated based on the status
      * and flags of each iterator.  Furthermore, if a command does need to be replicated, this
@@ -1743,8 +1747,7 @@ static void resetReplicationFlagForIterators(client *c) {
          *  5. handleCommandReplication() is called for SET.
          *  6. handleCommandReplication() is called for EXEC.
          *
-         * SO - if the MULTI flag is set, we DON'T clear the flag.  It should only be cleared at the
-         * start of the transaction, when MULTI is received - and the flag isn't set yet. */
+         * The decision is made at EXEC, before executing any of the queued commands. */
 
         /* REGARDING SCRIPTS
          * -----------------
@@ -1759,50 +1762,7 @@ static void resetReplicationFlagForIterators(client *c) {
         if (c->cmd->proc != execCommand) return;
     }
 
-    /* For most commands, the replication flag is cleared and we determine if replication is needed
-     * based on the keys being used and their state in each iterator. If a modified key hasn't been
-     * processed yet, there's no need to expedite the key or send the replication.  The key will be
-     * sent later, when reached by the iterator.
-     *
-     * However, for scripts, it is not possible to perform this optimization.  There is no way to
-     * know if an undeclared key might be modified.  Since the entire script needs to be replicated
-     * (or not replicated) atomically, we can't take the chance that an undeclared key might be
-     * hit which requires replication. */
-    bool isScript = isScriptCallWriteCmd(c->cmd);
-
-    sds firstScriptKey = NULL;
-    if (isScript) {
-        /* If it's a script, we will normally replicate.  But if the keys are out of scope for the
-         * iteration, we shouldn't.  The use-case for this is with slot iteration, when the script
-         * is acting on keys from a different slot.  Here, we just check the first declared key, and
-         * if it's out of scope for the iteration, we won't replicate it.  This might cause issues
-         * for cross-slot scripts (anti-pattern), but the alternative is replicating all scripts,
-         * regardless of slot. */
-        getKeysResult result;
-        initGetKeysResult(&result);
-        getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
-        if (result.numkeys > 0) firstScriptKey = objectGetVal(c->argv[result.keys[0].pos]);
-        getKeysFreeResult(&result);
-    }
-
-    listIter li;
-    listNode *node;
-    listRewind(allIterators, &li);
-    while ((node = listNext(&li)) != NULL) {
-        bgIterator *it = listNodeValue(node);
-        if (it->completed || it->terminated) {
-            it->cur_cmd_may_replicate = false;
-        } else {
-            /* For normal commands, the flag is initialized to false (not to replicate).  For these
-             * commands, we decide later based on the actual commands.
-             *
-             * However, for scripts, we don't know what commands will be executed.  So IF it's a
-             * script, and the keys are in scope (on the right slot) we initialize the replication
-             * flag to true. */
-            it->cur_cmd_may_replicate = isScript && firstScriptKey &&
-                                        it->keyset_iter->isKeyInScope(it->keyset_iter, firstScriptKey);
-        }
-    }
+    setReplicationFlagForIterators(false);
 }
 
 
@@ -1969,6 +1929,7 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
         if (cmd->proc == swapdbCommand) {
             int id1, id2;
             if (getParamsForSwapdb(argc, argv, c, &id1, &id2)) {
+                setReplicationFlagForIterators(true);
                 if (cur_to_orig_db == NULL) {
                     cur_to_orig_db = zmalloc(sizeof(int) * server.dbnum);
                     for (int i = 0; i < server.dbnum; i++) cur_to_orig_db[i] = i;
@@ -1995,8 +1956,10 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
         int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
         keyReference *keyrefs = result.keys;
         if (numkeys == 0) {
+            /* Keyless writes (including scripts) must replicate from the start of EXEC. */
+            setReplicationFlagForIterators(true);
             getKeysFreeResult(&result);
-            continue; // Write command with no keys - like FLUSHDB
+            continue;
         }
 
         if (expediteKeysForWriteOnAllIterators(
@@ -2427,15 +2390,9 @@ bool bgIteration_blockClientIfRequired(client *c) {
                         c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
                 }
             }
-        } else {
-            // WRITE commands with no keys should always be replicated.  SWAPDB, FLUSH, FUNCTION, etc.
-            listIter li;
-            listNode *node;
-            listRewind(allIterators, &li);
-            while ((node = listNext(&li)) != NULL) {
-                bgIterator *it = listNodeValue(node);
-                it->cur_cmd_may_replicate = true;
-            }
+        } else if (!server.in_exec) {
+            // EXEC already accounted for keyless writes when scanning the transaction.
+            setReplicationFlagForIterators(true);
         }
         getKeysFreeResult(&result);
     }
@@ -2693,11 +2650,8 @@ void bgIteration_handleCommandReplication(int dbid,
         }
 
         if (replicate) {
-            /* We will replicate the command in these cases:
-             * 1) For consistent iteration - it->cur_cmd_may_replicate is always true
-             * 2) For non-consistent, if any of the keys have been processed, expediteKeysForWrite
-             *    will ensure that ALL of the keys have been expedited - and we should replicate
-             * 3) For non-consistent, if NONE of the keys have been processed, no need to replicate */
+            /* A script or transaction can require replication even when this command's
+             * keys were all ahead of the iterator. */
             if (BGITERATION_DEBUG) {
                 debugBuffer = sdscat(debugBuffer, " (queued)\n");
             }

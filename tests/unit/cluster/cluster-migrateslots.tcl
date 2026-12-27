@@ -3803,24 +3803,31 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
 
 # Writes a 2000-member set to slot 0 on node 0 with one SADD, then starts
 # migrating slot 0 to node 1 with a slow snapshot. The snapshot sends the set as
-# SADDs of 64 members through a 16 KB write buffer and then waits 3 seconds
-# before the next key, so node 1 has only received part of the set. Returns
-# once node $idx (node 1 or its replica) has applied that part.
+# SADDs of 64 members through a 16 KB write buffer, then node 0 is paused to
+# pin the partial-key window so the tail of the set and SNAPSHOT-EOF cannot be
+# forwarded until finish_slow_migration resumes node 0. Returns once node $idx
+# (node 1 or its replica) has applied that part.
 proc migrate_large_set_slowly {key idx} {
     set members {}
     for {set i 0} {$i < 2000} {incr i} {lappend members [format member:%04d $i]}
     assert_equal 2000 [R 0 SADD $key {*}$members]
     R 0 CONFIG SET rdb-key-save-delay 3000000
     R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE [R 1 CLUSTER MYID]
-    wait_for_countkeysinslot $idx 0 1
-    wait_for_ofs_sync [Rn 1] [Rn $idx]
-    return [get_job_name 0 0]
+    set jobname [get_job_name 0 0]
+    wait_for_countkeysinslot 1 0 1
+    pause_process [srv 0 pid]
+    if {$idx != 1} {
+        wait_for_countkeysinslot $idx 0 1
+        wait_for_ofs_sync [Rn 1] [Rn $idx]
+    }
+    return $jobname
 }
 
 # Lets the snapshot of migrate_large_set_slowly finish, and waits until node 1
 # owns the slot.
 proc finish_slow_migration {jobname} {
     assert_equal receiving-snapshot [dict get [get_migration_by_name 1 $jobname] state]
+    resume_process [srv 0 pid]
     R 0 CONFIG SET rdb-key-save-delay 0
     wait_for_migration_field 0 $jobname state success
     wait_for_migration_field 1 $jobname state success
@@ -3843,13 +3850,52 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster}} {
             fail "Replica was not promoted"
         }
         R 4 CLIENT UNPAUSE
-        resume_process [srv -1 pid]
-        wait_for_migration_field 4 $jobname state failed
 
-        # The new primary may have lost the set, but must not serve a set with
-        # only some of the members written by one SADD.
+        # Cleanup runs in the same clusterBeforeSleep pass as promotion, so
+        # the new primary must not serve a partial set even right away.
         set card [R 4 SCARD $key]
         assert {$card in {0 2000}}
+        resume_process [srv -1 pid]
+        wait_for_migration_field 4 $jobname state failed
+    }
+}
+
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster}} {
+    test "Promoted replica rejects commands on owned importing slot before deferred cleanup runs" {
+        # Node 1 imports slot 0 from node 0. Node 4 is node 1's replica.
+        set key "{06S}set"
+        set jobname [migrate_large_set_slowly $key 4]
+
+        # The replica falls behind its primary and stops applying the
+        # replication stream.
+        R 4 CLIENT PAUSE 100000 WRITE
+        finish_slow_migration $jobname
+
+        # Pause node 1 and pipeline TAKEOVER, CLIENT UNPAUSE, a read, and a
+        # write in the same poll batch so node 4 cannot apply the buffered
+        # SYNCSLOTS FINISH before promotion and beforeSleep has not yet run
+        # deferred slot import cleanup.
+        pause_process [srv -1 pid]
+        set rd [valkey_deferring_client_by_addr [srv -4 host] [srv -4 port]]
+        test_defer_fail {catch {$rd close}}
+        set klen [string length $key]
+        set pipeline "*3\r\n\$7\r\nCLUSTER\r\n\$8\r\nFAILOVER\r\n\$8\r\nTAKEOVER\r\n"
+        append pipeline "*2\r\n\$6\r\nCLIENT\r\n\$7\r\nUNPAUSE\r\n"
+        append pipeline "*2\r\n\$5\r\nSCARD\r\n\$$klen\r\n$key\r\n"
+        append pipeline "*3\r\n\$4\r\nSADD\r\n\$$klen\r\n$key\r\n\$12\r\nextra_member\r\n"
+        $rd write $pipeline
+        $rd flush
+
+        assert_equal OK [$rd read]
+        assert_equal OK [$rd read]
+        assert_error "*TRYAGAIN*" {$rd read}
+        assert_error "*TRYAGAIN*" {$rd read}
+        $rd close
+
+        resume_process [srv -1 pid]
+        wait_for_migration_field 4 $jobname state failed
+        assert_equal 0 [R 4 SCARD $key]
+        assert_equal 0 [R 4 SISMEMBER $key extra_member]
     }
 }
 

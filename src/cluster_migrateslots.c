@@ -667,7 +667,7 @@ err:
  *             ┌──────────────────────────────▼─┐               │
  *             │SLOT_IMPORT_FINISHED_CLEANING_UP│               │
  *             └─────────────┬──────────────────┘               │
- *   Unowned Slots Cleaned Up│                                  │
+ *  Imported Slots Cleaned Up│                                  │
  *             ┌─────────────▼───────────┐                      │
  *             │SLOT_MIGRATION_JOB_FAILED│                      │
  *             └─────────────────────────┘                      │
@@ -695,7 +695,7 @@ err:
  *          ┌────────────────▼───────────────┐│
  *          │SLOT_IMPORT_FINISHED_CLEANING_UP││
  *          └────────────────┬───────────────┘│
- *   Unowned Slots Cleaned Up│                │ Still replica?
+ *  Imported Slots Cleaned Up│                │ Still replica?
  *             ┌─────────────▼───────────┐    │
  *             │SLOT_MIGRATION_JOB_FAILED◄────┘
  *             └─────────────────────────┘

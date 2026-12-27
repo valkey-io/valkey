@@ -39,6 +39,7 @@
 
 #include "server.h"
 #include "cluster.h"
+#include "cluster_migrateslots.h"
 #include "cluster_slot_stats.h"
 #include "module.h"
 #include "crc16_slottable.h"
@@ -1291,6 +1292,15 @@ after_checking_each_key:
              * this happens when server.cluster_allow_reads_when_down is
              * true and the command is not a write command */
         }
+    }
+
+    /* Do not serve a slot this node owns while a failed/cancelled atomic slot
+     * import is still pending cleanup in beforeSleep; otherwise reads could
+     * expose partially imported keys and accepted writes would be deleted by
+     * the deferred cleanup. */
+    if (n == myself && clusterIsSlotImporting(c->slot)) {
+        if (error_code) *error_code = CLUSTER_REDIR_UNSTABLE;
+        return NULL;
     }
 
     /* MIGRATE always works in the context of the local node if the slot

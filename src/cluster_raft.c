@@ -5882,6 +5882,7 @@ static void clusterRaftForgetMyself(void) {
     clusterRaftState *rs = RAFT_STATE();
 
     myself->flags |= CLUSTER_NODE_LEARNER;
+    myself->flags &= ~CLUSTER_NODE_FAIL;
     rs->role = RAFT_ROLE_LEARNER;
     memset(rs->leader, 0, CLUSTER_NAMELEN);
     memset(rs->voted_for, 0, CLUSTER_NAMELEN);

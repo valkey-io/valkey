@@ -3821,12 +3821,14 @@ test "Raft proto: a node removed from its cluster can't MEET before CLUSTER RESE
         set rd [valkey_deferring_client]
         $rd cluster meet 127.0.0.1 9992 19992
         wait_for_blocked_client
-        raft_send $fd "AE $l_id 1 2 1 3 0 1\n1 NODE_FORGET $node_id 0"
+        # The leader's final AE can commit both our failure and our removal.
+        raft_send $fd "AE $l_id 1 2 1 4 0 2\n1 NODE_FAIL $node_id\n1 NODE_FORGET $node_id 0"
         wait_for_condition 50 100 {
             [CI 0 cluster_known_nodes] == 1
         } else {
             fail "the node wasn't removed"
         }
+        assert {![cluster_has_flag [cluster_get_myself 0] fail]}
         assert_error "*removed from its cluster*CLUSTER RESET*" {$rd read}
         $rd close
         close $fd
@@ -3835,6 +3837,7 @@ test "Raft proto: a node removed from its cluster can't MEET before CLUSTER RESE
         # cluster.
         restart_server 0 true false
         assert_equal learner [CI 0 cluster_raft_role]
+        assert {![cluster_has_flag [cluster_get_myself 0] fail]}
         assert_error "*CLUSTER RESET*" {R 0 CLUSTER MEET 127.0.0.1 9992 19992}
         set fd [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr $m_cid]
         raft_send $fd "MEET cluster"

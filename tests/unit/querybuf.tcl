@@ -72,9 +72,11 @@ start_server {tags {"querybuf slow"}} {
     test "query buffer resized correctly when not idle" {
         # Pause cron to prevent premature shrinking (timing issue).
         r debug pause-cron 1
+        test_defer_fail {r debug pause-cron 0}
 
         # Memory will increase by more than 32k due to client query buffer.
         set rd [valkey_client]
+        test_defer_fail {catch {$rd close}}
         $rd client setname test_client
 
         # Create a large query buffer (more than PROTO_RESIZE_THRESHOLD - 32k)
@@ -131,7 +133,9 @@ start_server {tags {"querybuf slow"}} {
 
     test "query buffer is not preallocated after big arg steal" {
         r debug pause-cron 1
+        test_defer {r debug pause-cron 0}
         set rd [valkey_client]
+        test_defer_fail {catch {$rd close}}
         $rd client setname test_client
 
         # A bulk argument >= PROTO_MBULK_BIG_ARG (32k) is stolen into argv and
@@ -148,7 +152,6 @@ start_server {tags {"querybuf slow"}} {
         assert_equal $big2 [r get x]
         assert {[client_query_buffer test_client] < 16384}
 
-        r debug pause-cron 0
         $rd close
     } {0} {needs:debug}
 }

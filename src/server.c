@@ -2486,7 +2486,7 @@ void initServerConfig(void) {
     server.aof_rewrite_base_size = 0;
     server.aof_rewrite_scheduled = 0;
     server.aof_flush_sleep = 0;
-    server.aof_last_fsync = time(NULL) * 1000;
+    server.aof_last_fsync = 0; /* Set in initServer(), after monotonicInit() */
     server.aof_cur_timestamp = 0;
     atomic_store_explicit(&server.aof_bio_flush_state, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
@@ -3231,6 +3231,7 @@ void initServer(void) {
     adjustOpenFilesLimit();
     const char *clk_msg = monotonicInit();
     serverLog(LL_NOTICE, "monotonic clock: %s", clk_msg);
+    server.aof_last_fsync = getMonotonicUs();
     server.el = aeCreateEventLoop(server.maxclients + CONFIG_FDSET_INCR);
     if (server.el == NULL) {
         serverLog(LL_WARNING, "Failed creating the event loop. Error message: '%s'", strerror(errno));

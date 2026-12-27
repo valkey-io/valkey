@@ -1667,6 +1667,19 @@ bool hashtableAddOrFind(hashtable *ht, void *entry, void **existing) {
     }
 }
 
+/* Prefetches the bucket for a key, so the CPU can fetch it while the caller does
+ * something else before looking up or adding the key. */
+void hashtablePrefetchBucket(hashtable *ht, const void *key) {
+    /* A table under 256 KB is most likely in the CPU cache already. Then hashing
+     * the key here costs more than it saves. */
+    if (ht->bucket_exp[0] < 12 && ht->bucket_exp[1] < 12) return;
+    uint64_t hash = hashKey(ht, key);
+    for (int table = 0; table <= 1; table++) {
+        if (ht->tables[table] == NULL) continue;
+        valkey_prefetch(&ht->tables[table][hash & expToMask(ht->bucket_exp[table])]);
+    }
+}
+
 /* Finds a position within the hashtable where an entry with the
  * given key should be inserted using hashtableInsertAtPosition. This is the first
  * phase in a two-phase insert operation and it can be used if you want to avoid

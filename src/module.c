@@ -3803,14 +3803,13 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
  *
  * When called outside a module command (for example from a timer or callback) while a forkless
  * full sync is running, a write command without keys is always replicated.  For a keyed write
- * command, keys already sent to the replica are updated by replicating the command, while keys
- * created or rewritten before they were sent may be serialized into the RDB stream instead.  If
- * the command's keys mix sent and unsent state, or the command is FLUSHDB, FLUSHALL or SWAPDB, the
- * forkless sync serving that replica is terminated so it retries, rather than risking divergence.
- * Replicas that share the same forkless socket save are disconnected with it and reconnect for a
- * new sync.  Replicate a key's write before modifying the key again: when several writes to a key
- * are made locally before any of them is replicated, the iterator cannot tell which of them an
- * already serialized image includes, so it terminates the sync as above.
+ * command, keys the replica may already have are updated by replicating the command.  Images for
+ * entries created during the iteration are deferred to the end of the callback, so a module may
+ * make several writes to a key before replicating them, in any order; the final image is
+ * serialized into the RDB stream when needed.  If a non-idempotent keyed command mixes keys
+ * already sent with keys not yet sent, or the command is FLUSHDB, FLUSHALL or SWAPDB, the forkless
+ * sync serving that replica is terminated so it retries, rather than risking divergence.  Replicas
+ * that share the same forkless socket save are disconnected with it and reconnect for a new sync.
  *
  * #### Note about calling this function from a thread safe context:
  *

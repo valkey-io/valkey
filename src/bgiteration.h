@@ -276,7 +276,7 @@ void bgIteratorClose(bgIterator *iter);
  ********************************************************************************************/
 
 /* Size of bgIterationEntryMetadata (internal to bgiteration.c) */
-#define BGITERATION_ENTRY_METADATA_SIZE 12
+#define BGITERATION_ENTRY_METADATA_SIZE 8
 
 /* Must be called once (and only once) at server startup.  */
 void bgIteration_init(void);
@@ -289,6 +289,11 @@ bool bgIteration_iterationActive(void);
 /* Called as a beforeSleep action, receives items back from bgIteration.  This is just a little
  * quicker than waiting for bgIteration's internal timer. */
 void bgIteration_beforeSleep(void);
+
+/* Flush snapshots deferred by outside-call module propagation at the end of the module execution
+ * unit.  Called from postExecutionUnitOperations(). */
+bool bgIteration_hasDeferredModuleWrites(void);
+void bgIteration_flushDeferredModuleWrites(void);
 
 
 /* Notify bgIteration that a key is about to be deleted.  This call must happen before the removal

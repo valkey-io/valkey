@@ -4192,6 +4192,10 @@ void postExecutionUnitOperations(void) {
     if (hasPostExecutionUnitPendingWork()) {
         firePostExecutionUnitJobs();
 
+        /* Serialize images deferred by module propagation outside call() at the end of the
+         * execution unit, once all callback writes are known. */
+        if (bgIteration_hasDeferredModuleWrites()) bgIteration_flushDeferredModuleWrites();
+
         /* If we are at the top-most call() and not inside an active module
          * context (e.g. within a module timer) we can propagate what we accumulated. */
         propagatePendingCommands();

@@ -31,15 +31,7 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid);
 //  test that the correct value is passed through.
 #define PRIVDATA reinterpret_cast<void *>(12345)
 
-struct bgIterationEntryMetadata { // opaque 12 bytes
-    uint32_t words[3];
-    bool operator==(const bgIterationEntryMetadata &other) const {
-        return words[0] == other.words[0] && words[1] == other.words[1] && words[2] == other.words[2];
-    }
-    bool operator!=(const bgIterationEntryMetadata &other) const {
-        return !(*this == other);
-    }
-};
+typedef int64_t bgIterationEntryMetadata; // opaque 8 bytes
 static_assert(sizeof(bgIterationEntryMetadata) == BGITERATION_ENTRY_METADATA_SIZE);
 
 // A bgIteration cleanup function used for testing.
@@ -883,10 +875,7 @@ class BgIterationTest : public ::testing::Test {
         // Now update the md again, and it should still match
         bgIteration_dbEntryModified(de);
         EXPECT_EQ(md, objectGetMetadata(de)); // the md location shouldn't have changed
-        // The epoch words should still be the same.  (words[2] is the modification sequence,
-        // which legitimately advances on every modification notification.)
-        EXPECT_EQ(md_after_setkey.words[0], md->words[0]);
-        EXPECT_EQ(md_after_setkey.words[1], md->words[1]);
+        EXPECT_EQ(md_after_setkey, *md);      // the md value should still be the same
 
         bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
         server.in_call--;
@@ -1107,13 +1096,16 @@ class BgIterationTest : public ::testing::Test {
     }
 
 
-    // Simulate a module replacing a key via the key API (StringSet deletes and re-adds the key).
+    // Simulate a module replacing a key via the key API (StringSet deletes and re-adds the key,
+    // or creates it when it was missing).
     void simulateModuleStringSet(int itemNum, const char *value) {
         int db = getDbFromItemNum(itemNum);
-        robj *key = createStringObjectFromCString(keyStr(itemNum));
-        bgIteration_keyDelete(db, (sds)objectGetVal(key));
-        simpleDelItem(itemNum);
-        decrRefCount(key);
+        if (getItem(itemNum) != NULL) {
+            robj *key = createStringObjectFromCString(keyStr(itemNum));
+            bgIteration_keyDelete(db, (sds)objectGetVal(key));
+            simpleDelItem(itemNum);
+            decrRefCount(key);
+        }
         addKeyToDb(db, keyStr(itemNum), value);
     }
 
@@ -1133,6 +1125,27 @@ class BgIterationTest : public ::testing::Test {
         robj *key = createStringObjectFromCString(keyStr(itemNum));
         bgIteration_keyDelete(db, (sds)objectGetVal(key));
         simpleDelItem(itemNum);
+        decrRefCount(key);
+    }
+
+
+    void expectReadExpeditedKey(bgIterator *iter, int itemNum, const char *value) {
+        bgIteration_feedIterators();
+        bgIteratorItem *item = bgIteratorRead(iter);
+        bgIteration_feedIterators();
+
+        ASSERT_EQ(item->type, BGITERATOR_ITEM_DBENTRY);
+        EXPECT_EQ(item->dbid, getDbFromItemNum(itemNum));
+        EXPECT_TRUE(item->u.dbe.is_cloned);
+        EXPECT_STREQ(objectGetKey(item->u.dbe.de), keyStr(itemNum));
+        EXPECT_THAT(item->u.dbe.de, robjEqualsStr(value));
+    }
+
+
+    // Simulate a key-close notification without changing the key's value.
+    void simulateModuleCloseSignal(int itemNum) {
+        robj *key = createStringObjectFromCString(keyStr(itemNum));
+        signalModifiedKey(NULL, server.db[getDbFromItemNum(itemNum)], key);
         decrRefCount(key);
     }
 
@@ -3619,8 +3632,8 @@ TEST_F(BgIterationTest, modulePropagationOverwritePassedKey_eventual) {
 }
 
 
-// A module overwrites a future key.  The replica does not have the key yet, so the final value is
-// sent early and the replicated command is not sent (it would be applied twice by the scan).
+// A module overwrites a future key with SET.  The replica does not have the key yet, but SET is
+// idempotent, so the command is replicated directly and the scan skips the entry.
 TEST_F(BgIterationTest, modulePropagationOverwriteFutureKey_eventual) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
@@ -3631,20 +3644,20 @@ TEST_F(BgIterationTest, modulePropagationOverwriteFutureKey_eventual) {
     simulateModuleStringSet(6, "xxx");
     simulateModulePropagation(c);
 
-    // The changed key is serialized early, behind the already-queued keys (tail queue, so it
-    // cannot overtake replication items queued for the same key).
+    // SET is idempotent: the command is replicated directly and the new entry is marked as
+    // represented by that command, rather than serialized as a separate RDB entry.
     expectReadKeySequence(it, 1, 2);
-    expectReadKey(it, 6, "xxx");
+    expectReadReplication(it, c);
     expectReadKeySequence(it, 3, 5);
-    expectReadKeySequence(it, 7, LAST_ITEM); // Key 6 was already sent early.
+    expectReadKeySequence(it, 7, LAST_ITEM); // Key 6 was already represented by the replicated SET.
     expectReadComplete(it);
 }
 
 
 // A module writes a future key and propagates a non-idempotent command (INCR).  The old value is
-// already gone on the primary, so the final value must be serialized early instead of replaying
-// INCR on a replica that has no value.  This must also work when the final value is not what INCR
-// on an empty key would produce.
+// already gone on the primary, so the command is not replayed; the snapshot is deferred and the
+// scan delivers the final value instead of replaying INCR on a replica that has no value.  This
+// must also work when the final value is not what INCR on an empty key would produce.
 TEST_F(BgIterationTest, modulePropagationNonIdempotentFutureKey_eventual) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
@@ -3655,9 +3668,9 @@ TEST_F(BgIterationTest, modulePropagationNonIdempotentFutureKey_eventual) {
     simulateModuleStringSet(6, "6");
     simulateModulePropagation(c);
 
-    expectReadKeySequence(it, 1, 2);
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKeySequence(it, 1, 5);
     expectReadKey(it, 6, "6");
-    expectReadKeySequence(it, 3, 5);
     expectReadKeySequence(it, 7, LAST_ITEM);
     expectReadComplete(it);
 }
@@ -3782,8 +3795,8 @@ TEST_F(BgIterationTest, modulePropagationMixedKeysTerminates_eventual) {
 }
 
 
-// MSET is idempotent, so a mixed past/future MSET can serialize the future keys early and still
-// replicate the command.
+// MSET is idempotent, so a mixed past/future MSET can mark the future keys early and still
+// replicate the command directly.
 TEST_F(BgIterationTest, modulePropagationMsetMixed_eventual) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
@@ -3797,8 +3810,7 @@ TEST_F(BgIterationTest, modulePropagationMsetMixed_eventual) {
     simulateModulePropagation(c);
 
     expectReadKey(it, 2);
-    expectReadKey(it, 6, "xxx"); // Future key serialized early, ahead of the replicated MSET.
-    expectReadReplication(it, c);
+    expectReadReplication(it, c); // MSET is replicated directly; no separate early RDB entry.
     expectReadKeySequence(it, 3, 5);
     expectReadKeySequence(it, 7, LAST_ITEM);
     expectReadComplete(it);
@@ -3876,9 +3888,122 @@ TEST_F(BgIterationTest, modulePropagationDeleteClientCreatedPassedKey_eventual) 
 }
 
 
+// A module may call Replicate() before applying the local write.  The missing key must be
+// remembered as present on the replica so that the later local create is represented by the
+// already-queued command and is not sent a second time by the scan.
+TEST_F(BgIterationTest, modulePropagationReplicateBeforeLocalWrite_eventual) {
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *setArgs[] = {keyStr(0), "new"};
+    client *c = getCommandClient(0, "set", setArgs, 2);
+    simulateModulePropagation(c);    // Replicate before the local write.
+    addKeyToDb(0, keyStr(0), "new"); // Local write afterwards must not cause a duplicate.
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(c);
+}
+
+
+// Same ordering for a future key: the replicated SET creates the key on the replica, so the
+// scan must skip the locally created entry instead of emitting a duplicate key.
+TEST_F(BgIterationTest, modulePropagationReplicateBeforeLocalWriteFuture_eventual) {
+    simpleDelItem(6); // H1 is missing and still in the future when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Keys 1 & 2 are queued.
+
+    const char *setArgs[] = {keyStr(6), "new"};
+    client *c = getCommandClient(0, "set", setArgs, 2);
+    simulateModulePropagation(c);    // Replicate before the local write.
+    addKeyToDb(0, keyStr(6), "new"); // Local write afterwards must not cause a duplicate.
+
+    expectReadKeySequence(it, 1, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 5);
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(c);
+}
+
+
+// Replicate-before-local-write also applies to non-idempotent commands on a missing key.  The
+// missing key has no local value yet, so replaying INCR creates the same value on the replica.
+// The KEEP record ensures the later local create is marked represented instead of being emitted
+// again by the scan.
+TEST_F(BgIterationTest, modulePropagationReplicateBeforeLocalWriteIncr_eventual) {
+    simpleDelItem(6); // H1 is missing and still in the future when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Keys 1 & 2 are queued.
+
+    const char *incrArgs[] = {keyStr(6)};
+    client *c = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c);  // Missing key: replicate INCR immediately.
+    addKeyToDb(0, keyStr(6), "1"); // Local create must not be emitted a second time.
+
+    expectReadKeySequence(it, 1, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 5);
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(c);
+}
+
+
+// A SET propagated for a missing key that was deleted earlier in the iteration (but never sent
+// to the replica, since its bucket is still in the future) is still replicated directly.  The
+// later local create is represented by that SET and must not be emitted again by the scan.
+TEST_F(BgIterationTest, modulePropagationSetAfterDeletedFutureKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Keys 1 & 2 are queued; key 6 is still in the future.
+
+    simulateModuleDelete(6); // Deleted before its bucket is reached: not on the replica.
+    const char *setArgs[] = {keyStr(6), "new"};
+    client *c = getCommandClient(0, "set", setArgs, 2);
+    simulateModulePropagation(c);    // Replicate before the local write.
+    addKeyToDb(0, keyStr(6), "new"); // Local create must not cause a duplicate.
+
+    expectReadKeySequence(it, 1, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 5);
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(c);
+}
+
+
+// Same missing-key state for a non-idempotent command: replicating INCR before the local create
+// recreates the same value on the replica, so the scan must skip the locally created entry.
+TEST_F(BgIterationTest, modulePropagationIncrAfterDeletedFutureKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Keys 1 & 2 are queued; key 6 is still in the future.
+
+    simulateModuleDelete(6); // Deleted before its bucket is reached: not on the replica.
+    const char *incrArgs[] = {keyStr(6)};
+    client *c = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c);  // Replicate before the local write.
+    addKeyToDb(0, keyStr(6), "1"); // Local create must not be emitted a second time.
+
+    expectReadKeySequence(it, 1, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 5);
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(c);
+}
+
+
 // Replacing a dbEntry pointer must preserve its bgIteration metadata.  Here a key created during
 // the iteration is modified in place in a passed scan position.  Its created_epoch must survive
-// the dbEntry replacement so the module propagation serializes its value early for the replica.
+// the dbEntry replacement so the module propagation replicates its value for the replica.
 TEST_F(BgIterationTest, modulePropagationInPlaceCreatedPassedKey_eventual) {
     simpleDelItem(0);
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
@@ -3892,15 +4017,51 @@ TEST_F(BgIterationTest, modulePropagationInPlaceCreatedPassedKey_eventual) {
     simulateModulePropagation(c);
 
     expectReadKey(it, 2);
-    expectReadKey(it, 0, "6"); // Early serialized value, behind the already-queued key.
+    expectReadReplication(it, c);
     expectReadKeySequence(it, 3, LAST_ITEM);
     expectReadComplete(it);
 }
 
 
+// Replacing a dbEntry pointer must preserve the represented record, not just the metadata.  After
+// the key is marked represented by a replicated SET, an in-place update reallocates the dbEntry.
+// A later module delete must still see the key as represented and replicate the DEL.
+TEST_F(BgIterationTest, modulePropagationRepresentedSurvivesDbEntryReallocation_eventual) {
+    simpleDelItem(0);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    addKeyToDb(0, keyStr(0), "old"); // Created during iteration, not represented yet.
+    const char *setOldArgs[] = {keyStr(0), "old"};
+    client *rep = getCommandClient(0, "set", setOldArgs, 2);
+    simulateModulePropagation(rep); // Marks the entry represented and queues the SET.
+
+    dbEntry *oldDe = getItem(0);
+    const char *setNewArgs[] = {keyStr(0), "new"};
+    client *inPlace = getCommandClient(0, "set", setNewArgs, 2);
+    simulateModuleInPlaceSet(inPlace); // Replaces the dbEntry pointer.
+    EXPECT_NE(oldDe, getItem(0));
+
+    simulateModuleDelete(0);
+    const char *delArgs[] = {keyStr(0)};
+    client *del = getCommandClient(0, "del", delArgs, 1);
+    simulateModulePropagation(del); // DEL must replay since the replica had the SET.
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, rep);
+    expectReadReplication(it, del);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(inPlace);
+    freeTestClient(rep);
+    freeTestClient(del);
+}
+
+
 // Two iterators at different scan positions must make independent decisions for the same module
-// write: the one that passed the key replicates the command, while the one that has not seen it
-// serializes the new value early.
+// write: the one that passed the key has it represented, while for the other one the replicated
+// SET marks the future key represented so the scan does not emit it.
 TEST_F(BgIterationTest, modulePropagationTwoIterators_eventual) {
     bgIterator *it1 = bgIteratorCreateFullScanIter("iter1", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                    iteratorCleanupFn, PRIVDATA);
@@ -3922,8 +4083,8 @@ TEST_F(BgIterationTest, modulePropagationTwoIterators_eventual) {
     expectReadKeySequence(it1, 3, LAST_ITEM);
     expectReadComplete(it1);
 
-    // iter2: key 0 was future, so serialize the new value early and skip the command.
-    expectReadKey(it2, 0, "new");
+    // iter2: key 0 was future, so replicate the SET and mark it represented by the command.
+    expectReadReplication(it2, c);
     expectReadKeySequence(it2, 1, LAST_ITEM);
     expectReadComplete(it2);
 }
@@ -3969,9 +4130,9 @@ TEST_F(BgIterationTest, modulePropagationFlushDbClearsEarlyEntries_eventual) {
 }
 
 
-// A key re-created after its DEL was queued must be serialized behind that DEL.  Priority-queueing
-// the new DBENTRY ahead of the DEL would make the replica see a second copy of the key while it
-// still holds the old value, and the DEL would then remove the new value.
+// A key re-created after its DEL was queued must be represented behind that DEL.  Replicating the
+// new SET ahead of the DEL would make the replica see a second copy of the key while it still
+// holds the old value, and the DEL would then remove the new value.
 TEST_F(BgIterationTest, modulePropagationRecreatedKeyAfterQueuedDel_eventual) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
@@ -3986,11 +4147,11 @@ TEST_F(BgIterationTest, modulePropagationRecreatedKeyAfterQueuedDel_eventual) {
     addKeyToDb(0, keyStr(0), "new"); // Re-create the key before the DEL is processed.
     const char *setArgs[] = {keyStr(0), "new"};
     client *set = getCommandClient(0, "set", setArgs, 2);
-    simulateModulePropagation(set); // New entry is serialized, behind the queued DEL.
+    simulateModulePropagation(set); // SET is replicated directly, behind the queued DEL.
 
     expectReadKey(it, 2);
     expectReadReplication(it, del);
-    expectReadKey(it, 0, "new");
+    expectReadReplication(it, set);
     expectReadKeySequence(it, 3, LAST_ITEM);
     expectReadComplete(it);
     freeTestClient(del);
@@ -4026,10 +4187,10 @@ TEST_F(BgIterationTest, nonModuleMultiFramingDoesNotTerminate_eventual) {
 }
 
 
-// A callback that makes all its writes to a key first and propagates them afterwards cannot be
-// replayed safely: the first propagation serializes the final image, and a second propagation for
-// the unchanged entry may describe an effect the image already includes.  Terminate the sync.
-TEST_F(BgIterationTest, modulePropagationBatchedWritesTerminate_eventual) {
+// A callback that makes all its writes to a key first and propagates non-idempotent commands
+// afterwards must not replay those commands or snapshot the live entry mid-callback.  The snapshot
+// is deferred to the end of the execution unit, where a single final image covers every write.
+TEST_F(BgIterationTest, modulePropagationBatchedFutureWrites_eventual) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
     expectReadKey(it, 0); // Keys 1 & 2 are queued.  Key 6 is still in the future.
@@ -4038,20 +4199,73 @@ TEST_F(BgIterationTest, modulePropagationBatchedWritesTerminate_eventual) {
     simulateModuleStringSet(6, "11"); // Both writes happen before any propagation.
     const char *incrArgs[] = {keyStr(6)};
     client *c1 = getCommandClient(0, "incr", incrArgs, 1);
-    simulateModulePropagation(c1); // Serializes the final image ("11") and marks it represented.
-    EXPECT_FALSE(bgIteratorIsTerminating(it));
+    simulateModulePropagation(c1); // Defer the snapshot of the created key.
 
     client *c2 = getCommandClient(0, "incr", incrArgs, 1);
-    simulateModulePropagation(c2); // Entry unchanged since the image: effects cannot be told apart.
-    EXPECT_TRUE(bgIteratorIsTerminating(it));
-    expectTerminated(it);
+    simulateModulePropagation(c2); // Still deferred: all writes in this callback are covered once.
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+
+    // The key is in a future scan bucket, so no early snapshot is needed: the scan delivers the
+    // final value (11) instead of replaying INCR twice on the replica.
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKeySequence(it, 1, 5);
+    expectReadKey(it, 6, "11");
+    expectReadKeySequence(it, 7, LAST_ITEM);
+    expectReadComplete(it);
     freeTestClient(c1);
     freeTestClient(c2);
 }
 
 
-// The interleaved form of the same workload is safe and must not terminate: each write is
-// propagated before the next write, so the serialized image is queued ahead of the later command.
+// Closing a key handle without changing the value must not invalidate the deferred snapshot.  The
+// close notification is not a write, so it does not cause an effect to be replayed twice.
+TEST_F(BgIterationTest, modulePropagationCloseSignalDoesNotDoubleApply_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // The B bucket is passed, so a deferred snapshot is needed for B0.
+
+    simulateModuleStringSet(0, "11");
+    const char *incrArgs[] = {keyStr(0)};
+    client *c1 = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c1); // Defer the image of B0=11.
+    simulateModuleCloseSignal(0);  // No value change: must not be treated as another write.
+    client *c2 = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c2); // Still deferred: only the final image is delivered.
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadExpeditedKey(it, 0, "11"); // A cloned snapshot of 11, with no second INCR replay.
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(c1);
+    freeTestClient(c2);
+}
+
+
+// When a deferred key cannot be cloned, terminate the iterator rather than queueing a live entry
+// that a module callback can still mutate.
+TEST_F(BgIterationTest, modulePropagationUncloneableDeferredEntryTerminates_eventual) {
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed.  Cloning is disabled in this fixture.
+
+    addKeyToDb(0, keyStr(0), "11");
+    const char *incrArgs[] = {keyStr(0)};
+    client *c = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c);
+
+    bgIteration_flushDeferredModuleWrites();
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    expectTerminated(it);
+    freeTestClient(c);
+}
+
+
+// The interleaved form of the same workload is safe and must not terminate.  SET is idempotent, so
+// each write is propagated directly and replayed in order.
 TEST_F(BgIterationTest, modulePropagationInterleavedWrites_eventual) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
@@ -4060,22 +4274,71 @@ TEST_F(BgIterationTest, modulePropagationInterleavedWrites_eventual) {
     simulateModuleStringSet(6, "xxx");
     const char *setXxxArgs[] = {keyStr(6), "xxx"};
     client *c1 = getCommandClient(0, "set", setXxxArgs, 2);
-    simulateModulePropagation(c1); // Serializes "xxx" early.
+    simulateModulePropagation(c1); // Replicated directly; the new entry is marked represented.
 
     simulateModuleStringSet(6, "yyy"); // Intervening write to the same key.
     const char *setYyyArgs[] = {keyStr(6), "yyy"};
     client *c2 = getCommandClient(0, "set", setYyyArgs, 2);
-    simulateModulePropagation(c2); // Replicated behind the serialized image.
+    simulateModulePropagation(c2); // Replicated behind the first SET.
     EXPECT_FALSE(bgIteratorIsTerminating(it));
 
     expectReadKeySequence(it, 1, 2);
-    expectReadKey(it, 6, "xxx");
+    expectReadReplication(it, c1);
     expectReadReplication(it, c2);
     expectReadKeySequence(it, 3, 5);
-    expectReadKeySequence(it, 7, LAST_ITEM); // Key 6 was already sent.
+    expectReadKeySequence(it, 7, LAST_ITEM); // Key 6 was already represented by the SETs.
     expectReadComplete(it);
     freeTestClient(c1);
     freeTestClient(c2);
+}
+
+
+// A delete-flag command on a missing key does not create the key on the replica.  A local create
+// after the propagation must therefore be delivered by a deferred snapshot, not suppressed as
+// already represented.
+TEST_F(BgIterationTest, modulePropagationDeleteFlagMissingKeySnapshotsLocalCreate_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *hdelArgs[] = {keyStr(0), "field"};
+    client *hdel = getCommandClient(0, "hdel", hdelArgs, 2);
+    simulateModulePropagation(hdel); // HDEL on a missing key is a no-op on the replica.
+    addKeyToDb(0, keyStr(0), "11");  // Local create afterwards must be snapshotted.
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadExpeditedKey(it, 0, "11");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(hdel);
+}
+
+
+// A missing read-only source must not be marked as represented on the replica: the command still
+// replicates for the represented destination, while the source is delivered later by the scan after
+// it is created locally.
+TEST_F(BgIterationTest, modulePropagationReadOnlyMissingSource_eventual) {
+    simpleDelItem(5); // H0 is missing before the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // B0 is represented (passed), B2 is queued, H0 is still missing.
+
+    c = getWrite2KeysClient("sinterstore", 0, 5);
+    simulateModulePropagation(c);  // SINTERSTORE B0 H0: replicate, but defer missing read-only H0.
+    addKeyToDb(0, keyStr(5), "s"); // Create H0 after the propagation, in the same execution unit.
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadKey(it, 3);
+    expectReadKey(it, 4);
+    expectReadKey(it, 5, "s"); // H0 is delivered by the scan, not suppressed as already represented.
+    expectReadKeySequence(it, 6, LAST_ITEM);
+    expectReadComplete(it);
 }
 
 

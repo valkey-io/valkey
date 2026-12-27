@@ -8,9 +8,9 @@ proc forkless_timer_start_sync {primary primary_host primary_port replica} {
     $replica replicaof $primary_host $primary_port
     wait_for_condition 500 10 {
         [s -1 rdb_current_bgsave_type] eq {forkless} &&
-        [s -1 current_save_keys_processed] >= 100
+        [s -1 current_save_keys_processed] >= 20
     } else {
-        fail "forkless full sync did not reach 100 processed keys"
+        fail "forkless full sync did not reach 20 processed keys"
     }
 }
 

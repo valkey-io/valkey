@@ -205,7 +205,6 @@ enum {
 typedef struct {
     uint32_t iterator_epoch; // iterator epoch of last modification
     uint32_t created_epoch;  // iterator epoch when the key was created
-    uint32_t modified_seq;   // sequence number of the last modification while an iteration is active
 } bgIterationEntryMetadata;
 static_assert(sizeof(bgIterationEntryMetadata) == BGITERATION_ENTRY_METADATA_SIZE, "");
 
@@ -298,6 +297,8 @@ typedef struct {
 } bgIterationDeletedKey;
 
 #define BGITERATION_DELETED_KEY_ON_REPLICA (1 << 0)
+#define BGITERATION_DELETED_KEY_KEEP (1 << 1)
+
 
 static uint64_t deletedKeyHash(const void *key) {
     const bgIterationDeletedKeyName *name = key;
@@ -336,11 +337,6 @@ static hashtableType deletedKeyHashtableType = {
 typedef struct {
     dbEntry *de;
     int dbid;
-    /* True when this entry was serialized into the sync by the outside-call fallback rather than
-     * delivered by the scan or a replicated client command.  fallbackImageSeq is the entry's
-     * modified_seq when the image was queued. */
-    bool fallbackImage;
-    uint32_t fallbackImageSeq;
 } bgIterationRepresentedEntry;
 
 static const void *representedEntryGetKey(const void *entry) {
@@ -463,6 +459,13 @@ struct bgIterator {
      * handled correctly.  Created lazily; only used for replication iterators. */
     hashtable *deleted_keys;
 
+    /* Keys that need their final image serialized at the end of a module execution unit.  Used by
+     * the outside-call fallback when a command names entries created during the iteration that the
+     * replica has not received yet.  Deferring these snapshots covers all writes made by the
+     * callback, in any write/Replicate order, without ever putting a live entry in use while the
+     * callback can still mutate it. */
+    hashtable *deferred_module_keys;
+
     mutexQueue *items_for_iterator; // Created/Destroyed in main thread, used in both (threadsafe)
 
     mutexQueue *return_to_main_thread; // Queue of items to be returned to the Valkey main thread (threadsafe)
@@ -535,12 +538,6 @@ static bool iteratorEntryCreatedDuringIteration(bgIterator *it, dbEntry *de) {
 }
 
 
-static uint32_t iteratorEntryModifiedSeq(dbEntry *de) {
-    bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);
-    return md ? md->modified_seq : 0;
-}
-
-
 // Record that this iterator's replica stream has (or is about to have) this entry.  Entries that
 // existed before the iterator started don't need a record: the scan position or
 // early_iterate_entries already tell us whether they were sent.
@@ -550,30 +547,7 @@ static void markEntryOnReplica(bgIterator *it, dbEntry *de, int dbid) {
     bgIterationRepresentedEntry *entry = zmalloc(sizeof(*entry));
     entry->de = de;
     entry->dbid = dbid;
-    entry->fallbackImage = false;
-    entry->fallbackImageSeq = 0;
     if (!hashtableAdd(it->represented_entries, entry)) zfree(entry);
-}
-
-
-// Record that the outside-call fallback serialized this entry's current image into the sync.
-// Unlike markEntryOnReplica this records pre-existing entries too: for them iteratorEntryRepresented
-// also consults the early set and scan position, but the fallback check needs the image sequence.
-static void markFallbackImageOnReplica(bgIterator *it, dbEntry *de, int dbid) {
-    if (!iteratorTracksReplicaState(it) || de == NULL) return;
-    bgIterationRepresentedEntry *entry = zmalloc(sizeof(*entry));
-    entry->de = de;
-    entry->dbid = dbid;
-    entry->fallbackImage = true;
-    entry->fallbackImageSeq = iteratorEntryModifiedSeq(de);
-    if (!hashtableAdd(it->represented_entries, entry)) zfree(entry);
-}
-
-
-static bgIterationRepresentedEntry *findRepresentedEntry(bgIterator *it, dbEntry *de) {
-    void *found = NULL;
-    if (de == NULL || !hashtableFind(it->represented_entries, de, &found)) return NULL;
-    return found;
 }
 
 
@@ -620,6 +594,67 @@ static void recordDeletedKey(bgIterator *it, int dbid, const_sds key, bool onRep
     deleted->flags = onReplica ? BGITERATION_DELETED_KEY_ON_REPLICA : 0;
     bool added = hashtableAdd(it->deleted_keys, deleted);
     serverAssert(added);
+}
+
+
+static void deferModuleKey(bgIterator *it, int dbid, const_sds key) {
+    if (!iteratorTracksReplicaState(it)) return;
+    if (it->deferred_module_keys == NULL) {
+        it->deferred_module_keys = hashtableCreate(&deletedKeyHashtableType);
+    }
+    bgIterationDeletedKeyName name = {.dbid = dbid, .key = (sds)key};
+    if (hashtableFind(it->deferred_module_keys, &name, NULL)) return;
+
+    bgIterationDeletedKey *deferred = zmalloc(sizeof(*deferred));
+    deferred->name.dbid = dbid;
+    deferred->name.key = sdsdup(key);
+    deferred->flags = 0;
+    bool added = hashtableAdd(it->deferred_module_keys, deferred);
+    serverAssert(added);
+}
+
+
+static void markMissingKeyOnReplica(bgIterator *it, int dbid, const_sds key) {
+    recordDeletedKey(it, dbid, key, true);
+    bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
+    if (deleted != NULL) deleted->flags |= BGITERATION_DELETED_KEY_KEEP;
+}
+
+
+/* Whether this key position can create a value on the replica when it was missing on the primary.
+ * Read-only and delete-only key positions are not marked as on-replica: a later local creation
+ * must instead get its own deferred snapshot.  getKeysFromCommand() uses legacy specs without
+ * flags, so look up the key-spec flags directly. */
+static bool moduleCommandKeyMayCreate(struct serverCommand *cmd, robj **argv, int argc, int pos) {
+    if (cmd->key_specs_num == 0) return true; // Legacy/module specs: assume a write command may create.
+
+    getKeysResult specs = {0};
+    initGetKeysResult(&specs);
+    int num = getKeysUsingKeySpecs(cmd, argv, argc, 0, &specs);
+    bool mayCreate = true;
+    for (int i = 0; i < num; i++) {
+        if (specs.keys[i].pos != pos) continue;
+        int flags = specs.keys[i].flags;
+        mayCreate = !(flags & (CMD_KEY_RM | CMD_KEY_DELETE | CMD_KEY_RO)) &&
+                    (flags & (CMD_KEY_RW | CMD_KEY_OW | CMD_KEY_INSERT | CMD_KEY_UPDATE)) != 0;
+        break;
+    }
+    getKeysFreeResult(&specs);
+    return mayCreate;
+}
+
+
+static void markOrDeferMissingKey(bgIterator *it,
+                                  int dbid,
+                                  struct serverCommand *cmd,
+                                  robj **argv,
+                                  int argc,
+                                  int pos) {
+    if (moduleCommandKeyMayCreate(cmd, argv, argc, pos)) {
+        markMissingKeyOnReplica(it, dbid, objectGetVal(argv[pos]));
+    } else {
+        deferModuleKey(it, dbid, objectGetVal(argv[pos]));
+    }
 }
 
 
@@ -677,16 +712,16 @@ static void clearRepresentedEntriesForDb(bgIterator *it, int dbid) {
 }
 
 
-static void clearDeletedKeysForDb(bgIterator *it, int dbid) {
-    if (it->deleted_keys == NULL || hashtableSize(it->deleted_keys) == 0) return;
+static void clearDeletedKeysForDb(hashtable **table, int dbid) {
+    if (*table == NULL || hashtableSize(*table) == 0) return;
     if (dbid == -1) {
-        hashtableRelease(it->deleted_keys);
-        it->deleted_keys = NULL;
+        hashtableRelease(*table);
+        *table = NULL;
         return;
     }
     list *toDelete = listCreate();
     hashtableIterator hi;
-    hashtableInitIterator(&hi, it->deleted_keys, 0);
+    hashtableInitIterator(&hi, *table, 0);
     void *entry;
     while (hashtableNext(&hi, &entry)) {
         bgIterationDeletedKey *deleted = entry;
@@ -698,7 +733,8 @@ static void clearDeletedKeysForDb(bgIterator *it, int dbid) {
     listRewind(toDelete, &li);
     while ((node = listNext(&li)) != NULL) {
         sds key = listNodeValue(node);
-        clearDeletedKey(it, dbid, key);
+        bgIterationDeletedKeyName name = {.dbid = dbid, .key = key};
+        hashtableDelete(*table, &name);
         sdsfree(key);
     }
     listRelease(toDelete);
@@ -722,11 +758,11 @@ static void swapRepresentedEntriesDb(bgIterator *it, int db1, int db2) {
 }
 
 
-static void swapDeletedKeysDb(bgIterator *it, int db1, int db2) {
-    if (it->deleted_keys == NULL || hashtableSize(it->deleted_keys) == 0) return;
+static void swapDeletedKeysDb(hashtable **table, int db1, int db2) {
+    if (*table == NULL || hashtableSize(*table) == 0) return;
     list *records = listCreate();
     hashtableIterator hi;
-    hashtableInitIterator(&hi, it->deleted_keys, 0);
+    hashtableInitIterator(&hi, *table, 0);
     void *entry;
     while (hashtableNext(&hi, &entry)) listAddNodeTail(records, entry);
     hashtableCleanupIterator(&hi);
@@ -738,7 +774,7 @@ static void swapDeletedKeysDb(bgIterator *it, int db1, int db2) {
     while ((node = listNext(&li)) != NULL) {
         bgIterationDeletedKey *deleted = listNodeValue(node);
         void *popped = NULL;
-        hashtablePop(it->deleted_keys, &deleted->name, &popped);
+        hashtablePop(*table, &deleted->name, &popped);
         serverAssert(popped == deleted);
         if (deleted->name.dbid == db1) {
             deleted->name.dbid = db2;
@@ -749,8 +785,8 @@ static void swapDeletedKeysDb(bgIterator *it, int db1, int db2) {
         serverAssert(added);
     }
     listRelease(records);
-    hashtableRelease(it->deleted_keys);
-    it->deleted_keys = newTable;
+    hashtableRelease(*table);
+    *table = newTable;
 }
 
 
@@ -795,10 +831,6 @@ static long long bgIterator_timeproc_id;
 // Incremented on each new iteration, this is updated in dbEntry metadata whenever an entry is modified.
 static uint32_t bgIteration_epoch = 1;
 
-// Incremented on every entry creation/modification while an iteration is active.  Only equality
-// with a recorded value matters, so wraparound after 2^32 writes during iterations is harmless in
-// practice (it could only alias a value recorded for an image queued earlier in the same sync).
-static uint32_t bgIteration_modified_seq = 0;
 
 /* If true, the iterators' cur_cmd_may_replicate flag was determined for the current top-level
  * command (or a write nested inside it).  Otherwise, we skipped over computing this flag (maybe
@@ -1190,8 +1222,6 @@ static dbEntry *tryCloneDbEntry(dbEntry *de) {
                 ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch;
             ((bgIterationEntryMetadata *)objectGetMetadata(clone))->created_epoch =
                 ((bgIterationEntryMetadata *)objectGetMetadata(de))->created_epoch;
-            ((bgIterationEntryMetadata *)objectGetMetadata(clone))->modified_seq =
-                ((bgIterationEntryMetadata *)objectGetMetadata(de))->modified_seq;
             return clone;
         }
     }
@@ -1308,6 +1338,10 @@ static void bgIteratorRelease(bgIterator *it) {
     if (it->deleted_keys != NULL) {
         hashtableRelease(it->deleted_keys);
         it->deleted_keys = NULL;
+    }
+    if (it->deferred_module_keys != NULL) {
+        hashtableRelease(it->deferred_module_keys);
+        it->deferred_module_keys = NULL;
     }
 
     sdsfree(it->name);
@@ -1459,31 +1493,12 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
 }
 
 
-/* Expedite a key ahead of the scan.  With pushPriority, the entry goes to the front of the queue
- * (used for pre-existing keys a client command depends on).  Without it, the entry goes to the
- * tail: entries created during the iteration may already have replication items queued for them
- * (for example a DEL for the previous value), and the DBENTRY must not overtake those items or the
- * replica would see the new key while still holding the old one. */
-static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_dbid, bool pushPriority) {
-    bool wasAdded = hashtableAdd(it->early_iterate_entries, earlyEntry);
-    serverAssert(wasAdded);
-
-    int dbid = (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)
-                   ? it->keyset_iter->originalDb(it->keyset_iter, cur_dbid)
-                   : cur_dbid;
-    if (pushPriority) {
-        markEntryOnReplica(it, earlyEntry, dbid);
-    } else {
-        markFallbackImageOnReplica(it, earlyEntry, dbid);
-    }
-
-    dbEntry *cloneEntry = tryCloneDbEntry(earlyEntry);
-    bool isClonedEntry = (cloneEntry != NULL);
-    bgIteratorItem *item = makeDbEntryItem(isClonedEntry ? cloneEntry : earlyEntry, dbid, isClonedEntry);
+static void queueEarlyDbEntryItem(bgIterator *it, dbEntry *entry, int dbid, bool isCloned, bool pushPriority) {
+    bgIteratorItem *item = makeDbEntryItem(entry, dbid, isCloned);
 
     it->dbentries_queued++;
     it->added_since_feed++;
-    if (isClonedEntry) it->dbentry_clones_queued++;
+    if (isCloned) it->dbentry_clones_queued++;
 
     if (pushPriority && it->barrier_items == 0) {
         // If there are no barrier items, we can add the key right to the front of the queue.
@@ -1502,7 +1517,39 @@ static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_db
         }
         mutexQueueAdd(it->items_for_iterator, item);
     }
-    return !isClonedEntry; // Block if the entry will be used by the background thread
+}
+
+
+/* Expedite a key ahead of the scan.  With pushPriority, the entry goes to the front of the queue
+ * (used for pre-existing keys a client command depends on).  Without it, the entry goes to the
+ * tail: entries created during the iteration may already have replication items queued for them
+ * (for example a DEL for the previous value), and the DBENTRY must not overtake those items or the
+ * replica would see the new key while still holding the old one. */
+static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_dbid, bool pushPriority) {
+    bool wasAdded = hashtableAdd(it->early_iterate_entries, earlyEntry);
+    serverAssert(wasAdded);
+
+    int dbid = (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)
+                   ? it->keyset_iter->originalDb(it->keyset_iter, cur_dbid)
+                   : cur_dbid;
+    markEntryOnReplica(it, earlyEntry, dbid);
+
+    dbEntry *cloneEntry = tryCloneDbEntry(earlyEntry);
+    queueEarlyDbEntryItem(it, cloneEntry ? cloneEntry : earlyEntry, dbid, cloneEntry != NULL, pushPriority);
+    return cloneEntry == NULL; // Block if the entry will be used by the background thread
+}
+
+
+/* Serialize a cloned snapshot for the outside-call fallback.  Returns false without changing any
+ * iterator state when the entry cannot be cloned; the caller then terminates the sync rather than
+ * handing a live entry to the save thread while a module callback may still hold a write handle. */
+static bool addEarlyIterationClonedEntry(bgIterator *it, dbEntry *earlyEntry, int cur_dbid) {
+    dbEntry *cloneEntry = tryCloneDbEntry(earlyEntry);
+    if (cloneEntry == NULL) return false;
+
+    markEntryOnReplica(it, earlyEntry, cur_dbid);
+    queueEarlyDbEntryItem(it, cloneEntry, cur_dbid, true, false);
+    return true;
 }
 
 
@@ -2196,7 +2243,8 @@ static void handleSwapdb(int db1, int db2) {
         // Let the iterator internal mechanism know
         it->keyset_iter->swapDb(it->keyset_iter, db1, db2);
         swapRepresentedEntriesDb(it, db1, db2);
-        swapDeletedKeysDb(it, db1, db2);
+        swapDeletedKeysDb(&it->deleted_keys, db1, db2);
+        swapDeletedKeysDb(&it->deferred_module_keys, db1, db2);
 
         // Let the background client know
         if (!(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)) {
@@ -2243,19 +2291,22 @@ static void handleFlushdb(int dbid) {
         if (it->completed || it->terminated) {
             hashtableEmpty(it->early_iterate_entries, NULL);
             clearRepresentedEntriesForDb(it, dbid);
-            clearDeletedKeysForDb(it, dbid);
+            clearDeletedKeysForDb(&it->deleted_keys, dbid);
+            clearDeletedKeysForDb(&it->deferred_module_keys, dbid);
             continue;
         }
         if (willTerminate) {
             // The iterator will be released; clear early entries without scanning the keyspace.
             hashtableEmpty(it->early_iterate_entries, NULL);
             clearRepresentedEntriesForDb(it, dbid);
-            clearDeletedKeysForDb(it, dbid);
+            clearDeletedKeysForDb(&it->deleted_keys, dbid);
+            clearDeletedKeysForDb(&it->deferred_module_keys, dbid);
             bgIteratorTerminate(it);
         } else {
             clearEarlyEntriesForDb(it, dbid);
             clearRepresentedEntriesForDb(it, dbid);
-            clearDeletedKeysForDb(it, dbid);
+            clearDeletedKeysForDb(&it->deleted_keys, dbid);
+            clearDeletedKeysForDb(&it->deferred_module_keys, dbid);
             /* In this (limited) case, we're only flushing a single DB that contains < half the
              * keys.  We don't want to kill a full-sync replication.  We will just continue with
              * iteration, knowing that a replication client will also receive the FLUSHDB on the
@@ -2453,6 +2504,7 @@ static bgIterator *bgIteratorCreate(const char *name,
     hashtableExpand(it->early_iterate_entries, BGITER_EARLY_ITERATE_DICT_INITIAL_SIZE);
     it->represented_entries = hashtableCreate(&representedEntryHashtableType);
     it->deleted_keys = NULL;
+    it->deferred_module_keys = NULL;
     it->current_item = NULL;
     it->client_is_active = false;
     it->completed = false;
@@ -2689,6 +2741,70 @@ bool bgIteration_iterationActive(void) {
 void bgIteration_beforeSleep(void) {
     if (!bgIteration_iterationActive()) return;
     receiveItemsBackFromIterators(false);
+}
+
+
+// PUBLIC API
+bool bgIteration_hasDeferredModuleWrites(void) {
+    if (!bgIteration_iterationActive()) return false;
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (it->completed || it->terminated) continue;
+        if (it->deferred_module_keys != NULL && hashtableSize(it->deferred_module_keys) > 0) return true;
+    }
+    return false;
+}
+
+
+/* Serialize snapshots deferred by outside-call module propagation.  A snapshot is only needed for
+ * keys whose scan position already passed: for all other keys the normal scan will deliver their
+ * final value.  This is called at the end of the module execution unit, after all of the callback's
+ * writes are known, so batched writes and Replicate-before-write are both safe. */
+void bgIteration_flushDeferredModuleWrites(void) {
+    if (!bgIteration_iterationActive()) return;
+    serverAssert(hasMainThreadExclusivity());
+
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (it->deferred_module_keys == NULL) continue;
+        if (it->completed || it->terminated) {
+            hashtableRelease(it->deferred_module_keys);
+            it->deferred_module_keys = NULL;
+            continue;
+        }
+
+        hashtableIterator hi;
+        hashtableInitIterator(&hi, it->deferred_module_keys, 0);
+        void *entry;
+        while (hashtableNext(&hi, &entry)) {
+            bgIterationDeletedKey *deferred = entry;
+            int dbid = deferred->name.dbid;
+            sds key = deferred->name.key;
+            dbEntry *de = dbFind(server.db[dbid], key);
+            if (de == NULL) continue; // Key no longer exists: nothing to serialize.
+            if (iteratorEntryRepresented(it, dbid, de)) continue;
+            if (!it->keyset_iter->hasPassedItem(it->keyset_iter, key, dbid)) {
+                // The scan will deliver the final value when it reaches this bucket.
+                continue;
+            }
+            if (!addEarlyIterationClonedEntry(it, de, dbid)) {
+                serverLog(LL_WARNING,
+                          "Forkless sync %s terminated: module propagation needs to serialize an unclonable entry in db %d",
+                          it->name, dbid);
+                bgIteratorTerminate(it);
+                break;
+            }
+        }
+        hashtableCleanupIterator(&hi);
+        hashtableRelease(it->deferred_module_keys);
+        it->deferred_module_keys = NULL;
+    }
 }
 
 
@@ -3060,26 +3176,6 @@ void bgIteration_handleCommandReplication(int dbid,
                                cmd->proc == flushdbCommand || cmd->proc == flushallCommand ||
                                cmd->proc == swapdbCommand ||
                                cmd->proc == multiCommand || cmd->proc == execCommand;
-            /* A key whose current image was serialized by an earlier propagation in this callback
-             * may already include the effect of this propagation (the callback made all its writes
-             * first and propagated them afterwards).  If the entry is unchanged since the image was
-             * queued, we cannot tell which effects the image includes, so replaying this command
-             * could apply an effect twice.  Terminate the sync instead.  An intervening write to
-             * the key bumps its sequence (or replaces the entry), which makes the order safe again:
-             * the image is queued ahead of this command in the stream. */
-            bool ambiguousImage = false;
-            if (modulePropagation && numCommandKeys > 0) {
-                for (int i = 0; i < numCommandKeys; i++) {
-                    sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
-                    dbEntry *de = dbFind(server.db[dbid], key);
-                    bgIterationRepresentedEntry *entry = findRepresentedEntry(it, de);
-                    if (entry != NULL && entry->fallbackImage && entry->de == de &&
-                        iteratorEntryModifiedSeq(de) == entry->fallbackImageSeq) {
-                        ambiguousImage = true;
-                        break;
-                    }
-                }
-            }
             if (!inScope) {
                 /* Command is for a different slot; ignore it for this iterator. */
             } else if (unsupported && modulePropagation) {
@@ -3092,13 +3188,6 @@ void bgIteration_handleCommandReplication(int dbid,
                 /* Not a module propagation (for example the MULTI framing injected around a
                  * read-only script whose lazy-expire DEL is being decided here).  Keep the old
                  * behavior: do not replicate and do not terminate. */
-            } else if (ambiguousImage) {
-                serverLog(LL_WARNING,
-                          "Forkless sync %s terminated: module propagated keyed command '%s' in db %d "
-                          "for a key whose serialized image may already include this propagation",
-                          it->name, cmd->fullname, dbid);
-                bgIteratorTerminate(it);
-                fallbackTerminated = true;
             } else if (numCommandKeys == 0) {
                 replicate = true;
             } else {
@@ -3132,27 +3221,76 @@ void bgIteration_handleCommandReplication(int dbid,
 
                 bool deleteLike = isDeleteCmd(cmd) || cmd->proc == hdelCommand;
                 bool anyPresentNotRepresented = anyPresentStable || anyPresentCreated;
+                bool anyMissingUnrepresented = false;
+                for (int i = 0; i < numCommandKeys; i++) {
+                    sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                    if (dbFind(server.db[dbid], key) != NULL) continue;
+                    bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
+                    if (deleted == NULL || !(deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA)) {
+                        anyMissingUnrepresented = true;
+                        break;
+                    }
+                }
 
-                if (anyPresentNotRepresented && anyRepresented && cmd->proc != msetCommand) {
+                bool idempotentSet = (cmd->proc == setCommand || cmd->proc == msetCommand);
+                if (anyPresentNotRepresented && anyRepresented && !idempotentSet) {
                     serverLog(LL_WARNING,
                               "Forkless sync %s terminated: module propagated keyed command '%s' in db %d "
                               "with keys partly passed by the sync and partly not yet reached",
                               it->name, cmd->fullname, dbid);
                     bgIteratorTerminate(it);
                     fallbackTerminated = true;
-                } else if (anyPresentNotRepresented) {
-                    bool serializeStable = anyRepresented && cmd->proc == msetCommand;
+                } else if (idempotentSet &&
+                           (anyPresentCreated || anyRepresented || anyMissingUnrepresented)) {
+                    /* SET/MSET are idempotent, so they can be replayed directly when the replica may
+                     * not have the final value yet.  Created and future entries are marked as
+                     * represented by the command instead of an RDB image, which also covers batched
+                     * writes and Replicate-before-write. */
                     for (int i = 0; i < numCommandKeys; i++) {
                         sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
                         dbEntry *de = dbFind(server.db[dbid], key);
-                        if (de == NULL || iteratorEntryRepresented(it, dbid, de)) continue;
-                        if (serializeStable || iteratorEntryCreatedDuringIteration(it, de)) {
-                            addEarlyIterationKey(it, de, dbid, false);
+                        if (de != NULL) {
+                            if (!iteratorEntryRepresented(it, dbid, de)) {
+                                if (!it->keyset_iter->hasPassedItem(it->keyset_iter, key, dbid)) {
+                                    bool wasAdded = hashtableAdd(it->early_iterate_entries, de);
+                                    serverAssert(wasAdded);
+                                }
+                                markEntryOnReplica(it, de, dbid);
+                            }
+                        } else {
+                            markOrDeferMissingKey(it, dbid, cmd, argv, argc, commandKeyRefs[i].pos);
                         }
                     }
-                    replicate = serializeStable;
+                    replicate = true;
+                } else if (anyPresentCreated) {
+                    /* A created entry with no replica history is deferred to the end of the module
+                     * execution unit.  All callback writes, in any order, are then included in the
+                     * final snapshot.  The snapshot is only needed if its bucket was already passed;
+                     * otherwise the scan delivers the final value. */
+                    for (int i = 0; i < numCommandKeys; i++) {
+                        sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                        dbEntry *de = dbFind(server.db[dbid], key);
+                        if (de != NULL && iteratorEntryCreatedDuringIteration(it, de)) {
+                            if (!iteratorEntryRepresented(it, dbid, de)) {
+                                deferModuleKey(it, dbid, key);
+                            }
+                        } else if (de == NULL) {
+                            /* Also defer a key that does not exist yet: a later local write in this
+                             * execution unit will be covered by the deferred snapshot. */
+                            deferModuleKey(it, dbid, key);
+                        }
+                    }
+                    replicate = false;
                 } else if (deleteLike) {
                     replicate = anyRepresented;
+                    /* A Replicate-before-write callback may create the key locally after the
+                     * delete was queued.  Defer the missing key so that creation is not lost. */
+                    for (int i = 0; i < numCommandKeys; i++) {
+                        sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                        if (dbFind(server.db[dbid], key) == NULL) {
+                            deferModuleKey(it, dbid, key);
+                        }
+                    }
                 } else if (anyRepresented) {
                     if (anyRemovedFuture) {
                         serverLog(LL_WARNING,
@@ -3162,9 +3300,39 @@ void bgIteration_handleCommandReplication(int dbid,
                         bgIteratorTerminate(it);
                         fallbackTerminated = true;
                     } else {
+                        if (anyMissingUnrepresented) {
+                            for (int i = 0; i < numCommandKeys; i++) {
+                                sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                                if (dbFind(server.db[dbid], key) != NULL) continue;
+                                bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
+                                if (deleted == NULL ||
+                                    !(deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA)) {
+                                    markOrDeferMissingKey(it, dbid, cmd, argv, argc, commandKeyRefs[i].pos);
+                                }
+                            }
+                        }
                         replicate = true;
                     }
+                } else if (anyMissingUnrepresented && !anyPresentStable) {
+                    /* A command for a key that is missing on the primary and not on the replica
+                     * either can be replicated.  Remember it as on-replica for a later local create
+                     * (for example Replicate-before-StringSet). */
+                    for (int i = 0; i < numCommandKeys; i++) {
+                        sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                        if (dbFind(server.db[dbid], key) != NULL) continue;
+                        bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
+                        if (deleted == NULL || !(deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA)) {
+                            markOrDeferMissingKey(it, dbid, cmd, argv, argc, commandKeyRefs[i].pos);
+                        }
+                    }
+                    replicate = true;
                 } else {
+                    /* Do not replay the command; a missing key created locally later in this
+                     * execution unit still gets its deferred snapshot. */
+                    for (int i = 0; i < numCommandKeys; i++) {
+                        sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                        if (dbFind(server.db[dbid], key) == NULL) deferModuleKey(it, dbid, key);
+                    }
                     replicate = false;
                 }
             }
@@ -3257,7 +3425,10 @@ void bgIteration_handleCommandReplication(int dbid,
                 bgIterator *it = listNodeValue(node);
                 if (!iteratorTracksReplicaState(it) || it->deleted_keys == NULL) continue;
                 for (int i = 0; i < numCommandKeys; i++) {
-                    clearDeletedKey(it, dbid, objectGetVal(argv[commandKeyRefs[i].pos]));
+                    sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                    bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
+                    if (deleted != NULL && (deleted->flags & BGITERATION_DELETED_KEY_KEEP)) continue;
+                    clearDeletedKey(it, dbid, key);
                 }
             }
         }
@@ -3284,10 +3455,7 @@ bool bgIteration_isEntryInuse(dbEntry *de) {
 void bgIteration_keyAdded(int dbid, dbEntry *de) {
     if (!bgIteration_iterationActive()) return;
     bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);
-    if (md) {
-        md->created_epoch = bgIteration_epoch;
-        md->modified_seq = ++bgIteration_modified_seq;
-    }
+    if (md) md->created_epoch = bgIteration_epoch;
 
     /* If a module write deleted and re-created a key, carry the replica state from the old entry
      * to the new one.  If the replica already had the old key, the new entry must be considered
@@ -3322,10 +3490,7 @@ void bgIteration_keyAdded(int dbid, dbEntry *de) {
 void bgIteration_dbEntryModified(dbEntry *de) {
     if (bgIteration_iterationActive()) {
         bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);
-        if (md) {
-            md->iterator_epoch = bgIteration_epoch;
-            md->modified_seq = ++bgIteration_modified_seq;
-        }
+        if (md) md->iterator_epoch = bgIteration_epoch;
     }
 }
 
@@ -3359,9 +3524,13 @@ void bgIteration_updateDbEntryPtr(dbEntry *old, dbEntry *new) {
         }
         void *represented = NULL;
         if (hashtableFind(it->represented_entries, old, &represented)) {
-            int dbid = ((bgIterationRepresentedEntry *)represented)->dbid;
-            hashtableDelete(it->represented_entries, old);
-            markEntryOnReplica(it, new, dbid);
+            void *popped = NULL;
+            bool poppedOk = hashtablePop(it->represented_entries, old, &popped);
+            serverAssert(poppedOk && popped == represented);
+            bgIterationRepresentedEntry *entry = represented;
+            entry->de = new;
+            bool added = hashtableAdd(it->represented_entries, entry);
+            serverAssert(added);
         }
     }
 }

@@ -4055,6 +4055,52 @@ TEST_F(BgIterationTest, modulePropagationReplicateBeforeLocalWriteIncr_eventual)
 }
 
 
+// Replicate-before-create must also work after the missing key's scan position has passed.  INCR
+// creates the key on the replica, and the later local create must not be lost or emitted twice.
+TEST_F(BgIterationTest, modulePropagationReplicateBeforeLocalWriteIncrPastCursor_eventual) {
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *incrArgs[] = {keyStr(0)};
+    client *c = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c);  // The missing key is recorded as present on the replica.
+    addKeyToDb(0, keyStr(0), "1"); // Local create follows propagation and is represented already.
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(c);
+}
+
+
+// A non-idempotent command on a created-but-unrepresented key cannot be replayed before the
+// module's local write.  Defer one cloned final image until the execution unit ends.
+TEST_F(BgIterationTest, modulePropagationReplicateBeforeWriteOnCreatedKey_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    addKeyToDb(0, keyStr(0), "1"); // Created during iteration, but not represented.
+    const char *incrArgs[] = {keyStr(0)};
+    client *c = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c); // Do not replay against the missing replica key.
+    robj *value = createStringObjectFromCString("2");
+    setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE); // Local write follows.
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadExpeditedKey(it, 0, "2");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(c);
+}
+
+
 // A SET propagated for a missing key that was deleted earlier in the iteration (but never sent
 // to the replica, since its bucket is still in the future) is still replicated directly.  The
 // later local create is represented by that SET and must not be emitted again by the scan.

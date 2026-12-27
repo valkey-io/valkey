@@ -4413,7 +4413,7 @@ void call(client *c, int flags) {
 
     /* After executing command, we will close the client after writing entire
      * reply if it is set 'CLIENT_CLOSE_AFTER_COMMAND' flag. */
-    if (c->flag.close_after_command && (!c->flag.pubsub_resp2_auth_close || server.execution_nesting == 0)) {
+    if (c->flag.close_after_command) {
         c->flag.close_after_command = 0;
         c->flag.close_after_reply = 1;
     }
@@ -4658,8 +4658,7 @@ void afterCommand(client *c) {
     /* CLIENT REPLY OFF can leave no write event to finish the close. Replies
      * held by reply blocking are still unsent: the write event that delivers
      * them closes the connection. */
-    if (c->flag.pubsub_resp2_auth_close && server.execution_nesting == 0 && !clientHasUnsentOutput(c))
-        freeClientAsync(c);
+    if (c->flag.pubsub_resp2_auth_close && !clientHasUnsentOutput(c)) freeClientAsync(c);
 
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 }

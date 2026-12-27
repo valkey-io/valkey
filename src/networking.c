@@ -293,7 +293,7 @@ int cmdHasPushAsReply(struct serverCommand *cmd) {
 
 /* Publish-to-self push must wait until after the command reply. */
 static int shouldDeferPushMessage(client *c) {
-    return c->flag.pushing && c == server.current_client && server.executing_client &&
+    return c->flag.pushing && !c->flag.push_undeferred && c == server.current_client && server.executing_client &&
            !cmdHasPushAsReply(server.executing_client->cmd);
 }
 

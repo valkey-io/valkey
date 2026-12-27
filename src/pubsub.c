@@ -43,6 +43,8 @@ typedef struct pubsubtype {
     robj **messageBulk;
 } pubsubtype;
 
+extern int ProcessingEventsWhileBlocked; /* See networking.c */
+
 int pubsubUnsubscribeChannel(client *c, robj *channel, int notify, pubsubtype type);
 int pubsubUnsubscribePattern(client *c, robj *pattern, int notify);
 
@@ -273,7 +275,7 @@ enum {
 };
 
 static hashtable *pendingAuthUnsubscribes(client *c, int kind) {
-    if (!server.in_exec || c != server.current_client || !c->mstate) return NULL;
+    if (!c->flag.multi || !c->mstate) return NULL;
     return c->mstate->pending_pubsub_auth_unsub[kind];
 }
 
@@ -292,6 +294,16 @@ static hashtable *activeAuthSubscriptions(client *c, int kind) {
     if (kind == PENDING_AUTH_UNSUB_PATTERN) return c->pubsub_data->pubsub_patterns;
     if (kind == PENDING_AUTH_UNSUB_SHARD) return c->pubsub_data->pubsubshard_channels;
     return c->pubsub_data->pubsub_channels;
+}
+
+/* Pushes to the current client are normally queued in pending_push_messages
+ * and follow the command reply. While another client's command blocks the
+ * server, for example a busy script, that queue belongs to the other client.
+ * Its execution unit is still open, so this command runs nested in the event
+ * loop. Write the notices to this client's own output then. */
+static void setAuthUnsubscribePushTarget(client *c) {
+    if (ProcessingEventsWhileBlocked && server.execution_nesting > 1 && c == server.current_client)
+        c->flag.push_undeferred = 1;
 }
 
 /* Membership is removed at AUTH time, including inside EXEC. The notification
@@ -353,6 +365,7 @@ void pubsubFlushAuthUnsubscribeNotifications(client *c) {
      * output buffer limit while queuing the deferred unsubscribe notices. */
     bool temporarily_pubsub = has_notices && !c->flag.pubsub;
     if (temporarily_pubsub) markClientAsPubSub(c);
+    setAuthUnsubscribePushTarget(c);
 
     for (int kind = 0; kind < 3; kind++) {
         hashtable *pending = c->mstate->pending_pubsub_auth_unsub[kind];
@@ -374,20 +387,25 @@ void pubsubFlushAuthUnsubscribeNotifications(client *c) {
         hashtableCleanupIterator(&iter);
     }
 
+    c->flag.push_undeferred = 0;
     if (temporarily_pubsub) unmarkClientAsPubSub(c);
 }
 
 /* A subscription survives a user change only if the newly authenticated user
- * can subscribe to its channel or pattern. */
+ * may access its channel or pattern. */
 void pubsubRemoveUnauthorizedSubscriptions(client *c) {
     if (!c->pubsub_data) return;
 
-    int defer = server.in_exec && c == server.current_client && c->mstate;
+    /* Queued commands run only from this client's own EXEC. server.in_exec can
+     * also be set by another client whose script is busy inside EXEC. */
+    int defer = c->flag.multi && c == server.current_client && c->mstate;
     int notify = !defer && c->resp == 3;
     int removed = 0;
 
     hashtableIterator iter;
     void *name;
+
+    if (notify) setAuthUnsubscribePushTarget(c);
 
     hashtableInitIterator(&iter, c->pubsub_data->pubsub_channels, HASHTABLE_ITER_SAFE);
     while (hashtableNext(&iter, &name)) {
@@ -422,6 +440,7 @@ void pubsubRemoveUnauthorizedSubscriptions(client *c) {
     }
     hashtableCleanupIterator(&iter);
 
+    c->flag.push_undeferred = 0;
     if (clientTotalPubSubSubscriptionCount(c) == 0) unmarkClientAsPubSub(c);
 
     if (removed && !defer && c->resp == 2) {

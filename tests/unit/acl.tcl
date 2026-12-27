@@ -2429,3 +2429,72 @@ start_server {tags {"acl durability external:skip"} overrides {appendonly yes ap
         }
     }
 }
+
+start_server {tags {"acl scripting external:skip"} overrides {busy-reply-threshold 10}} {
+    # The busy script runs inside EXEC, and the client that authenticates has
+    # used MULTI before. Neither may be mistaken for the other's transaction.
+    proc start_busy_script_in_exec {} {
+        set busy [valkey_deferring_client]
+        $busy MULTI
+        assert_equal OK [$busy read]
+        $busy EVAL {while true do end} 0
+        assert_equal QUEUED [$busy read]
+        $busy EXEC
+        wait_for_condition 100 20 {
+            [catch {r PING} e] == 1 && [string match {BUSY*} $e]
+        } else {
+            fail "The script did not become busy"
+        }
+        return $busy
+    }
+
+    proc subscribed_client_with_past_transaction {} {
+        set rd [valkey_deferring_client]
+        $rd HELLO 3 AUTH busy_a busy_a_pass
+        $rd read
+        $rd MULTI
+        assert_equal OK [$rd read]
+        $rd EXEC
+        assert_equal {} [$rd read]
+        $rd SUBSCRIBE busy:drop
+        $rd read
+        return $rd
+    }
+
+    r ACL SETUSER busy_a reset on >busy_a_pass ~* resetchannels &busy:drop +@all
+    r ACL SETUSER busy_b reset on >busy_b_pass ~* resetchannels +@all
+
+    test {AUTH during a busy script sends unsubscribe pushes to the right client} {
+        set rd [subscribed_client_with_past_transaction]
+        set busy [start_busy_script_in_exec]
+        $rd AUTH busy_b busy_b_pass
+        assert_equal OK [$rd read]
+        assert_equal {unsubscribe busy:drop 0} [$rd read]
+        r SCRIPT KILL
+        catch {$busy read} e
+        assert_match {*Script killed*} $e
+        $busy PING
+        assert_equal PONG [$busy read]
+        $rd PING
+        assert_equal PONG [$rd read]
+        $rd close
+        $busy close
+    }
+
+    if {!$::force_resp3} {
+        test {RESP2 auth revocation closes during a busy script} {
+            set rd [subscribed_client_with_past_transaction]
+            set busy [start_busy_script_in_exec]
+            $rd HELLO 2 AUTH busy_b busy_b_pass
+            assert_equal 2 [dict get [$rd read] proto]
+            assert_equal {} [$rd rawread 1]
+            r SCRIPT KILL
+            catch {$busy read} e
+            assert_match {*Script killed*} $e
+            $busy PING
+            assert_equal PONG [$busy read]
+            $rd close
+            $busy close
+        }
+    }
+}

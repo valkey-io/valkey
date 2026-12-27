@@ -298,6 +298,7 @@ typedef struct {
 
 #define BGITERATION_DELETED_KEY_ON_REPLICA (1 << 0)
 #define BGITERATION_DELETED_KEY_KEEP (1 << 1)
+#define BGITERATION_DELETED_KEY_CREATE_UNKNOWN (1 << 2)
 
 
 static uint64_t deletedKeyHash(const void *key) {
@@ -614,47 +615,60 @@ static void deferModuleKey(bgIterator *it, int dbid, const_sds key) {
 }
 
 
-static void markMissingKeyOnReplica(bgIterator *it, int dbid, const_sds key) {
-    recordDeletedKey(it, dbid, key, true);
-    bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
-    if (deleted != NULL) deleted->flags |= BGITERATION_DELETED_KEY_KEEP;
+enum {
+    MODULE_KEY_CREATE_UNKNOWN = -1,
+    MODULE_KEY_DOES_NOT_CREATE = 0,
+    MODULE_KEY_CREATES = 1,
+};
+
+
+/* Whether a replicated command is guaranteed to create a missing key on the replica.  Key-spec
+ * RW/UPDATE flags describe the kind of access, not whether the command creates the key.  Use only
+ * commands with known create semantics or the unambiguous OW/INSERT flags; unknown commands are
+ * handled conservatively if the module later creates the key locally. */
+static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, robj **argv, int argc) {
+    if (cmd->proc == setCommand) {
+        for (int i = 3; i < argc; i++) {
+            const char *option = objectGetVal(argv[i]);
+            if (!strcasecmp(option, "XX") || !strcasecmp(option, "IFEQ")) {
+                return MODULE_KEY_DOES_NOT_CREATE;
+            }
+        }
+        return MODULE_KEY_CREATES;
+    }
+
+    if (cmd->proc == msetCommand || cmd->proc == incrCommand || cmd->proc == incrbyCommand ||
+        cmd->proc == decrCommand || cmd->proc == decrbyCommand || cmd->proc == appendCommand ||
+        cmd->proc == setrangeCommand) {
+        return MODULE_KEY_CREATES;
+    }
+
+    if (flags & (CMD_KEY_RM | CMD_KEY_DELETE | CMD_KEY_RO)) return MODULE_KEY_DOES_NOT_CREATE;
+    if (flags & (CMD_KEY_OW | CMD_KEY_INSERT)) return MODULE_KEY_CREATES;
+    return MODULE_KEY_CREATE_UNKNOWN;
 }
 
 
-/* Whether this key position can create a value on the replica when it was missing on the primary.
- * Read-only and delete-only key positions are not marked as on-replica: a later local creation
- * must instead get its own deferred snapshot.  getKeysFromCommand() uses legacy specs without
- * flags, so look up the key-spec flags directly. */
-static bool moduleCommandKeyMayCreate(struct serverCommand *cmd, robj **argv, int argc, int pos) {
-    if (cmd->key_specs_num == 0) return true; // Legacy/module specs: assume a write command may create.
-
-    getKeysResult specs = {0};
-    initGetKeysResult(&specs);
-    int num = getKeysUsingKeySpecs(cmd, argv, argc, 0, &specs);
-    bool mayCreate = true;
-    for (int i = 0; i < num; i++) {
-        if (specs.keys[i].pos != pos) continue;
-        int flags = specs.keys[i].flags;
-        mayCreate = !(flags & (CMD_KEY_RM | CMD_KEY_DELETE | CMD_KEY_RO)) &&
-                    (flags & (CMD_KEY_RW | CMD_KEY_OW | CMD_KEY_INSERT | CMD_KEY_UPDATE)) != 0;
-        break;
+static void markMissingKey(bgIterator *it, int dbid, const_sds key, int createBehavior) {
+    recordDeletedKey(it, dbid, key, createBehavior == MODULE_KEY_CREATES);
+    bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
+    if (deleted != NULL) {
+        deleted->flags |= BGITERATION_DELETED_KEY_KEEP;
+        if (createBehavior == MODULE_KEY_CREATE_UNKNOWN) {
+            deleted->flags |= BGITERATION_DELETED_KEY_CREATE_UNKNOWN;
+        } else {
+            deleted->flags &= ~BGITERATION_DELETED_KEY_CREATE_UNKNOWN;
+        }
     }
-    getKeysFreeResult(&specs);
-    return mayCreate;
 }
 
 
 static void markOrDeferMissingKey(bgIterator *it,
                                   int dbid,
-                                  struct serverCommand *cmd,
                                   robj **argv,
-                                  int argc,
-                                  int pos) {
-    if (moduleCommandKeyMayCreate(cmd, argv, argc, pos)) {
-        markMissingKeyOnReplica(it, dbid, objectGetVal(argv[pos]));
-    } else {
-        deferModuleKey(it, dbid, objectGetVal(argv[pos]));
-    }
+                                  int pos,
+                                  int createBehavior) {
+    markMissingKey(it, dbid, objectGetVal(argv[pos]), createBehavior);
 }
 
 
@@ -3036,11 +3050,34 @@ void bgIteration_handleCommandReplication(int dbid,
     int numCommandKeys = 0;
     keyReference *commandKeyRefs = NULL;
     bool commandKeysInitialized = false;
-    if (!useReplicationFlags || anyIteratorHasDeletedKeys()) {
+    if (!useReplicationFlags || anyIteratorHasDeletedKeys() || bgIteration_hasDeferredModuleWrites()) {
         initGetKeysResult(&commandKeys);
         commandKeysInitialized = true;
         numCommandKeys = getKeysFromCommand(cmd, argv, argc, &commandKeys);
         commandKeyRefs = commandKeys.keys;
+    }
+
+    /* Compute missing-key creation behavior once per command.  In particular, getKeysUsingKeySpecs
+     * can enumerate every key in MSET; doing that once for each missing key would make a large
+     * module-propagated MSET quadratic while the main thread is held. */
+    int *moduleKeyCreateBehaviors = NULL;
+    if (!useReplicationFlags && numCommandKeys > 0) {
+        moduleKeyCreateBehaviors = zmalloc(sizeof(*moduleKeyCreateBehaviors) * argc);
+        for (int i = 0; i < argc; i++) moduleKeyCreateBehaviors[i] = MODULE_KEY_CREATE_UNKNOWN;
+
+        getKeysResult specs = {0};
+        initGetKeysResult(&specs);
+        int numSpecs = getKeysUsingKeySpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &specs);
+        if (numSpecs >= 0) {
+            for (int i = 0; i < numSpecs; i++) {
+                int pos = specs.keys[i].pos;
+                if (pos >= 0 && pos < argc) {
+                    moduleKeyCreateBehaviors[pos] =
+                        moduleCommandKeyCreateBehavior(cmd, specs.keys[i].flags, argv, argc);
+                }
+            }
+        }
+        getKeysFreeResult(&specs);
     }
 
     /* In the case that a key is touched in a different DB (COPY/MOVE) the key is recorded as
@@ -3232,7 +3269,10 @@ void bgIteration_handleCommandReplication(int dbid,
                     }
                 }
 
-                bool idempotentSet = (cmd->proc == setCommand || cmd->proc == msetCommand);
+                int setCreateBehavior =
+                    numCommandKeys > 0 ? moduleKeyCreateBehaviors[commandKeyRefs[0].pos] : MODULE_KEY_CREATE_UNKNOWN;
+                bool idempotentSet = cmd->proc == msetCommand ||
+                                     (cmd->proc == setCommand && setCreateBehavior == MODULE_KEY_CREATES);
                 if (anyPresentNotRepresented && anyRepresented && !idempotentSet) {
                     serverLog(LL_WARNING,
                               "Forkless sync %s terminated: module propagated keyed command '%s' in db %d "
@@ -3258,7 +3298,8 @@ void bgIteration_handleCommandReplication(int dbid,
                                 markEntryOnReplica(it, de, dbid);
                             }
                         } else {
-                            markOrDeferMissingKey(it, dbid, cmd, argv, argc, commandKeyRefs[i].pos);
+                            markOrDeferMissingKey(it, dbid, argv, commandKeyRefs[i].pos,
+                                                  moduleKeyCreateBehaviors[commandKeyRefs[i].pos]);
                         }
                     }
                     replicate = true;
@@ -3285,10 +3326,12 @@ void bgIteration_handleCommandReplication(int dbid,
                     replicate = anyRepresented;
                     /* A Replicate-before-write callback may create the key locally after the
                      * delete was queued.  Defer the missing key so that creation is not lost. */
-                    for (int i = 0; i < numCommandKeys; i++) {
-                        sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
-                        if (dbFind(server.db[dbid], key) == NULL) {
-                            deferModuleKey(it, dbid, key);
+                    if (modulePropagation) {
+                        for (int i = 0; i < numCommandKeys; i++) {
+                            sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                            if (dbFind(server.db[dbid], key) == NULL) {
+                                deferModuleKey(it, dbid, key);
+                            }
                         }
                     }
                 } else if (anyRepresented) {
@@ -3307,7 +3350,8 @@ void bgIteration_handleCommandReplication(int dbid,
                                 bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
                                 if (deleted == NULL ||
                                     !(deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA)) {
-                                    markOrDeferMissingKey(it, dbid, cmd, argv, argc, commandKeyRefs[i].pos);
+                                    markOrDeferMissingKey(it, dbid, argv, commandKeyRefs[i].pos,
+                                                          moduleKeyCreateBehaviors[commandKeyRefs[i].pos]);
                                 }
                             }
                         }
@@ -3322,16 +3366,19 @@ void bgIteration_handleCommandReplication(int dbid,
                         if (dbFind(server.db[dbid], key) != NULL) continue;
                         bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
                         if (deleted == NULL || !(deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA)) {
-                            markOrDeferMissingKey(it, dbid, cmd, argv, argc, commandKeyRefs[i].pos);
+                            markOrDeferMissingKey(it, dbid, argv, commandKeyRefs[i].pos,
+                                                  moduleKeyCreateBehaviors[commandKeyRefs[i].pos]);
                         }
                     }
                     replicate = true;
                 } else {
                     /* Do not replay the command; a missing key created locally later in this
                      * execution unit still gets its deferred snapshot. */
-                    for (int i = 0; i < numCommandKeys; i++) {
-                        sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
-                        if (dbFind(server.db[dbid], key) == NULL) deferModuleKey(it, dbid, key);
+                    if (modulePropagation) {
+                        for (int i = 0; i < numCommandKeys; i++) {
+                            sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                            if (dbFind(server.db[dbid], key) == NULL) deferModuleKey(it, dbid, key);
+                        }
                     }
                     replicate = false;
                 }
@@ -3394,6 +3441,25 @@ void bgIteration_handleCommandReplication(int dbid,
             }
         }
 
+        if (replicate && !modulePropagation && it->deferred_module_keys != NULL) {
+            bool touchesDeferredKey = false;
+            for (int i = 0; i < numCommandKeys; i++) {
+                sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                bgIterationDeletedKeyName name = {.dbid = dbid, .key = key};
+                if (hashtableFind(it->deferred_module_keys, &name, NULL)) {
+                    touchesDeferredKey = true;
+                    break;
+                }
+            }
+            if (touchesDeferredKey) {
+                serverLog(LL_WARNING,
+                          "Forkless sync %s terminated: command '%s' touched a key with a deferred module image",
+                          it->name, cmd->fullname);
+                bgIteratorTerminate(it);
+                continue;
+            }
+        }
+
         if (replicate) {
             /* We will replicate the command in these cases:
              * 1) For consistent iteration - it->cur_cmd_may_replicate is always true
@@ -3434,6 +3500,7 @@ void bgIteration_handleCommandReplication(int dbid,
         }
         getKeysFreeResult(&commandKeys);
     }
+    zfree(moduleKeyCreateBehaviors);
 }
 
 
@@ -3475,12 +3542,21 @@ void bgIteration_keyAdded(int dbid, dbEntry *de) {
         bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
         if (deleted == NULL) continue;
         bool wasOnReplica = (deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA) != 0;
+        bool createBehaviorUnknown = (deleted->flags & BGITERATION_DELETED_KEY_CREATE_UNKNOWN) != 0;
+        bool keepForModuleWrite = (deleted->flags & BGITERATION_DELETED_KEY_KEEP) != 0;
         clearDeletedKey(it, dbid, key);
-        if (wasOnReplica) {
+        if (createBehaviorUnknown) {
+            serverLog(LL_WARNING,
+                      "Forkless sync %s terminated: module created key '%s' after propagating a command with unknown create behavior",
+                      it->name, key);
+            bgIteratorTerminate(it);
+        } else if (wasOnReplica) {
             markEntryOnReplica(it, de, dbid);
             if (!it->keyset_iter->hasPassedItem(it->keyset_iter, key, dbid)) {
                 hashtableAdd(it->early_iterate_entries, de);
             }
+        } else if (keepForModuleWrite) {
+            deferModuleKey(it, dbid, key);
         }
     }
 }

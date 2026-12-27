@@ -82,6 +82,13 @@ test "Move key back" {
 }
 
 test "Half-finish importing" {
+    # The importing node takes a config epoch above the owner's, and so keeps
+    # the slot, only once it has seen the epoch the previous fix gave the owner.
+    wait_for_condition 1000 50 {
+        [CI 0 cluster_current_epoch] eq [CI 1 cluster_current_epoch]
+    } else {
+        fail "Nodes do not agree on the current epoch: [CI 0 cluster_current_epoch] [CI 1 cluster_current_epoch]"
+    }
     # Now we half finish 'importing' node
     assert_equal {OK} [$nodeto(link) cluster setslot 609 node $nodeto(id)]
     fix_cluster $nodefrom(addr)

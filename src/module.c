@@ -9912,7 +9912,9 @@ void moduleNotifyKeyspaceEvent(int type, const char *event, robj *key, int dbid)
             int prev_active = sub->active;
             sub->active = 1;
             server.lazy_expire_disabled++;
+            server.in_keyspace_notification++;
             sub->notify_callback(&ctx, type, event, key);
+            server.in_keyspace_notification--;
             server.lazy_expire_disabled--;
             sub->active = prev_active;
             moduleFreeContext(&ctx);
@@ -13464,6 +13466,7 @@ void moduleFireServerEvent(uint64_t eid, int subid, void *data) {
                 selectDb(ctx.client, info->dbnum);
                 moduleInitKey(&key, &ctx, info->key, info->value, info->mode);
                 moduledata = &ki;
+                server.in_keyspace_notification++;
             } else if (eid == VALKEYMODULE_EVENT_AUTHENTICATION_ATTEMPT) {
                 moduledata = data;
             } else if (eid == VALKEYMODULE_EVENT_ATOMIC_SLOT_MIGRATION) {
@@ -13480,6 +13483,7 @@ void moduleFireServerEvent(uint64_t eid, int subid, void *data) {
             el->module->in_hook--;
 
             if (eid == VALKEYMODULE_EVENT_KEY) {
+                server.in_keyspace_notification--;
                 moduleCloseKey(&key);
             }
 
@@ -13542,9 +13546,7 @@ void moduleNotifyKeyUnlink(robj *key, robj *val, int dbid, int flags) {
         subevent = VALKEYMODULE_SUBEVENT_KEY_OVERWRITTEN;
     }
     KeyInfo info = {dbid, key, val, VALKEYMODULE_READ};
-    server.in_keyspace_notification++;
     moduleFireServerEvent(VALKEYMODULE_EVENT_KEY, subevent, &info);
-    server.in_keyspace_notification--;
 
     if (val->type == OBJ_MODULE) {
         moduleValue *mv = objectGetVal(val);

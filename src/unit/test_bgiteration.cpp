@@ -3994,6 +3994,7 @@ TEST_F(BgIterationTest, modulePropagationSetIfneComparisonValueXXCreatesKey_even
     client *set = getCommandClient(0, "set", setArgs, 4);
     simulateModulePropagation(set);
     addKeyToDb(0, keyStr(0), "new");
+    bgIteration_flushDeferredModuleWrites();
 
     expectReadKey(it, 2);
     expectReadReplication(it, set);
@@ -4023,6 +4024,40 @@ TEST_F(BgIterationTest, modulePropagationSetKeepTtlDefersCreatedKey_eventual) {
     simulateModulePropagation(set); // The replica is missing the key and has no TTL to keep.
     robj *value = createStringObjectFromCString("new");
     setKey(set, set->db, set->argv[1], &value, SETKEY_ADD_OR_UPDATE | SETKEY_KEEPTTL);
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    bgIteration_feedIterators();
+    bgIteratorItem *item = bgIteratorRead(it);
+    bgIteration_feedIterators();
+    ASSERT_EQ(item->type, BGITERATOR_ITEM_DBENTRY);
+    EXPECT_TRUE(item->u.dbe.is_cloned);
+    EXPECT_STREQ(objectGetKey(item->u.dbe.de), keyStr(0));
+    EXPECT_THAT(item->u.dbe.de, robjEqualsStr("new"));
+    EXPECT_EQ(objectGetExpire(item->u.dbe.de), expireAt);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(set);
+}
+
+
+// Relative SET expiration must be serialized as an absolute primary-side deadline.  Replaying EX
+// on the replica after a long full sync would otherwise extend the key's lifetime.
+TEST_F(BgIterationTest, modulePropagationSetRelativeExpireDefersCreatedKey_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    addKeyToDb(0, keyStr(0), "old");
+    const char *setArgs[] = {keyStr(0), "new", "EX", "60"};
+    client *set = getCommandClient(0, "set", setArgs, 4);
+    simulateModulePropagation(set);
+    robj *value = createStringObjectFromCString("new");
+    setKey(set, set->db, set->argv[1], &value, SETKEY_ADD_OR_UPDATE | SETKEY_KEEPTTL);
+    long long expireAt = mstime() + 60000;
+    setExpire(set, set->db, set->argv[1], expireAt);
 
     bgIteration_flushDeferredModuleWrites();
     expectReadKey(it, 2);
@@ -4123,6 +4158,66 @@ TEST_F(BgIterationTest, moduleCallCommandOnDeferredKeyTerminates_eventual) {
     expectTerminated(it);
     freeTestClient(append);
     freeTestClient(incr);
+}
+
+
+// A later module propagation on a key already deferred to a final image must not be replayed on
+// its own.  The final image includes the local effect of both SET and INCR.
+TEST_F(BgIterationTest, modulePropagationOnDeferredKeyUsesFinalImage_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *setArgs[] = {keyStr(0), "10", "KEEPTTL"};
+    client *set = getCommandClient(0, "set", setArgs, 3);
+    simulateModulePropagation(set); // Defer the complete image of this newly created key.
+
+    const char *incrArgs[] = {keyStr(0)};
+    client *incr = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(incr); // Its local effect is included in the deferred image.
+    addKeyToDb(0, keyStr(0), "11");
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadExpeditedKey(it, 0, "11");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(incr);
+    freeTestClient(set);
+}
+
+
+// A later module command that mixes a deferred key with a represented key cannot be suppressed
+// safely for only one key.  Terminate so the next full sync reconstructs both final values.
+TEST_F(BgIterationTest, modulePropagationMixedDeferredKeysTerminates_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    simpleDelItem(6); // H1 is also missing, but still ahead of the scan.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *setBArgs[] = {keyStr(0), "10", "KEEPTTL"};
+    client *setB = getCommandClient(0, "set", setBArgs, 3);
+    simulateModulePropagation(setB); // B0 is assigned a deferred final image.
+
+    const char *setHArgs[] = {keyStr(6), "5"};
+    client *setH = getCommandClient(0, "set", setHArgs, 2);
+    simulateModulePropagation(setH); // H1 is represented by this direct SET.
+    addKeyToDb(0, keyStr(6), "5");
+
+    const char *msetArgs[] = {keyStr(0), "11", keyStr(6), "6"};
+    client *mset = getCommandClient(0, "mset", msetArgs, 4);
+    simulateModulePropagation(mset); // Cannot suppress only B0 while replaying H1.
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    bgIteration_flushDeferredModuleWrites();
+
+    expectTerminated(it);
+    freeTestClient(mset);
+    freeTestClient(setH);
+    freeTestClient(setB);
 }
 
 
@@ -4404,7 +4499,8 @@ TEST_F(BgIterationTest, modulePropagationRecreatedKeyAfterQueuedDel_eventual) {
     simulateModuleDelete(0);
     const char *delArgs[] = {keyStr(0)};
     client *del = getCommandClient(0, "del", delArgs, 1);
-    simulateModulePropagation(del); // DEL is queued in the iterator's replication stream.
+    simulateModulePropagation(del);          // DEL is queued in the iterator's replication stream.
+    bgIteration_flushDeferredModuleWrites(); // End the delete callback before the next callback.
 
     addKeyToDb(0, keyStr(0), "new"); // Re-create the key before the DEL is processed.
     const char *setArgs[] = {keyStr(0), "new"};

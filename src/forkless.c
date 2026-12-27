@@ -741,6 +741,12 @@ static int forklessSaveCommonStart(forklessSaveInfo *saveInfo, int req, int rdbv
     if (saveInfo->write_target == RDB_WRITE_TARGET_DISK) rsiptr = rdbPopulateSaveInfo(&rsi);
     if (rdbWriteHeader(&saveInfo->save_rio, req, rdbver, RDBFLAGS_NONE, rsiptr) == C_ERR) return C_ERR;
 
+    /* Socket saves may inline replication commands; mark the RDB so a primary
+     * loading it from disk later can defer expiry until they are applied. */
+    if (saveInfo->write_target == RDB_WRITE_TARGET_SOCKET &&
+        rdbSaveAuxFieldStrInt(&saveInfo->save_rio, "inband-repl", 1) == -1)
+        return C_ERR;
+
     /* A data-excluded (functions-only) save has no keyspace, so skip the
      * per-db size hints that would otherwise scan it. */
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA) && writeDbSizeHints(saveInfo) == C_ERR) return C_ERR;

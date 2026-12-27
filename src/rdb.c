@@ -3802,6 +3802,92 @@ char *rdbRioReadLine(void *ctx, char *buf, int size) {
     return buf;
 }
 
+/* Delete keys and hash fields with TTL < now after loading an RDB that carried
+ * inline replication commands. Those entries were kept during loading so the
+ * inline commands could still find and refresh them; now remove the ones left
+ * expired and adjust load statistics and replication backlog accordingly. */
+static void rdbExpireDeferredKeys(serverDb **dbarray, int rdbflags, mstime_t now, long long *all_fields_expired) {
+    bool feed_repl = (rdbflags & RDBFLAGS_FEED_REPL) && server.repl_backlog != NULL;
+
+    for (int dbid = 0; dbid < server.dbnum; dbid++) {
+        serverDb *db = dbarray[dbid];
+        if (db == NULL) continue;
+
+        /* Key-level expiry pass. */
+        kvstoreIterator *kvs_it = kvstoreIteratorInit(db->expires, HASHTABLE_ITER_SAFE);
+        void *next;
+        while (kvstoreIteratorNext(kvs_it, &next)) {
+            robj *o = next;
+            mstime_t expire = objectGetExpire(o);
+            if (expire == EXPIRY_NONE || expire >= now) continue;
+
+            sds key = objectGetKey(o);
+            robj *keyobj = createStringObject(key, sdslen(key));
+            if (rdbflags & RDBFLAGS_FEED_REPL) {
+                serverAssert(server.repl_backlog != NULL && listLength(server.replicas) == 0);
+                robj *argv[2];
+                argv[0] = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
+                argv[1] = keyobj;
+                replicationFeedReplicas(db->id, argv, 2);
+            }
+            dbSyncDelete(db, keyobj);
+            decrRefCount(keyobj);
+            server.rdb_last_load_keys_expired++;
+            if (server.rdb_last_load_keys_loaded > 0) {
+                server.rdb_last_load_keys_loaded--;
+            }
+        }
+        kvstoreIteratorRelease(kvs_it);
+
+        /* Hash field expiry pass. */
+        if (now > 0) {
+            long long saved_expiredfields = server.stat_expiredfields;
+            kvs_it = kvstoreIteratorInit(db->keys_with_volatile_items, HASHTABLE_ITER_SAFE);
+            while (kvstoreIteratorNext(kvs_it, &next)) {
+                robj *o = next;
+                if (objectGetType(o) != OBJ_HASH) continue;
+
+                sds key = objectGetKey(o);
+                robj *keyobj = createStringObject(key, sdslen(key));
+                size_t expired_fields = 0;
+                robj *entries[64];
+                size_t n;
+                while ((n = hashTypeDeleteExpiredFields(o, now - 1,
+                                                        sizeof(entries) / sizeof(entries[0]),
+                                                        feed_repl ? entries : NULL)) > 0) {
+                    expired_fields += n;
+                    if (feed_repl) {
+                        serverAssert(listLength(server.replicas) == 0);
+                        for (size_t i = 0; i < n; i++) {
+                            robj *argv[3];
+                            argv[0] = shared.hdel;
+                            argv[1] = keyobj;
+                            argv[2] = entries[i];
+                            replicationFeedReplicas(db->id, argv, 3);
+                            decrRefCount(entries[i]);
+                        }
+                    }
+                }
+                if (expired_fields > 0) {
+                    if (!hashTypeHasVolatileFields(o)) {
+                        dbUntrackKeyWithVolatileItems(db, o);
+                    }
+                    if (hashTypeLength(o) == 0) {
+                        dbSyncDelete(db, keyobj);
+                        (*all_fields_expired)++;
+                        if (server.rdb_last_load_keys_loaded > 0) {
+                            server.rdb_last_load_keys_loaded--;
+                        }
+                    }
+                }
+                decrRefCount(keyobj);
+            }
+            kvstoreIteratorRelease(kvs_it);
+            server.stat_expiredfields = saved_expiredfields;
+        }
+    }
+}
+
 /* Load an RDB file from the rio stream 'rdb'. We return one of the following:
  * - RDB_OK On success
  * - RDB_INCOMPATIBLE If the RDB has an invalid signature or version
@@ -3819,6 +3905,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
     long long empty_keys_skipped = 0;
     long long rdb_last_load_all_fields_expired = 0;
     bool is_valkey_magic = false, is_redis_magic = false;
+    bool defer_expiry = false;
     int ret; /* set by each exit path, returned at the shared cleanup label */
 
     rdb->update_cksum = rdbLoadProgressCallback;
@@ -3882,6 +3969,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             if (rdb_loading_ctx->dbarray != server.db) {
                 serverLog(LL_WARNING, "Inline RDB commands are not supported with swapdb loading");
                 goto loaderr;
+            }
+            if (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE)) {
+                defer_expiry = true;
             }
             robj **argv = NULL;
             int argc = 0;
@@ -4028,6 +4118,11 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             } else if (!strcasecmp(objectGetVal(auxkey), "aof-base")) {
                 long long isbase = strtoll(objectGetVal(auxval), NULL, 10);
                 if (isbase) serverLog(LL_NOTICE, "RDB is base AOF");
+            } else if (!strcasecmp(objectGetVal(auxkey), "inband-repl")) {
+                if (strtoll(objectGetVal(auxval), NULL, 10) != 0 &&
+                    iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE)) {
+                    defer_expiry = true;
+                }
             } else if (!strcasecmp(objectGetVal(auxkey), "redis-bits")) {
                 /* Just ignored. */
             } else if (!strcasecmp(objectGetVal(auxkey), "slot-info")) {
@@ -4172,8 +4267,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
 
         /* Read key */
         if ((key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) goto eoferr;
-        /* Read value */
-        val = rdbLoadObject(type, rdb, key, db->id, &error, rdbflags, now);
+        /* Read value; when deferring expiry pass now = 0 so rdbLoadObject keeps
+         * already expired hash fields and their timestamps for inline updates. */
+        val = rdbLoadObject(type, rdb, key, db->id, &error, rdbflags, defer_expiry ? 0 : now);
 
         /* Check if the key already expired. This function is used when loading
          * an RDB file from disk, either at startup, or when an RDB was
@@ -4209,7 +4305,8 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 goto eoferr;
             }
         } else if (expiretime < -1 ||
-                   (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && expiretime != -1 && expiretime < now)) {
+                   (!defer_expiry && iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) &&
+                    expiretime != -1 && expiretime < now)) {
             /* A negative expire is dropped on every node, not just a primary,
              * since active expire asserts that expire times are non-negative. */
             if (rdbflags & RDBFLAGS_FEED_REPL) {
@@ -4299,6 +4396,10 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 goto loaderr;
             }
         }
+    }
+
+    if (defer_expiry) {
+        rdbExpireDeferredKeys(rdb_loading_ctx->dbarray, rdbflags, now, &rdb_last_load_all_fields_expired);
     }
 
     if (empty_keys_skipped) {

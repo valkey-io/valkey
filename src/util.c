@@ -877,6 +877,8 @@ int d2string(char *buf, size_t len, double value) {
  * If the buffer is not big enough to store the string, 0 is returned.
  */
 int fixedpoint_d2string(char *dst, size_t dstlen, double dvalue, int fractional_digits) {
+    char *orig_dst = dst;
+    size_t orig_dstlen = dstlen;
     if (fractional_digits < 1 || fractional_digits > 17) goto err;
     /* min size of 2 ( due to 0. ) + n fractional_digits + \0 */
     if ((int)dstlen < (fractional_digits + 3)) goto err;
@@ -933,17 +935,17 @@ int fixedpoint_d2string(char *dst, size_t dstlen, double dvalue, int fractional_
 
     /* Check length. */
     uint32_t ndigits = digits10(value);
-    if (ndigits >= dstlen) goto err;
-    int integer_digits = ndigits - fractional_digits;
+    int integer_digits = (int)ndigits - fractional_digits;
     /* Fractional only check to avoid representing 0.7750 as .7750.
      * This means we need to increment the length and store 0 as the first character.
      */
     if (integer_digits < 1) {
-        dst[0] = '0';
         integer_digits = 1;
     }
-    dst[integer_digits] = '.';
     int size = integer_digits + 1 + fractional_digits;
+    if ((size_t)size >= dstlen) goto err;
+    if ((int)ndigits <= fractional_digits) dst[0] = '0';
+    dst[integer_digits] = '.';
     /* fill with 0 from fractional digits until size */
     memset(dst + integer_digits + 1, '0', fractional_digits);
     int next = size - 1;
@@ -972,7 +974,7 @@ int fixedpoint_d2string(char *dst, size_t dstlen, double dvalue, int fractional_
     return size + negative;
 err:
     /* force add Null termination */
-    if (dstlen > 0) dst[0] = '\0';
+    if (orig_dstlen > 0) orig_dst[0] = '\0';
     return 0;
 }
 

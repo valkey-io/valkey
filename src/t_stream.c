@@ -657,7 +657,9 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
     /* Insert back into the tree in order to update the listpack pointer. */
     if (rax_lp != lp) raxInsert(s->rax, (unsigned char *)&rax_key, sizeof(rax_key), lp, NULL);
     s->length++;
-    s->entries_added++;
+    /* XSETID takes the counter as a signed integer and the groups' read
+     * counters are derived from it, so it stops at LLONG_MAX. */
+    if (s->entries_added < LLONG_MAX) s->entries_added++;
     s->last_id = id;
     if (s->length == 1) s->first_id = id;
     if (added_id) *added_id = id;
@@ -1540,9 +1542,12 @@ void streamReplyWithCGLag(client *c, stream *s, streamCG *cg) {
         /* The lag of a newly-initialized stream is 0. */
         lag = 0;
         valid = 1;
-    } else if (cg->entries_read != SCG_INVALID_ENTRIES_READ && !streamRangeHasTombstones(s, &cg->last_id, NULL)) {
+    } else if (cg->entries_read != SCG_INVALID_ENTRIES_READ && s->entries_added < LLONG_MAX &&
+               !streamRangeHasTombstones(s, &cg->last_id, NULL)) {
         /* No fragmentation ahead means that the group's logical reads counter
-         * is valid for performing the lag calculation. */
+         * is valid for performing the lag calculation. A stream counter that
+         * stopped at LLONG_MAX no longer tells how many entries were added, so
+         * the lag is then estimated as it is for an invalid group counter. */
         if (!s->length || streamCompareID(&cg->last_id, &s->first_id) < 0) {
             /* The group is positioned before the first entry, so entries it
              * hasn't read may have been trimmed (XTRIM doesn't update
@@ -1844,8 +1849,9 @@ size_t streamReplyWithRange(client *c,
                 streamCompareID(&group->last_id, &s->first_id) >= 0 &&
                 !streamRangeHasTombstones(s, &group->last_id, NULL)) {
                 /* A valid counter and no tombstones in the group's last-delivered-id and the stream's last-generated-id,
-                 * we can increment the read counter to keep tracking the group's progress. */
-                group->entries_read++;
+                 * we can increment the read counter to keep tracking the group's progress. It stops at
+                 * LLONG_MAX, the highest value that ENTRIESREAD accepts. */
+                if (group->entries_read < LLONG_MAX) group->entries_read++;
             } else if (s->entries_added) {
                 /* The group's counter may be invalid, so we try to obtain it. */
                 group->entries_read = streamEstimateDistanceFromFirstEverEntry(s, &id);
@@ -1980,7 +1986,9 @@ size_t streamReplyWithRangeFromConsumerPEL(client *c,
         } else {
             streamNACK *nack = ri.data;
             nack->delivery_time = commandTimeSnapshot();
-            nack->delivery_count++;
+            /* The counter stops at LLONG_MAX, the highest value that the
+             * RETRYCOUNT option of XCLAIM accepts. */
+            if (nack->delivery_count < LLONG_MAX) nack->delivery_count++;
         }
         arraylen++;
     }
@@ -3527,10 +3535,11 @@ void xclaimCommand(client *c) {
             }
             nack->delivery_time = deliverytime;
             /* Set the delivery attempts counter if given; otherwise,
-             * autoincrement unless JUSTID option provided */
+             * autoincrement unless JUSTID option provided. The counter stops
+             * at LLONG_MAX, the highest value that RETRYCOUNT accepts. */
             if (retrycount >= 0) {
                 nack->delivery_count = retrycount;
-            } else if (!justid) {
+            } else if (!justid && nack->delivery_count < LLONG_MAX) {
                 nack->delivery_count++;
             }
             if (nack->consumer != consumer) {
@@ -3710,8 +3719,9 @@ void xautoclaimCommand(client *c) {
 
         /* Update the consumer and idle time. */
         nack->delivery_time = now;
-        /* Increment the delivery attempts counter unless JUSTID option provided */
-        if (!justid) nack->delivery_count++;
+        /* Increment the delivery attempts counter unless JUSTID option provided.
+         * It stops at LLONG_MAX, the highest value that RETRYCOUNT accepts. */
+        if (!justid && nack->delivery_count < LLONG_MAX) nack->delivery_count++;
 
         if (nack->consumer != consumer) {
             /* Add the entry in the new consumer local PEL. */

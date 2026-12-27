@@ -3142,8 +3142,10 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             s->max_deleted_entry_id.ms = rdbLoadLen(rdb, NULL);
             s->max_deleted_entry_id.seq = rdbLoadLen(rdb, NULL);
 
-            /* Load the offset. */
+            /* Load the offset. XSETID takes it as a signed integer, so a higher
+             * one, which an older version could save, is bounded to LLONG_MAX. */
             s->entries_added = rdbLoadLen(rdb, NULL);
+            if (s->entries_added > LLONG_MAX) s->entries_added = LLONG_MAX;
         } else {
             /* During migration the offset can be initialized to the stream's
              * length. At this point, we also don't care about tombstones
@@ -3220,6 +3222,11 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     decrRefCount(o);
                     return NULL;
                 }
+                /* XGROUP takes the counter as a signed integer, so a higher one
+                 * that is not the invalid marker is bounded to LLONG_MAX. */
+                if (cg_offset > LLONG_MAX && cg_offset != (uint64_t)SCG_INVALID_ENTRIES_READ) {
+                    cg_offset = LLONG_MAX;
+                }
             } else {
                 cg_offset = streamEstimateDistanceFromFirstEverEntry(s, &cg_id);
             }
@@ -3264,6 +3271,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     streamFreeNACK(nack);
                     return NULL;
                 }
+                /* RETRYCOUNT of XCLAIM takes the counter as a signed integer. */
+                if (nack->delivery_count > LLONG_MAX) nack->delivery_count = LLONG_MAX;
                 if (!raxTryInsert(cgroup->pel, rawid, sizeof(rawid), nack, NULL)) {
                     rdbReportCorruptRDB("Duplicated global PEL entry "
                                         "loading stream consumer group");

@@ -1673,6 +1673,55 @@ start_server {
             }
             assert_equal [lsort $names] {c1 c2 c3 c4 c5}
         }
+
+        test {XREADGROUP NOACK propagates the group last ID when entries-added is above INT64_MAX} {
+            $replica replicaof $master_host $master_port
+            wait_for_condition 50 100 {
+                [s 0 master_link_status] eq {up}
+            } else {
+                fail "Replication not started."
+            }
+            # A replica that panics on an error from its primary cannot be read
+            # back, so let it ignore the error, which is the server's default.
+            test_config_set $replica propagation-error-behavior ignore
+            set rejected [s 0 unexpected_error_replies]
+
+            $master DEL mystream
+            $master XADD mystream 1-1 f v
+            $master XSETID mystream 1-1 ENTRIESADDED 9223372036854775807
+            $master XADD mystream 1-2 f v
+            $master XGROUP CREATE mystream mygroup 1-1
+            assert_equal [$master XREADGROUP GROUP mygroup c NOACK STREAMS mystream >] {{mystream {{1-2 {f v}}}}}
+            wait_for_ofs_sync $master $replica
+
+            # The group was served 1-2, so a promoted replica has nothing new for it.
+            $replica replicaof no one
+            assert_equal [$replica XREADGROUP GROUP mygroup c STREAMS mystream >] {}
+            # The replica accepted every command its primary sent.
+            assert_equal [s 0 unexpected_error_replies] $rejected
+        }
+
+        test {XCLAIM propagates the delivery count when it passes INT64_MAX} {
+            $replica replicaof $master_host $master_port
+            wait_for_condition 50 100 {
+                [s 0 master_link_status] eq {up}
+            } else {
+                fail "Replication not started."
+            }
+
+            $master DEL mystream
+            $master XADD mystream 1-1 f v
+            $master XGROUP CREATE mystream mygroup 0
+            $master XREADGROUP GROUP mygroup c STREAMS mystream >
+            $master XCLAIM mystream mygroup c 0 1-1 RETRYCOUNT 9223372036854775807
+            # One more delivery of the entry.
+            assert_equal [$master XCLAIM mystream mygroup c 0 1-1] {{1-1 {f v}}}
+            wait_for_ofs_sync $master $replica
+
+            # The replica holds the delivery count that its primary reports.
+            set delivery_count [lindex [$master XPENDING mystream mygroup - + 10] 0 3]
+            assert_equal [lindex [$replica XPENDING mystream mygroup - + 10] 0 3] $delivery_count
+        }
     }
 
     start_server {tags {"external:skip"}} {
@@ -2083,6 +2132,183 @@ start_server {
             assert_equal consumer1 [lindex $pel 1 1]
             assert_equal 1 [lindex $pel 0 3]
             assert_equal 1 [lindex $pel 1 3]
+        }
+
+        test {AOF rewrite keeps a consumer group when entries-added is above INT64_MAX} {
+            # A server that panics on an error while it loads an AOF cannot be
+            # read back, so let it ignore the error, which is the server's default.
+            test_config_set r propagation-error-behavior ignore
+            set rejected [s unexpected_error_replies]
+
+            r DEL mystream
+            r XADD mystream 1-1 f v
+            r XSETID mystream 1-1 ENTRIESADDED 9223372036854775807
+            r XADD mystream 1-2 f v
+            r XGROUP CREATE mystream mygroup 1-1
+            r XREADGROUP GROUP mygroup c STREAMS mystream >
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            assert_equal [lmap g [r XINFO GROUPS mystream] {dict get $g name}] {mygroup}
+            assert_equal [lmap e [r XPENDING mystream mygroup - + 10] {lrange $e 0 1}] {{1-2 c}}
+            # The load accepted every command of the rewritten AOF.
+            assert_equal [s unexpected_error_replies] $rejected
+        }
+
+        test {AOF rewrite keeps a consumer group when entries-read is at INT64_MAX} {
+            # Let the server ignore an error while it loads the AOF, so that
+            # the group can be read back.
+            test_config_set r propagation-error-behavior ignore
+            set rejected [s unexpected_error_replies]
+
+            r DEL mystream
+            r XADD mystream 1-1 f v
+            r XADD mystream 1-2 f v
+            r XGROUP CREATE mystream mygroup 1-1 ENTRIESREAD 9223372036854775807
+            r XREADGROUP GROUP mygroup c STREAMS mystream >
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            set groups [r XINFO GROUPS mystream]
+            assert_equal [lmap g $groups {dict get $g name}] {mygroup}
+            assert_equal [dict get [lindex $groups 0] entries-read] 9223372036854775807
+            assert_equal [lmap e [r XPENDING mystream mygroup - + 10] {lrange $e 0 1}] {{1-2 c}}
+            # The load accepted every command of the rewritten AOF.
+            assert_equal [s unexpected_error_replies] $rejected
+        }
+
+        test {AOF rewrite keeps the delivery count when it passes INT64_MAX} {
+            r DEL mystream
+            r XADD mystream 1-1 f v
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup c STREAMS mystream >
+            r XCLAIM mystream mygroup c 0 1-1 RETRYCOUNT 9223372036854775807
+            # One more delivery of the entry.
+            assert_equal [r XCLAIM mystream mygroup c 0 1-1] {{1-1 {f v}}}
+            set delivery_count [lindex [r XPENDING mystream mygroup - + 10] 0 3]
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            assert_equal [lindex [r XPENDING mystream mygroup - + 10] 0 3] $delivery_count
+        }
+
+        test {AOF rewrite keeps a consumer group when a restored stream has entries-added above INT64_MAX} {
+            # Let the server ignore an error while it loads the AOF, so that
+            # the group can be read back.
+            test_config_set r propagation-error-behavior ignore
+            set rejected [s unexpected_error_replies]
+
+            r DEL mystream
+            r XADD mystream 1-1 f v
+            r XSETID mystream 1-1 ENTRIESADDED 9223372036854775807
+            set dump [r DUMP mystream]
+            r DEL mystream
+
+            # A dump holds entries-added as an unsigned 64-bit length, so one
+            # taken where the counter passed INT64_MAX holds 2^63 or more.
+            # Write 2^63 over the INT64_MAX of this dump.
+            set at_int64_max "\x81\x7f\xff\xff\xff\xff\xff\xff\xff"
+            set above_int64_max "\x81\x80\x00\x00\x00\x00\x00\x00\x00"
+            set pos [string last $at_int64_max $dump]
+            if {$pos == -1} {
+                fail "Could not find entries-added in dump"
+            }
+            set dump [string replace $dump $pos [expr {$pos + 8}] $above_int64_max]
+
+            # Skip CRC validation since we modified the payload
+            r debug set-skip-checksum-validation 1
+            catch {r RESTORE mystream 0 $dump} err
+            r debug set-skip-checksum-validation 0
+            assert_equal $err OK
+
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup c STREAMS mystream >
+
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            r debug loadaof
+
+            assert_equal [lmap g [r XINFO GROUPS mystream] {dict get $g name}] {mygroup}
+            assert_equal [lmap e [r XPENDING mystream mygroup - + 10] {lrange $e 0 1}] {{1-1 c}}
+            # The load accepted every command of the rewritten AOF.
+            assert_equal [s unexpected_error_replies] $rejected
+        }
+
+        test {RESTORE bounds a group's entries-read and a delivery count above INT64_MAX} {
+            r DEL mystream
+            r XADD mystream 1-1 f v
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup c STREAMS mystream >
+            r XCLAIM mystream mygroup c 0 1-1 RETRYCOUNT 9223372036854775807
+            r XGROUP SETID mystream mygroup 1-1 ENTRIESREAD 9223372036854775807
+            set dump [r DUMP mystream]
+            r DEL mystream
+
+            # A dump holds both counters as unsigned 64-bit lengths, so one
+            # taken where they passed INT64_MAX holds 2^63 or more.
+            # Write 2^63 over the INT64_MAX of both.
+            set at_int64_max "\x81\x7f\xff\xff\xff\xff\xff\xff\xff"
+            set above_int64_max "\x81\x80\x00\x00\x00\x00\x00\x00\x00"
+            if {[string first $at_int64_max $dump] == [string last $at_int64_max $dump]} {
+                fail "Could not find entries-read and the delivery count in dump"
+            }
+            set dump [string map [list $at_int64_max $above_int64_max] $dump]
+
+            # Skip CRC validation since we modified the payload
+            r debug set-skip-checksum-validation 1
+            catch {r RESTORE mystream 0 $dump} err
+            r debug set-skip-checksum-validation 0
+            assert_equal $err OK
+
+            assert_equal [dict get [lindex [r XINFO GROUPS mystream] 0] entries-read] 9223372036854775807
+            assert_equal [lindex [r XPENDING mystream mygroup - + 10] 0 3] 9223372036854775807
+        }
+
+        test {XINFO GROUPS lag counts an entry added when entries-added is at INT64_MAX} {
+            r DEL mystream
+            r XADD mystream 1-1 f v
+            r XSETID mystream 1-1 ENTRIESADDED 9223372036854775807
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup c STREAMS mystream >
+            r XADD mystream 1-2 f v
+
+            # The group was served 1-1 only, so one entry waits for it. The lag
+            # is 1, or null where the server cannot tell it.
+            set group [lindex [r XINFO GROUPS mystream] 0]
+            assert_equal [dict get $group last-delivered-id] 1-1
+            set lag [dict get $group lag]
+            if {$lag ne 1 && $lag ne {}} {
+                fail "Expected a lag of 1 or null with one entry not delivered, got '$lag'"
+            }
+        }
+
+        test {XINFO GROUPS lag is null for a group inside the stream when entries-added is at INT64_MAX} {
+            r DEL mystream
+            r XADD mystream 1-1 f v
+            r XADD mystream 1-2 f v
+            r XSETID mystream 1-2 ENTRIESADDED 9223372036854775807
+            r XGROUP CREATE mystream mygroup 0
+            r XREADGROUP GROUP mygroup c STREAMS mystream >
+            r XADD mystream 1-3 f v
+
+            # The group was served 1-2, which is neither the first entry nor the
+            # last, and the counter no longer tells that an entry was added.
+            set group [lindex [r XINFO GROUPS mystream] 0]
+            assert_equal [dict get $group last-delivered-id] 1-2
+            assert_equal [dict get $group entries-read] 9223372036854775807
+            assert_equal [dict get $group lag] {}
+
+            # The lag is known again once the group is served the last entry.
+            r XREADGROUP GROUP mygroup c STREAMS mystream >
+            set group [lindex [r XINFO GROUPS mystream] 0]
+            assert_equal [dict get $group last-delivered-id] 1-3
+            assert_equal [dict get $group lag] 0
         }
     }
 }

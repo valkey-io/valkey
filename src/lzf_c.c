@@ -36,8 +36,6 @@
 
 #include "lzfP.h"
 
-#define HSIZE (1 << (HLOG))
-
 /*
  * don't play with this unless you benchmark!
  * the data format is not dependent on the hash function.
@@ -48,16 +46,16 @@
 # define FRST(p) (((p[0]) << 8) | p[1])
 # define NEXT(v,p) (((v) << 8) | p[2])
 # if ULTRA_FAST
-#  define IDX(h) ((( h             >> (3*8 - HLOG)) - h  ) & (HSIZE - 1))
+#  define IDX(h) ((( h             >> (3*8 - hlog)) - h  ) & hmask)
 # elif VERY_FAST
-#  define IDX(h) ((( h             >> (3*8 - HLOG)) - h*5) & (HSIZE - 1))
+#  define IDX(h) ((( h             >> (3*8 - hlog)) - h*5) & hmask)
 # else
-#  define IDX(h) ((((h ^ (h << 5)) >> (3*8 - HLOG)) - h*5) & (HSIZE - 1))
+#  define IDX(h) ((((h ^ (h << 5)) >> (3*8 - hlog)) - h*5) & hmask)
 # endif
 #endif
 /*
  * IDX works because it is very similar to a multiplicative hash, e.g.
- * ((h * 57321 >> (3*8 - HLOG)) & (HSIZE - 1))
+ * ((h * 57321 >> (3*8 - hlog)) & hmask)
  * the latter is also quite fast on newer CPUs, and compresses similarly.
  *
  * the next one is also quite good, albeit slow ;)
@@ -68,7 +66,7 @@
 /* original lzv-like hash function, much worse and thus slower */
 # define FRST(p) (p[0] << 5) ^ p[1]
 # define NEXT(v,p) ((v) << 5) ^ p[2]
-# define IDX(h) ((h) & (HSIZE - 1))
+# define IDX(h) ((h) & hmask)
 #endif
 
 #define        MAX_LIT        (1 <<  5)
@@ -113,9 +111,16 @@ lzf_compress (const void *const in_data, size_t in_len,
 #endif
               )
 {
+  unsigned int hlog = HLOG;
 #if !LZF_STATE_ARG
-  LZF_STATE htab;
+  /* With gcc's stack clash protection, each call touches the whole table, on x86
+   * every page of it. For the full table that takes much longer than compressing
+   * a small value. Use a smaller one for inputs under 1 KB, with at least 32
+   * slots per input byte, since collisions cost both speed and compression. */
+  while (hlog > HLOG_MIN && in_len < ((size_t)1 << hlog) / 64) hlog--;
+  LZF_HSLOT htab[1 << hlog];
 #endif
+  const unsigned int hmask = (1U << hlog) - 1;
   const u8 *ip = (const u8 *)in_data;
         u8 *op = (u8 *)out_data;
   const u8 *in_end  = ip + in_len;

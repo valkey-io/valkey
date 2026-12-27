@@ -56,6 +56,14 @@
 #endif
 
 /*
+ * Smallest hashtable, as a power of two like HLOG. Short inputs use a
+ * table between this size and HLOG, unless LZF_STATE_ARG is set.
+ */
+#ifndef HLOG_MIN
+# define HLOG_MIN 12
+#endif
+
+/*
  * Sacrifice very little compression quality in favour of compression speed.
  * This gives almost the same compression as the default code, and is
  * (very roughly) 15% faster. This is the preferred mode of operation.

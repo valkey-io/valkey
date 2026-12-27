@@ -71,6 +71,7 @@ static void freePendingPubsubAuthUnsubscribes(client *c) {
             c->mstate->pending_pubsub_auth_unsub[i] = NULL;
         }
     }
+    c->mstate->pending_pubsub_auth_unsub_mem = 0;
 }
 
 /* Release all the resources associated with MULTI/EXEC state */
@@ -733,16 +734,9 @@ size_t multiStateMemOverhead(client *c) {
         }
     }
     for (int i = 0; i < 3; i++) {
-        if (c->mstate->pending_pubsub_auth_unsub[i]) {
-            hashtable *pending = c->mstate->pending_pubsub_auth_unsub[i];
-            mem += hashtableMemUsage(pending);
-            hashtableIterator iter;
-            void *name;
-            hashtableInitIterator(&iter, pending, 0);
-            while (hashtableNext(&iter, &name)) mem += getStringObjectMemory(name);
-            hashtableCleanupIterator(&iter);
-        }
+        if (c->mstate->pending_pubsub_auth_unsub[i]) mem += hashtableMemUsage(c->mstate->pending_pubsub_auth_unsub[i]);
     }
+    mem += c->mstate->pending_pubsub_auth_unsub_mem;
     /* Reserved memory for queued multi commands. */
     mem += c->mstate->alloc_count * sizeof(multiCmd);
     return mem;

@@ -1054,6 +1054,7 @@ typedef struct multiState {
                                                 Each hashtable stores watchedKey* directly. */
     hashtable *pending_pubsub_auth_unsub[3]; /* Channel, pattern, and shard names removed by
                                                authentication during EXEC. */
+    size_t pending_pubsub_auth_unsub_mem;    /* Memory used by the names in these tables. */
     int transaction_db_id;                   /* Currently SELECTed DB id in transaction context */
 } multiState;
 

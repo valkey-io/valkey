@@ -282,12 +282,19 @@ static hashtable *pendingAuthUnsubscribes(client *c, int kind) {
 static void rememberAuthUnsubscribe(client *c, robj *name, int kind) {
     hashtable **pending = &c->mstate->pending_pubsub_auth_unsub[kind];
     if (!*pending) *pending = hashtableCreate(&objectHashtableType);
-    if (hashtableAdd(*pending, name)) incrRefCount(name);
+    if (hashtableAdd(*pending, name)) {
+        incrRefCount(name);
+        c->mstate->pending_pubsub_auth_unsub_mem += getStringObjectMemory(name);
+    }
 }
 
 static void forgetAuthUnsubscribe(client *c, robj *name, int kind) {
     hashtable *pending = pendingAuthUnsubscribes(c, kind);
-    if (pending) hashtableDelete(pending, name);
+    void *popped;
+    if (pending && hashtablePop(pending, name, &popped)) {
+        c->mstate->pending_pubsub_auth_unsub_mem -= getStringObjectMemory(popped);
+        decrRefCount(popped);
+    }
 }
 
 static hashtable *activeAuthSubscriptions(client *c, int kind) {

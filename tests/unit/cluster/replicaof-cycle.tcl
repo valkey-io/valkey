@@ -243,6 +243,10 @@ start_cluster 1 2 {tags {external:skip cluster tls:skip}} {
     set p 0
     set x 1
     set y 2
+    # The forged packets advertise currentEpoch 0, so P's current epoch does not
+    # follow them. Track the highest config epoch they used, so that each claim
+    # carries an epoch above any epoch P already holds for X.
+    set max_epoch 0
     for {set i 0} {$i < 3} {incr i} {
         set ::cid($i) [R $i cluster myid]
     }
@@ -257,7 +261,8 @@ start_cluster 1 2 {tags {external:skip cluster tls:skip}} {
 
             # A primary claim with an epoch above any epoch P knows, as a node
             # sends it after a configEpoch collision before CLUSTER REPLICATE.
-            set epoch [expr {[CI $p cluster_current_epoch] + 5}]
+            set epoch [expr {max([CI $p cluster_current_epoch], $max_epoch) + 5}]
+            set max_epoch $epoch
             pause_process [srv -$x pid]
             set loglines [count_log_lines -$p]
             send_msg_from $p $type $x $epoch {}
@@ -303,7 +308,8 @@ start_cluster 1 2 {tags {external:skip cluster tls:skip}} {
             fail "X is not a replica of P in P's view"
         }
 
-        set epoch [expr {[CI $p cluster_current_epoch] + 5}]
+        set epoch [expr {max([CI $p cluster_current_epoch], $max_epoch) + 5}]
+        set max_epoch $epoch
         set shard_id [R $x cluster myshardid]
         pause_process [srv -$x pid]
         set loglines [count_log_lines -$p]

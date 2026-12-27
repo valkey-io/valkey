@@ -4655,8 +4655,10 @@ void afterCommand(client *c) {
         }
     }
 
-    /* CLIENT REPLY OFF can leave no write event to finish the close. */
-    if (c->flag.pubsub_resp2_auth_close && server.execution_nesting == 0 && !clientHasPendingReplies(c))
+    /* CLIENT REPLY OFF can leave no write event to finish the close. Replies
+     * held by reply blocking are still unsent: the write event that delivers
+     * them closes the connection. */
+    if (c->flag.pubsub_resp2_auth_close && server.execution_nesting == 0 && !clientHasUnsentOutput(c))
         freeClientAsync(c);
 
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);

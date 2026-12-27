@@ -2396,3 +2396,36 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags
         }
     }
 }
+
+start_server {tags {"acl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    if {!$::force_resp3} {
+        test {RESP2 auth revocation delivers replies held for durability before closing} {
+            r ACL SETUSER held_a reset on >held_a_pass ~* resetchannels &held:drop +@all
+            test_defer {r ACL DELUSER held_a held_b}
+            r ACL SETUSER held_b reset on >held_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3 AUTH held_a held_a_pass
+            $rd read
+            $rd SUBSCRIBE held:drop
+            $rd read
+
+            r DEBUG reply-blocking-pause aof
+            $rd SET held:key value
+            $rd HELLO 2 AUTH held_b held_b_pass
+            wait_for_condition 50 100 {
+                [r PUBSUB NUMSUB held:drop] eq {held:drop 0}
+            } else {
+                r DEBUG reply-blocking-resume aof
+                fail "The subscription was not removed"
+            }
+            r DEBUG reply-blocking-resume aof
+            r PING
+
+            assert_equal OK [$rd read]
+            assert_equal 2 [dict get [$rd read] proto]
+            assert_equal {} [$rd rawread 1]
+        }
+    }
+}

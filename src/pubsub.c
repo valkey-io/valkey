@@ -431,7 +431,7 @@ void pubsubRemoveUnauthorizedSubscriptions(client *c) {
         } else {
             /* A module may authenticate another client outside its command. */
             c->flag.close_after_reply = 1;
-            if (!clientHasPendingReplies(c)) freeClientAsync(c);
+            if (!clientHasUnsentOutput(c)) freeClientAsync(c);
         }
     }
 }

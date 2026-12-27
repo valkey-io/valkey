@@ -1072,15 +1072,15 @@ class BgIterationTest : public ::testing::Test {
         freeTestClient(c);
     }
 
-    client *getCommandClient(int dbid, const char *cmdName, const std::vector<const char *> &args) {
-        client *cmdClient = static_cast<client *>(zcalloc(sizeof(client)));
+    client *getCommandClient(int dbid, const char *cmdName, const char *args[], int numArgs) {
+        client *cmdClient = (client *)zcalloc(sizeof(client));
         cmdClient->cmd = lookupCommandByCString(cmdName);
         assert(cmdClient->cmd != nullptr);
         cmdClient->db = server.db[dbid];
-        cmdClient->argc = 1 + (int)args.size();
-        cmdClient->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * cmdClient->argc));
+        cmdClient->argc = 1 + numArgs;
+        cmdClient->argv = (robj **)zcalloc(sizeof(robj *) * cmdClient->argc);
         cmdClient->argv[0] = createStringObjectFromCString(cmdClient->cmd->fullname);
-        for (unsigned int i = 0; i < args.size(); i++) {
+        for (int i = 0; i < numArgs; i++) {
             cmdClient->argv[i + 1] = createStringObjectFromCString(args[i]);
         }
         return cmdClient;
@@ -1100,7 +1100,7 @@ class BgIterationTest : public ::testing::Test {
     void simulateModuleStringSet(int itemNum, const char *value) {
         int db = getDbFromItemNum(itemNum);
         robj *key = createStringObjectFromCString(keyStr(itemNum));
-        bgIteration_keyDelete(db, static_cast<sds>(objectGetVal(key)));
+        bgIteration_keyDelete(db, (sds)objectGetVal(key));
         simpleDelItem(itemNum);
         decrRefCount(key);
         addKeyToDb(db, keyStr(itemNum), value);
@@ -1120,7 +1120,7 @@ class BgIterationTest : public ::testing::Test {
         ASSERT_EQ(server.in_call, 0);
         int db = getDbFromItemNum(itemNum);
         robj *key = createStringObjectFromCString(keyStr(itemNum));
-        bgIteration_keyDelete(db, static_cast<sds>(objectGetVal(key)));
+        bgIteration_keyDelete(db, (sds)objectGetVal(key));
         simpleDelItem(itemNum);
         decrRefCount(key);
     }
@@ -3596,7 +3596,8 @@ TEST_F(BgIterationTest, modulePropagationOverwritePassedKey_eventual) {
     expectReadKey(it, 0);
     expectReadKey(it, 1); // Key 0 is past; key 2 is queued.
 
-    c = getCommandClient(0, "set", {keyStr(0), "xxx"});
+    const char *set0Args[] = {keyStr(0), "xxx"};
+    c = getCommandClient(0, "set", set0Args, 2);
     simulateModuleStringSet(0, "xxx");
     simulateModulePropagation(c);
 
@@ -3614,13 +3615,15 @@ TEST_F(BgIterationTest, modulePropagationOverwriteFutureKey_eventual) {
                                                   iteratorCleanupFn, PRIVDATA);
     expectReadKey(it, 0); // Keys 1 & 2 are queued.  Key 6 is still in the future.
 
-    c = getCommandClient(0, "set", {keyStr(6), "xxx"});
+    const char *set6Args[] = {keyStr(6), "xxx"};
+    c = getCommandClient(0, "set", set6Args, 2);
     simulateModuleStringSet(6, "xxx");
     simulateModulePropagation(c);
 
-    // The changed key is expedited ahead of the already-queued keys.
-    expectReadKey(it, 6, "xxx");
+    // The changed key is serialized early, behind the already-queued keys (tail queue, so it
+    // cannot overtake replication items queued for the same key).
     expectReadKeySequence(it, 1, 2);
+    expectReadKey(it, 6, "xxx");
     expectReadKeySequence(it, 3, 5);
     expectReadKeySequence(it, 7, LAST_ITEM); // Key 6 was already sent early.
     expectReadComplete(it);
@@ -3636,12 +3639,13 @@ TEST_F(BgIterationTest, modulePropagationNonIdempotentFutureKey_eventual) {
                                                   iteratorCleanupFn, PRIVDATA);
     expectReadKey(it, 0);
 
-    c = getCommandClient(0, "incr", {keyStr(6)});
+    const char *incr6Args[] = {keyStr(6)};
+    c = getCommandClient(0, "incr", incr6Args, 1);
     simulateModuleStringSet(6, "6");
     simulateModulePropagation(c);
 
-    expectReadKey(it, 6, "6");
     expectReadKeySequence(it, 1, 2);
+    expectReadKey(it, 6, "6");
     expectReadKeySequence(it, 3, 5);
     expectReadKeySequence(it, 7, LAST_ITEM);
     expectReadComplete(it);
@@ -3690,7 +3694,8 @@ TEST_F(BgIterationTest, modulePropagationDeletePassedKey_eventual) {
     expectReadKey(it, 1);
 
     simulateModuleDelete(0);
-    c = getCommandClient(0, "del", {keyStr(0)});
+    const char *del0Args[] = {keyStr(0)};
+    c = getCommandClient(0, "del", del0Args, 1);
     simulateModulePropagation(c);
 
     expectReadKey(it, 2);
@@ -3710,7 +3715,8 @@ TEST_F(BgIterationTest, modulePropagationDeleteMixedKeys_eventual) {
 
     simulateModuleDelete(0);
     simulateModuleDelete(5);
-    c = getCommandClient(0, "del", {keyStr(0), keyStr(5)});
+    const char *del05Args[] = {keyStr(0), keyStr(5)};
+    c = getCommandClient(0, "del", del05Args, 2);
     simulateModulePropagation(c);
 
     expectReadKey(it, 2);
@@ -3734,7 +3740,8 @@ TEST_F(BgIterationTest, modulePropagationRewriteEarlyKey_eventual) {
     expectReadKeyWithUnblock(it, 1, 7);
     simulateUnblockedWriteWithModification(c);
 
-    client *c2 = getCommandClient(0, "set", {keyStr(7), "new"});
+    const char *set7Args[] = {keyStr(7), "new"};
+    client *c2 = getCommandClient(0, "set", set7Args, 2);
     simulateModuleStringSet(7, "new");
     simulateModulePropagation(c2);
 
@@ -3772,13 +3779,14 @@ TEST_F(BgIterationTest, modulePropagationMsetMixed_eventual) {
     expectReadKey(it, 0);
     expectReadKey(it, 1); // Key 0 is past, key 2 is queued, key 6 is future.
 
-    c = getCommandClient(0, "mset", {keyStr(0), "xxx", keyStr(6), "xxx"});
+    const char *msetArgs[] = {keyStr(0), "xxx", keyStr(6), "xxx"};
+    c = getCommandClient(0, "mset", msetArgs, 4);
     simulateModuleStringSet(0, "xxx");
     simulateModuleStringSet(6, "xxx");
     simulateModulePropagation(c);
 
-    expectReadKey(it, 6, "xxx"); // Future key serialized early.
     expectReadKey(it, 2);
+    expectReadKey(it, 6, "xxx"); // Future key serialized early, ahead of the replicated MSET.
     expectReadReplication(it, c);
     expectReadKeySequence(it, 3, 5);
     expectReadKeySequence(it, 7, LAST_ITEM);
@@ -3793,7 +3801,7 @@ TEST_F(BgIterationTest, modulePropagationFlushDbTerminates_eventual) {
                                                   iteratorCleanupFn, PRIVDATA);
     expectReadKey(it, 0);
 
-    c = getCommandClient(0, "flushdb", {});
+    c = getCommandClient(0, "flushdb", NULL, 0);
     simulateModulePropagation(c);
 
     EXPECT_TRUE(bgIteratorIsTerminating(it));
@@ -3816,7 +3824,8 @@ TEST_F(BgIterationTest, modulePropagationOverwriteClientCreatedPassedKey_eventua
     expectReadReplication(it, create);
 
     simulateModuleStringSet(0, "v2");
-    client *rewrite = getCommandClient(0, "set", {keyStr(0), "v2"});
+    const char *rewriteArgs[] = {keyStr(0), "v2"};
+    client *rewrite = getCommandClient(0, "set", rewriteArgs, 2);
     simulateModulePropagation(rewrite);
 
     expectReadKeySequence(it, 3, 4);
@@ -3843,7 +3852,8 @@ TEST_F(BgIterationTest, modulePropagationDeleteClientCreatedPassedKey_eventual) 
     expectReadReplication(it, create);
 
     simulateModuleDelete(0);
-    client *del = getCommandClient(0, "del", {keyStr(0)});
+    const char *delArgs[] = {keyStr(0)};
+    client *del = getCommandClient(0, "del", delArgs, 1);
     simulateModulePropagation(del);
 
     expectReadKeySequence(it, 3, 4);
@@ -3865,12 +3875,13 @@ TEST_F(BgIterationTest, modulePropagationInPlaceCreatedPassedKey_eventual) {
     expectReadKey(it, 1); // B bucket passed; key 2 is queued.
 
     addKeyToDb(0, keyStr(0), "old"); // Created during iteration, not represented on the replica.
-    c = getCommandClient(0, "set", {keyStr(0), "6"});
+    const char *set6NewArgs[] = {keyStr(0), "6"};
+    c = getCommandClient(0, "set", set6NewArgs, 2);
     simulateModuleInPlaceSet(c);
     simulateModulePropagation(c);
 
-    expectReadKey(it, 0, "6"); // Early serialized value.
     expectReadKey(it, 2);
+    expectReadKey(it, 0, "6"); // Early serialized value, behind the already-queued key.
     expectReadKeySequence(it, 3, LAST_ITEM);
     expectReadComplete(it);
 }
@@ -3889,7 +3900,8 @@ TEST_F(BgIterationTest, modulePropagationTwoIterators_eventual) {
                                                    iteratorCleanupFn, PRIVDATA);
     // iter2 has not started scanning; key 0 is still in its future.
 
-    c = getCommandClient(0, "set", {keyStr(0), "new"});
+    const char *twoIterArgs[] = {keyStr(0), "new"};
+    c = getCommandClient(0, "set", twoIterArgs, 2);
     simulateModuleStringSet(0, "new");
     simulateModulePropagation(c);
 
@@ -3914,21 +3926,28 @@ TEST_F(BgIterationTest, modulePropagationFlushDbClearsEarlyEntries_eventual) {
     expectReadKey(it, 0); // B bucket passed; keys 1 and 2 are queued.
 
     // Serialize two future keys from different DB0 scan buckets early.
-    client *c1 = getCommandClient(0, "set", {keyStr(3), "x"});
+    const char *c1Args[] = {keyStr(3), "x"};
+    client *c1 = getCommandClient(0, "set", c1Args, 2);
     simulateModuleStringSet(3, "x");
     simulateModulePropagation(c1);
-    client *c2 = getCommandClient(0, "set", {keyStr(6), "x"});
+    const char *c2Args[] = {keyStr(6), "x"};
+    client *c2 = getCommandClient(0, "set", c2Args, 2);
     simulateModuleStringSet(6, "x");
     simulateModulePropagation(c2);
-    EXPECT_EQ(bgIteration_unitTestEarlyEntryCount(it), 2u);
+    const char *c3Args[] = {keyStr(8), "x"};
+    client *c3 = getCommandClient(1, "set", c3Args, 2);
+    simulateModuleStringSet(8, "x");
+    simulateModulePropagation(c3);
+    EXPECT_EQ(bgIteration_unitTestEarlyEntryCount(it), 3u);
 
     // Flushing half the data (DB0) does not terminate this iterator, so it must clear only DB0's
     // early entries instead of keeping pointers to entries the flush frees.
     simulateFlushDB(0);
-    EXPECT_EQ(bgIteration_unitTestEarlyEntryCount(it), 0u);
+    EXPECT_EQ(bgIteration_unitTestEarlyEntryCount(it), 1u);
 
     freeTestClient(c1);
     freeTestClient(c2);
+    freeTestClient(c3);
     bgIteratorTerminate(it);
     bgIteratorItem *item = bgIteratorRead(it);
     ASSERT_EQ(item->type, BGITERATOR_ITEM_TERMINATED);
@@ -3936,6 +3955,63 @@ TEST_F(BgIterationTest, modulePropagationFlushDbClearsEarlyEntries_eventual) {
     bgIteration_feedIterators();
     EXPECT_EQ(cleanupCount, 1);
     EXPECT_TRUE(cleanupTerminated);
+}
+
+
+// A key re-created after its DEL was queued must be serialized behind that DEL.  Priority-queueing
+// the new DBENTRY ahead of the DEL would make the replica see a second copy of the key while it
+// still holds the old value, and the DEL would then remove the new value.
+TEST_F(BgIterationTest, modulePropagationRecreatedKeyAfterQueuedDel_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past; key 2 is queued.
+
+    simulateModuleDelete(0);
+    const char *delArgs[] = {keyStr(0)};
+    client *del = getCommandClient(0, "del", delArgs, 1);
+    simulateModulePropagation(del); // DEL is queued in the iterator's replication stream.
+
+    addKeyToDb(0, keyStr(0), "new"); // Re-create the key before the DEL is processed.
+    const char *setArgs[] = {keyStr(0), "new"};
+    client *set = getCommandClient(0, "set", setArgs, 2);
+    simulateModulePropagation(set); // New entry is serialized, behind the queued DEL.
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, del);
+    expectReadKey(it, 0, "new");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(del);
+    freeTestClient(set);
+}
+
+
+// The MULTI framing injected around a read-only script must not terminate the sync when the
+// script's lazy-expire DEL is decided outside the replication flags.  MULTI is simply not
+// replicated, as before, and the DEL is decided by scan position.
+TEST_F(BgIterationTest, nonModuleMultiFramingDoesNotTerminate_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past; key 2 is queued.
+
+    const char *getArgs[] = {keyStr(6)};
+    client *read = getCommandClient(0, "get", getArgs, 1);
+    EXPECT_FALSE(bgIteration_blockClientIfRequired(read)); // Read: replication flags not updated.
+    server.in_call++;
+    struct serverCommand *cmd_multi = lookupCommandByCString("multi");
+    bgIteration_handleCommandReplication(0, cmd_multi, 1, &shared.multi);
+    server.in_call--;
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+    freeTestClient(read);
+
+    simulateExpiration(0); // Lazy-expire DEL for the passed key: still replicated by scan position.
+
+    expectReadKey(it, 2);
+    expectReadReplicationDel(it, 0);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
 }
 
 

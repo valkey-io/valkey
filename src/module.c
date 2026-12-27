@@ -3805,8 +3805,8 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
  * full sync is running, a write command without keys is always replicated.  For a keyed write
  * command, keys already sent to the replica are updated by replicating the command, while keys
  * created or rewritten before they were sent may be serialized into the RDB stream instead.  If
- * the command's keys mix sent and unsent state, the sync of that replica may be terminated so it
- * retries, rather than risking divergence.
+ * the command's keys mix sent and unsent state, or the command is FLUSHDB, FLUSHALL or SWAPDB, the
+ * sync of that replica is terminated so it retries, rather than risking divergence.
  *
  * #### Note about calling this function from a thread safe context:
  *

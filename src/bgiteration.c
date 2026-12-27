@@ -595,10 +595,29 @@ static void clearDeletedKey(bgIterator *it, int dbid, const_sds key) {
 }
 
 
-static void clearEarlyEntryCallback(void *privdata, void *entry, int didx) {
-    UNUSED(didx);
-    bgIterator *it = privdata;
-    hashtableDelete(it->early_iterate_entries, entry);
+static void clearEarlyEntriesForDb(bgIterator *it, int dbid) {
+    if (it->early_iterate_entries == NULL || hashtableSize(it->early_iterate_entries) == 0) return;
+    if (dbid < 0 || dbid >= server.dbnum || server.db[dbid] == NULL) return;
+
+    list *toDelete = listCreate();
+    hashtableIterator hi;
+    hashtableInitIterator(&hi, it->early_iterate_entries, 0);
+    void *entry;
+    while (hashtableNext(&hi, &entry)) {
+        dbEntry *de = entry;
+        sds key = objectGetKey(de);
+        if (key != NULL && dbFind(server.db[dbid], key) == de) {
+            listAddNodeTail(toDelete, de);
+        }
+    }
+    hashtableCleanupIterator(&hi);
+    listIter li;
+    listNode *node;
+    listRewind(toDelete, &li);
+    while ((node = listNext(&li)) != NULL) {
+        hashtableDelete(it->early_iterate_entries, listNodeValue(node));
+    }
+    listRelease(toDelete);
 }
 
 
@@ -1398,7 +1417,12 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
 }
 
 
-static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_dbid) {
+/* Expedite a key ahead of the scan.  With pushPriority, the entry goes to the front of the queue
+ * (used for pre-existing keys a client command depends on).  Without it, the entry goes to the
+ * tail: entries created during the iteration may already have replication items queued for them
+ * (for example a DEL for the previous value), and the DBENTRY must not overtake those items or the
+ * replica would see the new key while still holding the old one. */
+static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_dbid, bool pushPriority) {
     bool wasAdded = hashtableAdd(it->early_iterate_entries, earlyEntry);
     serverAssert(wasAdded);
 
@@ -1415,7 +1439,7 @@ static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_db
     it->added_since_feed++;
     if (isClonedEntry) it->dbentry_clones_queued++;
 
-    if (it->barrier_items == 0) {
+    if (pushPriority && it->barrier_items == 0) {
         // If there are no barrier items, we can add the key right to the front of the queue.
         if (BGITERATION_DEBUG) {
             sds entryString = createEntryString(dbid, item->u.dbe.de);
@@ -1463,7 +1487,7 @@ static bool expediteSingleKeyWithoutOptimization(bgIterator *it,
                           ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch <=
                               it->consistent_modification_id;
         if (!iteratorHasPassedKey(it, dbid, key, de) && inSnapshot) {
-            if (addEarlyIterationKey(it, de, dbid)) {
+            if (addEarlyIterationKey(it, de, dbid, true)) {
                 mustBlock = true;
                 hashtableAdd(waitingOnKeys, oKey);
             }
@@ -1605,7 +1629,7 @@ static bool expediteKeysForWrite(bgIterator *it,
             if (de == NULL) continue; // New key, no need to expedite
             if (!iteratorHasPassedKey(it, dbid, key, de) &&
                 ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch <= it->consistent_modification_id) {
-                if (addEarlyIterationKey(it, de, dbid)) {
+                if (addEarlyIterationKey(it, de, dbid, true)) {
                     mustBlock = true;
                     hashtableAdd(waitingOnKeys, oKey);
                 }
@@ -1682,7 +1706,7 @@ static bool expediteKeysForWrite(bgIterator *it,
                     dbEntry *notIteratedEntry = dictGetKey(de);
                     robj *oKey = dictGetVal(de);
 
-                    if (addEarlyIterationKey(it, notIteratedEntry, dbid)) {
+                    if (addEarlyIterationKey(it, notIteratedEntry, dbid, true)) {
                         mustBlock = true;
                         hashtableAdd(waitingOnKeys, oKey);
                     }
@@ -2168,21 +2192,24 @@ static void handleFlushdb(int dbid) {
 
         // Let the low-level iterator know the DB is being flushed
         it->keyset_iter->flushDb(it->keyset_iter, dbid);
-        if (dbid == -1) {
+        bool willTerminate = should_abort_iterators ||
+                             (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT);
+        if (it->completed || it->terminated) {
             hashtableEmpty(it->early_iterate_entries, NULL);
-        } else if (server.db[dbid] != NULL && server.db[dbid]->keys != NULL) {
-            unsigned long long cursor = 0;
-            do {
-                cursor = kvstoreScan(server.db[dbid]->keys, cursor, -1, -1, clearEarlyEntryCallback, NULL, it);
-            } while (cursor != 0);
+            clearRepresentedEntriesForDb(it, dbid);
+            clearDeletedKeysForDb(it, dbid);
+            continue;
         }
-        clearRepresentedEntriesForDb(it, dbid);
-        clearDeletedKeysForDb(it, dbid);
-        if (it->completed || it->terminated) continue;
-
-        if (should_abort_iterators || it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) {
+        if (willTerminate) {
+            // The iterator will be released; clear early entries without scanning the keyspace.
+            hashtableEmpty(it->early_iterate_entries, NULL);
+            clearRepresentedEntriesForDb(it, dbid);
+            clearDeletedKeysForDb(it, dbid);
             bgIteratorTerminate(it);
         } else {
+            clearEarlyEntriesForDb(it, dbid);
+            clearRepresentedEntriesForDb(it, dbid);
+            clearDeletedKeysForDb(it, dbid);
             /* In this (limited) case, we're only flushing a single DB that contains < half the
              * keys.  We don't want to kill a full-sync replication.  We will just continue with
              * iteration, knowing that a replication client will also receive the FLUSHDB on the
@@ -2642,7 +2669,7 @@ void bgIteration_keyDelete(int dbid, const_sds key) {
         if (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT &&
             ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch <= it->consistent_modification_id) {
             if (!iteratorHasPassedKey(it, dbid, key, de)) {
-                addEarlyIterationKey(it, de, dbid); // (may also add to inUseEntries)
+                addEarlyIterationKey(it, de, dbid, true); // (may also add to inUseEntries)
             }
         }
 
@@ -2989,12 +3016,16 @@ void bgIteration_handleCommandReplication(int dbid,
                                cmd->proc == multiCommand || cmd->proc == execCommand;
             if (!inScope) {
                 /* Command is for a different slot; ignore it for this iterator. */
-            } else if (unsupported) {
+            } else if (unsupported && modulePropagation) {
                 serverLog(LL_WARNING,
                           "Forkless sync %s terminated: unsupported command '%s' propagated outside call() in db %d",
                           it->name, cmd->fullname, dbid);
                 bgIteratorTerminate(it);
                 fallbackTerminated = true;
+            } else if (unsupported) {
+                /* Not a module propagation (for example the MULTI framing injected around a
+                 * read-only script whose lazy-expire DEL is being decided here).  Keep the old
+                 * behavior: do not replicate and do not terminate. */
             } else if (numCommandKeys == 0) {
                 replicate = true;
             } else {
@@ -3043,7 +3074,7 @@ void bgIteration_handleCommandReplication(int dbid,
                         dbEntry *de = dbFind(server.db[dbid], key);
                         if (de == NULL || iteratorEntryRepresented(it, dbid, de)) continue;
                         if (serializeStable || iteratorEntryCreatedDuringIteration(it, de)) {
-                            addEarlyIterationKey(it, de, dbid);
+                            addEarlyIterationKey(it, de, dbid, false);
                         }
                     }
                     replicate = serializeStable;
@@ -3234,10 +3265,6 @@ void bgIteration_updateDbEntryPtr(dbEntry *old, dbEntry *new) {
     if (!bgIteration_iterationActive() || old == new) return;
     serverAssert(hasMainThreadExclusivity());
     serverAssert(!isEntryInuseByAnyIterator(old));
-
-    bgIterationEntryMetadata *oldMd = (bgIterationEntryMetadata *)objectGetMetadata(old);
-    bgIterationEntryMetadata *newMd = (bgIterationEntryMetadata *)objectGetMetadata(new);
-    if (oldMd != NULL && newMd != NULL) *newMd = *oldMd;
 
     listIter li;
     listNode *node;

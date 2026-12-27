@@ -4,7 +4,7 @@ set forkless_overrides {save {} forkless-infrastructure-enabled yes forkless-pol
 
 proc forkless_timer_start_sync {primary primary_host primary_port replica} {
     # Keep the forkless iteration active while the module timer writes.
-    test_config_set $primary rdb-key-save-delay 2000
+    test_config_set $primary rdb-key-save-delay 20000
     $replica replicaof $primary_host $primary_port
     wait_for_condition 500 10 {
         [s -1 rdb_current_bgsave_type] eq {forkless} &&
@@ -21,6 +21,13 @@ proc forkless_timer_finish_sync {primary replica} {
 }
 
 proc forkless_timer_wait_written {primary expected} {
+    wait_for_condition 200 10 {
+        [lindex [$primary test.gettimerwritestats] 1] > 0
+    } else {
+        fail "module timer write did not start: [$primary test.gettimerwritestats]"
+    }
+    assert_equal {forkless} [s -1 rdb_current_bgsave_type]
+    assert_equal 1 [s -1 rdb_bgsave_in_progress]
     wait_for_condition 1000 10 {
         [lindex [$primary test.gettimerwritestats] 0] == 1
     } else {
@@ -179,6 +186,13 @@ start_server [list tags {"modules repl external:skip"} overrides $forkless_overr
             forkless_timer_start_sync $primary $primary_host $primary_port $replica
 
             assert_equal {OK} [$primary test.createtimerkeyless 1 200]
+            wait_for_condition 200 10 {
+                [lindex [$primary test.gettimerbumpstats] 1] > 0
+            } else {
+                fail "keyless timer did not start"
+            }
+            assert_equal {forkless} [s -1 rdb_current_bgsave_type]
+            assert_equal 1 [s -1 rdb_bgsave_in_progress]
             wait_for_condition 500 10 {
                 [lindex [$primary test.gettimerbumpstats] 0] == 1
             } else {

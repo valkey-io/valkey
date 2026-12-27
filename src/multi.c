@@ -64,6 +64,15 @@ void freeClientMultiWatchedKeysByDB(client *c) {
     c->mstate->watched_keys_by_db = NULL;
 }
 
+static void freePendingPubsubAuthUnsubscribes(client *c) {
+    for (int i = 0; i < 3; i++) {
+        if (c->mstate->pending_pubsub_auth_unsub[i]) {
+            hashtableRelease(c->mstate->pending_pubsub_auth_unsub[i]);
+            c->mstate->pending_pubsub_auth_unsub[i] = NULL;
+        }
+    }
+}
+
 /* Release all the resources associated with MULTI/EXEC state */
 void freeClientMultiState(client *c) {
     if (!c->mstate) return;
@@ -71,12 +80,16 @@ void freeClientMultiState(client *c) {
     freeClientMultiStateCmds(c);
     unwatchAllKeys(c);
     freeClientMultiWatchedKeysByDB(c);
+    freePendingPubsubAuthUnsubscribes(c);
     zfree(c->mstate);
     c->mstate = NULL;
 }
 
 void resetClientMultiState(client *c) {
-    if (!c->mstate || !c->mstate->commands) return;
+    if (!c->mstate) return;
+
+    freePendingPubsubAuthUnsubscribes(c);
+    if (!c->mstate->commands) return;
 
     freeClientMultiStateCmds(c);
     c->mstate->count = 0;
@@ -423,6 +436,7 @@ void execCommand(client *c) {
     c->argv_len = orig_argv_len;
     c->argc = orig_argc;
     c->cmd = c->realcmd = orig_cmd;
+    pubsubFlushAuthUnsubscribeNotifications(c);
     discardTransaction(c);
 
     server.in_exec = 0;
@@ -716,6 +730,17 @@ size_t multiStateMemOverhead(client *c) {
             if (c->mstate->watched_keys_by_db[i]) {
                 mem += hashtableMemUsage(c->mstate->watched_keys_by_db[i]);
             }
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (c->mstate->pending_pubsub_auth_unsub[i]) {
+            hashtable *pending = c->mstate->pending_pubsub_auth_unsub[i];
+            mem += hashtableMemUsage(pending);
+            hashtableIterator iter;
+            void *name;
+            hashtableInitIterator(&iter, pending, 0);
+            while (hashtableNext(&iter, &name)) mem += getStringObjectMemory(name);
+            hashtableCleanupIterator(&iter);
         }
     }
     /* Reserved memory for queued multi commands. */

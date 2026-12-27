@@ -29,7 +29,7 @@ containers listed in the [installation guide](installation.md).
 That guide covers Homebrew on macOS, package managers for Linux distributions,
 containers, and building from source.
 Latest releases are listed on the [download page](https://valkey.io/download).
-On Alpine Linux, the CLI can also be installed on its own with `sudo apk add valkey-cli`.
+On Alpine Linux, `valkey-cli` is a separate package, installed with `sudo apk add valkey-cli`.
 
 ## Options
 

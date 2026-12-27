@@ -16,7 +16,7 @@ foreach provider_mode {aof} {
         set server_overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}
     }
 
-    start_server [list tags {"repl durability external:skip"} overrides $server_overrides] {
+    start_server [list tags {"repl durability external:skip"} overrides [list {*}$server_overrides enable-script-debug yes]] {
         set primary [srv 0 client]
         set primary_host [srv 0 host]
         set primary_port [srv 0 port]

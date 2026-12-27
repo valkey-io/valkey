@@ -276,7 +276,7 @@ void bgIteratorClose(bgIterator *iter);
  ********************************************************************************************/
 
 /* Size of bgIterationEntryMetadata (internal to bgiteration.c) */
-#define BGITERATION_ENTRY_METADATA_SIZE 8
+#define BGITERATION_ENTRY_METADATA_SIZE 12
 
 /* Must be called once (and only once) at server startup.  */
 void bgIteration_init(void);

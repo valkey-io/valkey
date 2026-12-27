@@ -3806,7 +3806,11 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
  * command, keys already sent to the replica are updated by replicating the command, while keys
  * created or rewritten before they were sent may be serialized into the RDB stream instead.  If
  * the command's keys mix sent and unsent state, or the command is FLUSHDB, FLUSHALL or SWAPDB, the
- * sync of that replica is terminated so it retries, rather than risking divergence.
+ * forkless sync serving that replica is terminated so it retries, rather than risking divergence.
+ * Replicas that share the same forkless socket save are disconnected with it and reconnect for a
+ * new sync.  Replicate a key's write before modifying the key again: when several writes to a key
+ * are made locally before any of them is replicated, the iterator cannot tell which of them an
+ * already serialized image includes, so it terminates the sync as above.
  *
  * #### Note about calling this function from a thread safe context:
  *

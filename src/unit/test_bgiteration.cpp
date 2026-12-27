@@ -31,7 +31,15 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid);
 //  test that the correct value is passed through.
 #define PRIVDATA reinterpret_cast<void *>(12345)
 
-typedef int64_t bgIterationEntryMetadata; // opaque 8 bytes
+struct bgIterationEntryMetadata { // opaque 12 bytes
+    uint32_t words[3];
+    bool operator==(const bgIterationEntryMetadata &other) const {
+        return words[0] == other.words[0] && words[1] == other.words[1] && words[2] == other.words[2];
+    }
+    bool operator!=(const bgIterationEntryMetadata &other) const {
+        return !(*this == other);
+    }
+};
 static_assert(sizeof(bgIterationEntryMetadata) == BGITERATION_ENTRY_METADATA_SIZE);
 
 // A bgIteration cleanup function used for testing.
@@ -875,7 +883,10 @@ class BgIterationTest : public ::testing::Test {
         // Now update the md again, and it should still match
         bgIteration_dbEntryModified(de);
         EXPECT_EQ(md, objectGetMetadata(de)); // the md location shouldn't have changed
-        EXPECT_EQ(md_after_setkey, *md);      // the md value should still be the same
+        // The epoch words should still be the same.  (words[2] is the modification sequence,
+        // which legitimately advances on every modification notification.)
+        EXPECT_EQ(md_after_setkey.words[0], md->words[0]);
+        EXPECT_EQ(md_after_setkey.words[1], md->words[1]);
 
         bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
         server.in_call--;
@@ -4012,6 +4023,59 @@ TEST_F(BgIterationTest, nonModuleMultiFramingDoesNotTerminate_eventual) {
     expectReadReplicationDel(it, 0);
     expectReadKeySequence(it, 3, LAST_ITEM);
     expectReadComplete(it);
+}
+
+
+// A callback that makes all its writes to a key first and propagates them afterwards cannot be
+// replayed safely: the first propagation serializes the final image, and a second propagation for
+// the unchanged entry may describe an effect the image already includes.  Terminate the sync.
+TEST_F(BgIterationTest, modulePropagationBatchedWritesTerminate_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Keys 1 & 2 are queued.  Key 6 is still in the future.
+
+    simulateModuleStringSet(6, "10");
+    simulateModuleStringSet(6, "11"); // Both writes happen before any propagation.
+    const char *incrArgs[] = {keyStr(6)};
+    client *c1 = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c1); // Serializes the final image ("11") and marks it represented.
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+
+    client *c2 = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(c2); // Entry unchanged since the image: effects cannot be told apart.
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    expectTerminated(it);
+    freeTestClient(c1);
+    freeTestClient(c2);
+}
+
+
+// The interleaved form of the same workload is safe and must not terminate: each write is
+// propagated before the next write, so the serialized image is queued ahead of the later command.
+TEST_F(BgIterationTest, modulePropagationInterleavedWrites_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0); // Keys 1 & 2 are queued.  Key 6 is still in the future.
+
+    simulateModuleStringSet(6, "xxx");
+    const char *setXxxArgs[] = {keyStr(6), "xxx"};
+    client *c1 = getCommandClient(0, "set", setXxxArgs, 2);
+    simulateModulePropagation(c1); // Serializes "xxx" early.
+
+    simulateModuleStringSet(6, "yyy"); // Intervening write to the same key.
+    const char *setYyyArgs[] = {keyStr(6), "yyy"};
+    client *c2 = getCommandClient(0, "set", setYyyArgs, 2);
+    simulateModulePropagation(c2); // Replicated behind the serialized image.
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+
+    expectReadKeySequence(it, 1, 2);
+    expectReadKey(it, 6, "xxx");
+    expectReadReplication(it, c2);
+    expectReadKeySequence(it, 3, 5);
+    expectReadKeySequence(it, 7, LAST_ITEM); // Key 6 was already sent.
+    expectReadComplete(it);
+    freeTestClient(c1);
+    freeTestClient(c2);
 }
 
 

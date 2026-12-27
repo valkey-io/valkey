@@ -205,6 +205,7 @@ enum {
 typedef struct {
     uint32_t iterator_epoch; // iterator epoch of last modification
     uint32_t created_epoch;  // iterator epoch when the key was created
+    uint32_t modified_seq;   // sequence number of the last modification while an iteration is active
 } bgIterationEntryMetadata;
 static_assert(sizeof(bgIterationEntryMetadata) == BGITERATION_ENTRY_METADATA_SIZE, "");
 
@@ -335,6 +336,11 @@ static hashtableType deletedKeyHashtableType = {
 typedef struct {
     dbEntry *de;
     int dbid;
+    /* True when this entry was serialized into the sync by the outside-call fallback rather than
+     * delivered by the scan or a replicated client command.  fallbackImageSeq is the entry's
+     * modified_seq when the image was queued. */
+    bool fallbackImage;
+    uint32_t fallbackImageSeq;
 } bgIterationRepresentedEntry;
 
 static const void *representedEntryGetKey(const void *entry) {
@@ -529,6 +535,12 @@ static bool iteratorEntryCreatedDuringIteration(bgIterator *it, dbEntry *de) {
 }
 
 
+static uint32_t iteratorEntryModifiedSeq(dbEntry *de) {
+    bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);
+    return md ? md->modified_seq : 0;
+}
+
+
 // Record that this iterator's replica stream has (or is about to have) this entry.  Entries that
 // existed before the iterator started don't need a record: the scan position or
 // early_iterate_entries already tell us whether they were sent.
@@ -538,7 +550,30 @@ static void markEntryOnReplica(bgIterator *it, dbEntry *de, int dbid) {
     bgIterationRepresentedEntry *entry = zmalloc(sizeof(*entry));
     entry->de = de;
     entry->dbid = dbid;
+    entry->fallbackImage = false;
+    entry->fallbackImageSeq = 0;
     if (!hashtableAdd(it->represented_entries, entry)) zfree(entry);
+}
+
+
+// Record that the outside-call fallback serialized this entry's current image into the sync.
+// Unlike markEntryOnReplica this records pre-existing entries too: for them iteratorEntryRepresented
+// also consults the early set and scan position, but the fallback check needs the image sequence.
+static void markFallbackImageOnReplica(bgIterator *it, dbEntry *de, int dbid) {
+    if (!iteratorTracksReplicaState(it) || de == NULL) return;
+    bgIterationRepresentedEntry *entry = zmalloc(sizeof(*entry));
+    entry->de = de;
+    entry->dbid = dbid;
+    entry->fallbackImage = true;
+    entry->fallbackImageSeq = iteratorEntryModifiedSeq(de);
+    if (!hashtableAdd(it->represented_entries, entry)) zfree(entry);
+}
+
+
+static bgIterationRepresentedEntry *findRepresentedEntry(bgIterator *it, dbEntry *de) {
+    void *found = NULL;
+    if (de == NULL || !hashtableFind(it->represented_entries, de, &found)) return NULL;
+    return found;
 }
 
 
@@ -759,6 +794,11 @@ static long long bgIterator_timeproc_id;
 
 // Incremented on each new iteration, this is updated in dbEntry metadata whenever an entry is modified.
 static uint32_t bgIteration_epoch = 1;
+
+// Incremented on every entry creation/modification while an iteration is active.  Only equality
+// with a recorded value matters, so wraparound after 2^32 writes during iterations is harmless in
+// practice (it could only alias a value recorded for an image queued earlier in the same sync).
+static uint32_t bgIteration_modified_seq = 0;
 
 /* If true, the iterators' cur_cmd_may_replicate flag was determined for the current top-level
  * command (or a write nested inside it).  Otherwise, we skipped over computing this flag (maybe
@@ -1150,6 +1190,8 @@ static dbEntry *tryCloneDbEntry(dbEntry *de) {
                 ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch;
             ((bgIterationEntryMetadata *)objectGetMetadata(clone))->created_epoch =
                 ((bgIterationEntryMetadata *)objectGetMetadata(de))->created_epoch;
+            ((bgIterationEntryMetadata *)objectGetMetadata(clone))->modified_seq =
+                ((bgIterationEntryMetadata *)objectGetMetadata(de))->modified_seq;
             return clone;
         }
     }
@@ -1429,7 +1471,11 @@ static bool addEarlyIterationKey(bgIterator *it, dbEntry *earlyEntry, int cur_db
     int dbid = (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT)
                    ? it->keyset_iter->originalDb(it->keyset_iter, cur_dbid)
                    : cur_dbid;
-    markEntryOnReplica(it, earlyEntry, dbid);
+    if (pushPriority) {
+        markEntryOnReplica(it, earlyEntry, dbid);
+    } else {
+        markFallbackImageOnReplica(it, earlyEntry, dbid);
+    }
 
     dbEntry *cloneEntry = tryCloneDbEntry(earlyEntry);
     bool isClonedEntry = (cloneEntry != NULL);
@@ -3014,6 +3060,26 @@ void bgIteration_handleCommandReplication(int dbid,
                                cmd->proc == flushdbCommand || cmd->proc == flushallCommand ||
                                cmd->proc == swapdbCommand ||
                                cmd->proc == multiCommand || cmd->proc == execCommand;
+            /* A key whose current image was serialized by an earlier propagation in this callback
+             * may already include the effect of this propagation (the callback made all its writes
+             * first and propagated them afterwards).  If the entry is unchanged since the image was
+             * queued, we cannot tell which effects the image includes, so replaying this command
+             * could apply an effect twice.  Terminate the sync instead.  An intervening write to
+             * the key bumps its sequence (or replaces the entry), which makes the order safe again:
+             * the image is queued ahead of this command in the stream. */
+            bool ambiguousImage = false;
+            if (modulePropagation && numCommandKeys > 0) {
+                for (int i = 0; i < numCommandKeys; i++) {
+                    sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                    dbEntry *de = dbFind(server.db[dbid], key);
+                    bgIterationRepresentedEntry *entry = findRepresentedEntry(it, de);
+                    if (entry != NULL && entry->fallbackImage && entry->de == de &&
+                        iteratorEntryModifiedSeq(de) == entry->fallbackImageSeq) {
+                        ambiguousImage = true;
+                        break;
+                    }
+                }
+            }
             if (!inScope) {
                 /* Command is for a different slot; ignore it for this iterator. */
             } else if (unsupported && modulePropagation) {
@@ -3026,6 +3092,13 @@ void bgIteration_handleCommandReplication(int dbid,
                 /* Not a module propagation (for example the MULTI framing injected around a
                  * read-only script whose lazy-expire DEL is being decided here).  Keep the old
                  * behavior: do not replicate and do not terminate. */
+            } else if (ambiguousImage) {
+                serverLog(LL_WARNING,
+                          "Forkless sync %s terminated: module propagated keyed command '%s' in db %d "
+                          "for a key whose serialized image may already include this propagation",
+                          it->name, cmd->fullname, dbid);
+                bgIteratorTerminate(it);
+                fallbackTerminated = true;
             } else if (numCommandKeys == 0) {
                 replicate = true;
             } else {
@@ -3211,7 +3284,10 @@ bool bgIteration_isEntryInuse(dbEntry *de) {
 void bgIteration_keyAdded(int dbid, dbEntry *de) {
     if (!bgIteration_iterationActive()) return;
     bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);
-    if (md) md->created_epoch = bgIteration_epoch;
+    if (md) {
+        md->created_epoch = bgIteration_epoch;
+        md->modified_seq = ++bgIteration_modified_seq;
+    }
 
     /* If a module write deleted and re-created a key, carry the replica state from the old entry
      * to the new one.  If the replica already had the old key, the new entry must be considered
@@ -3246,7 +3322,10 @@ void bgIteration_keyAdded(int dbid, dbEntry *de) {
 void bgIteration_dbEntryModified(dbEntry *de) {
     if (bgIteration_iterationActive()) {
         bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);
-        if (md) md->iterator_epoch = bgIteration_epoch;
+        if (md) {
+            md->iterator_epoch = bgIteration_epoch;
+            md->modified_seq = ++bgIteration_modified_seq;
+        }
     }
 }
 

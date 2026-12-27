@@ -663,11 +663,15 @@ without a response, it proposes NODE_FAIL for that node.
 
 Applying NODE_FAIL sets the node's FAIL flag and triggers a slot
 coverage check. If the failed node owns slots and the cluster requires
-full coverage, `cluster_state` changes to `fail`. Replicas of a failed
-primary can schedule automatic failover once they apply NODE_FAIL.
+full coverage, `cluster_state` changes to `fail`. A failed primary that
+owns slots also rejects writes locally when full coverage is disabled.
+Replicas of a failed primary can schedule automatic failover once they
+apply NODE_FAIL.
 
 When a failed node comes back and sends AE_ACK, the leader proposes
-a NODE_RECOVER entry to clear the FAIL flag on all nodes.
+a NODE_RECOVER entry to clear the FAIL flag on all nodes. If that node
+becomes leader first, it appends its own recovery entry. Its replicas
+defer automatic failover while it is leader, giving recovery time to commit.
 
 ### Writes in a minority partition
 

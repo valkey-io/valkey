@@ -22,6 +22,7 @@ typedef struct slotRange {
 #define CLUSTER_FAIL_NONE 0
 #define CLUSTER_FAIL_NOT_FULL_COVERAGE 1
 #define CLUSTER_FAIL_MINORITY_PARTITION 2
+#define CLUSTER_FAIL_SELF 3
 
 /* Redirection errors returned by getNodeByQuery(). */
 #define CLUSTER_REDIR_NONE 0          /* Node can serve the request. */

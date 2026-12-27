@@ -2248,7 +2248,7 @@ start_server {tags {"repl external:skip tls:skip"} overrides {save {} forkless-i
     test "Functions-only full sync falls back to fork" {
         set loglines [count_log_lines 0]
         set forks [s total_forks]
-        set replica [socket [srv 0 host] [srv 0 port]]
+        set replica [::valkey::valkey_connect [srv 0 host] [srv 0 port]]
         fconfigure $replica -translation binary
         foreach cmd {
             {REPLCONF capa eof capa psync2 capa inband-repl}
@@ -2285,7 +2285,7 @@ start_server {tags {"repl external:skip tls:skip"} overrides {save {} forkless-i
 
     test "Full sync without inline replication support counts its fork fallback reason" {
         set loglines [count_log_lines 0]
-        set replica [socket $primary_host $primary_port]
+        set replica [::valkey::valkey_connect $primary_host $primary_port]
         fconfigure $replica -translation binary
         puts -nonewline $replica "REPLCONF capa eof capa psync2\r\n"
         flush $replica
@@ -2345,7 +2345,7 @@ start_server {tags {"repl external:skip tls:skip"} overrides {forkless-infrastru
     test "Forkless disk-based full sync is used for a replica without inline-replication support" {
         set loglines [count_log_lines 0]
         set forks_before [s total_forks]
-        set s [socket [srv 0 host] [srv 0 port]]
+        set s [::valkey::valkey_connect [srv 0 host] [srv 0 port]]
         fconfigure $s -translation binary
         foreach cmd [list "REPLCONF capa eof capa psync2" "REPLCONF version [s valkey_version]"] {
             puts -nonewline $s "$cmd\r\n"

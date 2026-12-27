@@ -792,7 +792,7 @@ proc kill_instance {type id} {
     # an issue to start a new server ASAP with the same port.
     set retry 100
     while {[incr retry -1]} {
-        set port_is_free [catch {set s [socket 127.0.0.1 $port]}]
+        set port_is_free [catch {set s [::valkey::valkey_connect 127.0.0.1 $port]}]
         if {$port_is_free} break
         catch {close $s}
         after 100

@@ -80,9 +80,9 @@ typedef ucontext_t sigcontext_t;
 
 /* Globals */
 #define MAX_RECURSIVE_CRASHES 1
-static volatile atomic_int bug_report_start = 0; /* True if bug report header was already logged. */
-static volatile _Atomic pthread_t signal_handler_thread = (pthread_t)0;
-static volatile atomic_int signal_handler_count = 0;
+static atomic_int bug_report_start = 0; /* True if bug report header was already logged. */
+static _Atomic pthread_t signal_handler_thread = (pthread_t)0;
+static atomic_int signal_handler_count = 0;
 /* Forward declarations */
 int bugReportStart(void);
 void printCrashReport(void);
@@ -2480,12 +2480,26 @@ __attribute__((noinline)) static void sigsegvHandler(int sig, siginfo_t *info, v
 
     /* Crashed while we're already handling a different crash on a different thread. */
     if (!atomic_compare_exchange_strong(&signal_handler_thread, &initial_thread, target_thread) && !pthread_equal(initial_thread, target_thread)) {
+        if (sig == SIGSEGV || sig == SIGBUS) {
+            serverLogFromHandler(LL_WARNING, "Another thread crashed by signal: %d, si_code: %d, accessing address: %p",
+                                 sig, info->si_code, (void *)info->si_addr);
+        } else {
+            serverLogFromHandler(LL_WARNING, "Another thread crashed by signal: %d, si_code: %d", sig, info->si_code);
+        }
+
         /* Park thread forever, but keep it reachable by the stack trace collector so
          * its crash shows up in the report. sigsuspend() returns after each
          * THREADS_SIGNAL handler, so loop. */
         sigset_t mask;
         sigfillset(&mask);
         sigdelset(&mask, THREADS_SIGNAL);
+        /* The collector may crash on this thread's stack. A blocked fault kills the
+         * process and truncates the report, so let it re-enter this handler and park. */
+        sigdelset(&mask, SIGSEGV);
+        sigdelset(&mask, SIGBUS);
+        sigdelset(&mask, SIGFPE);
+        sigdelset(&mask, SIGILL);
+        sigdelset(&mask, SIGABRT);
         for (;;) sigsuspend(&mask);
     }
 

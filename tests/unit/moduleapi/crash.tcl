@@ -86,4 +86,56 @@ tags {"valgrind:skip"} {
             }
         }
     }
+
+    foreach crash {thread_segfault thread_bad_function} {
+        start_server {tags {"modules"} overrides {crash-memcheck-enabled no}} {
+            r module load $testmodule $crash
+            test "Second thread crashing during the crash report doesn't break the report ($crash)" {
+                set pid [srv 0 pid]
+                # The report stays open until SIGALRM, so don't wait for the reply.
+                set rd [valkey_deferring_client]
+                test_defer {$rd close}
+                $rd info infocrash
+                wait_for_log_messages 0 {"*Another thread crashed by signal*"} 0 100 100
+
+                # Collect the stack traces again, now that the second thread is parked.
+                exec kill -ALRM $pid
+
+                wait_for_log_messages 0 {"*=== * BUG REPORT END. Make sure to include from START to END. ===*"} 0 300 100
+                assert_equal 1 [count_log_message 0 "=== .* BUG REPORT START: Cut & paste starting from here ==="]
+                assert_equal 1 [count_log_message 0 "=== .* BUG REPORT END. Make sure to include from START to END. ==="]
+                assert_equal 0 [count_log_message 0 "Crashed running signal handler"]
+                assert_equal 1 [count_log_message 0 "Received SIGALRM"]
+
+                # Only Linux collects the stack traces of all threads. The second collection
+                # must reach the parked thread, but can't unwind it after a bad function call.
+                if {$backtrace_supported && [exec uname -s] eq {Linux}} {
+                    set log [exec cat [srv 0 stdout]]
+                    set counts [regexp -all -inline {(\d+)/(\d+) expected stacktraces} $log]
+                    assert_equal 6 [llength $counts]
+                    lassign $counts _ _ threads _ collected threads_with_parked
+                    assert_equal [expr {$threads + 1}] $threads_with_parked
+                    if {$crash eq {thread_segfault}} {
+                        assert_equal $threads_with_parked $collected
+                    }
+                }
+            }
+        }
+    }
+
+    # The module needs glibc's makecontext() and the server has to dump the stack content.
+    if {[exec uname -s] eq {Linux} && [exec uname -m] in {x86_64 aarch64} &&
+        [catch {exec ldd $::VALKEY_SERVER_BIN} ldd] == 0 && [string match {*libc.so.6*} $ldd]} {
+        start_server {tags {"modules"} overrides {crash-memcheck-enabled no hide-user-data-from-log no}} {
+            r module load $testmodule recursion_limit
+            test {Crash report ends when the recursive crash limit is reached} {
+                catch {r 0 info infocrash}
+                wait_for_log_messages 0 {"*=== * BUG REPORT END. Make sure to include from START to END. ===*"} 0 100 100
+                assert_equal 1 [count_log_message 0 "=== .* BUG REPORT START: Cut & paste starting from here ==="]
+                assert_equal 1 [count_log_message 0 "=== .* BUG REPORT END. Make sure to include from START to END. ==="]
+                assert_equal 1 [count_log_message 0 "Crashed running signal handler. Providing reduced version of recursive crash report"]
+                assert_equal 1 [count_log_message 0 "Recursive crashing limit reached"]
+            }
+        }
+    }
 }

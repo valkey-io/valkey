@@ -1,6 +1,7 @@
 #include "valkeymodule.h"
 
 #include <pthread.h>
+#include <signal.h>
 #include <strings.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -54,10 +55,16 @@ void *crashingThread(void *arg) {
 void secondThreadCrash(ValkeyModuleInfoCtx *ctx, int for_crash_report) {
     if (!for_crash_report) segfaultCrash(ctx, for_crash_report);
 
+    /* Keep the report open until the test sends SIGALRM. It's blocked until
+     * sigsuspend(), so it isn't lost if it arrives early. */
+    sigset_t mask, old_mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &mask, &old_mask);
+
     pthread_t tid;
-    if (pthread_create(&tid, NULL, crashingThread, NULL) != 0) return;
-    /* Keep the report open until the test sends SIGALRM, which interrupts the sleep. */
-    sleep(10);
+    if (pthread_create(&tid, NULL, crashingThread, NULL) == 0) sigsuspend(&old_mask);
+    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
 }
 
 #ifdef __GLIBC__

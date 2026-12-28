@@ -12,9 +12,10 @@
 static ValkeyModuleType *datatype = NULL;
 static int load_encver = 0;
 
-/* used to test processing events during slow loading */
-static volatile int slow_loading = 0;
-static volatile int is_in_slow_loading = 0;
+/* used to test processing events during slow loading
+ * accessed only with GIL held */
+static int slow_loading = 0;
+static int is_in_slow_loading = 0;
 
 #define DATATYPE_ENC_VER 1
 

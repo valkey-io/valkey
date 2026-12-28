@@ -330,11 +330,6 @@ endif ()
 
 add_subdirectory("${CMAKE_SOURCE_DIR}/deps")
 
-# Update linker flags for the allocator
-if (USE_JEMALLOC AND NOT USE_SYSTEM_JEMALLOC_LIB)
-    include_directories("${CMAKE_SOURCE_DIR}/deps/jemalloc/include")
-endif ()
-
 # Common compiler flags
 add_valkey_server_compiler_options("-pedantic")
 
@@ -358,7 +353,7 @@ if (PYTHON_EXE)
     file(GLOB COMMAND_FILES_JSON "${CMAKE_SOURCE_DIR}/src/commands/*.json")
     add_custom_command(
         OUTPUT ${CMAKE_BINARY_DIR}/commands_def_generated
-        DEPENDS ${COMMAND_FILES_JSON}
+        DEPENDS ${COMMAND_FILES_JSON} ${CMAKE_SOURCE_DIR}/utils/generate-command-code.py
         COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-command-code.py
         COMMAND touch ${CMAKE_BINARY_DIR}/commands_def_generated
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
@@ -366,12 +361,19 @@ if (PYTHON_EXE)
 
     # Rule for generating fmtargs.h
     message(STATUS "Adding target generate_fmtargs_h")
+    # The temp file sits next to fmtargs.h so mv is an atomic rename, and its
+    # name is unique to this build folder so two build folders never share it
+    string(MD5 BUILD_DIR_HASH "${CMAKE_BINARY_DIR}")
+    string(SUBSTRING "${BUILD_DIR_HASH}" 0 8 BUILD_DIR_HASH)
+    set(FMTARGS_TMP "fmtargs.h.${BUILD_DIR_HASH}.tmp")
     add_custom_command(
         OUTPUT ${CMAKE_BINARY_DIR}/fmtargs_generated
         DEPENDS ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py
-        COMMAND sed '/Everything/,$$d' fmtargs.h > fmtargs.h.tmp
-        COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py >> fmtargs.h.tmp
-        COMMAND mv fmtargs.h.tmp fmtargs.h
+        COMMAND sed '/Everything/,$$d' fmtargs.h > ${FMTARGS_TMP}
+        COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py >> ${FMTARGS_TMP}
+        # Replace fmtargs.h only if it changed, so an unchanged file keeps its timestamp
+        COMMAND sh -c 'cmp -s ${FMTARGS_TMP} fmtargs.h || mv -f ${FMTARGS_TMP} fmtargs.h'
+        COMMAND rm -f ${FMTARGS_TMP}
         COMMAND touch ${CMAKE_BINARY_DIR}/fmtargs_generated
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
     add_custom_target(generate_fmtargs_h DEPENDS ${CMAKE_BINARY_DIR}/fmtargs_generated)

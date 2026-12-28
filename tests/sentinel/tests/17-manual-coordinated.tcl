@@ -92,6 +92,31 @@ test "Check data consistency" {
     }
 }
 
+# FAILOVER parses its timeout as a long, so this needs a 64 bit build.
+if {[RI $master_id arch_bits] == 64} {
+    test "Manual coordinated failover works with a failover-timeout larger than INT_MAX" {
+        set old_port [lindex [S 0 SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster] 1]
+        set old_timeout [dict get [S 0 SENTINEL PRIMARY mymaster] failover-timeout]
+        test_defer [list S 0 SENTINEL SET mymaster failover-timeout $old_timeout]
+        S 0 SENTINEL SET mymaster failover-timeout 3000000000
+
+        wait_for_condition 300 50 {
+            [catch {S 0 SENTINEL FAILOVER mymaster COORDINATED}] == 0
+        } else {
+            catch {S 0 SENTINEL FAILOVER mymaster COORDINATED} reply
+            fail "Sentinel manual failover did not work, got: $reply"
+        }
+
+        foreach_sentinel_id id {
+            wait_for_condition 1000 50 {
+                [lindex [S $id SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster] 1] != $old_port
+            } else {
+                fail "At least one Sentinel did not receive failover info"
+            }
+        }
+    }
+}
+
 test "Failover fails and times out" {
     set addr [S 0 SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster]
     set master_id [get_instance_id_by_port valkey [lindex $addr 1]]

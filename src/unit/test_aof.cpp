@@ -394,6 +394,8 @@ TEST(AofLoadTest, failedTruncatingLoadRefreshesTotalSize) {
     ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)(valid_len + torn_len));
     server.aof_last_incr_size = (off_t)(valid_len + torn_len);
     server.aof_current_size = (off_t)(valid_len + torn_len);
+    /* The torn tail was never fsynced. */
+    server.aof_last_incr_fsync_offset = (off_t)valid_len;
     last_fsync_fd = -1;
 
     char no_old_aof[] = "aof-load-test-no-such-old-appendonly.aof";
@@ -429,10 +431,15 @@ TEST(AofLoadTest, failedTruncatingLoadRefreshesTotalSize) {
     /* On this path the truncation is the only writer of the total size. */
     EXPECT_EQ(server.aof_current_size, after_st.st_size);
 
+    /* The fsync never happened, so the file must not be left looking synced: WAITAOF
+     * would then answer for data the truncation removed. */
+    EXPECT_LT(server.aof_last_incr_fsync_offset, server.aof_last_incr_size);
+
     close(server.aof_fd);
     server.aof_fd = -1;
     server.aof_last_incr_size = 0;
     server.aof_current_size = 0;
+    server.aof_last_incr_fsync_offset = 0;
     unlink(filepath);
     rmdir(tmpdir);
 }

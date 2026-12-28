@@ -5,6 +5,8 @@
  */
 
 #include "generated_wrappers.hpp"
+#include <stdio.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace ::testing;
@@ -581,6 +583,31 @@ class BgIterationTest : public ::testing::Test {
                 EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[i]), expectedArgs[i]);
             }
         }
+    }
+
+
+    // Test expects a normalized SETEX/PSETEX replication item rewritten to SET with PXAT at
+    // argv[3] and the primary's absolute deadline at argv[4].
+    void expectReadSetexReplicationWithDeadline(bgIterator *iter,
+                                                client *c,
+                                                const char *value,
+                                                long long expectedDeadline) {
+        bgIteration_feedIterators();
+        bgIteratorItem *item = bgIteratorRead(iter);
+        bgIteration_feedIterators();
+
+        ASSERT_EQ(item->type, BGITERATOR_ITEM_REPLICATION);
+        EXPECT_EQ(item->dbid, c->db->id);
+        EXPECT_EQ(item->u.repl.cmd, lookupCommandByCString("set"));
+        ASSERT_EQ(item->u.repl.argc, 5);
+        EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[0]), "SET");
+        EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[1]),
+                     (char *)objectGetVal(c->argv[1]));
+        EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[2]), value);
+        EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[3]), "PXAT");
+        long long deadline = 0;
+        ASSERT_EQ(getLongLongFromObject(item->u.repl.argv[4], &deadline), C_OK);
+        EXPECT_EQ(deadline, expectedDeadline);
     }
 
 
@@ -4269,6 +4296,74 @@ TEST_F(BgIterationTest, modulePropagationSetUnconvertibleRelativeExpireTerminate
 }
 
 
+// SETEX and PSETEX carry relative expiration deadlines.  Replaying them unchanged after a long
+// forkless sync would extend the key's lifetime, so normalize them to SET with PXAT and the
+// primary's absolute deadline while leaving the original arguments untouched.
+TEST_F(BgIterationTest, modulePropagationSetexRelativeRepresentedKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    mstime_t previousSnapshot = server.cmd_time_snapshot;
+    server.cmd_time_snapshot = mstime();
+
+    const char *setexArgs[] = {keyStr(0), "60", "new"};
+    client *setex = getCommandClient(0, "setex", setexArgs, 3);
+    simulateModulePropagation(setex);
+
+    const char *psetexArgs[] = {keyStr(0), "1500", "newer"};
+    client *psetex = getCommandClient(0, "psetex", psetexArgs, 3);
+    simulateModulePropagation(psetex);
+
+    expectReadKey(it, 2);
+    expectReadSetexReplicationWithDeadline(it, setex, "new", server.cmd_time_snapshot + 60000);
+    expectReadSetexReplicationWithDeadline(it, psetex, "newer", server.cmd_time_snapshot + 1500);
+    EXPECT_STREQ((char *)objectGetVal(setex->argv[2]), "60");
+    EXPECT_STREQ((char *)objectGetVal(psetex->argv[2]), "1500");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    server.cmd_time_snapshot = previousSnapshot;
+    freeTestClient(setex);
+    freeTestClient(psetex);
+}
+
+
+TEST_F(BgIterationTest, modulePropagationSetexRelativeOverflowTerminates_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    mstime_t previousSnapshot = server.cmd_time_snapshot;
+    server.cmd_time_snapshot = mstime();
+    const char *setexArgs[] = {keyStr(0), "9223372036854775", "new"};
+    client *setex = getCommandClient(0, "setex", setexArgs, 3);
+    simulateModulePropagation(setex);
+
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    server.cmd_time_snapshot = previousSnapshot;
+    expectTerminated(it);
+    freeTestClient(setex);
+}
+
+
+TEST_F(BgIterationTest, modulePropagationPsetexUnconvertibleRelativeExpireTerminates_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    const char *psetexArgs[] = {keyStr(0), "not-a-number", "new"};
+    client *psetex = getCommandClient(0, "psetex", psetexArgs, 3);
+    simulateModulePropagation(psetex);
+
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    expectTerminated(it);
+    freeTestClient(psetex);
+}
+
+
 // EXPIRE/PEXPIRE propagated for a represented key must be rewritten to PEXPIREAT using the
 // primary's absolute deadline, preserving options and leaving the original arguments untouched.
 TEST_F(BgIterationTest, modulePropagationExpireRelativeRepresentedKey_eventual) {
@@ -4414,6 +4509,71 @@ TEST_F(BgIterationTest, modulePropagationConditionalSetKeepsUnknownCreationState
     expectTerminated(it);
     freeTestClient(set);
     freeTestClient(getset);
+}
+
+
+// An OW-only command is not guaranteed to create its destination; for example, SINTERSTORE can
+// delete the destination when the intersection is empty.  A local create after propagating one
+// must terminate the sync instead of being treated as already represented.
+TEST_F(BgIterationTest, modulePropagationOverwriteOnlyMissingKeyTerminatesOnCreate_eventual) {
+    simpleDelItem(0); // Destination B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 1, 5); // H0 is represented; B0 is still missing on the replica.
+
+    const char *sinterstoreArgs[] = {keyStr(0), keyStr(5)};
+    client *sinterstore = getCommandClient(0, "sinterstore", sinterstoreArgs, 2);
+    simulateModulePropagation(sinterstore);
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+    addKeyToDb(0, keyStr(0), "new"); // Must not be skipped as already represented.
+
+    expectTerminated(it);
+    freeTestClient(sinterstore);
+}
+
+
+// The unknown-create termination warning must not expose key names when user data is hidden.
+TEST_F(BgIterationTest, modulePropagationUnknownCreateRedactsKeyInLog_eventual) {
+    char logpath[256];
+    const char *tmpdir = getenv("TMPDIR");
+    snprintf(logpath, sizeof(logpath), "%s/bgiteration-log-XXXXXX", tmpdir ? tmpdir : "/tmp");
+    int fd = mkstemp(logpath);
+    ASSERT_GE(fd, 0);
+    close(fd);
+
+    char *previousLogfile = server.logfile;
+    int previousHide = server.hide_user_data_from_log;
+    server.logfile = logpath;
+    server.hide_user_data_from_log = 1;
+
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *getsetArgs[] = {keyStr(0), "from-getset"};
+    client *getset = getCommandClient(0, "getset", getsetArgs, 2);
+    simulateModulePropagation(getset);
+    addKeyToDb(0, keyStr(0), "new");
+
+    expectTerminated(it);
+    freeTestClient(getset);
+
+    FILE *fp = fopen(logpath, "r");
+    char logbuf[2048] = {0};
+    if (fp != NULL) {
+        size_t bytesRead = fread(logbuf, 1, sizeof(logbuf) - 1, fp);
+        (void)bytesRead;
+        fclose(fp);
+    }
+    unlink(logpath);
+    server.logfile = previousLogfile;
+    server.hide_user_data_from_log = previousHide;
+
+    ASSERT_NE(fp, NULL);
+    EXPECT_NE(strstr(logbuf, "module created key"), NULL);
+    EXPECT_EQ(strstr(logbuf, keyStr(0)), NULL);
+    EXPECT_NE(strstr(logbuf, "*redacted*"), NULL);
 }
 
 

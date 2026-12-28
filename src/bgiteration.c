@@ -625,8 +625,9 @@ enum {
 
 /* Whether a replicated command is guaranteed to create a complete key image on the replica.
  * Key-spec RW/UPDATE flags describe the kind of access, not whether the command creates the key.
- * Use only commands with known create semantics or the unambiguous OW/INSERT flags; unknown
- * commands are handled conservatively if the module later creates the key locally. */
+ * Use only commands with known create semantics or the INSERT flag; OW alone is not enough because
+ * store commands may leave the destination absent.  Unknown commands are handled conservatively if
+ * the module later creates the key locally. */
 static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, robj **argv, int argc) {
     if (cmd->proc == setCommand) {
         for (int i = 3; i < argc; i++) {
@@ -662,13 +663,14 @@ static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, 
         return MODULE_KEY_CREATES;
     }
 
-    if (cmd->proc == msetCommand || cmd->proc == incrCommand || cmd->proc == incrbyCommand ||
-        cmd->proc == decrCommand || cmd->proc == decrbyCommand || cmd->proc == appendCommand) {
+    if (cmd->proc == setexCommand || cmd->proc == psetexCommand || cmd->proc == msetCommand ||
+        cmd->proc == incrCommand || cmd->proc == incrbyCommand || cmd->proc == decrCommand ||
+        cmd->proc == decrbyCommand || cmd->proc == appendCommand) {
         return MODULE_KEY_CREATES;
     }
 
     if (flags & (CMD_KEY_RM | CMD_KEY_DELETE | CMD_KEY_RO)) return MODULE_KEY_DOES_NOT_CREATE;
-    if (flags & (CMD_KEY_OW | CMD_KEY_INSERT)) return MODULE_KEY_CREATES;
+    if (flags & CMD_KEY_INSERT) return MODULE_KEY_CREATES;
     return MODULE_KEY_CREATE_UNKNOWN;
 }
 
@@ -3128,6 +3130,53 @@ typedef struct {
     mstime_t deadline;
 } moduleExpireRewrite;
 
+/* Convert a module-propagated SETEX/PSETEX command's relative expiration to the absolute deadline
+ * the primary stores. */
+static moduleExpireRewrite parseModuleSetexRelative(struct serverCommand *cmd,
+                                                    robj **argv,
+                                                    int argc) {
+    moduleExpireRewrite result = {0};
+    if (argc != 4) {
+        result.convertFailed = true;
+        return result;
+    }
+    long long relativeMs;
+    if (getLongLongFromObject(argv[2], &relativeMs) != C_OK || relativeMs <= 0) {
+        result.convertFailed = true;
+        return result;
+    }
+    if (cmd->proc == setexCommand) {
+        if (relativeMs > LLONG_MAX / 1000) {
+            result.convertFailed = true;
+            return result;
+        }
+        relativeMs *= 1000;
+    }
+    mstime_t basetime = commandTimeSnapshot();
+    if (relativeMs > LLONG_MAX - basetime) {
+        result.convertFailed = true;
+        return result;
+    }
+    result.rewrite = true;
+    result.deadline = basetime + relativeMs;
+    return result;
+}
+
+static robj **cloneModuleSetexReplicationArgv(robj **argv, mstime_t deadline, int *newargc) {
+    robj **newargv = zmalloc(sizeof(robj *) * 5);
+    newargv[0] = shared.set;
+    incrRefCount(newargv[0]);
+    newargv[1] = argv[1];
+    incrRefCount(newargv[1]);
+    newargv[2] = argv[3];
+    incrRefCount(newargv[2]);
+    newargv[3] = shared.pxat;
+    incrRefCount(newargv[3]);
+    newargv[4] = createStringObjectFromLongLongWithSds(deadline);
+    *newargc = 5;
+    return newargv;
+}
+
 /* Convert a module-propagated EXPIRE/PEXPIRE command to PEXPIREAT with the absolute deadline the
  * primary stores.  Replaying the relative expiration on a replica would start the timeout when
  * the replica executes the inline command, potentially much later during a full sync. */
@@ -3296,11 +3345,14 @@ void bgIteration_handleCommandReplication(int dbid,
 
     moduleSetRelativeExpire setRelativeExpire = {.optionIndex = -1};
     moduleExpireRewrite expireRewrite = {0};
+    moduleExpireRewrite setexRewrite = {0};
     if (!useReplicationFlags && modulePropagation) {
         if (cmd->proc == setCommand) {
             setRelativeExpire = parseModuleSetRelativeExpire(argv, argc);
         } else if (cmd->proc == expireCommand || cmd->proc == pexpireCommand) {
             expireRewrite = parseModuleExpireRelative(cmd, argv, argc);
+        } else if (cmd->proc == setexCommand || cmd->proc == psetexCommand) {
+            setexRewrite = parseModuleSetexRelative(cmd, argv, argc);
         }
     }
 
@@ -3721,7 +3773,8 @@ void bgIteration_handleCommandReplication(int dbid,
             }
         }
 
-        if (replicate && (setRelativeExpire.convertFailed || expireRewrite.convertFailed)) {
+        if (replicate &&
+            (setRelativeExpire.convertFailed || expireRewrite.convertFailed || setexRewrite.convertFailed)) {
             serverLog(LL_WARNING,
                       "Forkless sync %s terminated: module propagated command '%s' with an unconvertible relative expiration in db %d",
                       it->name, cmd->fullname, dbid);
@@ -3749,6 +3802,11 @@ void bgIteration_handleCommandReplication(int dbid,
             } else if (expireRewrite.rewrite) {
                 item->u.repl.argv = cloneModuleExpireReplicationArgv(argc, argv, expireRewrite.deadline);
                 item->u.repl.argc = argc;
+            } else if (setexRewrite.rewrite) {
+                item->u.repl.argv = cloneModuleSetexReplicationArgv(argv, setexRewrite.deadline,
+                                                                    &item->u.repl.argc);
+                item->u.repl.cmd = lookupCommandOrOriginal(item->u.repl.argv, item->u.repl.argc);
+                serverAssert(item->u.repl.cmd != NULL);
             } else {
                 item->u.repl.argv = cloneRobjArray(argc, argv);
                 item->u.repl.argc = argc;
@@ -3825,7 +3883,7 @@ void bgIteration_keyAdded(int dbid, dbEntry *de) {
         if (createBehaviorUnknown) {
             serverLog(LL_WARNING,
                       "Forkless sync %s terminated: module created key '%s' after propagating a command with unknown create behavior",
-                      it->name, key);
+                      it->name, server.hide_user_data_from_log ? "*redacted*" : key);
             bgIteratorTerminate(it);
         } else if (wasOnReplica) {
             markEntryOnReplica(it, de, dbid);

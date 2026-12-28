@@ -555,6 +555,36 @@ class BgIterationTest : public ::testing::Test {
     }
 
 
+    // Test expects a normalized SET replication item whose arguments match expectedArgs, with the
+    // absolute PXAT deadline at deadlineIndex.  The original command arguments must remain
+    // untouched.
+    void expectReadSetReplicationNormalizedDeadline(bgIterator *iter,
+                                                    client *c,
+                                                    const char **expectedArgs,
+                                                    int expectedArgc,
+                                                    int deadlineIndex,
+                                                    long long expectedDeadline) {
+        bgIteration_feedIterators();
+        bgIteratorItem *item = bgIteratorRead(iter);
+        bgIteration_feedIterators();
+
+        ASSERT_EQ(item->type, BGITERATOR_ITEM_REPLICATION);
+        EXPECT_EQ(item->dbid, c->db->id);
+        EXPECT_EQ(item->u.repl.cmd, c->cmd);
+        ASSERT_EQ(item->u.repl.argc, expectedArgc);
+        for (int i = 0; i < expectedArgc; i++) {
+            if (i == deadlineIndex) {
+                long long deadline = 0;
+                ASSERT_EQ(getLongLongFromObject(item->u.repl.argv[i], &deadline), C_OK);
+                EXPECT_EQ(deadline, expectedDeadline);
+            } else {
+                EXPECT_STREQ(static_cast<char *>(objectGetVal(item->u.repl.argv[i])),
+                             expectedArgs[i]);
+            }
+        }
+    }
+
+
     // We expect to read a MULTI command which should have been inserted.
     void expectReadMultiReplication(bgIterator *iter) {
         bgIteration_feedIterators();
@@ -4143,6 +4173,54 @@ TEST_F(BgIterationTest, modulePropagationSetRelativeExpireRepresentedKey_eventua
     freeTestClient(setEx);
     freeTestClient(setPx);
     freeTestClient(setOptionOrder);
+}
+
+
+// Repeated relative expiration options are valid and the last one wins.  The replayed SET must
+// remain valid and use the effective absolute deadline, including when a comparison value looks
+// like an expiration option.
+TEST_F(BgIterationTest, modulePropagationRepeatedSetRelativeExpireRepresentedKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    mstime_t previousSnapshot = server.cmd_time_snapshot;
+    server.cmd_time_snapshot = mstime();
+
+    const char *setExArgs[] = {keyStr(0), "new", "EX", "60", "EX", "120"};
+    client *setEx = getCommandClient(0, "set", setExArgs, 6);
+    simulateModulePropagation(setEx);
+
+    const char *setPxArgs[] = {keyStr(0), "newer", "PX", "100", "PX", "2500"};
+    client *setPx = getCommandClient(0, "set", setPxArgs, 6);
+    simulateModulePropagation(setPx);
+
+    const char *setIfeqArgs[] = {keyStr(0), "newest", "IFEQ", "EX", "EX", "30", "EX", "40"};
+    client *setIfeq = getCommandClient(0, "set", setIfeqArgs, 8);
+    simulateModulePropagation(setIfeq);
+
+    expectReadKey(it, 2);
+    const char *expectedEx[] = {"set", keyStr(0), "new", "PXAT", nullptr};
+    expectReadSetReplicationNormalizedDeadline(it, setEx, expectedEx, 5, 4,
+                                               server.cmd_time_snapshot + 120000);
+    const char *expectedPx[] = {"set", keyStr(0), "newer", "PXAT", nullptr};
+    expectReadSetReplicationNormalizedDeadline(it, setPx, expectedPx, 5, 4,
+                                               server.cmd_time_snapshot + 2500);
+    const char *expectedIfeq[] = {"set", keyStr(0), "newest", "IFEQ", "EX", "PXAT", nullptr};
+    expectReadSetReplicationNormalizedDeadline(it, setIfeq, expectedIfeq, 7, 6,
+                                               server.cmd_time_snapshot + 40000);
+    EXPECT_STREQ(static_cast<char *>(objectGetVal(setEx->argv[3])), "EX");
+    EXPECT_STREQ(static_cast<char *>(objectGetVal(setEx->argv[5])), "EX");
+    EXPECT_STREQ(static_cast<char *>(objectGetVal(setPx->argv[3])), "PX");
+    EXPECT_STREQ(static_cast<char *>(objectGetVal(setPx->argv[5])), "PX");
+    EXPECT_STREQ(static_cast<char *>(objectGetVal(setIfeq->argv[7])), "EX");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    server.cmd_time_snapshot = previousSnapshot;
+    freeTestClient(setEx);
+    freeTestClient(setPx);
+    freeTestClient(setIfeq);
 }
 
 

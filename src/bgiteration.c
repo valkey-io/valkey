@@ -3032,56 +3032,137 @@ bool bgIteration_blockClientIfRequired(client *c) {
 typedef struct {
     bool convertFailed;
     int optionIndex;
-    int valueIndex;
     mstime_t deadline;
 } moduleSetRelativeExpire;
 
 /* Convert a module-propagated SET's relative EX/PX expiration to the absolute deadline the
  * primary stores.  Replaying the relative expiration on a replica would start the timeout when
- * the replica executes the inline command, potentially much later during a full sync. */
+ * the replica executes the inline command, potentially much later during a full sync.  Parse the
+ * complete SET option list because repeated expiration options are valid and the last one wins. */
 static moduleSetRelativeExpire parseModuleSetRelativeExpire(robj **argv, int argc) {
-    moduleSetRelativeExpire result = {.optionIndex = -1, .valueIndex = -1};
+    enum {
+        SET_COND_NONE = 0,
+        SET_COND_NX,
+        SET_COND_XX,
+        SET_COND_IFEQ,
+        SET_COND_IFNE
+    };
+    enum {
+        SET_EXPIRE_NONE = 0,
+        SET_EXPIRE_EX,
+        SET_EXPIRE_PX,
+        SET_EXPIRE_EXAT,
+        SET_EXPIRE_PXAT,
+        SET_EXPIRE_KEEPTTL
+    };
+    moduleSetRelativeExpire invalid = {.optionIndex = -1};
+    moduleSetRelativeExpire result = invalid;
+    int condition = SET_COND_NONE;
+    int expireKind = SET_EXPIRE_NONE;
+    bool relativeIsSeconds = false;
+
     for (int i = 3; i < argc; i++) {
         const char *option = objectGetVal(argv[i]);
-        if (!strcasecmp(option, "IFEQ") || !strcasecmp(option, "IFNE")) {
-            if (i + 1 < argc) i++; // The comparison value may look like another SET option.
+        if (!strcasecmp(option, "NX")) {
+            if (condition != SET_COND_NONE && condition != SET_COND_NX) return invalid;
+            condition = SET_COND_NX;
+        } else if (!strcasecmp(option, "XX")) {
+            if (condition != SET_COND_NONE && condition != SET_COND_XX) return invalid;
+            condition = SET_COND_XX;
+        } else if (!strcasecmp(option, "IFEQ") || !strcasecmp(option, "IFNE")) {
+            if (condition != SET_COND_NONE || i + 1 >= argc) return invalid;
+            condition = !strcasecmp(option, "IFEQ") ? SET_COND_IFEQ : SET_COND_IFNE;
+            i++; // The comparison value may look like another SET option.
+        } else if (!strcasecmp(option, "GET")) {
             continue;
-        }
-        if (!strcasecmp(option, "EXAT") || !strcasecmp(option, "PXAT")) {
-            if (i + 1 < argc) i++; // Absolute expiry operands may also resemble SET options.
-            continue;
-        }
-        if (!strcasecmp(option, "EX") || !strcasecmp(option, "PX")) {
-            long long relativeMs;
-            if (i + 1 >= argc || getLongLongFromObject(argv[i + 1], &relativeMs) != C_OK ||
-                relativeMs <= 0) {
-                result.convertFailed = true;
-                return result;
+        } else if (!strcasecmp(option, "KEEPTTL")) {
+            if (expireKind != SET_EXPIRE_NONE && expireKind != SET_EXPIRE_KEEPTTL) return invalid;
+            expireKind = SET_EXPIRE_KEEPTTL;
+        } else if (!strcasecmp(option, "EX") || !strcasecmp(option, "PX") ||
+                   !strcasecmp(option, "EXAT") || !strcasecmp(option, "PXAT")) {
+            int kind = !strcasecmp(option, "EX")     ? SET_EXPIRE_EX
+                       : !strcasecmp(option, "PX")   ? SET_EXPIRE_PX
+                       : !strcasecmp(option, "EXAT") ? SET_EXPIRE_EXAT
+                                                     : SET_EXPIRE_PXAT;
+            if (i + 1 >= argc || (expireKind != SET_EXPIRE_NONE && expireKind != kind)) return invalid;
+            expireKind = kind;
+            if (kind == SET_EXPIRE_EX || kind == SET_EXPIRE_PX) {
+                relativeIsSeconds = kind == SET_EXPIRE_EX;
+                result.optionIndex = i;
+            } else {
+                result.optionIndex = -1;
             }
-            bool seconds = !strcasecmp(option, "EX");
-            if (seconds && relativeMs > LLONG_MAX / 1000) {
-                result.convertFailed = true;
-                return result;
-            }
-            if (seconds) relativeMs *= 1000;
-            mstime_t basetime = commandTimeSnapshot();
-            if (relativeMs > LLONG_MAX - basetime) {
-                result.convertFailed = true;
-                return result;
-            }
-            result.optionIndex = i;
-            result.valueIndex = i + 1;
-            result.deadline = basetime + relativeMs;
-            return result;
+            i++; // Expiration operand may resemble a SET option.
+        } else {
+            /* Unknown option: leave the command unchanged and let the replica reject it. */
+            return invalid;
         }
-        if (!strcasecmp(option, "NX") || !strcasecmp(option, "XX") ||
-            !strcasecmp(option, "GET") || !strcasecmp(option, "KEEPTTL")) {
-            continue;
-        }
-        /* Unknown option: leave the command unchanged and let the replica reject it. */
-        break;
     }
+
+    if (result.optionIndex < 0) return result;
+    long long relativeMs;
+    if (getLongLongFromObject(argv[result.optionIndex + 1], &relativeMs) != C_OK || relativeMs <= 0) {
+        result.convertFailed = true;
+        result.optionIndex = -1;
+        return result;
+    }
+    if (relativeIsSeconds && relativeMs > LLONG_MAX / 1000) {
+        result.convertFailed = true;
+        result.optionIndex = -1;
+        return result;
+    }
+    if (relativeIsSeconds) relativeMs *= 1000;
+    mstime_t basetime = commandTimeSnapshot();
+    if (relativeMs > LLONG_MAX - basetime) {
+        result.convertFailed = true;
+        result.optionIndex = -1;
+        return result;
+    }
+    result.deadline = basetime + relativeMs;
     return result;
+}
+
+/* Clone the command for replication, keeping only the effective relative expiration option and
+ * rewriting it as an absolute PXAT deadline.  The SET parser uses the last expiration option, so
+ * any earlier repeated expiration options are dropped to keep the rewritten command valid. */
+static robj **cloneModuleSetReplicationArgv(int argc,
+                                            robj **argv,
+                                            const moduleSetRelativeExpire *expire,
+                                            int *newargc) {
+    robj **newargv = zmalloc(sizeof(robj *) * argc);
+    int count = 0;
+    for (int i = 0; i < argc; i++) {
+        if (i >= 3) {
+            const char *option = objectGetVal(argv[i]);
+            if (!strcasecmp(option, "IFEQ") || !strcasecmp(option, "IFNE")) {
+                newargv[count++] = argv[i];
+                incrRefCount(argv[i]);
+                if (i + 1 < argc) {
+                    i++;
+                    newargv[count++] = argv[i];
+                    incrRefCount(argv[i]);
+                }
+                continue;
+            }
+            if (i < expire->optionIndex &&
+                (!strcasecmp(option, "EX") || !strcasecmp(option, "PX") ||
+                 !strcasecmp(option, "EXAT") || !strcasecmp(option, "PXAT"))) {
+                i++; // Drop an overridden expiration option and its operand.
+                continue;
+            }
+            if (i == expire->optionIndex) {
+                newargv[count++] = shared.pxat;
+                incrRefCount(shared.pxat);
+                newargv[count++] = createStringObjectFromLongLongWithSds(expire->deadline);
+                i++; // Skip the replaced relative expiration operand.
+                continue;
+            }
+        }
+        newargv[count++] = argv[i];
+        incrRefCount(argv[i]);
+    }
+    *newargc = count;
+    return newargv;
 }
 
 // PUBLIC API
@@ -3165,7 +3246,7 @@ void bgIteration_handleCommandReplication(int dbid,
         getKeysFreeResult(&specs);
     }
 
-    moduleSetRelativeExpire setRelativeExpire = {.optionIndex = -1, .valueIndex = -1};
+    moduleSetRelativeExpire setRelativeExpire = {.optionIndex = -1};
     if (!useReplicationFlags && modulePropagation && cmd->proc == setCommand) {
         setRelativeExpire = parseModuleSetRelativeExpire(argv, argc);
     }
@@ -3609,16 +3690,13 @@ void bgIteration_handleCommandReplication(int dbid,
             item->type = BGITERATOR_ITEM_REPLICATION;
             item->dbid = dbid;
             item->u.repl.cmd = cmd;
-            item->u.repl.argv = cloneRobjArray(argc, argv);
             if (setRelativeExpire.optionIndex >= 0) {
-                decrRefCount(item->u.repl.argv[setRelativeExpire.optionIndex]);
-                item->u.repl.argv[setRelativeExpire.optionIndex] = shared.pxat;
-                incrRefCount(shared.pxat);
-                decrRefCount(item->u.repl.argv[setRelativeExpire.valueIndex]);
-                item->u.repl.argv[setRelativeExpire.valueIndex] =
-                    createStringObjectFromLongLongWithSds(setRelativeExpire.deadline);
+                item->u.repl.argv = cloneModuleSetReplicationArgv(argc, argv, &setRelativeExpire,
+                                                                  &item->u.repl.argc);
+            } else {
+                item->u.repl.argv = cloneRobjArray(argc, argv);
+                item->u.repl.argc = argc;
             }
-            item->u.repl.argc = argc;
             item->u.repl.replication_size = replicationItemSize(item);
             bufferedReplicationBytes += item->u.repl.replication_size;
             it->replication_queued++;

@@ -283,14 +283,14 @@ Here is the description of fields.
 
 Here is the meaning of all fields in the **server** section:
 
-*   `redis_version`: The Redis OSS version that this Valkey server is compatible with. This value is fixed at `7.2.4` across all Valkey releases to maintain compatibility with existing clients and tools that check this field for feature detection.
+*   `redis_version`: The Redis OSS version that this Valkey server is compatible with. This value is currently reported as `7.2.4` in all Valkey releases, to maintain compatibility with existing clients and tools that check this field for feature detection.
 *   `server_name`: The name of the server software (always `valkey` for Valkey servers). Use this field to distinguish Valkey from Redis OSS. Added in Valkey 7.2.5.
 *   `valkey_version`: The actual Valkey version number (e.g. `8.1.1`). Use this field instead of `redis_version` to check the Valkey version.
 *   `valkey_release_stage`: The status of the Valkey version: "ga" for generally available versions; "rc1", "rc2", etc. for release candidates; "dev" for development versions. Added in 8.1.
 *   `redis_git_sha1`:  Git SHA1
 *   `redis_git_dirty`: Git dirty flag
 *   `redis_build_id`: The build id
-*   `redis_mode`: The server's mode ("standalone", "sentinel" or "cluster")
+*   `server_mode`: The server's mode ("standalone", "sentinel" or "cluster"). Before Valkey 8.0, or when `extended-redis-compatibility` is set to `yes`, this field is named `redis_mode`.
 *   `os`: Operating system hosting the Valkey server
 *   `arch_bits`: Architecture (32 or 64 bits)
 *   `multiplexing_api`: Event loop mechanism used by Valkey

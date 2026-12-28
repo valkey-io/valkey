@@ -101,6 +101,24 @@ void freeClientBlockingState(client *c) {
     c->bstate = NULL;
 }
 
+/* Returns the memory used to track the keys the client is blocked on. The key
+ * names are not counted, they are normally the client's argv. */
+size_t blockingStateMemOverhead(client *c) {
+    if (!c->bstate) return 0;
+    size_t mem = dictMemUsage(c->bstate->keys);
+    /* Each key also has an entry that maps it to the list of the clients
+     * blocked on it, and the client has a node in that list. The entry and the
+     * list are shared by all the clients blocked on the same key, but we
+     * attribute them to each client so they stay visible to CLIENT INFO and
+     * maxmemory-clients. */
+    size_t per_key = sizeof(dictEntry) + sizeof(list) + sizeof(listNode);
+    /* A key the client is also unblocked on when it is deleted has one more
+     * entry, in blocking_keys_unblock_on_nokey. */
+    if (c->bstate->unblock_on_nokey) per_key += sizeof(dictEntry);
+    mem += dictSize(c->bstate->keys) * per_key;
+    return mem;
+}
+
 /* Block a client for the specific operation type. Once the CLIENT_BLOCKED
  * flag is set client query buffer is not longer processed, but accumulated,
  * and will be processed when the client is unblocked. */

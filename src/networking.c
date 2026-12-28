@@ -6891,6 +6891,9 @@ size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage) {
     /* Add memory overhead of multi. */
     mem += multiStateMemOverhead(c);
 
+    /* Add memory overhead of the keys the client is blocked on. */
+    mem += blockingStateMemOverhead(c);
+
     /* Add memory overhead of pubsub channels and patterns. */
     mem += pubsubMemOverhead(c);
 

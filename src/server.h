@@ -4285,6 +4285,7 @@ int isInsideYieldingLongCommand(void);
 void processUnblockedClients(void);
 void initClientBlockingState(client *c);
 void freeClientBlockingState(client *c);
+size_t blockingStateMemOverhead(client *c);
 void resetBlockedClientPendingReply(client *c);
 void blockClient(client *c, int btype);
 void unblockClient(client *c, int queue_for_reprocessing);

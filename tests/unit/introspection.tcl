@@ -138,6 +138,43 @@ start_server {tags {"introspection"}} {
         }
     }
 
+    test {CLIENT LIST tot-mem includes blocked keys memory} {
+        set rd [valkey_deferring_client]
+        test_defer { $rd close }
+        $rd client id
+        set rd_id [$rd read]
+
+        set numkeys 10000
+        set keys {}
+        for {set j 0} {$j < $numkeys} {incr j} {
+            lappend keys "{blocked}:$j"
+        }
+
+        set info1 [lsearch -inline [split [r client list] "\r\n"] "id=$rd_id *"]
+        set mem1 [get_client_mem_no_qbuf $info1]
+
+        $rd blpop {*}$keys 0
+        wait_for_blocked_clients_count 1 100 100
+        set info2 [lsearch -inline [split [r client list] "\r\n"] "id=$rd_id *"]
+        # A blocked client keeps its argv, which tot-mem counts as the length of
+        # the arguments plus a pointer for each. Leave it out, so what remains
+        # is what the server keeps for each key the client is blocked on.
+        set argv_mem [expr {[get_field_in_client_info $info2 "argv-mem"] + ($numkeys + 2) * [s arch_bits] / 8}]
+        set mem2 [expr {[get_client_mem_no_qbuf $info2] - $argv_mem}]
+        # Each key takes an entry in the client's and in the db's blocking keys,
+        # a list of waiting clients and a node in it. Expect only a part of
+        # that, to not depend on how the overhead is estimated.
+        set min_overhead [expr {$numkeys * 10}]
+        assert_morethan_equal [expr {$mem2 - $mem1}] $min_overhead
+
+        set key [lindex $keys 0]
+        r lpush $key foo
+        assert_equal [list $key foo] [$rd read]
+        set info3 [lsearch -inline [split [r client list] "\r\n"] "id=$rd_id *"]
+        set mem3 [get_client_mem_no_qbuf $info3]
+        assert_morethan_equal [expr {$mem2 - $mem3}] $min_overhead
+    }
+
     test {CLIENT LIST with ADDR filter} {
         set client_info [r client info]
         regexp {addr=([^ ]+)} $client_info match myaddr

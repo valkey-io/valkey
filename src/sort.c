@@ -65,7 +65,7 @@ static int isReturnSubstPattern(sds pattern) {
  *
  * The returned object will always have its refcount increased by 1
  * when it is non-NULL. */
-robj *lookupKeyByPattern(serverDb *db, robj *pattern, robj *subst) {
+robj *lookupKeyByPattern(serverDb *db, robj *pattern, robj *subst, bool *saw_volatile_hash_miss) {
     char *p, *f, *k;
     sds spat, ssub;
     robj *keyobj, *fieldobj = NULL, *o;
@@ -121,7 +121,11 @@ robj *lookupKeyByPattern(serverDb *db, robj *pattern, robj *subst) {
 
         /* Retrieve value from hash by the field name. The returned object
          * is a new object with refcount already incremented. */
-        o = hashTypeGetValueObject(o, objectGetVal(fieldobj));
+        robj *val = hashTypeGetValueObject(o, objectGetVal(fieldobj));
+        if (val == NULL && saw_volatile_hash_miss && hashTypeHasVolatileFields(o)) {
+            *saw_volatile_hash_miss = true;
+        }
+        o = val;
     } else {
         if (objectGetType(o) != OBJ_STRING) goto noobj;
 
@@ -137,6 +141,46 @@ noobj:
     decrRefCount(keyobj);
     if (fieldlen) decrRefCount(fieldobj);
     return NULL;
+}
+
+/* Propagate a SORT ... STORE result as DEL + batched RPUSH commands.
+ * Used when lookupKeyByPattern() missed a field in a hash that carries
+ * volatile fields: expired hash fields are hidden on the primary without
+ * propagating HDEL, whereas replicas and AOF reload ignore field expiry. */
+static void propagateSortStoreAsList(client *c, robj *storekey, robj *sobj) {
+    const size_t batch_size = AOF_REWRITE_ITEMS_PER_CMD;
+    robj *del_argv[2] = {shared.del, storekey};
+    alsoPropagate(c->db->id, del_argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+
+    if (sobj != NULL && listTypeLength(sobj) > 0) {
+        robj *rpush_cmd = createStringObject("RPUSH", 5);
+        robj **argv = zmalloc(sizeof(robj *) * (2 + batch_size));
+        argv[0] = rpush_cmd;
+        argv[1] = storekey;
+        size_t argc = 2;
+
+        listTypeIterator *li = listTypeInitIterator(sobj, 0, LIST_TAIL);
+        listTypeEntry entry;
+        while (listTypeNext(li, &entry)) {
+            argv[argc++] = listTypeGet(&entry);
+            if (argc == 2 + batch_size) {
+                alsoPropagate(c->db->id, argv, (int)argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+                for (size_t i = 2; i < argc; i++) decrRefCount(argv[i]);
+                argc = 2;
+            }
+        }
+        listTypeReleaseIterator(li);
+
+        if (argc > 2) {
+            alsoPropagate(c->db->id, argv, (int)argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+            for (size_t i = 2; i < argc; i++) decrRefCount(argv[i]);
+        }
+
+        zfree(argv);
+        decrRefCount(rpush_cmd);
+    }
+
+    preventCommandPropagation(c);
 }
 
 /* sortCompare() is used by qsort in sortCommand(). Given that qsort_r with
@@ -196,6 +240,7 @@ int sortCompare(const void *s1, const void *s2) {
 void sortCommandGeneric(client *c, int readonly) {
     list *operations;
     unsigned int outputlen = 0;
+    bool saw_volatile_hash_miss = false;
     int desc = 0, alpha = 0;
     long limit_start = 0, limit_count = -1, start, end;
     int j, dontsort = 0, vectorlen;
@@ -473,7 +518,7 @@ void sortCommandGeneric(client *c, int readonly) {
             robj *byval;
             if (sortby) {
                 /* lookup value to sort by */
-                byval = lookupKeyByPattern(c->db, sortby, vector[j].obj);
+                byval = lookupKeyByPattern(c->db, sortby, vector[j].obj, storekey ? &saw_volatile_hash_miss : NULL);
                 if (!byval) continue;
             } else {
                 /* use object itself to sort by */
@@ -537,7 +582,7 @@ void sortCommandGeneric(client *c, int readonly) {
             listRewind(operations, &li);
             while ((ln = listNext(&li))) {
                 serverSortOperation *sop = ln->value;
-                robj *val = lookupKeyByPattern(c->db, sop->pattern, vector[j].obj);
+                robj *val = lookupKeyByPattern(c->db, sop->pattern, vector[j].obj, NULL);
 
                 if (sop->type == SORT_OP_GET) {
                     if (!val) {
@@ -568,7 +613,7 @@ void sortCommandGeneric(client *c, int readonly) {
                 listRewind(operations, &li);
                 while ((ln = listNext(&li))) {
                     serverSortOperation *sop = ln->value;
-                    robj *val = lookupKeyByPattern(c->db, sop->pattern, vector[j].obj);
+                    robj *val = lookupKeyByPattern(c->db, sop->pattern, vector[j].obj, &saw_volatile_hash_miss);
 
                     if (sop->type == SORT_OP_GET) {
                         if (!val) val = createStringObject("", 0);
@@ -587,6 +632,9 @@ void sortCommandGeneric(client *c, int readonly) {
         }
         if (outputlen) {
             listTypeTryConversion(sobj, LIST_CONV_AUTO, NULL, NULL);
+            if (saw_volatile_hash_miss) {
+                propagateSortStoreAsList(c, storekey, sobj);
+            }
             setKey(c, c->db, storekey, &sobj, 0);
             /* Ownership of sobj transferred to the db. Set to NULL to prevent
              * freeing it below. */
@@ -594,6 +642,9 @@ void sortCommandGeneric(client *c, int readonly) {
             notifyKeyspaceEvent(NOTIFY_LIST, "sortstore", storekey, c->db->id);
             server.dirty += outputlen;
         } else if (dbDelete(c->db, storekey)) {
+            if (saw_volatile_hash_miss) {
+                propagateSortStoreAsList(c, storekey, NULL);
+            }
             signalModifiedKey(c, c->db, storekey);
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", storekey, c->db->id);
             server.dirty++;

@@ -5967,3 +5967,100 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
         }
     }
 }
+
+# SORT ... GET/BY key->field STORE must stay consistent across replicas and AOF
+# reload when a hash field has expired but is not yet reclaimed by active expiry.
+start_server {tags {"hashexpire external:skip"}} {
+    start_server {tags {needs:repl needs:debug external:skip}} {
+        set primary [srv -1 client]
+        set replica [srv 0 client]
+        $replica replicaof [srv -1 host] [srv -1 port]
+        wait_for_sync $replica
+        $primary debug set-active-expire 0
+
+        foreach {encoding max_entries} {listpack 128 hashtable 0} {
+            $primary config set hash-max-listpack-entries $max_entries
+            $replica config set hash-max-listpack-entries $max_entries
+
+            test "SORT GET/BY expired hash field STORE matches on replica - $encoding" {
+                $primary flushall
+                $primary rpush src a b
+                $primary hset h_a f 1
+                $primary hset h_b f 2
+                $primary hpexpire h_a 10 FIELDS 1 f
+                $primary hset w_a f 100
+                $primary hset w_b f 5
+                $primary hpexpire w_a 10 FIELDS 1 f
+                assert_equal $encoding [$primary object encoding h_a]
+                assert_equal $encoding [$primary object encoding w_a]
+
+                wait_for_condition 50 20 {
+                    [$primary hexists h_a f] == 0 && [$primary hexists w_a f] == 0
+                } else {
+                    fail "Hash fields did not expire"
+                }
+
+                assert_equal 2 [$primary sort src by nosort get {h_*->f} store d_get]
+                assert_equal 2 [$primary sort src by {w_*->f} store d_by]
+                wait_for_ofs_sync $primary $replica
+
+                assert_equal {{} 2} [$primary lrange d_get 0 -1]
+                assert_equal {{} 2} [$replica lrange d_get 0 -1]
+                assert_equal {a b} [$primary lrange d_by 0 -1]
+                assert_equal {a b} [$replica lrange d_by 0 -1]
+            }
+
+            test "SORT STORE batched RPUSH propagation with expired hash field - $encoding" {
+                $primary flushall
+                for {set i 0} {$i < 80} {incr i} {
+                    $primary rpush src $i
+                    $primary hset h_$i f val_$i
+                }
+                $primary hpexpire h_0 10 FIELDS 1 f
+                wait_for_condition 50 20 {
+                    [$primary hexists h_0 f] == 0
+                } else {
+                    fail "Hash field did not expire"
+                }
+
+                assert_equal 80 [$primary sort src by nosort get {h_*->f} store d_batch]
+                wait_for_ofs_sync $primary $replica
+
+                assert_equal [$primary lrange d_batch 0 -1] [$replica lrange d_batch 0 -1]
+                assert_equal {} [$replica lindex d_batch 0]
+                assert_equal val_79 [$replica lindex d_batch 79]
+            }
+        }
+    }
+}
+
+start_server {tags {"hashexpire external:skip"} overrides {appendonly yes appendfsync always}} {
+    r debug set-active-expire 0
+
+    test "SORT GET/BY expired hash field STORE survives AOF reload" {
+        r flushall
+        r rpush src a b
+        r hset h_a f 1
+        r hset h_b f 2
+        r hpexpire h_a 10 FIELDS 1 f
+        r hset w_a f 100
+        r hset w_b f 5
+        r hpexpire w_a 10 FIELDS 1 f
+
+        wait_for_condition 50 20 {
+            [r hexists h_a f] == 0 && [r hexists w_a f] == 0
+        } else {
+            fail "Hash fields did not expire"
+        }
+
+        assert_equal 2 [r sort src by nosort get {h_*->f} store d_get]
+        assert_equal 2 [r sort src by {w_*->f} store d_by]
+        assert_equal {{} 2} [r lrange d_get 0 -1]
+        assert_equal {a b} [r lrange d_by 0 -1]
+
+        r debug loadaof
+
+        assert_equal {{} 2} [r lrange d_get 0 -1]
+        assert_equal {a b} [r lrange d_by 0 -1]
+    }
+}

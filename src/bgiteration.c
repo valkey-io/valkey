@@ -623,59 +623,123 @@ enum {
 };
 
 
-/* Whether a replicated command is guaranteed to create a complete key image on the replica.
- * Key-spec RW/UPDATE flags describe the kind of access, not whether the command creates the key.
- * Use only commands with known create semantics or the INSERT flag; OW alone is not enough because
- * store commands may leave the destination absent.  Unknown commands are handled conservatively if
- * the module later creates the key locally. */
+/* Return whether a successful execution of the command on a missing key is guaranteed to create a
+ * complete key image on the replica.  Key-spec flags describe access intent, not command semantics:
+ * OW/INSERT/RW/UPDATE commands can be conditional or no-ops depending on arguments and pre-state.
+ * Only explicit, audited command forms return CREATES or DOES_NOT_CREATE; everything else defaults
+ * to UNKNOWN so a later local create terminates the sync instead of silently losing the key. */
+static bool moduleXgroupCreateIdValid(robj *idArg) {
+    const char *id = objectGetVal(idArg);
+    if (!strcasecmp(id, "$")) return true;
+    if ((id[0] == '+' || id[0] == '-') && id[1] == '\0') return false;
+    streamID parsed;
+    return streamParseID(idArg, &parsed) == C_OK;
+}
+
+
 static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, robj **argv, int argc) {
+    if (cmd->arity > 0 ? argc != cmd->arity : argc < -cmd->arity) {
+        return MODULE_KEY_CREATE_UNKNOWN;
+    }
+
     if (cmd->proc == setCommand) {
         for (int i = 3; i < argc; i++) {
             const char *option = objectGetVal(argv[i]);
             if (!strcasecmp(option, "XX") || !strcasecmp(option, "IFEQ")) {
                 return MODULE_KEY_DOES_NOT_CREATE;
             }
-            if (!strcasecmp(option, "IFNE") && i + 1 < argc) {
+            if (!strcasecmp(option, "IFNE")) {
+                if (i + 1 >= argc) return MODULE_KEY_CREATE_UNKNOWN;
                 i++; // The comparison value may look like another SET option.
                 continue;
             }
-            if (!strcasecmp(option, "KEEPTTL")) {
-                /* A missing replica key has no expiration to keep.  Its complete image must come
-                 * from the scan or a deferred snapshot instead of this command. */
+            if (!strcasecmp(option, "NX") || !strcasecmp(option, "GET")) continue;
+            if (!strcasecmp(option, "KEEPTTL") || !strcasecmp(option, "EX") ||
+                !strcasecmp(option, "PX") || !strcasecmp(option, "EXAT") ||
+                !strcasecmp(option, "PXAT")) {
+                /* A missing replica key has no expiration to keep, and expiry values may be
+                 * relative or already elapsed.  Its complete image must come from the scan or a
+                 * deferred snapshot instead of this command. */
                 return MODULE_KEY_CREATES_REQUIRING_SNAPSHOT;
             }
-            if (!strcasecmp(option, "EX") || !strcasecmp(option, "PX")) {
-                /* Relative expiration starts when the replica replays the command, which can be
-                 * later than the primary write during a full sync.  Preserve the stored absolute
-                 * deadline in an image instead. */
-                return MODULE_KEY_CREATES_REQUIRING_SNAPSHOT;
-            }
-            if ((!strcasecmp(option, "EXAT") || !strcasecmp(option, "PXAT")) && i + 1 < argc) {
-                i++; // Absolute expiry operands may also resemble command options.
-            }
+            /* Unknown or malformed option: leave the command unchanged and let the replica reject
+             * it, but do not treat it as proof that the key was created. */
+            return MODULE_KEY_CREATE_UNKNOWN;
         }
         return MODULE_KEY_CREATES;
     }
 
     if (cmd->proc == setrangeCommand) {
-        /* SETRANGE with an empty value is a no-op when the key is missing. */
-        if (argc > 3 && sdslen(objectGetVal(argv[3])) == 0) return MODULE_KEY_DOES_NOT_CREATE;
+        long long offset;
+        /* Invalid or negative offsets error, and an empty value is a no-op, on a missing key. */
+        if (getLongLongFromObject(argv[2], &offset) != C_OK || offset < 0 ||
+            sdslen(objectGetVal(argv[3])) == 0) {
+            return MODULE_KEY_DOES_NOT_CREATE;
+        }
         return MODULE_KEY_CREATES;
     }
 
-    if (cmd->proc == lpushxCommand || cmd->proc == rpushxCommand) {
-        /* LPUSHX/RPUSHX carry the INSERT flag but are no-ops when the key is missing. */
+    if (cmd->proc == lpushxCommand || cmd->proc == rpushxCommand || cmd->proc == linsertCommand) {
+        /* These carry the INSERT flag but are no-ops when the key is missing. */
         return MODULE_KEY_DOES_NOT_CREATE;
     }
 
-    if (cmd->proc == setexCommand || cmd->proc == psetexCommand || cmd->proc == msetCommand ||
-        cmd->proc == incrCommand || cmd->proc == incrbyCommand || cmd->proc == decrCommand ||
-        cmd->proc == decrbyCommand || cmd->proc == appendCommand) {
+    if (cmd->proc == xgroupCommand) {
+        if (!strcasecmp(objectGetVal(argv[1]), "CREATE")) {
+            if (argc < 5 || argc > 8 || !moduleXgroupCreateIdValid(argv[4])) {
+                return MODULE_KEY_CREATE_UNKNOWN;
+            }
+            bool mkstream = false;
+            for (int i = 5; i < argc;) {
+                if (!strcasecmp(objectGetVal(argv[i]), "MKSTREAM")) {
+                    mkstream = true;
+                    i++;
+                } else if (!strcasecmp(objectGetVal(argv[i]), "ENTRIESREAD") && i + 1 < argc) {
+                    long long entries_read;
+                    if (getLongLongFromObject(argv[i + 1], &entries_read) != C_OK ||
+                        (entries_read < 0 && entries_read != -1)) {
+                        return MODULE_KEY_CREATE_UNKNOWN;
+                    }
+                    i += 2;
+                } else {
+                    return MODULE_KEY_CREATE_UNKNOWN;
+                }
+            }
+            return mkstream ? MODULE_KEY_CREATES : MODULE_KEY_DOES_NOT_CREATE;
+        }
+        if (!strcasecmp(objectGetVal(argv[1]), "CREATECONSUMER")) {
+            return MODULE_KEY_DOES_NOT_CREATE;
+        }
+    }
+
+    if (cmd->proc == incrbyCommand || cmd->proc == decrbyCommand) {
+        long long incr;
+        if (getLongLongFromObject(argv[2], &incr) != C_OK ||
+            (cmd->proc == decrbyCommand && incr == LLONG_MIN)) {
+            return MODULE_KEY_DOES_NOT_CREATE;
+        }
         return MODULE_KEY_CREATES;
     }
 
+    if ((cmd->proc == msetCommand && (argc % 2) == 0) ||
+        (cmd->proc == hsetCommand && (argc % 2) == 1)) {
+        return MODULE_KEY_CREATE_UNKNOWN;
+    }
+
+    /* Commands below always store a complete value on success when the key is missing. */
+    if (cmd->proc == setnxCommand || cmd->proc == setexCommand || cmd->proc == psetexCommand ||
+        cmd->proc == msetCommand || cmd->proc == appendCommand || cmd->proc == incrCommand ||
+        cmd->proc == decrCommand || cmd->proc == lpushCommand || cmd->proc == rpushCommand ||
+        cmd->proc == saddCommand || cmd->proc == hsetCommand || cmd->proc == hsetnxCommand ||
+        cmd->proc == pfaddCommand || (cmd->proc == pfmergeCommand && (flags & CMD_KEY_INSERT))) {
+        return MODULE_KEY_CREATES;
+    }
+
+    /* INSERT must be checked before DELETE/RO: a command may insert into one key and delete from
+     * another, and conditional inserts (SMOVE, LMOVE, HSETEX, MSETNX, RENAMENX, ...) are not proof
+     * of creation. */
+    if (flags & CMD_KEY_INSERT) return MODULE_KEY_CREATE_UNKNOWN;
     if (flags & (CMD_KEY_RM | CMD_KEY_DELETE | CMD_KEY_RO)) return MODULE_KEY_DOES_NOT_CREATE;
-    if (flags & CMD_KEY_INSERT) return MODULE_KEY_CREATES;
     return MODULE_KEY_CREATE_UNKNOWN;
 }
 
@@ -3267,6 +3331,127 @@ static robj **cloneModuleSetReplicationArgv(int argc,
     return newargv;
 }
 
+static bool moduleOptionEquals(robj *arg, const char *option) {
+    return !strcasecmp(objectGetVal(arg), option);
+}
+
+/* XADD with an auto-generated ID or approximate trimming is normally rewritten so replicas get an
+ * explicit ID and an exact trim.  Raw replay of either form can diverge. */
+static bool moduleXaddReplayUnsafe(robj **argv, int argc) {
+    bool approxTrim = false;
+    int i = 2;
+    while (i < argc) {
+        const char *opt = objectGetVal(argv[i]);
+        if (!strcasecmp(opt, "MAXLEN") || !strcasecmp(opt, "MINID")) {
+            i++;
+            if (i < argc) {
+                const char *next = objectGetVal(argv[i]);
+                if (next[0] == '~' && next[1] == '\0') {
+                    approxTrim = true;
+                    i++;
+                } else if (next[0] == '=' && next[1] == '\0') {
+                    i++;
+                }
+            }
+            if (i >= argc) return false;
+            i++; // Skip the trim threshold.
+            continue;
+        }
+        if (!strcasecmp(opt, "LIMIT")) {
+            if (i + 1 >= argc) return false;
+            i += 2;
+            continue;
+        }
+        if (!strcasecmp(opt, "NOMKSTREAM")) {
+            i++;
+            continue;
+        }
+        /* The first non-option argument is the entry ID. */
+        return approxTrim || strchr(opt, '*') != NULL;
+    }
+    return false;
+}
+
+/* Whether replaying the raw module-propagated command could diverge from the primary because its
+ * normal execution rewrites non-deterministic arguments (relative time, random choices, generated
+ * IDs, float text) or because it can block.  These forms terminate the forkless sync instead. */
+static bool moduleCommandReplayIsUnsafe(struct serverCommand *cmd, robj **argv, int argc) {
+    if (cmd->flags & CMD_BLOCKING) return true;
+
+    if (cmd->proc == incrbyfloatCommand || cmd->proc == hincrbyfloatCommand ||
+        cmd->proc == increxCommand || cmd->proc == spopCommand || cmd->proc == hexpireCommand ||
+        cmd->proc == hpexpireCommand) {
+        return true;
+    }
+
+    if (cmd->proc == getexCommand) {
+        for (int i = 2; i < argc; i++) {
+            if (moduleOptionEquals(argv[i], "EX") || moduleOptionEquals(argv[i], "PX")) return true;
+            if (moduleOptionEquals(argv[i], "EXAT") || moduleOptionEquals(argv[i], "PXAT")) {
+                if (i + 1 >= argc) return true;
+                i++;
+            } else if (!moduleOptionEquals(argv[i], "PERSIST")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (cmd->proc == hgetexCommand || cmd->proc == hsetexCommand) {
+        for (int i = 2; i < argc; i++) {
+            if (moduleOptionEquals(argv[i], "FIELDS")) break;
+            if (moduleOptionEquals(argv[i], "EX") || moduleOptionEquals(argv[i], "PX")) return true;
+            if (moduleOptionEquals(argv[i], "EXAT") || moduleOptionEquals(argv[i], "PXAT")) {
+                if (i + 1 >= argc) return true;
+                i++;
+            }
+        }
+        return false;
+    }
+
+    if (cmd->proc == msetexCommand) {
+        long long numkeys;
+        if (argc < 2 || getLongLongFromObject(argv[1], &numkeys) != C_OK || numkeys < 1 ||
+            numkeys > (LLONG_MAX - 2) / 2) {
+            return true;
+        }
+        long long optionStart = 2 + numkeys * 2;
+        if (optionStart > argc) return true;
+        for (int i = (int)optionStart; i < argc; i++) {
+            if (moduleOptionEquals(argv[i], "EX") || moduleOptionEquals(argv[i], "PX")) return true;
+            if (moduleOptionEquals(argv[i], "EXAT") || moduleOptionEquals(argv[i], "PXAT")) {
+                if (i + 1 >= argc) return true;
+                i++;
+            }
+        }
+        return false;
+    }
+
+    if (cmd->proc == restoreCommand) {
+        long long ttl;
+        if (argc < 4 || getLongLongFromObject(argv[2], &ttl) != C_OK || ttl < 0) return true;
+        bool absttl = false;
+        for (int i = 4; i < argc; i++) {
+            if (moduleOptionEquals(argv[i], "REPLACE")) {
+                continue;
+            } else if (moduleOptionEquals(argv[i], "ABSTTL")) {
+                absttl = true;
+            } else if (moduleOptionEquals(argv[i], "IDLETIME") || moduleOptionEquals(argv[i], "FREQ")) {
+                long long value;
+                if (i + 1 >= argc || getLongLongFromObject(argv[i + 1], &value) != C_OK) return true;
+                i++;
+            } else {
+                return true;
+            }
+        }
+        return ttl > 0 && !absttl;
+    }
+
+    if (cmd->proc == xaddCommand) return moduleXaddReplayUnsafe(argv, argc);
+
+    return false;
+}
+
 // PUBLIC API
 void bgIteration_handleCommandReplication(int dbid,
                                           struct serverCommand *cmd,
@@ -3351,7 +3536,9 @@ void bgIteration_handleCommandReplication(int dbid,
     moduleSetRelativeExpire setRelativeExpire = {.optionIndex = -1};
     moduleExpireRewrite expireRewrite = {0};
     moduleExpireRewrite setexRewrite = {0};
+    bool unsafeReplay = false;
     if (!useReplicationFlags && modulePropagation) {
+        unsafeReplay = moduleCommandReplayIsUnsafe(cmd, argv, argc);
         if (cmd->proc == setCommand) {
             setRelativeExpire = parseModuleSetRelativeExpire(argv, argc);
         } else if (cmd->proc == expireCommand || cmd->proc == pexpireCommand) {
@@ -3782,6 +3969,14 @@ void bgIteration_handleCommandReplication(int dbid,
             (setRelativeExpire.convertFailed || expireRewrite.convertFailed || setexRewrite.convertFailed)) {
             serverLog(LL_WARNING,
                       "Forkless sync %s terminated: module propagated command '%s' with an unconvertible relative expiration in db %d",
+                      it->name, cmd->fullname, dbid);
+            bgIteratorTerminate(it);
+            continue;
+        }
+
+        if (replicate && unsafeReplay) {
+            serverLog(LL_WARNING,
+                      "Forkless sync %s terminated: module propagated command '%s' cannot be safely replayed in db %d",
                       it->name, cmd->fullname, dbid);
             bgIteratorTerminate(it);
             continue;

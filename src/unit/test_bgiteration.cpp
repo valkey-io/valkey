@@ -924,7 +924,7 @@ class BgIterationTest : public ::testing::Test {
     // During testing, we create some fake commands.  This checks if the command is real or fake.
     //  A fake command is dynamically allocated and can be freed.  Real commands are static.
     bool isRealValkeyCommand(struct serverCommand *cmd) {
-        return lookupCommandByCString(cmd->declared_name);
+        return lookupCommandByCString(cmd->declared_name) || lookupCommandByCString(cmd->fullname);
     }
 
 
@@ -1200,6 +1200,14 @@ class BgIterationTest : public ::testing::Test {
     }
 
 
+    client *getSubcommandClient(int dbid, const char *cmdName, const char *args[], int numArgs) {
+        client *cmdClient = getCommandClient(dbid, cmdName, args, numArgs);
+        cmdClient->cmd = lookupCommandOrOriginal(cmdClient->argv, cmdClient->argc);
+        assert(cmdClient->cmd != nullptr);
+        return cmdClient;
+    }
+
+
     // Simulate a module propagating a write from a timer/callback outside call().
     void simulateModulePropagation(client *cmdClient) {
         ASSERT_EQ(server.in_call, 0);
@@ -1266,10 +1274,86 @@ class BgIterationTest : public ::testing::Test {
     void expectTerminated(bgIterator *iter) {
         bgIteratorItem *item = bgIteratorRead(iter);
         EXPECT_EQ(item->type, BGITERATOR_ITEM_TERMINATED);
+        int oldCleanupCount = cleanupCount;
         bgIteratorClose(iter);
         bgIteration_feedIterators();
-        EXPECT_EQ(cleanupCount, 1);
+        EXPECT_EQ(cleanupCount, oldCleanupCount + 1);
         EXPECT_TRUE(cleanupTerminated);
+    }
+
+
+    // Expect a replicated command on a missing key to be replayed while the later local create is
+    // delivered as a deferred snapshot.
+    void expectMissingKeyReplaySnapshotsLocalCreate(client *cmd) {
+        bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+        simpleDelItem(0); // B0 is missing when the iterator starts.
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+        simulateModulePropagation(cmd);
+        addKeyToDb(0, keyStr(0), "new");
+
+        bgIteration_flushDeferredModuleWrites();
+        expectReadKey(it, 2);
+        expectReadReplication(it, cmd);
+        expectReadExpeditedKey(it, 0, "new");
+        expectReadKeySequence(it, 3, LAST_ITEM);
+        expectReadComplete(it);
+        freeTestClient(cmd);
+    }
+
+
+    // Expect a command on a missing key with unknown creation behavior to terminate when the
+    // module creates the key locally during the same execution unit.
+    void expectMissingKeyReplayTerminatesOnCreate(client *cmd) {
+        simpleDelItem(0); // B0 is missing when the iterator starts.
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKeySequence(it, 1, 5); // H0 is represented; B0 is still missing on the replica.
+
+        simulateModulePropagation(cmd);
+        EXPECT_FALSE(bgIteratorIsTerminating(it));
+        addKeyToDb(0, keyStr(0), "new");
+
+        expectTerminated(it);
+        freeTestClient(cmd);
+    }
+
+
+    // Expect an unconditional creator on a missing key to be replayed directly, representing the
+    // later local create without emitting a duplicate image.
+    void expectMissingKeyReplayRepresentsCreate(client *cmd) {
+        simpleDelItem(0); // B0 is missing when the iterator starts.
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+        simulateModulePropagation(cmd);
+        EXPECT_FALSE(bgIteratorIsTerminating(it));
+        addKeyToDb(0, keyStr(0), "new");
+        bgIteration_flushDeferredModuleWrites();
+
+        expectReadKey(it, 2);
+        expectReadReplication(it, cmd);
+        expectReadKeySequence(it, 3, LAST_ITEM);
+        expectReadComplete(it);
+        freeTestClient(cmd);
+    }
+
+
+    // Expect a command on an already-represented key to terminate because replaying its raw
+    // arguments would be non-deterministic or relative to the replica's clock.
+    void expectRepresentedKeyReplayTerminates(client *cmd) {
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKey(it, 0);
+        expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+        simulateModulePropagation(cmd);
+        EXPECT_TRUE(bgIteratorIsTerminating(it));
+        expectTerminated(it);
+        freeTestClient(cmd);
     }
 };
 
@@ -4621,6 +4705,211 @@ TEST_F(BgIterationTest, modulePropagationUnknownCreateRedactsKeyInLog_eventual) 
     EXPECT_NE(strstr(logbuf, "module created key"), NULL);
     EXPECT_EQ(strstr(logbuf, keyStr(0)), NULL);
     EXPECT_NE(strstr(logbuf, "*redacted*"), NULL);
+}
+
+
+// SET with an absolute deadline can already be expired and does not guarantee creation of a
+// missing key.  Defer its final image instead of marking the replica key represented.
+TEST_F(BgIterationTest, modulePropagationSetAbsoluteExpireMissingKeySnapshotsCreate_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *setArgs[] = {keyStr(0), "new", "PXAT", "123456"};
+    client *set = getCommandClient(0, "set", setArgs, 4);
+    simulateModulePropagation(set);
+    addKeyToDb(0, keyStr(0), "new");
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadExpeditedKey(it, 0, "new");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(set);
+}
+
+
+// LINSERT carries INSERT but leaves a missing key absent.  Replay it, then deliver the local
+// create as a deferred snapshot.
+TEST_F(BgIterationTest, modulePropagationLinsertMissingKeySnapshotsLocalCreate_eventual) {
+    const char *linsertArgs[] = {keyStr(0), "BEFORE", "pivot", "elem"};
+    expectMissingKeyReplaySnapshotsLocalCreate(
+        getCommandClient(0, "linsert", linsertArgs, 4));
+}
+
+
+// PFMERGE only creates its destination.  A missing source remains absent on the replica, so a
+// later local create of that source must be snapshotted.
+TEST_F(BgIterationTest, modulePropagationPfmergeSourceMissingKeySnapshotsLocalCreate_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(1); // Source B1 is missing when the iterator starts; destination B0 exists.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 2); // B bucket passed; B1 is missing.
+
+    const char *pfmergeArgs[] = {keyStr(0), keyStr(1)};
+    client *pfmerge = getCommandClient(0, "pfmerge", pfmergeArgs, 2);
+    simulateModulePropagation(pfmerge);
+    addKeyToDb(0, keyStr(1), "new");
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 3);
+    expectReadKey(it, 4);
+    expectReadReplication(it, pfmerge);
+    expectReadExpeditedKey(it, 1, "new");
+    expectReadKeySequence(it, 5, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(pfmerge);
+}
+
+
+// XGROUP CREATE without MKSTREAM errors when the stream is missing; XGROUP CREATECONSUMER
+// requires an existing stream.  Neither creates the key, so the local create must be snapshotted.
+TEST_F(BgIterationTest, modulePropagationXgroupCreateWithoutMkstreamSnapshotsLocalCreate_eventual) {
+    const char *xgroupArgs[] = {"CREATE", keyStr(0), "g", "$"};
+    expectMissingKeyReplaySnapshotsLocalCreate(
+        getSubcommandClient(0, "xgroup", xgroupArgs, 4));
+}
+
+
+TEST_F(BgIterationTest, modulePropagationXgroupCreateconsumerMissingKeySnapshotsLocalCreate_eventual) {
+    const char *xgroupArgs[] = {"CREATECONSUMER", keyStr(0), "g", "consumer"};
+    expectMissingKeyReplaySnapshotsLocalCreate(
+        getSubcommandClient(0, "xgroup", xgroupArgs, 4));
+}
+
+
+// Conditional INSERT commands can leave a missing destination absent.  A local create after
+// propagating one must terminate rather than skip its image.
+TEST_F(BgIterationTest, modulePropagationConditionalInsertMissingKeyTerminatesOnCreate_eventual) {
+    const char *smoveArgs[] = {keyStr(5), keyStr(0), "member"};
+    expectMissingKeyReplayTerminatesOnCreate(getCommandClient(0, "smove", smoveArgs, 3));
+
+    const char *lmoveArgs[] = {keyStr(5), keyStr(0), "LEFT", "RIGHT"};
+    expectMissingKeyReplayTerminatesOnCreate(getCommandClient(0, "lmove", lmoveArgs, 4));
+
+    const char *rpoplpushArgs[] = {keyStr(5), keyStr(0)};
+    expectMissingKeyReplayTerminatesOnCreate(
+        getCommandClient(0, "rpoplpush", rpoplpushArgs, 2));
+
+    const char *hsetexArgs[] = {keyStr(0), "XX", "FIELDS", "1", "f", "v"};
+    expectMissingKeyReplayTerminatesOnCreate(getCommandClient(0, "hsetex", hsetexArgs, 6));
+
+    const char *msetnxArgs[] = {keyStr(0), "new"};
+    expectMissingKeyReplayTerminatesOnCreate(getCommandClient(0, "msetnx", msetnxArgs, 2));
+
+    const char *renamenxArgs[] = {keyStr(5), keyStr(0)};
+    expectMissingKeyReplayTerminatesOnCreate(
+        getCommandClient(0, "renamenx", renamenxArgs, 2));
+
+    const char *xgroupBadIdArgs[] = {"CREATE", keyStr(0), "g", "not-an-id", "MKSTREAM"};
+    expectMissingKeyReplayTerminatesOnCreate(
+        getSubcommandClient(0, "xgroup", xgroupBadIdArgs, 5));
+
+    const char *xgroupBadOptionArgs[] = {"CREATE", keyStr(0), "g", "$", "MKSTREAM", "BOGUS"};
+    expectMissingKeyReplayTerminatesOnCreate(
+        getSubcommandClient(0, "xgroup", xgroupBadOptionArgs, 6));
+}
+
+
+// Explicit unconditional creators still represent a missing key directly.
+TEST_F(BgIterationTest, modulePropagationUnconditionalCreatorsRepresentMissingKey_eventual) {
+    const char *hsetArgs[] = {keyStr(0), "f", "v"};
+    expectMissingKeyReplayRepresentsCreate(getCommandClient(0, "hset", hsetArgs, 3));
+
+    const char *saddArgs[] = {keyStr(0), "m"};
+    expectMissingKeyReplayRepresentsCreate(getCommandClient(0, "sadd", saddArgs, 2));
+
+    const char *lpushArgs[] = {keyStr(0), "e"};
+    expectMissingKeyReplayRepresentsCreate(getCommandClient(0, "lpush", lpushArgs, 2));
+
+    const char *setnxArgs[] = {keyStr(0), "v"};
+    expectMissingKeyReplayRepresentsCreate(getCommandClient(0, "setnx", setnxArgs, 2));
+
+    const char *xgroupArgs[] = {"CREATE", keyStr(0), "g", "$", "MKSTREAM"};
+    expectMissingKeyReplayRepresentsCreate(getSubcommandClient(0, "xgroup", xgroupArgs, 5));
+
+    const char *xgroupEntriesArgs[] = {"CREATE", keyStr(0), "g", "$",
+                                       "ENTRIESREAD", "5", "MKSTREAM"};
+    expectMissingKeyReplayRepresentsCreate(
+        getSubcommandClient(0, "xgroup", xgroupEntriesArgs, 7));
+}
+
+
+// Blocking commands cannot be replayed inline by the RDB loader.
+TEST_F(BgIterationTest, modulePropagationBlockingCommandTerminates_eventual) {
+    const char *blmoveArgs[] = {keyStr(0), keyStr(1), "LEFT", "RIGHT", "0"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "blmove", blmoveArgs, 5));
+}
+
+
+// Raw replay of commands whose normal propagation rewrites relative time, generated IDs, random
+// choices, float text, or blocking behavior cannot be reproduced on the replica.
+TEST_F(BgIterationTest, modulePropagationUnsafeReplayTerminates_eventual) {
+    const char *getexArgs[] = {keyStr(0), "EX", "10"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "getex", getexArgs, 3));
+
+    const char *hgetexArgs[] = {keyStr(0), "EX", "10", "FIELDS", "1", "f"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "hgetex", hgetexArgs, 6));
+
+    const char *hsetexArgs[] = {keyStr(0), "EX", "10", "FIELDS", "1", "f", "v"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "hsetex", hsetexArgs, 7));
+
+    const char *msetexArgs[] = {"1", keyStr(0), "v", "EX", "10"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "msetex", msetexArgs, 5));
+
+    const char *increxArgs[] = {keyStr(0), "EX", "10"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "increx", increxArgs, 3));
+
+    const char *restoreArgs[] = {keyStr(0), "60", "payload"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "restore", restoreArgs, 3));
+
+    const char *xaddArgs[] = {keyStr(0), "*", "f", "v"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "xadd", xaddArgs, 4));
+
+    const char *incrbyfloatArgs[] = {keyStr(0), "1.5"};
+    expectRepresentedKeyReplayTerminates(
+        getCommandClient(0, "incrbyfloat", incrbyfloatArgs, 2));
+
+    const char *spopArgs[] = {keyStr(0)};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "spop", spopArgs, 1));
+
+    const char *hexpireArgs[] = {keyStr(0), "10", "FIELDS", "1", "f"};
+    expectRepresentedKeyReplayTerminates(getCommandClient(0, "hexpire", hexpireArgs, 5));
+}
+
+
+// Absolute expiration forms and PERSIST remain safe to replay for represented keys.
+TEST_F(BgIterationTest, modulePropagationAbsoluteExpireReplayAllowed_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    const char *getexArgs[] = {keyStr(0), "PERSIST"};
+    client *getex = getCommandClient(0, "getex", getexArgs, 2);
+    simulateModulePropagation(getex);
+
+    const char *msetexArgs[] = {"1", keyStr(0), "v", "PXAT", "123456"};
+    client *msetex = getCommandClient(0, "msetex", msetexArgs, 5);
+    simulateModulePropagation(msetex);
+
+    const char *restoreArgs[] = {keyStr(0), "123456", "payload", "ABSTTL"};
+    client *restore = getCommandClient(0, "restore", restoreArgs, 4);
+    simulateModulePropagation(restore);
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, getex);
+    expectReadReplication(it, msetex);
+    expectReadReplication(it, restore);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(getex);
+    freeTestClient(msetex);
+    freeTestClient(restore);
 }
 
 

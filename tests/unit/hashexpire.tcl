@@ -5984,6 +5984,7 @@ start_server {tags {"hashexpire external:skip"}} {
 
             test "SORT GET/BY expired hash field STORE matches on replica - $encoding" {
                 $primary flushall
+                $primary set d_get old_val px 10
                 $primary rpush src a b
                 $primary hset h_a f 1
                 $primary hset h_b f 2
@@ -6031,10 +6032,26 @@ start_server {tags {"hashexpire external:skip"}} {
                 assert_equal val_79 [$replica lindex d_batch 79]
             }
         }
+
+        test "SORT STORE without volatile hash fields propagates verbatim SORT" {
+            $primary flushall
+            $primary rpush src a b
+            $primary hset h_b f 2
+            wait_for_ofs_sync $primary $replica
+
+            set repl [attach_to_replication_stream_on_connection -1]
+            test_defer { close_replication_stream $repl }
+
+            assert_equal 2 [$primary sort src by nosort get {h_*->f} store d_plain]
+            assert_replication_stream $repl {
+                {select *}
+                {sort src by nosort get {h_*->f} store d_plain}
+            }
+        }
     }
 }
 
-start_server {tags {"hashexpire external:skip"} overrides {appendonly yes appendfsync always}} {
+start_server {tags {"hashexpire needs:debug external:skip"} overrides {appendonly yes appendfsync always}} {
     r debug set-active-expire 0
 
     test "SORT GET/BY expired hash field STORE survives AOF reload" {

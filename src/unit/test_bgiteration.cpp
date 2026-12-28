@@ -526,6 +526,35 @@ class BgIterationTest : public ::testing::Test {
     }
 
 
+    // Test expects a SET replication item whose EX/PX option at optionIndex was rewritten to the
+    // primary's absolute PXAT deadline.  The original command arguments must remain untouched.
+    void expectReadSetReplicationWithDeadline(bgIterator *iter,
+                                              client *c,
+                                              int optionIndex,
+                                              long long expectedDeadline) {
+        bgIteration_feedIterators();
+        bgIteratorItem *item = bgIteratorRead(iter);
+        bgIteration_feedIterators();
+
+        ASSERT_EQ(item->type, BGITERATOR_ITEM_REPLICATION);
+        EXPECT_EQ(item->dbid, c->db->id);
+        EXPECT_EQ(item->u.repl.cmd, c->cmd);
+        ASSERT_EQ(item->u.repl.argc, c->argc);
+        for (int i = 0; i < c->argc; i++) {
+            if (i == optionIndex) {
+                EXPECT_THAT(item->u.repl.argv[i], robjEqualsStr("PXAT"));
+            } else if (i == optionIndex + 1) {
+                long long deadline = 0;
+                ASSERT_EQ(getLongLongFromObject(item->u.repl.argv[i], &deadline), C_OK);
+                EXPECT_EQ(deadline, expectedDeadline);
+            } else {
+                EXPECT_STREQ(static_cast<char *>(objectGetVal(item->u.repl.argv[i])),
+                             static_cast<char *>(objectGetVal(c->argv[i])));
+            }
+        }
+    }
+
+
     // We expect to read a MULTI command which should have been inserted.
     void expectReadMultiReplication(bgIterator *iter) {
         bgIteration_feedIterators();
@@ -4075,6 +4104,66 @@ TEST_F(BgIterationTest, modulePropagationSetRelativeExpireDefersCreatedKey_event
 }
 
 
+// A represented key is updated by replaying the SET directly, so its relative expiration must
+// also be converted to the primary's absolute deadline.  PX conversion uses milliseconds.
+TEST_F(BgIterationTest, modulePropagationSetRelativeExpireRepresentedKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    mstime_t previousSnapshot = server.cmd_time_snapshot;
+    server.cmd_time_snapshot = mstime();
+
+    const char *setExArgs[] = {keyStr(0), "new", "EX", "60"};
+    client *setEx = getCommandClient(0, "set", setExArgs, 4);
+    simulateModulePropagation(setEx);
+
+    const char *setPxArgs[] = {keyStr(0), "newer", "PX", "1500"};
+    client *setPx = getCommandClient(0, "set", setPxArgs, 4);
+    simulateModulePropagation(setPx);
+
+    const char *setOptionOrderArgs[] = {keyStr(0), "newest", "XX", "EX", "120"};
+    client *setOptionOrder = getCommandClient(0, "set", setOptionOrderArgs, 5);
+    simulateModulePropagation(setOptionOrder);
+
+    expectReadKey(it, 2);
+    expectReadSetReplicationWithDeadline(it, setEx, 3, server.cmd_time_snapshot + 60000);
+    expectReadSetReplicationWithDeadline(it, setPx, 3, server.cmd_time_snapshot + 1500);
+    expectReadSetReplicationWithDeadline(it, setOptionOrder, 4, server.cmd_time_snapshot + 120000);
+    EXPECT_THAT(setEx->argv[3], robjEqualsStr("EX"));
+    EXPECT_THAT(setEx->argv[4], robjEqualsStr("60"));
+    EXPECT_THAT(setPx->argv[3], robjEqualsStr("PX"));
+    EXPECT_THAT(setPx->argv[4], robjEqualsStr("1500"));
+    EXPECT_THAT(setOptionOrder->argv[4], robjEqualsStr("EX"));
+    EXPECT_THAT(setOptionOrder->argv[5], robjEqualsStr("120"));
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    server.cmd_time_snapshot = previousSnapshot;
+    freeTestClient(setEx);
+    freeTestClient(setPx);
+    freeTestClient(setOptionOrder);
+}
+
+
+// If a relative expiration on a represented key cannot be converted safely, terminate the sync
+// instead of replaying the relative expiration against the replica's later clock.
+TEST_F(BgIterationTest, modulePropagationSetUnconvertibleRelativeExpireTerminates_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    const char *setArgs[] = {keyStr(0), "new", "EX", "not-a-number"};
+    client *set = getCommandClient(0, "set", setArgs, 4);
+    simulateModulePropagation(set);
+
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    expectTerminated(it);
+    freeTestClient(set);
+}
+
+
 // Replicate-before-create has the same requirement: SET KEEPTTL would make an unexpired replica
 // key, so suppress it and deliver the local key's final value and expiration as a snapshot.
 TEST_F(BgIterationTest, modulePropagationReplicateBeforeSetKeepTtlDefersCreatedKey_eventual) {
@@ -4695,6 +4784,52 @@ TEST_F(BgIterationTest, modulePropagationDeleteFlagMissingKeySnapshotsLocalCreat
     expectReadKeySequence(it, 3, LAST_ITEM);
     expectReadComplete(it);
     freeTestClient(hdel);
+}
+
+
+// SETRANGE with an empty value does not create a missing key, so its propagation must not record
+// the key as present on the replica.  A later local create still needs its deferred snapshot.
+TEST_F(BgIterationTest, modulePropagationEmptySetrangeMissingKeySnapshotsLocalCreate_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *setrangeArgs[] = {keyStr(0), "0", ""};
+    client *setrange = getCommandClient(0, "setrange", setrangeArgs, 3);
+    simulateModulePropagation(setrange); // Empty SETRANGE is a no-op on the missing replica key.
+    addKeyToDb(0, keyStr(0), "11");      // Local create afterwards must be snapshotted.
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadReplication(it, setrange);
+    expectReadExpeditedKey(it, 0, "11");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(setrange);
+}
+
+
+// A non-empty SETRANGE creates the missing key on the replica, so the local create is represented
+// by the replicated command and must not be emitted as a second image.
+TEST_F(BgIterationTest, modulePropagationSetrangeCreatesMissingKey_eventual) {
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *setrangeArgs[] = {keyStr(0), "0", "x"};
+    client *setrange = getCommandClient(0, "setrange", setrangeArgs, 3);
+    simulateModulePropagation(setrange); // Non-empty SETRANGE creates the missing key.
+    addKeyToDb(0, keyStr(0), "x");       // Local create is represented by the command.
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadReplication(it, setrange);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(setrange);
 }
 
 

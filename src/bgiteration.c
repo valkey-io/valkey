@@ -656,9 +656,14 @@ static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, 
         return MODULE_KEY_CREATES;
     }
 
+    if (cmd->proc == setrangeCommand) {
+        /* SETRANGE with an empty value is a no-op when the key is missing. */
+        if (argc > 3 && sdslen(objectGetVal(argv[3])) == 0) return MODULE_KEY_DOES_NOT_CREATE;
+        return MODULE_KEY_CREATES;
+    }
+
     if (cmd->proc == msetCommand || cmd->proc == incrCommand || cmd->proc == incrbyCommand ||
-        cmd->proc == decrCommand || cmd->proc == decrbyCommand || cmd->proc == appendCommand ||
-        cmd->proc == setrangeCommand) {
+        cmd->proc == decrCommand || cmd->proc == decrbyCommand || cmd->proc == appendCommand) {
         return MODULE_KEY_CREATES;
     }
 
@@ -3024,6 +3029,61 @@ bool bgIteration_blockClientIfRequired(client *c) {
 }
 
 
+typedef struct {
+    bool convertFailed;
+    int optionIndex;
+    int valueIndex;
+    mstime_t deadline;
+} moduleSetRelativeExpire;
+
+/* Convert a module-propagated SET's relative EX/PX expiration to the absolute deadline the
+ * primary stores.  Replaying the relative expiration on a replica would start the timeout when
+ * the replica executes the inline command, potentially much later during a full sync. */
+static moduleSetRelativeExpire parseModuleSetRelativeExpire(robj **argv, int argc) {
+    moduleSetRelativeExpire result = {.optionIndex = -1, .valueIndex = -1};
+    for (int i = 3; i < argc; i++) {
+        const char *option = objectGetVal(argv[i]);
+        if (!strcasecmp(option, "IFEQ") || !strcasecmp(option, "IFNE")) {
+            if (i + 1 < argc) i++; // The comparison value may look like another SET option.
+            continue;
+        }
+        if (!strcasecmp(option, "EXAT") || !strcasecmp(option, "PXAT")) {
+            if (i + 1 < argc) i++; // Absolute expiry operands may also resemble SET options.
+            continue;
+        }
+        if (!strcasecmp(option, "EX") || !strcasecmp(option, "PX")) {
+            long long relativeMs;
+            if (i + 1 >= argc || getLongLongFromObject(argv[i + 1], &relativeMs) != C_OK ||
+                relativeMs <= 0) {
+                result.convertFailed = true;
+                return result;
+            }
+            bool seconds = !strcasecmp(option, "EX");
+            if (seconds && relativeMs > LLONG_MAX / 1000) {
+                result.convertFailed = true;
+                return result;
+            }
+            if (seconds) relativeMs *= 1000;
+            mstime_t basetime = commandTimeSnapshot();
+            if (relativeMs > LLONG_MAX - basetime) {
+                result.convertFailed = true;
+                return result;
+            }
+            result.optionIndex = i;
+            result.valueIndex = i + 1;
+            result.deadline = basetime + relativeMs;
+            return result;
+        }
+        if (!strcasecmp(option, "NX") || !strcasecmp(option, "XX") ||
+            !strcasecmp(option, "GET") || !strcasecmp(option, "KEEPTTL")) {
+            continue;
+        }
+        /* Unknown option: leave the command unchanged and let the replica reject it. */
+        break;
+    }
+    return result;
+}
+
 // PUBLIC API
 void bgIteration_handleCommandReplication(int dbid,
                                           struct serverCommand *cmd,
@@ -3103,6 +3163,11 @@ void bgIteration_handleCommandReplication(int dbid,
             }
         }
         getKeysFreeResult(&specs);
+    }
+
+    moduleSetRelativeExpire setRelativeExpire = {.optionIndex = -1, .valueIndex = -1};
+    if (!useReplicationFlags && modulePropagation && cmd->proc == setCommand) {
+        setRelativeExpire = parseModuleSetRelativeExpire(argv, argc);
     }
 
     /* In the case that a key is touched in a different DB (COPY/MOVE) the key is recorded as
@@ -3522,6 +3587,14 @@ void bgIteration_handleCommandReplication(int dbid,
             }
         }
 
+        if (replicate && setRelativeExpire.convertFailed) {
+            serverLog(LL_WARNING,
+                      "Forkless sync %s terminated: module propagated SET with an unconvertible relative expiration in db %d",
+                      it->name, dbid);
+            bgIteratorTerminate(it);
+            continue;
+        }
+
         if (replicate) {
             /* We will replicate the command in these cases:
              * 1) For consistent iteration - it->cur_cmd_may_replicate is always true
@@ -3537,6 +3610,14 @@ void bgIteration_handleCommandReplication(int dbid,
             item->dbid = dbid;
             item->u.repl.cmd = cmd;
             item->u.repl.argv = cloneRobjArray(argc, argv);
+            if (setRelativeExpire.optionIndex >= 0) {
+                decrRefCount(item->u.repl.argv[setRelativeExpire.optionIndex]);
+                item->u.repl.argv[setRelativeExpire.optionIndex] = shared.pxat;
+                incrRefCount(shared.pxat);
+                decrRefCount(item->u.repl.argv[setRelativeExpire.valueIndex]);
+                item->u.repl.argv[setRelativeExpire.valueIndex] =
+                    createStringObjectFromLongLongWithSds(setRelativeExpire.deadline);
+            }
             item->u.repl.argc = argc;
             item->u.repl.replication_size = replicationItemSize(item);
             bufferedReplicationBytes += item->u.repl.replication_size;

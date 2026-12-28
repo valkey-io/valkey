@@ -498,3 +498,14 @@ proc wait_for_slot_state {srv_idx pattern} {
         fail "incorrect slot state on R $srv_idx: expected $pattern; got [get_open_slots $srv_idx]"
     }
 }
+
+# Return the content of every incr AOF file of cluster node $n.
+proc read_incr_aofs {n} {
+    set dir [lindex [R $n config get dir] 1]
+    set aofdir [lindex [R $n config get appenddirname] 1]
+    set content ""
+    foreach f [lsort [glob -nocomplain [file join $dir $aofdir *.incr.aof]]] {
+        append content [read_binary_file $f]
+    }
+    return $content
+}

@@ -543,4 +543,57 @@ start_cluster 1 0 [list config_lines $modules] {
     }
 }
 
+start_cluster 1 1 [list config_lines [list loadmodule $testmodule_blockedclient]] {
+    # The flush is recorded with or without '!', so both forms are refused.
+    foreach {mcmd cmd} {
+        do_rm_call_async_nowrite {cluster reset}
+        do_rm_call_async_nowrite {cluster replicate no one}
+        do_rm_call_async_nowrite_no_replicate {cluster reset}
+        do_rm_call_async_nowrite_no_replicate {cluster replicate no one}
+    } {
+        test "An async module call ($mcmd) of $cmd on a paused replica is refused, not dropped" {
+            R 1 client pause 60000 write
+            test_defer {catch {R 1 client unpause}}
+            set before [cmdrstat $mcmd [Rn 1]]
+            set rd [valkey_deferring_client -1]
+            test_defer {$rd close}
+            $rd $mcmd {*}$cmd
+            # A blocked command is counted only when it is unblocked.
+            wait_for_condition 50 100 {
+                [cmdrstat $mcmd [Rn 1]] ne $before
+            } else {
+                fail "the module call did not complete (postponed)"
+            }
+            assert_error "*can't be postponed while client writes are paused*" {$rd read}
+            assert_equal OK [R 1 client unpause]
+            assert_equal slave [s -1 role]
+        }
+    }
+}
+
+# A module call without '!' still empties the node, so the flush must reach the AOF
+# and the backlog: otherwise a restart from the AOF brings the keys back.
+foreach ::nr_cmd {{cluster reset} {cluster replicate no one}} {
+    start_cluster 1 1 [list config_lines [list loadmodule $testmodule_blockedclient] overrides {appendonly yes appendfsync always}] {
+        test "A module call of $::nr_cmd without '!' on a replica records the flush" {
+            R 0 set foo bar
+            R 0 function load {#!lua name=nrlib
+                redis.register_function('nrf', function() return 1 end)}
+            wait_for_ofs_sync [Rn 0] [Rn 1]
+            assert_equal 1 [llength [R 1 function list]]
+            set old_offset [status [Rn 1] master_repl_offset]
+            assert_equal OK [R 1 do_rm_call_async_nowrite_no_replicate {*}$::nr_cmd]
+            assert_equal master [s -1 role]
+            assert_equal 0 [R 1 dbsize]
+            assert_morethan [status [Rn 1] master_repl_offset] $old_offset
+
+            assert {[regexp -nocase {\$8\r\nflushall\r\n} [read_incr_aofs 1]]}
+
+            restart_server -1 true false
+            assert_equal 0 [R 1 dbsize]
+            assert_equal 0 [llength [R 1 function list]] "the function library came back after the restart"
+        }
+    }
+}
+
 } ;# end tag

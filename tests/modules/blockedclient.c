@@ -345,7 +345,8 @@ int do_rm_call_async(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc){
 
     format[format_len++] = 'E';
     format[format_len++] = 'v';
-    if (strcasecmp(invoked_cmd, "do_rm_call_async_no_replicate") != 0) {
+    if (strcasecmp(invoked_cmd, "do_rm_call_async_no_replicate") != 0 &&
+        strcasecmp(invoked_cmd, "do_rm_call_async_nowrite_no_replicate") != 0) {
         /* Notice, without the '!' flag we will have inconsistency between master and replica.
          * This is used only to check '!' flag correctness on blocked commands. */
         format[format_len++] = '!';
@@ -1118,6 +1119,15 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx, "do_rm_call_async_no_replicate", do_rm_call_async,
                                   "write", 0, 0, 0) == VALKEYMODULE_ERR)
             return VALKEYMODULE_ERR;
+
+    /* No "write" flag: a client write pause does not postpone the module command itself. */
+    if (ValkeyModule_CreateCommand(ctx, "do_rm_call_async_nowrite", do_rm_call_async,
+                                  "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "do_rm_call_async_nowrite_no_replicate", do_rm_call_async,
+                                  "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "do_rm_call_fire_and_forget", do_rm_call_async_fire_and_forget,
                                   "write", 0, 0, 0) == VALKEYMODULE_ERR)

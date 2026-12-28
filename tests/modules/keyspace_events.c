@@ -80,9 +80,29 @@ static void KeySpace_RecreateKeyJob(ValkeyModuleCtx *ctx, void *pd) {
     ValkeyModule_FreeString(ctx, val);
 }
 
+/* Same as KeySpace_RecreateKeyJob, but writes the key into db 1. */
+static void KeySpace_RecreateKeyInDb1Job(ValkeyModuleCtx *ctx, void *pd) {
+    int orig_db = ValkeyModule_GetSelectedDb(ctx);
+    if (ValkeyModule_SelectDb(ctx, 1) != VALKEYMODULE_OK) return;
+    KeySpace_RecreateKeyJob(ctx, pd);
+    ValkeyModule_SelectDb(ctx, orig_db);
+}
+
 static int KeySpace_NotificationGeneric(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
     VALKEYMODULE_NOT_USED(type);
     const char *key_str = ValkeyModule_StringPtrLen(key, NULL);
+    if (strncmp(key_str, "recreatedb1_", 12) == 0 && strcmp(event, "del") == 0) {
+        /* When 'recreatedb1_<x>' is deleted, write 'recreated_<x>' into db 1
+         * once the notification is done: a write into the same slot of
+         * another database than the one of the deleted key. */
+        if (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_PRIMARY) {
+            ValkeyModuleString *new_key = ValkeyModule_CreateStringPrintf(NULL, "recreated_%s", key_str + 12);
+            if (ValkeyModule_AddPostNotificationJob(ctx, KeySpace_RecreateKeyInDb1Job, new_key, KeySpace_RecreateKeyFreePD) == VALKEYMODULE_ERR) {
+                KeySpace_RecreateKeyFreePD(new_key);
+            }
+        }
+        return VALKEYMODULE_OK;
+    }
     if (strncmp(key_str, "recreate_", 9) == 0 && strcmp(event, "del") == 0) {
         /* When 'recreate_<x>' is deleted, write 'recreated_<x>' once the
          * notification is done. With a hash tag in <x> both keys are in the

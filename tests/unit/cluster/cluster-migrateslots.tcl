@@ -972,27 +972,33 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
         assert_match "OK" [R 2 CLUSTER CANCELSLOTMIGRATIONS]
         R 2 CONFIG SET rdb-key-save-delay 0
         wait_for_migration_field 0 $jobname state failed
+        wait_for_countkeysinslot 0 16383 0
+        wait_for_countkeysinslot 3 16383 0
+
+        # Node 0 has dropped what it imported, so anything it propagated for
+        # that is ahead of this FLUSHDB in its replication stream. Use it as an
+        # end marker so we can verify the whole cleanup.
+        assert_match "OK" [R 0 FLUSHDB SYNC]
 
         # The target drops what it imported with a single CLUSTER FLUSHSLOT.
+        set flushslots {}
         set found_individual_dels 0
         while 1 {
             set cmd [read_from_replication_stream $repl]
             if {$cmd eq ""} {
-                fail "Timed out waiting for CLUSTER FLUSHSLOT in the replication stream of node 0"
+                fail "Timed out waiting for the FLUSHDB marker in the replication stream of node 0"
             }
             set cmdname [lindex $cmd 0]
+            if {$cmdname eq "flushdb"} break
             if {$cmdname eq "cluster" && [string equal -nocase [lindex $cmd 1] "flushslot"]} {
-                assert_equal {16383 ASYNC} [lrange $cmd 2 end]
-                break
+                lappend flushslots [lrange $cmd 2 end]
             } elseif {$cmdname eq "del" || $cmdname eq "unlink"} {
                 incr found_individual_dels
             }
         }
+        assert_equal {{16383 ASYNC}} $flushslots
         assert_equal 0 $found_individual_dels
         close_replication_stream $repl
-
-        wait_for_countkeysinslot 0 16383 0
-        wait_for_countkeysinslot 3 16383 0
 
         # Cleanup for next test
         assert_match "OK" [R 2 FLUSHDB SYNC]
@@ -3748,6 +3754,35 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         # next export asserts that none is set when it starts.
         assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
         wait_for_migration 0 16383
+        assert_equal PONG [R 1 ping]
+        R 1 flushall
+    }
+
+    test "Dropping a slot cancels a forkless BGSAVE" {
+        # The slot's tables are detached and released at once, which a
+        # forkless save that is iterating them cannot follow.
+        # Quoted, so that the keys carry the {fk} hash tag and share one slot.
+        set slot [R 1 cluster keyslot "{fk}"]
+        R 1 debug populate 100 "{fk}" 10
+        assert_equal 100 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
+        # Hold 'bgsave' (1s * 100 = 100s) until it is cancelled.
+        R 1 config set rdb-key-save-delay 1000000
+        # The child of the previous test's export may still be exiting.
+        wait_for_condition 50 100 {
+            ![catch {R 1 bgsave}]
+        } else {
+            fail "Node 1 could not start a BGSAVE"
+        }
+        assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
+        assert_equal forkless [getInfoProperty [R 1 info persistence] rdb_current_bgsave_type]
+
+        set loglines [count_log_lines -1]
+        assert_match "OK" [R 1 CLUSTER FLUSHSLOT $slot]
+        wait_for_log_messages -1 {"*forkless save cancelled*"} $loglines 100 100
+        R 1 config set rdb-key-save-delay 0
+        waitForBgsave [Rn 1]
+
+        assert_equal 0 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
         assert_equal PONG [R 1 ping]
         R 1 flushall
     }

@@ -42,6 +42,7 @@
 #include "cluster_legacy.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
+#include "forkless.h"
 #include "endianconv.h"
 #include "connection.h"
 #include "connhelpers.h"
@@ -8525,6 +8526,11 @@ static unsigned int delKeysInSlotPerKey(unsigned int hashslot, int lazy, bool pr
 static unsigned int delKeysInSlotDetached(unsigned int hashslot, int lazy, bool propagate_flushslot, bool send_del_event) {
     unsigned int j = 0;
     serverDb *db;
+
+    /* A forkless save iterates the tables we are about to detach and release,
+     * and it is not told about the keys dropped here (there is no per-key
+     * bgIteration_keyDelete() on this path). Cancel it, like FLUSHALL does. */
+    if (isForklessSaveInProgress()) forklessSaveCancel();
 
     enterExecutionUnit(1, 0);
     if (propagate_flushslot) propagateFlushSlot(hashslot, lazy);

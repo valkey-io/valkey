@@ -651,6 +651,49 @@ start_cluster 1 0 [list config_lines $modules] {
     }
 }
 
+set testmodule_keyspace_events [file normalize tests/modules/keyspace_events.so]
+set modules [list loadmodule $testmodule_keyspace_events]
+start_cluster 2 2 [list config_lines $modules overrides {cluster-databases 16}] {
+    test "A key written into another db of the slot by a module during atomic slot migration cleanup survives on primary and replica" {
+        set master1 [srv 0 client]
+        set master2 [srv -1 client]
+        set replica2 [srv -3 client]
+
+        # Slot 16381 ({0TG}) is owned by master2. When 'recreatedb1_{0TG}' is
+        # deleted from db 0, the keyspace_events module writes
+        # 'recreated_{0TG}' into db 1 from a post notification job. The
+        # cleanup drops the slot in every database, so that write must not be
+        # dropped with it, neither on the primary nor on the replica.
+        $master2 set recreatedb1_{0TG} 1
+        wait_for_ofs_sync $master2 $replica2
+
+        $master2 cluster migrateslots slotsrange 16381 16381 node [$master1 cluster myid]
+        wait_for_condition 100 100 {
+            [$master1 cluster countkeysinslot 16381] eq 1 &&
+            [$master2 cluster countkeysinslot 16381] eq 0
+        } else {
+            fail "slot 16381 was not migrated to master1"
+        }
+
+        # CLUSTER GETKEYSINSLOT looks at the selected database.
+        $master2 select 1
+        assert_equal "recreated_{0TG}" [$master2 cluster getkeysinslot 16381 10]
+        $master2 select 0
+
+        $replica2 select 1
+        wait_for_condition 50 100 {
+            [$replica2 cluster getkeysinslot 16381 10] eq "recreated_{0TG}"
+        } else {
+            fail "replica does not have the module's key in db 1 of slot 16381"
+        }
+        $replica2 select 0
+        assert_equal {} [$replica2 cluster getkeysinslot 16381 10]
+
+        # Cleanup
+        $master2 cluster flushslot 16381
+    }
+}
+
 set testmodule [file normalize tests/modules/hooks.so]
 set modules [list loadmodule $testmodule]
 start_cluster 2 0 [list config_lines $modules] {

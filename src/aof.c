@@ -2801,8 +2801,9 @@ static int aofTruncateAndFsync(const char *aof_filepath, const char *filename, o
 
     if (writer_end != -1) {
         if (sync_err) {
-            /* The new end never reached the disk: make the next flush fsync the file. */
-            server.aof_last_incr_fsync_offset = 0;
+            /* The new end never reached the disk. -1 is no size, so the next flush can't
+             * take this for a synced file, not even an empty one. */
+            server.aof_last_incr_fsync_offset = -1;
         } else if (server.aof_last_incr_fsync_offset > writer_end) {
             server.aof_last_incr_fsync_offset = writer_end;
         }

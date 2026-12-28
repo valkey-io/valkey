@@ -824,6 +824,62 @@ TEST(AofLoadTest, truncatedLastFileAtOffsetZeroRefreshesWriterSizes) {
     rmdir(tmpdir);
 }
 
+/* The same zero-length repair, with the fsync failing. Nothing of the file reached the
+ * disk, so the writer must not be left with a synced-looking file: with both sizes at 0,
+ * the next flush would report the AOF as synced and WAITAOF would answer for data the
+ * repair removed. */
+TEST(AofLoadTest, failedTruncatingLoadAtOffsetZeroLeavesTheFileUnsynced) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aof_name[] = "appendonly.aof.1.incr.aof";
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+
+    const char torn_only[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv";
+    size_t torn_len = sizeof(torn_only) - 1;
+    ASSERT_EQ(writeAllToFile(filepath, torn_only, torn_len), 0);
+    last_fsync_fd = -1;
+
+    server.aof_fd = open(filepath, O_WRONLY);
+    ASSERT_NE(server.aof_fd, -1);
+    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)torn_len);
+    server.aof_last_incr_size = (off_t)torn_len;
+    server.aof_current_size = (off_t)torn_len;
+    server.aof_last_incr_fsync_offset = 0;
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = tmpdir;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(failFsyncWithEio));
+
+        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, torn_len);
+        EXPECT_EQ(ret, AOF_FAILED);
+    }
+
+    server.aof_dirname = old_dirname;
+
+    /* The whole file went away, and the fsync of that never happened. */
+    EXPECT_GE(last_fsync_fd, 0);
+    struct stat st;
+    ASSERT_EQ(stat(filepath, &st), 0);
+    ASSERT_EQ(st.st_size, (off_t)0);
+    EXPECT_EQ(server.aof_last_incr_size, (off_t)0);
+    EXPECT_NE(server.aof_last_incr_fsync_offset, server.aof_last_incr_size);
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_last_incr_size = 0;
+    server.aof_current_size = 0;
+    server.aof_last_incr_fsync_offset = 0;
+    unlink(filepath);
+    rmdir(tmpdir);
+}
+
 /* A truncated non-final AOF file must fail to load without mutating the file
  * on disk, even when aof-integrity-check is off and aof-load-truncated is on. */
 TEST(AofLoadTest, truncatedNonFinalFileIsNotMutated) {

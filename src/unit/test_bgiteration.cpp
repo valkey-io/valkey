@@ -4189,6 +4189,29 @@ TEST_F(BgIterationTest, modulePropagationOnDeferredKeyUsesFinalImage_eventual) {
 }
 
 
+// An unsupported module command must still terminate when its key has a deferred snapshot.
+// MOVE names only its source key, so skipping it would leave the destination database stale.
+TEST_F(BgIterationTest, modulePropagationMoveWithDeferredKeyTerminates_eventual) {
+    simpleDelItem(0);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // The source key's bucket has passed.
+
+    const char *setArgs[] = {keyStr(0), "10", "KEEPTTL"};
+    client *set = getCommandClient(0, "set", setArgs, 3);
+    simulateModulePropagation(set);
+
+    const char *moveArgs[] = {keyStr(0), "1"};
+    client *move = getCommandClient(0, "move", moveArgs, 2);
+    simulateModulePropagation(move);
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+
+    expectTerminated(it);
+    freeTestClient(move);
+    freeTestClient(set);
+}
+
+
 // A later module command that mixes a deferred key with a represented key cannot be suppressed
 // safely for only one key.  Terminate so the next full sync reconstructs both final values.
 TEST_F(BgIterationTest, modulePropagationMixedDeferredKeysTerminates_eventual) {

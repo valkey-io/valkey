@@ -3148,32 +3148,6 @@ void bgIteration_handleCommandReplication(int dbid,
         bgIterator *it = listNodeValue(node);
         if (it->completed || it->terminated) continue;
 
-        if (modulePropagation && it->deferred_module_keys != NULL) {
-            bool touchesDeferredKey = false;
-            bool allCommandKeysDeferred = numCommandKeys > 0;
-            for (int i = 0; i < numCommandKeys; i++) {
-                sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
-                bgIterationDeletedKeyName name = {.dbid = dbid, .key = key};
-                if (hashtableFind(it->deferred_module_keys, &name, NULL)) {
-                    touchesDeferredKey = true;
-                } else {
-                    allCommandKeysDeferred = false;
-                }
-            }
-            if (touchesDeferredKey) {
-                if (!allCommandKeysDeferred) {
-                    serverLog(LL_WARNING,
-                              "Forkless sync %s terminated: module propagated command '%s' with mixed deferred and represented keys",
-                              it->name, cmd->fullname);
-                    bgIteratorTerminate(it);
-                }
-                /* If every key already has a deferred image, the callback-end snapshots include
-                 * this command's local effects.  Otherwise the mixed command cannot be replayed
-                 * without getting ahead of an image or leaving another key stale. */
-                continue;
-            }
-        }
-
         /* For consistent iteration, we only iterate values based on version.  But for
          * non-consistent iteration, we don't need to explicitly iterate any values newly created
          * during the iteration.  So we mark them as expedited.  We know we have a new key if it
@@ -3279,6 +3253,32 @@ void bgIteration_handleCommandReplication(int dbid,
             } else if (numCommandKeys == 0) {
                 replicate = true;
             } else {
+                if (modulePropagation && it->deferred_module_keys != NULL) {
+                    bool touchesDeferredKey = false;
+                    bool allCommandKeysDeferred = true;
+                    for (int i = 0; i < numCommandKeys; i++) {
+                        sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                        bgIterationDeletedKeyName name = {.dbid = dbid, .key = key};
+                        if (hashtableFind(it->deferred_module_keys, &name, NULL)) {
+                            touchesDeferredKey = true;
+                        } else {
+                            allCommandKeysDeferred = false;
+                        }
+                    }
+                    if (touchesDeferredKey) {
+                        if (!allCommandKeysDeferred) {
+                            serverLog(LL_WARNING,
+                                      "Forkless sync %s terminated: module propagated command '%s' with mixed deferred and represented keys",
+                                      it->name, cmd->fullname);
+                            bgIteratorTerminate(it);
+                        }
+                        /* If every key already has a deferred image, the callback-end snapshots include
+                         * this command's local effects.  Otherwise the mixed command cannot be replayed
+                         * without getting ahead of an image or leaving another key stale. */
+                        continue;
+                    }
+                }
+
                 bool anyRepresented = false;
                 bool anyPresentStable = false;
                 bool anyPresentCreated = false;

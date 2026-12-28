@@ -3802,14 +3802,15 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
  * #### Note about replication during a forkless sync:
  *
  * When called outside a module command (for example from a timer or callback) while a forkless
- * full sync is running, a write command without keys is always replicated.  For a keyed write
+ * full sync is running, a supported write command without keys is always replicated.  For a keyed write
  * command, keys the replica may already have are updated by replicating the command.  Images for
  * entries created during the iteration are deferred to the end of the callback, so a module may
  * make several writes to a key before replicating them, in any order; the final image is
  * serialized into the RDB stream when needed.  If a non-idempotent keyed command mixes keys
- * already sent with keys not yet sent, or the command is FLUSHDB, FLUSHALL or SWAPDB, the forkless
- * sync serving that replica is terminated so it retries, rather than risking divergence.  Replicas
- * that share the same forkless socket save are disconnected with it and reconnect for a new sync.
+ * already sent with keys not yet sent, the forkless sync is terminated so it retries. The sync
+ * also terminates when a command mixes keys awaiting deferred images with other keys, even
+ * for MSET, or when an unsupported command such as MOVE, FLUSHDB, FLUSHALL or SWAPDB is propagated.
+ * Replicas sharing the same forkless socket save are disconnected and reconnect for a new sync.
  *
  * #### Note about calling this function from a thread safe context:
  *

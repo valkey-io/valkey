@@ -320,6 +320,8 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {appendonly yes append
 
 start_cluster 1 2 {tags {external:skip cluster} overrides {appendonly yes appendfsync always}} {
     test "CLUSTER RESET on a primary with keys still errors, and on a primary with no keys is +OK" {
+        # Replication PINGs move the offset too: keep them out of the window.
+        test_config_set [Rn 0] repl-ping-replica-period 3600
         R 0 set foo bar
         assert_error {*CLUSTER RESET can't be called with master nodes containing keys*} {R 0 cluster reset}
         R 0 flushall
@@ -380,6 +382,11 @@ start_cluster 1 2 {tags {external:skip cluster} overrides {appendonly yes append
             "no FUNCTION FLUSH in backlog: $backlog"
         assert_equal 1 [backlog_has $backlog "flushall*"] \
             "no FLUSHALL in backlog: $backlog"
+        set i_multi [lsearch -nocase -exact $backlog multi]
+        set i_ff [lsearch -nocase -glob $backlog "function flush*"]
+        set i_fa [lsearch -nocase -glob $backlog "flushall*"]
+        set i_exec [lsearch -nocase -exact $backlog exec]
+        assert {$i_multi >= 0 && $i_multi < $i_ff && $i_ff < $i_fa && $i_fa < $i_exec}
 
         restart_server -1 true false
         assert_equal 0 [R 1 dbsize]
@@ -438,6 +445,8 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {appendonly yes}} {
 
 start_cluster 1 2 {tags {external:skip cluster} overrides {appendonly yes appendfsync always}} {
     test "CLUSTER RESET on a primary with no keys writes no flush records and keeps its functions" {
+        # Replication PINGs move the offset too: keep them out of the window.
+        test_config_set [Rn 0] repl-ping-replica-period 3600
         R 0 function load {#!lua name=primresetlib
             redis.register_function('primresetf', function() return 1 end)}
         assert_equal {primresetlib} [dict get [lindex [R 0 function list] 0] library_name]
@@ -608,6 +617,8 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {appendonly yes}} {
     }
 
     test "CLUSTER RESET on an empty replica under CLIENT PAUSE WRITE is postponed, then flushes" {
+        # Replication PINGs move the offset too: keep them out of the window.
+        test_config_set [Rn 0] repl-ping-replica-period 3600
         R 0 del foo
         wait_for_ofs_sync [Rn 0] [Rn 1]
         assert_equal 0 [R 1 dbsize]
@@ -692,6 +703,8 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {appendonly yes}} {
     }
 
     test "CLUSTER REPLICATE NO ONE on an empty replica under CLIENT PAUSE WRITE is postponed, then flushes" {
+        # Replication PINGs move the offset too: keep them out of the window.
+        test_config_set [Rn 0] repl-ping-replica-period 3600
         R 0 del foo
         wait_for_ofs_sync [Rn 0] [Rn 1]
         assert_equal 0 [R 1 dbsize]
@@ -723,14 +736,16 @@ foreach {::link_cmd ::link_log} {{cluster reset} {Cluster reset (user request} {
             set link [psync_link -1 [s -1 master_replid] [expr {$before + 1}]]
             test_defer {close $link}
             set loglines [count_log_lines -1]
-            R 1 client pause 3000 all
+            # The pause must outlast the checks below, which wait for it too.
+            set pause_ms [expr {$::valgrind ? 30000 : 3000}]
+            R 1 client pause $pause_ms all
             puts -nonewline $link [formatCommand {*}$::link_cmd]
             flush $link
             after 1000
             assert_equal 0 [count_log_message -1 "ASSERTION FAILED"]
             assert_equal 0 [count_log_message -1 "$::link_log*"] "the command ran during the pause"
             assert_equal PONG [R 1 ping]
-            wait_for_log_messages -1 [list "*$::link_log*"] $loglines 50 100
+            wait_for_log_messages -1 [list "*$::link_log*"] $loglines [expr {$pause_ms / 100 + 50}] 100
             wait_for_condition 50 100 {[s -1 role] eq "master"} else {fail "the reset did not run after the pause"}
             assert {[s -1 master_repl_offset] > $before}
         }

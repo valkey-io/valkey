@@ -504,7 +504,7 @@ proc read_incr_aofs {n} {
     set dir [lindex [R $n config get dir] 1]
     set aofdir [lindex [R $n config get appenddirname] 1]
     set content ""
-    foreach f [lsort [glob -nocomplain [file join $dir $aofdir *.incr.aof]]] {
+    foreach f [lsort -dictionary [glob -nocomplain [file join $dir $aofdir *.incr.aof]]] {
         append content [read_binary_file $f]
     }
     return $content

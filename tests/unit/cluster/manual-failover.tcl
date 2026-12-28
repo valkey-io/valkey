@@ -798,11 +798,17 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {appendonly no save ""
         }
         set rd [valkey_deferring_client 0]
         $rd cluster reset
-        R 1 debug drop-cluster-packet-filter -1
-        R 1 debug clusterlink kill all $r0id
+        # Read the reply while the failover is still held, so R0 is still a primary.
+        wait_for_condition 50 100 {
+            [string match "*cmdstat_cluster|reset:*failed_calls=1*" [R 0 info commandstats]]
+        } else {
+            fail "CLUSTER RESET was held by the manual failover's pause"
+        }
         catch {$rd read} reply
         $rd close
         assert_match {*can't be called with master nodes containing keys*} $reply
+        R 1 debug drop-cluster-packet-filter -1
+        R 1 debug clusterlink kill all $r0id
         wait_for_condition 300 100 {
             [s -1 role] eq "master" && [s 0 role] eq "slave"
         } else {

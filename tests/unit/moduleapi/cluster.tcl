@@ -576,6 +576,8 @@ start_cluster 1 1 [list config_lines [list loadmodule $testmodule_blockedclient]
 foreach ::nr_cmd {{cluster reset} {cluster replicate no one}} {
     start_cluster 1 1 [list config_lines [list loadmodule $testmodule_blockedclient] overrides {appendonly yes appendfsync always}] {
         test "A module call of $::nr_cmd without '!' on a replica records the flush" {
+            # Replication PINGs move the offset too: keep them out of the window.
+            test_config_set [Rn 0] repl-ping-replica-period 3600
             R 0 set foo bar
             R 0 function load {#!lua name=nrlib
                 redis.register_function('nrf', function() return 1 end)}

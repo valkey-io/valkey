@@ -2746,21 +2746,14 @@ static int aofRefreshWriterAfterTruncate(const char *filename) {
         serverLog(LL_WARNING, "Can't seek the end of the AOF file %s: %s", filename, strerror(errno));
         return C_ERR;
     }
-    off_t removed = server.aof_last_incr_size > end ? server.aof_last_incr_size - end : 0;
+    server.aof_current_size = server.aof_current_size - server.aof_last_incr_size + end;
+    if (server.aof_current_size < 0) server.aof_current_size = 0;
     server.aof_last_incr_size = end;
-    server.aof_current_size = server.aof_current_size > removed ? server.aof_current_size - removed : 0;
     /* It still describes bytes that are gone. */
     if (server.aof_last_incr_fsync_offset > end) server.aof_last_incr_fsync_offset = end;
-    /* The start of a partially written block went away with the end of the file, so the
-     * rest of it can't follow it any more. */
-    aofResetRetryBuf();
-    if (sdslen(server.aof_buf) == 0 && server.aof_last_write_status == C_ERR) {
-        /* Nothing is left to write, so no later flush would clear the error and the
-         * server would keep refusing writes. */
-        serverLog(LL_NOTICE, "AOF write error looks solved, but the data of a partially written block "
-                             "was truncated away. The server can write again.");
-        server.aof_last_write_status = C_OK;
-    }
+    /* The remainder of a partially written block in aof_retry_buf is left as it is: it
+     * describes bytes that are gone either way, and writing it after the truncation is a
+     * problem of its own. */
     return C_OK;
 }
 

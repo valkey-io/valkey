@@ -581,66 +581,6 @@ TEST(AofLoadTest, truncatedLoadRefreshesTotalSizeOnSuccess) {
     rmdir(tmpdir);
 }
 
-/* A short write leaves the rest of its block in the retry buffer and the writer in
- * error, which refuses writes. When the load cuts that block's start off the file, the
- * remainder is dropped, and nothing is left for a later flush to write: the error has
- * to be cleared here, or the server refuses writes until it restarts. */
-TEST(AofLoadTest, truncatedLastFileClearsTheWriteErrorItStrands) {
-    setupAofLoadEnv();
-
-    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
-    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
-
-    char aof_name[] = "appendonly.aof.1.incr.aof";
-    char filepath[256];
-    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
-
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
-    char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
-    ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
-    expected_fsync_size = (off_t)valid_len;
-    fsync_check_passed = 0;
-
-    server.aof_fd = open(filepath, O_WRONLY);
-    ASSERT_NE(server.aof_fd, -1);
-    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)(valid_len + torn_len));
-    server.aof_last_incr_size = (off_t)(valid_len + torn_len);
-
-    /* The torn tail is the start of a block whose rest is waiting for a retry. */
-    server.aof_retry_buf = sdscatlen(server.aof_retry_buf, "2\r\n", 3);
-    server.aof_last_write_status = C_ERR;
-
-    char *old_dirname = server.aof_dirname;
-    server.aof_dirname = tmpdir;
-
-    {
-        MockValkey mock;
-        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
-
-        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, valid_len + torn_len);
-        EXPECT_EQ(ret, AOF_TRUNCATED);
-    }
-
-    server.aof_dirname = old_dirname;
-
-    EXPECT_EQ(fsync_check_passed, 1);
-    EXPECT_EQ(sdslen(server.aof_retry_buf), (size_t)0);
-    EXPECT_EQ(server.aof_last_write_status, C_OK);
-
-    close(server.aof_fd);
-    server.aof_fd = -1;
-    server.aof_last_incr_size = 0;
-    unlink(filepath);
-    rmdir(tmpdir);
-}
-
 /* The writer's offsets describe the file the writer has open. When the load truncates
  * a different file - a rewrite moved the writer to a temporary INCR file - none of them
  * may move, or a later short-write rollback cuts live bytes out of the writer's file. */

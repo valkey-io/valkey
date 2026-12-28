@@ -1599,18 +1599,75 @@ static void hllDenseCompress(uint8_t *reg_dense, const uint8_t *reg_raw) {
 /* Compress raw registers to sparse representation in a single pass.
  *
  * Returns a newly allocated SDS string containing the HLL header and sparse
- * opcodes, or NULL if the registers cannot be represented in sparse encoding
- * (a register exceeds HLL_SPARSE_VAL_MAX_VALUE, or the encoded length
- * including HLL_HDR_SIZE would exceed server.hll_sparse_max_bytes). */
+ * opcodes, or NULL if the non-empty registers cannot be represented in sparse
+ * encoding (a register exceeds HLL_SPARSE_VAL_MAX_VALUE, or the canonical
+ * sparse length including HLL_HDR_SIZE exceeds server.hll_sparse_max_bytes).
+ * All-zero registers always return the canonical sparse empty HLL (matching
+ * createHLLObject()). */
 static sds hllSparseCompress(const uint8_t *reg_raw) {
-    if (server.hll_sparse_max_bytes < HLL_HDR_SIZE) return NULL;
-
     uint8_t buf[HLL_HDR_SIZE + HLL_REGISTERS];
+    uint8_t *p = buf + HLL_HDR_SIZE;
+    int i = 0;
+
+    /* Fast path for all-zero registers: keep canonical sparse representation
+     * even if hll_sparse_max_bytes is smaller than the empty sparse header. */
+    if (reg_raw[0] == 0) {
+        while (i + 8 <= HLL_REGISTERS) {
+            uint64_t word;
+            memcpy(&word, reg_raw + i, sizeof(word));
+            if (word != 0) {
+#if (BYTE_ORDER == LITTLE_ENDIAN)
+                i += __builtin_ctzll(word) >> 3;
+#else
+                i += __builtin_clzll(word) >> 3;
+#endif
+                break;
+            }
+            i += 8;
+        }
+        while (i < HLL_REGISTERS && reg_raw[i] == 0) i++;
+        if (i == HLL_REGISTERS) {
+            int rem = HLL_REGISTERS;
+            while (rem > 0) {
+                int chunk = rem > HLL_SPARSE_XZERO_MAX_LEN ? HLL_SPARSE_XZERO_MAX_LEN : rem;
+                HLL_SPARSE_XZERO_SET(p, chunk);
+                p += 2;
+                rem -= chunk;
+            }
+            struct hllhdr *hdr = (struct hllhdr *)buf;
+            memset(hdr, 0, HLL_HDR_SIZE);
+            memcpy(hdr->magic, "HYLL", 4);
+            hdr->encoding = HLL_SPARSE;
+            return sdsnewlen(buf, (size_t)(p - buf));
+        }
+    }
+
+    if (server.hll_sparse_max_bytes < HLL_HDR_SIZE) return NULL;
     size_t max_len = server.hll_sparse_max_bytes;
     if (max_len > sizeof(buf)) max_len = sizeof(buf);
-    uint8_t *p = buf + HLL_HDR_SIZE;
     uint8_t *limit = buf + max_len;
-    int i = 0;
+
+    if (i > 0) {
+        int runlen = i;
+        if (runlen <= HLL_SPARSE_ZERO_MAX_LEN) {
+            if (p == limit) return NULL;
+            HLL_SPARSE_ZERO_SET(p, runlen);
+            p++;
+        } else {
+            while (runlen > HLL_SPARSE_ZERO_MAX_LEN) {
+                int chunk = runlen > HLL_SPARSE_XZERO_MAX_LEN ? HLL_SPARSE_XZERO_MAX_LEN : runlen;
+                if (limit - p < 2) return NULL;
+                HLL_SPARSE_XZERO_SET(p, chunk);
+                p += 2;
+                runlen -= chunk;
+            }
+            if (runlen > 0) {
+                if (p == limit) return NULL;
+                HLL_SPARSE_ZERO_SET(p, runlen);
+                p++;
+            }
+        }
+    }
 
     while (i < HLL_REGISTERS) {
         if (reg_raw[i] == 0) {
@@ -1972,9 +2029,9 @@ void pfmergeCommand(client *c) {
 /* ========================== Testing / Debugging  ========================== */
 
 /* Verify that hllSparseCompress() produces identical decoded registers,
- * cardinality, encoding type, and (when sparse) opcode bytes as the
- * incremental hllSparseSet() loop. Returns C_OK on success or C_ERR with
- * *errmsg set on failure. */
+ * cardinality, and (when sparse) opcode bytes as the incremental
+ * hllSparseSet() loop, and matches the expected sparse/dense encoding.
+ * Returns C_OK on success or C_ERR with *errmsg set on failure. */
 static int hllTestSparseCompressCase(const uint8_t *raw, size_t max_bytes, int expected_enc, int check_ref_enc, const char **errmsg) {
     size_t saved_max_bytes = server.hll_sparse_max_bytes;
     server.hll_sparse_max_bytes = max_bytes;
@@ -2023,7 +2080,14 @@ static int hllTestSparseCompressCase(const uint8_t *raw, size_t max_bytes, int e
         *errmsg = "encoding mismatch between hllSparseCompress and hllSparseSet";
         goto cleanup;
     }
-    if (chdr->encoding == HLL_SPARSE && sdslen(objectGetVal(cand)) > max_bytes) {
+    int all_zero = 1;
+    for (int i = 0; i < HLL_REGISTERS; i++) {
+        if (raw[i] != 0) {
+            all_zero = 0;
+            break;
+        }
+    }
+    if (chdr->encoding == HLL_SPARSE && !all_zero && sdslen(objectGetVal(cand)) > max_bytes) {
         *errmsg = "sparse output exceeded hll_sparse_max_bytes";
         goto cleanup;
     }
@@ -2170,10 +2234,10 @@ void pfselftestCommand(client *c) {
      * hllSparseSet(). */
     const char *errmsg = NULL;
 
-    /* 3a: Empty (all zeros). */
+    /* 3a: Empty (all zeros) stays canonical sparse even with limit below 18. */
     memset(bytecounters, 0, sizeof(bytecounters));
     if (hllTestSparseCompressCase(bytecounters, 3000, HLL_SPARSE, 1, &errmsg) != C_OK ||
-        hllTestSparseCompressCase(bytecounters, 0, HLL_DENSE, 0, &errmsg) != C_OK) {
+        hllTestSparseCompressCase(bytecounters, 0, HLL_SPARSE, 1, &errmsg) != C_OK) {
         addReplyErrorFormat(c, "TESTFAILED sparse compress empty: %s", errmsg);
         goto cleanup;
     }
@@ -2270,6 +2334,33 @@ void pfselftestCommand(client *c) {
         if (hllTestSparseCompressCase(bytecounters, 3000, expect_3000, 1, &errmsg) != C_OK ||
             hllTestSparseCompressCase(bytecounters, 10000, HLL_SPARSE, 1, &errmsg) != C_OK) {
             addReplyErrorFormat(c, "TESTFAILED sparse compress random fill=%d: %s", fill_counts[i], errmsg);
+            goto cleanup;
+        }
+    }
+
+    /* 3g: Direct hllSparseSet() deltalen == 0 coverage on a 20-byte SDS_TYPE_5
+     * sparse HLL (regression coverage for #5138 now that PFMERGE uses
+     * hllSparseCompress()). */
+    {
+        uint8_t raw_short[HLL_HDR_SIZE + 4];
+        memset(raw_short, 0, sizeof(raw_short));
+        memcpy(raw_short, "HYLL", 4);
+        raw_short[4] = HLL_SPARSE;
+        HLL_SPARSE_XZERO_SET(raw_short + HLL_HDR_SIZE, 65);
+        HLL_SPARSE_XZERO_SET(raw_short + HLL_HDR_SIZE + 2, HLL_REGISTERS - 65);
+        robj *short_hll = createObject(OBJ_STRING, sdsnewlen(raw_short, sizeof(raw_short)));
+        size_t old_max = server.hll_sparse_max_bytes;
+        server.hll_sparse_max_bytes = 0;
+        int ret = hllSparseSet(short_hll, 0, 1);
+        server.hll_sparse_max_bytes = old_max;
+        struct hllhdr *shdr = objectGetVal(short_hll);
+        int sh_invalid = 0;
+        uint64_t sh_card = hllCount(shdr, &sh_invalid);
+        size_t sh_len = sdslen(objectGetVal(short_hll));
+        int sh_enc = shdr->encoding;
+        decrRefCount(short_hll);
+        if (ret != 1 || sh_invalid || sh_enc != HLL_SPARSE || sh_len != sizeof(raw_short) || sh_card != 1) {
+            addReplyError(c, "TESTFAILED hllSparseSet deltalen==0 regression check");
             goto cleanup;
         }
     }

@@ -661,9 +661,8 @@ void debugCommand(client *c) {
         int ret = loadAppendOnlyFiles(server.aof_manifest, NULL);
         unprotectClient(c);
         if (ret != AOF_OK && ret != AOF_EMPTY) {
-            /* Only the codes that leave this server partial over an untouched AOF: a repaired
-             * tail or a missing file is not that. */
-            if (server.aof_state != AOF_OFF && (ret == AOF_FAILED || ret == AOF_OPEN_ERR)) {
+            /* Every code here but a repaired tail leaves this server empty or partial. */
+            if (server.aof_state != AOF_OFF && ret != AOF_TRUNCATED) {
                 serverLog(LL_WARNING,
                           "DEBUG LOADAOF failed. This server's dataset is now empty or partial. Check the "
                           "AOF files in %s before letting a rewrite replace them.",

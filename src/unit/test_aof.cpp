@@ -147,7 +147,12 @@ static void setupAofLoadEnv(void) {
     server.aof_state = AOF_ON;
     server.aof_load_truncated = 1;
     server.aof_integrity_check = 0;
+    server.aof_integrity_active = 0;
     server.aof_running_checksum = 0;
+    /* Reset here, so a test that ends on a failed assertion leaves none of it behind. */
+    server.aof_current_size = 0;
+    server.aof_last_incr_size = 0;
+    server.aof_last_incr_fsync_offset = 0;
 }
 
 static int writeAllToFile(const char *path, const char *data, size_t len) {
@@ -180,6 +185,19 @@ static ssize_t readAllFromFile(const char *path, char *buf, size_t cap) {
     }
     close(fd);
     return (ssize_t)total;
+}
+
+/* Write the file every truncating-load test starts from: one complete SET followed by a
+ * torn one, so a repair cuts the file back to *valid_len. 'content' takes the bytes
+ * written and must hold at least 64. Returns what writeAllToFile() returned. */
+static int writeTornTailAof(const char *path, char *content, size_t *valid_len, size_t *torn_len) {
+    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
+    *valid_len = sizeof(valid_cmd) - 1;
+    *torn_len = sizeof(torn_tail) - 1;
+    memcpy(content, valid_cmd, *valid_len);
+    memcpy(content + *valid_len, torn_tail, *torn_len);
+    return writeAllToFile(path, content, *valid_len + *torn_len);
 }
 
 static struct stat expected_aof_stat;
@@ -230,15 +248,9 @@ TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
     char filepath[256];
     snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
 
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    size_t valid_len, torn_len;
+    ASSERT_EQ(writeTornTailAof(filepath, combined, &valid_len, &torn_len), 0);
     ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
     expected_fsync_size = (off_t)valid_len;
     fsync_check_passed = 0;
@@ -268,7 +280,7 @@ TEST(AofLoadTest, truncatedLastFileFsyncsBeforeReturning) {
     ssize_t after_len = readAllFromFile(filepath, after_buf, sizeof(after_buf));
     EXPECT_EQ(after_len, (ssize_t)valid_len);
     if (after_len == (ssize_t)valid_len) {
-        EXPECT_EQ(memcmp(after_buf, valid_cmd, valid_len), 0);
+        EXPECT_EQ(memcmp(after_buf, combined, valid_len), 0);
     }
 
     robj *k1 = createStringObject("k1", 2);
@@ -299,15 +311,9 @@ TEST(AofLoadTest, truncatedLastFileFailsWhenFsyncErrors) {
     char filepath[256];
     snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
 
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    size_t valid_len, torn_len;
+    ASSERT_EQ(writeTornTailAof(filepath, combined, &valid_len, &torn_len), 0);
     /* The running writer is open on this very file and knows its size, as it is
      * when DEBUG LOADAOF reloads a file whose tail is torn. */
     server.aof_fd = open(filepath, O_WRONLY);
@@ -344,8 +350,6 @@ TEST(AofLoadTest, truncatedLastFileFailsWhenFsyncErrors) {
     EXPECT_EQ(server.aof_last_incr_size, after_st.st_size);
 
     close(server.aof_fd);
-    server.aof_fd = -1;
-    server.aof_last_incr_size = 0;
     unlink(filepath);
     rmdir(tmpdir);
 }
@@ -377,15 +381,9 @@ TEST(AofLoadTest, failedTruncatingLoadRefreshesTotalSize) {
     char filepath[256];
     snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
 
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    size_t valid_len, torn_len;
+    ASSERT_EQ(writeTornTailAof(filepath, combined, &valid_len, &torn_len), 0);
 
     /* The running writer's view when DEBUG LOADAOF reloads: it is open on this very
      * file, and the whole AOF is this one INCR file, whose tail is torn. */
@@ -436,10 +434,6 @@ TEST(AofLoadTest, failedTruncatingLoadRefreshesTotalSize) {
     EXPECT_LT(server.aof_last_incr_fsync_offset, server.aof_last_incr_size);
 
     close(server.aof_fd);
-    server.aof_fd = -1;
-    server.aof_last_incr_size = 0;
-    server.aof_current_size = 0;
-    server.aof_last_incr_fsync_offset = 0;
     unlink(filepath);
     rmdir(tmpdir);
 }
@@ -510,11 +504,6 @@ TEST(AofLoadTest, failedTruncatingLoadKeepsTheRebuiltChecksum) {
     EXPECT_EQ(server.aof_running_checksum, checksum_block1);
 
     close(server.aof_fd);
-    server.aof_fd = -1;
-    server.aof_last_incr_size = 0;
-    server.aof_current_size = 0;
-    server.aof_integrity_check = 0;
-    server.aof_integrity_active = 0;
     server.aof_fsync = old_fsync;
     unlink(filepath);
     sds am_name = getAofManifestFileName();
@@ -540,15 +529,9 @@ TEST(AofLoadTest, truncatedLoadRefreshesTotalSizeOnSuccess) {
     char filepath[256];
     snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
 
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    size_t valid_len, torn_len;
+    ASSERT_EQ(writeTornTailAof(filepath, combined, &valid_len, &torn_len), 0);
 
     /* The running writer is open on this very file, and the whole AOF is this one
      * INCR file, as it is when DEBUG LOADAOF repairs a torn tail. */
@@ -581,9 +564,6 @@ TEST(AofLoadTest, truncatedLoadRefreshesTotalSizeOnSuccess) {
     EXPECT_EQ(server.aof_last_incr_size, after_st.st_size);
 
     close(server.aof_fd);
-    server.aof_fd = -1;
-    server.aof_last_incr_size = 0;
-    server.aof_current_size = 0;
     unlink(filepath);
     rmdir(tmpdir);
 }
@@ -601,15 +581,9 @@ TEST(AofLoadTest, truncatedLastFileLeavesAnotherWritersSizesAlone) {
     char filepath[256];
     snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
 
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    size_t valid_len, torn_len;
+    ASSERT_EQ(writeTornTailAof(filepath, combined, &valid_len, &torn_len), 0);
     ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
     expected_fsync_size = (off_t)valid_len;
     fsync_check_passed = 0;
@@ -655,10 +629,6 @@ TEST(AofLoadTest, truncatedLastFileLeavesAnotherWritersSizesAlone) {
     EXPECT_EQ(server.aof_last_incr_fsync_offset, (off_t)writer_len);
 
     close(server.aof_fd);
-    server.aof_fd = -1;
-    server.aof_last_incr_size = 0;
-    server.aof_current_size = 0;
-    server.aof_last_incr_fsync_offset = 0;
     unlink(other_path);
     unlink(filepath);
     rmdir(tmpdir);
@@ -676,15 +646,9 @@ TEST(AofLoadTest, truncatedLastFileSeeksOpenAofFd) {
     char filepath[256];
     snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
 
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    size_t valid_len, torn_len;
+    ASSERT_EQ(writeTornTailAof(filepath, combined, &valid_len, &torn_len), 0);
     ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
     expected_fsync_size = (off_t)valid_len;
     fsync_check_passed = 0;
@@ -712,7 +676,6 @@ TEST(AofLoadTest, truncatedLastFileSeeksOpenAofFd) {
     EXPECT_EQ(lseek(server.aof_fd, 0, SEEK_CUR), (off_t)valid_len);
 
     close(server.aof_fd);
-    server.aof_fd = -1;
     unlink(filepath);
     rmdir(tmpdir);
 }
@@ -817,9 +780,6 @@ TEST(AofLoadTest, truncatedLastFileAtOffsetZeroRefreshesWriterSizes) {
     EXPECT_EQ(server.aof_current_size, (off_t)0);
 
     close(server.aof_fd);
-    server.aof_fd = -1;
-    server.aof_last_incr_size = 0;
-    server.aof_current_size = 0;
     unlink(filepath);
     rmdir(tmpdir);
 }
@@ -872,10 +832,6 @@ TEST(AofLoadTest, failedTruncatingLoadAtOffsetZeroLeavesTheFileUnsynced) {
     EXPECT_NE(server.aof_last_incr_fsync_offset, server.aof_last_incr_size);
 
     close(server.aof_fd);
-    server.aof_fd = -1;
-    server.aof_last_incr_size = 0;
-    server.aof_current_size = 0;
-    server.aof_last_incr_fsync_offset = 0;
     unlink(filepath);
     rmdir(tmpdir);
 }
@@ -892,16 +848,10 @@ TEST(AofLoadTest, truncatedNonFinalFileIsNotMutated) {
     char filepath[256];
     snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
 
-    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
-    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
     char combined[128];
-    size_t valid_len = sizeof(valid_cmd) - 1;
-    size_t torn_len = sizeof(torn_tail) - 1;
+    size_t valid_len, torn_len;
+    ASSERT_EQ(writeTornTailAof(filepath, combined, &valid_len, &torn_len), 0);
     size_t total_len = valid_len + torn_len;
-    memcpy(combined, valid_cmd, valid_len);
-    memcpy(combined + valid_len, torn_tail, torn_len);
-
-    ASSERT_EQ(writeAllToFile(filepath, combined, total_len), 0);
 
     char *old_dirname = server.aof_dirname;
     server.aof_dirname = tmpdir;
@@ -991,7 +941,6 @@ TEST(AofFlushTest, shortWriteRetryOnNewIncrFileLeavesNoHole) {
     }
 
     close(server.aof_fd);
-    server.aof_fd = -1;
     unlink(filepath);
     sds am_name = getAofManifestFileName();
     snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, am_name);

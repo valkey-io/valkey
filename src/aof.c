@@ -2727,8 +2727,20 @@ static void aofReplTrackCommand(aofReplTracker *t, off_t end, client *c) {
 static int aofWriterHasOpen(int fd) {
     struct valkey_stat writer, truncated;
     if (server.aof_fd == -1) return 0;
-    if (valkey_fstat(server.aof_fd, &writer) == -1 || valkey_fstat(fd, &truncated) == -1) return 0;
+    if (valkey_fstat(server.aof_fd, &writer) == -1 || valkey_fstat(fd, &truncated) == -1) {
+        serverLog(LL_WARNING, "Can't stat the AOF file to tell whether the writer has it open: %s", strerror(errno));
+        return 0;
+    }
     return writer.st_dev == truncated.st_dev && writer.st_ino == truncated.st_ino;
+}
+
+/* True while the writer still has the same file open as before the load, where 'before'
+ * is the file it had then ('known' tells whether it had one). */
+static int aofWriterKeptItsFile(const struct valkey_stat *before, int known) {
+    struct valkey_stat now;
+    if (!known || server.aof_fd == -1) return 0;
+    if (valkey_fstat(server.aof_fd, &now) == -1) return 0;
+    return now.st_dev == before->st_dev && now.st_ino == before->st_ino;
 }
 
 /* Set while a load cuts the end off the file the AOF writer has open: the writer's
@@ -2736,8 +2748,8 @@ static int aofWriterHasOpen(int fd) {
 static int aof_writer_file_shortened = 0;
 
 /* Bring the writer's sizes back in step with its INCR file after its end was cut off,
- * and report the new end in 'new_end'. The fsync offset and the retry buffer are left
- * to the caller. Returns C_ERR if the fd cannot be rewound. */
+ * and report the new end in 'new_end'. The fsync offset is left to the caller; the retry
+ * buffer is left as it is on purpose. Returns C_ERR if the fd cannot be rewound. */
 static int aofRefreshWriterAfterTruncate(const char *filename, off_t *new_end) {
     /* The file itself says how much of the end went away. */
     off_t end = lseek(server.aof_fd, 0, SEEK_END);
@@ -2754,7 +2766,9 @@ static int aofRefreshWriterAfterTruncate(const char *filename, off_t *new_end) {
 
 /* Truncate 'aof_filepath' to 'valid_up_to' bytes and fsync it so the new file
  * size is durable before any later manifest update marks the file non-final.
- * Returns C_OK on success, C_ERR on failure (logging the cause). */
+ * Also refreshes the writer's sizes and fsync offset when the file is the one it has open.
+ * Returns C_OK on success, C_ERR on failure (logging the cause). C_ERR also covers a file
+ * that was truncated and fsynced but left the writer unrefreshed. */
 static int aofTruncateAndFsync(const char *aof_filepath, const char *filename, off_t valid_up_to) {
     int fd;
     do {
@@ -3361,11 +3375,13 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
 
     startLoading(total_size, RDBFLAGS_AOF_PREAMBLE, 0);
     uint64_t old_running_checksum = server.aof_running_checksum;
-    int old_aof_fd = server.aof_fd;
+    struct valkey_stat old_writer_file;
+    int old_writer_known = server.aof_fd != -1 && valkey_fstat(server.aof_fd, &old_writer_file) != -1;
     aof_writer_file_shortened = 0;
     /* The running checksum is only rebuilt when verifying. Otherwise the writer's value
      * is kept: after a runtime change of aof-integrity-check, the current INCR file
-     * keeps its headers until a rewrite opens a new one. */
+     * keeps its headers until a rewrite opens a new one. With the check off, a repair of
+     * that file leaves the value describing a block that is gone, until the next rewrite. */
     if (server.aof_integrity_check) server.aof_running_checksum = 0;
 
     /* Load BASE AOF if needed. */
@@ -3430,16 +3446,24 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
 
     int total_known = 1;
     if (ret == AOF_TRUNCATED) {
-        /* The last file lost its torn end, so measure again. If that fails, the size
-         * the truncation left is closer than the one from before it. */
+        /* The last file lost its torn end, so measure again. If that fails, the size the
+         * writer took from the file is closer than the one from before the truncation. */
         int truncated_status;
         off_t truncated_size = getBaseAndIncrAppendOnlyFilesSize(am, &truncated_status);
         if (truncated_status == AOF_OK)
             total_size = truncated_size;
         else
             total_known = 0;
+        /* With no INCR file the base is the truncated one, and the growth check compares
+         * the two sizes. */
+        if (am->base_aof_info) {
+            int base_status;
+            off_t truncated_base = getAppendOnlyFileSize(am->base_aof_info->file_name, &base_status);
+            if (base_status == AOF_OK) base_size = truncated_base;
+        }
     }
-    if (total_known) server.aof_current_size = total_size;
+    /* At startup no writer took a size from the file, so this is the only size there is. */
+    if (total_known || server.aof_fd == -1) server.aof_current_size = total_size;
     /* Ideally, the aof_rewrite_base_size variable should hold the size of the
      * AOF when the last rewrite ended, this should include the size of the
      * incremental file that was created during the rewrite since otherwise we
@@ -3453,9 +3477,10 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
     if (repl && repl->valid) *rsi = repl->rsi;
 
 cleanup:
-    /* The writer keeps the checksum it had, unless the load reopened the AOF or cut the
-     * end off the writer's file: then the rebuilt value is the one to chain from. */
-    if (ret != AOF_OK && ret != AOF_TRUNCATED && !aof_writer_file_shortened && server.aof_fd == old_aof_fd)
+    /* The writer keeps the checksum it had only if the load left its file and the file's
+     * end alone, whether the load succeeded or not: otherwise the rebuilt value is the one
+     * its file continues from. */
+    if (!aof_writer_file_shortened && aofWriterKeptItsFile(&old_writer_file, old_writer_known))
         server.aof_running_checksum = old_running_checksum;
     stopLoading(ret == AOF_OK || ret == AOF_TRUNCATED);
     return ret;

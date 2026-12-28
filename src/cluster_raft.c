@@ -294,6 +294,8 @@ typedef struct {
     long long stats_module_messages_received;
     long long stats_publish_messages_sent;
     long long stats_publish_messages_received;
+    uint64_t stats_messages_sent;
+    uint64_t stats_messages_received;
     uint64_t stats_bytes_sent;
     uint64_t stats_bytes_received;
     uint64_t stats_pubsub_bytes_sent;
@@ -390,9 +392,10 @@ static sds wireFinishMsg(sds buf) {
     return buf;
 }
 
-/* Count the bytes for each link, even when a block is shared across peers. */
+/* Count messages and bytes for each link, even when a block is shared across peers. */
 static void clusterRaftSendBlock(clusterLink *link, clusterMsgSendBlock *block) {
     clusterLinkSendBlock(link, block);
+    RAFT_STATE()->stats_messages_sent++;
     RAFT_STATE()->stats_bytes_sent += block->len;
 }
 
@@ -3987,6 +3990,7 @@ typedef struct {
     sds name;
     int voters;
     clusterNode *learner, *demote, *unresponsive;
+    bool learner_catching_up;
 } raftVoterZone;
 
 static raftVoterZone *clusterRaftTrackVoterZone(raftVoterZone *zones, int *count, sds name) {
@@ -4046,6 +4050,7 @@ static void clusterRaftReconcileVoters(mstime_t now) {
                 !n->link || !RAFT_NODE(n)->hi_received) continue;
             if (RAFT_NODE(n)->match_index < last) {
                 learner_catching_up = true;
+                if (zone) zone->learner_catching_up = true;
             } else {
                 if (!learner || n->voter_policy == CLUSTER_VOTER_YES) learner = n;
                 if (zone && !zone->learner) zone->learner = n;
@@ -4091,13 +4096,17 @@ static void clusterRaftReconcileVoters(mstime_t now) {
                              (surplus && balance_zones && unresponsive_candidate &&
                               demote->voter_policy == CLUSTER_VOTER_AUTO);
     if (only_unresponsive) demote = unresponsive_candidate;
-    int source_voters = -1, destination_voters = -1;
+    int source_voters = -1, destination_voters = -1, catching_up_voters = -1;
     for (int i = 0; balance_zones && i < zone_count; i++) {
         raftVoterZone *zone = &zones[i];
         if (zone->learner && learner->voter_policy == CLUSTER_VOTER_AUTO &&
             (destination_voters < 0 || zone->voters < destination_voters)) {
             learner = zone->learner;
             destination_voters = zone->voters;
+        }
+        if (zone->learner_catching_up && !zone->learner &&
+            (catching_up_voters < 0 || zone->voters < catching_up_voters)) {
+            catching_up_voters = zone->voters;
         }
         clusterNode *candidate = only_unresponsive ? zone->unresponsive : zone->demote;
         if (candidate && demote->voter_policy == CLUSTER_VOTER_AUTO && zone->voters > source_voters) {
@@ -4109,10 +4118,13 @@ static void clusterRaftReconcileVoters(mstime_t now) {
      * majority to the learner's zone. Reevaluate the demotion after ADD_VOTER applies. */
     bool rebalance = server.cluster->size == target && healthy_voters == target && responsive_voters == target &&
                      source_voters > target / 2 && destination_voters >= 0 && source_voters - destination_voters >= 2;
+    bool urgent = healthy_voters < target || (learner && learner->voter_policy == CLUSTER_VOTER_YES);
     if (surplus && failed_voter) {
         /* Demote a surplus failed voter before promoting another learner. */
         demote = failed_voter;
-    } else if (learner && (learner->voter_policy == CLUSTER_VOTER_YES || healthy_voters < target || rebalance)) {
+    } else if (learner && (urgent || rebalance)) {
+        /* Rebalancing can wait for a learner in a zone with fewer voters to catch up. */
+        if (!urgent && catching_up_voters >= 0 && catching_up_voters < destination_voters) return;
         clusterRaftAppendMembershipChange(RAFT_ENTRY_ADD_VOTER, learner);
         return;
     } else {
@@ -4642,6 +4654,7 @@ static uint32_t clusterRaftValidateMessageHeader(char *header) {
 }
 
 static int clusterRaftProcessMessage(struct clusterLink *link) {
+    RAFT_STATE()->stats_messages_received++;
     RAFT_STATE()->stats_bytes_received += link->rcvbuf_len;
 
     /* Track data received on outbound links only. Each node manages its own
@@ -5230,6 +5243,8 @@ static void clusterRaftResetStats(void) {
     rs->stats_module_messages_received = 0;
     rs->stats_publish_messages_sent = 0;
     rs->stats_publish_messages_received = 0;
+    rs->stats_messages_sent = 0;
+    rs->stats_messages_received = 0;
     rs->stats_bytes_sent = 0;
     rs->stats_bytes_received = 0;
     rs->stats_pubsub_bytes_sent = 0;
@@ -5296,6 +5311,8 @@ static sds clusterRaftAppendInfoFields(sds info) {
                         "cluster_stats_messages_module_received:%lld\r\n"
                         "cluster_stats_messages_publish_sent:%lld\r\n"
                         "cluster_stats_messages_publish_received:%lld\r\n"
+                        "cluster_stats_messages_sent:%llu\r\n"
+                        "cluster_stats_messages_received:%llu\r\n"
                         "cluster_stats_bytes_sent:%llu\r\n"
                         "cluster_stats_bytes_received:%llu\r\n"
                         "cluster_stats_pubsub_bytes_sent:%llu\r\n"
@@ -5315,6 +5332,8 @@ static sds clusterRaftAppendInfoFields(sds info) {
                         (unsigned long long)rs->cluster_id,
                         rs->stats_module_messages_sent, rs->stats_module_messages_received,
                         rs->stats_publish_messages_sent, rs->stats_publish_messages_received,
+                        (unsigned long long)rs->stats_messages_sent,
+                        (unsigned long long)rs->stats_messages_received,
                         (unsigned long long)rs->stats_bytes_sent,
                         (unsigned long long)rs->stats_bytes_received,
                         (unsigned long long)rs->stats_pubsub_bytes_sent,

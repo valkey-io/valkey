@@ -100,7 +100,7 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel de
     }
 }
 
-start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel debug}} {
+start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no cluster-node-timeout 6000 loglevel debug}} {
     test "Raft autopromote: reduce a majority zone one eligible follower at a time" {
         raft_set_initial_voter_zones {A A A A B}
         foreach i {0 1} {raft_set_voter $i auto}
@@ -120,7 +120,13 @@ start_cluster 7 0 {overrides {cluster-protocol raft cluster-voter no loglevel de
         raft_assert_no_voter_change 6 $loglines
         assert_equal leader [CI 0 cluster_raft_role]
 
+        # Wait for R6 in zone C even when R5 in zone B catches up first.
+        pause_process [srv -6 pid]
+        set loglines [count_log_lines 0]
         raft_set_voter 1 auto
+        wait_for_log_messages 0 {"*Applied NODE_INFO*"} $loglines 100 50
+        raft_assert_no_voter_change 5 $loglines
+        resume_process [srv -6 pid]
         wait_for_condition 100 50 {
             [CI 1 cluster_raft_role] eq "learner" && [CI 6 cluster_raft_role] eq "follower"
         } else {fail "4/1/0 did not move to 3/1/1"}

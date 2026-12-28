@@ -1914,12 +1914,6 @@ void clusterCommandSetSlot(client *c) {
         serverLog(LL_NOTICE, "Assigning slot %d to node %.40s (%s) in shard %.40s", slot, n->name, humanNodename(n),
                   n->shard_id);
 
-        /* Check if we were importing this slot before clearing the state. */
-        int was_importing = (n == myself || n == myself->replicaof) && getImportingSlotSource(slot);
-        if (was_importing) {
-            setImportingSlotSource(slot, NULL);
-        }
-
         slotRange range = {slot, slot};
         if (c == server.primary) {
             /* Replicated CLUSTER SETSLOT. Don't block and don't send a reply. */
@@ -1929,10 +1923,12 @@ void clusterCommandSetSlot(client *c) {
             clusterSlotChange(&range, 1, n, h, clusterCommandCompletion);
         }
 
-        /* Clear MIGRATING once the slot has moved, unless the cluster
-         * implementation applies the change later, e.g. after consensus,
-         * which then clears it. */
+        /* Clear migration markers once the slot has moved. Cluster implementations
+         * that apply the change later, e.g. after consensus, clear them on apply. */
         clusterNode *owner = getNodeBySlot(slot);
+        if (owner == n && (n == myself || n == myself->replicaof) && getImportingSlotSource(slot)) {
+            setImportingSlotSource(slot, NULL);
+        }
         if (getMigratingSlotDest(slot) && (owner == n || owner != clusterNodeGetPrimary(myself)) &&
             countKeysInSlot(slot) == 0) {
             setMigratingSlotDest(slot, NULL);

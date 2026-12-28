@@ -4046,6 +4046,53 @@ TEST_F(BgIterationTest, modulePropagationReplicateBeforeSetOnCreatedKey_eventual
 }
 
 
+// LPUSHX and RPUSHX are no-ops on a missing key despite their INSERT key spec flag.  If the module
+// creates the key locally after propagating one, deliver a final image instead of marking the
+// missing key represented.
+TEST_F(BgIterationTest, modulePropagationReplicateBeforeLpushxOnMissingKey_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *lpushxArgs[] = {keyStr(0), "elem"};
+    client *lpushx = getCommandClient(0, "lpushx", lpushxArgs, 2);
+    simulateModulePropagation(lpushx); // LPUSHX does nothing while the replica key is missing.
+    addKeyToDb(0, keyStr(0), "new");   // Local create afterwards must be delivered.
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadReplication(it, lpushx);
+    expectReadExpeditedKey(it, 0, "new");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(lpushx);
+}
+
+
+TEST_F(BgIterationTest, modulePropagationReplicateBeforeRpushxOnMissingKey_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *rpushxArgs[] = {keyStr(0), "elem"};
+    client *rpushx = getCommandClient(0, "rpushx", rpushxArgs, 2);
+    simulateModulePropagation(rpushx); // RPUSHX does nothing while the replica key is missing.
+    addKeyToDb(0, keyStr(0), "new");   // Local create afterwards must be delivered.
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadReplication(it, rpushx);
+    expectReadExpeditedKey(it, 0, "new");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(rpushx);
+}
+
+
 // A conditional SET XX cannot create a missing key on the replica.  If the module creates the key
 // locally after propagating the command, deliver a final image instead of marking it represented.
 TEST_F(BgIterationTest, modulePropagationReplicateBeforeConditionalSetOnMissingKey_eventual) {

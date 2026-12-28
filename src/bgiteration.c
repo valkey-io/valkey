@@ -663,6 +663,11 @@ static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, 
         return MODULE_KEY_CREATES;
     }
 
+    if (cmd->proc == lpushxCommand || cmd->proc == rpushxCommand) {
+        /* LPUSHX/RPUSHX carry the INSERT flag but are no-ops when the key is missing. */
+        return MODULE_KEY_DOES_NOT_CREATE;
+    }
+
     if (cmd->proc == setexCommand || cmd->proc == psetexCommand || cmd->proc == msetCommand ||
         cmd->proc == incrCommand || cmd->proc == incrbyCommand || cmd->proc == decrCommand ||
         cmd->proc == decrbyCommand || cmd->proc == appendCommand) {

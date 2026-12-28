@@ -280,7 +280,7 @@ factorializing
 Failover
 failover
 Failover-based
-failover-detected
+failover-abort-no-good-slave
 failover-end
 failover-end-for-timeout
 failover-state-reconf-slaves

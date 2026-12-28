@@ -93,7 +93,7 @@ Notes:
   CLUSTER SETSLOT slot [MIGRATING|IMPORTING|NODE] node-id [TIMEOUT timeout]
   ```
 
-  Here, `timeout` is measured in seconds, with 0 meaning to wait indefinitely.
+  Here, `timeout` is measured in milliseconds, with 0 meaning to wait indefinitely.
 
 ## Reply
 

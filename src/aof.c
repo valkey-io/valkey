@@ -2723,13 +2723,13 @@ static void aofReplTrackCommand(aofReplTracker *t, off_t end, client *c) {
 
 /* True while the writer has the very file 'fd' refers to open: a load may truncate a
  * manifest file while the writer appends to another one, and the writer's offsets then
- * describe that other file. */
+ * describe that other file. Returns -1 when the files can't be compared. */
 static int aofWriterHasOpen(int fd) {
     struct valkey_stat writer, truncated;
     if (server.aof_fd == -1) return 0;
     if (valkey_fstat(server.aof_fd, &writer) == -1 || valkey_fstat(fd, &truncated) == -1) {
         serverLog(LL_WARNING, "Can't stat the AOF file to tell whether the writer has it open: %s", strerror(errno));
-        return 0;
+        return -1;
     }
     return writer.st_dev == truncated.st_dev && writer.st_ino == truncated.st_ino;
 }
@@ -2780,6 +2780,12 @@ static int aofTruncateAndFsync(const char *aof_filepath, const char *filename, o
     }
 
     int writer_owns = aofWriterHasOpen(fd);
+    if (writer_owns == -1) {
+        /* Shortening a file that may be the writer's without being able to refresh it
+         * would strand its offsets past the new end. */
+        close(fd);
+        return C_ERR;
+    }
 
     int res;
     do {

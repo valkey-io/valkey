@@ -721,7 +721,8 @@ static long long acquireTokenOrWait(int tokens) {
         }
 
         next_epoch = now_epoch + 1000000;
-        min_time = next_epoch - time_per_burst;
+        // The clock can be lower than the burst time if the host has just booted.
+        min_time = next_epoch > time_per_burst ? next_epoch - time_per_burst : 0;
 
         if (min_time > last_time_ns) { // if the last time is too old, reset it
             new_time = min_time + (time_per_token * tokens);
@@ -901,7 +902,7 @@ static long long awakenPausedClient(struct aeEventLoop *eventLoop, long long id,
     listRewind(paused_clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client c = ln->value;
-        delay = acquireTokenOrWait(config.pipeline);
+        delay = acquireTokenOrWait(config.pipeline * c->seqlen);
         if (delay) {
             break;
         }
@@ -932,7 +933,7 @@ static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
     /* Acquire a token only for a new request not already resumed by the timer. */
     if (config.rps > 0 && c->reuse == 0 && !c->request_started) {
         /* Acquire a token from the token bucket. */
-        long long delay = acquireTokenOrWait(config.pipeline);
+        long long delay = acquireTokenOrWait(config.pipeline * c->seqlen);
 
         if (delay) {
             int thread_id = c->thread_id;
@@ -1406,7 +1407,11 @@ static void benchmarkSequence(const char *title, char *cmd, int len, int seqlen)
 
     if (config.rps > 0) {
         config.time_per_token = 1000000000 / config.rps;
-        config.time_per_burst = config.time_per_token * config.rps;
+        /* A client takes the tokens of its whole pipeline at once, so the bucket
+         * must be able to hold them. */
+        int tokens_per_write = config.pipeline * seqlen;
+        config.time_per_burst =
+            config.time_per_token * (tokens_per_write > config.rps ? tokens_per_write : config.rps);
         config.last_time_ns = 0;
     }
 

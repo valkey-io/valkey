@@ -649,6 +649,29 @@ tags {"aof external:skip logreqres:skip"} {
         assert_match "*Start checking Old-Style AOF*RDB preamble is OK, proceeding with AOF tail*is valid*" $result
     }
 
+    start_server {overrides {appendonly yes appendfsync always}} {
+        test {AOF stays enabled after a failed DEBUG LOADAOF} {
+            r set before_load 1
+            set incr_path [get_last_incr_aof_path r]
+            # Append a command the AOF load rejects, so DEBUG LOADAOF fails.
+            append_binary_file $incr_path [formatCommand not-a-command]
+
+            set loglines [count_log_lines 0]
+            assert_error {*Error trying to load the AOF files*} {r debug loadaof}
+            # The warning is the only signal an operator gets that the dataset may be
+            # partial. Match the prefix only, so rewording the rest keeps this passing.
+            wait_for_log_messages 0 {"*DEBUG LOADAOF failed*"} $loglines 50 100
+            # Pins the config, not the regression: this reads server.aof_enabled, while the
+            # INFO field below reads server.aof_state, which is what the bug left off.
+            assert_equal {appendonly yes} [r config get appendonly]
+            assert_equal 1 [s aof_enabled]
+
+            # A write after the failed load must still reach the AOF.
+            r set after_load 1
+            assert_match {*after_load*} [read_binary_file $incr_path]
+        }
+    }
+
     start_server {overrides {appendonly yes aof-use-rdb-preamble yes}} {
         test {Test valkey-check-aof for Multi Part AOF with Valkey RDB base} {
             r set foo bar

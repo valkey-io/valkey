@@ -18,6 +18,7 @@
 
 extern "C" {
 #include "allocator_defrag.h"
+#include "crc64.h"
 #include "functions.h"
 #include "scripting_engine.h"
 #include "server.h"
@@ -31,6 +32,7 @@ int rewriteAppendOnlyFileRio(rio *aof);
 aofManifest *aofManifestCreate(void);
 sds getAofManifestFileName(void);
 int openNewIncrAofForAppend(void);
+aofInfo *aofInfoCreate(void);
 }
 
 /* A buffer rio whose write fails on the Nth SELECT command header. */
@@ -306,6 +308,12 @@ TEST(AofLoadTest, truncatedLastFileFailsWhenFsyncErrors) {
     memcpy(combined + valid_len, torn_tail, torn_len);
 
     ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    /* The running writer is open on this very file and knows its size, as it is
+     * when DEBUG LOADAOF reloads a file whose tail is torn. */
+    server.aof_fd = open(filepath, O_WRONLY);
+    ASSERT_NE(server.aof_fd, -1);
+    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)(valid_len + torn_len));
+    server.aof_last_incr_size = (off_t)(valid_len + torn_len);
     last_fsync_fd = -1;
 
     char *old_dirname = server.aof_dirname;
@@ -325,6 +333,386 @@ TEST(AofLoadTest, truncatedLastFileFailsWhenFsyncErrors) {
     EXPECT_EQ(fcntl(last_fsync_fd, F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
 
+    /* The failed load shortened the file before the fsync error. */
+    struct stat after_st;
+    EXPECT_EQ(stat(filepath, &after_st), 0);
+    EXPECT_EQ(after_st.st_size, (off_t)valid_len);
+    /* The writer must not be left running over a file shorter than the size it
+     * recorded: rolling a later short write back to that size re-extends the
+     * file past its real end. Either the failed load leaves the writer off, or
+     * it refreshes the size it kept. */
+    EXPECT_EQ(server.aof_last_incr_size, after_st.st_size);
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_last_incr_size = 0;
+    unlink(filepath);
+    rmdir(tmpdir);
+}
+
+/* A manifest with a single INCR file that already sits in server.aof_dirname. */
+static aofManifest *singleIncrManifest(const char *aof_name) {
+    aofManifest *am = aofManifestCreate();
+    aofInfo *ai = aofInfoCreate();
+    ai->file_name = sdsnew(aof_name);
+    ai->file_seq = 1;
+    ai->file_type = AOF_FILE_TYPE_INCR;
+    listAddNodeTail(am->incr_aof_list, ai);
+    am->curr_incr_file_seq = 1;
+    return am;
+}
+
+/* When truncating a torn last INCR file succeeds but the fsync after it fails,
+ * loadAppendOnlyFiles() returns AOF_FAILED without reaching the
+ * `server.aof_current_size = total_size` refresh at its end. The total AOF size
+ * the still running writer keeps, which INFO persistence reports and the
+ * auto-rewrite growth check reads, must then still match the shortened file. */
+TEST(AofLoadTest, failedTruncatingLoadRefreshesTotalSize) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aof_name[] = "appendonly.aof.1.incr.aof";
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+
+    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
+    char combined[128];
+    size_t valid_len = sizeof(valid_cmd) - 1;
+    size_t torn_len = sizeof(torn_tail) - 1;
+    memcpy(combined, valid_cmd, valid_len);
+    memcpy(combined + valid_len, torn_tail, torn_len);
+
+    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+
+    /* The running writer's view when DEBUG LOADAOF reloads: it is open on this very
+     * file, and the whole AOF is this one INCR file, whose tail is torn. */
+    server.aof_fd = open(filepath, O_WRONLY);
+    ASSERT_NE(server.aof_fd, -1);
+    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)(valid_len + torn_len));
+    server.aof_last_incr_size = (off_t)(valid_len + torn_len);
+    server.aof_current_size = (off_t)(valid_len + torn_len);
+    last_fsync_fd = -1;
+
+    char no_old_aof[] = "aof-load-test-no-such-old-appendonly.aof";
+    char *old_dirname = server.aof_dirname;
+    char *old_filename = server.aof_filename;
+    server.aof_dirname = tmpdir;
+    server.aof_filename = no_old_aof;
+
+    aofManifest *am = singleIncrManifest(aof_name);
+    int ret;
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(failFsyncWithEio));
+
+        ret = loadAppendOnlyFiles(am, NULL);
+    }
+    aofManifestFree(am);
+
+    server.aof_dirname = old_dirname;
+    server.aof_filename = old_filename;
+
+    /* The injected fsync failure was seen and sent the load down the failure
+     * path, so the refresh at the end of loadAppendOnlyFiles() never ran. */
+    EXPECT_EQ(ret, AOF_FAILED);
+    EXPECT_GE(last_fsync_fd, 0);
+
+    /* The file really was shortened before the fsync failed, so there are
+     * removed bytes for the recorded size to account for. */
+    struct stat after_st;
+    ASSERT_EQ(stat(filepath, &after_st), 0);
+    ASSERT_EQ(after_st.st_size, (off_t)valid_len);
+
+    /* On this path the truncation is the only writer of the total size. */
+    EXPECT_EQ(server.aof_current_size, after_st.st_size);
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_last_incr_size = 0;
+    server.aof_current_size = 0;
+    unlink(filepath);
+    rmdir(tmpdir);
+}
+
+/* With integrity, a failed load keeps the checksum the writer had, because the file it
+ * appends to still ends where it did. Once the load has cut a torn block off that very
+ * file, the checksum of the block before it is the one the next block chains from. */
+TEST(AofLoadTest, failedTruncatingLoadKeepsTheRebuiltChecksum) {
+    setupAofLoadEnv();
+    crc64_init(); /* Without its table every checksum is zero. */
+
+    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = tmpdir;
+    int old_fsync = server.aof_fsync;
+    server.aof_fsync = AOF_FSYNC_NO;
+    server.aof_integrity_check = 1;
+    server.aof_manifest = aofManifestCreate();
+    ASSERT_EQ(openNewIncrAofForAppend(), C_OK);
+    ASSERT_NE(server.aof_fd, -1);
+    ASSERT_EQ(server.aof_integrity_active, 1);
+
+    aofInfo *ai = (aofInfo *)listNodeValue(listLast(server.aof_manifest->incr_aof_list));
+    ASSERT_EQ(ai->integrity, 1);
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, ai->file_name);
+
+    /* Two blocks written by the writer itself, so their headers and chain are real. */
+    const char cmd1[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char cmd2[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv2\r\n";
+    server.aof_buf = sdscatlen(server.aof_buf, cmd1, sizeof(cmd1) - 1);
+    flushAppendOnlyFile(1);
+    off_t after_block1 = server.aof_last_incr_size;
+    uint64_t checksum_block1 = server.aof_running_checksum;
+    server.aof_buf = sdscatlen(server.aof_buf, cmd2, sizeof(cmd2) - 1);
+    flushAppendOnlyFile(1);
+    uint64_t checksum_block2 = server.aof_running_checksum;
+    ASSERT_GT(server.aof_last_incr_size, after_block1);
+    ASSERT_NE(checksum_block1, checksum_block2);
+
+    /* Tear the end off the second block. The load then truncates back to the end of the
+     * first one, the only boundary it verified. */
+    int tfd = open(filepath, O_WRONLY);
+    ASSERT_NE(tfd, -1);
+    ASSERT_EQ(ftruncate(tfd, after_block1 + 8), 0);
+    ASSERT_EQ(close(tfd), 0);
+    server.aof_last_incr_size = after_block1 + 8;
+    server.aof_current_size = after_block1 + 8;
+
+    int ret;
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(failFsyncWithEio));
+
+        ret = loadAppendOnlyFiles(server.aof_manifest, NULL);
+    }
+
+    /* The fsync failure after the truncation is what makes the load report failure. */
+    EXPECT_EQ(ret, AOF_FAILED);
+    struct stat after_st;
+    ASSERT_EQ(stat(filepath, &after_st), 0);
+    ASSERT_EQ(after_st.st_size, after_block1);
+
+    /* Restoring the checksum the writer had would chain the next block from the torn
+     * block that is no longer in the file. */
+    EXPECT_EQ(server.aof_running_checksum, checksum_block1);
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_last_incr_size = 0;
+    server.aof_current_size = 0;
+    server.aof_integrity_check = 0;
+    server.aof_integrity_active = 0;
+    server.aof_fsync = old_fsync;
+    unlink(filepath);
+    sds am_name = getAofManifestFileName();
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, am_name);
+    sdsfree(am_name);
+    unlink(filepath);
+    rmdir(tmpdir);
+    aofManifestFree(server.aof_manifest);
+    server.aof_manifest = NULL;
+    server.aof_dirname = old_dirname;
+}
+
+/* A repaired torn tail is a successful load, which ends by setting the total AOF size
+ * from the sizes measured before the load. That size no longer describes the file the
+ * truncation shortened, so it has to be measured again. */
+TEST(AofLoadTest, truncatedLoadRefreshesTotalSizeOnSuccess) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aof_name[] = "appendonly.aof.1.incr.aof";
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+
+    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
+    char combined[128];
+    size_t valid_len = sizeof(valid_cmd) - 1;
+    size_t torn_len = sizeof(torn_tail) - 1;
+    memcpy(combined, valid_cmd, valid_len);
+    memcpy(combined + valid_len, torn_tail, torn_len);
+
+    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+
+    /* The running writer is open on this very file, and the whole AOF is this one
+     * INCR file, as it is when DEBUG LOADAOF repairs a torn tail. */
+    server.aof_fd = open(filepath, O_WRONLY);
+    ASSERT_NE(server.aof_fd, -1);
+    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)(valid_len + torn_len));
+    server.aof_last_incr_size = (off_t)(valid_len + torn_len);
+    server.aof_current_size = (off_t)(valid_len + torn_len);
+
+    char no_old_aof[] = "aof-load-test-no-such-old-appendonly.aof";
+    char *old_dirname = server.aof_dirname;
+    char *old_filename = server.aof_filename;
+    server.aof_dirname = tmpdir;
+    server.aof_filename = no_old_aof;
+
+    aofManifest *am = singleIncrManifest(aof_name);
+    int ret = loadAppendOnlyFiles(am, NULL);
+    aofManifestFree(am);
+
+    server.aof_dirname = old_dirname;
+    server.aof_filename = old_filename;
+
+    EXPECT_EQ(ret, AOF_TRUNCATED);
+    struct stat after_st;
+    ASSERT_EQ(stat(filepath, &after_st), 0);
+    ASSERT_EQ(after_st.st_size, (off_t)valid_len);
+
+    /* Both the size INFO persistence reports and the one the growth check reads. */
+    EXPECT_EQ(server.aof_current_size, after_st.st_size);
+    EXPECT_EQ(server.aof_last_incr_size, after_st.st_size);
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_last_incr_size = 0;
+    server.aof_current_size = 0;
+    unlink(filepath);
+    rmdir(tmpdir);
+}
+
+/* A short write leaves the rest of its block in the retry buffer and the writer in
+ * error, which refuses writes. When the load cuts that block's start off the file, the
+ * remainder is dropped, and nothing is left for a later flush to write: the error has
+ * to be cleared here, or the server refuses writes until it restarts. */
+TEST(AofLoadTest, truncatedLastFileClearsTheWriteErrorItStrands) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aof_name[] = "appendonly.aof.1.incr.aof";
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+
+    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
+    char combined[128];
+    size_t valid_len = sizeof(valid_cmd) - 1;
+    size_t torn_len = sizeof(torn_tail) - 1;
+    memcpy(combined, valid_cmd, valid_len);
+    memcpy(combined + valid_len, torn_tail, torn_len);
+
+    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
+    expected_fsync_size = (off_t)valid_len;
+    fsync_check_passed = 0;
+
+    server.aof_fd = open(filepath, O_WRONLY);
+    ASSERT_NE(server.aof_fd, -1);
+    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)(valid_len + torn_len));
+    server.aof_last_incr_size = (off_t)(valid_len + torn_len);
+
+    /* The torn tail is the start of a block whose rest is waiting for a retry. */
+    server.aof_retry_buf = sdscatlen(server.aof_retry_buf, "2\r\n", 3);
+    server.aof_last_write_status = C_ERR;
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = tmpdir;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+
+        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, valid_len + torn_len);
+        EXPECT_EQ(ret, AOF_TRUNCATED);
+    }
+
+    server.aof_dirname = old_dirname;
+
+    EXPECT_EQ(fsync_check_passed, 1);
+    EXPECT_EQ(sdslen(server.aof_retry_buf), (size_t)0);
+    EXPECT_EQ(server.aof_last_write_status, C_OK);
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_last_incr_size = 0;
+    unlink(filepath);
+    rmdir(tmpdir);
+}
+
+/* The writer's offsets describe the file the writer has open. When the load truncates
+ * a different file - a rewrite moved the writer to a temporary INCR file - none of them
+ * may move, or a later short-write rollback cuts live bytes out of the writer's file. */
+TEST(AofLoadTest, truncatedLastFileLeavesAnotherWritersSizesAlone) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aof_name[] = "appendonly.aof.1.incr.aof";
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+
+    const char valid_cmd[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char torn_tail[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv";
+    char combined[128];
+    size_t valid_len = sizeof(valid_cmd) - 1;
+    size_t torn_len = sizeof(torn_tail) - 1;
+    memcpy(combined, valid_cmd, valid_len);
+    memcpy(combined + valid_len, torn_tail, torn_len);
+
+    ASSERT_EQ(writeAllToFile(filepath, combined, valid_len + torn_len), 0);
+    ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
+    expected_fsync_size = (off_t)valid_len;
+    fsync_check_passed = 0;
+    last_fsync_fd = -1;
+
+    /* The writer appends to the temporary INCR file of a rewrite, not to the file the
+     * load is about to truncate. */
+    char other_path[256];
+    snprintf(other_path, sizeof(other_path), "%s/temp-appendonly.aof.incr", tmpdir);
+    const char writer_content[] = "*3\r\n$3\r\nSET\r\n$2\r\nk3\r\n$2\r\nv3\r\n";
+    size_t writer_len = sizeof(writer_content) - 1;
+    ASSERT_EQ(writeAllToFile(other_path, writer_content, writer_len), 0);
+    server.aof_fd = open(other_path, O_WRONLY);
+    ASSERT_NE(server.aof_fd, -1);
+    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)writer_len);
+    server.aof_last_incr_size = (off_t)writer_len;
+    server.aof_current_size = (off_t)writer_len;
+    server.aof_last_incr_fsync_offset = (off_t)writer_len;
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = tmpdir;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+
+        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, valid_len + torn_len);
+        EXPECT_EQ(ret, AOF_TRUNCATED);
+    }
+
+    server.aof_dirname = old_dirname;
+
+    /* The load's own file was truncated, and the writer's file and offsets are untouched. */
+    EXPECT_EQ(fsync_check_passed, 1);
+    struct stat st;
+    EXPECT_EQ(stat(filepath, &st), 0);
+    EXPECT_EQ(st.st_size, (off_t)valid_len);
+    EXPECT_EQ(stat(other_path, &st), 0);
+    EXPECT_EQ(st.st_size, (off_t)writer_len);
+    EXPECT_EQ(lseek(server.aof_fd, 0, SEEK_CUR), (off_t)writer_len);
+    EXPECT_EQ(server.aof_last_incr_size, (off_t)writer_len);
+    EXPECT_EQ(server.aof_current_size, (off_t)writer_len);
+    EXPECT_EQ(server.aof_last_incr_fsync_offset, (off_t)writer_len);
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_last_incr_size = 0;
+    server.aof_current_size = 0;
+    server.aof_last_incr_fsync_offset = 0;
+    unlink(other_path);
     unlink(filepath);
     rmdir(tmpdir);
 }
@@ -425,6 +813,66 @@ TEST(AofLoadTest, truncatedLastFileAtOffsetZeroFsyncs) {
     EXPECT_EQ(stat(filepath, &st), 0);
     EXPECT_EQ(st.st_size, (off_t)0);
 
+    unlink(filepath);
+    rmdir(tmpdir);
+}
+
+/* A live writer whose INCR file holds nothing but the torn command: the load removes
+ * every byte the writer had recorded, so both sizes must come back to exactly 0 and
+ * not be left at the removed amount. */
+TEST(AofLoadTest, truncatedLastFileAtOffsetZeroRefreshesWriterSizes) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-load-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char aof_name[] = "appendonly.aof.1.incr.aof";
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, aof_name);
+
+    const char torn_only[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv";
+    size_t torn_len = sizeof(torn_only) - 1;
+
+    ASSERT_EQ(writeAllToFile(filepath, torn_only, torn_len), 0);
+    ASSERT_EQ(stat(filepath, &expected_aof_stat), 0);
+    expected_fsync_size = 0;
+    fsync_check_passed = 0;
+    last_fsync_fd = -1;
+
+    /* The writer is open on this very file and has recorded exactly its content. */
+    server.aof_fd = open(filepath, O_WRONLY);
+    ASSERT_NE(server.aof_fd, -1);
+    ASSERT_EQ(lseek(server.aof_fd, 0, SEEK_END), (off_t)torn_len);
+    server.aof_last_incr_size = (off_t)torn_len;
+    server.aof_current_size = (off_t)torn_len;
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = tmpdir;
+
+    {
+        MockValkey mock;
+        EXPECT_CALL(mock, fsyncFile(_)).Times(1).WillOnce(Invoke(verifyTruncatedFsync));
+
+        int ret = runLoadSingleAof(aof_name, AOF_FILE_TYPE_INCR, 0, 1, torn_len);
+        EXPECT_EQ(ret, AOF_TRUNCATED);
+    }
+
+    server.aof_dirname = old_dirname;
+
+    /* Everything the writer had recorded really went away. */
+    EXPECT_EQ(fsync_check_passed, 1);
+    struct stat st;
+    EXPECT_EQ(stat(filepath, &st), 0);
+    EXPECT_EQ(st.st_size, (off_t)0);
+    EXPECT_EQ(lseek(server.aof_fd, 0, SEEK_CUR), (off_t)0);
+
+    EXPECT_EQ(server.aof_last_incr_size, (off_t)0);
+    EXPECT_EQ(server.aof_current_size, (off_t)0);
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    server.aof_last_incr_size = 0;
+    server.aof_current_size = 0;
     unlink(filepath);
     rmdir(tmpdir);
 }

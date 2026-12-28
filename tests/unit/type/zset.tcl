@@ -1746,6 +1746,9 @@ start_server {tags {"zset"}} {
         assert_error "ERR syntax error*" {r zmpop 1 myzset{t} MAX COUNT 1 COUNT 2}
         assert_error "ERR syntax error*" {r zmpop 2 myzset{t} myzset2{t} bad_arg}
 
+        # LONG_MAX on 64-bit builds, out of range on 32-bit builds.
+        assert_error "ERR *" {r zmpop 9223372036854775807 myzset{t} MIN}
+
         assert_error "ERR count*" {r zmpop 1 myzset{t} MIN COUNT 0}
         assert_error "ERR count*" {r zmpop 1 myzset{t} MAX COUNT a}
         assert_error "ERR count*" {r zmpop 1 myzset{t} MIN COUNT -1}
@@ -2724,6 +2727,9 @@ start_server {tags {"zset"}} {
         assert_error "ERR syntax error*" {r bzmpop 1 1 myzset{t} COUNT}
         assert_error "ERR syntax error*" {r bzmpop 1 1 myzset{t} MIN COUNT 1 COUNT 2}
         assert_error "ERR syntax error*" {r bzmpop 1 2 myzset{t} myzset2{t} bad_arg}
+
+        # LONG_MAX on 64-bit builds, out of range on 32-bit builds.
+        assert_error "ERR *" {r bzmpop 1 9223372036854775807 myzset{t} MIN}
 
         assert_error "ERR count*" {r bzmpop 1 1 myzset{t} MIN COUNT 0}
         assert_error "ERR count*" {r bzmpop 1 1 myzset{t} MAX COUNT a}

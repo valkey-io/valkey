@@ -1797,6 +1797,10 @@ foreach {type large} [array get largevalue] {
         assert_error "ERR syntax error*" {r lmpop 1 mylist{t} LEFT COUNT 1 COUNT 2}
         assert_error "ERR syntax error*" {r lmpop 2 mylist{t} mylist2{t} bad_arg}
 
+        # LONG_MAX on 64-bit builds, out of range on 32-bit builds.
+        assert_error "ERR *" {r lmpop 9223372036854775807 mylist{t} LEFT}
+        assert_error "ERR *" {r blmpop 1 9223372036854775807 mylist{t} LEFT}
+
         assert_error "ERR count*" {r lmpop 1 mylist{t} LEFT COUNT 0}
         assert_error "ERR count*" {r lmpop 1 mylist{t} RIGHT COUNT a}
         assert_error "ERR count*" {r lmpop 1 mylist{t} LEFT COUNT -1}

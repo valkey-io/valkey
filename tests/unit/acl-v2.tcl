@@ -626,7 +626,9 @@ start_server {tags {"acl external:skip"}} {
 
     test {Huge numkeys is a clean error for a user with key permissions} {
         r ACL SETUSER numkeys-test on nopass +@all %RW~key*
+        test_defer {r ACL DELUSER numkeys-test}
         set rd [valkey_client]
+        test_defer [list $rd close]
         $rd AUTH numkeys-test ""
 
         # LONG_MAX on 64-bit builds, out of range on 32-bit builds.
@@ -636,9 +638,6 @@ start_server {tags {"acl external:skip"}} {
         assert_error "ERR *" {$rd ZMPOP $numkeys key MIN}
         assert_error "ERR *" {$rd BZMPOP 1 $numkeys key MIN}
         assert_error "ERR *" {$rd SINTERCARD $numkeys key}
-
-        $rd close
-        r ACL DELUSER numkeys-test
     }
 
     test {Test general keyspace commands require some type of permission to execute} {

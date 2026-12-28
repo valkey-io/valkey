@@ -578,9 +578,36 @@ class BgIterationTest : public ::testing::Test {
                 ASSERT_EQ(getLongLongFromObject(item->u.repl.argv[i], &deadline), C_OK);
                 EXPECT_EQ(deadline, expectedDeadline);
             } else {
-                EXPECT_STREQ(static_cast<char *>(objectGetVal(item->u.repl.argv[i])),
-                             expectedArgs[i]);
+                EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[i]), expectedArgs[i]);
             }
+        }
+    }
+
+
+    // Test expects a relative EXPIRE/PEXPIRE replication item rewritten to PEXPIREAT with
+    // expectedDeadline at argv[2] and preserved trailing options.  The original command arguments
+    // must remain untouched.
+    void expectReadExpireReplicationWithDeadline(bgIterator *iter,
+                                                 client *c,
+                                                 long long expectedDeadline,
+                                                 int expectedOptionCount,
+                                                 const char **expectedOptions) {
+        bgIteration_feedIterators();
+        bgIteratorItem *item = bgIteratorRead(iter);
+        bgIteration_feedIterators();
+
+        ASSERT_EQ(item->type, BGITERATOR_ITEM_REPLICATION);
+        EXPECT_EQ(item->dbid, c->db->id);
+        EXPECT_EQ(item->u.repl.cmd, c->cmd);
+        ASSERT_EQ(item->u.repl.argc, 3 + expectedOptionCount);
+        EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[0]), "PEXPIREAT");
+        EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[1]),
+                     (char *)objectGetVal(c->argv[1]));
+        long long deadline = 0;
+        ASSERT_EQ(getLongLongFromObject(item->u.repl.argv[2], &deadline), C_OK);
+        EXPECT_EQ(deadline, expectedDeadline);
+        for (int i = 0; i < expectedOptionCount; i++) {
+            EXPECT_STREQ((char *)objectGetVal(item->u.repl.argv[3 + i]), expectedOptions[i]);
         }
     }
 
@@ -4210,11 +4237,11 @@ TEST_F(BgIterationTest, modulePropagationRepeatedSetRelativeExpireRepresentedKey
     const char *expectedIfeq[] = {"set", keyStr(0), "newest", "IFEQ", "EX", "PXAT", nullptr};
     expectReadSetReplicationNormalizedDeadline(it, setIfeq, expectedIfeq, 7, 6,
                                                server.cmd_time_snapshot + 40000);
-    EXPECT_STREQ(static_cast<char *>(objectGetVal(setEx->argv[3])), "EX");
-    EXPECT_STREQ(static_cast<char *>(objectGetVal(setEx->argv[5])), "EX");
-    EXPECT_STREQ(static_cast<char *>(objectGetVal(setPx->argv[3])), "PX");
-    EXPECT_STREQ(static_cast<char *>(objectGetVal(setPx->argv[5])), "PX");
-    EXPECT_STREQ(static_cast<char *>(objectGetVal(setIfeq->argv[7])), "EX");
+    EXPECT_STREQ((char *)objectGetVal(setEx->argv[3]), "EX");
+    EXPECT_STREQ((char *)objectGetVal(setEx->argv[5]), "EX");
+    EXPECT_STREQ((char *)objectGetVal(setPx->argv[3]), "PX");
+    EXPECT_STREQ((char *)objectGetVal(setPx->argv[5]), "PX");
+    EXPECT_STREQ((char *)objectGetVal(setIfeq->argv[7]), "EX");
     expectReadKeySequence(it, 3, LAST_ITEM);
     expectReadComplete(it);
     server.cmd_time_snapshot = previousSnapshot;
@@ -4239,6 +4266,96 @@ TEST_F(BgIterationTest, modulePropagationSetUnconvertibleRelativeExpireTerminate
     EXPECT_TRUE(bgIteratorIsTerminating(it));
     expectTerminated(it);
     freeTestClient(set);
+}
+
+
+// EXPIRE/PEXPIRE propagated for a represented key must be rewritten to PEXPIREAT using the
+// primary's absolute deadline, preserving options and leaving the original arguments untouched.
+TEST_F(BgIterationTest, modulePropagationExpireRelativeRepresentedKey_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    mstime_t previousSnapshot = server.cmd_time_snapshot;
+    server.cmd_time_snapshot = mstime();
+
+    const char *expireArgs[] = {keyStr(0), "60"};
+    client *expire = getCommandClient(0, "expire", expireArgs, 2);
+    simulateModulePropagation(expire);
+
+    const char *pexpireArgs[] = {keyStr(0), "1500", "XX", "GT"};
+    client *pexpire = getCommandClient(0, "pexpire", pexpireArgs, 4);
+    simulateModulePropagation(pexpire);
+
+    const char *expireNxArgs[] = {keyStr(0), "30", "NX"};
+    client *expireNx = getCommandClient(0, "expire", expireNxArgs, 3);
+    simulateModulePropagation(expireNx);
+
+    const char *pexpireatArgs[] = {keyStr(0), "123456789"};
+    client *pexpireat = getCommandClient(0, "pexpireat", pexpireatArgs, 2);
+    simulateModulePropagation(pexpireat);
+
+    expectReadKey(it, 2);
+    expectReadExpireReplicationWithDeadline(it, expire, server.cmd_time_snapshot + 60000, 0,
+                                            nullptr);
+    const char *pexpireOptions[] = {"XX", "GT"};
+    expectReadExpireReplicationWithDeadline(it, pexpire, server.cmd_time_snapshot + 1500, 2,
+                                            pexpireOptions);
+    const char *nxOptions[] = {"NX"};
+    expectReadExpireReplicationWithDeadline(it, expireNx, server.cmd_time_snapshot + 30000, 1,
+                                            nxOptions);
+    expectReadReplication(it, pexpireat);
+    EXPECT_STREQ((char *)objectGetVal(expire->argv[2]), "60");
+    EXPECT_STREQ((char *)objectGetVal(pexpire->argv[2]), "1500");
+    EXPECT_STREQ((char *)objectGetVal(pexpire->argv[3]), "XX");
+    EXPECT_STREQ((char *)objectGetVal(pexpire->argv[4]), "GT");
+    EXPECT_STREQ((char *)objectGetVal(expireNx->argv[2]), "30");
+    EXPECT_STREQ((char *)objectGetVal(expireNx->argv[3]), "NX");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    server.cmd_time_snapshot = previousSnapshot;
+    freeTestClient(expire);
+    freeTestClient(pexpire);
+    freeTestClient(expireNx);
+    freeTestClient(pexpireat);
+}
+
+
+// If a module-propagated relative expiration command cannot be converted safely, terminate the
+// sync instead of replaying the relative expiration against the replica's later clock.
+TEST_F(BgIterationTest, modulePropagationExpireRelativeUnconvertibleTerminates_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    const char *expireArgs[] = {keyStr(0), "not-a-number"};
+    client *expire = getCommandClient(0, "expire", expireArgs, 2);
+    simulateModulePropagation(expire);
+
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    expectTerminated(it);
+    freeTestClient(expire);
+}
+
+
+TEST_F(BgIterationTest, modulePropagationPexpireRelativeOverflowTerminates_eventual) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    mstime_t previousSnapshot = server.cmd_time_snapshot;
+    server.cmd_time_snapshot = mstime();
+    const char *pexpireArgs[] = {keyStr(0), "9223372036854775807"};
+    client *pexpire = getCommandClient(0, "pexpire", pexpireArgs, 2);
+    simulateModulePropagation(pexpire);
+
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    server.cmd_time_snapshot = previousSnapshot;
+    expectTerminated(it);
+    freeTestClient(pexpire);
 }
 
 

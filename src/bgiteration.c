@@ -3122,6 +3122,54 @@ static moduleSetRelativeExpire parseModuleSetRelativeExpire(robj **argv, int arg
     return result;
 }
 
+typedef struct {
+    bool convertFailed;
+    bool rewrite;
+    mstime_t deadline;
+} moduleExpireRewrite;
+
+/* Convert a module-propagated EXPIRE/PEXPIRE command to PEXPIREAT with the absolute deadline the
+ * primary stores.  Replaying the relative expiration on a replica would start the timeout when
+ * the replica executes the inline command, potentially much later during a full sync. */
+static moduleExpireRewrite parseModuleExpireRelative(struct serverCommand *cmd,
+                                                     robj **argv,
+                                                     int argc) {
+    moduleExpireRewrite result = {0};
+    if (argc < 3) return result;
+    long long when;
+    if (getLongLongFromObject(argv[2], &when) != C_OK) {
+        result.convertFailed = true;
+        return result;
+    }
+    if (cmd->proc == expireCommand) {
+        if (when > LLONG_MAX / 1000 || when < LLONG_MIN / 1000) {
+            result.convertFailed = true;
+            return result;
+        }
+        when *= 1000;
+    }
+    mstime_t basetime = commandTimeSnapshot();
+    if (when > LLONG_MAX - basetime) {
+        result.convertFailed = true;
+        return result;
+    }
+    when += basetime;
+    if (when < 0) when = 0;
+    result.rewrite = true;
+    result.deadline = when;
+    return result;
+}
+
+static robj **cloneModuleExpireReplicationArgv(int argc, robj **argv, mstime_t deadline) {
+    robj **newargv = cloneRobjArray(argc, argv);
+    decrRefCount(newargv[0]);
+    newargv[0] = shared.pexpireat;
+    incrRefCount(shared.pexpireat);
+    decrRefCount(newargv[2]);
+    newargv[2] = createStringObjectFromLongLongWithSds(deadline);
+    return newargv;
+}
+
 /* Clone the command for replication, keeping only the effective relative expiration option and
  * rewriting it as an absolute PXAT deadline.  The SET parser uses the last expiration option, so
  * any earlier repeated expiration options are dropped to keep the rewritten command valid. */
@@ -3247,8 +3295,13 @@ void bgIteration_handleCommandReplication(int dbid,
     }
 
     moduleSetRelativeExpire setRelativeExpire = {.optionIndex = -1};
-    if (!useReplicationFlags && modulePropagation && cmd->proc == setCommand) {
-        setRelativeExpire = parseModuleSetRelativeExpire(argv, argc);
+    moduleExpireRewrite expireRewrite = {0};
+    if (!useReplicationFlags && modulePropagation) {
+        if (cmd->proc == setCommand) {
+            setRelativeExpire = parseModuleSetRelativeExpire(argv, argc);
+        } else if (cmd->proc == expireCommand || cmd->proc == pexpireCommand) {
+            expireRewrite = parseModuleExpireRelative(cmd, argv, argc);
+        }
     }
 
     /* In the case that a key is touched in a different DB (COPY/MOVE) the key is recorded as
@@ -3668,10 +3721,10 @@ void bgIteration_handleCommandReplication(int dbid,
             }
         }
 
-        if (replicate && setRelativeExpire.convertFailed) {
+        if (replicate && (setRelativeExpire.convertFailed || expireRewrite.convertFailed)) {
             serverLog(LL_WARNING,
-                      "Forkless sync %s terminated: module propagated SET with an unconvertible relative expiration in db %d",
-                      it->name, dbid);
+                      "Forkless sync %s terminated: module propagated command '%s' with an unconvertible relative expiration in db %d",
+                      it->name, cmd->fullname, dbid);
             bgIteratorTerminate(it);
             continue;
         }
@@ -3693,6 +3746,9 @@ void bgIteration_handleCommandReplication(int dbid,
             if (setRelativeExpire.optionIndex >= 0) {
                 item->u.repl.argv = cloneModuleSetReplicationArgv(argc, argv, &setRelativeExpire,
                                                                   &item->u.repl.argc);
+            } else if (expireRewrite.rewrite) {
+                item->u.repl.argv = cloneModuleExpireReplicationArgv(argc, argv, expireRewrite.deadline);
+                item->u.repl.argc = argc;
             } else {
                 item->u.repl.argv = cloneRobjArray(argc, argv);
                 item->u.repl.argc = argc;

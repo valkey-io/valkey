@@ -2343,7 +2343,8 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             /* We are still reading back the response, nothing to do in cron */
             return;
         case SLOT_EXPORT_WAITING_TO_SNAPSHOT:
-            /* Perform the snapshot whenever there is no child process.
+            /* Perform the snapshot whenever there is no interfering background
+             * operation.
              *
              * We also check that there are no pending writes here. Since we are
              * sending ACKs at this time, we could have unfortunate timing where
@@ -2353,7 +2354,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
              * resulting in premature flush of the output buffer and data
              * consistency issues. To prevent this, we defer snapshot until
              * there are no pending writes. */
-            if (hasActiveChildProcess() || job->client->flag.pending_write ||
+            if (hasActiveSaveOrChild() || job->client->flag.pending_write ||
                 job->client->io_write_state != CLIENT_IDLE ||
                 job->client->io_read_state != CLIENT_IDLE) {
                 run_with_period(5000) {
@@ -2361,8 +2362,8 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                               "Slot migration %s waiting before snapshotting "
                               "due to %s.",
                               job->description,
-                              hasActiveChildProcess()
-                                  ? "active child process"
+                              hasActiveSaveOrChild()
+                                  ? "active background operation"
                                   : (job->client->flag.pending_write
                                          ? "pending writes in output buffer"
                                          : "pending IO operations"));

@@ -3716,37 +3716,6 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         R 0 flushall
     }
 
-    test "Slot export snapshot that cannot fork during a forkless BGSAVE leaves the source able to migrate again" {
-        # A forkless BGSAVE has no child process, so the export does not wait
-        # for it, but serverFork() still refuses to fork while it runs. The
-        # export then takes its fork-failure path.
-        R 1 debug populate 100 {fk} 10
-        # Hold 'bgsave' (1s * 100 = 100s) until the fork fails.
-        # It is released after fork failure us confirmed.
-        R 1 config set rdb-key-save-delay 1000000
-        R 1 bgsave
-        assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
-        assert_equal forkless [getInfoProperty [R 1 info persistence] rdb_current_bgsave_type]
-
-        set loglines [count_log_lines -1]
-        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
-        set jobname [get_job_name 1 16383]
-        wait_for_log_messages -1 {"*Can't begin slot migration snapshot in background: fork: Operation already in progress*"} $loglines 100 100
-        wait_for_migration_field 1 $jobname state failed
-        assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
-
-        # Release the save.
-        R 1 config set rdb-key-save-delay 0
-        waitForBgsave [Rn 1]
-
-        # The failed attempt must not leave snapshot pipe state behind: the
-        # next export asserts that none is set when it starts.
-        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
-        wait_for_migration 0 16383
-        assert_equal PONG [R 1 ping]
-        R 1 flushall
-    }
-
     test "Slot migration target disconnect during snapshot does not busy-spin event loop" {
         # Pick a slot owned by node 1 (no replica) and populate keys so the
         # snapshot child stays alive long enough to disconnect the target.
@@ -3800,3 +3769,71 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
         }
     }
 }
+
+foreach save_type {fork forkless} {
+    set ::slot_export_save_type $save_type
+    start_cluster 2 0 {tags {logreqres:skip external:skip cluster} overrides {forkless-infrastructure-enabled yes}} {
+        test "Slot export snapshot waits for a $::slot_export_save_type BGSAVE" {
+            if {$::slot_export_save_type eq "forkless"} {R 1 config set forkless-policy prefer-forkless}
+            set slot [R 1 CLUSTER KEYSLOT "{fk}"]
+            R 1 debug populate 100 "{fk}" 10
+            assert_equal 100 [R 1 CLUSTER COUNTKEYSINSLOT $slot]
+
+            # With a 1s delay per key, the BGSAVE runs for 100s. That keeps it
+            # running while the export starts and reaches its wait step.
+            R 1 config set rdb-key-save-delay 1000000
+            R 1 bgsave
+            assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
+            assert_equal $::slot_export_save_type [getInfoProperty [R 1 info persistence] rdb_current_bgsave_type]
+
+            # The export must wait for the BGSAVE. It must not try to start its
+            # own snapshot and fail.
+            set loglines [count_log_lines -1]
+            assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE $slot $slot NODE [R 0 CLUSTER MYID]]
+            set jobname [get_job_name 1 $slot]
+            assert {$jobname ne ""}
+            wait_for_migration_field 1 $jobname state waiting-to-snapshot
+            # The state is set before the export checks for a running save, so
+            # also wait for the log line that says the save is holding it back.
+            # The line is logged at most every 5s.
+            set retries [expr {$::valgrind ? 300 : 100}]
+            wait_for_log_messages -1 {"*waiting before snapshotting due to active background operation*"} $loglines $retries 100
+            assert_equal 1 [getInfoProperty [R 1 info persistence] rdb_bgsave_in_progress]
+
+            # Reset the delay first, so the export's own snapshot runs at full
+            # speed. Its fork child would keep the delay it had at fork time.
+            R 1 config set rdb-key-save-delay 0
+            if {$::slot_export_save_type eq "fork"} {
+                # 'bgsave cancel' kills the fork child with SIGUSR1. To make sure
+                # the child has already installed its SIGUSR1 handler, wait for
+                # its temp .rdb file to exist on disk. The child creates that
+                # file only after it installs the handler, so if the file
+                # exists, the handler is installed and the child can accept a
+                # SIGUSR1 signal. Otherwise valgrind reports the kill as an
+                # error.
+                set child_pid [get_child_pid -1]
+                assert {$child_pid ne ""}
+                set temp_file [file join [lindex [R 1 config get dir] 1] temp-$child_pid.rdb]
+                wait_for_condition 1000 10 {
+                    [file exists $temp_file]
+                } else {
+                    fail "BGSAVE child did not create $temp_file"
+                }
+                # The fork child doesn't see the rdb-key-save-delay reset, so
+                # cancel it instead of letting it finish.
+                R 1 bgsave cancel
+            }
+            # A forkless save reads the delay live, so it finishes by itself.
+            # Cancelling it could race with it finishing and get an error.
+            waitForBgsave [Rn 1]
+
+            # With the BGSAVE gone, the export takes its snapshot and moves
+            # every key to node 0.
+            wait_for_migration 0 $slot
+            wait_for_migration_field 1 $jobname state success
+            assert_equal 100 [R 0 CLUSTER COUNTKEYSINSLOT $slot]
+            assert_equal PONG [R 1 ping]
+        }
+    }
+}
+unset -nocomplain ::slot_export_save_type

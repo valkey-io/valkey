@@ -5228,7 +5228,12 @@ void clusterDoBeforeSleep(int flags) {
     LEGACY_STATE()->todo_before_sleep |= flags;
 }
 
-static void clusterLegacySlotChange(slotRange *ranges, int numranges, clusterNode *target, clusterSlotChangeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error)) {
+static void clusterLegacySlotChange(slotRange *ranges,
+                                    int numranges,
+                                    clusterNode *target,
+                                    clusterSlotChangeRecheck recheck,
+                                    void *ctx,
+                                    void (*callback)(void *ctx, const char *error)) {
     UNUSED(recheck);
     /* If we're claiming slots owned by someone else, bump the epoch to
      * propagate the ownership change authoritatively. Callers never mix

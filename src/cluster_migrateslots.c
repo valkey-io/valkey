@@ -2343,7 +2343,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             /* We are still reading back the response, nothing to do in cron */
             return;
         case SLOT_EXPORT_WAITING_TO_SNAPSHOT:
-            /* Perform the snapshot once any background save or child finishes.
+            /* Wait until no background operation interferes with the snapshot.
              *
              * We also check that there are no pending writes here. Since we are
              * sending ACKs at this time, we could have unfortunate timing where
@@ -2358,10 +2358,8 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
                 job->client->io_read_state != CLIENT_IDLE) {
                 run_with_period(5000) {
                     const char *reason;
-                    if (hasActiveChildProcess())
-                        reason = "active child process";
-                    else if (isSaveInProgress())
-                        reason = "save in progress";
+                    if (hasActiveSaveOrChild())
+                        reason = "active background operation";
                     else if (job->client->flag.pending_write)
                         reason = "pending writes in output buffer";
                     else

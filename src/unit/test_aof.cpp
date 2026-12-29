@@ -1567,8 +1567,8 @@ TEST_F(AofBioRecoveryTest, RewriteStartupFailuresCountAndEngageBackoff) {
         MockValkey mock;
         EXPECT_CALL(mock, serverFork(CHILD_TYPE_AOF)).WillOnce(::testing::Invoke(failServerForkWithEnomem));
         EXPECT_EQ(rewriteAppendOnlyFileBackground(), C_ERR);
+        bioDrainWorker(BIO_CLOSE_AOF);
     }
-    bioDrainWorker(BIO_CLOSE_AOF);
     EXPECT_EQ(server.stat_aofrw_consecutive_failures, 3);
 
     EXPECT_EQ(aofRewriteLimited(), 1);

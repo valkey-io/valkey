@@ -1546,7 +1546,7 @@ static void sumEngineUsedMemory(scriptingEngine *engine, void *context) {
 }
 
 /* Copy the allocator stats thread's latest sample into server.cron_malloc_stats. */
-void sampleAllocatorStats(void) {
+static void sampleAllocatorStats(void) {
     allocatorStats stats;
     allocatorStatsGet(&stats, NULL);
     server.cron_malloc_stats.collection_time = stats.start;
@@ -1891,13 +1891,13 @@ void whileBlockedCron(void) {
     mstime_t latency;
     latencyStartMonitor(latency);
 
-    /* Update memory stats during loading (excluding blocked scripts), before defrag reads them. */
-    if (server.loading) cronUpdateMemoryStats();
-
-    defragWhileBlocked();
-
     /* serverCron() doesn't run while blocked, so refresh the cached daylight-saving info here. */
     updateCachedTime(1);
+
+    /* Update memory stats, before defrag reads them. */
+    cronUpdateMemoryStats();
+
+    defragWhileBlocked();
 
     latencyEndMonitor(latency);
     latencyAddSampleIfNeeded("while-blocked-cron", latency);

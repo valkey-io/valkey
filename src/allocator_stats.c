@@ -47,22 +47,27 @@ static void allocatorStatsRefresh(void) {
 
 /* Read the memory totals from the last stats refresh into 'stats'. */
 static void sampleAllocatorTotals(allocatorStats *stats) {
-    size_t sz = sizeof(size_t);
+    size_t sz;
     stats->allocated = stats->resident = stats->active = 0;
     /* Unlike RSS, this does not include RSS from shared libraries and other non
      * heap mappings. */
+    sz = sizeof(stats->resident);
     je_mallctl("stats.resident", &stats->resident, &sz, NULL, 0);
     /* Unlike resident, this doesn't not include the pages jemalloc reserves
      * for re-use (purge will clean that). */
+    sz = sizeof(stats->active);
     je_mallctl("stats.active", &stats->active, &sz, NULL, 0);
     /* Unlike zmalloc_used_memory, this matches the stats.resident by taking
      * into account all allocations done by this process (not only zmalloc). */
+    sz = sizeof(stats->allocated);
     je_mallctl("stats.allocated", &stats->allocated, &sz, NULL, 0);
 
     /* Muzzy represents memory released with `madvised(..., MADV_FREE)`.
      * These pages will show as RSS for the process, until the OS decides to re-use them. */
     size_t pmuzzy = 0, page = 0;
+    sz = sizeof(pmuzzy);
     je_mallctl("stats.arenas." STRINGIFY(MALLCTL_ARENAS_ALL) ".pmuzzy", &pmuzzy, &sz, NULL, 0);
+    sz = sizeof(page);
     je_mallctl("arenas.page", &page, &sz, NULL, 0);
     stats->muzzy = pmuzzy * page;
 }
@@ -98,10 +103,11 @@ static void jeQueryKeyInit(const char *key_name, jeMallctlKey *key_info) {
 }
 
 /* Query jemalloc control interface using previously extracted key (with jeQueryKeyInit) instead of name string.
- * This interface (named MIB in jemalloc) is faster as it avoids string dict lookup at run-time. */
-static int jeQueryCtlInterface(const jeMallctlKey *key_info, size_t *value) {
+ * This interface (named MIB in jemalloc) is faster as it avoids string dict lookup at run-time.
+ * A jemalloc built without stats fails the query and leaves 'value' unchanged. */
+static void jeQueryCtlInterface(const jeMallctlKey *key_info, size_t *value) {
     size_t sz = sizeof(*value);
-    return je_mallctlbymib(key_info->key, key_info->keylen, value, &sz, NULL, 0);
+    je_mallctlbymib(key_info->key, key_info->keylen, value, &sz, NULL, 0);
 }
 
 static void binQueryHelperInitialization(jeBinInfoKeys *helper, unsigned bin_index) {
@@ -146,8 +152,11 @@ static unsigned long sampleBinUsage(jemallocBinUsageData *usage) {
         /* Number of non full slabs in the bin */
         jeQueryCtlInterface(&info_keys->nonfull_slabs, &bin_usage->curr_nonfull_slabs);
 
-        /* Calculate the fragmentation bytes for the current bin and add it to the total. */
-        frag += ((bin_info->nregs * bin_usage->curr_slabs) - bin_usage->curr_regs) * bin_info->reg_size;
+        /* Calculate the fragmentation bytes for the current bin and add it to the total. Another
+         * thread can refresh the stats between the reads above (MEMORY MALLOC-STATS does), so
+         * skip a bin whose counts would give a negative result. */
+        size_t slab_regs = bin_info->nregs * bin_usage->curr_slabs;
+        if (slab_regs > bin_usage->curr_regs) frag += (slab_regs - bin_usage->curr_regs) * bin_info->reg_size;
     }
     return frag;
 }

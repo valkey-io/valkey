@@ -45,9 +45,13 @@ start_server {tags {"memefficiency external:skip"}} {
             catch {r config set activedefrag yes}
             foreach hz {1 100} {
                 r config set hz $hz
+                set start [clock milliseconds]
                 set before [r debug mallctl epoch]
                 after 1000
-                assert_range [expr {[r debug mallctl epoch] - $before}] 5 20
+                set refreshes [expr {[r debug mallctl epoch] - $before}]
+                set elapsed [expr {[clock milliseconds] - $start}]
+                # A slow runner can sleep for longer, so the upper bound follows the time that passed.
+                assert_range $refreshes 5 [expr {2 * $elapsed / 100}]
             }
         }
     }

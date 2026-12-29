@@ -1204,13 +1204,7 @@ static long long activeDefragTimeProc(struct aeEventLoop *eventLoop, long long i
  * after the long operation completes. */
 void defragWhileBlocked(void) {
     // This is called infrequently, while timers are not active.  We might need to start defrag.
-    if (!defragIsRunning()) {
-        /* serverCron() doesn't sample the allocator during scripts and module yields. */
-        if (!server.loading && server.active_defrag_enabled && !hasActiveChildProcess()) {
-            run_with_period(100) sampleAllocatorStats();
-        }
-        monitorActiveDefrag();
-    }
+    if (!defragIsRunning()) monitorActiveDefrag();
 
     if (!defragIsRunning()) return;
 

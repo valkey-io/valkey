@@ -3770,28 +3770,30 @@ start_cluster 2 1 {tags {logreqres:skip external:skip cluster} overrides {cluste
     }
 }
 
-# Root is exempt from the process limit used to make fork() fail.
-if {$::tcl_platform(os) eq "Linux" && [exec id -u] != 0 && [auto_execok prlimit] ne ""} {
-    start_cluster 2 0 {tags {logreqres:skip external:skip cluster}} {
-        test "Slot export snapshot fork failure leaves the source able to migrate again" {
-            set node0_id [R 0 CLUSTER MYID]
-            set pid [srv -1 pid]
-            set nproc [string trim [exec env LC_ALL=C prlimit --pid $pid --nproc --noheadings --output SOFT]]
-            # Only lower the soft limit, so that it can be raised again.
-            exec prlimit --pid $pid --nproc=0:
-            test_defer [list catch [list exec prlimit --pid $pid --nproc=$nproc:]]
-
-            set loglines [count_log_lines -1]
-            assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
-            set jobname [get_job_name 1 16383]
-            wait_for_log_messages -1 {"*Can't begin slot migration snapshot in background: fork:*"} $loglines 100 100
-            wait_for_migration_field 1 $jobname state failed
-            wait_for_migration_field 0 $jobname state failed
-            exec prlimit --pid $pid --nproc=$nproc:
-
-            # The next export asserts that no snapshot pipe state is left behind.
-            assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
-            wait_for_migration 0 16383
+# Reserved for this test only: it changes the process limits of a running server.
+start_cluster 2 0 {tags {logreqres:skip external:skip cluster}} {
+    test "Slot export snapshot fork failure leaves the source able to migrate again" {
+        # Root is exempt from the process limit used to make fork() fail.
+        if {$::tcl_platform(os) ne "Linux" || [exec id -u] == 0 || [auto_execok prlimit] eq ""} {
+            skip "Requires Linux, a non-root user and prlimit"
         }
+        set node0_id [R 0 CLUSTER MYID]
+        set pid [srv -1 pid]
+        set nproc [string trim [exec env LC_ALL=C prlimit --pid $pid --nproc --noheadings --output SOFT]]
+        # Only lower the soft limit, so that it can be raised again.
+        exec prlimit --pid $pid --nproc=0:
+        test_defer [list catch [list exec prlimit --pid $pid --nproc=$nproc:]]
+
+        set loglines [count_log_lines -1]
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        set jobname [get_job_name 1 16383]
+        wait_for_log_messages -1 {"*Can't begin slot migration snapshot in background: fork:*"} $loglines 100 100
+        wait_for_migration_field 1 $jobname state failed
+        wait_for_migration_field 0 $jobname state failed
+        exec prlimit --pid $pid --nproc=$nproc:
+
+        # The next export asserts that no snapshot pipe state is left behind.
+        assert_match "OK" [R 1 CLUSTER MIGRATESLOTS SLOTSRANGE 16383 16383 NODE $node0_id]
+        wait_for_migration 0 16383
     }
 }

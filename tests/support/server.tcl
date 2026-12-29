@@ -32,9 +32,7 @@ proc check_sanitizer_errors srv {
             dump_server_log $srv
         }
     } elseif {[sanitizer_ptrace_warning_in_file [dict get $srv stderr]]} {
-        # The probe only warns; the leak scan still runs after it. A server
-        # that did not finish exiting is reported by kill_server instead.
-        # Non-fatal, but keep each occurrence countable in the output.
+        # The probe only warns and the leak scan still runs after it.
         puts [format "LeakSanitizer ptrace probe warning (pid %d), non-fatal" [dict get $srv pid]]
     }
 }
@@ -110,12 +108,9 @@ proc kill_server config {
     # kill server and wait for the process to be totally exited
     send_data_packet $::test_server_fd server-killing $pid
     catch {exec kill $pid}
-    # Node might have been stopped in the test. Only resume it in that case:
-    # a SIGCONT sent to a process that is already exiting discards the
-    # SIGSTOPs that LeakSanitizer's stop-the-world tracer relies on to
-    # suspend threads for the exit-time leak scan, and that scan then never
-    # completes.
-    if {[process_is_stopped $pid]} {
+    # Only resume a server the test stopped, since a SIGCONT during exit
+    # discards the SIGSTOPs LeakSanitizer needs for its leak scan.
+    if {![catch {process_is_paused $pid} paused] && $paused} {
         catch {exec kill -SIGCONT $pid}
     }
     if {$::valgrind} {
@@ -140,9 +135,7 @@ proc kill_server config {
         after 10
     }
 
-    # A server that had to be forced out never finished its own exit, so
-    # whatever runs at exit (the sanitizer leak scan in particular) did not
-    # run for it. Report it rather than let the run pass without that check.
+    # A forced exit skips the exit-time checks, including the sanitizer leak scan, so report it.
     if {$forced} {
         send_data_packet $::test_server_fd err "Server (pid $pid) did not exit within [expr {$max_wait / 1000}]s of SIGTERM and was forced to crash; exit-time checks did not run\n"
         if {$::dump_logs} {

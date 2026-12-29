@@ -258,9 +258,8 @@ proc is_alive pid {
 
 proc stop_instance pid {
     catch {exec kill $pid}
-    # Node might have been stopped in the test. Only resume it in that case;
-    # see kill_server in support/server.tcl for why.
-    if {[process_is_stopped $pid]} {
+    # Only resume a node the test stopped, see kill_server in support/server.tcl.
+    if {![catch {process_is_paused $pid} paused] && $paused} {
         catch {exec kill -SIGCONT $pid}
     }
     if {$::valgrind} {
@@ -285,8 +284,7 @@ proc stop_instance pid {
         after 10
     }
 
-    # Same as kill_server in support/server.tcl: a forced exit means the
-    # exit-time checks (the sanitizer leak scan in particular) did not run.
+    # A forced exit skips the exit-time checks, same as kill_server in support/server.tcl.
     if {$forced} {
         puts [colorstr red "Process $pid did not exit within [expr {$max_wait / 1000}]s of SIGTERM and was forced to crash; exit-time checks did not run"]
         incr ::failed

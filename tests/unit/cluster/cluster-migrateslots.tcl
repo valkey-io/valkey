@@ -3776,7 +3776,7 @@ if {$::tcl_platform(os) eq "Linux" && [exec id -u] != 0 && [auto_execok prlimit]
         test "Slot export snapshot fork failure leaves the source able to migrate again" {
             set node0_id [R 0 CLUSTER MYID]
             set pid [srv -1 pid]
-            set nproc [string trim [exec prlimit --pid $pid --nproc --noheadings --output SOFT]]
+            set nproc [string trim [exec env LC_ALL=C prlimit --pid $pid --nproc --noheadings --output SOFT]]
             # Only lower the soft limit, so that it can be raised again.
             exec prlimit --pid $pid --nproc=0:
             test_defer [list catch [list exec prlimit --pid $pid --nproc=$nproc:]]
@@ -3786,6 +3786,7 @@ if {$::tcl_platform(os) eq "Linux" && [exec id -u] != 0 && [auto_execok prlimit]
             set jobname [get_job_name 1 16383]
             wait_for_log_messages -1 {"*Can't begin slot migration snapshot in background: fork:*"} $loglines 100 100
             wait_for_migration_field 1 $jobname state failed
+            wait_for_migration_field 0 $jobname state failed
             exec prlimit --pid $pid --nproc=$nproc:
 
             # The next export asserts that no snapshot pipe state is left behind.

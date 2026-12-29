@@ -1532,6 +1532,22 @@ static clusterNode **addClusterNode(clusterNode *node) {
     return config.cluster_nodes;
 }
 
+static int parseClusterSlotRange(valkeyReply *r, const char *errmsg, int *from, int *to) {
+    if (r->element[0]->type != VALKEY_REPLY_INTEGER || r->element[1]->type != VALKEY_REPLY_INTEGER) {
+        fprintf(stderr, "%s: invalid slot range type.\n", errmsg);
+        return 0;
+    }
+    long long from_ll = r->element[0]->integer;
+    long long to_ll = r->element[1]->integer;
+    if (from_ll < 0 || to_ll < 0 || from_ll >= CLUSTER_SLOTS || to_ll >= CLUSTER_SLOTS || from_ll > to_ll) {
+        fprintf(stderr, "%s: invalid slot range %lld..%lld (expected 0..%d).\n", errmsg, from_ll, to_ll, CLUSTER_SLOTS - 1);
+        return 0;
+    }
+    *from = (int)from_ll;
+    *to = (int)to_ll;
+    return 1;
+}
+
 static int fetchClusterConfiguration(void) {
     int success = 1;
     valkeyContext *ctx = NULL;
@@ -1556,8 +1572,11 @@ static int fetchClusterConfiguration(void) {
         valkeyReply *r = reply->element[i];
         assert(r->type == VALKEY_REPLY_ARRAY);
         assert(r->elements >= 3);
-        int from = r->element[0]->integer;
-        int to = r->element[1]->integer;
+        int from, to;
+        if (!parseClusterSlotRange(r, errmsg, &from, &to)) {
+            success = 0;
+            goto cleanup;
+        }
         sds primary = NULL;
         for (j = 2; j < r->elements; j++) {
             valkeyReply *nr = r->element[j];
@@ -1593,6 +1612,13 @@ static int fetchClusterConfiguration(void) {
                 node = dictGetVal(entry);
                 sdsfree(ip);
                 sdsfree(name);
+            }
+            if (node->slots_count + (slot_end - slot_start + 1) > CLUSTER_SLOTS) {
+                success = 0;
+                fprintf(stderr, "%s: too many slots for node %s:%d.\n", errmsg, node->ip, node->port);
+                sdsfree(primary);
+                if (entry == NULL) freeClusterNode(node);
+                goto cleanup;
             }
             if (slot_start == slot_end) {
                 node->slots[node->slots_count++] = slot_start;
@@ -1679,8 +1705,10 @@ static int fetchClusterSlotsConfiguration(client c) {
         assert(r->type == VALKEY_REPLY_ARRAY);
         assert(r->elements >= 3);
         int from, to, slot;
-        from = r->element[0]->integer;
-        to = r->element[1]->integer;
+        if (!parseClusterSlotRange(r, errmsg, &from, &to)) {
+            success = 0;
+            goto cleanup;
+        }
         size_t start, end;
         if (config.read_from_replica == FROM_ALL) {
             start = 2;
@@ -1711,6 +1739,11 @@ static int fetchClusterSlotsConfiguration(client c) {
             sdsfree(name);
             clusterNode *node = dictGetVal(entry);
             if (node->updated_slots == NULL) node->updated_slots = zcalloc(CLUSTER_SLOTS * sizeof(int));
+            if (node->updated_slots_count + (to - from + 1) > CLUSTER_SLOTS) {
+                success = 0;
+                fprintf(stderr, "%s: too many slots for node %s:%d.\n", errmsg, node->ip, node->port);
+                goto cleanup;
+            }
             for (slot = from; slot <= to; slot++) node->updated_slots[node->updated_slots_count++] = slot;
         }
     }

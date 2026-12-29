@@ -738,6 +738,9 @@ static void clusterRaftStepDownToJoin(clusterNode *inviter) {
     clusterRaftRandomizeElectionTimeout();
     rs->election_timer_start = monotonicMs();
     clusterRaftResetLog();
+    /* Like a new node: we're a member again once our NODE_JOIN applies. */
+    myself->flags |= CLUSTER_NODE_JOINING;
+    server.cluster->size = 0;
 }
 
 /* Joiner: true if we expect this node, or another node in its cluster, to add us. */

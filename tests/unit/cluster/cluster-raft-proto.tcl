@@ -3653,6 +3653,46 @@ test "Raft proto: a joiner takes the cluster ID and term of the cluster that add
     }
 }
 
+test "Raft proto: a singleton that has applied its own NODE_JOIN can join a cluster" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft}} {
+        set cport [expr {[srv 0 port] + 10000}]
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[R 0 CLUSTER MYSHARDID]"
+
+        # A singleton can add itself to its log before it joins a cluster, e.g.
+        # when it retries a proposal after the joiner timeout. Propose the entry
+        # from a fake node to avoid depending on the timing.
+        set fake_id [string repeat "4" 40]
+        set fake_addr "127.0.0.1:9996@19996,,tls-port=0,shard-id=[string repeat 5 40]"
+        set fake_fd [raft_connect_fake_node 127.0.0.1 $cport $fake_id $fake_addr [CI 0 cluster_raft_cluster_id]]
+        raft_send $fake_fd "PROPOSE NODE_JOIN $self_id $self_addr voter"
+        wait_for_condition 50 100 {
+            [CI 0 cluster_raft_last_applied] == 1
+        } else {
+            fail "NODE_JOIN was not applied"
+        }
+        assert_equal "leader" [CI 0 cluster_raft_role]
+        assert_equal 1 [CI 0 cluster_size]
+
+        # Another cluster adds us as a learner. Its leader is the only voter.
+        set leader_id [string repeat "2" 40]
+        set leader_addr "127.0.0.1:9997@19997,,tls-port=0,shard-id=[string repeat 3 40]"
+        set cid 0123456789abcdef
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr $cid]
+        set ae "AE $leader_id 1 0 0 2 0 2\n"
+        append ae "1 NODE_JOIN $leader_id $leader_addr voter\n"
+        append ae "1 NODE_JOIN $self_id $self_addr learner"
+        raft_send $fd $ae
+        assert_equal "JOINED $cid" [raft_recv $fd]
+        assert_match "AE_ACK 1 1 2 *" [raft_recv $fd]
+        assert_equal "learner" [CI 0 cluster_raft_role]
+        assert_equal 1 [CI 0 cluster_size]
+
+        close $fd
+        close $fake_fd
+    }
+}
+
 test "Raft proto: a singleton that MEETs a cluster joins it without WELCOME" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set cport [expr {[srv 0 port] + 10000}]

@@ -2342,7 +2342,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
         case SLOT_EXPORT_READ_ESTABLISH_RESPONSE:
             /* We are still reading back the response, nothing to do in cron */
             return;
-        case SLOT_EXPORT_WAITING_TO_SNAPSHOT:
+        case SLOT_EXPORT_WAITING_TO_SNAPSHOT: {
             /* Wait until no background operation interferes with the snapshot.
              *
              * We also check that there are no pending writes here. Since we are
@@ -2353,17 +2353,17 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
              * resulting in premature flush of the output buffer and data
              * consistency issues. To prevent this, we defer snapshot until
              * there are no pending writes. */
-            if (hasActiveSaveOrChild() || job->client->flag.pending_write ||
-                job->client->io_write_state != CLIENT_IDLE ||
-                job->client->io_read_state != CLIENT_IDLE) {
+            const char *reason = NULL;
+            if (hasActiveSaveOrChild())
+                reason = "active background operation";
+            else if (job->client->flag.pending_write)
+                reason = "pending writes in output buffer";
+            else if (job->client->io_write_state != CLIENT_IDLE ||
+                     job->client->io_read_state != CLIENT_IDLE)
+                reason = "pending IO operations";
+
+            if (reason) {
                 run_with_period(5000) {
-                    const char *reason;
-                    if (hasActiveSaveOrChild())
-                        reason = "active background operation";
-                    else if (job->client->flag.pending_write)
-                        reason = "pending writes in output buffer";
-                    else
-                        reason = "pending IO operations";
                     serverLog(LL_NOTICE,
                               "Slot migration %s waiting before snapshotting "
                               "due to %s.",
@@ -2385,6 +2385,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             }
             updateSlotMigrationJobState(job, SLOT_EXPORT_SNAPSHOTTING);
             return;
+        }
         case SLOT_EXPORT_SNAPSHOTTING:
             /* Waiting for child process to finish */
             return;

@@ -63,6 +63,28 @@ start_server {tags {"tls"}} {
             assert_match {*error*} $e
         }
 
+        # Runs openssl s_client without a client certificate and returns its output.
+        # QUIT makes the server close the connection after sending any session ticket.
+        proc tls_s_client {port flags} {
+            set cmd [list openssl s_client -connect 127.0.0.1:$port -CAfile $::tlsdir/ca.crt {*}$flags]
+            catch {exec {*}$cmd -ign_eof << "QUIT\r\n" 2>@1} out
+            return $out
+        }
+
+        test {TLS: A session resumes only under the client certificate policy it was created with} {
+            set session [tmpfile tls-session]
+            foreach flags {{-tls1_2 -no_ticket} {-tls1_2} {-tls1_3}} {
+                r CONFIG SET tls-auth-clients no
+                tls_s_client [srv 0 port] [list {*}$flags -sess_out $session]
+                assert_match {*Reused,*} [tls_s_client [srv 0 port] [list {*}$flags -sess_in $session]] "$flags"
+
+                tls_s_client [srv 0 port] [list {*}$flags -sess_out $session]
+                r CONFIG SET tls-auth-clients yes
+                assert_no_match {*Reused,*} [tls_s_client [srv 0 port] [list {*}$flags -sess_in $session]]
+            }
+            file delete $session
+        }
+
         test {TLS: Verify tls-protocols behaves as expected} {
             r CONFIG SET tls-protocols TLSv1.2
 

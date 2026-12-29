@@ -1302,12 +1302,27 @@ static connection *connCreateAcceptedTLS(int fd, void *priv) {
     if (conn->c.state == CONN_STATE_ERROR) return (connection *)conn;
     conn->c.state = CONN_STATE_ACCEPTING;
 
+    const char *sid_ctx;
     switch (require_auth) {
-    case TLS_CLIENT_AUTH_NO: SSL_set_verify(conn->ssl, SSL_VERIFY_NONE, NULL); break;
-    case TLS_CLIENT_AUTH_OPTIONAL: SSL_set_verify(conn->ssl, SSL_VERIFY_PEER, NULL); break;
+    case TLS_CLIENT_AUTH_NO:
+        SSL_set_verify(conn->ssl, SSL_VERIFY_NONE, NULL);
+        sid_ctx = "valkey-auth-no";
+        break;
+    case TLS_CLIENT_AUTH_OPTIONAL:
+        SSL_set_verify(conn->ssl, SSL_VERIFY_PEER, NULL);
+        sid_ctx = "valkey-auth-optional";
+        break;
     default: /* TLS_CLIENT_AUTH_YES, also fall-secure */
         SSL_set_verify(conn->ssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+        sid_ctx = "valkey-auth-yes";
         break;
+    }
+
+    /* Resume a session only under the client certificate policy it was created with. */
+    if (!SSL_set_session_id_context(conn->ssl, (const unsigned char *)sid_ctx, strlen(sid_ctx))) {
+        updateTLSError(conn);
+        conn->c.state = CONN_STATE_ERROR;
+        return (connection *)conn;
     }
 
     SSL_set_fd(conn->ssl, conn->c.fd);

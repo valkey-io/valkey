@@ -12,19 +12,10 @@
 #include <pthread.h>
 
 extern "C" {
-#include "config.h"
 #include "crc64.h"
 #include "fmacros.h"
 
 extern uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t len);
-#if HAVE_X86_PCLMUL
-extern uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l);
-#if HAVE_X86_VPCLMUL
-extern int crc64_vpclmul_width(void);
-extern uint64_t crc64_vpclmul256(uint64_t crc, const unsigned char *s, uint64_t l);
-extern uint64_t crc64_vpclmul512(uint64_t crc, const unsigned char *s, uint64_t l);
-#endif
-#endif
 }
 
 class Crc64Test : public ::testing::Test {
@@ -77,19 +68,27 @@ TEST_F(Crc64Test, FirstUseInSeveralThreads) {
     crc64_clmul_enable(1);
 }
 
+TEST_F(Crc64Test, VpclmulWidth) {
+    /* AVX2, VPCLMULQDQ, AVX-512F, AVX-512VL, XCR0. */
+    EXPECT_EQ(crc64_select_vpclmul_width(true, true, true, true, 0x06), 256);
+    EXPECT_EQ(crc64_select_vpclmul_width(true, true, true, true, 0x66), 256);
+    EXPECT_EQ(crc64_select_vpclmul_width(true, true, true, true, 0xe6), 512);
+    EXPECT_EQ(crc64_select_vpclmul_width(true, true, true, true, 0xe7), 512);
+    EXPECT_EQ(crc64_select_vpclmul_width(true, true, true, true, 0x02), 0);
+    EXPECT_EQ(crc64_select_vpclmul_width(true, true, true, true, 0x04), 0);
+
+    EXPECT_EQ(crc64_select_vpclmul_width(false, true, true, true, 0xe6), 0);
+    EXPECT_EQ(crc64_select_vpclmul_width(true, false, true, true, 0xe6), 0);
+    EXPECT_EQ(crc64_select_vpclmul_width(true, true, false, true, 0xe6), 256);
+    EXPECT_EQ(crc64_select_vpclmul_width(true, true, true, false, 0xe6), 256);
+}
+
 /* Cross-validate the dispatched carry-less multiply implementation (and each
  * individual x86-64 tier supported by the host CPU) against the table path
  * across lengths, alignments, seeds, edge patterns, and incremental splits. */
 TEST_F(Crc64Test, TestCrc64DispatchCrossValidation) {
-#if HAVE_X86_PCLMUL
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("pclmul")) {
-        EXPECT_EQ(crc64_clmul_available(), 1);
-    }
-#if HAVE_X86_VPCLMUL
-    const int width = crc64_vpclmul_width();
-#endif
-#endif
+    const crc64ClmulTiers tiers = crc64_clmul_tiers();
+    EXPECT_EQ(crc64_clmul_available(), tiers.pclmul != nullptr);
 
     static unsigned char buf[4096 + 32];
     static unsigned char zeros[512];
@@ -112,19 +111,15 @@ TEST_F(Crc64Test, TestCrc64DispatchCrossValidation) {
                 crc64_clmul_enable(1);
                 uint64_t got = crc64(seed, p, len);
                 ASSERT_EQ(got, expected) << "dispatch mismatch len=" << len << " align=" << aligns[ai];
-#if HAVE_X86_PCLMUL
-                if (crc64_clmul_available()) {
-                    ASSERT_EQ(crc64_pclmul(seed, p, len), expected) << "pclmul len=" << len;
-#if HAVE_X86_VPCLMUL
-                    if (width >= 256) {
-                        ASSERT_EQ(crc64_vpclmul256(seed, p, len), expected) << "vpclmul256 len=" << len;
-                    }
-                    if (width == 512) {
-                        ASSERT_EQ(crc64_vpclmul512(seed, p, len), expected) << "vpclmul512 len=" << len;
-                    }
-#endif
+                if (tiers.pclmul) {
+                    ASSERT_EQ(tiers.pclmul(seed, p, len), expected) << "pclmul len=" << len;
                 }
-#endif
+                if (tiers.vpclmul256) {
+                    ASSERT_EQ(tiers.vpclmul256(seed, p, len), expected) << "vpclmul256 len=" << len;
+                }
+                if (tiers.vpclmul512) {
+                    ASSERT_EQ(tiers.vpclmul512(seed, p, len), expected) << "vpclmul512 len=" << len;
+                }
             }
         }
     }

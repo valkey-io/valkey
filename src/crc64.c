@@ -140,6 +140,18 @@ uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t len) {
 
 /******************** END GENERATED PYCRC FUNCTIONS ********************/
 
+/* Return the widest usable VPCLMULQDQ vector in bits, or 0 if unavailable.
+ * Older GCC runtimes require ZMM state for __builtin_cpu_supports("vpclmulqdq"),
+ * even though the 256-bit instructions only need XMM and YMM state. */
+int crc64_select_vpclmul_width(bool avx2, bool vpclmulqdq, bool avx512f, bool avx512vl, unsigned int xcr0) {
+    const unsigned int ymm = 0x06; /* XMM and YMM */
+    const unsigned int zmm = 0xe0; /* Opmask and upper ZMM state */
+
+    if (!avx2 || !vpclmulqdq || (xcr0 & ymm) != ymm) return 0;
+    if (avx512f && avx512vl && (xcr0 & zmm) == zmm) return 512;
+    return 256;
+}
+
 #if HAVE_X86_PCLMUL
 /* x86-64 carry-less multiply (PCLMULQDQ / VPCLMULQDQ) CRC-64/Jones.
  *
@@ -249,7 +261,7 @@ static inline uint64_t crc64_finish4x128(__m128i x0, __m128i x1, __m128i x2, __m
 }
 
 ATTRIBUTE_TARGET_PCLMUL
-uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l) {
+static uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l) {
     if (l < CRC64_CLMUL_CUTOFF) return crcspeed64native(crc64_table, crc, (void *)s, l);
 
     if (l < 64) {
@@ -306,24 +318,17 @@ uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l) {
 }
 
 #if HAVE_X86_VPCLMUL
-/* Return the widest usable VPCLMULQDQ vector in bits, or 0 if unavailable.
- * Older GCC runtimes require ZMM state for __builtin_cpu_supports("vpclmulqdq"),
- * even though the 256-bit instructions only need XMM and YMM state. */
-int crc64_vpclmul_width(void) {
+static int crc64_probe_vpclmul(void) {
     unsigned int eax, ebx, ecx, edx, xcr0;
-    const unsigned int ymm = 0x06; /* XMM and YMM */
-    const unsigned int zmm = 0xe0; /* Opmask and upper ZMM state */
 
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & bit_OSXSAVE) || !(ecx & bit_AVX))
         return 0;
-    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) || !(ebx & bit_AVX2) || !(ecx & bit_VPCLMULQDQ))
-        return 0;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
 
     /* OSXSAVE above guarantees that XGETBV is available. */
     __asm__ volatile("xgetbv" : "=a"(xcr0) : "c"(0) : "edx");
-    if ((xcr0 & ymm) != ymm) return 0;
-    if ((ebx & bit_AVX512F) && (ebx & bit_AVX512VL) && (xcr0 & zmm) == zmm) return 512;
-    return 256;
+    return crc64_select_vpclmul_width(ebx & bit_AVX2, ecx & bit_VPCLMULQDQ,
+                                      ebx & bit_AVX512F, ebx & bit_AVX512VL, xcr0);
 }
 
 ATTRIBUTE_TARGET_VPCLMUL256
@@ -339,7 +344,7 @@ static inline __m256i crc64_fold256(__m256i x, __m256i k) {
 }
 
 ATTRIBUTE_TARGET_VPCLMUL256
-uint64_t crc64_vpclmul256(uint64_t crc, const unsigned char *s, uint64_t l) {
+static uint64_t crc64_vpclmul256(uint64_t crc, const unsigned char *s, uint64_t l) {
     if (l < 128) return crc64_pclmul(crc, s, l);
 
     const __m256i k512 = _mm256_broadcastsi128_si256(crc64_load128((const unsigned char *)&crc64_x86_consts[6]));
@@ -397,7 +402,7 @@ static inline __m512i crc64_fold512_xor(__m512i x, __m512i k, __m512i next) {
 }
 
 ATTRIBUTE_TARGET_VPCLMUL512
-uint64_t crc64_vpclmul512(uint64_t crc, const unsigned char *s, uint64_t l) {
+static uint64_t crc64_vpclmul512(uint64_t crc, const unsigned char *s, uint64_t l) {
     if (l < 256) return crc64_vpclmul256(crc, s, l);
 
     const __m512i k512 = _mm512_broadcast_i32x4(crc64_load128((const unsigned char *)&crc64_x86_consts[6]));
@@ -439,8 +444,27 @@ uint64_t crc64_vpclmul512(uint64_t crc, const unsigned char *s, uint64_t l) {
         l);
 }
 #endif /* HAVE_X86_VPCLMUL */
+#endif /* HAVE_X86_PCLMUL */
 
-static int crc64_x86_self_check(uint64_t (*fn)(uint64_t, const unsigned char *, uint64_t)) {
+/* Keep compiler feature checks here so C++ tests can use a different compiler.
+ * Return every runnable tier, even if a checksum self-check later fails. */
+crc64ClmulTiers crc64_clmul_tiers(void) {
+    crc64ClmulTiers tiers = {0};
+#if HAVE_X86_PCLMUL
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("pclmul")) return tiers;
+    tiers.pclmul = crc64_pclmul;
+#if HAVE_X86_VPCLMUL
+    int width = crc64_probe_vpclmul();
+    if (width >= 256) tiers.vpclmul256 = crc64_vpclmul256;
+    if (width == 512) tiers.vpclmul512 = crc64_vpclmul512;
+#endif
+#endif
+    return tiers;
+}
+
+#if HAVE_X86_PCLMUL
+static int crc64_x86_self_check(crc64Func fn) {
     static const uint64_t seeds[] = {0, UINT64_C(0x0123456789abcdef)};
     static const uint64_t lens[] = {16, 17, 31, 32, 48, 63, 64, 65, 127, 128,
                                     129, 192, 255, 256, 257, 320, 512, 573};
@@ -468,8 +492,8 @@ static void crc64_x86_init(void) {
     crc64_clmul_supported = CRC64_CLMUL_NONE;
     crc64_clmul_mode = CRC64_CLMUL_NONE;
 
-    __builtin_cpu_init();
-    if (!__builtin_cpu_supports("pclmul")) return;
+    crc64ClmulTiers tiers = crc64_clmul_tiers();
+    if (!tiers.pclmul) return;
 
     for (int i = 0; i < 12; i++)
         crc64_x86_consts[i] = crc_reflect(crc64_xpow_mod(exps[i]), 64);
@@ -489,18 +513,15 @@ static void crc64_x86_init(void) {
     crc64_x86_consts[12] = (crc_reflect(q_low, 64) << 1) | 1;
     crc64_x86_consts[13] = (crc_reflect(POLY, 64) << 1) | 1;
 
-    if (!crc64_x86_self_check(crc64_pclmul)) return;
+    if (!crc64_x86_self_check(tiers.pclmul)) return;
     crc64_clmul_supported = CRC64_CLMUL_SSE;
 
-#if HAVE_X86_VPCLMUL
-    int width = crc64_vpclmul_width();
-    if (width >= 256 && crc64_x86_self_check(crc64_vpclmul256)) {
+    if (tiers.vpclmul256 && crc64_x86_self_check(tiers.vpclmul256)) {
         crc64_clmul_supported = CRC64_CLMUL_AVX2;
-        if (width == 512 && crc64_x86_self_check(crc64_vpclmul512)) {
+        if (tiers.vpclmul512 && crc64_x86_self_check(tiers.vpclmul512)) {
             crc64_clmul_supported = CRC64_CLMUL_AVX512;
         }
     }
-#endif
 
     crc64_clmul_mode = crc64_clmul_supported;
 }

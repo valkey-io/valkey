@@ -190,6 +190,7 @@ again:
             }
 
             if (crc64_clmul_available()) {
+                set_crc64_cutoffs(crc64_test_size + 1, crc64_test_size + 1);
                 crc64_clmul_enable(1);
                 if (bench_crc64(data, crc64_test_size, passes, expect, "crc_clmul", csv)) {
                     zfree(data);

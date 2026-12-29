@@ -38,6 +38,7 @@
 #include "cluster.h"
 #include "threads_mngr.h"
 #include "io_threads.h"
+#include "allocator_stats.h"
 #include "sds.h"
 #include "module.h"
 
@@ -2362,6 +2363,7 @@ void killThreads(void) {
     killMainThread();
     bioKillThreads();
     killIOThreads();
+    allocatorStatsStopThread();
 }
 
 void doFastMemoryTest(void) {

@@ -94,7 +94,7 @@ run_solo {defrag} {
         # Note, this delay is outside of the "if" so that behavior is the same, with and
         #  without verbose logging.  Also, this allows for assertions to follow without
         #  adding additional delay statements
-        after 120  ;# serverCron only updates the info once in 100ms
+        after 250  ;# the allocator stats are sampled once in 100ms, and serverCron copies them once in 100ms
         if {$::verbose} {
             puts "Frag info: $title"
             puts "    used: [to_mb [s allocator_allocated]]"

@@ -13,14 +13,16 @@
 
 #include "server.h"
 #include "allocator_stats.h"
+#include <sys/select.h>
 
 #if defined(USE_JEMALLOC)
 
 #define STATS_THREAD_PERIOD_US 100000
+#define STATS_THREAD_STOP_WAIT_MS 300 /* The longest that allocatorStatsStopThread() waits. */
 
 typedef struct allocatorStatsSample {
     allocatorStats stats;
-    jemallocBinUsageData *bins; /* The usage of each small bin. */
+    jemallocBinUsageData *bins; /* The usage of each small bin. NULL when stats_nbins is 0. */
 } allocatorStatsSample;
 
 static bool stats_thread_running; /* False before allocatorStatsStart() and in a forked child. */
@@ -28,6 +30,9 @@ static pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
 static allocatorStatsSample *stats_latest; /* Last published sample. */
 static allocatorStatsSample *stats_next;   /* Space for the next sample. */
 static unsigned stats_nbins;               /* Small bins in a sample. 0 in builds without active defrag. */
+
+static _Atomic bool stats_thread_stop;    /* Set by allocatorStatsStopThread(), to ask the thread to stop. */
+static _Atomic bool stats_thread_stopped; /* Set by the stats thread, once it has stopped. */
 
 /* Update the statistics cached by mallctl. This merges the stats of every arena. */
 static void allocatorStatsRefresh(void) {
@@ -124,9 +129,11 @@ static void binQueryHelperInitialization(jeBinInfoKeys *helper, unsigned bin_ind
     jeQueryKeyInit(mallctl_name, &helper->nonfull_slabs);
 }
 
-/* Get the small bins from allocator_defrag, and look up the query keys of each bin. */
+/* Get the small bins from allocator_defrag, and look up the query keys of each bin.
+ * Only active defrag uses the bin usage, so builds without it have no bins to sample. */
 static void initBinSampling(void) {
     stats_bin_info = allocatorDefragGetBinInfo(&stats_nbins);
+    if (stats_nbins == 0) return;
     stats_bin_keys = zcalloc_num(stats_nbins, sizeof(jeBinInfoKeys));
     for (unsigned j = 0; j < stats_nbins; j++) {
         /* init bin specific fast query keys */
@@ -166,9 +173,11 @@ static void allocatorStatsPostforkChild(void) {
 }
 
 static allocatorStatsSample *createStatsSample(void) {
+#if defined(HAVE_DEFRAG)
     serverAssert(stats_nbins > 0); // ensure nbins was initialized first
+#endif
     allocatorStatsSample *sample = zcalloc(sizeof(*sample));
-    sample->bins = zcalloc(stats_nbins * sizeof(jemallocBinUsageData));
+    if (stats_nbins > 0) sample->bins = zcalloc(stats_nbins * sizeof(jemallocBinUsageData));
     return sample;
 }
 
@@ -196,6 +205,12 @@ static void *allocatorStatsThreadMain(void *arg) {
         const uint64_t ONE_MS = 1000; // avoid double collection in a single us.
         uint64_t delay_us = ONE_MS + STATS_THREAD_PERIOD_US - (getMonotonicUs() % STATS_THREAD_PERIOD_US);
         usleep(delay_us);
+        if (atomic_load_explicit(&stats_thread_stop, memory_order_relaxed)) {
+            /* Stop here, where the thread holds no lock. It doesn't exit, because a thread's
+             * exit runs jemalloc's cleanup, which uses memory and takes locks. */
+            atomic_store_explicit(&stats_thread_stopped, true, memory_order_relaxed);
+            while (1) pause();
+        }
         takeStatsSample(stats_next);
 
         /* Publish the new sample, and reuse the previous one for the next. Only this thread
@@ -233,6 +248,20 @@ void allocatorStatsStart(void) {
     stats_thread_running = true;
 }
 
+/* Stop the stats thread, so that it doesn't use memory during the crash report's memory test.
+ * The thread stops by itself at its next wake-up. Wait for that, but not for long: it never
+ * comes when the stats thread is the one that crashed, or when it is blocked on a lock that
+ * the crashed thread or a killed thread holds. */
+void allocatorStatsStopThread(void) {
+    if (!stats_thread_running) return;
+    atomic_store_explicit(&stats_thread_stop, true, memory_order_relaxed);
+    for (int ms = 0; ms < STATS_THREAD_STOP_WAIT_MS; ms++) {
+        if (atomic_load_explicit(&stats_thread_stopped, memory_order_relaxed)) return;
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 1000};
+        select(0, NULL, NULL, NULL, &tv); /* usleep isn't listed as signal safe */
+    }
+}
+
 /* Copy the latest sample: the totals into 'stats', and the usage of each small bin into
  * 'bin_usage'. Either can be NULL. Both are copied under the lock, so they come from the
  * same sample, and the stats thread can't refill that sample during the copy.
@@ -243,7 +272,7 @@ void allocatorStatsGet(allocatorStats *stats, jemallocBinUsageData *bin_usage) {
     if (!server.crashed && stats_thread_running) {
         pthread_mutex_lock(&stats_mutex);
         if (stats) *stats = stats_latest->stats;
-        if (bin_usage) memcpy(bin_usage, stats_latest->bins, stats_nbins * sizeof(jemallocBinUsageData));
+        if (bin_usage && stats_nbins > 0) memcpy(bin_usage, stats_latest->bins, stats_nbins * sizeof(jemallocBinUsageData));
         pthread_mutex_unlock(&stats_mutex);
     } else if (stats) {
         /* Without the lock: before allocatorStatsStart(), in a forked child, or in a crash report. */
@@ -254,6 +283,9 @@ void allocatorStatsGet(allocatorStats *stats, jemallocBinUsageData *bin_usage) {
 #else
 
 void allocatorStatsStart(void) {
+}
+
+void allocatorStatsStopThread(void) {
 }
 
 /* Other allocators don't report these stats. */

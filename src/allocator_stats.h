@@ -39,6 +39,9 @@ typedef struct jemallocBinUsageData {
 /* Start the stats thread. Call once at start-up, after allocatorDefragInit(). */
 void allocatorStatsStart(void);
 
+/* Stop the stats thread. Only for killThreads(), before the crash report's memory test. */
+void allocatorStatsStopThread(void);
+
 /* Copy the latest sample: the totals into 'stats', and the usage of each small bin into
  * 'bin_usage', an array with one entry per small bin (jemalloc's arenas.nbins). Either can be
  * NULL. Both are copied from the same sample. Callers hold the GIL. */

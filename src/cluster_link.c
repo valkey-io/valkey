@@ -415,14 +415,26 @@ void testOnlyFreeClusterLinkOnBufferLimitReached(clusterLink *link) {
  * Cluster link connection and message handling
  * -------------------------------------------------------------------------- */
 
+static void clusterGetNodeConnectAddress(clusterNode *node, char *ip, int *cport) {
+    if (clusterCurrentBus->getNodeConnectAddress) {
+        clusterCurrentBus->getNodeConnectAddress(node, ip, cport);
+    } else {
+        memcpy(ip, node->ip, NET_IP_STR_LEN);
+        *cport = node->cport;
+    }
+}
+
 /* Called when an outbound connection to a cluster node is established. */
 void clusterLinkConnectHandler(connection *conn) {
     clusterLink *link = connGetPrivateData(conn);
     clusterNode *node = link->node;
+    char ip[NET_IP_STR_LEN];
+    int cport;
+    clusterGetNodeConnectAddress(node, ip, &cport);
 
     /* Check if connection succeeded */
     if (connGetState(conn) != CONN_STATE_CONNECTED) {
-        serverLog(LL_VERBOSE, "Connection with Node %.40s at %s:%d failed: %s", node->name, node->ip, node->cport,
+        serverLog(LL_VERBOSE, "Connection with Node %.40s at %s:%d failed: %s", node->name, ip, cport,
                   connGetLastError(conn));
         freeClusterLink(link);
         return;
@@ -438,7 +450,7 @@ void clusterLinkConnectHandler(connection *conn) {
     /* Protocol-specific post-connect action (e.g. send initial PING). */
     if (clusterCurrentBus->postConnect) clusterCurrentBus->postConnect(link);
 
-    serverLog(LL_DEBUG, "Connecting with Node %.40s at %s:%d", node->name, node->ip, node->cport);
+    serverLog(LL_DEBUG, "Connecting with Node %.40s at %s:%d", node->name, ip, cport);
 }
 
 /* Called when a new inbound connection is accepted on the cluster bus. */
@@ -529,9 +541,12 @@ void clusterConnectNodes(void) {
         connSetPriority(link->conn, true);
         connSetPrivateData(link->conn, link);
         connSetOwnerKind(link->conn, CONN_OWNER_CLUSTER_LINK);
-        if (connConnect(link->conn, node->ip, node->cport, server.bind_source_addr, 0,
+        char ip[NET_IP_STR_LEN];
+        int cport;
+        clusterGetNodeConnectAddress(node, ip, &cport);
+        if (connConnect(link->conn, ip, cport, server.bind_source_addr, 0,
                         clusterLinkConnectHandler) == C_ERR) {
-            serverLog(LL_DEBUG, "Unable to connect to Cluster Node [%s]:%d -> %s", node->ip, node->cport,
+            serverLog(LL_DEBUG, "Unable to connect to Cluster Node [%s]:%d -> %s", ip, cport,
                       server.neterr);
             freeClusterLink(link);
         }

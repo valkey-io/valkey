@@ -427,18 +427,23 @@ test "Raft: replica reconnects after its primary restarts on new ports" {
             set new_bus_port [expr {$new_port + 10000}]
             assert {$new_port != $old_port}
             wait_for_condition 100 100 {
-                [string match "*:$new_port@$new_bus_port" [dict get [cluster_get_node_by_id 4 $primary_id] addr]] &&
-                [s -4 master_port] == $new_port && [s -4 master_link_status] eq "up"
+                [string match "*direction from node $primary_id *" [R 4 cluster links]]
             } else {
-                fail "Replica did not reconnect to its primary on port $new_port after HELLO"
+                fail "Replica did not get HELLO from its primary"
             }
+            # The replica only follows the committed address.
+            assert_match "*:$old_port@*" [dict get [cluster_get_node_by_id 4 $primary_id] addr]
+            assert_equal $old_port [s -4 master_port]
             assert_equal fail [CI 4 cluster_state]
 
+            # An expired NODE_INFO is proposed again as soon as quorum returns.
+            wait_for_log_messages 0 {"*Expiring stale proposal NODE_INFO*"} 0 100 100
             foreach pid $paused_voters {
                 resume_process $pid
             }
-            wait_for_condition 100 100 {
+            wait_for_condition 50 100 {
                 [CI 4 cluster_state] eq "ok" &&
+                [string match "*:$new_port@$new_bus_port" [dict get [cluster_get_node_by_id 4 $primary_id] addr]] &&
                 [s -4 master_port] == $new_port && [s -4 master_link_status] eq "up"
             } else {
                 fail "Cluster or replication did not recover after quorum returned"

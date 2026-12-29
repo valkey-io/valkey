@@ -4848,6 +4848,11 @@ int sentinelFailoverTo(sentinelValkeyInstance *ri, const sentinelAddr *addr, mst
     host = announceSentinelAddr(addr);
     ll2string(portstr, sizeof(portstr), addr->port);
 
+    /* A 32 bit primary refuses a FAILOVER timeout above INT_MAX, but accepts the
+     * CLIENT PAUSE sent along with it. That would pause writes without starting a
+     * failover, so never send more than INT_MAX. */
+    if (timeout > INT_MAX) timeout = INT_MAX;
+
     /* Note that we don't check the replies returned by commands, since we
      * will observe instead the effects in the next INFO output. */
     retval = valkeyAsyncCommand(ri->link->cc,

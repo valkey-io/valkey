@@ -5612,7 +5612,11 @@ static void clusterLegacySetReplicaOf(clusterNode *primary,
     if (callback) callback(ctx, NULL);
 }
 
-static void clusterLegacyForgetNode(const char *node_id, size_t id_len, clusterForgetNodeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error)) {
+static void clusterLegacyForgetNode(const char *node_id,
+                                    size_t id_len,
+                                    clusterForgetNodeRecheck recheck,
+                                    void *ctx,
+                                    void (*callback)(void *ctx, const char *error)) {
     UNUSED(recheck);
     clusterNode *n = clusterLookupNode(node_id, id_len);
     if (!n) {

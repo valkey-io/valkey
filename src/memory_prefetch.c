@@ -170,8 +170,7 @@ static void prefetchValue(KeyPrefetchInfo *info) {
             return;
         }
         /* With copy avoidance the main thread still reads the sds header to track reply size,
-         * unless large reply tracking is disabled. It reads nothing else, so prefetch into L2 only:
-         * an L1 prefetch stalls this loop for longer than the L1 hit saves. */
+         * unless large reply tracking is disabled, so we only prefetch it into L2. */
         int copy_reply = server.io_threads_num < server.min_io_threads_copy_avoid;
         if ((copy_reply || server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1) &&
             val->encoding == OBJ_ENCODING_RAW && val->type == OBJ_STRING) {

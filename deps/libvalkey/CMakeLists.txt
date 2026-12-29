@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.13)
 
 macro(getDefinedVersion name)
   set(VERSION_REGEX "^#define LIBVALKEY_${name} (.+)$")

@@ -61,10 +61,9 @@ void crcspeed64little_init(crcfn64 crcfn, uint64_t table[8][256]) {
             table[k][n] = crc;
         }
     }
-#if defined(USE_STATIC_COMBINE_CACHE) && USE_STATIC_COMBINE_CACHE
-    /* initialize combine cache for CRC stapling for slice-by 16/24+ */
+    /* Initialize the combine cache here, and not on first use in crc64_combine(),
+     * because several threads can compute a CRC64 at the same time. */
     init_combine_cache(CRC64_REVERSED_POLY, 64);
-#endif
 }
 
 void crcspeed16little_init(crcfn16 crcfn, uint16_t table[8][256]) {

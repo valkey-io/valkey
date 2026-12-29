@@ -2221,6 +2221,9 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
         server.cmd_time_snapshot = server.mstime;
     }
 
+    /* The per-command memory checks see what other threads allocated up to here. */
+    zmalloc_refresh_snapshot();
+
     IOThreadsAfterSleep(numevents);
 }
 
@@ -4536,8 +4539,10 @@ void call(client *c, int flags) {
 
     /* Record peak memory after each command and before the eviction that runs
      * before the next command. */
-    size_t zmalloc_used = zmalloc_used_memory();
-    if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
+    if (!zmalloc_estimated_memory_within(server.stat_peak_memory)) {
+        size_t zmalloc_used = zmalloc_used_memory();
+        if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
+    }
 
     /* Do some maintenance job and cleanup */
     afterCommand(c);

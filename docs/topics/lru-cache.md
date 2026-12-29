@@ -31,6 +31,10 @@ Valkey can return errors for commands that could result in more memory
 being used, or it can evict some old data to return back to the
 specified limit every time new data is added.
 
+The memory usage is checked before each command is executed. Memory that another thread, such
+as an I/O thread or a worker thread of a module, has just allocated may not be counted until
+the next event loop iteration.
+
 ### Considerations for `maxmemory` when using replication
 
 If you have set up replication, Valkey needs some RAM as a buffer to send data to the replicas and AOF files. This memory is not included in the used memory count that is compared against the `maxmemory` to trigger eviction. 

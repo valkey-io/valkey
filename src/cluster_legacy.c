@@ -9099,8 +9099,18 @@ int clusterCommandSpecial(client *c) {
             addReply(c, shared.ok);
         else
             addReplyErrorFormat(c, "error saving the cluster node config: %s", strerror(errno));
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "forget") && c->argc == 3) {
-        /* CLUSTER FORGET <NODE ID> */
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "forget") && c->argc >= 3) {
+        /* CLUSTER FORGET <NODE ID> [SAFE] */
+        int safe = 0;
+        for (int j = 3; j < c->argc; j++) {
+            if (!strcasecmp(objectGetVal(c->argv[j]), "safe")) {
+                safe = 1;
+            } else {
+                addReplyErrorObject(c, shared.syntaxerr);
+                return 1;
+            }
+        }
+
         clusterNode *n = clusterLookupNode(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])));
         if (!n) {
             if (clusterBlacklistExists((char *)objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2]))))
@@ -9115,6 +9125,11 @@ int clusterCommandSpecial(client *c) {
             return 1;
         } else if (nodeIsReplica(myself) && myself->replicaof == n) {
             addReplyError(c, "Can't forget my master!");
+            return 1;
+        } else if (safe && clusterNodeIsVotingPrimary(n)) {
+            /* With SAFE, refuse to forget a voting primary, as forgetting it may leave
+             * slots uncovered and cause the cluster to go down. */
+            addReplyError(c, "Can't forget a voting primary node, it may cause the cluster to go down.");
             return 1;
         }
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
@@ -9316,16 +9331,20 @@ int clusterCommandSpecial(client *c) {
             clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG);
             addReply(c, shared.ok);
         }
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "reset") && (c->argc == 2 || c->argc == 3)) {
-        /* CLUSTER RESET [SOFT|HARD] */
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "reset") && c->argc >= 2) {
+        /* CLUSTER RESET [SOFT|HARD] [SAFE] */
         int hard = 0;
-
-        /* Parse soft/hard argument. Default is soft. */
-        if (c->argc == 3) {
-            if (!strcasecmp(objectGetVal(c->argv[2]), "hard")) {
+        int safe = 0;
+        bool reset_type_set = false;
+        for (int j = 2; j < c->argc; j++) {
+            if (!strcasecmp(objectGetVal(c->argv[j]), "hard") && !reset_type_set) {
                 hard = 1;
-            } else if (!strcasecmp(objectGetVal(c->argv[2]), "soft")) {
+                reset_type_set = true;
+            } else if (!strcasecmp(objectGetVal(c->argv[j]), "soft") && !reset_type_set) {
                 hard = 0;
+                reset_type_set = true;
+            } else if (!strcasecmp(objectGetVal(c->argv[j]), "safe")) {
+                safe = 1;
             } else {
                 addReplyErrorObject(c, shared.syntaxerr);
                 return 1;
@@ -9337,6 +9356,12 @@ int clusterCommandSpecial(client *c) {
         if (clusterNodeIsPrimary(myself) && !dbsHaveNoKeys()) {
             addReplyError(c, "CLUSTER RESET can't be called with "
                              "master nodes containing keys");
+            return 1;
+        }
+        /* With SAFE, refuse to reset a voting primary, as resetting it may leave
+         * slots uncovered and cause the cluster to go down. */
+        if (safe && clusterNodeIsVotingPrimary(myself)) {
+            addReplyError(c, "Can't reset a voting primary node, it may cause the cluster to go down.");
             return 1;
         }
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
@@ -9385,8 +9410,8 @@ const char **clusterCommandExtendedHelp(void) {
         "    Delete slots information which are between <start-slot> and <end-slot> from current node.",
         "FAILOVER [FORCE|TAKEOVER]",
         "    Promote current replica node to being a primary.",
-        "FORGET <node-id>",
-        "    Remove a node from the cluster.",
+        "FORGET <node-id> [SAFE]",
+        "    Remove a node from the cluster. With SAFE, refuse to forget a voting primary.",
         "FLUSHSLOTS",
         "    Delete current node own slots information.",
         "FLUSHSLOT <slot> [ASYNC|SYNC]",
@@ -9395,8 +9420,8 @@ const char **clusterCommandExtendedHelp(void) {
         "    Connect nodes into a working cluster.",
         "REPLICATE (<node-id>|NO ONE)",
         "    Configure current node as replica to <node-id>. NO ONE stops replication and deletes the replica's data, making it an empty primary in a new shard.",
-        "RESET [HARD|SOFT]",
-        "    Reset current node (default: soft).",
+        "RESET [HARD|SOFT] [SAFE]",
+        "    Reset current node (default: soft). With SAFE, refuse to reset a voting primary.",
         "SET-CONFIG-EPOCH <epoch>",
         "    Set config epoch of current node.",
         "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>) [TIMEOUT <timeout-milliseconds>]",

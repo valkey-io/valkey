@@ -7,6 +7,12 @@
         "arity": -2,
         "container": "CLUSTER",
         "function": "clusterCommand",
+        "history": [
+            [
+                "10.0.0",
+                "Added the `SAFE` modifier."
+            ]
+        ],
         "command_flags": [
             "ADMIN",
             "STALE",
@@ -29,6 +35,13 @@
                         "token": "SOFT"
                     }
                 ]
+            },
+            {
+                "name": "safe",
+                "type": "pure-token",
+                "token": "SAFE",
+                "optional": true,
+                "since": "10.0.0"
             }
         ],
         "reply_schema": {

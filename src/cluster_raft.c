@@ -4306,6 +4306,16 @@ static void clusterRaftCron(void) {
                                      "been received from the primary. Please check the "
                                      "'cluster-replica-no-failover' configuration option.");
             }
+        } else if (!nodeCantFailover(myself) && clusterReplicaDataTooOld()) {
+            /* Stay pending and check again on the next cron, since the factor
+             * can be changed at runtime. */
+            static mstime_t last_log_time = 0;
+            if (now - last_log_time >= 10000) {
+                last_log_time = now;
+                serverLog(LL_NOTICE, "Currently unable to failover: Disconnected from primary for longer than "
+                                     "allowed. Please check the 'cluster-replica-validity-factor' "
+                                     "configuration option.");
+            }
         } else if (!nodeCantFailover(myself)) {
             /* Propose, unless cluster-replica-no-failover is yes. Then stay
              * pending, so the failover goes ahead once it is turned off. */

@@ -83,7 +83,7 @@ int clusterDelSlot(int slot);
 int clusterDelNodeSlots(clusterNode *node);
 void clusterMoveNodeSlots(clusterNode *from_node, clusterNode *to_node, int *slots, int *importing_slots, int *migrating_slots);
 void clusterNodeSetSlotBit(clusterNode *n, int slot);
-static void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required);
+void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required);
 static int clusterReplicaChainReaches(clusterNode *node, clusterNode *target);
 void clusterHandleReplicaFailover(void);
 void clusterHandleReplicaMigration(int max_replicas);
@@ -1394,7 +1394,8 @@ void clusterUpdateMyselfFlags(void) {
                      CLUSTER_NODE_LIGHT_HDR_PUBLISH_SUPPORTED |
                      CLUSTER_NODE_LIGHT_HDR_MODULE_SUPPORTED |
                      CLUSTER_NODE_MULTI_MEET_SUPPORTED |
-                     CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED;
+                     CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED |
+                     CLUSTER_NODE_DURABLE_HANDOVER_SUPPORTED;
     if (myself->flags != oldflags) {
         clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE);
 
@@ -1748,6 +1749,11 @@ void clusterInitLast(void) {
  * The caller must flush replica output buffers before exiting. */
 void clusterAutoFailoverOnShutdown(void) {
     if (!nodeIsPrimary(myself)) return;
+    if (clusterSlotMigrationBlocksManualFailover()) {
+        serverLog(LL_NOTICE,
+                  "Skipping auto failover on shutdown while a durable slot migration handover is in a transitional state.");
+        return;
+    }
 
     /* Find a fully synchronized replica without NOFAILOVER. */
     int legacy_replica = 0;
@@ -1845,6 +1851,9 @@ void clusterReset(int hard) {
     dictEntry *de;
     int j;
     bool new_shard = false;
+
+    /* Reset active/open slot migration jobs before clearing cluster topology. */
+    clusterResetSlotMigrationsOnClusterReset(hard);
 
     /* Close slots, reset manual failover state. */
     clusterCloseAllSlots();
@@ -2745,6 +2754,8 @@ void clusterHandleConfigEpochCollision(clusterNode *sender) {
     /* Prerequisites: nodes have the same configEpoch and are both primaries. */
     if (sender->configEpoch != myself->configEpoch || !clusterNodeIsPrimary(sender) || !clusterNodeIsPrimary(myself))
         return;
+    /* Keep configEpoch frozen during an open durable handover. */
+    if (clusterHasOpenDurableHandover()) return;
     /* Don't act if the colliding node has a smaller Node ID. */
     if (memcmp(sender->name, myself->name, CLUSTER_NAMELEN) <= 0) return;
     /* Get the next ID available at the best of this node knowledge. */
@@ -3433,8 +3444,10 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
                 }
 
                 /* Was this slot mine, and still contains keys? Mark it as
-                 * a dirty slot. */
-                if (server.cluster->slots[j] == myself && countKeysInSlot(j) && sender != myself) {
+                 * a dirty slot, unless durable handover Step 12 owns deletion
+                 * ordering (nodes.conf -> FINISH success -> delete keys). */
+                if (server.cluster->slots[j] == myself && countKeysInSlot(j) && sender != myself &&
+                    !clusterIsSlotDurableExporting(j)) {
                     dirty_slots[dirty_slots_count] = j;
                     dirty_slots_count++;
                 }
@@ -3623,7 +3636,9 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
      * shard owns no slots. Unassigned slots match the NULL cur_primary in
      * the loop above, which is how new_primary gets set in that case. */
     if (new_primary && (!cur_primary || cur_primary->numslots == 0)) {
-        if (server.cluster_allow_replica_migration || are_in_same_shard) {
+        if (are_in_same_shard ||
+            (server.cluster_allow_replica_migration &&
+             !(nodeIsPrimary(myself) && clusterShouldDeferFullShardReplicaMigration(sender)))) {
             serverLog(LL_NOTICE,
                       "Configuration change detected. Reconfiguring myself "
                       "as a replica of node %.40s (%s) in shard %.40s",
@@ -3635,6 +3650,13 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
             clusterSetPrimary(sender, !are_in_same_shard, !are_in_same_shard);
             clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_FSYNC_CONFIG |
                                  CLUSTER_TODO_BROADCAST_ALL);
+        } else if (server.cluster_allow_replica_migration && nodeIsPrimary(myself)) {
+            /* Full-shard drain with durable handover: defer converting myself into
+             * a replica until Step 12 syncs nodes.conf, fsyncs FINISH success, and
+             * deletes the migrated keys. */
+            serverLog(LL_NOTICE,
+                      "Deferring replica migration to %.40s (%s) until durable slot migration cleanup completes.",
+                      sender->name, humanNodename(sender));
         } else if (nodeIsPrimary(myself) && (sender_slots >= migrated_our_slots) && !are_in_same_shard) {
             /* When all our slots are lost to the sender and the sender belongs to
              * a different shard, this is likely due to a client triggered slot
@@ -3661,12 +3683,14 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
         delete_dirty_slots = 1;
     }
 
-    if (exporting_slots_count) {
-        /* At least one slot we were exporting has a topology change. */
+    if (exporting_slots_count || (!nodeIsPrimary(myself) && clusterIsAnySlotExporting())) {
+        /* At least one slot we were exporting has a topology change, or we were
+         * demoted to a replica (including when 100% of slots were hidden). */
         clusterUpdateSlotExportsOnOwnershipChange();
     }
-    if (importing_slots_count) {
-        /* At least one slot we were exporting has a topology change. */
+    if (importing_slots_count || (!nodeIsPrimary(myself) && clusterIsAnySlotImporting())) {
+        /* At least one slot we were importing has a topology change, or we were
+         * demoted to a replica. */
         clusterUpdateSlotImportsOnOwnershipChange();
     }
 
@@ -4244,6 +4268,12 @@ int clusterIsValidPacket(clusterLink *link) {
     } else if (type == CLUSTERMSG_TYPE_UPDATE) {
         explen = sizeof(clusterMsg) - sizeof(union clusterMsgData);
         explen += sizeof(clusterMsgDataUpdate);
+    } else if (type == CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE) {
+        explen = sizeof(clusterMsg) - sizeof(union clusterMsgData);
+        explen += sizeof(clusterMsgDataSlotMigrationResolve);
+    } else if (type == CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE_REPLY) {
+        explen = sizeof(clusterMsg) - sizeof(union clusterMsgData);
+        explen += sizeof(clusterMsgDataSlotMigrationResolveReply);
     } else if (type == CLUSTERMSG_TYPE_MODULE) {
         uint32_t module_len;
         if (is_light) {
@@ -4402,6 +4432,13 @@ int clusterProcessPacket(clusterLink *link) {
             sender->flags |= CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED;
         } else {
             sender->flags &= ~CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED;
+        }
+
+        /* Check if the node understands durable slot migration RESOLVE/RESOLVE_REPLY packets. */
+        if (flags & CLUSTER_NODE_DURABLE_HANDOVER_SUPPORTED) {
+            sender->flags |= CLUSTER_NODE_DURABLE_HANDOVER_SUPPORTED;
+        } else {
+            sender->flags &= ~CLUSTER_NODE_DURABLE_HANDOVER_SUPPORTED;
         }
     }
 
@@ -4866,11 +4903,29 @@ int clusterProcessPacket(clusterLink *link) {
 
         /* Many checks are only needed if the set of served slots this
          * instance claims is different compared to the set of slots we have
-         * for it or if there was a failover in the sender's shard. Check
-         * this ASAP to avoid other computational expensive checks later.*/
+         * for it, if it re-advertises slots previously marked unclaimed, or
+         * if there was a failover in the sender's shard. */
+        bool sender_needs_slot_update = false;
+        if (sender && sender_claims_to_be_primary) {
+            if (sender_last_reported_as_replica) {
+                sender_needs_slot_update = true;
+            } else {
+                /* Compare sender's claimed slots against what we currently believe
+                 * sender claims (sender->slots minus owner_not_claiming_slot).
+                 * This detects newly claimed slots, newly omitted (hidden) slots,
+                 * and re-claimed slots without re-triggering on every packet while
+                 * sender holds a slot hidden. */
+                for (size_t i = 0; i < sizeof(sender->slots); i++) {
+                    unsigned char expected = sender->slots[i] & ~server.cluster->owner_not_claiming_slot[i];
+                    if (expected != msg->myslots[i]) {
+                        sender_needs_slot_update = true;
+                        break;
+                    }
+                }
+            }
+        }
 
-        if (sender && sender_claims_to_be_primary &&
-            (sender_last_reported_as_replica || memcmp(sender->slots, msg->myslots, sizeof(msg->myslots)))) {
+        if (sender_needs_slot_update) {
             /* Make sure CLUSTER_NODE_PRIMARY has already been set by now on sender */
             serverAssert(nodeIsPrimary(sender));
 
@@ -5000,6 +5055,12 @@ int clusterProcessPacket(clusterLink *link) {
                       sender->name, humanNodename(sender));
             return 1;
         }
+        if (clusterSlotMigrationBlocksManualFailover()) {
+            serverLog(LL_NOTICE,
+                      "Ignoring MFSTART message from replica %.40s (%s) during transitional durable slot migration handover.",
+                      sender->name, humanNodename(sender));
+            return 1;
+        }
         /* Manual failover requested from replicas. Initialize the state
          * accordingly. */
         resetManualFailover();
@@ -5042,6 +5103,12 @@ int clusterProcessPacket(clusterLink *link) {
         clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, msg->data.update.nodecfg.slots, NULL);
     } else if (type == CLUSTERMSG_TYPE_MODULE) {
         clusterProcessModulePacket(&msg->data.module.msg, sender);
+    } else if (type == CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE) {
+        if (!sender || nodeInHandshake(sender)) return 1;
+        clusterHandleSlotMigrationResolve(sender, &msg->data.slot_migration_resolve.req);
+    } else if (type == CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE_REPLY) {
+        if (!sender || nodeInHandshake(sender)) return 1;
+        clusterHandleSlotMigrationResolveReply(sender, &msg->data.slot_migration_resolve_reply.reply);
     } else {
         serverLog(LL_WARNING, "Received unknown packet type: %d", type);
     }
@@ -5480,6 +5547,11 @@ static void clusterBuildMessageHdr(clusterMsg *hdr, int type, size_t msglen) {
     deriveAnnouncedPorts(&announced_tcp_port, &announced_tls_port, &announced_cport, &announced_client_tcp_port, &announced_client_tls_port);
 
     memcpy(hdr->myslots, primary->slots, sizeof(hdr->myslots));
+    if (nodeIsPrimary(myself)) {
+        clusterMaskOmittedSlots(hdr->myslots, false);
+    } else if (type == CLUSTERMSG_TYPE_FAILOVER_AUTH_REQUEST) {
+        clusterMaskOmittedSlots(hdr->myslots, true);
+    }
     memset(hdr->replicaof, 0, CLUSTER_NAMELEN);
     if (myself->replicaof != NULL) memcpy(hdr->replicaof, myself->replicaof->name, CLUSTER_NAMELEN);
     if (server.tls_cluster) {
@@ -5822,9 +5894,121 @@ void clusterSendUpdate(clusterLink *link, clusterNode *node) {
         hdr->data.update.nodecfg.slots[i] =
             hdr->data.update.nodecfg.slots[i] & (~server.cluster->owner_not_claiming_slot[i]);
     }
+    if (node == myself && nodeIsPrimary(myself)) {
+        clusterMaskOmittedSlots(hdr->data.update.nodecfg.slots, false);
+    }
 
     clusterSendMessage(link, msgblock);
     clusterMsgSendBlockDecrRefCount(msgblock);
+}
+
+/* Send a SLOT_MIGRATION_RESOLVE query to 'node'. */
+void clusterSendSlotMigrationResolve(clusterNode *node,
+                                     const char *job_name,
+                                     const unsigned char *slots,
+                                     uint8_t caller_role) {
+    if (!node || !node->link || !nodeSupportsDurableHandover(node)) return;
+
+    uint32_t msglen = sizeof(clusterMsg) - sizeof(union clusterMsgData) + sizeof(clusterMsgDataSlotMigrationResolve);
+    clusterMsgSendBlock *msgblock = createClusterMsgSendBlock(CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE, msglen);
+    clusterMsg *hdr = getMessageFromSendBlock(msgblock);
+    clusterMsgDataSlotMigrationResolve *req = &hdr->data.slot_migration_resolve.req;
+
+    memset(req, 0, sizeof(*req));
+    if (job_name) {
+        size_t jlen = strlen(job_name);
+        if (jlen > CLUSTER_NAMELEN) jlen = CLUSTER_NAMELEN;
+        memcpy(req->job_name, job_name, jlen);
+    }
+    if (slots) {
+        memcpy(req->slots, slots, sizeof(req->slots));
+    }
+    req->caller_role = caller_role;
+
+    clusterSendMessage(node->link, msgblock);
+    clusterMsgSendBlockDecrRefCount(msgblock);
+}
+
+/* Send a SLOT_MIGRATION_RESOLVE_REPLY to 'node'. */
+void clusterSendSlotMigrationResolveReply(clusterNode *node,
+                                          const char *job_name,
+                                          const char *owner_id,
+                                          uint64_t epoch,
+                                          uint8_t status) {
+    if (!node || !node->link || !nodeSupportsDurableHandover(node)) return;
+
+    uint32_t msglen = sizeof(clusterMsg) - sizeof(union clusterMsgData) + sizeof(clusterMsgDataSlotMigrationResolveReply);
+    clusterMsgSendBlock *msgblock = createClusterMsgSendBlock(CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE_REPLY, msglen);
+    clusterMsg *hdr = getMessageFromSendBlock(msgblock);
+    clusterMsgDataSlotMigrationResolveReply *rep = &hdr->data.slot_migration_resolve_reply.reply;
+
+    memset(rep, 0, sizeof(*rep));
+    if (job_name) {
+        size_t jlen = strlen(job_name);
+        if (jlen > CLUSTER_NAMELEN) jlen = CLUSTER_NAMELEN;
+        memcpy(rep->job_name, job_name, jlen);
+    }
+    if (owner_id) {
+        memcpy(rep->owner_id, owner_id, CLUSTER_NAMELEN);
+    }
+    rep->epoch = htonu64(epoch);
+    rep->status = status;
+
+    clusterSendMessage(node->link, msgblock);
+    clusterMsgSendBlockDecrRefCount(msgblock);
+}
+
+/* Locate the unique non-FAILED highest-configEpoch primary in 'shard_id'.
+ * Sets *ambiguous_out to true when multiple live primaries exist in the shard
+ * or a FAILED primary has a strictly higher configEpoch than the live primary.
+ * When require_healthy is true, also requires normal state and valid address. */
+clusterNode *clusterFindUniqueHighestEpochPrimaryInShard(const char *shard_id,
+                                                         bool require_healthy,
+                                                         bool *ambiguous_out) {
+    if (ambiguous_out) *ambiguous_out = false;
+    if (!shard_id || shard_id[0] == '\0') return NULL;
+
+    sds s = sdsnewlen(shard_id, CLUSTER_NAMELEN);
+    dictEntry *de = dictFind(server.cluster->shards, s);
+    sdsfree(s);
+    if (de == NULL) return NULL;
+
+    list *nodes = dictGetVal(de);
+    clusterNode *best = NULL;
+    int live_primaries = 0;
+    uint64_t max_failed_epoch = 0;
+    bool has_failed_primary = false;
+
+    listIter li;
+    listNode *ln;
+    listRewind(nodes, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        clusterNode *n = ln->value;
+        if (nodeInHandshake(n) || !nodeIsPrimary(n)) continue;
+        if (nodeFailed(n)) {
+            if (!has_failed_primary || n->configEpoch > max_failed_epoch) {
+                max_failed_epoch = n->configEpoch;
+                has_failed_primary = true;
+            }
+            continue;
+        }
+        live_primaries++;
+        if (live_primaries > 1) {
+            if (ambiguous_out) *ambiguous_out = true;
+            return NULL;
+        }
+        best = n;
+    }
+
+    if (!best) return NULL;
+    if (has_failed_primary && max_failed_epoch > best->configEpoch) {
+        if (ambiguous_out) *ambiguous_out = true;
+        return NULL;
+    }
+    if (require_healthy && (!nodeInNormalState(best) || !nodeHasAddr(best))) {
+        return NULL;
+    }
+    return best;
 }
 
 /* Inline functions that check support of light weight messages by node
@@ -7734,7 +7918,8 @@ int verifyClusterConfigWithData(void) {
          * In those cases check the next slot so we neither claim an unassigned
          * importing slot nor interfere with deferred import cleanup. */
         clusterNode *slot_owner = server.cluster->slots[j];
-        if (slot_owner == myself || getImportingSlotSource(j) != NULL || clusterIsSlotImporting(j)) continue;
+        if (slot_owner == myself || getImportingSlotSource(j) != NULL || clusterIsSlotImporting(j) ||
+            clusterIsSlotPreservedByMigration(j)) continue;
 
         /* If we are here data and cluster config don't agree, and we have
          * slot 'j' populated even if we are not importing it, nor we are
@@ -7789,7 +7974,7 @@ static inline void removeAllNotOwnedShardChannelSubscriptions(void) {
 
 /* Set the specified node 'n' as primary for this node.
  * If this node is currently a primary, it is turned into a replica. */
-static void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required) {
+void clusterSetPrimary(clusterNode *n, int closeSlots, int full_sync_required) {
     serverAssert(n != myself);
     serverAssert(myself->numslots == 0);
 
@@ -8142,6 +8327,8 @@ const char *clusterGetMessageTypeString(int type) {
     case CLUSTERMSG_TYPE_UPDATE: return "update";
     case CLUSTERMSG_TYPE_MFSTART: return "mfstart";
     case CLUSTERMSG_TYPE_MODULE: return "module";
+    case CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE: return "slot-migration-resolve";
+    case CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE_REPLY: return "slot-migration-resolve-reply";
     }
     return "unknown";
 }
@@ -8161,6 +8348,10 @@ int getSlotOrReply(client *c, robj *o) {
 int checkSlotAssignmentsOrReply(client *c, unsigned char *slots, int del, int start_slot, int end_slot) {
     int slot;
     for (slot = start_slot; slot <= end_slot; slot++) {
+        if (clusterSlotMigrationOverlapsSlot(slot)) {
+            addReplyErrorFormat(c, "Slot %d is involved in an active durable slot migration handover", slot);
+            return C_ERR;
+        }
         if (del && server.cluster->slots[slot] == NULL) {
             addReplyErrorFormat(c, "Slot %d is already unassigned", slot);
             return C_ERR;
@@ -8695,6 +8886,11 @@ int clusterParseSetSlotCommand(client *c, int *slot_out, clusterNode **node_out,
 
     if ((slot = getSlotOrReply(c, c->argv[2])) == -1) return 0;
 
+    if (clusterSlotMigrationOverlapsSlot(slot)) {
+        addReplyErrorFormat(c, "Slot %d is involved in an active durable slot migration handover.", slot);
+        return 0;
+    }
+
     if (!strcasecmp(objectGetVal(c->argv[3]), "migrating") && c->argc >= 5) {
         /* CLUSTER SETSLOT <SLOT> MIGRATING <NODE> */
         if (nodeIsPrimary(myself) && server.cluster->slots[slot] != myself) {
@@ -9006,6 +9202,10 @@ int clusterCommandSpecial(client *c) {
             addReplyError(c, "Please use FLUSHSLOTS only with primaries.");
             return 1;
         }
+        if (clusterHasOpenDurableHandover()) {
+            addReplyError(c, "Cannot perform CLUSTER FLUSHSLOTS while a durable slot migration handover is open.");
+            return 1;
+        }
         if (!dbsHaveNoKeys()) {
             addReplyError(c, "DB must be empty to perform CLUSTER FLUSHSLOTS.");
             return 1;
@@ -9099,7 +9299,7 @@ int clusterCommandSpecial(client *c) {
         clusterCommandSetSlot(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "bumpepoch") && c->argc == 2) {
         /* CLUSTER BUMPEPOCH */
-        int retval = clusterBumpConfigEpochWithoutConsensus();
+        int retval = clusterHasOpenDurableHandover() ? C_ERR : clusterBumpConfigEpochWithoutConsensus();
         sds reply = sdscatfmt(sdsempty(), "+%s %U\r\n", (retval == C_OK) ? "BUMPED" : "STILL",
                               (unsigned long long)myself->configEpoch);
         addReplySds(c, reply);
@@ -9265,6 +9465,9 @@ int clusterCommandSpecial(client *c) {
         } else if (!force && (nodeFailed(myself->replicaof) || myself->replicaof->link == NULL)) {
             addReplyError(c, "Master is down or failed, please use CLUSTER FAILOVER FORCE");
             return 1;
+        } else if (!takeover && clusterSlotMigrationBlocksManualFailover()) {
+            addReplyError(c, "Cannot perform manual failover while a durable slot migration handover is in a transitional state.");
+            return 1;
         }
         resetManualFailover();
         server.cluster->mf_end = mstime() + server.cluster_mf_timeout;
@@ -9344,6 +9547,10 @@ int clusterCommandSpecial(client *c) {
             }
         }
 
+        if (!hard && clusterHasOpenDurableHandover()) {
+            addReplyError(c, "CLUSTER RESET SOFT cannot be called while a durable slot migration handover is open.");
+            return 1;
+        }
         /* Replicas can be reset while containing data, but not primary nodes
          * that must be empty. */
         if (clusterNodeIsPrimary(myself) && !dbsHaveNoKeys()) {

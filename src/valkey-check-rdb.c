@@ -804,6 +804,31 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 }
             }
             continue; /* Read type again. */
+        } else if (type == RDB_OPCODE_SLOT_IMPORT_PREPARE || type == RDB_OPCODE_SLOT_EXPORT_PREPARE) {
+            const char *kind = (type == RDB_OPCODE_SLOT_IMPORT_PREPARE) ? "slot import prepare" : "slot export prepare";
+            for (int f = 0; f < 5; f++) {
+                robj *id = rdbLoadStringObject(rdb);
+                if (id == NULL) goto eoferr;
+                if (sdslen(objectGetVal(id)) != CLUSTER_NAMELEN) {
+                    rdbCheckError("Invalid %s identifier length in RDB", kind);
+                    decrRefCount(id);
+                    goto err;
+                }
+                decrRefCount(id);
+            }
+            uint64_t num_slot_ranges;
+            if ((num_slot_ranges = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+            for (uint64_t i = 0; i < num_slot_ranges; i++) {
+                uint64_t start_slot, end_slot;
+                if ((start_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+                if ((end_slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+                if (start_slot >= CLUSTER_SLOTS || end_slot >= CLUSTER_SLOTS || start_slot > end_slot) {
+                    rdbCheckError("Invalid %s range in RDB: start=%llu end=%llu", kind,
+                                  (unsigned long long)start_slot, (unsigned long long)end_slot);
+                    goto err;
+                }
+            }
+            continue; /* Read type again. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB
              * which is backward compatible. Implementations of RDB loading

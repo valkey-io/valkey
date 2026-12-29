@@ -115,7 +115,8 @@ typedef struct clusterLink {
                                                                                    * shard so that the replicas can make a better ranking   \
                                                                                    * decisions to help with the failover. */
 #define CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED (1 << 14)                       /* This node understands FAILOVER_AUTH_NACK messages. */
-#define CLUSTER_NODE_MAX CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED                /* Max bit for CLUSTER_NODE_* flag, update while adding a new flag. */
+#define CLUSTER_NODE_DURABLE_HANDOVER_SUPPORTED (1 << 15)                         /* This node understands durable slot migration RESOLVE/RESOLVE_REPLY messages. */
+#define CLUSTER_NODE_MAX CLUSTER_NODE_DURABLE_HANDOVER_SUPPORTED                  /* Max bit for CLUSTER_NODE_* flag, update while adding a new flag. */
 
 /* Ensure cluster node flags never silently grew beyond 16 bits.
  * The flags in clusterMsg and clusterMsgDataGossip are uint16_t. */
@@ -138,6 +139,7 @@ static_assert(CLUSTER_NODE_MAX <= UINT16_MAX, "cluster node flags must fit in 16
 #define nodeInNormalState(n) (!((n)->flags & (CLUSTER_NODE_HANDSHAKE | CLUSTER_NODE_MEET | CLUSTER_NODE_PFAIL | CLUSTER_NODE_FAIL)))
 #define nodePrimaryIsFail(n) ((n)->flags & CLUSTER_NODE_MY_PRIMARY_FAIL)
 #define nodeSupportsFailoverAuthNack(n) ((n)->flags & CLUSTER_NODE_FAILOVER_AUTH_NACK_SUPPORTED)
+#define nodeSupportsDurableHandover(n) ((n)->flags & CLUSTER_NODE_DURABLE_HANDOVER_SUPPORTED)
 
 /* While our FAILOVER_AUTH_REQUEST is outstanding, every node is in exactly one
  * of these states; only voting primaries are counted. A voter that responded
@@ -159,19 +161,31 @@ typedef enum {
  * kind of packet. PONG is the reply to ping, in the exact format as a PING,
  * while MEET is a special PING that forces the receiver to add the sender
  * as a node (if it is not already in the list). */
-#define CLUSTERMSG_TYPE_PING 0                  /* Ping */
-#define CLUSTERMSG_TYPE_PONG 1                  /* Pong (reply to Ping) */
-#define CLUSTERMSG_TYPE_MEET 2                  /* Meet "let's join" message */
-#define CLUSTERMSG_TYPE_FAIL 3                  /* Mark node xxx as failing */
-#define CLUSTERMSG_TYPE_PUBLISH 4               /* Pub/Sub Publish propagation */
-#define CLUSTERMSG_TYPE_FAILOVER_AUTH_REQUEST 5 /* May I failover? */
-#define CLUSTERMSG_TYPE_FAILOVER_AUTH_ACK 6     /* Yes, you have my vote */
-#define CLUSTERMSG_TYPE_UPDATE 7                /* Another node slots configuration */
-#define CLUSTERMSG_TYPE_MFSTART 8               /* Pause clients for manual failover */
-#define CLUSTERMSG_TYPE_MODULE 9                /* Module cluster API message. */
-#define CLUSTERMSG_TYPE_PUBLISHSHARD 10         /* Pub/Sub Publish shard propagation */
-#define CLUSTERMSG_TYPE_FAILOVER_AUTH_NACK 11   /* No, you don't have my vote. */
-#define CLUSTERMSG_TYPE_COUNT 12                /* Total number of message types. */
+#define CLUSTERMSG_TYPE_PING 0                          /* Ping */
+#define CLUSTERMSG_TYPE_PONG 1                          /* Pong (reply to Ping) */
+#define CLUSTERMSG_TYPE_MEET 2                          /* Meet "let's join" message */
+#define CLUSTERMSG_TYPE_FAIL 3                          /* Mark node xxx as failing */
+#define CLUSTERMSG_TYPE_PUBLISH 4                       /* Pub/Sub Publish propagation */
+#define CLUSTERMSG_TYPE_FAILOVER_AUTH_REQUEST 5         /* May I failover? */
+#define CLUSTERMSG_TYPE_FAILOVER_AUTH_ACK 6             /* Yes, you have my vote */
+#define CLUSTERMSG_TYPE_UPDATE 7                        /* Another node slots configuration */
+#define CLUSTERMSG_TYPE_MFSTART 8                       /* Pause clients for manual failover */
+#define CLUSTERMSG_TYPE_MODULE 9                        /* Module cluster API message. */
+#define CLUSTERMSG_TYPE_PUBLISHSHARD 10                 /* Pub/Sub Publish shard propagation */
+#define CLUSTERMSG_TYPE_FAILOVER_AUTH_NACK 11           /* No, you don't have my vote. */
+#define CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE 12       /* Query durable slot migration handover state. */
+#define CLUSTERMSG_TYPE_SLOT_MIGRATION_RESOLVE_REPLY 13 /* Reply to SLOT_MIGRATION_RESOLVE. */
+#define CLUSTERMSG_TYPE_COUNT 14                        /* Total number of message types. */
+
+/* Status values for clusterMsgDataSlotMigrationResolveReply.status */
+#define CLUSTERMSG_SLOT_MIGRATION_STATUS_COMMITTED 0
+#define CLUSTERMSG_SLOT_MIGRATION_STATUS_ABORTED 1
+#define CLUSTERMSG_SLOT_MIGRATION_STATUS_PENDING 2
+#define CLUSTERMSG_SLOT_MIGRATION_STATUS_UNKNOWN 3
+#define CLUSTERMSG_SLOT_MIGRATION_STATUS_PREPARED 4
+
+#define CLUSTERMSG_SLOT_MIGRATION_ROLE_TARGET 1
+#define CLUSTERMSG_SLOT_MIGRATION_ROLE_SOURCE 2
 
 #define CLUSTERMSG_LIGHT 0x8000 /* Modifier bit for message types that support light header */
 
@@ -235,6 +249,27 @@ typedef struct {
     uint8_t type;               /* Type from 0 to 255. */
     unsigned char bulk_data[3]; /* 3 bytes just as placeholder. */
 } clusterMsgModule;
+
+typedef struct {
+    char job_name[CLUSTER_NAMELEN];         /* 40 bytes */
+    unsigned char slots[CLUSTER_SLOTS / 8]; /* 2048 bytes: moving slots bitmap */
+    uint8_t caller_role;                    /* CLUSTERMSG_SLOT_MIGRATION_ROLE_{TARGET,SOURCE} */
+    uint8_t reserved[7];                    /* Padding */
+} clusterMsgDataSlotMigrationResolve;       /* 2096 bytes */
+
+static_assert(sizeof(clusterMsgDataSlotMigrationResolve) == 2096,
+              "unexpected SLOT_MIGRATION_RESOLVE payload size");
+
+typedef struct {
+    char job_name[CLUSTER_NAMELEN];        /* 40 bytes */
+    char owner_id[CLUSTER_NAMELEN];        /* 40 bytes: owner or replier */
+    uint64_t epoch;                        /* Network order: owner or replier configEpoch */
+    uint8_t status;                        /* CLUSTERMSG_SLOT_MIGRATION_STATUS_* */
+    uint8_t reserved[7];                   /* Padding */
+} clusterMsgDataSlotMigrationResolveReply; /* 96 bytes */
+
+static_assert(sizeof(clusterMsgDataSlotMigrationResolveReply) == 96,
+              "unexpected SLOT_MIGRATION_RESOLVE_REPLY payload size");
 
 /* The cluster supports optional extension messages that can be sent
  * along with ping/pong/meet messages to give additional info in a
@@ -351,7 +386,19 @@ union clusterMsgData {
     struct {
         clusterMsgDataFailoverNack nack;
     } failover_nack;
+
+    /* SLOT_MIGRATION_RESOLVE */
+    struct {
+        clusterMsgDataSlotMigrationResolve req;
+    } slot_migration_resolve;
+
+    /* SLOT_MIGRATION_RESOLVE_REPLY */
+    struct {
+        clusterMsgDataSlotMigrationResolveReply reply;
+    } slot_migration_resolve_reply;
 };
+
+static_assert(sizeof(union clusterMsgData) == 2096, "union clusterMsgData must stay 2096 bytes");
 
 #define CLUSTER_PROTO_VER 1 /* Cluster bus protocol version. */
 
@@ -607,5 +654,20 @@ void clusterWriteJob(clusterLink *link);
 
 void testOnlyFreeClusterLinkOnBufferLimitReached(clusterLink *link);
 void clusterAcceptJob(connection *conn);
+void clusterSendSlotMigrationResolve(clusterNode *node,
+                                     const char *job_name,
+                                     const unsigned char *slots,
+                                     uint8_t caller_role);
+void clusterSendSlotMigrationResolveReply(clusterNode *node, const char *job_name, const char *owner_id, uint64_t epoch, uint8_t status);
+clusterNode *clusterFindUniqueHighestEpochPrimaryInShard(const char *shard_id, bool require_healthy, bool *ambiguous_out);
+void clusterSetPrimary(clusterNode *n, int clear_slot_states, int force_full_sync);
+void clusterSaveConfigOrDie(bool fsync);
+void clusterUpdateState(void);
+int clusterAddSlot(clusterNode *n, int slot);
+int clusterDelSlot(int slot);
+int clusterBumpConfigEpochWithoutConsensus(void);
+int bitmapTestBit(unsigned char *bitmap, int pos);
+void bitmapSetBit(unsigned char *bitmap, int pos);
+void bitmapClearBit(unsigned char *bitmap, int pos);
 
 #endif // CLUSTER_LEGACY_H

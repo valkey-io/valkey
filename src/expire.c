@@ -65,6 +65,7 @@ static double avg_ttl_factor[16] = {0.98, 0.9604, 0.941192, 0.922368, 0.903921, 
  * The parameter 'now' is the current time in milliseconds as is passed
  * to the function to avoid too many gettimeofday() syscalls. */
 int activeExpireCycleTryExpire(serverDb *db, robj *val, mstime_t now, int didx) {
+    if (server.cluster_enabled && clusterIsSlotDurableExporting(didx)) return 0;
     mstime_t t = objectGetExpire(val);
     serverAssert(t >= 0);
     if (now > t) {

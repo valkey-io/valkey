@@ -2418,6 +2418,13 @@ void createSharedObjects(void) {
     shared.failed = createSharedString("FAILED");
     shared.name = createSharedString("NAME");
     shared.message = createSharedString("MESSAGE");
+    shared.prepare = createSharedString("PREPARE");
+    shared.role = createSharedString("ROLE");
+    shared.target = createSharedString("TARGET");
+    shared.targetshard = createSharedString("TARGETSHARD");
+    shared.source = createSharedString("SOURCE");
+    shared.sourceshard = createSharedString("SOURCESHARD");
+    shared.slotsrange = createSharedString("SLOTSRANGE");
 
     for (j = 0; j < OBJ_SHARED_INTEGERS; j++) {
         shared.integers[j] = makeObjectShared(createObject(OBJ_STRING, (void *)(long)j));
@@ -2567,6 +2574,7 @@ void initServerConfig(void) {
     server.repl_down_since = 0; /* Never connected, repl is down since EVER. */
     server.primary_repl_offset = 0;
     server.fsynced_reploff_pending = 0;
+    server.last_durable_handover_repl_offset = -1;
     server.rdb_client_id = -1;
     server.loading_process_events_interval_ms = LOADING_PROCESS_EVENTS_INTERVAL_DEFAULT;
     server.loading_rio = NULL;
@@ -3165,6 +3173,8 @@ void initServer(void) {
     /* Initialization after setting defaults from the config system. */
     server.aof_state = server.aof_enabled ? AOF_ON : AOF_OFF;
     server.fsynced_reploff = server.aof_enabled ? 0 : -1;
+    server.debug_slot_migration_hold_at = NULL;
+    server.debug_slot_migration_crash_at = NULL;
     server.in_fork_child = CHILD_TYPE_NONE;
     server.rdb_pipe_read = -1;
     server.rdb_child_exit_pipe = -1;
@@ -4905,6 +4915,10 @@ int processCommand(client *c) {
     if (server.cluster_enabled && !obey_client && !is_keyless) {
         int error_code;
         clusterNode *n = getNodeByQuery(c, &error_code);
+        if (n == NULL && error_code == CLUSTER_REDIR_HANDOVER_POSTPONE) {
+            blockPostponeClient(c);
+            return C_OK;
+        }
         if (n == NULL || !clusterNodeIsMyself(n)) {
             if (c->cmd->proc == execCommand) {
                 discardTransaction(c);
@@ -5149,9 +5163,13 @@ int processCommand(client *c) {
     }
 
     /* If the server is paused, block the client until the pause has ended. Replicas and slot
-     * export clients are never paused to allow failover/slot migration to succeed. */
+     * export clients are never paused to allow failover/slot migration to succeed. Slot import
+     * handover control commands (PAUSED / FAILOVER-GRANTED / FAILOVER-REJECTED) are also exempt
+     * from write pause so concurrent X <-> Y swaps cannot mutually deadlock. */
     if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
-        ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
+        ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) ||
+         ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command &&
+          !clusterIsSlotImportControlCommand(c)))) {
         blockPostponeClient(c);
         return C_OK;
     }
@@ -7318,6 +7336,14 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "# Cluster\r\n"
                             "cluster_enabled:%d\r\n",
                             server.cluster_enabled);
+        if (server.cluster_enabled) {
+            long long source_prepared = 0, target_prepared = 0;
+            clusterGetDurableHandoverStats(&source_prepared, &target_prepared);
+            info = sdscatprintf(info,
+                                "cluster_slot_migrations_source_prepared:%lld\r\n"
+                                "cluster_slot_migrations_target_prepared:%lld\r\n",
+                                source_prepared, target_prepared);
+        }
     }
 
     /* Cluster Info */

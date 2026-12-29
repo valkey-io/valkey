@@ -1880,8 +1880,8 @@ int resolveBgsaveType(void) {
                               "module has not declared VALKEYMODULE_OPTIONS_HANDLE_FORKLESS");
         return RDB_BGSAVE_TYPE_FORK;
     }
-    /* A forkless save currently doesn't include slot import state or importing keys. */
-    if (clusterIsAnySlotImporting()) {
+    /* A forkless save currently doesn't include slot import or durable handover state. */
+    if (clusterIsAnySlotImporting() || clusterHasOpenDurableHandover()) {
         server.stat_forkless_fallbacks_slot_import++;
         serverLog(LL_NOTICE, "Falling back to fork-based save: a slot import is in progress");
         return RDB_BGSAVE_TYPE_FORK;
@@ -3980,6 +3980,12 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
             if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
+            continue; /* Read next opcode. */
+        } else if (type == RDB_OPCODE_SLOT_IMPORT_PREPARE) {
+            if (clusterRDBLoadSlotImportPrepare(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
+            continue; /* Read next opcode. */
+        } else if (type == RDB_OPCODE_SLOT_EXPORT_PREPARE) {
+            if (clusterRDBLoadSlotExportPrepare(rdb) == C_ERR) goto eoferr;
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB

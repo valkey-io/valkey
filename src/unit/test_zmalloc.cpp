@@ -122,8 +122,8 @@ TEST_F(ZmallocTest, TestZmallocEstimatedMemoryWithin) {
     void *base = zmalloc(4096); /* So that the used memory isn't zero. */
     int within = -1;
 
-    zmalloc_refresh_snapshot();
-    size_t used = zmalloc_used_memory();
+    size_t used = zmalloc_refresh_snapshot();
+    ASSERT_EQ(used, zmalloc_used_memory());
     ASSERT_EQ(zmalloc_estimated_memory_within(used), 1);
     ASSERT_EQ(zmalloc_estimated_memory_within(used - 1), 0);
     runInThread(checkInThread, &within);

@@ -554,11 +554,14 @@ size_t zmalloc_used_memory(void) {
     return zmalloc_thread_memory() + zmalloc_shared_memory();
 }
 
-/* Remember how much memory the other threads use, for zmalloc_estimated_memory_within(). */
-void zmalloc_refresh_snapshot(void) {
+/* Remember how much memory the other threads use, for zmalloc_estimated_memory_within().
+ * Return the exact used memory, like zmalloc_used_memory(). */
+size_t zmalloc_refresh_snapshot(void) {
+    size_t um = zmalloc_thread_memory();
     /* A thread without a counter of its own can't tell its allocations from those of others. */
     snapshot_valid = thread_index >= 0 && thread_index < MAX_THREADS_NUM;
-    if (snapshot_valid) snapshot_other_threads = zmalloc_thread_memory() - used_memory_thread[thread_index].value;
+    if (snapshot_valid) snapshot_other_threads = um - used_memory_thread[thread_index].value;
+    return um + zmalloc_shared_memory();
 }
 
 /* Return 1 if the estimated used memory is within 'limit', without summing the counters of all

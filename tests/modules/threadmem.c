@@ -1,6 +1,5 @@
 /* Allocates and frees memory in threads other than the one executing the command. */
 #include "valkeymodule.h"
-#include <assert.h>
 #include <pthread.h>
 
 static void *mem = NULL;
@@ -20,9 +19,9 @@ static void *threadFree(void *arg) {
 static void runInThread(void *(*fn)(void *), void *arg) {
     pthread_t tid;
     int err = pthread_create(&tid, NULL, fn, arg);
-    assert(err == 0);
+    ValkeyModule_Assert(err == 0);
     err = pthread_join(tid, NULL);
-    assert(err == 0);
+    ValkeyModule_Assert(err == 0);
 }
 
 /* THREADMEM.ALLOC <bytes> */

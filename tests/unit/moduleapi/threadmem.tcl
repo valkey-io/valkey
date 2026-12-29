@@ -37,7 +37,7 @@ start_server {tags {"modules"}} {
             assert_equal OK [r threadmem.free]
             assert_equal OK [r set k v]
         }
-    }
+    } {} {needs:config-maxmemory}
 
     test {Memory freed by module threads is available to the next command} {
         set rd [valkey_deferring_client]
@@ -51,7 +51,7 @@ start_server {tags {"modules"}} {
                 list {threadmem.free} {set k v}
             }]
         }
-    }
+    } {} {needs:config-maxmemory}
 
     test {Peak memory includes memory allocated by module threads} {
         set rd [valkey_deferring_client]
@@ -63,6 +63,23 @@ start_server {tags {"modules"}} {
             list [list threadmem.alloc $size] {memory stats}
         }] 1]
         assert_morethan_equal [dict get $stats peak.allocated] [dict get $stats total.allocated]
+        assert_equal OK [r threadmem.free]
+        assert_morethan [s used_memory_peak] $size
+    }
+
+    test {Peak memory includes memory allocated by module threads before sleep} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        test_defer {r del l}
+        test_defer {r threadmem.free}
+        set size [expr {[s used_memory_peak] + 20*1024*1024}]
+        # The command after BLPOP is executed in beforeSleep(), after the peak is updated there.
+        $rd write [format_command blpop l 0][format_command threadmem.alloc $size]
+        $rd flush
+        wait_for_blocked_client
+        r rpush l x
+        assert_equal {l x} [$rd read]
+        assert_equal OK [$rd read]
         assert_equal OK [r threadmem.free]
         assert_morethan [s used_memory_peak] $size
     }

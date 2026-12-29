@@ -2221,8 +2221,13 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
         server.cmd_time_snapshot = server.mstime;
     }
 
-    /* The per-command memory checks see what other threads allocated up to here. */
-    zmalloc_refresh_snapshot();
+    /* The per-command memory checks see what other threads allocated up to here. A module thread
+     * can also get here when it runs a slow script. It must keep using the exact sum, because its
+     * snapshot would not be refreshed regularly. */
+    if (onServerMainThread()) {
+        size_t zmalloc_used = zmalloc_refresh_snapshot();
+        if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
+    }
 
     IOThreadsAfterSleep(numevents);
 }

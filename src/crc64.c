@@ -25,13 +25,21 @@
  * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE. */
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
 
+#include "config.h"
 #include "crc64.h"
 #include "crcspeed.h"
 #include "serverassert.h"
+#include <string.h>
 static uint64_t crc64_table[8][256] = {{0}};
 
 #define POLY UINT64_C(0xad93d23594c935a9)
+#define UNUSED(V) ((void)(V))
 /******************** BEGIN GENERATED PYCRC FUNCTIONS ********************/
 /**
  * Generated on Sun Dec 21 14:14:07 2014,
@@ -132,12 +140,390 @@ uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t len) {
 
 /******************** END GENERATED PYCRC FUNCTIONS ********************/
 
-/* Initializes the 16KB lookup tables. */
+#if HAVE_X86_PCLMUL
+/* x86-64 carry-less multiply (PCLMULQDQ / VPCLMULQDQ) CRC-64/Jones.
+ *
+ * Uses the reflected GF(2)[x] folding scheme (Gopal et al., "Fast CRC
+ * Computation for Generic Polynomials Using PCLMULQDQ Instruction", 2009)
+ * for P(x) = x^64 + 0xad93d23594c935a9 (reflected 0x95ac9329ac4bc9b5):
+ *
+ *   fold_D(A) = clmul(A.lo, x^(D+63) mod P) ^ clmul(A.hi, x^(D-1) mod P)
+ *
+ * where all fold constants are stored bit-reflected. Three runtime tiers
+ * are selected in crc64_init() via __builtin_cpu_supports():
+ *   - PCLMULQDQ (128-bit XMM): 8x128-bit (D=1024) from 128 B, 4x128-bit
+ *     (D=512) from 64 B, 1x128-bit (D=128) from 16 B.
+ *   - AVX2 + VPCLMULQDQ (256-bit YMM): 4x256-bit (D=1024) from 128 B.
+ *   - AVX-512F/VL + VPCLMULQDQ (512-bit ZMM): 4x512-bit (D=2048) with
+ *     vpternlogq from 256 B.
+ *
+ * The final 128-bit accumulator is reduced to 64 bits with 3 carry-less
+ * multiplies (128->64 fold with x^127 mod P, then reflected 2-clmul Barrett
+ * reduction), avoiding table lookups altogether on 16-byte-aligned lengths.
+ * Any remaining 1..15 tail bytes (and inputs < 16 bytes) use crcspeed64native.
+ * All constants are derived from POLY at init time and verified against the
+ * table implementation before enabling dispatch. */
+
+#include <immintrin.h>
+
+#define CRC64_CLMUL_CUTOFF 16
+
+enum {
+    CRC64_CLMUL_NONE = 0,
+    CRC64_CLMUL_SSE = 1,
+    CRC64_CLMUL_AVX2 = 2,
+    CRC64_CLMUL_AVX512 = 3
+};
+
+/* Bit-reflected fold constant pairs {x^(D+63) mod P, x^(D-1) mod P} for
+ * D = 128, 256, 384, 512, 1024, 2048, followed by reflected Barrett constants
+ * {mu_lo64, p_lo64}. Filled once by crc64_x86_init(). */
+static uint64_t crc64_x86_consts[14];
+static int crc64_clmul_supported = CRC64_CLMUL_NONE;
+static int crc64_clmul_mode = CRC64_CLMUL_NONE;
+
+/* Return x^e mod P(x) in normal bit order, where P(x) = x^64 + POLY. */
+static uint64_t crc64_xpow_mod(unsigned int e) {
+    uint64_t r = POLY; /* x^64 mod P */
+    for (unsigned int i = 64; i < e; i++)
+        r = (r << 1) ^ ((r & UINT64_C(0x8000000000000000)) ? POLY : 0);
+    return r;
+}
+
+static inline __m128i crc64_load128(const unsigned char *p) {
+    __m128i v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+ATTRIBUTE_TARGET_PCLMUL
+static inline __m128i crc64_fold128(__m128i x, __m128i k) {
+    return _mm_xor_si128(_mm_clmulepi64_si128(x, k, 0x00), _mm_clmulepi64_si128(x, k, 0x11));
+}
+
+/* Reduce a 128-bit reflected accumulator to its 64-bit CRC using 3 clmuls:
+ *   1) fold lo64 by x^127 mod P (stored in k128.hi) and XOR with hi64
+ *   2) Barrett quotient q = lo64(clmul(r_lo, mu_lo64))
+ *   3) remainder = hi64(clmul(q, p_lo64)) ^ q ^ hi64(p0) */
+ATTRIBUTE_TARGET_PCLMUL
+static inline uint64_t crc64_reduce128(__m128i acc, __m128i k128, __m128i kbar) {
+    __m128i p0 = _mm_clmulepi64_si128(acc, k128, 0x10);
+    __m128i r_lo = _mm_xor_si128(p0, _mm_srli_si128(acc, 8));
+    __m128i q = _mm_clmulepi64_si128(r_lo, kbar, 0x00);
+    __m128i t = _mm_clmulepi64_si128(q, kbar, 0x10);
+    __m128i hi = _mm_xor_si128(_mm_srli_si128(t, 8), _mm_srli_si128(p0, 8));
+    return (uint64_t)_mm_cvtsi128_si64(_mm_xor_si128(hi, q));
+}
+
+/* Fold remaining 16-byte blocks, reduce the 128-bit state via Barrett
+ * reduction, and finish any 1..15 byte tail via the table implementation. */
+ATTRIBUTE_TARGET_PCLMUL
+static inline uint64_t crc64_finish128(__m128i acc, const unsigned char *s, uint64_t l) {
+    const __m128i k128 = crc64_load128((const unsigned char *)&crc64_x86_consts[0]);
+    const __m128i kbar = crc64_load128((const unsigned char *)&crc64_x86_consts[12]);
+
+    while (l >= 16) {
+        acc = _mm_xor_si128(crc64_fold128(acc, k128), crc64_load128(s));
+        s += 16;
+        l -= 16;
+    }
+
+    uint64_t crc = crc64_reduce128(acc, k128, kbar);
+    if (l) crc = crcspeed64native(crc64_table, crc, (void *)s, l);
+    return crc;
+}
+
+/* Merge 4x128-bit lanes (x0..x3) into one 128-bit accumulator and finish. */
+ATTRIBUTE_TARGET_PCLMUL
+static inline uint64_t crc64_finish4x128(__m128i x0, __m128i x1, __m128i x2, __m128i x3,
+                                         const unsigned char *s, uint64_t l) {
+    const __m128i k128 = crc64_load128((const unsigned char *)&crc64_x86_consts[0]);
+    const __m128i k256 = crc64_load128((const unsigned char *)&crc64_x86_consts[2]);
+    const __m128i k384 = crc64_load128((const unsigned char *)&crc64_x86_consts[4]);
+    __m128i acc = _mm_xor_si128(crc64_fold128(x0, k384), crc64_fold128(x1, k256));
+    acc = _mm_xor_si128(acc, _mm_xor_si128(crc64_fold128(x2, k128), x3));
+    return crc64_finish128(acc, s, l);
+}
+
+ATTRIBUTE_TARGET_PCLMUL
+uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l) {
+    if (l < CRC64_CLMUL_CUTOFF) return crcspeed64native(crc64_table, crc, (void *)s, l);
+
+    if (l < 64) {
+        __m128i acc = _mm_xor_si128(crc64_load128(s), _mm_cvtsi64_si128((long long)crc));
+        return crc64_finish128(acc, s + 16, l - 16);
+    }
+
+    const __m128i k512 = crc64_load128((const unsigned char *)&crc64_x86_consts[6]);
+    __m128i x0 = _mm_xor_si128(crc64_load128(s), _mm_cvtsi64_si128((long long)crc));
+    __m128i x1 = crc64_load128(s + 16);
+    __m128i x2 = crc64_load128(s + 32);
+    __m128i x3 = crc64_load128(s + 48);
+    s += 64;
+    l -= 64;
+
+    if (l >= 64) {
+        const __m128i k1024 = crc64_load128((const unsigned char *)&crc64_x86_consts[8]);
+        __m128i x4 = crc64_load128(s);
+        __m128i x5 = crc64_load128(s + 16);
+        __m128i x6 = crc64_load128(s + 32);
+        __m128i x7 = crc64_load128(s + 48);
+        s += 64;
+        l -= 64;
+
+        while (l >= 128) {
+            x0 = _mm_xor_si128(crc64_fold128(x0, k1024), crc64_load128(s));
+            x1 = _mm_xor_si128(crc64_fold128(x1, k1024), crc64_load128(s + 16));
+            x2 = _mm_xor_si128(crc64_fold128(x2, k1024), crc64_load128(s + 32));
+            x3 = _mm_xor_si128(crc64_fold128(x3, k1024), crc64_load128(s + 48));
+            x4 = _mm_xor_si128(crc64_fold128(x4, k1024), crc64_load128(s + 64));
+            x5 = _mm_xor_si128(crc64_fold128(x5, k1024), crc64_load128(s + 80));
+            x6 = _mm_xor_si128(crc64_fold128(x6, k1024), crc64_load128(s + 96));
+            x7 = _mm_xor_si128(crc64_fold128(x7, k1024), crc64_load128(s + 112));
+            s += 128;
+            l -= 128;
+        }
+
+        x0 = _mm_xor_si128(crc64_fold128(x0, k512), x4);
+        x1 = _mm_xor_si128(crc64_fold128(x1, k512), x5);
+        x2 = _mm_xor_si128(crc64_fold128(x2, k512), x6);
+        x3 = _mm_xor_si128(crc64_fold128(x3, k512), x7);
+    }
+
+    while (l >= 64) {
+        x0 = _mm_xor_si128(crc64_fold128(x0, k512), crc64_load128(s));
+        x1 = _mm_xor_si128(crc64_fold128(x1, k512), crc64_load128(s + 16));
+        x2 = _mm_xor_si128(crc64_fold128(x2, k512), crc64_load128(s + 32));
+        x3 = _mm_xor_si128(crc64_fold128(x3, k512), crc64_load128(s + 48));
+        s += 64;
+        l -= 64;
+    }
+
+    return crc64_finish4x128(x0, x1, x2, x3, s, l);
+}
+
+#if HAVE_X86_VPCLMUL
+ATTRIBUTE_TARGET_VPCLMUL256
+static inline __m256i crc64_load256(const unsigned char *p) {
+    __m256i v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+ATTRIBUTE_TARGET_VPCLMUL256
+static inline __m256i crc64_fold256(__m256i x, __m256i k) {
+    return _mm256_xor_si256(_mm256_clmulepi64_epi128(x, k, 0x00), _mm256_clmulepi64_epi128(x, k, 0x11));
+}
+
+ATTRIBUTE_TARGET_VPCLMUL256
+uint64_t crc64_vpclmul256(uint64_t crc, const unsigned char *s, uint64_t l) {
+    if (l < 128) return crc64_pclmul(crc, s, l);
+
+    const __m256i k512 = _mm256_broadcastsi128_si256(crc64_load128((const unsigned char *)&crc64_x86_consts[6]));
+    const __m256i k1024 = _mm256_broadcastsi128_si256(crc64_load128((const unsigned char *)&crc64_x86_consts[8]));
+
+    __m256i y0 = _mm256_xor_si256(crc64_load256(s), _mm256_set_epi64x(0, 0, 0, (long long)crc));
+    __m256i y1 = crc64_load256(s + 32);
+    __m256i y2 = crc64_load256(s + 64);
+    __m256i y3 = crc64_load256(s + 96);
+    s += 128;
+    l -= 128;
+
+    while (l >= 128) {
+        y0 = _mm256_xor_si256(crc64_fold256(y0, k1024), crc64_load256(s));
+        y1 = _mm256_xor_si256(crc64_fold256(y1, k1024), crc64_load256(s + 32));
+        y2 = _mm256_xor_si256(crc64_fold256(y2, k1024), crc64_load256(s + 64));
+        y3 = _mm256_xor_si256(crc64_fold256(y3, k1024), crc64_load256(s + 96));
+        s += 128;
+        l -= 128;
+    }
+
+    y0 = _mm256_xor_si256(crc64_fold256(y0, k512), y2);
+    y1 = _mm256_xor_si256(crc64_fold256(y1, k512), y3);
+
+    while (l >= 64) {
+        y0 = _mm256_xor_si256(crc64_fold256(y0, k512), crc64_load256(s));
+        y1 = _mm256_xor_si256(crc64_fold256(y1, k512), crc64_load256(s + 32));
+        s += 64;
+        l -= 64;
+    }
+
+    return crc64_finish4x128(
+        _mm256_castsi256_si128(y0),
+        _mm256_extracti128_si256(y0, 1),
+        _mm256_castsi256_si128(y1),
+        _mm256_extracti128_si256(y1, 1),
+        s,
+        l);
+}
+
+ATTRIBUTE_TARGET_VPCLMUL512
+static inline __m512i crc64_load512(const unsigned char *p) {
+    __m512i v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+ATTRIBUTE_TARGET_VPCLMUL512
+static inline __m512i crc64_fold512_xor(__m512i x, __m512i k, __m512i next) {
+    return _mm512_ternarylogic_epi64(
+        _mm512_clmulepi64_epi128(x, k, 0x00),
+        _mm512_clmulepi64_epi128(x, k, 0x11),
+        next,
+        0x96);
+}
+
+ATTRIBUTE_TARGET_VPCLMUL512
+uint64_t crc64_vpclmul512(uint64_t crc, const unsigned char *s, uint64_t l) {
+    if (l < 256) return crc64_vpclmul256(crc, s, l);
+
+    const __m512i k512 = _mm512_broadcast_i32x4(crc64_load128((const unsigned char *)&crc64_x86_consts[6]));
+    const __m512i k1024 = _mm512_broadcast_i32x4(crc64_load128((const unsigned char *)&crc64_x86_consts[8]));
+    const __m512i k2048 = _mm512_broadcast_i32x4(crc64_load128((const unsigned char *)&crc64_x86_consts[10]));
+
+    __m512i z0 = _mm512_xor_si512(crc64_load512(s), _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, (long long)crc));
+    __m512i z1 = crc64_load512(s + 64);
+    __m512i z2 = crc64_load512(s + 128);
+    __m512i z3 = crc64_load512(s + 192);
+    s += 256;
+    l -= 256;
+
+    while (l >= 256) {
+        z0 = crc64_fold512_xor(z0, k2048, crc64_load512(s));
+        z1 = crc64_fold512_xor(z1, k2048, crc64_load512(s + 64));
+        z2 = crc64_fold512_xor(z2, k2048, crc64_load512(s + 128));
+        z3 = crc64_fold512_xor(z3, k2048, crc64_load512(s + 192));
+        s += 256;
+        l -= 256;
+    }
+
+    z0 = crc64_fold512_xor(z0, k1024, z2);
+    z1 = crc64_fold512_xor(z1, k1024, z3);
+    z0 = crc64_fold512_xor(z0, k512, z1);
+
+    while (l >= 64) {
+        z0 = crc64_fold512_xor(z0, k512, crc64_load512(s));
+        s += 64;
+        l -= 64;
+    }
+
+    return crc64_finish4x128(
+        _mm512_castsi512_si128(z0),
+        _mm512_extracti32x4_epi32(z0, 1),
+        _mm512_extracti32x4_epi32(z0, 2),
+        _mm512_extracti32x4_epi32(z0, 3),
+        s,
+        l);
+}
+#endif /* HAVE_X86_VPCLMUL */
+
+static int crc64_x86_self_check(uint64_t (*fn)(uint64_t, const unsigned char *, uint64_t)) {
+    static const uint64_t seeds[] = {0, UINT64_C(0x0123456789abcdef)};
+    static const uint64_t lens[] = {16, 17, 31, 32, 48, 63, 64, 65, 127, 128,
+                                    129, 192, 255, 256, 257, 320, 512, 573};
+    unsigned char buf[576];
+
+    for (unsigned int i = 0; i < sizeof(buf); i++)
+        buf[i] = (unsigned char)(i * 251 + 7);
+    for (unsigned int i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+        for (unsigned int off = 0; off < 3; off++) {
+            for (unsigned int j = 0; j < sizeof(seeds) / sizeof(seeds[0]); j++) {
+                if (fn(seeds[j], buf + off, lens[i]) !=
+                    crcspeed64native(crc64_table, seeds[j], buf + off, lens[i]))
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void crc64_x86_init(void) {
+    /* {D + 63, D - 1} for D = 128, 256, 384, 512, 1024, 2048. */
+    static const unsigned int exps[12] = {191, 127, 319, 255, 447, 383,
+                                          575, 511, 1087, 1023, 2111, 2047};
+
+    crc64_clmul_supported = CRC64_CLMUL_NONE;
+    crc64_clmul_mode = CRC64_CLMUL_NONE;
+
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("pclmul")) return;
+
+    for (int i = 0; i < 12; i++)
+        crc64_x86_consts[i] = crc_reflect(crc64_xpow_mod(exps[i]), 64);
+
+    /* Derive reflected Barrett constants:
+     *   q_low = floor((x^64 * POLY) / (x^64 + POLY)) in GF(2)[x]
+     *   mu_lo64 = (reflect_64(q_low) << 1) | 1  (bit 0 of q_low is 0)
+     *   p_lo64  = (reflect_64(POLY)  << 1) | 1 */
+    uint64_t rem = POLY;
+    uint64_t q_low = 0;
+    for (int i = 63; i >= 0; i--) {
+        uint64_t msb = rem >> 63;
+        rem = (rem << 1) ^ (msb ? POLY : 0);
+        if (msb) q_low |= (UINT64_C(1) << i);
+    }
+    assert((q_low & 1) == 0);
+    crc64_x86_consts[12] = (crc_reflect(q_low, 64) << 1) | 1;
+    crc64_x86_consts[13] = (crc_reflect(POLY, 64) << 1) | 1;
+
+    if (!crc64_x86_self_check(crc64_pclmul)) return;
+    crc64_clmul_supported = CRC64_CLMUL_SSE;
+
+#if HAVE_X86_VPCLMUL
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq") &&
+        crc64_x86_self_check(crc64_vpclmul256)) {
+        crc64_clmul_supported = CRC64_CLMUL_AVX2;
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+            crc64_x86_self_check(crc64_vpclmul512)) {
+            crc64_clmul_supported = CRC64_CLMUL_AVX512;
+        }
+    }
+#endif
+
+    crc64_clmul_mode = crc64_clmul_supported;
+}
+#endif /* HAVE_X86_PCLMUL */
+
+int crc64_clmul_available(void) {
+#if HAVE_X86_PCLMUL
+    return crc64_clmul_supported != CRC64_CLMUL_NONE;
+#else
+    return 0;
+#endif
+}
+
+/* Toggle carry-less multiply dispatch so tests and benchmarks can measure both
+ * the hardware-accelerated and table implementations in one binary. Enabling
+ * has no effect if CPU support was not verified at init time. */
+void crc64_clmul_enable(int enable) {
+#if HAVE_X86_PCLMUL
+    crc64_clmul_mode = enable ? crc64_clmul_supported : CRC64_CLMUL_NONE;
+#else
+    UNUSED(enable);
+#endif
+}
+
+/* Initializes the 16KB lookup tables and, if available, the carry-less
+ * multiply dispatch path. */
 void crc64_init(void) {
     crcspeed64native_init(_crc64, crc64_table);
+#if HAVE_X86_PCLMUL
+    crc64_x86_init();
+#endif
 }
 
 /* Compute crc64 */
 uint64_t crc64(uint64_t crc, const unsigned char *s, uint64_t l) {
-    return crcspeed64native(crc64_table, crc, (void *) s, l);
+#if HAVE_X86_PCLMUL
+    if (crc64_clmul_mode && l >= CRC64_CLMUL_CUTOFF) {
+#if HAVE_X86_VPCLMUL
+        if (crc64_clmul_mode == CRC64_CLMUL_AVX512 && l >= 256)
+            return crc64_vpclmul512(crc, s, l);
+        if (crc64_clmul_mode >= CRC64_CLMUL_AVX2 && l >= 128)
+            return crc64_vpclmul256(crc, s, l);
+#endif
+        return crc64_pclmul(crc, s, l);
+    }
+#endif
+    return crcspeed64native(crc64_table, crc, (void *)s, l);
 }

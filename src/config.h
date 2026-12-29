@@ -423,6 +423,32 @@ void setcpuaffinity(const char *cpulist);
 #define ATTRIBUTE_TARGET_AVX512
 #endif
 
+/* Check if we can compile x86-64 PCLMULQDQ code (requires __builtin_cpu_supports("pclmul")). */
+#if defined(__x86_64__) &&                                          \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 6) || \
+     (defined(__clang__) && __clang_major__ >= 7)) &&               \
+    defined(__has_attribute) && __has_attribute(target)
+#define HAVE_X86_PCLMUL 1
+#define ATTRIBUTE_TARGET_PCLMUL __attribute__((target("pclmul")))
+#else
+#define HAVE_X86_PCLMUL 0
+#define ATTRIBUTE_TARGET_PCLMUL
+#endif
+
+/* Check if we can compile x86-64 VPCLMULQDQ (256-bit AVX2 and 512-bit AVX-512) code. */
+#if defined(__x86_64__) &&                                          \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || \
+     (defined(__clang__) && __clang_major__ >= 9)) &&               \
+    defined(__has_attribute) && __has_attribute(target)
+#define HAVE_X86_VPCLMUL 1
+#define ATTRIBUTE_TARGET_VPCLMUL256 __attribute__((target("avx2,vpclmulqdq")))
+#define ATTRIBUTE_TARGET_VPCLMUL512 __attribute__((target("avx512f,avx512vl,vpclmulqdq")))
+#else
+#define HAVE_X86_VPCLMUL 0
+#define ATTRIBUTE_TARGET_VPCLMUL256
+#define ATTRIBUTE_TARGET_VPCLMUL512
+#endif
+
 /* Check if we can compile ARM SIMD code */
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
 #define HAVE_ARM_NEON 1

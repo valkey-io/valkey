@@ -148,6 +148,8 @@ again:
         }
 
         crc64_init();
+        /* Disable carry-less multiply while benchmarking the table variants. */
+        crc64_clmul_enable(0);
         /* warm up the cache */
         set_crc64_cutoffs(crc64_test_size + 1, crc64_test_size + 1);
         uint64_t expect = crc64(0, data, crc64_test_size);
@@ -187,6 +189,16 @@ again:
                 return 1;
             }
 
+            if (crc64_clmul_available()) {
+                crc64_clmul_enable(1);
+                if (bench_crc64(data, crc64_test_size, passes, expect, "crc_clmul", csv)) {
+                    zfree(data);
+                    data = NULL;
+                    return 1;
+                }
+                crc64_clmul_enable(0);
+            }
+
             /* Be free memory region, be free. */
             zfree(data);
             data = NULL;
@@ -224,6 +236,7 @@ again:
 
     if (loop) goto again;
 
+    crc64_clmul_enable(1);
     return 0;
 }
 

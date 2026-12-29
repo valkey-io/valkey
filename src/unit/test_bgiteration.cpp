@@ -12,6 +12,7 @@ using namespace ::testing;
 extern "C" {
 #include "bgiteration.h"
 #include "module.h"
+#include "script.h"
 #include "server.h"
 #include "stdlib.h"
 extern hashtableType commandSetType;
@@ -2979,6 +2980,7 @@ TEST_F(BgIterationTest, multiNestedWriteReplication) {
         unsigned long replicated;
     } cases[] = {
         {"SET B0 B0", getWriteClient(5, "future"), 2}, // Preserve EXEC's decision.
+        {"SET B0 B0", getNoKeysWriteClient(), 2},
         {"SET H0 after", getWriteClient(7, "future"), 0},
         {"SET H0 after", getWriteClient(0, "passed"), 2},
         {"SET H0 after", getWriteClient(6, "missing"), 2},
@@ -3011,6 +3013,91 @@ TEST_F(BgIterationTest, multiNestedWriteReplication) {
         freeTestClient(nested);
         freeTestClient(multi);
     }
+}
+
+// Like propagate-test.incr, the module declares one write key, calls INCR without
+// propagation, then replicates itself verbatim. EXEC must include the earlier DEL.
+TEST_F(BgIterationTest, multiModuleWriteAfterDelete) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    bgIteration_unitTestEnableCloning(50, 100);
+    c = getMultiClient("DEL H0; INCR H0");
+    dummy_cmd = *lookupCommandByCString("incr");
+    dummy_cmd.flags |= CMD_MODULE;
+    c->mstate->commands[1].cmd = &dummy_cmd;
+    simulateUnblockedWrite_inCall(c);
+
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    bgIteration_keyDelete(0, (sds)objectGetVal(c->argv[1]));
+    simpleDelItem(5);
+    alsoPropagate(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+
+    advanceMultiClientToCommand(c, 1);
+    simulateUnblockedWrite_inCall(c);
+    client nested = {0};
+    nested.db = c->db;
+    nested.cmd = lookupCommandByCString("incr");
+    nested.argc = c->argc;
+    nested.argv = c->argv;
+    simulateUnblockedWrite_inCall(&nested);
+    addKeyToDb(0, "H0", "1");
+    server.in_call--;
+    bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv);
+    server.in_call--;
+    server.in_exec = 0;
+    postExecutionUnitOperations();
+    server.in_call--;
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_EQ(status.replication_queued, 4u);
+    expectReadDbKeyValue(it, 0, "H0", "H0");
+    expectReadMultiReplication(it);
+    expectReadReplicationDel(it, 5);
+    expectReadReplication(it, c);
+    expectReadExecReplication(it);
+    expectReadKeySequence(it, 0, 4);
+    expectReadKey(it, 6); // The replicated INCR recreated H0.
+    expectAnythingCleanup(it);
+}
+
+// A nested callback can start replication after one iterator filtered out the first write.
+TEST_F(BgIterationTest, multiNestedWriteFramingPerIterator) {
+    bgIterator *first = bgIteratorCreateFullScanIter("first", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                     iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(first, 0, 1); // Only the first iterator has passed B0.
+    bgIterator *second = bgIteratorCreateFullScanIter("second", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+    c = getMultiClient("SET B0 new");
+    simulateUnblockedWrite_inCall(c);
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    alsoPropagate(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+
+    client *nested = getNoKeysWriteClient();
+    simulateUnblockedWrite_inCall(nested);
+    bgIteration_handleCommandReplication(0, nested->cmd, nested->argc, nested->argv);
+    server.in_call--;
+    server.in_exec = 0;
+    postExecutionUnitOperations();
+    server.in_call--;
+
+    expectReadKey(first, 2);
+    expectReadMultiReplication(first);
+    expectReadReplication(first, c);
+    expectReadReplication(first, nested);
+    expectReadExecReplication(first);
+    expectReadMultiReplication(second);
+    expectReadReplication(second, nested);
+    expectReadExecReplication(second);
+    bgIteratorClose(first);
+    bgIteratorClose(second);
+    freeTestClient(nested);
 }
 
 TEST_F(BgIterationTest, multiNoopSwapDoesNotEnableReplication) {
@@ -3484,6 +3571,59 @@ TEST_F(BgIterationTest, multiHandlesSwapdbNoPermissionProperly) {
     expectAnythingCleanup(it);
 }
 
+
+static void *readNextItem(void *arg) {
+    return bgIteratorRead((bgIterator *)arg);
+}
+
+TEST_F(BgIterationTest, nestedWriteWaitsInsideExecOrScript) {
+    for (int script = 0; script <= 1; script++) {
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKey(it, 0);
+        // Return B0 from the reader without letting the main thread process it yet.
+        pthread_t reader;
+        ASSERT_EQ(pthread_create(&reader, NULL, readNextItem, it), 0);
+        ASSERT_EQ(pthread_join(reader, NULL), 0);
+        ASSERT_TRUE(bgIteration_isEntryInuse(getItem(0)));
+
+        client *outer = getMultiClient(script ? "EVAL return 0" : "SET H0 new");
+        scriptRunCtx ctx;
+        if (script) advanceMultiClientToCommand(outer, 0);
+        simulateUnblockedWrite_inCall(outer);
+        if (script) {
+            ASSERT_EQ(scriptPrepareForRun(&ctx, NULL, outer, "f", SCRIPT_FLAG_EVAL_COMPAT_MODE, 0), C_OK);
+        } else {
+            server.in_exec = 1;
+        }
+
+        client *nested = getWriteClient(0, "new");
+        nested->flag.deny_blocking = !script; // Also cover VM_Call with ALLOW_BLOCK.
+        simulateUnblockedWrite_inCall(nested);
+        server.in_call--;
+        EXPECT_FALSE(bgIteration_isEntryInuse(getItem(0)));
+        freeTestClient(nested);
+
+        // Another temporary client writing a future key must preserve the decision.
+        bgIteration_unitTestEnableCloning(50, 100);
+        nested = getWriteClient(5, "new");
+        simulateUnblockedWriteWithModification(nested);
+        bgIteratorStatus status;
+        bgIteratorGetStatus(it, &status);
+        EXPECT_EQ(status.replication_queued, 1u);
+
+        if (script) {
+            scriptResetRun(&ctx);
+        } else {
+            server.in_exec = 0;
+        }
+        server.in_call--;
+        freeTestClient(nested);
+        freeTestClient(outer);
+        bgIteratorClose(it);
+        bgIteration_feedIterators();
+    }
+}
 
 static void *pthreadWait200msAndReadTwoKeys(void *arg) {
     bgIterator *it = static_cast<bgIterator *>(arg);

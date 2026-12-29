@@ -11,6 +11,7 @@
 #include "kvstore.h"
 #include "monotonic.h"
 #include "mutexqueue.h"
+#include "script.h"
 #include "server.h"
 
 
@@ -356,6 +357,12 @@ struct genericIterator {
 };
 
 
+typedef enum {
+    BGITER_TX_NONE,
+    BGITER_TX_PENDING,
+    BGITER_TX_OPEN
+} bgIteratorTxState;
+
 /* This struct is used across threads.  Unless otherwise noted, the fields are initialized at
  *  iterator creation (within the main thread) and are read-only by the client thread. */
 struct bgIterator {
@@ -394,6 +401,7 @@ struct bgIterator {
     volatile bool terminated;
 
     bool cur_cmd_may_replicate; // Used only in main thread during command processing
+    bgIteratorTxState tx_state; // Per-iterator MULTI/EXEC framing state
 
     /* When a key is deleted (expire/evict):
      *   1. bgIteration_keyDelete() is called
@@ -1224,6 +1232,12 @@ static bool expediteKeysForCopy(bgIterator *it,
 }
 
 
+typedef enum {
+    BGITER_REPL_BY_KEYS,
+    BGITER_REPL_FORCE,
+    BGITER_REPL_KEEP
+} bgReplicationMode;
+
 /* There are several cases where a client must be blocked on write operations.  (Clients never need
  * to be blocked for read operations.)
  *
@@ -1261,7 +1275,7 @@ static bool expediteKeysForWrite(bgIterator *it,
                                  robj **argv,
                                  keyReference *keyrefs,
                                  int numKeys,
-                                 bool checkReplication,
+                                 bgReplicationMode replMode,
                                  hashtable *waitingOnKeys) {
     serverAssert(numKeys > 0);
 
@@ -1352,14 +1366,10 @@ static bool expediteKeysForWrite(bgIterator *it,
              * will be expedited if needed. */
             if (listLength(curCmdMissingKeys) > 0) someIterated = true;
 
-            /* An in-scope script can write undeclared keys or change DBs, even if all its
-             * declared keys are still ahead of the iterator. Decide this before
-             * expediting the declared keys.
-             *
-             * During execution we revisit queued commands to maintain the early iteration
+            /* During execution we revisit queued commands to maintain the early iteration
              * list. A key deleted and recreated inside EXEC must not change the decision. */
-            if (checkReplication && !it->completed && !it->terminated &&
-                (someIterated || isScriptCallWriteCmd(cmd))) {
+            if (!it->completed && !it->terminated &&
+                (replMode == BGITER_REPL_FORCE || (replMode == BGITER_REPL_BY_KEYS && someIterated))) {
                 it->cur_cmd_may_replicate = true;
             }
             if (it->cur_cmd_may_replicate) {
@@ -1726,8 +1736,6 @@ static void resetReplicationFlagForIterators(client *c) {
      * or multi/exec.
      * This function is the only place where the replication flag is cleared. */
 
-    if (server.in_exec) return;
-
     if (c->flag.multi || c->flag.script) {
         /* REGARDING MULTI/EXEC
          * --------------------
@@ -1859,7 +1867,7 @@ static bool expediteKeysForWriteOnAllIterators(int dbid,
                                                robj **argv,
                                                keyReference *keyrefs,
                                                int numKeys,
-                                               bool checkReplication,
+                                               bgReplicationMode replMode,
                                                hashtable *waitingOnKeys) {
     bool mustBlock = false;
 
@@ -1868,7 +1876,7 @@ static bool expediteKeysForWriteOnAllIterators(int dbid,
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
-        if (expediteKeysForWrite(it, dbid, cmd, argc, argv, keyrefs, numKeys, checkReplication, waitingOnKeys))
+        if (expediteKeysForWrite(it, dbid, cmd, argc, argv, keyrefs, numKeys, replMode, waitingOnKeys))
             mustBlock = true;
     }
 
@@ -1967,9 +1975,14 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
             continue;
         }
 
+        /* Scripts and module writes can access undeclared keys through nested calls.
+         * For in-scope commands, include earlier writes and expedite their keys before EXEC. */
+        bgReplicationMode replMode = (isScriptCallWriteCmd(cmd) || (cmd->flags & CMD_MODULE))
+                                         ? BGITER_REPL_FORCE
+                                         : BGITER_REPL_BY_KEYS;
         if (expediteKeysForWriteOnAllIterators(
                 cur_to_orig_db ? cur_to_orig_db[curDb] : curDb,
-                cmd, argc, argv, keyrefs, numkeys, true, waitingOnKeys)) {
+                cmd, argc, argv, keyrefs, numkeys, replMode, waitingOnKeys)) {
             mustBlock = true;
         }
         getKeysFreeResult(&result);
@@ -2034,6 +2047,7 @@ static bgIterator *bgIteratorCreate(const char *name,
     it->completed = false;
     it->terminated = false;
     it->cur_cmd_may_replicate = false;
+    it->tx_state = BGITER_TX_NONE;
     it->last_key_delete_was_early = false;
     it->added_since_feed = 0;
 
@@ -2340,7 +2354,9 @@ bool bgIteration_blockClientIfRequired(client *c) {
     /* Before executing a command or atomic transaction, the replication flag is cleared for each
      * iterator.  If it's determined that the command should replicate, the flag will be set
      * as the command and keys are examined for expedite. */
-    resetReplicationFlagForIterators(c);
+    /* VM_Call uses temporary clients that needn't carry the MULTI or SCRIPT flag. */
+    bool inExecOrScript = server.in_exec || scriptIsRunning();
+    if (!inExecOrScript) resetReplicationFlagForIterators(c);
     iteratorReplicationFlagsWereUpdated = true;
 
     if (c->cmd->proc == flushdbCommand || c->cmd->proc == flushallCommand) {
@@ -2361,15 +2377,19 @@ bool bgIteration_blockClientIfRequired(client *c) {
     } else {
         // EXEC accounts for queued commands and scripts, but can't see nested VM_Call writes.
         bool multiOrScript = c->flag.multi || c->flag.script;
-        bool checkReplication = !server.in_exec || !multiOrScript;
+        bgReplicationMode replMode = BGITER_REPL_BY_KEYS;
+        if (server.in_exec && multiOrScript)
+            replMode = BGITER_REPL_KEEP;
+        else if (isScriptCallWriteCmd(c->cmd))
+            replMode = BGITER_REPL_FORCE;
         getKeysResult result;
         initGetKeysResult(&result);
         int numkeys = getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
         keyReference *keyrefs = result.keys;
         if (numkeys > 0) {
             mustBlock = expediteKeysForWriteOnAllIterators(
-                c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, checkReplication, waitOnKeys);
-            if (mustBlock && multiOrScript) {
+                c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, replMode, waitOnKeys);
+            if (mustBlock && (inExecOrScript || multiOrScript)) {
                 /* For scripts, we will block for keys declared in EVAL/EVALSHA/FCALL.
                  *  However, scripts are NOT required to declare keys.  Even if it declares keys,
                  *  it's not declaring the DB for the key.  After a SELECT or SWAPDB, we might be on
@@ -2395,10 +2415,10 @@ bool bgIteration_blockClientIfRequired(client *c) {
                     receiveItemsBackFromIterators(true); // Blocking
                     hashtableEmpty(waitOnKeys, NULL);
                     mustBlock = expediteKeysForWriteOnAllIterators(
-                        c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, checkReplication, waitOnKeys);
+                        c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, replMode, waitOnKeys);
                 }
             }
-        } else if (checkReplication) {
+        } else if (replMode != BGITER_REPL_KEEP) {
             setReplicationFlagForIterators(true);
         }
         getKeysFreeResult(&result);
@@ -2430,6 +2450,25 @@ bool bgIteration_blockClientIfRequired(client *c) {
     }
 
     return mustBlock;
+}
+
+
+static void queueReplication(bgIterator *it, int dbid, struct serverCommand *cmd, int argc, robj **argv) {
+    if (BGITERATION_DEBUG) {
+        debugBuffer = sdscat(debugBuffer, " (queued)\n");
+    }
+
+    bgIteratorItem *item = itemFreeList_getElementOrAllocate();
+    item->type = BGITERATOR_ITEM_REPLICATION;
+    item->dbid = dbid;
+    item->u.repl.cmd = cmd;
+    item->u.repl.argv = cloneRobjArray(argc, argv);
+    item->u.repl.argc = argc;
+    item->u.repl.replication_size = replicationItemSize(item);
+    bufferedReplicationBytes += item->u.repl.replication_size;
+    it->replication_queued++;
+    it->added_since_feed++;
+    mutexQueueAdd(it->items_for_iterator, item);
 }
 
 
@@ -2656,24 +2695,23 @@ void bgIteration_handleCommandReplication(int dbid,
             }
         }
 
-        if (replicate) {
-            /* A script or transaction can require replication even when this command's
-             * keys were all ahead of the iterator. */
-            if (BGITERATION_DEBUG) {
-                debugBuffer = sdscat(debugBuffer, " (queued)\n");
+        /* propagateToBgIteration sends one MULTI/EXEC pair for all iterators. A nested
+         * write may be the first command that a particular iterator needs to replicate. */
+        if (cmd->proc == multiCommand) {
+            it->tx_state = BGITER_TX_PENDING;
+        } else if (cmd->proc == execCommand) {
+            if (it->tx_state == BGITER_TX_OPEN) {
+                queueReplication(it, dbid, cmd, argc, argv);
             }
-
-            bgIteratorItem *item = itemFreeList_getElementOrAllocate();
-            item->type = BGITERATOR_ITEM_REPLICATION;
-            item->dbid = dbid;
-            item->u.repl.cmd = cmd;
-            item->u.repl.argv = cloneRobjArray(argc, argv);
-            item->u.repl.argc = argc;
-            item->u.repl.replication_size = replicationItemSize(item);
-            bufferedReplicationBytes += item->u.repl.replication_size;
-            it->replication_queued++;
-            it->added_since_feed++;
-            mutexQueueAdd(it->items_for_iterator, item);
+            it->tx_state = BGITER_TX_NONE;
+        } else if (replicate) {
+            if (it->tx_state == BGITER_TX_PENDING) {
+                static struct serverCommand *cmd_multi = NULL;
+                if (cmd_multi == NULL) cmd_multi = lookupCommandOrOriginal(&shared.multi, 1);
+                queueReplication(it, dbid, cmd_multi, 1, &shared.multi);
+                it->tx_state = BGITER_TX_OPEN;
+            }
+            queueReplication(it, dbid, cmd, argc, argv);
         }
     } // allIterators loop
 }

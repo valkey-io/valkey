@@ -299,6 +299,7 @@ typedef struct {
 #define BGITERATION_DELETED_KEY_ON_REPLICA (1 << 0)
 #define BGITERATION_DELETED_KEY_KEEP (1 << 1)
 #define BGITERATION_DELETED_KEY_CREATE_UNKNOWN (1 << 2)
+#define BGITERATION_DELETED_KEY_REPLICA_DELETED (1 << 3)
 
 
 static uint64_t deletedKeyHash(const void *key) {
@@ -583,9 +584,22 @@ static void clearRepresentedEntryStale(bgIterator *it, dbEntry *de) {
 }
 
 
+static void clearEntryRepresented(bgIterator *it, dbEntry *de) {
+    if (it->represented_entries != NULL) hashtableDelete(it->represented_entries, de);
+    if (it->early_iterate_entries != NULL) hashtableDelete(it->early_iterate_entries, de);
+}
+
+
+static bgIterationDeletedKey *findDeletedKey(bgIterator *it, int dbid, const_sds key);
+
+
 // Returns true if the replica stream already has a value for this entry.
 static bool iteratorEntryRepresented(bgIterator *it, int dbid, dbEntry *de) {
     if (de == NULL) return false;
+    bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, objectGetKey(de));
+    if (deleted != NULL && (deleted->flags & BGITERATION_DELETED_KEY_REPLICA_DELETED)) {
+        return false;
+    }
     if (hashtableFind(it->represented_entries, de, NULL)) return true;
     if (hashtableFind(it->early_iterate_entries, de, NULL)) return true;
     if (!iteratorEntryCreatedDuringIteration(it, de) &&
@@ -611,6 +625,7 @@ static void recordDeletedKey(bgIterator *it, int dbid, const_sds key, bool onRep
     if (deleted != NULL) {
         if (onReplica) {
             deleted->flags |= BGITERATION_DELETED_KEY_ON_REPLICA;
+            deleted->flags &= ~BGITERATION_DELETED_KEY_REPLICA_DELETED;
         } else {
             deleted->flags &= ~BGITERATION_DELETED_KEY_ON_REPLICA;
         }
@@ -3003,10 +3018,14 @@ void bgIteration_keyDelete(int dbid, const_sds key) {
         it->last_key_delete_was_early = wasEarly;
         if (iteratorTracksReplicaState(it)) {
             bool wasTracked = hashtableDelete(it->represented_entries, de);
+            bgIterationDeletedKey *existingDeleted = findDeletedKey(it, dbid, key);
+            bool replicaDeleted =
+                existingDeleted != NULL &&
+                (existingDeleted->flags & BGITERATION_DELETED_KEY_REPLICA_DELETED);
             bool wasRepresented = wasEarly || wasTracked ||
                                   (!iteratorEntryCreatedDuringIteration(it, de) &&
                                    it->keyset_iter->hasPassedItem(it->keyset_iter, key, dbid));
-            recordDeletedKey(it, dbid, key, wasRepresented);
+            recordDeletedKey(it, dbid, key, wasRepresented && !replicaDeleted);
         }
     }
 
@@ -3864,6 +3883,7 @@ void bgIteration_handleCommandReplication(int dbid,
                 bool anyPresentStable = false;
                 bool anyPresentCreated = false;
                 bool anyRemovedFuture = false;
+                bool anyCreateUnknownOnMissing = false;
 
                 for (int i = 0; i < numCommandKeys; i++) {
                     sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
@@ -3880,6 +3900,9 @@ void bgIteration_handleCommandReplication(int dbid,
                     } else {
                         bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
                         if (deleted != NULL) {
+                            if (deleted->flags & BGITERATION_DELETED_KEY_CREATE_UNKNOWN) {
+                                anyCreateUnknownOnMissing = true;
+                            }
                             if (deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA) {
                                 anyRepresented = true;
                                 anyDeletedOnReplica = true;
@@ -3970,7 +3993,8 @@ void bgIteration_handleCommandReplication(int dbid,
                     }
                     replicate = false;
                 } else if (deleteLike) {
-                    if ((anyDeletedOnReplica || anyPresentStale) && !isDeleteCmd(cmd)) {
+                    if ((anyDeletedOnReplica || anyPresentStale || anyCreateUnknownOnMissing) &&
+                        !isDeleteCmd(cmd)) {
                         serverLog(LL_WARNING,
                                   "Forkless sync %s terminated: module propagated command '%s' in db %d "
                                   "for a missing or stale key that may still exist on the replica",
@@ -3978,12 +4002,30 @@ void bgIteration_handleCommandReplication(int dbid,
                         bgIteratorTerminate(it);
                         fallbackTerminated = true;
                     } else {
-                        replicate = anyRepresented;
+                        replicate = anyRepresented || anyCreateUnknownOnMissing;
                         /* A Replicate-before-write callback may create the key locally after the
                          * delete was queued.  Defer the missing key so that creation is not lost.
                          * DEL/UNLINK removes the old replica value, so stale deleted-key state
                          * must not mark a later local recreate as represented. */
                         if (modulePropagation) {
+                            if (replicate && isDeleteCmd(cmd)) {
+                                for (int i = 0; i < numCommandKeys; i++) {
+                                    sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                                    dbEntry *de = dbFind(server.db[dbid], key);
+                                    if (de == NULL) continue;
+                                    clearEntryRepresented(it, de);
+                                    recordDeletedKey(it, dbid, key, false);
+                                    bgIterationDeletedKey *deleted =
+                                        findDeletedKey(it, dbid, key);
+                                    if (deleted != NULL) {
+                                        deleted->flags &=
+                                            ~(BGITERATION_DELETED_KEY_ON_REPLICA |
+                                              BGITERATION_DELETED_KEY_CREATE_UNKNOWN);
+                                        deleted->flags |= BGITERATION_DELETED_KEY_KEEP |
+                                                          BGITERATION_DELETED_KEY_REPLICA_DELETED;
+                                    }
+                                }
+                            }
                             for (int i = 0; i < numCommandKeys; i++) {
                                 sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
                                 if (dbFind(server.db[dbid], key) == NULL) {

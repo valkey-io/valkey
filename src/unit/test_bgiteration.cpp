@@ -5607,9 +5607,38 @@ TEST_F(BgIterationTest, modulePropagationDeleteRecreateThenIncrementTerminates_e
 }
 
 
-// An unknown create followed by a non-replicated delete must retain the creation uncertainty so
-// a later local create still terminates instead of risking a duplicate RDB image.
-TEST_F(BgIterationTest, modulePropagationUnknownCreateThenDeleteTerminatesOnLocalCreate_eventual) {
+// A delete following an unknown-create command must be replicated because the earlier command
+// may have created the key on the replica.
+TEST_F(BgIterationTest, modulePropagationReplicateDelAfterUnknownCreate_eventual) {
+    simpleDelItem(0); // B0 is missing when the iterator starts.
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    const char *getsetArgs[] = {keyStr(0), "from-getset"};
+    client *getset = getCommandClient(0, "getset", getsetArgs, 2);
+    simulateModulePropagation(getset);
+
+    const char *delArgs[] = {keyStr(0)};
+    client *del = getCommandClient(0, "del", delArgs, 1);
+    simulateModulePropagation(del);
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+    bgIteration_flushDeferredModuleWrites();
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, getset);
+    expectReadReplication(it, del);
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(del);
+    freeTestClient(getset);
+}
+
+
+// An unknown create followed by a replicated delete and a later local create must deliver the
+// local image as a deferred snapshot behind the delete.
+TEST_F(BgIterationTest, modulePropagationUnknownCreateThenDeleteSnapshotsLocalCreate_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
     simpleDelItem(0); // B0 is missing when the iterator starts.
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
@@ -5625,9 +5654,87 @@ TEST_F(BgIterationTest, modulePropagationUnknownCreateThenDeleteTerminatesOnLoca
     EXPECT_FALSE(bgIteratorIsTerminating(it));
 
     addKeyToDb(0, keyStr(0), "new");
-    expectTerminated(it);
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadReplication(it, getset);
+    expectReadReplication(it, del);
+    expectReadExpeditedKey(it, 0, "new");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
     freeTestClient(del);
     freeTestClient(getset);
+}
+
+
+// A module may propagate DEL while a represented key still exists, then delete and recreate it
+// locally and propagate a dependent command.  Because the DEL is already queued, the recreated
+// key can be delivered by a deferred snapshot without terminating the sync.
+TEST_F(BgIterationTest, modulePropagationReplicateDelThenDeleteRecreateIncrement_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0);
+    expectReadKey(it, 1); // Key 0 is past and represented; key 2 is queued.
+
+    const char *delArgs[] = {keyStr(0)};
+    client *del = getCommandClient(0, "del", delArgs, 1);
+    simulateModulePropagation(del);
+
+    simulateModuleDelete(0);
+    addKeyToDb(0, keyStr(0), "1");
+
+    const char *incrArgs[] = {keyStr(0)};
+    client *incr = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(incr);
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadReplication(it, del);
+    expectReadExpeditedKey(it, 0, "1");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(incr);
+    freeTestClient(del);
+}
+
+
+// Same ordering when the represented key was created during the iteration and tracked in
+// represented_entries rather than by scan position.
+TEST_F(BgIterationTest, modulePropagationReplicateDelThenDeleteRecreateTracked_eventual) {
+    bgIteration_unitTestEnableCloning(512, 1024 * 1024);
+    simpleDelItem(0);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 1); // B bucket passed; key 2 is queued.
+
+    addKeyToDb(0, keyStr(0), "old");
+    const char *setArgs[] = {keyStr(0), "old"};
+    client *set = getCommandClient(0, "set", setArgs, 2);
+    simulateModulePropagation(set); // Marks the created key represented and queues SET.
+
+    const char *delArgs[] = {keyStr(0)};
+    client *del = getCommandClient(0, "del", delArgs, 1);
+    simulateModulePropagation(del);
+
+    simulateModuleDelete(0);
+    addKeyToDb(0, keyStr(0), "1");
+
+    const char *incrArgs[] = {keyStr(0)};
+    client *incr = getCommandClient(0, "incr", incrArgs, 1);
+    simulateModulePropagation(incr);
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+
+    bgIteration_flushDeferredModuleWrites();
+    expectReadKey(it, 2);
+    expectReadReplication(it, set);
+    expectReadReplication(it, del);
+    expectReadExpeditedKey(it, 0, "1");
+    expectReadKeySequence(it, 3, LAST_ITEM);
+    expectReadComplete(it);
+    freeTestClient(incr);
+    freeTestClient(del);
+    freeTestClient(set);
 }
 
 

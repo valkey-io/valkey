@@ -3809,10 +3809,12 @@ int VM_ReplyWithLongDouble(ValkeyModuleCtx *ctx, long double ld) {
  * serialized into the RDB stream when needed.  If a non-idempotent keyed command mixes keys
  * already sent with keys not yet sent, the forkless sync is terminated so it retries. The sync
  * also terminates when a command mixes keys awaiting deferred images with other keys, even
- * for MSET, or when an unsupported command such as MOVE, FLUSHDB, FLUSHALL or SWAPDB is propagated.
- * Commands that cannot be safely replayed from their raw arguments, including blocking commands
- * and commands whose normal execution rewrites relative expiration times, generated stream IDs,
- * random choices or floating-point results, also terminate the sync instead of risking replica
+ * for MSET, or when an unsupported command such as MOVE, COPY, MIGRATE, CLUSTER, FLUSHDB, FLUSHALL
+ * or SWAPDB is propagated.
+ * Commands that cannot be safely replayed from their raw arguments, including blocking commands,
+ * hash field-expiry commands, commands with dynamic key patterns, and commands whose normal
+ * execution rewrites relative expiration times, generated stream IDs, random choices, approximate
+ * stream trimming or floating-point results, also terminate the sync instead of risking replica
  * divergence. Replicas sharing the same forkless socket save are disconnected and reconnect for a
  * new sync.
  *

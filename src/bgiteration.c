@@ -338,7 +338,10 @@ static hashtableType deletedKeyHashtableType = {
 typedef struct {
     dbEntry *de;
     int dbid;
+    uint8_t flags;
 } bgIterationRepresentedEntry;
+
+#define BGITERATION_REPRESENTED_STALE (1 << 0)
 
 static const void *representedEntryGetKey(const void *entry) {
     return ((const bgIterationRepresentedEntry *)entry)->de;
@@ -548,7 +551,35 @@ static void markEntryOnReplica(bgIterator *it, dbEntry *de, int dbid) {
     bgIterationRepresentedEntry *entry = zmalloc(sizeof(*entry));
     entry->de = de;
     entry->dbid = dbid;
+    entry->flags = 0;
     if (!hashtableAdd(it->represented_entries, entry)) zfree(entry);
+}
+
+
+static bgIterationRepresentedEntry *findRepresentedEntry(bgIterator *it, dbEntry *de) {
+    if (it->represented_entries == NULL || de == NULL) return NULL;
+    void *found = NULL;
+    if (!hashtableFind(it->represented_entries, de, &found)) return NULL;
+    return found;
+}
+
+
+static void markEntryOnReplicaStale(bgIterator *it, dbEntry *de, int dbid) {
+    markEntryOnReplica(it, de, dbid);
+    bgIterationRepresentedEntry *entry = findRepresentedEntry(it, de);
+    if (entry != NULL) entry->flags |= BGITERATION_REPRESENTED_STALE;
+}
+
+
+static bool iteratorEntryRepresentedStale(bgIterator *it, dbEntry *de) {
+    bgIterationRepresentedEntry *entry = findRepresentedEntry(it, de);
+    return entry != NULL && (entry->flags & BGITERATION_REPRESENTED_STALE) != 0;
+}
+
+
+static void clearRepresentedEntryStale(bgIterator *it, dbEntry *de) {
+    bgIterationRepresentedEntry *entry = findRepresentedEntry(it, de);
+    if (entry != NULL) entry->flags &= ~BGITERATION_REPRESENTED_STALE;
 }
 
 
@@ -620,6 +651,7 @@ enum {
     MODULE_KEY_DOES_NOT_CREATE = 0,
     MODULE_KEY_CREATES = 1,
     MODULE_KEY_CREATES_REQUIRING_SNAPSHOT = 2,
+    MODULE_KEY_CREATES_CONDITIONAL = 3,
 };
 
 
@@ -643,6 +675,7 @@ static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, 
     }
 
     if (cmd->proc == setCommand) {
+        bool conditional = false;
         for (int i = 3; i < argc; i++) {
             const char *option = objectGetVal(argv[i]);
             if (!strcasecmp(option, "XX") || !strcasecmp(option, "IFEQ")) {
@@ -650,10 +683,14 @@ static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, 
             }
             if (!strcasecmp(option, "IFNE")) {
                 if (i + 1 >= argc) return MODULE_KEY_CREATE_UNKNOWN;
+                conditional = true;
                 i++; // The comparison value may look like another SET option.
                 continue;
             }
-            if (!strcasecmp(option, "NX") || !strcasecmp(option, "GET")) continue;
+            if (!strcasecmp(option, "NX") || !strcasecmp(option, "GET")) {
+                conditional = true;
+                continue;
+            }
             if (!strcasecmp(option, "KEEPTTL") || !strcasecmp(option, "EX") ||
                 !strcasecmp(option, "PX") || !strcasecmp(option, "EXAT") ||
                 !strcasecmp(option, "PXAT")) {
@@ -666,7 +703,7 @@ static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, 
              * it, but do not treat it as proof that the key was created. */
             return MODULE_KEY_CREATE_UNKNOWN;
         }
-        return MODULE_KEY_CREATES;
+        return conditional ? MODULE_KEY_CREATES_CONDITIONAL : MODULE_KEY_CREATES;
     }
 
     if (cmd->proc == setrangeCommand) {
@@ -746,9 +783,16 @@ static int moduleCommandKeyCreateBehavior(struct serverCommand *cmd, int flags, 
 
 static void markMissingKey(bgIterator *it, int dbid, const_sds key, int createBehavior) {
     bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
-    if (createBehavior == MODULE_KEY_CREATES) {
-        recordDeletedKey(it, dbid, key, true);
-        deleted = findDeletedKey(it, dbid, key);
+    bool alreadyUnknown =
+        deleted != NULL && (deleted->flags & BGITERATION_DELETED_KEY_CREATE_UNKNOWN) != 0;
+    if (createBehavior == MODULE_KEY_CREATES || createBehavior == MODULE_KEY_CREATES_CONDITIONAL) {
+        /* A previous unknown-create command may have left a key of any type on the replica.
+         * Only an unconditional full overwrite could make that state known, so conservatively
+         * preserve the uncertainty and let a later local create terminate the sync. */
+        if (!alreadyUnknown) {
+            recordDeletedKey(it, dbid, key, true);
+            deleted = findDeletedKey(it, dbid, key);
+        }
     } else if (deleted == NULL) {
         recordDeletedKey(it, dbid, key, false);
         deleted = findDeletedKey(it, dbid, key);
@@ -757,7 +801,9 @@ static void markMissingKey(bgIterator *it, int dbid, const_sds key, int createBe
         deleted->flags |= BGITERATION_DELETED_KEY_KEEP;
         if (createBehavior == MODULE_KEY_CREATE_UNKNOWN) {
             deleted->flags |= BGITERATION_DELETED_KEY_CREATE_UNKNOWN;
-        } else if (createBehavior == MODULE_KEY_CREATES) {
+        } else if ((createBehavior == MODULE_KEY_CREATES ||
+                    createBehavior == MODULE_KEY_CREATES_CONDITIONAL) &&
+                   !alreadyUnknown) {
             deleted->flags &= ~BGITERATION_DELETED_KEY_CREATE_UNKNOWN;
         }
     }
@@ -3102,6 +3148,9 @@ bool bgIteration_blockClientIfRequired(client *c) {
 
 typedef struct {
     bool convertFailed;
+    bool expireInPast;
+    bool conditional;
+    bool hasExpire;
     int optionIndex;
     mstime_t deadline;
 } moduleSetRelativeExpire;
@@ -3109,7 +3158,8 @@ typedef struct {
 /* Convert a module-propagated SET's relative EX/PX expiration to the absolute deadline the
  * primary stores.  Replaying the relative expiration on a replica would start the timeout when
  * the replica executes the inline command, potentially much later during a full sync.  Parse the
- * complete SET option list because repeated expiration options are valid and the last one wins. */
+ * complete SET option list because repeated expiration options are valid and the last one wins.
+ * Also detect absolute expiration options that are already expired. */
 static moduleSetRelativeExpire parseModuleSetRelativeExpire(robj **argv, int argc) {
     enum {
         SET_COND_NONE = 0,
@@ -3130,25 +3180,31 @@ static moduleSetRelativeExpire parseModuleSetRelativeExpire(robj **argv, int arg
     moduleSetRelativeExpire result = invalid;
     int condition = SET_COND_NONE;
     int expireKind = SET_EXPIRE_NONE;
-    bool relativeIsSeconds = false;
+    int expireOptionIndex = -1;
+    bool conditional = false;
 
     for (int i = 3; i < argc; i++) {
         const char *option = objectGetVal(argv[i]);
         if (!strcasecmp(option, "NX")) {
             if (condition != SET_COND_NONE && condition != SET_COND_NX) return invalid;
             condition = SET_COND_NX;
+            conditional = true;
         } else if (!strcasecmp(option, "XX")) {
             if (condition != SET_COND_NONE && condition != SET_COND_XX) return invalid;
             condition = SET_COND_XX;
+            conditional = true;
         } else if (!strcasecmp(option, "IFEQ") || !strcasecmp(option, "IFNE")) {
             if (condition != SET_COND_NONE || i + 1 >= argc) return invalid;
             condition = !strcasecmp(option, "IFEQ") ? SET_COND_IFEQ : SET_COND_IFNE;
+            conditional = true;
             i++; // The comparison value may look like another SET option.
         } else if (!strcasecmp(option, "GET")) {
+            conditional = true;
             continue;
         } else if (!strcasecmp(option, "KEEPTTL")) {
             if (expireKind != SET_EXPIRE_NONE && expireKind != SET_EXPIRE_KEEPTTL) return invalid;
             expireKind = SET_EXPIRE_KEEPTTL;
+            expireOptionIndex = -1;
         } else if (!strcasecmp(option, "EX") || !strcasecmp(option, "PX") ||
                    !strcasecmp(option, "EXAT") || !strcasecmp(option, "PXAT")) {
             int kind = !strcasecmp(option, "EX")     ? SET_EXPIRE_EX
@@ -3157,12 +3213,7 @@ static moduleSetRelativeExpire parseModuleSetRelativeExpire(robj **argv, int arg
                                                      : SET_EXPIRE_PXAT;
             if (i + 1 >= argc || (expireKind != SET_EXPIRE_NONE && expireKind != kind)) return invalid;
             expireKind = kind;
-            if (kind == SET_EXPIRE_EX || kind == SET_EXPIRE_PX) {
-                relativeIsSeconds = kind == SET_EXPIRE_EX;
-                result.optionIndex = i;
-            } else {
-                result.optionIndex = -1;
-            }
+            expireOptionIndex = i;
             i++; // Expiration operand may resemble a SET option.
         } else {
             /* Unknown option: leave the command unchanged and let the replica reject it. */
@@ -3170,26 +3221,46 @@ static moduleSetRelativeExpire parseModuleSetRelativeExpire(robj **argv, int arg
         }
     }
 
-    if (result.optionIndex < 0) return result;
-    long long relativeMs;
-    if (getLongLongFromObject(argv[result.optionIndex + 1], &relativeMs) != C_OK || relativeMs <= 0) {
+    result.conditional = conditional;
+    result.hasExpire = expireKind == SET_EXPIRE_EX || expireKind == SET_EXPIRE_PX ||
+                       expireKind == SET_EXPIRE_EXAT || expireKind == SET_EXPIRE_PXAT;
+    if (expireKind == SET_EXPIRE_NONE || expireKind == SET_EXPIRE_KEEPTTL) return result;
+    if (expireOptionIndex < 0 || expireOptionIndex + 1 >= argc) return result;
+    long long expireValue;
+    if (getLongLongFromObject(argv[expireOptionIndex + 1], &expireValue) != C_OK) {
         result.convertFailed = true;
-        result.optionIndex = -1;
         return result;
     }
-    if (relativeIsSeconds && relativeMs > LLONG_MAX / 1000) {
-        result.convertFailed = true;
-        result.optionIndex = -1;
-        return result;
-    }
-    if (relativeIsSeconds) relativeMs *= 1000;
     mstime_t basetime = commandTimeSnapshot();
-    if (relativeMs > LLONG_MAX - basetime) {
-        result.convertFailed = true;
-        result.optionIndex = -1;
+
+    if (expireKind == SET_EXPIRE_EXAT || expireKind == SET_EXPIRE_PXAT) {
+        if (expireKind == SET_EXPIRE_EXAT) {
+            if (expireValue > LLONG_MAX / 1000 || expireValue < LLONG_MIN / 1000) {
+                result.convertFailed = true;
+                return result;
+            }
+            expireValue *= 1000;
+        }
+        result.deadline = expireValue;
+        result.expireInPast = expireValue <= basetime;
         return result;
     }
-    result.deadline = basetime + relativeMs;
+
+    if (expireValue <= 0) {
+        result.convertFailed = true;
+        return result;
+    }
+    if (expireKind == SET_EXPIRE_EX && expireValue > LLONG_MAX / 1000) {
+        result.convertFailed = true;
+        return result;
+    }
+    if (expireKind == SET_EXPIRE_EX) expireValue *= 1000;
+    if (expireValue > LLONG_MAX - basetime) {
+        result.convertFailed = true;
+        return result;
+    }
+    result.optionIndex = expireOptionIndex;
+    result.deadline = basetime + expireValue;
     return result;
 }
 
@@ -3255,12 +3326,12 @@ static moduleExpireRewrite parseModuleExpireRelative(struct serverCommand *cmd,
     moduleExpireRewrite result = {0};
     if (argc < 3) return result;
     long long when;
-    if (getLongLongFromObject(argv[2], &when) != C_OK) {
+    if (getLongLongFromObject(argv[2], &when) != C_OK || when <= 0) {
         result.convertFailed = true;
         return result;
     }
     if (cmd->proc == expireCommand) {
-        if (when > LLONG_MAX / 1000 || when < LLONG_MIN / 1000) {
+        if (when > LLONG_MAX / 1000) {
             result.convertFailed = true;
             return result;
         }
@@ -3271,10 +3342,8 @@ static moduleExpireRewrite parseModuleExpireRelative(struct serverCommand *cmd,
         result.convertFailed = true;
         return result;
     }
-    when += basetime;
-    if (when < 0) when = 0;
     result.rewrite = true;
-    result.deadline = when;
+    result.deadline = basetime + when;
     return result;
 }
 
@@ -3335,8 +3404,16 @@ static bool moduleOptionEquals(robj *arg, const char *option) {
     return !strcasecmp(objectGetVal(arg), option);
 }
 
+static bool moduleCommandHasNondeterministicOutputTip(struct serverCommand *cmd) {
+    for (int i = 0; i < cmd->num_tips; i++) {
+        if (!strcasecmp(cmd->tips[i], "nondeterministic_output")) return true;
+    }
+    return false;
+}
+
 /* XADD with an auto-generated ID or approximate trimming is normally rewritten so replicas get an
- * explicit ID and an exact trim.  Raw replay of either form can diverge. */
+ * explicit ID and an exact trim.  Raw replay of either form can diverge.  Malformed arguments are
+ * also rejected conservatively. */
 static bool moduleXaddReplayUnsafe(robj **argv, int argc) {
     bool approxTrim = false;
     int i = 2;
@@ -3344,21 +3421,21 @@ static bool moduleXaddReplayUnsafe(robj **argv, int argc) {
         const char *opt = objectGetVal(argv[i]);
         if (!strcasecmp(opt, "MAXLEN") || !strcasecmp(opt, "MINID")) {
             i++;
-            if (i < argc) {
-                const char *next = objectGetVal(argv[i]);
-                if (next[0] == '~' && next[1] == '\0') {
-                    approxTrim = true;
-                    i++;
-                } else if (next[0] == '=' && next[1] == '\0') {
-                    i++;
-                }
+            if (i >= argc) return true;
+            const char *next = objectGetVal(argv[i]);
+            if (next[0] == '~' && next[1] == '\0') {
+                approxTrim = true;
+                i++;
+            } else if (next[0] == '=' && next[1] == '\0') {
+                i++;
             }
-            if (i >= argc) return false;
+            if (i >= argc) return true;
             i++; // Skip the trim threshold.
             continue;
         }
         if (!strcasecmp(opt, "LIMIT")) {
-            if (i + 1 >= argc) return false;
+            /* LIMIT is only valid with approximate trimming, which is already unsafe. */
+            if (!approxTrim || i + 1 >= argc) return true;
             i += 2;
             continue;
         }
@@ -3369,41 +3446,74 @@ static bool moduleXaddReplayUnsafe(robj **argv, int argc) {
         /* The first non-option argument is the entry ID. */
         return approxTrim || strchr(opt, '*') != NULL;
     }
+    return true;
+}
+
+/* Approximate XTRIM is normally rewritten to an exact trim with LIMIT removed.  Replaying the
+ * approximate form while loading uses no trim limit and can remove more entries than the primary. */
+static bool moduleXtrimReplayUnsafe(robj **argv, int argc) {
+    for (int i = 2; i < argc; i++) {
+        if (moduleOptionEquals(argv[i], "~") || moduleOptionEquals(argv[i], "LIMIT")) return true;
+    }
     return false;
+}
+
+static bool moduleAbsoluteDeadlineInPast(robj *arg, bool seconds) {
+    long long when;
+    if (getLongLongFromObject(arg, &when) != C_OK) return true;
+    if (seconds) {
+        if (when > LLONG_MAX / 1000 || when < LLONG_MIN / 1000) return true;
+        when *= 1000;
+    }
+    return when <= commandTimeSnapshot();
 }
 
 /* Whether replaying the raw module-propagated command could diverge from the primary because its
  * normal execution rewrites non-deterministic arguments (relative time, random choices, generated
- * IDs, float text) or because it can block.  These forms terminate the forkless sync instead. */
+ * IDs, float text, approximate trims), depends on volatile hash-field expirations, or because it
+ * can block.  These forms terminate the forkless sync instead. */
 static bool moduleCommandReplayIsUnsafe(struct serverCommand *cmd, robj **argv, int argc) {
     if (cmd->flags & CMD_BLOCKING) return true;
 
-    if (cmd->proc == incrbyfloatCommand || cmd->proc == hincrbyfloatCommand ||
-        cmd->proc == increxCommand || cmd->proc == spopCommand || cmd->proc == hexpireCommand ||
-        cmd->proc == hpexpireCommand) {
+    /* Hash field-expiry commands rewrite their arguments based on expired or missing fields, which
+     * are ignored while loading and replicas.  Replaying any of them raw can resurrect, delete or
+     * extend fields differently on the replica. */
+    if (cmd->proc == hdelCommand || cmd->proc == hgetdelCommand || cmd->proc == hpersistCommand ||
+        cmd->proc == hincrbyCommand || cmd->proc == hincrbyfloatCommand ||
+        cmd->proc == hsetnxCommand || cmd->proc == hgetexCommand || cmd->proc == hsetexCommand ||
+        cmd->proc == hexpireCommand || cmd->proc == hexpireatCommand ||
+        cmd->proc == hpexpireCommand || cmd->proc == hpexpireatCommand) {
         return true;
+    }
+
+    if (cmd->proc == incrbyfloatCommand || cmd->proc == increxCommand || cmd->proc == spopCommand) {
+        return true;
+    }
+
+    if (cmd->proc == xgroupCommand && argc >= 2 &&
+        moduleOptionEquals(argv[1], "CREATECONSUMER")) {
+        return true;
+    }
+
+    /* SORT/SORT_RO BY/GET patterns refer to keys that are not known to the fallback key
+     * classification. */
+    if (cmd->proc == sortCommand || cmd->proc == sortroCommand) return true;
+
+    if (cmd->proc == expireatCommand || cmd->proc == pexpireatCommand) {
+        return argc < 3 || moduleAbsoluteDeadlineInPast(argv[2], cmd->proc == expireatCommand);
     }
 
     if (cmd->proc == getexCommand) {
         for (int i = 2; i < argc; i++) {
             if (moduleOptionEquals(argv[i], "EX") || moduleOptionEquals(argv[i], "PX")) return true;
             if (moduleOptionEquals(argv[i], "EXAT") || moduleOptionEquals(argv[i], "PXAT")) {
-                if (i + 1 >= argc) return true;
+                if (i + 1 >= argc || moduleAbsoluteDeadlineInPast(argv[i + 1],
+                                                                  moduleOptionEquals(argv[i], "EXAT"))) {
+                    return true;
+                }
                 i++;
             } else if (!moduleOptionEquals(argv[i], "PERSIST")) {
                 return true;
-            }
-        }
-        return false;
-    }
-
-    if (cmd->proc == hgetexCommand || cmd->proc == hsetexCommand) {
-        for (int i = 2; i < argc; i++) {
-            if (moduleOptionEquals(argv[i], "FIELDS")) break;
-            if (moduleOptionEquals(argv[i], "EX") || moduleOptionEquals(argv[i], "PX")) return true;
-            if (moduleOptionEquals(argv[i], "EXAT") || moduleOptionEquals(argv[i], "PXAT")) {
-                if (i + 1 >= argc) return true;
-                i++;
             }
         }
         return false;
@@ -3420,7 +3530,10 @@ static bool moduleCommandReplayIsUnsafe(struct serverCommand *cmd, robj **argv, 
         for (int i = (int)optionStart; i < argc; i++) {
             if (moduleOptionEquals(argv[i], "EX") || moduleOptionEquals(argv[i], "PX")) return true;
             if (moduleOptionEquals(argv[i], "EXAT") || moduleOptionEquals(argv[i], "PXAT")) {
-                if (i + 1 >= argc) return true;
+                if (i + 1 >= argc || moduleAbsoluteDeadlineInPast(argv[i + 1],
+                                                                  moduleOptionEquals(argv[i], "EXAT"))) {
+                    return true;
+                }
                 i++;
             }
         }
@@ -3444,11 +3557,32 @@ static bool moduleCommandReplayIsUnsafe(struct serverCommand *cmd, robj **argv, 
                 return true;
             }
         }
-        return ttl > 0 && !absttl;
+        if (ttl == 0) return false;
+        if (!absttl) return true;
+        return ttl <= commandTimeSnapshot();
     }
 
     if (cmd->proc == xaddCommand) return moduleXaddReplayUnsafe(argv, argc);
+    if (cmd->proc == xtrimCommand) return moduleXtrimReplayUnsafe(argv, argc);
 
+    if (moduleCommandHasNondeterministicOutputTip(cmd)) return true;
+
+    return false;
+}
+
+/* Whether replaying a command on a missing key whose old value may still be on the replica
+ * produces a complete overwrite independent of that old value. */
+static bool moduleCommandFullyOverwritesKey(struct serverCommand *cmd,
+                                            int createBehavior,
+                                            const moduleSetRelativeExpire *setExpire,
+                                            const moduleExpireRewrite *setexRewrite) {
+    if (cmd->proc == setCommand) {
+        if (setExpire->convertFailed || setExpire->expireInPast || setExpire->conditional) return false;
+        return createBehavior == MODULE_KEY_CREATES ||
+               (createBehavior == MODULE_KEY_CREATES_REQUIRING_SNAPSHOT && setExpire->hasExpire);
+    }
+    if (cmd->proc == setexCommand || cmd->proc == psetexCommand) return setexRewrite->rewrite;
+    if (cmd->proc == msetCommand) return createBehavior == MODULE_KEY_CREATES;
     return false;
 }
 
@@ -3541,6 +3675,7 @@ void bgIteration_handleCommandReplication(int dbid,
         unsafeReplay = moduleCommandReplayIsUnsafe(cmd, argv, argc);
         if (cmd->proc == setCommand) {
             setRelativeExpire = parseModuleSetRelativeExpire(argv, argc);
+            if (setRelativeExpire.expireInPast) unsafeReplay = true;
         } else if (cmd->proc == expireCommand || cmd->proc == pexpireCommand) {
             expireRewrite = parseModuleExpireRelative(cmd, argv, argc);
         } else if (cmd->proc == setexCommand || cmd->proc == psetexCommand) {
@@ -3678,6 +3813,7 @@ void bgIteration_handleCommandReplication(int dbid,
             }
             bool unsupported = isScriptCallWriteCmd(cmd) ||
                                cmd->proc == moveCommand || cmd->proc == copyCommand ||
+                               cmd->proc == migrateCommand || cmd->proc == clusterCommand ||
                                cmd->proc == flushdbCommand || cmd->proc == flushallCommand ||
                                cmd->proc == swapdbCommand ||
                                cmd->proc == multiCommand || cmd->proc == execCommand;
@@ -3723,6 +3859,8 @@ void bgIteration_handleCommandReplication(int dbid,
                 }
 
                 bool anyRepresented = false;
+                bool anyPresentStale = false;
+                bool anyDeletedOnReplica = false;
                 bool anyPresentStable = false;
                 bool anyPresentCreated = false;
                 bool anyRemovedFuture = false;
@@ -3733,6 +3871,7 @@ void bgIteration_handleCommandReplication(int dbid,
                     if (de != NULL) {
                         if (iteratorEntryRepresented(it, dbid, de)) {
                             anyRepresented = true;
+                            if (iteratorEntryRepresentedStale(it, de)) anyPresentStale = true;
                         } else if (iteratorEntryCreatedDuringIteration(it, de)) {
                             anyPresentCreated = true;
                         } else {
@@ -3743,6 +3882,7 @@ void bgIteration_handleCommandReplication(int dbid,
                         if (deleted != NULL) {
                             if (deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA) {
                                 anyRepresented = true;
+                                anyDeletedOnReplica = true;
                             } else {
                                 anyRemovedFuture = true;
                             }
@@ -3792,6 +3932,8 @@ void bgIteration_handleCommandReplication(int dbid,
                                     serverAssert(wasAdded);
                                 }
                                 markEntryOnReplica(it, de, dbid);
+                            } else if (iteratorEntryRepresentedStale(it, de)) {
+                                clearRepresentedEntryStale(it, de);
                             }
                         } else {
                             markOrDeferMissingKey(it, dbid, argv, commandKeyRefs[i].pos,
@@ -3828,14 +3970,32 @@ void bgIteration_handleCommandReplication(int dbid,
                     }
                     replicate = false;
                 } else if (deleteLike) {
-                    replicate = anyRepresented;
-                    /* A Replicate-before-write callback may create the key locally after the
-                     * delete was queued.  Defer the missing key so that creation is not lost. */
-                    if (modulePropagation) {
-                        for (int i = 0; i < numCommandKeys; i++) {
-                            sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
-                            if (dbFind(server.db[dbid], key) == NULL) {
-                                deferModuleKey(it, dbid, key);
+                    if ((anyDeletedOnReplica || anyPresentStale) && !isDeleteCmd(cmd)) {
+                        serverLog(LL_WARNING,
+                                  "Forkless sync %s terminated: module propagated command '%s' in db %d "
+                                  "for a missing or stale key that may still exist on the replica",
+                                  it->name, cmd->fullname, dbid);
+                        bgIteratorTerminate(it);
+                        fallbackTerminated = true;
+                    } else {
+                        replicate = anyRepresented;
+                        /* A Replicate-before-write callback may create the key locally after the
+                         * delete was queued.  Defer the missing key so that creation is not lost.
+                         * DEL/UNLINK removes the old replica value, so stale deleted-key state
+                         * must not mark a later local recreate as represented. */
+                        if (modulePropagation) {
+                            for (int i = 0; i < numCommandKeys; i++) {
+                                sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                                if (dbFind(server.db[dbid], key) == NULL) {
+                                    bgIterationDeletedKey *deleted =
+                                        findDeletedKey(it, dbid, key);
+                                    if (!(!replicate && deleted != NULL &&
+                                          (deleted->flags &
+                                           BGITERATION_DELETED_KEY_CREATE_UNKNOWN))) {
+                                        clearDeletedKey(it, dbid, key);
+                                    }
+                                    deferModuleKey(it, dbid, key);
+                                }
                             }
                         }
                     }
@@ -3847,7 +4007,38 @@ void bgIteration_handleCommandReplication(int dbid,
                                   it->name, cmd->fullname, dbid);
                         bgIteratorTerminate(it);
                         fallbackTerminated = true;
+                    } else if ((anyPresentStale || anyDeletedOnReplica) &&
+                               !moduleCommandFullyOverwritesKey(cmd, setCreateBehavior,
+                                                                &setRelativeExpire,
+                                                                &setexRewrite)) {
+                        serverLog(LL_WARNING,
+                                  "Forkless sync %s terminated: module propagated command '%s' in db %d "
+                                  "for a missing or stale key that may still exist on the replica",
+                                  it->name, cmd->fullname, dbid);
+                        bgIteratorTerminate(it);
+                        fallbackTerminated = true;
                     } else {
+                        if (anyPresentStale) {
+                            for (int i = 0; i < numCommandKeys; i++) {
+                                sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                                dbEntry *de = dbFind(server.db[dbid], key);
+                                if (de != NULL) clearRepresentedEntryStale(it, de);
+                            }
+                        }
+                        if (anyDeletedOnReplica) {
+                            for (int i = 0; i < numCommandKeys; i++) {
+                                sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
+                                if (dbFind(server.db[dbid], key) != NULL) continue;
+                                bgIterationDeletedKey *deleted = findDeletedKey(it, dbid, key);
+                                if (deleted != NULL &&
+                                    (deleted->flags & BGITERATION_DELETED_KEY_ON_REPLICA)) {
+                                    /* The overwrite command creates the key on the replica.  Keep
+                                     * the record so a later local recreate recognizes it as
+                                     * already represented. */
+                                    deleted->flags |= BGITERATION_DELETED_KEY_KEEP;
+                                }
+                            }
+                        }
                         if (anyMissingUnrepresented) {
                             for (int i = 0; i < numCommandKeys; i++) {
                                 sds key = objectGetVal(argv[commandKeyRefs[i].pos]);
@@ -4086,7 +4277,9 @@ void bgIteration_keyAdded(int dbid, dbEntry *de) {
                       it->name, server.hide_user_data_from_log ? "*redacted*" : key);
             bgIteratorTerminate(it);
         } else if (wasOnReplica) {
-            markEntryOnReplica(it, de, dbid);
+            /* The replica still has the old value until the module propagates an update for this
+             * recreated key.  Only a full overwrite command may safely replace it. */
+            markEntryOnReplicaStale(it, de, dbid);
             if (!it->keyset_iter->hasPassedItem(it->keyset_iter, key, dbid)) {
                 hashtableAdd(it->early_iterate_entries, de);
             }

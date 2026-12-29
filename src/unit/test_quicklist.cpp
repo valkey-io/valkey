@@ -1378,8 +1378,10 @@ TEST_F(QuicklistTest, quicklistIteratePositionAfterDelete) {
     const int fill_factors[] = {-2, 5, 1};
     /* Start at each index, counted from the head and from the tail, in both
      * directions, and delete the elements given by the bits in 'pattern'. */
-    for (int fill_factor : fill_factors) {
-        for (int direction : directions) {
+    for (size_t f = 0; f < sizeof(fill_factors) / sizeof(fill_factors[0]); f++) {
+        int fill_factor = fill_factors[f];
+        for (size_t d = 0; d < sizeof(directions) / sizeof(directions[0]); d++) {
+            int direction = directions[d];
             for (long index = -count; index < count; index++) {
                 for (unsigned pattern = 1; pattern < 16; pattern++) {
                     quicklist *ql = quicklistNew(fill_factor, 0);
@@ -1409,6 +1411,71 @@ TEST_F(QuicklistTest, quicklistIteratePositionAfterDelete) {
                     ASSERT_EQ(quicklistCount(ql), (unsigned long)(count - num_deleted));
                     ql_release_iterator(iter);
                     quicklistRelease(ql);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(QuicklistTest, quicklistIteratePositionAfterDeleteAtCompress) {
+    const long count = 20;
+    const int directions[] = {AL_START_HEAD, AL_START_TAIL};
+    const int fill_factors[] = {3, 4};
+    const int compress_depths[] = {1, 2};
+    /* Exercise quicklistDelEntry() on LZF-compressed interior nodes where
+     * deleting an element promotes the node and keeps iter->zi valid. */
+    for (size_t c = 0; c < sizeof(compress_depths) / sizeof(compress_depths[0]); c++) {
+        int compress = compress_depths[c];
+        for (size_t f = 0; f < sizeof(fill_factors) / sizeof(fill_factors[0]); f++) {
+            int fill_factor = fill_factors[f];
+            for (size_t d = 0; d < sizeof(directions) / sizeof(directions[0]); d++) {
+                int direction = directions[d];
+                for (long index = -count; index < count; index++) {
+                    for (unsigned pattern = 1; pattern < 16; pattern++) {
+                        quicklist *ql = quicklistNew(fill_factor, compress);
+                        char buf[128];
+                        for (long i = 0; i < count; i++) {
+                            int len = snprintf(buf, sizeof(buf), "valkey-compressible-element-prefix-0000000000000000000000000000-%04ld", i);
+                            quicklistPushTail(ql, buf, len);
+                        }
+
+                        /* Verify interior nodes outside the compress depth are LZF. */
+                        int lzf_nodes = 0;
+                        for (quicklistNode *n = ql->head; n != NULL; n = n->next) {
+                            if (n->encoding == QUICKLIST_NODE_ENCODING_LZF) lzf_nodes++;
+                        }
+                        ASSERT_GT(lzf_nodes, 0);
+
+                        long expected = index >= 0 ? index : count + index;
+                        long step = direction == AL_START_HEAD ? 1 : -1;
+                        long num_deleted = 0;
+                        quicklistIter *iter = quicklistGetIteratorAtIdx(ql, direction, index);
+                        quicklistEntry entry;
+                        for (int visited = 0; quicklistNext(iter, &entry); visited++) {
+                            int len = snprintf(buf, sizeof(buf), "valkey-compressible-element-prefix-0000000000000000000000000000-%04ld", expected);
+                            ASSERT_TRUE(entry.value != NULL);
+                            ASSERT_EQ(entry.sz, (size_t)len);
+                            ASSERT_EQ(memcmp(entry.value, buf, len), 0);
+                            expected += step;
+                            /* For an LZF node, entry.zi points into iter->decompressed_buf
+                             * rather than entry.node->entry until the node is promoted. */
+                            if (entry.node->encoding == QUICKLIST_NODE_ENCODING_RAW) {
+                                ASSERT_EQ(entry.zi, lpSeek(entry.node->entry, entry.offset));
+                            }
+                            if (pattern & (1u << (visited % 4))) {
+                                quicklistDelEntry(iter, &entry);
+                                num_deleted++;
+                            }
+                        }
+                        ASSERT_EQ(expected, direction == AL_START_HEAD ? count : -1);
+                        ASSERT_EQ(quicklistCount(ql), (unsigned long)(count - num_deleted));
+                        ql_release_iterator(iter);
+
+                        for (quicklistNode *n = ql->head; n != NULL; n = n->next) {
+                            ASSERT_EQ(n->recompress, 0u);
+                        }
+                        quicklistRelease(ql);
+                    }
                 }
             }
         }

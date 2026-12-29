@@ -808,10 +808,14 @@ start_multiple_servers 3 [list overrides $base_conf] {
         assert_equal 1 [R 3 client kill type normal skipme yes]
 
         set output [read $fd]
-        set failed [catch {close $fd}]
+        set failed [catch {close $fd} msg opts]
         assert_equal other [R 4 get key]
         assert_equal source [R 3 get key]
         assert_equal 1 $failed
+        # A crash also makes close fail. Check that the CLI exited by itself.
+        set errcode [dict get $opts -errorcode]
+        assert_equal CHILDSTATUS [lindex $errcode 0]
+        assert_equal 1 [lindex $errcode 2]
         assert_match {*Lost connection to source*} $output
 
         # The keys that are left can be imported with a new run.
@@ -838,19 +842,32 @@ start_multiple_servers 3 [list overrides $base_conf] {
         assert_equal [list "bin\x00x" "bin\x00y"] [lsort $keys]
     }
 
-    foreach {auth user} {AUTH {} AUTH2 {--user default}} {
-        test "valkey-cli --cluster import with a space and '%' in the password ($auth)" {
-            set password {p%d w%s}
-            for {set i 0} {$i < 3} {incr i} {
-                test_config_set [Rn $i] requirepass $password
-            }
-            R 3 flushall
-            R 3 set auth-key value
+    foreach {auth user} {AUTH {} AUTH2 importer} {
+        # Use a new source server for each case. A source that already migrated keys
+        # keeps an authenticated connection to the target for a while, so MIGRATE
+        # would work without AUTH too.
+        start_server {overrides {cluster-enabled no}} {
+            test "valkey-cli --cluster import with a space and '%' in the password ($auth)" {
+                # Server 0 is the new source here and 1-3 are the cluster.
+                set password {p%d w%s}
+                set user_args {}
+                for {set i 1} {$i <= 3} {incr i} {
+                    if {$user eq {}} {
+                        test_config_set [Rn $i] requirepass $password
+                    } else {
+                        # The default user has another password, so AUTH can't replace AUTH2.
+                        test_config_set [Rn $i] requirepass "default password"
+                        R $i acl setuser $user on ">$password" ~* &* +@all
+                        set user_args [list --user $user]
+                    }
+                }
+                R 0 set auth-key value
 
-            exec $::VALKEY_CLI_BIN --no-auth-warning {*}$user -a $password \
-                --cluster import 127.0.0.1:[srv 0 port] \
-                --cluster-from 127.0.0.1:[srv -3 port] --cluster-replace
-            assert_equal 0 [R 3 dbsize]
+                exec $::VALKEY_CLI_BIN --no-auth-warning {*}$user_args -a $password \
+                    --cluster import 127.0.0.1:[srv -1 port] \
+                    --cluster-from 127.0.0.1:[srv 0 port] --cluster-replace
+                assert_equal 0 [R 0 dbsize]
+            }
         }
     }
 }

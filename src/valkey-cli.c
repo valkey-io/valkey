@@ -8276,7 +8276,7 @@ static int clusterManagerCommandImport(int argc, char **argv) {
     /* Build MIGRATE as an argument vector and not as a format string, since keys
      * can contain null bytes and passwords can contain spaces and '%'. The target
      * and the key are filled in for each key below. */
-    char portstr[12], timeoutstr[12];
+    char portstr[12] = "", timeoutstr[12];
     snprintf(timeoutstr, sizeof(timeoutstr), "%d", timeout);
     const char *migrate_argv[11] = {"MIGRATE", NULL, portstr, NULL, "0", timeoutstr};
     size_t migrate_argvlen[11];
@@ -8292,6 +8292,7 @@ static int clusterManagerCommandImport(int argc, char **argv) {
     }
     if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_COPY) migrate_argv[migrate_argc++] = "COPY";
     if (config.cluster_manager_command.flags & CLUSTER_MANAGER_CMD_FLAG_REPLACE) migrate_argv[migrate_argc++] = "REPLACE";
+    for (int j = 0; j < migrate_argc; j++) migrate_argvlen[j] = migrate_argv[j] ? strlen(migrate_argv[j]) : 0;
 
     /* Use SCAN to iterate over the keys, migrating to the
      * right node as needed. */
@@ -8319,10 +8320,10 @@ static int clusterManagerCommandImport(int argc, char **argv) {
             uint16_t slot = clusterManagerKeyHashSlot(key, kr->len);
             clusterManagerNode *target = slots_map[slot];
             printf("Migrating %s to %s:%d: ", key, target->ip, target->port);
-            snprintf(portstr, sizeof(portstr), "%d", target->port);
             migrate_argv[1] = target->ip;
+            migrate_argvlen[1] = strlen(target->ip);
+            migrate_argvlen[2] = snprintf(portstr, sizeof(portstr), "%d", target->port);
             migrate_argv[3] = key;
-            for (int j = 0; j < migrate_argc; j++) migrate_argvlen[j] = strlen(migrate_argv[j]);
             migrate_argvlen[3] = kr->len;
             valkeyReply *r = valkeyCommandArgv(src_ctx, migrate_argc, migrate_argv, migrate_argvlen);
             if (!r || r->type == VALKEY_REPLY_ERROR) {

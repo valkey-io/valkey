@@ -591,6 +591,69 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert {$keys eq {key1{t}} || $keys eq {key2{t}}}
     }
 
+    test {NOLOOP client is notified when its own command evicts a key from the tracking table} {
+        clean_all
+        test_config_set $rd_sg tracking-table-max-keys 1
+        $rd_sg MSET key1{t} 1 key2{t} 2
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on NOLOOP
+        assert_equal OK [$rd read]
+        # Send the commands together, so that PING finds the table over the
+        # limit, before the cron does.
+        $rd write "[format_command GET key1{t}][format_command GET key2{t}][format_command PING]"
+        $rd flush
+        assert_equal 1 [$rd read]
+        assert_equal 2 [$rd read]
+        assert_match {invalidate key[12]{t}} [$rd read]
+        assert_equal PONG [$rd read]
+    }
+
+    test {NOLOOP client is notified when its own command evicts a key from the database} {
+        clean_all
+        test_config_set $rd_sg maxmemory-policy volatile-random
+        $rd_sg SET volatile-key x EX 10000
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on NOLOOP
+        assert_equal OK [$rd read]
+        $rd GET volatile-key
+        assert_equal x [$rd read]
+        wait_lazyfree_done r
+        set used [expr {[s used_memory] - [s mem_not_counted_for_evict]}]
+        test_config_set $rd_sg maxmemory [expr {$used + 1024*1024}]
+        # SETBIT uses 2mb, so PING has to evict the only volatile key.
+        $rd write "[format_command SETBIT big-key 16000000 0][format_command PING]"
+        $rd flush
+        assert_equal 0 [$rd read]
+        assert_equal {invalidate volatile-key} [$rd read]
+        assert_equal PONG [$rd read]
+    } {} {needs:config-maxmemory}
+
+    test {NOLOOP client is notified when its own command finds an expired key} {
+        clean_all
+        # Disable active expire, so that the key is deleted by GET.
+        $rd_sg DEBUG SET-ACTIVE-EXPIRE 0
+        test_defer {$rd_sg DEBUG SET-ACTIVE-EXPIRE 1}
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on NOLOOP
+        assert_equal OK [$rd read]
+        # The key can't expire inside the transaction.
+        $rd write "[format_command MULTI][format_command SET mykey x PX 100][format_command GET mykey][format_command EXEC]"
+        $rd flush
+        assert_equal OK [$rd read]
+        assert_equal QUEUED [$rd read]
+        assert_equal QUEUED [$rd read]
+        assert_equal {OK x} [$rd read]
+        after 110
+        $rd write "[format_command GET mykey][format_command PING]"
+        $rd flush
+        assert_equal {} [$rd read]
+        assert_equal {invalidate mykey} [$rd read]
+        assert_equal PONG [$rd read]
+    } {} {needs:debug}
+
     test {Invalidation message received for flushall} {
         clean_all
         r CLIENT TRACKING on REDIRECT $redir_id

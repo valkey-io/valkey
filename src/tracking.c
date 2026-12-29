@@ -416,8 +416,11 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
         }
 
         /* If the client enabled the NOLOOP mode, don't send notifications
-         * about keys changed by the client itself. */
-        if (target->flag.tracking_noloop && target == server.current_client) {
+         * about keys changed by the client itself. When 'c' is NULL the server
+         * removed the key, for example because it expired or was evicted from
+         * the database or from the tracking table. This can happen while a
+         * command of the current client is processed: it has to be notified. */
+        if (target->flag.tracking_noloop && c != NULL && target == server.current_client) {
             continue;
         }
 

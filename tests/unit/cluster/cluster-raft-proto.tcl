@@ -1969,7 +1969,7 @@ test "Raft proto: a stale FORGET leaves slot ownership validation to the leader"
 }
 
 test "Raft proto: a recovered primary cancels stale automatic failover but FORCE can retry" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000 cluster-replica-no-failover no}} {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000 cluster-replica-no-failover no cluster-replica-validity-factor 0}} {
         lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard
         raft_send $out "AE $leader 1 3 1 5 0 2\n1 SET_REPLICA_OF $self $shard 0 $peer $peer_shard 0\n1 NODE_FAIL $peer"
         set entry "FAILOVER $self $peer $peer_shard 1"

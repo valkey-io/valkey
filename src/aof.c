@@ -735,23 +735,16 @@ void markRewrittenIncrAofAsHistory(aofManifest *am) {
     am->dirty = 1;
 }
 
-/* Write the formatted manifest string to disk. */
-int writeAofManifestFile(sds buf) {
+/* Write and fsync the formatted manifest string to the given file path. */
+int writeAofManifestFile(sds filepath, sds buf) {
     int ret = C_OK;
     ssize_t nwritten;
     int len;
 
-    sds am_name = getAofManifestFileName();
-    sds am_filepath = makePath(server.aof_dirname, am_name);
-    sds tmp_am_name = getTempAofManifestFileName();
-    sds tmp_am_filepath = makePath(server.aof_dirname, tmp_am_name);
-
-    int fd = open(tmp_am_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+    int fd = open(filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
     if (fd == -1) {
-        serverLog(LL_WARNING, "Can't open the AOF manifest file %s: %s", tmp_am_name, strerror(errno));
-
-        ret = C_ERR;
-        goto cleanup;
+        serverLog(LL_WARNING, "Can't open the AOF manifest file %s: %s", filepath, strerror(errno));
+        return C_ERR;
     }
 
     len = sdslen(buf);
@@ -761,9 +754,8 @@ int writeAofManifestFile(sds buf) {
         if (nwritten < 0) {
             if (errno == EINTR) continue;
 
-            serverLog(LL_WARNING, "Error trying to write the temporary AOF manifest file %s: %s", tmp_am_name,
+            serverLog(LL_WARNING, "Error trying to write the temporary AOF manifest file %s: %s", filepath,
                       strerror(errno));
-
             ret = C_ERR;
             goto cleanup;
         }
@@ -773,44 +765,13 @@ int writeAofManifestFile(sds buf) {
     }
 
     if (valkey_fsync(fd) == -1) {
-        serverLog(LL_WARNING, "Fail to fsync the temp AOF file %s: %s.", tmp_am_name, strerror(errno));
-
-        ret = C_ERR;
-        goto cleanup;
-    }
-
-    /* Sync the AOF directory before publishing the new manifest so any newly
-     * created or renamed AOF files it references are durable before rename(). */
-    if (fsyncFileDir(am_filepath) == -1) {
-        serverLog(LL_WARNING, "Fail to fsync AOF directory %s before manifest rename: %s.", am_filepath,
-                  strerror(errno));
-
-        ret = C_ERR;
-        goto cleanup;
-    }
-
-    if (rename(tmp_am_filepath, am_filepath) != 0) {
-        serverLog(LL_WARNING, "Error trying to rename the temporary AOF manifest file %s into %s: %s", tmp_am_name,
-                  am_name, strerror(errno));
-
-        ret = C_ERR;
-        goto cleanup;
-    }
-
-    /* Sync the AOF directory so the renamed manifest entry is durable. */
-    if (fsyncFileDir(am_filepath) == -1) {
-        serverLog(LL_WARNING, "Fail to fsync AOF directory %s: %s.", am_filepath, strerror(errno));
-
+        serverLog(LL_WARNING, "Fail to fsync the temp AOF file %s: %s.", filepath, strerror(errno));
         ret = C_ERR;
         goto cleanup;
     }
 
 cleanup:
-    if (fd != -1) close(fd);
-    sdsfree(am_name);
-    sdsfree(am_filepath);
-    sdsfree(tmp_am_name);
-    sdsfree(tmp_am_filepath);
+    close(fd);
     return ret;
 }
 
@@ -820,10 +781,51 @@ int persistAofManifest(aofManifest *am) {
         return C_OK;
     }
 
+    int ret = C_OK;
     sds amstr = getAofManifestAsString(am);
-    int ret = writeAofManifestFile(amstr);
+    sds am_name = getAofManifestFileName();
+    sds am_filepath = makePath(server.aof_dirname, am_name);
+    sds tmp_am_name = getTempAofManifestFileName();
+    sds tmp_am_filepath = makePath(server.aof_dirname, tmp_am_name);
+
+    if (writeAofManifestFile(tmp_am_filepath, amstr) == C_ERR) {
+        ret = C_ERR;
+        goto cleanup;
+    }
+
+    /* Sync the AOF directory before rename so newly referenced AOF files are durable
+     * before the manifest is published. */
+    if (fsyncFileDir(am_filepath) == -1) {
+        serverLog(LL_WARNING, "Fail to fsync AOF directory %s before manifest rename: %s.",
+                  am_filepath, strerror(errno));
+        ret = C_ERR;
+        goto cleanup;
+    }
+
+    if (rename(tmp_am_filepath, am_filepath) != 0) {
+        serverLog(LL_WARNING, "Error trying to rename the temporary AOF manifest file %s into %s: %s", tmp_am_name,
+                  am_name, strerror(errno));
+        ret = C_ERR;
+        goto cleanup;
+    }
+
+    /* Sync the AOF directory so the renamed manifest entry is durable.
+     * If this fails, the manifest is already published on disk; keep am->dirty set
+     * so callers know directory sync is still pending, and return C_OK so
+     * newly referenced AOF files are not rolled back or unlinked. */
+    if (fsyncFileDir(am_filepath) == -1) {
+        serverLog(LL_WARNING, "Fail to fsync AOF directory %s: %s.", am_filepath, strerror(errno));
+        goto cleanup;
+    }
+
+    am->dirty = 0;
+
+cleanup:
     sdsfree(amstr);
-    if (ret == C_OK) am->dirty = 0;
+    sdsfree(am_name);
+    sdsfree(am_filepath);
+    sdsfree(tmp_am_name);
+    sdsfree(tmp_am_filepath);
     return ret;
 }
 
@@ -891,9 +893,22 @@ void aofUpgradePrepare(aofManifest *am) {
  */
 int aofDelHistoryFiles(void) {
     if (server.aof_manifest == NULL || server.aof_disable_auto_gc == 1 ||
+        server.aof_manifest->dirty ||
         !listLength(server.aof_manifest->history_aof_list)) {
         return C_OK;
     }
+
+    /* Sync directory to ensure published manifest is durable before removing history files. */
+    sds am_name = getAofManifestFileName();
+    sds am_filepath = makePath(server.aof_dirname, am_name);
+    sdsfree(am_name);
+    if (fsyncFileDir(am_filepath) == -1) {
+        serverLog(LL_WARNING, "Fail to fsync AOF directory %s before deleting history files: %s.",
+                  am_filepath, strerror(errno));
+        sdsfree(am_filepath);
+        return C_ERR;
+    }
+    sdsfree(am_filepath);
 
     listNode *ln;
     listIter li;
@@ -1072,6 +1087,9 @@ int openNewIncrAofForAppend(void) {
         /* Persist AOF Manifest. */
         if (persistAofManifest(temp_am) == C_ERR) {
             goto cleanup;
+        }
+        if (temp_am->dirty) {
+            serverLog(LL_WARNING, "AOF incr manifest published, but directory sync failed.");
         }
     }
 
@@ -1381,7 +1399,11 @@ int restartAOFWithSyncRdb(void) {
     aofManifestFreeAndUpdate(temp_am);
     temp_am = NULL;
 
-    aofDelHistoryFiles();
+    if (!server.aof_manifest->dirty) {
+        aofDelHistoryFiles();
+    } else {
+        serverLog(LL_WARNING, "AOF reopen manifest published, but directory sync failed.");
+    }
 
     sdsfree(new_base_filepath);
     new_base_filepath = NULL;
@@ -4451,20 +4473,28 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             server.aof_rewrite_base_size = server.aof_current_size;
         }
 
-        /* We don't care about the return value of `aofDelHistoryFiles`, because the history
-         * deletion failure will not cause any problems. */
-        aofDelHistoryFiles();
+        if (!server.aof_manifest->dirty) {
+            /* We don't care about the return value of `aofDelHistoryFiles`, because the history
+             * deletion failure will not cause any problems. */
+            aofDelHistoryFiles();
 
-        server.aof_lastbgrewrite_status = C_OK;
-        server.stat_aofrw_consecutive_failures = 0;
+            server.aof_lastbgrewrite_status = C_OK;
+            server.stat_aofrw_consecutive_failures = 0;
 
-        bool was_suspended = server.aof_repl_offsets_suspended;
-        server.aof_repl_offsets_suspended = server.aof_repl_diverged_during_rewrite;
-        if (was_suspended && !server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
-            serverLog(LL_NOTICE, "Resuming AOF replication offsets after AOF rewrite completed.");
+            bool was_suspended = server.aof_repl_offsets_suspended;
+            server.aof_repl_offsets_suspended = server.aof_repl_diverged_during_rewrite;
+            if (was_suspended && !server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
+                serverLog(LL_NOTICE, "Resuming AOF replication offsets after AOF rewrite completed.");
+            }
+
+            serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
+        } else {
+            /* Directory fsync failed after rename. The new manifest and files are active on disk,
+             * but we avoid deleting history files until directory sync succeeds in a future rewrite. */
+            server.aof_lastbgrewrite_status = C_ERR;
+            server.stat_aofrw_consecutive_failures++;
+            serverLog(LL_WARNING, "Background AOF rewrite manifest published but directory sync failed");
         }
-
-        serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
         /* Change state from WAIT_REWRITE to ON if needed */
         if (server.aof_state == AOF_WAIT_REWRITE) {
             server.aof_state = AOF_ON;

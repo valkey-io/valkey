@@ -2969,6 +2969,69 @@ TEST_F(BgIterationTest, multiScriptWritesPassedKey) {
     expectAnythingCleanup(it);
 }
 
+TEST_F(BgIterationTest, multiNestedWriteReplication) {
+    // B0 is passed, H1 is missing, and H0 and H2 are future keys.
+    simpleDelItem(6);
+    bgIteration_unitTestEnableCloning(50, 100);
+    const struct {
+        const char *queued;
+        client *nested;
+        unsigned long replicated;
+    } cases[] = {
+        {"SET B0 B0", getWriteClient(5, "future"), 2}, // Preserve EXEC's decision.
+        {"SET H0 after", getWriteClient(7, "future"), 0},
+        {"SET H0 after", getWriteClient(0, "passed"), 2},
+        {"SET H0 after", getWriteClient(6, "missing"), 2},
+        {"SET H0 after", getNoKeysWriteClient(), 2},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKeySequence(it, 0, 1); // Release B0.
+        client *multi = getMultiClient(cases[i].queued);
+        simulateUnblockedWrite_inCall(multi);
+
+        server.in_exec = 1;
+        // VM_Call uses a temporary client with neither MULTI nor SCRIPT set.
+        client *nested = cases[i].nested;
+        simulateUnblockedWrite_inCall(nested);
+        bgIteration_handleCommandReplication(nested->db->id, nested->cmd, nested->argc, nested->argv);
+        server.in_call--;
+        advanceMultiClientToCommand(multi, 0);
+        simulateUnblockedWriteWithModification(multi);
+        server.in_exec = 0;
+        server.in_call--;
+
+        bgIteratorStatus status;
+        bgIteratorGetStatus(it, &status);
+        EXPECT_EQ(status.replication_queued, cases[i].replicated) << "case " << i;
+        bgIteratorClose(it);
+        bgIteration_feedIterators();
+        freeTestClient(nested);
+        freeTestClient(multi);
+    }
+}
+
+TEST_F(BgIterationTest, multiNoopSwapDoesNotEnableReplication) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    c = getMultiClient("SWAPDB 0 0");
+    simulateUnblockedWrite_inCall(c);
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
+    server.in_call--;
+    server.in_exec = 0;
+    server.in_call--;
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_EQ(status.replication_queued, 0u);
+    expectAnythingCleanup(it);
+}
+
 // EXEC must expedite the earlier SET as well as any declared script keys before execution.
 TEST_F(BgIterationTest, multiExpeditesFutureKeysBeforeScriptOrKeylessWrite) {
     const struct {

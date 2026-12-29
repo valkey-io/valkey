@@ -1261,6 +1261,7 @@ static bool expediteKeysForWrite(bgIterator *it,
                                  robj **argv,
                                  keyReference *keyrefs,
                                  int numKeys,
+                                 bool checkReplication,
                                  hashtable *waitingOnKeys) {
     serverAssert(numKeys > 0);
 
@@ -1352,12 +1353,12 @@ static bool expediteKeysForWrite(bgIterator *it,
             if (listLength(curCmdMissingKeys) > 0) someIterated = true;
 
             /* An in-scope script can write undeclared keys or change DBs, even if all its
-             * declared keys are still ahead of the iterator. Decide this for a top-level
-             * script or while scanning EXEC, before expediting the declared keys.
+             * declared keys are still ahead of the iterator. Decide this before
+             * expediting the declared keys.
              *
-             * During execution we revisit each command to maintain the early iteration
+             * During execution we revisit queued commands to maintain the early iteration
              * list. A key deleted and recreated inside EXEC must not change the decision. */
-            if (!server.in_exec && !it->completed && !it->terminated &&
+            if (checkReplication && !it->completed && !it->terminated &&
                 (someIterated || isScriptCallWriteCmd(cmd))) {
                 it->cur_cmd_may_replicate = true;
             }
@@ -1725,6 +1726,8 @@ static void resetReplicationFlagForIterators(client *c) {
      * or multi/exec.
      * This function is the only place where the replication flag is cleared. */
 
+    if (server.in_exec) return;
+
     if (c->flag.multi || c->flag.script) {
         /* REGARDING MULTI/EXEC
          * --------------------
@@ -1747,7 +1750,8 @@ static void resetReplicationFlagForIterators(client *c) {
          *  5. handleCommandReplication() is called for SET.
          *  6. handleCommandReplication() is called for EXEC.
          *
-         * The decision is made at EXEC, before executing any of the queued commands. */
+         * The decision is made at EXEC. Nested VM_Call clients must preserve it too,
+         * even though they don't have the MULTI flag. */
 
         /* REGARDING SCRIPTS
          * -----------------
@@ -1855,6 +1859,7 @@ static bool expediteKeysForWriteOnAllIterators(int dbid,
                                                robj **argv,
                                                keyReference *keyrefs,
                                                int numKeys,
+                                               bool checkReplication,
                                                hashtable *waitingOnKeys) {
     bool mustBlock = false;
 
@@ -1863,7 +1868,7 @@ static bool expediteKeysForWriteOnAllIterators(int dbid,
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
-        if (expediteKeysForWrite(it, dbid, cmd, argc, argv, keyrefs, numKeys, waitingOnKeys))
+        if (expediteKeysForWrite(it, dbid, cmd, argc, argv, keyrefs, numKeys, checkReplication, waitingOnKeys))
             mustBlock = true;
     }
 
@@ -1964,7 +1969,7 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
 
         if (expediteKeysForWriteOnAllIterators(
                 cur_to_orig_db ? cur_to_orig_db[curDb] : curDb,
-                cmd, argc, argv, keyrefs, numkeys, waitingOnKeys)) {
+                cmd, argc, argv, keyrefs, numkeys, true, waitingOnKeys)) {
             mustBlock = true;
         }
         getKeysFreeResult(&result);
@@ -2354,14 +2359,17 @@ bool bgIteration_blockClientIfRequired(client *c) {
     if (c->cmd->proc == execCommand) {
         mustBlock = expediteKeysForMultiExec(c, waitOnKeys);
     } else {
+        // EXEC accounts for queued commands and scripts, but can't see nested VM_Call writes.
+        bool multiOrScript = c->flag.multi || c->flag.script;
+        bool checkReplication = !server.in_exec || !multiOrScript;
         getKeysResult result;
         initGetKeysResult(&result);
         int numkeys = getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
         keyReference *keyrefs = result.keys;
         if (numkeys > 0) {
             mustBlock = expediteKeysForWriteOnAllIterators(
-                c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
-            if (mustBlock && (c->flag.script || c->flag.multi)) {
+                c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, checkReplication, waitOnKeys);
+            if (mustBlock && multiOrScript) {
                 /* For scripts, we will block for keys declared in EVAL/EVALSHA/FCALL.
                  *  However, scripts are NOT required to declare keys.  Even if it declares keys,
                  *  it's not declaring the DB for the key.  After a SELECT or SWAPDB, we might be on
@@ -2387,11 +2395,10 @@ bool bgIteration_blockClientIfRequired(client *c) {
                     receiveItemsBackFromIterators(true); // Blocking
                     hashtableEmpty(waitOnKeys, NULL);
                     mustBlock = expediteKeysForWriteOnAllIterators(
-                        c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
+                        c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, checkReplication, waitOnKeys);
                 }
             }
-        } else if (!server.in_exec) {
-            // EXEC already accounted for keyless writes when scanning the transaction.
+        } else if (checkReplication) {
             setReplicationFlagForIterators(true);
         }
         getKeysFreeResult(&result);

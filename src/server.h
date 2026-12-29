@@ -718,9 +718,9 @@ typedef enum {
 
 /* What replicas waiting for a full sync must share to be served by the same sync. */
 typedef struct {
-    int req;
-    int rdbver;
-    compressionAlgo compr;
+    int req;               // request flags from replconf
+    int rdbver;            // requested RDB version
+    compressionAlgo compr; // requested compression
 } replCohortKey;
 
 /* Replica failover policy for server.cluster_replica_no_failover. */

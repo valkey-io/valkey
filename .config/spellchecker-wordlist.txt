@@ -229,7 +229,6 @@ distro
 distros
 dnf
 DragonFlyBSD
-dup-sentinel
 Dynomite
 earts
 eBPF

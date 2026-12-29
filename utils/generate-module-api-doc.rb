@@ -247,6 +247,9 @@ if File.directory?(git_dir) && `which git` != ""
         # Version number, ignoring suffixes like -rc1.
         version = "#{$1}.#{$2}.#{$3}"
         git_tag.chomp!
+        # Skip tags on an unstable commit (8.0.8 was tagged on unstable by
+        # mistake): its APIs weren't released in that version.
+        next if `git --git-dir="#{git_dir}" cat-file blob "#{git_tag}:src/version.h"`.include?('"255.255.255"')
         `git --git-dir="#{git_dir}" cat-file blob "#{git_tag}:src/module.c"`.each_line do |line|
             if line =~ /^\w.*[ \*]VM_([A-z0-9]+)/
                 name = $1

@@ -1,0 +1,12 @@
+# spellchecker-cli configuration for docs/, ported from valkey-doc .spellcheckerrc.yml.
+# Add spelling exceptions to .config/spellchecker-wordlist.txt.
+files:
+  - 'docs/commands/*.md'
+  - 'docs/topics/*.md'
+dictionaries:
+  - .config/spellchecker-wordlist.txt
+noSuggestions: true
+quiet: true
+plugins:
+  - spell
+  - frontmatter

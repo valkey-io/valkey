@@ -2478,6 +2478,7 @@ void freeClusterNode(clusterNode *n) {
     sdsfree(n->announce_client_ipv6);
     raxFree(n->fail_reports);
     zfree(n->replicas);
+    clusterFreeNodesSlotsInfo(n);
     zfree(n);
 }
 
@@ -5549,6 +5550,8 @@ void clusterSendPing(clusterLink *link, int type) {
      * message to). However practically there may be less valid nodes since
      * nodes in handshake state, disconnected, are not considered. */
     int freshnodes = dictSize(server.cluster->nodes) - 2;
+    /* Negative when we only know ourselves, e.g. replying to a node we don't know yet. */
+    if (freshnodes < 0) freshnodes = 0;
 
     /* How many gossip sections we want to add? 1/10 of the number of nodes
      * and anyway at least 3. Why 1/10?
@@ -7974,6 +7977,15 @@ sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary) {
 void clusterGenNodesSlotsInfo(int filter) {
     clusterNode *n = NULL;
     int start = -1;
+
+    /* Callers free the slot info only for the nodes they output, so a node
+     * can keep slot info from an earlier call. Reset it on every node, so the
+     * ranges are not appended to stale ones and each buffer is sized for the
+     * node's current number of slots. */
+    dictIterator *di = dictGetIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) clusterFreeNodesSlotsInfo(dictGetVal(de));
+    dictReleaseIterator(di);
 
     for (int i = 0; i <= CLUSTER_SLOTS; i++) {
         /* Find start node and slot id. */

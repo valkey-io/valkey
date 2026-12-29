@@ -34,6 +34,14 @@ int createKspecNoneWithGetkeys(ValkeyModuleCtx *ctx) {
     return VALKEYMODULE_OK;
 }
 
+int createKspecPubsubReadonly(ValkeyModuleCtx *ctx) {
+    /* A readonly command that is also flagged "pubsub", with a legacy (first,last,step)
+     * triple covering all the arguments. Client tracking must not remember its keys. */
+    if (ValkeyModule_CreateCommand(ctx,"kspec.pubsubreadonly",kspec_impl,"readonly pubsub",1,-1,1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    return VALKEYMODULE_OK;
+}
+
 int createKspecTwoRanges(ValkeyModuleCtx *ctx) {
     /* Test that two position/range-based key specs are combined to produce the
      * legacy (first,last,step) values representing both keys. */
@@ -283,6 +291,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (createKspecNone(ctx) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (createKspecNoneWithGetkeys(ctx) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (createKspecPubsubReadonly(ctx) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (createKspecTwoRanges(ctx) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (createKspecTwoRangesWithGap(ctx) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (createKspecIncompleteWithGetkeys(ctx) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;

@@ -136,9 +136,16 @@ tags {"valgrind:skip"} {
                 # any frames remain after writeStacktraces skips the handlers.
                 set musl [expr {![catch {exec ldd $::VALKEY_SERVER_BIN} ldd] && [string match {*libc.*musl*} $ldd]}]
                 set lines [split [read_file [srv 0 stdout]] "\n"]
-                foreach i [lsearch -all -glob $lines "*libbacktrace symbolization timed out*"] {
+                # The child may print a fallback notice between the thread header and timeout.
+                set logging_thread 0
+                for {set i 0} {$i < [llength $lines]} {incr i} {
+                    set line [lindex $lines $i]
+                    if {[regexp {^[0-9]+ } $line]} {
+                        set logging_thread [string match {* \*} $line]
+                    }
+                    if {![string match "*libbacktrace symbolization timed out*" $line]} continue
                     set next [lindex $lines $i+1]
-                    if {$musl && [string match {* \*} [lindex $lines $i-1]] && $next eq ""} {
+                    if {$musl && $logging_thread && $next eq ""} {
                         continue
                     }
                     assert_match "#0 0x* <unresolved>" $next

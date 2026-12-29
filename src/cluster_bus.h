@@ -39,6 +39,10 @@ typedef struct clusterBusType {
      * 0 if the link is no longer valid (freed). */
     int (*processMessage)(struct clusterLink *link);
 
+    /* Get the address to open an outbound link to. ip has room for
+     * NET_IP_STR_LEN bytes. If NULL, the node's ip and cport are used. */
+    void (*getNodeConnectAddress)(clusterNode *node, char *ip, int *cport);
+
     /* Called after an outbound link connection is established. The
      * implementation typically sends an initial message (e.g. PING). */
     void (*postConnect)(struct clusterLink *link);

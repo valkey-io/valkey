@@ -6011,7 +6011,7 @@ start_server {tags {"hashexpire external:skip"}} {
                 assert_equal {a b} [$replica lrange d_by 0 -1]
             }
 
-            test "SORT STORE batched RPUSH propagation with expired hash field - $encoding" {
+            test "SORT STORE multi-element RPUSH propagation with expired hash field - $encoding" {
                 $primary flushall
                 for {set i 0} {$i < 80} {incr i} {
                     $primary rpush src $i
@@ -6036,6 +6036,7 @@ start_server {tags {"hashexpire external:skip"}} {
         test "SORT STORE without volatile hash fields propagates verbatim SORT" {
             $primary flushall
             $primary rpush src a b
+            $primary hset h_a other 1
             $primary hset h_b f 2
             wait_for_ofs_sync $primary $replica
 
@@ -6045,7 +6046,7 @@ start_server {tags {"hashexpire external:skip"}} {
             assert_equal 2 [$primary sort src by nosort get {h_*->f} store d_plain]
             assert_replication_stream $repl {
                 {select *}
-                {sort src by nosort get {h_*->f} store d_plain}
+                {sort src by nosort get h_*->f store d_plain}
             }
         }
     }

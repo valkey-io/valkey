@@ -160,16 +160,19 @@ static void propagateSortStoreDel(client *c, robj *storekey, int propagate_flags
     alsoPropagate(c->db->id, del_argv, 2, propagate_flags, c->slot);
 }
 
-/* Propagate a materialized SORT ... STORE list as batched RPUSH commands.
+/* Propagate a materialized SORT ... STORE list as a single RPUSH command.
  * Used when lookupKeyByPattern() missed a field in a hash that carries
  * volatile fields: expired hash fields are hidden on the primary without
- * propagating HDEL, whereas replicas and AOF reload ignore field expiry. */
+ * propagating HDEL, whereas replicas and AOF reload ignore field expiry.
+ * All elements are emitted in one RPUSH so bgIteration_handleCommandReplication()
+ * only processes curCmdMissingKeys once for the newly stored destination key. */
 static void propagateSortStoreListElements(client *c, robj *storekey, robj *sobj, int propagate_flags) {
-    if (propagate_flags == PROPAGATE_NONE || sobj == NULL || listTypeLength(sobj) == 0) return;
+    if (propagate_flags == PROPAGATE_NONE || sobj == NULL) return;
+    unsigned long len = listTypeLength(sobj);
+    if (len == 0) return;
 
-    const size_t batch_size = AOF_REWRITE_ITEMS_PER_CMD;
     robj *rpush_cmd = createStringObject("RPUSH", 5);
-    robj **argv = zmalloc(sizeof(robj *) * (2 + batch_size));
+    robj **argv = zmalloc(sizeof(robj *) * (2 + len));
     argv[0] = rpush_cmd;
     argv[1] = storekey;
     size_t argc = 2;
@@ -178,18 +181,11 @@ static void propagateSortStoreListElements(client *c, robj *storekey, robj *sobj
     listTypeEntry entry;
     while (listTypeNext(li, &entry)) {
         argv[argc++] = listTypeGet(&entry);
-        if (argc == 2 + batch_size) {
-            alsoPropagate(c->db->id, argv, (int)argc, propagate_flags, c->slot);
-            for (size_t i = 2; i < argc; i++) decrRefCount(argv[i]);
-            argc = 2;
-        }
     }
     listTypeReleaseIterator(li);
 
-    if (argc > 2) {
-        alsoPropagate(c->db->id, argv, (int)argc, propagate_flags, c->slot);
-        for (size_t i = 2; i < argc; i++) decrRefCount(argv[i]);
-    }
+    alsoPropagate(c->db->id, argv, (int)argc, propagate_flags, c->slot);
+    for (size_t i = 2; i < argc; i++) decrRefCount(argv[i]);
 
     zfree(argv);
     decrRefCount(rpush_cmd);

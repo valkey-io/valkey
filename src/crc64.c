@@ -150,7 +150,7 @@ uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t len) {
  *   fold_D(A) = clmul(A.lo, x^(D+63) mod P) ^ clmul(A.hi, x^(D-1) mod P)
  *
  * where all fold constants are stored bit-reflected. Three runtime tiers
- * are selected in crc64_init() via __builtin_cpu_supports():
+ * are selected in crc64_init() based on CPU and OS support:
  *   - PCLMULQDQ (128-bit XMM): 8x128-bit (D=1024) from 128 B, 4x128-bit
  *     (D=512) from 64 B, 1x128-bit (D=128) from 16 B.
  *   - AVX2 + VPCLMULQDQ (256-bit YMM): 4x256-bit (D=1024) from 128 B.
@@ -165,6 +165,9 @@ uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t len) {
  * table implementation before enabling dispatch. */
 
 #include <immintrin.h>
+#if HAVE_X86_VPCLMUL
+#include <cpuid.h>
+#endif
 
 #define CRC64_CLMUL_CUTOFF 16
 
@@ -303,6 +306,26 @@ uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l) {
 }
 
 #if HAVE_X86_VPCLMUL
+/* Return the widest usable VPCLMULQDQ vector in bits, or 0 if unavailable.
+ * Older GCC runtimes require ZMM state for __builtin_cpu_supports("vpclmulqdq"),
+ * even though the 256-bit instructions only need XMM and YMM state. */
+int crc64_vpclmul_width(void) {
+    unsigned int eax, ebx, ecx, edx, xcr0;
+    const unsigned int ymm = 0x06; /* XMM and YMM */
+    const unsigned int zmm = 0xe0; /* Opmask and upper ZMM state */
+
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & bit_OSXSAVE) || !(ecx & bit_AVX))
+        return 0;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) || !(ebx & bit_AVX2) || !(ecx & bit_VPCLMULQDQ))
+        return 0;
+
+    /* OSXSAVE above guarantees that XGETBV is available. */
+    __asm__ volatile("xgetbv" : "=a"(xcr0) : "c"(0) : "edx");
+    if ((xcr0 & ymm) != ymm) return 0;
+    if ((ebx & bit_AVX512F) && (ebx & bit_AVX512VL) && (xcr0 & zmm) == zmm) return 512;
+    return 256;
+}
+
 ATTRIBUTE_TARGET_VPCLMUL256
 static inline __m256i crc64_load256(const unsigned char *p) {
     __m256i v;
@@ -470,11 +493,10 @@ static void crc64_x86_init(void) {
     crc64_clmul_supported = CRC64_CLMUL_SSE;
 
 #if HAVE_X86_VPCLMUL
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq") &&
-        crc64_x86_self_check(crc64_vpclmul256)) {
+    int width = crc64_vpclmul_width();
+    if (width >= 256 && crc64_x86_self_check(crc64_vpclmul256)) {
         crc64_clmul_supported = CRC64_CLMUL_AVX2;
-        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
-            crc64_x86_self_check(crc64_vpclmul512)) {
+        if (width == 512 && crc64_x86_self_check(crc64_vpclmul512)) {
             crc64_clmul_supported = CRC64_CLMUL_AVX512;
         }
     }

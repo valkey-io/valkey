@@ -20,6 +20,7 @@ extern uint64_t _crc64(uint_fast64_t crc, const void *in_data, const uint64_t le
 #if HAVE_X86_PCLMUL
 extern uint64_t crc64_pclmul(uint64_t crc, const unsigned char *s, uint64_t l);
 #if HAVE_X86_VPCLMUL
+extern int crc64_vpclmul_width(void);
 extern uint64_t crc64_vpclmul256(uint64_t crc, const unsigned char *s, uint64_t l);
 extern uint64_t crc64_vpclmul512(uint64_t crc, const unsigned char *s, uint64_t l);
 #endif
@@ -61,6 +62,7 @@ static void *crcThread(void *arg) {
 /* A large buffer is checksummed in parts, which are combined with a table. Threads
  * that need it for the first time at the same time must all get the right result. */
 TEST_F(Crc64Test, FirstUseInSeveralThreads) {
+    crc64_clmul_enable(0); /* Exercise the table split and combine path on every CPU. */
     uint64_t expected = 0;
     for (int i = 0; i < RACE_LEN; i++) race_buf[i] = (unsigned char)(i * 31 + (i >> 8));
     for (int i = 0; i < RACE_LEN; i += 1024) expected = crc64(expected, race_buf + i, 1024);
@@ -72,6 +74,7 @@ TEST_F(Crc64Test, FirstUseInSeveralThreads) {
         pthread_join(threads[i], nullptr);
         EXPECT_EQ(results[i], expected);
     }
+    crc64_clmul_enable(1);
 }
 
 /* Cross-validate the dispatched carry-less multiply implementation (and each
@@ -83,6 +86,9 @@ TEST_F(Crc64Test, TestCrc64DispatchCrossValidation) {
     if (__builtin_cpu_supports("pclmul")) {
         EXPECT_EQ(crc64_clmul_available(), 1);
     }
+#if HAVE_X86_VPCLMUL
+    const int width = crc64_vpclmul_width();
+#endif
 #endif
 
     static unsigned char buf[4096 + 32];
@@ -110,11 +116,10 @@ TEST_F(Crc64Test, TestCrc64DispatchCrossValidation) {
                 if (crc64_clmul_available()) {
                     ASSERT_EQ(crc64_pclmul(seed, p, len), expected) << "pclmul len=" << len;
 #if HAVE_X86_VPCLMUL
-                    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq")) {
+                    if (width >= 256) {
                         ASSERT_EQ(crc64_vpclmul256(seed, p, len), expected) << "vpclmul256 len=" << len;
                     }
-                    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
-                        __builtin_cpu_supports("vpclmulqdq")) {
+                    if (width == 512) {
                         ASSERT_EQ(crc64_vpclmul512(seed, p, len), expected) << "vpclmul512 len=" << len;
                     }
 #endif

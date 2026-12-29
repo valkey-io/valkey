@@ -166,6 +166,7 @@ static void allocatorStatsPostforkChild(void) {
 }
 
 static allocatorStatsSample *createStatsSample(void) {
+    serverAssert(stats_nbins > 0); // ensure nbins was initialized first
     allocatorStatsSample *sample = zcalloc(sizeof(*sample));
     sample->bins = zcalloc(stats_nbins * sizeof(jemallocBinUsageData));
     return sample;

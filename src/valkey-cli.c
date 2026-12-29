@@ -316,7 +316,7 @@ size_t valkey_strlcpy(char *dst, const char *src, size_t dsize);
 
 static void cliPushHandler(void *, void *);
 
-uint16_t crc16(const char *buf, int len);
+uint16_t crc16(const char *buf, size_t len);
 
 static void cliRefreshPrompt(void) {
     if (config.eval_ldb) return;
@@ -2852,6 +2852,10 @@ static int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--tls-ciphersuites") && !lastarg) {
             config.sslconfig.ciphersuites = argv[++i];
 #endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        } else if (!strcmp(argv[i], "--tls-groups") && !lastarg) {
+            config.sslconfig.groups = argv[++i];
+#endif
 #endif
 #ifdef USE_RDMA
         } else if (!strcmp(argv[i], "--rdma")) {
@@ -3004,6 +3008,10 @@ static void usage(int err) {
         "                     in order of preference from highest to lowest separated by colon (\":\").\n"
         "                     See the ciphers(1ssl) manpage for more information about the syntax of this string,\n"
         "                     and specifically for TLSv1.3 ciphersuites.\n"
+#endif
+#if CLI_TLS_SUPPORTS_GROUPS
+        "  --tls-groups <list> Sets the list of preferred TLS groups\n"
+        "                     in order of preference from highest to lowest separated by colon (\":\").\n"
 #endif
 #endif
         "";
@@ -4511,8 +4519,8 @@ static sds clusterManagerNodeGetJSON(clusterManagerNode *node, unsigned long err
  * However if the key contains the {...} pattern, only the part between
  * { and } is hashed. This may be useful in the future to force certain
  * keys to be in the same node (assuming no resharding is in progress). */
-static unsigned int clusterManagerKeyHashSlot(char *key, int keylen) {
-    int s, e; /* start-end indexes of { and } */
+static unsigned int clusterManagerKeyHashSlot(char *key, size_t keylen) {
+    size_t s, e; /* start-end indexes of { and } */
 
     for (s = 0; s < keylen; s++)
         if (key[s] == '{') break;

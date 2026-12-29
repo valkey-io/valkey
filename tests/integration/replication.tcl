@@ -527,10 +527,7 @@ foreach mdl {no yes} dualchannel {no yes} {
             $master config set repl-diskless-sync $mdl
             $master config set repl-diskless-sync-delay 5
             $master config set repl-diskless-sync-max-replicas 3
-            # Forkless cannot serve a dual-channel sync (its RDB channel
-            # has no inline-replication capability), so use forkless only
-            # when dual-channel is off.
-            $master config set forkless-policy [expr {$forkless eq "yes" ? ($dualchannel eq "yes" ? "require-fork" : "prefer-forkless") : "require-fork"}]
+            $master config set forkless-policy [expr {$forkless eq "yes" ? "prefer-forkless" : "require-fork"}]
             set master_host [srv 0 host]
             set master_port [srv 0 port]
             set slaves {}
@@ -550,6 +547,7 @@ foreach mdl {no yes} dualchannel {no yes} {
                             after 5000 ;# wait for some data to accumulate so that we have RDB part for the fork
 
                             $master config set dual-channel-replication-enabled $dualchannel
+                            set loglines [count_log_lines -3]
                             # Send SLAVEOF commands to slaves
                             [lindex $slaves 0] config set dual-channel-replication-enabled $dualchannel
                             [lindex $slaves 1] config set dual-channel-replication-enabled $dualchannel
@@ -613,8 +611,13 @@ foreach mdl {no yes} dualchannel {no yes} {
                             assert {$digest eq $digest0}
                             assert {$digest eq $digest1}
                             assert {$digest eq $digest2}
-                            if {$forkless eq "yes" && $dualchannel eq "no"} {
+                            # A swapdb replica lacks inband-repl, so a socket sync to it forks.
+                            if {$forkless eq "yes" && !($mdl eq "yes" && $sdl eq "swapdb")} {
                                 assert_equal 0 [s -3 total_forks]
+                            }
+                            # A full sync that can't be forkless still uses dual channel.
+                            if {$forkless eq "yes" && $dualchannel eq "yes" && $sdl eq "swapdb"} {
+                                verify_log_message -3 "*Full sync will continue with dedicated RDB channel*" $loglines
                             }
                         }
                    }
@@ -2937,6 +2940,56 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save "" forkles
 
             # DEBUG DIGEST skips expired fields, so compare the field counts.
             assert_equal 200 [forkless_field_expiry_reaped $replica]
+        }
+    }
+}
+
+# REPLICAOF NO ONE may free the primary client late, e.g. while it has pending
+# I/O, which then caches it after the replication ID was shifted. The node then
+# keeps a cached primary from its previous history. REPLICAOF must not PSYNC
+# with it: once the backlog is freed, writes don't move the offset, and only the
+# replication ID tells the two histories apart.
+start_server {tags {"repl external:skip"}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+
+    start_server {} {
+        set replica [srv 0 client]
+
+        test "REPLICAOF doesn't PSYNC with a stale cached primary" {
+            $replica replicaof $primary_host $primary_port
+            wait_for_condition 50 100 {
+                [status $replica master_link_status] eq "up"
+            } else {
+                fail "Replica didn't sync"
+            }
+            $primary set a 1
+            wait_for_ofs_sync $primary $replica
+
+            set loglines [count_log_lines 0]
+            $replica debug force-free-primary-async 1
+            $replica replicaof no one
+            wait_for_log_messages 0 {"*Caching the disconnected primary state*"} $loglines 50 100
+
+            # Without a backlog, writes don't move the replication offset.
+            $replica config set repl-backlog-ttl 1
+            wait_for_log_messages 0 {"*Replication backlog freed*"} $loglines 100 100
+            $replica set b 2
+
+            $primary config resetstat
+            $replica replicaof $primary_host $primary_port
+            wait_for_condition 50 100 {
+                [status $replica master_link_status] eq "up"
+            } else {
+                fail "Replica didn't reconnect"
+            }
+            wait_for_ofs_sync $primary $replica
+            # The write it made as a primary is gone after a full sync.
+            assert_equal 0 [$replica exists b]
+            assert_equal 1 [$replica get a]
+            assert_equal 1 [status $primary sync_full]
+            assert_equal 0 [status $primary sync_partial_ok]
         }
     }
 }

@@ -1114,6 +1114,65 @@ void streamIteratorStart(streamIterator *si, stream *s, streamID *start, streamI
     si->skip_tombstones = 1; /* By default tombstones aren't emitted. */
 }
 
+/* Helper for streamIteratorGetID(), to avoid scanning a whole node just to find
+ * a start ID which is close to its end. This is what happens every time that a
+ * consumer reads the new entries at the tail of the stream.
+ *
+ * Walks the current node backward from its last entry. Returns the lp-count
+ * element that precedes the first entry with an ID >= start_id (in case of the
+ * primary entry, the zero term field), that is, where the forward iteration has
+ * to start. If start_id is not close to the end of the node, returns NULL and
+ * the caller has to scan the node from the first entry. */
+static unsigned char *streamIteratorSeekFromTail(streamIterator *si) {
+    /* All the entries of the node are in range: start from the first one. */
+    if (streamCompareID(&si->start_id, &si->primary_id) <= 0) return NULL;
+
+    /* Entries can have very different sizes, so the distance between IDs, that
+     * we check below, may be misleading. Never walk more than 1/3 of the node,
+     * to bound the amount of wasted work. */
+    unsigned char *lp = si->lp;
+    unsigned char *limit = lp + lpBytes(lp) / 3 * 2;
+    unsigned char *lp_count_ele = lpLast(lp);
+    bool is_last_entry = true;
+
+    while (1) {
+        int64_t lp_count = lpGetInteger(lp_count_ele);
+        if (lp_count == 0) return lp_count_ele; /* We reached the primary entry. */
+
+        /* Jump backward lp-count times to seek the start of the entry. */
+        unsigned char *p = lp_count_ele;
+        while (lp_count--) {
+            p = lpPrev(lp, p);
+            if (p == NULL || p < limit) return NULL;
+        }
+
+        unsigned char *flags_ele = p;
+        streamID id = si->primary_id;
+        p = lpNext(lp, p); /* Seek ID. */
+        id.ms += lpGetInteger(p);
+        p = lpNext(lp, p);
+        id.seq += lpGetInteger(p);
+        if (streamCompareID(&id, &si->start_id) < 0) return lp_count_ele;
+
+        if (is_last_entry) {
+            /* Use the ID of the last entry to estimate the position of start_id
+             * in the node. It's only worth it to go on if it's in the last
+             * third. */
+            uint64_t span, offset;
+            if (id.ms != si->primary_id.ms) {
+                span = id.ms - si->primary_id.ms;
+                offset = si->start_id.ms - si->primary_id.ms;
+            } else {
+                span = id.seq - si->primary_id.seq;
+                offset = si->start_id.seq - si->primary_id.seq;
+            }
+            if (offset < span - span / 3) return NULL;
+            is_last_entry = false;
+        }
+        lp_count_ele = lpPrev(lp, flags_ele); /* Seek lp-count of prev entry. */
+    }
+}
+
 /* Return 1 and store the current item ID at 'id' if there are still
  * elements within the iteration range; otherwise, return 0 in order to
  * signal the iteration terminated. */
@@ -1142,9 +1201,16 @@ int streamIteratorGetID(streamIterator *si, streamID *id, int64_t *numfields) {
              * We need to seek either the first or the last entry depending
              * on the direction of the iteration. */
             if (!si->rev) {
-                /* If we are iterating in normal order, skip the primary fields
-                 * to seek the first actual entry. */
-                for (uint64_t i = 0; i < si->primary_fields_count; i++) si->lp_ele = lpNext(si->lp, si->lp_ele);
+                /* If we are iterating in normal order, seek the entry that
+                 * precedes the start ID if it's close to the end of the node.
+                 * Otherwise skip the primary fields to seek the first actual
+                 * entry. */
+                unsigned char *lp_ele = streamIteratorSeekFromTail(si);
+                if (lp_ele) {
+                    si->lp_ele = lp_ele;
+                } else {
+                    for (uint64_t i = 0; i < si->primary_fields_count; i++) si->lp_ele = lpNext(si->lp, si->lp_ele);
+                }
             } else {
                 /* If we are iterating in reverse direction, just seek the
                  * last part of the last entry in the listpack (that is, the
@@ -1626,9 +1692,10 @@ void streamPropagateGroupID(client *c, robj *key, streamCG *group, robj *groupna
     decrRefCount(argv[6]);
 }
 
-/* We need this when we want to propagate creation of consumer that was created
- * by XREADGROUP with the NOACK option. In that case, the only way to create
- * the consumer at the replica is by using XGROUP CREATECONSUMER (see issue #7140)
+/* We need this when we want to propagate creation of a consumer that was
+ * created by XREADGROUP, XCLAIM or XAUTOCLAIM without an XCLAIM naming it
+ * (NOACK, empty delivery/claim; see issue #7140). In that case the only way
+ * to create the consumer at the replica is by using XGROUP CREATECONSUMER:
  *
  *  XGROUP CREATECONSUMER <key> <groupname> <consumername>
  */
@@ -2490,7 +2557,8 @@ void xreadCommand(client *c) {
         streamID *gt = ids + i; /* ID must be greater than this. */
         int modified_stream = 0;
         int serve_synchronously = 0;
-        int serve_history = 0;                                      /* True for XREADGROUP with ID != ">". */
+        int serve_history = 0; /* True for XREADGROUP with ID != ">". */
+        int consumer_created = 0;
         streamConsumer *consumer = NULL;                            /* Unused if XREAD */
         streamPropInfo spi = {c->argv[streams_arg + i], groupname}; /* Unused if XREAD */
 
@@ -2518,7 +2586,7 @@ void xreadCommand(client *c) {
             if (consumer == NULL) {
                 consumer = streamCreateConsumer(groups[i], objectGetVal(consumername), c->argv[streams_arg + i], c->db->id,
                                                 SCC_DEFAULT);
-                if (noack) streamPropagateConsumerCreation(c, spi.keyname, spi.groupname, consumer->name);
+                consumer_created = 1;
                 modified_stream = 1;
             }
             consumer->seen_time = commandTimeSnapshot();
@@ -2532,6 +2600,7 @@ void xreadCommand(client *c) {
             }
         }
 
+        size_t delivered = 0;
         if (serve_synchronously) {
             arraylen++;
             if (arraylen == 1) arraylen_ptr = addReplyDeferredLen(c);
@@ -2549,11 +2618,15 @@ void xreadCommand(client *c) {
             int flags = 0;
             if (noack) flags |= STREAM_RWR_NOACK;
             if (serve_history) flags |= STREAM_RWR_HISTORY;
-            size_t delivered = streamReplyWithRange(c, s, &start, NULL, count, 0, groups ? groups[i] : NULL, consumer, flags, &spi);
+            delivered = streamReplyWithRange(c, s, &start, NULL, count, 0, groups ? groups[i] : NULL, consumer, flags, &spi);
             if (groups && delivered > 0) {
                 server.dirty++;
                 modified_stream = 1;
             }
+        }
+
+        if (consumer_created && (noack || delivered == 0)) {
+            streamPropagateConsumerCreation(c, spi.keyname, spi.groupname, consumer->name);
         }
 
         if (modified_stream) signalModifiedKey(c, c->db, c->argv[streams_arg + i]);
@@ -3388,8 +3461,10 @@ void xclaimCommand(client *c) {
 
     /* Do the actual claiming. */
     streamConsumer *consumer = streamLookupConsumer(group, objectGetVal(c->argv[3]));
+    int consumer_created = 0;
     if (consumer == NULL) {
         consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
+        consumer_created = 1;
         modified = 1;
     }
     consumer->seen_time = commandTimeSnapshot();
@@ -3487,6 +3562,8 @@ void xclaimCommand(client *c) {
         server.dirty++;
         modified = 1;
     }
+    if (consumer_created && arraylen == 0)
+        streamPropagateConsumerCreation(c, c->argv[1], c->argv[2], consumer->name);
     if (modified) signalModifiedKey(c, c->db, c->argv[1]);
     setDeferredArrayLen(c, arraylenptr, arraylen);
     preventCommandPropagation(c);
@@ -3572,8 +3649,10 @@ void xautoclaimCommand(client *c) {
 
     /* Do the actual claiming. */
     streamConsumer *consumer = streamLookupConsumer(group, objectGetVal(c->argv[3]));
+    int consumer_created = 0;
     if (consumer == NULL) {
         consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
+        consumer_created = 1;
         modified = 1;
     }
     consumer->seen_time = commandTimeSnapshot();
@@ -3681,6 +3760,8 @@ void xautoclaimCommand(client *c) {
     }
     zfree(deleted_ids);
 
+    if (consumer_created && arraylen == 0)
+        streamPropagateConsumerCreation(c, c->argv[1], c->argv[2], consumer->name);
     preventCommandPropagation(c);
 }
 

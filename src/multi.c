@@ -379,10 +379,9 @@ void execCommand(client *c) {
          * they were changed after the commands were queued. */
         int acl_errpos;
         int acl_retval = ACLCheckAllPerm(c, &acl_errpos);
-        /* An earlier command may have left the client needing authentication,
-         * e.g. ACL DELUSER of its own user, or setting requirepass while it ran
-         * unauthenticated as a nopass default user. Check it as processCommand()
-         * does. Clients without a user, like the AOF client, skip this. */
+        /* A queued command like ACL DELUSER of the client's own user may leave it needing
+         * authentication, so check it as processCommand() does, except for clients without a
+         * user like the AOF client. */
         if (c->user && authRequired(c) && !(c->cmd->flags & CMD_NO_AUTH)) {
             addReplyErrorObject(c, shared.noautherr);
             moduleFireCommandACLRejectedEvent(c, VALKEYMODULE_ACL_LOG_AUTH, -1);

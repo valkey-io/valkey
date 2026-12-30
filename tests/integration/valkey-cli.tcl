@@ -331,6 +331,15 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal \{\"K\\\\x00\\\\x01ey\":\"V\\\\x00\\\\x01alue\"\} [run_cli --quoted-json hgetall npkey]
     }
 
+    test_tty_cli "Infinite doubles in JSON mode" {
+        r del zinf
+        r zadd zinf -inf a 1.5 b +inf c
+        foreach mode {--json --quoted-json} {
+            assert_equal {[["a","-inf"],["b",1.5],["c","inf"]]} [run_cli $mode zrange zinf 0 -1 withscores]
+            assert_equal {"inf"} [run_cli $mode zscore zinf c]
+        }
+    }
+
     test_nontty_cli "Status reply" {
         assert_equal "OK" [run_cli set key bar]
         assert_equal "bar" [r get key]

@@ -2079,7 +2079,14 @@ static sds cliFormatReplyJson(sds out, valkeyReply *r, int mode) {
         break;
     case VALKEY_REPLY_STATUS: out = jsonStringOutput(out, r->str, r->len, mode); break;
     case VALKEY_REPLY_INTEGER: out = sdscatprintf(out, "%lld", r->integer); break;
-    case VALKEY_REPLY_DOUBLE: out = sdscatprintf(out, "%s", r->str); break;
+    case VALKEY_REPLY_DOUBLE:
+        /* JSON numbers can't be infinite or NaN, so print these as strings,
+         * the same way they are printed with RESP2. */
+        if (isfinite(r->dval))
+            out = sdscatprintf(out, "%s", r->str);
+        else
+            out = jsonStringOutput(out, r->str, r->len, mode);
+        break;
     case VALKEY_REPLY_STRING:
     case VALKEY_REPLY_VERB: out = jsonStringOutput(out, r->str, r->len, mode); break;
     case VALKEY_REPLY_NIL: out = sdscat(out, "null"); break;

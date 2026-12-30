@@ -69,6 +69,7 @@
 #include "connection.h"
 #include "cli_common.h"
 #include "util.h"
+#include "version.h"
 #include "mt19937-64.h"
 #include "cli_commands.h"
 
@@ -8745,6 +8746,12 @@ void sendRdbOnly(void) {
     sendReplconf("rdb-only", "1");
 }
 
+/* Without a version, the primary assumes 7.2 and refuses to dump data that is
+ * newer than that, such as hash fields with an expiration time. */
+void sendVersion(void) {
+    sendReplconf("version", VALKEY_VERSION);
+}
+
 /* Read raw bytes through a valkeyContext. The read operation is not greedy
  * and may not fill the buffer entirely.
  */
@@ -10249,6 +10256,7 @@ int main(int argc, char **argv) {
         if (cliConnect(0) == VALKEY_ERR) exit(1);
         sendCapa();
         sendRdbOnly();
+        sendVersion();
         if (config.get_functions_rdb_mode && !sendReplconf("rdb-filter-only", "functions")) {
             fprintf(stderr, "Failed requesting functions only RDB from server, aborting\n");
             exit(1);

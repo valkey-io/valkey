@@ -531,6 +531,28 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
     } ;# foreach functions_only
 
+    test "Dumping an RDB with data that needs a recent RDB version" {
+        r flushdb
+        r function flush
+        test_config_set r repl-diskless-sync-delay 0
+        set dir [lindex [r config get dir] 1]
+
+        r hset myhash f1 v1 f2 v2
+        r hexpire myhash 1000 FIELDS 1 f1
+        r phset mypaths app/api FIELDS 1 host local
+        catch {run_cli --rdb $dir/cli.rdb} output
+        assert_match {*Transfer finished with success*} $output
+
+        file delete "$dir/dump.rdb"
+        file rename "$dir/cli.rdb" "$dir/dump.rdb"
+        r flushdb
+        assert_equal "OK" [r debug reload nosave]
+        assert_equal {v1 v2} [r hmget myhash f1 f2]
+        assert_range [r httl myhash FIELDS 1 f1] 900 1000
+        assert_equal -1 [r httl myhash FIELDS 1 f2]
+        assert_equal {local} [r phget mypaths app/api host]
+    } {} {needs:repl needs:debug}
+
     test "Scan mode" {
         r flushdb
         populate 1000 key: 1

@@ -210,6 +210,15 @@ start_server {tags {"cli logreqres:skip"}} {
             assert_equal 34 [r get tmp:edit]
         }
 
+        test "Interactive CLI: move over a combining mark at the end of a full row" {
+            regexp {[^K\r]*> $} [run_cli_in_terminal en_US.UTF-8 80 {> $} "\x04"] prompt
+            set cols [string length "${prompt}ECHO cafe"]
+            # The cursor stays after the last column, so it goes to the next row.
+            set next_row "cafe\xcc\x81\n"
+            run_cli_in_terminal en_US.UTF-8 $cols {> $} "ECHO cafe\xcc\x81" \
+                $next_row "\x1b\[D" $next_row "\x1b\[C" $next_row "\r" {> $} "\x04"
+        }
+
         test "Interactive CLI: every byte is a character if the locale isn't UTF-8" {
             test_defer {r del tmp:8bit}
             # The letters are shown as they are typed, and deleted one by one.

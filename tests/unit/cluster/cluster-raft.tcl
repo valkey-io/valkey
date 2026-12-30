@@ -610,6 +610,40 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft c
     } {} {needs:debug}
 }
 
+test "Raft: CLUSTER SLOTS tracks a leader that is a data replica without SHARDS calls" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft repl-diskless-sync-delay 0}} {
+        raft_form_cluster 1 3
+        set replica [R 0 CLUSTER MYID]
+        R 1 CLUSTER ADDSLOTSRANGE 0 16383
+        R 0 CLUSTER REPLICATE [R 1 CLUSTER MYID]
+        wait_for_sync [Rn 0]
+        R 1 SET key value
+        wait_for_condition 100 20 {
+            [string match "*$replica*" [R 2 CLUSTER SLOTS]]
+        } else {
+            fail "Learner did not see the leader finish syncing"
+        }
+
+        # Force a full resync and keep the leader loading long enough to
+        # observe both transitions from the learner.
+        R 1 DEBUG POPULATE 300 key 2048
+        R 0 CONFIG SET key-load-delay 10000 loading-process-events-interval-bytes 1024
+        R 1 DEBUG CHANGE-REPL-ID
+        R 1 CLIENT KILL TYPE REPLICA
+        wait_for_condition 200 20 {
+            [s 0 loading] && ![string match "*$replica*" [R 2 CLUSTER SLOTS]]
+        } else {
+            fail "Learner still listed the leader during full sync"
+        }
+        R 0 CONFIG SET key-load-delay 0
+        wait_for_condition 200 20 {
+            [string match "*$replica*" [R 2 CLUSTER SLOTS]]
+        } else {
+            fail "Learner did not see the leader finish resyncing"
+        }
+    }
+} {} {needs:debug}
+
 test "Raft: replica defers a primary port change while loading an RDB" {
     start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft repl-diskless-sync-delay 0 rdbcompression no}} {
         raft_form_cluster 1 2

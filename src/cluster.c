@@ -3169,6 +3169,7 @@ void clusterCommandShards(client *c) {
         addReplyBulkCBuffer(c, dictGetKey(de), CLUSTER_NAMELEN);
     }
     dictReleaseIterator(di);
+    if (clusterCurrentBus->refreshReplicationOffsets) clusterCurrentBus->refreshReplicationOffsets();
 }
 
 void clusterCommandSlots(client *c) {

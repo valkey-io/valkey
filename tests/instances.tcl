@@ -115,6 +115,13 @@ proc spawn_instance {type base_port count {conf {}} {base_conf_file ""}} {
             puts $cfg "port $port"
         }
 
+        if {$::valgrind} {
+            # The crash report's fast memory test scribbles over every anonymous
+            # mapping, including Valgrind's own, which buries a real crash under
+            # bogus memcheck errors and can abort Valgrind itself.
+            puts $cfg "crash-memcheck-enabled no"
+        }
+
         if {$::io_threads} {
             puts $cfg "io-threads 2"
             puts $cfg "io-threads-always-active yes"
@@ -785,7 +792,7 @@ proc kill_instance {type id} {
     # an issue to start a new server ASAP with the same port.
     set retry 100
     while {[incr retry -1]} {
-        set port_is_free [catch {set s [socket 127.0.0.1 $port]}]
+        set port_is_free [catch {set s [::valkey::valkey_connect 127.0.0.1 $port]}]
         if {$port_is_free} break
         catch {close $s}
         after 100

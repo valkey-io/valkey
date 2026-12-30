@@ -248,6 +248,9 @@ proc log_crashes {} {
         if {$res != ""} {
             puts $res
             incr ::failed
+        } elseif {[sanitizer_ptrace_warning_in_file $log]} {
+            # Non-fatal, see check_sanitizer_errors in support/server.tcl.
+            puts "LeakSanitizer ptrace probe warning in $log, non-fatal"
         }
     }
 }
@@ -262,18 +265,22 @@ proc is_alive pid {
 
 proc stop_instance pid {
     catch {exec kill $pid}
-    # Node might have been stopped in the test
-    catch {exec kill -SIGCONT $pid}
+    # Only resume a node the test stopped, see kill_server in support/server.tcl.
+    if {![catch {process_is_paused $pid} paused] && $paused} {
+        catch {exec kill -SIGCONT $pid}
+    }
     if {$::valgrind} {
         set max_wait 120000
     } else {
         set max_wait 10000
     }
+    set forced 0
     while {[is_alive $pid]} {
         incr wait 10
 
         if {$wait == $max_wait} {
             puts [colorstr red "Forcing process $pid to crash..."]
+            set forced 1
             catch {exec kill -SEGV $pid}
         } elseif {$wait >= $max_wait * 2} {
             puts [colorstr red "Forcing process $pid to exit..."]
@@ -282,6 +289,12 @@ proc stop_instance pid {
             puts "Waiting for process $pid to exit..."
         }
         after 10
+    }
+
+    # A forced exit skips the exit-time checks, same as kill_server in support/server.tcl.
+    if {$forced} {
+        puts [colorstr red "Process $pid did not exit within [expr {$max_wait / 1000}]s of SIGTERM and was forced to crash; exit-time checks did not run"]
+        incr ::failed
     }
 }
 

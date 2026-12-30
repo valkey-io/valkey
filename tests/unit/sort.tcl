@@ -325,6 +325,12 @@ foreach command {SORT SORT_RO} {
         assert_error "*double*" {r sort mylist}
     }
 
+    test "SORT fails if an element starts with a NUL byte" {
+        r del mylist
+        r rpush mylist 3 "\x00hello" -1
+        assert_error "*double*" {r sort mylist}
+    }
+
     test "SORT BY treats an empty weight as 0" {
         r del mylist
         r rpush mylist 1 2 3

@@ -269,9 +269,11 @@ typedef struct {
     mstime_t last_leader_contact;         /* Last AE or snapshot, or last quorum ACK on step-down */
     mstime_t pre_vote_started;            /* Last time we started a pre-vote round */
     mstime_t last_repl_offsets_broadcast; /* Last REPL_OFFSETS broadcast */
-    mstime_t joiner_since;                /* When we became a joiner (for timeout) */
-    char waiting_for[CLUSTER_NAMELEN];    /* Joiner: the node that we expect to add us */
-    uint64_t waiting_for_cluster;         /* Joiner: its cluster ID */
+
+    /* Joiner: we stepped down to join another cluster */
+    mstime_t joiner_since;             /* When we became a joiner (for timeout) */
+    char waiting_for[CLUSTER_NAMELEN]; /* The node that we expect to add us */
+    uint64_t waiting_for_cluster;      /* Its cluster ID */
 
     /* Leader identity */
     char leader[CLUSTER_NAMELEN]; /* All zeros = unknown */
@@ -1141,6 +1143,9 @@ static int clusterRaftProcessMeet(clusterLink *link, int argc, sds *argv) {
         sds meet = sdsnewlen(sender->name, CLUSTER_NAMELEN);
         listAddNodeTail(rs->deferred_meets, sdscatfmt(meet, " %s", sender_is_fresh ? "fresh" : "cluster"));
         serverLog(LL_NOTICE, "Deferring MEET from %.40s (waiting to join cluster).", sender->name);
+    } else if (!rs->fresh_cluster && !sender_is_fresh && RAFT_NODE(sender)->cluster_id == rs->cluster_id) {
+        /* Already in the same cluster, e.g. when CLUSTER MEET is repeated. */
+        clusterRaftSendBare(link, "WELCOME");
     } else if (!rs->fresh_cluster && !sender_is_fresh) {
         /* Neither side is in a fresh cluster — reject. Merging clusters is
          * not supported. */

@@ -228,6 +228,21 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}}
     }
 }
 
+start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft}} {
+    test "Raft MEET: MEET between members of the same cluster returns OK" {
+        R 0 CLUSTER MEET [srv -1 host] [srv -1 port]
+        R 0 CLUSTER MEET [srv -2 host] [srv -2 port]
+        wait_for_cluster_size 3
+        raft_wait_for_same_cluster_id {0 1 2}
+
+        # To and from the leader, and between two other members.
+        foreach {from to} {0 1  1 0  1 2} {
+            assert_equal OK [R $from CLUSTER MEET [srv -$to host] [srv -$to port]]
+        }
+        wait_for_cluster_size 3
+    }
+}
+
 start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft}} {
     test "Raft MEET: the client gets an answer if the node announces another address" {
         # Nobody has to connect to this address. The MEET is answered on the

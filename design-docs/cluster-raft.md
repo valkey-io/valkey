@@ -358,7 +358,8 @@ connections. The reply is ADD_ME, WELCOME or MEET_REJECTED:
   The sender invites it.
 - **MEET → WELCOME**: The receiver is in a cluster, or was in one with
   other nodes. It replies WELCOME immediately and invites the sender.
-  The sender steps down to joiner on receiving WELCOME.
+  The sender steps down to joiner on receiving WELCOME. If the sender is
+  already in the same cluster, WELCOME only unblocks the client.
 - **MEET → MEET_REJECTED**: The two nodes can't form a cluster right now.
 
 ### Unblock conditions for CLUSTER MEET
@@ -367,7 +368,7 @@ The client is unblocked when any of these occur:
 - **ADD_ME received**: The peer stepped down to joiner — it can't
   form a competing cluster. Safe to proceed with the next MEET.
 - **WELCOME received**: We stepped down to joiner — we'll be added
-  by the peer's cluster.
+  by the peer's cluster — or we're already in it.
 - **NODE_JOIN applied** (fallback): When the target node's NODE_JOIN
   entry is applied locally (e.g., for deferred meets forwarded via
   a follower).

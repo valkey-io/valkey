@@ -103,6 +103,30 @@ proc ensure_slot_on_node {node_idx slot} {
     fail "Unable to find owner for slot $slot"
 }
 
+# Returns 1 when no two primaries share a config epoch and every node reports
+# the same config epoch for each primary.
+proc cluster_config_epochs_consistent {} {
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        set cfg {}
+        set epochs {}
+        foreach n [get_cluster_nodes $j] {
+            if {![cluster_has_flag $n master]} continue
+            lappend cfg [list [dict get $n id] [dict get $n config_epoch]]
+            lappend epochs [dict get $n config_epoch]
+        }
+        if {[llength [lsort -unique $epochs]] != [llength $epochs]} {
+            return 0
+        }
+        set cfg [lsort $cfg]
+        if {$j == 0} {
+            set base_cfg $cfg
+        } elseif {$cfg ne $base_cfg} {
+            return 0
+        }
+    }
+    return 1
+}
+
 proc get_cluster_total_syncs_count {} {
     set total 0
     foreach node {0 1 2 3 4 5} {
@@ -1750,6 +1774,18 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             }
             wait_for_migration 2 0
             assert_match "1" [R 2 CLUSTER COUNTKEYSINSLOT 0]
+
+            # Node 1 and node 2 took the same epoch while packets were dropped,
+            # and resolving that collision bumps one of them. Node 0 can only
+            # take the slot back once it knows the epoch node 2 ends up with.
+            wait_for_condition 1000 50 {
+                [cluster_config_epochs_consistent]
+            } else {
+                for {set i 0} {$i < [llength $::servers]} {incr i} {
+                    puts "R $i cluster nodes output: [R $i cluster nodes]"
+                }
+                fail "Config epochs did not become unique and consistent across nodes"
+            }
 
             # Cleanup for the next test
             assert_match "OK" [R 2 FLUSHDB SYNC]

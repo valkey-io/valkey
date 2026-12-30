@@ -113,6 +113,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
@@ -149,6 +150,7 @@ struct linenoiseState {
     size_t plen;        /* Prompt length. */
     size_t pos;         /* Current cursor position. */
     size_t oldpos;      /* Previous refresh cursor position. */
+    size_t oldrpos;     /* Previous refresh cursor row (multiline mode). */
     size_t len;         /* Current edited line length. */
     size_t cols;        /* Number of columns in terminal. */
     size_t maxrows;     /* Maximum num of rows used so far (multiline mode) */
@@ -490,24 +492,225 @@ static void abFree(struct abuf *ab) {
     free(ab->b);
 }
 
+static int isValidUtf8SecondByte(unsigned char c0, unsigned char c1) {
+    if (c0 == 0xe0) return (c1 >= 0xa0 && c1 <= 0xbf);
+    if (c0 == 0xed) return (c1 >= 0x80 && c1 <= 0x9f);
+    if (c0 == 0xf0) return (c1 >= 0x90 && c1 <= 0xbf);
+    if (c0 == 0xf4) return (c1 >= 0x80 && c1 <= 0x8f);
+    return (c1 & 0xc0) == 0x80;
+}
+
+static size_t utf8DecodeChar(const char *s, size_t len, size_t pos, uint32_t *cp) {
+    unsigned char c0;
+
+    if (pos >= len) {
+        if (cp) *cp = 0;
+        return 0;
+    }
+    c0 = (unsigned char)s[pos];
+    if (c0 < 0x80) {
+        if (cp) *cp = c0;
+        return 1;
+    }
+    if ((c0 & 0xe0) == 0xc0 && c0 >= 0xc2) {
+        if (pos + 1 < len && ((unsigned char)s[pos + 1] & 0xc0) == 0x80) {
+            if (cp) {
+                *cp = ((uint32_t)(c0 & 0x1f) << 6) |
+                      (uint32_t)((unsigned char)s[pos + 1] & 0x3f);
+            }
+            return 2;
+        }
+    } else if ((c0 & 0xf0) == 0xe0) {
+        if (pos + 1 < len && isValidUtf8SecondByte(c0, (unsigned char)s[pos + 1])) {
+            unsigned char c1 = (unsigned char)s[pos + 1];
+            if (pos + 2 < len && ((unsigned char)s[pos + 2] & 0xc0) == 0x80) {
+                unsigned char c2 = (unsigned char)s[pos + 2];
+                if (cp) {
+                    *cp = ((uint32_t)(c0 & 0x0f) << 12) |
+                          ((uint32_t)(c1 & 0x3f) << 6) |
+                          (uint32_t)(c2 & 0x3f);
+                }
+                return 3;
+            }
+            /* Truncated 3-byte sequence: consume maximal subpart as one U+FFFD. */
+            if (cp) *cp = 0xfffd;
+            return 2;
+        }
+    } else if ((c0 & 0xf8) == 0xf0 && c0 <= 0xf4) {
+        if (pos + 1 < len && isValidUtf8SecondByte(c0, (unsigned char)s[pos + 1])) {
+            unsigned char c1 = (unsigned char)s[pos + 1];
+            if (pos + 2 < len && ((unsigned char)s[pos + 2] & 0xc0) == 0x80) {
+                unsigned char c2 = (unsigned char)s[pos + 2];
+                if (pos + 3 < len && ((unsigned char)s[pos + 3] & 0xc0) == 0x80) {
+                    unsigned char c3 = (unsigned char)s[pos + 3];
+                    if (cp) {
+                        *cp = ((uint32_t)(c0 & 0x07) << 18) |
+                              ((uint32_t)(c1 & 0x3f) << 12) |
+                              ((uint32_t)(c2 & 0x3f) << 6) |
+                              (uint32_t)(c3 & 0x3f);
+                    }
+                    return 4;
+                }
+                /* Truncated 4-byte sequence (3 bytes present). */
+                if (cp) *cp = 0xfffd;
+                return 3;
+            }
+            /* Truncated 4-byte sequence (2 bytes present). */
+            if (cp) *cp = 0xfffd;
+            return 2;
+        }
+    }
+    /* Invalid or 1-byte truncated UTF-8 byte: consume 1 byte safely. */
+    if (cp) *cp = 0xfffd;
+    return 1;
+}
+
+static size_t utf8PrevCharStart(const char *s, size_t pos) {
+    size_t start;
+
+    if (pos == 0) return 0;
+    start = pos - 1;
+    while (start > 0 && (pos - start) < 4 &&
+           ((unsigned char)s[start] & 0xc0) == 0x80)
+    {
+        start--;
+    }
+    if (start + utf8DecodeChar(s, pos, start, NULL) == pos)
+        return start;
+    return pos - 1;
+}
+
+/* Locale-independent terminal column width for a Unicode codepoint. */
+static int utf8CharWidth(uint32_t cp) {
+    if ((cp >= 0x0300 && cp <= 0x036f) ||
+        (cp >= 0x1ab0 && cp <= 0x1aff) ||
+        (cp >= 0x1dc0 && cp <= 0x1dff) ||
+        (cp >= 0x200b && cp <= 0x200d) ||
+        (cp >= 0x20d0 && cp <= 0x20ff) ||
+        (cp >= 0xfe00 && cp <= 0xfe0f) ||
+        (cp >= 0xfe20 && cp <= 0xfe2f) ||
+        cp == 0xfeff ||
+        (cp >= 0xe0100 && cp <= 0xe01ef))
+    {
+        return 0;
+    }
+    if ((cp >= 0x1100 && cp <= 0x115f) ||
+        cp == 0x2329 || cp == 0x232a ||
+        (cp >= 0x2e80 && cp <= 0x303e) ||
+        (cp >= 0x3040 && cp <= 0xa4cf) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe19) ||
+        (cp >= 0xfe30 && cp <= 0xfe6f) ||
+        (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) ||
+        (cp >= 0x1f300 && cp <= 0x1f64f) ||
+        (cp >= 0x1f680 && cp <= 0x1f6ff) ||
+        (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+        (cp >= 0x1fa70 && cp <= 0x1faff) ||
+        (cp >= 0x20000 && cp <= 0x2fffd) ||
+        (cp >= 0x30000 && cp <= 0x3fffd))
+    {
+        return 2;
+    }
+    return 1;
+}
+
+static size_t utf8DisplayWidth(const char *s, size_t len) {
+    size_t i = 0, width = 0;
+
+    while (i < len) {
+        uint32_t cp;
+        size_t clen = utf8DecodeChar(s, len, i, &cp);
+        width += (size_t)utf8CharWidth(cp);
+        i += clen;
+    }
+    return width;
+}
+
+static size_t bufDisplayWidth(const char *s, size_t len) {
+    if (maskmode == 1) return len;
+    return utf8DisplayWidth(s, len);
+}
+
+static int bufIsAscii(const char *s, size_t len) {
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if ((unsigned char)s[i] >= 0x80) return 0;
+    }
+    return 1;
+}
+
+static void layoutAdvance(const char *s, size_t len, size_t stop_pos, int cols,
+                          int mask, int *row, int *col,
+                          int *stop_row, int *stop_col)
+{
+    size_t i = 0;
+    int r = *row;
+    int c = *col;
+
+    while (i < len) {
+        uint32_t cp;
+        size_t clen;
+        int cw;
+
+        if (mask) {
+            clen = 1;
+            cw = 1;
+        } else {
+            clen = utf8DecodeChar(s, len, i, &cp);
+            cw = utf8CharWidth(cp);
+        }
+
+        if (cw > 0 && c > 0 && c + cw > cols) {
+            r++;
+            c = 0;
+        }
+        if (stop_row && stop_col && i == stop_pos) {
+            *stop_row = r;
+            *stop_col = c;
+        }
+        c += cw;
+        i += clen;
+    }
+    if (stop_row && stop_col && stop_pos >= len) {
+        *stop_row = r;
+        *stop_col = c;
+    }
+    *row = r;
+    *col = c;
+}
+
 /* Helper of refreshSingleLine() and refreshMultiLine() to show hints
  * to the right of the prompt. */
 void refreshShowHints(struct abuf *ab, struct linenoiseState *l, int plen) {
     char seq[64];
-    if (hintsCallback && plen+l->len < l->cols) {
+    int bufwidth = (int)bufDisplayWidth(l->buf,l->len);
+
+    if (hintsCallback && plen+bufwidth < (int)l->cols) {
         int color = -1, bold = 0;
         char *hint = hintsCallback(l->buf,&color,&bold);
         if (hint) {
-            int hintlen = strlen(hint);
-            int hintmaxlen = l->cols-(plen+l->len);
-            if (hintlen > hintmaxlen) hintlen = hintmaxlen;
+            size_t hintbytes = strlen(hint);
+            int hintmaxwidth = (int)l->cols-(plen+bufwidth);
+            size_t hintlen = 0;
+            int hintwidth = 0;
+            while (hintlen < hintbytes) {
+                uint32_t cp;
+                size_t clen = utf8DecodeChar(hint,hintbytes,hintlen,&cp);
+                int cw = utf8CharWidth(cp);
+                if (hintwidth+cw > hintmaxwidth) break;
+                hintlen += clen;
+                hintwidth += cw;
+            }
             if (bold == 1 && color == -1) color = 37;
             if (color != -1 || bold != 0)
                 snprintf(seq,64,"\033[%d;%d;49m",bold,color);
             else
                 seq[0] = '\0';
             abAppend(ab,seq,strlen(seq));
-            abAppend(ab,hint,hintlen);
+            abAppend(ab,hint,(int)hintlen);
             if (color != -1 || bold != 0)
                 abAppend(ab,"\033[0m",4);
             /* Call the function to free the hint returned. */
@@ -522,20 +725,52 @@ void refreshShowHints(struct abuf *ab, struct linenoiseState *l, int plen) {
  * cursor position, and number of columns of the terminal. */
 static void refreshSingleLine(struct linenoiseState *l) {
     char seq[64];
-    size_t plen = strlen(l->prompt);
+    size_t plen = utf8DisplayWidth(l->prompt,l->plen);
     int fd = l->ofd;
     char *buf = l->buf;
     size_t len = l->len;
     size_t pos = l->pos;
+    size_t lenwidth = bufDisplayWidth(buf,len);
+    size_t poswidth = bufDisplayWidth(buf,pos);
     struct abuf ab;
 
-    while((plen+pos) >= l->cols) {
-        buf++;
-        len--;
-        pos--;
+    while((plen+poswidth) >= l->cols && len > 0) {
+        size_t clen = 1;
+        size_t cw = 1;
+
+        if (maskmode != 1) {
+            uint32_t cp;
+            clen = utf8DecodeChar(buf,len,0,&cp);
+            cw = (size_t)utf8CharWidth(cp);
+        }
+        buf += clen;
+        len -= clen;
+        lenwidth = (lenwidth >= cw) ? lenwidth-cw : 0;
+        if (pos >= clen) {
+            pos -= clen;
+            poswidth = (poswidth >= cw) ? poswidth-cw : 0;
+        } else {
+            pos = 0;
+            poswidth = 0;
+        }
     }
-    while (plen+len > l->cols) {
-        len--;
+    while (plen+lenwidth > l->cols && len > 0) {
+        size_t clen = 1;
+        size_t cw = 1;
+
+        if (maskmode != 1) {
+            uint32_t cp;
+            size_t prev = utf8PrevCharStart(buf,len);
+            clen = len-prev;
+            utf8DecodeChar(buf,len,prev,&cp);
+            cw = (size_t)utf8CharWidth(cp);
+        }
+        len -= clen;
+        lenwidth = (lenwidth >= cw) ? lenwidth-cw : 0;
+        if (pos > len) {
+            pos = len;
+            poswidth = lenwidth;
+        }
     }
 
     abInit(&ab);
@@ -543,19 +778,23 @@ static void refreshSingleLine(struct linenoiseState *l) {
     snprintf(seq,64,"\r");
     abAppend(&ab,seq,strlen(seq));
     /* Write the prompt and the current buffer content */
-    abAppend(&ab,l->prompt,strlen(l->prompt));
+    abAppend(&ab,l->prompt,l->plen);
     if (maskmode == 1) {
-        while (len--) abAppend(&ab,"*",1);
+        size_t i = len;
+        while (i--) abAppend(&ab,"*",1);
     } else {
         abAppend(&ab,buf,len);
     }
     /* Show hits if any. */
-    refreshShowHints(&ab,l,plen);
+    refreshShowHints(&ab,l,(int)plen);
     /* Erase to right */
     snprintf(seq,64,"\x1b[0K");
     abAppend(&ab,seq,strlen(seq));
     /* Move cursor to original position. */
-    snprintf(seq,64,"\r\x1b[%dC", (int)(pos+plen));
+    if (poswidth+plen > 0)
+        snprintf(seq,64,"\r\x1b[%dC", (int)(poswidth+plen));
+    else
+        snprintf(seq,64,"\r");
     abAppend(&ab,seq,strlen(seq));
     if (write(fd,ab.b,ab.len) == -1) {} /* Can't recover from write error. */
     abFree(&ab);
@@ -567,14 +806,19 @@ static void refreshSingleLine(struct linenoiseState *l) {
  * cursor position, and number of columns of the terminal. */
 static void refreshMultiLine(struct linenoiseState *l) {
     char seq[64];
-    int plen = strlen(l->prompt);
-    int rows = (plen+l->len+l->cols-1)/l->cols; /* rows used by current buf. */
-    int rpos = (plen+l->oldpos+l->cols)/l->cols; /* cursor relative row. */
-    int rpos2; /* rpos after refresh. */
-    int col; /* colum position, zero-based. */
+    int cols = (l->cols > 0) ? (int)l->cols : 80;
+    int plen = (int)utf8DisplayWidth(l->prompt,l->plen);
+    int rows = 1;
+    int end_col = 0;
+    int rpos = l->oldrpos ? (int)l->oldrpos : 1; /* previous cursor relative row. */
+    int rpos2 = 1; /* rpos after refresh. */
+    int col = 0; /* column position, zero-based. */
     int old_rows = l->maxrows;
     int fd = l->ofd, j;
     struct abuf ab;
+
+    layoutAdvance(l->prompt,l->plen,l->plen,cols,0,&rows,&end_col,NULL,NULL);
+    layoutAdvance(l->buf,l->len,l->pos,cols,maskmode == 1,&rows,&end_col,&rpos2,&col);
 
     /* Update maxrows if needed. */
     if (rows > (int)l->maxrows) l->maxrows = rows;
@@ -601,7 +845,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
     abAppend(&ab,seq,strlen(seq));
 
     /* Write the prompt and the current buffer content */
-    abAppend(&ab,l->prompt,strlen(l->prompt));
+    abAppend(&ab,l->prompt,l->plen);
     if (maskmode == 1) {
         unsigned int i;
         for (i = 0; i < l->len; i++) abAppend(&ab,"*",1);
@@ -616,7 +860,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
      * emit a newline and move the prompt to the first column. */
     if (l->pos &&
         l->pos == l->len &&
-        (l->pos+plen) % l->cols == 0)
+        end_col == cols)
     {
         lndebug("<newline>");
         abAppend(&ab,"\n",1);
@@ -624,10 +868,11 @@ static void refreshMultiLine(struct linenoiseState *l) {
         abAppend(&ab,seq,strlen(seq));
         rows++;
         if (rows > (int)l->maxrows) l->maxrows = rows;
+        rpos2 = rows;
+        col = 0;
     }
 
     /* Move cursor to right position. */
-    rpos2 = (plen+l->pos+l->cols)/l->cols; /* current cursor relative row. */
     lndebug("rpos2 %d", rpos2);
 
     /* Go up till we reach the expected position. */
@@ -638,7 +883,6 @@ static void refreshMultiLine(struct linenoiseState *l) {
     }
 
     /* Set column. */
-    col = (plen+(int)l->pos) % (int)l->cols;
     lndebug("set col %d", 1+col);
     if (col)
         snprintf(seq,64,"\r\x1b[%dC", col);
@@ -648,6 +892,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
 
     lndebug("\n");
     l->oldpos = l->pos;
+    l->oldrpos = (size_t)rpos2;
 
     if (write(fd,ab.b,ab.len) == -1) {} /* Can't recover from write error. */
     abFree(&ab);
@@ -672,7 +917,8 @@ int linenoiseEditInsert(struct linenoiseState *l, char c) {
             l->pos++;
             l->len++;
             l->buf[l->len] = '\0';
-            if ((!mlmode && l->plen+l->len < l->cols && !hintsCallback)) {
+            if ((!mlmode && l->plen+l->len < l->cols && !hintsCallback &&
+                 (maskmode == 1 || (bufIsAscii(l->prompt,l->plen) && bufIsAscii(l->buf,l->len))))) {
                 /* Avoid a full update of the line in the
                  * trivial case. */
                 char d = (maskmode==1) ? '*' : c;
@@ -695,7 +941,10 @@ int linenoiseEditInsert(struct linenoiseState *l, char c) {
 /* Move cursor on the left. */
 void linenoiseEditMoveLeft(struct linenoiseState *l) {
     if (l->pos > 0) {
-        l->pos--;
+        if (maskmode == 1)
+            l->pos--;
+        else
+            l->pos = utf8PrevCharStart(l->buf,l->pos);
         refreshLine(l);
     }
 }
@@ -703,7 +952,10 @@ void linenoiseEditMoveLeft(struct linenoiseState *l) {
 /* Move cursor on the right. */
 void linenoiseEditMoveRight(struct linenoiseState *l) {
     if (l->pos != l->len) {
-        l->pos++;
+        if (maskmode == 1)
+            l->pos++;
+        else
+            l->pos += utf8DecodeChar(l->buf,l->len,l->pos,NULL);
         refreshLine(l);
     }
 }
@@ -797,8 +1049,9 @@ void linenoiseEditHistoryNext(struct linenoiseState *l, int dir) {
  * position. Basically this is what happens with the "Delete" keyboard key. */
 void linenoiseEditDelete(struct linenoiseState *l) {
     if (l->len > 0 && l->pos < l->len) {
-        memmove(l->buf+l->pos,l->buf+l->pos+1,l->len-l->pos-1);
-        l->len--;
+        size_t clen = (maskmode == 1) ? 1 : utf8DecodeChar(l->buf,l->len,l->pos,NULL);
+        memmove(l->buf+l->pos,l->buf+l->pos+clen,l->len-l->pos-clen);
+        l->len -= clen;
         l->buf[l->len] = '\0';
         refreshLine(l);
     }
@@ -807,9 +1060,11 @@ void linenoiseEditDelete(struct linenoiseState *l) {
 /* Backspace implementation. */
 void linenoiseEditBackspace(struct linenoiseState *l) {
     if (l->pos > 0 && l->len > 0) {
-        memmove(l->buf+l->pos-1,l->buf+l->pos,l->len-l->pos);
-        l->pos--;
-        l->len--;
+        size_t prev = (maskmode == 1) ? l->pos-1 : utf8PrevCharStart(l->buf,l->pos);
+        size_t clen = l->pos-prev;
+        memmove(l->buf+prev,l->buf+l->pos,l->len-l->pos);
+        l->pos = prev;
+        l->len -= clen;
         l->buf[l->len] = '\0';
         refreshLine(l);
     }
@@ -855,6 +1110,7 @@ static int linenoiseEdit(int stdin_fd, int stdout_fd, char *buf, size_t buflen, 
     l.prompt = prompt;
     l.plen = strlen(prompt);
     l.oldpos = l.pos = 0;
+    l.oldrpos = 0;
     l.len = 0;
     l.cols = getColumns(stdin_fd, stdout_fd);
     l.maxrows = 0;

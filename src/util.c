@@ -65,9 +65,9 @@
 
 /* Glob-style pattern matching. */
 static int stringmatchlen_impl(const char *pattern,
-                               int patternLen,
+                               size_t patternLen,
                                const char *string,
-                               int stringLen,
+                               size_t stringLen,
                                int nocase,
                                int *skipLongerMatches,
                                int nesting) {
@@ -192,7 +192,7 @@ static int stringmatchlen_impl(const char *pattern,
     return 0;
 }
 
-int stringmatchlen(const char *pattern, int patternLen, const char *string, int stringLen, int nocase) {
+int stringmatchlen(const char *pattern, size_t patternLen, const char *string, size_t stringLen, int nocase) {
     int skipLongerMatches = 0;
     return stringmatchlen_impl(pattern, patternLen, string, stringLen, nocase, &skipLongerMatches, 0);
 }
@@ -201,7 +201,7 @@ int stringmatch(const char *pattern, const char *string, int nocase) {
     return stringmatchlen(pattern, strlen(pattern), string, strlen(string), nocase);
 }
 
-int prefixmatchlen(const char *pattern, int patternLen, const char *string, int stringLen, int nocase) {
+int prefixmatchlen(const char *pattern, size_t patternLen, const char *string, size_t stringLen, int nocase) {
     if (patternLen == 1 && pattern[0] == '*') {
         /* Minor optimization: fast path: avoid calling "stringmatchlen" if the input pattern is exactly "*":
          * We always return 1 in this case. */
@@ -678,11 +678,19 @@ int string2ull(const char *s, size_t slen, unsigned long long *value) {
         *value = ll;
         return 1;
     }
+    /* strtoull() negates the result when the number has a leading '-'
+     * (after optional whitespace), so a negative value below LLONG_MIN
+     * would wrap to a large positive one. Reject it here. */
+    size_t i = 0;
+    while (i < slen && isspace((unsigned char)s[i])) i++;
+    if (i < slen && s[i] == '-') return 0;
     errno = 0;
     char *endptr = NULL;
     *value = strtoull(s, &endptr, 10);
-    if (errno == EINVAL || errno == ERANGE || !(*s != '\0' && *endptr == '\0')) return 0; /* strtoull() failed. */
-    return 1;                                                                             /* Conversion done! */
+    /* Require strtoull() to consume exactly slen bytes, so that the result
+     * does not depend on bytes after an embedded NUL. */
+    if (errno == EINVAL || errno == ERANGE || slen == 0 || endptr != s + slen) return 0; /* strtoull() failed. */
+    return 1;                                                                            /* Conversion done! */
 }
 
 /* Convert a string into a long. Returns 1 if the string could be parsed into a
@@ -1334,21 +1342,16 @@ int pathIsBaseName(char *path) {
     return strchr(path, '/') == NULL && strchr(path, '\\') == NULL;
 }
 
-int fileExist(char *filename) {
-    struct stat statbuf;
-    return stat(filename, &statbuf) == 0 && S_ISREG(statbuf.st_mode);
-}
-
-int dirExists(char *dname) {
-    struct stat statbuf;
-    return stat(dname, &statbuf) == 0 && S_ISDIR(statbuf.st_mode);
-}
-
 int dirCreateIfMissing(char *dname) {
     if (mkdir(dname, 0755) != 0) {
         if (errno != EEXIST) {
             return -1;
-        } else if (!dirExists(dname)) {
+        }
+        struct stat statbuf;
+        if (stat(dname, &statbuf) != 0) {
+            return -1;
+        }
+        if (!S_ISDIR(statbuf.st_mode)) {
             errno = ENOTDIR;
             return -1;
         }
@@ -1409,6 +1412,11 @@ int dirRemove(char *dname) {
 
 sds makePath(char *path, char *filename) {
     return sdscatfmt(sdsempty(), "%s/%s", path, filename);
+}
+
+/* Sync file data (and essential metadata such as file size) to disk. */
+int fsyncFile(int fd) {
+    return valkey_fsync(fd);
 }
 
 /* Given the filename, sync the corresponding directory.

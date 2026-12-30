@@ -34,7 +34,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#include "release.h"
+#include <release.h>
 #include "crc64.h"
 
 char *serverGitSHA1(void) {

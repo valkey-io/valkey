@@ -389,6 +389,10 @@ start_server {tags {"introspection"}} {
             set c [valkey ::1 [srv 0 port] 0 $::tls]
             $c client setname "client-ipv6"
 
+            # A part of the address ending at one of its colons is not a match
+            assert_no_match *client-ipv6* [r client list ip :]
+            assert_equal 0 [r client kill ip :]
+
             set client_info [$c client info]
 
             regexp {addr=\[([a-fA-F0-9:]+)\]:\d+} $client_info -> ipv6only
@@ -1367,6 +1371,7 @@ start_server {tags {"introspection"}} {
             enable-protected-configs
             enable-debug-command
             enable-module-command
+            enable-script-debug
             dbfilename
             logfile
             dir
@@ -1397,6 +1402,7 @@ start_server {tags {"introspection"}} {
                 tls-protocols
                 tls-ciphers
                 tls-ciphersuites
+                tls-groups
                 tls-port
             }
         }
@@ -1930,7 +1936,7 @@ start_server {tags {"introspection"}} {
     # known keywords. Might be a good idea to avoid adding tests here.
 }
 
-start_server {tags {"introspection external:skip"} overrides {requirepass mypass enable-protected-configs {no} enable-debug-command {no}}} {
+start_server {tags {"introspection external:skip"} overrides {requirepass mypass enable-protected-configs {no} enable-debug-command {no} enable-script-debug {no}}} {
     test {auth check before command existence check and command arity check} {
         assert_error "NOAUTH *" {r non-existing-command}
         assert_error "NOAUTH *" {r set key value wrong_arg}
@@ -1943,14 +1949,19 @@ start_server {tags {"introspection external:skip"} overrides {requirepass mypass
         r auth mypass
         assert_error "ERR *protected*" {r config set dir somedir}
         assert_error "ERR *DEBUG command not allowed*" {r DEBUG HELP}
+        assert_error "ERR SCRIPT DEBUG command not allowed*enable-script-debug*" {r SCRIPT DEBUG YES}
+        # Other SCRIPT subcommands are not protected.
+        assert_equal {0} [r SCRIPT EXISTS foo]
     } {} {needs:debug}
 }
 
-start_server {config "minimal.conf" tags {"introspection external:skip"} overrides {protected-mode {no} enable-protected-configs {local} enable-debug-command {local}}} {
+start_server {config "minimal.conf" tags {"introspection external:skip"} overrides {protected-mode {no} enable-protected-configs {local} enable-debug-command {local} enable-script-debug {local}}} {
     test {cannot modify protected configuration - local} {
         # verify that for local connection it doesn't error
         r config set dbfilename somename
         r DEBUG HELP
+        r SCRIPT DEBUG YES
+        r SCRIPT DEBUG NO
 
         # Get a non-loopback address of this instance for this test.
         set myaddr [get_nonloopback_addr]
@@ -1959,6 +1970,7 @@ start_server {config "minimal.conf" tags {"introspection external:skip"} overrid
             set r2 [get_nonloopback_client]
             assert_error "ERR *protected*" {$r2 config set dir somedir}
             assert_error "ERR *DEBUG command not allowed*" {$r2 DEBUG HELP}
+            assert_error "ERR SCRIPT DEBUG command not allowed*" {$r2 SCRIPT DEBUG YES}
             assert_equal [$r2 close] 0
         }
     } {} {needs:debug}
@@ -2082,6 +2094,24 @@ test {CONFIG REWRITE handles large unsigned memory config values} {
     }
 } {} {external:skip}
 
+# A sysfs attribute reports a size of 4096 but reads back far fewer bytes,
+# which gives a deterministic short read of the old config file.
+test {CONFIG REWRITE fails when the old config file reads short} {
+    set sysfs_file /sys/kernel/mm/transparent_hugepage/enabled
+    if {![file readable $sysfs_file] || [file size $sysfs_file] <= [string length [exec cat $sysfs_file]]} {
+        skip "$sysfs_file is missing or does not read short"
+    }
+    start_server {tags {"introspection"}} {
+        set config_file [srv 0 config_file]
+        file rename $config_file $config_file.bak
+        file link -symbolic $config_file $sysfs_file
+        catch {r config rewrite} err
+        file delete $config_file
+        file rename $config_file.bak $config_file
+        assert_match {ERR Rewriting config file: *} $err
+    }
+} {} {external:skip}
+
 test {CONFIG REWRITE keeps a replicaof host with a newline on one line} {
     start_server {tags {"introspection"}} {
         set host "127.0.0.1 1\nmaxmemory 1234567\n#"
@@ -2120,7 +2150,7 @@ start_server {overrides {forkless-infrastructure-enabled yes} tags {"introspecti
             r flushall
             r set k v
             r config set rdb-key-save-delay 10000000
-            r config set bgsave-default-method $bgsave_type
+            r config set forkless-policy [expr {$bgsave_type eq "forkless" ? "prefer-forkless" : "require-fork"}]
             r bgsave
             wait_for_condition 1000 10 {
                 [s rdb_bgsave_in_progress] eq 1
@@ -2140,7 +2170,11 @@ start_server {overrides {forkless-infrastructure-enabled yes} tags {"introspecti
 
             r config set rdb-key-save-delay 0
             r flushall
-            wait_for_condition 1000 10 {
+            # The forkless save is only cleaned up after the 10s key delay
+            # (started at bgsave) ends, and then the close job and the 200ms
+            # cleanup tick run. The budget must cover that, not just the
+            # cleanup, so it is larger than the key delay.
+            wait_for_condition 3000 10 {
                 [s rdb_bgsave_in_progress] eq 0
             } else {
                 fail "bgsave did not stop in time"

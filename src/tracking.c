@@ -43,6 +43,8 @@
  * them when invalidation messages are received. */
 rax *TrackingTable = NULL;
 rax *PrefixTable = NULL;
+rax *PrefixesToBroadcast = NULL;      /* Prefixes with keys modified in the current
+                                         event loop cycle. */
 uint64_t TrackingTableTotalItems = 0; /* Total number of IDs stored across
                                          the whole tracking table. This gives
                                          a hint about the total memory we
@@ -194,6 +196,7 @@ void enableTracking(client *c, uint64_t redirect_to, struct ClientFlags options,
     if (TrackingTable == NULL) {
         TrackingTable = raxNew();
         PrefixTable = raxNew();
+        PrefixesToBroadcast = raxNew();
         TrackingChannelName = createStringObject("__redis__:invalidate", 20);
     }
 
@@ -227,17 +230,16 @@ void trackingRememberKeys(client *tracking, client *executing) {
     uint64_t caching_given = tracking->flag.tracking_caching;
     if ((optin && !caching_given) || (optout && caching_given)) return;
 
+    /* Shard channels are treated as special keys for client
+     * library to rely on `COMMAND` command to discover the node
+     * to connect to. These channels doesn't need to be tracked. */
+    if (executing->cmd->flags & CMD_PUBSUB) return;
+
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommandWithSpecs(executing->cmd, executing->argv, executing->argc, GET_KEYSPEC_DEFAULT, &result);
     if (!numkeys) {
         getKeysFreeResult(&result);
-        return;
-    }
-    /* Shard channels are treated as special keys for client
-     * library to rely on `COMMAND` command to discover the node
-     * to connect to. These channels doesn't need to be tracked. */
-    if (executing->cmd->flags & CMD_PUBSUB) {
         return;
     }
 
@@ -260,6 +262,12 @@ void trackingRememberKeys(client *tracking, client *executing) {
     }
     getKeysFreeResult(&result);
 }
+
+/* Under reply blocking, the replication offset of the write the messages
+ * sent now are about (LLONG_MAX: the current execution unit, not stamped
+ * yet), else -1. The message is held at it in the receiving client's output
+ * like a reply, see replyBlockingHoldPush(). */
+static long long tracking_push_hold_offset = -1;
 
 /* Given a key name, this function sends an invalidation message in the
  * proper channel (depending on RESP version: PubSub or Push message) and
@@ -304,6 +312,8 @@ void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
      * if redirection is active, and the connection we redirect to is
      * in Pub/Sub mode, we can support the feature with RESP 2 as well,
      * by sending Pub/Sub messages in the __redis__:invalidate channel. */
+    preExecutionOffsetPosition hold_pos = {0};
+    if (tracking_push_hold_offset != -1) replyBlockingBeforePush(c, &hold_pos);
     if (c->resp > 2) {
         addReplyPushLen(c, 2);
         addReplyBulkCBuffer(c, "invalidate", 10);
@@ -327,8 +337,27 @@ void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
         addReplyArrayLen(c, 1);
         addReplyBulkCBuffer(c, keyname, keylen);
     }
+    replyBlockingHoldPush(c, &hold_pos, tracking_push_hold_offset);
     updateClientMemUsageAndBucket(c);
     if (!old_flags.pushing) c->flag.pushing = 0;
+}
+
+typedef struct rememberKeyContext {
+    client *c;
+    char *keyname;
+    size_t keylen;
+} rememberKeyContext;
+
+static int trackingRememberKeyForPrefix(size_t prefix_len, void *data, void *context) {
+    rememberKeyContext *ctx = context;
+    bcastState *bs = data;
+    raxTryInsert(PrefixesToBroadcast, (unsigned char *)ctx->keyname, prefix_len, NULL, NULL);
+    /* We insert the client pointer as associated value in the radix
+     * tree. This way we know who was the client that did the last
+     * change to the key, and can avoid sending the notification in the
+     * case the client is in NOLOOP mode. */
+    raxInsert(bs->keys, (unsigned char *)ctx->keyname, ctx->keylen, ctx->c, NULL);
+    return 1;
 }
 
 /* This function is called when a key is modified in the server and in the case
@@ -338,20 +367,8 @@ void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
  * return to the event loop, we'll send invalidation messages to the
  * clients subscribed to each prefix. */
 void trackingRememberKeyToBroadcast(client *c, char *keyname, size_t keylen) {
-    raxIterator ri;
-    raxStart(&ri, PrefixTable);
-    raxSeek(&ri, "^", NULL, 0);
-    while (raxNext(&ri)) {
-        if (ri.key_len > keylen) continue;
-        if (ri.key_len != 0 && memcmp(ri.key, keyname, ri.key_len) != 0) continue;
-        bcastState *bs = ri.data;
-        /* We insert the client pointer as associated value in the radix
-         * tree. This way we know who was the client that did the last
-         * change to the key, and can avoid sending the notification in the
-         * case the client is in NOLOOP mode. */
-        raxInsert(bs->keys, (unsigned char *)keyname, keylen, c, NULL);
-    }
-    raxStop(&ri);
+    rememberKeyContext ctx = {c, keyname, keylen};
+    raxForEachPrefix(PrefixTable, (unsigned char *)keyname, keylen, trackingRememberKeyForPrefix, &ctx);
 }
 
 /* This function is called from signalModifiedKey() or other places in the server
@@ -503,6 +520,25 @@ void trackingInvalidateKeysOnFlush(int async) {
         TrackingTable = raxNew();
         TrackingTableTotalItems = 0;
     }
+}
+
+/* Reply blocking: the invalidations of a write that is not durable yet are
+ * written now, as stock Valkey does, but held in each receiving client's
+ * output at the write's offset, exactly like a reply. A client that reads the
+ * key after the write gets the invalidation first and the new value after it,
+ * and neither is sent before the write is durable. The offset is not known
+ * until the execution unit has propagated, so they are held at the
+ * placeholder, which the end of the unit stamps. */
+void trackingInvalidateKeyHeld(client *c, robj *keyobj) {
+    tracking_push_hold_offset = LLONG_MAX;
+    trackingInvalidateKey(c, keyobj, 1);
+    tracking_push_hold_offset = -1;
+}
+
+void trackingInvalidateKeysOnFlushHeld(int async) {
+    tracking_push_hold_offset = LLONG_MAX;
+    trackingInvalidateKeysOnFlush(async);
+    tracking_push_hold_offset = -1;
 }
 
 /* Maximum time in microseconds a single call to trackingLimitUsedSlots()
@@ -812,14 +848,22 @@ void trackingBroadcastInvalidationMessages(void) {
     raxIterator ri, ri2;
 
     /* Return ASAP if there is nothing to do here. */
-    if (TrackingTable == NULL || !server.tracking_clients) return;
+    if (TrackingTable == NULL || raxSize(PrefixesToBroadcast) == 0) return;
 
-    raxStart(&ri, PrefixTable);
+    /* Under reply blocking the keys were changed by writes that may not be
+     * durable yet. They all propagated before we got here (beforeSleep), so
+     * hold the messages at the current offset, as a reply would be. */
+    if (isPrimaryReplyBlockingEnabled()) tracking_push_hold_offset = server.primary_repl_offset;
+
+    raxStart(&ri, PrefixesToBroadcast);
     raxSeek(&ri, "^", NULL, 0);
 
     /* For each prefix... */
     while (raxNext(&ri)) {
-        bcastState *bs = ri.data;
+        void *result;
+        /* The prefix is gone if its last client stopped tracking it. */
+        if (!raxFind(PrefixTable, ri.key, ri.key_len, &result)) continue;
+        bcastState *bs = result;
 
         if (raxSize(bs->keys)) {
             /* Generate the common protocol for all the clients that are
@@ -854,6 +898,9 @@ void trackingBroadcastInvalidationMessages(void) {
         bs->keys = raxNew();
     }
     raxStop(&ri);
+    raxFree(PrefixesToBroadcast);
+    PrefixesToBroadcast = raxNew();
+    tracking_push_hold_offset = -1;
 }
 
 /* This is just used in order to access the amount of used slots in the

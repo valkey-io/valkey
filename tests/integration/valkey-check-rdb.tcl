@@ -3,6 +3,28 @@ proc get_function_code {args} {
 }
 
 tags {"check-rdb external:skip logreqres:skip"} {
+    # Legacy snapshot: "emptied" has no paths; "kept" contains p -> f = v.
+    test {RDB loading skips a legacy empty Path Hash} {
+        set server_path [tmpdir "server.rdb-path-hash-empty-key"]
+        exec cp tests/assets/path-hash-empty-key.rdb $server_path
+        start_server [list overrides [list dir $server_path dbfilename path-hash-empty-key.rdb]] {
+            r select 0
+            assert_equal 1 [r dbsize]
+            assert_equal 0 [r exists emptied]
+            assert_equal {v} [r phget kept p f]
+            verify_log_message 0 "*skipping empty key: emptied*" 0
+        }
+    }
+
+    foreach fixture {path-hash-empty-key.rdb corrupt_empty_keys.rdb} {
+        test "Check legacy empty containers: $fixture" {
+            set result [exec $::VALKEY_CHECK_RDB_BIN tests/assets/$fixture]
+            assert_match {*RDB looks OK!*} $result
+            set result [exec $::VALKEY_CHECK_RDB_BIN tests/assets/$fixture --stats --format info]
+            assert_match {*RDB looks OK!*} $result
+        }
+    }
+
     test {Check old valid RDB} {
         catch {
             exec $::VALKEY_CHECK_RDB_BIN tests/assets/encodings.rdb
@@ -61,6 +83,106 @@ tags {"check-rdb external:skip logreqres:skip"} {
             exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
         } result
         assert_match {*db.2.type.string.keys.total:0*} $result
+    }
+
+    test {Check RDB stats when a key precedes any SELECTDB} {
+        # String key "k" -> "v" without SELECTDB, EOF, zero checksum.
+        set rdb [tmpfile no-selectdb.rdb]
+        write_binary_file $rdb [binary format a9H* REDIS0009 00016b0176ff0000000000000000]
+        set status [catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
+        } result]
+        assert_equal 0 $status
+        assert_match {*db.0.type.string.keys.total:1*} $result
+    }
+
+    test {Check RDB with a DB ID too large for the stats} {
+        # SELECTDB 4294967295, string key "k" -> "v", EOF, zero checksum.
+        set rdb [tmpfile huge-selectdb.rdb]
+        write_binary_file $rdb [binary format a9H* REDIS0009 fe80ffffffff00016b0176ff0000000000000000]
+        set status [catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
+        } result options]
+        assert_equal 1 $status
+        set errorcode [dict get $options -errorcode]
+        assert_equal CHILDSTATUS [lindex $errorcode 0]
+        assert_equal 1 [lindex $errorcode 2]
+        assert_match {*Invalid DB ID 4294967295*} $result
+    }
+
+    test {Check RDB with a DB ID at the stats limit, with and without --stats} {
+        # SELECTDB 268435455 (INT_MAX / OBJ_TYPE_MAX), string key "k" -> "v",
+        # EOF, zero checksum. Without --stats the DB ID is valid.
+        set rdb [tmpfile stats-limit-selectdb.rdb]
+        write_binary_file $rdb [binary format a9H* REDIS0009 fe800fffffff00016b0176ff0000000000000000]
+        set status [catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb
+        } result]
+        assert_equal 0 $status
+        assert_match {*RDB looks OK!*} $result
+
+        # With --stats it would overflow the stats array size.
+        set status [catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb --stats --format info
+        } result options]
+        assert_equal 1 $status
+        set errorcode [dict get $options -errorcode]
+        assert_equal CHILDSTATUS [lindex $errorcode 0]
+        assert_equal 1 [lindex $errorcode 2]
+        assert_match {*DB ID 268435455 is too large for --stats (max 268435454)*} $result
+    }
+
+    test {Check RDB with an inline replication command} {
+        # A replica that loads a forkless sync from disk can save RDB_OPCODE_UPDATE (242)
+        # entries: SET k v as a RESP command, then EOF and a zero checksum.
+        set rdb [tmpfile inline-update.rdb]
+        write_binary_file $rdb [binary format a9ca*H* VALKEY081 242 "*3\r\n\$3\r\nSET\r\n\$1\r\nk\r\n\$1\r\nv\r\n" ff0000000000000000]
+        catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb
+        } result
+        assert_match {*RDB looks OK!*} $result
+    }
+
+    test {Check RDB rejects an inline replication command before version 81} {
+        set rdb [tmpfile inline-update-old.rdb]
+        write_binary_file $rdb [binary format a9ca*H* REDIS0011 242 "*3\r\n\$3\r\nSET\r\n\$1\r\nk\r\n\$1\r\nv\r\n" ff0000000000000000]
+        catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb
+        } result
+        assert_match {*--- RDB ERROR DETECTED ---*} $result
+        assert_no_match {*RDB looks OK*} $result
+    }
+
+    test {Check RDB with an inline replication command between keys} {
+        # SELECTDB 0, string key a=b, SET k v as a RESP command, string key c=d, EOF and a
+        # zero checksum. The checker must resume right after the command and read key c.
+        set rdb [tmpfile inline-update-mixed.rdb]
+        write_binary_file $rdb [binary format a9H*ca*H* VALKEY081 fe000001610162 242 "*3\r\n\$3\r\nSET\r\n\$1\r\nk\r\n\$1\r\nv\r\n" 0001630164ff0000000000000000]
+        set rc [catch {
+            exec $::VALKEY_CHECK_RDB_BIN $rdb
+        } result]
+        assert_equal 0 $rc
+        assert_match {*RDB looks OK!*} $result
+        assert_match {*2 keys read*} $result
+    }
+
+    test {Check RDB rejects a malformed or truncated inline replication command} {
+        # A RESP reply instead of a command array, then EOF and a zero checksum.
+        set rdb [tmpfile inline-update-bad.rdb]
+        write_binary_file $rdb [binary format a9ca*H* VALKEY081 242 "+OK\r\n" ff0000000000000000]
+        assert_equal 1 [catch {exec $::VALKEY_CHECK_RDB_BIN $rdb} result]
+        assert_match {*--- RDB ERROR DETECTED ---*} $result
+        assert_match {*Malformed inline replication command in RDB*} $result
+        assert_match {*While doing: read-inline-command*} $result
+        assert_no_match {*Invalid object type*} $result
+        assert_no_match {*RDB looks OK*} $result
+
+        # The file ends inside the command.
+        set rdb [tmpfile inline-update-trunc.rdb]
+        write_binary_file $rdb [binary format a9ca* VALKEY081 242 "*3\r\n\$3\r\nSET\r\n\$1\r\nk"]
+        assert_equal 1 [catch {exec $::VALKEY_CHECK_RDB_BIN $rdb} result]
+        assert_match {*Unexpected EOF reading RDB file*} $result
+        assert_no_match {*RDB looks OK*} $result
     }
 }
 

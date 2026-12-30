@@ -126,3 +126,9 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "2013, Google Inc."
 SPDX-License-Identifier = "Apache-2.0"
 SPDX-FileComment = "Development/testing dependency only. Not present in compiled binaries."
+
+[[annotations]]
+path = ["docs/**", ".config/spellchecker-wordlist.txt"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2024-present, Valkey contributors", "2009-2014, Salvatore Sanfilippo"]
+SPDX-License-Identifier = "CC-BY-SA-4.0"

@@ -197,7 +197,7 @@ again:
         if (combine) {
             if (init_this_loop) {
                 init_start = _ustime();
-                crc64_combine(UINT64_C(0xdeadbeefdeadbeef), UINT64_C(0xfeebdaedfeebdaed), INIT_SIZE, BENCH_RPOLY, 64);
+                crc64_init(); /* Builds the table for combining. */
                 init_end = _ustime();
                 init_end -= init_start;
                 init_end *= 1000;

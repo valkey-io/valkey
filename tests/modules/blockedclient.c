@@ -20,9 +20,10 @@ extern int VM_ReplyRaw(ValkeyModuleCtx *ctx, const char *proto, size_t proto_len
 #define ValkeyModule_CallArgvAbort VM_CallArgvAbort
 #define ValkeyModule_ReplyRaw VM_ReplyRaw
 
-/* used to test processing events during slow bg operation */
-static volatile int g_slow_bg_operation = 0;
-static volatile int g_is_in_slow_bg_operation = 0;
+/* used to test processing events during slow bg operation
+ * accessed in main thread via yield */
+static int g_slow_bg_operation = 0;
+static int g_is_in_slow_bg_operation = 0;
 
 void *sub_worker(void *arg) {
     // Get module context

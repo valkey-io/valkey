@@ -17,7 +17,7 @@
 
 [Unit]
 Description=Valkey data structure server
-Documentation=https://github.com/valkey-io/valkey-doc
+Documentation=https://valkey.io/topics/
 #Before=your_application.service another_example_application.service
 #AssertPathExists=/var/lib/valkey
 Wants=network-online.target

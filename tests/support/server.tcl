@@ -14,8 +14,17 @@ proc start_server_error {executable config_file error} {
     send_data_packet $::test_server_fd err $err
 }
 
+# Tell kill_server that this server was killed with SIGKILL. Valgrind writes
+# its leak summary only on a normal exit, so the summary check cannot pass for
+# it. The error patterns are still checked. The level works as in srv: 0 is the
+# server started last, -1 the one that encloses it.
+proc mark_sigkilled_server {{level 0}} {
+    lset ::servers end+$level [dict replace [lindex $::servers end+$level] skipvalgrindsummary 1]
+}
+
 proc check_valgrind_errors srv {
-    set res [find_valgrind_errors [dict get $srv stderr] true]
+    set on_termination [expr {![dict exists $srv skipvalgrindsummary]}]
+    set res [find_valgrind_errors [dict get $srv stderr] $on_termination]
     if {$res != ""} {
         send_data_packet $::test_server_fd err "Valgrind error: $res\n"
         if {$::dump_logs} {
@@ -307,8 +316,9 @@ proc tags_acceptable {tags err_return} {
 # doesn't really belong here, but highly coupled to code in start_server
 proc tags {tags code} {
     # If we 'tags' contain multiple tags, quoted and separated by spaces,
-    # we want to get rid of the quotes in order to have a proper list
-    set tags [string map { \" "" } $tags]
+    # we want to get rid of the quotes in order to have a proper list.
+    # Flatten it so {"a b"} and [list "a b"] both yield two tags.
+    set tags [concat {*}[string map { \" "" } $tags]]
     check_subtags $tags
     set ::tags [concat $::tags $tags]
     if {![tags_acceptable $::tags err]} {
@@ -350,12 +360,12 @@ proc spawn_server {executable config_file stdout stderr args} {
     if {$::valgrind} {
         set pid [exec valgrind --fair-sched=try --track-origins=yes --trace-children=yes --suppressions=[pwd]/src/valgrind.sup --show-reachable=no --show-possibly-lost=no --leak-check=full {*}$cmd >> $stdout 2>> $stderr &]
     } elseif ($::stack_logging) {
-        set pid [exec /usr/bin/env MallocStackLogging=1 MallocLogFile=/tmp/malloc_log.txt {*}$cmd >> $stdout 2>> $stderr &]
+        set pid [exec env MallocStackLogging=1 MallocLogFile=/tmp/malloc_log.txt {*}$cmd >> $stdout 2>> $stderr &]
     } else {
         # ASAN_OPTIONS environment variable is for address sanitizer. If a test
         # tries to allocate huge memory area and expects allocator to return
         # NULL, address sanitizer throws an error without this setting.
-        set pid [exec /usr/bin/env ASAN_OPTIONS=allocator_may_return_null=1 {*}$cmd >> $stdout 2>> $stderr &]
+        set pid [exec env ASAN_OPTIONS=allocator_may_return_null=1 {*}$cmd >> $stdout 2>> $stderr &]
     }
 
     if {$::wait_server} {
@@ -522,8 +532,9 @@ proc start_server {options {code undefined}} {
             }
             "tags" {
                 # If we 'tags' contain multiple tags, quoted and separated by spaces,
-                # we want to get rid of the quotes in order to have a proper list
-                set tags [string map { \" "" } $value]
+                # we want to get rid of the quotes in order to have a proper list.
+                # Flatten it so {"a b"} and [list "a b"] both yield two tags.
+                set tags [concat {*}[string map { \" "" } $value]]
                 check_subtags $tags
                 set ::tags [concat $::tags $tags]
             }
@@ -898,6 +909,8 @@ proc restart_server {level wait_ready rotate_logs {reconnect 1} {shutdown sigter
 
     # update the pid in the servers list
     dict set srv "pid" $pid
+    # The flag described the killed process, not this new one.
+    dict unset srv skipvalgrindsummary
     # re-set $srv in the servers list
     lset ::servers end+$level $srv
 

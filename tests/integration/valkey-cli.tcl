@@ -150,8 +150,11 @@ start_server {tags {"cli logreqres:skip"}} {
     # Takes pairs of a pattern to wait for in the output and the input to send
     # then. Returns the output matched by the last pattern.
     proc run_cli_in_terminal {cols args} {
-        set cli [join [valkeycli [srv host] [srv port] "-n $::dbnum"]]
-        set cmd "stty cols $cols; TERM=xterm VALKEYCLI_HISTFILE=/dev/null exec $cli"
+        set cli {}
+        foreach arg [valkeycli [srv host] [srv port] "-n $::dbnum"] {
+            append cli " '[string map {' '\\''} $arg]'"
+        }
+        set cmd "stty cols $cols; TERM=xterm VALKEYCLI_HISTFILE=/dev/null exec$cli"
         if {$::tcl_platform(os) eq {Linux}} {
             set fd [open [list | script -qec $cmd /dev/null] r+]
         } else {
@@ -175,20 +178,24 @@ start_server {tags {"cli logreqres:skip"}} {
 
     if {[auto_execok script] ne {} && $::tcl_platform(os) in {Linux Darwin FreeBSD}} {
         test "Interactive CLI: wrapping a line with multi-byte characters doesn't erase the previous line" {
+            test_defer {r del tmp:wrap}
             # The words are all 4 columns wide. The cursor has to move up the same
             # number of times as with the ASCII one, or it erases the lines above.
             # Written as UTF-8 bytes, since Tcl 8 has no characters outside the BMP.
-            foreach word [list cafe "caf\xc3\xa9" "\xe6\x97\xa5\xe6\x9c\xac" "cafe\xcc\x81" "\xf0\x9f\x98\x80zz"] {
+            set words [list cafe "caf\xc3\xa9" "\xe6\x97\xa5\xe6\x9c\xac" "cafe\xcc\x81" "\xf0\x9f\x98\x80zz" \
+                "\xe0\xb8\x97\xe0\xb8\xb5\xe0\xb9\x88zzz" "\xe2\x9c\x85zz"]
+            foreach word $words {
                 set line "SET tmp:wrap \"$word [string repeat x 40]\""
                 set out [run_cli_in_terminal 41 {> $} "$line\r" {OK\r\n} "\x04"]
                 assert_equal "$word [string repeat x 40]" [r get tmp:wrap]
                 lappend moves [regexp -all {\x1b\[1A} $out]
             }
             assert_morethan [lindex $moves 0] 0
-            assert_equal [lrepeat 5 [lindex $moves 0]] $moves
+            assert_equal [lrepeat [llength $words] [lindex $moves 0]] $moves
         }
 
         test "Interactive CLI: move and delete by multi-byte characters" {
+            test_defer {r del tmp:edit}
             set e "\xc3\xa9"
             set left "\x1b\[D"
             set right "\x1b\[C"
@@ -197,6 +204,10 @@ start_server {tags {"cli logreqres:skip"}} {
             set keys "1${e}2$e$e\x7f$left$left\x7f$right$del"
             run_cli_in_terminal 80 {> $} "SET tmp:edit $keys\r" {OK\r\n} "\x04"
             assert_equal 12 [r get tmp:edit]
+
+            # An invalid sequence is deleted byte by byte.
+            run_cli_in_terminal 80 {> $} "SET tmp:edit 34\xe0\x80\x80\x7f\x7f\x7f\r" {OK\r\n} "\x04"
+            assert_equal 34 [r get tmp:edit]
         }
     }
 

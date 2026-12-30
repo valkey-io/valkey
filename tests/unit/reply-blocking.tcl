@@ -3491,6 +3491,9 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
     test "A forced AOF flush honors the hard timeout while a hung offloaded write is in flight" {
         r config set aof-offload-write-timeout {100 1000}
+        # Pause cron so the serverCron() watchdog cannot exit the server on its
+        # own: the exit must come from the forced flush's drain loop.
+        r debug pause-cron 1
         # The next offloaded write takes 10s, like a hung disk.
         r debug aof-flush-sleep 10000000
         set w [valkey_deferring_client]

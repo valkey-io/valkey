@@ -3865,7 +3865,7 @@ int VM_Replicate(ValkeyModuleCtx *ctx, const char *cmdname, const char *fmt, ...
         aofMarkReplOffsetDiverged();
     }
 
-    alsoPropagate(ctx->client->db->id, argv, argc, target, slot);
+    alsoPropagateModule(ctx->client->db->id, argv, argc, target, slot);
 
     /* Release the argv. */
     for (j = 0; j < argc; j++) decrRefCount(argv[j]);

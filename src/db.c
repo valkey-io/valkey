@@ -233,6 +233,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
+    bgIteration_keyAdded(db->id, val);
     signalKeyAsReady(db, key, val->type);
     notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
     *valref = val;
@@ -695,9 +696,6 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
         return -1;
     }
 
-    /* bgIteration must be notified for flushall. */
-    if (dbnum == -1) bgIteration_flushall();
-
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
 
@@ -715,6 +713,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     }
 
     /* Empty the database structure. */
+    bgIteration_flushdb(dbnum);
     removed = emptyDbStructure(server.db, dbnum, async, callback);
 
     if (hotkeysEnabled()) {
@@ -1912,7 +1911,7 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
     /* The old main DB stops being the active keyspace here. Synchronously tear
      * down any background iterators (e.g. a forkless save) borrowing live
      * references into it, before the old keyspace is handed off to be freed. */
-    bgIteration_flushall();
+    bgIteration_flushdb(-1);
 
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;

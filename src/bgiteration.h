@@ -291,6 +291,10 @@ bool bgIteration_iterationActive(void);
 void bgIteration_beforeSleep(void);
 
 
+/* Record an insertion before keyspace notifications can run nested commands. */
+void bgIteration_keyAdded(int dbid, dbEntry *de);
+
+
 /* Notify bgIteration that a key is about to be deleted.  This call must happen before the removal
  * from the main dictionary.  In Valkey, key deletion can occur in a READ command if the key is
  * expired.  Note that this notification is more about status than memory.  Since the dbEntry is a
@@ -299,10 +303,8 @@ void bgIteration_beforeSleep(void);
 void bgIteration_keyDelete(int dbid, const_sds key);
 
 
-/* Iteration needs to know if a FLUSHALL is being performed.  For normal clients, this comes through
- * the standard "blockClientIfRequired" interface.  This interface is for cases where Valkey
- * performs the FLUSHALL operation independently of clients (e.g. when syncing with master). */
-void bgIteration_flushall(void);
+/* Notify iterators before emptying one database, or all databases for dbid -1. */
+void bgIteration_flushdb(int dbid);
 
 
 /* Iteration needs to know about every SWAPDB, including ones that are not replicated (e.g. a script
@@ -348,11 +350,17 @@ bool bgIteration_blockClientIfRequired(client *c);
  * which are interested in the replication feed.  It is required that all commands have been passed
  * through bgIteration_blockClientIfRequired(), however, it is permitted that the command can be
  * re-written for propagation. */
+#define BGITER_MODULE_EFFECT (1 << 0)
+#define BGITER_TRANSACTION (1 << 1)
 void bgIteration_handleCommandReplication(
     int dbid,
     struct serverCommand *cmd,
     int argc,
-    robj **argv);
+    robj **argv,
+    int flags);
+
+/* Finish transaction framing and release call-local state after all callbacks return. */
+void bgIteration_endExecutionUnit(void);
 
 
 /* The memory that bgIteration uses while temporarily buffering replication data is not included in

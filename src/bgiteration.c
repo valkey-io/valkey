@@ -92,33 +92,6 @@ static bool getTargetDbIdForCopyCommand(int argc, robj **argv, int selected_dbid
     return true;
 }
 
-/* Get parameters for the SELECT command.
- * The optional permission_client allows for checking of a client's permission for select.
- * Returns true if command would be executed. */
-static bool getParamsForSelect(int argc, robj **argv, client *permission_client, int *dbid_p) {
-    static struct serverCommand *select_cmd = NULL;
-
-    // We don't need to check permissions in the replication phase
-    if (permission_client != NULL) {
-        if (select_cmd == NULL) {
-            select_cmd = lookupCommandByCString("select");
-            serverAssert(select_cmd != NULL);
-        }
-
-        int idxptr;
-        if (ACLCheckAllUserCommandPerm(permission_client->user, select_cmd, argv, argc,
-                                       permission_client->db->id, &idxptr) != ACL_OK) return false;
-    }
-
-    long long dbid;
-    if (argc != 2) return false;
-    if (getLongLongFromObject(argv[1], &dbid) != C_OK) return false;
-    if (dbid < 0 || dbid >= server.dbnum) return false;
-
-    *dbid_p = (int)dbid;
-    return true;
-}
-
 static void pauseRehashForKvsHashtable(kvstore *kvs, int didx) {
     hashtable *ht = kvstoreGetHashtable(kvs, didx);
     if (ht != NULL) hashtablePauseRehashing(ht);
@@ -320,11 +293,20 @@ struct genericIterator {
 };
 
 
-typedef enum {
-    BGITER_TX_NONE,
-    BGITER_TX_PENDING,
-    BGITER_TX_OPEN
-} bgIteratorTxState;
+/* Creations awaiting propagation, newest first. A call can consume only
+ * entries pushed since it started, including its non-propagating children. */
+typedef struct bgNewKey {
+    struct bgNewKey *next;
+    sds key;
+    int dbid;
+    int depth;
+} bgNewKey;
+
+typedef struct {
+    bgNewKey *previous_keys;
+    int execution_nesting;
+    bool replicate;
+} bgCallState;
 
 /* This struct is used across threads.  Unless otherwise noted, the fields are initialized at
  *  iterator creation (within the main thread) and are read-only by the client thread. */
@@ -364,17 +346,11 @@ struct bgIterator {
     volatile bool terminated;
 
     bool cur_cmd_may_replicate; // Running decision while expediting writes in the execution unit
-    vector replicate_by_depth;  // Decision made before each active call() mutated its keys
-    bgIteratorTxState tx_state; // Per-iterator MULTI/EXEC framing state
+    vector calls;               // bgCallState for each active call()
+    bgNewKey *new_keys;         // Creations this iterator has yet to account for
+    bool tx_open;               // A MULTI has been sent to this iterator
 
-    /* When a key is deleted (expire/evict):
-     *   1. bgIteration_keyDelete() is called
-     *   2. the key is physically deleted
-     *   3. replication is generated
-     * At replication time (step 3) we need to know whether each iterator had already processed the
-     * deleted key.  keyDelete() removes the dbEntry from early_iterate_entries immediately (step 1)
-     * to avoid a dangling pointer.  This flag records if the entry was in early_iterate_entries. */
-    bool last_key_delete_was_early; // Used only in main thread during command processing
+    rax *early_names;               // Early keys deleted or explicitly replayed in this execution unit
     unsigned long added_since_feed; // Items queued outside of feedIterator since its last call
 
     // Variables maintaining runtime statistics
@@ -411,51 +387,6 @@ static dict *nameToIterator; // bgIterator->name -> bgIterator
 // Global, across all iterators, dict contains a dbEntry pointer -> ref count
 static dict *inUseEntries; // dbEntry -> ref count
 
-/* A module may create keys in several DBs via VM_Call and propagate only
- * the enclosing command. Keep each missing key until its creation propagates. */
-typedef struct {
-    int dbid;
-    int depth;
-    sds key;
-} bgMissingKey;
-
-static hashtable *curCmdMissingKeys; // Set of (dbid, key)
-
-static uint64_t missingKeyHash(const void *ptr) {
-    const bgMissingKey *entry = ptr;
-    /* SWAPDB changes the DB IDs in place. */
-    return dictSdsHash(entry->key);
-}
-
-static int missingKeyCompare(const void *a, const void *b) {
-    const bgMissingKey *left = a, *right = b;
-    return left->dbid == right->dbid && dictSdsKeyCompare(left->key, right->key);
-}
-
-static void freeMissingKey(void *ptr) {
-    bgMissingKey *entry = ptr;
-    sdsfree(entry->key);
-    zfree(entry);
-}
-
-static hashtableType missingKeyType = {
-    .hashFunction = missingKeyHash,
-    .keyCompare = missingKeyCompare,
-    .entryDestructor = freeMissingKey};
-
-static void rememberMissingKey(int dbid, const_sds key, int depth) {
-    bgMissingKey lookup = {.dbid = dbid, .key = (sds)key};
-    bgMissingKey *entry;
-    hashtablePosition pos;
-    if (hashtableFindPositionForInsert(curCmdMissingKeys, &lookup, &pos, (void **)&entry)) {
-        entry = zmalloc(sizeof(*entry));
-        entry->dbid = dbid;
-        entry->key = sdsdup(key);
-        hashtableInsertAtPosition(curCmdMissingKeys, entry, &pos);
-    }
-    entry->depth = depth;
-}
-
 /* A counter of the total amount of memory used for buffered replication data.  This amount is
  * excluded when computing the need for evictions. */
 static ssize_t bufferedReplicationBytes;
@@ -476,6 +407,10 @@ static uint32_t bgIteration_epoch = 1;
 /* Outermost active call() that determined replication flags. A read outside
  * any write can still propagate a lazy expiry without those flags. */
 static int firstWriteDepth;
+
+/* Last propagated DB in an execution unit containing EXEC or a script. Each
+ * iterator opens its own MULTI on the first effect it actually needs. */
+static int transactionDb = -1;
 
 
 /* BgIteration debug captures BgIteration activity to a large sds buffer.  When an iterator is
@@ -934,6 +869,14 @@ static void returnCurrentItemToMainThread(bgIterator *it) {
  *                        Background Iterator (private)
  * ============================================================================================= */
 
+static void popNewKey(bgIterator *it) {
+    bgNewKey *entry = it->new_keys;
+    it->new_keys = entry->next;
+    sdsfree(entry->key);
+    zfree(entry);
+}
+
+
 static void bgIteratorRelease(bgIterator *it) {
     serverAssert(hasMainThreadExclusivity());
     serverAssert(it->current_item == NULL);
@@ -942,10 +885,7 @@ static void bgIteratorRelease(bgIterator *it) {
 
     dictDelete(nameToIterator, it->name);
     listDelNode(allIterators, listSearchKey(allIterators, it));
-    if (!bgIteration_iterationActive()) {
-        hashtableEmpty(curCmdMissingKeys, NULL);
-        firstWriteDepth = 0;
-    }
+    if (!bgIteration_iterationActive()) firstWriteDepth = 0;
 
     mutexQueueRelease(it->items_for_iterator);
     it->items_for_iterator = NULL;
@@ -958,7 +898,9 @@ static void bgIteratorRelease(bgIterator *it) {
 
     hashtableRelease(it->early_iterate_entries);
     it->early_iterate_entries = NULL;
-    vectorCleanup(&it->replicate_by_depth);
+    while (it->new_keys) popNewKey(it);
+    vectorCleanup(&it->calls);
+    if (it->early_names) raxFree(it->early_names);
 
     sdsfree(it->name);
     zfree(it);
@@ -1346,10 +1288,8 @@ static bool expediteKeysForWrite(bgIterator *it,
                 sds key = objectGetVal(oKey);
                 dbEntry *de = (server.db[dbid]) ? dbFind(server.db[dbid], key) : NULL;
                 if (de == NULL) {
-                    /* EXEC revisits each write before execution. Collecting the
-                     * whole transaction here would rescan it on every propagation. */
-                    if (replMode != BGITER_REPL_EXEC_SCAN) rememberMissingKey(dbid, key, server.in_call + 1);
-                    someIterated = true; // Only this command's missing keys count.
+                    /* A prior DEL in an unreplicated EXEC can leave a future key missing. */
+                    if (replMode != BGITER_REPL_KEEP || iteratorHasPassedKey(it, dbid, key, NULL)) someIterated = true;
                     continue;
                 }
                 if (iteratorHasPassedKey(it, dbid, key, de)) {
@@ -1363,10 +1303,10 @@ static bool expediteKeysForWrite(bgIterator *it,
                 }
             }
 
-            /* Scripts and modules can access undeclared keys. Decide before
-             * execution, then keep EXEC's decision even for recreated keys. */
+            /* Force scripts and queued modules during preflight. Actual execution can
+             * discover a passed key in a different DB if SELECT permissions changed. */
             bool force = isScriptCallWriteCmd(cmd) || (replMode == BGITER_REPL_EXEC_SCAN && (cmd->flags & CMD_MODULE));
-            if (!it->completed && !it->terminated && replMode != BGITER_REPL_KEEP && (force || someIterated)) {
+            if (!it->completed && !it->terminated && ((force && replMode != BGITER_REPL_KEEP) || someIterated)) {
                 it->cur_cmd_may_replicate = true;
             }
             if (it->cur_cmd_may_replicate) {
@@ -1718,10 +1658,9 @@ static void setReplicationFlagForIterators(bool replicate) {
 }
 
 
-static bool commandMayReplicate(bgIterator *it) {
+static bgCallState *currentCallState(bgIterator *it) {
     uint32_t depth = server.in_call - 1;
-    vector *flags = &it->replicate_by_depth;
-    return depth < vectorLen(flags) && *(bool *)vectorGet(flags, depth);
+    return depth < vectorLen(&it->calls) ? vectorGet(&it->calls, depth) : NULL;
 }
 
 
@@ -1729,67 +1668,25 @@ static bool commandMayReplicate(bgIterator *it) {
  * its own independent decision outside EXEC. Neither can change how we
  * propagate a command that has already run. call() increments in_call after
  * the blocking check, so slot D is read at propagation depth D + 1. */
-static void saveReplicationFlags(bool fromParent) {
+static void saveCallState(bool fromParent) {
     uint32_t depth = server.in_call;
     listIter li;
     listNode *node;
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
-        bool replicate = fromParent ? commandMayReplicate(it) : it->cur_cmd_may_replicate;
-        vector *flags = &it->replicate_by_depth;
-        while (vectorLen(flags) <= depth) *(bool *)vectorPush(flags) = false;
-        *(bool *)vectorGet(flags, depth) = replicate;
+        /* Discard creations left by a previous outermost write that never propagated. */
+        if (firstWriteDepth == server.in_call + 1) {
+            while (it->new_keys) popNewKey(it);
+        }
+        bgCallState *parent = fromParent ? currentCallState(it) : NULL;
+        bool replicate = fromParent ? (parent && parent->replicate) : it->cur_cmd_may_replicate;
+        while (vectorLen(&it->calls) <= depth) *(bgCallState *)vectorPush(&it->calls) = (bgCallState){0};
+        bgCallState *state = vectorGet(&it->calls, depth);
+        state->replicate = replicate;
+        state->previous_keys = it->new_keys;
+        state->execution_nesting = server.execution_nesting + 1;
     }
-}
-
-
-static void resetReplicationFlagForIterators(client *c) {
-    /* For any given command, the command may or may not need to be replicated based on the status
-     * and flags of each iterator.  Furthermore, if a command does need to be replicated, this
-     * replication must occur for an entire atomic unit; we can't replicate only part of a script
-     * or multi/exec.
-     * This function is the only place where the replication flag is cleared. */
-
-    if (c->flag.multi || c->flag.script) {
-        /* REGARDING MULTI/EXEC
-         * --------------------
-         * When processing a MULTI/EXEC, blockClientIfRequired is called first for the MULTI.  Then,
-         * all of the commands are queued up in server.c:processCommand().  It's only when EXEC is
-         * encountered, that server.c:call() is fired to begin execution.
-         *
-         * AFTER the EXEC is processed by call(), then each of the commands in the MULTI/EXEC block
-         * will be processed through call().
-         *
-         * If write commands are present, MULTI & EXEC will be passed to the replication stream
-         * before/after the transaction commands.  Note that MULTI & EXEC are not actually
-         * "executed" at the time when their replication is passed to the replication stream.
-         *
-         * Example:  MULTI; SET A B; EXEC
-         *  1. blockClientIfRequired() called for MULTI.  MULTI flag IS NOT set.  (Won't block.)
-         *  2. blockClientIfRequired() called for EXEC.  MULTI flag IS set.  (Might block.)
-         *  3. blockClientIfRequired() called for SET.  MULTI flag IS set.  (Won't block.)
-         *  4. handleCommandReplication() is called for MULTI.
-         *  5. handleCommandReplication() is called for SET.
-         *  6. handleCommandReplication() is called for EXEC.
-         *
-         * The decision is made at EXEC. Nested VM_Call clients must preserve it too,
-         * even though they don't have the MULTI flag. */
-
-        /* REGARDING SCRIPTS
-         * -----------------
-         * When processing a script, blockClientIfRequired is called first for the EVAL/EVALSHA/FCALL.
-         * Then, all of the commands are processed using a special script client.  The script
-         * client has the CLIENT_SCRIPT flag set.  For scripts, the replication flag is set when
-         * processing the EVAL/EVALSHA/FCALL and should not be cleared when executing individual
-         * commands in the script. */
-
-        /* If it's the EXEC command, we fall through and clear the flag below.  But for all other
-         *  commands within the transaction, we don't clear the flag. */
-        if (c->cmd->proc != execCommand) return;
-    }
-
-    setReplicationFlagForIterators(false);
 }
 
 
@@ -1798,24 +1695,19 @@ static void handleSwapdb(int db1, int db2) {
     serverAssert(bgIteration_iterationActive());
     serverAssert(!server.cluster_enabled);
 
-    /* A key deleted before the swap is still missing in the same keyspace. */
-    hashtableIterator hi;
-    bgMissingKey *entry;
-    hashtableInitIterator(&hi, curCmdMissingKeys, 0);
-    while (hashtableNext(&hi, (void **)&entry)) {
-        if (entry->dbid == db1)
-            entry->dbid = db2;
-        else if (entry->dbid == db2)
-            entry->dbid = db1;
-    }
-    hashtableCleanupIterator(&hi);
-
     listIter li;
     listNode *node;
     listRewind(allIterators, &li);
     while ((node = listNext(&li)) != NULL) {
         bgIterator *it = listNodeValue(node);
         if (it->completed || it->terminated) continue;
+
+        for (bgNewKey *entry = it->new_keys; entry; entry = entry->next) {
+            if (entry->dbid == db1)
+                entry->dbid = db2;
+            else if (entry->dbid == db2)
+                entry->dbid = db1;
+        }
 
         // Let the iterator internal mechanism know
         it->keyset_iter->swapDb(it->keyset_iter, db1, db2);
@@ -1870,6 +1762,18 @@ static void handleFlushdb(int dbid) {
              * iteration, knowing that a replication client will also receive the FLUSHDB on the
              * replication stream.  There's no need to worry about the items themselves.  Since
              * we've incremented the refcount, the items still in queue won't be physically deleted. */
+
+            /* A bulk flush bypasses keyDelete. Forget pointers while the entries
+             * are still live, before the allocator can reuse their addresses. */
+            if (server.db[dbid] && dbSize(server.db[dbid])) {
+                hashtableIterator hi;
+                hashtableInitIterator(&hi, it->early_iterate_entries, HASHTABLE_ITER_SAFE);
+                dbEntry *de;
+                while (hashtableNext(&hi, (void **)&de)) {
+                    if (dbFind(server.db[dbid], objectGetKey(de)) == de) hashtableDelete(it->early_iterate_entries, de);
+                }
+                hashtableCleanupIterator(&hi);
+            }
 
             // Send a flushdb event to notify the client
             if (BGITERATION_DEBUG) {
@@ -1974,7 +1878,7 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
             /* A queued ACL SETUSER can restore permission before SWAPDB runs.
              * Use the current ACL only to predict the DB mapping. */
             setReplicationFlagForIterators(true);
-            if (ACLCheckAllUserCommandPerm(c->user, cmd, argv, argc, c->db->id, &idx) != ACL_OK) continue;
+            if (ACLCheckAllUserCommandPerm(c->user, cmd, argv, argc, curDb, &idx) != ACL_OK) continue;
             if (cur_to_orig_db == NULL) {
                 cur_to_orig_db = zmalloc(sizeof(int) * server.dbnum);
                 for (int i = 0; i < server.dbnum; i++) cur_to_orig_db[i] = i;
@@ -1986,8 +1890,9 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
         }
 
         if (cmd->proc == selectCommand) {
-            int id;
-            if (getParamsForSelect(argc, argv, c, &id)) {
+            int id, idx;
+            if (argc == 2 && getDbIdFromRobj(argv[1], &id) &&
+                ACLCheckAllUserCommandPerm(c->user, cmd, argv, argc, curDb, &idx) == ACL_OK) {
                 curDb = id;
             }
             continue;
@@ -2073,9 +1978,10 @@ static bgIterator *bgIteratorCreate(const char *name,
     it->completed = false;
     it->terminated = false;
     it->cur_cmd_may_replicate = false;
-    vectorInit(&it->replicate_by_depth, 0, sizeof(bool));
-    it->tx_state = BGITER_TX_NONE;
-    it->last_key_delete_was_early = false;
+    vectorInit(&it->calls, 0, sizeof(bgCallState));
+    it->new_keys = NULL;
+    it->tx_open = false;
+    it->early_names = NULL;
     it->added_since_feed = 0;
 
     it->dbentries_queued = 0;
@@ -2284,8 +2190,6 @@ void bgIteration_init(void) {
     inUseEntries = dictCreate(&dictEntryPtrDictType);
     serverAssert(inUseEntries != NULL);
 
-    curCmdMissingKeys = hashtableCreate(&missingKeyType);
-
     bufferedReplicationBytes = 0;
 
     if (BGITERATION_DEBUG) {
@@ -2304,6 +2208,33 @@ bool bgIteration_iterationActive(void) {
 void bgIteration_beforeSleep(void) {
     if (!bgIteration_iterationActive()) return;
     receiveItemsBackFromIterators(false);
+}
+
+
+/* A name can outlive several dbEntry generations before propagation. Use
+ * the original DB so pending effects follow SWAPDB. An explicit effect may
+ * also precede the module's local mutation. */
+static sds earlyKeyName(bgIterator *it, int dbid, const_sds key) {
+    int orig = it->keyset_iter->originalDb(it->keyset_iter, dbid);
+    return sdscatlen(sdsnewlen(&orig, sizeof(orig)), key, sdslen(key));
+}
+
+static bool rememberedEarlyKey(bgIterator *it, int dbid, const_sds key, void **effect) {
+    if (!it->early_names) return false;
+    sds name = earlyKeyName(it, dbid, key);
+    bool found = raxFind(it->early_names, (unsigned char *)name, sdslen(name), effect);
+    sdsfree(name);
+    return found;
+}
+
+static void rememberEarlyKey(bgIterator *it, int dbid, const_sds key, bool effect) {
+    if (!it->early_names) it->early_names = raxNew();
+    sds name = earlyKeyName(it, dbid, key);
+    if (effect)
+        raxInsert(it->early_names, (unsigned char *)name, sdslen(name), (void *)1, NULL);
+    else
+        raxTryInsert(it->early_names, (unsigned char *)name, sdslen(name), NULL, NULL);
+    sdsfree(name);
 }
 
 
@@ -2334,22 +2265,54 @@ void bgIteration_keyDelete(int dbid, const_sds key) {
             }
         }
 
-        /* Since the key is being removed from the main dictionary, also remove it from the
-         * early_iterate_entries (if it was there) and save the early iterate status for use during
-         * the replication of the DEL. */
-        it->last_key_delete_was_early = hashtableDelete(it->early_iterate_entries, de);
+        if (hashtableDelete(it->early_iterate_entries, de) && (it->iteration_flags & BGITERATOR_FLAG_REPLICATION)) {
+            rememberEarlyKey(it, dbid, key, false);
+        }
     }
-
-    /* We might be within the context of a command execution.  This happens if the key is found to
-     * be expired when attempting to execute the command.  In this case, we should treat the key as
-     * missing.  If the key exists after the command executes, we can treat it like a new key. */
-    if (server.in_call) rememberMissingKey(dbid, key, server.in_call);
 }
 
 
 // PUBLIC API
-void bgIteration_flushall(void) {
-    handleFlushdb(-1);
+void bgIteration_keyAdded(int dbid, dbEntry *de) {
+    if (!bgIteration_iterationActive()) return;
+
+    sds key = objectGetKey(de);
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgIterator *it = listNodeValue(node);
+        if (!(it->iteration_flags & BGITERATOR_FLAG_REPLICATION) || it->completed || it->terminated ||
+            !it->keyset_iter->isKeyInScope(it->keyset_iter, key)) continue;
+
+        /* A module has already emitted an effect on the previous generation.
+         * We cannot tell if replay or the snapshot should supply this later
+         * insertion, including when it comes from a timer outside call(). */
+        void *effect;
+        if (rememberedEarlyKey(it, dbid, key, &effect) && effect &&
+            !it->keyset_iter->hasPassedItem(it->keyset_iter, key, dbid)) {
+            bgIteratorTerminate(it);
+            continue;
+        }
+        if (!firstWriteDepth || server.in_call < firstWriteDepth) continue;
+
+        /* A module notification or post-command job has its own execution unit,
+         * even when it uses the enclosing command's client and call depth. */
+        bgCallState *state = currentCallState(it);
+        if (!state || server.execution_nesting > state->execution_nesting) continue;
+        bgNewKey *entry = zmalloc(sizeof(*entry));
+        entry->depth = server.in_call;
+        entry->key = sdsdup(key);
+        entry->dbid = dbid;
+        entry->next = it->new_keys;
+        it->new_keys = entry;
+    }
+}
+
+
+// PUBLIC API
+void bgIteration_flushdb(int dbid) {
+    if (bgIteration_iterationActive()) handleFlushdb(dbid);
 }
 
 
@@ -2363,10 +2326,9 @@ void bgIteration_swapdb(int db1, int db2) {
 bool bgIteration_blockClientIfRequired(client *c) {
     serverAssert(hasMainThreadExclusivity());
     if (!bgIteration_iterationActive()) return false;
-    if (server.in_call == 0 && hashtableSize(curCmdMissingKeys)) hashtableEmpty(curCmdMissingKeys, NULL);
     if (server.in_call < firstWriteDepth) firstWriteDepth = 0;
     if (!isWriteCmd(c->cmd)) {
-        if (firstWriteDepth) saveReplicationFlags(true);
+        if (firstWriteDepth) saveCallState(true);
         return false;
     }
 
@@ -2379,17 +2341,9 @@ bool bgIteration_blockClientIfRequired(client *c) {
     /* VM_Call uses temporary clients that needn't carry the MULTI or SCRIPT
      * flag. Preserve the transaction's decision even across intervening reads. */
     bool inExecOrScript = server.in_exec || scriptIsRunning();
-    if (!inExecOrScript) resetReplicationFlagForIterators(c);
+    if (!inExecOrScript && (!(c->flag.multi || c->flag.script) || c->cmd->proc == execCommand))
+        setReplicationFlagForIterators(false);
     if (!firstWriteDepth) firstWriteDepth = server.in_call + 1;
-
-    if (c->cmd->proc == flushdbCommand || c->cmd->proc == flushallCommand) {
-        // Handle flush commands prior to execution
-        int flags;
-        if (parseFlushCommandFlags(c, &flags) == C_OK) {
-            // The command parsed ok - we WILL flush
-            handleFlushdb((c->cmd->proc == flushdbCommand) ? c->db->id : -1);
-        }
-    }
 
     bool mustBlock = false;
     hashtable *waitOnKeys = hashtableCreate(&tempKeysetHashtableType); // set of robj(sds)
@@ -2462,7 +2416,7 @@ bool bgIteration_blockClientIfRequired(client *c) {
     }
 
     hashtableRelease(waitOnKeys);
-    if (!mustBlock) saveReplicationFlags(false);
+    if (!mustBlock) saveCallState(false);
 
     if (BGITERATION_DEBUG) {
         if (mustBlock) debugBuffer = sdscat(debugBuffer, " (blocked)\n");
@@ -2491,26 +2445,95 @@ static void queueReplication(bgIterator *it, int dbid, struct serverCommand *cmd
 }
 
 
-/* A nested write must leave its caller's keys alone. In the other direction,
- * a module propagating verbatim also accounts for its non-propagating calls. */
-static void markNewKeysAsIterated(void) {
-    hashtableIterator hi;
-    bgMissingKey *entry;
-    hashtableInitIterator(&hi, curCmdMissingKeys, HASHTABLE_ITER_SAFE);
-    while (hashtableNext(&hi, (void **)&entry)) {
-        if (entry->depth < server.in_call) continue;
-        serverDb *db = server.db[entry->dbid];
-        dbEntry *de = db ? dbFind(db, entry->key) : NULL;
-        if (de == NULL) continue;
-
+void bgIteration_endExecutionUnit(void) {
+    if (bgIteration_iterationActive()) {
+        firstWriteDepth = 0;
         listIter li;
         listNode *node;
         listRewind(allIterators, &li);
         while ((node = listNext(&li)) != NULL) {
             bgIterator *it = listNodeValue(node);
-            if ((it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) || !commandMayReplicate(it)) continue;
-            if (iteratorHasPassedKey(it, entry->dbid, entry->key, de)) continue;
+            if (it->tx_open) {
+                if (!it->completed && !it->terminated) {
+                    static struct serverCommand *exec = NULL;
+                    if (!exec) exec = lookupCommandOrOriginal(&shared.exec, 1);
+                    queueReplication(it, transactionDb, exec, 1, &shared.exec);
+                }
+                it->tx_open = false;
+            }
+            it->calls.len = 0;
+            while (it->new_keys) popNewKey(it);
+            if (it->early_names) {
+                raxFree(it->early_names);
+                it->early_names = NULL;
+            }
+        }
+    }
+    transactionDb = -1;
+}
 
+
+/* VM_Replicate describes a separate effect, possibly from a timer or after
+ * unrelated VM_Calls. Classify its operands against this iterator's snapshot.
+ * If only some operands have been sent, there is no pre-write image to expedite. */
+static bool moduleEffectMayReplicate(bgIterator *it, int dbid, struct serverCommand *cmd, int argc, robj **argv) {
+    if (cmd && cmd->proc == swapdbCommand) {
+        int first, second;
+        if (server.cluster_enabled || !getDbIdFromRobj(argv[1], &first) ||
+            !getDbIdFromRobj(argv[2], &second) || first == second) return false;
+    }
+    if (!cmd || isScriptCallWriteCmd(cmd) || cmd->proc == swapdbCommand ||
+        (cmd->flags & (CMD_MODULE | CMD_TOUCHES_ARBITRARY_KEYS))) {
+        /* An explicit script can touch undeclared keys. A module can also emulate
+         * a DB swap without swapping the iterator's cursors. Retry the snapshot. */
+        bgIteratorTerminate(it);
+        return false;
+    }
+
+    int destDbid = dbid;
+    if (cmd->proc == copyCommand && !getTargetDbIdForCopyCommand(argc, argv, dbid, &destDbid)) return false;
+    bool move = cmd->proc == moveCommand;
+    if (move && !getDbIdFromRobj(argv[MOVE_COMMAND_DBID_ARG_INDEX], &destDbid)) return false;
+
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+    int operands = numkeys + move;
+    int inScope = 0, accounted = 0;
+    for (int i = 0; i < operands; i++) {
+        int pos = i == numkeys ? 1 : result.keys[i].pos;
+        int db = (i == numkeys || (cmd->proc == copyCommand && pos == 2)) ? destDbid : dbid;
+        sds key = objectGetVal(argv[pos]);
+        if (!it->keyset_iter->isKeyInScope(it->keyset_iter, key)) continue;
+        inScope++;
+        dbEntry *de = server.db[db] ? dbFind(server.db[db], key) : NULL;
+        if (it->keyset_iter->hasPassedItem(it->keyset_iter, key, db)) {
+            accounted++;
+        } else if ((de && hashtableFind(it->early_iterate_entries, de, NULL)) || rememberedEarlyKey(it, db, key, NULL)) {
+            accounted++;
+            if (!isDeleteCmd(cmd)) {
+                rememberEarlyKey(it, db, key, true);
+                if (de) hashtableAdd(it->early_iterate_entries, de);
+            }
+        }
+    }
+    getKeysFreeResult(&result);
+    if (!operands) return true;
+    if (!inScope) return false;
+    if (inScope != operands || (accounted && accounted < operands && !isDeleteCmd(cmd))) {
+        bgIteratorTerminate(it);
+        return false;
+    }
+    return accounted != 0;
+}
+
+
+static void markNewKeysAsIterated(bgIterator *it, bgNewKey *previous_keys, bool verbatimModule) {
+    while (it->new_keys != previous_keys) {
+        bgNewKey *entry = it->new_keys;
+        /* Only a verbatim module can reproduce a non-propagating child's creations. */
+        dbEntry *de = (entry->depth == server.in_call || verbatimModule) ? dbFind(server.db[entry->dbid], entry->key) : NULL;
+        if (de && !iteratorHasPassedKey(it, entry->dbid, entry->key, de)) {
             bool wasAdded = hashtableAdd(it->early_iterate_entries, de);
             serverAssert(wasAdded);
             if (BGITERATION_DEBUG) {
@@ -2519,9 +2542,8 @@ static void markNewKeysAsIterated(void) {
                 sdsfree(entryString);
             }
         }
-        hashtableDelete(curCmdMissingKeys, entry);
+        popNewKey(it);
     }
-    hashtableCleanupIterator(&hi);
 }
 
 
@@ -2529,8 +2551,11 @@ static void markNewKeysAsIterated(void) {
 void bgIteration_handleCommandReplication(int dbid,
                                           struct serverCommand *cmd,
                                           int argc,
-                                          robj **argv) {
-    if (BGITERATION_DEBUG) {
+                                          robj **argv,
+                                          int flags) {
+    bool moduleEffect = flags & BGITER_MODULE_EFFECT;
+    serverAssert(cmd || moduleEffect);
+    if (BGITERATION_DEBUG && cmd) {
         // DEBUG - enable this to capture replication not queued because iteration is inactive
         if (0 && !bgIteration_iterationActive() && (isWriteCmd(cmd) || cmd->proc == multiCommand)) {
             sds sdsArgv = createSdsFromClientArgv(argc, argv);
@@ -2542,9 +2567,10 @@ void bgIteration_handleCommandReplication(int dbid,
     if (!bgIteration_iterationActive()) return;
     serverAssert(hasMainThreadExclusivity());
 
-    /* Some commands are replicated which are not writes (like publish) these can be ignored.
-     *  Be careful with MULTI which is not a write command, but must be replicated. */
-    if (!isWriteCmd(cmd) && cmd->proc != multiCommand) return;
+    /* Framing is generated locally. Non-writes such as PUBLISH do not change the snapshot. */
+    if (transactionDb >= 0 || (flags & BGITER_TRANSACTION)) transactionDb = dbid;
+    if (cmd && moduleEffect && !commandCheckArity(cmd, argc, NULL)) return;
+    if (cmd && (!isWriteCmd(cmd) || cmd->proc == execCommand)) return;
 
     if (BGITERATION_DEBUG) {
         sds sdsArgv = createSdsFromClientArgv(argc, argv);
@@ -2557,22 +2583,6 @@ void bgIteration_handleCommandReplication(int dbid,
      * Example, a top-level read command (which doesn't update replication flags) causes an
      * expiration (which replicates a DEL). */
     bool useReplicationFlags = firstWriteDepth && server.in_call >= firstWriteDepth;
-    if (!useReplicationFlags) {
-        hashtableEmpty(curCmdMissingKeys, NULL);
-    } else if (cmd->proc != multiCommand && cmd->proc != execCommand && !isDeleteCmd(cmd) && cmd->proc != hdelCommand) {
-        /* Framing and lazy expiries cannot create keys. MOVE and COPY can
-         * create a key in another DB, even if the source already existed. */
-        int destDbid;
-        if (cmd->proc == moveCommand) {
-            serverAssert(getDbIdFromRobj(argv[MOVE_COMMAND_DBID_ARG_INDEX], &destDbid));
-            rememberMissingKey(destDbid, objectGetVal(argv[1]), server.in_call);
-        } else if (cmd->proc == copyCommand) {
-            serverAssert(getTargetDbIdForCopyCommand(argc, argv, dbid, &destDbid));
-            rememberMissingKey(destDbid, objectGetVal(argv[2]), server.in_call);
-        }
-        if (hashtableSize(curCmdMissingKeys)) markNewKeysAsIterated();
-    }
-
     /* Implementation note regarding LUA and MULTI:  LUA scripts and MULTI-EXEC blocks must be
      * treated atomically.  We need to ensure that either ALL of the replication (or none of the
      * replication) for the atomic operation is processed by the iterator(s).  This is handled
@@ -2586,101 +2596,35 @@ void bgIteration_handleCommandReplication(int dbid,
         bgIterator *it = listNodeValue(node);
         if (it->completed || it->terminated) continue;
         if (!(it->iteration_flags & BGITERATOR_FLAG_REPLICATION)) continue;
-        bool replicate = useReplicationFlags && commandMayReplicate(it);
+        bgCallState *state = useReplicationFlags ? currentCallState(it) : NULL;
+        bool replicate = state && state->replicate;
 
-        /* Deletes (and unlinks) are special.
-         * Developer context:  For most commands, we call bgIteration_blockClientIfRequired before
-         *  the command and then call bgIteration_handleCommandReplication after the command.  While
-         *  the "before" logic is determining the need to block, it can also determine (mostly) the
-         *  need for replication (on each iterator).  Doing this all in one place saves us from
-         *  performing some of the same logic twice.  When we get to this point in the code, we just
-         *  use the previously determined information regarding replication.  This works because
-         *  Valkey is single-threaded and only processes one command at a time.
-         *
-         * But deletes (and unlinks) happen multiple ways - and occur outside the normal
-         *  before/after logic for commands.  These situations must be handled:
-         *    - A normal (client-driven) DEL/UNLINK command will use the standard before/after
-         *      logic.  If the key is in use by bgIteration, the command will be blocked.
-         *    - An EVICTION generates a DEL/UNLINK which happens outside of the context of a client
-         *      issued command.  The replication flags on the iterators are stale and relate to the
-         *      prior command executed.
-         *    - An EXPIRATION in the context of a client-driven WRITE command occurs when the client
-         *      command attempts to access a key and it is found to be expired.  In this case, the
-         *      client-command has already gone through the blocking process, so it should be OK to
-         *      use it->cmd_may_replicate.
-         *    - An EXPIRATION in the context of a client-driven READ command occurs when the client
-         *      command attempts to access a key and it is found to be expired.  In this case, the
-         *      client-command has NOT gone through the blocking process.  The replication flags on
-         *      the iterators are stale and relate to the prior (write) command executed.
-         *    - An EXPIRATION outside of a client-driven command occurs due to active expiry.  In
-         *      this case, the replication flags on the iterator are stale and relate to the prior
-         *      command executed.
-         *
-         * In the case of EXPIRE/EVICT occurring outside the context of a write command, this is
-         *  handled.  If the key is in-use by bgIterator, increment of robj's refcount prevents the
-         *  key from deletion. In this case the key will be removed from the main dictionary, but
-         *  held by bgIteration until no longer needed.
-         *  Even though the entry is not physically deleted yet, it is logically deleted and it is
-         *  safe to replicate the DEL/UNLINK.  Since iterators process items FIFO, the replication
-         *  for DEL/UNLINK won't actually get processed until other queued replication is processed.
-         *
-         * In the case of a client driven DEL command, the key will have already been deleted when
-         *  we hit this routine.  In the case of EXPIRE/EVICT, they propagate happens before the key
-         *  is deleted.  So if the key is missing, we can use the cached replication decision.  But
-         *  if the key still exists (indicating EXPIRE/EVICT) we evaluate it specially. */
-        if (isDeleteCmd(cmd)) {
-            sds key = objectGetVal(argv[1]);
-            dbEntry *de = dbFind(server.db[dbid], key);
-            serverAssert(de == NULL); // dbEntry should be removed before replication (self-check)
-            if (!replicate) {
-                if (it->keyset_iter->isKeyInScope(it->keyset_iter, key)) {
-                    /* Otherwise, it's something like active expiration or eviction (unrelated), or a
-                     * lazy expiration in a READ nested inside a write whose decision didn't account
-                     * for this key.
-                     * Replicate the DEL if the iterator had already accounted for this key: either
-                     * the scan has passed its position, or it was expedited early.  The
-                     * early-expedite signal was captured into it->last_key_delete_was_early in
-                     * bgIteration_keyDelete before the entry was removed from early_iterate_entries. */
-                    if (it->keyset_iter->hasPassedItem(it->keyset_iter, key, dbid) ||
-                        it->last_key_delete_was_early) {
-                        replicate = true;
-                    }
-                }
+        if (moduleEffect) {
+            if (!moduleEffectMayReplicate(it, dbid, cmd, argc, argv)) continue;
+            replicate = true;
+        } else if (!replicate && (isDeleteCmd(cmd) || cmd->proc == hdelCommand)) {
+            /* Lazy expiry may originate in a read or a callback on another key.
+             * Any accounted operand requires a DEL, even if a nested deletion
+             * intervened or the last hash field removed the key itself. */
+            int end = isDeleteCmd(cmd) ? argc : 2;
+            for (int i = 1; i < end && !replicate; i++) {
+                sds key = objectGetVal(argv[i]);
+                if (!it->keyset_iter->isKeyInScope(it->keyset_iter, key)) continue;
+                dbEntry *de = dbFind(server.db[dbid], key);
+                replicate = iteratorHasPassedKey(it, dbid, key, de) || rememberedEarlyKey(it, dbid, key, NULL);
             }
         }
 
-        /* An HDEL that the replication flags don't replicate: active hash field expiry, lazy expiry
-         * on a read (top-level or nested inside a write), or a client HDEL that isn't replicating.
-         * Like a DEL, decide by the key's state: replicate if the iterator has already passed the
-         * key (or sent it early).  Otherwise the iterator will send the key later in its current
-         * state, which already reflects the expired fields.  Unlike a DEL, the key usually still
-         * exists here (the final HDEL is followed by a real DEL, handled above). */
-        if (!replicate && cmd->proc == hdelCommand) {
-            sds key = objectGetVal(argv[1]);
-            if (it->keyset_iter->isKeyInScope(it->keyset_iter, key) &&
-                iteratorHasPassedKey(it, dbid, key, dbFind(server.db[dbid], key))) {
-                replicate = true;
-            }
+        if (!replicate) continue;
+        if (state && !moduleEffect && !isDeleteCmd(cmd) && cmd->proc != hdelCommand)
+            markNewKeysAsIterated(it, state->previous_keys, cmd->flags & CMD_MODULE);
+        if (transactionDb >= 0 && !it->tx_open) {
+            static struct serverCommand *multi = NULL;
+            if (!multi) multi = lookupCommandOrOriginal(&shared.multi, 1);
+            queueReplication(it, dbid, multi, 1, &shared.multi);
+            it->tx_open = true;
         }
-
-        /* propagateToBgIteration sends one MULTI/EXEC pair for all iterators. A nested
-         * write may be the first command that a particular iterator needs to replicate. */
-        if (cmd->proc == multiCommand) {
-            it->tx_state = BGITER_TX_PENDING;
-        } else if (cmd->proc == execCommand) {
-            if (it->tx_state == BGITER_TX_OPEN) {
-                queueReplication(it, dbid, cmd, argc, argv);
-            }
-            it->tx_state = BGITER_TX_NONE;
-        } else if (replicate) {
-            if (it->tx_state == BGITER_TX_PENDING) {
-                static struct serverCommand *cmd_multi = NULL;
-                if (cmd_multi == NULL) cmd_multi = lookupCommandOrOriginal(&shared.multi, 1);
-                queueReplication(it, dbid, cmd_multi, 1, &shared.multi);
-                it->tx_state = BGITER_TX_OPEN;
-            }
-            queueReplication(it, dbid, cmd, argc, argv);
-        }
+        queueReplication(it, dbid, cmd, argc, argv);
     } // allIterators loop
 }
 

@@ -650,6 +650,19 @@ TEST_F(ListpackTest, listpackCompareStrsWithLpEntries) {
     lpFree(lp);
 }
 
+#if SIZE_MAX > UINT32_MAX
+TEST_F(ListpackTest, listpackCompareLengthOver4GiB) {
+    /* A length of 2^32 + k must not be compared as k. The lengths differ, so
+     * lpCompare() never reads past the short strings passed here. */
+    size_t four_gib = 1ULL << 32;
+    unsigned char *lp = createList();
+
+    EXPECT_FALSE(lpCompare(lpSeek(lp, 0), (unsigned char *)("hello"), four_gib + 5));
+    EXPECT_FALSE(lpCompare(lpSeek(lp, 3), (unsigned char *)("1024"), four_gib + 4));
+    lpFree(lp);
+}
+#endif
+
 TEST_F(ListpackTest, listpackLpMergeEmptyLps) {
     /* lpMerge two empty listpacks */
     unsigned char *lp1 = lpNew(0);

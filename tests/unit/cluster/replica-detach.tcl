@@ -123,15 +123,26 @@ proc leave_last_slot_unassigned {masters replicas} {
 
 start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-require-full-coverage no}} {
     test "Replica whose primary was deleted survives a primary claiming an unassigned slot" {
-        # Replicate a node that is still in handshake. When the handshake
-        # times out the node is deleted and R 1 is left with no primary.
+        # CLUSTER REPLICATE refuses a node that is still in handshake, so
+        # rewrite the nodes.conf of R 1 to make it replicate one. The file
+        # loader accepts a handshake node. When the handshake times out the
+        # node is deleted and R 1 is left with no primary.
+        set r0_id [R 0 CLUSTER MYID]
+        set hs_id [string repeat a 40]
         set dead_port [find_available_port $::baseport $::portcount]
-        R 1 CLUSTER MEET 127.0.0.1 $dead_port
-        foreach n [get_cluster_nodes 1] {
-            if {[cluster_has_flag $n handshake]} {
-                R 1 CLUSTER REPLICATE [dict get $n id]
+        set conf_path [cluster_nodes_conf_path 1]
+        catch {R 1 shutdown nosave}
+        set new_lines {}
+        foreach line [split [read_file $conf_path] "\n"] {
+            if {[string first myself $line] > 0} {
+                regsub $r0_id $line $hs_id line
             }
+            lappend new_lines $line
         }
+        lappend new_lines "$hs_id 127.0.0.1:$dead_port@[expr $dead_port + 10000] handshake - 0 0 0 disconnected"
+        write_file $conf_path [join $new_lines "\n"]
+        restart_server -1 true false
+        assert_equal $hs_id [dict get [get_myself 1] slaveof]
         wait_for_condition 100 100 {
             [llength [get_cluster_nodes 1]] == 2
         } else {

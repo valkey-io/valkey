@@ -1379,6 +1379,7 @@ test "Raft proto: leader backs off next_index to the follower's last index on re
 
         for {set j 0} {$j < 20} {incr j} {
             R 0 config set cluster-announce-hostname "host-$j.com"
+            raft_reply_ae_ack $fd [raft_recv_until $fd "AE *"] 0
         }
         set last [raft_ack_until_idle $fd]
 

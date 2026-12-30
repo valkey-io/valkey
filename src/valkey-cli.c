@@ -2484,7 +2484,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 config.in_multi = 1;
                 config.pre_multi_dbnum = config.dbnum;
                 cliRefreshPrompt();
-            } else if (!strcasecmp(command, "exec") && argc == 1 && config.in_multi) {
+            } else if (!strcasecmp(command, "exec") && config.in_multi) {
                 config.in_multi = 0;
                 if (config.last_cmd_type == VALKEY_REPLY_ERROR || config.last_cmd_type == VALKEY_REPLY_NIL) {
                     config.conn_info.input_dbnum = config.dbnum = config.pre_multi_dbnum;

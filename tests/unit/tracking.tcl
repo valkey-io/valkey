@@ -640,13 +640,20 @@ start_server {tags {"tracking network logreqres:skip"}} {
         $rd CLIENT TRACKING on NOLOOP
         assert_equal OK [$rd read]
         # The key can't expire inside the transaction.
-        $rd write "[format_command MULTI][format_command SET mykey x PX 100][format_command GET mykey][format_command EXEC]"
+        $rd write "[format_command MULTI][format_command SET mykey x PX 100][format_command GET mykey][format_command PEXPIRETIME mykey][format_command EXEC]"
         $rd flush
         assert_equal OK [$rd read]
         assert_equal QUEUED [$rd read]
         assert_equal QUEUED [$rd read]
-        assert_equal {OK x} [$rd read]
-        after 110
+        assert_equal QUEUED [$rd read]
+        lassign [$rd read] set_reply value expire_at
+        assert_equal {OK x} [list $set_reply $value]
+        # Wait with TIME, any command that reads the key would delete it.
+        wait_for_condition 100 50 {
+            [lassign [$rd_sg TIME] sec usec; expr {$sec * 1000 + $usec / 1000}] > $expire_at
+        } else {
+            fail "The server clock did not reach the expire time"
+        }
         $rd write "[format_command GET mykey][format_command PING]"
         $rd flush
         assert_equal {} [$rd read]

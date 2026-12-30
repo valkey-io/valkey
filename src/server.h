@@ -2272,7 +2272,7 @@ struct valkeyServer {
                                                 * bytes of the next offloaded AOF write; 0 = off. */
     size_t aof_bio_flush_buf_alloc;            /* Allocation size of the AOF buffer an offloaded write
                                                 * is writing; 0 when none is in flight. */
-    mstime_t aof_bio_flush_start;              /* When the in-flight offloaded AOF write was submitted. */
+    monotime aof_bio_flush_start;              /* When the in-flight offloaded AOF write was submitted. */
     int aof_bio_flush_timed_out;               /* The in-flight offloaded write passed the timeout. */
     long long stat_aof_offload_flush_timeouts; /* Offloaded writes that passed the timeout. */
     reply_blocking_t reply_blocking;           /* Reply-blocking state container. */
@@ -3669,6 +3669,7 @@ int aofIOFlushInProgress(void);
 long long aofOffloadFlushInFlightMs(void);
 void aofSyncNextFlush(void);
 void aofOffloadFlushCheckStuck(void);
+void aofDrainBioFsync(void);
 void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);
 

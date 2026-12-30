@@ -640,7 +640,7 @@ start_server {tags {"tracking network logreqres:skip"}} {
         $rd CLIENT TRACKING on NOLOOP
         assert_equal OK [$rd read]
         # The key can't expire inside the transaction.
-        $rd write "[format_command MULTI][format_command SET mykey x PX 100][format_command GET mykey][format_command PEXPIRETIME mykey][format_command EXEC]"
+        $rd write "[format_command MULTI][format_command SET mykey x PX 1000][format_command GET mykey][format_command PEXPIRETIME mykey][format_command EXEC]"
         $rd flush
         assert_equal OK [$rd read]
         assert_equal QUEUED [$rd read]

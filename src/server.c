@@ -1648,6 +1648,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * events to handle. */
     if (ProcessingEventsWhileBlocked) {
         uint64_t processed = 0;
+        /* A command in the current batch may be yielding while later clients
+         * wait for replies before they can send commands such as SCRIPT KILL. */
+        processClientsCommandsBatch();
         processed += processIOThreadsReadDone();
         processed += connTypeProcessPendingData();
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);

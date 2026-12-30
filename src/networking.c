@@ -3122,6 +3122,12 @@ int processPendingCommandAndInputBuffer(client *c) {
      * So whenever we change the code here we need to consider if we need this change on module
      * blocked client as well */
     if (c->flag.pending_command) {
+        /* A pending command from the primary must not be rejected with -BUSY.
+         * Defer it to the normal loop, where the reprocessing queue is drained. */
+        if (ProcessingEventsWhileBlocked && isInsideYieldingLongCommand() && c->flag.primary) {
+            queueClientForReprocessing(c);
+            return C_OK;
+        }
         c->flag.pending_command = 0;
         if (processCommandAndResetClient(c) == C_ERR) {
             return C_ERR;

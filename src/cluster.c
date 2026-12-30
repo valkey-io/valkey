@@ -3523,6 +3523,9 @@ void clusterLogFailReason(int reason) {
     case CLUSTER_FAIL_MINORITY_PARTITION:
         msg = "I am part of a minority partition.";
         break;
+    case CLUSTER_FAIL_SELF:
+        msg = "I own hash slots but the cluster has marked me as failed.";
+        break;
     default: serverPanic("Unknown fail reason code.");
     }
     serverLog(LL_WARNING, "Cluster is currently down: %s", msg);

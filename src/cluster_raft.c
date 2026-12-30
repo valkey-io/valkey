@@ -1676,6 +1676,11 @@ static RaftProposalResult clusterRaftPreValidate(int type, sds data, raftPreVali
     case RAFT_ENTRY_DEL_VOTER:
         result = clusterRaftApplyDelVoter(data, 1);
         break;
+    case RAFT_ENTRY_NODE_FAIL:
+        /* The previous leader may retry its failure proposal after we win the election. */
+        if (sdslen(data) == CLUSTER_NAMELEN && !memcmp(data, myself->name, CLUSTER_NAMELEN))
+            result = RAFT_RESULT_REJECTED;
+        break;
     default:
         break;
     }
@@ -2548,7 +2553,7 @@ static void raftLogApply(raftLogEntry *e) {
     }
     case RAFT_ENTRY_NODE_FAIL: {
         clusterNode *node = clusterLookupNode(e->data, sdslen(e->data));
-        if (node && node != myself) {
+        if (node) {
             node->flags |= CLUSTER_NODE_FAIL;
             RAFT_NODE(node)->pending_fail_change = 0;
             rs->todo_update_slot_coverage = 1;
@@ -3251,7 +3256,7 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
         serverPanic("INSTALL_SNAPSHOT: failed to restore our address: %s", my_addr);
     }
     sdsfree(my_addr);
-    myself->flags &= ~(CLUSTER_NODE_NOFAILOVER | CLUSTER_NODE_FAIL | CLUSTER_NODE_PFAIL);
+    myself->flags &= ~(CLUSTER_NODE_NOFAILOVER | CLUSTER_NODE_PFAIL);
     if (server.cluster_replica_no_failover == CLUSTER_REPLICA_NO_FAILOVER_YES) myself->flags |= CLUSTER_NODE_NOFAILOVER;
     /* Local config wins over the wish saved in the snapshot address. */
     myself->voter_policy = server.cluster_voter;
@@ -3520,6 +3525,24 @@ static int clusterRaftProcessRequestVote(clusterLink *link, int argc, sds *argv)
     return 1;
 }
 
+/* A leader never receives its own AE_ACK. Include our recovery in the
+ * first broadcast, accounting for any health changes we haven't applied. */
+static void clusterRaftRecoverSelf(uint64_t last) {
+    clusterRaftState *rs = RAFT_STATE();
+    bool failed = nodeFailed(myself);
+    for (uint64_t i = last; i > rs->last_applied; i--) {
+        raftLogEntry *e = raftLogGet(i);
+        if (!e || (e->type != RAFT_ENTRY_NODE_FAIL && e->type != RAFT_ENTRY_NODE_RECOVER)) continue;
+        if (sdslen(e->data) != CLUSTER_NAMELEN || memcmp(e->data, myself->name, CLUSTER_NAMELEN) != 0) continue;
+        failed = e->type == RAFT_ENTRY_NODE_FAIL;
+        break;
+    }
+    if (failed) {
+        sds id = sdsnewlen(myself->name, CLUSTER_NAMELEN);
+        raftLogAppend(raftLogCreate(rs->current_term, last + 1, RAFT_ENTRY_NODE_RECOVER, id));
+    }
+}
+
 /* Promote to leader after winning an election (quorum reached). */
 static void clusterRaftBecomeLeader(void) {
     clusterRaftState *rs = RAFT_STATE();
@@ -3533,10 +3556,11 @@ static void clusterRaftBecomeLeader(void) {
     if (listLength(rs->pending_proposals) > 0)
         rs->todo_retry_proposals = 1;
 
+    uint64_t last = raftLogLastIndex();
+    clusterRaftRecoverSelf(last);
     if (server.cluster->size <= 1) return;
 
     /* Initialize nextIndex for each peer (Raft paper §5.3). */
-    uint64_t last = raftLogLastIndex();
     mstime_t now = monotonicMs();
     dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
     dictEntry *de;
@@ -3836,6 +3860,17 @@ static void clusterRaftRetryProposals(int include_pending, bool blocked) {
          * without consuming a shard epoch retry. */
         bool retry_after_reached = pp->retry_after && rs->last_applied >= pp->retry_after;
         if (!retry_after_reached && !include_pending) continue;
+
+        /* Don't retry an automatic failover against a newly elected primary.
+         * Reschedule if it's still failed, in case it loses leadership again. */
+        if (pp->callback == clusterRaftAutoFailoverCallback &&
+            (!myself->replicaof || !nodeFailed(myself->replicaof) ||
+             (leader_link && leader_link->node == myself->replicaof))) {
+            clusterRaftFinishPendingProposal(ln, NULL);
+            rs->todo_schedule_failover = 1;
+            continue;
+        }
+
         if (retry_after_reached && pp->stale_epoch) {
             /* Rechecks may inspect the dataset. Wait for the normal event loop. */
             if (blocked) {
@@ -4345,9 +4380,10 @@ static void clusterRaftCron(void) {
                                      "allowed. Please check the 'cluster-replica-validity-factor' "
                                      "configuration option.");
             }
-        } else if (!nodeCantFailover(myself)) {
-            /* Propose, unless cluster-replica-no-failover is yes. Then stay
-             * pending, so the failover goes ahead once it is turned off. */
+        } else if (!nodeCantFailover(myself) &&
+                   memcmp(myself->replicaof->name, rs->leader, CLUSTER_NAMELEN) != 0) {
+            /* Stay pending while failover is disabled or our primary is the
+             * leader waiting for its own NODE_RECOVER to commit. */
             rs->failover_time = 0;
             clusterNode *primary = myself->replicaof;
             serverLog(LL_NOTICE, "Automatic failover: proposing FAILOVER for primary %.40s.",
@@ -4372,6 +4408,8 @@ static void clusterRaftUpdateState(void) {
     int reason = CLUSTER_FAIL_NONE;
     if (rs->in_minority) {
         reason = CLUSTER_FAIL_MINORITY_PARTITION;
+    } else if (nodeFailed(myself) && myself->numslots > 0) {
+        reason = CLUSTER_FAIL_SELF;
     } else if (server.cluster_require_full_coverage) {
         for (int j = 0; j < CLUSTER_SLOTS; j++) {
             if (server.cluster->slots[j] == NULL ||
@@ -5884,6 +5922,7 @@ static void clusterRaftForgetMyself(void) {
     clusterRaftState *rs = RAFT_STATE();
 
     myself->flags |= CLUSTER_NODE_LEARNER;
+    myself->flags &= ~CLUSTER_NODE_FAIL;
     rs->role = RAFT_ROLE_LEARNER;
     memset(rs->leader, 0, CLUSTER_NAMELEN);
     memset(rs->voted_for, 0, CLUSTER_NAMELEN);
@@ -6329,7 +6368,7 @@ static void clusterRaftResetCluster(int hard) {
     clusterRaftCancelManualFailover();
     server.cluster->size = 0;
     myself->flags |= CLUSTER_NODE_JOINING;
-    myself->flags &= ~CLUSTER_NODE_LEARNER;
+    myself->flags &= ~(CLUSTER_NODE_LEARNER | CLUSTER_NODE_FAIL);
 
     /* Change node ID, also for a soft reset. The node is new, so the old
      * cluster can't take it for its old member, e.g. count it as a voter. */
@@ -6356,6 +6395,7 @@ static void clusterRaftResetCluster(int hard) {
     /* A new node is a new cluster. */
     clusterRaftNewClusterId();
 
+    rs->todo_update_slot_coverage = 1;
     clearCachedClusterSlotsResponse();
     rs->todo_save_config = 1;
     serverLog(LL_NOTICE, "Cluster %s reset, now I'm %.40s",

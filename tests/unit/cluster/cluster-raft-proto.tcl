@@ -808,11 +808,14 @@ test "Raft proto: INSTALL_SNAPSHOT validation and node removal" {
         assert {[dict get $migration state] ni {failed cancelled success}}
         set snapshot "INSTALL_SNAPSHOT $leader_id 1 20 1"
         append snapshot "\n$leader_id $leader_addr master - 0 0 1 connected 1-16383"
-        append snapshot "\n$node_id $node_addr master - 0 0 1 connected"
+        append snapshot "\n$node_id $node_addr master,fail - 0 0 1 connected"
         append snapshot "\n$c_id $c_addr master - 0 0 1 connected 0"
         raft_send $fd $snapshot
         while {![string match "AE_ACK *" [set reply [raft_recv $fd]]]} {}
         assert_match "AE_ACK 1 1 20 *" $reply
+        # Our FAIL flag survives the install, but we no longer own any slots.
+        assert {[cluster_has_flag [cluster_get_myself 0] fail]}
+        assert_equal ok [CI 0 cluster_state]
         set migration [lindex [R 0 CLUSTER GETSLOTMIGRATIONS] 0]
         assert_equal failed [dict get $migration state]
         assert_match {*Slots are no longer owned by myself*} [dict get $migration message]
@@ -1644,6 +1647,97 @@ test "Raft proto: a new leader doesn't treat the old leader as failed if it vote
         assert_equal leader [CI 0 cluster_raft_role]
 
         foreach fd [list $fd_a $out_a] {close $fd}
+    }
+}
+
+foreach commit {4 5} {
+    test "Raft proto: a new leader recovers itself with NODE_FAIL at index 5 and commit=$commit" {
+        start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 2000}} {
+            set self [R 0 CLUSTER MYID]
+            set cport [expr {[srv 0 port] + 10000}]
+            set cid [CI 0 cluster_raft_cluster_id]
+            set leader [string repeat a 40]
+            set peer [string repeat b 40]
+            set listener [raft_listen port]
+            set addr "127.0.0.1:9991@19991,,shard-id=[string repeat c 40]"
+            set peer_addr "127.0.0.1:[expr {$port - 10000}]@$port,,shard-id=[string repeat d 40]"
+            set old [raft_connect_fake_node 127.0.0.1 $cport $leader $addr $cid]
+
+            # The leader goes away before sending NODE_RECOVER. We may have
+            # received NODE_FAIL without learning that it committed.
+            set ae "AE $leader 2 0 0 $commit 1 5"
+            append ae "\n2 NODE_JOIN $leader $addr voter"
+            append ae "\n2 NODE_JOIN $self 127.0.0.1:[srv 0 port]@$cport,,shard-id=[R 0 CLUSTER MYSHARDID] voter"
+            append ae "\n2 NODE_JOIN $peer $peer_addr voter"
+            append ae "\n2 SLOT_CHANGE - 0 $self 0 0-16383"
+            append ae "\n2 NODE_FAIL $self"
+            raft_send $old $ae
+            raft_recv_until $old "AE_ACK 2 1 5 *"
+            close $old
+
+            set fd [raft_accept $listener]
+            raft_recv_until $fd "HELLO *"
+            raft_send $fd "HI $peer $peer_addr $cid"
+            raft_recv_until $fd "PRE_VOTE_REQ $self 3 *"
+            raft_send $fd "PRE_VOTE 3 1"
+            raft_recv_until $fd "VOTE_REQ $self 3 *"
+            raft_send $fd "VOTE 3 1"
+            # Replicate our recovery with the election no-op so replicas need
+            # not wait another round to cancel a scheduled failover.
+            set ae [raft_recv_until $fd "AE *"]
+            assert_match "*NODE_RECOVER $self*" $ae
+            raft_reply_ae_ack $fd $ae 0
+            wait_for_condition 50 50 {
+                [CI 0 cluster_raft_last_applied] > 5 && ![cluster_has_flag [cluster_get_myself 0] fail]
+            } else {fail "The leader did not apply its recovery"}
+
+            # The old leader might still retry its earlier NODE_FAIL proposal.
+            set old [raft_connect_fake_node 127.0.0.1 $cport $leader $addr $cid]
+            raft_send $old "PROPOSE NODE_FAIL $self"
+            raft_recv_until $old "REJECT rejected * NODE_FAIL $self"
+            assert_equal OK [R 0 SET key recovered]
+            close $old
+            close $fd
+        }
+    }
+}
+
+foreach pending {0 1} {
+    test "Raft proto: don't fail over our newly elected primary (pending proposal=$pending)" {
+        start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000 cluster-replica-validity-factor 0}} {
+            set self [R 0 CLUSTER MYID]
+            set primary [string repeat a 40]
+            set shard [string repeat b 40]
+            set old [string repeat c 40]
+            set fd [raft_join_fake_follower $primary $shard yes 0]
+            set old_fd [raft_join_fake_follower $old [string repeat d 40] yes 0]
+            set last [raft_wait_for_fake_voters [list $fd $old_fd] 3]
+
+            # We may learn that NODE_FAIL committed before or after the election.
+            set fail_idx [expr {$last + 3}]
+            set ae "AE $old 2 $last 1 [expr {$fail_idx - 1 + $pending}] 1 3"
+            append ae "\n2 SET_REPLICA_OF $self [R 0 CLUSTER MYSHARDID] 0 $primary $shard 0"
+            append ae "\n2 SLOT_CHANGE - 0 $primary 1 0-16383\n2 NODE_FAIL $primary"
+            raft_send $old_fd $ae
+            raft_recv_until $old_fd "AE_ACK 2 1 $fail_idx *"
+            if {$pending} {raft_recv_until $old_fd "PROPOSE FAILOVER $self $primary *"}
+
+            # Hold back the recovery commit across several cron ticks. Neither
+            # a new proposal nor a retry should reach our primary.
+            set end [expr {$fail_idx + 2}]
+            raft_send $fd "AE $primary 3 $fail_idx 2 $fail_idx 1 2\n3 NODE_RECOVER $primary\n3 NOOP -"
+            raft_recv_until $fd "AE_ACK 3 1 $end 1 *"
+            assert {[cluster_has_flag [cluster_get_node_by_id 0 $primary] fail]}
+            after 300
+            raft_send $fd "AE $primary 3 $end 3 $end 2 0"
+            while {![string match "AE_ACK 3 1 $end 2 *" [set msg [raft_recv $fd]]]} {
+                assert_no_match "PROPOSE FAILOVER *" $msg
+            }
+            assert {![cluster_has_flag [cluster_get_node_by_id 0 $primary] fail]}
+            assert_equal $primary [dict get [cluster_get_myself 0] slaveof]
+            close $fd
+            close $old_fd
+        }
     }
 }
 
@@ -3176,6 +3270,19 @@ test "Raft proto: an isolated primary waits for the leader's commit index before
         wait_for_condition 50 20 {[catch {read $fd}] || [eof $fd]} else {
             fail "Cron did not close the old leader's link"
         }
+
+        # This time we catch up to a committed NODE_FAIL for ourselves.
+        # Even with partial coverage allowed, our slots must stay down.
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $leader_id $leader_addr $cid]
+        test_defer [list close $fd]
+        raft_send $fd "AE $leader_id 1 6 1 7 0 1\n1 NODE_FAIL $self_id"
+        raft_recv_until $fd "AE_ACK 1 1 7 *"
+        assert {[cluster_has_flag [cluster_get_myself 0] fail]}
+        assert_error {CLUSTERDOWN*} {R 0 SET key failed}
+
+        raft_send $fd "AE $leader_id 1 7 1 8 0 1\n1 NODE_RECOVER $self_id"
+        raft_recv_until $fd "AE_ACK 1 1 8 *"
+        assert_equal OK [R 0 SET key recovered]
     }
 } {} {needs:debug}
 
@@ -3217,12 +3324,13 @@ proc raft_test_rejoining_primary {restart} {
         }
 
         # The old leader promoted itself before it died. The new leader has
-        # that entry at 7 but advertises commit=6 until its NOOP at 8 commits.
+        # that entry at 7 but advertises commit=5 until its NOOP at 8 commits.
+        # We haven't applied our own NODE_FAIL yet, so only the minority check blocks writes.
         set new_fd [raft_connect_fake_node 127.0.0.1 $cport $new_leader $new_addr $cid]
         test_defer [list close $new_fd]
-        raft_send $new_fd "AE $new_leader 2 5 1 6 1 3\n1 NODE_FAIL $self_id\n1 FAILOVER $old_leader $self_id $shard 1\n2 NOOP -"
+        raft_send $new_fd "AE $new_leader 2 5 1 5 1 3\n1 NODE_FAIL $self_id\n1 FAILOVER $old_leader $self_id $shard 1\n2 NOOP -"
         assert_match "AE_ACK 2 1 8 *" [raft_recv_until $new_fd "AE_ACK *"]
-        assert_equal 6 [CI 0 cluster_raft_last_applied]
+        assert_equal 5 [CI 0 cluster_raft_last_applied]
         assert_error {CLUSTERDOWN*} {R 0 SET key during}
 
         raft_send $new_fd "AE $new_leader 2 8 2 8 2 0"
@@ -4033,12 +4141,14 @@ test "Raft proto: a node removed from its cluster can't MEET before CLUSTER RESE
         set rd [valkey_deferring_client]
         $rd cluster meet 127.0.0.1 9992 19992
         wait_for_blocked_client
-        raft_send $fd "AE $l_id 1 2 1 3 0 1\n1 NODE_FORGET $node_id 0"
+        # The leader's final AE can commit both our failure and our removal.
+        raft_send $fd "AE $l_id 1 2 1 4 0 2\n1 NODE_FAIL $node_id\n1 NODE_FORGET $node_id 0"
         wait_for_condition 50 100 {
             [CI 0 cluster_known_nodes] == 1
         } else {
             fail "the node wasn't removed"
         }
+        assert {![cluster_has_flag [cluster_get_myself 0] fail]}
         assert_error "*removed from its cluster*CLUSTER RESET*" {$rd read}
         $rd close
         close $fd
@@ -4047,6 +4157,7 @@ test "Raft proto: a node removed from its cluster can't MEET before CLUSTER RESE
         # cluster.
         restart_server 0 true false
         assert_equal learner [CI 0 cluster_raft_role]
+        assert {![cluster_has_flag [cluster_get_myself 0] fail]}
         assert_error "*CLUSTER RESET*" {R 0 CLUSTER MEET 127.0.0.1 9992 19992}
         set fd [raft_connect_fake_node 127.0.0.1 $cport $m_id $m_addr $m_cid]
         raft_send $fd "MEET cluster"

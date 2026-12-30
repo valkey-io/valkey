@@ -14,8 +14,17 @@ proc start_server_error {executable config_file error} {
     send_data_packet $::test_server_fd err $err
 }
 
+# Tell kill_server that this server was killed with SIGKILL. Valgrind writes
+# its leak summary only on a normal exit, so the summary check cannot pass for
+# it. The error patterns are still checked. The level works as in srv: 0 is the
+# server started last, -1 the one that encloses it.
+proc mark_sigkilled_server {{level 0}} {
+    lset ::servers end+$level [dict replace [lindex $::servers end+$level] skipvalgrindsummary 1]
+}
+
 proc check_valgrind_errors srv {
-    set res [find_valgrind_errors [dict get $srv stderr] true]
+    set on_termination [expr {![dict exists $srv skipvalgrindsummary]}]
+    set res [find_valgrind_errors [dict get $srv stderr] $on_termination]
     if {$res != ""} {
         send_data_packet $::test_server_fd err "Valgrind error: $res\n"
         if {$::dump_logs} {
@@ -900,6 +909,8 @@ proc restart_server {level wait_ready rotate_logs {reconnect 1} {shutdown sigter
 
     # update the pid in the servers list
     dict set srv "pid" $pid
+    # The flag described the killed process, not this new one.
+    dict unset srv skipvalgrindsummary
     # re-set $srv in the servers list
     lset ::servers end+$level $srv
 

@@ -76,6 +76,7 @@
 
 SSL_CTX *valkey_tls_ctx = NULL;
 SSL_CTX *valkey_tls_client_ctx = NULL;
+static SSL_CTX *valkey_tls_bus_ctx = NULL;
 
 static int parseProtocolsConfig(const char *str) {
     int i, count = 0;
@@ -216,6 +217,10 @@ static void tlsCleanup(void) {
     if (valkey_tls_client_ctx) {
         SSL_CTX_free(valkey_tls_client_ctx);
         valkey_tls_client_ctx = NULL;
+    }
+    if (valkey_tls_bus_ctx) {
+        SSL_CTX_free(valkey_tls_bus_ctx);
+        valkey_tls_bus_ctx = NULL;
     }
     tlsClearAllCertInfo();
     tlsClearServerCertInfo(&active_cert_info);
@@ -772,54 +777,17 @@ error:
     return NULL;
 }
 
-/* Helper function to create SSL contexts from config.
- * This does the CPU-intensive work of parsing certificates and creating SSL contexts.
- * Returns C_OK on success, C_ERR on failure.
- * On success, *ctx and *client_ctx are set (client_ctx may be NULL).
- * On failure, both are set to NULL. */
-static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
-                             SSL_CTX **out_ctx,
-                             SSL_CTX **out_client_ctx,
-                             tlsServerCertInfo *out_info) {
+/* Create a server side SSL_CTX. Without allow_resumption, sessions are neither
+ * cached nor issued as tickets. Returns NULL on failure. */
+static SSL_CTX *createServerSSLContext(serverTLSContextConfig *ctx_config,
+                                       int protocols,
+                                       int allow_resumption,
+                                       tlsServerCertInfo *out_info) {
     char errbuf[256];
-    SSL_CTX *ctx = NULL;
-    SSL_CTX *client_ctx = NULL;
-
-    if (!ctx_config->cert_file) {
-        serverLog(LL_WARNING, "No tls-cert-file configured!");
-        goto error;
-    }
-
-    if (!ctx_config->key_file) {
-        serverLog(LL_WARNING, "No tls-key-file configured!");
-        goto error;
-    }
-
-    if (ctx_config->alt_cert_file && !ctx_config->alt_key_file) {
-        serverLog(LL_WARNING, "tls-alt-cert-file provided without a key");
-        goto error;
-    }
-
-    if (ctx_config->alt_key_file && !ctx_config->alt_cert_file) {
-        serverLog(LL_WARNING, "tls-alt-key-file provided without a certificate");
-        goto error;
-    }
-
-    if (((server.tls_auth_clients != TLS_CLIENT_AUTH_NO) || server.tls_cluster || server.tls_replication) &&
-        !ctx_config->ca_cert_file && !ctx_config->ca_cert_dir) {
-        serverLog(LL_WARNING, "Either tls-ca-cert-file or tls-ca-cert-dir must be specified when tls-cluster, "
-                              "tls-replication or tls-auth-clients are enabled!");
-        goto error;
-    }
-
-    int protocols = parseProtocolsConfig(ctx_config->protocols);
-    if (protocols == -1) goto error;
-
-    /* Create server side/general context */
-    ctx = createSSLContext(ctx_config, protocols, 0, out_info);
+    SSL_CTX *ctx = createSSLContext(ctx_config, protocols, 0, out_info);
     if (!ctx) goto error;
 
-    if (ctx_config->session_caching) {
+    if (allow_resumption && ctx_config->session_caching) {
         SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
         SSL_CTX_sess_set_cache_size(ctx, ctx_config->session_cache_size);
         SSL_CTX_set_timeout(ctx, ctx_config->session_cache_timeout);
@@ -827,6 +795,7 @@ static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
     } else {
         SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     }
+    if (!allow_resumption) SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
 
 #ifdef SSL_OP_NO_CLIENT_RENEGOTIATION
     SSL_CTX_set_options(ctx, SSL_OP_NO_CLIENT_RENEGOTIATION);
@@ -895,6 +864,65 @@ static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
 #endif
     }
 
+    return ctx;
+
+error:
+    if (ctx) SSL_CTX_free(ctx);
+    return NULL;
+}
+
+/* Helper function to create SSL contexts from config.
+ * This does the CPU-intensive work of parsing certificates and creating SSL contexts.
+ * Returns C_OK on success, C_ERR on failure.
+ * On success, *ctx, *client_ctx and *bus_ctx are set (client_ctx may be NULL).
+ * On failure, all are set to NULL. */
+static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
+                             SSL_CTX **out_ctx,
+                             SSL_CTX **out_client_ctx,
+                             SSL_CTX **out_bus_ctx,
+                             tlsServerCertInfo *out_info) {
+    SSL_CTX *ctx = NULL;
+    SSL_CTX *client_ctx = NULL;
+    SSL_CTX *bus_ctx = NULL;
+
+    if (!ctx_config->cert_file) {
+        serverLog(LL_WARNING, "No tls-cert-file configured!");
+        goto error;
+    }
+
+    if (!ctx_config->key_file) {
+        serverLog(LL_WARNING, "No tls-key-file configured!");
+        goto error;
+    }
+
+    if (ctx_config->alt_cert_file && !ctx_config->alt_key_file) {
+        serverLog(LL_WARNING, "tls-alt-cert-file provided without a key");
+        goto error;
+    }
+
+    if (ctx_config->alt_key_file && !ctx_config->alt_cert_file) {
+        serverLog(LL_WARNING, "tls-alt-key-file provided without a certificate");
+        goto error;
+    }
+
+    if (((server.tls_auth_clients != TLS_CLIENT_AUTH_NO) || server.tls_cluster || server.tls_replication) &&
+        !ctx_config->ca_cert_file && !ctx_config->ca_cert_dir) {
+        serverLog(LL_WARNING, "Either tls-ca-cert-file or tls-ca-cert-dir must be specified when tls-cluster, "
+                              "tls-replication or tls-auth-clients are enabled!");
+        goto error;
+    }
+
+    int protocols = parseProtocolsConfig(ctx_config->protocols);
+    if (protocols == -1) goto error;
+
+    /* Create server side/general context */
+    ctx = createServerSSLContext(ctx_config, protocols, 1, out_info);
+    if (!ctx) goto error;
+
+    /* The cluster bus accepts with its own context, so no session from another port can be resumed there. */
+    bus_ctx = createServerSSLContext(ctx_config, protocols, 0, NULL);
+    if (!bus_ctx) goto error;
+
     /* If a client-side certificate is configured, create an explicit client context */
     if (ctx_config->client_cert_file && ctx_config->client_key_file) {
         client_ctx = createSSLContext(ctx_config, protocols, 1, NULL);
@@ -903,14 +931,17 @@ static int tlsCreateContexts(serverTLSContextConfig *ctx_config,
 
     *out_ctx = ctx;
     *out_client_ctx = client_ctx;
+    *out_bus_ctx = bus_ctx;
     return C_OK;
 
 error:
     if (out_info) tlsClearServerCertInfo(out_info);
     if (ctx) SSL_CTX_free(ctx);
     if (client_ctx) SSL_CTX_free(client_ctx);
+    if (bus_ctx) SSL_CTX_free(bus_ctx);
     *out_ctx = NULL;
     *out_client_ctx = NULL;
+    *out_bus_ctx = NULL;
     return C_ERR;
 }
 
@@ -939,6 +970,7 @@ typedef struct {
 typedef struct {
     SSL_CTX *ctx;
     SSL_CTX *client_ctx;
+    SSL_CTX *bus_ctx;
     tlsMaterialsMetadata metadata;
     tlsServerCertInfo cert_info;
 } tlsPendingReload;
@@ -1092,6 +1124,7 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
     serverTLSContextConfig *ctx_config = (serverTLSContextConfig *)priv;
     SSL_CTX *ctx = NULL;
     SSL_CTX *client_ctx = NULL;
+    SSL_CTX *bus_ctx = NULL;
 
     if (!reconfigure && valkey_tls_ctx) {
         return C_OK;
@@ -1115,7 +1148,7 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         serverLog(LL_NOTICE, "TLS materials changed, reloading in background");
 
         tlsServerCertInfo cert_info = {0};
-        if (tlsCreateContexts(ctx_config, &ctx, &client_ctx, &cert_info) == C_ERR) {
+        if (tlsCreateContexts(ctx_config, &ctx, &client_ctx, &bus_ctx, &cert_info) == C_ERR) {
             serverLog(LL_WARNING, "Background TLS reload failed");
             return C_ERR;
         }
@@ -1124,11 +1157,13 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         if (pending_reload.ctx) {
             SSL_CTX_free(pending_reload.ctx);
             SSL_CTX_free(pending_reload.client_ctx);
+            SSL_CTX_free(pending_reload.bus_ctx);
             tlsClearServerCertInfo(&pending_reload.cert_info);
             serverLog(LL_DEBUG, "Replacing previous pending TLS reload");
         }
         pending_reload.ctx = ctx;
         pending_reload.client_ctx = client_ctx;
+        pending_reload.bus_ctx = bus_ctx;
         pending_reload.metadata = new_metadata;
         pending_reload.cert_info = cert_info;
         pthread_mutex_unlock(&pending_reload_mutex);
@@ -1136,14 +1171,16 @@ static int tlsConfigure(void *priv, int reconfigure, bool background) {
         serverLog(LL_DEBUG, "Background TLS reload parsed TLS materials successfully");
     } else {
         tlsServerCertInfo cert_info = {0};
-        if (tlsCreateContexts(ctx_config, &ctx, &client_ctx, &cert_info) == C_ERR) {
+        if (tlsCreateContexts(ctx_config, &ctx, &client_ctx, &bus_ctx, &cert_info) == C_ERR) {
             return C_ERR;
         }
 
         SSL_CTX_free(valkey_tls_ctx);
         SSL_CTX_free(valkey_tls_client_ctx);
+        SSL_CTX_free(valkey_tls_bus_ctx);
         valkey_tls_ctx = ctx;
         valkey_tls_client_ctx = client_ctx;
+        valkey_tls_bus_ctx = bus_ctx;
         tlsClearServerCertInfo(&active_cert_info);
         active_cert_info = cert_info;
         captureMetadata(ctx_config, &active_metadata);
@@ -1181,6 +1218,7 @@ void tlsApplyPendingReload(void) {
     if (!metadataChanged(&active_metadata, &pending_reload.metadata)) {
         SSL_CTX_free(pending_reload.ctx);
         SSL_CTX_free(pending_reload.client_ctx);
+        SSL_CTX_free(pending_reload.bus_ctx);
         tlsClearServerCertInfo(&pending_reload.cert_info);
         memset(&pending_reload, 0, sizeof(pending_reload));
         pthread_mutex_unlock(&pending_reload_mutex);
@@ -1194,9 +1232,11 @@ void tlsApplyPendingReload(void) {
 
     SSL_CTX *old_ctx = valkey_tls_ctx;
     SSL_CTX *old_client_ctx = valkey_tls_client_ctx;
+    SSL_CTX *old_bus_ctx = valkey_tls_bus_ctx;
 
     valkey_tls_ctx = local_pending.ctx;
     valkey_tls_client_ctx = local_pending.client_ctx;
+    valkey_tls_bus_ctx = local_pending.bus_ctx;
 
     active_metadata = local_pending.metadata;
     tlsClearServerCertInfo(&active_cert_info);
@@ -1204,6 +1244,7 @@ void tlsApplyPendingReload(void) {
 
     SSL_CTX_free(old_ctx);
     SSL_CTX_free(old_client_ctx);
+    SSL_CTX_free(old_bus_ctx);
 
     tlsRefreshAllCertInfo();
 
@@ -1267,9 +1308,7 @@ static void updateTLSError(tls_connection *conn) {
     ERR_error_string_n(ERR_get_error(), conn->ssl_error, 512);
 }
 
-static connection *createTLSConnection(int client_side) {
-    SSL_CTX *ctx = valkey_tls_ctx;
-    if (client_side && valkey_tls_client_ctx) ctx = valkey_tls_client_ctx;
+static connection *createTLSConnection(SSL_CTX *ctx) {
     tls_connection *conn = zcalloc(sizeof(tls_connection));
     conn->c.type = &CT_TLS;
     conn->c.fd = -1;
@@ -1283,7 +1322,7 @@ static connection *createTLSConnection(int client_side) {
 }
 
 static connection *connCreateTLS(void) {
-    return createTLSConnection(1);
+    return createTLSConnection(valkey_tls_client_ctx ? valkey_tls_client_ctx : valkey_tls_ctx);
 }
 
 /* Create a new TLS connection that is already associated with
@@ -1297,7 +1336,8 @@ static connection *connCreateTLS(void) {
  */
 static connection *connCreateAcceptedTLS(int fd, void *priv) {
     int require_auth = *(int *)priv;
-    tls_connection *conn = (tls_connection *)createTLSConnection(0);
+    SSL_CTX *ctx = require_auth == TLS_CLIENT_AUTH_CLUSTER_BUS ? valkey_tls_bus_ctx : valkey_tls_ctx;
+    tls_connection *conn = (tls_connection *)createTLSConnection(ctx);
     conn->c.fd = fd;
     if (conn->c.state == CONN_STATE_ERROR) return (connection *)conn;
     conn->c.state = CONN_STATE_ACCEPTING;
@@ -1312,7 +1352,7 @@ static connection *connCreateAcceptedTLS(int fd, void *priv) {
         SSL_set_verify(conn->ssl, SSL_VERIFY_PEER, NULL);
         sid_ctx = "valkey-auth-optional";
         break;
-    default: /* TLS_CLIENT_AUTH_YES, also fall-secure */
+    default: /* TLS_CLIENT_AUTH_YES and TLS_CLIENT_AUTH_CLUSTER_BUS, also fall-secure */
         SSL_set_verify(conn->ssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
         sid_ctx = "valkey-auth-yes";
         break;

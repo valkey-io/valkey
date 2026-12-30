@@ -63,11 +63,15 @@ start_server {tags {"tls"}} {
             assert_match {*error*} $e
         }
 
-        # Runs openssl s_client without a client certificate and returns its output.
-        # QUIT makes the server close the connection after sending any session ticket.
-        proc tls_s_client {port flags} {
+        # Runs openssl s_client and returns its output.
+        # With quit, QUIT makes the server close the connection after sending any session ticket.
+        proc tls_s_client {port flags {quit 1}} {
             set cmd [list openssl s_client -connect 127.0.0.1:$port -CAfile $::tlsdir/ca.crt {*}$flags]
-            catch {exec {*}$cmd -ign_eof << "QUIT\r\n" 2>@1} out
+            if {$quit} {
+                catch {exec {*}$cmd -ign_eof << "QUIT\r\n" 2>@1} out
+            } else {
+                catch {exec {*}$cmd < /dev/null 2>@1} out
+            }
             return $out
         }
 
@@ -83,6 +87,60 @@ start_server {tags {"tls"}} {
                 assert_no_match {*Reused,*} [tls_s_client [srv 0 port] [list {*}$flags -sess_in $session]]
             }
             file delete $session
+        }
+
+        test {TLS: A session from the client port does not resume on the cluster bus} {
+            start_server {tags {external:skip} overrides {cluster-enabled yes}} {
+                regexp {:[0-9]+@([0-9]+)[^ ]* myself} [r cluster nodes] -> bus_port
+                set session [tmpfile tls-session]
+                set cert [list -cert $::tlsdir/client.crt -key $::tlsdir/client.key]
+                foreach auth {no yes} {
+                    r CONFIG SET tls-auth-clients $auth
+                    foreach flags {{-tls1_2 -no_ticket} {-tls1_2} {-tls1_3}} {
+                        set flags [list {*}$flags {*}$cert]
+                        tls_s_client [srv 0 port] [list {*}$flags -sess_out $session]
+                        assert_no_match {*Reused,*} [tls_s_client $bus_port [list {*}$flags -sess_in $session] 0]
+                        # The same session still resumes on the client port.
+                        assert_match {*Reused,*} [tls_s_client [srv 0 port] [list {*}$flags -sess_in $session]] "$auth $flags"
+                    }
+                }
+                file delete $session
+            }
+        }
+
+        test {TLS: Cluster bus links are accepted after the TLS configuration is reloaded} {
+            start_server {tags {external:skip} overrides {cluster-enabled yes}} {
+                start_server {overrides {cluster-enabled yes}} {
+                    set a [srv -1 client]
+                    set b [srv 0 client]
+                    set a_id [$a cluster myid]
+                    regexp {:[0-9]+@([0-9]+)[^ ]* myself} [$b cluster nodes] -> b_bus_port
+                    $a cluster meet 127.0.0.1 [srv 0 port] $b_bus_port
+
+                    proc inbound_link_time {r id} {
+                        foreach link [$r cluster links] {
+                            if {[dict get $link direction] eq "from" && [dict get $link node] eq $id} {
+                                return [dict get $link create-time]
+                            }
+                        }
+                        return {}
+                    }
+                    wait_for_condition 100 50 {
+                        [inbound_link_time $b $a_id] ne {}
+                    } else {
+                        fail "No cluster bus link from the first node"
+                    }
+                    set before [inbound_link_time $b $a_id]
+
+                    $b CONFIG SET tls-cert-file [lindex [$b CONFIG GET tls-cert-file] 1]
+                    $a debug clusterlink kill all [$b cluster myid]
+                    wait_for_condition 100 50 {
+                        [inbound_link_time $b $a_id] ni [list {} $before]
+                    } else {
+                        fail "Cluster bus link was not accepted after the TLS reload"
+                    }
+                }
+            }
         }
 
         test {TLS: Verify tls-protocols behaves as expected} {

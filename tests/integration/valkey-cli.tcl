@@ -146,6 +146,60 @@ start_server {tags {"cli logreqres:skip"}} {
         unset ::env(FAKETTY)
     }
 
+    # Helpers to test line editing, on a pseudo terminal created by script(1).
+    # Takes pairs of a pattern to wait for in the output and the input to send
+    # then. Returns the output matched by the last pattern.
+    proc run_cli_in_terminal {cols args} {
+        set cli [join [valkeycli [srv host] [srv port] "-n $::dbnum"]]
+        set cmd "stty cols $cols; TERM=xterm VALKEYCLI_HISTFILE=/dev/null exec $cli"
+        if {$::tcl_platform(os) eq {Linux}} {
+            set fd [open [list | script -qec $cmd /dev/null] r+]
+        } else {
+            set fd [open [list | script -q /dev/null sh -c $cmd] r+]
+        }
+        fconfigure $fd -buffering none -blocking false -translation binary
+        set out {}
+        foreach {pattern input} $args {
+            set out {}
+            wait_for_condition 100 50 {
+                [regexp $pattern [append out [read $fd]]]
+            } else {
+                close $fd
+                fail "No match for '$pattern' in the output: $out"
+            }
+            puts -nonewline $fd $input
+        }
+        close $fd
+        return $out
+    }
+
+    if {[auto_execok script] ne {} && $::tcl_platform(os) in {Linux Darwin FreeBSD}} {
+        test "Interactive CLI: wrapping a line with multi-byte characters doesn't erase the previous line" {
+            # The words are all 4 columns wide. The cursor has to move up the same
+            # number of times as with the ASCII one, or it erases the lines above.
+            # Written as UTF-8 bytes, since Tcl 8 has no characters outside the BMP.
+            foreach word [list cafe "caf\xc3\xa9" "\xe6\x97\xa5\xe6\x9c\xac" "cafe\xcc\x81" "\xf0\x9f\x98\x80zz"] {
+                set line "SET tmp:wrap \"$word [string repeat x 40]\""
+                set out [run_cli_in_terminal 41 {> $} "$line\r" {OK\r\n} "\x04"]
+                assert_equal "$word [string repeat x 40]" [r get tmp:wrap]
+                lappend moves [regexp -all {\x1b\[1A} $out]
+            }
+            assert_morethan [lindex $moves 0] 0
+            assert_equal [lrepeat 5 [lindex $moves 0]] $moves
+        }
+
+        test "Interactive CLI: move and delete by multi-byte characters" {
+            set e "\xc3\xa9"
+            set left "\x1b\[D"
+            set right "\x1b\[C"
+            set del "\x1b\[3~"
+            # Type "1e2ee", delete the last e, the first one and the one after 2.
+            set keys "1${e}2$e$e\x7f$left$left\x7f$right$del"
+            run_cli_in_terminal 80 {> $} "SET tmp:edit $keys\r" {OK\r\n} "\x04"
+            assert_equal 12 [r get tmp:edit]
+        }
+    }
+
     test_interactive_cli "INFO response should be printed raw" {
         set lines [split [run_command $fd info] "\n"]
         foreach line $lines {

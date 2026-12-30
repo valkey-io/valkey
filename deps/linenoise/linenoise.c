@@ -148,7 +148,8 @@ struct linenoiseState {
     const char *prompt; /* Prompt to display. */
     size_t plen;        /* Prompt length. */
     size_t pos;         /* Current cursor position. */
-    size_t oldpos;      /* Previous refresh cursor position. */
+    size_t oldpos;      /* Previous refresh cursor position, in columns
+                         * from the start of the prompt (multiline mode). */
     size_t len;         /* Current edited line length. */
     size_t cols;        /* Number of columns in terminal. */
     size_t maxrows;     /* Maximum num of rows used so far (multiline mode) */
@@ -461,6 +462,82 @@ void linenoiseAddCompletion(linenoiseCompletions *lc, const char *str) {
     lc->cvec[lc->len++] = copy;
 }
 
+/* ============================= UTF-8 support ============================== */
+
+/* Length in bytes of the character at the start of 's', at most 'len'. A byte
+ * that doesn't start a valid sequence is a character of its own. If the
+ * sequence is cut short by the end of the string, '*partial' is set to 1. */
+static size_t utf8CharLen(const char *s, size_t len, int *partial) {
+    unsigned char c = s[0];
+    size_t n = (c >= 0xc2 && c <= 0xdf) ? 2 :
+               (c >= 0xe0 && c <= 0xef) ? 3 :
+               (c >= 0xf0 && c <= 0xf4) ? 4 : 1;
+
+    if (partial) *partial = 0;
+    for (size_t i = 1; i < n; i++) {
+        if (i == len) {
+            if (partial) *partial = 1;
+            return 1;
+        }
+        if (((unsigned char)s[i] & 0xc0) != 0x80) return 1;
+    }
+    return n;
+}
+
+/* Length in bytes of the character that ends right before 'pos'. */
+static size_t utf8PrevCharLen(const char *buf, size_t pos) {
+    for (size_t n = 2; n <= 4 && n <= pos; n++)
+        if (utf8CharLen(buf+pos-n,n,NULL) == n) return n;
+    return 1;
+}
+
+/* Number of terminal columns used by the character of 'n' bytes at 's'. This
+ * doesn't use wcwidth() since it depends on the locale, that we don't set. */
+static size_t utf8CharWidth(const char *s, size_t n) {
+    static const struct { unsigned int first, last; int width; } ranges[] = {
+        {0x0300,0x036f,0},   /* Combining diacritical marks. */
+        {0x1100,0x115f,2},   /* Hangul Jamo. */
+        {0x200b,0x200f,0},   /* Zero width space, joiners and marks. */
+        {0x2e80,0x303e,2},   /* CJK radicals and punctuation. */
+        {0x3041,0xa4cf,2},   /* Kana, CJK ideographs, Yi. */
+        {0xac00,0xd7a3,2},   /* Hangul syllables. */
+        {0xf900,0xfaff,2},   /* CJK compatibility ideographs. */
+        {0xfe00,0xfe0f,0},   /* Variation selectors. */
+        {0xfe30,0xfe6f,2},   /* CJK compatibility forms. */
+        {0xff00,0xff60,2},   /* Fullwidth forms. */
+        {0xffe0,0xffe6,2},   /* Fullwidth signs. */
+        {0x1f300,0x1f64f,2}, /* Pictographs and emoticons. */
+        {0x1f680,0x1f6ff,2}, /* Transport symbols. */
+        {0x1f900,0x1f9ff,2}, /* Supplemental pictographs. */
+        {0x20000,0x3fffd,2}, /* CJK extensions. */
+    };
+    unsigned int cp;
+
+    if (n == 1) return 1;
+    cp = (unsigned char)s[0] & (0xff >> (n+1));
+    for (size_t i = 1; i < n; i++) cp = (cp << 6) | ((unsigned char)s[i] & 0x3f);
+    for (size_t i = 0; i < sizeof(ranges)/sizeof(ranges[0]); i++)
+        if (cp >= ranges[i].first && cp <= ranges[i].last) return ranges[i].width;
+    return 1;
+}
+
+/* Return the column reached after writing 'len' bytes of 's' starting from
+ * column 'col'. Columns are counted from the start of the first row, without
+ * going back to zero on the next rows. A wide character that doesn't fit at
+ * the end of a row goes to the next one, leaving a column unused. */
+static size_t advanceColumns(size_t col, const char *s, size_t len, size_t cols) {
+    while (len) {
+        size_t n = utf8CharLen(s,len,NULL);
+        size_t width = utf8CharWidth(s,n);
+
+        if (width == 2 && col % cols == cols-1) col++;
+        col += width;
+        s += n;
+        len -= n;
+    }
+    return col;
+}
+
 /* =========================== Line editing ================================= */
 
 /* We define a very simple "append buffer" structure, that is an heap
@@ -568,8 +645,15 @@ static void refreshSingleLine(struct linenoiseState *l) {
 static void refreshMultiLine(struct linenoiseState *l) {
     char seq[64];
     int plen = strlen(l->prompt);
-    int rows = (plen+l->len+l->cols-1)/l->cols; /* rows used by current buf. */
-    int rpos = (plen+l->oldpos+l->cols)/l->cols; /* cursor relative row. */
+    size_t pcols = advanceColumns(0,l->prompt,plen,l->cols);
+    /* Columns up to the cursor and up to the end of the buffer. In mask mode
+     * we write one asterisk per byte. */
+    size_t poscols = maskmode ? pcols+l->pos :
+                     advanceColumns(pcols,l->buf,l->pos,l->cols);
+    size_t lencols = maskmode ? pcols+l->len :
+                     advanceColumns(poscols,l->buf+l->pos,l->len-l->pos,l->cols);
+    int rows = (lencols+l->cols-1)/l->cols; /* rows used by current buf. */
+    int rpos = (l->oldpos+l->cols)/l->cols; /* cursor relative row. */
     int rpos2; /* rpos after refresh. */
     int col; /* colum position, zero-based. */
     int old_rows = l->maxrows;
@@ -616,7 +700,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
      * emit a newline and move the prompt to the first column. */
     if (l->pos &&
         l->pos == l->len &&
-        (l->pos+plen) % l->cols == 0)
+        poscols % l->cols == 0)
     {
         lndebug("<newline>");
         abAppend(&ab,"\n",1);
@@ -627,7 +711,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
     }
 
     /* Move cursor to right position. */
-    rpos2 = (plen+l->pos+l->cols)/l->cols; /* current cursor relative row. */
+    rpos2 = (poscols+l->cols)/l->cols; /* current cursor relative row. */
     lndebug("rpos2 %d", rpos2);
 
     /* Go up till we reach the expected position. */
@@ -638,7 +722,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
     }
 
     /* Set column. */
-    col = (plen+(int)l->pos) % (int)l->cols;
+    col = poscols % l->cols;
     lndebug("set col %d", 1+col);
     if (col)
         snprintf(seq,64,"\r\x1b[%dC", col);
@@ -647,7 +731,7 @@ static void refreshMultiLine(struct linenoiseState *l) {
     abAppend(&ab,seq,strlen(seq));
 
     lndebug("\n");
-    l->oldpos = l->pos;
+    l->oldpos = poscols;
 
     if (write(fd,ab.b,ab.len) == -1) {} /* Can't recover from write error. */
     abFree(&ab);
@@ -660,6 +744,18 @@ static void refreshLine(struct linenoiseState *l) {
         refreshMultiLine(l);
     else
         refreshSingleLine(l);
+}
+
+/* Return true if the byte before the cursor leaves a UTF-8 sequence incomplete.
+ * The terminal doesn't show it yet, so we can't tell where its cursor is. */
+static int isPartialChar(struct linenoiseState *l) {
+    if (maskmode) return 0;
+    for (size_t n = 1; n <= 3 && n <= l->pos; n++) {
+        int partial;
+        utf8CharLen(l->buf+l->pos-n,n,&partial);
+        if (partial) return 1;
+    }
+    return 0;
 }
 
 /* Insert the character 'c' at cursor current position.
@@ -677,7 +773,7 @@ int linenoiseEditInsert(struct linenoiseState *l, char c) {
                  * trivial case. */
                 char d = (maskmode==1) ? '*' : c;
                 if (write(l->ofd,&d,1) == -1) return -1;
-            } else {
+            } else if (!mlmode || !isPartialChar(l)) {
                 refreshLine(l);
             }
         } else {
@@ -686,7 +782,7 @@ int linenoiseEditInsert(struct linenoiseState *l, char c) {
             l->len++;
             l->pos++;
             l->buf[l->len] = '\0';
-            refreshLine(l);
+            if (!mlmode || !isPartialChar(l)) refreshLine(l);
         }
     }
     return 0;
@@ -695,7 +791,7 @@ int linenoiseEditInsert(struct linenoiseState *l, char c) {
 /* Move cursor on the left. */
 void linenoiseEditMoveLeft(struct linenoiseState *l) {
     if (l->pos > 0) {
-        l->pos--;
+        l->pos -= utf8PrevCharLen(l->buf,l->pos);
         refreshLine(l);
     }
 }
@@ -703,7 +799,7 @@ void linenoiseEditMoveLeft(struct linenoiseState *l) {
 /* Move cursor on the right. */
 void linenoiseEditMoveRight(struct linenoiseState *l) {
     if (l->pos != l->len) {
-        l->pos++;
+        l->pos += utf8CharLen(l->buf+l->pos,l->len-l->pos,NULL);
         refreshLine(l);
     }
 }
@@ -797,8 +893,9 @@ void linenoiseEditHistoryNext(struct linenoiseState *l, int dir) {
  * position. Basically this is what happens with the "Delete" keyboard key. */
 void linenoiseEditDelete(struct linenoiseState *l) {
     if (l->len > 0 && l->pos < l->len) {
-        memmove(l->buf+l->pos,l->buf+l->pos+1,l->len-l->pos-1);
-        l->len--;
+        size_t n = utf8CharLen(l->buf+l->pos,l->len-l->pos,NULL);
+        memmove(l->buf+l->pos,l->buf+l->pos+n,l->len-l->pos-n);
+        l->len -= n;
         l->buf[l->len] = '\0';
         refreshLine(l);
     }
@@ -807,9 +904,10 @@ void linenoiseEditDelete(struct linenoiseState *l) {
 /* Backspace implementation. */
 void linenoiseEditBackspace(struct linenoiseState *l) {
     if (l->pos > 0 && l->len > 0) {
-        memmove(l->buf+l->pos-1,l->buf+l->pos,l->len-l->pos);
-        l->pos--;
-        l->len--;
+        size_t n = utf8PrevCharLen(l->buf,l->pos);
+        memmove(l->buf+l->pos-n,l->buf+l->pos,l->len-l->pos);
+        l->pos -= n;
+        l->len -= n;
         l->buf[l->len] = '\0';
         refreshLine(l);
     }

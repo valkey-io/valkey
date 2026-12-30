@@ -323,7 +323,9 @@ lzf_compress (const void *const in_data, size_t in_len,
   if (!htab)
     {
       pthread_once (&htab_once, create_htab_key);
-      htab = zmalloc (sizeof (LZF_STATE));
+      htab = ztrymalloc (sizeof (LZF_STATE));
+      if (!htab)
+        return 0; /* the caller then stores the data uncompressed */
       if (have_htab_key) pthread_setspecific (htab_key, htab);
     }
   return lzf_compress_with (in_data, in_len, out_data, out_len, htab);

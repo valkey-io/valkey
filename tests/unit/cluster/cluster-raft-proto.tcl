@@ -1374,11 +1374,12 @@ test "Raft proto: FORGET skips a voter whose policy changes to no during catch-u
 }
 
 test "Raft proto: leader backs off next_index to the follower's last index on rejection" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set fd [raft_join_fake_follower [string repeat "a" 40] [string repeat "b" 40]]
 
         for {set j 0} {$j < 20} {incr j} {
             R 0 config set cluster-announce-hostname "host-$j.com"
+            raft_reply_ae_ack $fd [raft_recv_until $fd "AE *"] 0
         }
         set last [raft_ack_until_idle $fd]
 

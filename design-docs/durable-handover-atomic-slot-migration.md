@@ -4,7 +4,6 @@
 >
 > **Open Questions:**
 > * **Gossip + Raft vs. Raft-only (Cluster v2):** Supporting durable handover on gossip adds AOF `PREPARE`/`FINISH` records, RDB v82 opcodes, pure-RESP rewrite support, replica capability checks, downgrade steps, slot hiding in gossip, and `RESOLVE` messages. Alternatively, gossip could stay best-effort while durable handover ships only on Cluster v2 (Raft), keeping only slot fencing and key-durability-before-claim in the common layer. The trade-off is supporting today's gossip and shared-storage deployments before Cluster v2 is GA vs. long-term complexity in the gossip layer.
-> * **Recording `owned-slots` in Phase 1:** Phase 1 can record a primary's owned slots in its AOF base RDB (`owned-slots` AUX field) as a foundation for shared-storage failovers and future Raft/AOF recovery, while keeping `nodes.conf` authoritative in standard OSS. Should this land in Phase 1 or wait for a follow-up PR?
 > * **Recovering a stuck `Source PREPARE`:** Keep manual AOF editing (Section 4) or add a break-glass admin command for permanent target shard loss?
 
 ## 1. Overview and Motivation
@@ -156,7 +155,7 @@ AOF/RDB handover records replay passively on load (even if the config was later 
 * **Open `Source PREPARE`:** Run source cleanup **only** if another shard already owns all moving slots. Otherwise claim any moving slot that is unassigned or owned by **S**'s shard, fence & hide the slots, and poll **T** via `RESOLVE`.
 * **Open `Target PREPARE` (no `FINISH`):** If **T** already owns all moving slots in `nodes.conf` (for example, a replica promoted after missing `Target FINISH` but learning ownership from gossip/election), fsync `FINISH success`, unhide keys, and broadcast `PONG`. Otherwise keep keys hidden and enter recovery (`RESOLVE`).
 * **Closed receipts, replica tracking, and stale keys:** A replica that receives or reloads `FINISH success` while its shard does not yet own the moving slots keeps the import open until gossip reflects the claim (or a later overlapping `PREPARE` arrives), so an in-memory promotion enters recovery (`RESOLVE`) instead of deleting the imported keys. Closed jobs are skipped **except** an unclaimed `FINISH success` import meeting the Rule 2 condition above. Unclosed pre-`PREPARE` `ESTABLISH` jobs are aborted. Replaying export `FINISH success` or import `FINISH failed` deletes that job's stale keys (skipping any slot owned by a later open import), and startup unowned-slot cleanup likewise preserves slots belonging to open imports.
-* **`owned-slots` in the AOF base RDB (Open Question 2):** Written only when `cluster-slot-migration-durable-handover yes` (when `no`, the AOF is unchanged), strictly on primaries and only in the AOF RDB preamble (never on replication streams, backups, or replicas), formatted as comma-separated slot ranges like `0-5460,6000-6099` (or empty string `""` for no slots). On load, `FINISH` deltas update this slot set only on top of a base file that carries `owned-slots` (import `FINISH success` adds; export `FINISH success` and a follow-up import `FINISH failed` remove). In standard OSS, `nodes.conf` stays authoritative; differences are logged, and a background `BGREWRITEAOF` to stamp `owned-slots` is scheduled only if `aof-use-rdb-preamble` is `yes` at startup.
+* **`owned-slots` in the AOF base RDB:** Written only when `cluster-slot-migration-durable-handover yes` (when `no`, the AOF is unchanged), strictly on primaries and only in the AOF RDB preamble (never on replication streams, backups, or replicas), formatted as comma-separated slot ranges like `0-5460,6000-6099` (or empty string `""` for no slots). On load, `FINISH` deltas update this slot set only on top of a base file that carries `owned-slots` (import `FINISH success` adds; export `FINISH success` and a follow-up import `FINISH failed` remove). In standard OSS, `nodes.conf` stays authoritative; differences are logged, and a background `BGREWRITEAOF` to stamp `owned-slots` is scheduled only if `aof-use-rdb-preamble` is `yes` at startup.
 
 ## 4. Configuration and Operational Rules
 
@@ -186,7 +185,7 @@ When a primary restarts or loses its migration TCP socket with an open `PREPARE`
 ### Observability
 
 * `CLUSTER GETSLOTMIGRATIONS`: adds `prepared`, `recovering-prepared`, `committing`, `durable_handover`, `prepared_since`, and `resolve_attempts`.
-* `INFO cluster`: adds `cluster_slot_migrations_source_prepared`, `cluster_slot_migrations_target_prepared`, and (if enabled) `cluster_aof_owned_slots_recorded`.
+* `INFO cluster`: adds `cluster_slot_migrations_source_prepared`, `cluster_slot_migrations_target_prepared`, and `cluster_aof_owned_slots_recorded`.
 
 ## 6. Compatibility and Format Changes
 

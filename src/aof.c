@@ -41,6 +41,7 @@
 #include "util.h"
 #include "crc64.h"
 #include "cluster_migrateslots.h"
+#include "monotonic.h"
 
 #include <signal.h>
 #include <ctype.h>
@@ -1764,7 +1765,7 @@ int aofIOFlushInProgress(void) {
 
 /* How long the in-flight offloaded AOF write has taken, in ms, or 0. */
 long long aofOffloadFlushInFlightMs(void) {
-    return aofIOFlushInProgress() ? (long long)(mstime() - server.aof_bio_flush_start) : 0;
+    return aofIOFlushInProgress() ? (long long)elapsedMs(server.aof_bio_flush_start) : 0;
 }
 
 /* Called from serverCron(). The node keeps answering while an offloaded write
@@ -1804,7 +1805,7 @@ static void processAofBioFlushResult(void) {
     int state = atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire);
     if ((state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) && server.aof_bio_flush_timed_out) {
         serverLog(LL_WARNING, "Offloaded AOF write completed after %lld ms.",
-                  (long long)(mstime() - server.aof_bio_flush_start));
+                  (long long)elapsedMs(server.aof_bio_flush_start));
         server.aof_bio_flush_timed_out = 0;
     }
     if (state == AOF_BIO_FLUSH_DONE || state == AOF_BIO_FLUSH_ERR) server.aof_bio_flush_buf_alloc = 0;
@@ -1889,7 +1890,7 @@ static int tryOffloadAofFlushToBio(void) {
     atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_PENDING, memory_order_release);
-    server.aof_bio_flush_start = mstime();
+    elapsedStart(&server.aof_bio_flush_start);
     server.aof_bio_flush_timed_out = 0;
 
     /* The buffer still uses memory until the write completes; like aof_buf,
@@ -1931,8 +1932,13 @@ void flushAppendOnlyFile(int force) {
         if (!force) return;
 
         /* Forced callers (shutdown, CONFIG appendonly no, AOF rewrite) need the
-         * data on disk now, so drain the bio worker synchronously. */
-        bioDrainWorker(BIO_AOF_FSYNC);
+         * data on disk now, so drain the bio worker synchronously. Keep checking
+         * the hard timeout while draining: the bio worker cannot run
+         * serverCron(), so a hung write would otherwise block here forever. */
+        while (bioPendingJobsOfType(BIO_AOF_FSYNC) > 0) {
+            aofOffloadFlushCheckStuck();
+            usleep(100);
+        }
         processAofBioFlushResult();
     }
     /* The worker may have finished (DONE or ERR) after the reap above saw

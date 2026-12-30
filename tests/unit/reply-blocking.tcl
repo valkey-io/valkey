@@ -3469,6 +3469,31 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         r config set aof-offload-write-timeout $orig
     }
 
+    test "A forced AOF flush honors the hard timeout while a hung offloaded write is in flight" {
+        r config set aof-offload-write-timeout {100 1000}
+        # The next offloaded write takes 10s, like a hung disk.
+        r debug aof-flush-sleep 10000000
+        set w [valkey_deferring_client]
+        $w set hang:forced v
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+        } else {
+            fail "the write was not held"
+        }
+        # CONFIG SET appendonly no forces a flush on the main thread, which used
+        # to block in bioDrainWorker() without ever checking the hard timeout.
+        set start [clock milliseconds]
+        catch {r config set appendonly no}
+        set elapsed [expr {[clock milliseconds] - $start}]
+        wait_for_condition 100 50 {
+            ![process_is_alive [srv 0 pid]]
+        } else {
+            fail "the server did not exit: the forced flush did not check the hard timeout"
+        }
+        assert_lessthan $elapsed 5000 "the server took $elapsed ms to exit, past the 1s hard timeout"
+        catch {$w close}
+    }
+
     test "An offloaded AOF write hung past the hard aof-offload-write-timeout exits the server" {
         r config set aof-offload-write-timeout {100 1000}
         # The next offloaded write takes 10s, like a hung disk.

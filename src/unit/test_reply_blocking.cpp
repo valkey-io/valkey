@@ -38,6 +38,7 @@ static void initTestEnv(void) {
         server.logfile = test_logfile;
     }
     server.bio_aof_offload_enabled = 1;
+    monotonicInit(); /* the offloaded AOF flush timer reads the monotonic clock */
 }
 
 /* Minimal reply-blocking initialization for tests. */

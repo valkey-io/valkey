@@ -68,10 +68,6 @@
  *
  * The buffers must not be overlapping.
  *
- * If the option LZF_STATE_ARG is enabled, an extra argument must be
- * supplied which is not reflected in this header file. Refer to lzfP.h
- * and lzf_c.c.
- *
  */
 size_t
 lzf_compress (const void *const in_data,  size_t in_len,

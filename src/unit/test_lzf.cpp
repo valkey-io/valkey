@@ -12,6 +12,7 @@
 
 extern "C" {
 #include "lzf.h"
+#include "zmalloc.h"
 }
 
 #define INPUT_MAX_LEN 20000
@@ -35,8 +36,7 @@ class LzfTest : public ::testing::Test {
     }
 };
 
-/* The hash table size depends on the input length and changes at powers of two. */
-TEST_F(LzfTest, RoundTripAroundTableSizes) {
+TEST_F(LzfTest, RoundTrip) {
     for (int symbols = 1; symbols <= 256; symbols *= 4) {
         for (size_t len = 2; len <= 300; len++) {
             fillInput(len, symbols);
@@ -51,8 +51,8 @@ TEST_F(LzfTest, RoundTripAroundTableSizes) {
     }
 }
 
-/* A value whose second half repeats the first must shrink with every table size. */
-TEST_F(LzfTest, FindsRepeatsWithEveryTableSize) {
+/* A value whose second half repeats the first must shrink. */
+TEST_F(LzfTest, FindsRepeats) {
     for (size_t len = 64; len <= 8192; len *= 2) {
         fillInput(len / 2, 256);
         memcpy(in + len / 2, in, len / 2);
@@ -60,12 +60,12 @@ TEST_F(LzfTest, FindsRepeatsWithEveryTableSize) {
     }
 }
 
-static void *compressSmallValues(void *arg) {
-    unsigned char in[1000], comp[1000];
+static void *compressValues(void *arg) {
+    unsigned char in[4000], comp[4000];
     size_t *compressed = (size_t *)arg;
-    /* One length for each of the smaller tables. The random half uses slots all
-     * over the table, the half that repeats it makes the value compressible. */
-    const size_t lens[] = {40, 200, 400, 1000};
+    /* The random half uses slots all over the hash table, the half that repeats it
+     * makes the value compressible. */
+    const size_t lens[] = {40, 400, 1000, 4000};
     for (size_t n = 0; n < sizeof(lens) / sizeof(lens[0]); n++) {
         size_t len = lens[n];
         for (size_t i = 0; i < len; i++) in[i] = i < len / 2 ? rand() : in[i - len / 2];
@@ -75,15 +75,37 @@ static void *compressSmallValues(void *arg) {
     return nullptr;
 }
 
-/* Values under 1 KB must not need the full hash table. This stack can't hold it. */
-TEST_F(LzfTest, SmallValuesNeedLessStack) {
+/* The hash table must not be on the stack. This one can't hold it. */
+TEST_F(LzfTest, HashTableIsNotOnTheStack) {
     pthread_attr_t attr;
     pthread_t thread;
     size_t compressed = 0;
     ASSERT_EQ(pthread_attr_init(&attr), 0);
     ASSERT_EQ(pthread_attr_setstacksize(&attr, 384 * 1024), 0);
-    ASSERT_EQ(pthread_create(&thread, &attr, compressSmallValues, &compressed), 0);
+    ASSERT_EQ(pthread_create(&thread, &attr, compressValues, &compressed), 0);
     ASSERT_EQ(pthread_join(thread, nullptr), 0);
     pthread_attr_destroy(&attr);
     EXPECT_EQ(compressed, 4u);
+}
+
+static void *memoryUsedByCompressing(void *arg) {
+    unsigned char in[100], comp[100];
+    memset(in, 'a', sizeof(in));
+    size_t before = zmalloc_used_memory();
+    lzf_compress(in, sizeof(in), comp, sizeof(comp));
+    *(size_t *)arg = zmalloc_used_memory() - before;
+    return nullptr;
+}
+
+/* Each thread has its own hash table, and frees it when it ends. */
+TEST_F(LzfTest, ThreadFreesItsHashTable) {
+    size_t before = zmalloc_used_memory();
+    for (int i = 0; i < 2; i++) {
+        pthread_t thread;
+        size_t used = 0;
+        ASSERT_EQ(pthread_create(&thread, nullptr, memoryUsedByCompressing, &used), 0);
+        ASSERT_EQ(pthread_join(thread, nullptr), 0);
+        EXPECT_GT(used, 0u);
+        EXPECT_EQ(zmalloc_used_memory(), before);
+    }
 }

@@ -35,6 +35,10 @@
  */
 
 #include "lzfP.h"
+#include "zmalloc.h"
+#include <pthread.h>
+
+#define HSIZE (1 << (HLOG))
 
 /*
  * don't play with this unless you benchmark!
@@ -46,16 +50,16 @@
 # define FRST(p) (((p[0]) << 8) | p[1])
 # define NEXT(v,p) (((v) << 8) | p[2])
 # if ULTRA_FAST
-#  define IDX(h) ((( h             >> (3*8 - hlog)) - h  ) & hmask)
+#  define IDX(h) ((( h             >> (3*8 - HLOG)) - h  ) & (HSIZE - 1))
 # elif VERY_FAST
-#  define IDX(h) ((( h             >> (3*8 - hlog)) - h*5) & hmask)
+#  define IDX(h) ((( h             >> (3*8 - HLOG)) - h*5) & (HSIZE - 1))
 # else
-#  define IDX(h) ((((h ^ (h << 5)) >> (3*8 - hlog)) - h*5) & hmask)
+#  define IDX(h) ((((h ^ (h << 5)) >> (3*8 - HLOG)) - h*5) & (HSIZE - 1))
 # endif
 #endif
 /*
  * IDX works because it is very similar to a multiplicative hash, e.g.
- * ((h * 57321 >> (3*8 - hlog)) & hmask)
+ * ((h * 57321 >> (3*8 - HLOG)) & (HSIZE - 1))
  * the latter is also quite fast on newer CPUs, and compresses similarly.
  *
  * the next one is also quite good, albeit slow ;)
@@ -66,7 +70,7 @@
 /* original lzv-like hash function, much worse and thus slower */
 # define FRST(p) (p[0] << 5) ^ p[1]
 # define NEXT(v,p) ((v) << 5) ^ p[2]
-# define IDX(h) ((h) & hmask)
+# define IDX(h) ((h) & (HSIZE - 1))
 #endif
 
 #define        MAX_LIT        (1 <<  5)
@@ -103,24 +107,10 @@
  *
  */
 NO_SANITIZE("alignment")
-size_t
-lzf_compress (const void *const in_data, size_t in_len,
-	      void *out_data, size_t out_len
-#if LZF_STATE_ARG
-              , LZF_STATE htab
-#endif
-              )
+static size_t
+lzf_compress_with (const void *const in_data, size_t in_len,
+                   void *out_data, size_t out_len, LZF_HSLOT *htab)
 {
-  unsigned int hlog = HLOG;
-#if !LZF_STATE_ARG
-  /* With gcc's stack clash protection, each call touches the whole table, on x86
-   * every page of it. For the full table that takes much longer than compressing
-   * a small value. Use a smaller one for inputs under 1 KB, with at least 32
-   * slots per input byte, since collisions cost both speed and compression. */
-  while (hlog > HLOG_MIN && in_len < ((size_t)1 << hlog) / 64) hlog--;
-  LZF_HSLOT htab[1 << hlog];
-#endif
-  const unsigned int hmask = (1U << hlog) - 1;
   const u8 *ip = (const u8 *)in_data;
         u8 *op = (u8 *)out_data;
   const u8 *in_end  = ip + in_len;
@@ -146,7 +136,7 @@ lzf_compress (const void *const in_data, size_t in_len,
     return 0;
 
 #if INIT_HTAB
-  memset (htab, 0, sizeof (htab));
+  memset (htab, 0, sizeof (LZF_STATE));
 #endif
 
   lit = 0; op++; /* start run */
@@ -305,3 +295,36 @@ lzf_compress (const void *const in_data, size_t in_len,
   return op - (u8 *)out_data;
 }
 
+/* The hash table is too large for the stack: with gcc's stack clash protection
+ * each call touches all of its pages, which can take longer than compressing the
+ * input. So each thread that compresses allocates one, and frees it at its end. */
+static _Thread_local LZF_HSLOT *htab;
+static pthread_key_t htab_key;
+static int have_htab_key; /* without one the table is never freed */
+static pthread_once_t htab_once = PTHREAD_ONCE_INIT;
+
+static void
+free_htab (void *table)
+{
+  htab = NULL; /* another destructor of this thread may still compress */
+  zfree (table);
+}
+
+static void
+create_htab_key (void)
+{
+  have_htab_key = !pthread_key_create (&htab_key, free_htab);
+}
+
+size_t
+lzf_compress (const void *const in_data, size_t in_len,
+	      void *out_data, size_t out_len)
+{
+  if (!htab)
+    {
+      pthread_once (&htab_once, create_htab_key);
+      htab = zmalloc (sizeof (LZF_STATE));
+      if (have_htab_key) pthread_setspecific (htab_key, htab);
+    }
+  return lzf_compress_with (in_data, in_len, out_data, out_len, htab);
+}

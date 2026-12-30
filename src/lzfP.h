@@ -56,14 +56,6 @@
 #endif
 
 /*
- * Smallest hashtable, as a power of two like HLOG. Short inputs use a
- * table between this size and HLOG, unless LZF_STATE_ARG is set.
- */
-#ifndef HLOG_MIN
-# define HLOG_MIN 12
-#endif
-
-/*
  * Sacrifice very little compression quality in favour of compression speed.
  * This gives almost the same compression as the default code, and is
  * (very roughly) 15% faster. This is the preferred mode of operation.
@@ -110,15 +102,6 @@
  */
 #ifndef AVOID_ERRNO
 # define AVOID_ERRNO 0
-#endif
-
-/*
- * Whether to pass the LZF_STATE variable as argument, or allocate it
- * on the stack. For small-stack environments, define this to 1.
- * NOTE: this breaks the prototype in lzf.h.
- */
-#ifndef LZF_STATE_ARG
-# define LZF_STATE_ARG 0
 #endif
 
 /*

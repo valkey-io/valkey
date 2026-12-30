@@ -716,6 +716,13 @@ typedef enum {
     FORKLESS_POLICY_PREFER_FORKLESS /* Forkless, falling back to fork when it cannot be served. */
 } forklessPolicy;
 
+/* What replicas waiting for a full sync must share to be served by the same sync. */
+typedef struct {
+    int req;               // request flags from replconf
+    int rdbver;            // requested RDB version
+    compressionAlgo compr; // requested compression
+} replCohortKey;
+
 /* Replica failover policy for server.cluster_replica_no_failover. */
 typedef enum {
     CLUSTER_REPLICA_NO_FAILOVER_NO = 0,   /* Allow automatic failover (default). */
@@ -2246,7 +2253,7 @@ struct valkeyServer {
     _Atomic(int) aof_bio_fsync_errno;          /* Errno of AOF fsync in bio job. */
     aofManifest *aof_manifest;                 /* Used to track AOFs. */
     int aof_disable_auto_gc;                   /* If disable automatically deleting HISTORY type AOFs?
-                                                  default no. (for testings). */
+                                                  default no. */
     _Atomic(int) aof_bio_flush_state;          /* AOF always-fsync BIO-thread flush state. */
     _Atomic(int) aof_bio_flush_errno;          /* Errno of AOF always-fsync BIO-thread flush. */
     _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */
@@ -3595,7 +3602,7 @@ int sendCurrentOffsetToReplica(client *replica, int dbid);
 int replicaRdbVersion(client *replica);
 /* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
 compressionAlgo replSelectFullSyncCompression(int replica_capa);
-bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo compr);
+bool isReplicaInCohort(client *replica, const replCohortKey *cohort_key);
 void addRdbReplicaToPsyncWait(client *replica);
 void initClientReplicationData(client *c);
 void freeClientReplicationData(client *c);

@@ -1906,7 +1906,7 @@ int RegisterConnectionTypeRdma(void) {
 
 #if defined(BUILD_RDMA_MODULE) && BUILD_RDMA_MODULE == 2 /* BUILD_MODULE */
 
-#include "release.h"
+#include <release.h>
 
 
 int ValkeyModule_OnLoad(void *ctx, ValkeyModuleString **argv, int argc) {

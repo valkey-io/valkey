@@ -159,6 +159,13 @@ static_assert(offsetof(defragPubSubCtx, kvstate) == 0, "defragStageKvstoreHelper
  */
 static list *defrag_later;
 static unsigned long defrag_later_cursor;
+static sds defrag_later_path; /* For path hashes the cursor scans fields within this path. */
+
+static void resetDefragLaterCursor(void) {
+    sdsfree(defrag_later_path);
+    defrag_later_path = NULL;
+    defrag_later_cursor = 0;
+}
 
 /* Defrag function which allocates and copies memory if needed, but DOESN'T free the old block.
  * It is the responsibility of the caller to free the old block if a non-NULL value (new block)
@@ -499,6 +506,70 @@ static int defragRaxNode(raxNode **noderef) {
     return 0;
 }
 
+/* A path's hash has no key name of its own. Defer only the top-level key
+ * and share its time budget between walking the tree and scanning fields.
+ * Small keys run to completion with no deadline. */
+static int scanPathHash(pathHashObject *ph, unsigned long *cursor, monotime endtime) {
+    raxIterator ri;
+    raxStart(&ri, ph->index);
+    ri.node_cb = defragRaxNode;
+    if (endtime && defrag_later_path) {
+        /* Resume an unfinished hash at the same path, or advance past a
+         * completed one. The path may have been deleted between slices. */
+        unsigned char *path = (unsigned char *)defrag_later_path;
+        size_t len = sdslen(defrag_later_path);
+        raxSeek(&ri, *cursor ? ">=" : ">", path, len);
+        if (*cursor && !raxEOF(&ri) && !raxCompare(&ri, "==", path, len)) *cursor = 0;
+        sdsfree(defrag_later_path);
+        defrag_later_path = NULL;
+    } else {
+        *cursor = 0; /* A deferred key may have changed type. */
+        defragRaxNode(&ph->index->head);
+        raxSeek(&ri, "^", NULL, 0);
+    }
+
+    unsigned int iterations = 0;
+    while (raxNext(&ri)) {
+        if (!*cursor) {
+            robj *moved = activeDefragStringOb(ri.data);
+            if (moved) raxSetData(ri.node, ri.data = moved);
+            server.stat_active_defrag_scanned++;
+        }
+        do {
+            *cursor = hashTypeScanDefrag(ri.data, *cursor, activeDefragAlloc);
+            if (endtime && ++iterations % 16 == 0 && getMonotonicUs() >= endtime) {
+                /* The timeout keeps this key queued even at a path boundary
+                 * where the field cursor is zero. */
+                defrag_later_path = sdsnewlen(ri.key, ri.key_len);
+                raxStop(&ri);
+                return 1;
+            }
+        } while (*cursor);
+    }
+    raxStop(&ri);
+    *cursor = 0;
+    return 0;
+}
+
+static void defragPathHash(robj *ob) {
+    pathHashObject *ph = objectGetVal(ob);
+    pathHashObject *newph = activeDefragAlloc(ph);
+    if (newph) {
+        ph = newph;
+        objectSetVal(ob, ph);
+    }
+    rax *index = activeDefragAlloc(ph->index);
+    if (index) ph->index = index;
+
+    /* Every path has at least one field, so this also bounds the path count. */
+    if (ph->num_fields > server.active_defrag_max_scan_fields) {
+        defragLater(ob);
+    } else {
+        unsigned long cursor = 0;
+        scanPathHash(ph, &cursor, 0);
+    }
+}
+
 /* returns 0 if no more work needs to be been done, and 1 if time is up and more work is needed. */
 static int scanLaterStreamListpacks(robj *ob, unsigned long *cursor, monotime endtime) {
     static unsigned char last[sizeof(streamID)];
@@ -714,7 +785,7 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
     } else if (ob->type == OBJ_STREAM) {
         defragStream(ob);
     } else if (ob->type == OBJ_PATH_HASH) {
-        /* Path hash payload defragmentation is intentionally deferred. */
+        defragPathHash(ob);
     } else if (ob->type == OBJ_MODULE) {
         defragModule(db, ob);
     } else {
@@ -778,11 +849,9 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
 /* returns 0 more work may or may not be needed (see non-zero cursor),
  * and 1 if time is up and more work is needed. */
 static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime, int dbid) {
-    if (ob) {
-        if (bgIteration_isEntryInuse(ob)) {
-            *cursor = 0;
-            return 0;
-        }
+    if (ob && !bgIteration_isEntryInuse(ob)) {
+        /* A replacement key cannot resume a path's field scan. */
+        if (defrag_later_path && ob->type != OBJ_PATH_HASH) resetDefragLaterCursor();
 
         if (ob->type == OBJ_LIST && ob->encoding == OBJ_ENCODING_QUICKLIST) {
             return scanLaterList(ob, cursor, endtime);
@@ -792,6 +861,8 @@ static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime, in
             scanLaterZset(ob, cursor);
         } else if (ob->type == OBJ_HASH && ob->encoding == OBJ_ENCODING_HASHTABLE) {
             scanLaterHash(ob, cursor);
+        } else if (ob->type == OBJ_PATH_HASH) {
+            return scanPathHash(objectGetVal(ob), cursor, endtime);
         } else if (ob->type == OBJ_STREAM && ob->encoding == OBJ_ENCODING_STREAM) {
             return scanLaterStreamListpacks(ob, cursor, endtime);
         } else if (ob->type == OBJ_MODULE) {
@@ -806,7 +877,7 @@ static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime, in
             *cursor = 0; /* object type/encoding may have changed since we schedule it for later */
         }
     } else {
-        *cursor = 0; /* object may have been deleted already */
+        resetDefragLaterCursor(); /* The key was deleted or is in use. */
     }
     return 0;
 }
@@ -935,7 +1006,7 @@ static doneStatus defragStageDbKeys(monotime endtime, void *target, void *privda
         ctx.dbid = dbid;
         /* Drop keys left over from a previous DbKeys stage that was aborted. */
         if (defrag_later) listEmpty(defrag_later);
-        defrag_later_cursor = 0;
+        resetDefragLaterCursor();
         // Don't return yet.  Call the helper with endtime==0 below.
     }
     serverAssert(ctx.dbid == dbid);
@@ -1043,7 +1114,7 @@ static void endDefragCycle(bool normal_termination) {
         listRelease(defrag_later);
         defrag_later = NULL;
     }
-    defrag_later_cursor = 0;
+    resetDefragLaterCursor();
 
     size_t frag_bytes;
     float frag_pct = getAllocatorFragmentation(&frag_bytes);

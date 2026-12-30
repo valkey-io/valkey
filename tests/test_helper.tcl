@@ -712,7 +712,7 @@ proc the_end {} {
 # The client is not event driven (the test server is instead) as we just need
 # to read the command, execute, reply... all this in a loop.
 proc test_client_main server_port {
-    set ::test_server_fd [socket localhost $server_port]
+    set ::test_server_fd [::valkey::valkey_connect localhost $server_port]
     fconfigure $::test_server_fd -translation binary
     send_data_packet $::test_server_fd ready [pid]
     while 1 {
@@ -1029,11 +1029,7 @@ if {$::numclients > [llength $filtered_tests] && $::total_loops == 1} {
 
 proc attach_to_replication_stream_on_connection {conn} {
     r config set repl-ping-replica-period 3600
-    if {$::tls} {
-        set s [::tls::socket [srv $conn "host"] [srv $conn "port"]]
-    } else {
-        set s [socket [srv $conn "host"] [srv $conn "port"]]
-    }
+    set s [::valkey::valkey_connect [srv $conn "host"] [srv $conn "port"] $::tls]
     fconfigure $s -translation binary
     puts -nonewline $s "SYNC\r\n"
     flush $s

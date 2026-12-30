@@ -1969,7 +1969,10 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* When I/O threads are enabled and there are pending I/O jobs, the poll is offloaded to one of the I/O threads. */
     trySendPollJobToIOThreads();
 
-    size_t zmalloc_used = zmalloc_used_memory();
+    /* The per-command memory checks use this snapshot of what other threads allocated. A module
+     * thread can also get here when it runs a slow script. It must keep using the exact sum,
+     * because its snapshot would not be refreshed regularly. */
+    size_t zmalloc_used = onServerMainThread() ? zmalloc_refresh_snapshot() : zmalloc_used_memory();
     if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
 
     /* Just call a subset of vital functions in case we are re-entering
@@ -2219,14 +2222,6 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
      * blocked command, call() will handle that and restore the original time. */
     if (!ProcessingEventsWhileBlocked) {
         server.cmd_time_snapshot = server.mstime;
-    }
-
-    /* The per-command memory checks see what other threads allocated up to here. A module thread
-     * can also get here when it runs a slow script. It must keep using the exact sum, because its
-     * snapshot would not be refreshed regularly. */
-    if (onServerMainThread()) {
-        size_t zmalloc_used = zmalloc_refresh_snapshot();
-        if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
     }
 
     IOThreadsAfterSleep(numevents);
@@ -4544,10 +4539,8 @@ void call(client *c, int flags) {
 
     /* Record peak memory after each command and before the eviction that runs
      * before the next command. */
-    if (!zmalloc_estimated_memory_within(server.stat_peak_memory)) {
-        size_t zmalloc_used = zmalloc_used_memory();
-        if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
-    }
+    size_t zmalloc_used = zmalloc_estimated_memory();
+    if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
 
     /* Do some maintenance job and cleanup */
     afterCommand(c);

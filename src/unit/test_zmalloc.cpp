@@ -100,14 +100,9 @@ static void *allocInThread(void *arg) {
     return NULL;
 }
 
-static void *freeInThread(void *arg) {
-    zfree(*(void **)arg);
-    return NULL;
-}
-
-static void *checkInThread(void *arg) {
+static void *estimateInThread(void *arg) {
     /* This thread has no snapshot. */
-    *(int *)arg = zmalloc_estimated_memory_within(SIZE_MAX);
+    *(size_t *)arg = zmalloc_estimated_memory();
     return NULL;
 }
 
@@ -117,50 +112,39 @@ static void runInThread(void *(*fn)(void *), void *arg) {
     ASSERT_EQ(pthread_join(thread, NULL), 0);
 }
 
-TEST_F(ZmallocTest, TestZmallocEstimatedMemoryWithin) {
+TEST_F(ZmallocTest, TestZmallocEstimatedMemory) {
     void *ptr;
-    void *base = zmalloc(4096); /* So that the used memory isn't zero. */
-    int within = -1;
+    size_t estimate = 0;
 
     size_t used = zmalloc_refresh_snapshot();
     ASSERT_EQ(used, zmalloc_used_memory());
-    ASSERT_EQ(zmalloc_estimated_memory_within(used), 1);
-    ASSERT_EQ(zmalloc_estimated_memory_within(used - 1), 0);
-    runInThread(checkInThread, &within);
-    ASSERT_EQ(within, 0);
+    ASSERT_EQ(zmalloc_estimated_memory(), used);
+    runInThread(estimateInThread, &estimate);
+    ASSERT_EQ(estimate, used);
 
     /* Allocations by this thread and external memory are seen at once. */
     ptr = zmalloc(1024 * 1024);
-    ASSERT_EQ(zmalloc_estimated_memory_within(used), 0);
-    ASSERT_EQ(zmalloc_estimated_memory_within(zmalloc_used_memory()), 1);
+    ASSERT_GT(zmalloc_estimated_memory(), used);
+    ASSERT_EQ(zmalloc_estimated_memory(), zmalloc_used_memory());
     zfree(ptr);
     ASSERT_EQ(zmalloc_increase_used_memory_external(1), 0);
-    ASSERT_EQ(zmalloc_estimated_memory_within(used), 0);
+    ASSERT_EQ(zmalloc_estimated_memory(), used + 1);
     ASSERT_EQ(zmalloc_decrease_used_memory_external(1), 0);
-    ASSERT_EQ(zmalloc_estimated_memory_within(used), 1);
 
-    /* Allocations by other threads are seen after a refresh at the latest. They're seen at once
-     * if the thread has no counter of its own, so don't check the result before the refresh. */
+    /* Allocations by other threads are seen after a refresh at the latest. */
     runInThread(allocInThread, &ptr);
     zmalloc_refresh_snapshot();
-    ASSERT_EQ(zmalloc_estimated_memory_within(used), 0);
+    ASSERT_GT(zmalloc_estimated_memory(), used);
+    ASSERT_EQ(zmalloc_estimated_memory(), zmalloc_used_memory());
+    zfree(ptr);
+    ASSERT_EQ(zmalloc_estimated_memory(), used);
 
-    /* So are frees. */
-    runInThread(freeInThread, &ptr);
-    zmalloc_refresh_snapshot();
-    ASSERT_EQ(zmalloc_estimated_memory_within(used), 1);
-
-    /* Free more than what was used at the time of the snapshot. The sum wraps
-     * around, which must not look like a low memory usage. */
+    /* Free more than what was used at the time of the snapshot. The estimate must not wrap around. */
     size_t count = used / (1024 * 1024) + 1;
     void **ptrs = (void **)zmalloc(count * sizeof(void *));
     zmalloc_refresh_snapshot();
     for (size_t i = 0; i < count; i++) runInThread(allocInThread, &ptrs[i]);
     for (size_t i = 0; i < count; i++) zfree(ptrs[i]);
-    ASSERT_EQ(zmalloc_estimated_memory_within(zmalloc_used_memory() - 1), 0);
-    zmalloc_refresh_snapshot();
-    ASSERT_EQ(zmalloc_estimated_memory_within(zmalloc_used_memory()), 1);
+    ASSERT_EQ(zmalloc_estimated_memory(), zmalloc_used_memory());
     zfree(ptrs);
-    ASSERT_EQ(zmalloc_used_memory(), used);
-    zfree(base);
 }

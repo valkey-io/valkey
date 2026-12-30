@@ -1525,9 +1525,6 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
     size_t zmalloc_used = zmalloc_used_memory();
     struct serverMemOverhead *mh = zcalloc(sizeof(*mh));
 
-    /* The peak may not include recent allocations of other threads yet. */
-    if (zmalloc_used > server.stat_peak_memory) server.stat_peak_memory = zmalloc_used;
-
     mh->total_allocated = zmalloc_used;
     mh->startup_allocated = server.initial_memory_usage;
     mh->peak_allocated = server.stat_peak_memory;

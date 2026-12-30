@@ -107,7 +107,7 @@ static thread_local int thread_index = -1;
  * line of its own and a counter update by one thread does not invalidate the line holding
  * another thread's counter (false sharing). The cost is that zmalloc_used_memory() reads
  * one cache line per active thread. The per-command checks in the main thread avoid that with
- * zmalloc_estimated_memory_within(). */
+ * zmalloc_estimated_memory(). */
 #if defined(__i386__) || defined(__x86_64__) || defined(__amd64__) || defined(__POWERPC__) || defined(__arm__) || \
     defined(__arm64__)
 typedef struct {
@@ -554,7 +554,7 @@ size_t zmalloc_used_memory(void) {
     return zmalloc_thread_memory() + zmalloc_shared_memory();
 }
 
-/* Remember how much memory the other threads use, for zmalloc_estimated_memory_within().
+/* Remember how much memory the other threads use, for zmalloc_estimated_memory().
  * Return the exact used memory, like zmalloc_used_memory(). */
 size_t zmalloc_refresh_snapshot(void) {
     size_t um = zmalloc_thread_memory();
@@ -564,17 +564,17 @@ size_t zmalloc_refresh_snapshot(void) {
     return um + zmalloc_shared_memory();
 }
 
-/* Return 1 if the estimated used memory is within 'limit', without summing the counters of all
- * threads. Return 0 if the estimate exceeds the limit or if there is no snapshot. The caller
- * must then use zmalloc_used_memory() to find out.
- *
- * What the calling thread allocated or freed is always included, but changes of the counters
- * of other threads are missed until the next zmalloc_refresh_snapshot(). If this thread has freed
- * memory that another thread allocated after the snapshot, the sum can wrap around. It is
- * then a huge number, so the result is 0. */
-int zmalloc_estimated_memory_within(size_t limit) {
-    if (!snapshot_valid) return 0;
-    return snapshot_other_threads + used_memory_thread[thread_index].value + zmalloc_shared_memory() <= limit;
+/* Like zmalloc_used_memory(), but without summing the counters of all threads if this thread has a
+ * snapshot. What this thread allocated or freed is always included, but changes of the counters of
+ * other threads are missed until the next zmalloc_refresh_snapshot(). */
+size_t zmalloc_estimated_memory(void) {
+    if (snapshot_valid) {
+        size_t um = snapshot_other_threads + used_memory_thread[thread_index].value + zmalloc_shared_memory();
+        /* The sum is negative if this thread has freed a lot of memory that another thread
+         * allocated after the snapshot. */
+        if ((ssize_t)um >= 0) return um;
+    }
+    return zmalloc_used_memory();
 }
 
 size_t zmalloc_used_external_memory(void) {

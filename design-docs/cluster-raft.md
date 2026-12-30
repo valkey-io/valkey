@@ -128,8 +128,13 @@ REPL_OFFSETS_REQ
 
 REPL_OFFSETS <node-id> <offset> [<node-id> <offset> ...]
     The leader sends known offsets to the requester or to a peer
-    starting log replication or installing a snapshot. Before NODE_FAIL,
-    it sends sibling offsets to replicas for failover ranking.
+    starting log replication or installing a snapshot.
+
+FAILOVER_OFFSETS_REQ <request-id>
+    A replica asks the leader for sibling offsets to rank itself.
+
+FAILOVER_OFFSETS <request-id> <primary-id> [<replica-id> <offset> ...]
+    The leader returns known offsets of eligible siblings.
 
 TIMEOUT_NOW <term>
     Sent by the leader to a follower to trigger immediate election
@@ -665,6 +670,13 @@ Applying NODE_FAIL sets the node's FAIL flag and triggers a slot
 coverage check. If the failed node owns slots and the cluster requires
 full coverage, `cluster_state` changes to `fail`. Replicas of a failed
 primary can schedule automatic failover once they apply NODE_FAIL.
+
+When ranking for automatic failover, a replica with eligible siblings
+requests their offsets from the Raft leader, independently of the
+`CLUSTER SHARDS` cache. The leader uses its own observations if it is
+also a candidate. A replica waits up to one heartbeat interval (capped
+at one second) for the reply and ranks siblings with unknown offsets
+ahead of itself.
 
 When a failed node comes back and sends AE_ACK, the leader proposes
 a NODE_RECOVER entry to clear the FAIL flag on all nodes.

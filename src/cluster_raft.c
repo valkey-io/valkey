@@ -308,6 +308,8 @@ typedef struct {
 
     /* Automatic failover state (on the replica side) */
     mstime_t failover_time; /* When to propose FAILOVER based on rank, 0 = inactive */
+    uint64_t failover_offsets_request;
+    mstime_t failover_offsets_deadline; /* Waiting for sibling offsets, 0 = inactive */
 
     /* Message stats for CLUSTER INFO */
     long long stats_module_messages_sent;
@@ -474,6 +476,12 @@ static void clusterRaftRefreshReplicationOffsets(void) {
     if (leader && leader->inbound_link) clusterRaftRequestOffsets(leader->inbound_link);
 }
 
+static sds clusterRaftAppendOffset(sds msg, clusterNode *node, long long offset) {
+    msg = sdscatlen(msg, " ", 1);
+    msg = sdscatlen(msg, node->name, CLUSTER_NAMELEN);
+    return sdscatfmt(msg, " %I", offset);
+}
+
 /* After an election, peers may need an omitted offset even if it hasn't changed. */
 static void clusterRaftUpdateReplicationOffset(clusterNode *node, long long offset) {
     bool transition = (node->repl_offset == 0) != (offset == 0);
@@ -482,10 +490,7 @@ static void clusterRaftUpdateReplicationOffset(clusterNode *node, long long offs
     if (!transition && !RAFT_NODE(node)->offset_omitted) return;
     RAFT_NODE(node)->offset_omitted = 0;
 
-    sds msg = wireNewMsg("REPL_OFFSETS");
-    msg = sdscatlen(msg, " ", 1);
-    msg = sdscatlen(msg, node->name, CLUSTER_NAMELEN);
-    msg = sdscatfmt(msg, " %I", offset);
+    sds msg = clusterRaftAppendOffset(wireNewMsg("REPL_OFFSETS"), node, offset);
     msg = wireFinishMsg(msg);
     clusterRaftBroadcast(msg, false);
     sdsfree(msg);
@@ -513,9 +518,7 @@ static clusterMsgSendBlock *clusterRaftBuildAllOffsetsMsg(void) {
             continue;
         }
         long long off = (n == myself) ? clusterRaftMyReplicationOffset() : n->repl_offset;
-        msg = sdscatlen(msg, " ", 1);
-        msg = sdscatlen(msg, n->name, CLUSTER_NAMELEN);
-        msg = sdscatfmt(msg, " %I", off);
+        msg = clusterRaftAppendOffset(msg, n, off);
         count++;
     }
     dictReleaseIterator(di);
@@ -2598,6 +2601,7 @@ static void raftLogApply(raftLogEntry *e) {
             /* Cancel deferred failover if the recovered node is my primary. */
             if (nodeIsReplica(myself) && myself->replicaof == node) {
                 rs->todo_schedule_failover = 0;
+                rs->failover_offsets_deadline = 0;
                 rs->failover_time = 0;
             }
         }
@@ -2840,6 +2844,7 @@ static bool clusterRaftRecordLeaderContact(clusterLink *link, const char *leader
     rs->leader_round = 0; /* Rounds are per leader. */
     rs->last_offsets_request_time = 0;
     rs->missed_offsets = 0;
+    if (rs->failover_offsets_deadline) rs->todo_schedule_failover = 1;
     if (listLength(rs->pending_proposals) > 0) rs->todo_retry_proposals = 1;
     return true;
 }
@@ -3373,6 +3378,7 @@ static int clusterRaftProcessInstallSnapshot(clusterLink *link, int argc, sds *a
     clusterRaftOnSlotOwnershipApplied();
     /* If our primary is failed, schedule a failover, as applying its
      * NODE_FAIL would have done. A pending one may be for an old primary. */
+    rs->failover_offsets_deadline = 0;
     rs->failover_time = 0;
     if (nodeIsReplica(myself) && myself->replicaof && nodeFailed(myself->replicaof)) {
         rs->todo_schedule_failover = 1;
@@ -3733,41 +3739,8 @@ static void clusterRaftInitLast(void) {
     rs->in_minority = rs->role != RAFT_ROLE_LEADER && server.cluster->size > 0;
 }
 
-/* Leader: propose NODE_FAIL for a node. If it's a primary with replicas,
- * first send REPL_OFFSETS to each replica with all sibling offsets so they
- * can rank themselves for automatic failover. */
+/* Leader: propose NODE_FAIL for a node. */
 static void clusterRaftProposeNodeFail(clusterNode *node) {
-    if (!nodeIsReplica(node) && clusterNodeNumReplicas(node) > 0) {
-        int num_replicas = clusterNodeNumReplicas(node);
-        sds hint = wireNewMsg("REPL_OFFSETS");
-        for (int r = 0; r < num_replicas; r++) {
-            clusterNode *replica = clusterNodeGetReplica(node, r);
-            long long roff = (replica == myself) ? clusterRaftMyReplicationOffset() : replica->repl_offset;
-            hint = sdscatlen(hint, " ", 1);
-            hint = sdscatlen(hint, replica->name, CLUSTER_NAMELEN);
-            hint = sdscatfmt(hint, " %I", roff);
-        }
-        hint = wireFinishMsg(hint);
-
-        /* Build a send block and send to remote replicas. */
-        size_t hint_len = sdslen(hint);
-        clusterMsgSendBlock *block = clusterAllocMsgSendBlock(hint_len);
-        memcpy(block->data, hint, hint_len);
-        sdsfree(hint);
-        for (int r = 0; r < num_replicas; r++) {
-            clusterNode *replica = clusterNodeGetReplica(node, r);
-            if (replica == myself) continue;
-            clusterLink *link = replica->link;
-            if (link) {
-                clusterRaftSendBlock(link, block);
-            } else {
-                serverLog(LL_WARNING, "No outbound link to replica %.40s for REPL_OFFSETS.",
-                          replica->name);
-            }
-        }
-        clusterMsgSendBlockDecrRefCount(block);
-    }
-
     sds entry = sdsnew("NODE_FAIL ");
     entry = sdscatlen(entry, node->name, CLUSTER_NAMELEN);
     clusterRaftPropose(entry, NULL, NULL);
@@ -4152,6 +4125,91 @@ static void raftProposeManualFailover(clusterNode *primary, mstime_t deadline, l
     sdsfree(entry);
 }
 
+static void clusterRaftSendFailoverOffsets(clusterLink *link, sds request) {
+    clusterNode *primary = link->node->replicaof;
+    if (RAFT_STATE()->role != RAFT_ROLE_LEADER || !primary || !nodeFailed(primary)) return;
+
+    sds msg = sdscatfmt(wireNewMsg("FAILOVER_OFFSETS"), " %S ", request);
+    msg = sdscatlen(msg, primary->name, CLUSTER_NAMELEN);
+    for (int r = 0; r < clusterNodeNumReplicas(primary); r++) {
+        clusterNode *sibling = clusterNodeGetReplica(primary, r);
+        if (sibling == link->node || nodeCantFailover(sibling)) continue;
+        if (sibling != myself && !RAFT_NODE(sibling)->acked_round) continue;
+        long long offset = sibling == myself ? clusterRaftMyReplicationOffset() : sibling->repl_offset;
+        msg = clusterRaftAppendOffset(msg, sibling, offset);
+    }
+    clusterRaftSendMsg(link, wireFinishMsg(msg));
+}
+
+static bool clusterRaftOutranksSibling(long long my_offset, clusterNode *sibling, long long offset) {
+    if (my_offset != offset) return my_offset > offset;
+    if (myself->replica_priority != sibling->replica_priority)
+        return myself->replica_priority < sibling->replica_priority;
+    return memcmp(myself->name, sibling->name, CLUSTER_NAMELEN) < 0;
+}
+
+/* A replica catching up on NODE_FAIL may have missed an earlier broadcast.
+ * Fetch sibling offsets at ranking time, independently of CLUSTER SHARDS. */
+static bool clusterRaftRequestFailoverOffsets(void) {
+    clusterRaftState *rs = RAFT_STATE();
+    clusterNode *leader = clusterLookupNode(rs->leader, CLUSTER_NAMELEN);
+    clusterLink *link = leader ? (leader->inbound_link ? leader->inbound_link : leader->link) : NULL;
+    if (!link) return false;
+
+    sds msg = wireNewMsg("FAILOVER_OFFSETS_REQ");
+    msg = sdscatfmt(msg, " %U", (unsigned long long)++rs->failover_offsets_request);
+    clusterRaftSendMsg(link, wireFinishMsg(msg));
+    mstime_t interval = clusterRaftHeartbeatInterval(clusterRaftNodeTimeout());
+    rs->failover_offsets_deadline = monotonicMs() + min(interval, 1000);
+    return true;
+}
+
+/* Count every eligible sibling ahead of us until the leader's observations
+ * show otherwise. This also covers missing offsets and a lost reply. */
+static void clusterRaftScheduleFailover(int argc, sds *offsets) {
+    clusterRaftState *rs = RAFT_STATE();
+    rs->failover_offsets_deadline = 0;
+    if (!nodeIsReplica(myself) || !myself->replicaof || !nodeFailed(myself->replicaof)) return;
+
+    long long my_offset = replicationGetReplicaOffset();
+    int rank = 0;
+    for (int r = 0; r < clusterNodeNumReplicas(myself->replicaof); r++) {
+        clusterNode *sibling = clusterNodeGetReplica(myself->replicaof, r);
+        if (sibling == myself || nodeCantFailover(sibling)) continue;
+        if (rs->role == RAFT_ROLE_LEADER && RAFT_NODE(sibling)->acked_round &&
+            clusterRaftOutranksSibling(my_offset, sibling, sibling->repl_offset)) continue;
+        rank++;
+    }
+
+    if (rs->todo_schedule_failover && rs->role != RAFT_ROLE_LEADER && rank > 0 && clusterRaftRequestFailoverOffsets()) return;
+
+    for (int i = 0; i + 1 < argc && rank > 0; i += 2) {
+        clusterNode *sibling = clusterLookupNode(offsets[i], sdslen(offsets[i]));
+        if (!sibling || sibling == myself || sibling->replicaof != myself->replicaof || nodeCantFailover(sibling)) continue;
+        if (clusterRaftOutranksSibling(my_offset, sibling, strtoll(offsets[i + 1], NULL, 10))) rank--;
+    }
+
+    mstime_t delay = rank * 1000;
+    if (server.debug_cluster_failover_delay >= 0) delay += server.debug_cluster_failover_delay;
+    rs->failover_time = monotonicMs() + delay;
+    /* The parenthesized part matches the gossip election log, so tests
+     * can check the rank and offset the same way for both. */
+    serverLog(LL_NOTICE,
+              "Primary %.40s failed, scheduling failover in %lld milliseconds "
+              "(rank #%d, offset %lld, replica priority %u).",
+              myself->replicaof->name, (long long)delay, rank, my_offset, myself->replica_priority);
+}
+
+static void clusterRaftProcessFailoverOffsets(clusterLink *link, int argc, sds *argv) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (!rs->failover_offsets_deadline || monotonicMs() >= rs->failover_offsets_deadline || rs->todo_schedule_failover ||
+        memcmp(link->node->name, rs->leader, CLUSTER_NAMELEN) != 0 ||
+        strtoull(argv[1], NULL, 10) != rs->failover_offsets_request ||
+        !myself->replicaof || clusterLookupNode(argv[2], sdslen(argv[2])) != myself->replicaof) return;
+
+    clusterRaftScheduleFailover(argc - 3, argv + 3);
+}
+
 static void clusterRaftCron(void) {
     clusterRaftState *rs = RAFT_STATE();
     mstime_t now = monotonicMs();
@@ -4312,6 +4370,9 @@ static void clusterRaftCron(void) {
             serverLog(LL_NOTICE, "Replication caught up, proposing FAILOVER.");
         }
     }
+
+    if (rs->failover_offsets_deadline && now >= rs->failover_offsets_deadline && !rs->todo_schedule_failover)
+        clusterRaftScheduleFailover(0, NULL);
 
     /* Automatic failover: propose FAILOVER when our scheduled time arrives. */
     if (rs->failover_time && now >= rs->failover_time) {
@@ -4531,32 +4592,8 @@ static void clusterRaftBeforeSleep(bool blocked) {
     }
 
     if (rs->todo_schedule_failover) {
+        clusterRaftScheduleFailover(0, NULL);
         rs->todo_schedule_failover = 0;
-        /* Schedule automatic failover if my primary is still failed. */
-        if (nodeIsReplica(myself) && myself->replicaof && nodeFailed(myself->replicaof)) {
-            long long my_offset = replicationGetReplicaOffset();
-            int rank = 0;
-            for (int r = 0; r < clusterNodeNumReplicas(myself->replicaof); r++) {
-                clusterNode *sibling = clusterNodeGetReplica(myself->replicaof, r);
-                if (sibling == myself || nodeCantFailover(sibling)) continue;
-                if (sibling->repl_offset > my_offset) rank++;
-                if (sibling->repl_offset != my_offset) continue;
-                /* Replication offset is the same. Check replica priority. */
-                if (sibling->replica_priority < myself->replica_priority) rank++;
-                if (sibling->replica_priority != myself->replica_priority) continue;
-                /* Replica priority is the same. Lexicographically compare node id. */
-                if (memcmp(sibling->name, myself->name, CLUSTER_NAMELEN) < 0) rank++;
-            }
-            mstime_t delay = rank * 1000;
-            if (server.debug_cluster_failover_delay >= 0) delay += server.debug_cluster_failover_delay;
-            rs->failover_time = monotonicMs() + delay;
-            /* The parenthesized part matches the gossip election log, so tests
-             * can check the rank and offset the same way for both. */
-            serverLog(LL_NOTICE,
-                      "Primary %.40s failed, scheduling failover in %lld milliseconds "
-                      "(rank #%d, offset %lld, replica priority %u).",
-                      myself->replicaof->name, (long long)delay, rank, my_offset, myself->replica_priority);
-        }
     }
 }
 
@@ -4726,6 +4763,10 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
             rs->mf_primary_offset = strtoll(argv[1], NULL, 10);
             serverLog(LL_NOTICE, "Primary paused writes at offset %lld for manual failover.", rs->mf_primary_offset);
         }
+    } else if (!strcasecmp(argv[0], "FAILOVER_OFFSETS_REQ") && argc == 2) {
+        clusterRaftSendFailoverOffsets(link, argv[1]);
+    } else if (!strcasecmp(argv[0], "FAILOVER_OFFSETS") && argc >= 3 && argc % 2 == 1) {
+        clusterRaftProcessFailoverOffsets(link, argc, argv);
     } else if (!strcasecmp(argv[0], "REPL_OFFSETS_REQ") && argc == 1) {
         if (RAFT_STATE()->role == RAFT_ROLE_LEADER && !(link->node->flags & CLUSTER_NODE_JOINING)) {
             RAFT_NODE(link->node)->needs_offsets = 1;
@@ -6325,6 +6366,7 @@ static void clusterRaftResetCluster(int hard) {
     rs->log_trim_index = 0;
     rs->log_trim_term = 0;
     rs->role = RAFT_ROLE_LEADER;
+    rs->failover_offsets_deadline = 0;
     rs->failover_time = 0;
     clusterRaftCancelManualFailover();
     server.cluster->size = 0;

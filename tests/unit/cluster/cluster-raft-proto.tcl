@@ -2000,6 +2000,34 @@ test "Raft proto: a stale FORGET leaves slot ownership validation to the leader"
     }
 }
 
+test "Raft proto: failover ignores stale offset replies and ranks unknown siblings ahead on timeout" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self shard primary primary_shard
+        test_defer [list close $fd]
+        test_defer [list close $out]
+        R 0 CLUSTER SHARDS
+        raft_recv_until $fd "REPL_OFFSETS_REQ"
+
+        # At equal offsets we would win the node ID tie-break.
+        set sibling [string repeat f 40]
+        set sibling_shard [string repeat a 40]
+        set entries [list "1 NODE_JOIN $sibling 127.0.0.1:9992@19992,,shard-id=$sibling_shard learner" \
+                          "1 SET_REPLICA_OF $self $shard 0 $primary $primary_shard 0" \
+                          "1 SET_REPLICA_OF $sibling $sibling_shard 0 $primary $primary_shard 1" \
+                          "1 NODE_FAIL $primary"]
+        raft_send $fd "AE $leader 1 3 1 7 1 4\n[join $entries \n]"
+        set old [lindex [raft_recv_until $fd "FAILOVER_OFFSETS_REQ *"] 1]
+
+        raft_send $fd "AE $leader 1 7 1 9 2 2\n1 NODE_RECOVER $primary\n1 NODE_FAIL $primary"
+        set current [lindex [raft_recv_until $fd "FAILOVER_OFFSETS_REQ *"] 1]
+        assert {$current ne $old}
+        set lines [count_log_lines 0]
+        raft_send $fd "REPL_OFFSETS $sibling 0"
+        raft_send $fd "FAILOVER_OFFSETS $old $primary $sibling 0"
+        wait_for_log_messages 0 {"*scheduling failover*rank #1,*"} $lines 100 20
+    }
+}
+
 test "Raft proto: a recovered primary cancels stale automatic failover but FORCE can retry" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000 cluster-replica-no-failover no cluster-replica-validity-factor 0}} {
         lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer peer_shard

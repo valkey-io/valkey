@@ -1015,6 +1015,15 @@ repeating the following procedure for each shard (a primary and its replicas):
 Repeat this sequence for each shard (each primary and its replicas) until all
 nodes in the cluster have been upgraded.
 
+To roll back an upgrade, follow the same procedure with nodes running the older
+version in place of the upgraded ones: add them as new replicas, fail over to one
+of them, and remove the newer nodes. This only works if you haven't used any new
+feature of the newer version. See [Rolling downgrades](releases.md#rolling-downgrades)
+for which versions you can downgrade to. Skip step 2: don't restart an existing
+node with the older version, because by default the older version refuses to load
+an RDB file written by the newer one. A node added as a replica gets a format it
+can load from its primary.
+
 #### Migrate to Valkey Cluster
 
 Users willing to migrate to Valkey Cluster may have just a single primary, or

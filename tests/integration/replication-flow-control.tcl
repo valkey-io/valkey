@@ -1,13 +1,13 @@
-start_server {tags {"repl network external:skip cluster:skip"} overrides {save "" repl-diskless-sync-delay 0 repl-compression no repl-ping-replica-period 3600}} {
+start_server {tags {"repl network external:skip cluster:skip"} overrides {save "" io-threads 1 repl-diskless-sync-delay 0 repl-compression no repl-ping-replica-period 3600}} {
     set primary [srv 0 client]
     start_server {overrides {save "" io-threads 4 io-threads-always-active yes}} {
         set replica [srv 0 client]
-        $replica replicaof [srv -1 host] [srv -1 port]
-        set sync_tries [expr {$::valgrind ? 500 : 50}]
-        wait_for_sync $replica $sync_tries
-        wait_for_ofs_sync $primary $replica $sync_tries
-
         test {Primary link stays on the main thread with I/O threads enabled} {
+            $replica replicaof [srv -1 host] [srv -1 port]
+            set sync_tries [expr {$::valgrind ? 500 : 50}]
+            wait_for_sync $replica $sync_tries
+            wait_for_ofs_sync $primary $replica $sync_tries
+
             set primary_before [$primary info stats]
             set stats_before [$replica info stats]
             set io_before [getInfoProperty $stats_before io_threaded_reads_processed]

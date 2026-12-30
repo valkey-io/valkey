@@ -3509,6 +3509,9 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         # CONFIG SET appendonly no forces a flush on the main thread, which used
         # to block in bioDrainWorker() without ever checking the hard timeout.
         catch {r config set appendonly no}
+        # The exit must be the hard-timeout check, not an earlier crash: cron is
+        # paused, so only the forced flush's drain loop can log this line.
+        wait_for_log_messages 0 {"*Can't persist AOF for fsync policy 'always': the offloaded write has been hung for * ms*hard limit is 1000 ms*Exiting*"} 0 100 50
         wait_for_condition 100 50 {
             ![process_is_alive [srv 0 pid]]
         } else {

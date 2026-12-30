@@ -1707,7 +1707,7 @@ tags {"external:skip"} {
         set gc_dirpath "$gc_dir/$aof_dirname"
         set gc_manifest "$gc_dirpath/${aof_basename}$::manifest_suffix"
 
-        try {
+        with_cleanup {
             start_server [list overrides [concat $defaults [list dir $gc_dir aof-disable-auto-gc yes]] keep_persistence true] {
                 # The config is a regular (non-hidden) config now.
                 assert_equal {aof-disable-auto-gc yes} [r config get aof-*-gc]
@@ -1777,7 +1777,7 @@ tags {"external:skip"} {
                 assert_equal 0 [count_log_message 0 "Removing the history file appendonly.aof.1.incr.aof"]
                 assert_equal v2 [r get k2]
             }
-        } finally {
+        } {
             clean_aof_persistence $gc_dirpath
         }
     }

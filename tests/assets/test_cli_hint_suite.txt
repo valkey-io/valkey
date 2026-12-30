@@ -99,6 +99,8 @@
 
 # If an input word can't be matched, stop hinting.
 "SET key value FOOBAR " ""
+# A word that is none of the choices after the token - stop hinting.
+"BITFIELD k OVERFLOW SET u8 0 1 " ""
 # Incorrect type for EX 'seconds' parameter - stop hinting.
 "SET key value EX sec " ""
 

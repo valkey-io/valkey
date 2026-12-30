@@ -1244,6 +1244,8 @@ static int matchNoTokenArg(char **nextword, int numwords, cliCommandArg *arg) {
                 break;
             }
         }
+        /* Matching failed: the word is none of the choices, even if the token matched. */
+        if (i == arg->numsubargs) arg->matched = 0;
         break;
     }
 

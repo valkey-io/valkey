@@ -544,8 +544,10 @@ start_server {tags {"repl"} overrides {save "" repl-ping-replica-period 1}} {
                 fail "primary link is still blocked"
             }
             # The block must have outlasted repl-timeout, otherwise this test
-            # does not exercise the timeout check at all.
-            assert_morethan [expr {[clock milliseconds] - $t0}] 3000
+            # does not exercise the timeout check at all. The check uses
+            # whole seconds and runs once per second, so a silent link can
+            # time out almost 5 s after its last read: wait more than 5 s.
+            assert_morethan [expr {[clock milliseconds] - $t0}] 5000
 
             # The link stayed up: no timeout, and no second full sync.
             assert_equal 0 [count_log_message 0 "PRIMARY timeout"]

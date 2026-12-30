@@ -90,6 +90,13 @@
 "SET key value KEEPTTL " "[NX|XX|IFEQ comparison-value|IFNE comparison-not-equal] [GET]"
 "SET key value XX " "[GET] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL]"
 
+# Token followed by a one-of argument: COMMAND LIST [FILTERBY MODULE module-name|ACLCAT category|PATTERN pattern]
+"COMMAND LIST " "[FILTERBY MODULE module-name|ACLCAT category|PATTERN pattern]"
+"COMMAND LIST FILTERBY " "MODULE module-name|ACLCAT category|PATTERN pattern"
+"COMMAND LIST FILTERBY ACLCAT " "category"
+"BITFIELD k OVERFLOW " "WRAP|SAT|FAIL SET encoding offset value|INCRBY encoding offset increment [GET encoding offset|[OVERFLOW WRAP|SAT|FAIL] SET encoding offset value|INCRBY encoding offset increment ...]"
+"BITFIELD k OVERFLOW SAT " "SET encoding offset value|INCRBY encoding offset increment [GET encoding offset|[OVERFLOW WRAP|SAT|FAIL] SET encoding offset value|INCRBY encoding offset increment ...]"
+
 # If an input word can't be matched, stop hinting.
 "SET key value FOOBAR " ""
 # Incorrect type for EX 'seconds' parameter - stop hinting.

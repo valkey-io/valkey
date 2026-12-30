@@ -4834,15 +4834,25 @@ int processCommand(client *c) {
 
         /* Check if the command is marked as protected and the relevant configuration allows it */
         if (c->cmd->flags & CMD_PROTECTED) {
-            if ((c->cmd->proc == debugCommand && !allowProtectedAction(server.enable_debug_cmd, c)) ||
-                (c->cmd->proc == moduleCommand && !allowProtectedAction(server.enable_module_cmd, c))) {
+            const char *name = NULL, *config = NULL;
+            if (c->cmd->proc == debugCommand && !allowProtectedAction(server.enable_debug_cmd, c)) {
+                name = "DEBUG";
+                config = "enable-debug-command";
+            } else if (c->cmd->proc == moduleCommand && !allowProtectedAction(server.enable_module_cmd, c)) {
+                name = "MODULE";
+                config = "enable-module-command";
+            } else if (c->cmd->proc == scriptCommand && !allowProtectedAction(server.enable_script_debug, c)) {
+                /* SCRIPT DEBUG is the only protected SCRIPT subcommand. */
+                name = "SCRIPT DEBUG";
+                config = "enable-script-debug";
+            }
+            if (name) {
                 sds protected_err = sdscatprintf(
                     sdsempty(),
                     "%s command not allowed. If the %s option is set to \"local\", "
                     "you can run it from a local connection, otherwise you need to set this option "
                     "in the configuration file, and then restart the server.",
-                    c->cmd->proc == debugCommand ? "DEBUG" : "MODULE",
-                    c->cmd->proc == debugCommand ? "enable-debug-command" : "enable-module-command");
+                    name, config);
                 sdsmapchars(protected_err, "\r\n", "  ", 2);
                 rejectCommandSds(c, protected_err, 1);
                 return C_OK;

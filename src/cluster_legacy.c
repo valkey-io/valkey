@@ -9190,10 +9190,10 @@ int clusterCommandSpecial(client *c) {
             sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
             serverLog(LL_NOTICE, "Stop replication and turning myself into empty primary (request from '%s').", client);
             sdsfree(client);
+            preventCommandPropagation(c);
             clusterSetNodeAsPrimary(myself);
             flushAllDataAndResetRDB(server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
             clusterPropagateReplicaFlush();
-            preventCommandPropagation(c);
             verifyClusterConfigWithData();
             clusterCloseAllSlots();
             resetManualFailover();
@@ -9392,7 +9392,7 @@ int clusterCommandSpecial(client *c) {
                              "master nodes containing keys");
             return 1;
         }
-        if (!clusterNodeIsPrimary(myself) && clusterPostponeReplicaFlushIfPaused(c, "CLUSTER RESET")) return 1;
+        if (clusterNodeIsReplica(myself) && clusterPostponeReplicaFlushIfPaused(c, "CLUSTER RESET")) return 1;
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
         serverLog(LL_NOTICE, "Cluster reset (user request from '%s').", client);
         sdsfree(client);

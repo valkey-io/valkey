@@ -797,6 +797,7 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {appendonly no save ""
             fail "primary not paused by the manual failover"
         }
         set rd [valkey_deferring_client 0]
+        test_defer {$rd close}
         $rd cluster reset
         # Read the reply while the failover is still held, so R0 is still a primary.
         wait_for_condition 50 100 {
@@ -805,7 +806,6 @@ start_cluster 1 1 {tags {external:skip cluster} overrides {appendonly no save ""
             fail "CLUSTER RESET was held by the manual failover's pause"
         }
         catch {$rd read} reply
-        $rd close
         assert_match {*can't be called with master nodes containing keys*} $reply
         R 1 debug drop-cluster-packet-filter -1
         R 1 debug clusterlink kill all $r0id

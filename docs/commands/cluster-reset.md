@@ -20,9 +20,9 @@ reset the state of the cluster every time a new test unit is executed.
 
 If no reset type is specified, the default is **soft**.
 
-When the `SAFE` modifier is specified, the command refuses to reset a voting
-primary, i.e. a primary node that owns at least one hash slot. Resetting a
-voting primary may leave slots uncovered and cause the cluster to fail.
+When the `SAFE` modifier is specified, the command refuses to reset a
+primary node that owns at least one hash slot. Resetting a
+primary may leave slots uncovered and cause the cluster to fail.
 Without `SAFE`, resetting a primary is still allowed.
 
 ## Reply

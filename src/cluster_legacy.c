@@ -9127,9 +9127,9 @@ int clusterCommandSpecial(client *c) {
             addReplyError(c, "Can't forget my master!");
             return 1;
         } else if (safe && clusterNodeIsVotingPrimary(n)) {
-            /* With SAFE, refuse to forget a voting primary, as forgetting it may leave
-             * slots uncovered and cause the cluster to go down. */
-            addReplyError(c, "Forgetting a voting primary is not safe");
+            /* With SAFE, refuse to forget a primary with slots, as forgetting
+             * it may leave slots uncovered and cause the cluster to go down. */
+            addReplyError(c, "Forgetting a primary with slots is not safe");
             return 1;
         }
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
@@ -9361,7 +9361,7 @@ int clusterCommandSpecial(client *c) {
         /* With SAFE, refuse to reset a voting primary, as resetting it may leave
          * slots uncovered and cause the cluster to go down. */
         if (safe && clusterNodeIsVotingPrimary(myself)) {
-            addReplyError(c, "Resetting a voting primary is not safe");
+            addReplyError(c, "Resetting a primary with slots is not safe");
             return 1;
         }
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
@@ -9411,7 +9411,7 @@ const char **clusterCommandExtendedHelp(void) {
         "FAILOVER [FORCE|TAKEOVER]",
         "    Promote current replica node to being a primary.",
         "FORGET <node-id> [SAFE]",
-        "    Remove a node from the cluster. With SAFE, refuse to forget a voting primary.",
+        "    Remove a node from the cluster. With SAFE, refuse to forget a primary with slots.",
         "FLUSHSLOTS",
         "    Delete current node own slots information.",
         "FLUSHSLOT <slot> [ASYNC|SYNC]",
@@ -9421,7 +9421,7 @@ const char **clusterCommandExtendedHelp(void) {
         "REPLICATE (<node-id>|NO ONE)",
         "    Configure current node as replica to <node-id>. NO ONE stops replication and deletes the replica's data, making it an empty primary in a new shard.",
         "RESET [HARD|SOFT] [SAFE]",
-        "    Reset current node (default: soft). With SAFE, refuse to reset a voting primary.",
+        "    Reset current node (default: soft). With SAFE, refuse to reset a primary with slots.",
         "SET-CONFIG-EPOCH <epoch>",
         "    Set config epoch of current node.",
         "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>) [TIMEOUT <timeout-milliseconds>]",

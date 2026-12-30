@@ -1183,11 +1183,12 @@ static sds addHintForArgument(sds hint, cliCommandArg *arg) {
     /* Add the body of the syntax string. */
     switch (arg->type) {
     case ARG_TYPE_ONEOF: {
-        int i, choice_matched = 0;
+        int i;
+        bool choice_matched = false;
         for (i = 0; i < arg->numsubargs; i++) {
             if (arg->subargs[i].matched != 0) {
                 hint = addHintForArgument(hint, &arg->subargs[i]);
-                choice_matched = 1;
+                choice_matched = true;
             }
         }
         /* Show all the choices until one of them is matched. Don't rely on arg->matched

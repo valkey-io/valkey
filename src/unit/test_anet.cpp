@@ -64,6 +64,6 @@ TEST_F(AnetConnectTest, NonBlockBestEffortBindConnectEnablesTcpNoDelay) {
     int listener = createLoopbackListener(&port);
     ASSERT_NE(listener, -1);
 
-    expectTcpNoDelayEnabled(anetTcpNonBlockBestEffortBindConnect(NULL, "127.0.0.1", port, NULL, 0));
+    expectTcpNoDelayEnabled(anetTcpNonBlockBestEffortBindConnect(NULL, "127.0.0.1", port, "127.0.0.1", 0));
     close(listener);
 }

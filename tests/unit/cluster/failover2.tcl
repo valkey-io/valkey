@@ -21,6 +21,17 @@ start_cluster 3 4 {tags {external:skip cluster} overrides {cluster-ping-interval
         } else {
             fail "No failover detected"
         }
+
+        # A replica may have won a competing election before being demoted.
+        # Wait until it is following and synced to the new primary.
+        wait_for_condition 1000 50 {
+            ([s -3 role] eq "master" && [s -6 role] eq "slave" &&
+             [s -6 master_port] eq [srv -3 port] && [s -6 master_link_status] eq "up") ||
+            ([s -6 role] eq "master" && [s -3 role] eq "slave" &&
+             [s -3 master_port] eq [srv -6 port] && [s -3 master_link_status] eq "up")
+        } else {
+            fail "The remaining replica did not sync with the new primary"
+        }
     }
 
     test "Killing the new primary node" {

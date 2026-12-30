@@ -162,6 +162,12 @@ void reqresSaveClientReplyOffset(client *c) {
 
     if (c->reqres.offset.saved) return;
 
+    /* A push sent while another client runs a command, such as a tracking
+     * invalidation, is not part of this client's reply. It can still be in the
+     * output buffer when this client's next command runs (reply blocking holds
+     * it there), so saving the offset now would log it as that reply. */
+    if (c->flag.pushing && c != server.current_client) return;
+
     c->reqres.offset.saved = 1;
 
     c->reqres.offset.bufpos = c->bufpos;

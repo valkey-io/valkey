@@ -266,6 +266,17 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal $unsub1\n$unsub2 [run_command $fd "unsubscribe ch1 ch2"]
     }
 
+    test_interactive_cli "EXEC with conditions ends the transaction state" {
+        r set k 42
+        foreach conditions {"ifeq k 42" "ifeq k 0" "bad"} {
+            assert_equal OK [run_command $fd "multi"]
+            assert_equal QUEUED [run_command $fd "get k"]
+            run_command $fd "exec $conditions"
+            # INFO is only printed raw outside a transaction.
+            assert_match "# Server*" [run_command $fd "info server"]
+        }
+    }
+
     test_tty_cli "Status reply" {
         assert_equal "OK" [run_cli set key bar]
         assert_equal "bar" [r get key]

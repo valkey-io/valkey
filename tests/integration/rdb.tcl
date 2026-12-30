@@ -690,7 +690,7 @@ start_server {tags {"repl"} overrides {save "" repl-ping-replica-period 1}} {
             # The delay is restored and the save drained when the test ends,
             # also when an assertion fails, so the save thread does not keep
             # sleeping 4 s per key until the server is killed.
-            $replica config set bgsave-default-method forkless
+            $replica config set forkless-policy prefer-forkless
             test_defer {waitForBgsave $replica}
             test_config_set $replica rdb-key-save-delay 4000000
             $replica bgsave

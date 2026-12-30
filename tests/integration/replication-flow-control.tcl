@@ -1,4 +1,4 @@
-start_server {tags {"repl network external:skip cluster:skip"} overrides {save "" io-threads 1 repl-diskless-sync-delay 0 repl-compression no repl-ping-replica-period 3600}} {
+start_server {tags {"repl network external:skip cluster:skip"} overrides {io-threads 1}} {
     set primary [srv 0 client]
     start_server {overrides {save "" io-threads 4 io-threads-always-active yes}} {
         set replica [srv 0 client]

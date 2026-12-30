@@ -2392,16 +2392,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                           !strcasecmp(command, "sunsubscribe"));
     if (!strcasecmp(command, "sync") || !strcasecmp(command, "psync")) config.replica_mode = 1;
 
-    /* When the user manually calls SCRIPT DEBUG, set up the activation of
-     * debugging mode on the next eval if needed. */
-    if (argc == 3 && !strcasecmp(argv[0], "script") && !strcasecmp(argv[1], "debug")) {
-        if (!strcasecmp(argv[2], "yes") || !strcasecmp(argv[2], "sync")) {
-            config.enable_ldb_on_eval = 1;
-        } else {
-            config.enable_ldb_on_eval = 0;
-        }
-    }
-
     /* Actually activate LDB on EVAL if needed. */
     if (!strcasecmp(command, "eval") && config.enable_ldb_on_eval) {
         config.eval_ldb = 1;
@@ -2474,6 +2464,14 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 } else if (config.last_reply->type == VALKEY_REPLY_PUSH) {
                     continue; /* Skip other push message. */
                 }
+            }
+
+            /* When the user manually calls SCRIPT DEBUG, set up the activation of
+             * debugging mode on the next eval if needed. On error, the server
+             * keeps its previous mode, so keep ours too. */
+            if (argc == 3 && !strcasecmp(argv[0], "script") && !strcasecmp(argv[1], "debug") &&
+                config.last_cmd_type != VALKEY_REPLY_ERROR) {
+                config.enable_ldb_on_eval = !strcasecmp(argv[2], "yes") || !strcasecmp(argv[2], "sync");
             }
 
             /* Store database number when SELECT was successfully executed. */
@@ -3587,7 +3585,13 @@ static int evalMode(int argc, char **argv) {
                 context,
                 config.eval_ldb_sync ? "SCRIPT DEBUG sync %s" : "SCRIPT DEBUG yes %s",
                 engine_name ? engine_name : "");
-            if (reply) freeReplyObject(reply);
+            /* Don't run the script if it can't be debugged, since it would
+             * run normally and its changes would be retained. */
+            if (reply == NULL || reply->type == VALKEY_REPLY_ERROR) {
+                fprintf(stderr, "Can't start debugging session: %s\n", reply ? reply->str : context->errstr);
+                exit(1);
+            }
+            freeReplyObject(reply);
         }
 
         if (engine_name) {

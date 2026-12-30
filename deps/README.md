@@ -56,12 +56,12 @@ This should hopefully merge the local changes into the new version.
 Linenoise
 ---
 
-Linenoise is rarely upgraded as needed. The upgrade process is trivial since
-Valkey uses a non modified version of linenoise, so to upgrade just do the
-following:
+Linenoise is rarely upgraded as needed. Valkey carries local patches on top of
+upstream (including word-jump navigation and UTF-8 width/wrapping support), so any
+future import from upstream `antirez/linenoise` needs those patches re-applied:
 
 1. Remove the linenoise directory.
-2. Substitute it with the new linenoise source tree.
+2. Substitute it with the new linenoise source tree and re-apply local patches.
 
 LZ4
 ---

@@ -464,9 +464,25 @@ void linenoiseAddCompletion(linenoiseCompletions *lc, const char *str) {
 
 /* ============================= UTF-8 support ============================== */
 
+/* Return false if the locale names an encoding other than UTF-8. Without one,
+ * as in the C locale, the terminal is most likely UTF-8 anyway. */
+static int isUtf8Locale(void) {
+    static int utf8 = -1;
+
+    if (utf8 == -1) {
+        char *locale = getenv("LC_ALL");
+        if (!locale || !*locale) locale = getenv("LC_CTYPE");
+        if (!locale || !*locale) locale = getenv("LANG");
+        char *enc = locale ? strchr(locale,'.') : NULL;
+        utf8 = !enc || !strncasecmp(enc,".utf-8",6) || !strncasecmp(enc,".utf8",5);
+    }
+    return utf8;
+}
+
 /* Length in bytes of the character at the start of 's', at most 'len'. A byte
- * that doesn't start a valid sequence is a character of its own. If the
- * sequence is cut short by the end of the string, '*partial' is set to 1. */
+ * that doesn't start a valid sequence is a character of its own, and so is
+ * every byte if the encoding isn't UTF-8. If the sequence is cut short by the
+ * end of the string, '*partial' is set to 1. */
 static size_t utf8CharLen(const char *s, size_t len, int *partial) {
     unsigned char c = s[0];
     size_t n = (c >= 0xc2 && c <= 0xdf) ? 2 :
@@ -474,6 +490,7 @@ static size_t utf8CharLen(const char *s, size_t len, int *partial) {
                (c >= 0xf0 && c <= 0xf4) ? 4 : 1;
 
     if (partial) *partial = 0;
+    if (n > 1 && !isUtf8Locale()) return 1;
     for (size_t i = 1; i < n; i++) {
         if (i == len) {
             if (partial) *partial = 1;

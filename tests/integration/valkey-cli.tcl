@@ -149,12 +149,12 @@ start_server {tags {"cli logreqres:skip"}} {
     # Helpers to test line editing, on a pseudo terminal created by script(1).
     # Takes pairs of a pattern to wait for in the output and the input to send
     # then. Returns the output matched by the last pattern.
-    proc run_cli_in_terminal {cols args} {
+    proc run_cli_in_terminal {locale cols args} {
         set cli {}
         foreach arg [valkeycli [srv host] [srv port] "-n $::dbnum"] {
             append cli " '[string map {' '\\''} $arg]'"
         }
-        set cmd "stty cols $cols; TERM=xterm VALKEYCLI_HISTFILE=/dev/null exec$cli"
+        set cmd "stty cols $cols; exec env LC_ALL=$locale TERM=xterm VALKEYCLI_HISTFILE=/dev/null$cli"
         if {$::tcl_platform(os) eq {Linux}} {
             set fd [open [list | script -qec $cmd /dev/null] r+]
         } else {
@@ -186,7 +186,7 @@ start_server {tags {"cli logreqres:skip"}} {
                 "\xe0\xb8\x97\xe0\xb8\xb5\xe0\xb9\x88zzz" "\xe2\x9c\x85zz"]
             foreach word $words {
                 set line "SET tmp:wrap \"$word [string repeat x 40]\""
-                set out [run_cli_in_terminal 41 {> $} "$line\r" {OK\r\n} "\x04"]
+                set out [run_cli_in_terminal en_US.UTF-8 41 {> $} "$line\r" {OK\r\n} "\x04"]
                 assert_equal "$word [string repeat x 40]" [r get tmp:wrap]
                 lappend moves [regexp -all {\x1b\[1A} $out]
             }
@@ -202,12 +202,20 @@ start_server {tags {"cli logreqres:skip"}} {
             set del "\x1b\[3~"
             # Type "1e2ee", delete the last e, the first one and the one after 2.
             set keys "1${e}2$e$e\x7f$left$left\x7f$right$del"
-            run_cli_in_terminal 80 {> $} "SET tmp:edit $keys\r" {OK\r\n} "\x04"
+            run_cli_in_terminal en_US.UTF-8 80 {> $} "SET tmp:edit $keys\r" {OK\r\n} "\x04"
             assert_equal 12 [r get tmp:edit]
 
             # An invalid sequence is deleted byte by byte.
-            run_cli_in_terminal 80 {> $} "SET tmp:edit 34\xe0\x80\x80\x7f\x7f\x7f\r" {OK\r\n} "\x04"
+            run_cli_in_terminal en_US.UTF-8 80 {> $} "SET tmp:edit 34\xe0\x80\x80\x7f\x7f\x7f\r" {OK\r\n} "\x04"
             assert_equal 34 [r get tmp:edit]
+        }
+
+        test "Interactive CLI: every byte is a character if the locale isn't UTF-8" {
+            test_defer {r del tmp:8bit}
+            # The letters are shown as they are typed, and deleted one by one.
+            run_cli_in_terminal ru_RU.KOI8-R 80 {> $} "SET tmp:8bit \xd0\xd2" \
+                "\xd0\xd2" "\xc3\xa9\x7f\r" {OK\r\n} "\x04"
+            assert_equal "\xd0\xd2\xc3" [r get tmp:8bit]
         }
     }
 

@@ -2200,9 +2200,9 @@ start_server_and_kill_it [list "dir" $inband_path "rdb-version-check" "relaxed"]
     }
 }
 
-# Replace an RDB file's EOF opcode and checksum with an inline (0xF2) record,
-# then a new EOF and a zero checksum, which disables CRC validation.
-proc rdb_append_inline {path inline} {
+# Append RDB-encoded content (with its opcode or type byte) to an RDB file, before
+# the EOF opcode. The checksum is set to zero, which disables CRC validation.
+proc rdb_append {path content} {
     set fd [open $path rb]
     fconfigure $fd -translation binary
     set data [read $fd]
@@ -2213,7 +2213,7 @@ proc rdb_append_inline {path inline} {
     }
     set fd [open $path wb]
     fconfigure $fd -translation binary
-    puts -nonewline $fd "[string range $data 0 end-9]$inline\xFF\x00\x00\x00\x00\x00\x00\x00\x00"
+    puts -nonewline $fd "[string range $data 0 end-9]$content\xFF\x00\x00\x00\x00\x00\x00\x00\x00"
     close $fd
 }
 
@@ -2230,7 +2230,7 @@ foreach {::bh_name ::bh_inline} [list \
             R 0 set foo bar
             wait_for_ofs_sync [Rn 0] [Rn 1]
             R 1 save
-            rdb_append_inline [file join [lindex [R 1 config get dir] 1] [lindex [R 1 config get dbfilename] 1]] $::bh_inline
+            rdb_append [file join [lindex [R 1 config get dir] 1] [lindex [R 1 config get dbfilename] 1]] $::bh_inline
             set loglines [count_log_lines -1]
             assert_error {*Error trying to load the RDB*} {R 1 debug reload nosave}
             verify_log_message -1 {*not a replicable write*} $loglines

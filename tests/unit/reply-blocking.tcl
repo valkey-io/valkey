@@ -3494,6 +3494,9 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         # Pause cron so the serverCron() watchdog cannot exit the server on its
         # own: the exit must come from the forced flush's drain loop.
         r debug pause-cron 1
+        # Resume cron if the test fails before the server exits, or teardown
+        # waits for SIGTERM the paused server cannot handle.
+        test_defer {catch {r debug pause-cron 0}}
         # The next offloaded write takes 10s, like a hung disk.
         r debug aof-flush-sleep 10000000
         set w [valkey_deferring_client]

@@ -16,8 +16,8 @@ start_cluster 3 0 {tags {external:skip cluster shutdown}} {
 
 start_cluster 3 1 {tags {external:skip cluster}} {
     test "Test cluster reset safe is working" {
-        assert_error {*voting primary*} {R 0 CLUSTER RESET SAFE}
-        assert_error {*voting primary*} {R 0 CLUSTER RESET HARD SAFE}
+        assert_error {ERR Resetting a primary with slots is not safe} {R 0 CLUSTER RESET SAFE}
+        assert_error {ERR Resetting a primary with slots is not safe} {R 0 CLUSTER RESET HARD SAFE}
         assert_error {*syntax*} {R 0 CLUSTER RESET HARD SOFT}
         assert_error {*syntax*} {R 0 CLUSTER RESET HARD SAFE FOO}
 
@@ -37,7 +37,7 @@ start_cluster 3 1 {tags {external:skip cluster}} {
 start_cluster 3 1 {tags {external:skip cluster}} {
     test "Test cluster forget safe is working" {
         set R1_nodeid [R 1 CLUSTER MYID]
-        assert_error {*voting primary*} {R 0 CLUSTER FORGET $R1_nodeid SAFE}
+        assert_error {ERR Forgetting a primary with slots is not safe} {R 0 CLUSTER FORGET $R1_nodeid SAFE}
         assert_error {*syntax*} {R 0 CLUSTER FORGET $R1_nodeid FOO}
 
         # A replica is not a voting primary, so SAFE allows forgetting it.

@@ -49,8 +49,10 @@ static void exitScriptTimedOutMode(scriptRunCtx *run_ctx) {
     run_ctx->flags &= ~SCRIPT_TIMEDOUT;
     blockingOperationEnds();
     /* if we are a replica and we have an active primary, set it for continue processing.
-     * A blocked primary (e.g. postponed by CLIENT PAUSE WRITE) is queued when it is unblocked. */
-    if (server.primary_host && server.primary && !server.primary->flag.blocked)
+     * A blocked primary (e.g. postponed by CLIENT PAUSE WRITE) is queued when it is unblocked.
+     * A throttled primary is queued by the throttler when it releases it (throttlerTimeProc()). */
+    if (server.primary_host && server.primary && !server.primary->flag.blocked &&
+        !server.primary->flag.throttled)
         queueClientForReprocessing(server.primary);
 }
 
@@ -135,8 +137,11 @@ int scriptPrepareForRun(scriptRunCtx *run_ctx,
     serverAssert(!curr_run_ctx);
     int client_allow_oom = !!(caller->flag.allow_oom);
 
-    int running_stale =
-        server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0;
+    /* A demoted primary with writes that are not durable is stale too (see
+     * replyBlockingDeniesStaleReads()). */
+    int running_stale = server.primary_host &&
+                        ((server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0) ||
+                         replyBlockingDeniesStaleReads());
     int obey_client = mustObeyClient(caller);
 
     if (!(script_flags & SCRIPT_FLAG_EVAL_COMPAT_MODE)) {

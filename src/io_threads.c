@@ -269,6 +269,10 @@ void IOThreadsAfterSleep(int numevents) {
 
         pthread_mutex_lock(&io_threads_mutex[tid]);
         server.active_io_threads_num--;
+        if (server.active_io_threads_num == 1) {
+            memset(&server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME], 0,
+                   sizeof(server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME]));
+        }
         serverLog(LL_DEBUG, "IO threads decreased from %zu to %d", active, server.active_io_threads_num);
     }
 }
@@ -580,14 +584,18 @@ int updateIOThreads(const char **err) {
     for (int i = 1; i < server.active_io_threads_num; i++) {
         pthread_mutex_lock(&io_threads_mutex[i]);
     }
+    if (server.active_io_threads_num > 1) {
+        /* Not sampled while workers run; a stale ring re-ignites on the next loop. */
+        memset(&server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME], 0,
+               sizeof(server.inst_metric[STATS_METRIC_MAIN_THREAD_ACTIVE_TIME]));
+    }
     server.active_io_threads_num = 1;
 
     if (server.io_threads_num > prev_threads_num) {
         initIOThreads(prev_threads_num);
     } else {
         for (int i = prev_threads_num - 1; i >= server.io_threads_num; i--) {
-            /* Unblock inactive thread. */
-            pthread_mutex_unlock(&io_threads_mutex[i]);
+            /* The thread is inactive, shutdownIOThread unlocks its mutex. */
             shutdownIOThread(i);
             io_threads[i] = 0;
         }
@@ -711,9 +719,12 @@ int trySendReadToIOThreads(client *c) {
     /* For simplicity let the main-thread handle the blocked clients */
     if (c->flag.blocked || c->flag.unblocked) return C_ERR;
     if (c->flag.close_asap) return C_ERR;
-    /* Avoid offloading reads to IO thread for the slot migration export job while snapshotting.
-     * During this phase, the main thread writes snapshot data directly via connWrite(). */
-    if (c->slot_migration_job && !clusterSlotMigrationShouldInstallWriteHandler(c)) return C_ERR;
+    /* Don't offload reads for slot migration export clients. While snapshotting, the main thread
+     * writes snapshot data directly via connWrite(). And while a script is busy, their commands must
+     * be held back (see canParseCommand()), which is only decided right before execution on the main
+     * thread. A read parsed by an IO thread before the script became busy would get -BUSY instead.
+     * Read traffic from the target is negligible (mostly ACKs). */
+    if (getClientType(c) == CLIENT_TYPE_SLOT_EXPORT) return C_ERR;
 
     c->read_flags = canParseCommand(c) ? 0 : READ_FLAGS_DONT_PARSE;
     c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
@@ -760,9 +771,10 @@ int trySendWriteToIOThreads(client *c) {
     int is_replica = getClientType(c) == CLIENT_TYPE_REPLICA;
     clientReplyBlock *block = NULL;
     if (is_replica) {
-        c->io_last_reply_block = listLast(server.repl_buffer_blocks);
-        replBufBlock *o = listNodeValue(c->io_last_reply_block);
-        c->io_last_bufpos = o->used;
+        /* Snapshot the send limit rather than the buffer tail: under reply
+         * blocking the IO thread must stop at the last durable byte too. No
+         * limit means nothing to send; let the main thread handle it. */
+        if (!getReplicationSendLimit(&c->io_last_reply_block, &c->io_last_bufpos)) return C_ERR;
     } else {
         /* Save the last block of the reply list to io_last_reply_block and the used
          * position to io_last_bufpos. The I/O thread will write only up to
@@ -775,9 +787,24 @@ int trySendWriteToIOThreads(client *c) {
         } else {
             c->io_last_bufpos = (size_t)c->bufpos;
         }
+        /* Under reply blocking, stop the snapshot at the first held reply. The
+         * I/O thread must not read blocked_responses: the main thread frees its
+         * entries when an fsync completes, which can happen while this write is
+         * in flight. */
+        if (isClientReplyBufferLimited(c)) {
+            const blockedResponse *br = listNodeValue(listFirst(c->reply_blocking_state.blocked_responses));
+            if (br->disallowed_reply_block == NULL) {
+                /* The boundary is in c->buf; every reply block comes after it. */
+                c->io_last_reply_block = NULL;
+                c->io_last_bufpos = min(br->disallowed_byte_offset, (size_t)c->bufpos);
+            } else {
+                c->io_last_reply_block = br->disallowed_reply_block;
+                c->io_last_bufpos = br->disallowed_byte_offset;
+            }
+        }
     }
 
-    serverAssert(c->bufpos > 0 || c->io_last_bufpos > 0 || is_replica);
+    serverAssert(c->bufpos > 0 || c->io_last_bufpos > 0 || c->io_last_reply_block || is_replica);
 
     /* The main-thread will update the client state after the I/O thread completes the write. */
     c->write_flags = is_replica ? WRITE_FLAGS_IS_REPLICA : 0;

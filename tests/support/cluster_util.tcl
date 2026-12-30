@@ -136,6 +136,46 @@ proc wait_for_cluster_propagation {} {
     }
 }
 
+# Check if the config epochs are consistent.
+# All the nodes in the cluster should show the same config epoch for every node,
+# and no two primaries should share one, to be considered as consistent.
+proc cluster_config_epochs_consistent {} {
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        set epochs {}
+        set primary_epochs {}
+        foreach n [get_cluster_nodes $j] {
+            lappend epochs [list [dict get $n id] [dict get $n config_epoch]]
+            if {[dict get $n slaveof] eq "-"} {
+                lappend primary_epochs [dict get $n config_epoch]
+            }
+        }
+        if {[llength [lsort -unique $primary_epochs]] != [llength $primary_epochs]} {
+            return 0
+        }
+
+        set epochs [lsort $epochs]
+        if {$j == 0} {
+            set base_epochs $epochs
+        } elseif {$epochs ne $base_epochs} {
+            return 0
+        }
+    }
+
+    return 1
+}
+
+# Wait for the config epochs to propagate and be consistent across nodes.
+proc wait_for_config_epoch_propagation {} {
+    wait_for_condition 1200 50 {
+        [cluster_config_epochs_consistent] eq 1
+    } else {
+        for {set j 0} {$j < [llength $::servers]} {incr j} {
+            puts "R $j cluster nodes output: [R $j cluster nodes]"
+        }
+        fail "cluster config epochs did not reach a consistent state"
+    }
+}
+
 # Wait for cluster size to be consistent across nodes.
 proc wait_for_cluster_size {cluster_size} {
     wait_for_condition 1000 50 {
@@ -214,6 +254,27 @@ proc cluster_allocate_replicas {masters replicas} {
 # with a particular replication configuration.
 proc no_replica_allocation {primaries replicas} {}
 
+# Returns 1 if node 0 knows node 'i' by its node id. This is the case once the
+# handshake that CLUSTER MEET started has completed. Otherwise returns 0. If
+# node 0 has no handshake in progress, it dropped the handshake with node 'i',
+# so in that case send CLUSTER MEET for 'host' and 'port' to node 0 again.
+proc cluster_meet_completed {i host port} {
+    set id [R $i CLUSTER MYID]
+    set handshake_in_progress 0
+    foreach n [get_cluster_nodes 0] {
+        if {[dict get $n id] eq $id} {
+            return 1
+        }
+        if {[cluster_has_flag $n handshake]} {
+            set handshake_in_progress 1
+        }
+    }
+    if {!$handshake_in_progress} {
+        R 0 CLUSTER MEET $host $port
+    }
+    return 0
+}
+
 # Setup method to be executed to configure the cluster before the
 # tests run.
 proc cluster_setup {masters replicas node_count slot_allocator replica_allocator options} {
@@ -240,16 +301,27 @@ proc cluster_setup {masters replicas node_count slot_allocator replica_allocator
         set tls_cluster [lindex [R 0 CONFIG GET tls-cluster] 1]
     }
     if {$::tls && !$tls_cluster} {
-        for {set i 1} {$i < $node_count} {incr i} {
-            R 0 CLUSTER MEET [srv -$i host] [srv -$i pport]
-        }
+        set meet_port pport
     } else {
-        for {set i 1} {$i < $node_count} {incr i} {
-            R 0 CLUSTER MEET [srv -$i host] [srv -$i port]
-        }
+        set meet_port port
+    }
+    for {set i 1} {$i < $node_count} {incr i} {
+        R 0 CLUSTER MEET [srv -$i host] [srv -$i $meet_port]
     }
 
     $slot_allocator $masters $replicas
+
+    # CLUSTER MEET only starts a handshake. Node 0 drops a handshake that does
+    # not complete within the handshake timeout, for example when node 0 is
+    # blocked for longer than that. No other node knows the dropped node, so
+    # nothing meets it again. Send the MEET again until node 0 knows every node.
+    for {set i 1} {$i < $node_count} {incr i} {
+        wait_for_condition 1000 50 {
+            [cluster_meet_completed $i [srv -$i host] [srv -$i $meet_port]]
+        } else {
+            fail "Node 0 did not complete the handshake with node $i: [R 0 CLUSTER NODES]"
+        }
+    }
 
     wait_for_cluster_propagation
 
@@ -496,5 +568,66 @@ proc wait_for_slot_state {srv_idx pattern} {
         [get_open_slots $srv_idx] eq $pattern
     } else {
         fail "incorrect slot state on R $srv_idx: expected $pattern; got [get_open_slots $srv_idx]"
+    }
+}
+
+# Clear the slot states left behind by a failed SETSLOT that got NOREPLICAS.
+# The primary propagates SETSLOT to its replicas before executing it. When
+# the primary then times out, the replicas keep the MIGRATING or IMPORTING
+# state for the slot and the primary never executes it. So each replica that
+# shows a migrating or importing entry gets CLUSTER SETSLOT <slot> STABLE on
+# its primary.
+proc clear_stale_migrating_slots {} {
+    set ids {}
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        lappend ids [R $j cluster myid]
+    }
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        foreach line [split [R $j cluster nodes] "\r\n"] {
+            if {![string match "*myself*" $line]} continue
+            set master_id [lindex $line 3]
+            set src $j
+            if {$master_id ne "-"} { set src [lsearch -exact $ids $master_id] }
+            foreach {match slot target} [regexp -all -inline {\[(\d+)(?:->-|-<-)([0-9a-f]+)\]} $line] {
+                # STABLE also waits for the replicas' acks, so a replica that
+                # stalls again makes it fail with NOREPLICAS. Retry that case.
+                for {set try 1} {1} {incr try} {
+                    if {![catch {R $src cluster setslot $slot stable} err]} break
+                    if {$try >= 5 || ![string match "*NOREPLICAS*" $err]} {
+                        fail "CLUSTER SETSLOT $slot STABLE on R $src failed: $err"
+                    }
+                    after 1000
+                }
+            }
+        }
+    }
+}
+
+# Run "valkey-cli --cluster rebalance" with the given options. Each CLUSTER
+# SETSLOT on a primary blocks until its replicas ack it, for at most
+# CLUSTER_OPERATION_TIMEOUT (2 s), and then fails with NOREPLICAS. valkey-cli
+# aborts the whole rebalance on that first error, so a single replica that
+# stalls for a few seconds on a loaded runner fails the test. On NOREPLICAS,
+# wait for the cluster to settle, close the slot the failed move left open
+# (valkey-cli fix, then clear_stale_migrating_slots), and rebalance again.
+proc rebalance_retry_on_noreplicas {args} {
+    set cli_tls [valkeycli_tls_config "./tests"]
+    for {set attempt 1} {1} {incr attempt} {
+        set rc [catch {exec $::VALKEY_CLI_BIN --cluster rebalance \
+            127.0.0.1:[srv 0 port] {*}$cli_tls {*}$args 2>@1} output]
+        puts $output
+        if {!$rc} return
+        if {$attempt >= 3 || ![string match "*NOREPLICAS*" $output]} {
+            fail "valkey-cli --cluster rebalance failed: $output"
+        }
+        wait_for_cluster_propagation
+        wait_for_cluster_state "ok"
+        # fix fails when the only leftover state is IMPORTING on the target's
+        # replicas, which it cannot repair. clear_stale_migrating_slots covers
+        # that case, so the fix exit status is not checked.
+        catch {exec $::VALKEY_CLI_BIN --cluster fix --cluster-yes \
+            127.0.0.1:[srv 0 port] {*}$cli_tls >@ stdout}
+        clear_stale_migrating_slots
+        wait_for_cluster_propagation
     }
 }

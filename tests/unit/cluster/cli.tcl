@@ -33,6 +33,16 @@ start_multiple_servers 3 [list overrides $base_conf] {
     }
 }
 
+start_multiple_servers 3 {overrides {cluster-enabled yes cluster-node-timeout 1000 cluster-announce-ip 127.0.0.1}} {
+    test "Create 3 node cluster with cluster-announce-ip" {
+        exec $::VALKEY_CLI_BIN --cluster-yes --cluster create \
+                            127.0.0.1:[srv 0 port] \
+                            127.0.0.1:[srv -1 port] \
+                            127.0.0.1:[srv -2 port]
+        wait_for_cluster_state ok
+    }
+}
+
 start_cluster 3 0 {tags {tls:skip external:skip cluster singledb ipv6} overrides {bind {127.0.0.1 ::1}}} {
     test {valkey-cli --cluster check accepts bracketed IPv6 address} {
         set endpoint [format {[::1]:%s} [srv 0 port]]

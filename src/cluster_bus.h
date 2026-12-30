@@ -39,6 +39,10 @@ typedef struct clusterBusType {
      * 0 if the link is no longer valid (freed). */
     int (*processMessage)(struct clusterLink *link);
 
+    /* Get the address to open an outbound link to. ip has room for
+     * NET_IP_STR_LEN bytes. If NULL, the node's ip and cport are used. */
+    void (*getNodeConnectAddress)(clusterNode *node, char *ip, int *cport);
+
     /* Called after an outbound link connection is established. The
      * implementation typically sends an initial message (e.g. PING). */
     void (*postConnect)(struct clusterLink *link);
@@ -123,8 +127,9 @@ typedef struct clusterBusType {
      * slots are unassigned. If the target is myself and the slots were being
      * imported, the implementation handles finalization (e.g. epoch bump and
      * broadcast in the legacy protocol). The ctx pointer is passed through
-     * to the callback, which is called when the change is applied. */
-    void (*slotChange)(slotRange *ranges, int numranges, clusterNode *target, void *ctx, void (*callback)(void *ctx, const char *error));
+     * to the callback, which is called when the change is applied.
+     * For operations taking a recheck, NULL disables retries on conflict. */
+    void (*slotChange)(slotRange *ranges, int numranges, clusterNode *target, clusterSlotChangeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error));
 
     /* True while a slot change affecting our slots may still be applied, e.g.
      * after granting a slot handover whose outcome isn't decided yet. Callers
@@ -148,8 +153,11 @@ typedef struct clusterBusType {
      * change is committed. The ctx pointer is passed through to the completion
      * callback. On success, error is NULL. On failure, error points to an error
      * message string. */
-    void (*forgetNode)(const char *node_id, size_t id_len, void *ctx, void (*callback)(void *ctx, const char *error));
-    void (*setReplicaOf)(clusterNode *primary, void *ctx, void (*callback)(void *ctx, const char *error));
+    void (*forgetNode)(const char *node_id, size_t id_len, clusterForgetNodeRecheck recheck, void *ctx, void (*callback)(void *ctx, const char *error));
+    void (*setReplicaOf)(clusterNode *primary,
+                         clusterSetReplicaOfRecheck recheck,
+                         void *ctx,
+                         void (*callback)(void *ctx, const char *error));
     void (*failover)(int force, int takeover, void *ctx, void (*callback)(void *ctx, const char *error));
     void (*meet)(const char *ip, int port, int cport, void *ctx, void (*callback)(void *ctx, const char *error));
     void (*resetCluster)(int hard);

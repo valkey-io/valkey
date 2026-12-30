@@ -27,6 +27,10 @@ start_cluster $number_of_shards $number_of_shards {tags {external:skip cluster}}
         wait_for_cluster_state ok
     }
 
+    test "CLUSTER REPLICATE NO ONE returns OK on a primary" {
+        assert_equal OK [R 0 CLUSTER REPLICATE NO ONE]
+    }
+
     test "CLUSTER REPLICATE NO ONE should turn node into empty primary" {
         upvar number_of_shards number_of_shards
         # primary indexes: [0..$number_of_shards-1]

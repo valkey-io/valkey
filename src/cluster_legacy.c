@@ -9129,7 +9129,7 @@ int clusterCommandSpecial(client *c) {
         } else if (safe && clusterNodeIsVotingPrimary(n)) {
             /* With SAFE, refuse to forget a voting primary, as forgetting it may leave
              * slots uncovered and cause the cluster to go down. */
-            addReplyError(c, "Can't forget a voting primary node, it may cause the cluster to go down.");
+            addReplyError(c, "Forgetting a voting primary is not safe");
             return 1;
         }
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
@@ -9361,7 +9361,7 @@ int clusterCommandSpecial(client *c) {
         /* With SAFE, refuse to reset a voting primary, as resetting it may leave
          * slots uncovered and cause the cluster to go down. */
         if (safe && clusterNodeIsVotingPrimary(myself)) {
-            addReplyError(c, "Can't reset a voting primary node, it may cause the cluster to go down.");
+            addReplyError(c, "Resetting a voting primary is not safe");
             return 1;
         }
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);

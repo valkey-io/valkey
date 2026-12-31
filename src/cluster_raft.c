@@ -5127,15 +5127,19 @@ static int clusterRaftParseLogLine(sds *argv, int argc) {
     }
 
     uint64_t index = strtoull(argv[2], NULL, 10);
+    uint64_t term = strtoull(argv[3], NULL, 10);
     /* Verify indices are consecutive (catches missing log lines). */
     clusterRaftState *rs = RAFT_STATE();
     uint64_t expected_index = raftLogLastIndex() > 0 ? raftLogLastIndex() + 1 : rs->last_applied + 1;
+    /* Skip an entry we already have. A full rewrite, e.g. by CLUSTER SAVECONFIG,
+     * may include entries that are appended again in beforeSleep. The same index
+     * with another term is a different entry, which is still an error. */
+    if (index < expected_index && (index < rs->last_applied || raftLogTermAt(index) == term)) return C_OK;
     if (index != expected_index) {
         serverLog(LL_WARNING, "Corrupt raft log: index gap (expected %llu, got %llu).",
                   (unsigned long long)expected_index, (unsigned long long)index);
         return C_ERR;
     }
-    uint64_t term = strtoull(argv[3], NULL, 10);
     if (term == 0) {
         serverLog(LL_WARNING, "Corrupt raft log line at index %llu: term 0.", (unsigned long long)index);
         return C_ERR;

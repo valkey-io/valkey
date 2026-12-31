@@ -86,6 +86,34 @@ test "Raft persistence: corrupt snapshot CRC prevents startup" {
     }
 }
 
+test "Raft persistence: repeated log index with another term prevents startup" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        set dir [lindex [R 0 CONFIG GET dir] 1]
+        set nodes_conf "$dir/nodes.conf"
+        set port [srv 0 port]
+        set config_file [srv 0 config_file]
+
+        # Stop server gracefully.
+        catch {R 0 SHUTDOWN NOSAVE}
+
+        # Append two valid log lines at index 1 with different terms. The CRCs
+        # are precomputed for these exact payloads.
+        set fp [open $nodes_conf a]
+        puts $fp "log baba3a83b2e4d9e7 1 1 NOOP"
+        puts $fp "log b544284a5f5fff70 1 2 NOOP"
+        close $fp
+
+        # Try to start server — it should panic.
+        catch {exec $::VALKEY_SERVER_BIN $config_file --port $port --dir $dir} output
+        assert_match "*Corrupt raft log: index gap (expected 2, got 1)*" $output
+
+        # Restart cleanly for framework teardown (remove the log lines).
+        set fp [open $nodes_conf w]
+        close $fp
+        restart_server 0 true true
+    }
+}
+
 test "Raft persistence: incomplete last log line (short write) is discarded" {
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
         set dir [lindex [R 0 CONFIG GET dir] 1]
@@ -125,6 +153,50 @@ test "Raft persistence: singleton slot changes survive a crash" {
         exec kill -9 [srv 0 pid]
         restart_server 0 true false
         assert_equal 16 [CI 0 cluster_slots_assigned]
+    }
+}
+
+start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-protocol raft cluster-node-timeout 5000}} {
+    test "Raft persistence: node restarts after a crash following CLUSTER SAVECONFIG" {
+        # R 0 is the leader, so CONFIG SET appends an entry right away and the
+        # save runs before beforeSleep has persisted it.
+        assert_equal leader [CI 0 cluster_raft_role]
+        R 0 MULTI
+        R 0 CONFIG SET cluster-announce-hostname saved.example.com
+        R 0 CLUSTER SAVECONFIG
+        assert_equal {OK OK} [R 0 EXEC]
+        exec kill -9 [srv 0 pid]
+        restart_server 0 true false
+        wait_for_cluster_state ok
+    }
+
+    test "Raft persistence: log entries that are already applied are skipped" {
+        # As on a follower that applied the entries before CLUSTER SAVECONFIG.
+        set path [cluster_nodes_conf_path 1]
+        set port [srv -1 port]
+        set config_file [srv -1 config_file]
+        set dir [file dirname $path]
+        catch {R 1 SHUTDOWN NOSAVE}
+        set fp [open $path r]
+        set content [read $fp]
+        close $fp
+        assert {[regexp {lastApplied (\d+) snapshotTerm (\d+)} $content -> applied term]}
+
+        # The last applied entry with another term is still an error. A CRC of
+        # 0 isn't checked.
+        set fp [open $path a]
+        puts $fp "log 0 $applied [expr {$term + 1}] NOOP"
+        close $fp
+        catch {exec $::VALKEY_SERVER_BIN $config_file --port $port --dir $dir} output
+        assert_match "*Corrupt raft log: index gap (expected *, got $applied)*" $output
+
+        set fp [open $path w]
+        puts -nonewline $fp $content
+        puts $fp "log 0 [expr {$applied - 1}] 1 NOOP"
+        puts $fp "log 0 $applied $term NOOP"
+        close $fp
+        restart_server -1 true false
+        wait_for_cluster_state ok
     }
 }
 } ;# tags

@@ -23,6 +23,8 @@ If you are running both instances on the same server, configure the new instance
 
 ### 2. Configure the new instance as a replica
 
+If the existing instance uses `requirepass`, first set `primaryauth` on the new instance to the same password. See [Setting a replica to authenticate to a primary](replication.md#setting-a-replica-to-authenticate-to-a-primary).
+
 Configure the new Valkey instance to replicate from the existing instance using the `REPLICAOF` command:
 
 ```bash

@@ -753,9 +753,16 @@ TEST_F(ListpackTest, listpackLpNextRandomCC) {
     unsigned char *p2 = lpNext(lp, p1);
     ASSERT_EQ(lpNext(lp, p2), nullptr);
 
-    /* Pick zero elements returns NULL. */
+    /* Pick zero elements returns NULL, leaves the index alone and does not
+     * draw a random number. The last check fails if the function draws one to
+     * decide on an element, which picks it whenever rand() returns 0. */
     i = 0;
+    srand(1);
+    int expected_next_rand = rand();
+    srand(1);
     ASSERT_EQ(lpNextRandom(lp, lpFirst(lp), &i, 0, 0), nullptr);
+    ASSERT_EQ(i, 0u);
+    ASSERT_EQ(rand(), expected_next_rand);
 
     /* Pick all returns all. */
     i = 0;

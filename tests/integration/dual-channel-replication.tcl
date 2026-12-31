@@ -573,6 +573,41 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             $replica debug loadaof
             assert_equal [$primary debug digest] [$replica debug digest]
         }
+
+        test "Psync established after rdb load: RESP AOF rewrite records replication offset" {
+            # When aof-use-rdb-preamble is no, replicaSetupAfterRdbLoad() falls back
+            # to restartAOFAfterSYNC() while repl_rdb_channel_state is
+            # REPL_DUAL_CHANNEL_RDB_LOADED (before server.primary is resurrected).
+            # rdbPopulateSaveInfo() must still populate replid/reploff/stream-db.
+            $replica replicaof no one
+            test_config_set $replica appendonly yes
+            test_config_set $replica aof-use-rdb-preamble no
+            test_config_set $replica aof-replication-offset yes
+            waitForBgrewriteaof $replica
+            set loglines [count_log_lines -1]
+            set primary_loglines [count_log_lines 0]
+            set primary_replid [status $primary master_replid]
+            set retries [expr {$::valgrind ? 500 : 50}]
+
+            test_defer_fail [list resume_process [srv 0 pid]]
+            $replica replicaof $primary_host $primary_port
+            wait_for_log_messages -1 {"*PRIMARY <-> REPLICA sync: Finished with success*"} $loglines $retries 100
+            set endoff [lindex [wait_for_log_messages 0 {"*RDB end offset*"} $primary_loglines $retries 100] 0]
+            assert {[regexp {RDB end offset ([0-9]+)} $endoff -> rdb_offset]}
+            # Let the AOF rewrite finish while still in REPL_DUAL_CHANNEL_RDB_LOADED.
+            waitForBgrewriteaof $replica
+            set base_path [get_base_aof_path $replica]
+            assert_match "*#HDR:v1;len:*;replid:$primary_replid;reploff:$rdb_offset;*" [read_binary_file $base_path]
+            wait_and_resume_process 0
+            wait_for_log_messages -1 {"*Dual channel replication: Psync established after rdb load*"} $loglines $retries 100
+            wait_for_condition $retries 100 {
+                [status $replica master_link_status] eq "up"
+            } else {
+                fail "Replica is not synced"
+            }
+            wait_for_ofs_sync $primary $replica
+            assert_equal [$primary debug digest] [$replica debug digest]
+        }
     }
 }
 
@@ -2295,6 +2330,51 @@ start_server {tags {"dual-channel-replication external:skip"}} {
                 wait_for_ofs_sync $replica $sub_replica
                 assert_equal [$primary debug digest] [$sub_replica debug digest]
             }
+        }
+    }
+}
+
+# A replica serving a dual-channel sync proxies its primary's stream without
+# re-emitting SELECT, so $ENDOFF must carry the DB the stream is in.
+foreach load_mode {disabled swapdb} {
+    start_multiple_servers 3 [list tags {"dual-channel-replication external:skip"} overrides [list dual-channel-replication-enabled yes repl-diskless-load $load_mode]] {
+        set primary [srv -2 client]
+        set primary_host [srv -2 host]
+        set primary_port [srv -2 port]
+        set replica1 [srv -1 client]
+        set replica1_host [srv -1 host]
+        set replica1_port [srv -1 port]
+        set replica2 [srv 0 client]
+
+        test "Chained dual-channel replica applies the stream in the right DB (diskless-load $load_mode)" {
+            $replica1 replicaof $primary_host $primary_port
+            wait_for_condition 50 100 {
+                [status $replica1 master_link_status] eq "up"
+            } else {
+                fail "replica1 didn't sync"
+            }
+
+            # Select DB 3 in the replication stream before replica2 syncs.
+            $primary select 3
+            $primary set k0 v0
+            wait_for_ofs_sync $primary $replica1
+
+            $replica2 replicaof $replica1_host $replica1_port
+            wait_for_condition 50 100 {
+                [status $replica2 master_link_status] eq "up"
+            } else {
+                fail "replica2 didn't sync"
+            }
+
+            # No new SELECT reaches replica2 for this write.
+            $primary set k1 v1
+            wait_for_ofs_sync $primary $replica2
+
+            $replica2 select 0
+            assert_equal 0 [$replica2 dbsize]
+            $replica2 select 3
+            assert_equal v0 [$replica2 get k0]
+            assert_equal v1 [$replica2 get k1]
         }
     }
 }

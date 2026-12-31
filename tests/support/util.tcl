@@ -802,6 +802,22 @@ proc process_is_alive pid {
     }
 }
 
+# Wait for a process to exit, and fail if it is still alive after
+# maxtries * delay milliseconds.
+#
+# Call it for a server that exits on its own, or that the test has signalled,
+# before kill_server runs (also at the end of a start_server block).
+# kill_server signals a process that is still alive, and a signal that lands
+# while the server runs its exit-time leak check (sanitizer builds) makes that
+# check fail. The process is polled with is_alive, the check kill_server makes.
+proc wait_for_process_exit {pid {maxtries 100} {delay 100}} {
+    wait_for_condition $maxtries $delay {
+        ![is_alive $pid]
+    } else {
+        fail "process $pid did not exit"
+    }
+}
+
 # Return true if the specified process is paused by pause_process.
 proc process_is_paused pid {
     return [string match {*T*} [lindex [exec ps j $pid] 16]]

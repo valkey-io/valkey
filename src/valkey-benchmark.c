@@ -1520,7 +1520,8 @@ static void freeClusterNodes(void) {
 
 static clusterNode **addClusterNode(clusterNode *node) {
     int count = config.cluster_node_count + 1;
-    config.cluster_nodes = zrealloc(config.cluster_nodes, count * sizeof(*node));
+    config.cluster_nodes =
+        zrealloc(config.cluster_nodes, count * sizeof(*config.cluster_nodes));
     if (!config.cluster_nodes) return NULL;
     config.cluster_nodes[config.cluster_node_count++] = node;
     return config.cluster_nodes;
@@ -1936,7 +1937,7 @@ int parseOptions(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--precision")) {
             if (lastarg) goto invalid;
             config.precision = atoi(argv[++i]);
-            if (config.precision < 0) config.precision = DEFAULT_LATENCY_PRECISION;
+            if (config.precision < 1) config.precision = DEFAULT_LATENCY_PRECISION;
             if (config.precision > MAX_LATENCY_PRECISION) config.precision = MAX_LATENCY_PRECISION;
         } else if (!strcmp(argv[i], "--threads")) {
             if (lastarg) goto invalid;
@@ -2184,8 +2185,8 @@ usage:
         "                    the number of times the command sequence is sent in each\n"
         "                    pipeline.\n",
         " -q                 Quiet. Just show query/sec values\n"
-        " --precision        Number of decimal places to display in latency output\n"
-        "                    (default 0)\n"
+        " --precision        Number of significant figures in latency histograms\n"
+        "                    (default 3, maximum 4)\n"
         " --csv              Output in CSV format\n"
         " -l                 Loop. Run the tests forever\n"
         " -t <tests>         Only run the comma separated list of tests. The test\n"

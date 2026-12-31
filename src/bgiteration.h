@@ -365,6 +365,12 @@ size_t bgIteration_memoryInuseForReplication(void);
 bool bgIteration_isEntryInuse(dbEntry *de);
 
 
+/* Check if a dbEntry must not be mutated in place by background maintenance
+ * such as active hash field expiration. Returns true if the entry is in use
+ * by any iterator or still pending capture by an active consistent iterator. */
+bool bgIteration_isEntryInuseOrPendingSnapshot(int dbid, dbEntry *de);
+
+
 /* Notify bgIteration that a dbEntry has been added/modified.
  *  - If caller has a dbEntry*, dbEntryModified is more efficient
  *  - If caller has a dbid/key, a lookup is performed to find the dbEntry */

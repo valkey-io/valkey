@@ -173,7 +173,9 @@ void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
     data->has_more_expired_entries = false;
     data->sampled++;
 
-    if (bgIteration_isEntryInuse(o)) return;
+    /* Skip hashes that are currently held by a background iterator or whose
+     * pre-snapshot state is still needed by an active consistent iterator. */
+    if (bgIteration_isEntryInuseOrPendingSnapshot(data->db->id, o)) return;
 
     mstime_t now = server.mstime;
     size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries, didx);
@@ -233,7 +235,7 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
         /* Don't start a fast cycle if the previous cycle did not exit
          * for time limit, unless the percentage of estimated stale keys is
          * too high. */
-        if (!state->timelimit_exit && *expired_stale_perc[jobType] < config_cycle_acceptable_stale) return 0;
+        if (!state->timelimit_exit && *expired_stale_perc[jobType] * 100.0 < config_cycle_acceptable_stale) return 0;
     }
 
     /* We usually should test CRON_DBS_PER_CALL per iteration, with

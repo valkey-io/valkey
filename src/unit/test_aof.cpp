@@ -8,9 +8,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -24,8 +26,11 @@ extern "C" {
 void createSharedObjects(void);
 void initServerConfig(void);
 void moduleInitModulesSystem(void);
-int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file);
+int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file, void *repl);
 int rewriteAppendOnlyFileRio(rio *aof);
+aofManifest *aofManifestCreate(void);
+sds getAofManifestFileName(void);
+int openNewIncrAofForAppend(void);
 }
 
 /* A buffer rio whose write fails on the Nth SELECT command header. */
@@ -206,7 +211,7 @@ static int failFsyncWithEintr(int fd) {
 
 static int runLoadSingleAof(char *aof_name, aof_file_type type, int integrity, int last_file, size_t size) {
     startLoading(size, RDBFLAGS_AOF_PREAMBLE, 0);
-    int ret = loadSingleAppendOnlyFile(aof_name, type, integrity, last_file);
+    int ret = loadSingleAppendOnlyFile(aof_name, type, integrity, last_file, NULL);
     stopLoading(ret == AOF_OK || ret == AOF_TRUNCATED);
     return ret;
 }
@@ -469,4 +474,81 @@ TEST(AofLoadTest, truncatedNonFinalFileIsNotMutated) {
 
     unlink(filepath);
     rmdir(tmpdir);
+}
+
+/* A short write is truncated away and its data is retried later. ftruncate()
+ * doesn't move the file offset, so the INCR file opened on rewrite must use
+ * O_APPEND for the retry to land at the new end of the file. Otherwise it
+ * lands past it and leaves a zero-filled hole that breaks loading the AOF. */
+TEST(AofFlushTest, shortWriteRetryOnNewIncrFileLeavesNoHole) {
+    setupAofLoadEnv();
+
+    char tmpdir[] = "/tmp/valkey-aof-flush-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpdir), (char *)NULL);
+
+    char *old_dirname = server.aof_dirname;
+    server.aof_dirname = tmpdir;
+    int old_fsync = server.aof_fsync;
+    server.aof_fsync = AOF_FSYNC_NO;
+    server.aof_manifest = aofManifestCreate();
+    ASSERT_EQ(openNewIncrAofForAppend(), C_OK);
+    ASSERT_NE(server.aof_fd, -1);
+
+    aofInfo *ai = (aofInfo *)listNodeValue(listLast(server.aof_manifest->incr_aof_list));
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, ai->file_name);
+
+    const char cmd1[] = "*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n";
+    const char cmd2[] = "*3\r\n$3\r\nSET\r\n$2\r\nk2\r\n$2\r\nv2\r\n";
+    size_t len1 = sizeof(cmd1) - 1;
+    size_t len2 = sizeof(cmd2) - 1;
+
+    server.aof_buf = sdscatlen(server.aof_buf, cmd1, len1);
+    flushAppendOnlyFile(1);
+    ASSERT_EQ(server.aof_last_incr_size, (off_t)len1);
+
+    /* Cap the file size with SIGXFSZ ignored, so the next write is partial
+     * and then fails with EFBIG. */
+    struct rlimit old_rl;
+    ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &old_rl), 0);
+    struct rlimit rl = old_rl;
+    rl.rlim_cur = len1 + len2 / 2;
+    void (*old_handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &rl), 0);
+    server.aof_buf = sdscatlen(server.aof_buf, cmd2, len2);
+    flushAppendOnlyFile(1);
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &old_rl), 0);
+    signal(SIGXFSZ, old_handler);
+
+    /* The partial data was truncated away and the buffer is kept for a retry. */
+    EXPECT_EQ(server.aof_last_write_status, C_ERR);
+    EXPECT_EQ(server.aof_last_incr_size, (off_t)len1);
+    EXPECT_EQ(sdslen(server.aof_buf), len2);
+
+    flushAppendOnlyFile(1);
+    EXPECT_EQ(server.aof_last_write_status, C_OK);
+    EXPECT_EQ(server.aof_last_incr_size, (off_t)(len1 + len2));
+
+    char expected[128];
+    memcpy(expected, cmd1, len1);
+    memcpy(expected + len1, cmd2, len2);
+    char after_buf[128];
+    ssize_t after_len = readAllFromFile(filepath, after_buf, sizeof(after_buf));
+    EXPECT_EQ(after_len, (ssize_t)(len1 + len2));
+    if (after_len == (ssize_t)(len1 + len2)) {
+        EXPECT_EQ(memcmp(after_buf, expected, len1 + len2), 0);
+    }
+
+    close(server.aof_fd);
+    server.aof_fd = -1;
+    unlink(filepath);
+    sds am_name = getAofManifestFileName();
+    snprintf(filepath, sizeof(filepath), "%s/%s", tmpdir, am_name);
+    sdsfree(am_name);
+    unlink(filepath);
+    rmdir(tmpdir);
+    aofManifestFree(server.aof_manifest);
+    server.aof_manifest = NULL;
+    server.aof_dirname = old_dirname;
+    server.aof_fsync = old_fsync;
 }

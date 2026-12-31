@@ -7503,10 +7503,6 @@ void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv)
     backupAndUpdateClientArgv(c, new_argc, new_argv);
 }
 
-size_t testOnlyAddBulkStrRefToBuffer(client *c, const void *payload, size_t len) {
-    return _addBulkStrRefToBuffer(c, payload, len);
-}
-
 void testOnlyAddBulkStrRefToBufferOrList(client *c, robj *obj) {
     _addBulkStrRefToBufferOrList(c, obj);
 }

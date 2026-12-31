@@ -66,7 +66,6 @@ int clusterSlotStatsEnabled(int slot);
 void testOnlyPostWriteToReplica(client *c);
 void testOnlyWriteToReplica(client *c);
 void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv);
-size_t testOnlyAddBulkStrRefToBuffer(client *c, const void *payload, size_t len);
 void testOnlyAddBulkStrRefToBufferOrList(client *c, robj *obj);
 void testOnlyInitReplyIOV(client *c, int iovsize, struct iovec *iov_arr, char (*prefixes)[BULK_STR_LEN_PREFIX_MAX_SIZE], char *crlf, replyIOV *reply);
 void testOnlyAddBufferToReplyIOV(int encoded, char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata);

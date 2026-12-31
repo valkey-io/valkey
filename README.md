@@ -132,8 +132,10 @@ the following steps:
 
 ## Allocator
 
-Selecting a non-default memory allocator when building Valkey is done by setting
-the `MALLOC` environment variable. Valkey is compiled and linked against libc
+To choose a memory allocator, pass `MALLOC` on the `make` command line.
+The Makefile overrides the `MALLOC` environment variable.
+
+Valkey is compiled and linked against libc
 malloc by default, with the exception of jemalloc being the default on Linux
 systems. This default was picked because jemalloc has proven to have fewer
 fragmentation problems than libc malloc.
@@ -342,9 +344,12 @@ sudo make install
 # Valkey is now installed under /opt/valkey
 ```
 
-Other options supported by Valkey's `CMake` build system:
-
 ## Special build flags
+
+Pass these flags to `cmake` when configuring the build. For example, to select
+libc, run `cmake .. -DBUILD_MALLOC=libc` from the build directory.
+With the project's Makefile, run [`make MALLOC=libc`](#allocator) from the
+source directory.
 
 - `-DBUILD_TLS=<yes|no>` enable TLS build for Valkey. Default: `no`
 - `-DBUILD_RDMA=<no|module>` enable RDMA module build (only module mode supported). Default: `no`

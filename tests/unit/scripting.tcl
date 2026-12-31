@@ -2221,11 +2221,10 @@ start_server {tags {"scripting needs:debug external:skip"} overrides {enable-scr
         assert_equal {No breakpoints set. Use 'b <line>' to add one.} [lindex [r break] 0]
         reconnect
     }
+}
 
+start_server {tags {"scripting needs:debug external:skip"} overrides {enable-script-debug yes busy-reply-threshold 100}} {
     test {Test scripting debug kills a looping script once its client is gone} {
-        # Not test_config_set, whose restore would hang if the server is stuck.
-        set old [lindex [r config get busy-reply-threshold] 1]
-        r config set busy-reply-threshold 100
         set loglines [count_log_lines 0]
         set dbg [valkey [srv 0 host] [srv 0 port] 0 $::tls]
         $dbg script debug sync
@@ -2234,14 +2233,12 @@ start_server {tags {"scripting needs:debug external:skip"} overrides {enable-scr
 
         # Wait on the log, since a command would hang if the server is stuck.
         wait_for_log_messages 0 {"*debugging eval session ended*"} $loglines [expr {$::valgrind ? 500 : 50}] 100
-        r config set busy-reply-threshold $old
         assert_equal [r ping] {PONG}
     }
+}
 
+start_server {tags {"scripting needs:debug external:skip"} overrides {enable-script-debug yes busy-reply-threshold 100}} {
     test {Test scripting debug kills a looping script that catches the timeout with pcall} {
-        # Not test_config_set, whose restore would hang if the server is stuck.
-        set old [lindex [r config get busy-reply-threshold] 1]
-        r config set busy-reply-threshold 100
         set loglines [count_log_lines 0]
         set dbg [valkey [srv 0 host] [srv 0 port] 0 $::tls]
         $dbg script debug sync
@@ -2249,13 +2246,11 @@ start_server {tags {"scripting needs:debug external:skip"} overrides {enable-scr
         $dbg close
 
         wait_for_log_messages 0 {"*debugging eval session ended*"} $loglines [expr {$::valgrind ? 500 : 50}] 100
-        r config set busy-reply-threshold $old
     }
+}
 
+start_server {tags {"scripting needs:debug external:skip"} overrides {enable-script-debug yes busy-reply-threshold 100}} {
     test {Test scripting debug kills a looping script that runs in nested coroutines} {
-        # Not test_config_set, whose restore would hang if the server is stuck.
-        set old [lindex [r config get busy-reply-threshold] 1]
-        r config set busy-reply-threshold 100
         set loglines [count_log_lines 0]
         set dbg [valkey [srv 0 host] [srv 0 port] 0 $::tls]
         $dbg script debug sync
@@ -2267,7 +2262,6 @@ start_server {tags {"scripting needs:debug external:skip"} overrides {enable-scr
         $dbg close
 
         wait_for_log_messages 0 {"*debugging eval session ended*"} $loglines [expr {$::valgrind ? 500 : 50}] 100
-        r config set busy-reply-threshold $old
     }
 }
 

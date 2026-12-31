@@ -1464,11 +1464,14 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
         }
     } else {
         addReplyArrayLen(c, vectorLen(&result));
+        replyBatch batch;
+        replyBatchInit(&batch, c);
         for (uint32_t i = 0; i < vectorLen(&result); i++) {
             stringRef *key = vectorGet(&result, i);
-            addReplyBulkCBuffer(c, key->buf, key->len);
+            replyBatchAddBulk(&batch, key->buf, key->len);
             if (free_callback) free_callback((sds)(key->buf));
         }
+        replyBatchFlush(&batch);
     }
 
     vectorCleanup(&result);

@@ -63,6 +63,11 @@ static void aofResetRetryBuf(void);
 
 static void processAofBioFlushResult(void);
 static int tryOffloadAofFlushToBio(void);
+sds genAofTimestampAnnotationIfNeeded(int force);
+static bool aofShouldUseReplAlignment(void);
+static void aofSuspendReplAlignment(const char *reason);
+static void aofConsumeBioFsyncFailure(void);
+int aofFsyncInProgress(void);
 /* Set when reply blocking turns on: the next flush is synchronous, see
  * aofSyncNextFlush(). */
 static int aof_sync_next_flush = 0;
@@ -112,6 +117,10 @@ static int aof_sync_next_flush = 0;
 #define AOF_MANIFEST_KEY_FILE_TYPE "type"
 #define AOF_MANIFEST_KEY_FILE_CHECKSUM "checksum"
 #define AOF_MANIFEST_KEY_FILE_INTEGRITY "integrity"
+#define AOF_MANIFEST_KEY_FILE_REPL_ALIGNED "repl-aligned"
+#define AOF_MANIFEST_KEY_FILE_REPL_ID "repl-id"
+#define AOF_MANIFEST_KEY_FILE_REPL_OFFSET "repl-offset"
+#define AOF_MANIFEST_KEY_FILE_REPL_STREAM_DB "repl-stream-db"
 #define AOF_MANIFEST_KEY_CHECKSUM "manifest-checksum"
 
 /* Create an empty aofInfo. */
@@ -136,7 +145,25 @@ aofInfo *aofInfoDup(aofInfo *orig) {
     ai->integrity = orig->integrity;
     ai->has_checksum = orig->has_checksum;
     ai->last_checksum = orig->last_checksum;
+    ai->repl_aligned = orig->repl_aligned;
+    ai->repl_stream_db = orig->repl_stream_db;
+    ai->has_repl = orig->has_repl;
+    memcpy(ai->repl_id, orig->repl_id, sizeof(ai->repl_id));
+    ai->repl_offset = orig->repl_offset;
     return ai;
+}
+
+static void aofInfoClearRepl(aofInfo *ai) {
+    ai->has_repl = 0;
+    ai->repl_id[0] = '\0';
+    ai->repl_offset = 0;
+}
+
+static void aofInfoSetRepl(aofInfo *ai, const char *repl_id, long long offset, int db) {
+    ai->has_repl = 1;
+    memcpy(ai->repl_id, repl_id, CONFIG_RUN_ID_SIZE + 1);
+    ai->repl_offset = offset;
+    ai->repl_stream_db = db;
 }
 
 /* Format aofInfo as a string and it will be a line in the manifest.
@@ -154,6 +181,14 @@ sds aofInfoFormat(sds buf, aofInfo *ai) {
     if (ai->integrity) ret = sdscatprintf(ret, " %s 1", AOF_MANIFEST_KEY_FILE_INTEGRITY);
     if (ai->has_checksum) {
         ret = sdscatprintf(ret, " %s %llu", AOF_MANIFEST_KEY_FILE_CHECKSUM, (unsigned long long)ai->last_checksum);
+    }
+    if (ai->repl_aligned) ret = sdscatprintf(ret, " %s 1", AOF_MANIFEST_KEY_FILE_REPL_ALIGNED);
+    if (ai->has_repl) {
+        ret = sdscatprintf(ret, " %s %s %s %lld", AOF_MANIFEST_KEY_FILE_REPL_ID, ai->repl_id,
+                           AOF_MANIFEST_KEY_FILE_REPL_OFFSET, ai->repl_offset);
+    }
+    if (ai->repl_aligned || ai->has_repl) {
+        ret = sdscatprintf(ret, " %s %d", AOF_MANIFEST_KEY_FILE_REPL_STREAM_DB, ai->repl_stream_db);
     }
 
     ret = sdscatlen(ret, "\n", 1);
@@ -209,12 +244,16 @@ sds getTempAofManifestFileName(void) {
  *
  * Each line is space delimited and contains at least 6 fields, as follows:
  * "file" [filename] "seq" [sequence] "type" [type] ["integrity" 1] ["checksum" [checksum]]
+ *   ["repl-aligned" 1] ["repl-id" [id] "repl-offset" [offset]] ["repl-stream-db" [db]]
  *
  * Where "file", "seq" and "type" are keywords that describe the next value,
  * [filename] and [sequence] describe file name and order, and [type] is one
  * of 'b' (base), 'h' (history) or 'i' (incr). "integrity" marks a file written
  * with integrity headers. A base can have a [checksum]: the running checksum when
  * the rewrite that created it started, which the first INCR file continues from.
+ * "repl-aligned" marks an INCR file containing replication-stream bytes starting
+ * in "repl-stream-db"; "repl-id" and "repl-offset" record the replication start
+ * position of an aligned INCR file. BASE files carry their own snapshot position.
  *
  * The base file, if exists, will always be first, followed by history files,
  * and incremental files. If any file uses integrity, a last line holds the
@@ -401,6 +440,7 @@ aofManifest *aofLoadManifestFromFile(sds am_filepath, int *checksum_mismatch) {
                   "Fatal error: can't open the AOF manifest "
                   "file %s for reading: %s",
                   am_filepath, strerror(errno));
+        aofManifestFree(am);
         exit(1);
     }
 
@@ -494,8 +534,13 @@ aofManifest *aofLoadManifestFromFile(sds am_filepath, int *checksum_mismatch) {
         }
 
         ai = aofInfoCreate();
+        int seen_repl_aligned = 0, seen_repl_id = 0, seen_repl_offset = 0, seen_repl_stream_db = 0;
         for (int i = 0; i < argc; i += 2) {
             if (!strcasecmp(argv[i], AOF_MANIFEST_KEY_FILE_NAME)) {
+                if (ai->file_name) {
+                    err = "Duplicate file key in AOF manifest";
+                    goto loaderr;
+                }
                 ai->file_name = sdsnew(argv[i + 1]);
                 if (!pathIsBaseName(ai->file_name)) {
                     err = "File can't be a path, just a filename";
@@ -519,6 +564,57 @@ aofManifest *aofLoadManifestFromFile(sds am_filepath, int *checksum_mismatch) {
                 }
                 ai->has_checksum = 1;
                 saw_integrity = 1;
+            } else if (!strcasecmp(argv[i], AOF_MANIFEST_KEY_FILE_REPL_ALIGNED)) {
+                if (seen_repl_aligned) {
+                    err = "Duplicate repl-aligned in AOF manifest";
+                    goto loaderr;
+                }
+                if (strcmp(argv[i + 1], "0") && strcmp(argv[i + 1], "1")) {
+                    err = "Invalid repl-aligned value in AOF manifest";
+                    goto loaderr;
+                }
+                ai->repl_aligned = argv[i + 1][0] == '1';
+                seen_repl_aligned = 1;
+            } else if (!strcasecmp(argv[i], AOF_MANIFEST_KEY_FILE_REPL_ID)) {
+                if (seen_repl_id) {
+                    err = "Duplicate repl-id in AOF manifest";
+                    goto loaderr;
+                }
+                if (sdslen(argv[i + 1]) != CONFIG_RUN_ID_SIZE) {
+                    err = "Invalid repl-id in AOF manifest";
+                    goto loaderr;
+                }
+                for (size_t k = 0; k < CONFIG_RUN_ID_SIZE; k++) {
+                    if (!isxdigit((unsigned char)argv[i + 1][k])) {
+                        err = "Invalid repl-id in AOF manifest";
+                        goto loaderr;
+                    }
+                }
+                memcpy(ai->repl_id, argv[i + 1], CONFIG_RUN_ID_SIZE);
+                ai->repl_id[CONFIG_RUN_ID_SIZE] = '\0';
+                seen_repl_id = 1;
+            } else if (!strcasecmp(argv[i], AOF_MANIFEST_KEY_FILE_REPL_OFFSET)) {
+                if (seen_repl_offset) {
+                    err = "Duplicate repl-offset in AOF manifest";
+                    goto loaderr;
+                }
+                if (!string2ll(argv[i + 1], sdslen(argv[i + 1]), &ai->repl_offset) || ai->repl_offset < 0) {
+                    err = "Invalid repl-offset in AOF manifest";
+                    goto loaderr;
+                }
+                seen_repl_offset = 1;
+            } else if (!strcasecmp(argv[i], AOF_MANIFEST_KEY_FILE_REPL_STREAM_DB)) {
+                if (seen_repl_stream_db) {
+                    err = "Duplicate repl-stream-db in AOF manifest";
+                    goto loaderr;
+                }
+                long long db = -1;
+                if (!string2ll(argv[i + 1], sdslen(argv[i + 1]), &db) || db < 0 || db > INT_MAX) {
+                    err = "Invalid repl-stream-db in AOF manifest";
+                    goto loaderr;
+                }
+                ai->repl_stream_db = (int)db;
+                seen_repl_stream_db = 1;
             }
             /* else if (!strcasecmp(argv[i], AOF_MANIFEST_KEY_OTHER)) {} */
         }
@@ -528,11 +624,32 @@ aofManifest *aofLoadManifestFromFile(sds am_filepath, int *checksum_mismatch) {
             err = "Invalid AOF manifest file format";
             goto loaderr;
         }
+        if (seen_repl_id != seen_repl_offset) {
+            err = "Incomplete replication metadata in AOF manifest";
+            goto loaderr;
+        }
+        ai->has_repl = seen_repl_id;
+        if (ai->repl_aligned && !seen_repl_stream_db) {
+            err = "Missing repl-stream-db for repl-aligned AOF manifest entry";
+            goto loaderr;
+        }
+        if (!ai->repl_aligned && ai->has_repl != seen_repl_stream_db) {
+            err = "Incomplete replication metadata in AOF manifest";
+            goto loaderr;
+        }
 
         sdsfreesplitres(argv, argc);
         argv = NULL;
 
         if (ai->file_type == AOF_FILE_TYPE_BASE) {
+            if (ai->repl_aligned) {
+                err = "repl-aligned is not valid on a base AOF manifest entry";
+                goto loaderr;
+            }
+            if (ai->has_repl) {
+                err = "Replication metadata is not valid on a base AOF manifest entry";
+                goto loaderr;
+            }
             if (am->base_aof_info) {
                 err = "Found duplicate base file information";
                 goto loaderr;
@@ -551,6 +668,10 @@ aofManifest *aofLoadManifestFromFile(sds am_filepath, int *checksum_mismatch) {
                 if (ai->file_seq > am->curr_base_file_seq) am->curr_base_file_seq = ai->file_seq;
             }
         } else if (ai->file_type == AOF_FILE_TYPE_INCR) {
+            if (!ai->repl_aligned && ai->has_repl) {
+                err = "Replication metadata requires repl-aligned 1 on INCR AOF manifest entry";
+                goto loaderr;
+            }
             if (ai->file_seq <= maxseq) {
                 err = "Found a non-monotonic sequence number";
                 goto loaderr;
@@ -591,8 +712,11 @@ loaderr:
     if (line) {
         serverLog(LL_WARNING, "Reading the manifest file, at line %d\n", linenum);
         serverLog(LL_WARNING, ">>> '%s'\n", line);
+        sdsfree(line);
     }
     serverLog(LL_WARNING, "%s\n", err);
+    if (am) aofManifestFree(am);
+    if (fp) fclose(fp);
     exit(1);
 }
 
@@ -761,9 +885,13 @@ static void aofPruneMissingHistoryFiles(aofManifest *am) {
     }
 }
 
-/* Write the formatted manifest string to disk. */
-int writeAofManifestFile(sds buf) {
+/* Write the formatted manifest string to disk. When 'exit_on_post_rename_err'
+ * is true (callers whose active AOF file set changed), a directory fsync
+ * failure after rename(2) fail-stops immediately so callers never unlink files
+ * now referenced by the published manifest. */
+static int writeAofManifestFileInternal(sds buf, bool exit_on_post_rename_err) {
     int ret = C_OK;
+    int saved_errno = 0;
     ssize_t nwritten;
     int len;
 
@@ -774,7 +902,8 @@ int writeAofManifestFile(sds buf) {
 
     int fd = open(tmp_am_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
     if (fd == -1) {
-        serverLog(LL_WARNING, "Can't open the AOF manifest file %s: %s", tmp_am_name, strerror(errno));
+        saved_errno = errno;
+        serverLog(LL_WARNING, "Can't open the AOF manifest file %s: %s", tmp_am_name, strerror(saved_errno));
 
         ret = C_ERR;
         goto cleanup;
@@ -787,8 +916,9 @@ int writeAofManifestFile(sds buf) {
         if (nwritten < 0) {
             if (errno == EINTR) continue;
 
+            saved_errno = errno;
             serverLog(LL_WARNING, "Error trying to write the temporary AOF manifest file %s: %s", tmp_am_name,
-                      strerror(errno));
+                      strerror(saved_errno));
 
             ret = C_ERR;
             goto cleanup;
@@ -799,7 +929,8 @@ int writeAofManifestFile(sds buf) {
     }
 
     if (valkey_fsync(fd) == -1) {
-        serverLog(LL_WARNING, "Fail to fsync the temp AOF file %s: %s.", tmp_am_name, strerror(errno));
+        saved_errno = errno;
+        serverLog(LL_WARNING, "Fail to fsync the temp AOF file %s: %s.", tmp_am_name, strerror(saved_errno));
 
         ret = C_ERR;
         goto cleanup;
@@ -808,16 +939,18 @@ int writeAofManifestFile(sds buf) {
     /* Sync the AOF directory before publishing the new manifest so any newly
      * created or renamed AOF files it references are durable before rename(). */
     if (fsyncFileDir(am_filepath) == -1) {
+        saved_errno = errno;
         serverLog(LL_WARNING, "Fail to fsync AOF directory %s before manifest rename: %s.", am_filepath,
-                  strerror(errno));
+                  strerror(saved_errno));
 
         ret = C_ERR;
         goto cleanup;
     }
 
     if (rename(tmp_am_filepath, am_filepath) != 0) {
+        saved_errno = errno;
         serverLog(LL_WARNING, "Error trying to rename the temporary AOF manifest file %s into %s: %s", tmp_am_name,
-                  am_name, strerror(errno));
+                  am_name, strerror(saved_errno));
 
         ret = C_ERR;
         goto cleanup;
@@ -825,7 +958,20 @@ int writeAofManifestFile(sds buf) {
 
     /* Sync the AOF directory so the renamed manifest entry is durable. */
     if (fsyncFileDir(am_filepath) == -1) {
-        serverLog(LL_WARNING, "Fail to fsync AOF directory %s: %s.", am_filepath, strerror(errno));
+        saved_errno = errno;
+        if (exit_on_post_rename_err) {
+            serverLog(LL_WARNING,
+                      "Fatal error: failed to fsync AOF directory %s after publishing manifest: %s. "
+                      "Exiting to preserve both old and new AOF files on disk.",
+                      am_filepath, strerror(saved_errno));
+            close(fd);
+            sdsfree(am_name);
+            sdsfree(am_filepath);
+            sdsfree(tmp_am_name);
+            sdsfree(tmp_am_filepath);
+            exit(1);
+        }
+        serverLog(LL_WARNING, "Fail to fsync AOF directory %s: %s.", am_filepath, strerror(saved_errno));
 
         ret = C_ERR;
         goto cleanup;
@@ -837,20 +983,42 @@ cleanup:
     sdsfree(am_filepath);
     sdsfree(tmp_am_name);
     sdsfree(tmp_am_filepath);
+    if (ret == C_ERR) errno = saved_errno;
     return ret;
 }
 
+int writeAofManifestFile(sds buf) {
+    return writeAofManifestFileInternal(buf, false);
+}
+
 /* Persist the aofManifest information pointed to by am to disk. */
-int persistAofManifest(aofManifest *am) {
+static int persistAofManifestInternal(aofManifest *am, bool exit_on_post_rename_err) {
     if (am->dirty == 0) {
         return C_OK;
     }
 
     sds amstr = getAofManifestAsString(am);
-    int ret = writeAofManifestFile(amstr);
+    int ret = writeAofManifestFileInternal(amstr, exit_on_post_rename_err);
+    int saved_errno = errno;
     sdsfree(amstr);
-    if (ret == C_OK) am->dirty = 0;
+    if (ret == C_OK) {
+        am->dirty = 0;
+    } else {
+        errno = saved_errno;
+    }
     return ret;
+}
+
+int persistAofManifest(aofManifest *am) {
+    return persistAofManifestInternal(am, false);
+}
+
+static int aofFsyncFdRetry(int fd) {
+    int res;
+    do {
+        res = fsyncFile(fd);
+    } while (res == -1 && errno == EINTR);
+    return res;
 }
 
 /* Called in `loadAppendOnlyFiles` when we upgrade from an old version of the server.
@@ -967,6 +1135,40 @@ static int aofManifestAllIntegrity(aofManifest *am) {
     return 1;
 }
 
+/* A downgrade rewrite must remove replica-only commands from active INCRs,
+ * even if alignment has since been suspended. */
+bool aofManifestHasReplAligned(aofManifest *am) {
+    if (!am) return false;
+    listIter li;
+    listNode *ln;
+    listRewind(am->incr_aof_list, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aofInfo *ai = (aofInfo *)ln->value;
+        if (ai->repl_aligned) return true;
+    }
+    return false;
+}
+
+/* Returns true when the current AOF files on disk need a rewrite to match the
+ * active integrity or replication-alignment configuration. */
+static bool aofConfigNeedsRewrite(void) {
+    if (!server.aof_manifest) return false;
+    if (server.aof_integrity_check && !aofManifestAllIntegrity(server.aof_manifest)) return true;
+    if (!server.aof_replication_alignment && aofManifestHasReplAligned(server.aof_manifest)) return true;
+    return false;
+}
+
+/* Called once a manifest persistence supersedes a deferred in-place leave. */
+static void aofClearPendingReplAlignmentLeave(void) {
+    if (!server.aof_repl_alignment_leave_pending) return;
+    server.aof_repl_alignment_leave_pending = false;
+    server.aof_repl_alignment_last_retry_ms = 0;
+    if (sdslen(server.aof_retry_buf) == 0 && sdslen(server.aof_buf) == 0 && server.aof_last_write_status == C_ERR) {
+        serverLog(LL_NOTICE, "AOF write error looks solved. The server can write again.");
+        server.aof_last_write_status = C_OK;
+    }
+}
+
 /* Called after `loadDataFromDisk` when the server starts. If `server.aof_state` is
  * 'AOF_ON', It will do three things:
  * 1. Force create a BASE file when the server starts with an empty dataset
@@ -990,7 +1192,11 @@ void aofOpenIfNeededOnServerStart(void) {
 
     /* If we start with an empty dataset, we will force create a BASE file. */
     size_t incr_aof_len = listLength(server.aof_manifest->incr_aof_list);
-    if (!server.aof_manifest->base_aof_info && !incr_aof_len) {
+    bool fresh = !server.aof_manifest->base_aof_info && !incr_aof_len;
+    bool eligible = aofShouldUseReplAlignment() && sdslen(server.aof_buf) == 0;
+    if (fresh) {
+        /* Give even a new primary without a backlog a snapshot position. */
+        server.aof_repl_alignment_active = eligible;
         sds base_name = getNewBaseFileNameAndMarkPreAsHistory(server.aof_manifest, server.aof_use_rdb_preamble);
         sds base_filepath = makePath(server.aof_dirname, base_name);
         server.aof_rewrite_integrity = server.aof_integrity_check;
@@ -1009,25 +1215,53 @@ void aofOpenIfNeededOnServerStart(void) {
      * file, so writes continue in it. */
     listNode *ln = listLast(server.aof_manifest->incr_aof_list);
     aofInfo *last_ai = ln ? listNodeValue(ln) : NULL;
-    if (server.aof_integrity_check && last_ai && !last_ai->integrity) {
+    bool integrity_upgrade = (server.aof_integrity_check && last_ai && !last_ai->integrity);
+    if (integrity_upgrade) {
         /* The chain restarts after a file without integrity. */
         server.aof_running_checksum = 0;
-        getNewIncrAofName(server.aof_manifest);
-        incr_aof_len = 0;
     }
-    /* With integrity enabled, rewrite the AOF while any file isn't protected, e.g.
-     * after upgrading an old AOF, or after a failed rewrite. */
-    if (server.aof_integrity_check && !aofManifestAllIntegrity(server.aof_manifest)) server.aof_rewrite_scheduled = 1;
-    sds aof_name = getLastIncrAofName(server.aof_manifest);
-    serverAssert(((aofInfo *)listNodeValue(listLast(server.aof_manifest->incr_aof_list)))->integrity ==
-                 server.aof_integrity_check);
+    /* Only continue an uninterrupted history. In particular, restarting with
+     * alignment enabled must not turn a previously suspended file into an
+     * offset source. A clean rewrite will replace that generation. */
+    bool restored = iAmPrimary() ? server.second_replid_offset != -1 : server.cached_primary != NULL;
+    bool want_aligned = eligible && (fresh || (restored && (!last_ai || last_ai->has_repl)));
+    bool reuse = false;
+    if (want_aligned && last_ai && !integrity_upgrade && last_ai->repl_offset == server.primary_repl_offset) {
+        int status;
+        reuse = getAppendOnlyFileSize(last_ai->file_name, &status) == 0 && status == AOF_OK;
+    }
+    bool creating_new_incr = !last_ai || integrity_upgrade || (want_aligned && !reuse);
+    if (last_ai && last_ai->has_repl && (!restored || (!creating_new_incr && !want_aligned))) {
+        aofInfoClearRepl(last_ai);
+        server.aof_manifest->dirty = 1;
+    }
+
+    if (creating_new_incr) {
+        getNewIncrAofName(server.aof_manifest);
+        last_ai = listNodeValue(listLast(server.aof_manifest->incr_aof_list));
+    }
+
+    if (want_aligned) {
+        last_ai->repl_aligned = 1;
+        aofInfoSetRepl(last_ai, server.replid, server.primary_repl_offset,
+                       server.replicas_eldb == -1 ? 0 : server.replicas_eldb);
+        server.aof_manifest->dirty = 1;
+        server.aof_repl_alignment_active = true;
+    }
+
+    /* Schedule a rewrite when files on disk don't match the current integrity
+     * or replication-alignment config (e.g. after upgrading or downgrading). */
+    if (aofConfigNeedsRewrite()) server.aof_rewrite_scheduled = 1;
+
+    sds aof_name = last_ai->file_name;
+    serverAssert(last_ai->integrity == server.aof_integrity_check);
     server.aof_integrity_active = server.aof_integrity_check;
 
-    /* Use O_TRUNC when creating a new INCR file (incr_aof_len == 0) so we never
-     * append to a stale unreferenced file left on disk; keep O_APPEND when
-     * reopening an existing INCR file from the manifest. */
+    /* Use O_TRUNC when creating a new INCR file so we never append to a stale
+     * unreferenced file left on disk; keep O_APPEND when reopening an existing
+     * INCR file from the manifest. */
     sds aof_filepath = makePath(server.aof_dirname, aof_name);
-    int open_flags = O_WRONLY | O_APPEND | O_CREAT | (incr_aof_len ? 0 : O_TRUNC);
+    int open_flags = O_WRONLY | O_APPEND | O_CREAT | (creating_new_incr ? O_TRUNC : 0);
     server.aof_fd = open(aof_filepath, open_flags, 0666);
     sdsfree(aof_filepath);
     if (server.aof_fd == -1) {
@@ -1048,35 +1282,47 @@ void aofOpenIfNeededOnServerStart(void) {
     }
     server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
 
-    if (incr_aof_len) {
+    if (!creating_new_incr) {
         serverLog(LL_NOTICE, "Opening AOF incr file %s on server start", aof_name);
     } else {
         serverLog(LL_NOTICE, "Creating AOF incr file %s on server start", aof_name);
     }
 }
 
-/* Called in `rewriteAppendOnlyFileBackground`. If `server.aof_state`
- * is 'AOF_ON', It will do two things:
- * 1. Open a new INCR type AOF for writing
- * 2. Synchronously update the manifest file to the disk
- *
- * The above two steps of modification are atomic, that is, if
- * any step fails, the entire operation will rollback and returns
- * C_ERR, and if all succeeds, it returns C_OK.
- *
- * If `server.aof_state` is 'AOF_WAIT_REWRITE', It will open a temporary INCR AOF
- * file to accumulate data during AOF_WAIT_REWRITE, and it will eventually be
- * renamed in the `backgroundRewriteDoneHandler` and written to the manifest file.
- * */
-int openNewIncrAofForAppend(void) {
+/* Rotate at the rewrite fork. If alignment is starting, capture the stream
+ * immediately, but publish only its DB and replay mode in the old manifest.
+ * Only the successful replacement of the BASE makes the new offset usable. */
+int openNewIncrAofForAppend(const char *reason) {
     serverAssert(server.aof_manifest != NULL);
     int newfd = -1;
     int closing_integrity = 0;
+    int old_fd_synced = 0;
     aofManifest *temp_am = NULL;
     sds new_aof_name = NULL;
+    sds new_aof_filepath = NULL;
 
     /* Only open new INCR AOF when AOF enabled. */
     if (server.aof_state == AOF_OFF) return C_OK;
+
+    serverAssert(sdslen(server.aof_buf) == 0 && sdslen(server.aof_retry_buf) == 0);
+    /* Never rotate behind an unpersisted in-place alignment leave. */
+    if (server.aof_repl_alignment_leave_pending) return C_ERR;
+
+    /* The caller forced a flush before rotating, so no offloaded write may
+     * still refer to the old descriptor. */
+    serverAssert(!aofIOFlushInProgress());
+    if (server.aof_fd != -1 && server.aof_fsync == AOF_FSYNC_ALWAYS && aofShouldUseReplAlignment()) {
+        bioDrainWorker(BIO_AOF_FSYNC);
+        bioDrainWorker(BIO_CLOSE_AOF);
+    }
+    aofConsumeBioFsyncFailure();
+    if (atomic_load_explicit(&server.aof_bio_fsync_status, memory_order_acquire) != C_OK)
+        aofSuspendReplAlignment("A background AOF fsync failed");
+    bool aligned = aofShouldUseReplAlignment();
+    if (!aligned) aofLeaveReplAlignment();
+    bool entering = aligned && !aofReplAlignmentActive();
+    bool need_new_replid = entering && !server.repl_backlog;
+    int repl_db = need_new_replid || server.replicas_eldb == -1 ? 0 : server.replicas_eldb;
 
     /* Open new AOF. */
     if (server.aof_state == AOF_WAIT_REWRITE) {
@@ -1086,38 +1332,52 @@ int openNewIncrAofForAppend(void) {
         /* Dup a temp aof_manifest to modify. */
         temp_am = aofManifestDup(server.aof_manifest);
 
-        /* Whether the INCR file being closed has integrity, for the new file's chain. */
-        listNode *last_node = listLast(temp_am->incr_aof_list);
-        if (last_node && ((aofInfo *)listNodeValue(last_node))->integrity) closing_integrity = 1;
-
+        listNode *last = listLast(temp_am->incr_aof_list);
+        if (last) closing_integrity = ((aofInfo *)listNodeValue(last))->integrity;
         new_aof_name = sdsdup(getNewIncrAofName(temp_am));
+        if (aligned) {
+            aofInfo *ai = listNodeValue(listLast(temp_am->incr_aof_list));
+            ai->repl_aligned = 1;
+            ai->repl_stream_db = repl_db;
+            if (!entering) aofInfoSetRepl(ai, server.replid, server.primary_repl_offset, repl_db);
+        }
     }
-    sds new_aof_filepath = makePath(server.aof_dirname, new_aof_name);
+
+    new_aof_filepath = makePath(server.aof_dirname, new_aof_name);
     newfd = open(new_aof_filepath, O_WRONLY | O_APPEND | O_TRUNC | O_CREAT, 0666);
-    sdsfree(new_aof_filepath);
     if (newfd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_aof_name, strerror(errno));
         goto cleanup;
     }
 
     if (temp_am) {
-        /* Persist AOF Manifest. */
-        if (persistAofManifest(temp_am) == C_ERR) {
+        if (aligned && server.aof_fd != -1 && server.aof_fsync == AOF_FSYNC_ALWAYS) {
+            if (aofFsyncFdRetry(server.aof_fd) == -1) {
+                serverLog(LL_WARNING, "Can't fsync the previous AOF file before rotation: %s", strerror(errno));
+                aofSuspendReplAlignment("Failed to fsync the previous AOF file before rotation");
+                goto cleanup;
+            }
+            old_fd_synced = 1;
+        }
+
+        /* Persist AOF Manifest (fail-stop on post-rename dir fsync error). */
+        if (persistAofManifestInternal(temp_am, true) == C_ERR) {
             goto cleanup;
         }
     }
 
-    serverLog(LL_NOTICE, "Creating AOF incr file %s on background rewrite", new_aof_name);
+    serverLog(LL_NOTICE, "Creating AOF incr file %s on %s", new_aof_name, reason);
     sdsfree(new_aof_name);
+    sdsfree(new_aof_filepath);
 
     /* If reaches here, we can safely modify the `server.aof_manifest`
      * and `server.aof_fd`. */
-
-    /* fsync and close old aof_fd if needed. In fsync everysec it's ok to delay
-     * the fsync as long as we grantee it happens, and in fsync always the file
-     * is already synced at this point so fsync doesn't matter. */
     if (server.aof_fd != -1) {
-        aof_background_fsync_and_close(server.aof_fd);
+        if (old_fd_synced) {
+            close(server.aof_fd);
+        } else {
+            aof_background_fsync_and_close(server.aof_fd);
+        }
         server.aof_last_fsync = server.mstime;
     }
     server.aof_fd = newfd;
@@ -1134,15 +1394,32 @@ int openNewIncrAofForAppend(void) {
     server.aof_last_incr_size = 0;
     /* Reset the aof_last_incr_fsync_offset. */
     server.aof_last_incr_fsync_offset = 0;
-    /* The first header of each INCR file records the replication ID. */
-    server.aof_last_replid[0] = '\0';
-    /* Update `server.aof_manifest`. */
-    if (temp_am) aofManifestFreeAndUpdate(temp_am);
+
+    if (need_new_replid) {
+        changeReplicationId();
+        clearReplicationId2();
+    }
+    /* A temporary INCR has no manifest yet. Force its first DB-dependent
+     * command to select a DB so it can always be replayed starting in DB 0. */
+    if (need_new_replid || (aligned && server.aof_state == AOF_WAIT_REWRITE)) server.replicas_eldb = -1;
+    server.aof_rewrite_repl_offset = entering ? server.primary_repl_offset : -1;
+    server.aof_repl_alignment_active = aligned;
+
+    /* Update `server.aof_manifest`. Any leave triggered inside this call above
+     * has been persisted atomically with temp_am. */
+    if (temp_am) {
+        aofManifestFreeAndUpdate(temp_am);
+        aofClearPendingReplAlignmentLeave();
+    }
     return C_OK;
 
 cleanup:
+    if (newfd != -1) {
+        close(newfd);
+        if (new_aof_filepath) unlink(new_aof_filepath);
+    }
     if (new_aof_name) sdsfree(new_aof_name);
-    if (newfd != -1) close(newfd);
+    if (new_aof_filepath) sdsfree(new_aof_filepath);
     if (temp_am) aofManifestFree(temp_am);
     return C_ERR;
 }
@@ -1226,6 +1503,14 @@ void aof_background_fsync_and_close(int fd) {
     bioCreateCloseAofJob(fd, server.primary_repl_offset, 1);
 }
 
+/* A failed or cancelled rewrite must not enable alignment on the old BASE.
+ * A rotation within an already aligned history needs no rollback. */
+static void aofAbortReplAlignment(void) {
+    if (server.aof_rewrite_repl_offset == -1) return;
+    server.aof_rewrite_repl_offset = -1;
+    aofLeaveReplAlignment();
+}
+
 /* Kills an AOFRW child process if exists */
 void killAppendOnlyChild(void) {
     int statloc;
@@ -1239,6 +1524,7 @@ void killAppendOnlyChild(void) {
     aofRemoveTempFile(server.child_pid, 0);
     resetChildState();
     server.aof_rewrite_time_start = -1;
+    aofAbortReplAlignment();
 }
 
 /* Called when the user switches from "appendonly yes" to "appendonly no"
@@ -1259,6 +1545,7 @@ void stopAppendOnly(void) {
     server.aof_fd = -1;
     server.aof_selected_db = -1;
     server.aof_state = AOF_OFF;
+    aofLeaveReplAlignment();
     if (server.aof_rewrite_scheduled) {
         server.aof_rewrite_scheduled = 0;
         serverLog(LL_NOTICE, "AOF was disabled but there is a scheduled AOF background, cancel it.");
@@ -1270,6 +1557,7 @@ void stopAppendOnly(void) {
     atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
     atomic_store_explicit(&server.fsynced_reploff_pending, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aof_bio_fsync_failed, false, memory_order_relaxed);
     killAppendOnlyChild();
     sdsfree(server.aof_buf);
     server.aof_buf = sdsempty();
@@ -1277,8 +1565,9 @@ void stopAppendOnly(void) {
      * would corrupt that file. */
     aofResetRetryBuf();
     server.aof_integrity_active = 0;
-    server.aof_repl_offsets_suspended = false;
-    server.aof_repl_diverged_during_rewrite = false;
+    server.aof_repl_alignment_leave_pending = false;
+    server.aof_repl_alignment_last_retry_ms = 0;
+    server.aof_rewrite_repl_offset = -1;
 }
 
 /* Called when the user switches from "appendonly no" to "appendonly yes"
@@ -1286,6 +1575,7 @@ void stopAppendOnly(void) {
 int startAppendOnly(void) {
     serverAssert(server.aof_state == AOF_OFF);
 
+    atomic_store_explicit(&server.aof_bio_fsync_failed, false, memory_order_relaxed);
     server.aof_state = AOF_WAIT_REWRITE;
     /* Under reply blocking nothing becomes durable until the initial rewrite
      * runs, and a forkless replica sync waits for its writes to be durable
@@ -1409,7 +1699,7 @@ int restartAOFWithSyncRdb(void) {
     /* Drop HISTORY entries whose file was removed externally. */
     if (server.aof_disable_auto_gc) aofPruneMissingHistoryFiles(temp_am);
 
-    if (persistAofManifest(temp_am) == C_ERR) {
+    if (persistAofManifestInternal(temp_am, true) == C_ERR) {
         goto cleanup;
     }
 
@@ -1423,9 +1713,10 @@ int restartAOFWithSyncRdb(void) {
     sdsfree(new_incr_filepath);
     new_incr_filepath = NULL;
 
-    /* Drain pending fsync jobs from the previous AOF before publishing the new
-     * fsynced offset to avoid races on fsynced_reploff_pending. */
+    /* Drain pending fsync/close jobs from the previous AOF before publishing
+     * the new fsynced offset and clearing sticky alignment fsync failure. */
     bioDrainWorker(BIO_AOF_FSYNC);
+    bioDrainWorker(BIO_CLOSE_AOF);
     atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
     server.fsynced_reploff =
         atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
@@ -1435,6 +1726,7 @@ int restartAOFWithSyncRdb(void) {
         serverLog(LL_WARNING, "AOF reopen, just ignore the AOF fsync error in bio job");
         atomic_store_explicit(&server.aof_bio_fsync_status, C_OK, memory_order_relaxed);
     }
+    atomic_store_explicit(&server.aof_bio_fsync_failed, false, memory_order_relaxed);
 
     if (server.aof_last_write_status == C_ERR) {
         serverLog(LL_WARNING, "AOF reopen, just ignore the last error.");
@@ -1454,9 +1746,8 @@ int restartAOFWithSyncRdb(void) {
     /* The new INCR file starts a new chain after the new base. */
     server.aof_running_checksum = 0;
     server.aof_integrity_active = server.aof_integrity_check;
-    server.aof_last_replid[0] = '\0';
-    server.aof_repl_offsets_suspended = false;
-    server.aof_repl_diverged_during_rewrite = false;
+    server.aof_repl_alignment_active = false;
+    server.aof_repl_alignment_leave_pending = false;
     server.aof_state = AOF_ON;
 
     serverLog(LL_NOTICE, "Reused RDB file from primary sync as AOF base file: %s", new_base_filename);
@@ -1592,24 +1883,8 @@ static void aofSelectDb(int dbid) {
     server.aof_selected_db = dbid;
 }
 
-/* Called when a write is propagated to replicas without the AOF (e.g. via Lua
- * server.set_repl(REPL_REPLICA) or module flag A). Suspends recording
- * replication offsets until an AOF rewrite produces a base that includes it. */
-void aofMarkReplOffsetDiverged(void) {
-    if (server.aof_state == AOF_OFF || server.primary_host != NULL ||
-        !server.replication_allowed || server.loading)
-        return;
-    if (!server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
-        serverLog(LL_WARNING,
-                  "A write was propagated to replicas without the AOF; suspending AOF replication "
-                  "offsets until the next AOF rewrite completes.");
-    }
-    server.aof_repl_offsets_suspended = true;
-    server.aof_repl_diverged_during_rewrite = true;
-}
-
 /* Populates rsi when the server has a valid replication ID and offset to record
- * in an RDB AOF base file, regardless of aof-replication-offset. */
+ * in an RDB or RESP AOF base file. */
 static rdbSaveInfo *aofPopulateBaseReplSaveInfo(rdbSaveInfo *rsi) {
     if (!rdbPopulateSaveInfo(rsi)) return NULL;
     if ((server.primary && server.primary->flag.pre_psync) ||
@@ -1619,145 +1894,151 @@ static rdbSaveInfo *aofPopulateBaseReplSaveInfo(rdbSaveInfo *rsi) {
     return rsi;
 }
 
-/* Populates rsi when aof-replication-offset is enabled and the server has a
- * valid replication ID and offset to record in AOF headers. */
-static rdbSaveInfo *aofPopulateReplSaveInfo(rdbSaveInfo *rsi) {
-    if (!server.aof_repl_offsets || server.aof_repl_offsets_suspended) return NULL;
-    return aofPopulateBaseReplSaveInfo(rsi);
+bool aofReplAlignmentActive(void) {
+    return server.aof_repl_alignment_active;
 }
 
-/* Formats a v1 AOF header for the given payload into 'buf', which must have room
- * for AOF_HDR_BUF_SIZE bytes, with the fields set in 'hdr'. If hdr->has_checksum is
- * set, hdr->checksum is the running checksum before the block, and is replaced by the
- * one after it. Returns the length of the header, or 0 if no field is set and the
- * block needs no header. Also called by the BIO thread, so it can't use 'server'. */
+const char *aofReplicationAlignmentState(void) {
+    if (!server.aof_replication_alignment) return "no";
+    return aofReplAlignmentActive() && server.aof_rewrite_repl_offset == -1 ? "active" : "suspended";
+}
+
+/* Returns true if the server is eligible for primary replication alignment. */
+static bool aofShouldUseReplAlignment(void) {
+    return server.aof_state != AOF_OFF && server.aof_replication_alignment && iAmPrimary() &&
+           server.primary_repl_offset >= 0 && !clusterIsAnySlotImporting();
+}
+
+/* Leave replication alignment in-place without opening a new INCR file: strips
+ * only mutable has_repl (repl-id + repl-offset) from the current INCR manifest
+ * entry while preserving immutable repl-aligned and repl-stream-db, and defers
+ * the manifest write to the next flushAppendOnlyFile() before any new bytes hit
+ * disk. Performs zero syscalls so it is safe from any command/propagation path. */
+void aofLeaveReplAlignment(void) {
+    if (!aofReplAlignmentActive()) return;
+    server.aof_repl_alignment_active = false;
+    server.aof_selected_db = -1;
+
+    /* Preserve timestamp coverage for buffered writes that arrived while in
+     * replication alignment (where timestamps are emitted at flush time rather
+     * than in feedAppendOnlyFile()). */
+    if (server.aof_timestamp_enabled && sdslen(server.aof_buf) > 0) {
+        sds ts = genAofTimestampAnnotationIfNeeded(0);
+        if (ts != NULL) {
+            ts = sdscatsds(ts, server.aof_buf);
+            sdsfree(server.aof_buf);
+            server.aof_buf = ts;
+        }
+    }
+
+    if (iAmPrimary() && server.repl_backlog == NULL) {
+        changeReplicationId();
+        clearReplicationId2();
+    }
+
+    if (server.aof_state == AOF_ON && server.aof_manifest) {
+        listNode *ln = listLast(server.aof_manifest->incr_aof_list);
+        if (ln) {
+            aofInfo *last_ai = listNodeValue(ln);
+            if (last_ai->has_repl) {
+                aofInfoClearRepl(last_ai);
+                server.aof_manifest->dirty = 1;
+                server.aof_repl_alignment_leave_pending = true;
+                aofSyncNextFlush();
+            }
+        }
+    }
+}
+
+static void aofSuspendReplAlignment(const char *reason) {
+    if (!aofReplAlignmentActive() || server.loading) return;
+    serverLog(LL_WARNING, "%s; suspending AOF replication alignment until the next AOF rewrite completes.", reason);
+    aofLeaveReplAlignment();
+}
+
+/* A later successful job can hide an earlier fsync failure. Only a new
+ * snapshot can re-establish a trusted replication position. */
+static void aofConsumeBioFsyncFailure(void) {
+    if (server.aof_state == AOF_OFF || server.loading) return;
+    if (atomic_load_explicit(&server.aof_bio_fsync_failed, memory_order_acquire) &&
+        atomic_exchange_explicit(&server.aof_bio_fsync_failed, false, memory_order_acq_rel)) {
+        aofSuspendReplAlignment("A background AOF fsync failed");
+    }
+}
+
+/* Called when a write is propagated to replicas without the AOF (e.g. via Lua
+ * server.set_repl(REPL_REPLICA), module flag A, or DEBUG REPLICATE). */
+void aofMarkReplOnlyWriteDiverged(void) {
+    aofSuspendReplAlignment("A write was propagated to replicas without the AOF");
+}
+
+/* Called when a write is propagated to the AOF without replicas (e.g. via Lua
+ * server.set_repl(REPL_AOF) or module flag R). */
+void aofMarkAofOnlyWriteDiverged(void) {
+    aofSuspendReplAlignment("A write was propagated to the AOF without replicas");
+}
+
+/* Formats the per-block prefix into 'buf' (which must have room for
+ * AOF_HDR_BUF_SIZE bytes) according to 'hdr':
+ * - If hdr->has_checksum is set: formats a #HDR:v1 integrity header (with
+ *   optional ts: when hdr->has_ts is set); hdr->checksum is the running
+ *   checksum before the block and is updated to the checksum after it.
+ * - Otherwise, if hdr->has_ts is set: formats a #TS:<ts>\r\n annotation line.
+ * - Otherwise: returns 0 (no prefix needed).
+ * Also called by the BIO thread, so it can't use 'server'. */
 int aofFormatHeader(char *buf, size_t buf_size, const char *payload, size_t payload_len, aofHeader *hdr) {
-    if (!hdr->has_reploff && !hdr->has_checksum) return 0;
+    if (!hdr->has_checksum) {
+        if (!hdr->has_ts) return 0;
+        serverAssert(buf_size >= AOF_HDR_BUF_SIZE);
+        return snprintf(buf, buf_size, "#TS:%lld\r\n", hdr->ts);
+    }
     serverAssert(buf_size >= AOF_HDR_BUF_SIZE);
     char *p = buf;
     memcpy(p, "#HDR:v1;len:", 12);
     p += 12;
     p += ull2string(p, buf_size - (p - buf), (unsigned long long)payload_len);
     *p++ = ';';
-    if (hdr->has_reploff) {
-        if (hdr->has_replid) {
-            memcpy(p, "replid:", 7);
-            p += 7;
-            memcpy(p, hdr->replid, CONFIG_RUN_ID_SIZE);
-            p += CONFIG_RUN_ID_SIZE;
-            *p++ = ';';
-        }
-        memcpy(p, "reploff:", 8);
-        p += 8;
-        p += ll2string(p, buf_size - (p - buf), hdr->reploff);
+    if (hdr->has_ts) {
+        memcpy(p, "ts:", 3);
+        p += 3;
+        p += ll2string(p, buf_size - (p - buf), hdr->ts);
         *p++ = ';';
     }
-    if (hdr->has_checksum) {
-        memcpy(p, "checksum:", 9);
-        p += 9;
-        /* The checksum covers the whole block except its own value. The running
-         * checksum is only updated once the block is on disk. */
-        uint64_t checksum = crc64(hdr->checksum, (unsigned char *)buf, p - buf);
-        checksum = crc64(checksum, (unsigned char *)";\r\n", 3);
-        checksum = crc64(checksum, (unsigned char *)payload, payload_len);
-        p += ull2string(p, buf_size - (p - buf), (unsigned long long)checksum);
-        *p++ = ';';
-        hdr->checksum = checksum;
-    }
+    memcpy(p, "checksum:", 9);
+    p += 9;
+    /* The checksum covers the whole block except its own value. The running
+     * checksum is only updated once the block is on disk. */
+    uint64_t checksum = crc64(hdr->checksum, (unsigned char *)buf, p - buf);
+    checksum = crc64(checksum, (unsigned char *)";\r\n", 3);
+    checksum = crc64(checksum, (unsigned char *)payload, payload_len);
+    p += ull2string(p, buf_size - (p - buf), (unsigned long long)checksum);
+    *p++ = ';';
+    hdr->checksum = checksum;
     memcpy(p, "\r\n", 2);
     p += 2;
     return p - buf;
 }
 
 /* Sets the header fields that the next block of the AOF needs. */
-static void aofPopulateHeader(aofHeader *hdr, int record_repl, int integrity) {
+static void aofPopulateHeader(aofHeader *hdr, int record_ts, int integrity) {
     memset(hdr, 0, sizeof(*hdr));
-    if (record_repl) {
-        hdr->has_reploff = 1;
-        hdr->reploff = server.primary_repl_offset;
-        /* The replication ID is recorded in the first header of each INCR file,
-         * and whenever it changes. */
-        if (strcmp(server.replid, server.aof_last_replid) != 0) {
-            hdr->has_replid = 1;
-            memcpy(hdr->replid, server.replid, sizeof(hdr->replid));
-        }
-    }
     if (integrity) {
         hdr->has_checksum = 1;
         hdr->checksum = server.aof_running_checksum;
     }
+    if (record_ts) {
+        hdr->has_ts = 1;
+        hdr->ts = server.unixtime;
+    }
 }
 
 /* Called once the block with this header is in the AOF file, or part of it is and
- * the rest will follow: the next block continues from its checksum, and doesn't
- * need to repeat its replication ID. */
+ * the rest will follow: the next block continues from its checksum, and records
+ * the timestamp if one was written in the header. */
 static void aofHeaderWritten(const aofHeader *hdr) {
     if (hdr->has_checksum) server.aof_running_checksum = hdr->checksum;
-    if (hdr->has_replid) memcpy(server.aof_last_replid, hdr->replid, sizeof(server.aof_last_replid));
+    if (hdr->has_ts && hdr->ts > server.aof_cur_timestamp) server.aof_cur_timestamp = hdr->ts;
 }
-
-/* With aof-replication-offset, writes a best-effort block to record the
- * current replication offset at shutdown: the offset also grows without writes
- * (e.g. PUBLISH, REPLCONF GETACK). The block only selects the DB of the
- * replication stream. Nothing acknowledged depends on it, so a failure to write
- * it doesn't stop the shutdown, even with appendfsync always; the caller
- * performs the final fsync. */
-void aofRecordReplicationOffset(void) {
-    rdbSaveInfo rsi;
-    if (server.aof_state != AOF_ON || sdslen(server.aof_buf) || sdslen(server.aof_retry_buf) ||
-        server.aof_last_write_status != C_OK || !aofPopulateReplSaveInfo(&rsi))
-        return;
-
-    char seldb[32], payload[64];
-    int seldb_len = ll2string(seldb, sizeof(seldb), rsi.repl_stream_db);
-    int payload_len = snprintf(payload, sizeof(payload), "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", seldb_len, seldb);
-
-    char hdr_buf[AOF_HDR_BUF_SIZE];
-    aofHeader hdr;
-    aofPopulateHeader(&hdr, 1, server.aof_integrity_active);
-    int hdr_len = aofFormatHeader(hdr_buf, sizeof(hdr_buf), payload, payload_len, &hdr);
-
-    struct iovec iov[2] = {
-        {.iov_base = hdr_buf, .iov_len = hdr_len},
-        {.iov_base = payload, .iov_len = payload_len},
-    };
-    size_t expected_len = (size_t)hdr_len + (size_t)payload_len;
-    ssize_t nwritten = aofWritev(server.aof_fd, iov, 2);
-    if (nwritten != (ssize_t)expected_len) {
-        if (nwritten == -1) {
-            serverLog(LL_WARNING, "Error writing to the AOF file: %s", strerror(errno));
-            return;
-        }
-        serverLog(LL_WARNING, "Short write while writing to the AOF file: (nwritten=%lld, expected=%lld)",
-                  (long long)nwritten, (long long)expected_len);
-        if (nwritten == 0 || ftruncate(server.aof_fd, server.aof_last_incr_size) == 0) return;
-        serverLog(LL_WARNING,
-                  "Could not remove short write from the append-only file. The server may refuse to load the AOF the "
-                  "next time it starts. ftruncate: %s",
-                  strerror(errno));
-        /* Part of the block remains on disk: keep the remainder in aof_retry_buf
-         * in case shutdown is aborted and the server keeps writing. */
-        server.aof_last_write_status = C_ERR;
-        server.aof_last_write_errno = ENOSPC;
-        server.aof_current_size += nwritten;
-        server.aof_last_incr_size += nwritten;
-        if ((size_t)nwritten < (size_t)hdr_len) {
-            server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr_buf + nwritten, hdr_len - nwritten);
-            server.aof_retry_buf = sdscatlen(server.aof_retry_buf, payload, payload_len);
-        } else {
-            size_t data_written = nwritten - hdr_len;
-            server.aof_retry_buf = sdscatlen(server.aof_retry_buf, payload + data_written, payload_len - data_written);
-        }
-        aofHeaderWritten(&hdr);
-        server.aof_selected_db = rsi.repl_stream_db;
-        return;
-    }
-    server.aof_current_size += nwritten;
-    server.aof_last_incr_size += nwritten;
-    aofHeaderWritten(&hdr);
-    server.aof_selected_db = rsi.repl_stream_db;
-}
-
 int aofIOFlushInProgress(void) {
     return atomic_load_explicit(&server.aof_bio_flush_state, memory_order_acquire) == AOF_BIO_FLUSH_PENDING;
 }
@@ -1877,14 +2158,15 @@ static int tryOffloadAofFlushToBio(void) {
         return C_ERR;
     }
 
-    /* Like the synchronous path, a block that records the replication offset ends
-     * with the DB of the replication stream selected. The BIO thread adds the
-     * header, see bioProcessAofFlushOffload(). */
-    rdbSaveInfo rsi;
-    rdbSaveInfo *rsiptr = aofPopulateReplSaveInfo(&rsi);
-    if (rsiptr) aofSelectDb(rsi.repl_stream_db);
+    /* The BIO thread adds the block prefix (#HDR:v1 with optional ts: when
+     * integrity is active, or #TS:<unixtime>\r\n with replication alignment
+     * active and aof-timestamp-enabled when integrity is off), see
+     * bioProcessAofFlushOffload(). Hand server.aof_buf directly to the BIO
+     * thread (zero-copy). */
     sds buf = server.aof_buf;
-    aofPopulateHeader(&server.aof_bio_flush_hdr, rsiptr != NULL, server.aof_integrity_active);
+    int record_ts =
+        aofReplAlignmentActive() && server.aof_timestamp_enabled && server.aof_cur_timestamp < server.unixtime;
+    aofPopulateHeader(&server.aof_bio_flush_hdr, record_ts, server.aof_integrity_active);
 
     atomic_store_explicit(&server.aof_bio_flush_errno, 0, memory_order_relaxed);
     atomic_store_explicit(&server.aof_bio_flush_size, 0, memory_order_relaxed);
@@ -1941,6 +2223,35 @@ void flushAppendOnlyFile(int force) {
      * publish its offset as fsynced. Only the main thread moves the state
      * out of IDLE, so it is IDLE after this. */
     processAofBioFlushResult();
+    aofConsumeBioFsyncFailure();
+
+    /* Persist any pending in-place manifest leave (stripped has_repl) before
+     * writing any further bytes to the current INCR file, so a crash can never
+     * leave non-aligned bytes inside a file whose manifest entry still claims
+     * repl-id / repl-offset. */
+    if (server.aof_repl_alignment_leave_pending) {
+        if (server.aof_state == AOF_ON && server.aof_manifest) {
+            if (!force && server.aof_last_write_status == C_ERR && server.aof_repl_alignment_last_retry_ms != 0 &&
+                server.mstime - server.aof_repl_alignment_last_retry_ms < 1000) {
+                return;
+            }
+            if (persistAofManifest(server.aof_manifest) == C_ERR) {
+                server.aof_last_write_errno = errno;
+                if (server.aof_fsync == AOF_FSYNC_ALWAYS) {
+                    serverLog(LL_WARNING,
+                              "Can't persist AOF manifest when leaving replication alignment for fsync policy "
+                              "'always': %s. Exiting...",
+                              strerror(errno));
+                    exit(1);
+                }
+                server.aof_last_write_status = C_ERR;
+                server.aof_repl_alignment_last_retry_ms = server.mstime;
+                return;
+            }
+        }
+        aofClearPendingReplAlignmentLeave();
+    }
+
     /* A partially written block must be completed before anything else is written. */
     if (sdslen(server.aof_retry_buf) > 0 && aofWriteRetryBuf() == C_ERR) return;
 
@@ -2027,26 +2338,18 @@ void flushAppendOnlyFile(int force) {
         usleep(server.aof_flush_sleep);
     }
 
-    /* With aof-replication-offset, the header also records the replication offset
-     * at the end of the block, whenever an RDB file would record it. */
-    rdbSaveInfo rsi;
-    rdbSaveInfo *rsiptr = aofPopulateReplSaveInfo(&rsi);
-    /* Replication can select a DB without writing to the AOF, e.g. for PUBLISH. If
-     * the AOF has another DB selected, select the one of the replication stream at
-     * the end of the block, so that it's known at that offset. */
-    if (rsiptr) aofSelectDb(rsi.repl_stream_db);
-
     size_t expected_len = sdslen(server.aof_buf);
     char hdr_buf[AOF_HDR_BUF_SIZE];
     aofHeader hdr;
-    aofPopulateHeader(&hdr, rsiptr != NULL, server.aof_integrity_active);
+    int record_ts =
+        aofReplAlignmentActive() && server.aof_timestamp_enabled && server.aof_cur_timestamp < server.unixtime;
+    aofPopulateHeader(&hdr, record_ts, server.aof_integrity_active);
     int hdr_len = aofFormatHeader(hdr_buf, sizeof(hdr_buf), server.aof_buf, sdslen(server.aof_buf), &hdr);
     struct iovec iov[2];
     int iovcnt = 0;
 
     if (hdr_len > 0) {
         expected_len += hdr_len;
-
         iov[iovcnt].iov_base = hdr_buf;
         iov[iovcnt].iov_len = hdr_len;
         iovcnt++;
@@ -2160,6 +2463,10 @@ void flushAppendOnlyFile(int force) {
                 sdsclear(server.aof_buf);
                 aofHeaderWritten(&hdr);
             }
+            /* Leave replication alignment on write error so replica-only traffic
+             * such as PUBLISH or PING cannot grow aof_buf unboundedly while disk
+             * writes fail. */
+            aofLeaveReplAlignment();
             return; /* We'll try again on the next call... */
         }
     } else {
@@ -2614,6 +2921,24 @@ int aofChecksumBlock(FILE *fp, long long len, char *buf, uint64_t *crc) {
     return C_OK;
 }
 
+/* Returns true if the command is only ever for replicas and must be skipped
+ * when loading a repl-aligned AOF file (its wire bytes still count toward the
+ * replication offset). Matches by command handler (respecting rename-command)
+ * with a name fallback when a command is disabled. */
+bool aofIsReplicaOnlyCommand(struct serverCommand *cmd, robj **argv, int argc) {
+    if (argc < 1 || !sdsEncodedObject(argv[0])) return false;
+    const char *name = objectGetVal(argv[0]);
+    const char *arg = (argc > 1 && sdsEncodedObject(argv[1])) ? objectGetVal(argv[1]) : "";
+
+    if (cmd ? cmd->proc == pingCommand : !strcasecmp(name, "ping")) return true;
+    if (cmd ? cmd->proc == publishCommand : !strcasecmp(name, "publish")) return true;
+    if (cmd ? cmd->proc == spublishCommand : !strcasecmp(name, "spublish")) return true;
+    if (cmd ? cmd->proc == replconfCommand : !strcasecmp(name, "replconf")) return !strcasecmp(arg, "getack");
+    if (cmd ? cmd->proc == clusterCommand : !strcasecmp(name, "cluster"))
+        return !strcasecmp(arg, "setslot") || !strcasecmp(arg, "failover");
+    return false;
+}
+
 /* Parses an AOF header line, including its CRLF, as specified in
  * design-docs/aof-header-spec.md. Unknown fields are ignored. Returns C_OK and
  * fills *hdr, or C_ERR with *err describing the problem. */
@@ -2673,27 +2998,16 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
             hdr->has_checksum = 1;
             hdr->checksum_start = val - line;
             hdr->checksum_end = hdr->checksum_start + vallen;
-        } else if (keylen == 7 && !memcmp(key, "reploff", 7)) {
-            if (hdr->has_reploff) {
-                *err = "duplicate reploff field";
+        } else if (keylen == 2 && !memcmp(key, "ts", 2)) {
+            if (hdr->has_ts) {
+                *err = "duplicate ts field";
                 return C_ERR;
             }
-            if (!string2ll(val, vallen, &hdr->reploff) || hdr->reploff < 0) {
-                *err = "invalid reploff";
+            if (!string2ll(val, vallen, &hdr->ts) || hdr->ts < 0) {
+                *err = "invalid ts";
                 return C_ERR;
             }
-            hdr->has_reploff = 1;
-        } else if (keylen == 6 && !memcmp(key, "replid", 6)) {
-            if (hdr->has_replid) {
-                *err = "duplicate replid field";
-                return C_ERR;
-            }
-            if (vallen != CONFIG_RUN_ID_SIZE) {
-                *err = "invalid replid";
-                return C_ERR;
-            }
-            memcpy(hdr->replid, val, CONFIG_RUN_ID_SIZE);
-            hdr->has_replid = 1;
+            hdr->has_ts = 1;
         }
     }
     if (!seen_len) {
@@ -2703,57 +3017,42 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
     return C_OK;
 }
 
-/* Tracks the replication offset recorded in the AOF while loading it. The offset
- * in a header applies once the last byte of its block is loaded, and it can only
- * be restored if nothing else is loaded after that block. */
-typedef struct aofReplTracker {
-    int valid;                           /* The data loaded so far ends where rsi was recorded. */
-    rdbSaveInfo rsi;                     /* Replication ID, offset and stream DB at that point. */
-    char replid[CONFIG_RUN_ID_SIZE + 1]; /* Last replication ID in the current file. */
-    off_t block_end;                     /* End of the block whose offset is pending, or -1. */
-    long long block_reploff;             /* Offset at the end of that block. */
-} aofReplTracker;
-
-/* The data loaded so far ends at the end of a block that recorded reploff. */
-static void aofReplCommit(aofReplTracker *t, long long reploff, client *c) {
-    /* A block always ends after a whole transaction. */
-    t->valid = !c->flag.multi;
-    memcpy(t->rsi.repl_id, t->replid, sizeof(t->replid));
-    t->rsi.repl_id_is_set = 1;
-    t->rsi.repl_offset = reploff;
-    t->rsi.repl_stream_db = c->db->id;
+/* Parse the complete, terminal CRC annotation of a RESP base. */
+bool aofParseBaseCrc(const char *line, uint64_t *crc) {
+    size_t len = strlen(line), prefix = strlen(AOF_CRC);
+    uint64_t value;
+    if (len <= prefix + 2 || memcmp(line, AOF_CRC, prefix) || strcmp(line + len - 2, "\r\n") ||
+        !aofParseUint64(line + prefix, len - prefix - 2, &value)) return false;
+    if (crc) *crc = value;
+    return true;
 }
 
-/* Called for a header that ends at offset 'end' of the file, or NULL if malformed. */
-static void aofReplTrackHeader(aofReplTracker *t, const aofHeader *hdr, off_t end, client *c) {
-    t->block_end = -1;
-    if (!hdr) {
-        /* A malformed header may have recorded a new replication ID. */
-        t->valid = 0;
-        t->replid[0] = '\0';
-        return;
+/* RESP snapshot position, immediately before the optional #CRC line.
+ * Parse the fixed field order strictly: a partial or malformed footer must
+ * never qualify a snapshot for partial resynchronization. */
+int aofParseReplFooter(const char *line, rdbSaveInfo *rsi) {
+    const char prefix[] = AOF_REPL_V1 "id:";
+    if (strncmp(line, prefix, sizeof(prefix) - 1)) return C_ERR;
+    const char *id = line + sizeof(prefix) - 1;
+    if (strlen(id) < CONFIG_RUN_ID_SIZE || strncmp(id + CONFIG_RUN_ID_SIZE, ";offset:", 8)) return C_ERR;
+    for (int i = 0; i < CONFIG_RUN_ID_SIZE; i++) {
+        if (!isxdigit((unsigned char)id[i])) return C_ERR;
     }
-    if (hdr->has_replid) memcpy(t->replid, hdr->replid, sizeof(t->replid));
-    /* Each file records the replication ID before the first offset. */
-    if (!hdr->has_reploff || !t->replid[0] || hdr->len > LLONG_MAX - (long long)end) return;
-    if (hdr->len == 0) {
-        aofReplCommit(t, hdr->reploff, c);
-    } else {
-        t->block_end = end + hdr->len;
-        t->block_reploff = hdr->reploff;
+    const char *off = id + CONFIG_RUN_ID_SIZE + 8;
+    const char *sep = strchr(off, ';');
+    long long offset, db;
+    if (!sep || strncmp(sep, ";db:", 4) || !string2ll(off, sep - off, &offset) || offset < 0) return C_ERR;
+    const char *dbstr = sep + 4;
+    const char *end = strchr(dbstr, ';');
+    if (!end || strcmp(end, ";\r\n") || !string2ll(dbstr, end - dbstr, &db) || db < 0 || db > INT_MAX) return C_ERR;
+    if (rsi) {
+        memcpy(rsi->repl_id, id, CONFIG_RUN_ID_SIZE);
+        rsi->repl_id[CONFIG_RUN_ID_SIZE] = '\0';
+        rsi->repl_id_is_set = 1;
+        rsi->repl_offset = offset;
+        rsi->repl_stream_db = (int)db;
     }
-}
-
-/* Called for a command that ends at offset 'end' of the file. */
-static void aofReplTrackCommand(aofReplTracker *t, off_t end, client *c) {
-    if (end == t->block_end) {
-        aofReplCommit(t, t->block_reploff, c);
-    } else {
-        /* The data loaded no longer ends where an offset was recorded. */
-        t->valid = 0;
-        if (end < t->block_end) return; /* The rest of the block follows. */
-    }
-    t->block_end = -1;
+    return C_OK;
 }
 
 /* Truncate 'aof_filepath' to 'valid_up_to' bytes and fsync it so the new file
@@ -2779,10 +3078,7 @@ static int aofTruncateAndFsync(const char *aof_filepath, const char *filename, o
         return C_ERR;
     }
 
-    do {
-        res = fsyncFile(fd);
-    } while (res == -1 && errno == EINTR);
-    if (res == -1) {
+    if (aofFsyncFdRetry(fd) == -1) {
         serverLog(LL_WARNING, "Error fsyncing the truncated AOF file %s: %s", filename, strerror(errno));
         close(fd);
         return C_ERR;
@@ -2796,43 +3092,48 @@ static int aofTruncateAndFsync(const char *aof_filepath, const char *filename, o
     return C_OK;
 }
 
-/* Replay an append log file. On success AOF_OK or AOF_TRUNCATED is returned,
- * otherwise, one of the following is returned:
- * AOF_OPEN_ERR: Failed to open the AOF file.
- * AOF_NOT_EXIST: AOF file doesn't exist.
- * AOF_EMPTY: The AOF file is empty (nothing to load).
- * AOF_FAILED: Failed to load the AOF file.
+/* Replay an append log file described by 'ai'. On success AOF_OK or AOF_TRUNCATED
+ * is returned, otherwise one of AOF_OPEN_ERR, AOF_NOT_EXIST, AOF_EMPTY, AOF_FAILED.
  *
- * 'integrity' tells whether the file was written with integrity: an INCR file
+ * 'ai->integrity' tells whether the file was written with integrity: an INCR file
  * then has integrity headers, and a RESP base file ends with its CRC. They are
- * verified only when aof-integrity-check is enabled. 'last_file' tells whether
- * it's the last file of the AOF; only the last file may be truncated on an
- * unexpected EOF. If 'repl' isn't NULL, it tracks the replication offset
- * recorded in the AOF. */
-int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file, aofReplTracker *repl) {
+ * verified only when aof-integrity-check is enabled. 'ai->repl_aligned' and
+ * 'ai->repl_stream_db' select the starting DB and skip replica-only commands
+ * unconditionally (even when 'repl' is NULL, e.g. DEBUG LOADAOF). 'last_file'
+ * tells whether it's the last file of the AOF; only the last file may be truncated
+ * on an unexpected EOF. If 'repl' isn't NULL, it tracks the replication ID,
+ * offset, and stream DB across files. */
+int loadSingleAppendOnlyFile(const aofInfo *ai, int last_file, rdbSaveInfo *repl) {
+    char *filename = ai->file_name;
+    aof_file_type type = ai->file_type;
+    int integrity = ai->integrity;
     struct client *fakeClient;
     struct valkey_stat sb;
     int old_aof_state = server.aof_state;
     int verify = integrity && server.aof_integrity_check && type == AOF_FILE_TYPE_INCR;
     int verify_crc = integrity && server.aof_integrity_check && type == AOF_FILE_TYPE_BASE;
     int crc_seen = 0;
+    int is_rdb = 0;
+    off_t footer_end = 0;
     char *block_buf = NULL; /* Holds verified blocks up to AOF_LOAD_BLOCK_BUF_MAX. */
     size_t block_buf_size = 0;
     long loops = 0;
     off_t valid_up_to = 0;        /* Offset of latest well-formed command loaded. */
     off_t valid_before_multi = 0; /* Offset before MULTI command loaded. */
+    long long cur_off = ai->has_repl ? ai->repl_offset : 0;
+    long long off_before_multi = cur_off;
     off_t last_progress_report_size = 0;
     int ret = AOF_OK;
 
     /* End of the last verified integrity block. Every command in an integrity file
      * must lie entirely before it. */
     off_t integrity_validated_until = 0;
-    /* End of the current non-integrity #HDR:v1; block in the last file, so
-     * truncation doesn't split a block (matching valkey-check-aof).
-     * last_mutated_offset is the end offset of the latest command executed in
-     * memory (outside MULTI), used to refuse truncating past applied state. */
-    off_t block_end = 0;
-    off_t last_mutated_offset = 0;
+
+    if (ai->repl_aligned && (ai->repl_stream_db < 0 || ai->repl_stream_db >= server.dbnum)) {
+        serverLog(LL_WARNING, "AOF file %s specifies invalid repl-stream-db %d (databases=%d)", filename,
+                  ai->repl_stream_db, server.dbnum);
+        return AOF_FAILED;
+    }
 
     sds aof_filepath = makePath(server.aof_dirname, filename);
     FILE *fp = fopen(aof_filepath, "r");
@@ -2857,6 +3158,23 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
         return AOF_OPEN_ERR;
     }
     off_t file_size = sb.st_size;
+    /* Once the chain is broken, a later INCR cannot establish a new position.
+     * A final empty ordinary INCR after a snapshot has no effects to replay. */
+    if (type == AOF_FILE_TYPE_INCR && repl && repl->repl_id_is_set) {
+        if (!ai->has_repl) {
+            if (file_size || ai->repl_aligned || !last_file) repl->repl_id_is_set = 0;
+        } else if (repl->repl_offset != ai->repl_offset) {
+            serverLog(LL_WARNING,
+                      "Replication offset gap between AOF files (previous ended at %lld, %s starts at %lld); "
+                      "ignoring AOF replication offset",
+                      repl->repl_offset, filename, ai->repl_offset);
+            repl->repl_id_is_set = 0;
+        } else {
+            /* Even an empty file can establish a new replication ID. */
+            memcpy(repl->repl_id, ai->repl_id, sizeof(repl->repl_id));
+            repl->repl_stream_db = ai->repl_stream_db;
+        }
+    }
     if (file_size == 0) {
         fclose(fp);
         sdsfree(aof_filepath);
@@ -2871,6 +3189,7 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
     client *old_exec_client = server.executing_client;
     fakeClient = createAOFClient();
     server.current_client = server.executing_client = fakeClient;
+    if (ai->repl_aligned) selectDb(fakeClient, ai->repl_stream_db);
 
     /* Check if the AOF starts with a plain or streaming-compressed RDB (it may
      * be an RDB-encoded base AOF or old-style RDB-preamble AOF). In that case,
@@ -2881,7 +3200,9 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
         /* Not in RDB format, seek back at 0 offset. */
         if (fseek(fp, 0, SEEK_SET) == -1) goto readerr;
     } else {
-        /* RDB format. Pass loading the RDB functions. */
+        /* Only the snapshot can establish a position from RDB AUX fields. */
+        if (type != AOF_FILE_TYPE_BASE) goto fmterr;
+        is_rdb = 1;
         rio rdb;
         int old_style = !strcmp(filename, server.aof_filename);
         if (old_style)
@@ -2921,13 +3242,11 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
                 goto fmterr;
             }
             verify_crc = 0; /* The RDB has its own checksum. */
-            /* An RDB base records the replication offset in aux fields. */
-            if (repl) {
-                repl->valid = rsi.repl_id_is_set && rsi.repl_offset != -1 && rsi.repl_stream_db != -1;
-                repl->rsi = rsi;
-            }
+            /* An RDB base records the replication offset in AUX fields. */
+            if (repl && rsi.repl_id_is_set && rsi.repl_offset >= 0 && rsi.repl_stream_db >= 0 &&
+                rsi.repl_stream_db < server.dbnum)
+                *repl = rsi;
             valid_up_to = ftello(fp);
-            last_mutated_offset = valid_up_to;
             loadingAbsProgress(valid_up_to);
             last_progress_report_size = valid_up_to;
             if (old_style) serverLog(LL_NOTICE, "Reading the remaining AOF tail...");
@@ -2969,11 +3288,22 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
              * Treat it as a short read. Otherwise the next write would be appended
              * to the torn line, and the next load would fail. */
             if (aofReadLine(&rctx, buf, sizeof(buf)) == NULL || feof(fp)) goto readerr;
+            if (repl && type == AOF_FILE_TYPE_BASE && !is_rdb) {
+                if (!strncmp(buf, AOF_REPL_V1, strlen(AOF_REPL_V1))) {
+                    off_t end = ftello(fp);
+                    if (footer_end || aofParseReplFooter(buf, repl) != C_OK || repl->repl_stream_db >= server.dbnum ||
+                        (integrity && end == file_size))
+                        repl->repl_id_is_set = 0;
+                    footer_end = end;
+                } else if (footer_end && integrity && ftello(fp) == file_size &&
+                           file_size - (off_t)strlen(buf) == footer_end && aofParseBaseCrc(buf, NULL)) {
+                    /* Even with verification disabled, allow just one terminal CRC. */
+                    footer_end = file_size;
+                }
+            }
             if (verify_crc && !strncmp(buf, AOF_CRC, strlen(AOF_CRC))) {
-                size_t len = strlen(buf), prefix_len = strlen(AOF_CRC);
                 uint64_t expected;
-                if (len < prefix_len + 2 || buf[len - 2] != '\r' ||
-                    !aofParseUint64(buf + prefix_len, len - prefix_len - 2, &expected) || expected != rctx.crc) {
+                if (!aofParseBaseCrc(buf, &expected) || expected != rctx.crc) {
                     serverLog(LL_WARNING, "AOF base file %s checksum mismatch", filename);
                     goto fmterr;
                 }
@@ -3054,33 +3384,6 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
                 if (hdr.len == 0 && server.aof_load_truncated && !fakeClient->flag.multi)
                     valid_up_to = current_pos;
                 server.aof_running_checksum = computed_checksum;
-                if (repl) aofReplTrackHeader(repl, &hdr, current_pos, fakeClient);
-            } else if ((repl || last_file) && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
-                /* Not verified. Used for the replication offset, and in the last
-                 * file to truncate a torn block as a whole (matching valkey-check-aof). */
-                aofHeader hdr;
-                const char *err;
-                off_t end = aofReadOffset(&rctx);
-                off_t hdr_offset = end - (off_t)strlen(buf);
-                int parsed = aofParseHeader(buf, strlen(buf), &hdr, &err) == C_OK;
-                /* A block that ends past the end of the file was torn. Truncate it as a
-                 * whole, as with integrity, so that later writes can't be taken as the
-                 * rest of it. */
-                if (parsed && file_size != -1 && hdr.len > file_size - end) {
-                    serverLog(LL_WARNING, "AOF block in %s at offset %lld extends past the end of the file", filename,
-                              (long long)hdr_offset);
-                    if (last_file) goto uxeof;
-                    parsed = 0;
-                }
-                if (parsed && last_file && hdr_offset >= block_end) {
-                    if (hdr.len == 0) {
-                        block_end = end;
-                        if (server.aof_load_truncated && !fakeClient->flag.multi) valid_up_to = end;
-                    } else if (hdr.len <= LLONG_MAX - (long long)end) {
-                        block_end = end + hdr.len;
-                    }
-                }
-                if (repl) aofReplTrackHeader(repl, parsed ? &hdr : NULL, end, fakeClient);
             }
             continue;
         }
@@ -3089,9 +3392,10 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
                       (long long)aofReadOffset(&rctx));
             goto fmterr;
         }
-        if (verify && aofReadOffset(&rctx) >= integrity_validated_until) {
+        off_t cmd_start = aofReadOffset(&rctx);
+        if (verify && cmd_start >= integrity_validated_until) {
             serverLog(LL_WARNING, "AOF command in %s at offset %lld lacks an integrity header.", filename,
-                      (long long)aofReadOffset(&rctx));
+                      (long long)cmd_start);
             goto fmterr;
         }
 
@@ -3106,8 +3410,10 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
         if (pr == RESP_PARSE_FMTERR) goto fmterr;
         if (pr == RESP_PARSE_OOM) goto oomerr;
 
+        off_t cmd_end = aofReadOffset(&rctx);
+
         /* The whole command must be inside its verified block, not just its first line. */
-        if (verify && aofReadOffset(&rctx) > integrity_validated_until) {
+        if (verify && cmd_end > integrity_validated_until) {
             serverLog(LL_WARNING, "AOF command in %s extends past the end of its integrity block at offset %lld",
                       filename, (long long)integrity_validated_until);
             for (int j = 0; j < argc; j++) decrRefCount(argv[j]);
@@ -3115,25 +3421,42 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
             goto fmterr;
         }
 
-        /* Command lookup, validation and execution. Keep MULTI framing (0) so
-         * AOF transactions replay as transactions. */
-        sds err = NULL;
-        loadCommandResult lr = loadCommandFromArgv(fakeClient, argv, argc, LOAD_CMD_SOURCE_AOF, &err);
-        if (lr == LOAD_CMD_ERR_UNKNOWN || lr == LOAD_CMD_ERR) {
-            serverLog(LL_WARNING, "Error reading the append only file %s, error: %s", filename,
-                      (server.hide_user_data_from_log && lr == LOAD_CMD_ERR_UNKNOWN) ? "*redacted*" : err);
-            sdsfree(err);
-            ret = AOF_FAILED;
-            goto cleanup;
+        /* Skip replica-only commands present in a repl-aligned INCR file, while
+         * still counting their wire bytes toward cur_off below. */
+        loadCommandResult lr;
+        if (ai->repl_aligned && argc > 0 && aofIsReplicaOnlyCommand(lookupCommand(argv, argc), argv, argc)) {
+            for (int j = 0; j < argc; j++) decrRefCount(argv[j]);
+            zfree(argv);
+            lr = LOAD_CMD_OK;
+        } else {
+            /* Command lookup, validation and execution. Keep MULTI framing (0) so
+             * AOF transactions replay as transactions. */
+            sds err = NULL;
+            lr = loadCommandFromArgv(fakeClient, argv, argc, LOAD_CMD_SOURCE_AOF, &err);
+            if (lr == LOAD_CMD_ERR_UNKNOWN || lr == LOAD_CMD_ERR) {
+                serverLog(LL_WARNING, "Error reading the append only file %s, error: %s", filename,
+                          (server.hide_user_data_from_log && lr == LOAD_CMD_ERR_UNKNOWN) ? "*redacted*" : err);
+                sdsfree(err);
+                ret = AOF_FAILED;
+                goto cleanup;
+            }
         }
-        if (lr == LOAD_CMD_MULTI_START) valid_before_multi = valid_up_to;
+        if (lr == LOAD_CMD_MULTI_START) {
+            valid_before_multi = valid_up_to;
+            off_before_multi = cur_off;
+        }
 
-        off_t cmd_end = aofReadOffset(&rctx);
-        if (!fakeClient->flag.multi) last_mutated_offset = cmd_end;
-        if (cmd_end >= block_end) {
-            if (server.aof_load_truncated) valid_up_to = cmd_end;
+        if (server.aof_load_truncated) valid_up_to = cmd_end;
+        if (type == AOF_FILE_TYPE_INCR && repl && repl->repl_id_is_set && ai->has_repl) {
+            off_t cmd_bytes = cmd_end - cmd_start;
+            if (cmd_bytes < 0 || cur_off > LLONG_MAX - cmd_bytes)
+                repl->repl_id_is_set = 0;
+            else
+                cur_off += cmd_bytes;
+        } else if (type == AOF_FILE_TYPE_BASE && is_rdb && repl) {
+            /* An old-style RDB preamble followed by RESP commands is not a snapshot at EOF. */
+            repl->repl_id_is_set = 0;
         }
-        if (repl) aofReplTrackCommand(repl, aofReadOffset(&rctx), fakeClient);
         if (server.key_load_delay) debugDelay(server.key_load_delay);
     }
 
@@ -3149,6 +3472,12 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
 
 loaded_ok: /* DB loaded, cleanup and return success (AOF_OK or AOF_TRUNCATED). */
     loadingIncrProgress(ftello(fp) - last_progress_report_size);
+    if (repl && type == AOF_FILE_TYPE_INCR && ai->has_repl && repl->repl_id_is_set) {
+        repl->repl_offset = cur_off;
+        repl->repl_stream_db = fakeClient->db->id;
+    } else if (repl && type == AOF_FILE_TYPE_BASE && !is_rdb && (ret != AOF_OK || footer_end != file_size)) {
+        repl->repl_id_is_set = 0;
+    }
     goto cleanup;
 
 readerr: /* Read error. If feof(fp) is true, fall through to unexpected EOF. */
@@ -3181,20 +3510,15 @@ uxeof: /* Unexpected AOF end of file. */
     if (fakeClient->flag.multi) {
         serverLog(LL_WARNING, "Revert incomplete MULTI/EXEC transaction in AOF file %s", filename);
         valid_up_to = valid_before_multi;
+        cur_off = off_before_multi;
     }
     if (server.aof_load_truncated) {
-        /* A torn block fails its length check before any of its commands run, so with
-         * integrity the file can only be truncated at the end of a verified block, and
-         * without integrity a block whose commands already mutated memory can't be
-         * silently truncated away without diverging memory from disk. */
+        /* A torn integrity block fails its length check before any of its commands
+         * run, so with integrity the file can only be truncated at the end of a
+         * verified block. */
         if (verify && valid_up_to != integrity_validated_until) {
             serverLog(LL_WARNING, "Incomplete data inside a verified integrity block in AOF file %s, block ends at offset %lld",
                       filename, (long long)integrity_validated_until);
-            goto fmterr;
-        }
-        if (!verify && valid_up_to < last_mutated_offset) {
-            serverLog(LL_WARNING, "Incomplete data inside an AOF block in AOF file %s, block ends at offset %lld",
-                      filename, (long long)block_end);
             goto fmterr;
         }
         serverLog(LL_WARNING, "!!! Warning: short read while loading the AOF file %s!!!", filename);
@@ -3202,15 +3526,17 @@ uxeof: /* Unexpected AOF end of file. */
                   (unsigned long long)valid_up_to);
         if (valid_up_to < 0) {
             serverLog(LL_WARNING, "Last valid command offset is invalid");
-        } else if (aofTruncateAndFsync(aof_filepath, filename, valid_up_to) == C_OK) {
-            /* Make sure the AOF file descriptor points to the end of the
-             * file after the truncate call. */
-            if (server.aof_fd != -1 && lseek(server.aof_fd, 0, SEEK_END) == -1) {
-                serverLog(LL_WARNING, "Can't seek the end of the AOF file %s: %s", filename, strerror(errno));
-            } else {
-                serverLog(LL_WARNING, "AOF %s loaded anyway because aof-load-truncated is enabled", filename);
-                ret = AOF_TRUNCATED;
-                goto loaded_ok;
+        } else {
+            if (aofTruncateAndFsync(aof_filepath, filename, valid_up_to) == C_OK) {
+                /* Make sure the AOF file descriptor points to the end of the
+                 * file after the truncate call. */
+                if (server.aof_fd != -1 && lseek(server.aof_fd, 0, SEEK_END) == -1) {
+                    serverLog(LL_WARNING, "Can't seek the end of the AOF file %s: %s", filename, strerror(errno));
+                } else {
+                    serverLog(LL_WARNING, "AOF %s loaded anyway because aof-load-truncated is enabled", filename);
+                    ret = AOF_TRUNCATED;
+                    goto loaded_ok;
+                }
             }
         }
     }
@@ -3240,11 +3566,6 @@ oomerr: /* An argument too large to allocate. */
     /* fall through to cleanup. */
 
 cleanup:
-    /* A block doesn't continue in the next file. */
-    if (repl) {
-        repl->block_end = -1;
-        repl->replid[0] = '\0';
-    }
     if (fakeClient) freeClient(fakeClient);
     zfree(block_buf);
     server.aof_state = old_aof_state;
@@ -3265,8 +3586,8 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
     off_t total_size = 0, base_size = 0;
     sds aof_name;
     int total_num, aof_num = 0, last_file;
-    aofReplTracker tracker = {.block_end = -1};
-    aofReplTracker *repl = rsi ? &tracker : NULL;
+    rdbSaveInfo position = RDB_SAVE_INFO_INIT;
+    rdbSaveInfo *repl = rsi ? &position : NULL;
 
     /* If the 'server.aof_filename' file exists in dir, we may be starting
      * from an old server version. We will use enter upgrade mode in three situations.
@@ -3346,11 +3667,7 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
             return AOF_FAILED;
         }
     }
-    if (total_size == 0) {
-        return AOF_EMPTY;
-    }
-
-    startLoading(total_size, RDBFLAGS_AOF_PREAMBLE, 0);
+    if (total_size > 0) startLoading(total_size, RDBFLAGS_AOF_PREAMBLE, 0);
     /* The running checksum is only rebuilt when verifying. Otherwise the writer's value
      * is kept: after a runtime change of aof-integrity-check, the current INCR file
      * keeps its headers until a rewrite opens a new one. */
@@ -3360,7 +3677,7 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
     if (am->base_aof_info) {
         serverAssert(am->base_aof_info->file_type == AOF_FILE_TYPE_BASE);
         aof_name = (char *)am->base_aof_info->file_name;
-        updateLoadingFileName(aof_name);
+        if (total_size > 0) updateLoadingFileName(aof_name);
         base_size = getAppendOnlyFileSize(aof_name, &status);
         if (status != AOF_OK) {
             ret = status == AOF_NOT_EXIST ? AOF_FAILED : status;
@@ -3368,7 +3685,7 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
         }
         last_file = ++aof_num == total_num;
         start = ustime();
-        ret = loadSingleAppendOnlyFile(aof_name, AOF_FILE_TYPE_BASE, am->base_aof_info->integrity, last_file, repl);
+        ret = loadSingleAppendOnlyFile(am->base_aof_info, last_file, repl);
         serverAssert(ret != AOF_TRUNCATED || last_file);
         if (ret == AOF_OK || ret == AOF_TRUNCATED) {
             /* The chain of the first INCR file starts where the base says. */
@@ -3393,10 +3710,16 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
             aofInfo *ai = (aofInfo *)ln->value;
             serverAssert(ai->file_type == AOF_FILE_TYPE_INCR);
             aof_name = (char *)ai->file_name;
-            updateLoadingFileName(aof_name);
+            if (total_size > 0) updateLoadingFileName(aof_name);
             last_file = ++aof_num == total_num;
             start = ustime();
-            ret = loadSingleAppendOnlyFile(aof_name, AOF_FILE_TYPE_INCR, ai->integrity, last_file, repl);
+            /* A manifest can consist solely of INCRs. Only the very first
+             * file can seed the position in the absence of a BASE. */
+            if (repl && aof_num == 1 && ai->has_repl) {
+                repl->repl_id_is_set = 1;
+                repl->repl_offset = ai->repl_offset;
+            }
+            ret = loadSingleAppendOnlyFile(ai, last_file, repl);
             serverAssert(ret != AOF_TRUNCATED || last_file);
             if (ret == AOF_OK || ret == AOF_TRUNCATED) {
                 serverLog(LL_NOTICE, "DB loaded from incr file %s: %.3f seconds", aof_name,
@@ -3405,7 +3728,7 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
 
             /* We know that (at least) one of the AOF files has data (total_size > 0),
              * so empty incr AOF file doesn't count as a AOF_EMPTY result */
-            if (ret == AOF_EMPTY) ret = AOF_OK;
+            if (total_size > 0 && ret == AOF_EMPTY) ret = AOF_OK;
 
             if (ret == AOF_OPEN_ERR || ret == AOF_FAILED) {
                 goto cleanup;
@@ -3427,10 +3750,11 @@ int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi) {
      * executed early, but that shouldn't be a problem since everything will be
      * fine after the first AOFRW. */
     server.aof_rewrite_base_size = base_size;
-    if (repl && repl->valid) *rsi = repl->rsi;
+    if (repl && repl->repl_id_is_set) *rsi = *repl;
+    if (total_size == 0) ret = AOF_EMPTY;
 
 cleanup:
-    stopLoading(ret == AOF_OK || ret == AOF_TRUNCATED);
+    if (total_size > 0) stopLoading(ret == AOF_OK || ret == AOF_TRUNCATED);
     return ret;
 }
 
@@ -4060,19 +4384,6 @@ werr:
     return C_ERR;
 }
 
-/* Ends a RESP base with a block like those of INCR files, which records the
- * replication ID / offset of the data, and selects the DB of the replication
- * stream. */
-static int rewriteReplicationOffsetRio(rio *aof, rdbSaveInfo *rsi) {
-    char seldb[32], cmd[64], hdr[128];
-    int seldb_len = ll2string(seldb, sizeof(seldb), rsi->repl_stream_db);
-    int cmd_len = snprintf(cmd, sizeof(cmd), "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", seldb_len, seldb);
-    int hdr_len = snprintf(hdr, sizeof(hdr), "#HDR:v1;len:%d;replid:%s;reploff:%lld;\r\n", cmd_len, server.replid,
-                           server.primary_repl_offset);
-    if (rioWrite(aof, hdr, hdr_len) == 0 || rioWrite(aof, cmd, cmd_len) == 0) return C_ERR;
-    return C_OK;
-}
-
 /* Write a sequence of commands able to fully rebuild the dataset into
  * "filename". Used both by REWRITEAOF and BGREWRITEAOF.
  *
@@ -4084,12 +4395,10 @@ int rewriteAppendOnlyFile(char *filename) {
     rio aof;
     FILE *fp = NULL;
     char tmpfile[256];
-    /* RDB bases always record replication aux fields (like regular RDB files);
-     * RESP bases only append an offset header block when aof-replication-offset
-     * is enabled. */
     rdbSaveInfo rsi;
-    rdbSaveInfo *rsiptr =
-        server.aof_use_rdb_preamble ? aofPopulateBaseReplSaveInfo(&rsi) : aofPopulateReplSaveInfo(&rsi);
+    rdbSaveInfo *rsiptr = (server.aof_use_rdb_preamble || server.aof_replication_alignment)
+                              ? aofPopulateBaseReplSaveInfo(&rsi)
+                              : NULL;
 
     /* Note that we have to use a different temp name here compared to the
      * one used by rewriteAppendOnlyFileBackground() function. */
@@ -4121,7 +4430,14 @@ int rewriteAppendOnlyFile(char *filename) {
     } else {
         if (server.aof_rewrite_integrity) aof.update_cksum = rioGenericUpdateChecksum;
         if (rewriteAppendOnlyFileRio(&aof) == C_ERR) goto werr;
-        if (rsiptr && rewriteReplicationOffsetRio(&aof, rsiptr) == C_ERR) goto werr;
+        /* Like RDB AUX, this describes the dataset at fork, not the bytes
+         * used to encode it. Truncating the snapshot drops its position. */
+        if (rsiptr) {
+            char footer[128];
+            int len = snprintf(footer, sizeof(footer), AOF_REPL_V1 "id:%s;offset:%lld;db:%d;\r\n",
+                               server.replid, server.primary_repl_offset, rsiptr->repl_stream_db);
+            if (!rioWrite(&aof, footer, len)) goto werr;
+        }
         if (server.aof_rewrite_integrity) {
             char crc[64];
             int len = snprintf(crc, sizeof(crc), "%s%llu\r\n", AOF_CRC, (unsigned long long)aof.cksum);
@@ -4197,13 +4513,13 @@ int rewriteAppendOnlyFileBackground(void) {
      * feedAppendOnlyFile() to issue a SELECT command. This is done after the
      * flush, which can still SELECT a DB in the current INCR file. */
     server.aof_selected_db = -1;
-    if (sdslen(server.aof_retry_buf) > 0 || sdslen(server.aof_buf) > 0) {
+    if (sdslen(server.aof_retry_buf) > 0 || sdslen(server.aof_buf) > 0 || server.aof_repl_alignment_leave_pending) {
         serverLog(LL_WARNING, "Can't start AOF rewrite while pending AOF data could not be flushed");
         server.aof_lastbgrewrite_status = C_ERR;
         server.stat_aofrw_consecutive_failures++;
         return C_ERR;
     }
-    if (openNewIncrAofForAppend() != C_OK) {
+    if (openNewIncrAofForAppend("background rewrite") != C_OK) {
         server.aof_lastbgrewrite_status = C_ERR;
         return C_ERR;
     }
@@ -4227,7 +4543,6 @@ int rewriteAppendOnlyFileBackground(void) {
     /* The new base records where the chain of the INCR file opened above starts. */
     server.aof_rewrite_integrity = server.aof_integrity_active;
     server.aof_rewrite_base_checksum = server.aof_running_checksum;
-    server.aof_repl_diverged_during_rewrite = false;
 
     if ((childpid = serverFork(CHILD_TYPE_AOF)) == 0) {
         char tmpfile[256];
@@ -4239,10 +4554,6 @@ int rewriteAppendOnlyFileBackground(void) {
             serverSetProcTitle("valkey-aof-rewrite");
         }
         serverSetCpuAffinity(server.aof_rewrite_cpulist);
-        /* The rewritten base is a full snapshot of memory at fork time, so it
-         * includes any prior writes that bypassed the AOF and can record its
-         * replication ID and offset. */
-        server.aof_repl_offsets_suspended = false;
         snprintf(tmpfile, 256, "temp-rewriteaof-bg-%d.aof", (int)getpid());
         if (rewriteAppendOnlyFile(tmpfile) == C_OK) {
             serverLog(LL_NOTICE, "Successfully created the temporary AOF base file %s", tmpfile);
@@ -4256,6 +4567,12 @@ int rewriteAppendOnlyFileBackground(void) {
         if (childpid == -1) {
             server.aof_lastbgrewrite_status = C_ERR;
             serverLog(LL_WARNING, "Can't rewrite append only file in background: fork: %s", strerror(errno));
+            aofAbortReplAlignment();
+            if (server.aof_state == AOF_WAIT_REWRITE) {
+                close(server.aof_fd);
+                server.aof_fd = -1;
+                aofDelTempIncrAofFile();
+            }
             return C_ERR;
         }
         serverLog(LL_NOTICE, "Background append only file rewriting started by pid %ld", (long)childpid);
@@ -4393,6 +4710,9 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         serverAssert(server.aof_manifest != NULL);
 
+        /* Do not publish a position after a failed post-fork fsync. */
+        aofConsumeBioFsyncFailure();
+
         /* Dup a temporary aof_manifest for subsequent modifications. */
         temp_am = aofManifestDup(server.aof_manifest);
 
@@ -4460,13 +4780,23 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             temp_am->base_aof_info->last_checksum = server.aof_rewrite_base_checksum;
             temp_am->base_aof_info->has_checksum = 1;
         }
+        if (server.aof_rewrite_repl_offset >= 0) {
+            /* Until now the post-fork stream had no usable offset. Publish it
+             * with its BASE only if we captured every byte since the fork.
+             * Even on suspension, preserve replay mode for the aligned prefix. */
+            aofInfo *ai = listNodeValue(listLast(temp_am->incr_aof_list));
+            ai->repl_aligned = 1;
+            if (aofReplAlignmentActive()) {
+                aofInfoSetRepl(ai, server.replid, server.aof_rewrite_repl_offset, ai->repl_stream_db);
+            }
+        }
 
         /* Drop HISTORY entries whose file was removed externally. With auto-GC,
          * aofDelHistoryFiles clears them all below anyway. */
         if (server.aof_disable_auto_gc) aofPruneMissingHistoryFiles(temp_am);
 
-        /* Persist our modifications. */
-        if (persistAofManifest(temp_am) == C_ERR) {
+        /* Persist our modifications (fail-stop on post-rename dir fsync error). */
+        if (persistAofManifestInternal(temp_am, true) == C_ERR) {
             bg_unlink(new_base_filepath);
             aofManifestFree(temp_am);
             sdsfree(new_base_filepath);
@@ -4483,6 +4813,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         /* We can safely let `server.aof_manifest` point to 'temp_am' and free the previous one. */
         aofManifestFreeAndUpdate(temp_am);
+        aofClearPendingReplAlignmentLeave();
 
         if (server.aof_state != AOF_OFF) {
             /* AOF enabled. */
@@ -4497,12 +4828,6 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
         server.aof_lastbgrewrite_status = C_OK;
         server.stat_aofrw_consecutive_failures = 0;
 
-        bool was_suspended = server.aof_repl_offsets_suspended;
-        server.aof_repl_offsets_suspended = server.aof_repl_diverged_during_rewrite;
-        if (was_suspended && !server.aof_repl_offsets_suspended && server.aof_repl_offsets) {
-            serverLog(LL_NOTICE, "Resuming AOF replication offsets after AOF rewrite completed.");
-        }
-
         serverLog(LL_NOTICE, "Background AOF rewrite finished successfully");
         /* Change state from WAIT_REWRITE to ON if needed */
         if (server.aof_state == AOF_WAIT_REWRITE) {
@@ -4516,6 +4841,12 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             server.fsynced_reploff = fsynced_reploff_pending;
         }
 
+        bool resuming = server.aof_rewrite_repl_offset >= 0;
+        server.aof_rewrite_repl_offset = -1;
+        aofConsumeBioFsyncFailure();
+        if (resuming && aofReplAlignmentActive()) {
+            serverLog(LL_NOTICE, "Resuming AOF replication alignment after AOF rewrite completed.");
+        }
         serverLog(LL_VERBOSE, "Background AOF rewrite signal handler took %lldus", ustime() - now);
     } else if (!bysignal && exitcode != 0) {
         server.aof_lastbgrewrite_status = C_ERR;
@@ -4544,9 +4875,9 @@ cleanup:
     }
     server.aof_rewrite_time_last = time(NULL) - server.aof_rewrite_time_start;
     server.aof_rewrite_time_start = -1;
+    aofAbortReplAlignment();
     /* Schedule a new rewrite if we are waiting for it to switch the AOF ON, or while
-     * integrity is enabled and some AOF file was written without it. */
-    if (server.aof_state == AOF_WAIT_REWRITE ||
-        (server.aof_state == AOF_ON && server.aof_integrity_check && !aofManifestAllIntegrity(server.aof_manifest)))
+     * files on disk don't match the current integrity or replication-alignment config. */
+    if (server.aof_state == AOF_WAIT_REWRITE || (server.aof_state == AOF_ON && aofConfigNeedsRewrite()))
         server.aof_rewrite_scheduled = 1;
 }

@@ -792,7 +792,15 @@ void freeReplicaReferencedReplBuffer(client *replica) {
 void feedReplicationBuffer(char *s, size_t len) {
     static long long repl_block_id = 0;
 
-    if (server.repl_backlog == NULL) return;
+    if (aofReplAlignmentActive()) {
+        serverAssert(iAmPrimary());
+        server.aof_buf = sdscatlen(server.aof_buf, s, len);
+    }
+
+    if (server.repl_backlog == NULL) {
+        if (aofReplAlignmentActive()) server.primary_repl_offset += len;
+        return;
+    }
 
     clusterSlotStatsIncrNetworkBytesOutForReplication(len);
 
@@ -924,7 +932,8 @@ static void replicationFeedSelectDb(int dictid) {
     /* Although the SELECT command is not associated with any slot,
      * its per-slot network-bytes-out accumulation is made by the above function call.
      * To cancel-out this accumulation, below adjustment is made. */
-    clusterSlotStatsDecrNetworkBytesOutForReplication(sdslen(objectGetVal(selectcmd)));
+    if (server.repl_backlog != NULL)
+        clusterSlotStatsDecrNetworkBytesOutForReplication(sdslen(objectGetVal(selectcmd)));
 
     decrRefCount(selectcmd);
 
@@ -947,15 +956,24 @@ void replicationFeedReplicas(int dictid, robj **argv, int argc) {
      * propagate *identical* replication stream. In this way this replica can
      * advertise the same replication ID as the primary (since it shares the
      * primary replication history and has the same backlog and offsets). */
-    if (server.primary_host != NULL) return;
+    if (!iAmPrimary()) return;
 
     /* If there aren't replicas, and there is no backlog buffer to populate,
      * we can return ASAP. */
     if (server.repl_backlog == NULL && listLength(server.replicas) == 0) {
-        /* We increment the repl_offset anyway, since we use that for tracking AOF fsyncs
-         * even when there's no replication active. This code will not be reached if AOF
-         * is also disabled. */
-        server.primary_repl_offset += 1;
+        if (aofReplAlignmentActive()) {
+            /* With no replicas, format the command directly into aof_buf. The
+             * bytes are the same as the ones feedReplicationBuffer() would add. */
+            if (dictid != -1) replicationFeedSelectDb(dictid);
+            size_t prev_len = sdslen(server.aof_buf);
+            server.aof_buf = catAppendOnlyGenericCommand(server.aof_buf, argc, argv);
+            server.primary_repl_offset += sdslen(server.aof_buf) - prev_len;
+        } else {
+            /* We increment the repl_offset anyway, since we use that for tracking AOF fsyncs
+             * even when there's no replication active. This code will not be reached if AOF
+             * is also disabled. */
+            server.primary_repl_offset += 1;
+        }
         return;
     }
 
@@ -1754,14 +1772,18 @@ void syncCommand(client *c) {
     if (listLength(server.replicas) == 1 && server.repl_backlog == NULL) {
         /* When we create the backlog from scratch, we always use a new
          * replication ID and clear the ID2, since there is no valid
-         * past history. */
-        changeReplicationId();
-        clearReplicationId2();
+         * past history. With AOF replication alignment active there is one,
+         * because the offset also grows with each write without a backlog. */
+        bool new_history = !aofReplAlignmentActive();
+        if (new_history) {
+            changeReplicationId();
+            clearReplicationId2();
+        }
         createReplicationBacklog();
         serverLog(LL_NOTICE,
-                  "Replication backlog created, my new "
+                  "Replication backlog created, my %s"
                   "replication IDs are '%s' and '%s'",
-                  server.replid, server.replid2);
+                  new_history ? "new " : "", server.replid, server.replid2);
     }
 
     /* CASE 1: BGSAVE is in progress, with disk target. */
@@ -5324,6 +5346,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
      * directly from within that call. */
     server.primary_host = sdsnew(ip);
     server.primary_port = port;
+    aofLeaveReplAlignment(); /* Replicas do not use replication alignment. */
 
     /* Clients blocked in primary, now replica.
      * Note that we need to set the new primary first
@@ -6330,8 +6353,11 @@ void replicationCron(void) {
              *    primary that will accept our PSYNC request by second
              *    replication ID, but there will be data inconsistency
              *    because we received writes. */
-            changeReplicationId();
-            clearReplicationId2();
+            /* With AOF replication alignment active the offset is still updated without a backlog. */
+            if (!aofReplAlignmentActive()) {
+                changeReplicationId();
+                clearReplicationId2();
+            }
             freeReplicationBacklog();
             serverLog(LL_NOTICE,
                       "Replication backlog freed after %d seconds "

@@ -2828,12 +2828,17 @@ static int updateAofIntegrityCheck(const char **err) {
     return 1;
 }
 
-static int updateAofReplOffsets(const char **err) {
+static int updateAofReplicationAlignment(const char **err) {
     UNUSED(err);
-    if (server.aof_repl_offsets && server.aof_state != AOF_OFF && server.aof_repl_offsets_suspended) {
-        serverLog(LL_WARNING,
-                  "AOF replication offsets are suspended until the next AOF rewrite completes because a write "
-                  "was previously propagated to replicas without the AOF.");
+    server.aof_repl_alignment_last_retry_ms = 0;
+    if (!server.aof_replication_alignment) {
+        aofLeaveReplAlignment();
+        if (server.aof_state == AOF_ON && server.aof_manifest && aofManifestHasReplAligned(server.aof_manifest)) {
+            serverLog(LL_NOTICE, "AOF replication alignment disabled, scheduling an AOF rewrite");
+            server.aof_rewrite_scheduled = 1;
+        }
+    } else if (server.aof_state == AOF_ON && iAmPrimary()) {
+        serverLog(LL_NOTICE, "AOF replication alignment will start with the next clean AOF rewrite.");
     }
     return 1;
 }
@@ -3552,7 +3557,7 @@ standardConfig static_configs[] = {
     createBoolConfig("aof-use-rdb-preamble", NULL, MODIFIABLE_CONFIG, server.aof_use_rdb_preamble, 1, NULL, NULL),
     createBoolConfig("aof-timestamp-enabled", NULL, MODIFIABLE_CONFIG, server.aof_timestamp_enabled, 0, NULL, NULL),
     createBoolConfig("aof-integrity-check", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_integrity_check, 0, NULL, updateAofIntegrityCheck),
-    createBoolConfig("aof-replication-offset", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_repl_offsets, 0, NULL, updateAofReplOffsets),
+    createBoolConfig("aof-replication-alignment", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_replication_alignment, 0, NULL, updateAofReplicationAlignment),
     createBoolConfig("replica-lazy-flush", "slave-lazy-flush", MODIFIABLE_CONFIG, server.repl_replica_lazy_flush, 1, NULL, NULL),
     createBoolConfig("replica-serve-stale-data", "slave-serve-stale-data", MODIFIABLE_CONFIG, server.repl_serve_stale_data, 1, NULL, NULL),
     createBoolConfig("replica-read-only", "slave-read-only", DEBUG_CONFIG | MODIFIABLE_CONFIG, server.repl_replica_ro, 1, NULL, NULL),

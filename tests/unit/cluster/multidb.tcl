@@ -388,7 +388,7 @@ foreach persistence {rdb aof} {
         # with a SELECT.
         set overrides {appendonly no save {900 1}}
     } else {
-        set overrides {appendonly yes aof-replication-offset yes}
+        set overrides {appendonly yes aof-replication-alignment yes}
     }
     set ::multidb_persistence $persistence
     start_cluster 1 1 [list tags {external:skip cluster} overrides $overrides] {
@@ -411,6 +411,16 @@ foreach persistence {rdb aof} {
                     [getInfoProperty $info aof_rewrite_in_progress] == 0
                 } else {
                     fail "Replica didn't finish its initial AOF rewrite"
+                }
+                # Replicas restore replication offsets from AOF base files; rewrite
+                # so the base records DB 5 and leaves an empty INCR file.
+                $replica bgrewriteaof
+                wait_for_condition $retries 100 {
+                    [set info [$replica info persistence]] ne "" &&
+                    [getInfoProperty $info aof_rewrite_scheduled] == 0 &&
+                    [getInfoProperty $info aof_rewrite_in_progress] == 0
+                } else {
+                    fail "Replica didn't finish its AOF rewrite"
                 }
             }
             $primary config resetstat
@@ -471,6 +481,16 @@ foreach persistence {rdb aof} {
                     [getInfoProperty $info aof_rewrite_in_progress] == 0
                 } else {
                     fail "Replica didn't finish its initial AOF rewrite"
+                }
+                # Replicas restore replication offsets from AOF base files; rewrite
+                # so the base records DB 5 and leaves an empty INCR file.
+                $replica bgrewriteaof
+                wait_for_condition $retries 100 {
+                    [set info [$replica info persistence]] ne "" &&
+                    [getInfoProperty $info aof_rewrite_scheduled] == 0 &&
+                    [getInfoProperty $info aof_rewrite_in_progress] == 0
+                } else {
+                    fail "Replica didn't finish its AOF rewrite"
                 }
             }
 

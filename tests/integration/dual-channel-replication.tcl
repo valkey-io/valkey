@@ -580,9 +580,13 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             # REPL_DUAL_CHANNEL_RDB_LOADED (before server.primary is resurrected).
             # rdbPopulateSaveInfo() must still populate replid/reploff/stream-db.
             $replica replicaof no one
+            set target_db [expr {$::singledb ? 0 : 3}]
+            $primary select $target_db
+            $primary set resp_base_db 1
+            if {!$::singledb} {$primary select 9}
             test_config_set $replica appendonly yes
             test_config_set $replica aof-use-rdb-preamble no
-            test_config_set $replica aof-replication-offset yes
+            test_config_set $replica aof-replication-alignment yes
             waitForBgrewriteaof $replica
             set loglines [count_log_lines -1]
             set primary_loglines [count_log_lines 0]
@@ -596,8 +600,8 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             assert {[regexp {RDB end offset ([0-9]+)} $endoff -> rdb_offset]}
             # Let the AOF rewrite finish while still in REPL_DUAL_CHANNEL_RDB_LOADED.
             waitForBgrewriteaof $replica
-            set base_path [get_base_aof_path $replica]
-            assert_match "*#HDR:v1;len:*;replid:$primary_replid;reploff:$rdb_offset;*" [read_binary_file $base_path]
+            set footer "#REPL:v1;id:$primary_replid;offset:$rdb_offset;db:$target_db;\r\n"
+            assert {[regexp "${footer}(?:#CRC:\[0-9\]+\r\n)?\\Z" [read_binary_file [get_base_aof_path $replica]]]}
             wait_and_resume_process 0
             wait_for_log_messages -1 {"*Dual channel replication: Psync established after rdb load*"} $loglines $retries 100
             wait_for_condition $retries 100 {

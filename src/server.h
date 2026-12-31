@@ -165,9 +165,10 @@ struct ValkeyModule;
 #define LOG_MAX_LEN 1024                                      /* Default maximum length of syslog messages.*/
 #define AOF_REWRITE_ITEMS_PER_CMD 64
 #define AOF_ANNOTATION_LINE_MAX_LEN 1024
-#define AOF_CRC "#CRC:"       /* CRC64 of the preceding bytes of a RESP base file written with integrity. */
-#define AOF_HDR_V1 "#HDR:v1;" /* Start of a v1 AOF header. A header of another version is skipped. */
-#define AOF_HDR_BUF_SIZE 256  /* Stack buffer size for formatting a v1 AOF header. */
+#define AOF_CRC "#CRC:"         /* CRC64 of the preceding bytes of a RESP base file written with integrity. */
+#define AOF_REPL_V1 "#REPL:v1;" /* Replication position at the end of a RESP base. */
+#define AOF_HDR_V1 "#HDR:v1;"   /* Start of a v1 AOF header. A header of another version is skipped. */
+#define AOF_HDR_BUF_SIZE 256    /* Stack buffer size for formatting a v1 AOF header. */
 #define CONFIG_RUN_ID_SIZE 40
 #define RDB_EOF_MARK_SIZE 40
 #define CONFIG_REPL_BACKLOG_MIN_SIZE (1024 * 16) /* 16k */
@@ -1868,13 +1869,18 @@ typedef enum {
 } aof_file_type;
 
 typedef struct {
-    sds file_name;           /* file name */
-    long long file_seq;      /* file sequence */
-    aof_file_type file_type; /* file type */
-    int integrity;           /* Written with integrity headers. */
-    int has_checksum;        /* Whether last_checksum is known. */
-    uint64_t last_checksum;  /* For a base, the running checksum when it was created, where the
-                                first INCR file's chain starts. */
+    sds file_name;                        /* file name */
+    long long file_seq;                   /* file sequence */
+    aof_file_type file_type;              /* file type */
+    int integrity;                        /* Written with integrity headers. */
+    int has_checksum;                     /* Whether last_checksum is known. */
+    uint64_t last_checksum;               /* For a base, the running checksum when it was created, where the
+                                             first INCR file's chain starts. */
+    int repl_aligned;                     /* INCR file contains replication-aligned stream (may hold replica-only cmds). */
+    int repl_stream_db;                   /* Initial DB of an aligned INCR file. */
+    int has_repl;                         /* Whether repl_id and repl_offset are valid through EOF. */
+    char repl_id[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID at the start of this INCR. */
+    long long repl_offset;                /* Replication offset immediately before this INCR. */
 } aofInfo;
 
 typedef struct {
@@ -1898,10 +1904,8 @@ typedef struct {
     int has_checksum;
     size_t checksum_start; /* Offset of the checksum value in the header line. Parsing only. */
     size_t checksum_end;   /* Offset right after the checksum value. Parsing only. */
-    long long reploff;     /* Replication offset at the end of the block. */
-    int has_reploff;
-    char replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
-    int has_replid;
+    long long ts;          /* Unix timestamp, when recorded in the header. */
+    int has_ts;
 } aofHeader;
 
 /*-----------------------------------------------------------------------------
@@ -2238,10 +2242,11 @@ struct valkeyServer {
     int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
     uint64_t aof_running_checksum;      /* Current AOF running checksum */
 
-    int aof_repl_offsets;                         /* Record the replication offset in AOF headers. */
-    char aof_last_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID last recorded in the current INCR file. */
-    bool aof_repl_offsets_suspended;              /* Replica-only write bypassed AOF; suspend reploff until rewrite. */
-    bool aof_repl_diverged_during_rewrite;        /* Replica-only write occurred after the active rewrite forked. */
+    int aof_replication_alignment;             /* Align primary INCR AOF with the replication stream. */
+    bool aof_repl_alignment_active;            /* Capture replication bytes, including during a rewrite that starts alignment. */
+    bool aof_repl_alignment_leave_pending;     /* Current INCR entry stripped has_repl in memory; persist before next write. */
+    mstime_t aof_repl_alignment_last_retry_ms; /* Last failed manifest update on leaving alignment. */
+    long long aof_rewrite_repl_offset;         /* New aligned INCR start, pending rewrite success (-1 if none). */
 
     uint64_t aof_rewrite_base_checksum;        /* AOF running checksum at the start of rewrite */
     int aof_rewrite_integrity;                 /* The INCR file opened at the start of rewrite has integrity headers. */
@@ -2258,6 +2263,8 @@ struct valkeyServer {
     int aof_rewrite_use_rdb_preamble;          /* Base AOF to use RDB encoding on AOF rewrites start. */
     _Atomic(int) aof_bio_fsync_status;         /* Status of AOF fsync in bio job. */
     _Atomic(int) aof_bio_fsync_errno;          /* Errno of AOF fsync in bio job. */
+    _Atomic(bool) aof_bio_fsync_failed;        /* Sticky BIO_AOF_FSYNC/BIO_CLOSE_AOF fsync failure for replication
+                                                * alignment: never cleared on later ok fsync so lost pages cannot be masked. */
     aofManifest *aof_manifest;                 /* Used to track AOFs. */
     int aof_disable_auto_gc;                   /* If disable automatically deleting HISTORY type AOFs?
                                                   default no. */
@@ -3650,8 +3657,13 @@ sds catAppendOnlyGenericCommand(sds dst, int argc, robj **argv);
 void aofRemoveTempFile(pid_t childpid, int from_signal);
 int rewriteAppendOnlyFileBackground(void);
 int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi);
-void aofRecordReplicationOffset(void);
-void aofMarkReplOffsetDiverged(void);
+bool aofReplAlignmentActive(void);
+void aofLeaveReplAlignment(void);
+void aofMarkReplOnlyWriteDiverged(void);
+void aofMarkAofOnlyWriteDiverged(void);
+const char *aofReplicationAlignmentState(void);
+bool aofManifestHasReplAligned(aofManifest *am);
+bool aofIsReplicaOnlyCommand(struct serverCommand *cmd, robj **argv, int argc);
 void stopAppendOnly(void);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);
@@ -3661,6 +3673,8 @@ void restartAOFAfterSYNC(void);
 void aofLoadManifestFromDisk(void);
 void aofOpenIfNeededOnServerStart(void);
 void aofManifestFree(aofManifest *am);
+bool aofParseBaseCrc(const char *line, uint64_t *crc);
+int aofParseReplFooter(const char *line, rdbSaveInfo *rsi);
 int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char **err);
 int aofFormatHeader(char *buf, size_t buf_size, const char *payload, size_t payload_len, aofHeader *hdr);
 ssize_t aofWrite(int fd, const char *buf, size_t len);

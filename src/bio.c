@@ -400,6 +400,7 @@ void *bioProcessBackgroundJobs(void *arg) {
 
                     atomic_store_explicit(&server.aof_bio_fsync_errno, errno, memory_order_relaxed);
                     atomic_store_explicit(&server.aof_bio_fsync_status, C_ERR, memory_order_release);
+                    atomic_store_explicit(&server.aof_bio_fsync_failed, true, memory_order_release);
                     if (last_status == C_OK) {
                         serverLog(LL_WARNING, "Fail to fsync the AOF file: %s", strerror(errno));
                     }

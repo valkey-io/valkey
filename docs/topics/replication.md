@@ -489,9 +489,20 @@ primary. This is useful in case of upgrades. When this is needed, it is better t
 use the [`SHUTDOWN`](../commands/shutdown.md) command in order to perform a `save & quit` operation on the
 replica.
 
-It is not possible to partially sync a replica that restarted via the
-AOF file. However the instance may be turned to RDB persistence before shutting
-down it, than can be restarted, and finally AOF can be enabled again.
+With `aof-replication-alignment yes`, a restarted primary can serve partial resyncs
+if its AOF records an uninterrupted replication stream from the snapshot onward.
+On an existing unaligned AOF, enabling the option does not start a rewrite. Run
+`BGREWRITEAOF` or wait for an automatic rewrite. After an interruption (such as
+promotion, importing slots, or a script writing to only one stream), alignment
+resumes only when a rewrite captures all writes from its snapshot through completion.
+Check `aof_replication_alignment_state` in `INFO persistence`.
+
+A replica restarted via the AOF file can partially resync if
+its AOF ends at an RDB base (or a RESP base written with `aof-replication-alignment yes`)
+with no subsequent incremental writes; otherwise, the instance may be turned to RDB
+persistence before shutting it down, then restarted, and finally AOF can be enabled
+again (alternatively, `BGREWRITEAOF` works only if replicated writes are prevented
+from arriving during and after the rewrite until shutdown).
 
 ## `Maxmemory` on replicas
 

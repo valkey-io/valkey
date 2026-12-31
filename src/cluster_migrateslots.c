@@ -838,8 +838,11 @@ void clusterCommandSyncSlotsEstablish(client *c) {
     }
 
     slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
+    aofLeaveReplAlignment(); /* See aofShouldUseReplAlignment(). */
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
     slotMigrationJobListAdd(job, true);
+    /* An IMPORT_STARTED callback can trigger BGREWRITEAOF before the job is registered. */
+    aofLeaveReplAlignment();
     /* A forkless sync that is still scanning would drop the migration's
      * SYNCSLOTS commands, so stop it. The replicas retry with a fork. */
     if (forklessIteratorOwnsIncomingReplication()) forklessSaveCancel();

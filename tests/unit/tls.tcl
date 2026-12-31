@@ -1174,7 +1174,7 @@ start_server {tags {"tls"}} {
             $control_client SET small_key [string repeat "B" 10240]    ;# 10KB
             
             # Connect raw TLS client
-            set fd [::tls::socket [srv 0 host] [srv 0 port]]
+            set fd [::valkey::valkey_connect [srv 0 host] [srv 0 port] 1]
             fconfigure $fd -translation binary -blocking 1
             
             # 1. Enable forced TLS write errors globally

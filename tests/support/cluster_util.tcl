@@ -136,6 +136,46 @@ proc wait_for_cluster_propagation {} {
     }
 }
 
+# Check if the config epochs are consistent.
+# All the nodes in the cluster should show the same config epoch for every node,
+# and no two primaries should share one, to be considered as consistent.
+proc cluster_config_epochs_consistent {} {
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        set epochs {}
+        set primary_epochs {}
+        foreach n [get_cluster_nodes $j] {
+            lappend epochs [list [dict get $n id] [dict get $n config_epoch]]
+            if {[dict get $n slaveof] eq "-"} {
+                lappend primary_epochs [dict get $n config_epoch]
+            }
+        }
+        if {[llength [lsort -unique $primary_epochs]] != [llength $primary_epochs]} {
+            return 0
+        }
+
+        set epochs [lsort $epochs]
+        if {$j == 0} {
+            set base_epochs $epochs
+        } elseif {$epochs ne $base_epochs} {
+            return 0
+        }
+    }
+
+    return 1
+}
+
+# Wait for the config epochs to propagate and be consistent across nodes.
+proc wait_for_config_epoch_propagation {} {
+    wait_for_condition 1200 50 {
+        [cluster_config_epochs_consistent] eq 1
+    } else {
+        for {set j 0} {$j < [llength $::servers]} {incr j} {
+            puts "R $j cluster nodes output: [R $j cluster nodes]"
+        }
+        fail "cluster config epochs did not reach a consistent state"
+    }
+}
+
 # Wait for cluster size to be consistent across nodes.
 proc wait_for_cluster_size {cluster_size} {
     wait_for_condition 1000 50 {

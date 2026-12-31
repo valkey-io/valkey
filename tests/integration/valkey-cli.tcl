@@ -266,6 +266,17 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal $unsub1\n$unsub2 [run_command $fd "unsubscribe ch1 ch2"]
     }
 
+    test_interactive_cli "EXEC with conditions ends the transaction state" {
+        r set k 42
+        foreach conditions {"ifeq k 42" "ifeq k 0" "bad"} {
+            assert_equal OK [run_command $fd "multi"]
+            assert_equal QUEUED [run_command $fd "get k"]
+            run_command $fd "exec $conditions"
+            # INFO is only printed raw outside a transaction.
+            assert_match "# Server*" [run_command $fd "info server"]
+        }
+    }
+
     test_tty_cli "Status reply" {
         assert_equal "OK" [run_cli set key bar]
         assert_equal "bar" [r get key]
@@ -309,11 +320,10 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_tty_cli "Escape character in JSON mode" {
-        # reverse solidus
-        r hset solidus \/ \/
-        assert_equal \/ \/ [run_cli hgetall solidus]
-        set escaped_reverse_solidus \"\\"
-        assert_equal $escaped_reverse_solidus $escaped_reverse_solidus [run_cli --json hgetall \/]
+        # backslash and double quote
+        r hset escapes "\\" "\""
+        assert_equal "1) \"\\\\\"\n2) \"\\\"\"" [run_cli hgetall escapes]
+        assert_equal {{"\\":"\""}} [run_cli --json hgetall escapes]
         # non printable (0xF0 in ISO-8859-1, not UTF-8(0xC3 0xB0))
         set eth "\u00f0\u0065"
         r hset eth test $eth
@@ -354,6 +364,13 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal "foo\nbar" [run_cli lrange list 0 -1]
     }
 
+    test "Non-interactive non-TTY CLI: RESP3 attribute is skipped" {
+        set reply "Some real reply following the attribute"
+        assert_equal $reply [run_cli -3 debug protocol attrib]
+        assert_equal "\"$reply\"" [run_cli -3 --csv debug protocol attrib]
+        assert_equal "\"$reply\"" [run_cli -3 --json debug protocol attrib]
+    } {} {needs:debug}
+
     test_nontty_cli "--eval should not crash valkey-cli" {
         set scriptfile [write_tmpfile "return { 1 }"]
         assert_equal "1" [run_cli --eval $scriptfile]
@@ -373,6 +390,23 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal "envval2" [r get envkey2]
 
         unset ::env(VALKEYCLI_USER)
+        r ACL deluser clienv
+    }
+
+    test_nontty_cli "VALKEYCLI_AUTH does not trigger the command line password warning" {
+        r ACL setuser clienv on >mypass ~* +@all
+        set warning "Warning: Using a password with '-a' or '-u' option on the command line interface may not be safe."
+        set cmd [valkeycli [srv host] [srv port] [list -n $::dbnum --user clienv]]
+
+        assert_equal "OK" [exec env VALKEYCLI_AUTH=mypass {*}$cmd set envkey envval 2>@1]
+
+        # -a on the command line still warns and overrides VALKEYCLI_AUTH.
+        assert_equal "$warning\nOK" [exec env VALKEYCLI_AUTH=wrongpass {*}$cmd -a mypass set envkey envval 2>@1]
+
+        # So does a password in a -u URI.
+        set uri [valkeycliuri "redis://clienv:mypass@" [srv host] [srv port] [list -n $::dbnum]]
+        assert_equal "$warning\nOK" [exec env VALKEYCLI_AUTH=wrongpass {*}$uri set envkey envval 2>@1]
+
         r ACL deluser clienv
     }
 
@@ -595,6 +629,10 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         assert_error "*Unrecognized option or bad number*" {run_cli -X}
 
         assert_error "*tag not match*" {run_cli_with_input_pipe X "echo foo" set key wrong_tag}
+    }
+
+    test "Option --hotkeys-count rejects a negative count" {
+        assert_error "*Invalid hotkeys count*" {run_cli --hotkeys-count -1}
     }
 
     test "DUMP RESTORE with -x option" {
@@ -852,6 +890,7 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
     test "valkey-cli make sure selected db survives connection drops" {    
         set fd [open_cli]
+        test_defer [list close_cli $fd]
                 
         # Select the database        
         assert_equal "OK" [run_command $fd "select $::dbnum"]
@@ -910,5 +949,35 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         # Disable auth of server.
         assert_equal "OK" [run_command $fd "CONFIG SET requirepass \"\""]
         close_cli $fd
+    }
+}
+
+start_server {tags {"cli external:skip logreqres:skip"} overrides {enable-script-debug no}} {
+    test "valkey-cli --ldb does not run the script if SCRIPT DEBUG is not allowed" {
+        set scriptfile [write_tmpfile "return server.call('set', KEYS\[1\], 'bar')"]
+        test_defer [list file delete $scriptfile]
+        foreach opt {--ldb --ldb-sync-mode} {
+            catch {run_cli $opt --eval $scriptfile foo} err options
+            assert_match "CHILDSTATUS * 1" [dict get $options -errorcode]
+            assert_match "*Can't start debugging session: *enable-script-debug*" $err
+            assert_equal 0 [r exists foo]
+        }
+    }
+
+    test_interactive_cli "Refused SCRIPT DEBUG does not put the next EVAL in debug mode" {
+        assert_match "*enable-script-debug*" [run_command $fd "script debug yes"]
+        assert_equal "(integer) 1" [run_command $fd "eval \"return 1\" 0"]
+    }
+}
+
+start_server {tags {"cli external:skip tls:skip logreqres:skip"} overrides {enable-script-debug yes}} {
+    test_interactive_cli "Failed SCRIPT DEBUG keeps the debug mode set before" {
+        assert_equal "OK" [run_command $fd "script debug yes"]
+        assert_match "*No scripting engine found*" [run_command $fd "script debug yes nosuchengine"]
+        assert_match "*wrong number of arguments*" [run_command $fd "script debug"]
+        assert_match "*Use SCRIPT DEBUG YES/SYNC/NO*" [run_command $fd "script debug bogus"]
+        assert_match "*Stopped at 1*" [run_command $fd "eval \"return 1\" 0"]
+        # The EVAL reply is only printed if the CLI is in debug mode too.
+        assert_match "*(integer) 1" [run_command $fd "continue"]
     }
 }

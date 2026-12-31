@@ -162,6 +162,11 @@ start_server {tags {"modules"}} {
         assert_equal {{ERR first} {ERR second} {ERR third} 1 {ERR fifth}} [r eval $script 0]
     }
 
+    test "Unmatched RM_ReplyWithArray(POSTPONED_LEN) does not crash the server" {
+        assert_equal {} [r rw.postponed_unmatched]
+        assert_equal PONG [r ping]
+    }
+
     test "Unload the module - replywith" {
         assert_equal {OK} [r module unload replywith]
     }

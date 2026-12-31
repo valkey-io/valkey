@@ -66,10 +66,32 @@ Adding new commands should come with corresponding integration tests.
 When writing cluster mode tests, do not use the legacy `tests/cluster` framework, which has been deprecated, and instead write tests in `unit/cluster`.
 
 ## Documentation
-Valkey keeps most of the user documentation in the [valkey-doc](https://github.com/valkey-io/valkey-doc) repository in a few areas:
-1. Major functionality is documented in the [topics](https://github.com/valkey-io/valkey-doc/tree/main/topics) section.
-1. Specific command behavior is documented in the [commands](https://github.com/valkey-io/valkey-doc/tree/main/commands) section.
-   Command history is also documented in the [command json file](https://github.com/valkey-io/valkey/tree/unstable/src/commands).
-1. Server info fields are documented in the [INFO](https://github.com/valkey-io/valkey-doc/blob/main/commands/info.md) command.
+Valkey keeps the user documentation in the [docs](docs/) directory, which is published on [valkey.io](https://valkey.io/docs/):
+1. Major functionality is documented in the [topics](docs/topics/) section.
+1. Specific command behavior is documented in the [commands](docs/commands/) section.
+   Command history is also documented in the [command json file](src/commands/).
+1. Server info fields are documented in the [INFO](docs/commands/info.md) command.
 
-When a PR is opened that requires documentation to be updated, the `needs-doc-pr` should be added until the corresponding documentation PR is open.
+A PR that changes documented behavior should update the documentation in the same PR.
+Module documentation lives in each module's repository.
+Man pages are still built from [valkey-doc](https://github.com/valkey-io/valkey-doc).
+
+### Adding INFO fields
+An INFO field is a `name:value` line in the output of the `INFO` command.
+Fields are grouped into sections, each starting with a header line such as `# Server` or `# Memory`.
+Users and monitoring tools parse these fields.
+
+The following are best practices for adding INFO fields:
+
+- Keep the number of INFO fields small.
+- Before adding a metric, check whether users can derive it from existing fields.
+- Prefer counters over gauges.
+  Counters let monitoring systems compute changes over time, while gauges can miss short spikes that happen between samples.
+- Choose the section for a new field based on the intended audience and whether the field is expected to remain stable:
+  - Metrics that are broadly useful to users belong in a default section, returned by `INFO` and `INFO default`.
+    Document these fields in the INFO command documentation.
+  - Stable metrics for specific features or less common troubleshooting needs belong in a non-default section.
+    Document these fields too.
+    Non-default server sections are included in `INFO all`, which monitoring tools may collect, so avoid adding unnecessary fields just because a section is not returned by default.
+  - Internal debugging metrics that may change or be removed belong in the `debug` section and are not part of the user documentation.
+    This section must be requested explicitly with `INFO debug`; it is excluded from `INFO`, `INFO all`, and `INFO everything`.

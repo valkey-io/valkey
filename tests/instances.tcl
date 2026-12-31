@@ -115,6 +115,13 @@ proc spawn_instance {type base_port count {conf {}} {base_conf_file ""}} {
             puts $cfg "port $port"
         }
 
+        if {$::valgrind} {
+            # The crash report's fast memory test scribbles over every anonymous
+            # mapping, including Valgrind's own, which buries a real crash under
+            # bogus memcheck errors and can abort Valgrind itself.
+            puts $cfg "crash-memcheck-enabled no"
+        }
+
         if {$::io_threads} {
             puts $cfg "io-threads 2"
             puts $cfg "io-threads-always-active yes"
@@ -241,6 +248,9 @@ proc log_crashes {} {
         if {$res != ""} {
             puts $res
             incr ::failed
+        } elseif {[sanitizer_ptrace_warning_in_file $log]} {
+            # Non-fatal, see check_sanitizer_errors in support/server.tcl.
+            puts "LeakSanitizer ptrace probe warning in $log, non-fatal"
         }
     }
 }
@@ -255,18 +265,22 @@ proc is_alive pid {
 
 proc stop_instance pid {
     catch {exec kill $pid}
-    # Node might have been stopped in the test
-    catch {exec kill -SIGCONT $pid}
+    # Only resume a node the test stopped, see kill_server in support/server.tcl.
+    if {![catch {process_is_paused $pid} paused] && $paused} {
+        catch {exec kill -SIGCONT $pid}
+    }
     if {$::valgrind} {
         set max_wait 120000
     } else {
         set max_wait 10000
     }
+    set forced 0
     while {[is_alive $pid]} {
         incr wait 10
 
         if {$wait == $max_wait} {
             puts [colorstr red "Forcing process $pid to crash..."]
+            set forced 1
             catch {exec kill -SEGV $pid}
         } elseif {$wait >= $max_wait * 2} {
             puts [colorstr red "Forcing process $pid to exit..."]
@@ -275,6 +289,12 @@ proc stop_instance pid {
             puts "Waiting for process $pid to exit..."
         }
         after 10
+    }
+
+    # A forced exit skips the exit-time checks, same as kill_server in support/server.tcl.
+    if {$forced} {
+        puts [colorstr red "Process $pid did not exit within [expr {$max_wait / 1000}]s of SIGTERM and was forced to crash; exit-time checks did not run"]
+        incr ::failed
     }
 }
 
@@ -441,7 +461,7 @@ proc pause_on_error {} {
             }
         } elseif {$cmd eq {help}} {
             puts "ls                     List Sentinel and Valkey instances."
-            puts "show-sentinel-logs \[N\] Show latest N lines of logs."
+            puts "show-sentinel-logs \[N\] Show latest N lines of sentinel logs."
             puts "show-valkey-logs \[N\]    Show latest N lines of logs."
             puts "S <id> cmd ... arg     Call command in Sentinel <id>."
             puts "R <id> cmd ... arg     Call command in Valkey <id>."
@@ -462,7 +482,35 @@ proc test {descr code} {
     puts -nonewline "$ts> $descr: "
     flush stdout
 
-    if {[catch {set retval [uplevel 1 $code]} error]} {
+    # Tests can be nested; keep the outer test's cleanup state for it.
+    set prev_paused_pids $::test_paused_pids
+    set prev_deferred $::test_deferred
+    set prev_test $::cur_test
+    set ::test_paused_pids {}
+    set ::test_deferred {}
+    set ::cur_test $descr
+    set code_failed [catch {set retval [uplevel 1 $code]} error]
+    # ::errorInfo is only set for TCL_ERROR, not for return/break/continue.
+    if {$code_failed == 1} {
+        set saved_error_info $::errorInfo
+    }
+
+    # Run automatic cleanup regardless of the test outcome. A cleanup failure
+    # only fails a test that passed.
+    set cleanup_errors [uplevel 1 [list test_cleanup $code_failed]]
+    set ::test_paused_pids $prev_paused_pids
+    set ::test_deferred $prev_deferred
+    set ::cur_test $prev_test
+    if {$code_failed} {
+        if {[info exists saved_error_info]} {
+            set ::errorInfo $saved_error_info
+        }
+    } elseif {[llength $cleanup_errors]} {
+        set code_failed 1
+        set error "assertion:[join $cleanup_errors "\n"]"
+    }
+
+    if {$code_failed} {
         incr ::failed
         if {[string match "assertion:*" $error]} {
             set msg [string range $error 10 end]
@@ -757,7 +805,7 @@ proc kill_instance {type id} {
     # an issue to start a new server ASAP with the same port.
     set retry 100
     while {[incr retry -1]} {
-        set port_is_free [catch {set s [socket 127.0.0.1 $port]}]
+        set port_is_free [catch {set s [::valkey::valkey_connect 127.0.0.1 $port]}]
         if {$port_is_free} break
         catch {close $s}
         after 100

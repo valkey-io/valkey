@@ -1216,3 +1216,69 @@ TEST_F(NetworkingTest, TestWriteDoneStopsWritesToCloseAsapClient) {
     zfree(c);
     connFreeFake(fc);
 }
+
+/* Completing an already-written reply while a client is protected must still
+ * account for its bytes, but must not run transport callbacks or re-enable
+ * writes. Unprotecting the client schedules its remaining output normally. */
+TEST_F(NetworkingTest, TestWriteDoneKeepsProtectedClientInactive) {
+    ConnectionType rdma_like = *fakeConnType();
+    rdma_like.sync_handlers_in_update_state = 1;
+    fakeConnection *fc = connCreateFake();
+    fc->conn.type = &rdma_like;
+    fc->conn.state = CONN_STATE_CONNECTED;
+    client *c = createTestClient();
+    c->conn = &fc->conn;
+    c->flag.no_evict = 1;
+
+    /* Register the fake client for the normal post-update ID lookup. */
+    rax *old_clients_index = server.clients_index;
+    server.clients_index = raxNew();
+    c->id = 1;
+    uint64_t id = htonu64(c->id);
+    raxInsert(server.clients_index, (unsigned char *)&id, sizeof(id), c, NULL);
+    list *old_pending_write = server.clients_pending_write;
+    server.clients_pending_write = listCreate();
+    listInitNode(&c->clients_pending_write_node, c);
+
+    /* A partial write has completed. Its remaining output must survive. */
+    memcpy(c->buf, "+OK\r\n", 5);
+    c->bufpos = 5;
+    c->io_last_bufpos = 5;
+    c->io_last_written.buf = c->buf;
+    c->io_last_written.data_len = 2;
+    c->nwritten = 2;
+    c->write_flags = WRITE_FLAGS_WRITE_ERROR;
+    c->io_write_state = CLIENT_COMPLETED_IO;
+    connSetPostponeUpdateState(c->conn, CONN_POSTPONE_WRITE);
+    connSetReadHandler(c->conn, readQueryFromClient);
+    connSetWriteHandler(c->conn, sendReplyToClient);
+    protectClient(c);
+
+    processClientIOWriteDone(c);
+
+    EXPECT_EQ(c->io_write_state, CLIENT_IDLE);
+    EXPECT_EQ(c->net_output_bytes, 2u);
+    EXPECT_EQ(c->io_last_bufpos, 0u);
+    EXPECT_EQ(c->io_last_written.buf, c->buf);
+    EXPECT_EQ(c->io_last_written.data_len, 2u);
+    EXPECT_EQ(c->bufpos, 5);
+    EXPECT_EQ(fc->postpone_state, 0);
+    EXPECT_EQ(fc->update_calls, 0);
+    EXPECT_EQ(c->conn->read_handler, nullptr);
+    EXPECT_EQ(c->conn->write_handler, nullptr);
+    EXPECT_FALSE(c->flag.pending_write);
+
+    unprotectClient(c);
+    EXPECT_FALSE(c->flag.protected);
+    EXPECT_EQ(c->conn->read_handler, &readQueryFromClient);
+    EXPECT_TRUE(c->flag.pending_write);
+    EXPECT_EQ(listLength(server.clients_pending_write), 1u);
+
+    if (c->flag.pending_write) listUnlinkNode(server.clients_pending_write, &c->clients_pending_write_node);
+    listRelease(server.clients_pending_write);
+    server.clients_pending_write = old_pending_write;
+    raxFree(server.clients_index);
+    server.clients_index = old_clients_index;
+    freeReplyOffloadClient(c);
+    connFreeFake(fc);
+}

@@ -3881,6 +3881,11 @@ void processClientIOWriteDone(client *c) {
 
     if (postWriteToClient(c) == C_ERR) return;
 
+    /* The write has completed, so account for its bytes and release its buffers
+     * even if the client is protected. Do not run transport callbacks or
+     * reinstall handlers until unprotectClient restores them. */
+    if (c->flag.protected) return;
+
     /* connUpdateState may sync-invoke handlers for some transports (e.g. RDMA)
      * and free the client; only then re-fetch it by id after the update. */
     int may_invoke_handlers = connUpdateStateMayInvokeHandlers(c->conn);

@@ -4032,7 +4032,8 @@ int readIntoReplDataBlock(connection *conn, replDataBufBlock *data_block, size_t
     if (nread <= 0) {
         if (nread == 0 || connGetState(conn) != CONN_STATE_CONNECTED) {
             dualChannelServerLog(LL_WARNING, "Provisional primary closed connection");
-            /* Signal ongoing RDB load to terminate gracefully */
+            /* Abort the ongoing RDB load, from socket or disk. The loader treats
+             * this as a cancelled sync, not as a corrupt RDB. */
             if (server.loading_rio) rioCloseASAP(server.loading_rio);
             cancelReplicationHandshake(1);
         }

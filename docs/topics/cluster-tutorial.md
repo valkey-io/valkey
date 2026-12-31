@@ -1020,9 +1020,9 @@ version in place of the upgraded ones: add them as new replicas, fail over to on
 of them, and remove the newer nodes. This only works if you haven't used any new
 feature of the newer version. See [Rolling downgrades](releases.md#rolling-downgrades)
 for which versions you can downgrade to. Skip step 2: don't restart an existing
-node with the older version, because by default the older version refuses to load
-an RDB file written by the newer one. A node added as a replica gets a format it
-can load from its primary.
+node with the older version. If the newer version writes a newer RDB format, as
+9.2 does compared to 9.0 and 9.1, the older version refuses to load its RDB file
+by default. A node added as a replica gets a format it can load from its primary.
 
 #### Migrate to Valkey Cluster
 

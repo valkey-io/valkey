@@ -3325,7 +3325,7 @@ int freeClientsInAsyncFreeQueue(void);
 int closeClientOnOutputBufferLimitReached(client *c, int async);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
-void flushReplicasOutputBuffers(void);
+void flushReplicasOutputBuffers(client *shutdown_failover_replica);
 void disconnectReplicas(void);
 void evictClients(void);
 int listenToPort(connListener *fds);

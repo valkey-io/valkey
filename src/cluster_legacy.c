@@ -1745,9 +1745,10 @@ void clusterInitLast(void) {
 /* Request a best-effort failover to a fully synchronized replica on shutdown.
  * Only known cluster nodes without NOFAILOVER are eligible.
  * Skip failover if any connected replica is older than 9.0.
+ * Returns the selected replica, or NULL if no request was queued.
  * The caller must flush replica output buffers before exiting. */
-void clusterAutoFailoverOnShutdown(void) {
-    if (!nodeIsPrimary(myself)) return;
+static client *clusterAutoFailoverOnShutdown(void) {
+    if (!nodeIsPrimary(myself)) return NULL;
 
     /* Find a fully synchronized replica without NOFAILOVER. */
     int legacy_replica = 0;
@@ -1779,7 +1780,7 @@ void clusterAutoFailoverOnShutdown(void) {
         } else {
             serverLog(LL_NOTICE, "Unable to find a replica to perform the auto failover on shutdown.");
         }
-        return;
+        return NULL;
     }
 
     /* Send the CLUSTER FAILOVER FORCE REPLICAID node-id to all replicas since
@@ -1802,12 +1803,14 @@ void clusterAutoFailoverOnShutdown(void) {
     prepareReplicasToWrite();
     feedReplicationBuffer(buf, buflen);
     serverLog(LL_NOTICE, "Perform auto failover to replica %s on shutdown.", best_replica->repl_data->replica_nodeid);
+    return best_replica;
 }
 
-/* Called when a cluster node receives SHUTDOWN. */
-void clusterHandleServerShutdown(bool auto_failover) {
+/* Called when a cluster node receives SHUTDOWN. Returns the failover target,
+ * if a failover request was queued. */
+client *clusterHandleServerShutdown(bool auto_failover) {
     /* Check if we are able to do the auto failover on shutdown. */
-    if (auto_failover) clusterAutoFailoverOnShutdown();
+    client *failover_replica = auto_failover ? clusterAutoFailoverOnShutdown() : NULL;
 
     /* The error logs have been logged in the save function if the save fails. */
     serverLog(LL_NOTICE, "Saving the cluster configuration file before exiting.");
@@ -1828,6 +1831,7 @@ void clusterHandleServerShutdown(bool auto_failover) {
         flock(server.cluster_config_file_lock_fd, LOCK_UN | LOCK_NB);
     }
 #endif /* __sun */
+    return failover_replica;
 }
 
 /* Reset a node performing a soft or hard reset:

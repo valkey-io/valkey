@@ -320,6 +320,37 @@ foreach call_type {nested normal} {
         assert_equal {invalidate timertrack} [$rd read]
     }
 
+    test {Push to a client whose rejected command yields is written right away} {
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd HELLO 3
+        $rd read
+        $rd subscribe rejectch
+        $rd read
+        test_config_set r busy-reply-threshold 10
+
+        r yield_on_next_reject
+        $rd nosuchcommand
+        $rd flush
+        test_defer {
+            r stop_reject_yield
+            wait_for_condition 50 100 {[catch {r ping}] == 0} else {fail "Module rejection did not stop yielding"}
+        }
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for the module rejection to start yielding"
+        }
+        assert_match {BUSY*} $e
+
+        # The rejected client runs no command, so the push is written before the
+        # rejection error, which follows the yield.
+        assert_equal 1 [r do_rm_call_allow_busy publish rejectch hello]
+        r stop_reject_yield
+        assert_equal {message rejectch hello} [$rd read]
+        assert_error {*unknown command*} {$rd read}
+    }
+
     test {RM_Call from blocked client} {
         set busy_time_limit 5
         set old_time_limit [lindex [r config get busy-reply-threshold] 1]

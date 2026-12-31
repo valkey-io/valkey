@@ -1015,6 +1015,39 @@ int stop_slow_timer_command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int
     return ValkeyModule_ReplyWithLongLong(ctx, 1);
 }
 
+static volatile int reject_yield_armed = 0;
+static volatile int reject_yield_abort_flag = 0;
+
+/* Keeps yielding from the rejection of the next command, so the rejected
+ * client is the current client but runs no command, until stop_reject_yield. */
+static void reject_yield_callback(ValkeyModuleCtx *ctx, ValkeyModuleEvent e, uint64_t sub, void *data) {
+    VALKEYMODULE_NOT_USED(e);
+    VALKEYMODULE_NOT_USED(sub);
+    VALKEYMODULE_NOT_USED(data);
+    if (!reject_yield_armed) return;
+    reject_yield_armed = 0;
+    while (!reject_yield_abort_flag) {
+        ValkeyModule_Yield(ctx, VALKEYMODULE_YIELD_FLAG_CLIENTS, "Slow module rejection");
+        usleep(1000);
+    }
+}
+
+int yield_on_next_reject(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_CommandResultRejected, reject_yield_callback);
+    reject_yield_abort_flag = 0;
+    reject_yield_armed = 1;
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+int stop_reject_yield(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    reject_yield_abort_flag = 1;
+    return ValkeyModule_ReplyWithLongLong(ctx, 1);
+}
+
 int get_repl_read_offset(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     if (argc != 1) return ValkeyModule_WrongArity(ctx);
@@ -1192,6 +1225,12 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "stop_slow_timer_command", stop_slow_timer_command, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "yield_on_next_reject", yield_on_next_reject, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "stop_reject_yield", stop_reject_yield, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "get_repl_read_offset", get_repl_read_offset, "allow-busy", 0, 0, 0) == VALKEYMODULE_ERR)

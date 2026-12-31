@@ -4588,8 +4588,12 @@ int processCommandAndResetClient(client *c) {
         listSetFreeMethod(server.pending_push_messages, freeClientReplyValue);
         yielding_tracking_keys = server.tracking_pending_keys;
         server.tracking_pending_keys = listCreate();
-        yielding_client = old_client;
-        yielding_client_pushes = yielding_pushes;
+        /* A module can also yield while the current client runs no command, for
+         * example from its rejection, and no command would flush its pushes. */
+        if (old_client && old_client->flag.executing_command) {
+            yielding_client = old_client;
+            yielding_client_pushes = yielding_pushes;
+        }
     }
     server.current_client = c;
     /* Commands of blocked clients served after this command can evict clients. Mark this

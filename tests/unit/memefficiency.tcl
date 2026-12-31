@@ -27,6 +27,9 @@ proc test_memory_efficiency {range} {
 run_solo {defrag} {
     start_server {tags {"defrag external:skip"} overrides {appendonly no save ""}} {
         if {[string match {*jemalloc*} [s mem_allocator]] && [r debug mallctl arenas.page] <= 8192} {
+            # try to enable active defrag, it will fail if the server was compiled without it
+            catch {r config set activedefrag yes} e
+            if {[r config get activedefrag] eq "activedefrag yes"} {
             test {Active defrag preserves the tracking table and invalidation delivery} {
                 r config set hz 100
                 r config set activedefrag no
@@ -112,6 +115,7 @@ run_solo {defrag} {
                 $tc close
                 foreach tc $tclients {$tc close}
             }
+            } ;# active defrag is supported
         }
     }
 }

@@ -48,7 +48,7 @@ proc create_cluster_msg {type sender_name sender_port sender_cport config_epoch 
 
 # Send `packet` to the cluster bus of instance `id`.
 proc send_to_cluster_bus {id packet} {
-    set sock [socket 127.0.0.1 [expr {[srv -$id port] + 10000}]]
+    set sock [::valkey::valkey_connect 127.0.0.1 [expr {[srv -$id port] + 10000}]]
     fconfigure $sock -translation binary -buffering none -blocking 1
     puts -nonewline $sock $packet
     flush $sock

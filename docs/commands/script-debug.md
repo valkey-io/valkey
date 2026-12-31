@@ -8,6 +8,10 @@ about LDB refer to the [Valkey Lua debugger](../topics/ldb.md) page.
 **Important note:** avoid debugging Lua scripts using your Valkey production
 server. Use a development server instead.
 
+This command is blocked by default. To allow it, set
+`enable-script-debug` to `yes`, or to `local` to allow it only for local
+connections, in `valkey.conf` or on the command line when starting the server.
+
 LDB can be enabled in one of two modes: asynchronous or synchronous. In
 asynchronous mode the server creates a forked debugging session that does not
 block and all changes to the data are **rolled back** after the session

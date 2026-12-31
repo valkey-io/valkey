@@ -75,6 +75,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         r 0 flushall
         test_defer {r 0 flushall}
         r 0 multi
+        test_defer {catch {r 0 discard}}
         # The first script leaves the slot at -1, so the second one is free
         # to touch {b} and leave its slot behind for the SET.
         r 0 eval {return redis.call('ping')} 0
@@ -93,6 +94,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         r 0 flushall
         test_defer {r 0 flushall}
         r 0 multi
+        test_defer {catch {r 0 discard}}
         # No queued command declares a key, so each script starts from no slot,
         # the same as when it runs outside a transaction.
         r 0 eval {#!lua
@@ -111,6 +113,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         r 0 flushall
         test_defer {r 0 flushall}
         r 0 multi
+        test_defer {catch {r 0 discard}}
         # The script leaves the slot of {b} behind, DEBUG POPULATE declares no key.
         r 0 eval {#!lua
             return redis.call('set', '{b}x', 1)
@@ -131,6 +134,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         }
         test_defer {r 0 function delete txslot}
         r 0 multi
+        test_defer {catch {r 0 discard}}
         # The first function leaves the slot at -1, so the second one is free
         # to touch {b} and leave its slot behind for the SET.
         r 0 fcall keyless 0

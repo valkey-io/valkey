@@ -65,6 +65,8 @@ Starting with Valkey 9.0, you can downgrade to an earlier minor version of the s
 For example, you can downgrade from 9.2 to 9.1 or 9.0.
 You can only perform this downgrade using replication and only if you are not using new commands or data types which the older version does not support.
 For example, a primary can't send a key of a new data type to an older replica, so the replica's initial sync fails and is retried until the key is removed.
+Outside this window, a node on 8.1 or later can try to load a newer RDB file with `rdb-version-check relaxed`.
+This is best effort: loading stops if the file has data the older version doesn't know.
 
 ## Release schedule
 

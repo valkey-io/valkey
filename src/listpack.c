@@ -155,7 +155,7 @@ int lpSafeToAdd(unsigned char *lp, size_t add) {
 }
 
 /* Create a new, empty listpack.
- * On success the new listpack is returned, otherwise an error is returned.
+ * On success the new listpack is returned; otherwise, an error is returned.
  * Pre-allocate at least `capacity` bytes of memory,
  * over-allocated memory can be shrunk by `lpShrinkToFit`.
  * */
@@ -515,7 +515,7 @@ unsigned char *lpLast(unsigned char *lp) {
 }
 
 /* Return the number of elements inside the listpack. This function attempts
- * to use the cached value when within range, otherwise a full scan is
+ * to use the cached value when within range; otherwise, a full scan is
  * needed. As a side effect of calling this function, the listpack header
  * could be modified, because if the count is found to be already within
  * the 'numele' header field range, the new value is set. */
@@ -799,7 +799,7 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
  * or replace with a string, which is stored in the 'elestr' buffer.
  *
  * Returns NULL on out of memory or when the listpack total length would exceed
- * the max allowed size of 2^32-1, otherwise the new pointer to the listpack
+ * the max allowed size of 2^32-1; otherwise, the new pointer to the listpack
  * holding the new element is returned (and the old pointer passed is no longer
  * considered valid)
  *
@@ -1670,6 +1670,9 @@ unsigned int lpRandomPairsUnique(unsigned char *lp, unsigned int count, listpack
  * 'even_only' is nonzero, an element with an even index is picked, which is
  * useful if the listpack represents a key-value pair sequence.
  *
+ * Returns NULL when 'remaining' is 0 or when there is no element left to
+ * pick, so a caller that can reach those cases must check the result.
+ *
  * Note that this function can return p. In order to skip the previously
  * returned element, you need to call lpNext() or lpDelete() after each call to
  * lpNextRandom(). Idea:
@@ -1688,6 +1691,10 @@ unsigned int lpRandomPairsUnique(unsigned char *lp, unsigned int count, listpack
  */
 unsigned char *
 lpNextRandom(unsigned char *lp, unsigned char *p, unsigned int *index, unsigned int remaining, int even_only) {
+    /* Nothing left to pick. Without this, an element is still picked whenever
+     * rand() returns 0, because 0 <= 0 below. Checked first so the zero case
+     * does not pay for lpLength(), which scans a very large listpack. */
+    if (remaining == 0) return NULL;
     /* To only iterate once, every time we try to pick a member, the probability
      * we pick it is the quotient of the count left we want to pick and the
      * count still we haven't visited. This way, we could make every member be

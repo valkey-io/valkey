@@ -546,11 +546,8 @@ int scriptingEngineDebuggerEnable(client *c, scriptingEngine *engine, sds *err) 
     ds.engine = engine;
     c->flag.lua_debug = 1;
     debugScriptFlushLog(ds.logs);
-    ds.conn = c->conn;
     sdsfree(ds.cbuf);
     ds.cbuf = sdsempty();
-    ds.maxlen = DS_MAX_LEN_DEFAULT;
-    ds.maxlen_hint_sent = 0;
     return C_OK;
 }
 
@@ -608,6 +605,11 @@ void scriptingEngineDebuggerSetMaxlen(size_t max) {
  * consisting of simple strings. Log entries which include newlines have them
  * replaced with spaces. The entries sent are also consumed. */
 void scriptingEngineDebuggerFlushLogs(void) {
+    /* Outside a debugging session there is no client to send the logs to. */
+    if (ds.conn == NULL) {
+        listEmpty(ds.logs);
+        return;
+    }
     sds proto = sdsempty();
     proto = sdscatfmt(proto, "*%i\r\n", (int)listLength(ds.logs));
     while (listLength(ds.logs)) {
@@ -640,11 +642,24 @@ void scriptingEngineDebuggerFlushLogs(void) {
  * The caller should call scriptingEngineDebuggerEndSession() only if
  * scriptDebugStartSession() returned 1. */
 int scriptingEngineDebuggerStartSession(client *c) {
+    /* The session talks to the client running this script, not to the last
+     * client that ran SCRIPT DEBUG. Another client's session, or SCRIPT DEBUG NO
+     * from another client, may have reset the engine's debugger since this
+     * client enabled it, so enable it again. */
+    if (scriptingEngineCallDebuggerEnable(ds.engine, VMSE_EVAL, &ds.commands, &ds.commands_len) != VMSE_DEBUG_ENABLED) {
+        addReplyErrorFormat(c, "The scripting engine '%s' failed to initialize interactive script debugging",
+                            scriptingEngineGetName(ds.engine));
+        return 0;
+    }
+    ds.conn = c->conn;
+    ds.maxlen = DS_MAX_LEN_DEFAULT;
+    ds.maxlen_hint_sent = 0;
     ds.forked = !c->flag.lua_debug_sync;
     if (ds.forked) {
         pid_t cp = serverFork(CHILD_TYPE_LDB);
         if (cp == -1) {
             addReplyErrorFormat(c, "Fork() failed: can't run EVAL in debugging mode: %s", strerror(errno));
+            ds.conn = NULL;
             return 0;
         } else if (cp == 0) {
             /* Child. Let's ignore important signals handled by the parent. */
@@ -663,6 +678,7 @@ int scriptingEngineDebuggerStartSession(client *c) {
             /* Parent */
             listAddNodeTail(ds.children, (void *)(unsigned long)cp);
             freeClientAsync(c); /* Close the client in the parent side. */
+            ds.conn = NULL;     /* The session belongs to the child. */
             return 0;
         }
     } else {
@@ -705,6 +721,11 @@ void scriptingEngineDebuggerEndSession(client *c) {
     c->flag.close_after_reply = 1;
 
     scriptingEngineCallDebuggerEnd(ds.engine, VMSE_EVAL);
+
+    /* The client is closed after this reply, so the session must not keep
+     * using its connection. */
+    ds.conn = NULL;
+    ds.active = 0;
 }
 
 /* If the specified pid is among the list of children spawned for
@@ -798,6 +819,10 @@ static robj **readReadCommandInternal(size_t *argc, robj **err) {
 protoerr:
     *err = createStringObject(protocol_error, strlen(protocol_error));
 keep_reading:
+    /* Reset *argc so the caller can retry: if we parsed the bulk count
+     * header before hitting a keep_reading exit, *argc is non-zero and
+     * the precondition assert on the next call would fire. */
+    *argc = 0;
     for (size_t i = 0; i < largc; i++) {
         decrRefCount(argv[i]);
     }
@@ -900,7 +925,7 @@ static int maxlenCommandHandler(robj **argv, size_t argc, void *context) {
 
     if (argc == 1) {
         /* Show current value */
-        sds msg = sdscatfmt(sdsempty(), "Current maxlen is %U", ds.maxlen);
+        sds msg = sdscatfmt(sdsempty(), "Current maxlen is %U", (unsigned long long)ds.maxlen);
         scriptingEngineDebuggerLog(createObject(OBJ_STRING, msg));
     } else if (argc == 2) {
         long long new_maxlen;
@@ -910,7 +935,7 @@ static int maxlenCommandHandler(robj **argv, size_t argc, void *context) {
                 sds msg = sdscatfmt(sdsempty(), "<value> replies are not truncated.");
                 scriptingEngineDebuggerLog(createObject(OBJ_STRING, msg));
             } else {
-                sds msg = sdscatfmt(sdsempty(), "<value> replies are truncated at %U bytes.", ds.maxlen);
+                sds msg = sdscatfmt(sdsempty(), "<value> replies are truncated at %U bytes.", (unsigned long long)ds.maxlen);
                 scriptingEngineDebuggerLog(createObject(OBJ_STRING, msg));
             }
         } else {
@@ -1059,6 +1084,12 @@ void scriptingEngineDebuggerProcessCommands(int *client_disconnected, robj **err
                 break;
             }
 
+            /* No session client to read from: report it as disconnected. */
+            if (ds.conn == NULL) {
+                *client_disconnected = 1;
+                break;
+            }
+
             char buf[1024];
             int nread = connRead(ds.conn, buf, sizeof(buf));
             if (nread <= 0) {
@@ -1072,7 +1103,7 @@ void scriptingEngineDebuggerProcessCommands(int *client_disconnected, robj **err
              */
             if (sdslen(ds.cbuf) > 1 << 20) {
                 *err = createStringObject(max_buffer_error, strlen(max_buffer_error));
-                return;
+                break;
             }
         }
 

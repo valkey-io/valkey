@@ -4,6 +4,9 @@
 extend-exclude = [
     ".git/",
     "deps/",
+    # docs/ is checked by spellchecker-cli, see .github/workflows/docs-spellcheck.yml.
+    "docs/",
+    ".config/spellchecker-wordlist.txt",
     # crc16_slottable is primarily pre-generated random strings.
     "src/crc16_slottable.c",
 ]

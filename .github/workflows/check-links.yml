@@ -1,0 +1,28 @@
+# Ported from valkey-doc. Checks internal links in docs/.
+name: Check links
+
+on:
+  push:
+    paths:
+      - 'docs/**'
+      - 'utils/check-links.pl'
+      - '.github/workflows/check-links.yml'
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'utils/check-links.pl'
+      - '.github/workflows/check-links.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check-links:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Check links
+        run: |
+          ./utils/check-links.pl

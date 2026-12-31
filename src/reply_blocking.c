@@ -1145,13 +1145,21 @@ static void freeClientsWaitingAck(reply_blocking_t *rb_state) {
 /* Make everything written so far durable before it is released. A forced
  * flush waits for an in-flight BIO write+fsync and writes the rest of the AOF
  * buffer; the fsync covers modes that would otherwise defer it (everysec).
- * With AOF off, stopAppendOnly() has already flushed and fsynced. */
-static void syncAofBeforeRelease(void) {
-    if (server.aof_state == AOF_OFF || server.aof_fd == -1) return;
+ * With AOF off, stopAppendOnly() has already flushed and fsynced.
+ * Returns C_OK if all buffered AOF data is written and fsynced, or C_ERR on
+ * write or fsync failure. */
+static int syncAofBeforeRelease(void) {
+    if (server.aof_state == AOF_OFF || server.aof_fd == -1) return C_OK;
     flushAppendOnlyFile(1);
+    if (server.aof_last_write_status != C_OK || sdslen(server.aof_buf) != 0 ||
+        sdslen(server.aof_retry_buf) != 0) {
+        return C_ERR;
+    }
     if (valkey_fsync(server.aof_fd) == -1) {
         serverLog(LL_WARNING, "Failed to fsync the AOF before releasing held replies: %s", strerror(errno));
+        return C_ERR;
     }
+    return C_OK;
 }
 
 /* During the initial AOF rewrite (CONFIG SET appendonly yes, or an AOF restart
@@ -1178,7 +1186,10 @@ void replyBlockingOnPromotion(void) {
         replyBlockingClearDatasetState();
         return;
     }
-    syncAofBeforeRelease();
+    if (syncAofBeforeRelease() != C_OK) {
+        serverLog(LL_WARNING, "Can't persist AOF before promoting to primary. Exiting...");
+        exit(1);
+    }
     holdReadsUntilInitialRewriteDone();
 }
 
@@ -1194,7 +1205,10 @@ static void replyBlockingResetPrimaryState(bool is_free_clients_needed) {
         executeAllDeferredTasks(false);
         freeClientsWaitingAck(&server.reply_blocking);
     } else {
-        syncAofBeforeRelease();
+        if (syncAofBeforeRelease() != C_OK) {
+            serverLog(LL_WARNING, "Can't persist AOF before releasing held replies. Exiting...");
+            exit(1);
+        }
         unblockResponsesWithAckOffset(&server.reply_blocking, LLONG_MAX);
         executeAllDeferredTasks(true);
     }
@@ -1332,11 +1346,12 @@ void replyBlockingReset(void) {
             replyBlockingClientInit(c);
         }
     } else {
-        /* Stock Valkey (flag off, nothing ever tracked) must not pay a forced
-         * AOF write and fsync on every CONFIG SET appendfsync/appendonly. Any
-         * state left from when it was on, including a write with no reply
-         * (a module timer) that is still in an offloaded flush, is released
-         * only once the AOF is synced. */
+        /* Nothing held or in flight (stock Valkey, or non-always config
+         * changes such as everysec -> no) must not force an AOF write and
+         * fsync or exit on a non-always write error. Any state left from when
+         * reply blocking was on, including a write with no reply (a module
+         * timer) that is still in an offloaded flush, is released only once
+         * the AOF is synced. */
         bool holds_anything = listLength(server.reply_blocking.clients_waiting_ack) > 0 ||
                               hasPendingDeferredTasks() || hasPendingUncommittedData() || hasUncommittedKeys() ||
                               anyDatabaseDirty() || server.reply_blocking.func_store_blocking_offset != -1 ||
@@ -1345,7 +1360,7 @@ void replyBlockingReset(void) {
             if (listLength(server.reply_blocking.tasks_waiting_ack[i]) > 0) holds_anything = true;
         }
         if (iAmPrimary()) {
-            if (server.bio_aof_offload_enabled || holds_anything) replyBlockingResetPrimaryState(false);
+            if (holds_anything) replyBlockingResetPrimaryState(false);
             /* Everything held was released, placeholders included. */
             server.reply_blocking.has_placeholder_responses = false;
             /* The replica send limit is the buffer tail again; queue replicas

@@ -209,7 +209,7 @@ proc create_cluster_forgotten_node_packet {sender_name sender_port sender_cport 
 # Send a forged PING to node 0 and wait until it has been received.
 proc send_forged_ping {packet cluster_port} {
     set pings [CI 0 cluster_stats_messages_ping_received]
-    set sock [socket 127.0.0.1 $cluster_port]
+    set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
     fconfigure $sock -translation binary -buffering none -blocking 1
     puts -nonewline $sock $packet
     flush $sock
@@ -282,7 +282,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         assert_equal 2264 [string length $packet]
 
         # Send the forged packet to the cluster bus port.
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -313,7 +313,7 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
         set packet [create_cluster_forgotten_node_packet \
             $sender_node_id $sender_port [expr {$sender_port + 10000}] $sender_node_id]
 
-        set sock [socket 127.0.0.1 $receiver_cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $receiver_cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -352,7 +352,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         set packet [create_cluster_meet_packet $fake_node_id $base_port $cluster_port 100 2000000000 4]
 
         # Send the packet after configuring the socket to accept binary data
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -376,7 +376,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         set ping "RCmb[binary format ISSS 2256 0 0 0][string repeat "\x00" 2242]"
         set count 1000
 
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 0
         set rd [valkey_deferring_client]
 
@@ -408,7 +408,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         set cluster_port [expr {[srv 0 port] + 10000}]
 
         # Only the 14-byte header: signature, totlen of 256MB, ver, port, type PING.
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 0
         puts -nonewline $sock "RCmb[binary format ISSS [expr {256 * 1024 * 1024}] 1 0 0]"
 
@@ -432,7 +432,7 @@ start_cluster 10 0 {tags {external:skip cluster tls:skip}} {
             "fakenode2234567890fakenode2234567890fake12" \
             $base_port $cluster_port 0 0 0]
 
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering full -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -473,7 +473,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         append packet [binary format SSSSS 1 10001 1 0 0]   ;# port, cport, flags, pport, notused1
         set packet [string replace $packet 4 7 [binary format I [string length $packet]]]
 
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -502,7 +502,7 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
         append packet [binary format SSSSS 1 2 0x11 0 0]
         set packet [string replace $packet 4 7 [binary format I [string length $packet]]]
 
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -559,7 +559,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         set n 51
 
         # Ping as an unknown sender and keep the node's PONG reply.
-        set sock [socket 127.0.0.1 $cport]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cport]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock [create_unknown_sender_ping]
         set pong [read_cluster_bus_pong $sock]
@@ -596,7 +596,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         assert_equal [R 0 cluster forget [lindex $names end]] OK
 
         set burst 200
-        set sock [socket 127.0.0.1 $cport]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cport]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock [string repeat [create_unknown_sender_ping] $burst]
         for {set i 0} {$i < $burst} {incr i} {

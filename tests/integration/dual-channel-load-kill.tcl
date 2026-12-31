@@ -19,8 +19,11 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             set loglines [count_log_lines 0]
             $replica replicaof [srv -1 host] [srv -1 port]
             wait_for_log_messages 0 {"*Loading RDB produced by*"} $loglines 1000 10
+            # Abort with replication data buffered on the replica.
+            $primary set key val
             $primary client kill type replica
             wait_for_log_messages 0 {"*RDB load aborted because the replication link was lost*"} $loglines 1000 10
+            wait_for_log_messages 0 {"*Failed trying to load the PRIMARY synchronization DB from disk*"} $loglines 1000 10
             assert {[process_is_alive $replica_pid]}
 
             # The aborted load is discarded and the next full sync completes.

@@ -3701,7 +3701,7 @@ void handleQbLimitReached(client *c) {
     if (server.hide_user_data_from_log) {
         serverLog(LL_WARNING, "Closing client that reached max query buffer length: %s", ci);
     } else {
-        bytes = sdscatrepr(bytes, c->querybuf, 64);
+        bytes = sdscatrepr(bytes, c->querybuf, min(sdslen(c->querybuf), 64));
         serverLog(LL_WARNING, "Closing client that reached max query buffer length: %s (qbuf initial bytes: %s)", ci,
                   bytes);
     }
@@ -4612,6 +4612,12 @@ int processPendingCommandAndInputBuffer(client *c) {
      * blocked client as well */
     if (c->flag.close_asap) return C_ERR;
     if (c->flag.pending_command) {
+        /* A completed I/O read may already have parsed a replicated command.
+         * Defer it to the normal loop, where the reprocessing queue is drained. */
+        if (ProcessingEventsWhileBlocked && isInsideYieldingLongCommand() && isReplicatedClient(c)) {
+            queueClientForReprocessing(c);
+            return C_OK;
+        }
         if (processCommandAndResetClient(c) == C_ERR) {
             return C_ERR;
         }

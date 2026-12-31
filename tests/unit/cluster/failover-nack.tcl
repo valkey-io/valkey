@@ -75,7 +75,7 @@ proc create_cluster_fail_packet {sender_name sender_port sender_cport header_epo
 }
 
 proc send_cluster_bus_packet {cport packet} {
-    set sock [socket 127.0.0.1 $cport]
+    set sock [::valkey::valkey_connect 127.0.0.1 $cport]
     fconfigure $sock -translation binary -buffering none -blocking 1
     puts -nonewline $sock $packet
     flush $sock

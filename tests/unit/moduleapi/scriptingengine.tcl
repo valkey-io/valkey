@@ -2,7 +2,7 @@ set testmodule [file normalize tests/modules/helloscripting.so]
 
 set HELLO_PROGRAM "#!hello name=mylib\nRFUNCTION foo\nARGS 0\nRETURN\nFUNCTION bar\nCONSTI 432\nRETURN"
 
-start_server {tags {"modules"}} {
+start_server {tags {"modules"} args {--enable-script-debug yes}} {
     r module load $testmodule
 
     r function load $HELLO_PROGRAM
@@ -503,7 +503,7 @@ start_server {tags {"modules"}} {
 
 # The debugger I/O API called outside a debugging session must not use a
 # missing or stale session connection.
-start_server {tags {"modules external:skip tls:skip"}} {
+start_server {tags {"modules external:skip tls:skip"} overrides {enable-script-debug yes}} {
     r module load $testmodule
 
     test {Debugger FlushLogs on a server that never ran SCRIPT DEBUG} {

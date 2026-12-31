@@ -57,10 +57,8 @@ start_server {tags {"qos"}} {
                 -cafile "$::tlsdir/ca.crt" \
                 -certfile "$::tlsdir/client.crt" \
                 -keyfile "$::tlsdir/client.key"
-            set fd [::tls::socket -myaddr $myaddr $server $port]
-        } else {
-            set fd [socket -myaddr $myaddr $server $port]
         }
+        set fd [::valkey::valkey_connect $server $port $::tls -myaddr $myaddr]
         fconfigure $fd -translation binary
         set id [incr ::valkey::id]
         set ::valkey::fd($id) $fd

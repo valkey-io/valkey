@@ -14,8 +14,17 @@ proc start_server_error {executable config_file error} {
     send_data_packet $::test_server_fd err $err
 }
 
+# Tell kill_server that this server was killed with SIGKILL. Valgrind writes
+# its leak summary only on a normal exit, so the summary check cannot pass for
+# it. The error patterns are still checked. The level works as in srv: 0 is the
+# server started last, -1 the one that encloses it.
+proc mark_sigkilled_server {{level 0}} {
+    lset ::servers end+$level [dict replace [lindex $::servers end+$level] skipvalgrindsummary 1]
+}
+
 proc check_valgrind_errors srv {
-    set res [find_valgrind_errors [dict get $srv stderr] true]
+    set on_termination [expr {![dict exists $srv skipvalgrindsummary]}]
+    set res [find_valgrind_errors [dict get $srv stderr] $on_termination]
     if {$res != ""} {
         send_data_packet $::test_server_fd err "Valgrind error: $res\n"
         if {$::dump_logs} {
@@ -31,6 +40,9 @@ proc check_sanitizer_errors srv {
         if {$::dump_logs} {
             dump_server_log $srv
         }
+    } elseif {[sanitizer_ptrace_warning_in_file [dict get $srv stderr]]} {
+        # The probe only warns and the leak scan still runs after it.
+        puts [format "LeakSanitizer ptrace probe warning (pid %d), non-fatal" [dict get $srv pid]]
     }
 }
 
@@ -105,18 +117,23 @@ proc kill_server config {
     # kill server and wait for the process to be totally exited
     send_data_packet $::test_server_fd server-killing $pid
     catch {exec kill $pid}
-    # Node might have been stopped in the test
-    catch {exec kill -SIGCONT $pid}
+    # Only resume a server the test stopped, since a SIGCONT during exit
+    # discards the SIGSTOPs LeakSanitizer needs for its leak scan.
+    if {![catch {process_is_paused $pid} paused] && $paused} {
+        catch {exec kill -SIGCONT $pid}
+    }
     if {$::valgrind} {
         set max_wait 120000
     } else {
         set max_wait 10000
     }
+    set forced 0
     while {[is_alive $pid]} {
         incr wait 10
 
         if {$wait == $max_wait} {
             puts "Forcing process $pid to crash..."
+            set forced 1
             catch {exec kill -SEGV $pid}
         } elseif {$wait >= $max_wait * 2} {
             puts "Forcing process $pid to exit..."
@@ -125,6 +142,14 @@ proc kill_server config {
             puts "Waiting for process $pid to exit..."
         }
         after 10
+    }
+
+    # A forced exit skips the exit-time checks, including the sanitizer leak scan, so report it.
+    if {$forced} {
+        send_data_packet $::test_server_fd err "Server (pid $pid) did not exit within [expr {$max_wait / 1000}]s of SIGTERM and was forced to crash; exit-time checks did not run\n"
+        if {$::dump_logs} {
+            dump_server_log $config
+        }
     }
 
     # Check valgrind errors if needed
@@ -900,6 +925,8 @@ proc restart_server {level wait_ready rotate_logs {reconnect 1} {shutdown sigter
 
     # update the pid in the servers list
     dict set srv "pid" $pid
+    # The flag described the killed process, not this new one.
+    dict unset srv skipvalgrindsummary
     # re-set $srv in the servers list
     lset ::servers end+$level $srv
 

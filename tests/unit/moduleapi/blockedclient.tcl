@@ -285,6 +285,7 @@ foreach call_type {nested normal} {
     } {PONG}
 
     test {Tracking invalidations follow the served client's pushes during a module timer yield} {
+        set keyspace_db [expr {$::singledb ? 0 : 9}]
         set rd [valkey_deferring_client]
         test_defer {$rd close}
         $rd HELLO 3
@@ -293,7 +294,7 @@ foreach call_type {nested normal} {
         $rd read
         $rd get timertrack
         $rd read
-        $rd subscribe __keyspace@9__:timertrack
+        $rd subscribe "__keyspace@${keyspace_db}__:timertrack"
         $rd read
         test_config_set r notify-keyspace-events KA
         test_config_set r busy-reply-threshold 10
@@ -315,7 +316,7 @@ foreach call_type {nested normal} {
         # Same order as outside a yield: the reply, its own keyspace message, then the invalidation.
         $rd do_rm_call_allow_busy set timertrack 1
         assert_equal {OK} [$rd read]
-        assert_equal {message __keyspace@9__:timertrack set} [$rd read]
+        assert_equal "message __keyspace@${keyspace_db}__:timertrack set" [$rd read]
         assert_equal {invalidate timertrack} [$rd read]
     }
 

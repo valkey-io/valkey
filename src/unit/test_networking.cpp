@@ -1261,7 +1261,7 @@ TEST_F(NetworkingTest, TestWriteDoneKeepsProtectedClientInactive) {
     EXPECT_EQ(c->io_last_bufpos, 0u);
     EXPECT_EQ(c->io_last_written.buf, c->buf);
     EXPECT_EQ(c->io_last_written.data_len, 2u);
-    EXPECT_EQ(c->bufpos, 5);
+    EXPECT_EQ(c->bufpos, 5u);
     EXPECT_EQ(fc->postpone_state, 0);
     EXPECT_EQ(fc->update_calls, 0);
     EXPECT_EQ(c->conn->read_handler, nullptr);

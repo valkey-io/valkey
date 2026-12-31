@@ -1601,7 +1601,7 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
 
             # Force slot takeover
             assert_match "*BUMPED*" [R 1 CLUSTER BUMPEPOCH]
-            assert_match "OK" [R 1 CLUSTER SETSLOT 0 NODE $node1_id TIMEOUT 0]
+            assert_match "OK" [R 1 CLUSTER SETSLOT 0 NODE $node1_id TIMEOUT 30000]
 
             # Second job should get dropped on either end
             wait_for_migration_field 0 $jobname state failed

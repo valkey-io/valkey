@@ -1,5 +1,6 @@
 
 set testmodule [file normalize tests/modules/block_keyspace_notification.so]
+set bcmodule [file normalize tests/modules/blockedclient.so]
 
 start_server {tags {"modules"}} {
     r module load $testmodule
@@ -163,6 +164,42 @@ start_server {tags {"modules"}} {
 
     test "Unload the module - testblockingkeyspacenotif" {
         assert_equal {OK} [r module unload testblockingkeyspacenotif]
+    }
+}
+
+start_server {tags {"modules"}} {
+    r module load $testmodule
+    r module load $bcmodule
+
+    test {Blocking keyspace notification on a write made by VM_Call without the K flag} {
+        # do_rm_call runs the write on a module temporary client, which cannot be blocked.
+        catch {r do_rm_call hset rmcall f v} reply
+        assert_equal 1 $reply
+        assert_equal v [r hget rmcall f]
+        # The event is still processed in the background.
+        wait_for_condition 1000 50 {
+            [r b_keyspace.events] eq "{event hset key rmcall}"
+        } else {
+            fail "hset event not processed: [r b_keyspace.events]"
+        }
+    }
+}
+
+start_server {tags {"modules external:skip"} overrides {appendonly yes}} {
+    r module load $testmodule
+
+    test {Blocking keyspace notification on a write replayed from the AOF} {
+        assert_equal 1 [r hset aofkey f v]
+        r b_keyspace.clear
+        # The client that loads the AOF cannot be blocked.
+        r debug loadaof
+        assert_equal v [r hget aofkey f]
+        # The event is still processed in the background.
+        wait_for_condition 1000 50 {
+            [r b_keyspace.events] eq "{event hset key aofkey}"
+        } else {
+            fail "hset event not processed: [r b_keyspace.events]"
+        }
     }
 }
 

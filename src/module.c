@@ -8666,7 +8666,13 @@ ValkeyModuleBlockedClient *moduleBlockClient(ValkeyModuleCtx *ctx,
     }
     int islua = scriptIsRunning();
     int ismulti = server.in_exec;
-    serverAssert(!c->flag.deny_blocking || (islua || ismulti));
+    if (c->flag.deny_blocking && !islua && !ismulti) {
+        /* Scripts and transactions are handled below. Blocking is also denied
+         * for the client of a VM_Call() made without the 'K' flag and for the
+         * client that loads the AOF. */
+        errno = ENOTSUP;
+        return NULL;
+    }
     if ((islua || ismulti) && is_keyspace_notification) {
         /* Avoid blocking within transactions when context initiated by
          * keyspace notification. */
@@ -9026,6 +9032,10 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
  * 2. If the client is executing a MULTI block.
  * 3. If the client is a temporary module client.
  * 4. If the client is already blocked.
+ * 5. If the client does not allow blocking for another reason: it runs a
+ *    command called by ValkeyModule_Call() without the 'K' flag, or it loads
+ *    the AOF. ValkeyModule_GetContextFlags() reports these clients with
+ *    VALKEYMODULE_CTX_FLAGS_DENY_BLOCKING.
  *
  * ValkeyModule_BlockClientOnKeys() has one additional refusal in cluster mode:
  * keys must hash to the slot of the command's declared keys unless the module
@@ -9036,8 +9046,8 @@ int moduleTryServeClientBlockedOnKey(client *c, robj *key) {
  * BlockClient call originated from within a keyspace notification, no error
  * reply is generated but nullptr is returned while the errno is set to EINVAL.
  *
- * In case 3 and 4, a call to ValkeyModule_BlockClient() are no-op, returning
- * nullptr. errno is set to EINVAL for case 3 while ENOTSUP for case 4.
+ * In case 3, 4 and 5, a call to ValkeyModule_BlockClient() are no-op, returning
+ * nullptr. errno is set to EINVAL for case 3 while ENOTSUP for case 4 and 5.
  *
  * A module that registers a timeout_callback function can also be unblocked
  * using the `CLIENT UNBLOCK` command, which will trigger the timeout callback.

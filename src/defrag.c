@@ -733,11 +733,34 @@ static void dbKeysScanCallback(void *privdata, void *elemref) {
     server.stat_active_defrag_scanned++;
 }
 
+/* Defragment a client-set hashtable's structure, main tables, and any
+ * chained overflow buckets. Entries are borrowed client pointers and are not
+ * relocated. */
+static void defragPubsubClientSet(hashtable **clients_ref) {
+    hashtable *clients = *clients_ref;
+    hashtable *newclients = hashtableDefragTables(clients, activeDefragAlloc);
+    if (newclients) {
+        *clients_ref = newclients;
+        clients = newclients;
+    }
+    if (hashtableChainedBuckets(clients, 0) || hashtableChainedBuckets(clients, 1)) {
+        unsigned long cursor = 0;
+        do {
+            cursor = hashtableScanDefrag(clients,
+                                         cursor,
+                                         scanHashtableCallbackCountScanned,
+                                         NULL,
+                                         activeDefragAlloc,
+                                         HASHTABLE_SCAN_PREFETCH);
+        } while (cursor != 0);
+    }
+}
+
 /* Defrag scan callback for a pubsub channels hashtable. */
 static void defragPubsubScanCallback(void *privdata, void *elemref) {
     defragPubSubCtx *ctx = privdata;
     void **clients_ref = (void **)elemref;
-    hashtable *newclients, *clients = *clients_ref;
+    hashtable *clients = *clients_ref;
     robj *newchannel, *channel = *(robj **)hashtableMetadata(clients);
 
     /* Try to defrag the channel name. Besides the table and its subscribers, a
@@ -768,9 +791,51 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
         allocatorDefragFree(channel, allocation_size);
     }
 
-    /* Try to defrag the dictionary of clients that is stored as the value part. */
-    if ((newclients = hashtableDefragTables(clients, activeDefragAlloc)))
-        *clients_ref = newclients;
+    /* Try to defrag the hashtable of subscribed clients and any child buckets. */
+    defragPubsubClientSet((hashtable **)clients_ref);
+
+    server.stat_active_defrag_scanned++;
+}
+
+/* Defrag scan callback for server.pubsub_patterns (dictEntry of pattern robj -> clients hashtable). */
+static void defragPubsubPatternsCallback(void *privdata, void *elemref) {
+    UNUSED(privdata);
+    dictEntry **de_ref = (dictEntry **)elemref;
+    dictEntry *de = *de_ref;
+
+    dictEntry *newentry = activeDefragAlloc(de);
+    if (newentry) {
+        de = newentry;
+        *de_ref = newentry;
+    }
+
+    robj *pattern = de->key;
+    hashtable *clients = de->v.val;
+
+    /* Guard against pending copy-avoided replies referencing the pattern robj. */
+    int expected_refcount = (int)hashtableSize(clients) + 1;
+    serverAssert(pattern->refcount >= expected_refcount);
+    size_t allocation_size;
+    robj *newpattern = NULL;
+    if (pattern->refcount == expected_refcount)
+        newpattern = activeDefragStringObWithoutFree(pattern, &allocation_size);
+    if (newpattern) {
+        de->key = newpattern;
+        hashtableIterator iter;
+        hashtableInitIterator(&iter, clients, 0);
+        void *c;
+        while (hashtableNext(&iter, &c)) {
+            hashtable *client_patterns = ((client *)c)->pubsub_data->pubsub_patterns;
+            bool replaced = hashtableReplaceReallocatedEntry(client_patterns, pattern, newpattern);
+            serverAssert(replaced);
+        }
+        hashtableCleanupIterator(&iter);
+        allocatorDefragFree(pattern, allocation_size);
+    }
+
+    hashtable *newclients = clients;
+    defragPubsubClientSet(&newclients);
+    if (newclients != clients) de->v.val = newclients;
 
     server.stat_active_defrag_scanned++;
 }
@@ -973,6 +1038,162 @@ static doneStatus defragStagePubsubKvstore(monotime endtime, void *target, void 
                                     defragPubsubScanCallback, NULL, &ctx);
 }
 
+static doneStatus defragStagePubsubPatterns(monotime endtime, void *target, void *privdata) {
+    UNUSED(target);
+    UNUSED(privdata);
+    static unsigned long cursor = 0;
+    static bool tables_defragged = false;
+
+    if (endtime == 0) {
+        cursor = 0;
+        tables_defragged = false;
+        return DEFRAG_NOT_DONE;
+    }
+
+    if (!tables_defragged) {
+        dict *newd = hashtableDefragTables(server.pubsub_patterns, activeDefragAlloc);
+        if (newd) server.pubsub_patterns = newd;
+        tables_defragged = true;
+    }
+
+    unsigned int iterations = 0;
+    long long prev_defragged = server.stat_active_defrag_hits;
+    unsigned long long prev_scanned = server.stat_active_defrag_scanned;
+
+    while (true) {
+        cursor = hashtableScanDefrag(server.pubsub_patterns,
+                                     cursor,
+                                     defragPubsubPatternsCallback,
+                                     NULL,
+                                     activeDefragAlloc,
+                                     HASHTABLE_SCAN_EMIT_REF | HASHTABLE_SCAN_PREFETCH);
+        if (cursor == 0) return DEFRAG_DONE;
+
+        if (++iterations > 16 || server.stat_active_defrag_hits > prev_defragged ||
+            server.stat_active_defrag_scanned - prev_scanned > 64) {
+            if (getMonotonicUs() >= endtime) return DEFRAG_NOT_DONE;
+            iterations = 0;
+            prev_defragged = server.stat_active_defrag_hits;
+            prev_scanned = server.stat_active_defrag_scanned;
+        }
+    }
+}
+
+/* Incrementally defragment each client's Pub/Sub subscription structures.
+ * Walks server.clients_index by client ID so yielding across defrag ticks
+ * stays safe even if clients unsubscribe or disconnect while paused. */
+static doneStatus defragStagePubsubClients(monotime endtime, void *target, void *privdata) {
+    UNUSED(target);
+    UNUSED(privdata);
+    static bool has_cursor = false;
+    static uint64_t resume_client_id = 0;
+    static int table_idx = 0;
+    static unsigned long ht_cursor = 0;
+    static bool tables_defragged = false;
+
+    if (endtime == 0) {
+        has_cursor = false;
+        resume_client_id = 0;
+        table_idx = 0;
+        ht_cursor = 0;
+        tables_defragged = false;
+        return DEFRAG_NOT_DONE;
+    }
+
+    if (raxSize(server.clients_index) == 0) return DEFRAG_DONE;
+
+    unsigned int iterations = 0;
+    long long prev_defragged = server.stat_active_defrag_hits;
+    unsigned long long prev_scanned = server.stat_active_defrag_scanned;
+
+    raxIterator ri;
+    raxStart(&ri, server.clients_index);
+    if (!has_cursor) {
+        raxSeek(&ri, "^", NULL, 0);
+    } else {
+        uint64_t seek_id = htonu64(resume_client_id);
+        raxSeek(&ri, ">=", (unsigned char *)&seek_id, sizeof(seek_id));
+    }
+
+    while (raxNext(&ri)) {
+        client *c = ri.data;
+        if (!has_cursor || c->id != resume_client_id) {
+            has_cursor = true;
+            resume_client_id = c->id;
+            table_idx = 0;
+            ht_cursor = 0;
+            tables_defragged = false;
+        }
+
+        if (c->pubsub_data) {
+            if (!tables_defragged && table_idx == 0) {
+                ClientPubSubData *newpd = activeDefragAlloc(c->pubsub_data);
+                if (newpd) c->pubsub_data = newpd;
+            }
+
+            hashtable **tables[3] = {
+                &c->pubsub_data->pubsub_channels,
+                &c->pubsub_data->pubsubshard_channels,
+                &c->pubsub_data->pubsub_patterns,
+            };
+
+            while (table_idx < 3) {
+                hashtable **ht_ref = tables[table_idx];
+                if (!tables_defragged) {
+                    hashtable *newht = hashtableDefragTables(*ht_ref, activeDefragAlloc);
+                    if (newht) *ht_ref = newht;
+                    tables_defragged = true;
+                }
+
+                if (hashtableChainedBuckets(*ht_ref, 0) || hashtableChainedBuckets(*ht_ref, 1)) {
+                    while (true) {
+                        ht_cursor = hashtableScanDefrag(*ht_ref,
+                                                        ht_cursor,
+                                                        scanHashtableCallbackCountScanned,
+                                                        NULL,
+                                                        activeDefragAlloc,
+                                                        HASHTABLE_SCAN_PREFETCH);
+                        if (ht_cursor == 0) break;
+
+                        if (++iterations > 16 || server.stat_active_defrag_hits > prev_defragged ||
+                            server.stat_active_defrag_scanned - prev_scanned > 64) {
+                            if (getMonotonicUs() >= endtime) {
+                                raxStop(&ri);
+                                return DEFRAG_NOT_DONE;
+                            }
+                            iterations = 0;
+                            prev_defragged = server.stat_active_defrag_hits;
+                            prev_scanned = server.stat_active_defrag_scanned;
+                        }
+                    }
+                }
+
+                table_idx++;
+                ht_cursor = 0;
+                tables_defragged = false;
+            }
+        }
+
+        resume_client_id = c->id + 1;
+        table_idx = 0;
+        ht_cursor = 0;
+        tables_defragged = false;
+
+        if (++iterations > 16 || server.stat_active_defrag_hits > prev_defragged ||
+            server.stat_active_defrag_scanned - prev_scanned > 64) {
+            if (getMonotonicUs() >= endtime) {
+                raxStop(&ri);
+                return DEFRAG_NOT_DONE;
+            }
+            iterations = 0;
+            prev_defragged = server.stat_active_defrag_hits;
+            prev_scanned = server.stat_active_defrag_scanned;
+        }
+    }
+
+    raxStop(&ri);
+    return DEFRAG_DONE;
+}
 
 static doneStatus defragLuaScripts(monotime endtime, void *target, void *privdata) {
     UNUSED(target);
@@ -1246,8 +1467,10 @@ static void beginDefragCycle(void) {
 
     static getClientChannelsFnWrapper getClientPubSubChannelsFn = {getClientPubSubChannels};
     static getClientChannelsFnWrapper getClientPubSubShardChannelsFn = {getClientPubSubShardChannels};
+    addDefragStage(defragStagePubsubClients, NULL, NULL);
     addDefragStage(defragStagePubsubKvstore, server.pubsub_channels, &getClientPubSubChannelsFn);
     addDefragStage(defragStagePubsubKvstore, server.pubsubshard_channels, &getClientPubSubShardChannelsFn);
+    addDefragStage(defragStagePubsubPatterns, NULL, NULL);
 
     addDefragStage(defragLuaScripts, NULL, NULL);
     addDefragStage(defragModuleGlobals, NULL, NULL);

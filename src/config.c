@@ -2795,6 +2795,7 @@ static int updateWatchdogPeriod(const char **err) {
 
 static int updateAppendOnly(const char **err) {
     if (!server.aof_enabled && server.aof_state != AOF_OFF) {
+        replyBlockingSyncBeforeAofStop();
         stopAppendOnly();
     } else if (server.aof_enabled && server.aof_state == AOF_OFF) {
         if (startAppendOnly() == C_ERR) {

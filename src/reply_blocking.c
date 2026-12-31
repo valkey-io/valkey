@@ -1145,7 +1145,8 @@ static void freeClientsWaitingAck(reply_blocking_t *rb_state) {
 /* Make everything written so far durable before it is released. A forced
  * flush waits for an in-flight BIO write+fsync and writes the rest of the AOF
  * buffer; the fsync covers modes that would otherwise defer it (everysec).
- * With AOF off, stopAppendOnly() has already flushed and fsynced.
+ * With AOF off, updateAppendOnly() has already called
+ * replyBlockingSyncBeforeAofStop() before stopAppendOnly().
  * Returns C_OK if all buffered AOF data is written and fsynced, or C_ERR on
  * write or fsync failure. */
 static int syncAofBeforeRelease(void) {
@@ -1160,6 +1161,33 @@ static int syncAofBeforeRelease(void) {
         return C_ERR;
     }
     return C_OK;
+}
+
+/* Returns true if reply blocking currently holds any replies, deferred or
+ * post-commit tasks, uncommitted key/DB/function state, or an in-flight
+ * offloaded AOF flush. */
+static bool replyBlockingHoldsAnything(void) {
+    if (listLength(server.reply_blocking.clients_waiting_ack) > 0 || hasPendingDeferredTasks() ||
+        hasPendingUncommittedData() || hasUncommittedKeys() || anyDatabaseDirty() ||
+        server.reply_blocking.func_store_blocking_offset != -1 ||
+        server.reply_blocking.has_placeholder_responses || aofIOFlushInProgress()) {
+        return true;
+    }
+    for (int i = 0; i < POST_COMMIT_TASK_TYPE_MAX; i++) {
+        if (listLength(server.reply_blocking.tasks_waiting_ack[i]) > 0) return true;
+    }
+    return false;
+}
+
+/* Ensure writes held under reply blocking are durable before stopAppendOnly()
+ * closes the AOF and discards aof_buf/aof_retry_buf (for example during a
+ * combined CONFIG SET appendonly no appendfsync everysec, or an fsync error
+ * when stopping AOF). */
+void replyBlockingSyncBeforeAofStop(void) {
+    if (iAmPrimary() && replyBlockingHoldsAnything() && syncAofBeforeRelease() != C_OK) {
+        serverLog(LL_WARNING, "Can't persist AOF before stopping it while replies are held. Exiting...");
+        exit(1);
+    }
 }
 
 /* During the initial AOF rewrite (CONFIG SET appendonly yes, or an AOF restart
@@ -1352,15 +1380,8 @@ void replyBlockingReset(void) {
          * reply blocking was on, including a write with no reply (a module
          * timer) that is still in an offloaded flush, is released only once
          * the AOF is synced. */
-        bool holds_anything = listLength(server.reply_blocking.clients_waiting_ack) > 0 ||
-                              hasPendingDeferredTasks() || hasPendingUncommittedData() || hasUncommittedKeys() ||
-                              anyDatabaseDirty() || server.reply_blocking.func_store_blocking_offset != -1 ||
-                              server.reply_blocking.has_placeholder_responses || aofIOFlushInProgress();
-        for (int i = 0; i < POST_COMMIT_TASK_TYPE_MAX && !holds_anything; i++) {
-            if (listLength(server.reply_blocking.tasks_waiting_ack[i]) > 0) holds_anything = true;
-        }
         if (iAmPrimary()) {
-            if (holds_anything) replyBlockingResetPrimaryState(false);
+            if (replyBlockingHoldsAnything()) replyBlockingResetPrimaryState(false);
             /* Everything held was released, placeholders included. */
             server.reply_blocking.has_placeholder_responses = false;
             /* The replica send limit is the buffer tail again; queue replicas

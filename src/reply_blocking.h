@@ -186,6 +186,7 @@ typedef struct clientReplyBlockingState {
 void replyBlockingInit(void);
 void replyBlockingCleanup(void);
 void replyBlockingReset(void);
+void replyBlockingSyncBeforeAofStop(void);
 void replyBlockingClientInit(struct client *c);
 void replyBlockingClientReset(struct client *c);
 void replyBlockingClearPrimaryState(bool was_primary);

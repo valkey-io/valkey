@@ -164,6 +164,8 @@ This topic covers the different aspects of `valkey-cli`, starting from the simpl
 
 **`--json`**
 : Output in JSON format (default RESP3, use -2 if you want to use with RESP2).
+  Infinite and NaN doubles are printed as strings, such as `"inf"`, because
+  JSON numbers can't represent them.
 
 **`--quoted-json`**
 : Same as --json, but produce ASCII-safe quoted strings, not Unicode.

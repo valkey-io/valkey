@@ -332,6 +332,7 @@ start_server {tags {"cli logreqres:skip"}} {
     }
 
     test_tty_cli "Infinite doubles in JSON mode" {
+        test_defer {r del zinf}
         r del zinf
         r zadd zinf -inf a 1.5 b +inf c
         foreach mode {--json --quoted-json} {

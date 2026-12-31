@@ -2186,6 +2186,7 @@ start_server {tags {"scripting needs:debug external:skip"} overrides {enable-scr
         r write "*2\r\n\$4\r\neval\r\n\$[string length $code]\r\n$code\r\n"
         r flush
         set ret [r read]
+        assert_match "*<max output size reached!>*" $ret
         assert_lessthan [string length $ret] 2000000
         reconnect
         assert_equal [r ping] {PONG}
@@ -2213,6 +2214,7 @@ start_server {tags {"scripting needs:debug external:skip"} overrides {enable-scr
         r write "*2\r\n\$4\r\neval\r\n\$[string length $code]\r\n$code\r\n"
         r flush
         set ret [r read]
+        assert_match "*$marker*" $ret
         assert_lessthan [regexp -all $marker $ret] 3
 
         # The discarded array form does not spend the budget of the key=value form.

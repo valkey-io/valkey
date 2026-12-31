@@ -266,6 +266,17 @@ start_server {tags {"cli logreqres:skip"}} {
         assert_equal $unsub1\n$unsub2 [run_command $fd "unsubscribe ch1 ch2"]
     }
 
+    test_interactive_cli "EXEC with conditions ends the transaction state" {
+        r set k 42
+        foreach conditions {"ifeq k 42" "ifeq k 0" "bad"} {
+            assert_equal OK [run_command $fd "multi"]
+            assert_equal QUEUED [run_command $fd "get k"]
+            run_command $fd "exec $conditions"
+            # INFO is only printed raw outside a transaction.
+            assert_match "# Server*" [run_command $fd "info server"]
+        }
+    }
+
     test_tty_cli "Status reply" {
         assert_equal "OK" [run_cli set key bar]
         assert_equal "bar" [r get key]
@@ -938,5 +949,35 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         # Disable auth of server.
         assert_equal "OK" [run_command $fd "CONFIG SET requirepass \"\""]
         close_cli $fd
+    }
+}
+
+start_server {tags {"cli external:skip logreqres:skip"} overrides {enable-script-debug no}} {
+    test "valkey-cli --ldb does not run the script if SCRIPT DEBUG is not allowed" {
+        set scriptfile [write_tmpfile "return server.call('set', KEYS\[1\], 'bar')"]
+        test_defer [list file delete $scriptfile]
+        foreach opt {--ldb --ldb-sync-mode} {
+            catch {run_cli $opt --eval $scriptfile foo} err options
+            assert_match "CHILDSTATUS * 1" [dict get $options -errorcode]
+            assert_match "*Can't start debugging session: *enable-script-debug*" $err
+            assert_equal 0 [r exists foo]
+        }
+    }
+
+    test_interactive_cli "Refused SCRIPT DEBUG does not put the next EVAL in debug mode" {
+        assert_match "*enable-script-debug*" [run_command $fd "script debug yes"]
+        assert_equal "(integer) 1" [run_command $fd "eval \"return 1\" 0"]
+    }
+}
+
+start_server {tags {"cli external:skip tls:skip logreqres:skip"} overrides {enable-script-debug yes}} {
+    test_interactive_cli "Failed SCRIPT DEBUG keeps the debug mode set before" {
+        assert_equal "OK" [run_command $fd "script debug yes"]
+        assert_match "*No scripting engine found*" [run_command $fd "script debug yes nosuchengine"]
+        assert_match "*wrong number of arguments*" [run_command $fd "script debug"]
+        assert_match "*Use SCRIPT DEBUG YES/SYNC/NO*" [run_command $fd "script debug bogus"]
+        assert_match "*Stopped at 1*" [run_command $fd "eval \"return 1\" 0"]
+        # The EVAL reply is only printed if the CLI is in debug mode too.
+        assert_match "*(integer) 1" [run_command $fd "continue"]
     }
 }

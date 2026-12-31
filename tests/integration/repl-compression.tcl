@@ -295,7 +295,7 @@ start_server {tags {"repl"} overrides {save ""}} {
             # cron ticks so the raw replica deterministically receives a keepalive.
             $primary config set rdb-key-save-delay 2500000
 
-            set capture [socket $primary_host $primary_port]
+            set capture [::valkey::valkey_connect $primary_host $primary_port]
             fconfigure $capture -translation binary -buffering none
 
             puts -nonewline $capture "REPLCONF capa psync2 capa zstd capa lz4\r\n"
@@ -767,7 +767,7 @@ start_server {tags {"repl"} overrides {save ""}} {
                         } else {
                             fail "Replica did not buffer the main-channel stream"
                         }
-                        set ctl [socket 127.0.0.1 $fake_port]
+                        set ctl [::valkey::valkey_connect 127.0.0.1 $fake_port]
                         fconfigure $ctl -translation binary
                         puts -nonewline $ctl "RELEASE\r\n"
                         flush $ctl

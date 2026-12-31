@@ -1801,7 +1801,7 @@ start_server {tags {"scripting repl external:skip"}} {
 }
 
 if {$is_eval eq 1 && $script_compatibility_api == "redis"} {
-start_server {tags {"scripting external:skip"}} {
+start_server {tags {"scripting external:skip"} overrides {enable-script-debug yes}} {
     test {Test scripting debug smoke} {
         r script debug sync
         r eval {return 'hello'} 0
@@ -1809,7 +1809,7 @@ start_server {tags {"scripting external:skip"}} {
     }
 }
 
-start_server {tags {"scripting external:skip tls:skip"}} {
+start_server {tags {"scripting external:skip tls:skip"} overrides {enable-script-debug yes}} {
     test {Forked scripting debug session does not suspend save points} {
         set rd [valkey_deferring_client]
         $rd script debug yes
@@ -1830,7 +1830,7 @@ start_server {tags {"scripting external:skip tls:skip"}} {
     }
 }
 
-start_server {tags {"scripting external:skip tls:skip"}} {
+start_server {tags {"scripting external:skip tls:skip"} overrides {enable-script-debug yes}} {
     test {SCRIPT DEBUG on one client does not debug scripts of other clients} {
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
@@ -1992,7 +1992,7 @@ start_server {tags {"scripting external:skip tls:skip"}} {
     }
 }
 
-start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {appendonly yes}} {
+start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {appendonly yes enable-script-debug yes}} {
     test {Stopping AOF during a rewrite does not reap a forked scripting debug session} {
         r set foo bar
         r config set rdb-key-save-delay 10000000
@@ -2060,7 +2060,7 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
     }
 }
 
-start_server {tags {"scripting needs:debug external:skip"}} {
+start_server {tags {"scripting needs:debug external:skip"} overrides {enable-script-debug yes}} {
     test {Test scripting debug protocol parsing} {
         r script debug sync
         r eval {return 'hello'} 0

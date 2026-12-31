@@ -1374,6 +1374,7 @@ test "Raft proto: leader broadcasts transitions and unicasts REPL_OFFSETS_REQ re
         raft_reply_ae_ack $b [raft_recv_until $b "AE *"] 5000
         foreach fd [list $a $b] {raft_recv_until $fd "REPL_OFFSETS $b_id 5000"}
 
+        raft_reply_ae_ack $a [raft_recv_until $a "AE *"] 0
         raft_reply_ae_ack $b [raft_recv_until $b "AE *"] 6000
         raft_send $b "REPL_OFFSETS_REQ"
         set offsets [raft_recv_until $b "REPL_OFFSETS *$b_id 6000*"]

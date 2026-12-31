@@ -758,8 +758,8 @@ test "Raft: a reconnecting replica ranks behind its more up-to-date sibling" {
 
         # R2 misses NODE_FAIL until reconnecting. Give it time to compute its
         # rank before R3 takes over, without calling CLUSTER SHARDS.
-        R 2 DEBUG CLUSTER-FAILOVER-DELAY 500
-        R 3 DEBUG CLUSTER-FAILOVER-DELAY 1000
+        R 2 DEBUG CLUSTER-FAILOVER-DELAY 2500
+        R 3 DEBUG CLUSTER-FAILOVER-DELAY 3000
         set lines [count_log_lines -2]
         foreach i {0 2} {R $i DEBUG DISABLE-CLUSTER-RECONNECTION 1}
         R 0 DEBUG CLUSTERLINK KILL all $lagging

@@ -194,7 +194,9 @@ Other commands, including `SADD`, `SREM`, and `SETNX`, return 1 when the data ch
 
 ### Bulk strings
 A bulk string represents a single binary string.
-The string can be of any size, but by default, Valkey limits it to 512 MB (see the `proto-max-bulk-len` configuration directive).
+The maximum string size accepted by Valkey is controlled by the
+`proto-max-bulk-len` configuration directive (512 MB by default).
+Setting `proto-max-bulk-len` above the default is untested, so do so at your own risk.
 
 RESP encodes bulk strings in the following way:
 

@@ -61,6 +61,12 @@ extern "C" {
  */
 long long __wrap_aeCreateTimeEvent(aeEventLoop *eventLoop, long long milliseconds, aeTimeProc *proc, void *clientData, aeEventFinalizerProc *finalizerProc);
 int __wrap_fsyncFile(int fd);
+
+/* RDB load mocks: the event loop run by the load progress callback, and the
+ * RDB checker that a failed disk load runs (and exits). */
+void __wrap_processEventsWhileBlocked(void);
+int __wrap_redis_check_rdb_main(int argc, char **argv, FILE *fp);
+
 #undef protected
 #undef _Bool
 #undef typename

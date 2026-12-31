@@ -290,7 +290,22 @@ test {Migrate the last slot away from a node using valkey-cli} {
         exec $::VALKEY_CLI_BIN --cluster-yes --cluster add-node \
                      127.0.0.1:[srv -3 port] \
                      127.0.0.1:[srv 0 port]
-        
+
+        # Regression test for #6284: add-node must not return until every
+        # existing node already lists the new node (no handshake flag),
+        # so check immediately, without waiting for the cluster size.
+        set added_id [[valkey_client -3] CLUSTER MYID]
+        foreach idx {0 -1 -2} {
+            set found 0
+            foreach line [split [exec $::VALKEY_CLI_BIN -p [srv $idx port] CLUSTER NODES] "\n"] {
+                if {[lindex $line 0] eq $added_id} {
+                    set found 1
+                    assert {![string match *handshake* [lindex $line 2]]}
+                }
+            }
+            assert $found
+        }
+
         # First we wait for new node to be recognized by entire cluster
         wait_for_cluster_size 4
         

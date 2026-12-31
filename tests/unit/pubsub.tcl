@@ -596,13 +596,14 @@ start_server {tags {"pubsub network"}} {
 
 }
 
-start_server {tags {"pubsub network external:skip needs:debug"} overrides {key-load-delay 100 loading-process-events-interval-bytes 1024}} {
+start_server {tags {"pubsub network external:skip needs:debug"} overrides {key-load-delay 1000 loading-process-events-interval-bytes 1024}} {
     test {Publish to self inside MULTI during loading keeps the push after the EXEC reply} {
         r debug populate 20000 key 1000
         r save
         restart_server 0 false false 0
         set ri [valkey_client]
         test_defer {$ri close}
+        test_defer {$ri config set key-load-delay 0}
         wait_for_condition 50 10 {[status $ri loading] eq 1} else {
             fail "Server did not start loading"
         }

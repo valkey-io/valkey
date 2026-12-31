@@ -102,8 +102,6 @@ typedef struct RdmaXfer {
 
 typedef struct RdmaContext {
     connection *conn;
-    char *ip;
-    int port;
     long long keepalive_te; /* RDMA has no transport layer keepalive */
     struct ibv_pd *pd;
     struct rdma_event_channel *cm_channel;
@@ -252,7 +250,10 @@ static void rdmaMemoryFree(void *ptr, size_t size) {
 
 static void rdmaDestroyIoBuf(RdmaContext *ctx) {
     if (ctx->rx.mr) {
-        ibv_dereg_mr(ctx->rx.mr);
+        int ret = ibv_dereg_mr(ctx->rx.mr);
+        if (ret) {
+            serverLog(LL_WARNING, "RDMA: failed to deregister receive MR: %s (%d)", strerror(ret), ret);
+        }
         ctx->rx.mr = NULL;
     }
 
@@ -260,7 +261,10 @@ static void rdmaDestroyIoBuf(RdmaContext *ctx) {
     ctx->rx.addr = NULL;
 
     if (ctx->tx.mr) {
-        ibv_dereg_mr(ctx->tx.mr);
+        int ret = ibv_dereg_mr(ctx->tx.mr);
+        if (ret) {
+            serverLog(LL_WARNING, "RDMA: failed to deregister send MR: %s (%d)", strerror(ret), ret);
+        }
         ctx->tx.mr = NULL;
     }
 
@@ -268,7 +272,10 @@ static void rdmaDestroyIoBuf(RdmaContext *ctx) {
     ctx->tx.addr = NULL;
 
     if (ctx->cmd_mr) {
-        ibv_dereg_mr(ctx->cmd_mr);
+        int ret = ibv_dereg_mr(ctx->cmd_mr);
+        if (ret) {
+            serverLog(LL_WARNING, "RDMA: failed to deregister command MR: %s (%d)", strerror(ret), ret);
+        }
         ctx->cmd_mr = NULL;
     }
 
@@ -391,15 +398,24 @@ static void rdmaReleaseResource(struct rdma_cm_id *cm_id) {
     rdmaDestroyIoBuf(ctx);
 
     if (ctx->cq) {
-        ibv_destroy_cq(ctx->cq);
+        int ret = ibv_destroy_cq(ctx->cq);
+        if (ret) {
+            serverLog(LL_WARNING, "RDMA: failed to destroy CQ: %s (%d)", strerror(ret), ret);
+        }
     }
 
     if (ctx->comp_channel) {
-        ibv_destroy_comp_channel(ctx->comp_channel);
+        int ret = ibv_destroy_comp_channel(ctx->comp_channel);
+        if (ret) {
+            serverLog(LL_WARNING, "RDMA: failed to destroy completion channel: %s (%d)", strerror(ret), ret);
+        }
     }
 
     if (ctx->pd) {
-        ibv_dealloc_pd(ctx->pd);
+        int ret = ibv_dealloc_pd(ctx->pd);
+        if (ret) {
+            serverLog(LL_WARNING, "RDMA: failed to deallocate PD: %s (%d)", strerror(ret), ret);
+        }
     }
 }
 
@@ -524,7 +540,9 @@ static inline void rdmaDelKeepalive(aeEventLoop *el, RdmaContext *ctx) {
 static int rdmaHandleDisconnect(aeEventLoop *el, struct rdma_cm_event *ev) {
     struct rdma_cm_id *cm_id = ev->id;
     RdmaContext *ctx = cm_id->context;
+    if (!ctx) return C_OK; /* Listener event. */
     connection *conn = ctx->conn;
+    if (!conn) return C_OK;
     rdma_connection *rdma_conn = (rdma_connection *)conn;
 
     rdmaDelKeepalive(el, ctx);
@@ -672,7 +690,6 @@ pollcq:
 static int connRdmaAccept(connection *conn, ConnectionCallbackFunc accept_handler) {
     rdma_connection *rdma_conn = (rdma_connection *)conn;
     struct rdma_cm_id *cm_id = rdma_conn->cm_id;
-    RdmaContext *ctx = cm_id->context;
     struct ibv_device_attr device_attr;
     int ret = C_OK;
 
@@ -690,7 +707,6 @@ static int connRdmaAccept(connection *conn, ConnectionCallbackFunc accept_handle
     }
 
     conn->iovcnt = min(device_attr.max_sge, IOV_MAX);
-    ctx->conn = conn; /* save conn into RdmaContext */
 
     return ret;
 }
@@ -709,6 +725,8 @@ static connection *connCreateAcceptedRdma(int fd, void *priv) {
     rdma_conn->c.fd = fd;
     rdma_conn->c.state = CONN_STATE_ACCEPTING;
     rdma_conn->cm_id = priv;
+    RdmaContext *ctx = rdma_conn->cm_id->context;
+    ctx->conn = &rdma_conn->c;
     /* The comp channel fd should be always non block */
     connNonBlock(&rdma_conn->c);
 
@@ -765,16 +783,13 @@ static long long rdmaKeepaliveTimeProc(struct aeEventLoop *el, long long id, voi
 
     UNUSED(el);
     UNUSED(id);
-    if (conn->state != CONN_STATE_CONNECTED) {
-        return AE_NOMORE;
+    if (conn && conn->state == CONN_STATE_CONNECTED) {
+        cmd.keepalive.opcode = htons(Keepalive);
+        if (rdmaSendCommand(ctx, cm_id, &cmd) == C_OK) return VALKEY_RDMA_KEEPALIVE_MS;
     }
 
-    cmd.keepalive.opcode = htons(Keepalive);
-    if (rdmaSendCommand(ctx, cm_id, &cmd) != C_OK) {
-        return AE_NOMORE;
-    }
-
-    return VALKEY_RDMA_KEEPALIVE_MS;
+    ctx->keepalive_te = AE_ERR;
+    return AE_NOMORE;
 }
 
 static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *ev, char *ip, size_t ip_len, int *port) {
@@ -800,15 +815,15 @@ static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *e
     }
 
     ctx = zcalloc(sizeof(RdmaContext));
-    ctx->ip = zstrdup(ip);
-    ctx->port = *port;
+    cm_id->context = ctx;
     ctx->keepalive_te = aeCreateTimeEvent(el, VALKEY_RDMA_KEEPALIVE_MS, rdmaKeepaliveTimeProc, cm_id, NULL);
     if (ctx->keepalive_te == AE_ERR) {
-        return C_ERR;
+        serverRdmaError(err, "RDMA: create keepalive timer failed");
+        goto free_rdma;
     }
 
-    cm_id->context = ctx;
     if (rdmaCreateResource(ctx, cm_id) == C_ERR) {
+        serverRdmaError(err, "RDMA: create resources failed");
         goto free_rdma;
     }
 
@@ -821,10 +836,11 @@ static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *e
     return C_OK;
 
 free_rdma:
-    rdmaReleaseResource(cm_id);
-    /* reject connect request if hitting error */
     rdma_reject(cm_id, NULL, 0);
-
+    rdmaDelKeepalive(el, ctx);
+    rdmaReleaseResource(cm_id);
+    cm_id->context = NULL;
+    zfree(ctx);
     return C_ERR;
 }
 
@@ -847,6 +863,7 @@ static rdma_listener *rdmaFdToListener(connListener *listener, int fd) {
 static int
 rdmaAccept(aeEventLoop *el, connListener *listener, char *err, int fd, char *ip, size_t ip_len, int *port, void **priv) {
     struct rdma_cm_event *ev;
+    struct rdma_cm_id *rejected_id = NULL;
     enum rdma_cm_event_type ev_type;
     int ret = C_OK;
     rdma_listener *rdma_listener;
@@ -873,6 +890,8 @@ rdmaAccept(aeEventLoop *el, connListener *listener, char *err, int fd, char *ip,
             RdmaContext *ctx = (RdmaContext *)ev->id->context;
             *priv = ev->id;
             ret = ctx->comp_channel->fd;
+        } else {
+            rejected_id = ev->id;
         }
         break;
 
@@ -904,6 +923,10 @@ rdmaAccept(aeEventLoop *el, connListener *listener, char *err, int fd, char *ip,
         return ANET_ERR;
     }
 
+    /* rdma_destroy_id waits for outstanding events to be acknowledged. */
+    if (rejected_id && rdma_destroy_id(rejected_id)) {
+        serverLog(LL_WARNING, "RDMA: failed to destroy rejected CM ID: %s", strerror(errno));
+    }
     return ret;
 }
 
@@ -1271,6 +1294,7 @@ static void connRdmaClose(connection *conn) {
     }
 
     if (!cm_id) {
+        zfree(conn);
         return;
     }
 
@@ -1278,7 +1302,9 @@ static void connRdmaClose(connection *conn) {
     rdmaDelKeepalive(server.el, ctx);
     rdma_disconnect(cm_id);
     rdmaReleaseResource(cm_id);
-    rdma_destroy_id(cm_id);
+    if (rdma_destroy_id(cm_id)) {
+        serverLog(LL_WARNING, "RDMA: failed to destroy connection CM ID: %s", strerror(errno));
+    }
     if (ctx->cm_channel) {
         aeDeleteFileEvent(server.el, ctx->cm_channel->fd, AE_READABLE);
         rdma_destroy_event_channel(ctx->cm_channel);
@@ -1592,7 +1618,9 @@ static int rdmaServer(char *err, int port, char *bindaddr, int af, rdma_listener
     }
 
 error:
-    if (listen_cmid) rdma_destroy_id(listen_cmid);
+    if (listen_cmid && rdma_destroy_id(listen_cmid)) {
+        serverLog(LL_WARNING, "RDMA: failed to destroy listener CM ID on setup error: %s", strerror(errno));
+    }
     if (listen_channel) rdma_destroy_event_channel(listen_channel);
     ret = ANET_ERR;
 
@@ -1676,7 +1704,9 @@ static void connRdmaCloseListener(connListener *listener) {
         aeDeleteFileEvent(server.el, listener->fd[i], AE_READABLE);
         listener->fd[i] = -1;
         struct rdma_listener *rdma_listener = &rdma_listeners[i];
-        rdma_destroy_id(rdma_listener->cm_id);
+        if (rdma_destroy_id(rdma_listener->cm_id)) {
+            serverLog(LL_WARNING, "RDMA: failed to destroy listener CM ID: %s", strerror(errno));
+        }
         rdma_destroy_event_channel(rdma_listener->cm_channel);
     }
 

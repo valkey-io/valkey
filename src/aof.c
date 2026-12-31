@@ -2706,7 +2706,7 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
 /* Tracks the replication offset recorded in the AOF while loading it. The offset
  * in a header applies once the last byte of its block is loaded, and it can only
  * be restored if nothing else is loaded after that block. */
-typedef struct {
+typedef struct aofReplTracker {
     int valid;                           /* The data loaded so far ends where rsi was recorded. */
     rdbSaveInfo rsi;                     /* Replication ID, offset and stream DB at that point. */
     char replid[CONFIG_RUN_ID_SIZE + 1]; /* Last replication ID in the current file. */

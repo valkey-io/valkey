@@ -16,7 +16,6 @@ extern "C" {
 
 /* Wrapper function declarations for accessing static intset.c internals */
 uint8_t testOnlyIntsetValueEncoding(int64_t v);
-int64_t testOnlyIntsetGetEncoded(intset *is, int pos, uint8_t enc);
 int64_t testOnlyIntsetGet(intset *is, int pos);
 uint8_t testOnlyIntsetSearch(intset *is, int64_t value, uint32_t *pos);
 }

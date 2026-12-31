@@ -73,6 +73,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
 
     test {Scripts in a transaction do not change the slot of later commands} {
         r 0 flushall
+        test_defer {r 0 flushall}
         r 0 multi
         # The first script leaves the slot at -1, so the second one is free
         # to touch {b} and leave its slot behind for the SET.
@@ -90,6 +91,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
 
     test {Scripts in a keyless transaction may each write their own slot} {
         r 0 flushall
+        test_defer {r 0 flushall}
         r 0 multi
         # No queued command declares a key, so each script starts from no slot,
         # the same as when it runs outside a transaction.
@@ -107,6 +109,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
 
     test {Keyless commands after a script in a transaction hash their own keys} {
         r 0 flushall
+        test_defer {r 0 flushall}
         r 0 multi
         # The script leaves the slot of {b} behind, DEBUG POPULATE declares no key.
         r 0 eval {#!lua
@@ -121,6 +124,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
 
     test {Functions in a transaction do not change the slot of later commands} {
         r 0 flushall
+        test_defer {r 0 flushall}
         r 0 function load REPLACE {#!lua name=txslot
             server.register_function('keyless', function() return server.call('ping') end)
             server.register_function('getb', function() return server.call('get', '{b}x') end)

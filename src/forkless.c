@@ -4,6 +4,8 @@
 #include "mutexqueue.h"
 #include "rdb.h"
 #include "bio.h"
+#include "module.h"
+#include "cluster_migrateslots.h"
 
 static const void *PROCESS_COMPLETE_ITEM = (void *)-1;
 static const int SNAPSHOT_FILE_CLOSE_MONITOR_INTERVAL_MS = 200;
@@ -881,6 +883,23 @@ void forklessSaveCancelReplicaSync(void) {
     forklessSaveCancel();
 }
 
+/* Why a forkless save can't be used right now, for any save or sync. */
+forklessFallbackReason forklessSaveFallbackReason(void) {
+    if (!moduleAllModulesHandleForkless()) return FORKLESS_FALLBACK_MODULE;
+    /* A forkless save currently doesn't include slot import state or importing keys. */
+    if (clusterIsAnySlotImporting()) return FORKLESS_FALLBACK_SLOT_IMPORT;
+    return FORKLESS_FALLBACK_NONE;
+}
+
+/* Why a forkless save can't serve a sync cohort, on top of the reasons in
+ * forklessSaveFallbackReason(). */
+forklessFallbackReason forklessSyncFallbackReason(int socket_target, int req, int mincapa, compressionAlgo compr) {
+    if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) return FORKLESS_FALLBACK_EXCLUDE_DATA;
+    if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) return FORKLESS_FALLBACK_MISSING_INBAND_REPL;
+    if (compr != ALGO_NONE) return FORKLESS_FALLBACK_COMPRESSION;
+    return FORKLESS_FALLBACK_NONE;
+}
+
 int isForklessSaveInProgress(void) {
     return server.cur_bgsave_type == RDB_BGSAVE_TYPE_FORKLESS;
 }
@@ -1042,8 +1061,8 @@ int forklessSaveToSockets(int req, int rdbver) {
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
         serverAssert(c->repl_data);
-        if (c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END &&
-            isReplicaInCohort(c, req, rdbver, ALGO_NONE)) {
+        replCohortKey cohort_key = {req, rdbver, ALGO_NONE};
+        if (c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END && isReplicaInCohort(c, &cohort_key)) {
             client_ids = sdscatprintf(client_ids, " %s (client %llu)", replicationGetReplicaName(c),
                                       (unsigned long long)c->id);
             listAddNodeTail(saveInfo->u.repl.clients, c);

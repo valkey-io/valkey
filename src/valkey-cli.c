@@ -2392,16 +2392,6 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                           !strcasecmp(command, "sunsubscribe"));
     if (!strcasecmp(command, "sync") || !strcasecmp(command, "psync")) config.replica_mode = 1;
 
-    /* When the user manually calls SCRIPT DEBUG, set up the activation of
-     * debugging mode on the next eval if needed. */
-    if (argc == 3 && !strcasecmp(argv[0], "script") && !strcasecmp(argv[1], "debug")) {
-        if (!strcasecmp(argv[2], "yes") || !strcasecmp(argv[2], "sync")) {
-            config.enable_ldb_on_eval = 1;
-        } else {
-            config.enable_ldb_on_eval = 0;
-        }
-    }
-
     /* Actually activate LDB on EVAL if needed. */
     if (!strcasecmp(command, "eval") && config.enable_ldb_on_eval) {
         config.eval_ldb = 1;
@@ -2476,6 +2466,14 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 }
             }
 
+            /* When the user manually calls SCRIPT DEBUG, set up the activation of
+             * debugging mode on the next eval if needed. On error, the server
+             * keeps its previous mode, so keep ours too. */
+            if (argc == 3 && !strcasecmp(argv[0], "script") && !strcasecmp(argv[1], "debug") &&
+                config.last_cmd_type != VALKEY_REPLY_ERROR) {
+                config.enable_ldb_on_eval = !strcasecmp(argv[2], "yes") || !strcasecmp(argv[2], "sync");
+            }
+
             /* Store database number when SELECT was successfully executed. */
             if (!strcasecmp(command, "select") && argc == 2 && config.last_cmd_type != VALKEY_REPLY_ERROR) {
                 config.conn_info.input_dbnum = config.dbnum = atoi(argv[1]);
@@ -2486,7 +2484,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 config.in_multi = 1;
                 config.pre_multi_dbnum = config.dbnum;
                 cliRefreshPrompt();
-            } else if (!strcasecmp(command, "exec") && argc == 1 && config.in_multi) {
+            } else if (!strcasecmp(command, "exec") && config.in_multi) {
                 config.in_multi = 0;
                 if (config.last_cmd_type == VALKEY_REPLY_ERROR || config.last_cmd_type == VALKEY_REPLY_NIL) {
                     config.conn_info.input_dbnum = config.dbnum = config.pre_multi_dbnum;
@@ -3587,7 +3585,13 @@ static int evalMode(int argc, char **argv) {
                 context,
                 config.eval_ldb_sync ? "SCRIPT DEBUG sync %s" : "SCRIPT DEBUG yes %s",
                 engine_name ? engine_name : "");
-            if (reply) freeReplyObject(reply);
+            /* Don't run the script if it can't be debugged, since it would
+             * run normally and its changes would be retained. */
+            if (reply == NULL || reply->type == VALKEY_REPLY_ERROR) {
+                fprintf(stderr, "Can't start debugging session: %s\n", reply ? reply->str : context->errstr);
+                exit(1);
+            }
+            freeReplyObject(reply);
         }
 
         if (engine_name) {

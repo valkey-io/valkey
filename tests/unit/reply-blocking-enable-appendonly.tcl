@@ -46,6 +46,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly no ap
         # Crash before the initial rewrite completes (kill its child too).
         set kids {}
         catch {set kids [exec pgrep -P $node_pid]}
+        mark_sigkilled_server
         exec kill -9 $node_pid
         foreach k $kids { catch {exec kill -9 $k} }
         wait_for_condition 100 50 {

@@ -278,7 +278,7 @@ int geoGetPointsInRange(robj *zobj, double min, double max, GeoShape *shape, geo
     /* That's: min <= val < max */
     zrangespec range = {.min = min, .max = max, .minex = 0, .maxex = 1};
     size_t origincount = ga->used;
-    if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
+    if (objectGetEncoding(zobj) == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = objectGetVal(zobj);
         unsigned char *eptr, *sptr;
         unsigned char *vstr = NULL;
@@ -309,7 +309,7 @@ int geoGetPointsInRange(robj *zobj, double min, double max, GeoShape *shape, geo
             if (ga->used && limit && ga->used >= limit) break;
             zzlNext(zl, &eptr, &sptr);
         }
-    } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
+    } else if (objectGetEncoding(zobj) == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(zobj);
         OrderedIndexIterator iter;
         orderedIndexInitIterator(&iter, zs->oi);
@@ -990,7 +990,7 @@ void geohashCommand(client *c) {
      * missing elements. */
     size_t count = c->argc - 2;
     addReplyArrayLen(c, count);
-    if (zobj && zobj->encoding == OBJ_ENCODING_BTREE && count > 1) {
+    if (zobj && objectGetEncoding(zobj) == OBJ_ENCODING_BTREE && count > 1) {
         zset *zs = objectGetVal(zobj);
         geohashReplyWithHashtable(c, zs->ht, c->argv + 2, count);
         return;
@@ -1066,7 +1066,7 @@ void geoposCommand(client *c) {
     /* Reply in request order, using null arrays for missing elements. */
     size_t count = c->argc - 2;
     addReplyArrayLen(c, count);
-    if (zobj && zobj->encoding == OBJ_ENCODING_BTREE && count > 1) {
+    if (zobj && objectGetEncoding(zobj) == OBJ_ENCODING_BTREE && count > 1) {
         zset *zs = objectGetVal(zobj);
         geoposReplyWithHashtable(c, zs->ht, c->argv + 2, count);
         return;

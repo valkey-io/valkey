@@ -2,7 +2,7 @@
 # Runs the part of a CI test step that test-impact analysis selected for a pull request.
 #   run_selected.sh tcl  [runtest args...]   # in place of ./runtest [args]
 #   run_selected.sh unit                     # in place of make test-unit
-# TIA_RUN_ALL=false and TIA_TESTS (the selected test ids, space separated: tests/unit/foo.tcl,
+# TIA_RUN_ALL=false and TIA_TESTS (the selected test ids, one per line: tests/unit/foo.tcl,
 # src/unit/test_foo.cpp) narrow the run; anything else -- not a pull request, the analysis switched
 # off or failed, a change it can't bound -- runs the whole suite, exactly as before.
 # TIA_RUNTEST: the runtest to use (./runtest by default).
@@ -14,7 +14,8 @@ if [ "${TIA_RUN_ALL:-true}" != false ]; then
     unit) exec make test-unit ;;
   esac
 fi
-read -r -a ids <<< "${TIA_TESTS:-}"
+# one id per line: a test file's name may hold a space
+ids=(); while IFS= read -r id; do [ -n "$id" ] && ids+=("$id"); done <<< "${TIA_TESTS:-}"
 case $kind in
   tcl)
     files=(); for id in ${ids[@]+"${ids[@]}"}; do case $id in tests/*.tcl) files+=("$id") ;; esac; done

@@ -188,11 +188,7 @@ start_server {tags {"protocol network"}} {
     foreach seq [list "\x00" "*\x00" "$\x00" "*1\r\n$\x00"] {
         incr c
         test "Protocol desync regression test #$c" {
-            if {$::tls} {
-                set s [::tls::socket [srv 0 host] [srv 0 port]]
-            } else {
-                set s [socket [srv 0 host] [srv 0 port]]
-            }
+            set s [::valkey::valkey_connect [srv 0 host] [srv 0 port] $::tls]
             fconfigure $s -translation binary
             puts -nonewline $s $seq
             # PROTO_INLINE_MAX_SIZE is hardcoded in Valkey code to 64K. doing the same here 
@@ -495,11 +491,7 @@ start_server {tags {"regression"}} {
 start_server {tags {"regression needs:debug"} overrides {io-threads 2 io-threads-always-active yes}} {
 
     test "Stale argc with DONT_PARSE should not crash" {
-        if {$::tls} {
-            set fd [::tls::socket [srv 0 host] [srv 0 port]]
-        } else {
-            set fd [socket [srv 0 host] [srv 0 port]]
-        }
+        set fd [::valkey::valkey_connect [srv 0 host] [srv 0 port] $::tls]
         fconfigure $fd -translation binary -buffering full
 
         # Get client ID.

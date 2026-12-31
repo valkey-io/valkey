@@ -1751,7 +1751,10 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             wait_for_migration 2 0
             assert_match "1" [R 2 CLUSTER COUNTKEYSINSLOT 0]
 
-            # Cleanup for the next test
+            # Cleanup for the next test. Nodes 1 and 2 share a config epoch
+            # until one of them takes a higher one, which node 0 must know of
+            # or its claim to the slot can lose to node 2's new epoch.
+            wait_for_config_epoch_propagation
             assert_match "OK" [R 2 FLUSHDB SYNC]
             assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $node0_id]
             wait_for_migration 0 0

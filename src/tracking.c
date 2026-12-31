@@ -399,6 +399,13 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
     if (!raxFind(TrackingTable, key, keylen, &result)) return;
     rax *ids = result;
 
+    /* If the client that modified the key is tracking it in NOLOOP mode, it
+     * gets no invalidation message for its own write, but it is still
+     * tracking the key: its registration must survive this invalidation, or
+     * a later write by another client will never invalidate its cache. */
+    uint64_t noloop_id = 0;
+    int keep_noloop = 0;
+
     raxIterator ri;
     raxStart(&ri, ids);
     raxSeek(&ri, "^", NULL, 0);
@@ -418,6 +425,8 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
         /* If the client enabled the NOLOOP mode, don't send notifications
          * about keys changed by the client itself. */
         if (target->flag.tracking_noloop && target == server.current_client) {
+            keep_noloop = 1;
+            noloop_id = id;
             continue;
         }
 
@@ -432,6 +441,19 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
         }
     }
     raxStop(&ri);
+
+    if (keep_noloop) {
+        /* Replace the key's client set with just the NOLOOP writer, whose
+         * registration survives its own write (see above). Every other
+         * client was invalidated and drops out, as before. */
+        rax *remaining = raxNew();
+        raxInsert(remaining, (unsigned char *)&noloop_id, sizeof(noloop_id), NULL, NULL);
+        TrackingTableTotalItems -= raxSize(ids);
+        TrackingTableTotalItems += 1;
+        raxFree(ids);
+        raxInsert(TrackingTable, (unsigned char *)key, keylen, remaining, NULL);
+        return;
+    }
 
     /* Free the tracking table: we'll create the radix tree and populate it
      * again if more keys will be modified in this caching slot. */

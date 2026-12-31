@@ -139,6 +139,16 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert {$keys eq {otherkey1{t} otherkey2{t}}}
     }
 
+    test {Tracking NOLOOP client stays tracked after writing its own key} {
+        r CLIENT TRACKING off
+        r CLIENT TRACKING on REDIRECT $redir_id NOLOOP
+        r GET loopkey2{t}
+        r SET loopkey2{t} 1 ; # Own write: no invalidation, but the registration must survive
+        $rd_sg SET loopkey2{t} 2; # Another client's write: we should get this
+        set keys [lsort [lindex [$rd_redirection read] 2]]
+        assert {$keys eq {loopkey2{t}}}
+    }
+
     test {Tracking NOLOOP mode in BCAST mode works} {
         r CLIENT TRACKING off
         r CLIENT TRACKING on BCAST REDIRECT $redir_id NOLOOP

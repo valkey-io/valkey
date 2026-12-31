@@ -70,3 +70,5 @@ Follow these steps to avoid downtime.
 * Once you confirm that the primary is no longer receiving any queries (you can check this using the `MONITOR` command), elect the replica to primary using the `REPLICAOF NO ONE` command, and then shut down your primary.
 
 If you are using [Valkey Sentinel](sentinel.md) or [Valkey Cluster](cluster-tutorial.md), the simplest way to upgrade to newer versions is to upgrade one replica after the other. Then you can perform a manual failover to promote one of the upgraded replicas to primary, and finally promote the last replica.
+
+To downgrade a standalone instance, follow the same steps with the older version on the new instance. With Sentinel or Cluster, add replicas running the older version and fail over to one of them, as described for Cluster in [Upgrade nodes in a Valkey Cluster](cluster-tutorial.md#upgrade-nodes-in-a-valkey-cluster). With Sentinel, first set `replica-priority 0` on the newer replicas so that Sentinel promotes an older one, and check which node was promoted before you remove the newer ones. See [Rolling downgrades](releases.md#rolling-downgrades) for when this is supported.

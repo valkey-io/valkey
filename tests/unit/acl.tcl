@@ -1752,3 +1752,41 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags
         }
     }
 }
+
+# OPENSSL_CONF here selects a provider that cannot compute SHA-256. Only a TLS
+# build against OpenSSL 3 routes password hashing through a provider; any other
+# build keeps the bundled SHA-256 and ignores this file.
+set ::env(OPENSSL_CONF) [file normalize "tests/assets/openssl-null-provider.cnf"]
+start_server {tags {"acl external:skip tls:skip"}} {
+    # ACL GENPASS draws its bytes from the same provider, so whether it works
+    # tells us whether this build routes crypto through one at all.
+    if {![catch {r ACL GENPASS}]} {
+        if {$::verbose} { puts "Skipping provider denial tests: build does not use OpenSSL 3 providers." }
+    } else {
+        # SHA-256 of "old-pass", from "printf %s old-pass | sha256sum".
+        set oldhash "9dd64b7de7f1f9339f5e58406bdb07c2c77edfef885b842a630c87f4a8824063"
+
+        test {A failed CONFIG SET requirepass keeps the default user's password} {
+            r ACL SETUSER admin on nopass ~* &* +@all
+            r AUTH admin anything
+            r ACL SETUSER default resetpass #$oldhash
+
+            assert_error "*could not be hashed*" {r CONFIG SET requirepass new-pass}
+
+            set u [r ACL GETUSER default]
+            assert_equal $oldhash [dict get $u passwords]
+            assert_equal 0 [string match "*nopass*" [dict get $u flags]]
+        }
+
+        test {Unauthenticated clients are still refused after that failure} {
+            set rr [valkey [srv "host"] [srv "port"] 0 $::tls]
+            assert_error "*NOAUTH*" {$rr PING}
+            $rr close
+        }
+
+        test {requirepass can be cleared even when the provider cannot hash} {
+            assert_equal OK [r CONFIG SET requirepass ""]
+        }
+    }
+}
+unset ::env(OPENSSL_CONF)

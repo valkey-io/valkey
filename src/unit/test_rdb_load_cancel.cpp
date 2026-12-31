@@ -75,6 +75,7 @@ class RdbLoadCancelTest : public ::testing::Test {
             dictRelease(db->blocking_keys_unblock_on_nokey);
             dictRelease(db->ready_keys);
             dictRelease(db->watched_keys);
+            hashtableRelease(db->uncommitted_keys);
             zfree(db);
         }
         zfree(server.db);

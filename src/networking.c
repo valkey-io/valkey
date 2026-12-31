@@ -1799,6 +1799,9 @@ void commitDeferredReplyBuffer(client *c, int skip_if_blocked) {
     if (skip_if_blocked && c->flag.blocked) return;
 
     if (!isDeferredReplyEnabled(c) || (c->deferred_reply && listLength(c->deferred_reply) == 0)) {
+        /* Pushes deferred while the buffer is on are charged to it but wait in
+         * the pending push list, which is joined into c->reply. */
+        if (isDeferredReplyEnabled(c)) c->reply_bytes += c->deferred_reply_bytes;
         resetDeferredReplyBuffer(c);
         return;
     }

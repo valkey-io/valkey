@@ -56,6 +56,25 @@ start_server {tags {"modules logreqres:skip"}} {
         assert_equal {first {a b}} [$rd read]
     }
 
+    test {Push deferred while the deferred reply buffer is empty is counted in the client's output} {
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd hello 3
+        $rd read
+        $rd client id
+        set id [$rd read]
+        $rd subscribe keymissch
+        $rd read
+
+        # The module publishes from GETDEL's key miss notification, before GETDEL
+        # adds its reply, so the push is charged to the empty deferred reply buffer.
+        r deferred_reply.publish_keymiss keymissch
+        $rd getdel nosuchkey
+        assert_equal {} [$rd read]
+        assert_equal {message keymissch nosuchkey} [$rd read]
+        assert_match {* omem=0 *} [r client list id $id]
+    }
+
     test "Unload the module - deferred_reply" {
         assert_equal {OK} [r module unload deferred_reply]
     }

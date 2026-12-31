@@ -51,9 +51,8 @@ jobs:
             [ -f "$f" ] || { echo "::error::no $f: coverage doesn't reach it"; exit 1; }
           done
       - name: Record coverage
-        uses: FalkorDB/auryn-test-impact@462a97ae73e6e697cc7a606d201c4cfdad04e4e0 # v1.9.0
+        uses: FalkorDB/auryn-test-impact@ae87c3c411655c6887e959f4822abe93289dd9b8 # v1.18.1
         with:
-          auryn-version: 1.9.5
           default-branch: unstable
           graph: valkey
       - name: Keep the logs of tests that failed while recording

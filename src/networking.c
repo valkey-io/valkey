@@ -3701,7 +3701,7 @@ void handleQbLimitReached(client *c) {
     if (server.hide_user_data_from_log) {
         serverLog(LL_WARNING, "Closing client that reached max query buffer length: %s", ci);
     } else {
-        bytes = sdscatrepr(bytes, c->querybuf, 64);
+        bytes = sdscatrepr(bytes, c->querybuf, min(sdslen(c->querybuf), 64));
         serverLog(LL_WARNING, "Closing client that reached max query buffer length: %s (qbuf initial bytes: %s)", ci,
                   bytes);
     }
@@ -4612,6 +4612,12 @@ int processPendingCommandAndInputBuffer(client *c) {
      * blocked client as well */
     if (c->flag.close_asap) return C_ERR;
     if (c->flag.pending_command) {
+        /* A completed I/O read may already have parsed a replicated command.
+         * Defer it to the normal loop, where the reprocessing queue is drained. */
+        if (ProcessingEventsWhileBlocked && isInsideYieldingLongCommand() && isReplicatedClient(c)) {
+            queueClientForReprocessing(c);
+            return C_OK;
+        }
         if (processCommandAndResetClient(c) == C_ERR) {
             return C_ERR;
         }
@@ -7503,48 +7509,12 @@ void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv)
     backupAndUpdateClientArgv(c, new_argc, new_argv);
 }
 
-size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, int slot, size_t available) {
-    return upsertPayloadHeader(buf, bufpos, last_header, type, len, slot, 0, available);
-}
-
-int testOnlyIsCopyAvoidPreferred(client *c, robj *obj) {
-    return isCopyAvoidPreferred(c, obj);
-}
-
-size_t testOnlyAddReplyPayloadToBuffer(client *c, const void *payload, size_t len, uint8_t payload_type) {
-    return _addReplyPayloadToBuffer(c, payload, len, payload_type);
-}
-
-size_t testOnlyAddBulkStrRefToBuffer(client *c, const void *payload, size_t len) {
-    return _addBulkStrRefToBuffer(c, payload, len);
-}
-
-void testOnlyAddReplyPayloadToList(client *c, list *reply_list, const char *payload, size_t len, uint8_t payload_type) {
-    _addReplyPayloadToList(c, reply_list, payload, len, payload_type);
-}
-
-void testOnlyAddBulkStrRefToToList(client *c, const void *payload, size_t len) {
-    _addBulkStrRefToToList(c, payload, len);
-}
-
 void testOnlyAddBulkStrRefToBufferOrList(client *c, robj *obj) {
     _addBulkStrRefToBufferOrList(c, obj);
 }
 
 void testOnlyInitReplyIOV(client *c, int iovsize, struct iovec *iov_arr, char (*prefixes)[BULK_STR_LEN_PREFIX_MAX_SIZE], char *crlf, replyIOV *reply) {
     initReplyIOV(c, iovsize, iov_arr, prefixes, crlf, reply);
-}
-
-void testOnlyAddPlainBufferToReplyIOV(char *buf, size_t buf_len, replyIOV *reply, bufWriteMetadata *metadata) {
-    addPlainBufferToReplyIOV(buf, buf_len, reply, metadata);
-}
-
-void testOnlyAddBulkStringToReplyIOV(char *buf, size_t buf_len, replyIOV *reply, bufWriteMetadata *metadata) {
-    addBulkStringToReplyIOV(buf, buf_len, reply, metadata);
-}
-
-void testOnlyAddEncodedBufferToReplyIOV(char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata) {
-    addEncodedBufferToReplyIOV(buf, bufpos, reply, metadata);
 }
 
 void testOnlyAddBufferToReplyIOV(int encoded, char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata) {

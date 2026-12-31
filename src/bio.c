@@ -73,8 +73,7 @@
 #include "mutexqueue.h"
 #include "tls.h"
 #include <stdatomic.h>
-
-ssize_t aofWrite(int fd, const char *buf, size_t len);
+#include <sys/uio.h>
 
 static unsigned int bio_job_to_worker[] = {
     [BIO_CLOSE_FILE] = 0,
@@ -137,6 +136,8 @@ typedef union bio_job {
                                           * the file is closed. */
         int sleep_us;                    /* DEBUG aof-flush-sleep for the offloaded AOF write. */
         size_t short_write;              /* DEBUG aof-offload-short-write: bytes to write, 0 = all. */
+        aofHeader aof_hdr[];             /* The header of the offloaded AOF write. Only a job with a
+                                          * buf has it, so that it doesn't make other jobs larger. */
     } fd_args;
 
     struct {
@@ -267,13 +268,19 @@ void bioCreateTlsReloadJob(void) {
  * the main thread through server.aof_pipe[1] when complete. Used by the
  * appendfsync=always offload path. The worker takes ownership of `buf` and
  * frees it after writing. The reploff is the replication offset to publish
- * via server.fsynced_reploff_pending once write+fsync succeeds. */
-void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff) {
-    bio_job *job = allocBioJob(0);
+ * via server.fsynced_reploff_pending once write+fsync succeeds.
+ *
+ * The worker puts a header with the fields set in `hdr` in front of the buffer,
+ * or none if no field is set. It works on its own copy of `hdr`. If the header
+ * has a checksum, hdr->checksum is the running checksum before this write, and
+ * the worker publishes the one after it in server.aof_bio_flush_checksum. */
+void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff, const aofHeader *hdr) {
+    bio_job *job = allocBioJob(sizeof(*hdr));
     job->fd_args.fd = fd;
     job->fd_args.offset = reploff;
     job->fd_args.buf = buf;
     job->fd_args.need_reclaim_cache = 0;
+    job->fd_args.aof_hdr[0] = *hdr;
     /* Read on the main thread, which DEBUG aof-flush-sleep writes. */
     job->fd_args.sleep_us = server.aof_flush_sleep;
     /* One-shot: the next offloaded write stops after this many bytes. */
@@ -288,14 +295,26 @@ void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff) {
  * server.aof_bio_flush_state for the main thread to reap. */
 static void bioProcessAofFlushOffload(bio_job *job) {
     sds buf = job->fd_args.buf;
+    aofHeader *hdr = &job->fd_args.aof_hdr[0];
     int err = 0;
-    size_t len = sdslen(buf);
     /* Like the synchronous path, DEBUG aof-flush-sleep delays the write. */
-    if (job->fd_args.sleep_us && len) usleep(job->fd_args.sleep_us);
-    /* DEBUG aof-offload-short-write: write only part of the buffer, as a full
+    if (job->fd_args.sleep_us && sdslen(buf)) usleep(job->fd_args.sleep_us);
+
+    char hdr_buf[AOF_HDR_BUF_SIZE];
+    size_t hdr_len = aofFormatHeader(hdr_buf, sizeof(hdr_buf), buf, sdslen(buf), hdr);
+    size_t len = hdr_len + sdslen(buf);
+    struct iovec iov[2] = {
+        {.iov_base = hdr_buf, .iov_len = hdr_len},
+        {.iov_base = buf, .iov_len = sdslen(buf)},
+    };
+    /* DEBUG aof-offload-short-write: write only part of the block, as a full
      * disk would, to exercise the short-write handling. */
-    size_t to_write = (job->fd_args.short_write && job->fd_args.short_write < len) ? job->fd_args.short_write : len;
-    ssize_t nwritten = aofWrite(job->fd_args.fd, buf, to_write);
+    size_t short_write = job->fd_args.short_write;
+    if (short_write && short_write < len) {
+        iov[0].iov_len = min(hdr_len, short_write);
+        iov[1].iov_len = short_write - iov[0].iov_len;
+    }
+    ssize_t nwritten = aofWritev(job->fd_args.fd, iov, 2);
     if (nwritten != (ssize_t)len) {
         err = (nwritten == -1) ? errno : ENOSPC;
     } else if (valkey_fsync(job->fd_args.fd) == -1) {
@@ -304,7 +323,7 @@ static void bioProcessAofFlushOffload(bio_job *job) {
 
     if (err) {
         /* On a short write, tell the main thread how much reached the file,
-         * so it can truncate the partial command (0 when nothing did, or
+         * so it can truncate the partial block (0 when nothing did, or
          * when the write was complete and the fsync failed). */
         off_t partial = (nwritten > 0 && nwritten != (ssize_t)len) ? (off_t)nwritten : 0;
         atomic_store_explicit(&server.aof_bio_flush_size, partial, memory_order_relaxed);
@@ -313,6 +332,7 @@ static void bioProcessAofFlushOffload(bio_job *job) {
     } else {
         atomic_store_explicit(&server.fsynced_reploff_pending, job->fd_args.offset, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_size, len, memory_order_relaxed);
+        atomic_store_explicit(&server.aof_bio_flush_checksum, hdr->checksum, memory_order_relaxed);
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_DONE, memory_order_release);
     }
     sdsfree(buf);

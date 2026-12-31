@@ -209,7 +209,7 @@ proc create_cluster_forgotten_node_packet {sender_name sender_port sender_cport 
 # Send a forged PING to node 0 and wait until it has been received.
 proc send_forged_ping {packet cluster_port} {
     set pings [CI 0 cluster_stats_messages_ping_received]
-    set sock [socket 127.0.0.1 $cluster_port]
+    set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
     fconfigure $sock -translation binary -buffering none -blocking 1
     puts -nonewline $sock $packet
     flush $sock
@@ -282,7 +282,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         assert_equal 2264 [string length $packet]
 
         # Send the forged packet to the cluster bus port.
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -313,7 +313,7 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
         set packet [create_cluster_forgotten_node_packet \
             $sender_node_id $sender_port [expr {$sender_port + 10000}] $sender_node_id]
 
-        set sock [socket 127.0.0.1 $receiver_cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $receiver_cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -352,7 +352,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         set packet [create_cluster_meet_packet $fake_node_id $base_port $cluster_port 100 2000000000 4]
 
         # Send the packet after configuring the socket to accept binary data
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -376,7 +376,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         set ping "RCmb[binary format ISSS 2256 0 0 0][string repeat "\x00" 2242]"
         set count 1000
 
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 0
         set rd [valkey_deferring_client]
 
@@ -408,7 +408,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         set cluster_port [expr {[srv 0 port] + 10000}]
 
         # Only the 14-byte header: signature, totlen of 256MB, ver, port, type PING.
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 0
         puts -nonewline $sock "RCmb[binary format ISSS [expr {256 * 1024 * 1024}] 1 0 0]"
 
@@ -432,7 +432,7 @@ start_cluster 10 0 {tags {external:skip cluster tls:skip}} {
             "fakenode2234567890fakenode2234567890fake12" \
             $base_port $cluster_port 0 0 0]
 
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering full -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -473,7 +473,7 @@ start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
         append packet [binary format SSSSS 1 10001 1 0 0]   ;# port, cport, flags, pport, notused1
         set packet [string replace $packet 4 7 [binary format I [string length $packet]]]
 
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -502,7 +502,7 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
         append packet [binary format SSSSS 1 2 0x11 0 0]
         set packet [string replace $packet 4 7 [binary format I [string length $packet]]]
 
-        set sock [socket 127.0.0.1 $cluster_port]
+        set sock [::valkey::valkey_connect 127.0.0.1 $cluster_port]
         fconfigure $sock -translation binary -buffering none -blocking 1
         puts -nonewline $sock $packet
         flush $sock
@@ -516,5 +516,94 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
 
         # A second myself node is saved to nodes.conf and fails the next load.
         assert_equal 1 [regexp -all {myself} [R 0 cluster nodes]]
+    }
+}
+
+proc create_unknown_sender_ping {} {
+    set CLUSTERMSG_MIN_LEN 2256 ;# clusterMsg header before the gossip array
+    # A minimal PING whose sender name (40 'f's) the node does not know, so it
+    # replies but does not add the sender to its table.
+    # sig totlen ver port type count currentEpoch configEpoch offset sender
+    # myslots replicaof myip extensions notused1 pport cport flags state mflags
+    binary format a4ISSSSWWWa40x2048x40x46Sx30SSScccc \
+        RCmb $CLUSTERMSG_MIN_LEN 1 0 0 0 0 0 0 [string repeat f 40] 0 0 0 1 0 4 0 0
+}
+
+proc read_cluster_bus_pong {sock} {
+    set CLUSTERMSG_MIN_LEN 2256 ;# clusterMsg header before the gossip array
+    set GOSSIP_LEN 104          ;# sizeof(clusterMsgDataGossip), one gossip entry
+    set msg [read $sock $CLUSTERMSG_MIN_LEN]
+    assert_equal [string length $msg] $CLUSTERMSG_MIN_LEN "link closed before a full PONG header"
+    # Header fields by byte offset: type @12, count @14, extensions @2214.
+    binary scan $msg a4Iu@12Su@14Su@2214Su sig totlen type count exts
+    assert_equal $sig RCmb "bad signature, totlen $totlen"
+    assert_equal $type 1 "not a PONG"
+    append msg [read $sock [expr {$GOSSIP_LEN * $count}]]
+    for {set i 0} {$i < $exts} {incr i} {
+        set ext [read $sock 8]
+        assert_equal [string length $ext] 8 "link closed inside the extensions"
+        binary scan $ext IuSu extlen exttype
+        if {$extlen < 8 || $extlen % 8 || [string length $msg] + $extlen > $totlen} {
+            fail "PONG extension $i of $exts has length $extlen type $exttype (totlen $totlen)"
+        }
+        append msg $ext [read $sock [expr {$extlen - 8}]]
+    }
+    assert_equal $totlen [string length $msg] "PONG totlen does not match its gossip and extensions"
+    return $msg
+}
+
+start_cluster 1 0 {tags {external:skip cluster tls:skip}} {
+    test "PONG fits its send block when the node knows only itself and has many forgotten nodes" {
+        set CLUSTERMSG_MIN_LEN 2256 ;# clusterMsg header before the gossip array
+        set cport [expr {[srv 0 port] + 10000}]
+        set n 51
+
+        # Ping as an unknown sender and keep the node's PONG reply.
+        set sock [::valkey::valkey_connect 127.0.0.1 $cport]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock [create_unknown_sender_ping]
+        set pong [read_cluster_bus_pong $sock]
+
+        # Build $n gossip entries for brand-new nodes, and a FORGOTTEN_NODE
+        # extension for each of the same names.
+        set names {}
+        set gossip ""
+        set forget ""
+        for {set i 0} {$i < $n} {incr i} {
+            set name [format %040x [expr {0xc0ffee00 + $i}]]
+            lappend names $name
+            # nodename ping_sent pong_received ip port cport flags(PRIMARY) pport notused1
+            append gossip [binary format a40IIa46SSSSS $name 0 0 127.0.0.1 1 2 1 0 0]
+            # length type(FORGOTTEN_NODE) unused name ttl
+            append forget [binary format ISSa40W 56 2 0 $name 300]
+        }
+
+        # Replay the PONG back to the node as a PING carrying those $n gossip
+        # nodes and $n FORGOTTEN_NODE extensions, so it adds then forgets them
+        # and is left knowing only itself while still sending extensions. Its
+        # next PONG exercises the small-table send-block sizing.
+        binary scan $pong @2214Su pong_exts ;# extensions count at offset 2214
+        set ping [string range $pong 0 [expr {$CLUSTERMSG_MIN_LEN - 1}]]
+        set ping [string replace $ping 12 15 [binary format SS 0 $n]] ;# type PING @12, count @14
+        set ping [string replace $ping 2214 2215 [binary format S [expr {$pong_exts + $n}]]] ;# extensions @2214
+        append ping $gossip [string range $pong $CLUSTERMSG_MIN_LEN end] $forget
+        set ping [string replace $ping 4 7 [binary format I [string length $ping]]] ;# totlen @4
+        puts -nonewline $sock $ping
+        read_cluster_bus_pong $sock
+        close $sock
+
+        assert_equal [llength [split [string trim [R 0 cluster nodes]] "\n"]] 1
+        assert_equal [R 0 cluster forget [lindex $names end]] OK
+
+        set burst 200
+        set sock [::valkey::valkey_connect 127.0.0.1 $cport]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock [string repeat [create_unknown_sender_ping] $burst]
+        for {set i 0} {$i < $burst} {incr i} {
+            read_cluster_bus_pong $sock
+        }
+        close $sock
+
+        assert_equal [R 0 ping] PONG
     }
 }

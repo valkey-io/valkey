@@ -11,7 +11,7 @@ Lists and streams sample internal nodes, each of which can hold many elements.
 The samples are averaged to estimate the total size. By default, this option is
 set to `5`. To sample everything, use `SAMPLES 0`. Module data types that
 implement the `mem_usage2` callback receive `count`, with `SAMPLES 0` passed as
-`LLONG_MAX`, and decide how to use it. The `SAMPLES` option has no effect on
+a very large value instead of `0`, and decide how to use it. The `SAMPLES` option has no effect on
 strings, whose size is always measured exactly.
 
 ## Reply

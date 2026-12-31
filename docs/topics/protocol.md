@@ -197,6 +197,7 @@ A bulk string represents a single binary string.
 The maximum string size accepted by Valkey is controlled by the
 `proto-max-bulk-len` configuration directive (512 MB by default).
 Setting `proto-max-bulk-len` above the default is untested, so do so at your own risk.
+A client request must also fit within `client-query-buffer-limit` (1 GB by default), so larger values may require raising both.
 
 RESP encodes bulk strings in the following way:
 

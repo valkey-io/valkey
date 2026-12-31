@@ -23,7 +23,7 @@ If you are running both instances on the same server, configure the new instance
 
 ### 2. Configure the new instance as a replica
 
-If the existing instance uses `requirepass`, first set `primaryauth` on the new instance to the same password. See [Setting a replica to authenticate to a primary](replication.md#setting-a-replica-to-authenticate-to-a-primary).
+If the existing instance requires a password, first give the new instance the same `requirepass` and ACL users. Then set `primaryauth` (and `primaryuser`, if replication uses an ACL user) on both instances, so the new instance can replicate now and the old primary can replicate from it after the failover. See [Setting a replica to authenticate to a primary](replication.md#setting-a-replica-to-authenticate-to-a-primary).
 
 Configure the new Valkey instance to replicate from the existing instance using the `REPLICAOF` command:
 

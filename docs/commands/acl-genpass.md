@@ -22,9 +22,11 @@ as primitive, to create more random bytes as needed. On systems without
 than picking a weak password by hand.
 
 With either source (and, for the bundled generator, when /dev/urandom is
-available) the password is strong and can be used for other purposes in the
-context of an application, for instance to create unique session identifiers
-or other kinds of unguessable and non-colliding IDs. The bundled generator is
+available) a password of the default length is strong and can be used for
+other purposes in the context of an application, for instance to create unique
+session identifiers or other kinds of unguessable and non-colliding IDs. Short
+outputs are not strong: `ACL GENPASS 1` returns a single hex character. The
+bundled generator is
 also very cheap, because it doesn't read /dev/urandom at every call. This means
 that the application developer should feel free to use `ACL GENPASS` to create
 as many secure pseudorandom strings as needed.

@@ -111,6 +111,13 @@ start_server {tags {"other"}} {
         assert {[lsearch [dict get $info flags] "sensitive"] >= 0}
     }
 
+    test {CONFIG INFO flags for config with an infallible apply} {
+        set info [lindex [r CONFIG INFO requirepass] 0]
+        assert {[lsearch [dict get $info flags] "infallible-apply"] >= 0}
+        set info [lindex [r CONFIG INFO maxmemory] 0]
+        assert_equal -1 [lsearch [dict get $info flags] "infallible-apply"]
+    }
+
     test {CONFIG INFO alias for config with alias} {
         set result [r CONFIG INFO replicaof]
         set info [lindex $result 0]

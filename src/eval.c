@@ -216,8 +216,28 @@ void evalRemoveScriptsFromEngine(scriptingEngine *engine) {
 }
 
 void evalReset(int async) {
-    evalRelease(async);
-    evalInit();
+    static int resetting = 0;
+    int built, passes = 0;
+    unsigned gen;
+    /* A nested reset (a reset callback running SCRIPT FLUSH or CONFIG SET) would
+     * free the state the outer one is still releasing; the outer loop below
+     * rebuilds with any value it set. */
+    if (resetting) return;
+    resetting = 1;
+    /* An engine's reset callback can change lua-enable-insecure-api (a nested
+     * CONFIG SET), after another engine already read it, and another can change
+     * it back: reset again until a whole pass applies no change, and record the
+     * value so CONFIG SET can tell. */
+    do {
+        built = server.lua_enable_insecure_api;
+        gen = server.lua_insecure_api_gen;
+        evalRelease(async);
+        evalInit();
+    } while ((built != server.lua_enable_insecure_api || gen != server.lua_insecure_api_gen) && ++passes < 3);
+    if (built != server.lua_enable_insecure_api || gen != server.lua_insecure_api_gen)
+        serverPanic("lua-enable-insecure-api kept changing during a scripting engine reset");
+    resetting = 0;
+    server.lua_insecure_api_current = built;
 }
 
 /* ---------------------------------------------------------------------------

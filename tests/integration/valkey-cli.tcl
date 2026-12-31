@@ -546,6 +546,7 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
 
         # raw output keeps the bytes after a NUL
         r set "bin\x00key" 1
+        test_defer {r del "bin\x00key"}
         assert_equal "bin\x00key" [run_cli --scan --pattern "bin*"]
     }
 

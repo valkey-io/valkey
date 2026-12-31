@@ -34,6 +34,28 @@ start_server {tags {"modules logreqres:skip"}} {
         $rd close
     }
 
+    test {Tracking invalidation for a client blocked by a keyspace notification follows its reply} {
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd hello 3
+        $rd read
+        $rd client tracking on
+        $rd read
+        $rd get trackedkey
+        $rd read
+        test_defer {r del trackedkey}
+
+        # The module blocks the client from the SET's keyspace notification, so the
+        # SET's reply and its own invalidation wait in the deferred reply buffer.
+        r deferred_reply.arm
+        $rd set trackedkey v
+        wait_for_blocked_clients_count 1
+        wait_for_blocked_clients_count 0
+        assert_equal {OK} [$rd read]
+        assert_equal {invalidate trackedkey} [$rd read]
+        assert_equal {first {a b}} [$rd read]
+    }
+
     test "Unload the module - deferred_reply" {
         assert_equal {OK} [r module unload deferred_reply]
     }

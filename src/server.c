@@ -4614,7 +4614,7 @@ void afterCommand(client *c) {
 
         /* Flush other pending push messages. Not interleaved with
          * transaction response since we're already outside nesting here. */
-        listJoin(c->reply, server.pending_push_messages);
+        joinPendingPushMessages(c);
     }
 
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);

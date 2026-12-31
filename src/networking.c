@@ -1817,6 +1817,13 @@ void commitDeferredReplyBuffer(client *c, int skip_if_blocked) {
     reqresSaveClientReplyOffset(c);
 }
 
+/* Move the pending pushes to the end of c's output. While c's deferred reply
+ * buffer is on, its reply waits there, so the pushes go after it and are
+ * committed with it. */
+void joinPendingPushMessages(client *c) {
+    listJoin(clientGetReplyList(c), server.pending_push_messages);
+}
+
 /* Append 'src' client output buffers into 'dst' client output buffers.
  * This function clears the output buffers of 'src' */
 void AddReplyFromClient(client *dst, client *src) {
@@ -4608,9 +4615,9 @@ int processCommandAndResetClient(client *c) {
     if (yielding_pushes) {
         /* Same order as afterCommand(): c's pushes, then its invalidations,
          * which may themselves be deferred. */
-        if (!deadclient) listJoin(c->reply, server.pending_push_messages);
+        if (!deadclient) joinPendingPushMessages(c);
         trackingFlushPendingKeyInvalidations();
-        if (!deadclient) listJoin(c->reply, server.pending_push_messages);
+        if (!deadclient) joinPendingPushMessages(c);
         listRelease(server.pending_push_messages);
         server.pending_push_messages = yielding_pushes;
         listRelease(server.tracking_pending_keys);

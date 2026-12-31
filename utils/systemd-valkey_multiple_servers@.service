@@ -12,7 +12,7 @@
 
 [Unit]
 Description=Valkey data structure server - instance %i
-Documentation=https://github.com/valkey-io/valkey-doc
+Documentation=https://valkey.io/topics/
 # This template unit assumes your valkey-server configuration file(s)
 # to live at /etc/valkey/valkey_server_<INSTANCE_NAME>.conf
 AssertPathExists=/etc/valkey/valkey_server_%i.conf

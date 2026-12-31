@@ -1152,7 +1152,12 @@ static bool expediteSingleKeyWithoutOptimization(bgIterator *it,
     sds key = objectGetVal(oKey);
     dbEntry *de = (server.db[dbid]) ? dbFind(server.db[dbid], key) : NULL;
     if (de != NULL) {
-        if (!iteratorHasPassedKey(it, dbid, key, de)) {
+        /* A consistent iterator holds the dataset as of its creation.  Entries created or replaced
+         * after that point are not part of the snapshot and must not be expedited into it. */
+        bool inSnapshot = !(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) ||
+                          ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch <=
+                              it->consistent_modification_id;
+        if (!iteratorHasPassedKey(it, dbid, key, de) && inSnapshot) {
             if (addEarlyIterationKey(it, de, dbid)) {
                 mustBlock = true;
                 hashtableAdd(waitingOnKeys, oKey);
@@ -2393,23 +2398,23 @@ bool bgIteration_blockClientIfRequired(client *c) {
         if (numkeys > 0) {
             mustBlock = expediteKeysForWriteOnAllIterators(
                 c->db->id, c->cmd, c->argc, c->argv, keyrefs, numkeys, waitOnKeys);
-            // We shouldn't need to block on a command within a multi (that's not a script)
-            serverAssert(!(mustBlock && c->flag.multi && !c->flag.script));
-
-            if (mustBlock && (c->flag.script)) {
+            if (mustBlock && (c->flag.script || c->flag.multi)) {
                 /* For scripts, we will block for keys declared in EVAL/EVALSHA/FCALL.
                  *  However, scripts are NOT required to declare keys.  Even if it declares keys,
                  *  it's not declaring the DB for the key.  After a SELECT or SWAPDB, we might be on
                  *  a key we haven't blocked for.  In this case, there is no option but to execute a
                  *  synchronous block and wait for the iterator(s) to be done with the key(s).
-                 *  (Yuck.)  */
+                 *  (Yuck.)
+                 *
+                 *  The same applies to MULTI/EXEC, since expediteKeysForMultiExec() cannot foresee
+                 *  a SWAPDB run by a queued script. */
                 static const mstime_t SYNC_BLOCKING_LOG_INTERVAL = 60000;
                 static mstime_t last_log = 0; // STATIC: persists to prevent log spamming
                 static int blocked_count = 0; // STATIC: persistent count since last log
                 blocked_count++;
                 if (server.mstime - last_log > SYNC_BLOCKING_LOG_INTERVAL) {
                     serverLog(LL_WARNING,
-                              "Forkless operation synchronously blocked %d times for scripts with undeclared keys",
+                              "Forkless operation synchronously blocked %d times for scripts or transactions with unforeseen keys",
                               blocked_count);
                     last_log = server.mstime;
                     blocked_count = 0;

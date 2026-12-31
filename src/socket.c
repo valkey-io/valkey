@@ -393,9 +393,19 @@ static int connSocketBlockingConnect(connection *conn, const char *addr, int por
 
     conn->fd = fd;
 
-    if ((aeWait(fd, AE_WRITABLE, timeout) & AE_WRITABLE) == 0) {
+    long long start = mstime();
+    long long remaining = timeout;
+    int result;
+    while ((result = aeWait(fd, AE_WRITABLE, remaining)) == -1 && (errno == EINTR || errno == EAGAIN)) {
+        remaining = timeout - (mstime() - start);
+        if (remaining <= 0) {
+            result = 0;
+            break;
+        }
+    }
+    if (result <= 0) {
         conn->state = CONN_STATE_ERROR;
-        conn->last_errno = ETIMEDOUT;
+        conn->last_errno = (result == 0) ? ETIMEDOUT : errno;
         return C_ERR;
     }
 
@@ -443,7 +453,7 @@ int connTcpSocketIsClosing(connection *conn) {
         infolen < offsetof(struct tcp_info, tcpi_state) + sizeof(info.tcpi_state))
         return false; /* Cannot retrieve TCP info, or the state field was not returned. */
     return (info.tcpi_state == TCP_CLOSE_WAIT || info.tcpi_state == TCP_CLOSE);
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
     struct tcp_connection_info info;
     socklen_t infolen = sizeof(info);
     if (getsockopt(conn->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &infolen) != 0 ||

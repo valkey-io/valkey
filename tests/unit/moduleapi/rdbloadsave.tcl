@@ -1,5 +1,19 @@
 set testmodule [file normalize tests/modules/rdbloadsave.so]
 
+# The child opens its temp file after installing its SIGUSR1 handler.
+# An earlier kill can make Valgrind print a stack trace that the test
+# harness treats as an error.
+proc wait_for_child_temp_file {pattern} {
+    set child_pid [get_child_pid 0]
+    assert {$child_pid ne ""}
+    set temp_file [file join [lindex [r config get dir] 1] [format $pattern $child_pid]]
+    wait_for_condition 1000 10 {
+        [file exists $temp_file]
+    } else {
+        fail "Child did not create $temp_file"
+    }
+}
+
 start_server {tags {"modules"}} {
     r module load $testmodule
 
@@ -71,6 +85,8 @@ start_server {tags {"modules"}} {
         r config set rdb-key-save-delay 10000000
         r bgrewriteaof
 
+        wait_for_child_temp_file {temp-rewriteaof-%d.aof}
+
         # RM_RdbLoad() should kill aof fork
         assert_equal OK [r test.rdbload aoftest.rdb]
 
@@ -88,6 +104,7 @@ start_server {tags {"modules"}} {
 
         r flushdb
         r config set rdb-key-save-delay 0
+        wait_for_child_temp_file {temp-rewriteaof-%d.aof}
         r config set appendonly no
     }
 
@@ -101,6 +118,8 @@ start_server {tags {"modules"}} {
         r set k v2
         r config set rdb-key-save-delay 500000
         r bgsave
+
+        wait_for_child_temp_file {temp-%d.rdb}
 
         # RM_RdbLoad() should kill RDB fork
         assert_equal OK [r test.rdbload bgsave.rdb]

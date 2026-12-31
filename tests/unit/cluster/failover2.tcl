@@ -65,7 +65,7 @@ start_cluster 3 4 {tags {external:skip cluster} overrides {cluster-ping-interval
 } ;# start_cluster
 
 # Needs to run in the body of
-# start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000}}
+# start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000 cluster-replica-no-failover yes}}
 proc test_same_epoch {delay} {
     test "Primaries will not time out then they are elected in the same epoch - delay $delay" {
         # Since we have the delay time, so these node may not initiate the
@@ -136,11 +136,11 @@ proc test_same_epoch {delay} {
     }
 }
 
-start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-replica-no-failover yes}} {
+start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000 cluster-replica-no-failover yes}} {
     test_same_epoch 500
 } ;# start_cluster
 
-start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-replica-no-failover yes}} {
+start_cluster 7 3 {tags {external:skip cluster} overrides {cluster-ping-interval 1000 cluster-node-timeout 15000 cluster-replica-no-failover yes}} {
     test_same_epoch 0
 } ;# start_cluster
 
@@ -203,8 +203,11 @@ proc test_replica_config_epoch_failover {type drop_nack} {
         } elseif {$type == "manual"} {
             R 3 CONFIG SET cluster-replica-no-failover yes
         }
-        R 3 DEBUG DROP-CLUSTER-PACKET-FILTER $CLUSTER_PACKET_TYPE_ALL
+        # Enable closing the link before the filter, so every dropped packet
+        # closes its link. Traffic queued on that link cannot be processed
+        # after the filter is lifted.
         R 3 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1
+        R 3 DEBUG DROP-CLUSTER-PACKET-FILTER $CLUSTER_PACKET_TYPE_ALL
 
         set R0_nodeid [R 0 cluster myid]
 

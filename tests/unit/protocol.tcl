@@ -285,6 +285,31 @@ start_server {tags {"protocol network"}} {
 
 }
 
+start_server {tags {"protocol network external:skip"} overrides {loglevel verbose}} {
+    # The null bytes follow the CRLF of the malformed line: the parser looks for
+    # that CRLF with strchr(), so it would not find one placed after a null byte
+    # and would keep waiting for more data instead of raising a protocol error.
+    test "Protocol error log includes query buffer bytes after a null byte" {
+        reconnect
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\nfoo\r\n\000bar"
+        r flush
+        assert_error "*expected '\$', got 'f'*" {r read}
+        wait_for_log_messages 0 {"*Protocol error*Query buffer during protocol error: \"foo*x00bar*"} 0 10 100
+    }
+
+    test "Protocol error log samples both ends of a large binary query buffer" {
+        reconnect
+        # Long client info plus a fully escaped sample must not exceed the log line limit.
+        r client setname [string repeat n 150]
+        set payload "foo\r\n[string repeat \000 200]bar"
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\n$payload"
+        r flush
+        assert_error "*expected '\$', got 'f'*" {r read}
+        # The line must end with the closing quote of the tail, i.e. not be truncated.
+        wait_for_log_messages 0 {"*Protocol error*Query buffer during protocol error: \"foo*x00\" (... more 144 bytes ...) \"*x00bar\""} 0 10 100
+    }
+}
+
 start_server {tags {"regression"}} {
     test "Regression for a crash with blocking ops and pipelining" {
         set rd [redis_deferring_client]

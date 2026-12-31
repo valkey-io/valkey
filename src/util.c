@@ -513,6 +513,12 @@ int string2ull(const char *s, unsigned long long *value) {
         *value = ll;
         return 1;
     }
+    /* strtoull() negates the result when the number has a leading '-'
+     * (after optional whitespace), so a negative value below LLONG_MIN
+     * would wrap to a large positive one. Reject it here. */
+    const char *p = s;
+    while (isspace((unsigned char)*p)) p++;
+    if (*p == '-') return 0;
     errno = 0;
     char *endptr = NULL;
     *value = strtoull(s,&endptr,10);
@@ -1013,21 +1019,16 @@ int pathIsBaseName(char *path) {
     return strchr(path,'/') == NULL && strchr(path,'\\') == NULL;
 }
 
-int fileExist(char *filename) {
-    struct stat statbuf;
-    return stat(filename, &statbuf) == 0 && S_ISREG(statbuf.st_mode);
-}
-
-int dirExists(char *dname) {
-    struct stat statbuf;
-    return stat(dname, &statbuf) == 0 && S_ISDIR(statbuf.st_mode);
-}
-
 int dirCreateIfMissing(char *dname) {
     if (mkdir(dname, 0755) != 0) {
         if (errno != EEXIST) {
             return -1;
-        } else if (!dirExists(dname)) {
+        }
+        struct stat statbuf;
+        if (stat(dname, &statbuf) != 0) {
+            return -1;
+        }
+        if (!S_ISDIR(statbuf.st_mode)) {
             errno = ENOTDIR;
             return -1;
         }

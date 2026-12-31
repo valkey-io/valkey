@@ -824,4 +824,50 @@ tags {"aof external:skip"} {
             }
         }
     }
+
+    # A short write is truncated away with ftruncate() and its data is retried
+    # later. ftruncate() doesn't move the file offset, so the INCR file opened
+    # on rewrite must use O_APPEND for the retry to land at the new end of the
+    # file. Otherwise it lands past it and leaves a zero-filled hole that breaks
+    # loading the AOF.
+    #
+    # A short write can't be provoked from here, so the test undoes the last
+    # write by truncating the file itself. As with the server's own ftruncate(),
+    # this doesn't move the offset of the file descriptor the server holds.
+    start_server {overrides {appendonly yes appendfsync no}} {
+        test {Write retried on INCR AOF opened on rewrite leaves no hole after truncation} {
+            # Switch to a new INCR file, the one opened on rewrite.
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            set aof [get_last_incr_aof_path r]
+
+            r set k1 v1
+            set size1 [file size $aof]
+            r set k2 v2
+            set size2 [file size $aof]
+            assert_morethan $size1 0
+            assert_morethan $size2 $size1
+
+            # Truncate the last write away.
+            set fp [open $aof r+]
+            chan truncate $fp $size1
+            close $fp
+            assert_equal $size1 [file size $aof]
+
+            # Write the same data again, like the retry does. It must land at
+            # the new end of the file.
+            r set k2 v2
+            assert_equal $size2 [file size $aof]
+            assert_aof_content $aof {
+                {select *}
+                {set k1 v1}
+                {set k2 v2}
+            }
+
+            # The AOF can still be loaded.
+            r debug loadaof
+            assert_equal v1 [r get k1]
+            assert_equal v2 [r get k2]
+        }
+    }
 }

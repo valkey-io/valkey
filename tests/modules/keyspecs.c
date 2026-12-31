@@ -34,6 +34,14 @@ int createKspecNoneWithGetkeys(RedisModuleCtx *ctx) {
     return REDISMODULE_OK;
 }
 
+int createKspecPubsubReadonly(RedisModuleCtx *ctx) {
+    /* A readonly command that is also flagged "pubsub", with a legacy (first,last,step)
+     * triple covering all the arguments. Client tracking must not remember its keys. */
+    if (RedisModule_CreateCommand(ctx,"kspec.pubsubreadonly",kspec_impl,"readonly pubsub",1,-1,1) == REDISMODULE_ERR)
+        return REDISMODULE_ERR;
+    return REDISMODULE_OK;
+}
+
 int createKspecTwoRanges(RedisModuleCtx *ctx) {
     /* Test that two position/range-based key specs are combined to produce the
      * legacy (first,last,step) values representing both keys. */
@@ -283,6 +291,7 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) 
 
     if (createKspecNone(ctx) == REDISMODULE_ERR) return REDISMODULE_ERR;
     if (createKspecNoneWithGetkeys(ctx) == REDISMODULE_ERR) return REDISMODULE_ERR;
+    if (createKspecPubsubReadonly(ctx) == REDISMODULE_ERR) return REDISMODULE_ERR;
     if (createKspecTwoRanges(ctx) == REDISMODULE_ERR) return REDISMODULE_ERR;
     if (createKspecTwoRangesWithGap(ctx) == REDISMODULE_ERR) return REDISMODULE_ERR;
     if (createKspecIncompleteWithGetkeys(ctx) == REDISMODULE_ERR) return REDISMODULE_ERR;

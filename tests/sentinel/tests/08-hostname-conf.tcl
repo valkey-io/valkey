@@ -300,20 +300,23 @@ test "Sentinel waits after a failed lookup, except for a newer config epoch" {
     S 0 publish __sentinel__:hello "$from,$::host,$port,3"
     assert_equal 3 [solo_config_epoch]
 
-    # After the wait, only a direct hello with the failed epoch retries.
-    S 0 SENTINEL DEBUG publish-period 1
-    set start [clock milliseconds]
+    # Even with no wait left, only a direct hello with the failed epoch retries.
     S 0 publish __sentinel__:hello "$from,$unresolvable,$other,5"
-    # The wait is at most 100 times as long as this publish took.
-    after [expr {100 * ([clock milliseconds] - $start + 1)}]
+    S 0 SENTINEL RESET solo
     set runid [string repeat b 40]
     publish_pubsub_hello $port $runid "[solo_hello_from $runid],$::host,$port,5"
     S 0 publish __sentinel__:hello "$from,$::host,$port,4"
     assert_equal 3 [solo_config_epoch]
-    # A slow failed lookup makes the wait longer, so send it until it is applied.
+    S 0 publish __sentinel__:hello "$from,$::host,$port,5"
+    assert_equal 5 [solo_config_epoch]
+
+    # The wait also ends by itself. A slow failed lookup makes it longer, so
+    # send the hello until it is applied.
+    S 0 SENTINEL DEBUG publish-period 1
+    S 0 publish __sentinel__:hello "$from,$unresolvable,$other,6"
     wait_for_condition 1000 50 {
-        [S 0 publish __sentinel__:hello "$from,$::host,$port,5"] >= 0 &&
-        [solo_config_epoch] == 5
+        [S 0 publish __sentinel__:hello "$from,$::host,$port,6"] >= 0 &&
+        [solo_config_epoch] == 6
     } else {
         fail "Sentinel 0 did not retry after the wait"
     }

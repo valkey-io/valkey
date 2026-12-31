@@ -149,6 +149,32 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert {$keys eq {loopkey2{t}}}
     }
 
+    test {Tracking table eviction still applies to keys tracked by a NOLOOP client} {
+        r CLIENT TRACKING off
+        r FLUSHALL
+        r CLIENT TRACKING on REDIRECT $redir_id NOLOOP
+        r DEBUG PAUSE-CRON 1
+        r MSET evictkey1{t} 1 evictkey2{t} 2 evictkey3{t} 3
+        r MGET evictkey1{t} evictkey2{t} evictkey3{t}
+        r config set tracking-table-max-keys 1
+        # A command from the tracking client itself runs the eviction check
+        # on the command path. Eviction is not a write by the client, so the
+        # NOLOOP skip must not keep its keys in the table: the limit has to
+        # be enforced and the evicted keys invalidated.
+        r PING
+        r DEBUG PAUSE-CRON 0
+        assert {[s 0 tracking_total_keys] <= 1}
+        set keys {}
+        for {set i 0} {$i < 2} {incr i} {
+            lappend keys {*}[lindex [$rd_redirection read] 2]
+        }
+        assert {[llength $keys] == 2}
+        foreach k $keys {
+            assert {[lsearch {evictkey1{t} evictkey2{t} evictkey3{t}} $k] >= 0}
+        }
+        r config set tracking-table-max-keys 1000000
+    }
+
     test {Tracking NOLOOP mode in BCAST mode works} {
         r CLIENT TRACKING off
         r CLIENT TRACKING on BCAST REDIRECT $redir_id NOLOOP

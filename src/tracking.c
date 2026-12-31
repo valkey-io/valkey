@@ -423,8 +423,12 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
         }
 
         /* If the client enabled the NOLOOP mode, don't send notifications
-         * about keys changed by the client itself. */
-        if (target->flag.tracking_noloop && target == server.current_client) {
+         * about keys changed by the client itself. This only applies to
+         * actual modifications (bcast == 1): the eviction path
+         * (trackingLimitUsedSlots, bcast == 0) is not a write by the client,
+         * and keeping the registration there would stop the tracking table
+         * limit from being enforced for keys this client tracks. */
+        if (bcast && target->flag.tracking_noloop && target == server.current_client) {
             keep_noloop = 1;
             noloop_id = id;
             continue;
@@ -443,6 +447,10 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
     raxStop(&ri);
 
     if (keep_noloop) {
+        /* If the NOLOOP writer is the only client tracking the key, the
+         * existing set already is exactly what should survive. */
+        if (raxSize(ids) == 1) return;
+
         /* Replace the key's client set with just the NOLOOP writer, whose
          * registration survives its own write (see above). Every other
          * client was invalidated and drops out, as before. */

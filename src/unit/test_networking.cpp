@@ -344,7 +344,7 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
 TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
     client *c = (client *)(zcalloc(sizeof(client)));
     initClientReplicationData(c);
-    c->flag.replica = 1;
+    c->flag.replica_or_monitor = 1;
     c->reply = listCreate();
     /* No backlog cursor, so the compression branch alone decides the result. */
     replicaCompressionState *compression = (replicaCompressionState *)zcalloc(sizeof(*compression));
@@ -367,7 +367,7 @@ TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
     c->repl_data->repl_compression = NULL;
     sdsfree(compression->out_buf);
     zfree(compression);
-    c->flag.replica = 0;
+    c->flag.replica_or_monitor = 0;
     freeClientReplicationData(c);
     listRelease(c->reply);
     zfree(c);

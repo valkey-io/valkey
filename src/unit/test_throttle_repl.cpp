@@ -66,7 +66,7 @@ class ThrottleReplTest : public ::testing::Test {
     client *createFakeReplicaClient(int client_id) {
         client *c = (client *)zcalloc(sizeof(client));
         c->id = client_id;
-        c->flag.replica = 1;
+        c->flag.replica_or_monitor = 1;
         c->repl_data = (ClientReplicationData *)zcalloc(sizeof(ClientReplicationData));
         listAddNodeTail(server.replicas, c);
         return c;
@@ -296,9 +296,9 @@ TEST_F(ThrottleReplTest, clientCobLimitsExempt) {
     EXPECT_TRUE(throttleRepl_isClientExemptFromCobLimits(replica_steady));
 
     /* If it's not replica client, not exempt. */
-    replica_steady->flag.replica = 0;
+    replica_steady->flag.replica_or_monitor = 0;
     EXPECT_FALSE(throttleRepl_isClientExemptFromCobLimits(replica_steady));
-    replica_steady->flag.replica = 1;
+    replica_steady->flag.replica_or_monitor = 1;
     EXPECT_TRUE(throttleRepl_isClientExemptFromCobLimits(replica_steady));
 
     /* If I am not primary, not exempt. */

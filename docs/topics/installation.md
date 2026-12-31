@@ -38,7 +38,7 @@ The image stores its data in `/data`. To keep your data when you remove or repla
 docker run --name valkey -p 127.0.0.1:6379:6379 -v valkey-data:/data -d valkey/valkey
 ```
 
-The volume keeps only what Valkey has saved to disk, so changes made after the last snapshot are lost if Valkey doesn't save on shutdown. Stop the container with `docker stop` before you remove it; `docker rm -f` kills Valkey without saving. See [Persistence](persistence.md).
+The volume keeps only what Valkey has saved to disk, so changes made after the last snapshot are lost if Valkey doesn't save on shutdown. Stop the container with `docker stop` before you remove it; `docker rm -f` kills Valkey without saving. By default `docker stop` kills the container after 10 seconds, so if saving takes longer, give it more time with `docker stop -t <seconds> valkey`. See [Persistence](persistence.md).
 
 To use `valkey-cli` without installing it on the host, run it inside the container:
 

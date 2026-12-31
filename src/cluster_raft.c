@@ -252,6 +252,7 @@ typedef struct {
     /* Deferred work for beforeSleep. */
     unsigned int todo_update_slot_coverage : 1;
     unsigned int todo_connect_nodes : 1;
+    unsigned int todo_notify_removed : 1; /* A removed node may have connected. Kept until we're the leader. */
     unsigned int todo_broadcast_ae : 1;
     unsigned int todo_send_needed_offsets : 1;
     unsigned int todo_retry_proposals : 1;
@@ -572,6 +573,9 @@ static void clusterRaftProcessDeferredMeets(void);
 static void clusterRaftUpdateLocalSlotState(int slot, clusterNode *old_owner, clusterNode *new_owner);
 static RaftProposalResult clusterRaftApplySetReplica(sds data, raftPreValidationInfo *prevalidation);
 static RaftProposalResult clusterRaftApplyFailover(sds data, raftPreValidationInfo *prevalidation);
+static int clusterRaftMaybeStepDown(uint64_t term);
+static void clusterRaftFinishPendingProposal(listNode *ln, const char *error);
+static void clusterRaftForgetMyself(void);
 static RaftProposalResult clusterRaftApplyNodeForget(sds data, raftPreValidationInfo *prevalidation);
 static RaftProposalResult clusterRaftApplyAddVoter(sds data, int validate_only);
 static RaftProposalResult clusterRaftApplyDelVoter(sds data, int validate_only);
@@ -1060,6 +1064,7 @@ static int clusterRaftProcessHello(clusterLink *link, int argc, sds *argv) {
     clusterRaftSetPeerClusterId(sender, argv[3]);
 
     clusterRaftSendGreeting(link, "HI");
+    if (sender->flags & CLUSTER_NODE_JOINING) RAFT_STATE()->todo_notify_removed = 1;
     return 1;
 }
 
@@ -1335,6 +1340,62 @@ static int clusterRaftProcessJoined(clusterLink *link, int argc, sds *argv) {
     if (argc < 2 || !link->node) return 1;
     clusterRaftSetPeerClusterId(link->node, argv[1]);
     return 1;
+}
+
+/* Leader: send REMOVED to the connected nodes that have our cluster ID but
+ * aren't in our cluster. A new member only gets the ID once its NODE_JOIN is
+ * applied, so a new leader first waits for its election no-op or, as the only
+ * voter, which has none, for its whole log. */
+static void clusterRaftNotifyRemovedNodes(void) {
+    clusterRaftState *rs = RAFT_STATE();
+    if (rs->role != RAFT_ROLE_LEADER) return;
+    if (rs->snapshot_term != rs->current_term && !clusterRaftLogFullyApplied()) return;
+    rs->todo_notify_removed = 0;
+    /* We have a cluster ID but aren't in that cluster ourselves, e.g. if we
+     * restarted right after taking it. The others are the members. */
+    if (!nodeIsVoter(myself)) return;
+
+    dictIterator *di = dictGetSafeIterator(server.cluster->nodes);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        clusterNode *node = dictGetVal(de);
+        if (!(node->flags & CLUSTER_NODE_JOINING) || !node->inbound_link) continue;
+        if (RAFT_NODE(node)->cluster_id != rs->cluster_id) continue;
+        serverLog(LL_NOTICE, "Telling node %.40s that it was removed from our cluster.", node->name);
+        sds msg = wireNewMsg("REMOVED");
+        msg = sdscatfmt(msg, " %U", (unsigned long long)rs->current_term);
+        clusterRaftSendMsg(node->inbound_link, wireFinishMsg(msg));
+    }
+    dictReleaseIterator(di);
+}
+
+/* REMOVED <term>: we were removed from our cluster while we were disconnected.
+ * Do what applying our own NODE_FORGET would have done. */
+static int clusterRaftProcessRemoved(clusterLink *link, int argc, sds *argv) {
+    if (argc < 2) return 1;
+    clusterRaftState *rs = RAFT_STATE();
+    uint64_t term = strtoull(argv[1], NULL, 10);
+    if (term < rs->current_term) return 1;
+    /* A term has only one leader. If that's us, the sender isn't in our cluster. */
+    if (term == rs->current_term && rs->role == RAFT_ROLE_LEADER) return 1;
+
+    serverLog(LL_NOTICE, "Node %.40s says that we were removed from our cluster (term %llu).",
+              link->node->name, (unsigned long long)term);
+    /* Nobody answers our proposals now, and they don't expire without peers. */
+    listIter li;
+    listNode *ln;
+    listRewind(rs->pending_proposals, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        clusterRaftFinishPendingProposal(ln, "This node was removed from its cluster, use CLUSTER RESET first");
+    }
+    clusterRaftMaybeStepDown(term);
+    /* A node with slots can't be removed, so if we still have slots, we have
+     * also missed that they moved. */
+    clusterDelNodeSlots(myself);
+    clusterRaftForgetMyself();
+    clusterRaftOnSlotOwnershipApplied();
+    freeClusterLink(link); /* Unbound by clusterRaftForgetMyself(). */
+    return 0;
 }
 
 /* MEET_REJECTED [forgotten]: the peer refused to join us, because both sides
@@ -4483,6 +4544,8 @@ static void clusterRaftBeforeSleep(bool blocked) {
         if (clusterRaftHasPeerMembers()) rs->todo_broadcast_ae = 1;
     }
 
+    if (rs->todo_notify_removed) clusterRaftNotifyRemovedNodes();
+
     /* Reconfigure replication before acking, so that the ack and the
      * failover ranking below see our offset after a SET_REPLICA_OF, e.g. 0
      * after moving to another shard, not the offset from before it. */
@@ -4730,6 +4793,8 @@ static int clusterRaftProcessMessage(struct clusterLink *link) {
          * AE or INSTALL_SNAPSHOT that makes us join, see
          * clusterRaftMaybeTakeClusterId(). */
         serverLog(LL_DEBUG, "Ignoring %s from another cluster.", argv[0]);
+    } else if (!strcasecmp(argv[0], "REMOVED")) {
+        ret = clusterRaftProcessRemoved(link, argc, argv);
     } else if (!strcasecmp(argv[0], "PROPOSE")) {
         ret = clusterRaftProcessPropose(link, argc, argv);
     } else if (!strcasecmp(argv[0], "REJECT")) {
@@ -5942,6 +6007,7 @@ static void clusterRaftForgetMyself(void) {
     memset(rs->leader, 0, CLUSTER_NAMELEN);
     memset(rs->voted_for, 0, CLUSTER_NAMELEN);
     server.cluster->size = 0;
+    rs->in_minority = 0; /* We have no leader to catch up with. */
 
     /* A MEET sent before we were removed can't join us to any cluster now. */
     listIter li;

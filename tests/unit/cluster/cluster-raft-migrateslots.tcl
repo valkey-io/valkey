@@ -231,3 +231,48 @@ start_cluster 4 0 {tags {external:skip cluster} overrides {cluster-protocol raft
         }
     }
 }
+
+proc raft_last_slot_on_node_3 {masters replicas} {
+    R 0 CLUSTER ADDSLOTSRANGE 0 16382
+    R 3 CLUSTER ADDSLOTS 16383
+}
+
+start_cluster 4 0 {tags {external:skip cluster} overrides {cluster-protocol raft cluster-voter yes cluster-node-timeout 60000 cluster-manual-failover-timeout 500}} {
+    test "Raft: a source removed before it learns the slot handoff resumes writes" {
+        set src 3
+        set dst 0
+        set src_id [R $src CLUSTER MYID]
+        raft_begin_handoff $src $dst 16383 "{6ZJ}:handoff"
+
+        # The source hands off its last slot, and is removed while it's cut off.
+        for {set i 0} {$i < 4} {incr i} {
+            R $i DEBUG DISABLE-CLUSTER-RECONNECTION 1
+            test_defer [list R $i DEBUG DISABLE-CLUSTER-RECONNECTION 0]
+        }
+        for {set i 0} {$i < 4} {incr i} {
+            if {$i == $src} continue
+            R $src DEBUG CLUSTERLINK KILL all [R $i CLUSTER MYID]
+            R $i DEBUG CLUSTERLINK KILL all $src_id
+        }
+        R $dst DEBUG SLOTMIGRATION PREVENT-FAILOVER 0
+        wait_for_condition 100 10 {
+            [raft_migration_state $dst] eq "success"
+        } else {
+            fail "Quorum did not commit the handoff ([raft_migration_state $dst])"
+        }
+        assert_equal OK [R 0 CLUSTER FORGET $src_id]
+        assert_equal slot_migration_in_progress [s -$src paused_reason]
+
+        for {set i 0} {$i < 4} {incr i} {R $i DEBUG DISABLE-CLUSTER-RECONNECTION 0}
+        wait_for_condition 100 50 {
+            [CI $src cluster_size] == 0 && [s -$src paused_reason] eq "none"
+        } else {
+            fail "Writes are still paused ([s -$src paused_reason], size [CI $src cluster_size])"
+        }
+
+        # The node can be emptied, reset and used again.
+        assert_equal failed [raft_migration_state $src]
+        assert_equal OK [R $src FLUSHALL]
+        assert_equal OK [R $src CLUSTER RESET]
+    }
+} raft_last_slot_on_node_3

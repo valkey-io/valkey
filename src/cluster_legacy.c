@@ -8710,7 +8710,7 @@ int clusterParseSetSlotCommand(client *c, int *slot_out, clusterNode **node_out,
             addReplyError(c, "Target node is myself");
             return 0;
         }
-        if (nodeIsReplica(n)) {
+        if (!nodeIsPrimary(n)) {
             addReplyError(c, "Target node is not a master");
             return 0;
         }
@@ -8730,7 +8730,7 @@ int clusterParseSetSlotCommand(client *c, int *slot_out, clusterNode **node_out,
             addReplyError(c, "Target node is myself");
             return 0;
         }
-        if (nodeIsReplica(n)) {
+        if (!nodeIsPrimary(n)) {
             addReplyError(c, "Target node is not a master");
             return 0;
         }
@@ -8745,7 +8745,7 @@ int clusterParseSetSlotCommand(client *c, int *slot_out, clusterNode **node_out,
             addReplyErrorFormat(c, "Unknown node %s", (char *)objectGetVal(c->argv[4]));
             return 0;
         }
-        if (nodeIsReplica(n)) {
+        if (!nodeIsPrimary(n)) {
             addReplyError(c, "Target node is not a master");
             return 0;
         }

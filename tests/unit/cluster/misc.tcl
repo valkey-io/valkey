@@ -572,3 +572,37 @@ start_cluster 2 0 {tags {cluster external:skip needs:debug}} {
         wait_for_cluster_state ok
     }
 }
+
+# A node in handshake is not a primary, so CLUSTER SETSLOT must not accept it
+# as a NODE/MIGRATING/IMPORTING target. Otherwise an arbitrary handshake node
+# could own slots while not being part of any shard.
+start_cluster 1 0 {tags {external:skip cluster} overrides {cluster-node-timeout 60000}} {
+    test "CLUSTER SETSLOT rejects a handshake node as target" {
+        if {$::tls} {
+            set baseport [lindex [R 0 config get tls-port] 1]
+        } else {
+            set baseport [lindex [R 0 config get port] 1]
+        }
+        # No server listens on this port, so the new node stays in handshake.
+        set port [find_available_port [expr {$baseport + 1}] 100]
+        R 0 CLUSTER MEET 127.0.0.1 $port
+
+        set hs_id {}
+        foreach n [get_cluster_nodes 0] {
+            if {[cluster_has_flag $n handshake]} {
+                set hs_id [dict get $n id]
+            }
+        }
+        assert_not_equal {} $hs_id
+
+        assert_error {*Target node is not a master*} {R 0 CLUSTER SETSLOT 0 NODE $hs_id}
+        assert_error {*Target node is not a master*} {R 0 CLUSTER SETSLOT 0 MIGRATING $hs_id}
+        # Make a slot unassigned so the IMPORTING owner check does not trigger
+        # before the target node check.
+        assert_equal OK [R 0 CLUSTER DELSLOTS 100]
+        assert_error {*Target node is not a master*} {R 0 CLUSTER SETSLOT 100 IMPORTING $hs_id}
+
+        # The handshake node must not own any slots.
+        assert_equal {} [dict get [cluster_get_node_by_id 0 $hs_id] slots]
+    }
+}

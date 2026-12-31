@@ -2114,7 +2114,7 @@ user *ACLGetUserByName(const char *name, size_t namelen) {
  * This function returns ACL_OK if the key matches at least one pattern that allows the requested
  * operations; otherwise, ACL_DENIED_KEY.
  */
-static int ACLSelectorCheckKey(aclSelector *selector, const char *key, int keylen, int keyspec_flags, bool is_prefix) {
+static int ACLSelectorCheckKey(aclSelector *selector, const char *key, size_t keylen, int keyspec_flags, bool is_prefix) {
     /* The selector can access any key */
     if (selector->flags & SELECTOR_FLAG_ALLKEYS) return ACL_OK;
 
@@ -2186,7 +2186,7 @@ static int ACLSelectorHasUnrestrictedKeyAccess(aclSelector *selector, int flags)
  * Note that a plain channel name like in PUBLISH or SUBSCRIBE can be
  * matched against ACL channel patterns, but the pattern provided in PSUBSCRIBE
  * can only be matched as a literal against an ACL pattern (using plain string compare). */
-static int ACLCheckChannelAgainstList(list *reference, const char *channel, int channellen, int is_pattern) {
+static int ACLCheckChannelAgainstList(list *reference, const char *channel, size_t channellen, int is_pattern) {
     listIter li;
     listNode *ln;
 
@@ -2372,39 +2372,23 @@ static int ACLSelectorCheckCmd(aclSelector *selector,
  * of their own, so iterating one just walks its selectors. The iterator holds no
  * resources, so it can be abandoned at any point. */
 typedef struct {
-    user *u;
-    listIter li;  /* Position within the selector list being walked. */
-    listIter rli; /* Position within u->roles, valid once in_roles is set. */
-    int in_roles; /* True once the walk moved on to the user's roles. */
-    int done;
+    listIter selector_iter; /* Position within the selector list being walked. */
+    listNode *next_role;    /* Next role to walk, NULL when none is left. */
 } aclSelectorIterator;
 
 static void ACLSelectorIteratorInit(aclSelectorIterator *it, user *u) {
-    it->u = u;
-    it->in_roles = 0;
-    it->done = 0;
-    listRewind(u->selectors, &it->li);
+    listRewind(u->selectors, &it->selector_iter);
+    it->next_role = u->roles ? listFirst(u->roles) : NULL;
 }
 
 static aclSelector *ACLSelectorIteratorNext(aclSelectorIterator *it) {
-    if (it->done) return NULL;
     while (1) {
-        listNode *ln = listNext(&it->li);
+        listNode *ln = listNext(&it->selector_iter);
         if (ln) return (aclSelector *)listNodeValue(ln);
-        if (!it->u->roles) {
-            it->done = 1;
-            return NULL;
-        }
-        if (!it->in_roles) {
-            listRewind(it->u->roles, &it->rli);
-            it->in_roles = 1;
-        }
-        listNode *rln = listNext(&it->rli);
-        if (!rln) {
-            it->done = 1;
-            return NULL;
-        }
-        listRewind(((user *)listNodeValue(rln))->selectors, &it->li);
+        if (!it->next_role) return NULL;
+        user *role = (user *)listNodeValue(it->next_role);
+        it->next_role = listNextNode(it->next_role);
+        listRewind(role->selectors, &it->selector_iter);
     }
 }
 
@@ -2431,7 +2415,7 @@ static aclSelector *ACLSelectorIteratorNext(aclSelectorIterator *it) {
  * NOTE: The function performs no modification of the  user structure or the key;
  *       it only evaluates read-only selectors.
  */
-int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags, bool is_prefix) {
+int ACLUserCheckKeyPerm(user *u, const char *key, size_t keylen, int flags, bool is_prefix) {
     /* If there is no associated user, the connection can run anything. */
     if (u == NULL) return ACL_OK;
 

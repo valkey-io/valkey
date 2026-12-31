@@ -1751,7 +1751,10 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides
             wait_for_migration 2 0
             assert_match "1" [R 2 CLUSTER COUNTKEYSINSLOT 0]
 
-            # Cleanup for the next test
+            # Cleanup for the next test. Nodes 1 and 2 share a config epoch
+            # until one of them takes a higher one, which node 0 must know of
+            # or its claim to the slot can lose to node 2's new epoch.
+            wait_for_config_epoch_propagation
             assert_match "OK" [R 2 FLUSHDB SYNC]
             assert_match "OK" [R 2 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $node0_id]
             wait_for_migration 0 0
@@ -2985,7 +2988,9 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
 
 }
 
-start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} overrides {appendonly yes auto-aof-rewrite-percentage 0}} {
+# Give slow restarts time to reconnect. These AOF tests need R0 to remain
+# the primary even if its replica sees it as failed during a restart.
+start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} overrides {appendonly yes auto-aof-rewrite-percentage 0 cluster-node-timeout 15000 cluster-replica-no-failover yes}} {
     set node0_id [R 0 CLUSTER MYID]
     set node1_id [R 1 CLUSTER MYID]
     set node2_id [R 2 CLUSTER MYID]
@@ -3079,8 +3084,14 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
 
         assert_match "500" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
 
-        # Reload the data on the replica
+        # Reload the data on the replica. R3 is still attached, and a PING
+        # sent during the load makes it panic, since PING lacks the LOADING
+        # flag. Raise the period so no new PING is sent, and wait for R3 to
+        # consume any PING already sent before the change.
+        test_config_set {R 0} repl-ping-replica-period 3600
+        wait_for_ofs_sync [Rn 0] [Rn 3]
         R 3 DEBUG LOADAOF
+        R 0 config set repl-ping-replica-period 10
         assert_match "500" [R 3 CLUSTER COUNTKEYSINSLOT 16383]
 
         # Cleanup for next test
@@ -3134,7 +3145,14 @@ start_cluster 3 3 {tags {logreqres:skip external:skip cluster aofrw network} ove
         assert_match "500" [R 0 CLUSTER COUNTKEYSINSLOT 16383]
         assert_match "500" [R 0 DBSIZE]
 
+        # R3 is still attached. A PING sent during the load makes it panic,
+        # since PING lacks the LOADING flag. Raise the period so no new PING
+        # is sent, and wait for R3 to consume any PING already sent before
+        # the change.
+        test_config_set {R 0} repl-ping-replica-period 3600
+        wait_for_ofs_sync [Rn 0] [Rn 3]
         R 3 DEBUG LOADAOF
+        R 0 config set repl-ping-replica-period 10
         assert_match "500" [R 3 CLUSTER COUNTKEYSINSLOT 16383]
         assert_match "500" [R 3 DBSIZE]
 

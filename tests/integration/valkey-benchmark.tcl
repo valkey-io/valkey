@@ -57,6 +57,21 @@ tags {"benchmark network external:skip logreqres:skip"} {
             assert_match {*calls=10,*} [cmdstat incr]
         }
 
+        test {benchmark: rps limit counts every command of a sequence} {
+            # 40 commands at 20 per second take 2 seconds.
+            set cmd [valkeybenchmark $master_host $master_port "-c 1 -n 40 --rps 20 -- INCR foo ; INCR bar"]
+            set start [clock milliseconds]
+            common_bench_setup $cmd
+            assert_morethan [expr {[clock milliseconds] - $start}] 1500
+            assert_match {*calls=40,*} [cmdstat incr]
+        }
+
+        test {benchmark: rps limit lower than the pipeline size} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 1 -P 20 -n 20 --rps 10 INCR counter"]
+            common_bench_setup $cmd
+            assert_equal 20 [r get counter]
+        }
+
         test {benchmark: rps summary includes p99.9} {
             set cmd [valkeybenchmark $master_host $master_port "-c 1 -n 10 --rps 10 INCR counter"]
             set output [common_bench_setup $cmd]

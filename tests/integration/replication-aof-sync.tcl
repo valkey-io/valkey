@@ -466,4 +466,60 @@ tags {"repl external:skip"} {
             }
         }
     }
+
+    test "RDB-reuse sync drops externally removed history files with aof-disable-auto-gc" {
+        start_server {overrides {appendonly yes aof-use-rdb-preamble yes repl-diskless-sync no save ""}} {
+            set primary [srv 0 client]
+            set primary_host [srv 0 host]
+            set primary_port [srv 0 port]
+            $primary set foo bar
+
+            start_server {overrides {appendonly yes aof-use-rdb-preamble yes repl-diskless-sync no save "" aof-disable-auto-gc yes}} {
+                set replica [srv 0 client]
+                set replica_log [srv 0 stdout]
+                set manifest_path [get_aof_manifest_path $replica]
+                set aof_dir [file dirname $manifest_path]
+
+                $replica replicaof $primary_host $primary_port
+                wait_for_sync $replica
+                wait_for_condition 50 100 {
+                    [log_file_matches $replica_log "*Reused RDB file from primary sync as AOF base file*"]
+                } else {
+                    fail "The first sync did not reuse the RDB file"
+                }
+
+                # The first sync keeps the startup files as history. Remove them externally.
+                set removed {}
+                foreach line [split [exec cat $manifest_path] "\n"] {
+                    if {[string match "* type h*" $line]} {
+                        lappend removed [lindex $line 1]
+                    }
+                }
+                assert {[llength $removed] > 0}
+                foreach name $removed {
+                    file delete [file join $aof_dir $name]
+                }
+                set old_base [get_cur_base_aof_name $manifest_path]
+                set old_incr [get_last_incr_aof_name $manifest_path]
+
+                # Force a second full sync, which rotates the files into history again.
+                $primary debug change-repl-id
+                $replica client kill type master
+                wait_for_condition 50 100 {
+                    [count_log_message 0 "Reused RDB file from primary sync as AOF base file"] == 2
+                } else {
+                    fail "The second sync did not reuse the RDB file"
+                }
+                wait_for_sync $replica
+
+                set manifest [exec cat $manifest_path]
+                foreach name $removed {
+                    assert_no_match "*$name *" $manifest
+                }
+                assert_match "*$old_base * type h*" $manifest
+                assert_match "*$old_incr * type h*" $manifest
+                assert_equal bar [$replica get foo]
+            }
+        }
+    }
 }

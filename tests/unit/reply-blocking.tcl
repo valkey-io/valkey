@@ -16,7 +16,7 @@ foreach provider_mode {aof} {
         set server_overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}
     }
 
-    start_server [list tags {"repl durability external:skip"} overrides $server_overrides] {
+    start_server [list tags {"repl durability external:skip"} overrides [list {*}$server_overrides enable-script-debug yes]] {
         set primary [srv 0 client]
         set primary_host [srv 0 host]
         set primary_port [srv 0 port]
@@ -3559,6 +3559,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
             }
             $w close
             # Crash, then start again from the files on disk.
+            mark_sigkilled_server
             catch {exec kill -9 [srv 0 pid]}
             wait_for_condition 100 50 {
                 ![process_is_alive [srv 0 pid]]
@@ -3603,6 +3604,7 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 
         $w close
         $s close
+        mark_sigkilled_server
         catch {exec kill -9 [srv 0 pid]}
         wait_for_condition 100 50 {
             ![process_is_alive [srv 0 pid]]

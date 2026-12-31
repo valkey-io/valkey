@@ -68,6 +68,90 @@ start_server {tags {"modules"}} {
         assert_equal [r acl whoami] "default"
     }
 
+    test {Module API user switch filters RESP3 subscriptions} {
+        r auth default ""
+        r ACL SETUSER module_sub_a reset on >module_sub_a_pass ~* resetchannels \
+            &module:keep &module:drop +@all
+        test_defer {r ACL DELUSER module_sub_a module_sub_b}
+        r ACL SETUSER module_sub_b reset on >module_sub_b_pass ~* resetchannels \
+            &module:keep +@all
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH module_sub_a module_sub_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE module:keep module:drop
+        $rd read
+        $rd read
+
+        $rd auth.authrealuser module_sub_b
+        $rd read
+        assert_equal {unsubscribe module:drop 1} [$rd read]
+        $rd ACL WHOAMI
+        assert_equal module_sub_b [$rd read]
+        assert_equal {module:drop 0} [r PUBSUB NUMSUB module:drop]
+        assert_equal {module:keep 1} [r PUBSUB NUMSUB module:keep]
+
+    }
+
+    test {Module API user switch in MULTI removes subscription immediately} {
+        r auth default ""
+        r ACL SETUSER module_multi_a reset on >module_multi_a_pass ~* resetchannels &module:multi +@all
+        test_defer {r ACL DELUSER module_multi_a module_multi_b}
+        r ACL SETUSER module_multi_b reset on >module_multi_b_pass ~* resetchannels +@all
+
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd HELLO 3
+        $rd read
+        $rd AUTH module_multi_a module_multi_a_pass
+        assert_equal OK [$rd read]
+        $rd SUBSCRIBE module:multi
+        $rd read
+        $rd MULTI
+        assert_equal OK [$rd read]
+        $rd auth.authrealuser module_multi_b
+        assert_equal QUEUED [$rd read]
+        $rd EXEC
+        assert_equal 1 [llength [$rd read]]
+        assert_equal {unsubscribe module:multi 0} [$rd read]
+        assert_equal {module:multi 0} [r PUBSUB NUMSUB module:multi]
+        $rd PING
+        assert_equal PONG [$rd read]
+    }
+
+    if {!$::force_resp3} {
+        test {Module API user switch in MULTI closes after final RESP2 reply} {
+            r auth default ""
+            r ACL SETUSER module_multi2_a reset on >module_multi2_a_pass ~* resetchannels &module:multi2 +@all
+            test_defer {r ACL DELUSER module_multi2_a module_multi2_b}
+            r ACL SETUSER module_multi2_b reset on >module_multi2_b_pass ~* resetchannels +@all
+
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd HELLO 3
+            $rd read
+            $rd AUTH module_multi2_a module_multi2_a_pass
+            assert_equal OK [$rd read]
+            $rd SUBSCRIBE module:multi2
+            $rd read
+            $rd MULTI
+            assert_equal OK [$rd read]
+            $rd HELLO 2
+            assert_equal QUEUED [$rd read]
+            $rd auth.authrealuser module_multi2_b
+            assert_equal QUEUED [$rd read]
+            $rd EXEC
+            set exec_reply [$rd read]
+            assert_equal 2 [dict get [lindex $exec_reply 0] proto]
+            assert_equal 2 [llength $exec_reply]
+            assert_equal {} [$rd rawread 1]
+            assert_equal {module:multi2 0} [r PUBSUB NUMSUB module:multi2]
+        }
+    }
+
     test {modules can redact arguments} {
         r config set slowlog-log-slower-than 0
         r slowlog reset

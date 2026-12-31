@@ -1044,22 +1044,25 @@ typedef struct multiCmd {
 } multiCmd;
 
 typedef struct multiState {
-    multiCmd *commands;             /* Array of MULTI commands */
-    int count;                      /* Total number of MULTI commands */
-    int cmd_flags;                  /* The accumulated command flags OR-ed together.
-                                       So if at least a command has a given flag, it
-                                       will be set in this field. */
-    int cmd_inv_flags;              /* Same as cmd_flags, OR-ing the ~flags. so that it
-                                       is possible to know if all the commands have a
-                                       certain flag. */
-    size_t argv_len_sums;           /* mem used by all commands arguments */
-    int alloc_count;                /* total number of multiCmd struct memory reserved. */
-    list watched_keys;              /* List of watchedKey for iteration and cleanup. */
-    size_t watched_keys_mem;        /* Memory used by watched key robj objects. */
-    hashtable **watched_keys_by_db; /* Per-db hashtable for O(1) watched key lookup.
-                                       Array of size server.dbnum, lazily allocated.
-                                       Each hashtable stores watchedKey* directly. */
-    int transaction_db_id;          /* Currently SELECTed DB id in transaction context */
+    multiCmd *commands;                      /* Array of MULTI commands */
+    int count;                               /* Total number of MULTI commands */
+    int cmd_flags;                           /* The accumulated command flags OR-ed together.
+                                                So if at least a command has a given flag, it
+                                                will be set in this field. */
+    int cmd_inv_flags;                       /* Same as cmd_flags, OR-ing the ~flags. so that it
+                                                is possible to know if all the commands have a
+                                                certain flag. */
+    size_t argv_len_sums;                    /* mem used by all commands arguments */
+    int alloc_count;                         /* total number of multiCmd struct memory reserved. */
+    list watched_keys;                       /* List of watchedKey for iteration and cleanup. */
+    size_t watched_keys_mem;                 /* Memory used by watched key robj objects. */
+    hashtable **watched_keys_by_db;          /* Per-db hashtable for O(1) watched key lookup.
+                                                Array of size server.dbnum, lazily allocated.
+                                                Each hashtable stores watchedKey* directly. */
+    hashtable *pending_pubsub_auth_unsub[3]; /* Channel, pattern, and shard names removed by
+                                               authentication during EXEC. */
+    size_t pending_pubsub_auth_unsub_mem;    /* Memory used by the names in these tables. */
+    int transaction_db_id;                   /* Currently SELECTed DB id in transaction context */
 } multiState;
 
 /* This structure holds the blocking operation state for a client.
@@ -1271,6 +1274,8 @@ typedef struct ClientFlags {
     uint64_t in_to_table : 1;              /* This client is in the timeout table. */
     uint64_t protocol_error : 1;           /* Protocol error chatting with it. */
     uint64_t close_after_command : 1;      /* Close after executing commands and writing entire reply. */
+    uint64_t pubsub_resp2_auth_close : 1;  /* Close after RESP2 auth removed subscriptions. */
+    uint64_t push_undeferred : 1;          /* Write pushes to this client's own output, not to pending_push_messages. */
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t repl_rdbonly : 1;             /* This client is a replica that only wants RDB without replication buffer. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
@@ -4020,6 +4025,7 @@ int pubsubUnsubscribeAllChannels(client *c, int notify);
 int pubsubUnsubscribeShardAllChannels(client *c, int notify);
 void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot);
 int pubsubUnsubscribeAllPatterns(client *c, int notify);
+void pubsubFlushAuthUnsubscribeNotifications(client *c);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
 int pubsubPublishMessageHeld(robj *channel, robj *message, int sharded, long long offset);
@@ -4029,6 +4035,7 @@ int serverPubsubShardSubscriptionCount(void);
 size_t pubsubMemOverhead(client *c);
 void unmarkClientAsPubSub(client *c);
 int pubsubTotalSubscriptions(void);
+void pubsubRemoveUnauthorizedSubscriptions(client *c);
 hashtable *getClientPubSubChannels(client *c);
 hashtable *getClientPubSubShardChannels(client *c);
 void initClientPubSubData(client *c);

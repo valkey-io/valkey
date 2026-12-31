@@ -3192,6 +3192,7 @@ void initServer(void) {
     server.ready_keys = listCreate();
     server.tracking_pending_keys = listCreate();
     server.pending_push_messages = listCreate();
+    listSetFreeMethod(server.pending_push_messages, freeClientReplyValue);
     server.clients_waiting_acks = listCreate();
     server.get_ack_from_replicas = 0;
     server.paused_actions = 0;
@@ -4640,9 +4641,27 @@ void afterCommand(client *c) {
         trackingHandlePendingKeyInvalidations();
 
         /* Flush other pending push messages. Not interleaved with
-         * transaction response since we're already outside nesting here. */
-        listJoin(c->reply, server.pending_push_messages);
+         * transaction response since we're already outside nesting here.
+         * A closing RESP2 reauthentication client cannot receive these as
+         * ordinary arrays after its final command reply. */
+        if (c->flag.pubsub_resp2_auth_close) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.pending_push_messages, &li);
+            while ((ln = listNext(&li))) {
+                clientReplyBlock *block = listNodeValue(ln);
+                c->reply_bytes -= block->size;
+                listDelNode(server.pending_push_messages, ln);
+            }
+        } else {
+            listJoin(c->reply, server.pending_push_messages);
+        }
     }
+
+    /* CLIENT REPLY OFF can leave no write event to finish the close. Replies
+     * held by reply blocking are still unsent: the write event that delivers
+     * them closes the connection. */
+    if (c->flag.pubsub_resp2_auth_close && !clientHasUnsentOutput(c)) freeClientAsync(c);
 
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 }

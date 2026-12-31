@@ -89,4 +89,33 @@ start_server {tags {"modules"}} {
         assert_equal {message foo bar} [$rd read]
         assert_equal {message foo vaz} [$rd read]
     }
+
+    test {Module publish from an allow-busy command to a busy script's caller follows its EXEC reply} {
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd hello 3
+        $rd read
+        $rd subscribe foo
+        $rd read
+        test_config_set r busy-reply-threshold 10
+
+        $rd multi
+        $rd read
+        $rd ping
+        $rd read
+        $rd eval {while true do end} 0
+        $rd read
+        $rd exec
+        test_defer {catch {r script kill}}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+
+        assert_equal 1 [r publish.busy foo hello]
+        r script kill
+        assert_error {*killed*} {$rd read}
+        assert_equal {message foo hello} [$rd read]
+    }
 }

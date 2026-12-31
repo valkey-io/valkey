@@ -291,10 +291,18 @@ int cmdHasPushAsReply(struct serverCommand *cmd) {
            cmd->proc == punsubscribeCommand || cmd->proc == ssubscribeCommand || cmd->proc == sunsubscribeCommand;
 }
 
-/* Publish-to-self push must wait until after the command reply. */
+/* While processCommandAndResetClient() serves a client during a busy script or
+ * module yield, the client whose command yielded and the list its deferred
+ * pushes wait in. */
+static client *yielding_client = NULL;
+static list *yielding_client_pushes = NULL;
+
+/* Publish-to-self push must wait until after the command reply. So must a push
+ * to the client whose command yielded, since its reply is not complete yet. */
 static int shouldDeferPushMessage(client *c) {
-    return c->flag.pushing && c == server.current_client && server.executing_client &&
-           !cmdHasPushAsReply(server.executing_client->cmd);
+    return c->flag.pushing && ((c == server.current_client && server.executing_client &&
+                                !cmdHasPushAsReply(server.executing_client->cmd)) ||
+                               c == yielding_client);
 }
 
 /* Decides if copy avoidance is preferred according to client type, number of I/O threads, object size
@@ -799,7 +807,7 @@ void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
     }
 
     if (defer_push_message) {
-        _addReplyProtoToList(c, server.pending_push_messages, s, len);
+        _addReplyProtoToList(c, c == yielding_client ? yielding_client_pushes : server.pending_push_messages, s, len);
         return;
     }
     size_t reply_len = _addReplyToBuffer(c, s, len);
@@ -4565,12 +4573,16 @@ int processCommandAndResetClient(client *c) {
      * writes before those writes reach replicas and the AOF, which wait for the
      * yielding command to end. */
     list *yielding_pushes = NULL, *yielding_tracking_keys = NULL;
+    client *outer_yielding_client = yielding_client;
+    list *outer_yielding_client_pushes = yielding_client_pushes;
     if (isInsideYieldingLongCommand()) {
         yielding_pushes = server.pending_push_messages;
         server.pending_push_messages = listCreate();
         listSetFreeMethod(server.pending_push_messages, freeClientReplyValue);
         yielding_tracking_keys = server.tracking_pending_keys;
         server.tracking_pending_keys = listCreate();
+        yielding_client = old_client;
+        yielding_client_pushes = yielding_pushes;
     }
     server.current_client = c;
     /* Commands of blocked clients served after this command can evict clients. Mark this
@@ -4603,6 +4615,8 @@ int processCommandAndResetClient(client *c) {
         server.pending_push_messages = yielding_pushes;
         listRelease(server.tracking_pending_keys);
         server.tracking_pending_keys = yielding_tracking_keys;
+        yielding_client = outer_yielding_client;
+        yielding_client_pushes = outer_yielding_client_pushes;
     }
     /*
      * Restore the old client, this is needed because when a script

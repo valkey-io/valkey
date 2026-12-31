@@ -1074,6 +1074,37 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert_equal {PONG} [$rd_script read]
     }
 
+    test {Tracking invalidations to a busy script's caller follow its EXEC reply} {
+        clean_all
+        $rd HELLO 3
+        $rd read
+        $rd CLIENT TRACKING on
+        $rd read
+        test_config_set r busy-reply-threshold 10
+        test_config_set r tracking-table-max-keys 1
+
+        # The keys are tracked inside EXEC, so the table is over the limit only once the script yields.
+        $rd multi
+        $rd read
+        $rd get a{t}
+        $rd read
+        $rd get b{t}
+        $rd read
+        $rd eval {while true do end} 0
+        $rd read
+        $rd exec
+        test_defer {catch {r script kill}}
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+
+        r script kill
+        assert_error {*killed*} {$rd read}
+        assert_match {invalidate *{t}} [$rd read]
+    }
+
     foreach resp {3 2} {
         test "RESP$resp based basic invalidation with client reply off" {
             # This entire test is mostly irrelevant for RESP2, but we run it anyway just for some extra coverage.

@@ -71,4 +71,4 @@ Follow these steps to avoid downtime.
 
 If you are using [Valkey Sentinel](sentinel.md) or [Valkey Cluster](cluster-tutorial.md), the simplest way to upgrade to newer versions is to upgrade one replica after the other. Then you can perform a manual failover to promote one of the upgraded replicas to primary, and finally promote the last replica.
 
-To downgrade, follow the same steps with the older version on the new instance. See [Rolling downgrades](releases.md#rolling-downgrades) for when this is supported.
+To downgrade a standalone instance, follow the same steps with the older version on the new instance. With Sentinel or Cluster, add replicas running the older version and fail over to one of them, as described for Cluster in [Upgrade nodes in a Valkey Cluster](cluster-tutorial.md#upgrade-nodes-in-a-valkey-cluster). See [Rolling downgrades](releases.md#rolling-downgrades) for when this is supported.

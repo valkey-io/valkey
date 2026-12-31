@@ -80,3 +80,51 @@ test "Instance #0, #1, #2 gets converted into a slaves" {
 }
 
 } ;# start_cluster
+
+start_cluster 1 2 {tags {external:skip cluster} overrides {repl-diskless-load disabled}} {
+    test "Replica resyncs when its primary changes while it loads a full sync" {
+        # Valgrind runs each key ~100x slower. A full sync also has to wait for
+        # the new primary's queued socket BGSAVE, then transfer and load the
+        # dataset. A smaller dataset keeps that chain well under the 50 s budget
+        # below. The load delay is raised so the first load stays open long
+        # enough for the takeover to land mid-load.
+        set keys [expr {$::valgrind ? 1000 : 100000}]
+        set load_delay [expr {$::valgrind ? 10000 : 50}]
+        # DEBUG POPULATE does not propagate, so give replica 2 the same keys.
+        R 0 debug populate $keys key 100
+        R 2 debug populate $keys key 100
+        # Slow the load on replica 1 so the takeover lands mid-load, then
+        # force it into a full sync.
+        test_config_set {R 1} key-load-delay $load_delay
+        test_config_set {R 1} loading-process-events-interval-bytes 1024
+        R 0 debug change-repl-id
+        R 1 client kill type primary
+        wait_for_condition 1000 50 {
+            [s -1 loading] eq 1
+        } else {
+            fail "Replica did not start loading"
+        }
+
+        # A write the snapshot replica 1 is loading does not have.
+        R 0 set foo bar
+        wait_for_ofs_sync [srv 0 client] [srv -2 client]
+
+        # The new primary's slot claim reaches replica 1 over the cluster bus
+        # while it is still loading.
+        R 2 cluster failover takeover
+        wait_for_condition 1000 50 {
+            [s -1 loading] eq 0
+        } else {
+            fail "Replica did not finish loading"
+        }
+        R 1 config set key-load-delay 0
+
+        wait_for_condition 1000 50 {
+            [catch {R 1 dbsize} size] == 0 && $size == $keys + 1
+        } else {
+            fail "Replica kept the old primary's dataset"
+        }
+        # The takeover must have landed mid-load for this test to mean anything.
+        verify_log_message -1 "*Sync was cancelled while loading the DB*" 0
+    }
+}

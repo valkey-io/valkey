@@ -196,7 +196,7 @@ foreach call_type {nested normal} {
 
         $rd_busy slow_fg_command 0
         $rd_busy flush
-        test_defer {catch {r stop_slow_fg_command}}
+        test_defer_fail {catch {r stop_slow_fg_command}}
         wait_for_condition 50 100 {
             [catch {r ping} e] == 1
         } else {
@@ -228,6 +228,12 @@ foreach call_type {nested normal} {
         $rd read
         test_config_set r busy-reply-threshold 10
 
+        # Runs after the deferred SCRIPT KILL, which replies before the script stops.
+        test_defer {
+            wait_for_condition 50 100 {[catch {r del busytrack}] == 0} else {
+                fail "Can't delete busytrack"
+            }
+        }
         $rd_script eval {while true do end} 0
         test_defer {catch {r script kill}}
         wait_for_condition 50 100 {
@@ -247,7 +253,6 @@ foreach call_type {nested normal} {
         assert_error {*killed*} {$rd_script read}
         $rd_script ping
         assert_equal {PONG} [$rd_script read]
-        r del busytrack
     }
 
     test {Push to self from an allow-busy command during a thread-safe module yield} {

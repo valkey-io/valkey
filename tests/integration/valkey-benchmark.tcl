@@ -57,6 +57,21 @@ tags {"benchmark network external:skip logreqres:skip"} {
             assert_match {*calls=10,*} [cmdstat incr]
         }
 
+        test {benchmark: rps limit counts every command of a sequence} {
+            # 40 commands at 20 per second take 2 seconds.
+            set cmd [valkeybenchmark $master_host $master_port "-c 1 -n 40 --rps 20 -- INCR foo ; INCR bar"]
+            set start [clock milliseconds]
+            common_bench_setup $cmd
+            assert_morethan [expr {[clock milliseconds] - $start}] 1500
+            assert_match {*calls=40,*} [cmdstat incr]
+        }
+
+        test {benchmark: rps limit lower than the pipeline size} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 1 -P 20 -n 20 --rps 10 INCR counter"]
+            common_bench_setup $cmd
+            assert_equal 20 [r get counter]
+        }
+
         test {benchmark: rps summary includes p99.9} {
             set cmd [valkeybenchmark $master_host $master_port "-c 1 -n 10 --rps 10 INCR counter"]
             set output [common_bench_setup $cmd]
@@ -553,6 +568,12 @@ tags {"benchmark network external:skip logreqres:skip"} {
             # The server rejects the script for exceeding Lua's 200 local variable limit.
             # Getting that reply means the benchmark generated and sent it without crashing.
             assert_match "*Error from server*" $output
+        }
+
+        test {benchmark: --precision 0 does not crash} {
+            set cmd [valkeybenchmark $master_host $master_port "-c 5 -n 10 -t set,get --precision 0"]
+            common_bench_setup $cmd
+            default_set_get_checks
         }
 
         test {benchmark: -r with large keyspace generates keys above 2^31} {

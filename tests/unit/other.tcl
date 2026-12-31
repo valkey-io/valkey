@@ -343,11 +343,7 @@ start_server {tags {"other"}} {
 
     tags {protocol} {
         test {PIPELINING stresser (also a regression for the old epoll bug)} {
-            if {$::tls} {
-                set fd2 [::tls::socket [srv host] [srv port]]
-            } else {
-                set fd2 [socket [srv host] [srv port]]
-            }
+            set fd2 [::valkey::valkey_connect [srv host] [srv port] $::tls]
             fconfigure $fd2 -translation binary
             if {!$::singledb} {
                 puts -nonewline $fd2 "SELECT 9\r\n"
@@ -608,7 +604,7 @@ start_server {tags {"other external:skip"}} {
             set cmdline [read_proc_title [srv 0 pid]]
 
             assert_equal "TEST" [lindex $cmdline 0]
-            assert_match "*/valkey-server" [lindex $cmdline 1]
+            assert_match "*/valkey-server$::VALKEY_PROG_SUFFIX" [lindex $cmdline 1]
 
             if {$::tls} {
                 set expect_port [srv 0 pport]

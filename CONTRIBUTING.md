@@ -16,7 +16,7 @@ The Valkey project is led by a Technical Steering Committee, whose responsibilit
 * Valkey crashed? [Submit a crash report here](https://github.com/valkey-io/valkey/issues/new?template=crash_report.md&title=%5BCRASH%5D+%3Cshort+description%3E)
 * Suggest a new feature? [Post your detailed feature request here](https://github.com/valkey-io/valkey/issues/new?template=feature_request.md&title=%5BNEW%5D)
 * Report a test failure? [Report it here](https://github.com/valkey-io/valkey/issues/new?template=test-failure.md)
-* Want to help with documentation? [Move on to valkey-doc](https://github.com/valkey-io/valkey-doc)
+* Want to help with documentation? See [docs/](docs/)
 * Report a vulnerability? See [SECURITY.md](SECURITY.md)
 
 ## Developer Certificate of Origin

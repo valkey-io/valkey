@@ -68,7 +68,7 @@ static void replicaStartCommandStream(client *replica);
 int cancelReplicationHandshake(int reconnect);
 void replicationSteadyStateInit(void);
 void dualChannelSetupMainConnForPsync(connection *conn);
-void dualChannelSyncHandleRdbLoadCompletion(void);
+int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync);
 static void dualChannelFullSyncWithPrimary(connection *conn);
 void syncWithPrimary(connection *conn);
 
@@ -605,6 +605,90 @@ int prepareReplicasToWrite(void) {
     return prepared;
 }
 
+/* Resolve the end of the replication-buffer range that may be sent to
+ * replicas now, as a (node, pos) pair with pos in (0, used], so the last
+ * block of a send range is never empty.
+ *
+ * Without reply blocking this is the buffer tail. With it, this is the last
+ * byte whose AOF record is fsynced, so a replica never receives a write the
+ * primary could still lose on a crash. Bytes past the limit stay in the
+ * shared buffer until the fsync covering them completes.
+ *
+ * Returns 0 when nothing may be sent: the buffer is empty, or the durable
+ * offset lies before the first retained block. */
+int getReplicationSendLimit(listNode **last_node, size_t *last_pos) {
+    listNode *ln = listLast(server.repl_buffer_blocks);
+    if (ln == NULL) return 0;
+    replBufBlock *block = listNodeValue(ln);
+
+    if (!isPrimaryReplyBlockingEnabled()) {
+        *last_node = ln;
+        *last_pos = block->used;
+        return 1;
+    }
+
+    long long durable = getAofDurableOffset();
+    if (durable >= server.primary_repl_offset) {
+        /* Everything fed so far is durable. */
+        *last_node = ln;
+        *last_pos = block->used;
+        return 1;
+    }
+
+    /* Walk back to the block holding the last durable byte. Only bytes fed
+     * since the in-flight fsync started can lie past it, so this is short. */
+    while (block->repl_offset > durable) {
+        ln = listPrevNode(ln);
+        if (ln == NULL) return 0;
+        block = listNodeValue(ln);
+    }
+    *last_node = ln;
+    /* The loop leaves block->repl_offset <= durable, so pos is at least 1.
+     * Blocks are offset-contiguous and durable < primary_repl_offset, so pos
+     * is at most block->used. The assert checks that in debug builds; the
+     * clamp keeps a release build from sending past the block if it fails. */
+    size_t pos = (size_t)(durable - block->repl_offset + 1);
+    debugServerAssert(pos > 0 && pos <= block->used);
+    *last_pos = MIN(pos, block->used);
+    return 1;
+}
+
+/* Return 1 if replica c's cursor is strictly before the send limit, i.e. it
+ * has bytes that may be sent now. Compares absolute replication offsets, so a
+ * cursor at the start of one block equals a limit at the end of the previous
+ * block, and a limit that has fallen behind the cursor (the durable offset
+ * restarts after CONFIG SET appendonly yes) reads as nothing to send. Relies
+ * on blocks being offset-contiguous, as PSYNC lookup already does. */
+int replicaCursorBeforeSendLimit(client *c, listNode *limit_node, size_t limit_pos) {
+    replBufBlock *cur = listNodeValue(c->repl_data->ref_repl_buf_node);
+    replBufBlock *lim = listNodeValue(limit_node);
+    long long cursor_offset = cur->repl_offset + (long long)c->repl_data->ref_block_pos;
+    long long limit_offset = lim->repl_offset + (long long)limit_pos;
+    return cursor_offset < limit_offset;
+}
+
+/* Queue replicas parked at the durable send limit so the next
+ * handleClientsWithPendingWrites() sends the bytes that became durable.
+ *
+ * A parked replica has no pending replies, so postWriteToClient() removed its
+ * write handler, and once the limit moves prepareClientToWrite() skips it
+ * because a client with pending replies is assumed to be armed already. */
+void wakeReplicasForDurableProgress(void) {
+    listIter li;
+    listNode *ln;
+
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li))) {
+        client *replica = ln->value;
+        if (!canFeedReplicaReplBuffer(replica)) continue;
+        if (replica->flag.close_asap) continue;
+        /* Already armed: the write handler or IO job will pick up the new
+         * limit. */
+        if (replica->io_write_state != CLIENT_IDLE || connHasWriteHandler(replica->conn)) continue;
+        if (clientHasPendingReplies(replica)) putClientInPendingWriteQueue(replica);
+    }
+}
+
 /* Wrapper for feedReplicationBuffer() that takes string Objects
  * as input. */
 void feedReplicationBufferWithObject(robj *o) {
@@ -1007,6 +1091,10 @@ void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf
         replicationFeedSelectDb(start_dbid);
         feedReplicationBuffer(buf, buflen);
         server.replicas_eldb = end_dbid;
+    } else if (server.aof_state != AOF_OFF) {
+        /* As in replicationFeedReplicas(): without a backlog the offset still
+         * advances, since AOF fsyncs (and reply blocking) are tracked by it. */
+        server.primary_repl_offset += 1;
     }
 }
 
@@ -1308,25 +1396,44 @@ compressionAlgo replSelectFullSyncCompression(int replica_capa) {
     return replicaAcceptsCompressionAlgorithm(replica_capa, disk_algo) ? disk_algo : ALGO_NONE;
 }
 
-/* Whether a replica waiting for a full sync belongs to the cohort described by the
- * given requirements, RDB version and codec, i.e. whether it can share that sync.
- * Replicas that don't match are served by a separate one. */
-bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo compr) {
-    return replica->repl_data->replica_req == req &&
-           replicaRdbVersion(replica) == rdbver &&
-           replSelectFullSyncCompression(replica->repl_data->replica_capa) == compr;
+/* Whether a full sync to this replica can be a forkless sync. Assumes a socket
+ * target, as dual channel is only negotiated with diskless sync. */
+static bool replicaCanUseForklessSync(client *c) {
+    int capa = c->repl_data->replica_capa;
+    return server.forkless_policy == FORKLESS_POLICY_PREFER_FORKLESS &&
+           forklessSaveFallbackReason() == FORKLESS_FALLBACK_NONE &&
+           forklessSyncFallbackReason(1, c->repl_data->replica_req, capa, replSelectFullSyncCompression(capa)) ==
+               FORKLESS_FALLBACK_NONE;
+}
+
+/* The cohort a replica waiting for a full sync belongs to. */
+static replCohortKey replicaCohortKey(client *replica) {
+    replCohortKey cohort_key;
+    cohort_key.req = replica->repl_data->replica_req;
+    cohort_key.rdbver = replicaRdbVersion(replica);
+    cohort_key.compr = replSelectFullSyncCompression(replica->repl_data->replica_capa);
+    return cohort_key;
+}
+
+/* Whether a replica waiting for a full sync belongs to the given cohort, i.e.
+ * whether it can share that sync. Replicas that don't match are served by a
+ * separate one. */
+bool isReplicaInCohort(client *replica, const replCohortKey *cohort_key) {
+    replCohortKey replica_key = replicaCohortKey(replica);
+    return replica_key.req == cohort_key->req && replica_key.rdbver == cohort_key->rdbver &&
+           replica_key.compr == cohort_key->compr;
 }
 
 /* Set up every WAIT_BGSAVE_START replica of this cohort for full resync at the
  * given initial offset */
-static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlgo compr, long long offset) {
+static void setupCohortReplicasForFullResync(const replCohortKey *cohort_key, long long offset) {
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li))) {
         client *replica = ln->value;
         if (replica->repl_data->repl_state != REPLICA_STATE_WAIT_BGSAVE_START) continue;
-        if (!isReplicaInCohort(replica, req, rdbver, compr)) continue;
+        if (!isReplicaInCohort(replica, cohort_key)) continue;
         replicationSetupReplicaForFullResync(replica, offset);
     }
 }
@@ -1338,18 +1445,20 @@ static void setupCohortReplicasForFullResync(int req, int rdbver, compressionAlg
  * of the replicas waiting for this BGSAVE, so represents the replica capabilities
  * all the replicas support. Can be tested via REPLICA_CAPA_* macros.
  *
- * The rdbver argument is the RDB version to use. It should be calculated based
- * on what the replicas reported using REPLCONF VERSION.
+ * The cohort_key argument describes the cohort of waiting replicas this BGSAVE
+ * serves, including the RDB version to use.
  *
  * Side effect, other than starting a BGSAVE: the replicas in WAIT_START state
  * are handled, by preparing them for a full sync if the BGSAVE was successfully
  * started, or sending them an error and dropping them from the list of replicas.
  *
  * Returns C_OK on success or C_ERR otherwise. */
-int startBgsaveForReplication(int mincapa, int req, int rdbver) {
+int startBgsaveForReplication(int mincapa, const replCohortKey *cohort_key) {
     int socket_target = 0;
     const char *fail_msg = NULL;
-    compressionAlgo sync_compression_algo = replSelectFullSyncCompression(mincapa);
+    int req = cohort_key->req;
+    int rdbver = cohort_key->rdbver;
+    compressionAlgo sync_compression_algo = cohort_key->compr;
     listIter li;
     listNode *ln;
 
@@ -1378,20 +1487,23 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
 
     int chosen_save_type = resolveBgsaveType();
 
-    /* Forkless output can only emit an uncompressed RDB, and on a socket also
-     * requires the replica to support inline replication.
-     * For any cohort it cannot serve, fall back to fork. */
+    /* For any cohort forkless cannot serve, fall back to fork. */
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
         const char *reason = NULL;
-        if (socket_target && (req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
+        switch (forklessSyncFallbackReason(socket_target, req, mincapa, sync_compression_algo)) {
+        case FORKLESS_FALLBACK_EXCLUDE_DATA:
             server.stat_forkless_fallbacks_exclude_data++;
             reason = "cohort requested an RDB without keyspace data";
-        } else if (socket_target && !(mincapa & REPLICA_CAPA_INBAND_REPL)) {
+            break;
+        case FORKLESS_FALLBACK_MISSING_INBAND_REPL:
             server.stat_forkless_fallbacks_missing_inband_repl++;
             reason = "replica does not support inline replication";
-        } else if (sync_compression_algo != ALGO_NONE) {
+            break;
+        case FORKLESS_FALLBACK_COMPRESSION:
             server.stat_forkless_fallbacks_compression++;
             reason = "cohort needs stream compression";
+            break;
+        default: break;
         }
         if (reason != NULL) {
             serverLog(LL_NOTICE, "Falling back to fork-based save for SYNC: %s", reason);
@@ -1412,7 +1524,18 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
      * setup. */
     long long offset =
         (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS && socket_target) ? -1 : getPsyncInitialOffset();
-    setupCohortReplicasForFullResync(req, rdbver, sync_compression_algo, offset);
+    setupCohortReplicasForFullResync(cohort_key, offset);
+
+    /* The RDB snapshot bypasses the durable send limit that caps the
+     * replication stream. Drain any offloaded AOF flush first so everything
+     * in the snapshot is fsynced before it can reach a replica. A forkless
+     * socket sync also carries writes made during the sync; it holds back
+     * the RDB EOF marker until those are durable (see forkless.c). */
+    if (isPrimaryReplyBlockingEnabled()) {
+        flushAppendOnlyFile(1);
+        debugServerAssert(atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed) ==
+                          server.primary_repl_offset);
+    }
 
     if (chosen_save_type == RDB_BGSAVE_TYPE_FORKLESS) {
         if (socket_target) {
@@ -1471,7 +1594,7 @@ error:
 
         if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_START ||
             replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END) {
-            if (!isReplicaInCohort(replica, req, rdbver, sync_compression_algo)) continue;
+            if (!isReplicaInCohort(replica, cohort_key)) continue;
             replica->repl_data->repl_state = REPL_STATE_NONE;
             replica->flag.replica = 0;
             listDelNode(server.replicas, ln);
@@ -1532,8 +1655,9 @@ void syncCommand(client *c) {
     /* SYNC can't be issued when the server has pending data to send to
      * the client about already issued commands. We need a fresh reply
      * buffer registering the differences between the BGSAVE and the current
-     * dataset, so that we can copy to other replicas if needed. */
-    if (clientHasPendingReplies(c)) {
+     * dataset, so that we can copy to other replicas if needed. A reply held
+     * by reply blocking counts too: a replica must have empty buffers. */
+    if (clientHasUnsentOutput(c)) {
         addReplyError(c, "SYNC and PSYNC are invalid with pending output");
         return;
     }
@@ -1582,16 +1706,23 @@ void syncCommand(client *c) {
              * resync. */
             if (primary_replid[0] != '?') server.stat_sync_partial_err++;
             if (c->repl_data->replica_capa & REPLICA_CAPA_DUAL_CHANNEL) {
-                dualChannelServerLog(LL_NOTICE,
-                                     "Replica %s is capable of dual channel synchronization, and partial sync "
-                                     "isn't possible. "
-                                     "Full sync will continue with dedicated RDB channel.",
-                                     replicationGetReplicaName(c));
-                const char *buf = "+DUALCHANNELSYNC\r\n";
-                if (connWrite(c->conn, buf, strlen(buf)) != (int)strlen(buf)) {
-                    freeClientAsync(c);
+                if (replicaCanUseForklessSync(c)) {
+                    dualChannelServerLog(LL_NOTICE,
+                                         "Replica %s is capable of dual channel synchronization, but a forkless "
+                                         "full sync is preferred.",
+                                         replicationGetReplicaName(c));
+                } else {
+                    dualChannelServerLog(LL_NOTICE,
+                                         "Replica %s is capable of dual channel synchronization, and partial sync "
+                                         "isn't possible. "
+                                         "Full sync will continue with dedicated RDB channel.",
+                                         replicationGetReplicaName(c));
+                    const char *buf = "+DUALCHANNELSYNC\r\n";
+                    if (connWrite(c->conn, buf, strlen(buf)) != (int)strlen(buf)) {
+                        freeClientAsync(c);
+                    }
+                    return;
                 }
-                return;
             }
         }
     } else {
@@ -1692,10 +1823,9 @@ void syncCommand(client *c) {
         } else {
             /* We don't have a BGSAVE in progress, let's start one. Diskless
              * or disk-based mode is determined by replica's capacity. */
-            if (!hasActiveChildProcess()) {
-                startBgsaveForReplication(c->repl_data->replica_capa,
-                                          c->repl_data->replica_req,
-                                          replicaRdbVersion(c));
+            if (!hasActiveChildProcess() && !replicationWaitsForAofRewrite()) {
+                replCohortKey cohort_key = replicaCohortKey(c);
+                startBgsaveForReplication(c->repl_data->replica_capa, &cohort_key);
             } else {
                 serverLog(LL_NOTICE, "No BGSAVE in progress, but another BG operation is active. "
                                      "BGSAVE for replication delayed");
@@ -2391,10 +2521,17 @@ void slotMigrationPipeReadHandler(struct aeEventLoop *eventLoop, int fd, void *c
     UNUSED(mask);
     UNUSED(clientData);
     UNUSED(eventLoop);
-    if (!server.slot_migration_pipe_buff) server.slot_migration_pipe_buff = zmalloc(PROTO_IOBUF_LEN);
+    /* No work to do if our connection has been closed. Drop the read event
+     * because the pipe is level-triggered, and ensure the child is killed in
+     * case slot_migration_pipe_conn was cleared before unlinkClient() ran
+     * (e.g. if freeClient() went async in the error paths below). */
+    if (!server.slot_migration_pipe_conn) {
+        aeDeleteFileEvent(server.el, server.slot_migration_pipe_read, AE_READABLE);
+        killSlotMigrationChild();
+        return;
+    }
 
-    /* No work to do if our connection has been closed. */
-    if (!server.slot_migration_pipe_conn) return;
+    if (!server.slot_migration_pipe_buff) server.slot_migration_pipe_buff = zmalloc(PROTO_IOBUF_LEN);
 
     while (1) {
         server.slot_migration_pipe_bufflen = read(fd, server.slot_migration_pipe_buff, PROTO_IOBUF_LEN);
@@ -2744,6 +2881,10 @@ void replicationAttachToNewPrimary(void) {
 
     disconnectReplicas();     /* Force our replicas to resync with us as well. */
     freeReplicationBacklog(); /* Don't allow our chained replicas to PSYNC. */
+
+    /* The dataset is being replaced, so nothing tracked as not yet durable in
+     * the old one can still hold reads after a later promotion. */
+    replyBlockingClearDatasetState();
 }
 
 
@@ -2852,10 +2993,49 @@ static int replicaCheckFullSyncOffsetFromRdb(rdbSaveInfo *rsi) {
     return C_OK;
 }
 
+/* Sets up the replication state and restarts the AOF after a full sync, while
+ * the data matches the RDB received from the primary. */
+static void replicaSetupAfterRdbLoad(int disk_based_sync) {
+    if (server.repl_state == REPL_STATE_CONNECTED) {
+        /* After a full resynchronization we use the replication ID and
+         * offset of the primary. The secondary ID / offset are cleared since
+         * we are starting a new history. */
+        memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.replid));
+        server.primary_repl_offset = server.primary->repl_data->reploff;
+    } else if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOADED) {
+        memcpy(server.replid, server.repl_provisional_primary.replid, sizeof(server.replid));
+        server.primary_repl_offset = server.repl_provisional_primary.reploff;
+    }
+    clearReplicationId2();
+
+    /* Let's create the replication backlog if needed. Replicas need to
+     * accumulate the backlog regardless of the fact they have sub-replicas
+     * or not, in order to behave correctly if they are promoted to
+     * primaries after a failover. */
+    if (server.repl_backlog == NULL) createReplicationBacklog();
+
+    /* Restart the AOF subsystem now that we finished the sync.
+     *
+     * When disk-based sync was used and aof-use-rdb-preamble is enabled,
+     * reuse the RDB file received from the primary as the AOF base file
+     * directly, avoiding a redundant bgrewriteaof. Otherwise (diskless
+     * sync or rdb-preamble disabled), fall back to bgrewriteaof. */
+    if (server.aof_enabled) {
+        bool aof_rdb_base_candidate = disk_based_sync && server.aof_use_rdb_preamble;
+        if (!aof_rdb_base_candidate || restartAOFWithSyncRdb() == C_ERR) {
+            restartAOFAfterSYNC();
+        }
+    }
+}
+
 void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_based_sync) {
+    bool set_up = false;
     /* Final setup of the connected replica <- primary link */
     if (conn == server.repl_rdb_transfer_s) {
-        dualChannelSyncHandleRdbLoadCompletion();
+        if (dualChannelSyncHandleRdbLoadCompletion(disk_based_sync) == C_ERR) return;
+        /* Unless it waits for PSYNC, dual channel sync did the setup before
+         * applying the replication data it buffered. */
+        set_up = server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_RDB_LOADED;
     } else {
         /* A forkless (socket) full sync signalled its offset as -1 in
          * +FULLRESYNC; adopt the real offset from the RDB repl-offset aux field
@@ -2876,38 +3056,12 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
 
     /* Fire the primary link modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
-    if (server.repl_state == REPL_STATE_CONNECTED) {
-        /* After a full resynchronization we use the replication ID and
-         * offset of the primary. The secondary ID / offset are cleared since
-         * we are starting a new history. */
-        memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.replid));
-        server.primary_repl_offset = server.primary->repl_data->reploff;
-    }
-    clearReplicationId2();
-
-    /* Let's create the replication backlog if needed. Replicas need to
-     * accumulate the backlog regardless of the fact they have sub-replicas
-     * or not, in order to behave correctly if they are promoted to
-     * primaries after a failover. */
-    if (server.repl_backlog == NULL) createReplicationBacklog();
+    if (!set_up) replicaSetupAfterRdbLoad(disk_based_sync);
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Finished with success");
 
     if (server.supervised_mode == SUPERVISED_SYSTEMD) {
         serverCommunicateSystemd("STATUS=PRIMARY <-> REPLICA sync: Finished with success. Ready to accept connections "
                                  "in read-write mode.\n");
-    }
-
-    /* Restart the AOF subsystem now that we finished the sync.
-     *
-     * When disk-based sync was used and aof-use-rdb-preamble is enabled,
-     * reuse the RDB file received from the primary as the AOF base file
-     * directly, avoiding a redundant bgrewriteaof. Otherwise (diskless
-     * sync or rdb-preamble disabled), fall back to bgrewriteaof. */
-    if (server.aof_enabled) {
-        bool aof_rdb_base_candidate = disk_based_sync && server.aof_use_rdb_preamble;
-        if (!aof_rdb_base_candidate || restartAOFWithSyncRdb() == C_ERR) {
-            restartAOFAfterSYNC();
-        }
     }
 
     /* In case of dual channel replication sync we want to close the RDB connection
@@ -3571,12 +3725,17 @@ void replicationAbortDualChannelSyncTransfer(void) {
 
 /* Replication: Primary side.
  * Send current replication offset to replica. Use the following structure:
- * $ENDOFF:<repl-offset> <primary-repl-id> <current-db-id> <client-id> */
-int sendCurrentOffsetToReplica(client *replica) {
+ * $ENDOFF:<repl-offset> <primary-repl-id> <current-db-id> <client-id>
+ *
+ * dbid is the DB the replication stream is in at the snapshot offset, the same
+ * value saved as repl-stream-db in the RDB. server.replicas_eldb can't be used:
+ * it was already reset to -1 for the full sync, and a replica serving this sync
+ * proxies its primary's stream without emitting a new SELECT. */
+int sendCurrentOffsetToReplica(client *replica, int dbid) {
     char buf[128];
     int buflen;
     buflen = snprintf(buf, sizeof(buf), "$ENDOFF:%lld %s %d %llu\r\n", server.primary_repl_offset, server.replid,
-                      server.replicas_eldb, (long long unsigned int)replica->id);
+                      dbid, (long long unsigned int)replica->id);
     dualChannelServerLog(LL_NOTICE, "Sending to replica %s RDB end offset %lld and client-id %llu",
                          replicationGetReplicaName(replica), server.primary_repl_offset,
                          (long long unsigned int)replica->id);
@@ -3873,7 +4032,8 @@ int readIntoReplDataBlock(connection *conn, replDataBufBlock *data_block, size_t
     if (nread <= 0) {
         if (nread == 0 || connGetState(conn) != CONN_STATE_CONNECTED) {
             dualChannelServerLog(LL_WARNING, "Provisional primary closed connection");
-            /* Signal ongoing RDB load to terminate gracefully */
+            /* Abort the ongoing RDB load, from socket or disk. The loader treats
+             * this as a cancelled sync, not as a corrupt RDB. */
             if (server.loading_rio) rioCloseASAP(server.loading_rio);
             cancelReplicationHandshake(1);
         }
@@ -4023,12 +4183,18 @@ int streamReplDataBufToDb(client *c) {
 
 /* Replication: Replica side.
  * After done loading the snapshot using the rdb-channel prepare this replica for steady state by
- * initializing the primary client, amd stream local incremental buffer into memory. */
-void dualChannelSyncSuccess(void) {
+ * initializing the primary client, and stream local incremental buffer into memory.
+ *
+ * If the RDB was just loaded, the replication state and the AOF are set up first,
+ * as after any RDB load: the buffered data then goes to the backlog and the AOF
+ * like the rest of the stream, and the RDB file can still be the AOF base. If PSYNC
+ * was established after the load, that was already done. */
+int dualChannelSyncSuccess(bool rdb_just_loaded, int disk_based_sync) {
     server.primary_initial_offset = server.repl_provisional_primary.reploff;
     replicationResurrectProvisionalPrimary();
     /* Finalize full sync duration here to exclude backlog draining/streaming time to be consistent with single channel. */
     captureReplFullSyncCompleteDuration();
+    if (rdb_just_loaded) replicaSetupAfterRdbLoad(disk_based_sync);
     /* Wait for the accumulated buffer to be processed before reading any more replication updates */
     if (server.pending_repl_data.blocks && streamReplDataBufToDb(server.primary) == C_ERR) {
         /* Sync session aborted during repl data streaming. */
@@ -4038,7 +4204,7 @@ void dualChannelSyncSuccess(void) {
             replicationAbortDualChannelSyncTransfer();
             freeClientAsync(server.primary);
         }
-        return;
+        return C_ERR;
     }
     freePendingReplDataBuf();
     dualChannelServerLog(LL_NOTICE, "Successfully streamed replication data into memory");
@@ -4047,6 +4213,7 @@ void dualChannelSyncSuccess(void) {
     replicationSendAck(); /* Send ACK to notify primary that replica is synced */
     server.rdb_client_id = -1;
     server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_STATE_NONE;
+    return C_OK;
 }
 
 /* Replication: Replica side.
@@ -4067,24 +4234,22 @@ int dualChannelSyncHandlePsync(void) {
     serverAssert(server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOADED);
     /* RDB is loaded */
     dualChannelServerLog(LL_DEBUG, "Psync established after rdb load");
-    dualChannelSyncSuccess();
-    return C_OK;
+    return dualChannelSyncSuccess(false, 0);
 }
 
 /* Replication: Replica side.
  * RDB channel done loading the RDB. Check whether the main channel has completed its part
  * and act accordingly. */
-void dualChannelSyncHandleRdbLoadCompletion(void) {
+int dualChannelSyncHandleRdbLoadCompletion(int disk_based_sync) {
     serverAssert(server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOAD);
     if (server.repl_state < REPL_STATE_TRANSFER) {
         /* Main psync channel hasn't been established yet */
         server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_RDB_LOADED;
-        return;
+        return C_OK;
     }
     serverAssert(server.repl_state == REPL_STATE_TRANSFER);
     connSetReadHandler(server.repl_transfer_s, NULL);
-    dualChannelSyncSuccess();
-    return;
+    return dualChannelSyncSuccess(true, disk_based_sync);
 }
 
 /* Handles the initial step of the partial resynchronization process by
@@ -5125,6 +5290,13 @@ int cancelReplicationHandshake(int reconnect) {
     return 1;
 }
 
+/* Returns true if server.cached_primary already matches our current replication
+ * ID and offset. */
+static bool cachedPrimaryMatchesMyself(void) {
+    return server.cached_primary != NULL && server.cached_primary->repl_data->reploff == server.primary_repl_offset &&
+           memcmp(server.cached_primary->repl_data->replid, server.replid, CONFIG_RUN_ID_SIZE) == 0;
+}
+
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
     int was_primary = server.primary_host == NULL;
@@ -5146,6 +5318,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
             freeClient(server.primary);
     }
 
+    replyBlockingClearPrimaryState(was_primary);
     /* Setting primary_host only after the call to freeClient since it calls
      * replicationHandlePrimaryDisconnection which can trigger a re-connect
      * directly from within that call. */
@@ -5171,7 +5344,17 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
 
     /* Before destroying our primary state, create a cached primary using
      * our own parameters, to later PSYNC with the new primary. */
-    if (was_primary && !full_sync_required) {
+    if (full_sync_required) {
+        replicationDiscardCachedPrimary();
+    } else if (was_primary && !cachedPrimaryMatchesMyself()) {
+        /* In cluster mode a restarted replica also gets here, since
+         * primary_host isn't set at startup. loadDataFromDisk() may already
+         * have restored a cached primary with our replid and offset, in the
+         * DB of the replication stream. Keep it: a PSYNC continues the stream
+         * without a SELECT, while a synthesized one would be in DB 0. A cached
+         * primary with another replid or offset is from an earlier point of
+         * our history, e.g. one cached late after REPLICAOF NO ONE, and must
+         * not be used to PSYNC. */
         replicationDiscardCachedPrimary();
         replicationCachePrimaryUsingMyself();
     }
@@ -5226,6 +5409,9 @@ void replicationUnsetPrimary(void) {
     replFreeStreamReader();
     server.repl_state = REPL_STATE_NONE;
 
+    /* Serve nothing as a primary that is not on disk yet. */
+    replyBlockingOnPromotion();
+
     /* We need to make sure the new primary will start the replication stream
      * with a SELECT statement. This is forced after a full resync, but
      * with PSYNC version 2, there is no need for full resync after a
@@ -5267,6 +5453,12 @@ void replicationHandlePrimaryDisconnection(void) {
         moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
 
     server.primary = NULL;
+
+    /* If the primary link is lost while a dual-channel sync is streaming its
+     * local buffer, abort the transfer so streaming stops cleanly. */
+    if (server.repl_state == REPL_STATE_CONNECTED && server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE) {
+        replicationAbortDualChannelSyncTransfer();
+    }
 
     /* freeClient(primary) can be deferred via freeClientAsync when the client
      * has pending IO. By the time we run in that deferred context,
@@ -5533,8 +5725,10 @@ void replicationCachePrimaryUsingMyself(void) {
      * offset for PSYNC. */
     server.primary_initial_offset = server.primary_repl_offset;
 
-    /* The primary client we create can be set to any DBID, because
-     * the new primary will start its replication stream with SELECT. */
+    /* The primary client we create can be set to any DBID when we turn into
+     * a replica, because the new primary will start its replication stream
+     * with SELECT. A caller that continues a stream without a SELECT, like a
+     * replica restored from an RDB file, selects the DB of the stream. */
     replicationCreatePrimaryClient(NULL, -1);
 
     /* Use our own ID / offset. */
@@ -5584,6 +5778,10 @@ void replicationResurrectCachedPrimary(connection *conn) {
     server.primary = server.cached_primary;
     server.cached_primary = NULL;
     server.primary->conn = conn;
+
+    /* The PSYNC succeeded, so the writes this node tracked as not yet durable
+     * are part of the new primary's history. */
+    replyBlockingClearDatasetState();
 
     establishPrimaryConnection();
     /* Re-add to the list of clients. */
@@ -5965,9 +6163,9 @@ void handleBioThreadFinishedRDBDownload(void) {
         cancelReplicationHandshake(1);
         return;
     }
-    replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
     server.repl_transfer_size = bio_repl_transfer_size;
     server.repl_transfer_read = bio_repl_transfer_read;
+    replicaAfterLoadPrimaryRDB(conn, &rsi, 1);
 }
 
 /* --------------------------- REPLICATION CRON  ---------------------------- */
@@ -6166,20 +6364,26 @@ void replicationCron(void) {
     replication_cron_loops++; /* Incremented with frequency 1 HZ. */
 }
 
-int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out) {
+/* A replica sync must not start while reply blocking waits for the initial
+ * AOF rewrite to be scheduled: the sync would wait for writes to become
+ * durable, which they cannot until the rewrite runs, and the rewrite cannot
+ * start while the sync runs. serverCron() starts the rewrite first. */
+int replicationWaitsForAofRewrite(void) {
+    return isReplyBlockingEnabled() && server.aof_state == AOF_WAIT_REWRITE && server.aof_rewrite_scheduled;
+}
+
+int shouldStartChildReplication(int *mincapa_out, replCohortKey *cohort_key_out) {
     /* We should start a BGSAVE good for replication if we have replicas in
      * WAIT_BGSAVE_START state.
      *
      * In case of diskless replication, we make sure to wait the specified
      * number of seconds (according to configuration) so that other replicas
      * have the time to arrive before we start streaming. */
-    if (!hasActiveSaveOrChild()) {
+    if (!hasActiveSaveOrChild() && !replicationWaitsForAofRewrite()) {
         time_t idle, max_idle = 0;
         int replicas_waiting = 0;
         int mincapa = 0;
-        int rdbver = 0;
-        int req = 0;
-        compressionAlgo compr = ALGO_NONE;
+        replCohortKey cohort_key = {0};
         int first = 1;
         listNode *ln;
         listIter li;
@@ -6188,13 +6392,10 @@ int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out)
         while ((ln = listNext(&li))) {
             client *replica = ln->value;
             if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_START) {
-                compressionAlgo replica_compr = replSelectFullSyncCompression(replica->repl_data->replica_capa);
                 if (first) {
                     /* Get first replica's requirements */
-                    req = replica->repl_data->replica_req;
-                    rdbver = replicaRdbVersion(replica);
-                    compr = replica_compr;
-                } else if (!isReplicaInCohort(replica, req, rdbver, compr)) {
+                    cohort_key = replicaCohortKey(replica);
+                } else if (!isReplicaInCohort(replica, &cohort_key)) {
                     /* Skip replicas that don't match */
                     continue;
                 }
@@ -6211,8 +6412,7 @@ int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out)
                                   replicas_waiting >= server.repl_diskless_sync_max_replicas) ||
                                  max_idle >= server.repl_diskless_sync_delay)) {
             if (mincapa_out) *mincapa_out = mincapa;
-            if (req_out) *req_out = req;
-            if (rdbver_out) *rdbver_out = rdbver;
+            if (cohort_key_out) *cohort_key_out = cohort_key;
             return 1;
         }
     }
@@ -6222,14 +6422,13 @@ int shouldStartChildReplication(int *mincapa_out, int *req_out, int *rdbver_out)
 
 void replicationStartPendingFork(void) {
     int mincapa = -1;
-    int req = -1;
-    int rdbver = -1;
+    replCohortKey cohort_key;
 
-    if (shouldStartChildReplication(&mincapa, &req, &rdbver)) {
+    if (shouldStartChildReplication(&mincapa, &cohort_key)) {
         /* Start the BGSAVE. The called function may start a
          * BGSAVE with socket target or disk target depending on the
          * configuration and replicas capabilities and requirements. */
-        startBgsaveForReplication(mincapa, req, rdbver);
+        startBgsaveForReplication(mincapa, &cohort_key);
     }
 }
 

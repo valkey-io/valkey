@@ -140,6 +140,12 @@ void rdbReportError(int corruption_error, int linenum, char *reason, ...) {
     vsnprintf(msg + len, sizeof(msg) - len, reason, ap);
     va_end(ap);
 
+    if (server.loading_rio && rioGetAsyncCloseError(server.loading_rio)) {
+        /* The load was cancelled on purpose (rioCloseASAP): the read failed
+         * because of that, the input is not truncated or corrupt. */
+        serverLog(LL_WARNING, "%s. RDB load aborted because the replication link was lost.", msg);
+        return;
+    }
     if (isRestoreContext()) {
         /* If we're in the context of a RESTORE command, just propagate the error. */
         /* log in VERBOSE, and return (don't exit). */
@@ -1752,6 +1758,7 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
     }
 
     rioInitWithFile(&rdb, fp);
+    rioSetFileBuffer(&rdb, RIO_FILE_BUFFER_SIZE);
 
     if (server.rdb_save_incremental_fsync) {
         rioSetAutoSync(&rdb, REDIS_AUTOSYNC_BYTES);
@@ -1764,6 +1771,10 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
         goto werr;
     }
 
+    if (!rioReleaseFileBuffer(&rdb)) {
+        err_op = "fwrite";
+        goto werr;
+    }
     /* Make sure data will not remain on the OS's output buffers */
     if (fflush(fp)) {
         err_op = "fflush";
@@ -1787,6 +1798,7 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
 werr:
     saved_errno = errno;
     serverLog(LL_WARNING, "Write error while saving DB to the disk(%s): %s", err_op, strerror(errno));
+    rioReleaseFileBuffer(&rdb);
     if (fp) fclose(fp);
     unlink(filename);
     errno = saved_errno;
@@ -1857,10 +1869,10 @@ int isSaveInProgress(void) {
     return isForkBgsaveInProgress() || isForklessSaveInProgress();
 }
 
-/* Choose the background save method based on configuration. Returns forkless
- * only when it is configured, the infrastructure is enabled, and every loaded
- * module can handle a forkless save. Otherwise fall back to a fork-based save
- * and log why, so the fallback is not silent. */
+/* Choose the background save method. Returns forkless when it is configured and
+ * forklessSaveFallbackReason() finds nothing that prevents it. Otherwise falls
+ * back to a fork-based save and logs and counts why, so the fallback is not
+ * silent. */
 int resolveBgsaveType(void) {
     if (server.forkless_policy != FORKLESS_POLICY_PREFER_FORKLESS) return RDB_BGSAVE_TYPE_FORK;
 
@@ -1868,19 +1880,19 @@ int resolveBgsaveType(void) {
      * is enabled (enforced by config validation), so it must be enabled here. */
     serverAssert(server.forkless_infrastructure_enabled);
 
-    if (!moduleAllModulesHandleForkless()) {
+    switch (forklessSaveFallbackReason()) {
+    case FORKLESS_FALLBACK_MODULE:
         server.stat_forkless_fallbacks_module++;
         serverLog(LL_WARNING, "Falling back to fork-based save: forkless is configured but a loaded "
                               "module has not declared VALKEYMODULE_OPTIONS_HANDLE_FORKLESS");
         return RDB_BGSAVE_TYPE_FORK;
-    }
-    /* A forkless save currently doesn't include slot import state or importing keys. */
-    if (clusterIsAnySlotImporting()) {
+    case FORKLESS_FALLBACK_SLOT_IMPORT:
         server.stat_forkless_fallbacks_slot_import++;
         serverLog(LL_NOTICE, "Falling back to fork-based save: a slot import is in progress");
         return RDB_BGSAVE_TYPE_FORK;
+    default:
+        return RDB_BGSAVE_TYPE_FORKLESS;
     }
-    return RDB_BGSAVE_TYPE_FORKLESS;
 }
 
 /* Start a background save, choosing fork or forkless based on bgsave_type. */
@@ -2183,6 +2195,10 @@ int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int pairs, int al
     return ret;
 }
 
+/* Duplicates in a set of up to this many elements that is loaded as a listpack
+ * are searched with lpFind(), which is cheaper than building a hash table. */
+#define RDB_SET_LISTPACK_DUP_SCAN_MAX 16
+
 /* Load an Object of the specified type from the specified file.
  * On success a newly allocated object is returned; otherwise, NULL.
  * When the function returns NULL and if 'error' is not NULL, the
@@ -2242,11 +2258,18 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
 
         /* Load every single element of the set */
         size_t maxelelen = 0, sumelelen = 0;
+        /* In a set with more than RDB_SET_LISTPACK_DUP_SCAN_MAX elements that
+         * is loaded as a listpack, duplicates are searched in this hash table
+         * rather than with lpFind(), which would make loading O(N^2). It owns
+         * its elements and is released when the set is converted to a hash
+         * table. */
+        hashtable *dupSearchHashtable = NULL;
         for (i = 0; i < len; i++) {
             long long llval;
             sds sdsele;
 
             if ((sdsele = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
+                if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
                 decrRefCount(o);
                 return NULL;
             }
@@ -2265,11 +2288,29 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                         sdsfree(sdsele);
                         return NULL;
                     }
-                } else if (setTypeSize(o) < server.set_max_listpack_entries &&
-                           maxelelen <= server.set_max_listpack_value && lpSafeToAdd(NULL, sumelelen)) {
+                } else if (len <= server.set_max_listpack_entries && maxelelen <= server.set_max_listpack_value &&
+                           lpSafeToAdd(NULL, sumelelen)) {
                     /* We checked if it's safe to add one large element instead
                      * of many small ones. It's OK since lpSafeToAdd doesn't
-                     * care about individual elements, only the total size. */
+                     * care about individual elements, only the total size.
+                     * A set with more than set-max-listpack-entries elements
+                     * goes straight to a hash table below, since it would be
+                     * converted to one before the end anyway. */
+                    if (len > RDB_SET_LISTPACK_DUP_SCAN_MAX) {
+                        dupSearchHashtable = hashtableCreate(&setHashtableType);
+                        if (!hashtableTryExpand(dupSearchHashtable, len)) {
+                            rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
+                            hashtableRelease(dupSearchHashtable);
+                            sdsfree(sdsele);
+                            decrRefCount(o);
+                            return NULL;
+                        }
+                        /* The integers loaded so far take part in the dup search. */
+                        setTypeIterator *si = setTypeInitIterator(o);
+                        sds ele;
+                        while ((ele = setTypeNextObject(si)) != NULL) hashtableAdd(dupSearchHashtable, ele);
+                        setTypeReleaseIterator(si);
+                    }
                     setTypeConvert(o, OBJ_ENCODING_LISTPACK);
                 } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
                     rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
@@ -2284,19 +2325,31 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
                 if (setTypeSize(o) < server.set_max_listpack_entries && elelen <= server.set_max_listpack_value &&
                     lpSafeToAdd(objectGetVal(o), elelen)) {
-                    unsigned char *p = lpFirst(objectGetVal(o));
-                    if (p && lpFind(objectGetVal(o), p, (unsigned char *)sdsele, elelen, 0)) {
+                    int dup;
+                    if (dupSearchHashtable) {
+                        dup = !hashtableAdd(dupSearchHashtable, sdsele);
+                    } else {
+                        unsigned char *p = lpFirst(objectGetVal(o));
+                        dup = p && lpFind(objectGetVal(o), p, (unsigned char *)sdsele, elelen, 0);
+                    }
+                    if (dup) {
                         rdbReportCorruptRDB("Duplicate set members detected");
+                        if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
                         decrRefCount(o);
                         sdsfree(sdsele);
                         return NULL;
                     }
                     objectSetVal(o, lpAppend(objectGetVal(o), (unsigned char *)sdsele, elelen));
-                } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
-                    rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                    sdsfree(sdsele);
-                    decrRefCount(o);
-                    return NULL;
+                    if (dupSearchHashtable) sdsele = NULL; /* Owned by dupSearchHashtable. */
+                } else {
+                    if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
+                    dupSearchHashtable = NULL;
+                    if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
+                        rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
+                        sdsfree(sdsele);
+                        decrRefCount(o);
+                        return NULL;
+                    }
                 }
             }
 
@@ -2313,6 +2366,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                 sdsfree(sdsele);
             }
         }
+        if (dupSearchHashtable) hashtableRelease(dupSearchHashtable);
     } else if (rdbtype == RDB_TYPE_ZSET_2 || rdbtype == RDB_TYPE_ZSET) {
         /* Read sorted set value. */
         uint64_t zsetlen;
@@ -2590,10 +2644,16 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                 continue;
             }
 
-            /* Add pair to hash table */
+            /* Add pair to hash table. RESTORE keeps expired fields, which
+             * lookups on a hash with volatile fields treat as absent, so check
+             * for a duplicate with TTLs ignored. */
             entry *entry = entryCreate(field, value, itemexpiry);
             sdsfree(field);
-            if (!hashtableAdd((hashtable *)objectGetVal(o), entry)) {
+            hashtable *ht = objectGetVal(o);
+            hashtableType *type = hashtableSetType(ht, &hashHashtableType);
+            bool added = hashtableAdd(ht, entry);
+            hashtableSetType(ht, type);
+            if (!added) {
                 rdbReportCorruptRDB("Duplicate hash fields detected");
                 entryFree(entry);
                 decrRefCount(o);
@@ -3576,7 +3636,7 @@ rdbStreamReaderInitResult rdbInitStreamReader(rio *rdb,
          * path while retaining it for sources that cannot be rewound. */
         if ((size_t)rewind_len == probe_len &&
             probe_len <= rdb->stream_processed_bytes &&
-            fseeko(rdb->io.file.fp, -rewind_len, SEEK_CUR) == 0) {
+            rioFileRewind(rdb, rewind_len)) {
             rdb->stream_processed_bytes -= probe_len;
         } else {
             rioAttachStreamReader(rdb, reader);
@@ -4247,6 +4307,10 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         }
     }
 
+    /* The progress callback runs after each read, so a cancel can land on the
+     * last read of the load, which then succeeds. The load is still cancelled. */
+    if (rioGetAsyncCloseError(rdb)) goto eoferr;
+
     if (empty_keys_skipped) {
         serverLog(LL_NOTICE, "Done loading RDB, keys loaded: %lld, keys expired: %lld, empty keys skipped: %lld, all fields expired hashes: %lld.",
                   server.rdb_last_load_keys_loaded, server.rdb_last_load_keys_expired, empty_keys_skipped, rdb_last_load_all_fields_expired);
@@ -4277,6 +4341,13 @@ inlineoomerr:
      * we'll report the error to the caller, so that we can retry. */
 eoferr:
     ret = RDB_FAILED;
+    if (rioGetAsyncCloseError(rdb)) {
+        /* The load was cancelled on purpose (rioCloseASAP), for example because
+         * the replication link was lost. The input is not truncated or corrupt,
+         * so return the failure to the caller without reporting it. */
+        serverLog(LL_WARNING, "RDB load aborted because the replication link was lost.");
+        goto cleanup;
+    }
     if (rdbRioHasInternalStreamReaderError(rdb)) {
         serverLog(LL_WARNING, "Internal error while decoding streaming-compressed RDB input. Aborting now.");
         rdbReportReadError("Internal error decoding compressed RDB stream");
@@ -4327,9 +4398,11 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
 
     startLoadingFile(sb.st_size, filename, rdbflags);
     rioInitWithFile(&rdb, fp);
+    rioSetFileBuffer(&rdb, RIO_FILE_BUFFER_SIZE);
 
     retval = rdbLoadRio(&rdb, rdbflags, rsi, filename);
 
+    rioReleaseFileBuffer(&rdb);
     fclose(fp);
     stopLoading(retval == RDB_OK);
     /* Reclaim the cache backed by rdb */
@@ -4489,14 +4562,15 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
         client *replica = ln->value;
         if (replica->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END) {
             /* Check replica has the exact requirements */
-            if (!isReplicaInCohort(replica, req, rdbver, compr)) continue;
+            replCohortKey cohort_key = {req, rdbver, compr};
+            if (!isReplicaInCohort(replica, &cohort_key)) continue;
 
             conns[connsnum++] = replica->conn;
             if (dual_channel) {
                 connSendTimeout(replica->conn, server.repl_timeout * 1000);
                 /* This replica uses diskless dual channel sync, hence we need
                  * to inform it with the save end offset.*/
-                sendCurrentOffsetToReplica(replica);
+                sendCurrentOffsetToReplica(replica, rsi->repl_stream_db);
                 /* Make sure repl traffic is appended to the replication backlog */
                 addRdbReplicaToPsyncWait(replica);
                 /* Put the socket in blocking mode to simplify RDB transfer. */
@@ -4748,6 +4822,16 @@ rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
      * is valid. */
     if (server.cached_primary) {
         rsi->repl_stream_db = server.cached_primary->db->id;
+        return rsi;
+    }
+
+    /* During dual-channel replication, the RDB may finish loading before the
+     * main channel establishes PSYNC. The replica has already adopted the
+     * provisional primary's replication ID and offset, and its stream DB is
+     * stored in repl_provisional_primary. */
+    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOADED) {
+        int dbid = server.repl_provisional_primary.dbid;
+        rsi->repl_stream_db = (dbid >= 0 && dbid < server.dbnum) ? dbid : 0;
         return rsi;
     }
     return NULL;

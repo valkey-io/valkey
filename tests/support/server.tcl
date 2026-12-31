@@ -105,8 +105,11 @@ proc kill_server config {
     # kill server and wait for the process to be totally exited
     send_data_packet $::test_server_fd server-killing $pid
     catch {exec kill $pid}
-    # Node might have been stopped in the test
-    catch {exec kill -SIGCONT $pid}
+    # Node might have been stopped in the test. Resume it only then: a SIGCONT
+    # that reaches a server while it exits can hang the sanitizer's leak check.
+    if {[catch {process_is_paused $pid} paused] || $paused} {
+        catch {exec kill -SIGCONT $pid}
+    }
     if {$::valgrind} {
         set max_wait 120000
     } else {

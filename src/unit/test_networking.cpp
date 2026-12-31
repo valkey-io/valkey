@@ -1269,7 +1269,7 @@ TEST_F(NetworkingTest, TestWriteDoneKeepsProtectedClientInactive) {
     EXPECT_FALSE(c->flag.pending_write);
 
     unprotectClient(c);
-    EXPECT_FALSE(c->flag.protected);
+    EXPECT_FALSE(c->flag.protected_);
     EXPECT_EQ(c->conn->read_handler, &readQueryFromClient);
     EXPECT_TRUE(c->flag.pending_write);
     EXPECT_EQ(listLength(server.clients_pending_write), 1u);

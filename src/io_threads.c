@@ -1244,15 +1244,31 @@ int trySendAcceptToIOThreads(connection *conn) {
 
 #define JOB_BATCH_SIZE (16)
 
+typedef struct ioResponseBatch {
+    client *read_jobs[JOB_BATCH_SIZE];
+    client *write_jobs[JOB_BATCH_SIZE];
+    int read_count;
+    int write_count;
+    int next_read;
+    int next_write;
+} ioResponseBatch;
+
+/* Main-thread only. A command may yield while processing an outbox batch.
+ * Keep its remaining completions reachable from the nested event loop. */
+static ioResponseBatch *active_io_batch;
+
 /* Function to handle read jobs */
-static void handleReadJobs(client **read_jobs, int read_count) {
-    server.stat_io_reads_pending -= read_count;
-    serverAssert(server.stat_io_reads_pending >= 0);
+static int handleReadJobs(ioResponseBatch *batch) {
     uint64_t read_client_ids[JOB_BATCH_SIZE];
     int id_count = 0;
-    /* process each client */
-    for (int i = 0; i < read_count; i++) {
-        client *c = read_jobs[i];
+    int read_count = 0;
+    /* Claim each completion before calling code that can re-enter the loop.
+     * Unclaimed clients retain their pending I/O state and counter. */
+    while (batch->next_read < batch->read_count) {
+        client *c = batch->read_jobs[batch->next_read++];
+        server.stat_io_reads_pending--;
+        serverAssert(server.stat_io_reads_pending >= 0);
+        read_count++;
         uint64_t id = c->id;
         if (processClientIOReadsDone(c)) read_client_ids[id_count++] = id;
     }
@@ -1276,27 +1292,32 @@ static void handleReadJobs(client **read_jobs, int read_count) {
             connUpdateState(c->conn);
         }
     }
+    return read_count;
 }
 
 /* Function to handle write jobs */
-static void handleWriteJobs(client **write_jobs, int write_count) {
-    server.stat_io_writes_pending -= write_count;
-    serverAssert(server.stat_io_writes_pending >= 0);
-
-    for (int i = 0; i < write_count; i++) {
-        client *c = write_jobs[i];
+static int handleWriteJobs(ioResponseBatch *batch) {
+    int write_count = 0;
+    while (batch->next_write < batch->write_count) {
+        client *c = batch->write_jobs[batch->next_write++];
+        server.stat_io_writes_pending--;
+        serverAssert(server.stat_io_writes_pending >= 0);
         server.stat_io_writes_processed++;
+        write_count++;
         processClientIOWriteDone(c);
     }
+    return write_count;
+}
+
+static int handleResponseBatch(ioResponseBatch *batch) {
+    int processed = handleReadJobs(batch);
+    return processed + handleWriteJobs(batch);
 }
 
 static int processOutboxBatch(mpscQueue *outbox) {
     void *jobs[JOB_BATCH_SIZE];
-    client *read_jobs[JOB_BATCH_SIZE];
-    client *write_jobs[JOB_BATCH_SIZE];
+    ioResponseBatch batch = {0};
     int received_responses = 0;
-    int read_count = 0;
-    int write_count = 0;
 
     /* Try to dequeue JOB_BATCH_SIZE */
     while (received_responses < JOB_BATCH_SIZE) {
@@ -1314,11 +1335,11 @@ static int processOutboxBatch(mpscQueue *outbox) {
             if (job_type == JOB_RES_READ_CLIENT) {
                 client *c = (client *)data;
                 serverAssert(c->io_read_state == CLIENT_COMPLETED_IO);
-                read_jobs[read_count++] = c;
+                batch.read_jobs[batch.read_count++] = c;
             } else if (job_type == JOB_RES_WRITE_CLIENT) {
                 client *c = (client *)data;
                 serverAssert(c->io_write_state == CLIENT_COMPLETED_IO);
-                write_jobs[write_count++] = c;
+                batch.write_jobs[batch.write_count++] = c;
             } else if (job_type == JOB_RES_CLUSTER_READ) {
                 serverAssert(cluster_io_pending_responses > 0);
                 cluster_io_pending_responses--;
@@ -1340,9 +1361,15 @@ static int processOutboxBatch(mpscQueue *outbox) {
         }
     }
 
-    if (read_count) handleReadJobs(read_jobs, read_count);
-    if (write_count) handleWriteJobs(write_jobs, write_count);
-    return received_responses;
+    /* Publish the batch only after collecting the client completions. Nested
+     * calls consume the same cursors, and a nested batch restores this pointer
+     * before returning. Count only completions handled by this invocation. */
+    ioResponseBatch *previous_batch = active_io_batch;
+    active_io_batch = &batch;
+    int processed = received_responses - batch.read_count - batch.write_count;
+    processed += handleResponseBatch(&batch);
+    active_io_batch = previous_batch;
+    return processed;
 }
 
 /* Process completed IO jobs from worker threads back onto the main thread.
@@ -1351,10 +1378,13 @@ static int processOutboxBatch(mpscQueue *outbox) {
 int processIOThreadsResponses(void) {
     /* We don't check for threads number since some threads may return jobs then deactivate/shut-down */
 
-    /* Quick check if any pending operations exist across any priority level */
-    if (getPendingIOResponsesCount() == 0) return 0;
+    /* A yielding command may have left already-dequeued completions in its
+     * caller's batch. Drain those before checking the worker outboxes. */
+    int total_processed = active_io_batch ? handleResponseBatch(active_io_batch) : 0;
 
-    int total_processed = 0;
+    /* Quick check if any pending operations exist across any priority level */
+    if (getPendingIOResponsesCount() == 0) return total_processed;
+
     /* Loop until we consume all pending jobs */
     while (1) {
         /* 1. Strict Priority: First, drain high-priority events (cluster bus, replication, and slot migration jobs) */

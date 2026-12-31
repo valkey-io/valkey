@@ -300,8 +300,11 @@ run_solo {defrag} {
                 r config set active-defrag-cycle-min 50
                 r config set active-defrag-cycle-max 50
                 r config set activedefrag yes
+                # MULTI/EXEC so no defrag cycle starts between the load and disabling defrag
+                r multi
                 r debug loadaof
                 r config set activedefrag no
+                r exec
                 after 50 ;# give defrag time to stop
 
                 log_frag "after AOF loading"
@@ -313,10 +316,17 @@ run_solo {defrag} {
                 # Added buffer of 300ms to accommodate for slow CI runners
                 validate_latency 500
 
-                # Make sure we had defrag hits during AOF loading.  Note that we don't worry about
+                # Make sure defrag ran during AOF loading.  Note that we don't worry about
                 # the actual fragmentation ratio here.  It will vary based on when defrag stopped
-                # mid-cycle.  Just check that we are defragging by the number of hits.
-                assert {[s active_defrag_hits] > 80000}
+                # mid-cycle.  The absolute hit count is not a stable signal either: during loading
+                # defrag only runs from whileBlockedCron, about once per hz period, so the count
+                # depends on how many passes fit in the replay of the trailing DELs and varies by
+                # runner (#3954).  Just check that a defrag cycle ran and relocated allocations.
+                # config resetstat above zeroed these counters, and MULTI/EXEC turns defrag off
+                # before the event loop runs again, so they only cover the debug loadaof window.
+                assert {[s total_active_defrag_time] > 0}
+                assert {[s active_defrag_hits] > 0}
+                assert {[s active_defrag_key_hits] > 0}
             }
             } ;# Active defrag - AOF loading
         }
@@ -438,6 +448,58 @@ run_solo {defrag} {
                     if {$j % 1000 == 998} {client_reply_off_wait_for_server $rd}
                 }
                 $rd close
+            }
+        }
+    }
+
+    proc test_defrag_later_type_change {type} {
+        set key "{t}big"
+        set src "{t}h"
+        foreach {kind how populate replace} {
+            set RENAME {for i=1,200000 do redis.call('sadd', KEYS[1], i) end} {r rename $src $key}
+            zset RENAME {for i=1,200000 do redis.call('zadd', KEYS[1], i, i) end} {r rename $src $key}
+            list RENAME {for i=1,200000 do redis.call('rpush', KEYS[1], i) end} {r rename $src $key}
+            set {DEL then HSET} {for i=1,200000 do redis.call('sadd', KEYS[1], i) end} {
+                r multi
+                r del $key
+                r hset $key a 1 b 2
+                r exec
+            }
+        } {
+            test "Active Defrag replaces a deferred $kind with a hash via $how: $type" {
+                r flushall
+                r config set hash-max-listpack-entries 1
+                r config set list-max-listpack-size 3 ;# enough quicklist nodes to defer the list
+                r eval $populate 1 $key
+                r hset $src a 1 b 2
+                assert_encoding hashtable $src
+
+                # Defrag regardless of fragmentation, slowly, so the key is
+                # scanned over many cycles.
+                r config set active-defrag-threshold-lower 0
+                r config set active-defrag-ignore-bytes 1
+                r config set active-defrag-cycle-min 1
+                r config set active-defrag-cycle-max 1
+                set steps [expr {[s active_defrag_key_hits] + [s active_defrag_key_misses]}]
+                r config set activedefrag yes
+                wait_for_condition 100 50 {
+                    [s active_defrag_key_hits] + [s active_defrag_key_misses] > $steps + 5
+                } else {
+                    fail "defrag did not start scanning the $kind"
+                }
+
+                # Replace the key while its scan is in progress. The next
+                # deferred step resumes on the hash with the old cursor.
+                eval $replace
+                assert_encoding hashtable $key
+                set steps [expr {[s active_defrag_key_hits] + [s active_defrag_key_misses]}]
+                wait_for_condition 100 100 {
+                    [s active_defrag_key_hits] + [s active_defrag_key_misses] > $steps
+                } else {
+                    fail "defrag did not move past the replaced key"
+                }
+                r config set activedefrag no
+                assert_equal {1 2} [r hmget $key a b]
             }
         }
     }
@@ -580,6 +642,91 @@ run_solo {defrag} {
     }
 
 
+    # CLIENT LIST line of the client named "stalled", or empty if it is gone.
+    proc stalled_client_info {} {
+        return [lsearch -inline [split [r client list] "\r\n"] "* name=stalled *"]
+    }
+
+    # Waits for n defrag cycles to finish after log line $from, returns the line of the last one.
+    proc wait_for_defrag_cycles {from n} {
+        for {set i 0} {$i < $n} {incr i} {
+            set from [lindex [wait_for_log_messages 0 {"*Active defrag done in*"} $from 100 100] 1]
+        }
+        return $from
+    }
+
+    proc test_pubsub_pending_reply {type} {
+        set title "Active Defrag pubsub with a pending channel reply: $type"
+        test $title {
+            # Copy avoidance makes a queued SUBSCRIBE/UNSUBSCRIBE reply hold a
+            # reference to the channel object until the reply is written.
+            r config set min-io-threads-avoid-copy-reply 1
+            r config set client-output-buffer-limit "pubsub 0 0 0"
+            r config set active-defrag-threshold-lower 0
+            r config set active-defrag-ignore-bytes 1
+            r config set active-defrag-cycle-min 25
+            r config set active-defrag-cycle-max 75
+
+            # Must stay over the embedded string limit, copy avoidance only
+            # references RAW objects.
+            set chan [string repeat c 128]
+            set listener [valkey_deferring_client]
+            $listener subscribe $chan
+            $listener read
+
+            # This client never reads, so once its socket is full its replies stay queued.
+            set stalled [valkey_deferring_client]
+            $stalled client setname stalled
+            $stalled subscribe filler
+            wait_for_condition 50 100 {
+                [string match {*cmd=subscribe*} [stalled_client_info]]
+            } else {
+                fail "stalled client did not subscribe"
+            }
+            set payload [string repeat x [expr {1024 * 1024}]]
+            for {set j 0} {$j < 32} {incr j} {
+                r publish filler $payload
+            }
+            assert_match {* omem=[1-9]*} [stalled_client_info]
+
+            $stalled subscribe $chan
+            $stalled unsubscribe
+            wait_for_condition 50 100 {
+                [string match {*cmd=unsubscribe*} [stalled_client_info]]
+            } else {
+                fail "stalled client did not unsubscribe"
+            }
+
+            # Let defrag scan the pubsub table while the replies are queued.
+            set log_from [count_log_lines 0]
+            r config set activedefrag yes
+            set log_from [wait_for_defrag_cycles $log_from 1]
+            assert_equal PONG [r ping]
+            assert_match {* omem=[1-9]*} [stalled_client_info]
+            assert_equal [list $chan 1] [r pubsub numsub $chan]
+
+            # With the extra references gone, defrag may move the channel. The
+            # listener's own channel table must still point at the live object.
+            $stalled close
+            wait_for_condition 50 100 {
+                [stalled_client_info] eq {}
+            } else {
+                fail "stalled client was not freed"
+            }
+            # The cycle already running may be past the pubsub stage.
+            set log_from [count_log_lines 0]
+            wait_for_defrag_cycles $log_from 2
+            r config set activedefrag no
+
+            assert_equal 1 [r publish $chan hello]
+            assert_equal [list message $chan hello] [$listener read]
+            $listener unsubscribe $chan
+            assert_equal [list unsubscribe $chan 0] [$listener read]
+            assert_equal [list $chan 0] [r pubsub numsub $chan]
+            $listener close
+        } {0} {logreqres:skip} ;# the req-res logger cannot log copy-avoided reply buffers
+    }
+
     proc test_tracking_table {type} {
         set title "Active Defrag tracking table: $type"
         test $title {
@@ -675,7 +822,9 @@ run_solo {defrag} {
     lappend tests [list test_big_zset_fixed_score standalone $std_overrides]
     lappend tests [list test_stream standalone $std_overrides]
     lappend tests [list test_pubsub standalone $std_overrides]
+    lappend tests [list test_pubsub_pending_reply standalone $std_overrides]
     lappend tests [list test_tracking_table standalone $std_overrides]
+    lappend tests [list test_defrag_later_type_change standalone $std_overrides]
 
     lappend tests [list test_main_dictionary cluster $std_overrides]
     lappend tests [list test_eval_scripts cluster $std_overrides]
@@ -687,12 +836,17 @@ run_solo {defrag} {
     lappend tests [list test_stream cluster $std_overrides]
     lappend tests [list test_pubsub cluster $std_overrides]
     lappend tests [list test_tracking_table cluster $std_overrides]
+    lappend tests [list test_defrag_later_type_change cluster $std_overrides]
 
     # set ::verbose 1
 
     set have_defrag 0
     start_server [list tags $standalone_tags overrides $std_overrides] {
-        if {[string match {*jemalloc*} [s mem_allocator]] && [r debug mallctl arenas.page] <= 8192} {
+        # A jemalloc that was not built for defrag (such as a system jemalloc)
+        # refuses to enable it, so ask the server instead of guessing.
+        if {[string match {*jemalloc*} [s mem_allocator]] && [r debug mallctl arenas.page] <= 8192 &&
+            ![catch {r config set activedefrag yes}]} {
+            r config set activedefrag no
             set have_defrag 1
         }
     }
@@ -714,6 +868,6 @@ run_solo {defrag} {
             }
         }
     } else {
-        puts "Jemalloc not available.  Defrag tests skipped."
+        puts "Active defrag not supported by this build (e.g. non-jemalloc or system jemalloc).  Defrag tests skipped."
     }
 } ;# run_solo

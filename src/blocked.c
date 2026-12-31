@@ -182,11 +182,22 @@ void processUnblockedClients(void) {
                 continue;
             }
         }
+        uint64_t id = c->id;
+        int may_invoke_handlers = connUpdateStateMayInvokeHandlers(c->conn);
         /* If we have a queued command, execute it now. */
         if (processPendingCommandAndInputBuffer(c) == C_ERR) {
             continue;
         }
         beforeNextClient(c);
+
+        /* handleReadJobs() skips blocked and throttled clients and leaves the transport's READ
+         * postponed while cmd_queue is non-empty. Release it now that the queue is drained. A
+         * client throttled again has no read handler, so it keeps READ until its next release. */
+        if (!may_invoke_handlers) continue;
+        c = lookupClientByID(id);
+        if (!c || !c->conn || !connHasReadHandler(c->conn)) continue;
+        connSetPostponeUpdateState(c->conn, clientConnPostponeMask(c));
+        connUpdateState(c->conn);
     }
 }
 
@@ -230,6 +241,13 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     case BLOCKED_MODULE:
         if (moduleClientIsBlockedOnKeys(c)) unblockClientWaitingData(c);
         unblockClientFromModule(c);
+        /* A client a module blocked from its keyspace-notification callback
+         * has its reply parked in the deferred buffer. On a timeout or CLIENT
+         * UNBLOCK the module's unblock path does not reach the client, and
+         * resetClient() below skips the buffer while the client is still
+         * flagged blocked. Commit it here, so the reply keeps its durability
+         * boundary instead of going out with the next command. */
+        commitDeferredReplyBuffer(c, 0);
         break;
     case BLOCKED_POSTPONE:
         serverAssert(c->bstate->postponed_list_node);
@@ -290,7 +308,11 @@ int blockedClientMayTimeout(client *c) {
  * unblockClient() will be called with the same client as argument. */
 void replyToBlockedClientTimedOut(client *c) {
     if (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET || c->bstate->btype == BLOCKED_STREAM) {
+        /* The empty reply reports what the client saw on its keys; hold it
+         * until the writes that left them empty are durable. */
+        replyBlockingBeforeTimeoutReply(c);
         addReplyNullArray(c);
+        replyBlockingAfterTimeoutReply(c);
         updateStatsOnUnblock(c, 0, 0, 0);
     } else if (c->bstate->btype == BLOCKED_WAIT) {
         if (c->cmd->proc == waitCommand) {

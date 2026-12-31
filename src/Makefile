@@ -146,8 +146,9 @@ DEBUG=-g -ggdb
 ifneq (,$(findstring armv,$(uname_M)))
         FINAL_LIBS+=-latomic
 else
-# Linux POWER needs -latomic at linking time
-ifneq (,$(findstring ppc,$(uname_M)))
+# POWER needs -latomic at linking time. uname -m prints ppc* on Linux and the
+# BSDs, and "Power Macintosh" on Mac OS X.
+ifneq (,$(findstring ppc,$(uname_M))$(findstring Power Macintosh,$(uname_M)))
         FINAL_LIBS+=-latomic
 endif
 endif
@@ -376,6 +377,14 @@ ifeq ($(MALLOC),jemalloc)
 	FINAL_LIBS := ../deps/jemalloc/lib/libjemalloc.a $(FINAL_LIBS)
 endif
 
+# The jemalloc installed on the system, built without the je_ prefix.
+# JEMALLOC_NO_DEMANGLE keeps the je_* names that jemalloc.h maps to the
+# unprefixed functions, so the call sites stay unchanged.
+ifeq ($(MALLOC),system-jemalloc)
+	FINAL_CFLAGS+= -DUSE_JEMALLOC -DJEMALLOC_NO_DEMANGLE
+	FINAL_LIBS := -ljemalloc $(FINAL_LIBS)
+endif
+
 ifeq ($(USE_LTTNG),yes)
 	FINAL_CFLAGS+=-DUSE_LTTNG
 	FINAL_LIBS += -llttng-ust
@@ -595,6 +604,9 @@ ENGINE_SERVER_OBJ = \
     rdma.o \
     release.o \
     replication.o \
+    reply_blocking.o \
+    post_commit_task.o \
+    uncommitted_keys.o \
     resp_parser.o \
     rio.o \
     script.o \
@@ -791,11 +803,11 @@ $(ENGINE_CHECK_AOF_NAME): $(SERVER_NAME)
 
 # valkey-tls.so
 $(TLS_MODULE_NAME): $(SERVER_NAME)
-	$(QUIET_CC)$(CC) $(LDFLAGS) -o $@ tls.c -shared -fPIC $(TLS_MODULE_CFLAGS) $(TLS_CLIENT_LIBS)
+	$(QUIET_CC)$(CC) $(LDFLAGS) -o $@ tls.c -shared -fPIC -I. $(TLS_MODULE_CFLAGS) $(TLS_CLIENT_LIBS)
 
 # valkey-rdma.so
 $(RDMA_MODULE_NAME): $(SERVER_NAME)
-	$(QUIET_CC)$(CC) $(LDFLAGS) -o $@ rdma.c -shared -fPIC $(RDMA_MODULE_CFLAGS)
+	$(QUIET_CC)$(CC) $(LDFLAGS) -o $@ rdma.c -shared -fPIC -I. $(RDMA_MODULE_CFLAGS)
 
 # engine_lua.so
 # FORCE runs the sub-make on every build so it can rebuild changed Lua sources.
@@ -830,6 +842,7 @@ trace/%.o: trace/%.c .make-prerequisites
 ifneq (,$(PYTHON))
 $(COMMANDS_DEF_FILENAME).def: commands/*.json ../utils/generate-command-code.py
 	$(QUIET_GEN)$(PYTHON) ../utils/generate-command-code.py $(GEN_COMMANDS_FLAGS)
+	@touch $@
 
 fmtargs.h: ../utils/generate-fmtargs.py
 	$(QUITE_GEN)sed '/Everything below this line/,$$d' $@ > $@.tmp

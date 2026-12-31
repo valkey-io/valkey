@@ -37,7 +37,9 @@
 #include "rio.h"
 #include "commands.h"
 #include "allocator_defrag.h"
+#include "reply_blocking.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -165,6 +167,7 @@ struct ValkeyModule;
 #define AOF_ANNOTATION_LINE_MAX_LEN 1024
 #define AOF_CRC "#CRC:"       /* CRC64 of the preceding bytes of a RESP base file written with integrity. */
 #define AOF_HDR_V1 "#HDR:v1;" /* Start of a v1 AOF header. A header of another version is skipped. */
+#define AOF_HDR_BUF_SIZE 256  /* Stack buffer size for formatting a v1 AOF header. */
 #define CONFIG_RUN_ID_SIZE 40
 #define RDB_EOF_MARK_SIZE 40
 #define CONFIG_REPL_BACKLOG_MIN_SIZE (1024 * 16) /* 16k */
@@ -529,6 +532,13 @@ typedef enum {
 #define AOF_FSYNC_ALWAYS 1
 #define AOF_FSYNC_EVERYSEC 2
 
+enum {
+    AOF_BIO_FLUSH_IDLE = 0,
+    AOF_BIO_FLUSH_PENDING,
+    AOF_BIO_FLUSH_DONE,
+    AOF_BIO_FLUSH_ERR,
+};
+
 /* Replication diskless load defines */
 #define REPL_DISKLESS_LOAD_DISABLED 0
 #define REPL_DISKLESS_LOAD_WHEN_DB_EMPTY 1
@@ -705,6 +715,13 @@ typedef enum {
     FORKLESS_POLICY_REQUIRE_FORK,   /* Always fork; never use forkless. */
     FORKLESS_POLICY_PREFER_FORKLESS /* Forkless, falling back to fork when it cannot be served. */
 } forklessPolicy;
+
+/* What replicas waiting for a full sync must share to be served by the same sync. */
+typedef struct {
+    int req;               // request flags from replconf
+    int rdbver;            // requested RDB version
+    compressionAlgo compr; // requested compression
+} replCohortKey;
 
 /* Replica failover policy for server.cluster_replica_no_failover. */
 typedef enum {
@@ -993,6 +1010,11 @@ typedef struct serverDb {
         long long avg_ttl;    /* Average TTL, just for stats */
         unsigned long cursor; /* Cursor of the active expire cycle. */
     } expiry[ACTIVE_EXPIRY_TYPE_COUNT];
+
+    /* fields related to dirty key tracking
+     * for consistent writes with reply-blocking */
+    hashtable *uncommitted_keys; /* Map of dirty keys to the offset that must be durably committed */
+    long long dirty_repl_offset; /* Replication offset for a dirty DB */
 } serverDb;
 
 /* forward declaration for functions ctx */
@@ -1537,6 +1559,7 @@ typedef struct client {
 #ifdef LOG_REQ_RES
     clientReqResInfo reqres;
 #endif
+    struct clientReplyBlockingState reply_blocking_state;
 } client;
 
 /* Forward declaration */
@@ -1569,6 +1592,7 @@ static inline int getClientType(client *c) {
     if (unlikely(c->slot_migration_job)) return isImportSlotMigrationJob(c->slot_migration_job) ? CLIENT_TYPE_SLOT_IMPORT : CLIENT_TYPE_SLOT_EXPORT;
     return CLIENT_TYPE_NORMAL;
 }
+
 
 /* When a command generates a lot of discrete elements to the client output buffer, it is much faster to
  * skip certain types of initialization. This type is used to indicate a client that has been initialized
@@ -1859,13 +1883,19 @@ typedef struct {
                                      disk, we need to persist it immediately. */
 } aofManifest;
 
-/* A parsed AOF integrity header, see aofParseHeader(). */
+/* The fields of an AOF header, read by aofParseHeader() or written by
+ * aofFormatHeader(). */
 typedef struct {
-    long long len;     /* Length of the block that follows the header. */
-    uint64_t checksum; /* Running checksum at the end of the block. */
+    long long len;     /* Length of the block that follows the header. Parsing only. */
+    uint64_t checksum; /* Running checksum at the end of the block. For aofFormatHeader(), the
+                        * one at the end of the previous block, which it replaces. */
     int has_checksum;
-    size_t checksum_start; /* Offset of the checksum value in the header line. */
-    size_t checksum_end;   /* Offset right after the checksum value. */
+    size_t checksum_start; /* Offset of the checksum value in the header line. Parsing only. */
+    size_t checksum_end;   /* Offset right after the checksum value. Parsing only. */
+    long long reploff;     /* Replication offset at the end of the block. */
+    int has_reploff;
+    char replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
+    int has_replid;
 } aofHeader;
 
 /*-----------------------------------------------------------------------------
@@ -1943,6 +1973,7 @@ struct valkeyServer {
                                           during startup or arguments to loadex. */
     list *loadmodule_queue;            /* List of modules to load at startup. */
     int module_pipe[2];                /* Pipe used to awake the event loop by module threads. */
+    int aof_pipe[2];                   /* Pipe used by BIO to wake event loop after AOF flush. */
     pid_t child_pid;                   /* PID of current child */
     int child_type;                    /* Type of current child */
     _Atomic(int) module_gil_acquiring; /* Indicates whether the GIL is being acquiring by the main thread. */
@@ -2000,6 +2031,7 @@ struct valkeyServer {
     int enable_protected_configs;             /* Enable the modification of protected configs, see PROTECTED_ACTION_ALLOWED_* */
     int enable_debug_cmd;                     /* Enable DEBUG commands, see PROTECTED_ACTION_ALLOWED_* */
     int enable_module_cmd;                    /* Enable MODULE commands, see PROTECTED_ACTION_ALLOWED_* */
+    int enable_script_debug;                  /* Enable SCRIPT DEBUG, see PROTECTED_ACTION_ALLOWED_* */
     int enable_debug_assert;                  /* Enable debug asserts */
     int debug_client_enforce_reply_list;      /* Force client to always use the reply list */
     int debug_force_free_primary_async;       /* Force freeClient on primary to use async path */
@@ -2199,24 +2231,51 @@ struct valkeyServer {
     int aof_integrity_check;            /* Enable metadata integrity check in AOF */
     int aof_integrity_active;           /* The current INCR file is written with integrity headers. */
     uint64_t aof_running_checksum;      /* Current AOF running checksum */
-    uint64_t aof_rewrite_base_checksum; /* AOF running checksum at the start of rewrite */
-    int aof_rewrite_integrity;          /* The INCR file opened at the start of rewrite has integrity headers. */
-    sds aof_retry_buf;                  /* Unwritten remainder of a partially written AOF block (header + commands),
-                                           used when integrity is enabled. It must be written before anything else. */
-    int aof_lastbgrewrite_status;       /* C_OK or C_ERR */
-    unsigned long aof_delayed_fsync;    /* delayed AOF fsync() counter */
-    int aof_rewrite_incremental_fsync;  /* fsync incrementally while aof rewriting? */
-    int rdb_save_incremental_fsync;     /* fsync incrementally while rdb saving? */
-    int aof_last_write_status;          /* C_OK or C_ERR */
-    int aof_last_write_errno;           /* Valid if aof write/fsync status is ERR */
-    int aof_load_truncated;             /* Don't stop on unexpected AOF EOF. */
-    int aof_use_rdb_preamble;           /* Specify base AOF to use RDB encoding on AOF rewrites. */
-    int aof_rewrite_use_rdb_preamble;   /* Base AOF to use RDB encoding on AOF rewrites start. */
-    _Atomic(int) aof_bio_fsync_status;  /* Status of AOF fsync in bio job. */
-    _Atomic(int) aof_bio_fsync_errno;   /* Errno of AOF fsync in bio job. */
-    aofManifest *aof_manifest;          /* Used to track AOFs. */
-    int aof_disable_auto_gc;            /* If disable automatically deleting HISTORY type AOFs?
-                                           default no. (for testings). */
+
+    int aof_repl_offsets;                         /* Record the replication offset in AOF headers. */
+    char aof_last_replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID last recorded in the current INCR file. */
+    bool aof_repl_offsets_suspended;              /* Replica-only write bypassed AOF; suspend reploff until rewrite. */
+    bool aof_repl_diverged_during_rewrite;        /* Replica-only write occurred after the active rewrite forked. */
+
+    uint64_t aof_rewrite_base_checksum;        /* AOF running checksum at the start of rewrite */
+    int aof_rewrite_integrity;                 /* The INCR file opened at the start of rewrite has integrity headers. */
+    sds aof_retry_buf;                         /* Unwritten remainder of a partially written AOF block (header + commands).
+                                                  It must be written before anything else. */
+    int aof_lastbgrewrite_status;              /* C_OK or C_ERR */
+    unsigned long aof_delayed_fsync;           /* delayed AOF fsync() counter */
+    int aof_rewrite_incremental_fsync;         /* fsync incrementally while aof rewriting? */
+    int rdb_save_incremental_fsync;            /* fsync incrementally while rdb saving? */
+    int aof_last_write_status;                 /* C_OK or C_ERR */
+    int aof_last_write_errno;                  /* Valid if aof write/fsync status is ERR */
+    int aof_load_truncated;                    /* Don't stop on unexpected AOF EOF. */
+    int aof_use_rdb_preamble;                  /* Specify base AOF to use RDB encoding on AOF rewrites. */
+    int aof_rewrite_use_rdb_preamble;          /* Base AOF to use RDB encoding on AOF rewrites start. */
+    _Atomic(int) aof_bio_fsync_status;         /* Status of AOF fsync in bio job. */
+    _Atomic(int) aof_bio_fsync_errno;          /* Errno of AOF fsync in bio job. */
+    aofManifest *aof_manifest;                 /* Used to track AOFs. */
+    int aof_disable_auto_gc;                   /* If disable automatically deleting HISTORY type AOFs?
+                                                  default no. */
+    _Atomic(int) aof_bio_flush_state;          /* AOF always-fsync BIO-thread flush state. */
+    _Atomic(int) aof_bio_flush_errno;          /* Errno of AOF always-fsync BIO-thread flush. */
+    _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */
+    _Atomic(uint64_t) aof_bio_flush_checksum;  /* Running checksum after the last BIO-thread flush, if
+                                                * its header has a checksum. */
+    aofHeader aof_bio_flush_hdr;               /* Header fields the last BIO-thread flush was submitted
+                                                * with. Not used by the BIO thread, which has a copy. */
+    int bio_aof_offload_enabled;               /* Enable/disable BIO AOF offload
+                                                * and dirty key tracking. */
+    long long aof_offload_soft_timeout;        /* ms an offloaded AOF write may take before it is logged
+                                                * and counted; 0 = never. */
+    long long aof_offload_hard_timeout;        /* ms an offloaded AOF write may hang before the
+                                                * server exits; 0 = never. */
+    size_t debug_aof_offload_short_write;      /* DEBUG aof-offload-short-write: write only this many
+                                                * bytes of the next offloaded AOF write; 0 = off. */
+    size_t aof_bio_flush_buf_alloc;            /* Allocation size of the AOF buffer an offloaded write
+                                                * is writing; 0 when none is in flight. */
+    mstime_t aof_bio_flush_start;              /* When the in-flight offloaded AOF write was submitted. */
+    int aof_bio_flush_timed_out;               /* The in-flight offloaded write passed the timeout. */
+    long long stat_aof_offload_flush_timeouts; /* Offloaded writes that passed the timeout. */
+    reply_blocking_t reply_blocking;           /* Reply-blocking state container. */
 
     /* RDB persistence */
     long long dirty;                      /* Changes to DB from the last save */
@@ -2885,6 +2944,13 @@ typedef int *commandDbIdArgs(robj **argv, int argc, int *count);
  * CMD_WRITE_FIRSTKEY_ONLY: The command must be CMD_WRITE.  It only modifies the first key.
  *                          Other keys are read-only.  Example: SUNIONSTORE
  *
+ * CMD_KEYSPACE_GLOBAL: The command reads or scans the entire keyspace with no
+ *                      key argument, so its result depends on any uncommitted
+ *                      write. Reply blocking holds its reply on the global
+ *                      replication offset. Examples: KEYS, SCAN, RANDOMKEY
+ *                      Commands that only count keys (DBSIZE, INFO) are not flagged
+ *                      on purpose: a count is not authoritative.
+ *
  * The following additional flags are only used in order to put commands
  * in a specific ACL category. Commands can have multiple ACL categories.
  * See valkey.conf for the exact meaning of each.
@@ -3029,6 +3095,7 @@ typedef struct {
     robj *subject;
     int encoding;
     hashIteratorType iterator_type;
+    bool include_expired;
     unsigned char *fptr, *vptr;
 
     hashtableIterator iter;
@@ -3041,7 +3108,7 @@ typedef struct scanOptions {
     long count;      /* COUNT option. */
     sds pat;         /* MATCH pattern. */
     long long type;  /* TYPE filter. */
-    int patlen;      /* MATCH pattern length. */
+    size_t patlen;   /* MATCH pattern length. */
     int use_pattern; /* MATCH is active. */
     int only_keys;   /* NOVALUES/NOSCORES option. */
     int input_slot;  /* SLOT option, or -1. */
@@ -3187,6 +3254,7 @@ void readQueryFromClient(connection *conn);
 int prepareClientToWrite(client *c);
 writePreparedClient *prepareClientForFutureWrites(client *c);
 void addReplyNull(client *c);
+void addWritePreparedReplyNull(writePreparedClient *c);
 void addReplyNullArray(client *c);
 void addReplyBool(client *c, int b);
 void addReplyVerbatim(client *c, const char *s, size_t len, const char *ext);
@@ -3255,7 +3323,6 @@ size_t getClientOutputBufferMemoryUsage(client *c);
 size_t getClientMemoryUsage(client *c, size_t *output_buffer_mem_usage);
 int freeClientsInAsyncFreeQueue(void);
 int closeClientOnOutputBufferLimitReached(client *c, int async);
-int getClientType(client *c);
 int getClientTypeByName(char *name);
 char *getClientTypeName(int client_class);
 void flushReplicasOutputBuffers(void);
@@ -3278,6 +3345,7 @@ void blockingOperationEnds(void);
 int handleClientsWithPendingWrites(void);
 void adjustThreadedIOIfNeeded(void);
 int clientHasPendingReplies(client *c);
+int clientHasUnsentOutput(client *c);
 int updateClientMemUsageAndBucket(client *c);
 void removeClientFromMemUsageBucket(client *c, int allow_eviction);
 void unlinkClient(client *c);
@@ -3332,6 +3400,8 @@ void trackingScheduleKeyInvalidation(uint64_t client_id, robj *keyobj);
 void trackingHandlePendingKeyInvalidations(void);
 bool trackingHasPendingKeyInvalidations(void);
 void trackingInvalidateKeysOnFlush(int async);
+void trackingInvalidateKeyHeld(client *c, robj *keyobj);
+void trackingInvalidateKeysOnFlushHeld(int async);
 void freeTrackingRadixTree(rax *rt);
 void freeTrackingRadixTreeAsync(rax *rt);
 void freeErrorsRadixTreeAsync(rax *errors);
@@ -3480,6 +3550,10 @@ ssize_t syncReadLine(int fd, char *ptr, ssize_t size, long long timeout);
 
 /* Replication */
 int prepareReplicasToWrite(void);
+int getReplicationSendLimit(listNode **last_node, size_t *last_pos);
+int replicaCursorBeforeSendLimit(client *c, listNode *limit_node, size_t limit_pos);
+void wakeReplicasForDurableProgress(void);
+int replicationWaitsForAofRewrite(void);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
 void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen);
@@ -3525,11 +3599,11 @@ void updateFailoverStatus(void);
 void abortFailover(const char *err);
 const char *getFailoverStateString(void);
 sds getReplicaPortString(void);
-int sendCurrentOffsetToReplica(client *replica);
+int sendCurrentOffsetToReplica(client *replica, int dbid);
 int replicaRdbVersion(client *replica);
 /* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
 compressionAlgo replSelectFullSyncCompression(int replica_capa);
-bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo compr);
+bool isReplicaInCohort(client *replica, const replCohortKey *cohort_key);
 void addRdbReplicaToPsyncWait(client *replica);
 void initClientReplicationData(client *c);
 void freeClientReplicationData(client *c);
@@ -3569,7 +3643,9 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc);
 sds catAppendOnlyGenericCommand(sds dst, int argc, robj **argv);
 void aofRemoveTempFile(pid_t childpid, int from_signal);
 int rewriteAppendOnlyFileBackground(void);
-int loadAppendOnlyFiles(aofManifest *am);
+int loadAppendOnlyFiles(aofManifest *am, rdbSaveInfo *rsi);
+void aofRecordReplicationOffset(void);
+void aofMarkReplOffsetDiverged(void);
 void stopAppendOnly(void);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);
@@ -3580,12 +3656,20 @@ void aofLoadManifestFromDisk(void);
 void aofOpenIfNeededOnServerStart(void);
 void aofManifestFree(aofManifest *am);
 int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char **err);
+int aofFormatHeader(char *buf, size_t buf_size, const char *payload, size_t payload_len, aofHeader *hdr);
+ssize_t aofWrite(int fd, const char *buf, size_t len);
+ssize_t aofWritev(int fd, struct iovec *iov, int iovcnt);
 int aofParseUint64(const char *s, size_t len, uint64_t *out);
 uint64_t aofChecksumHeader(uint64_t crc, const char *line, size_t linelen, const aofHeader *hdr);
 int aofChecksumBlock(FILE *fp, long long len, char *buf, uint64_t *crc);
 int aofDelHistoryFiles(void);
 int aofRewriteLimited(void);
 int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count);
+int aofIOFlushInProgress(void);
+long long aofOffloadFlushInFlightMs(void);
+void aofSyncNextFlush(void);
+void aofOffloadFlushCheckStuck(void);
+void aofPipeReadable(aeEventLoop *el, int fd, void *privdata, int mask);
 int rewriteSelectDbRio(rio *aof, int db_num);
 
 /* Child info */
@@ -3645,7 +3729,7 @@ int ACLAuthenticateUser(client *c, robj *username, robj *password, robj **err);
 void addAuthErrReply(client *c, robj *err);
 unsigned long ACLGetCommandID(sds cmdname);
 user *ACLGetUserByName(const char *name, size_t namelen);
-int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags, bool is_prefix);
+int ACLUserCheckKeyPerm(user *u, const char *key, size_t keylen, int flags, bool is_prefix);
 int ACLUserCheckChannelPerm(user *u, sds channel, int literal);
 int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int *idxptr);
 int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int flags);
@@ -3884,7 +3968,7 @@ int hashTypeExists(robj *o, sds key);
 bool hashTypeDelete(robj *o, sds key);
 unsigned long hashTypeLength(const robj *o);
 void hashTypeInitIterator(robj *subject, hashTypeIterator *hi);
-void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi);
+void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi, bool include_expired);
 void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi);
 void hashTypeResetIterator(hashTypeIterator *hi);
 int hashTypeNext(hashTypeIterator *hi);
@@ -3938,6 +4022,7 @@ void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot);
 int pubsubUnsubscribeAllPatterns(client *c, int notify);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
+int pubsubPublishMessageHeld(robj *channel, robj *message, int sharded, long long offset);
 void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk);
 int serverPubsubSubscriptionCount(void);
 int serverPubsubShardSubscriptionCount(void);
@@ -4142,6 +4227,7 @@ int getKeysFromCommandWithSpecs(struct serverCommand *cmd,
                                 getKeysResult *result);
 keyReference *getKeysPrepareResult(getKeysResult *result, int numkeys);
 int getKeysFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
+int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int search_flags, getKeysResult *result);
 int doesCommandHaveKeys(struct serverCommand *cmd);
 int getChannelsFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int doesCommandHaveChannelsWithFlags(struct serverCommand *cmd, int flags);
@@ -4164,7 +4250,7 @@ int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResul
 int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
-unsigned short crc16(const char *buf, int len);
+unsigned short crc16(const char *buf, size_t len);
 
 /* Sentinel */
 void initSentinelConfig(void);

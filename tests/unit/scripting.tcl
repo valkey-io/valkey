@@ -1801,7 +1801,7 @@ start_server {tags {"scripting repl external:skip"}} {
 }
 
 if {$is_eval eq 1 && $script_compatibility_api == "redis"} {
-start_server {tags {"scripting external:skip"}} {
+start_server {tags {"scripting external:skip"} overrides {enable-script-debug yes}} {
     test {Test scripting debug smoke} {
         r script debug sync
         r eval {return 'hello'} 0
@@ -1809,7 +1809,7 @@ start_server {tags {"scripting external:skip"}} {
     }
 }
 
-start_server {tags {"scripting external:skip tls:skip"}} {
+start_server {tags {"scripting external:skip tls:skip"} overrides {enable-script-debug yes}} {
     test {Forked scripting debug session does not suspend save points} {
         set rd [valkey_deferring_client]
         $rd script debug yes
@@ -1830,7 +1830,7 @@ start_server {tags {"scripting external:skip tls:skip"}} {
     }
 }
 
-start_server {tags {"scripting external:skip tls:skip"}} {
+start_server {tags {"scripting external:skip tls:skip"} overrides {enable-script-debug yes}} {
     test {SCRIPT DEBUG on one client does not debug scripts of other clients} {
         set rd [valkey_deferring_client]
         test_defer [list $rd close]
@@ -1885,6 +1885,27 @@ start_server {tags {"scripting external:skip tls:skip"}} {
 
         $rd2 ping
         assert_equal PONG [$rd2 read]
+    }
+
+    test {A forked debugging session works after the client that enabled debugging disconnects} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list $rd1 close]
+        set rd2 [valkey_deferring_client]
+        test_defer [list catch [list $rd2 close]]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Close the enabling client before the session starts.
+        $rd2 close
+
+        $rd1 eval {return 'hello'} 0
+        assert_match {*Stopped at*} [$rd1 read]
+        $rd1 write "*1\r\n\$8\r\ncontinue\r\n"
+        $rd1 flush
+        assert_equal {<endsession>} [$rd1 read]
+        assert_equal hello [$rd1 read]
     }
 
     test {A second debugging client gets a working session after the first session ends} {
@@ -1971,11 +1992,12 @@ start_server {tags {"scripting external:skip tls:skip"}} {
     }
 }
 
-start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {appendonly yes}} {
+start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {appendonly yes enable-script-debug yes}} {
     test {Stopping AOF during a rewrite does not reap a forked scripting debug session} {
         r set foo bar
         r config set rdb-key-save-delay 10000000
         r config set lua-time-limit 10
+        set dir [lindex [r config get dir] 1]
 
         set dbg [valkey_deferring_client]
         $dbg script debug yes
@@ -1985,11 +2007,14 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
         set dbg_pid [get_child_pid 0]
 
         # serverCron doesn't reap children while a script is running. Send the
-        # commands in a single write, so the rewrite is started and killed right
-        # after the script, before serverCron runs.
+        # commands in a single write, in this order. bgrewriteaof must come
+        # first so the rewrite child exists before the busy script starts.
+        # config set must come after the busy script, so it waits until the
+        # script is killed. While it waits, serverCron cannot reap the debug
+        # child, so killAppendOnlyChild still sees it as an unreaped zombie.
         set rd [valkey_deferring_client]
-        $rd write [format_command eval {while true do end} 0]
         $rd write [format_command bgrewriteaof]
+        $rd write [format_command eval {while true do end} 0]
         $rd write [format_command config set appendonly no]
         $rd flush
         wait_for_condition 50 100 {
@@ -2008,9 +2033,16 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
             fail "Debug session child did not exit"
         }
 
+        # Kill the busy script only once the rewrite child has created its temp
+        # file, which it does after installing its SIGUSR1 handler.
+        wait_for_condition 1000 10 {
+            [llength [glob -nocomplain -directory $dir temp-rewriteaof-*.aof]] > 0
+        } else {
+            fail "AOF rewrite child did not create its temp file"
+        }
         r script kill
-        assert_error {*killed*} {$rd read}
         assert_match {*rewriting started*} [$rd read]
+        assert_error {*killed*} {$rd read}
         assert_equal OK [$rd read]
 
         # serverCron reaps the debug session child and stops tracking it. If
@@ -2028,7 +2060,7 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
     }
 }
 
-start_server {tags {"scripting needs:debug external:skip"}} {
+start_server {tags {"scripting needs:debug external:skip"} overrides {enable-script-debug yes}} {
     test {Test scripting debug protocol parsing} {
         r script debug sync
         r eval {return 'hello'} 0
@@ -2066,6 +2098,35 @@ start_server {tags {"scripting needs:debug external:skip"}} {
         assert_match {*PONG*} $ret
         reconnect
         assert_equal [r ping] {PONG}
+    }
+
+    test {Test scripting debug eval compile error does not leak Lua stack slots} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # lua_checkstack() refuses to reserve past 8000 slots, so leaking one per
+        # failed eval would make the server command below fail its stack check.
+        set cmd "*2\r\n\$4\r\neval\r\n\$3\r\n1 +\r\n"
+        for {set j 0} {$j < 8000} {incr j} {
+            r write $cmd
+            r flush
+            assert_match {*Error compiling code*} [r read]
+        }
+        r write "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
+        r flush
+        assert_match {*PONG*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug eval prints a table at the max nesting depth} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # At this depth the printer needs more stack than the line hook reserves.
+        set code "[string repeat \{ 10]1[string repeat \} 10]"
+        r write "*2\r\n\$4\r\neval\r\n\$[string length $code]\r\n$code\r\n"
+        r flush
+        set expected "<retval> [string repeat \{ 10]<max recursion level reached! Nested table?>[string repeat "; \}" 10]"
+        assert_equal $expected [lindex [r read] 0]
+        reconnect
     }
 
     test {Test scripting debug session survives SCRIPT FLUSH ASYNC that recreates the Lua state} {
@@ -2141,6 +2202,23 @@ start_server {tags {"scripting needs:debug external:skip"}} {
         r flush
         assert_equal {<endsession>} [r read]
         assert_equal {} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug deleting a breakpoint keeps the remaining ones} {
+        r script debug sync
+        r eval "local a = 1\nlocal b = 2\nlocal c = 3\nlocal d = 4\nlocal e = 5\nlocal f = 6\nreturn a" 0
+        r break 2
+        r break 4
+        r break 6
+        assert_equal {Breakpoint removed.} [lindex [r break -2] 0]
+        set bps [r break]
+        assert_equal {2 breakpoints set:} [lindex $bps 0]
+        assert_match {*#4 *} [lindex $bps 1]
+        assert_match {*#6 *} [lindex $bps 2]
+        assert_equal {Breakpoint removed.} [lindex [r break -6] 0]
+        assert_equal {Breakpoint removed.} [lindex [r break -4] 0]
+        assert_equal {No breakpoints set. Use 'b <line>' to add one.} [lindex [r break] 0]
         reconnect
     }
 }
@@ -2708,6 +2786,19 @@ start_server {tags {"scripting"}} {
             } 0
         } e
         assert_match {*Unexpected flag in script shebang*} $e
+    }
+
+    test "Shebang errors do not split the reply stream" {
+        set rd [valkey_client]
+        assert_error {*Unknown lua shebang option: bad  +FAKE*} {
+            $rd eval "#!lua \"bad\\r\\n+FAKE\"\nreturn 1" 0
+        }
+        assert_equal PONG [$rd ping]
+        assert_error {*Unknown lua shebang option: bad  +FAKE*} {
+            $rd script load "#!lua \"bad\\r\\n+FAKE\"\nreturn 1"
+        }
+        assert_equal PONG [$rd ping]
+        $rd close
     }
 
     test "allow-oom shebang flag" {

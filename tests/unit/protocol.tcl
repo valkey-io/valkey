@@ -188,11 +188,7 @@ start_server {tags {"protocol network"}} {
     foreach seq [list "\x00" "*\x00" "$\x00" "*1\r\n$\x00"] {
         incr c
         test "Protocol desync regression test #$c" {
-            if {$::tls} {
-                set s [::tls::socket [srv 0 host] [srv 0 port]]
-            } else {
-                set s [socket [srv 0 host] [srv 0 port]]
-            }
+            set s [::valkey::valkey_connect [srv 0 host] [srv 0 port] $::tls]
             fconfigure $s -translation binary
             puts -nonewline $s $seq
             # PROTO_INLINE_MAX_SIZE is hardcoded in Valkey code to 64K. doing the same here 
@@ -446,6 +442,28 @@ start_server {tags {"protocol hello"}} {
     }
 }
 
+start_server {tags {"protocol network external:skip"} overrides {loglevel verbose hide-user-data-from-log no}} {
+    test "Protocol error log includes query buffer bytes after a null byte" {
+        reconnect
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\nfoo\000bar\r\n"
+        r flush
+        assert_error "*expected '\$', got 'f'*" {r read}
+        wait_for_log_messages 0 {"*Protocol error*Query buffer: \"foo*x00bar*"} 0 10 100
+    }
+
+    test "Protocol error log samples both ends of a large binary query buffer" {
+        reconnect
+        # Long client info plus a fully escaped sample must not exceed the log line limit.
+        r client setname [string repeat n 150]
+        set payload "foo[string repeat \000 200]bar\r\n"
+        r write "*3\r\n\$3\r\nSET\r\n\$1\r\nx\r\n$payload"
+        r flush
+        assert_error "*expected '\$', got 'f'*" {r read}
+        # The line must end with the closing quote of the tail, i.e. not be truncated.
+        wait_for_log_messages 0 {"*Protocol error*Query buffer: \"foo*x00\" (... more 144 bytes ...) \"*x00bar*r*n\""} 0 10 100
+    }
+}
+
 start_server {tags {"regression"}} {
     test "Regression for a crash on zero-length multibulk" {
         reconnect
@@ -473,11 +491,7 @@ start_server {tags {"regression"}} {
 start_server {tags {"regression needs:debug"} overrides {io-threads 2 io-threads-always-active yes}} {
 
     test "Stale argc with DONT_PARSE should not crash" {
-        if {$::tls} {
-            set fd [::tls::socket [srv 0 host] [srv 0 port]]
-        } else {
-            set fd [socket [srv 0 host] [srv 0 port]]
-        }
+        set fd [::valkey::valkey_connect [srv 0 host] [srv 0 port] $::tls]
         fconfigure $fd -translation binary -buffering full
 
         # Get client ID.
@@ -490,6 +504,15 @@ start_server {tags {"regression needs:debug"} overrides {io-threads 2 io-threads
         puts -nonewline $fd "PING\r\n*3\r\n\$3\r\nSET\r\n\$1\r\na\r\n\$10\r\nhello"
         flush $fd
         read $fd 7 ;# consume +PONG\r\n
+
+        # The reply can arrive before the main thread has handled the IO
+        # thread's write. A client marked for closure is closed when that
+        # write is handled, so wait until no reply is pending.
+        wait_for_condition 50 100 {
+            [get_field_in_client_list $cid [r client list id $cid] "obl"] == 0
+        } else {
+            fail "PING reply is still pending: [r client list id $cid]"
+        }
 
         # Simulate an event that marks the client for closure.
         r DEBUG SET-CLOSE-AFTER-REPLY $cid

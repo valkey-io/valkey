@@ -48,7 +48,7 @@
 - Code changes should include relevant tests when the repo already has a matching test location.
 - Data-structure and low-level logic changes usually belong in `src/unit/` (C++ gtest).
 - End-to-end behavior changes usually belong in `tests/` (Tcl integration tests).
-- If behavior or commands change, check whether related documentation also needs updating.
+- If behavior or commands change, update the related documentation in `docs/commands/` or `docs/topics/` in the same PR.
 
 ## Files to avoid touching unless required
 - Do not commit local runtime artifacts such as `dump.rdb`, `nodes.conf`, `*.log`, or ad hoc cluster directories unless the task explicitly requires them.

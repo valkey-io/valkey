@@ -48,6 +48,20 @@ array set ::valkey::testing_resp3 {} ;# Indicating if the current client is usin
 set ::force_resp3 0
 set ::log_req_res 0
 
+# A client socket can report "address already in use" for its local port. A new
+# socket draws a new port, so open another one. Extra arguments are options for
+# the socket command, such as -myaddr.
+proc ::valkey::valkey_connect {server port {tls 0} args} {
+    set cmd [expr {$tls ? "::tls::socket" : "socket"}]
+    set attempts 10
+    while {[catch {$cmd {*}$args $server $port} fd opts]} {
+        if {[incr attempts -1] == 0 || ![string match "*address already in use*" $fd]} {
+            return -options $opts $fd
+        }
+    }
+    return $fd
+}
+
 proc valkey {{server 127.0.0.1} {port 6379} {defer 0} {tls 0} {tlsoptions {}} {readraw 0}} {
     if {$tls} {
         package require tls
@@ -56,10 +70,8 @@ proc valkey {{server 127.0.0.1} {port 6379} {defer 0} {tls 0} {tlsoptions {}} {r
             -certfile "$::tlsdir/client.crt" \
             -keyfile "$::tlsdir/client.key" \
             {*}$tlsoptions
-        set fd [::tls::socket $server $port]
-    } else {
-        set fd [socket $server $port]
     }
+    set fd [::valkey::valkey_connect $server $port $tls]
     fconfigure $fd -translation binary
     set id [incr ::valkey::id]
     set ::valkey::fd($id) $fd
@@ -122,11 +134,7 @@ proc ::valkey::__dispatch__raw__ {id method argv} {
     # Reconnect the link if needed.
     if {$fd eq {} && $method ne {close}} {
         lassign $::valkey::addr($id) host port
-        if {$::valkey::tls($id)} {
-            set ::valkey::fd($id) [::tls::socket $host $port]
-        } else {
-            set ::valkey::fd($id) [socket $host $port]
-        }
+        set ::valkey::fd($id) [::valkey::valkey_connect $host $port $::valkey::tls($id)]
         fconfigure $::valkey::fd($id) -translation binary
         set fd $::valkey::fd($id)
     }

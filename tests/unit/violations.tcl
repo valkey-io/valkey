@@ -137,6 +137,55 @@ start_server [list overrides [list save ""] tags {"large-memory"}] {
         }
     }
 }
+
+# keyHashSlot() and crc16() took the key length as an int. A key of 2^31
+# bytes or more wrapped to a negative value, so the hash tag was ignored and
+# crc16() returned 0 (slot 0) instead of the real slot. CLUSTER KEYSLOT and
+# the cluster routing of such a key were wrong.
+start_server [list overrides [list save ""] tags {"large-memory"}] {
+    test {CLUSTER KEYSLOT with a 2GiB key hashes the hash tag} {
+        r config set proto-max-bulk-len 3000000000 ;#3gb
+        r config set client-query-buffer-limit 3000000000 ;#3gb
+        # Key "{A}" plus about 2 GiB of filler. Only the tag "{A}" decides
+        # the slot, so this must equal the slot of the short key "{A}".
+        r write "*3\r\n\$7\r\nCLUSTER\r\n\$7\r\nKEYSLOT\r\n"
+        write_big_bulk 2147483649 "{A}" yes ;#2gb+1, prefix is the hash tag
+        r flush
+        set big_slot [r read]
+        assert_equal $big_slot [r cluster keyslot "{A}"]
+    }
+}
+
+# stringmatchlen() took the pattern and string lengths as int. A pattern of
+# 2^31 bytes or more wrapped to a negative value, so the "\" escape at the
+# start was mishandled and the pattern "\a" plus 2 GiB of "*" failed to match
+# the key "a" (KEYS/SCAN MATCH gave a wrong result).
+start_server [list overrides [list save ""] tags {"large-memory"}] {
+    test {KEYS with a 2GiB pattern matches} {
+        r config set proto-max-bulk-len 3000000000 ;#3gb
+        r config set client-query-buffer-limit 3000000000 ;#3gb
+        r set a 1
+        r write "*2\r\n\$4\r\nKEYS\r\n"
+        write_big_bulk 2147483648 "\\a" yes "*" ;#2gb, escaped "a" then "*" filler
+        r flush
+        assert_equal a [r read]
+    }
+}
+
+# Same pattern through SCAN MATCH, which keeps the pattern length in
+# scanOptions.patlen.
+start_server [list overrides [list save ""] tags {"large-memory"}] {
+    test {SCAN MATCH with a 2GiB pattern matches} {
+        r config set proto-max-bulk-len 3000000000 ;#3gb
+        r config set client-query-buffer-limit 3000000000 ;#3gb
+        r set a 1
+        r write "*4\r\n\$4\r\nSCAN\r\n\$1\r\n0\r\n\$5\r\nMATCH\r\n"
+        write_big_bulk 2147483648 "\\a" yes "*" ;#2gb, escaped "a" then "*" filler
+        r flush
+        set reply [r read]
+        assert_equal a [lindex $reply 1]
+    }
+}
 } ;# run_solo
 
 # SORT which stores an integer encoded element into a list.
@@ -152,3 +201,21 @@ start_server [list overrides [list save ""] ] {
         r llen mylist
     } {2} {cluster:skip}
 }
+
+# SORT BY substitution with a set member >= 2^31 bytes.
+# lookupKeyByPattern() kept the prefix, element, and postfix lengths as int.
+# A member of INT_MAX+2 bytes makes prefixlen+sublen+postfixlen overflow
+# to a negative int, which sign-extends to ~2^64 as size_t and causes an OOM panic.
+run_solo {sort-subst-overflow} {
+start_server [list overrides [list save ""] tags {"sort large-memory"}] {
+    test {SORT BY with a >=2^31-byte element does not overflow and crash} {
+        r config set proto-max-bulk-len 3000000000
+        r config set client-query-buffer-limit 3000000000
+        r write "*3\r\n\$4\r\nSADD\r\n\$6\r\nbigset\r\n"
+        write_big_bulk 2147483649 ;# INT_MAX + 2 bytes, which is >= 2^31
+        # weight_<member> does not exist; the important thing is no crash.
+        r sort bigset by weight_* limit 0 0
+        r ping
+    } {PONG} {cluster:skip}
+}
+} ;# run_solo

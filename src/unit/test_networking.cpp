@@ -80,6 +80,7 @@ void testOnlyAddEncodedBufferToReplyIOV(char *buf, size_t bufpos, replyIOV *repl
 void testOnlyAddBufferToReplyIOV(int encoded, char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata);
 void testOnlySaveLastWrittenBuf(client *c, bufWriteMetadata *metadata, int bufcnt, size_t totlen, size_t totwritten);
 void testOnlyTrimReplyUnusedTailSpace(client *c);
+void testOnlyPostWriteToClient(client *c);
 /* Non-static engine function exercised directly by the deferred-reply tests. */
 void setDeferredReply(client *c, void *node, const char *s, size_t length);
 }
@@ -93,6 +94,15 @@ class NetworkingTest : public ::testing::Test {
         /* Initialize server fields that are accessed by networking functions */
         server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold = -1; /* Disable tracking */
         server.debug_client_enforce_reply_list = 0;
+        /* Freeing a replica client removes it from the psync-wait rax, which the
+         * server creates in initServer(). The fake clients here never go through
+         * that path, so create it here. */
+        server.replicas_waiting_psync = raxNew();
+    }
+
+    void TearDown() override {
+        raxFree(server.replicas_waiting_psync);
+        server.replicas_waiting_psync = NULL;
     }
 };
 
@@ -336,6 +346,38 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
     raxFree(server.repl_backlog->blocks_index);
     zfree(server.repl_backlog);
     listRelease(server.repl_buffer_blocks);
+    listRelease(c->reply);
+    zfree(c);
+}
+
+TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
+    client *c = (client *)(zcalloc(sizeof(client)));
+    initClientReplicationData(c);
+    c->flag.replica = 1;
+    c->reply = listCreate();
+    /* No backlog cursor, so the compression branch alone decides the result. */
+    replicaCompressionState *compression = (replicaCompressionState *)zcalloc(sizeof(*compression));
+    compression->out_buf = sdsnewlen("compressed", 10);
+    compression->out_buf_pos = 4;
+    c->repl_data->repl_compression = compression;
+    size_t staging =
+        zmalloc_size(compression) + sdsAllocSize(compression->out_buf) + compression->compressor.ctx_memory;
+
+    const int states[] = {CLIENT_PENDING_IO, CLIENT_COMPLETED_IO, CLIENT_IDLE};
+    size_t mem[3];
+    for (int s = 0; s < 3; s++) {
+        c->io_write_state = states[s];
+        ASSERT_EQ(clientHasPendingReplies(c), states[s] == CLIENT_IDLE) << "state " << states[s];
+        mem[s] = getClientMemoryUsage(c, NULL);
+    }
+    ASSERT_EQ(mem[1], mem[0] + staging);
+    ASSERT_EQ(mem[2], mem[1]);
+
+    c->repl_data->repl_compression = NULL;
+    sdsfree(compression->out_buf);
+    zfree(compression);
+    c->flag.replica = 0;
+    freeClientReplicationData(c);
     listRelease(c->reply);
     zfree(c);
 }
@@ -716,22 +758,22 @@ static clientReplyBlock *makePlainReplyBlock(size_t size, size_t used, char fill
 
 /* trimReplyUnusedTailSpace must not realloc the tail when the write bookmark
  * (io_last_written.buf) points at it, since freeing/moving it desyncs the
- * bookmark. The guard is pointer-based, so it fires regardless of io_write_state
- * (COMPLETED_IO or IDLE), and it allows the trim when the bookmark points
- * elsewhere. See https://github.com/valkey-io/valkey/pull/4060 */
+ * bookmark, and allows it when the bookmark points elsewhere. The cases run in
+ * CLIENT_IDLE; any other state refuses, see TestTrimReplyRefusedWhileCompletedIO.
+ * See https://github.com/valkey-io/valkey/pull/4060 */
 TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
     size_t alloc_size = PROTO_REPLY_CHUNK_BYTES * 2; /* waste > size/4, used small */
 
-    /* --- Case 1: tail IS the bookmarked block, CLIENT_COMPLETED_IO -> refuse --- */
+    /* --- Case 1: bookmark mid-block on the tail (replies appended after the write), CLIENT_IDLE -> refuse --- */
     {
         client *c = createTestClient();
         clientReplyBlock *blk = makePlainReplyBlock(alloc_size, 32, 'X');
         listAddNodeTail(c->reply, blk);
         c->reply_bytes = alloc_size;
         c->io_last_written.buf = blk->buf; /* bookmark on the tail */
-        c->io_last_written.bufpos = blk->used;
-        c->io_last_written.data_len = blk->used;
-        c->io_write_state = CLIENT_COMPLETED_IO;
+        c->io_last_written.bufpos = 16;
+        c->io_last_written.data_len = 16;
+        c->io_write_state = CLIENT_IDLE;
 
         testOnlyTrimReplyUnusedTailSpace(c);
 
@@ -761,9 +803,7 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         freeReplyOffloadClient(c);
     }
 
-    /* --- Case 3: bookmark points at a DIFFERENT block, CLIENT_COMPLETED_IO ->
-     * proceed. The tail is not the bookmarked block, so trimming it is safe even
-     * though an IO write just completed. --- */
+    /* --- Case 3: bookmark points at a DIFFERENT block, CLIENT_IDLE -> proceed --- */
     {
         client *c = createTestClient();
         clientReplyBlock *head = makePlainReplyBlock(64, 20, 'H'); /* bookmarked */
@@ -774,7 +814,7 @@ TEST_F(NetworkingTest, TestTrimReplyGuardsIoLastWritten) {
         c->io_last_written.buf = head->buf; /* bookmark on the head, not the tail */
         c->io_last_written.bufpos = head->used;
         c->io_last_written.data_len = head->used;
-        c->io_write_state = CLIENT_COMPLETED_IO;
+        c->io_write_state = CLIENT_IDLE;
 
         testOnlyTrimReplyUnusedTailSpace(c);
 
@@ -825,7 +865,8 @@ TEST_F(NetworkingTest, TestTrimReplyRefusedWhilePendingIO) {
 
 /* setDeferredReply's prev-merge (appending the length header into the node
  * *before* the placeholder) must be skipped when io_last_written points at that
- * prev node, and proceed when it points elsewhere. Guard is pointer-based. */
+ * prev node, and proceed when it points elsewhere. The cases run in CLIENT_IDLE;
+ * any other state refuses, see TestSetDeferredReplyPrevMergeRefusedUnlessIdle. */
 TEST_F(NetworkingTest, TestSetDeferredReplyPrevMergeGuardsIoLastWritten) {
     const char *hdr = "*2\r\n";
     const size_t hdr_len = 4;
@@ -843,7 +884,7 @@ TEST_F(NetworkingTest, TestSetDeferredReplyPrevMergeGuardsIoLastWritten) {
         c->io_last_written.buf = prev->buf; /* bookmark on prev */
         c->io_last_written.bufpos = prev->used;
         c->io_last_written.data_len = prev->used;
-        c->io_write_state = CLIENT_COMPLETED_IO;
+        c->io_write_state = CLIENT_IDLE;
 
         setDeferredReply(c, placeholder, hdr, hdr_len);
 
@@ -869,7 +910,7 @@ TEST_F(NetworkingTest, TestSetDeferredReplyPrevMergeGuardsIoLastWritten) {
         c->reply_bytes = prev->size;
         listNode *placeholder = listLast(c->reply);
 
-        c->io_write_state = CLIENT_COMPLETED_IO; /* non-PENDING; bookmark not on prev */
+        c->io_write_state = CLIENT_IDLE; /* bookmark not on prev */
         resetLastWrittenBuf(c);
 
         setDeferredReply(c, placeholder, hdr, hdr_len);
@@ -887,7 +928,8 @@ TEST_F(NetworkingTest, TestSetDeferredReplyPrevMergeGuardsIoLastWritten) {
 
 /* setDeferredReply's next-merge (memmove-ing the node *after* the placeholder to
  * prepend the length header) must be skipped when io_last_written points at that
- * next node, and proceed when it points elsewhere. Guard is pointer-based. */
+ * next node, and proceed when it points elsewhere. The cases run in CLIENT_IDLE;
+ * any other state refuses, see TestSetDeferredReplyNextMergeRefusedUnlessIdle. */
 TEST_F(NetworkingTest, TestSetDeferredReplyNextMergeGuardsIoLastWritten) {
     const char *hdr = "*2\r\n";
     const size_t hdr_len = 4;
@@ -904,7 +946,7 @@ TEST_F(NetworkingTest, TestSetDeferredReplyNextMergeGuardsIoLastWritten) {
         c->io_last_written.buf = next->buf; /* bookmark on next */
         c->io_last_written.bufpos = next->used;
         c->io_last_written.data_len = next->used;
-        c->io_write_state = CLIENT_COMPLETED_IO;
+        c->io_write_state = CLIENT_IDLE;
 
         setDeferredReply(c, placeholder, hdr, hdr_len);
 
@@ -931,7 +973,7 @@ TEST_F(NetworkingTest, TestSetDeferredReplyNextMergeGuardsIoLastWritten) {
         listAddNodeTail(c->reply, next);
         c->reply_bytes = next->size;
 
-        c->io_write_state = CLIENT_COMPLETED_IO; /* non-PENDING; bookmark not on next */
+        c->io_write_state = CLIENT_IDLE; /* bookmark not on next */
         resetLastWrittenBuf(c);
 
         setDeferredReply(c, placeholder, hdr, hdr_len);
@@ -947,6 +989,186 @@ TEST_F(NetworkingTest, TestSetDeferredReplyNextMergeGuardsIoLastWritten) {
 
         freeReplyOffloadClient(c);
     }
+}
+
+/* CLIENT_COMPLETED_IO with the bookmark not yet visible (NULL, or still on the previous block). */
+TEST_F(NetworkingTest, TestTrimReplyRefusedWhileCompletedIO) {
+    size_t alloc_size = PROTO_REPLY_CHUNK_BYTES * 2;
+
+    {
+        client *c = createTestClient();
+        clientReplyBlock *blk = makePlainReplyBlock(alloc_size, 32, 'X');
+        listAddNodeTail(c->reply, blk);
+        c->reply_bytes = alloc_size;
+        resetLastWrittenBuf(c);
+        c->io_write_state = CLIENT_COMPLETED_IO;
+
+        testOnlyTrimReplyUnusedTailSpace(c);
+
+        clientReplyBlock *after = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+        ASSERT_EQ(after, blk);
+        ASSERT_EQ(after->size, alloc_size);
+        freeReplyOffloadClient(c);
+    }
+
+    {
+        client *c = createTestClient();
+        clientReplyBlock *head = makePlainReplyBlock(64, 20, 'H');
+        clientReplyBlock *tail = makePlainReplyBlock(alloc_size, 32, 'T');
+        listAddNodeTail(c->reply, head);
+        listAddNodeTail(c->reply, tail);
+        c->reply_bytes = head->size + tail->size;
+        c->io_last_written.buf = head->buf;
+        c->io_last_written.bufpos = head->used;
+        c->io_last_written.data_len = head->used;
+        c->io_write_state = CLIENT_COMPLETED_IO;
+
+        testOnlyTrimReplyUnusedTailSpace(c);
+
+        clientReplyBlock *after = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+        ASSERT_EQ(after, tail);
+        ASSERT_EQ(after->size, alloc_size);
+        freeReplyOffloadClient(c);
+    }
+}
+
+/* PENDING_IO or COMPLETED_IO, prev has room, no bookmark visible. */
+TEST_F(NetworkingTest, TestSetDeferredReplyPrevMergeRefusedUnlessIdle) {
+    const char *hdr = "*2\r\n";
+    const size_t hdr_len = 4;
+    const int states[2] = {CLIENT_PENDING_IO, CLIENT_COMPLETED_IO};
+    for (int s = 0; s < 2; s++) {
+        client *c = createTestClient();
+        clientReplyBlock *prev = makePlainReplyBlock(64, 10, 'P');
+        listAddNodeTail(c->reply, prev);
+        listAddNodeTail(c->reply, NULL);
+        c->reply_bytes = prev->size;
+        listNode *placeholder = listLast(c->reply);
+        resetLastWrittenBuf(c);
+        c->io_write_state = states[s];
+
+        setDeferredReply(c, placeholder, hdr, hdr_len);
+
+        clientReplyBlock *prev_after = (clientReplyBlock *)listNodeValue(listFirst(c->reply));
+        ASSERT_EQ(prev_after, prev) << "state " << states[s];
+        ASSERT_EQ(prev_after->used, 10u) << "state " << states[s];
+        ASSERT_EQ(listLength(c->reply), 2u) << "state " << states[s];
+        clientReplyBlock *filled = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+        ASSERT_EQ(filled->used, hdr_len) << "state " << states[s];
+        ASSERT_EQ(memcmp(filled->buf, hdr, hdr_len), 0) << "state " << states[s];
+        ASSERT_EQ(c->reply_bytes, prev->size + filled->size) << "state " << states[s];
+        freeReplyOffloadClient(c);
+    }
+}
+
+/* PENDING_IO or COMPLETED_IO, next has room, no bookmark visible. */
+TEST_F(NetworkingTest, TestSetDeferredReplyNextMergeRefusedUnlessIdle) {
+    const char *hdr = "*2\r\n";
+    const size_t hdr_len = 4;
+    const int states[2] = {CLIENT_PENDING_IO, CLIENT_COMPLETED_IO};
+    for (int s = 0; s < 2; s++) {
+        client *c = createTestClient();
+        listAddNodeTail(c->reply, NULL);
+        listNode *placeholder = listFirst(c->reply);
+        clientReplyBlock *next = makePlainReplyBlock(64, 10, 'Y');
+        listAddNodeTail(c->reply, next);
+        c->reply_bytes = next->size;
+        resetLastWrittenBuf(c);
+        c->io_write_state = states[s];
+
+        setDeferredReply(c, placeholder, hdr, hdr_len);
+
+        clientReplyBlock *next_after = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+        ASSERT_EQ(next_after, next) << "state " << states[s];
+        ASSERT_EQ(next_after->used, 10u) << "state " << states[s];
+        for (size_t i = 0; i < 10; i++) ASSERT_EQ(next_after->buf[i], 'Y') << "state " << states[s];
+        ASSERT_EQ(listLength(c->reply), 2u) << "state " << states[s];
+        clientReplyBlock *filled = (clientReplyBlock *)listNodeValue(listFirst(c->reply));
+        ASSERT_EQ(filled->used, hdr_len) << "state " << states[s];
+        ASSERT_EQ(memcmp(filled->buf, hdr, hdr_len), 0) << "state " << states[s];
+        ASSERT_EQ(c->reply_bytes, next->size + filled->size) << "state " << states[s];
+        freeReplyOffloadClient(c);
+    }
+}
+
+/* A reordered completion must not let the main thread mutate the block the IO
+ * thread has just written.
+ *
+ * ioThreadWriteToClient() stores io_last_written and then publishes
+ * CLIENT_COMPLETED_IO behind a release fence. The main thread reads
+ * io_write_state with a plain load and takes an acquire only when it dequeues
+ * the completion, so before that dequeue a weakly ordered CPU can still show it
+ * CLIENT_COMPLETED_IO together with the *previous* io_last_written. If
+ * reply-block mutation is permitted in that window it passes the stale pointer
+ * check and frees or moves the block that is about to become the resume point.
+ * _postWriteToClient() then matches no block, releases the whole reply list as
+ * if fully written, and leaves data_len set, so the next write skips into an
+ * unrelated buffer -- whole replies are dropped while the stream stays valid
+ * RESP.
+ *
+ * This drives that exact interleaving deterministically: no threads, no timing,
+ * no weakly ordered CPU required. It passes only while reply-block mutation is
+ * restricted to CLIENT_IDLE. Relax canMutateReplyBlocks() back to
+ * io_write_state != CLIENT_PENDING_IO and it fails. */
+TEST_F(NetworkingTest, TestStaleBookmarkSurvivesReorderedCompletion) {
+    client *c = createTestClient();
+
+    /* [a, b]: a was fully written by an earlier write; b is the block the IO
+     * thread has just partially written. b keeps enough slack that
+     * trimReplyUnusedTailSpace() would want to realloc it, so the refusal below
+     * is the only thing stopping it. */
+    clientReplyBlock *a = makePlainReplyBlock(64, 20, 'A');
+    clientReplyBlock *b = makePlainReplyBlock(PROTO_REPLY_CHUNK_BYTES * 2, 32, 'B');
+    listAddNodeTail(c->reply, a);
+    listAddNodeTail(c->reply, b);
+    c->reply_bytes = a->size + b->size;
+
+    char *b_buf = b->buf;
+    size_t b_used = b->used;
+    size_t b_size = b->size; /* an in-place shrink keeps buf; only size moves */
+
+    /* The bookmark still visible to the main thread: the earlier partial write
+     * of a. */
+    c->io_last_written.buf = a->buf;
+    c->io_last_written.bufpos = 0;
+    c->io_last_written.data_len = 8;
+
+    /* The IO thread has published its state, but its bookmark stores for b are
+     * not visible here yet. */
+    c->io_write_state = CLIENT_COMPLETED_IO;
+
+    /* The main thread runs a deferred-length command for this client from a read
+     * it has dequeued, while the write completion is not dequeued yet. It must
+     * refuse to touch b. */
+    testOnlyTrimReplyUnusedTailSpace(c);
+
+    /* Re-read through the list: a realloc replaces the node value, so the saved
+     * pointer would be dangling. */
+    clientReplyBlock *tail = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+    ASSERT_EQ(tail->buf, b_buf) << "tail was reallocated while CLIENT_COMPLETED_IO";
+    ASSERT_EQ(tail->size, b_size) << "tail was trimmed while CLIENT_COMPLETED_IO";
+    ASSERT_EQ(tail->used, b_used);
+
+    /* The IO thread's bookmark becomes visible and the completion is processed. */
+    c->io_last_written.buf = b_buf;
+    c->io_last_written.bufpos = 0; /* partial write */
+    c->io_last_written.data_len = 16;
+    c->io_write_state = CLIENT_IDLE;
+    /* Only needs to be > 0 to pass the nwritten <= 0 early return in _postWriteToClient(). */
+    c->nwritten = a->used - 8 + 16;
+
+    testOnlyPostWriteToClient(c);
+
+    /* a is released; b survives as the resume point with its bookmark intact. */
+    ASSERT_EQ(listLength(c->reply), 1u) << "stale bookmark released the whole reply list";
+    clientReplyBlock *head = (clientReplyBlock *)listNodeValue(listFirst(c->reply));
+    ASSERT_EQ(head->buf, b_buf);
+    ASSERT_EQ(head->size, b_size);
+    ASSERT_EQ(head->used, b_used);
+    ASSERT_EQ(c->io_last_written.buf, b_buf) << "resume point lost";
+    ASSERT_EQ(c->io_last_written.data_len, 16u) << "resume offset lost";
+
+    freeReplyOffloadClient(c);
 }
 
 /* An IO thread can still be writing to a client whose read has completed but
@@ -968,6 +1190,28 @@ TEST_F(NetworkingTest, TestReadDoneKeepsPostponeWhileWritePending) {
     ASSERT_EQ(c->io_read_state, CLIENT_IDLE);
     ASSERT_EQ(fc->postpone_state, CONN_POSTPONE_WRITE);
     ASSERT_TRUE(c->conn->flags & CONN_FLAG_POSTPONE_UPDATE_STATE);
+
+    zfree(c);
+    connFreeFake(fc);
+}
+
+/* A close_asap client must lose its write handler and its write postpone after an IO write; fails if the check moves above connSetPostponeUpdateState(). */
+TEST_F(NetworkingTest, TestWriteDoneStopsWritesToCloseAsapClient) {
+    fakeConnection *fc = connCreateFake();
+    fc->conn.state = CONN_STATE_CONNECTED;
+    client *c = (client *)zcalloc(sizeof(client));
+    c->conn = &fc->conn;
+    c->flag.close_asap = 1;
+    c->io_write_state = CLIENT_COMPLETED_IO;
+    connSetWriteHandler(c->conn, sendReplyToClient);
+    connSetPostponeUpdateState(c->conn, CONN_POSTPONE_WRITE);
+
+    processClientIOWriteDone(c);
+
+    EXPECT_EQ(c->io_write_state, CLIENT_IDLE);
+    EXPECT_EQ(c->conn->write_handler, nullptr);
+    EXPECT_EQ(fc->postpone_state, 0);
+    EXPECT_FALSE(c->conn->flags & CONN_FLAG_POSTPONE_UPDATE_STATE);
 
     zfree(c);
     connFreeFake(fc);

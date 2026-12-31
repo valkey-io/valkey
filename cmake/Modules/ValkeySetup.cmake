@@ -134,12 +134,22 @@ if (NOT BUILD_MALLOC)
 endif ()
 
 # User may pass different allocator library. Using -DBUILD_MALLOC=<libname>, make sure it is a valid value
+set(USE_SYSTEM_JEMALLOC_LIB 0)
 if (BUILD_MALLOC)
     if ("${BUILD_MALLOC}" STREQUAL "jemalloc")
         set(MALLOC_LIB "jemalloc")
         set(ALLOCATOR_LIB "jemalloc")
         add_valkey_server_compiler_options("-DUSE_JEMALLOC")
         set(USE_JEMALLOC 1)
+    elseif ("${BUILD_MALLOC}" STREQUAL "system-jemalloc")
+        # The jemalloc installed on the system, built without the je_ prefix. JEMALLOC_NO_DEMANGLE keeps the je_*
+        # names that jemalloc.h maps to the unprefixed functions, so the call sites stay unchanged.
+        set(MALLOC_LIB "system-jemalloc")
+        set(ALLOCATOR_LIB "jemalloc")
+        add_valkey_server_compiler_options("-DUSE_JEMALLOC")
+        add_valkey_server_compiler_options("-DJEMALLOC_NO_DEMANGLE")
+        set(USE_JEMALLOC 1)
+        set(USE_SYSTEM_JEMALLOC_LIB 1)
     elseif ("${BUILD_MALLOC}" STREQUAL "libc")
         set(MALLOC_LIB "libc")
     elseif ("${BUILD_MALLOC}" STREQUAL "tcmalloc")
@@ -155,7 +165,7 @@ if (BUILD_MALLOC)
         add_valkey_server_compiler_options("-DUSE_TCMALLOC")
         set(USE_TCMALLOC_MINIMAL 1)
     else ()
-        message(FATAL_ERROR "BUILD_MALLOC can be one of: jemalloc, libc, tcmalloc or tcmalloc_minimal")
+        message(FATAL_ERROR "BUILD_MALLOC can be one of: jemalloc, system-jemalloc, libc, tcmalloc or tcmalloc_minimal")
     endif ()
 endif ()
 
@@ -320,11 +330,6 @@ endif ()
 
 add_subdirectory("${CMAKE_SOURCE_DIR}/deps")
 
-# Update linker flags for the allocator
-if (USE_JEMALLOC)
-    include_directories("${CMAKE_SOURCE_DIR}/deps/jemalloc/include")
-endif ()
-
 # Common compiler flags
 add_valkey_server_compiler_options("-pedantic")
 
@@ -339,6 +344,20 @@ endif()
 # -------------------------------------------------
 # Code Generation section
 # -------------------------------------------------
+# Generated files go to <build>/generated, not src/, so builds leave the source
+# tree unchanged.
+set(VALKEY_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${VALKEY_GENERATED_DIR}")
+
+# Targets that use release.h link valkey_release_header, which carries the
+# include path and the release_header dependency. The sources use <release.h>,
+# so a src/release.h left by the Makefile build is never picked up.
+add_library(valkey_release_header INTERFACE)
+target_include_directories(valkey_release_header INTERFACE "${VALKEY_GENERATED_DIR}")
+# release.h includes "version.h", which lives in src/.
+file(WRITE "${VALKEY_GENERATED_DIR}/version.h.in" "#include \"${CMAKE_SOURCE_DIR}/src/version.h\"\n")
+configure_file("${VALKEY_GENERATED_DIR}/version.h.in" "${VALKEY_GENERATED_DIR}/version.h" COPYONLY)
+
 find_program(PYTHON_EXE python3)
 if (PYTHON_EXE)
     # Python based code generation
@@ -348,7 +367,7 @@ if (PYTHON_EXE)
     file(GLOB COMMAND_FILES_JSON "${CMAKE_SOURCE_DIR}/src/commands/*.json")
     add_custom_command(
         OUTPUT ${CMAKE_BINARY_DIR}/commands_def_generated
-        DEPENDS ${COMMAND_FILES_JSON}
+        DEPENDS ${COMMAND_FILES_JSON} ${CMAKE_SOURCE_DIR}/utils/generate-command-code.py
         COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-command-code.py
         COMMAND touch ${CMAKE_BINARY_DIR}/commands_def_generated
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
@@ -356,12 +375,19 @@ if (PYTHON_EXE)
 
     # Rule for generating fmtargs.h
     message(STATUS "Adding target generate_fmtargs_h")
+    # The temp file sits next to fmtargs.h so mv is an atomic rename, and its
+    # name is unique to this build folder so two build folders never share it
+    string(MD5 BUILD_DIR_HASH "${CMAKE_BINARY_DIR}")
+    string(SUBSTRING "${BUILD_DIR_HASH}" 0 8 BUILD_DIR_HASH)
+    set(FMTARGS_TMP "fmtargs.h.${BUILD_DIR_HASH}.tmp")
     add_custom_command(
         OUTPUT ${CMAKE_BINARY_DIR}/fmtargs_generated
         DEPENDS ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py
-        COMMAND sed '/Everything/,$$d' fmtargs.h > fmtargs.h.tmp
-        COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py >> fmtargs.h.tmp
-        COMMAND mv fmtargs.h.tmp fmtargs.h
+        COMMAND sed '/Everything/,$$d' fmtargs.h > ${FMTARGS_TMP}
+        COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py >> ${FMTARGS_TMP}
+        # Replace fmtargs.h only if it changed, so an unchanged file keeps its timestamp
+        COMMAND sh -c 'cmp -s ${FMTARGS_TMP} fmtargs.h || mv -f ${FMTARGS_TMP} fmtargs.h'
+        COMMAND rm -f ${FMTARGS_TMP}
         COMMAND touch ${CMAKE_BINARY_DIR}/fmtargs_generated
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
     add_custom_target(generate_fmtargs_h DEPENDS ${CMAKE_BINARY_DIR}/fmtargs_generated)
@@ -374,8 +400,9 @@ endif ()
 # Generate release.h file (always)
 add_custom_target(
     release_header
-    COMMAND sh -c '${CMAKE_SOURCE_DIR}/src/mkreleasehdr.sh'
+    COMMAND ${CMAKE_COMMAND} -E env "RELEASE_H_DIR=${VALKEY_GENERATED_DIR}" sh "${CMAKE_SOURCE_DIR}/src/mkreleasehdr.sh"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
+add_dependencies(valkey_release_header release_header)
 
 # -------------------------------------------------
 # Code Generation section - end
@@ -399,5 +426,6 @@ unset(BUILD_RDMA CACHE)
 unset(BUILD_ZSTD CACHE)
 unset(BUILD_MALLOC CACHE)
 unset(USE_JEMALLOC CACHE)
+unset(USE_SYSTEM_JEMALLOC_LIB CACHE)
 unset(BUILD_TLS_MODULE CACHE)
 unset(BUILD_TLS_BUILTIN CACHE)

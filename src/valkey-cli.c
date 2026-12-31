@@ -7605,6 +7605,16 @@ static int clusterManagerCommandAddNode(int argc, char **argv) {
 
     if (!(success = clusterManagerCheckValkeyReply(new_node, reply, NULL))) goto cleanup;
 
+    /* Wait until the rest of the cluster knows the new node before
+     * reporting success. Without this, the plain add-node path printed
+     * OK as soon as CLUSTER MEET was accepted, while other nodes did
+     * not know the new node yet, so an immediate rebalance or reshard
+     * against it failed. The replica path already waited below. */
+    if (!primary_node) {
+        sleep(1);
+        clusterManagerWaitForClusterJoin();
+    }
+
     /* Additional configuration is needed if the node is added as a replica. */
     if (primary_node) {
         sleep(1);

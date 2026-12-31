@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <pthread.h>
 #include <sys/time.h>
 
 extern "C" {
@@ -896,6 +897,55 @@ TEST_F(RaxTest, raxRegressionTest6) {
 
     raxStop(&ri);
     raxFree(rax_tree);
+}
+
+static int deep_tree_values_freed;
+
+static void deepTreeFreeValue(void *value) {
+    deep_tree_values_freed++;
+    zfree(value);
+}
+
+static void *deepTreeFreeThread(void *arg) {
+    raxFreeWithCallback((rax *)arg, deepTreeFreeValue);
+    return nullptr;
+}
+
+/* Every key that is a prefix of a longer key adds a level to the tree. Freeing
+ * a deep tree must not use the thread's stack in proportion to its depth. The
+ * tree is freed in a thread with a small stack, so that a moderate number of
+ * keys is enough to detect it. */
+TEST_F(RaxTest, raxFreeDeepTree) {
+    const int depth = 20000;
+    size_t used_memory_before = zmalloc_used_memory();
+    unsigned char *key = (unsigned char *)zmalloc(depth);
+    memset(key, 'a', depth);
+
+    rax *rax_tree = raxNew();
+    for (int len = 1; len <= depth; len++) {
+        ASSERT_EQ(raxInsert(rax_tree, key, len, zmalloc(1), nullptr), 1);
+    }
+    /* Add siblings at the deepest level, so that nodes with many children are
+     * freed too. */
+    for (int c = 'b'; c <= 'z'; c++) {
+        key[depth - 1] = c;
+        ASSERT_EQ(raxInsert(rax_tree, key, depth, zmalloc(1), nullptr), 1);
+    }
+    zfree(key);
+    int numele = (int)raxSize(rax_tree);
+    ASSERT_EQ(numele, depth + 25);
+
+    deep_tree_values_freed = 0;
+    pthread_t thread;
+    pthread_attr_t attr;
+    ASSERT_EQ(pthread_attr_init(&attr), 0);
+    ASSERT_EQ(pthread_attr_setstacksize(&attr, 512 * 1024), 0);
+    ASSERT_EQ(pthread_create(&thread, &attr, deepTreeFreeThread, rax_tree), 0);
+    ASSERT_EQ(pthread_join(thread, nullptr), 0);
+    pthread_attr_destroy(&attr);
+
+    EXPECT_EQ(deep_tree_values_freed, numele);
+    EXPECT_EQ(zmalloc_used_memory(), used_memory_before);
 }
 
 /* This is a benchmark test for rax performance.

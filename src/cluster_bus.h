@@ -75,6 +75,9 @@ typedef struct clusterBusType {
     sds (*appendInfoFields)(sds info);
     int (*getFailureReportsCount)(clusterNode *node);
 
+    /* Optionally refresh remote offsets for subsequent CLUSTER SHARDS calls. */
+    void (*refreshReplicationOffsets)(void);
+
     /* Return protocol-specific per-node ping_sent, pong_received and
      * config_epoch for CLUSTER NODES output and nodes.conf serialization.
      * If NULL, all three are reported as 0. */

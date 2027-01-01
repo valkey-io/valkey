@@ -610,6 +610,40 @@ start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft c
     } {} {needs:debug}
 }
 
+test "Raft: CLUSTER SLOTS tracks a leader that is a data replica without SHARDS calls" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft repl-diskless-sync-delay 0}} {
+        raft_form_cluster 1 3
+        set replica [R 0 CLUSTER MYID]
+        R 1 CLUSTER ADDSLOTSRANGE 0 16383
+        R 0 CLUSTER REPLICATE [R 1 CLUSTER MYID]
+        wait_for_sync [Rn 0]
+        R 1 SET key value
+        wait_for_condition 100 20 {
+            [string match "*$replica*" [R 2 CLUSTER SLOTS]]
+        } else {
+            fail "Learner did not see the leader finish syncing"
+        }
+
+        # Force a full resync and keep the leader loading long enough to
+        # observe both transitions from the learner.
+        R 1 DEBUG POPULATE 300 key 2048
+        R 0 CONFIG SET key-load-delay 10000 loading-process-events-interval-bytes 1024
+        R 1 DEBUG CHANGE-REPL-ID
+        R 1 CLIENT KILL TYPE REPLICA
+        wait_for_condition 200 20 {
+            [s 0 loading] && ![string match "*$replica*" [R 2 CLUSTER SLOTS]]
+        } else {
+            fail "Learner still listed the leader during full sync"
+        }
+        R 0 CONFIG SET key-load-delay 0
+        wait_for_condition 200 20 {
+            [string match "*$replica*" [R 2 CLUSTER SLOTS]]
+        } else {
+            fail "Learner did not see the leader finish resyncing"
+        }
+    }
+} {} {needs:debug}
+
 test "Raft: replica defers a primary port change while loading an RDB" {
     start_multiple_servers 2 {overrides {cluster-enabled yes cluster-protocol raft repl-diskless-sync-delay 0 rdbcompression no}} {
         raft_form_cluster 1 2
@@ -697,6 +731,51 @@ test "Raft: a proposal that changes nothing is answered without a log entry" {
         assert_equal $applied [CI 0 cluster_raft_last_applied]
     }
 }
+
+test "Raft: a reconnecting replica ranks behind its more up-to-date sibling" {
+    start_multiple_servers 4 {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 3000 repl-diskless-sync-delay 0}} {
+        raft_form_cluster 1 4
+        set primary [R 1 CLUSTER MYID]
+        set lagging [R 2 CLUSTER MYID]
+        set sibling [R 3 CLUSTER MYID]
+        R 1 CLUSTER ADDSLOTSRANGE 0 16383
+        foreach i {2 3} {R $i CLUSTER REPLICATE $primary}
+        R 1 SET key seed
+        assert_equal 2 [R 1 WAIT 2 10000]
+        wait_for_condition 100 50 {
+            [string match "*$sibling*" [R 2 CLUSTER SLOTS]]
+        } else {fail "Replica did not learn its sibling's initial offset"}
+
+        # Both replicas advance beyond the cached offset. Only R3 gets the last write.
+        R 1 SET key before
+        assert_equal 2 [R 1 WAIT 2 10000]
+        pause_process [srv -2 pid]
+        R 1 CLIENT KILL TYPE REPLICA
+        R 1 SET key last
+        assert_equal 1 [R 1 WAIT 1 10000]
+        pause_process [srv -1 pid]
+        resume_process [srv -2 pid]
+
+        # R2 misses NODE_FAIL until reconnecting. Give it time to compute its
+        # rank before R3 takes over, without calling CLUSTER SHARDS.
+        R 2 DEBUG CLUSTER-FAILOVER-DELAY 2500
+        R 3 DEBUG CLUSTER-FAILOVER-DELAY 3000
+        set lines [count_log_lines -2]
+        foreach i {0 2} {R $i DEBUG DISABLE-CLUSTER-RECONNECTION 1}
+        R 0 DEBUG CLUSTERLINK KILL all $lagging
+        wait_for_condition 200 50 {
+            [cluster_has_flag [cluster_get_node_by_id 0 $primary] fail]
+        } else {fail "Leader did not mark the primary as failed"}
+        foreach i {0 2} {R $i DEBUG DISABLE-CLUSTER-RECONNECTION 0}
+        wait_for_log_messages -2 {"*scheduling failover*rank #1,*"} $lines 100 50
+        wait_for_log_messages -3 {"*scheduling failover*rank #0,*"} 0 100 50
+        wait_for_condition 200 50 {
+            [s -3 role] eq "master" && [CI 3 cluster_state] eq "ok"
+        } else {fail "The more up-to-date replica did not take over"}
+        assert_equal last [R 3 GET key]
+        resume_process [srv -1 pid]
+    }
+} {} {needs:debug}
 
 # Setting cluster-replica-no-failover to yes after the failover was scheduled
 # must hold it back, and setting it back to no must let it go ahead.

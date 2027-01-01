@@ -1360,41 +1360,33 @@ proc raft_join_fake_follower {fake_id fake_shard {voter_policy no} {ack_first_ae
     return $fd
 }
 
-test "Raft proto: leader sends REPL_OFFSETS after follower offset changes" {
-    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
-        set fake_id [string repeat "a" 40]
-        set fd [raft_join_fake_follower $fake_id [string repeat "b" 40]]
+test "Raft proto: leader broadcasts transitions and unicasts REPL_OFFSETS_REQ replies" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        set a_id [string repeat a 40]
+        set b_id [string repeat b 40]
+        set a [raft_join_fake_follower $a_id [string repeat c 40]]
+        test_defer [list close $a]
+        raft_recv_until $a "REPL_OFFSETS *$a_id 0*"
+        set b [raft_join_fake_follower $b_id [string repeat d 40]]
+        test_defer [list close $b]
+        raft_recv_until $b "REPL_OFFSETS *$b_id 0*"
 
-        # Wait for next AE heartbeat.
-        set reply [raft_recv_until $fd "AE *"]
+        raft_reply_ae_ack $b [raft_recv_until $b "AE *"] 5000
+        foreach fd [list $a $b] {raft_recv_until $fd "REPL_OFFSETS $b_id 5000"}
 
-        # Reply with repl_offset=5000 (0 -> non-zero transition).
-        raft_reply_ae_ack $fd $reply 5000
+        raft_reply_ae_ack $a [raft_recv_until $a "AE *"] 0
+        raft_reply_ae_ack $b [raft_recv_until $b "AE *"] 6000
+        raft_send $b "REPL_OFFSETS_REQ"
+        set offsets [raft_recv_until $b "REPL_OFFSETS *$b_id 6000*"]
+        assert_match "* $a_id 0 *" "$offsets "
 
-        # Read messages until we find REPL_OFFSETS with non-zero offset.
-        set found 0
-        for {set i 0} {$i < 30} {incr i} {
-            if {[catch {set reply [raft_recv $fd 2000]} err]} break
-            if {[string match "REPL_OFFSETS *$fake_id 5000*" $reply]} {
-                set found 1
-                break
-            }
-            # Reply to AE heartbeats to keep the connection alive.
-            if {[string match "AE *" $reply]} {
-                raft_reply_ae_ack $fd $reply 5000
-            }
-        }
-        assert_equal 1 $found "leader should send REPL_OFFSETS with offset 5000"
-
-        close $fd
+        # If a received the refresh too, it would see 6000 before the zero.
+        raft_reply_ae_ack $b [raft_recv_until $b "AE *"] 0
+        assert_equal "REPL_OFFSETS $b_id 0" [raft_recv_until $a "REPL_OFFSETS *"]
     }
 }
 
 test "Raft proto: leader sends known offsets to a node that starts replicating" {
-    # A restarted or joining node knows no offsets, and CLUSTER SLOTS hides
-    # replicas with offset 0. The periodic broadcast comes 10s after the
-    # leader starts, so a REPL_OFFSETS before that must be sent because the
-    # node started replicating.
     start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
         set a_id [string repeat "a" 40]
         set b_id [string repeat "c" 40]
@@ -1404,23 +1396,19 @@ test "Raft proto: leader sends known offsets to a node that starts replicating" 
         raft_reply_ae_ack $a [raft_recv_until $a "AE *"] 5000
         raft_recv_until $a "REPL_OFFSETS *$a_id 5000*"
 
-        # c never acks, so the leader doesn't know its offset. b acks its first
-        # AE with offset 0 when it joins.
+        # Delay c's first ACK until b has received the known offsets.
         set c [raft_join_fake_follower $c_id [string repeat "f" 40] no 0]
         test_defer [list close $c]
         set b [raft_join_fake_follower $b_id [string repeat "d" 40]]
         test_defer [list close $b]
-        # On a slow runner, a periodic broadcast can come while b joins, without
-        # b's offset. Wait for one with it.
-        if {[catch {raft_recv_until $b "REPL_OFFSETS *$b_id *" 3000} msg]} {
-            fail "leader should send b the offsets it knows: $msg"
-        }
-
-        # Known offsets are sent, even zero, but not c's: b would overwrite its
-        # own with it.
+        set msg [raft_recv_until $b "REPL_OFFSETS *$b_id *"]
         assert_match "* $a_id 5000 *" "$msg "
         assert_match "* $b_id 0 *" "$msg "
         assert_no_match "*$c_id*" $msg
+
+        # b may have cached a nonzero offset even though the leader started at zero.
+        raft_reply_ae_ack $c [raft_recv_until $c "AE *"] 0
+        raft_recv_until $b "REPL_OFFSETS $c_id 0"
     }
 }
 
@@ -2110,6 +2098,51 @@ proc raft_join_fake_leader {} {
     return [list $fd $out $leader $leader_shard $self $shard $peer $peer_shard]
 }
 
+test "Raft proto: CLUSTER SHARDS replies from cache and rate limits REPL_OFFSETS_REQ" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self shard peer
+        test_defer [list close $fd]
+        test_defer [list close $out]
+        raft_send $fd "REPL_OFFSETS $peer 1234"
+        set ae "AE $leader 1 3 1 3 1 0"
+        raft_send $fd $ae
+        assert_match "AE_ACK *" [raft_recv $fd]
+
+        # The fake leader doesn't reply until after EXEC has returned.
+        R 0 MULTI
+        R 0 CLUSTER SHARDS
+        R 0 CLUSTER SHARDS
+        set replies [R 0 EXEC]
+        assert_equal 2 [llength $replies]
+        foreach reply $replies {assert_match "*replication-offset 1234*" $reply}
+        assert_equal "REPL_OFFSETS_REQ" [raft_recv $fd]
+
+        # The next AE_ACK bounds the check for duplicate requests on this link.
+        raft_send $fd "REPL_OFFSETS $peer 5678"
+        raft_send $fd $ae
+        assert_match "AE_ACK *" [raft_recv $fd]
+        assert_match "*replication-offset 5678*" [R 0 CLUSTER SHARDS]
+        raft_send $fd $ae
+        assert_match "AE_ACK *" [raft_recv $fd]
+    }
+}
+
+test "Raft proto: recover REPL_OFFSETS received before applying NODE_JOIN" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader
+        test_defer [list close $fd]
+        test_defer [list close $out]
+        set node [string repeat f 40]
+        set addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat a 40]"
+        raft_send $fd "REPL_OFFSETS $node 1234"
+        # Don't retry on a heartbeat that leaves the topology unchanged.
+        raft_send $fd "AE $leader 1 3 1 3 1 0"
+        assert_match "AE_ACK *" [raft_recv $fd]
+        raft_send $fd "AE $leader 1 3 1 4 2 1\n1 NODE_JOIN $node $addr learner"
+        raft_recv_until $fd "REPL_OFFSETS_REQ"
+    }
+}
+
 foreach side {source target} {
     test "Raft proto: a stale SET_REPLICA_OF rebuilds the $side shard fields" {
         start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
@@ -2184,6 +2217,34 @@ test "Raft proto: a stale FORGET leaves slot ownership validation to the leader"
         $rd close
         close $fd
         close $out
+    }
+}
+
+test "Raft proto: failover ignores stale offset replies and ranks unknown siblings ahead on timeout" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 5000}} {
+        lassign [raft_join_fake_leader] fd out leader leader_shard self shard primary primary_shard
+        test_defer [list close $fd]
+        test_defer [list close $out]
+        R 0 CLUSTER SHARDS
+        raft_recv_until $fd "REPL_OFFSETS_REQ"
+
+        # At equal offsets we would win the node ID tie-break.
+        set sibling [string repeat f 40]
+        set sibling_shard [string repeat a 40]
+        set entries [list "1 NODE_JOIN $sibling 127.0.0.1:9992@19992,,shard-id=$sibling_shard learner" \
+                          "1 SET_REPLICA_OF $self $shard 0 $primary $primary_shard 0" \
+                          "1 SET_REPLICA_OF $sibling $sibling_shard 0 $primary $primary_shard 1" \
+                          "1 NODE_FAIL $primary"]
+        raft_send $fd "AE $leader 1 3 1 7 1 4\n[join $entries \n]"
+        set old [lindex [raft_recv_until $fd "FAILOVER_OFFSETS_REQ *"] 1]
+
+        raft_send $fd "AE $leader 1 7 1 9 2 2\n1 NODE_RECOVER $primary\n1 NODE_FAIL $primary"
+        set current [lindex [raft_recv_until $fd "FAILOVER_OFFSETS_REQ *"] 1]
+        assert {$current ne $old}
+        set lines [count_log_lines 0]
+        raft_send $fd "REPL_OFFSETS $sibling 0"
+        raft_send $fd "FAILOVER_OFFSETS $old $primary $sibling 0"
+        wait_for_log_messages 0 {"*scheduling failover*rank #1,*"} $lines 100 20
     }
 }
 

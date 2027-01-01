@@ -123,16 +123,18 @@ FAILOVER_PAUSED <offset>
     after pausing writes. The replica proposes FAILOVER only after its
     own replication offset reaches this offset.
 
+REPL_OFFSETS_REQ
+    A follower or learner asks the leader for a REPL_OFFSETS reply.
+
 REPL_OFFSETS <node-id> <offset> [<node-id> <offset> ...]
-    Sent by the leader to propagate replication offsets. Broadcast
-    periodically (every 10s) and immediately when a replica's offset
-    changes between 0 and non-zero. Also sent to a node when it starts
-    replicating the leader's log. This message and the periodic one
-    leave out the nodes that haven't acked an AE since the leader was
-    elected. Also sent before NODE_FAIL to provide replicas with
-    sibling offsets for failover ranking.
-    Recipients update node->repl_offset for CLUSTER SLOTS/SHARDS
-    health reporting.
+    The leader sends known offsets to the requester or to a peer
+    starting log replication or installing a snapshot.
+
+FAILOVER_OFFSETS_REQ <request-id>
+    A replica asks the leader for sibling offsets to rank itself.
+
+FAILOVER_OFFSETS <request-id> <primary-id> [<replica-id> <offset> ...]
+    The leader returns known offsets of eligible siblings.
 
 TIMEOUT_NOW <term>
     Sent by the leader to a follower to trigger immediate election
@@ -691,6 +693,13 @@ owns slots also rejects writes locally when full coverage is disabled.
 Replicas of a failed primary can schedule automatic failover once they
 apply NODE_FAIL.
 
+When ranking for automatic failover, a replica with eligible siblings
+requests their offsets from the Raft leader, independently of the
+`CLUSTER SHARDS` cache. The leader uses its own observations if it is
+also a candidate. A replica waits up to one heartbeat interval (capped
+at one second) for the reply and ranks siblings with unknown offsets
+ahead of itself.
+
 When a failed node comes back and sends AE_ACK, the leader proposes
 a NODE_RECOVER entry to clear the FAIL flag on all nodes. If that node
 becomes leader first, it appends its own recovery entry. Its replicas
@@ -804,27 +813,22 @@ Key implementation details:
 
 ## Compatibility with CLUSTER SLOTS and CLUSTER SHARDS
 
-`CLUSTER SLOTS` and `CLUSTER SHARDS` report node health and
-replication offsets. In gossip, each node's replication offset is
-piggybacked on ping/pong messages and stored in `node->repl_offset`.
-This is not persisted in nodes.conf — it's purely ephemeral.
+Remote offsets are cached in `node->repl_offset` and omitted from
+`nodes.conf`. Gossip learns them from PING/PONG and the Raft leader
+learns them from AE_ACK.
 
-The leader learns each follower's replication offset from AE_ACK
-messages and updates `node->repl_offset` locally. To propagate
-offsets to other nodes, the leader sends REPL_OFFSETS messages, as
-described below. Before NODE_FAIL, it also sends them to the replicas
-of the failing primary for failover ranking.
+`CLUSTER SHARDS` returns cached offsets immediately. On each call, a
+follower or learner requests a refresh for subsequent calls if at least
+10 seconds have passed since its last request. With infrequent calls,
+remote offsets can be older than 10 seconds.
 
-On the leader, CLUSTER SLOTS and CLUSTER SHARDS show accurate offsets
-and health. On followers, remote replicas start with `repl_offset = 0`
-(hidden from CLUSTER SLOTS) until the leader broadcasts their real
-offset via REPL_OFFSETS. The broadcast is triggered immediately when
-a node's offset changes between 0 and non-zero, and periodically
-every 10 seconds. A node that starts replicating the leader's log,
-such as after a restart or when it joins, is sent the offsets the
-leader knows right away, so it doesn't wait for the periodic
-broadcast. The leader knows the offset of a node once it has acked
-an AE since the leader was elected.
+An offset of zero hides a replica from `CLUSTER SLOTS` and marks it
+as loading in `CLUSTER SHARDS` unless it has failed. Even without
+queries, the leader broadcasts transitions to and from zero, including
+its own. After an election, the leader broadcasts offsets omitted from
+earlier replies as peers first acknowledge an AE. A peer that receives
+an offset before applying NODE_JOIN requests a refresh when it next
+applies log entries.
 
 ## Persistence
 

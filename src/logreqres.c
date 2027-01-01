@@ -81,7 +81,7 @@ static int reqresShouldLog(client *c) {
     if (c->flag.fake || c->conn == NULL) return 0;
 
     /* Ignore client with streaming non-standard response */
-    if (c->flag.pubsub || c->flag.monitor || c->flag.replica) return 0;
+    if (c->flag.pubsub || c->flag.replica_or_monitor) return 0;
 
     /* We only log normal user clients.
      * Internal clients (slot migration etc.) may use shared buffers or emit commands that
@@ -161,6 +161,12 @@ void reqresSaveClientReplyOffset(client *c) {
     if (!reqresShouldLog(c)) return;
 
     if (c->reqres.offset.saved) return;
+
+    /* A push sent while another client runs a command, such as a tracking
+     * invalidation, is not part of this client's reply. It can still be in the
+     * output buffer when this client's next command runs (reply blocking holds
+     * it there), so saving the offset now would log it as that reply. */
+    if (c->flag.pushing && c != server.current_client) return;
 
     c->reqres.offset.saved = 1;
 

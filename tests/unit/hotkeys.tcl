@@ -385,6 +385,33 @@ start_server {tags {"hotkey external:skip"}} {
         }
     }
 
+    test "SPOP with count >= set size counts as one key access" {
+        # SPOP looks the key up again after the spop notification, only as a
+        # safety check. That second lookup must not count as an access.
+        # Each round accesses both keys 3 times: SADD + the SPOP lookup + the
+        # delete of the emptied set, and SADD + 2 x SCARD.
+        hk_enable
+        r del "spop_key" "ref_key"
+        r hotkeys reset
+
+        r multi
+        for {set i 0} {$i < 300} {incr i} {
+            r sadd "spop_key" a b c
+            r spop "spop_key" 10
+            r sadd "ref_key" a
+            r scard "ref_key"
+            r scard "ref_key"
+        }
+        r exec
+
+        set hotkeys [hk_wait_hotkeys]
+        set spop_entry [hk_entry $hotkeys "spop_key"]
+        set ref_entry [hk_entry $hotkeys "ref_key"]
+        assert {$spop_entry ne ""}
+        assert {$ref_entry ne ""}
+        assert_equal [dict get $ref_entry qps] [dict get $spop_entry qps]
+    }
+
     test "OBJECT ENCODING is introspection and is not counted" {
         # OBJECT looks keys up with LOOKUP_NOHOTKEY. Drive it in a tight loop
         # alongside a real GET on another key in the SAME window: the real
@@ -407,5 +434,61 @@ start_server {tags {"hotkey external:skip"}} {
             fail "a real access in the same window was not reported"
         }
         assert {[lsearch $names "obj_probe"] < 0}
+    }
+
+    test "Client DEL is counted whether the key exists, is expired, or is missed" {
+        hk_enable
+        r flushall sync
+        r debug set-active-expire 0
+        test_defer_fail {r debug set-active-expire 1}
+
+        # One key, one DEL per state, hotkeys reset in between: the DEL is then
+        # the only charge in its window, so a broken path leaves it unreported.
+
+        # hit: the key is there and dbDelete removes it.
+        r set "del_key" "val"
+        r hotkeys reset
+        r del "del_key"
+        assert_equal [hk_names [hk_wait_hotkeys]] {del_key}
+
+        # expire: logically expired but still physically present, so the expire
+        # path removes it and dbDelete never runs.
+        r flushall sync
+        r set "del_key" "val" px 1
+        after 2
+        r hotkeys reset
+        r del "del_key"
+        assert_equal [hk_names [hk_wait_hotkeys]] {del_key}
+
+        # miss: the key does not exist, so nothing is removed.
+        r flushall sync
+        r hotkeys reset
+        r del "del_key"
+        assert_equal [hk_names [hk_wait_hotkeys]] {del_key}
+
+        r debug set-active-expire 1
+    }
+
+    test "GETDEL on a missing key is counted once like GET" {
+        hk_enable
+        r del "get_miss_key" "getdel_miss_key"
+        r hotkeys reset
+
+        # A missing GETDEL is charged once for the lookup, not twice for the
+        # lookup plus a delete miss. Access both keys in the same window and
+        # compare their reported qps.
+        r multi
+        for {set i 0} {$i < 300} {incr i} {
+            r get "get_miss_key"
+            r getdel "getdel_miss_key"
+        }
+        r exec
+
+        set hotkeys [hk_wait_hotkeys]
+        set get_entry [hk_entry $hotkeys "get_miss_key"]
+        set getdel_entry [hk_entry $hotkeys "getdel_miss_key"]
+        assert {$get_entry ne ""}
+        assert {$getdel_entry ne ""}
+        assert_equal [dict get $get_entry qps] [dict get $getdel_entry qps]
     }
 }

@@ -47,6 +47,21 @@ start_server {tags {"modules acl"}} {
         assert_equal [r aclcheck.rm_call.check.cmd.module.user set y 5] OK
     }
 
+    test {test module user keeps alldbs when a db list is rejected} {
+        # The invalid list must leave the user's databases as they were: all of
+        # them, so the client authenticated as the module user can still select
+        # any database.
+        set rd [valkey_deferring_client]
+        $rd aclcheck.module.user.rejected.db.list
+        assert_equal [$rd read] OK
+        $rd select 5
+        catch {$rd read} reply
+        $rd aclcheck.module.user.rejected.db.list.free
+        assert_equal OK [$rd read]
+        $rd close
+        assert_equal OK $reply
+    }
+
     test {test module check acl for channel perm} {
         # block all channels but ch1
         r acl setuser default resetchannels &ch1
@@ -168,6 +183,7 @@ start_server {tags {"modules acl"}} {
     }
 
     test {module SelectDb inside MULTI updates the transaction DB} {
+        test_defer {r flushall}
         r acl setuser testuser on nopass +@all ~* resetdbs db=1,9
         test_defer {r acl deluser testuser}
         set rd [valkey_client]
@@ -179,7 +195,6 @@ start_server {tags {"modules acl"}} {
         $rd set dbkey val
         assert_equal {1 OK} [$rd exec]
         assert_equal val [$rd get dbkey]
-        $rd del dbkey
 
         # Switching to a DB the user cannot access denies later queued commands
         r acl setuser testuser resetdbs db=1
@@ -198,9 +213,7 @@ start_server {tags {"modules acl"}} {
         catch {$rd exec} e
         assert_match {*invalid dbid*} $e
         assert_equal val [r get dbkey]
-
-        r del dbkey
-    } {1} {needs:select}
+    } {} {needs:select}
 
     test {test blocking of Commands outside of OnLoad} {
         assert_equal [r block.commands.outside.onload] OK

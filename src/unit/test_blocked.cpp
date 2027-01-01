@@ -343,7 +343,7 @@ TEST_F(BlockedInuseDeathTest, blockingOnKeysReplicaClient) {
     robj *key = createObject(OBJ_STRING, sdsnew("foo"));
     robj *keys[] = {key};
 
-    c->flag.replica = 1;
+    c->flag.replica_or_monitor = 1;
     EXPECT_DEATH(blockClientInUseOnKeys(c, 1, keys), "");
     decrRefCount(key);
     freeFakeClient(c);

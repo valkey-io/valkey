@@ -132,6 +132,7 @@ tags "modules" {
 
         test {SelectDb in keyspace notification does not change the transaction DB} {
             r flushall
+            test_defer {r flushall}
             r acl setuser testuser on nopass +@all ~* resetdbs db=0
             test_defer {r acl deluser testuser}
             set rd [valkey_client]
@@ -152,6 +153,7 @@ tags "modules" {
 
         test {MOVE inside MULTI restores the transaction DB after module keyspace notification} {
             r flushall
+            test_defer {r flushall}
             r select 0
             r set selectdb_a 1
 

@@ -50,11 +50,9 @@ proc craft_slot_import_short_job_name_rdb {src_rdb dst_rdb} {
 
 set gen_path [tmpdir "rdb-slot-import-gen"]
 start_server [list overrides [list "dir" $gen_path "save" "" "dbfilename" "empty.rdb"] keep_persistence true] {
-    test {Generate baseline empty RDB for slot-import craft} {
+    test {Generate baseline RDB fixtures for slot-import craft} {
         r save
         assert_equal 1 [file exists [file join $gen_path empty.rdb]]
-    }
-    test {Generate baseline keyed RDB for slot-import craft} {
         r select 0
         r config set dbfilename keyed.rdb
         r set key val
@@ -215,6 +213,7 @@ start_server_and_kill_it [list \
             fail "Standalone server did not reject slot-import RDB cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
         }
         wait_for_process_exit [dict get $srv pid] [expr {$::valgrind ? 600 : 100}]
+        assert_equal 0 [count_message_lines [dict get $srv stdout] "VALKEY BUG REPORT START"]
         assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
     }
 }
@@ -238,6 +237,7 @@ start_server_and_kill_it [list \
             fail "Standalone server did not reject multi-slot slot-import RDB cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
         }
         wait_for_process_exit [dict get $srv pid] [expr {$::valgrind ? 600 : 100}]
+        assert_equal 0 [count_message_lines [dict get $srv stdout] "VALKEY BUG REPORT START"]
         assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
     }
 }
@@ -262,6 +262,7 @@ start_server_and_kill_it [list \
             fail "Cluster server did not reject slot-import RDB for non-empty slot cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
         }
         wait_for_process_exit [dict get $srv pid] [expr {$::valgrind ? 600 : 100}]
+        assert_equal 0 [count_message_lines [dict get $srv stdout] "VALKEY BUG REPORT START"]
         assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
     }
 }

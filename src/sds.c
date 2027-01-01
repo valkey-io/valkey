@@ -1050,12 +1050,14 @@ int hex_digit_to_int(char c) {
  * characters that were parsed. If the argument can't be parsed, it
  * returns 0. */
 static size_t sdsparsearg(const char *arg, size_t *len, char *dst) {
-    const char *p = arg;
+    const unsigned char *p = (const unsigned char *)arg;
     int inq = 0;  /* set to 1 if we are in "quotes" */
     int insq = 0; /* set to 1 if we are in 'single quotes' */
     int done = 0;
 
     while (!done) {
+        /* -1 means no output byte this step. Source bytes are read as
+         * unsigned char so that 0xFF does not collide with it. */
         int new_char = -1;
         if (inq) {
             if (*p == '\\' && *(p + 1) == 'x' && is_hex_digit(*(p + 2)) && is_hex_digit(*(p + 3))) {
@@ -1120,7 +1122,7 @@ static size_t sdsparsearg(const char *arg, size_t *len, char *dst) {
             p++;
         }
     }
-    return p - arg;
+    return p - (const unsigned char *)arg;
 }
 
 /* Split a line into arguments, where every argument can be in the

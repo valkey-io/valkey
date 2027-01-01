@@ -368,6 +368,16 @@ int test_sdssplitargs(int argc, char **argv, int flags) {
     TEST_ASSERT(22 == sdslen(sargv[0]));
     sdsfreesplitres(sargv, len);
 
+    /* A raw 0xFF (\377) byte is kept unquoted, in double quotes, in single
+     * quotes and after a backslash in double quotes. */
+    sargv = sdssplitargs("a\377b \"\377\" '\377' \"\\\377\"", &len);
+    TEST_ASSERT(4 == len);
+    TEST_ASSERT(sdslen(sargv[0]) == 3 && memcmp(sargv[0], "a\377b", 3) == 0);
+    TEST_ASSERT(sdslen(sargv[1]) == 1 && sargv[1][0] == '\377');
+    TEST_ASSERT(sdslen(sargv[2]) == 1 && sargv[2][0] == '\377');
+    TEST_ASSERT(sdslen(sargv[3]) == 1 && sargv[3][0] == '\377');
+    sdsfreesplitres(sargv, len);
+
 #if (LONG_MAX == LLONG_MAX)
 #ifndef VALKEY_ADDRESS_SANITIZER
     /* Skip under ASAN: the 4GB input and the 4GB argument plus ASAN overhead

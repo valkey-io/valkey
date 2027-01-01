@@ -127,6 +127,54 @@ int test_string2l(int argc, char **argv, int flags) {
     return 0;
 }
 
+int test_string2ull(int argc, char **argv, int flags) {
+    UNUSED(argc);
+    UNUSED(argv);
+    UNUSED(flags);
+
+    char buf[32];
+    unsigned long long value;
+
+    valkey_strlcpy(buf, "0", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 1);
+    TEST_ASSERT(value == 0ULL);
+
+    valkey_strlcpy(buf, "18446744073709551615", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 1);
+    TEST_ASSERT(value == ULLONG_MAX);
+
+    valkey_strlcpy(buf, "18446744073709551616", sizeof(buf)); /* overflow */
+    TEST_ASSERT(string2ull(buf, &value) == 0);
+
+    valkey_strlcpy(buf, "-1", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 0);
+
+    /* Below LLONG_MIN: must not wrap through the strtoull() fallback. */
+    valkey_strlcpy(buf, "-9223372036854775809", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 0);
+
+    valkey_strlcpy(buf, "-18446744073709551615", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 0);
+
+    valkey_strlcpy(buf, " -18446744073709551615", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 0);
+
+    /* A leading '+' or whitespace is still accepted via strtoull(). */
+    valkey_strlcpy(buf, "+5", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 1);
+    TEST_ASSERT(value == 5ULL);
+
+    valkey_strlcpy(buf, "+18446744073709551615", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 1);
+    TEST_ASSERT(value == ULLONG_MAX);
+
+    valkey_strlcpy(buf, " 5", sizeof(buf));
+    TEST_ASSERT(string2ull(buf, &value) == 1);
+    TEST_ASSERT(value == 5ULL);
+
+    return 0;
+}
+
 int test_ll2string(int argc, char **argv, int flags) {
     UNUSED(argc);
     UNUSED(argv);

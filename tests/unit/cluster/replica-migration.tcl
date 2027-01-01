@@ -425,3 +425,20 @@ start_cluster 3 0 {tags {external:skip cluster} overrides {cluster-node-timeout 
         assert_equal [R 2 dbsize] 0
     }
 } my_slot_allocation cluster_allocate_replicas ;# start_cluster
+
+# R0 is an empty shard, R1 owns all the slots.
+proc my_slot_allocation2 {masters replicas} {
+    R 1 cluster ADDSLOTSRANGE 0 16383
+}
+
+start_cluster 2 1 {tags {external:skip cluster} overrides {cluster-node-timeout 1000 cluster-migration-barrier 999}} {
+    test "Empty shard can be reconfigured after the cluster failover" {
+        R 2 cluster failover
+        wait_for_condition 1000 50 {
+            [s 0 role] eq {slave} &&
+            [s -2 role] eq {master}
+        } else {
+            fail "The empty shard does not reconfigured after the failover"
+        }
+    }
+} my_slot_allocation2 cluster_allocate_replicas ;# start_cluster

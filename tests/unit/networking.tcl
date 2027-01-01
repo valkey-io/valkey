@@ -378,4 +378,41 @@ if {!$::valgrind} {
             assert_equal {PONG} [r ping]
         }
     }
+
+    start_server {config "minimal.conf" tags {"scripting" "external:skip"} overrides {enable-debug-command {yes} io-threads 2 events-per-io-thread 0 busy-reply-threshold 10}} {
+        test {Command batched behind a busy script is served while the script runs} {
+            set server_pid [s process_id]
+            set rd_sleep [valkey_deferring_client]
+            set rd_script [valkey_deferring_client]
+            set rd_ping [valkey_deferring_client]
+
+            # The single IO thread finishes both reads while DEBUG SLEEP holds the
+            # main thread, so the script and the PING land in one command batch.
+            pause_process $server_pid
+            $rd_sleep debug sleep 0.1
+            $rd_script eval {while true do end} 0
+            $rd_ping ping
+            resume_process $server_pid
+            assert_equal {OK} [$rd_sleep read]
+
+            wait_for_condition 50 100 {
+                [catch {r ping} e] == 1
+            } else {
+                fail "Script did not become busy."
+            }
+            r script kill
+
+            # Collect both replies and close the clients before asserting, so
+            # the connections are released even when an assertion fails.
+            catch {$rd_script read} script_reply
+            catch {$rd_ping read} ping_reply
+            foreach c [list $rd_sleep $rd_script $rd_ping] {
+                $c close
+            }
+
+            assert_match {ERR*killed by user*} $script_reply
+            # A PONG means the PING waited for the script to end.
+            assert_match {BUSY*} $ping_reply
+        }
+    }
 }

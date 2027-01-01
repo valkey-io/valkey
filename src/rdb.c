@@ -1278,6 +1278,7 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid, unsigned char rdbt
         if (mt->rdb_save == NULL) {
             debugServerAssert(rdb != NULL);
             serverLog(LL_WARNING, "Module type '%s' has no rdb_save callback, cannot serialize", mt->name);
+            errno = ENOTSUP;
             return -1;
         }
 

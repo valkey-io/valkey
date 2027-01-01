@@ -9841,7 +9841,7 @@ void moduleNotifyKeyspaceEvent(int type, const char *event, robj *key, int dbid)
                 ctx.client = server.executing_client;
             }
             selectDb(ctx.client, dbid);
-            /* An earlier subscriber may have moved the transaction DB with SelectDb. */
+            /* GetSelectedDb returns the transaction DB inside MULTI, so it must match 'dbid' too. */
             if (ctx.client->flag.multi) ctx.client->mstate->transaction_db_id = dbid;
             ctx.flags |= VALKEYMODULE_CTX_KEYSPACE_NOTIFICATION;
 

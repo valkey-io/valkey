@@ -169,7 +169,9 @@ start_server {tags {"modules acl"}} {
 
     test {module SelectDb inside MULTI updates the transaction DB} {
         r acl setuser testuser on nopass +@all ~* resetdbs db=1,9
+        test_defer {r acl deluser testuser}
         set rd [valkey_client]
+        test_defer [list $rd close]
         $rd auth testuser pass
 
         $rd multi
@@ -197,9 +199,7 @@ start_server {tags {"modules acl"}} {
         assert_match {*invalid dbid*} $e
         assert_equal val [r get dbkey]
 
-        $rd close
         r del dbkey
-        r acl deluser testuser
     } {1} {needs:select}
 
     test {test blocking of Commands outside of OnLoad} {

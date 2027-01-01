@@ -394,7 +394,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
-    if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, KeySpace_NotificationRecordDb) != VALKEYMODULE_OK){
+    if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING | VALKEYMODULE_NOTIFY_GENERIC, KeySpace_NotificationRecordDb) != VALKEYMODULE_OK){
         return VALKEYMODULE_ERR;
     }
 

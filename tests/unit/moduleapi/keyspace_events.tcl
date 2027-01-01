@@ -133,7 +133,9 @@ tags "modules" {
         test {SelectDb in keyspace notification does not change the transaction DB} {
             r flushall
             r acl setuser testuser on nopass +@all ~* resetdbs db=0
+            test_defer {r acl deluser testuser}
             set rd [valkey_client]
+            test_defer [list $rd close]
             $rd select 0
             $rd auth testuser pass
 
@@ -146,10 +148,22 @@ tags "modules" {
             $rd keyspace.get_notified_db
             assert_equal {OK OK 0 0} [$rd exec]
             assert_match {*db=0*} [$rd client info]
+        } {} {singledb:skip}
 
-            $rd close
-            r acl deluser testuser
-        } {1} {singledb:skip}
+        test {MOVE inside MULTI restores the transaction DB after module keyspace notification} {
+            r flushall
+            r select 0
+            r set selectdb_a 1
+
+            # The move_to callback sees the destination DB, and the next queued
+            # command sees the original DB again
+            r multi
+            r move selectdb_a 10
+            r keyspace.get_selected_db
+            r keyspace.get_notified_db
+            assert_equal {1 0 10} [r exec]
+            assert_match {*db=0*} [r client info]
+        } {} {singledb:skip}
 
         test "Unload the module - testkeyspace" {
             assert_equal {OK} [r module unload testkeyspace]

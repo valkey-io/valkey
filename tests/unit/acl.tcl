@@ -1879,3 +1879,15 @@ start_server {tags {"acl external:skip"}} {
         assert_equal changed [r GET app:k]
     }
 }
+
+start_server {tags {"acl external:skip"}} {
+    test {CONFIG REWRITE quotes ACL users and roles that contain quotes} {
+        r ACL SETROLE quoted-role {~role:"*} +get
+        r ACL SETUSER {o"brien} on nopass {~key:"*} {~'lit'} {&user's:*} {~back\slash} +get
+        set before [r ACL LIST]
+        r CONFIG REWRITE
+        assert_equal 1 [count_message_lines [srv 0 config_file] {~back\\slash}]
+        restart_server 0 true false
+        assert_equal $before [r ACL LIST]
+    }
+}

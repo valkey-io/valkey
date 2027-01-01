@@ -1163,6 +1163,16 @@ start_server {overrides {appendonly {yes} appendfilename {appendonly.aof} append
         }
         r get foo
     } {}
+
+    test {MULTI in AOF is loaded when the default user requires a password} {
+        test_config_set r requirepass foobar
+        r multi
+        r set foo bar
+        r set foo2 bar2
+        r exec
+        r debug loadaof
+        r mget foo foo2
+    } {bar bar2}
 }
 
 start_cluster 1 0 {tags {"external:skip cluster"}} {
@@ -1194,5 +1204,43 @@ start_cluster 1 0 {tags {"external:skip cluster needs:debug"} overrides {appendo
         assert_equal [llength [R 0 KEYS *]] 2
         assert_equal [R 0 GET k0] "cd"
         assert_equal [R 0 GET k1] "b"
+    }
+}
+
+start_server {tags {"multi repl external:skip"}} {
+    set primary [srv 0 client]
+    start_server {} {
+        set replica [srv 0 client]
+        $replica replicaof [srv -1 host] [srv -1 port]
+        wait_for_sync $replica
+
+        test {Replica dirties every client WATCHing an expired key the primary overwrote} {
+            $primary set x v1 px 2000
+            wait_for_ofs_sync $primary $replica
+
+            # Hold back the primary's write until the key has expired on the replica.
+            $replica client pause 100000 write
+            test_defer {$replica client unpause}
+            $primary set x v2
+            assert_equal 0 [s -1 expired_keys]
+            wait_for_condition 150 20 {[$replica exists x] == 0} else {
+                fail "x did not expire on the replica"
+            }
+
+            set rd1 [valkey_client]
+            set rd2 [valkey_client]
+            $rd1 watch x
+            $rd2 watch x
+            $replica client unpause
+            wait_for_ofs_sync $primary $replica
+
+            $rd1 multi
+            $rd1 get x
+            $rd2 multi
+            $rd2 get x
+            assert_equal {{} {}} [list [$rd1 exec] [$rd2 exec]]
+            $rd1 close
+            $rd2 close
+        }
     }
 }

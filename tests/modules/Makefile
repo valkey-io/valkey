@@ -40,13 +40,16 @@ TEST_MODULES = \
     datatype2.so \
     auth.so \
     keyspace_events.so \
+    pathhash_notifications.so \
     block_keyspace_notification.so \
+    reply_blocking_writes.so \
     blockedclient.so \
     getkeys.so \
     getchannels.so \
     test_lazyfree.so \
     timer.so \
     defragtest.so \
+    defragunload.so \
     keyspecs.so \
     hash.so \
     hash_stringref.so \

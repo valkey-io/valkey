@@ -5,8 +5,6 @@
 #include <assert.h>
 #include <unistd.h>
 
-#define UNUSED(V) ((void) V)
-
 #define LIST_SIZE 1024
 
 /* The FSL (Fixed-Size List) data type is a low-budget imitation of the
@@ -20,6 +18,7 @@ typedef struct {
 } fsl_t; /* Fixed-size list */
 
 static ValkeyModuleType *fsltype = NULL;
+static long long blockonkeys_aborted_handle_freed = 0;
 
 fsl_t *fsl_type_create(void) {
     fsl_t *o;
@@ -663,6 +662,138 @@ static int blockonkeys_signal_ready(ValkeyModuleCtx *ctx, ValkeyModuleString **a
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
+static int blockonkeys_reply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "UNBLOCKED");
+}
+
+static int blockonkeys_timeout(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "TIMEOUT");
+}
+
+static void blockonkeys_aborted_free(ValkeyModuleCtx *ctx, void *privdata) {
+    VALKEYMODULE_NOT_USED(ctx);
+    VALKEYMODULE_NOT_USED(privdata);
+    blockonkeys_aborted_handle_freed++;
+}
+
+/* BLOCKONKEYS.BLOCK_AND_UNBLOCK key timeout
+ *
+ * Blocks the client on a single key, then immediately unblocks it through the
+ * handle returned by BlockClientOnKeys. This is used to exercise the error
+ * paths of moduleBlockClient() that give up *after* the blocked handle has
+ * already been allocated (e.g. called from Lua/MULTI, or a timeout value that
+ * would overflow). In those cases BlockClientOnKeys returns an already-aborted
+ * handle (bc->client == NULL) and replies to the client with an error, and the
+ * module is still expected to call UnblockClient on the handle so that it is
+ * released cleanly instead of being leaked. */
+static int blockonkeys_block_and_unblock(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+
+    long long timeout;
+    if (ValkeyModule_StringToLongLong(argv[2], &timeout) != VALKEYMODULE_OK)
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid timeout");
+
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnKeys(ctx, blockonkeys_reply, blockonkeys_timeout,
+                                                                   NULL, timeout, &argv[1], 1, NULL);
+    ValkeyModule_UnblockClient(bc, NULL);
+    return VALKEYMODULE_OK;
+}
+
+/* BLOCKONKEYS.BLOCK_AND_UNBLOCK_NO_TIMEOUT_CB key timeout
+ *
+ * Same as BLOCKONKEYS.BLOCK_AND_UNBLOCK, but with no timeout callback. When
+ * BlockClientOnKeys() rejects the call, the returned handle is detached from
+ * the client and must still be releasable with UnblockClient(). */
+static int blockonkeys_block_and_unblock_no_timeout_cb(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+
+    long long timeout;
+    if (ValkeyModule_StringToLongLong(argv[2], &timeout) != VALKEYMODULE_OK)
+        return ValkeyModule_ReplyWithError(ctx, "ERR invalid timeout");
+
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnKeys(ctx, blockonkeys_reply, NULL,
+                                                                   blockonkeys_aborted_free, timeout, &argv[1], 1,
+                                                                   (void *)1);
+    ValkeyModule_UnblockClient(bc, NULL);
+    return VALKEYMODULE_OK;
+}
+
+/* BLOCKONKEYS.ABORTED_HANDLE_FREED_COUNT */
+static int blockonkeys_aborted_handle_freed_count(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    return ValkeyModule_ReplyWithLongLong(ctx, blockonkeys_aborted_handle_freed);
+}
+
+/* BLOCKONKEYS.BLOCK_MULTI_SLOT declared_key blocked_key [blocked_key ...]
+ *
+ * The command's key spec declares only `declared_key` (firstkey=1), so the
+ * server computes c->slot from it. The module then blocks on the supplied
+ * `blocked_key`s, which the caller provides in a DIFFERENT slot. */
+static int blockonkeys_block_multi_slot(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 3) return ValkeyModule_WrongArity(ctx);
+
+    /* Block on every key from argv[2] onward. The command key spec only
+     * advertised argv[1], so c->slot is unrelated to these blocked keys. */
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnKeys(ctx, blockonkeys_reply, blockonkeys_timeout,
+                                                                   NULL, 10000, &argv[2], argc - 2, NULL);
+    ValkeyModule_UnblockClient(bc, NULL);
+    return VALKEYMODULE_OK;
+}
+
+/* BLOCKONKEYS.BLOCK_MULTI_SLOT_WAIT declared_key blocked_key [blocked_key ...]
+ *
+ * The command's key spec declares only `declared_key` (firstkey=1), so the
+ * server computes c->slot from it. The module then blocks on the supplied
+ * `blocked_key`s, which the caller provides in a DIFFERENT slot.
+ *
+ * Unlike blockonkeys_block_multi_slot, this command does not call UnblockClient()
+ * right after blocking. The client stays blocked until the short timeout fires,
+ * giving a chance to call clusterRedirectBlockedClientIfNeeded().
+ *
+ * This is only meaningful when a module has set CLUSTER_FLAG_NO_REDIRECTION,
+ * which makes cross-slot blocking legal. In normal cluster mode moduleBlockClient()
+ * rejects the call and returns an aborted handle that this command intentionally
+ * does not release. */
+static int blockonkeys_block_multi_slot_wait(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 3) return ValkeyModule_WrongArity(ctx);
+
+    /* Block on every key from argv[2] onward. The command key spec only
+     * advertised argv[1], so c->slot is unrelated to these blocked keys. */
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnKeys(ctx, blockonkeys_reply, blockonkeys_timeout,
+                                                                   NULL, 100, &argv[2], argc - 2, NULL);
+    VALKEYMODULE_NOT_USED(bc);
+    return VALKEYMODULE_OK;
+}
+
+/* BLOCKONKEYS.SET_NO_REDIRECTION
+ *
+ * Lets a cluster test opt into the module-managed distribution mode where
+ * redirections and slot checks are disabled. */
+static int blockonkeys_set_no_redirection(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    ValkeyModule_SetClusterFlags(ctx, VALKEYMODULE_CLUSTER_FLAG_NO_REDIRECTION);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* BLOCKONKEYS.BLOCK_UNDECLARED_KEY key
+ *
+ * The command's key spec declares no keys, so c->slot is -1 in cluster mode.
+ * The module then tries to block on the supplied key. */
+static int blockonkeys_block_undeclared_key(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+
+    ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnKeys(ctx, blockonkeys_reply, blockonkeys_timeout,
+                                                                   NULL, 0, &argv[1], 1, NULL);
+    ValkeyModule_UnblockClient(bc, NULL);
+    return VALKEYMODULE_OK;
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -731,6 +862,34 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx, "blockonkeys.signal_ready",
                                   blockonkeys_signal_ready, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_and_unblock",
+                                  blockonkeys_block_and_unblock, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_and_unblock_no_timeout_cb",
+                                  blockonkeys_block_and_unblock_no_timeout_cb, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.aborted_handle_freed_count",
+                                  blockonkeys_aborted_handle_freed_count, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_multi_slot",
+                                  blockonkeys_block_multi_slot, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_multi_slot_wait",
+                                  blockonkeys_block_multi_slot_wait, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.set_no_redirection",
+                                  blockonkeys_set_no_redirection, "write", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "blockonkeys.block_undeclared_key",
+                                   blockonkeys_block_undeclared_key, "write", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     return VALKEYMODULE_OK;

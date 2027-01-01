@@ -26,7 +26,8 @@ extern "C" {
 void createSharedObjects(void);
 void initServerConfig(void);
 void moduleInitModulesSystem(void);
-int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file, void *repl);
+typedef struct aofReplTracker aofReplTracker;
+int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, int last_file, aofReplTracker *repl);
 int rewriteAppendOnlyFileRio(rio *aof);
 aofManifest *aofManifestCreate(void);
 sds getAofManifestFileName(void);

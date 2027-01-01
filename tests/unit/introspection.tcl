@@ -526,6 +526,27 @@ start_server {tags {"introspection"}} {
         catch {$c1 close}
     }
 
+    # MONITOR clients share the internal replica_or_monitor flag with real replicas,
+    # but they report flags=O, so the S filter must not match them.
+    test {CLIENT LIST with FLAGS filter distinguishes replicas from MONITOR clients} {
+        set rd [valkey_deferring_client]
+        test_defer {$rd close}
+        $rd client setname monitorclient
+        assert_equal {OK} [$rd read]
+        $rd monitor
+        assert_equal {OK} [$rd read]
+
+        assert_match "*name=monitorclient*" [r client list flags O]
+        assert_no_match "*name=monitorclient*" [r client list flags S]
+
+        # An actual replica connection is the other way around.
+        test_config_set r repl-ping-replica-period 10
+        set repl [attach_to_replication_stream]
+        test_defer {close_replication_stream $repl}
+        assert_match "*flags=S*" [r client list flags S]
+        assert_no_match "*flags=S*" [r client list flags O]
+    } {} {needs:repl}
+
     # Test CLIENT LIST with NOT-TYPE filter
     test {CLIENT LIST with NOT-TYPE filter} {
         r client setname mytestclient
@@ -1371,6 +1392,7 @@ start_server {tags {"introspection"}} {
             enable-protected-configs
             enable-debug-command
             enable-module-command
+            enable-script-debug
             dbfilename
             logfile
             dir
@@ -1935,7 +1957,7 @@ start_server {tags {"introspection"}} {
     # known keywords. Might be a good idea to avoid adding tests here.
 }
 
-start_server {tags {"introspection external:skip"} overrides {requirepass mypass enable-protected-configs {no} enable-debug-command {no}}} {
+start_server {tags {"introspection external:skip"} overrides {requirepass mypass enable-protected-configs {no} enable-debug-command {no} enable-script-debug {no}}} {
     test {auth check before command existence check and command arity check} {
         assert_error "NOAUTH *" {r non-existing-command}
         assert_error "NOAUTH *" {r set key value wrong_arg}
@@ -1948,14 +1970,19 @@ start_server {tags {"introspection external:skip"} overrides {requirepass mypass
         r auth mypass
         assert_error "ERR *protected*" {r config set dir somedir}
         assert_error "ERR *DEBUG command not allowed*" {r DEBUG HELP}
+        assert_error "ERR SCRIPT DEBUG command not allowed*enable-script-debug*" {r SCRIPT DEBUG YES}
+        # Other SCRIPT subcommands are not protected.
+        assert_equal {0} [r SCRIPT EXISTS foo]
     } {} {needs:debug}
 }
 
-start_server {config "minimal.conf" tags {"introspection external:skip"} overrides {protected-mode {no} enable-protected-configs {local} enable-debug-command {local}}} {
+start_server {config "minimal.conf" tags {"introspection external:skip"} overrides {protected-mode {no} enable-protected-configs {local} enable-debug-command {local} enable-script-debug {local}}} {
     test {cannot modify protected configuration - local} {
         # verify that for local connection it doesn't error
         r config set dbfilename somename
         r DEBUG HELP
+        r SCRIPT DEBUG YES
+        r SCRIPT DEBUG NO
 
         # Get a non-loopback address of this instance for this test.
         set myaddr [get_nonloopback_addr]
@@ -1964,6 +1991,7 @@ start_server {config "minimal.conf" tags {"introspection external:skip"} overrid
             set r2 [get_nonloopback_client]
             assert_error "ERR *protected*" {$r2 config set dir somedir}
             assert_error "ERR *DEBUG command not allowed*" {$r2 DEBUG HELP}
+            assert_error "ERR SCRIPT DEBUG command not allowed*" {$r2 SCRIPT DEBUG YES}
             assert_equal [$r2 close] 0
         }
     } {} {needs:debug}

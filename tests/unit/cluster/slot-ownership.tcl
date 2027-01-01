@@ -184,6 +184,10 @@ start_cluster 3 0 {tags {external:skip cluster}} {
         # its claim, and reconnects to node 2 to announce it.
         pause_process [srv 0 pid]
         set loglines [count_log_lines -2]
+        test_defer_fail {
+            R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -1
+            R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 0
+        }
         assert_equal "OK" [R 1 DEBUG CLOSE-CLUSTER-LINK-ON-PACKET-DROP 1]
         assert_equal "OK" [R 1 DEBUG DROP-CLUSTER-PACKET-FILTER -2]
         assert_equal "OK" [R 1 CLUSTER SETSLOT 0 NODE $node1_id]

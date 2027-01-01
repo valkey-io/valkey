@@ -291,14 +291,16 @@ TEST_F(QuicklistTest, quicklistAddToHeadOfEmptyList) {
 TEST_F(QuicklistTest, quicklistAddToTail5xAtCompress) {
     for (int _i = 0; _i < option_count; _i++) {
         long long start = mstime();
-        quicklist *ql = quicklistNew(-2, options[_i]);
-        for (int i = 0; i < 5; i++)
-            quicklistPushTail(ql, genstr("hello", i), 32);
-        if (ql->count != 5)
-            FAIL();
-        if (fills[_i] == 32)
-            ql_verify(ql, 1, 5, 5, 5);
-        quicklistRelease(ql);
+        for (int f = 0; f < fill_count; f++) {
+            quicklist *ql = quicklistNew(fills[f], options[_i]);
+            for (int i = 0; i < 5; i++)
+                quicklistPushTail(ql, genstr("hello", i), 32);
+            if (ql->count != 5)
+                FAIL();
+            if (fills[f] == 32)
+                ql_verify(ql, 1, 5, 5, 5);
+            quicklistRelease(ql);
+        }
         long long stop = mstime();
         runtime[_i] += stop - start;
     }
@@ -308,14 +310,16 @@ TEST_F(QuicklistTest, quicklistAddToTail5xAtCompress) {
 TEST_F(QuicklistTest, quicklistAddToHead5xAtCompress) {
     for (int _i = 0; _i < option_count; _i++) {
         long long start = mstime();
-        quicklist *ql = quicklistNew(-2, options[_i]);
-        for (int i = 0; i < 5; i++)
-            quicklistPushHead(ql, genstr("hello", i), 32);
-        if (ql->count != 5)
-            FAIL();
-        if (fills[_i] == 32)
-            ql_verify(ql, 1, 5, 5, 5);
-        quicklistRelease(ql);
+        for (int f = 0; f < fill_count; f++) {
+            quicklist *ql = quicklistNew(fills[f], options[_i]);
+            for (int i = 0; i < 5; i++)
+                quicklistPushHead(ql, genstr("hello", i), 32);
+            if (ql->count != 5)
+                FAIL();
+            if (fills[f] == 32)
+                ql_verify(ql, 1, 5, 5, 5);
+            quicklistRelease(ql);
+        }
         long long stop = mstime();
         runtime[_i] += stop - start;
     }
@@ -325,14 +329,16 @@ TEST_F(QuicklistTest, quicklistAddToHead5xAtCompress) {
 TEST_F(QuicklistTest, quicklistAddToTail500xAtCompress) {
     for (int _i = 0; _i < option_count; _i++) {
         long long start = mstime();
-        quicklist *ql = quicklistNew(-2, options[_i]);
-        for (int i = 0; i < 500; i++)
-            quicklistPushTail(ql, genstr("hello", i), 64);
-        if (ql->count != 500)
-            FAIL();
-        if (fills[_i] == 32)
-            ql_verify(ql, 16, 500, 32, 20);
-        quicklistRelease(ql);
+        for (int f = 0; f < fill_count; f++) {
+            quicklist *ql = quicklistNew(fills[f], options[_i]);
+            for (int i = 0; i < 500; i++)
+                quicklistPushTail(ql, genstr("hello", i), 64);
+            if (ql->count != 500)
+                FAIL();
+            if (fills[f] == 32)
+                ql_verify(ql, 16, 500, 32, 20);
+            quicklistRelease(ql);
+        }
         long long stop = mstime();
         runtime[_i] += stop - start;
     }
@@ -342,14 +348,16 @@ TEST_F(QuicklistTest, quicklistAddToTail500xAtCompress) {
 TEST_F(QuicklistTest, quicklistAddToHead500xAtCompress) {
     for (int _i = 0; _i < option_count; _i++) {
         long long start = mstime();
-        quicklist *ql = quicklistNew(-2, options[_i]);
-        for (int i = 0; i < 500; i++)
-            quicklistPushHead(ql, genstr("hello", i), 32);
-        if (ql->count != 500)
-            FAIL();
-        if (fills[_i] == 32)
-            ql_verify(ql, 16, 500, 20, 32);
-        quicklistRelease(ql);
+        for (int f = 0; f < fill_count; f++) {
+            quicklist *ql = quicklistNew(fills[f], options[_i]);
+            for (int i = 0; i < 500; i++)
+                quicklistPushHead(ql, genstr("hello", i), 32);
+            if (ql->count != 500)
+                FAIL();
+            if (fills[f] == 32)
+                ql_verify(ql, 16, 500, 20, 32);
+            quicklistRelease(ql);
+        }
         long long stop = mstime();
         runtime[_i] += stop - start;
     }

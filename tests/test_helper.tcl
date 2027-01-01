@@ -48,8 +48,13 @@ set ::next_test 0
 
 set ::host 127.0.0.1
 set ::port 6379; # port for external server
-set ::baseport 21111; # initial port for spawned servers
+set ::baseport 11111; # initial port for spawned servers
 set ::portcount 8000; # we don't wanna use more than 10000 to avoid collision with cluster bus ports
+# Cluster bus ports are client port + 10000, so baseport + portcount +
+# 10000 needs to stay below 32768 (Linux's ephemeral port floor).
+# Otherwise an unrelated outbound connection can grab a bus port as its
+# own ephemeral source port, leaving it in TIME_WAIT right when a test
+# tries to rebind it.
 set ::traceleaks 0
 set ::valgrind 0
 set ::durable 0
@@ -707,7 +712,7 @@ proc the_end {} {
 # The client is not event driven (the test server is instead) as we just need
 # to read the command, execute, reply... all this in a loop.
 proc test_client_main server_port {
-    set ::test_server_fd [socket localhost $server_port]
+    set ::test_server_fd [::valkey::valkey_connect localhost $server_port]
     fconfigure $::test_server_fd -translation binary
     send_data_packet $::test_server_fd ready [pid]
     while 1 {
@@ -1024,11 +1029,7 @@ if {$::numclients > [llength $filtered_tests] && $::total_loops == 1} {
 
 proc attach_to_replication_stream_on_connection {conn} {
     r config set repl-ping-replica-period 3600
-    if {$::tls} {
-        set s [::tls::socket [srv $conn "host"] [srv $conn "port"]]
-    } else {
-        set s [socket [srv $conn "host"] [srv $conn "port"]]
-    }
+    set s [::valkey::valkey_connect [srv $conn "host"] [srv $conn "port"] $::tls]
     fconfigure $s -translation binary
     puts -nonewline $s "SYNC\r\n"
     flush $s

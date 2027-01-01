@@ -3978,7 +3978,7 @@ int modulePopulateClientInfoStructure(void *ci, client *client, int structver) {
     if (connIsTLS(client->conn)) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_SSL;
     if (client->flag.readonly) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_READONLY;
     if (client->flag.primary) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_PRIMARY;
-    if (client->flag.replica) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_REPLICA;
+    if (client->flag.replica_or_monitor) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_REPLICA;
     if (client->flag.monitor) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_MONITOR;
     if (client->flag.module) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_MODULE;
     if (client->flag.authenticated) ci1->flags |= VALKEYMODULE_CLIENTINFO_FLAG_AUTHENTICATED;
@@ -5128,6 +5128,7 @@ int VM_ZsetAdd(ValkeyModuleKey *key, double score, ValkeyModuleString *ele, int 
         moduleDelKeyIfEmpty(key);
         return VALKEYMODULE_ERR;
     }
+    moduleDelKeyIfEmpty(key); /* Ensure we don't end up adding the key with XX */
     if (flagsptr) *flagsptr = moduleZsetAddFlagsFromCoreFlags(out_flags);
     return VALKEYMODULE_OK;
 }
@@ -5157,6 +5158,7 @@ int VM_ZsetIncrby(ValkeyModuleKey *key, double score, ValkeyModuleString *ele, i
         moduleDelKeyIfEmpty(key);
         return VALKEYMODULE_ERR;
     }
+    moduleDelKeyIfEmpty(key); /* Ensure we don't end up adding the key with XX */
     if (flagsptr) *flagsptr = moduleZsetAddFlagsFromCoreFlags(out_flags);
     return VALKEYMODULE_OK;
 }
@@ -6498,7 +6500,10 @@ ValkeyModuleString *VM_CreateStringFromCallReply(ValkeyModuleCallReply *reply) {
     switch (callReplyType(reply)) {
     case VALKEYMODULE_REPLY_STRING:
     case VALKEYMODULE_REPLY_SIMPLE_STRING:
-    case VALKEYMODULE_REPLY_ERROR: str = callReplyGetString(reply, &len); return VM_CreateString(ctx, str, len);
+    case VALKEYMODULE_REPLY_ERROR:
+        str = callReplyGetString(reply, &len);
+        if (!str) return NULL;
+        return VM_CreateString(ctx, str, len);
     case VALKEYMODULE_REPLY_INTEGER: {
         char buf[64];
         int len = ll2string(buf, sizeof(buf), callReplyGetLongLong(reply));

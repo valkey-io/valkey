@@ -66,17 +66,8 @@ int clusterSlotStatsEnabled(int slot);
 void testOnlyPostWriteToReplica(client *c);
 void testOnlyWriteToReplica(client *c);
 void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv);
-size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, int slot, size_t available);
-int testOnlyIsCopyAvoidPreferred(client *c, robj *obj);
-size_t testOnlyAddReplyPayloadToBuffer(client *c, const void *payload, size_t len, uint8_t payload_type);
-size_t testOnlyAddBulkStrRefToBuffer(client *c, const void *payload, size_t len);
-void testOnlyAddReplyPayloadToList(client *c, list *reply_list, const char *payload, size_t len, uint8_t payload_type);
-void testOnlyAddBulkStrRefToToList(client *c, const void *payload, size_t len);
 void testOnlyAddBulkStrRefToBufferOrList(client *c, robj *obj);
 void testOnlyInitReplyIOV(client *c, int iovsize, struct iovec *iov_arr, char (*prefixes)[BULK_STR_LEN_PREFIX_MAX_SIZE], char *crlf, replyIOV *reply);
-void testOnlyAddPlainBufferToReplyIOV(char *buf, size_t buf_len, replyIOV *reply, bufWriteMetadata *metadata);
-void testOnlyAddBulkStringToReplyIOV(char *buf, size_t buf_len, replyIOV *reply, bufWriteMetadata *metadata);
-void testOnlyAddEncodedBufferToReplyIOV(char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata);
 void testOnlyAddBufferToReplyIOV(int encoded, char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata);
 void testOnlySaveLastWrittenBuf(client *c, bufWriteMetadata *metadata, int bufcnt, size_t totlen, size_t totwritten);
 void testOnlyTrimReplyUnusedTailSpace(client *c);
@@ -353,7 +344,7 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
 TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
     client *c = (client *)(zcalloc(sizeof(client)));
     initClientReplicationData(c);
-    c->flag.replica = 1;
+    c->flag.replica_or_monitor = 1;
     c->reply = listCreate();
     /* No backlog cursor, so the compression branch alone decides the result. */
     replicaCompressionState *compression = (replicaCompressionState *)zcalloc(sizeof(*compression));
@@ -376,7 +367,7 @@ TEST_F(NetworkingTest, TestReplicaCompressionStateIoGates) {
     c->repl_data->repl_compression = NULL;
     sdsfree(compression->out_buf);
     zfree(compression);
-    c->flag.replica = 0;
+    c->flag.replica_or_monitor = 0;
     freeClientReplicationData(c);
     listRelease(c->reply);
     zfree(c);

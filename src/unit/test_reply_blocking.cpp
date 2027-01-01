@@ -923,10 +923,8 @@ TEST_F(FullReplyBlockingTest, UntrackedCommandIsNeverHeld) {
     zfree(c);
 }
 
-/* The end-to-end blocking and unblocking flow needs putClientInPendingWriteQueue,
- * which needs a client registered with the event loop, so it is not a unit test.
- * The blocking path is covered by the MultiExecDefersDirtyKeys test above and
- * the full flow by tests/unit/reply-blocking.tcl. */
+/* The end-to-end blocking and unblocking flow needs a client registered with the
+ * event loop, so tests/unit/reply-blocking.tcl covers it instead of a unit test. */
 
 /* ========================= Additional Coverage Tests ========================= */
 

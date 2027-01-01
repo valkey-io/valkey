@@ -79,6 +79,7 @@
 #include <sys/un.h>
 #include <limits.h>
 #include <float.h>
+#include <ctype.h>
 #include <sys/utsname.h>
 #include <locale.h>
 #include <sys/socket.h>
@@ -392,8 +393,8 @@ int dictSdsKeyCompare(const void *key1, const void *key2) {
     return memcmp(key1, key2, l1) == 0;
 }
 
-/* A case-insensitive version used for the command lookup table and other
- * places where case insensitive non binary-safe comparison is needed. */
+/* A case-insensitive version used in places where case insensitive non
+ * binary-safe comparison is needed. */
 int dictSdsKeyCaseCompare(const void *key1, const void *key2) {
     return strcasecmp(key1, key2) == 0;
 }
@@ -533,6 +534,22 @@ const void *hashtableCommandGetCurrentName(const void *element) {
 const void *hashtableCommandGetOriginalName(const void *element) {
     struct serverCommand *command = (struct serverCommand *)element;
     return command->fullname;
+}
+
+/* Case-insensitive compare function for command names, which are sds strings.
+ * It is binary safe like the hash function of the command tables: two names
+ * match only if they have the same length, so a name that continues after a
+ * NUL byte doesn't match the name that ends there. */
+static int hashtableCommandNameCompare(const void *key1, const void *key2) {
+    size_t l1, l2;
+    l1 = sdslen((sds)key1);
+    l2 = sdslen((sds)key2);
+    if (l1 != l2) return 0;
+    const unsigned char *s1 = key1, *s2 = key2;
+    for (size_t j = 0; j < l1; j++) {
+        if (tolower(s1[j]) != tolower(s2[j])) return 0;
+    }
+    return 1;
 }
 
 const void *hashtableSubcommandGetKey(const void *element) {
@@ -731,13 +748,13 @@ hashtableType kvstoreExpiresHashtableType = {
 /* Command set, hashed by current command name, stores serverCommand structs. */
 hashtableType commandSetType = {.entryGetKey = hashtableCommandGetCurrentName,
                                 .hashFunction = dictSdsCaseHash,
-                                .keyCompare = dictCStrKeyCaseCompare,
+                                .keyCompare = hashtableCommandNameCompare,
                                 .instant_rehashing = 1};
 
 /* Command set, hashed by original command name, stores serverCommand structs. */
 hashtableType originalCommandSetType = {.entryGetKey = hashtableCommandGetOriginalName,
                                         .hashFunction = dictSdsCaseHash,
-                                        .keyCompare = dictCStrKeyCaseCompare,
+                                        .keyCompare = hashtableCommandNameCompare,
                                         .instant_rehashing = 1};
 
 /* Sub-command set, hashed by char* string, stores serverCommand structs. */
@@ -1962,6 +1979,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * events to handle. */
     if (ProcessingEventsWhileBlocked) {
         uint64_t processed = 0;
+        /* A command in the current batch may be yielding while later clients
+         * wait for replies before they can send commands such as SCRIPT KILL. */
+        processClientsCommandsBatch();
         processed += processIOThreadsResponses();
         processed += connTypeProcessPendingData();
         /* Keep an online compressed primary draining when a long-running
@@ -4817,15 +4837,25 @@ int processCommand(client *c) {
 
         /* Check if the command is marked as protected and the relevant configuration allows it */
         if (c->cmd->flags & CMD_PROTECTED) {
-            if ((c->cmd->proc == debugCommand && !allowProtectedAction(server.enable_debug_cmd, c)) ||
-                (c->cmd->proc == moduleCommand && !allowProtectedAction(server.enable_module_cmd, c))) {
+            const char *name = NULL, *config = NULL;
+            if (c->cmd->proc == debugCommand && !allowProtectedAction(server.enable_debug_cmd, c)) {
+                name = "DEBUG";
+                config = "enable-debug-command";
+            } else if (c->cmd->proc == moduleCommand && !allowProtectedAction(server.enable_module_cmd, c)) {
+                name = "MODULE";
+                config = "enable-module-command";
+            } else if (c->cmd->proc == scriptCommand && !allowProtectedAction(server.enable_script_debug, c)) {
+                /* SCRIPT DEBUG is the only protected SCRIPT subcommand. */
+                name = "SCRIPT DEBUG";
+                config = "enable-script-debug";
+            }
+            if (name) {
                 sds protected_err = sdscatprintf(
                     sdsempty(),
                     "%s command not allowed. If the %s option is set to \"local\", "
                     "you can run it from a local connection, otherwise you need to set this option "
                     "in the configuration file, and then restart the server.",
-                    c->cmd->proc == debugCommand ? "DEBUG" : "MODULE",
-                    c->cmd->proc == debugCommand ? "enable-debug-command" : "enable-module-command");
+                    name, config);
                 sdsmapchars(protected_err, "\r\n", "  ", 2);
                 rejectCommandSds(c, protected_err, 1);
                 return C_OK;
@@ -5125,7 +5155,7 @@ int processCommand(client *c) {
     /* Prevent a replica from sending commands that access the keyspace.
      * The main objective here is to prevent abuse of client pause check
      * from which replicas are exempt. */
-    if (c->flag.replica && (is_may_replicate_command || is_write_command || is_read_command)) {
+    if (c->flag.replica_or_monitor && (is_may_replicate_command || is_write_command || is_read_command)) {
         sds replica_err = sdsnew("Replica can't interact with the keyspace");
         rejectCommandSds(c, replica_err, 1);
         return C_OK;
@@ -5133,7 +5163,7 @@ int processCommand(client *c) {
 
     /* If the server is paused, block the client until the pause has ended. Replicas and slot
      * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    if (!c->flag.replica_or_monitor && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -7412,11 +7442,11 @@ void monitorCommand(client *c) {
     }
 
     /* ignore MONITOR if already replica or in monitor mode */
-    if (c->flag.replica) return;
+    if (c->flag.replica_or_monitor) return;
 
     initClientReplicationData(c);
 
-    c->flag.replica = 1;
+    c->flag.replica_or_monitor = 1;
     c->flag.monitor = 1;
     listAddNodeTail(server.monitors, c);
     addReply(c, shared.ok);

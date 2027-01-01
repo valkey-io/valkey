@@ -482,6 +482,25 @@ start_server {tags {"bitops"}} {
         assert {[r bitpos str 0 0 -1 bit] == -1}
     }
 
+    test {BITPOS SIMD block boundaries and unaligned offsets} {
+        foreach len {31 32 33 63 64 65 127 128 129 255 256 512} {
+            foreach start {0 1 7 15 16 31} {
+                if {$start >= $len} continue
+                r set s0 [string repeat "\x00" $len]
+                r set s1 [string repeat "\xff" $len]
+                assert {[r bitpos s0 1 $start -1] == -1}
+                assert {[r bitpos s1 0 $start -1] == -1}
+                assert {[r bitpos s1 0 $start] == [expr {$len * 8}]}
+
+                set target [expr {$len * 8 - 1}]
+                r setbit s0 $target 1
+                r setbit s1 $target 0
+                assert {[r bitpos s0 1 $start -1] == $target}
+                assert {[r bitpos s1 0 $start -1] == $target}
+            }
+        }
+    }
+
     test {SETBIT/BITFIELD only increase dirty when the value changed} {
         r del foo{t} foo2{t} foo3{t}
         set dirty [s rdb_changes_since_last_save]

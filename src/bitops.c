@@ -27,6 +27,11 @@
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
  */
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
 
 #include "server.h"
 #if HAVE_X86_SIMD
@@ -255,6 +260,284 @@ long long serverPopcount(void *s, long count) {
     return popcountScalar(s, count);
 }
 
+/* Return the 0-based bit offset of the first bit matching 'bit' in 'byte',
+ * assuming 'byte' is guaranteed to contain at least one matching bit. */
+static inline long long bitposFirstBitInByte(unsigned char byte, long long pos, int bit) {
+    unsigned int norm = bit ? (unsigned int)byte : ((unsigned int)(unsigned char)~byte);
+    return pos + (__builtin_clz(norm) - (int)(sizeof(unsigned int) * CHAR_BIT - 8));
+}
+
+static inline long long bitposScalarInline(void *s, unsigned long count, int bit) {
+    unsigned char *c = (unsigned char *)s;
+    long long pos = 0; /* Position of bit, to return to the caller. */
+    const unsigned char skipbyte = bit ? 0 : UCHAR_MAX;
+    const unsigned long skipword = bit ? 0 : ULONG_MAX;
+
+    /* Scan full words via memcpy (unaligned-safe and compiled to a single
+     * load on modern x86_64/aarch64) before inspecting individual bytes. */
+    while (count >= sizeof(unsigned long)) {
+        unsigned long word;
+        memcpy(&word, c, sizeof(word));
+        if (word != skipword) break;
+        c += sizeof(word);
+        count -= sizeof(word);
+        pos += sizeof(word) * 8;
+    }
+
+    if (count >= sizeof(unsigned long)) {
+        for (unsigned long i = 0; i < sizeof(unsigned long); i++) {
+            if (c[i] != skipbyte) {
+                return bitposFirstBitInByte(c[i], pos + (long long)i * 8, bit);
+            }
+        }
+    }
+
+    if (count >= 4) {
+        const uint32_t skip32 = bit ? 0U : UINT32_MAX;
+        uint32_t w4;
+        memcpy(&w4, c, sizeof(w4));
+        if (w4 != skip32) {
+            for (int i = 0; i < 4; i++) {
+                if (c[i] != skipbyte) {
+                    return bitposFirstBitInByte(c[i], pos + (long long)i * 8, bit);
+                }
+            }
+        }
+        unsigned long shift = count - 4;
+        if (shift > 0) {
+            memcpy(&w4, c + shift, sizeof(w4));
+            if (w4 != skip32) {
+                for (int i = 0; i < 4; i++) {
+                    if (c[shift + i] != skipbyte) {
+                        return bitposFirstBitInByte(c[shift + i], pos + (long long)(shift + i) * 8, bit);
+                    }
+                }
+            }
+        }
+        return bit ? -1 : pos + (long long)count * 8;
+    }
+
+    /* Locate the first mismatching byte in the 0..3 byte tail. */
+    for (unsigned long i = 0; i < count; i++) {
+        if (c[i] != skipbyte) {
+            return bitposFirstBitInByte(c[i], pos + (long long)i * 8, bit);
+        }
+    }
+
+    /* If looking for 1 and no set bit was found, return -1. For bit == 0,
+     * the string is treated as zero-padded on the right, so return count*8. */
+    return bit ? -1 : pos + (long long)count * 8;
+}
+
+/* Scalar fallback for serverBitpos(). */
+long long bitposScalar(void *s, unsigned long count, int bit) {
+    return bitposScalarInline(s, count, bit);
+}
+
+#if HAVE_X86_SIMD
+ATTRIBUTE_TARGET_SSE2
+long long bitposSSE2(void *s, unsigned long count, int bit) {
+    if (count < 16) {
+        return bitposScalarInline(s, count, bit);
+    }
+
+    unsigned char *p = (unsigned char *)s;
+    long long pos = 0;
+    const __m128i skipvec = _mm_set1_epi8((char)(bit ? 0 : UCHAR_MAX));
+
+    while (count >= 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)p);
+        uint32_t eq_mask = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, skipvec));
+        if (eq_mask != 0xFFFFU) {
+            unsigned int byte_idx = (unsigned int)__builtin_ctz(eq_mask ^ 0xFFFFU);
+            return bitposFirstBitInByte(p[byte_idx], pos + (long long)byte_idx * 8, bit);
+        }
+        p += 16;
+        count -= 16;
+        pos += 128;
+    }
+
+    if (count == 0) {
+        return bit ? -1 : pos;
+    }
+    long long tail = bitposScalarInline((void *)p, count, bit);
+    return (tail < 0) ? -1 : pos + tail;
+}
+ATTRIBUTE_TARGET_AVX2
+static inline long long bitposFirstDiffIn32(const unsigned char *p, long long pos, uint32_t eq_mask, int bit) {
+    uint32_t diff_mask = ~eq_mask;
+    unsigned int byte_idx = (unsigned int)__builtin_ctz(diff_mask);
+    return bitposFirstBitInByte(p[byte_idx], pos + (long long)byte_idx * 8, bit);
+}
+
+ATTRIBUTE_TARGET_AVX2
+static inline long long bitposFirstDiffInVec(const unsigned char *p, long long pos, __m256i v, __m256i skipvec, int bit) {
+    uint32_t eq_mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, skipvec));
+    return bitposFirstDiffIn32(p, pos, eq_mask, bit);
+}
+
+ATTRIBUTE_TARGET_AVX2
+long long bitposAVX2(void *s, unsigned long count, int bit) {
+    if (count < 32) {
+        return bitposScalarInline(s, count, bit);
+    }
+
+    unsigned char *p = (unsigned char *)s;
+    long long pos = 0;
+    const __m256i skipvec = _mm256_set1_epi8((char)(bit ? 0 : UCHAR_MAX));
+
+    if (count >= 128) {
+        /* Check the first 32 bytes (possibly unaligned) and advance p to a
+         * 32-byte aligned boundary for the 128-byte unrolled loop. */
+        __m256i v = _mm256_loadu_si256((const __m256i *)p);
+        uint32_t eq_mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, skipvec));
+        if (eq_mask != 0xFFFFFFFFU) {
+            return bitposFirstDiffIn32(p, pos, eq_mask, bit);
+        }
+        unsigned long step = 32 - ((uintptr_t)p & 31);
+        p += step;
+        count -= step;
+        pos += (long long)step * 8;
+
+        /* Process 128 bytes per iteration (4 x 32-byte aligned AVX2 loads). */
+        if (bit) {
+            while (count >= 128) {
+                __m256i v0 = _mm256_load_si256((const __m256i *)(const void *)p);
+                __m256i v1 = _mm256_load_si256((const __m256i *)(const void *)(p + 32));
+                __m256i v2 = _mm256_load_si256((const __m256i *)(const void *)(p + 64));
+                __m256i v3 = _mm256_load_si256((const __m256i *)(const void *)(p + 96));
+                __m256i comb = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+                if (!_mm256_testz_si256(comb, comb)) {
+                    if (!_mm256_testz_si256(v0, v0)) return bitposFirstDiffInVec(p, pos, v0, skipvec, bit);
+                    if (!_mm256_testz_si256(v1, v1)) return bitposFirstDiffInVec(p + 32, pos + 256, v1, skipvec, bit);
+                    if (!_mm256_testz_si256(v2, v2)) return bitposFirstDiffInVec(p + 64, pos + 512, v2, skipvec, bit);
+                    return bitposFirstDiffInVec(p + 96, pos + 768, v3, skipvec, bit);
+                }
+                p += 128;
+                count -= 128;
+                pos += 1024;
+            }
+        } else {
+            while (count >= 128) {
+                __m256i v0 = _mm256_load_si256((const __m256i *)(const void *)p);
+                __m256i v1 = _mm256_load_si256((const __m256i *)(const void *)(p + 32));
+                __m256i v2 = _mm256_load_si256((const __m256i *)(const void *)(p + 64));
+                __m256i v3 = _mm256_load_si256((const __m256i *)(const void *)(p + 96));
+                __m256i comb = _mm256_and_si256(_mm256_and_si256(v0, v1), _mm256_and_si256(v2, v3));
+                if (!_mm256_testc_si256(comb, skipvec)) {
+                    if (!_mm256_testc_si256(v0, skipvec)) return bitposFirstDiffInVec(p, pos, v0, skipvec, bit);
+                    if (!_mm256_testc_si256(v1, skipvec)) return bitposFirstDiffInVec(p + 32, pos + 256, v1, skipvec, bit);
+                    if (!_mm256_testc_si256(v2, skipvec)) return bitposFirstDiffInVec(p + 64, pos + 512, v2, skipvec, bit);
+                    return bitposFirstDiffInVec(p + 96, pos + 768, v3, skipvec, bit);
+                }
+                p += 128;
+                count -= 128;
+                pos += 1024;
+            }
+        }
+    }
+
+    /* Process remaining 32-byte chunks (unaligned-safe for 32..127 byte inputs). */
+    while (count >= 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)p);
+        uint32_t eq_mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, skipvec));
+        if (eq_mask != 0xFFFFFFFFU) {
+            return bitposFirstDiffIn32(p, pos, eq_mask, bit);
+        }
+        p += 32;
+        count -= 32;
+        pos += 256;
+    }
+
+    if (count == 0) {
+        return bit ? -1 : pos;
+    }
+    long long tail = bitposScalarInline((void *)p, count, bit);
+    return (tail < 0) ? -1 : pos + tail;
+}
+#endif
+
+#if HAVE_ARM_NEON
+static inline long long bitposFirstDiffIn16(const unsigned char *p, long long pos, int bit) {
+    const unsigned char skipbyte = bit ? 0 : UCHAR_MAX;
+    for (int i = 0; i < 16; i++) {
+        if (p[i] != skipbyte) {
+            return bitposFirstBitInByte(p[i], pos + (long long)i * 8, bit);
+        }
+    }
+    return bit ? -1 : pos + 128;
+}
+
+long long bitposNEON(void *s, unsigned long count, int bit) {
+    if (count < 16) {
+        return bitposScalarInline(s, count, bit);
+    }
+
+    unsigned char *p = (unsigned char *)s;
+    long long pos = 0;
+
+    if (bit) {
+        while (count >= 64) {
+            uint8x16_t v0 = vld1q_u8(p);
+            uint8x16_t v1 = vld1q_u8(p + 16);
+            uint8x16_t v2 = vld1q_u8(p + 32);
+            uint8x16_t v3 = vld1q_u8(p + 48);
+            uint8x16_t comb = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+            if (vmaxvq_u8(comb) != 0) {
+                if (vmaxvq_u8(v0) != 0) return bitposFirstDiffIn16(p, pos, bit);
+                if (vmaxvq_u8(v1) != 0) return bitposFirstDiffIn16(p + 16, pos + 128, bit);
+                if (vmaxvq_u8(v2) != 0) return bitposFirstDiffIn16(p + 32, pos + 256, bit);
+                return bitposFirstDiffIn16(p + 48, pos + 384, bit);
+            }
+            p += 64;
+            count -= 64;
+            pos += 512;
+        }
+        while (count >= 16) {
+            uint8x16_t v = vld1q_u8(p);
+            if (vmaxvq_u8(v) != 0) {
+                return bitposFirstDiffIn16(p, pos, bit);
+            }
+            p += 16;
+            count -= 16;
+            pos += 128;
+        }
+    } else {
+        while (count >= 64) {
+            uint8x16_t v0 = vld1q_u8(p);
+            uint8x16_t v1 = vld1q_u8(p + 16);
+            uint8x16_t v2 = vld1q_u8(p + 32);
+            uint8x16_t v3 = vld1q_u8(p + 48);
+            uint8x16_t comb = vandq_u8(vandq_u8(v0, v1), vandq_u8(v2, v3));
+            if (vminvq_u8(comb) != UCHAR_MAX) {
+                if (vminvq_u8(v0) != UCHAR_MAX) return bitposFirstDiffIn16(p, pos, bit);
+                if (vminvq_u8(v1) != UCHAR_MAX) return bitposFirstDiffIn16(p + 16, pos + 128, bit);
+                if (vminvq_u8(v2) != UCHAR_MAX) return bitposFirstDiffIn16(p + 32, pos + 256, bit);
+                return bitposFirstDiffIn16(p + 48, pos + 384, bit);
+            }
+            p += 64;
+            count -= 64;
+            pos += 512;
+        }
+        while (count >= 16) {
+            uint8x16_t v = vld1q_u8(p);
+            if (vminvq_u8(v) != UCHAR_MAX) {
+                return bitposFirstDiffIn16(p, pos, bit);
+            }
+            p += 16;
+            count -= 16;
+            pos += 128;
+        }
+    }
+
+    if (count == 0) {
+        return bit ? -1 : pos;
+    }
+    long long tail = bitposScalarInline((void *)p, count, bit);
+    return (tail < 0) ? -1 : pos + tail;
+}
+#endif
+
 /* Return the position of the first bit set to one (if 'bit' is 1) or
  * zero (if 'bit' is 0) in the bitmap starting at 's' and long 'count' bytes.
  *
@@ -263,90 +546,21 @@ long long serverPopcount(void *s, long count) {
  * padded on the right. However if 'bit' is 1 it is possible that there is
  * not a single set bit in the bitmap. In this special case -1 is returned. */
 long long serverBitpos(void *s, unsigned long count, int bit) {
-    unsigned long *l;
-    unsigned char *c;
-    unsigned long skipval, word = 0, one;
-    long long pos = 0; /* Position of bit, to return to the caller. */
-    unsigned long j;
-    int found;
-
-    /* Process whole words first, seeking for first word that is not
-     * all ones or all zeros respectively if we are looking for zeros
-     * or ones. This is much faster with large strings having contiguous
-     * blocks of 1 or 0 bits compared to the vanilla bit per bit processing.
-     *
-     * Note that if we start from an address that is not aligned
-     * to sizeof(unsigned long) we consume it byte by byte until it is
-     * aligned. */
-
-    /* Skip initial bits not aligned to sizeof(unsigned long) byte by byte. */
-    skipval = bit ? 0 : UCHAR_MAX;
-    c = (unsigned char *)s;
-    found = 0;
-    while ((unsigned long)c & (sizeof(*l) - 1) && count) {
-        if (*c != skipval) {
-            found = 1;
-            break;
-        }
-        c++;
-        count--;
-        pos += 8;
+#if HAVE_X86_SIMD
+    if (count >= 32 && __builtin_cpu_supports("avx2")) {
+        return bitposAVX2(s, count, bit);
     }
-
-    /* Skip bits with full word step. */
-    l = (unsigned long *)c;
-    if (!found) {
-        skipval = bit ? 0 : ULONG_MAX;
-        while (count >= sizeof(*l)) {
-            if (*l != skipval) break;
-            l++;
-            count -= sizeof(*l);
-            pos += sizeof(*l) * 8;
-        }
+    if (count >= 16) {
+        return bitposSSE2(s, count, bit);
     }
-
-    /* Load bytes into "word" considering the first byte as the most significant
-     * (we basically consider it as written in big endian, since we consider the
-     * string as a set of bits from left to right, with the first bit at position
-     * zero.
-     *
-     * Note that the loading is designed to work even when the bytes left
-     * (count) are less than a full word. We pad it with zero on the right. */
-    c = (unsigned char *)l;
-    for (j = 0; j < sizeof(*l); j++) {
-        word <<= 8;
-        if (count) {
-            word |= *c;
-            c++;
-            count--;
-        }
+#endif
+#if HAVE_ARM_NEON
+    if (count >= 16) {
+        return bitposNEON(s, count, bit);
     }
+#endif
 
-    /* Special case:
-     * If bits in the string are all zero and we are looking for one,
-     * return -1 to signal that there is not a single "1" in the whole
-     * string. This can't happen when we are looking for "0" as we assume
-     * that the right of the string is zero padded. */
-    if (bit == 1 && word == 0) return -1;
-
-    /* Last word left, scan bit by bit. The first thing we need is to
-     * have a single "1" set in the most significant position in an
-     * unsigned long. We don't know the size of the long so we use a
-     * simple trick. */
-    one = ULONG_MAX; /* All bits set to 1.*/
-    one >>= 1;       /* All bits set to 1 but the MSB. */
-    one = ~one;      /* All bits set to 0 but the MSB. */
-
-    while (one) {
-        if (((one & word) != 0) == bit) return pos;
-        pos++;
-        one >>= 1;
-    }
-
-    /* If we reached this point, there is a bug in the algorithm, since
-     * the case of no match is handled as a special case before. */
-    serverPanic("End of serverBitpos() reached.");
-    return 0; /* Just to avoid warnings. */
+    return bitposScalarInline(s, count, bit);
 }
 
 /* The following set.*Bitfield and get.*Bitfield functions implement setting

@@ -9101,10 +9101,10 @@ int clusterCommandSpecial(client *c) {
             addReplyErrorFormat(c, "error saving the cluster node config: %s", strerror(errno));
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "forget") && c->argc >= 3) {
         /* CLUSTER FORGET <NODE ID> [SAFE] */
-        int safe = 0;
+        bool safe = false;
         for (int j = 3; j < c->argc; j++) {
             if (!strcasecmp(objectGetVal(c->argv[j]), "safe")) {
-                safe = 1;
+                safe = true;
             } else {
                 addReplyErrorObject(c, shared.syntaxerr);
                 return 1;
@@ -9334,7 +9334,7 @@ int clusterCommandSpecial(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "reset") && c->argc >= 2) {
         /* CLUSTER RESET [SOFT|HARD] [SAFE] */
         int hard = 0;
-        int safe = 0;
+        bool safe = false;
         bool reset_type_set = false;
         for (int j = 2; j < c->argc; j++) {
             if (!strcasecmp(objectGetVal(c->argv[j]), "hard") && !reset_type_set) {
@@ -9344,7 +9344,7 @@ int clusterCommandSpecial(client *c) {
                 hard = 0;
                 reset_type_set = true;
             } else if (!strcasecmp(objectGetVal(c->argv[j]), "safe")) {
-                safe = 1;
+                safe = true;
             } else {
                 addReplyErrorObject(c, shared.syntaxerr);
                 return 1;

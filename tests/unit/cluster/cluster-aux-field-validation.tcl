@@ -175,7 +175,7 @@ start_cluster 1 0 {tags {external:skip cluster}} {
     }
 
     test "availability-zone accepts a valid value" {
-        R 0 CONFIG SET availability-zone "us-east-1a"
+        test_config_set {R 0} availability-zone "us-east-1a"
         assert_equal "us-east-1a" [lindex [R 0 CONFIG GET availability-zone] 1]
     }
 
@@ -183,5 +183,13 @@ start_cluster 1 0 {tags {external:skip cluster}} {
         R 0 CONFIG SET availability-zone "us-east-1a"
         R 0 CONFIG SET availability-zone ""
         assert_equal "" [lindex [R 0 CONFIG GET availability-zone] 1]
+    }
+}
+
+start_server {tags {external:skip}} {
+    test "availability-zone accepts a value with a space on a standalone server" {
+        r config set availability-zone "Zone A"
+        assert_equal "Zone A" [lindex [r config get availability-zone] 1]
+        r config set availability-zone ""
     }
 }

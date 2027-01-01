@@ -493,6 +493,8 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
  * abnormal aggregate `save T C` functionality. Remove in the future. */
 static int reading_config_file;
 
+static int checkAvailabilityZone(char *val, const char **err);
+
 void loadServerConfigFromString(sds config) {
     deprecatedConfig deprecated_configs[] = {
         {"list-max-ziplist-entries", 2, 2},
@@ -668,6 +670,9 @@ void loadServerConfigFromString(sds config) {
     }
 
     /* Sanity checks. */
+    if (server.cluster_enabled && !checkAvailabilityZone(server.availability_zone, &err)) {
+        goto loaderr;
+    }
     if (server.cluster_enabled && server.primary_host) {
         err = "replicaof directive not allowed in cluster mode";
         goto loaderr;
@@ -2602,7 +2607,7 @@ static int isValidAnnouncedNodename(char *val, const char **err) {
     return 1;
 }
 
-static int isValidAvailabilityZone(char *val, const char **err) {
+static int checkAvailabilityZone(char *val, const char **err) {
     if (sdslen(val) >= NET_HOST_STR_LEN) {
         *err = "availability-zone is too long";
         return 0;
@@ -2612,6 +2617,17 @@ static int isValidAvailabilityZone(char *val, const char **err) {
         return 0;
     }
     return 1;
+}
+
+static int isValidAvailabilityZone(char *val, const char **err) {
+    /* The value is only written to nodes.conf in cluster mode, so the
+     * nodes.conf restrictions only apply there. cluster-enabled is
+     * immutable, so this is enough for CONFIG SET; the config-file case
+     * is re-checked in loadServerConfigFromString once every directive
+     * has been read, since cluster-enabled may come after
+     * availability-zone in the file. */
+    if (!server.cluster_enabled) return 1;
+    return checkAvailabilityZone(val, err);
 }
 
 /* Validates the character set of a hostname (alphanumeric, hyphens and dots),

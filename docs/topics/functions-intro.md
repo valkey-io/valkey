@@ -45,6 +45,11 @@ They can be loaded at startup and be used repeatedly by various applications and
 Functions are also persisted to the AOF file and replicated from primary to replicas, so they are as durable as the data itself.
 When Valkey is used as an ephemeral cache, additional mechanisms (described below) are required to make functions more durable.
 
+Libraries are not owned by the user who loads them: all users of the server share one set of libraries.
+A user allowed to run [`FUNCTION LOAD`](../commands/function-load.md), [`FUNCTION DELETE`](../commands/function-delete.md), [`FUNCTION FLUSH`](../commands/function-flush.md) or [`FUNCTION RESTORE`](../commands/function-restore.md) can replace or remove any library, including the libraries loaded by other users.
+When a function is called, its code runs with the [ACL](acl.md) permissions of the calling user, not those of the user who loaded the library.
+These commands are in the `@write` and `@scripting` categories; see [command categories](acl.md#command-categories) for how to restrict them.
+
 Functions also simplify development by enabling code sharing.
 Every function has a user-defined name and belongs to a library, and a library can consist of multiple functions.
 The library's contents are immutable, and selective updates of its functions aren't allowed.

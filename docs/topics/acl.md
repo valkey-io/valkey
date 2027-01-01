@@ -279,6 +279,15 @@ the case of an ACL that is just additive, that is, in the form of `+@all -...`
 You should be absolutely sure that you'll never include what you did not mean
 to.
 
+Note that `-@dangerous` does not remove the commands that change functions.
+[`FUNCTION LOAD`](../commands/function-load.md), [`FUNCTION DELETE`](../commands/function-delete.md), [`FUNCTION FLUSH`](../commands/function-flush.md) and [`FUNCTION RESTORE`](../commands/function-restore.md) are in the `@write` and `@scripting` categories, and key patterns do not restrict them because they take no keys.
+Function libraries are shared by all users, so a user who can run these commands can replace or delete the libraries loaded by other users.
+A function runs with the permissions of the user who calls it, so a replaced function runs with the permissions of every user who calls it afterwards.
+To keep users from changing each other's functions, remove the four subcommands explicitly (`-function|load -function|delete -function|flush -function|restore`), or list the commands they need one by one.
+Removing `@scripting` also works, but it removes `FCALL`, `EVAL` and the rest of the scripting commands as well, so the user can no longer call functions or run scripts.
+A command is allowed if the user's own rules, any of its [selectors](#selectors), or any of its [roles](#roles) allow it, so these commands have to be removed from each of them.
+For example, `-function|load` in the rules of a user that holds the `writer` role shown in the [roles](#roles) section does not stop that user from running `FUNCTION LOAD`: remove the subcommands from the role itself.
+
 The following is a list of command categories and their meanings:
 
 * **admin** - Administrative commands. Normal applications will never need to use
@@ -304,8 +313,11 @@ The following is a list of command categories and their meanings:
 * **list** - Data type: lists related.
 * **pathhash** - Data type: Path Hash commands (since Valkey 9.2).
 * **pubsub** - PubSub-related commands.
-* **read** - Reading from keys (values or metadata). Note that commands that don't
-  interact with keys, will not have either `read` or `write`.
+* **read** - Reading from keys (values or metadata). Most commands that don't
+  interact with keys have neither `read` nor `write`. The exceptions are commands
+  that act on the keyspace or other data shared by all users as a whole, such as
+  `KEYS`, `SCAN` and `DBSIZE` in `read`, and `FLUSHALL`, `SWAPDB` and the `FUNCTION`
+  subcommands described above in `write`.
 * **scripting** - Scripting related.
 * **set** - Data type: sets related.
 * **sortedset** - Data type: sorted sets related.
@@ -451,6 +463,7 @@ This means a user can be granted permissions on top of a role, but cannot be res
 Other things to know about roles:
 
 * Changes to a role with [`ACL SETROLE`](../commands/acl-setrole.md) take effect immediately for every user holding it. Pub/Sub clients of those users that lose access to their channels are disconnected.
+* Key patterns only restrict commands that access keys. For example, the `writer` role above also allows [`FUNCTION LOAD`](../commands/function-load.md) and the other commands that change function libraries shared by all users, because they are in `@write`. To exclude them, remove them in the role itself, since a user's own rules cannot restrict what a role grants. See [command categories](#command-categories).
 * Roles cannot be nested, cannot have passwords, and cannot be authenticated against.
 * A role cannot be deleted with [`ACL DELROLE`](../commands/acl-delrole.md) while it is assigned to a user. [`ACL GETROLE`](../commands/acl-getrole.md) lists the users holding a role.
 * [`ACL ROLES`](../commands/acl-roles.md) lists the role names, [`ACL USERS`](../commands/acl-users.md) lists only the users. [`ACL LIST`](../commands/acl-list.md) reports both, with the `role` lines listed before the `user` lines.

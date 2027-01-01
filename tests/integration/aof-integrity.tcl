@@ -1439,4 +1439,168 @@ tags {"aof-integrity external:skip"} {
             assert_equal v1 [r get k1]
         }
     }
+
+    test "AOF integrity: bio-aof-offload-enabled writes valid checksum chain across rewrites and restarts" {
+        set sp [tmpdir server.aof-integrity-bio-offload]
+        start_server [list overrides [list dir $sp appendonly yes appendfsync always \
+            bio-aof-offload-enabled yes aof-integrity-check yes aof-replication-offset yes \
+            repl-ping-replica-period 3600] keep_persistence true] {
+            set primary [srv 0 client]
+            set primary_host [srv 0 host]
+            set primary_port [srv 0 port]
+            set primary_dir [lindex [$primary config get dir] 1]
+
+            start_server {overrides {appendonly no}} {
+                set replica [srv 0 client]
+                $replica replicaof $primary_host $primary_port
+                wait_for_sync $replica
+
+                # A write with integrity is offloaded: it's reported as in flight while
+                # the BIO thread sleeps before writing it (2s, as in reply-blocking.tcl).
+                set big_val [string repeat "b" 70000]
+                test_defer_fail [list catch [list $primary debug aof-flush-sleep 0]]
+                $primary debug aof-flush-sleep 2000000
+                set writer [valkey_deferring_client -1]
+                test_defer [list catch [list $writer close]]
+                $writer set bio:offloaded $big_val
+                wait_for_condition 100 10 {
+                    [s -1 aof_offload_flush_in_flight_ms] > 0
+                } else {
+                    fail "Expected an offloaded AOF integrity flush to be in flight"
+                }
+                $primary debug aof-flush-sleep 0
+                assert_equal OK [$writer read]
+                $writer close
+
+                # Build a multi-block chain before and after BGREWRITEAOF, including
+                # starting BGREWRITEAOF while an offloaded write is in flight.
+                for {set i 0} {$i < 5} {incr i} {
+                    $primary set bio:pre:$i val:$i
+                }
+                $primary debug aof-flush-sleep 2000000
+                set writer2 [valkey_deferring_client -1]
+                test_defer [list catch [list $writer2 close]]
+                $writer2 set bio:inflight_before_rw v_rw
+                wait_for_condition 100 10 {
+                    [s -1 aof_offload_flush_in_flight_ms] > 0
+                } else {
+                    fail "Expected offloaded flush in flight before BGREWRITEAOF"
+                }
+                $primary debug aof-flush-sleep 0
+                $primary bgrewriteaof
+                assert_equal OK [$writer2 read]
+                $writer2 close
+                waitForBgrewriteaof $primary
+
+                for {set i 0} {$i < 5} {incr i} {
+                    $primary set bio:post:$i val:$i
+                }
+                wait_for_ofs_sync $primary $replica
+
+                # Verify replid is recorded only once in the post-rewrite INCR file.
+                set incr_aof [read_binary_file [get_last_incr_aof_path $primary]]
+                assert_equal 1 [llength [regexp -all -inline {replid:} $incr_aof]]
+
+                set manifest [file join $primary_dir appendonlydir appendonly.aof.manifest]
+                assert_match "*All AOF files and manifest are valid*" [exec $::VALKEY_CHECK_AOF_BIN $manifest]
+
+                # Restart primary with integrity enabled and verify full reload + PSYNC.
+                restart_server -1 true false
+                set primary [srv -1 client]
+                wait_for_sync $replica
+                assert_equal $big_val [$primary get bio:offloaded]
+                assert_equal v_rw [$primary get bio:inflight_before_rw]
+                for {set i 0} {$i < 5} {incr i} {
+                    assert_equal val:$i [$primary get bio:pre:$i]
+                    assert_equal val:$i [$primary get bio:post:$i]
+                }
+                assert_equal 0 [status $primary sync_full]
+                assert_equal 1 [status $primary sync_partial_ok]
+            }
+        }
+    } {} {needs:debug}
+
+    test "AOF integrity: runtime CONFIG SET toggles with bio-aof-offload-enabled preserve valid chain" {
+        set sp [tmpdir server.aof-integrity-bio-toggle]
+        start_server [list overrides [list dir $sp appendonly yes appendfsync always \
+            bio-aof-offload-enabled yes aof-integrity-check yes] keep_persistence true] {
+            set dir [lindex [r config get dir] 1]
+            r set t:1 offloaded1
+            # Toggle offload off -> sync write -> toggle offload back on -> offloaded write.
+            r config set bio-aof-offload-enabled no
+            r set t:2 synced2
+            r config set bio-aof-offload-enabled yes
+            r set t:3 offloaded3
+            # Toggle integrity off -> rewrite -> toggle integrity back on -> rewrite -> offloaded write.
+            proc aof_rewrite_reached {min_rewrites} {
+                set pinfo [r info persistence]
+                return [expr {[regexp {aof_rewrites:([0-9]+)\r\n} $pinfo -> rws] && $rws >= $min_rewrites &&
+                              [regexp {aof_rewrite_scheduled:0\r\n} $pinfo] &&
+                              [regexp {aof_rewrite_in_progress:0\r\n} $pinfo] &&
+                              [regexp {aof_last_bgrewrite_status:ok\r\n} $pinfo]}]
+            }
+            r config set aof-integrity-check no
+            wait_for_condition 100 100 {
+                [aof_rewrite_reached 1]
+            } else {
+                fail "AOF rewrite after disabling integrity didn't complete"
+            }
+            r set t:4 no_integrity4
+            assert_no_match {*#HDR:*} [read_binary_file [get_last_incr_aof_path r]]
+            r config set aof-integrity-check yes
+            wait_for_condition 100 100 {
+                [aof_rewrite_reached 2]
+            } else {
+                fail "AOF rewrite after re-enabling integrity didn't complete"
+            }
+            r set t:5 integrity5
+            assert_match {*#HDR:v1;*checksum:*} [read_binary_file [get_last_incr_aof_path r]]
+
+            set manifest [file join $dir appendonlydir appendonly.aof.manifest]
+            assert_match "*All AOF files and manifest are valid*" [exec $::VALKEY_CHECK_AOF_BIN $manifest]
+
+            restart_server 0 true false
+            assert_equal offloaded1 [r get t:1]
+            assert_equal synced2 [r get t:2]
+            assert_equal offloaded3 [r get t:3]
+            assert_equal no_integrity4 [r get t:4]
+            assert_equal integrity5 [r get t:5]
+        }
+    }
+
+    foreach short_bytes {10 80} {
+        test "AOF integrity: bio-aof-offload short write ($short_bytes bytes) truncates cleanly before exit" {
+            set sp [tmpdir server.aof-integrity-bio-short-$short_bytes]
+            start_server [list overrides [list dir $sp appendonly yes appendfsync always \
+                bio-aof-offload-enabled yes aof-integrity-check yes aof-load-truncated no] keep_persistence true] {
+                set dir [lindex [r config get dir] 1]
+                set pid [srv 0 pid]
+                r set sw:before durable
+                # Stop inside the header (10 bytes) or inside the payload (80 bytes).
+                r debug aof-offload-short-write $short_bytes
+                set w [valkey_deferring_client]
+                test_defer [list catch [list $w close]]
+                $w set sw:partial [string repeat x 1000]
+                wait_for_condition 100 50 {
+                    ![process_is_alive $pid]
+                } else {
+                    fail "the server did not exit after the short write"
+                }
+                catch {$w close}
+                verify_log_message 0 "*Short write while writing to the AOF file: (nwritten=$short_bytes)*" 0
+                verify_log_message 0 "*Can't persist AOF for fsync policy 'always'*" 0
+                set manifest [file join $dir appendonlydir appendonly.aof.manifest]
+                assert_match "*All AOF files and manifest are valid*" [exec $::VALKEY_CHECK_AOF_BIN $manifest]
+                # Reload with aof-integrity-check yes and aof-load-truncated no, then
+                # write another block to confirm the checksum chain continues cleanly.
+                start_server [list overrides [list dir $dir appendonly yes appendfsync always \
+                    bio-aof-offload-enabled yes aof-integrity-check yes aof-load-truncated no] keep_persistence true] {
+                    assert_equal durable [r get sw:before]
+                    assert_equal 0 [r exists sw:partial]
+                    r set sw:after ok
+                }
+                assert_match "*All AOF files and manifest are valid*" [exec $::VALKEY_CHECK_AOF_BIN $manifest]
+            }
+        } {} {needs:debug valgrind:skip}
+    }
 }

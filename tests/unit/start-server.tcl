@@ -19,6 +19,7 @@ foreach scenario {persistent transient no-free-port} {
                 set ::$option 0
             }
             set ::attempts 0
+            set ::waited {}
             set ::reported_error {}
 
             proc tags_acceptable {tags err} { return 1 }
@@ -30,6 +31,10 @@ foreach scenario {persistent transient no-free-port} {
                     error "No replacement port is available"
                 }
                 return [expr {$start + $::attempts}]
+            }
+            # The fake server returns attempt numbers, not process IDs.
+            proc wait_for_process_exit {pid} {
+                lappend ::waited $pid
             }
             proc spawn_server {executable config stdout stderr args} {
                 set attempt [incr ::attempts]
@@ -51,20 +56,24 @@ foreach scenario {persistent transient no-free-port} {
         set srv [$runner eval {start_server {}}]
         set attempts [$runner eval {set ::attempts}]
         set diagnostic [$runner eval {set ::reported_error}]
+        set waited [$runner eval {set ::waited}]
         switch $scenario {
             persistent {
                 assert_equal 5 $attempts
+                assert_equal {1 2 3 4 5} $waited
                 assert_equal {} $srv
                 assert_match {*port 24004*Server failed to listen after 5 attempts*Bind diagnostic for attempt 5*Failed listening on port*} $diagnostic
                 assert_no_match {*Bind diagnostic for attempt 1*} $diagnostic
             }
             transient {
                 assert_equal 2 $attempts
+                assert_equal 1 $waited
                 assert_equal 24001 [dict get $srv port]
                 assert_equal {} $diagnostic
             }
             no-free-port {
                 assert_equal 1 $attempts
+                assert_equal 1 $waited
                 assert_equal {} $srv
                 assert_match {*No replacement port is available*Bind diagnostic for attempt 1*Failed listening on port*} $diagnostic
             }

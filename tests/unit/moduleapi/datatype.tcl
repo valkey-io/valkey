@@ -262,22 +262,22 @@ start_server {tags {"modules"}} {
         r flushall
         assert_error {ERR load failed*} {r typecb.loadfromstring payload}
     }
-}
 
-test {Loading an RDB with a module type without rdb_load callback fails} {
-    set server_path [tmpdir "server.datatype-noload"]
-    start_server [list tags {"modules"} overrides [list loadmodule $testmodule dir $server_path save ""] keep_persistence true] {
-        r typecb.setnoload key value
-        r save
-    }
-    start_server [list tags {"modules"} overrides [list loadmodule $testmodule dir $server_path save ""] keep_persistence true wait_ready false] {
-        wait_for_condition 100 50 {
-            ![is_alive [srv 0 pid]]
-        } else {
-            fail "Server loaded an RDB with a module type without rdb_load callback"
+    test {Loading an RDB with a module type without rdb_load callback fails} {
+        set server_path [tmpdir "server.datatype-noload"]
+        start_server [list tags {"modules"} overrides [list loadmodule $testmodule dir $server_path save ""] keep_persistence true] {
+            r typecb.setnoload key value
+            r save
         }
-        verify_log_message 0 "*has no rdb_load callback*" 0
-        verify_log_message 0 "*RDB ERROR DETECTED*" 0
-        assert_no_match "*RDB looks OK*" [exec cat [srv 0 stdout]]
+        start_server [list tags {"modules"} overrides [list loadmodule $testmodule dir $server_path save ""] keep_persistence true wait_ready false] {
+            wait_for_condition 100 50 {
+                ![is_alive [srv 0 pid]]
+            } else {
+                fail "Server loaded an RDB with a module type without rdb_load callback"
+            }
+            verify_log_message 0 "*has no rdb_load callback*" 0
+            verify_log_message 0 "*RDB ERROR DETECTED*" 0
+            assert_no_match "*RDB looks OK*" [exec cat [srv 0 stdout]]
+        }
     }
 }

@@ -7684,12 +7684,14 @@ robj *moduleTypeDupOrReply(client *c, robj *fromkey, robj *tokey, int todb, robj
  *         }
  *
  *   The four callbacks above are required for the type to work correctly:
- *   a type without `rdb_save` cannot be persisted or replicated (any key
- *   of such a type makes RDB saves and full syncs fail), a type without
- *   `rdb_load` cannot be loaded from RDB files, a type without
- *   `aof_rewrite` cannot be rewritten in a command-driven AOF rewrite or
- *   migrated with `CLUSTER MIGRATESLOTS`, and a type without `free`
- *   cannot release its values.
+ *   a type without `rdb_save` cannot be saved to RDB files or included in
+ *   an RDB-based full sync (any key of such a type makes RDB saves and
+ *   full syncs fail), though command-based AOF rewriting through
+ *   `aof_rewrite` and incremental replication through propagated commands
+ *   can still work. A type without `rdb_load` cannot be loaded from RDB
+ *   files, a type without `aof_rewrite` cannot be rewritten in a
+ *   command-driven AOF rewrite or migrated with `CLUSTER MIGRATESLOTS`,
+ *   and a type without `free` cannot release its values.
  *
  * * **rdb_load**: A callback function pointer that loads data from RDB files.
  * * **rdb_save**: A callback function pointer that saves data to RDB files.
@@ -8360,6 +8362,10 @@ void *VM_LoadDataTypeFromString(const ValkeyModuleString *str, const moduleType 
  * This call basically reuses the 'rdb_save' callback which module data types
  * implement in order to allow a module to arbitrarily serialize/de-serialize
  * keys, similar to how the 'DUMP' and 'RESTORE' commands are implemented.
+ *
+ * Returns NULL when 'mt' is NULL, when the type has no 'rdb_save' callback,
+ * or when the callback reports an IO error. Callers should check the result
+ * before using it.
  */
 ValkeyModuleString *VM_SaveDataTypeToString(ValkeyModuleCtx *ctx, void *data, const moduleType *mt) {
     rio payload;

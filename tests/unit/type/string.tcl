@@ -198,7 +198,9 @@ start_server {tags {"string"}} {
     }
 
     test {GETDEL propagate as DEL command to replica} {
+        r del missing
         set repl [attach_to_replication_stream]
+        assert_equal {} [r getdel missing]
         r set foo bar
         r getdel foo
         assert_replication_stream $repl {

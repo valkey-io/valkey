@@ -1,5 +1,6 @@
 #include "valkeymodule.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #define UNUSED(x) (void)(x)
@@ -178,6 +179,52 @@ int test_openkey_cross_slot(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int
     return ValkeyModule_ReplyWithError(ctx, "ERR unknown op");
 }
 
+/* test.call_after_sleep runs a command once from the next event loop wakeup,
+ * before the server handles any event, and test.after_sleep_reply returns its
+ * reply. */
+static ValkeyModuleString **after_sleep_argv = NULL;
+static int after_sleep_argc = 0;
+static char after_sleep_reply[256];
+
+void after_sleep_callback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid, uint64_t subevent, void *data) {
+    VALKEYMODULE_NOT_USED(eid);
+    VALKEYMODULE_NOT_USED(data);
+    if (subevent != VALKEYMODULE_SUBEVENT_EVENTLOOP_AFTER_SLEEP || after_sleep_argv == NULL) return;
+
+    const char *cmd = ValkeyModule_StringPtrLen(after_sleep_argv[0], NULL);
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, cmd, "Ev", after_sleep_argv + 1, (size_t)after_sleep_argc - 1);
+    size_t len = 0;
+    const char *str = rep ? ValkeyModule_CallReplyStringPtr(rep, &len) : NULL;
+    if (str) {
+        snprintf(after_sleep_reply, sizeof(after_sleep_reply), "%.*s", (int)len, str);
+    } else {
+        snprintf(after_sleep_reply, sizeof(after_sleep_reply), "no string reply");
+    }
+    if (rep) ValkeyModule_FreeCallReply(rep);
+
+    for (int i = 0; i < after_sleep_argc; i++) ValkeyModule_FreeString(NULL, after_sleep_argv[i]);
+    ValkeyModule_Free(after_sleep_argv);
+    after_sleep_argv = NULL;
+}
+
+int test_call_after_sleep(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 2) return ValkeyModule_WrongArity(ctx);
+    if (after_sleep_argv != NULL) return ValkeyModule_ReplyWithError(ctx, "ERR a call is already pending");
+
+    after_sleep_argc = argc - 1;
+    after_sleep_argv = ValkeyModule_Alloc(sizeof(ValkeyModuleString *) * after_sleep_argc);
+    for (int i = 0; i < after_sleep_argc; i++) after_sleep_argv[i] = ValkeyModule_HoldString(NULL, argv[i + 1]);
+    after_sleep_reply[0] = '\0';
+    ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_EventLoop, after_sleep_callback);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+int test_after_sleep_reply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    return ValkeyModule_ReplyWithCString(ctx, after_sleep_reply);
+}
+
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
@@ -209,6 +256,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx, "test.send_msg_uaf", test_send_msg_uaf, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.openkey_cross_slot", test_openkey_cross_slot, "write", 1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.call_after_sleep", test_call_after_sleep, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.after_sleep_reply", test_after_sleep_reply, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 
     /* Register our handlers for different message types. */

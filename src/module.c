@@ -7666,7 +7666,7 @@ robj *moduleTypeDupOrReply(client *c, robj *fromkey, robj *tokey, int todb, robj
  *             .aof_rewrite = myType_AOFRewriteCallBack,
  *             .free = myType_FreeCallBack,
  *
- *             // Other optional fields
+ *             // Optional fields
  *             .digest = myType_DigestCallBack,
  *             .mem_usage = myType_MemUsageCallBack,
  *             .aux_load = myType_AuxRDBLoadCallBack,
@@ -7683,12 +7683,12 @@ robj *moduleTypeDupOrReply(client *c, robj *fromkey, robj *tokey, int todb, robj
  *             .copy2 = myType_CopyCallback2,
  *         }
  *
- *   All callbacks are optional, but a type that omits a callback cannot
- *   support the operations that need it. In particular, a type without
- *   `rdb_save` cannot be persisted or replicated: any key of such a type
- *   makes RDB saves and full syncs fail. A type without `rdb_load` cannot
- *   be loaded from RDB files, a type without `aof_rewrite` cannot be
- *   rewritten in a command-driven AOF rewrite, and a type without `free`
+ *   The four callbacks above are required for the type to work correctly:
+ *   a type without `rdb_save` cannot be persisted or replicated (any key
+ *   of such a type makes RDB saves and full syncs fail), a type without
+ *   `rdb_load` cannot be loaded from RDB files, a type without
+ *   `aof_rewrite` cannot be rewritten in a command-driven AOF rewrite or
+ *   migrated with `CLUSTER MIGRATESLOTS`, and a type without `free`
  *   cannot release its values.
  *
  * * **rdb_load**: A callback function pointer that loads data from RDB files.

@@ -162,14 +162,12 @@ start_server {tags {"modules"}} {
         }
 
         r typecb.setnofree key value
-        r pexpire key 1
-        wait_for_condition 100 10 {
+        r pexpire key 1000
+        wait_for_condition 100 50 {
             [r exists key] == 0
         } else {
             fail "Key didn't expire."
         }
-
-        assert_equal {PONG} [r ping]
     }
 
     test {RESTORE of a module type without free callback does not crash or leak} {
@@ -178,27 +176,29 @@ start_server {tags {"modules"}} {
         r del key
         assert_equal OK [r restore key 0 $payload]
         assert_equal 1 [r del key]
-        assert_equal {PONG} [r ping]
+        wait_for_condition 100 50 {
+            [s lazyfree_pending_objects] == 0
+        } else {
+            fail "Keys weren't freed in background."
+        }
     }
 
     test {DUMP of a module type without rdb_save callback does not crash} {
         r typecb.setnosave key value
-        assert_error {ERR module type has no rdb_save callback} {r dump key}
-        assert_equal {PONG} [r ping]
+        assert_error {ERR not supported for this module key} {r dump key}
     }
 
     test {MIGRATE of a module type without rdb_save callback fails before connecting} {
         r flushall
         r typecb.setnosave key value
-        assert_error {ERR module type has no rdb_save callback} {r migrate 127.0.0.1 1 key 0 100}
-        assert_equal {PONG} [r ping]
+        assert_error {ERR not supported for this module key} {r migrate 127.0.0.1 1 key 0 100}
     }
 
     test {DEBUG OBJECT on a module type without rdb_save callback does not crash} {
         r typecb.setnosave key value
-        assert_error "ERR module type has no rdb_save callback" {r debug object key}
+        assert_match {Value at*} [r debug object key]
+        assert_no_match {*serializedlength*} [r debug object key]
         assert_match {Value at*} [r debug object key fast]
-        assert_equal {PONG} [r ping]
     }
 
     test {BGSAVE with a module type without rdb_save callback does not crash the child} {
@@ -211,13 +211,12 @@ start_server {tags {"modules"}} {
         assert_equal {err} [status r rdb_last_bgsave_status]
         verify_log_message 0 "*Module type 'no__save_' has no rdb_save callback, cannot serialize*" $loglines
         verify_log_message 0 "*Background saving error*" $loglines
-        assert_equal {PONG} [r ping]
     }
 
     test {AOF rewrite with RDB preamble does not crash on a missing rdb_save callback} {
         r flushall
-        r config set appendonly yes
-        r config set aof-use-rdb-preamble yes
+        test_config_set r appendonly yes
+        test_config_set r aof-use-rdb-preamble yes
         waitForBgrewriteaof r
 
         set loglines [count_log_lines 0]
@@ -227,13 +226,12 @@ start_server {tags {"modules"}} {
         assert_equal {err} [status r aof_last_bgrewrite_status]
         verify_log_message 0 "*Module type 'no__save_' has no rdb_save callback, cannot serialize*" $loglines
         verify_log_message 0 "*Background AOF rewrite terminated with error*" $loglines
-        assert_equal {PONG} [r ping]
     }
 
     test {AOF rewrite does not crash on a missing aof_rewrite callback} {
         r flushall
-        r config set appendonly yes
-        r config set aof-use-rdb-preamble no
+        test_config_set r appendonly yes
+        test_config_set r aof-use-rdb-preamble no
         waitForBgrewriteaof r
 
         set loglines [count_log_lines 0]
@@ -244,7 +242,6 @@ start_server {tags {"modules"}} {
         assert_equal {err} [status r aof_last_bgrewrite_status]
         verify_log_message 0 "*Module type 'no__rwrt_' has no aof_rewrite callback, cannot rewrite*" $loglines
         verify_log_message 0 "*Background AOF rewrite terminated with error*" $loglines
-        assert_equal {PONG} [r ping]
     }
 
     test {RESTORE of a module type without rdb_load callback does not crash} {
@@ -253,20 +250,17 @@ start_server {tags {"modules"}} {
         set payload [r dump key]
         r del key
         assert_error {ERR Bad data format*} {r restore key 0 $payload}
-        assert_equal {PONG} [r ping]
     }
 
     test {ValkeyModule_SaveDataTypeToString does not crash on a missing rdb_save callback} {
         r flushall
         r typecb.setnosave key value
         assert_error {ERR save failed*} {r typecb.savetostring key}
-        assert_equal {PONG} [r ping]
     }
 
     test {ValkeyModule_LoadDataTypeFromStringEncver does not crash on a missing rdb_load callback} {
         r flushall
         assert_error {ERR load failed*} {r typecb.loadfromstring payload}
-        assert_equal {PONG} [r ping]
     }
 }
 

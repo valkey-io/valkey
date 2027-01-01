@@ -120,12 +120,12 @@ ConnectionType *connTypeOfCluster(void) {
 
 /* Return true if the object can be serialized into a DUMP payload. Module
  * types may omit rdb_save, which createDumpPayload() cannot handle. */
-static int canCreateDumpPayload(robj *o) {
+static bool canCreateDumpPayload(robj *o) {
     if (objectGetType(o) == OBJ_MODULE) {
         moduleValue *mv = objectGetVal(o);
         return mv->type->rdb_save != NULL;
     }
-    return 1;
+    return true;
 }
 
 /* Generates a DUMP-format representation of the object 'o', adding it to the
@@ -205,7 +205,7 @@ void dumpCommand(client *c) {
      * may omit rdb_save. Reject such keys here so DUMP returns an error
      * instead of sending a truncated payload. */
     if (!canCreateDumpPayload(o)) {
-        addReplyError(c, "module type has no rdb_save callback");
+        addReplyError(c, "not supported for this module key");
         return;
     }
 
@@ -540,7 +540,7 @@ void migrateCommand(client *c) {
             if (!canCreateDumpPayload(ov[oi])) {
                 zfree(ov);
                 zfree(kv);
-                addReplyError(c, "module type has no rdb_save callback");
+                addReplyError(c, "not supported for this module key");
                 return;
             }
             kv[oi] = c->argv[first_key + j];

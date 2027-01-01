@@ -722,13 +722,12 @@ void debugCommand(client *c) {
             addReplyErrorObject(c, shared.nokeyerr);
             return;
         }
-        /* Same guard as DUMP: rdbSavedObjectLen() can't handle a missing rdb_save. */
-        if (!fast && objectGetType(val) == OBJ_MODULE) {
+        /* rdbSavedObjectLen() can't handle a module type without rdb_save,
+         * so omit serializedlength like the fast path does. */
+        int has_serializedlength = !fast;
+        if (has_serializedlength && objectGetType(val) == OBJ_MODULE) {
             moduleValue *mv = objectGetVal(val);
-            if (mv->type->rdb_save == NULL) {
-                addReplyError(c, "module type has no rdb_save callback");
-                return;
-            }
+            if (mv->type->rdb_save == NULL) has_serializedlength = 0;
         }
         strenc = strEncoding(val->encoding);
 
@@ -774,7 +773,7 @@ void debugCommand(client *c) {
 
         sds s = sdsempty();
         s = sdscatprintf(s, "Value at:%p refcount:%d encoding:%s", (void *)val, val->refcount, strenc);
-        if (!fast) s = sdscatprintf(s, " serializedlength:%zu", rdbSavedObjectLen(val, c->argv[2], c->db->id));
+        if (has_serializedlength) s = sdscatprintf(s, " serializedlength:%zu", rdbSavedObjectLen(val, c->argv[2], c->db->id));
         /* Either lru or lfu field could work correctly which depends on server.maxmemory_policy. */
         if (lrulfu_isUsingLFU()) {
             s = sdscatprintf(s, " lfu_freq:%u lfu_access_time_minutes:%u", objectGetLFUFrequency(val), val->lru >> 8);

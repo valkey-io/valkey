@@ -3684,6 +3684,12 @@ sds getAclErrorMessage(int acl_res, user *user, struct serverCommand *cmd, sds e
         }
     case ACL_DENIED_DB:
         if (verbose) {
+            if (!errored_val) {
+                return sdscatfmt(sdsempty(),
+                                 "User %S has no permissions to access "
+                                 "all databases",
+                                 user->name);
+            }
             return sdscatfmt(sdsempty(),
                              "User %s has no permissions to access "
                              "database %s",
@@ -4218,7 +4224,14 @@ void aclCommand(client *c) {
         int dbid = (c->flag.multi) ? c->mstate->transaction_db_id : c->db->id;
         int result = ACLCheckAllUserCommandPerm(u, cmd, c->argv + 3, c->argc - 3, dbid, &idx);
         if (result != ACL_OK) {
-            sds err = getAclErrorMessage(result, u, cmd, objectGetVal(c->argv[idx + 3]), 1);
+            sds errored_val = NULL;
+            if (result != ACL_DENIED_DB || idx != 0) {
+                errored_val = sdsdup(objectGetVal(c->argv[idx + 3]));
+            } else if (!(cmd->flags & CMD_ALL_DBS)) {
+                errored_val = sdsfromlonglong(dbid);
+            }
+            sds err = getAclErrorMessage(result, u, cmd, errored_val, 1);
+            sdsfree(errored_val);
             addReplyBulkSds(c, err);
             return;
         }

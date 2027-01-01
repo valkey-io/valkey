@@ -300,8 +300,8 @@ size_t dictSdsEmbedKey(unsigned char *buf, size_t buf_len, const void *key, uint
     return sdscopytobuffer(buf, buf_len, (sds)key, key_offset);
 }
 
-/* A case insensitive version used for the command lookup table and other
- * places where case insensitive non binary-safe comparison is needed. */
+/* A case insensitive version used in places where case insensitive non
+ * binary-safe comparison is needed. */
 int dictSdsKeyCaseCompare(dict *d, const void *key1, const void *key2) {
     UNUSED(d);
     return strcasecmp(key1, key2) == 0;
@@ -430,6 +430,24 @@ int dictResizeAllowed(size_t moreMem, double usedRatio) {
     }
 }
 
+/* Case-insensitive compare function for command names, which are sds strings.
+ * It is binary safe like the hash function of the command tables: two names
+ * match only if they have the same length, so a name that continues after a
+ * NUL byte doesn't match the name that ends there. */
+static int dictCommandNameCompare(dict *d, const void *key1, const void *key2) {
+    size_t l1, l2;
+    UNUSED(d);
+
+    l1 = sdslen((sds)key1);
+    l2 = sdslen((sds)key2);
+    if (l1 != l2) return 0;
+    const unsigned char *s1 = key1, *s2 = key2;
+    for (size_t j = 0; j < l1; j++) {
+        if (tolower(s1[j]) != tolower(s2[j])) return 0;
+    }
+    return 1;
+}
+
 /* Generic hash table type where keys are Objects, Values
  * dummy pointers. */
 dictType objectKeyPointerValueDictType = {
@@ -506,7 +524,7 @@ dictType kvstoreExpiresDictType = {
 dictType commandTableDictType = {
     dictSdsCaseHash,            /* hash function */
     NULL,                       /* key dup */
-    dictSdsKeyCaseCompare,      /* key compare */
+    dictCommandNameCompare,     /* key compare */
     dictSdsDestructor,          /* key destructor */
     NULL,                       /* val destructor */
     NULL,                       /* allow to expand */
@@ -1630,6 +1648,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * events to handle. */
     if (ProcessingEventsWhileBlocked) {
         uint64_t processed = 0;
+        /* A command in the current batch may be yielding while later clients
+         * wait for replies before they can send commands such as SCRIPT KILL. */
+        processClientsCommandsBatch();
         processed += processIOThreadsReadDone();
         processed += connTypeProcessPendingData();
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);

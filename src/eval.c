@@ -470,7 +470,7 @@ sds luaCreateFunction(client *c, robj *body, int evalsha) {
     sds err = NULL;
     if (evalExtractShebangFlags(body->ptr, &script_flags, &shebang_len, &err) == C_ERR) {
         if (c != NULL) {
-            addReplyErrorSds(c, err);
+            addReplyErrorSdsSafe(c, err);
         }
         return NULL;
     }

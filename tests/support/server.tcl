@@ -23,6 +23,9 @@ proc check_sanitizer_errors stderr {
     set res [sanitizer_errors_from_file $stderr]
     if {$res != ""} {
         send_data_packet $::test_server_fd err "Sanitizer error: $res\n"
+    } elseif {[sanitizer_ptrace_warning_in_file $stderr]} {
+        # The probe only warns and the leak scan still runs after it.
+        puts "LeakSanitizer ptrace probe warning in $stderr, non-fatal"
     }
 }
 
@@ -96,18 +99,23 @@ proc kill_server config {
     # kill server and wait for the process to be totally exited
     send_data_packet $::test_server_fd server-killing $pid
     catch {exec kill $pid}
-    # Node might have been stopped in the test
-    catch {exec kill -SIGCONT $pid}
+    # Only resume a server the test stopped, since a SIGCONT during exit
+    # discards the SIGSTOPs LeakSanitizer needs for its leak scan.
+    if {![catch {process_is_paused $pid} paused] && $paused} {
+        catch {exec kill -SIGCONT $pid}
+    }
     if {$::valgrind} {
         set max_wait 120000
     } else {
         set max_wait 10000
     }
+    set forced 0
     while {[is_alive $pid]} {
         incr wait 10
 
         if {$wait == $max_wait} {
             puts "Forcing process $pid to crash..."
+            set forced 1
             catch {exec kill -SEGV $pid}
         } elseif {$wait >= $max_wait * 2} {
             puts "Forcing process $pid to exit..."
@@ -116,6 +124,14 @@ proc kill_server config {
             puts "Waiting for process $pid to exit..."
         }
         after 10
+    }
+
+    # A forced exit skips the exit-time checks, including the sanitizer leak scan, so report it.
+    if {$forced} {
+        send_data_packet $::test_server_fd err "Server (pid $pid) did not exit within [expr {$max_wait / 1000}]s of SIGTERM and was forced to crash; exit-time checks did not run\n"
+        if {$::dump_logs} {
+            dump_server_log $config
+        }
     }
 
     # Check valgrind errors if needed
@@ -617,6 +633,10 @@ proc start_server {options {code undefined}} {
         if {$port_busy} {
             set previous_ready_count 0
             puts "Port $port was already busy, trying another port..."
+
+            # Wait for the failed server to exit before reusing its dir.
+            wait_for_process_exit $pid
+
             set port [find_available_port $::baseport $::portcount]
             if {$::tls} {
                 set pport [find_available_port $::baseport $::portcount]

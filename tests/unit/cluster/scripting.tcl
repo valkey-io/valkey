@@ -120,52 +120,76 @@ start_cluster 1 1 {tags {external:skip cluster}} {
 start_cluster 2 0 {tags {external:skip cluster}} {
     test "Script stays killable after its write to a non-local key is rejected" {
         R 0 flushall
-        test_config_set {R 0} busy-reply-threshold 10
+        set old_threshold [lindex [R 0 config get busy-reply-threshold] 1]
+        R 0 config set busy-reply-threshold 10
 
         set rd [valkey_deferring_client 0]
-        test_defer { $rd close }
-        test_defer_fail {catch {R 0 shutdown nosave}}
 
-        $rd eval "server.pcall('del', 'foo'); while true do end" 0
-        wait_for_condition 100 50 {
-            [catch {R 0 ping} e] && [string match {BUSY*} $e]
-        } else {
-            fail "script never became busy"
+        # The test_config_set, test_defer and test_defer_fail helpers don't
+        # exist on this branch, so catch a failure, clean up, then rethrow.
+        set errcode [catch {
+            $rd eval "server.pcall('del', 'foo'); while true do end" 0
+            wait_for_condition 100 50 {
+                [catch {R 0 ping} e] && [string match {BUSY*} $e]
+            } else {
+                fail "script never became busy"
+            }
+
+            # Nothing was written, so SCRIPT KILL must not reply UNKILLABLE.
+            catch {R 0 script kill} e
+            assert_equal OK $e
+            assert_error {ERR*killed by user*} {$rd read}
+            assert_equal 0 [R 0 dbsize]
+        } errmsg options]
+        if {$errcode} {
+            # Don't leave the server stuck in the script on failure.
+            catch {R 0 shutdown nosave}
         }
-
-        # Nothing was written, so SCRIPT KILL must not reply UNKILLABLE.
-        catch {R 0 script kill} e
-        assert_equal OK $e
-        assert_error {ERR*killed by user*} {$rd read}
-        assert_equal 0 [R 0 dbsize]
+        $rd close
+        catch {R 0 config set busy-reply-threshold $old_threshold}
+        if {$errcode} {
+            return -options $options $errmsg
+        }
     }
 }
 
 start_cluster 1 0 {tags {external:skip cluster}} {
     test "SCRIPT KILL works after a script's cross-slot write was rejected" {
         R 0 flushall
-        test_config_set {R 0} busy-reply-threshold 10
+        set old_threshold [lindex [R 0 config get busy-reply-threshold] 1]
+        R 0 config set busy-reply-threshold 10
 
         set rd [valkey_deferring_client 0]
-        test_defer { $rd close }
-        test_defer_fail {catch {R 0 shutdown nosave}}
 
-        # baz and bar hash to different slots, both owned by node 0.
-        $rd eval {#!lua
-            server.pcall('get', 'baz')
-            server.pcall('set', 'bar', 'x')
-            while true do end
-        } 0
-        wait_for_condition 100 50 {
-            [catch {r 0 ping} e] && [string match {BUSY*} $e]
-        } else {
-            fail "script never became busy"
+        # The test_config_set, test_defer and test_defer_fail helpers don't
+        # exist on this branch, so catch a failure, clean up, then rethrow.
+        set errcode [catch {
+            # baz and bar hash to different slots, both owned by node 0.
+            $rd eval {#!lua
+                server.pcall('get', 'baz')
+                server.pcall('set', 'bar', 'x')
+                while true do end
+            } 0
+            wait_for_condition 100 50 {
+                [catch {r 0 ping} e] && [string match {BUSY*} $e]
+            } else {
+                fail "script never became busy"
+            }
+
+            # The rejected write must not mark the script as having written.
+            catch {R 0 script kill} e
+            assert_equal OK $e
+            assert_error {ERR*killed by user*} {$rd read}
+            assert_equal 0 [R 0 dbsize]
+        } errmsg options]
+        if {$errcode} {
+            # Don't leave the server stuck in the script on failure.
+            catch {R 0 shutdown nosave}
         }
-
-        # The rejected write must not mark the script as having written.
-        catch {R 0 script kill} e
-        assert_equal OK $e
-        assert_error {ERR*killed by user*} {$rd read}
-        assert_equal 0 [R 0 dbsize]
+        $rd close
+        catch {R 0 config set busy-reply-threshold $old_threshold}
+        if {$errcode} {
+            return -options $options $errmsg
+        }
     }
 }

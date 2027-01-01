@@ -143,4 +143,45 @@ start_cluster 1 0 {tags {external:skip cluster}} {
             R 0 CONFIG SET cluster-announce-human-nodename "node\\injected"
         }
     }
+
+    test "availability-zone rejects space" {
+        assert_error "ERR CONFIG SET failed*availability-zone*invalid character*" {
+            R 0 CONFIG SET availability-zone "Zone A"
+        }
+    }
+
+    test "availability-zone rejects comma" {
+        assert_error "ERR CONFIG SET failed*availability-zone*invalid character*" {
+            R 0 CONFIG SET availability-zone "az,1"
+        }
+    }
+
+    test "availability-zone rejects equals sign" {
+        assert_error "ERR CONFIG SET failed*availability-zone*invalid character*" {
+            R 0 CONFIG SET availability-zone "a=b"
+        }
+    }
+
+    test "availability-zone rejects control characters (newline)" {
+        assert_error "ERR CONFIG SET failed*availability-zone*invalid character*" {
+            R 0 CONFIG SET availability-zone "zone-a\n"
+        }
+    }
+
+    test "availability-zone rejects value exceeding length limit" {
+        assert_error "ERR CONFIG SET failed*availability-zone*too long*" {
+            R 0 CONFIG SET availability-zone [string repeat "a" 300]
+        }
+    }
+
+    test "availability-zone accepts a valid value" {
+        R 0 CONFIG SET availability-zone "us-east-1a"
+        assert_equal "us-east-1a" [lindex [R 0 CONFIG GET availability-zone] 1]
+    }
+
+    test "availability-zone accepts empty string to reset" {
+        R 0 CONFIG SET availability-zone "us-east-1a"
+        R 0 CONFIG SET availability-zone ""
+        assert_equal "" [lindex [R 0 CONFIG GET availability-zone] 1]
+    }
 }

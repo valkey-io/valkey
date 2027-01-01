@@ -2602,6 +2602,18 @@ static int isValidAnnouncedNodename(char *val, const char **err) {
     return 1;
 }
 
+static int isValidAvailabilityZone(char *val, const char **err) {
+    if (sdslen(val) >= NET_HOST_STR_LEN) {
+        *err = "availability-zone is too long";
+        return 0;
+    }
+    if (!(isValidAuxString(val, sdslen(val)))) {
+        *err = "availability-zone contains invalid character";
+        return 0;
+    }
+    return 1;
+}
+
 /* Validates the character set of a hostname (alphanumeric, hyphens and dots),
  * without checking the length. Returns 1 if valid, 0 otherwise. */
 static int isValidHostname(const char *val) {
@@ -3619,7 +3631,7 @@ standardConfig static_configs[] = {
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
     createSDSConfig("requirepass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.requirepass, NULL, NULL, updateRequirePass),
-    createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", NULL, updateClusterAvailabilityZone),
+    createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", isValidAvailabilityZone, updateClusterAvailabilityZone),
     createSDSConfig("hash-seed", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.hash_seed, NULL, isValidDbHashSeed, NULL),
 
     /* Enum Configs */

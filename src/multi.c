@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "module.h"
 
 /* ================================ MULTI/EXEC ============================== */
 
@@ -378,7 +379,13 @@ void execCommand(client *c) {
          * they were changed after the commands were queued. */
         int acl_errpos;
         int acl_retval = ACLCheckAllPerm(c, &acl_errpos);
-        if (acl_retval != ACL_OK) {
+        /* A queued command like ACL DELUSER of the client's own user may leave it needing
+         * authentication, so check it as processCommand() does, except for clients without a
+         * user like the AOF client. */
+        if (c->user && authRequired(c) && !(c->cmd->flags & CMD_NO_AUTH)) {
+            addReplyErrorObject(c, shared.noautherr);
+            moduleFireCommandACLRejectedEvent(c, VALKEYMODULE_ACL_LOG_AUTH, -1);
+        } else if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {
             case ACL_DENIED_CMD: reason = "no permission to execute the command or subcommand"; break;

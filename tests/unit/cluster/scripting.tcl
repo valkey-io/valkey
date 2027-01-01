@@ -141,7 +141,7 @@ start_cluster 2 0 {tags {external:skip cluster}} {
     }
 }
 
-start_cluster 2 0 {tags {external:skip cluster}} {
+start_cluster 1 0 {tags {external:skip cluster}} {
     test "SCRIPT KILL works after a script's cross-slot write was rejected" {
         R 0 flushall
         test_config_set {R 0} busy-reply-threshold 10

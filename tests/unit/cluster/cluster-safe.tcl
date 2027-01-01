@@ -45,23 +45,31 @@ start_cluster 2 1 {tags {external:skip cluster}} {
 
         # A replica is not a voting primary, so SAFE allows forgetting it.
         set R2_nodeid [R 2 CLUSTER MYID]
-        assert_equal {OK} [R 1 CLUSTER FORGET $R2_nodeid SAFE]
-
-        # R2 is now a primary without slots, so SAFE allows forgetting it.
-        assert_equal {OK} [R 2 CLUSTER REPLICATE NO ONE]
-        wait_for_condition 1000 50 {
-            [cluster_has_flag [cluster_get_node_by_id 0 $R2_nodeid] master]
-        } else {
-            fail "R2 is not seen as a primary"
-        }
         assert_equal {OK} [R 0 CLUSTER FORGET $R2_nodeid SAFE]
 
-        # Without SAFE, forgetting a voting primary makes the cluster fail.
+        # Without SAFE, forgetting a voting primary makes the cluster fail (except for R1).
         assert_equal {OK} [R 0 CLUSTER FORGET $R1_nodeid]
         wait_for_condition 1000 50 {
             [CI 0 cluster_state] eq {fail}
         } else {
             fail "Cluster doesn't fail"
         }
+    }
+}
+
+start_cluster 2 1 {tags {external:skip cluster}} {
+    test "Test cluster forget safe allows forgetting a primary without slots" {
+        set R2_nodeid [R 2 CLUSTER MYID]
+        # Turn the replica into an empty primary without slots.
+        assert_equal {OK} [R 2 CLUSTER REPLICATE NO ONE]
+        wait_for_condition 1000 50 {
+            [cluster_has_flag [cluster_get_node_by_id 0 $R2_nodeid] master]
+        } else {
+            fail "R2 is not seen as a primary"
+        }
+
+        # A primary without slots is not a voting primary, so SAFE allows
+        # forgetting it.
+        assert_equal {OK} [R 0 CLUSTER FORGET $R2_nodeid SAFE]
     }
 }

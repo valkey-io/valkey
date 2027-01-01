@@ -232,17 +232,18 @@ start_cluster 3 0 {overrides {cluster-protocol raft cluster-node-timeout 3000}} 
         start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 3000}} {
             R 0 CLUSTER MEET 127.0.0.1 $leader_port
 
-            # Wait for the new node to join (receives snapshot with all 4 nodes).
+            # Wait for the new node to join through a snapshot. HELLO can make
+            # all four nodes known before the snapshot arrives.
             wait_for_condition 200 200 {
-                [CI 0 cluster_known_nodes] == 4
+                [CI 0 cluster_known_nodes] == 4 &&
+                [count_log_message 0 "Installed snapshot"] > 0
             } else {
                 puts "New node CLUSTER NODES: [R 0 CLUSTER NODES]"
                 puts "New node CLUSTER INFO: [R 0 CLUSTER INFO]"
-                fail "new node did not join (known_nodes=[CI 0 cluster_known_nodes])"
+                fail "new node did not join through a snapshot (known_nodes=[CI 0 cluster_known_nodes])"
             }
 
-            # Verify snapshot was used and the new node's index is correct.
-            assert {[count_log_message 0 "Installed snapshot"] > 0}
+            # Verify the new node's index is correct.
             assert {[CI 0 cluster_raft_last_applied] > 0}
         }
     }

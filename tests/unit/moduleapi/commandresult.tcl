@@ -575,7 +575,7 @@ start_server {tags {"modules"}} {
         assert_equal "acl_rejected" [dict get $entry status]
         # VALKEYMODULE_ACL_LOG_AUTH = 0
         assert_equal 0 [dict get $entry subevent]
-    }
+    } {} {logreqres:skip} ;# the EXEC reply is cut short when the client is closed, the req-res log cannot hold it
 
     test {Module commandresult - Reset clears acl_denied_count} {
         cleanup_callback

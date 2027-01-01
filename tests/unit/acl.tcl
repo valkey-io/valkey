@@ -1779,7 +1779,7 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl" "requ
         catch {$rr EXEC}
 
         assert_equal {topsecret 0} [list [r GET secret] [r EXISTS app:out]]
-    }
+    } {} {logreqres:skip} ;# the EXEC reply is cut short when the client is closed, the req-res log cannot hold it
 
     test {Command queued after ACL DELUSER of the calling user is refused with NOAUTH} {
         r AUTH default defpass
@@ -1798,7 +1798,7 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl" "requ
 
         assert_equal 0 [r EXISTS app:k]
         assert_match {*count=1*} [errorrstat NOAUTH r]
-    }
+    } {} {logreqres:skip} ;# the EXEC reply is cut short, skip logreqres
 
     test {AUTH queued after ACL DELUSER of the calling user still runs} {
         r AUTH default defpass
@@ -1816,7 +1816,7 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl" "requ
         catch {$rr EXEC}
 
         assert_equal v [r GET other:k]
-    }
+    } {} {logreqres:skip} ;# the EXEC reply is cut short, skip logreqres
 
     test {Commands queued after ACL LOAD removes the calling user do not run as the default user} {
         r AUTH default defpass
@@ -1842,7 +1842,7 @@ start_server [list overrides [list "dir" $server_path "aclfile" "user.acl" "requ
         catch {$rr EXEC}
 
         assert_equal topsecret [r GET secret]
-    }
+    } {} {logreqres:skip} ;# the EXEC reply is cut short, skip logreqres
 
     test {Commands queued after an unauthenticated client sets requirepass are refused with NOAUTH} {
         r AUTH default defpass
@@ -1877,5 +1877,5 @@ start_server {tags {"acl external:skip"}} {
         catch {$rr EXEC}
 
         assert_equal changed [r GET app:k]
-    }
+    } {} {logreqres:skip} ;# the EXEC reply is cut short, skip logreqres
 }

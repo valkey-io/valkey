@@ -54,6 +54,13 @@ start_server [list overrides [list "dir" $gen_path "save" "" "dbfilename" "empty
         r save
         assert_equal 1 [file exists [file join $gen_path empty.rdb]]
     }
+    test {Generate baseline keyed RDB for slot-import craft} {
+        r select 0
+        r config set dbfilename keyed.rdb
+        r set key val
+        r save
+        assert_equal 1 [file exists [file join $gen_path keyed.rdb]]
+    }
 }
 
 set victim_path [tmpdir "rdb-slot-import-short-name"]
@@ -187,6 +194,73 @@ test {valkey-check-rdb accepts valid slot-import range} {
     } result
     assert_match {*RDB looks OK*} $result
     assert_no_match {*RDB ERROR DETECTED*} $result
+}
+
+set standalone_slot0_path [tmpdir "rdb-slot-import-standalone-slot0"]
+craft_slot_import_range_rdb [file join $gen_path empty.rdb] [file join $standalone_slot0_path dump.rdb] 0 0
+start_server_and_kill_it [list \
+    "dir" $standalone_slot0_path \
+    "dbfilename" "dump.rdb" \
+    "save" "" \
+    "appendonly" "no" \
+    "cluster-enabled" "no" \
+] {
+    test {Standalone server rejects RDB slot-import opcode for slot 0 without crashing} {
+        wait_for_condition 50 100 {
+            [string match {*Cannot load RDB slot import metadata when cluster mode is disabled*} \
+                [exec cat [dict get $srv stdout]]]
+        } else {
+            set stdout [exec cat [dict get $srv stdout]]
+            set stderr [exec cat [dict get $srv stderr]]
+            fail "Standalone server did not reject slot-import RDB cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
+        }
+        assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
+    }
+}
+
+set standalone_range_path [tmpdir "rdb-slot-import-standalone-range"]
+craft_slot_import_range_rdb [file join $gen_path empty.rdb] [file join $standalone_range_path dump.rdb] 0 16383
+start_server_and_kill_it [list \
+    "dir" $standalone_range_path \
+    "dbfilename" "dump.rdb" \
+    "save" "" \
+    "appendonly" "no" \
+    "cluster-enabled" "no" \
+] {
+    test {Standalone server rejects RDB slot-import opcode for multi-slot range without crashing} {
+        wait_for_condition 50 100 {
+            [string match {*Cannot load RDB slot import metadata when cluster mode is disabled*} \
+                [exec cat [dict get $srv stdout]]]
+        } else {
+            set stdout [exec cat [dict get $srv stdout]]
+            set stderr [exec cat [dict get $srv stderr]]
+            fail "Standalone server did not reject multi-slot slot-import RDB cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
+        }
+        assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
+    }
+}
+
+set nonempty_slot_path [tmpdir "rdb-slot-import-nonempty-slot"]
+craft_slot_import_range_rdb [file join $gen_path keyed.rdb] [file join $nonempty_slot_path dump.rdb] 0 16383
+start_server_and_kill_it [list \
+    "dir" $nonempty_slot_path \
+    "dbfilename" "dump.rdb" \
+    "save" "" \
+    "appendonly" "no" \
+    "cluster-enabled" "yes" \
+    "cluster-config-file" "nodes.conf" \
+] {
+    test {Cluster server rejects RDB slot-import opcode for non-empty slot without crashing} {
+        wait_for_condition 50 100 {
+            [string match {*Invalid slot import in RDB: slot * already has keys*} \
+                [exec cat [dict get $srv stdout]]]
+        } else {
+            set stdout [exec cat [dict get $srv stdout]]
+            set stderr [exec cat [dict get $srv stderr]]
+            fail "Cluster server did not reject slot-import RDB for non-empty slot cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
+        }
+        assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
+    }
 }
 
 } ;# tags

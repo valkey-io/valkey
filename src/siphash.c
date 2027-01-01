@@ -94,15 +94,18 @@ int siptlw(int c) {
      ((uint64_t)((p)[6]) << 48) | ((uint64_t)((p)[7]) << 56))
 #endif
 
-#define U8TO64_LE_NOCASE(p)                                                    \
-    (((uint64_t)(siptlw((p)[0]))) |                                           \
-     ((uint64_t)(siptlw((p)[1])) << 8) |                                      \
-     ((uint64_t)(siptlw((p)[2])) << 16) |                                     \
-     ((uint64_t)(siptlw((p)[3])) << 24) |                                     \
-     ((uint64_t)(siptlw((p)[4])) << 32) |                                              \
-     ((uint64_t)(siptlw((p)[5])) << 40) |                                              \
-     ((uint64_t)(siptlw((p)[6])) << 48) |                                              \
-     ((uint64_t)(siptlw((p)[7])) << 56))
+/* Branchless SWAR ASCII lowercase for 8 bytes packed in a uint64_t.
+ * Matches siptlw() for every byte value 0..255. */
+static inline uint64_t siphash_tolower_u64(uint64_t w) {
+    uint64_t non_ascii = w & 0x8080808080808080ULL;
+    uint64_t ascii = w & 0x7f7f7f7f7f7f7f7fULL;
+    uint64_t ge_A = ascii + 0x3f3f3f3f3f3f3f3fULL;
+    uint64_t gt_Z = ascii + 0x2525252525252525ULL;
+    uint64_t is_upper = (ge_A & ~gt_Z & ~non_ascii) & 0x8080808080808080ULL;
+    return w | (is_upper >> 2);
+}
+
+#define U8TO64_LE_NOCASE(p) siphash_tolower_u64(U8TO64_LE(p))
 
 #define SIPROUND                                                               \
     do {                                                                       \

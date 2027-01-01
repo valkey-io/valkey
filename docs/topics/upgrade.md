@@ -19,7 +19,7 @@ You need either:
 - A different server to run the new instance.
 - A server with enough available RAM to run both the existing and new Valkey instances simultaneously.
 
-If you are running both instances on the same server, configure the new instance to use a different port from the existing instance.
+If you are running both instances on the same server, give the new instance its own `port`, `dir`, `pidfile` and `logfile`. If two instances use the same `dir`, one can delete or overwrite the other's RDB and AOF files.
 
 ### 2. Configure the new instance as a replica
 
@@ -73,7 +73,9 @@ The preferred way to switch is the [`FAILOVER`](../commands/failover.md) command
 valkey-cli -h <old-primary-host> -p <old-primary-port> FAILOVER TO <new-instance-host> <new-instance-port>
 ```
 
-`FAILOVER` pauses writes, waits for the new instance to process the whole replication stream, promotes it, and demotes the old primary to a replica of the new one. Clients that still write to the old primary get an error instead of writing data that the new primary never receives. The failover is complete when `master_failover_state` in `INFO replication` on the old primary is back to `no-failover` and its `role` is `slave`.
+`FAILOVER` pauses writes, waits for the new instance to process the whole replication stream, promotes it, and demotes the old primary to a replica of the new one. Clients that still write to the old primary get an error instead of writing data that the new primary never receives. Use the IP address and port shown for the new instance in the old primary's `INFO replication` output. Add `TIMEOUT <milliseconds>` so that, if the new instance doesn't catch up in time, the old primary cancels the failover and resumes writes; without it, the old primary waits indefinitely.
+
+`FAILOVER` replies `OK` before the roles swap, and the failover can still time out or be aborted. The failover is complete when `master_failover_state` in `INFO replication` on the old primary is back to `no-failover` and its `role` is `slave`. The new instance reporting `role:master` isn't enough, because the old primary can abort after the new instance has promoted itself. If the old primary reports `role:master` and `master_failover_state:no-failover`, the failover was aborted. Don't move clients, and if the new instance also reports `role:master`, choose one primary first. See [Failover abort](../commands/failover.md#failover-abort).
 
 Configure application clients to connect to the new primary, then go to step 6.
 
@@ -106,6 +108,8 @@ To fail over by hand instead, do the following steps on the old primary and the 
 5. Configure application clients to connect to the new primary.
 
 ### 6. Shut down the old primary
+
+If the old primary had other replicas, point each of them at the new primary with `REPLICAOF <new-primary-host> <new-primary-port>`. Otherwise they keep following the old instance and stop receiving updates when you shut it down. `REPLICAOF` doesn't change the config file, so also update `replicaof` there, or run `CONFIG REWRITE`, or a restart reverts the change. Before you shut down the old primary, wait until each of them reports `master_link_status:up`.
 
 After confirming that the new instance is serving client traffic correctly, shut down the old primary.
 

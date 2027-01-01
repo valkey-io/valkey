@@ -658,7 +658,7 @@ void debugCommand(client *c) {
         if (server.aof_manifest) aofManifestFree(server.aof_manifest);
         aofLoadManifestFromDisk();
         aofDelHistoryFiles();
-        int ret = loadAppendOnlyFiles(server.aof_manifest);
+        int ret = loadAppendOnlyFiles(server.aof_manifest, NULL);
         unprotectClient(c);
         if (ret != AOF_OK && ret != AOF_EMPTY) {
             addReplyError(c, "Error trying to load the AOF files, check server logs.");
@@ -2849,7 +2849,7 @@ static size_t get_ready_to_signal_threads_tids(int sig_num, pid_t tids[TIDS_MAX_
 
             /* the thread's directory name is equivalent to its tid. */
             long tid;
-            string2l(entry->d_name, strlen(entry->d_name), &tid);
+            if (!string2l(entry->d_name, strlen(entry->d_name), &tid)) continue;
 
             if (!is_thread_ready_to_signal(path_buff, entry->d_name, sig_num)) continue;
 

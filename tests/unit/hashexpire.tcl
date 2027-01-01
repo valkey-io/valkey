@@ -576,6 +576,36 @@ start_server {tags {"hashexpire"}} {
         assert_equal 0 [r EXISTS myhash]
     }
 
+    test {HSETEX with more fields than hash-max-listpack-entries converts the hash up front} {
+        test_config_set r hash-max-listpack-entries 4
+        r DEL myhash
+        r DEL myhash2
+
+        # The fields that are already in the listpack and their TTLs are kept.
+        r HSET myhash old1 v1
+        r HSETEX myhash EX 10000 FIELDS 1 old2 v2
+        assert_encoding listpack myhash
+        assert_equal 1 [r HSETEX myhash EX 5000 FIELDS 5 f1 a f2 b f3 c old2 d f4 e]
+        assert_encoding hashtable myhash
+        assert_equal {v1 a b c d e} [r HMGET myhash old1 f1 f2 f3 old2 f4]
+        assert_equal -1 [r HTTL myhash FIELDS 1 old1]
+        foreach ttl [r HTTL myhash FIELDS 5 f1 f2 f3 f4 old2] {
+            assert_range $ttl 4000 5000
+        }
+
+        # Like HSET, the number of arguments decides, not how many are unique.
+        assert_equal 1 [r HSETEX myhash2 EX 10000 FIELDS 5 f 1 f 2 f 3 f 4 f 5]
+        assert_encoding hashtable myhash2
+        assert_equal {f 5} [r HGETALL myhash2]
+
+        # A past expiration time only deletes fields.
+        r DEL myhash2
+        r HSET myhash2 f1 v1 f2 v2
+        assert_equal 1 [r HSETEX myhash2 PXAT 1 FIELDS 5 f1 a f3 b f4 c f5 d f6 e]
+        assert_encoding listpack myhash2
+        assert_equal {f2 v2} [r HGETALL myhash2]
+    }
+
     test {HSETEX on a key named fields} {
         r FLUSHALL
         assert_equal 1 [r HSETEX fields FIELDS 1 f1 v1]
@@ -2925,7 +2955,7 @@ start_server {tags {"hashexpire external:skip"}} {
 }
 
 ### Slot Migration ####
-start_cluster 3 0 {tags {"cluster mytest external:skip"} overrides {cluster-node-timeout 1000}} {
+start_cluster 3 0 {tags {"cluster mytest external:skip"}} {
     # Flush all data on all cluster nodes before starting
     for {set i 0} {$i < 3} {incr i} {
         R $i FLUSHALL
@@ -4077,7 +4107,7 @@ start_server {tags {"hashexpire external:skip"}} {
 }
 
 ##### Active expiry test slot migration #####
-start_cluster 3 0 {tags {"cluster mytest external:skip"} overrides {cluster-node-timeout 1000}} {
+start_cluster 3 0 {tags {"cluster mytest external:skip"}} {
     # Flush all data on all cluster nodes before starting
     for {set i 0} {$i < 3} {incr i} {
         R $i FLUSHALL
@@ -4150,7 +4180,7 @@ start_cluster 3 0 {tags {"cluster mytest external:skip"} overrides {cluster-node
 }
 
 ##### Active expiry test slot migration with multiple fields #####
-start_cluster 3 0 {tags {"cluster mytest external:skip"} overrides {cluster-node-timeout 1000}} {
+start_cluster 3 0 {tags {"cluster mytest external:skip"}} {
     # Flush all data on all cluster nodes before starting
     for {set i 0} {$i < 3} {incr i} {
         R $i FLUSHALL

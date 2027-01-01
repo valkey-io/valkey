@@ -636,7 +636,7 @@ static size_t upsertPayloadHeader(char *buf,
     (*last_header)->slot = slot;
     (*last_header)->reply_len = 0;
     (*last_header)->track_bytes = track_bytes;
-    (*last_header)->tracked_for_cob = 0;
+    atomic_store_explicit(&(*last_header)->tracked_for_cob, 0, memory_order_relaxed);
     (*last_header)->reserved = 0;
 
     *bufpos += sizeof(payloadHeader);
@@ -2317,7 +2317,7 @@ void unlinkClient(client *c) {
          * snapshot child may take some time to die, during which the migration will continue past
          * the snapshot state. */
         if (c->repl_data && server.rdb_pipe_conns &&
-            ((c->flag.replica && c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END))) {
+            ((getClientType(c) == CLIENT_TYPE_REPLICA && c->repl_data->repl_state == REPLICA_STATE_WAIT_BGSAVE_END))) {
             int i;
             int still_alive = 0;
             for (i = 0; i < server.rdb_pipe_numconns; i++) {
@@ -2384,8 +2384,8 @@ void unlinkClient(client *c) {
 void clearClientConnectionState(client *c) {
     listNode *ln;
 
-    /* MONITOR clients are also marked with CLIENT_REPLICA, we need to
-     * distinguish between the two.
+    /* MONITOR clients share the replica_or_monitor flag, so clear both of them
+     * here. The assert below then only fires for actual replicas and primaries.
      */
     if (c->flag.monitor) {
         ln = listSearchKey(server.monitors, c);
@@ -2393,10 +2393,10 @@ void clearClientConnectionState(client *c) {
         listDelNode(server.monitors, ln);
 
         c->flag.monitor = 0;
-        c->flag.replica = 0;
+        c->flag.replica_or_monitor = 0;
     }
 
-    serverAssert(!(c->flag.replica || c->flag.primary || c->slot_migration_job));
+    serverAssert(!(c->flag.replica_or_monitor || c->flag.primary || c->slot_migration_job));
 
     if (c->flag.tracking) disableTracking(c);
     selectDb(c, 0);
@@ -3701,7 +3701,7 @@ void handleQbLimitReached(client *c) {
     if (server.hide_user_data_from_log) {
         serverLog(LL_WARNING, "Closing client that reached max query buffer length: %s", ci);
     } else {
-        bytes = sdscatrepr(bytes, c->querybuf, 64);
+        bytes = sdscatrepr(bytes, c->querybuf, min(sdslen(c->querybuf), 64));
         serverLog(LL_WARNING, "Closing client that reached max query buffer length: %s (qbuf initial bytes: %s)", ci,
                   bytes);
     }
@@ -4612,6 +4612,12 @@ int processPendingCommandAndInputBuffer(client *c) {
      * blocked client as well */
     if (c->flag.close_asap) return C_ERR;
     if (c->flag.pending_command) {
+        /* A completed I/O read may already have parsed a replicated command.
+         * Defer it to the normal loop, where the reprocessing queue is drained. */
+        if (ProcessingEventsWhileBlocked && isInsideYieldingLongCommand() && isReplicatedClient(c)) {
+            queueClientForReprocessing(c);
+            return C_OK;
+        }
         if (processCommandAndResetClient(c) == C_ERR) {
             return C_ERR;
         }
@@ -5144,12 +5150,10 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
     char flags[32], events[3], capa[9], conninfo[CONN_INFO_LEN], *p;
 
     p = flags;
-    if (client->flag.replica) {
-        if (client->flag.monitor)
-            *p++ = 'O';
-        else
-            *p++ = 'S';
-    }
+    if (client->flag.monitor)
+        *p++ = 'O';
+    else if (client->flag.replica_or_monitor)
+        *p++ = 'S';
 
     if (client->flag.primary) *p++ = 'M';
     if (client->flag.pubsub) *p++ = 'P';
@@ -5385,16 +5389,16 @@ void clientSetinfoCommand(client *c) {
 /* Reset the client state to resemble a newly connected client.
  */
 void resetCommand(client *c) {
-    /* MONITOR clients are also marked with CLIENT_REPLICA, we need to
-     * distinguish between the two.
+    /* MONITOR clients share the replica_or_monitor flag, and RESET is allowed for
+     * them, so mask both flags off before deciding whether this is a real replica.
      */
     struct ClientFlags flags = c->flag;
     if (flags.monitor) {
         flags.monitor = 0;
-        flags.replica = 0;
+        flags.replica_or_monitor = 0;
     }
 
-    if (flags.replica || flags.primary || flags.module || c->slot_migration_job) {
+    if (flags.replica_or_monitor || flags.primary || flags.module || c->slot_migration_job) {
         addReplyError(c, "can only reset normal client connections");
         return;
     }
@@ -5806,10 +5810,10 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
         /* Check each flag */
         switch (flag) {
         case 'O': /* client in MONITOR mode */
-            if (!(c->flag.replica && c->flag.monitor)) return 0;
+            if (!c->flag.monitor) return 0;
             break;
         case 'S': /* client is a replica node connection to this instance */
-            if (!c->flag.replica) return 0;
+            if (getClientType(c) != CLIENT_TYPE_REPLICA) return 0;
             break;
         case 'M': /* client is a primary */
             if (!c->flag.primary) return 0;
@@ -5872,7 +5876,7 @@ static int clientMatchesFlagFilter(client *c, sds flag_filter) {
             if (!connIsPriority(c->conn)) return 0;
             break;
         case 'N': /* Check for no flags */
-            if (c->flag.replica || c->flag.primary || c->flag.pubsub ||
+            if (c->flag.replica_or_monitor || c->flag.primary || c->flag.pubsub ||
                 c->flag.multi || c->flag.blocked || c->flag.tracking ||
                 c->flag.tracking_broken_redir || c->flag.tracking_bcast ||
                 c->flag.dirty_cas || c->flag.close_after_reply ||
@@ -7503,48 +7507,12 @@ void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv)
     backupAndUpdateClientArgv(c, new_argc, new_argv);
 }
 
-size_t testOnlyUpsertPayloadHeader(char *buf, size_t *bufpos, payloadHeader **last_header, uint8_t type, size_t len, int slot, size_t available) {
-    return upsertPayloadHeader(buf, bufpos, last_header, type, len, slot, 0, available);
-}
-
-int testOnlyIsCopyAvoidPreferred(client *c, robj *obj) {
-    return isCopyAvoidPreferred(c, obj);
-}
-
-size_t testOnlyAddReplyPayloadToBuffer(client *c, const void *payload, size_t len, uint8_t payload_type) {
-    return _addReplyPayloadToBuffer(c, payload, len, payload_type);
-}
-
-size_t testOnlyAddBulkStrRefToBuffer(client *c, const void *payload, size_t len) {
-    return _addBulkStrRefToBuffer(c, payload, len);
-}
-
-void testOnlyAddReplyPayloadToList(client *c, list *reply_list, const char *payload, size_t len, uint8_t payload_type) {
-    _addReplyPayloadToList(c, reply_list, payload, len, payload_type);
-}
-
-void testOnlyAddBulkStrRefToToList(client *c, const void *payload, size_t len) {
-    _addBulkStrRefToToList(c, payload, len);
-}
-
 void testOnlyAddBulkStrRefToBufferOrList(client *c, robj *obj) {
     _addBulkStrRefToBufferOrList(c, obj);
 }
 
 void testOnlyInitReplyIOV(client *c, int iovsize, struct iovec *iov_arr, char (*prefixes)[BULK_STR_LEN_PREFIX_MAX_SIZE], char *crlf, replyIOV *reply) {
     initReplyIOV(c, iovsize, iov_arr, prefixes, crlf, reply);
-}
-
-void testOnlyAddPlainBufferToReplyIOV(char *buf, size_t buf_len, replyIOV *reply, bufWriteMetadata *metadata) {
-    addPlainBufferToReplyIOV(buf, buf_len, reply, metadata);
-}
-
-void testOnlyAddBulkStringToReplyIOV(char *buf, size_t buf_len, replyIOV *reply, bufWriteMetadata *metadata) {
-    addBulkStringToReplyIOV(buf, buf_len, reply, metadata);
-}
-
-void testOnlyAddEncodedBufferToReplyIOV(char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata) {
-    addEncodedBufferToReplyIOV(buf, bufpos, reply, metadata);
 }
 
 void testOnlyAddBufferToReplyIOV(int encoded, char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata) {

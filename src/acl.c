@@ -1444,6 +1444,11 @@ static aclSelector *aclCreateSelectorFromOpSet(const char *opset, size_t opsetle
 
     int argc = 0;
     sds *argv = sdsnsplitargs(opset + 1, opsetlen - 2, &argc);
+    if (argv == NULL) {
+        ACLFreeSelector(s);
+        errno = EINVAL;
+        return NULL;
+    }
     for (int i = 0; i < argc; i++) {
         if (ACLSetSelector(s, argv[i], sdslen(argv[i])) == C_ERR) {
             ACLFreeSelector(s);

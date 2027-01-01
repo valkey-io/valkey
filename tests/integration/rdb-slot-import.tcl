@@ -214,6 +214,7 @@ start_server_and_kill_it [list \
             set stderr [exec cat [dict get $srv stderr]]
             fail "Standalone server did not reject slot-import RDB cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
         }
+        wait_for_process_exit [dict get $srv pid] [expr {$::valgrind ? 600 : 100}]
         assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
     }
 }
@@ -236,6 +237,7 @@ start_server_and_kill_it [list \
             set stderr [exec cat [dict get $srv stderr]]
             fail "Standalone server did not reject multi-slot slot-import RDB cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
         }
+        wait_for_process_exit [dict get $srv pid] [expr {$::valgrind ? 600 : 100}]
         assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
     }
 }
@@ -259,6 +261,7 @@ start_server_and_kill_it [list \
             set stderr [exec cat [dict get $srv stderr]]
             fail "Cluster server did not reject slot-import RDB for non-empty slot cleanly.\nSTDOUT:\n$stdout\nSTDERR:\n$stderr"
         }
+        wait_for_process_exit [dict get $srv pid] [expr {$::valgrind ? 600 : 100}]
         assert_equal 0 [count_message_lines [dict get $srv stdout] "Ready to accept"]
     }
 }

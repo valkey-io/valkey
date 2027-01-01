@@ -495,6 +495,12 @@ static int reading_config_file;
 
 static int checkAvailabilityZone(char *val, const char **err);
 
+/* Depth of nested loadServerConfigFromString calls (a config file can pull
+ * in another one with "include"). Sanity checks that depend on the final
+ * value of a directive only run at the outermost level, once every file
+ * and override has been read. */
+static int config_load_depth = 0;
+
 void loadServerConfigFromString(sds config) {
     deprecatedConfig deprecated_configs[] = {
         {"list-max-ziplist-entries", 2, 2},
@@ -512,6 +518,8 @@ void loadServerConfigFromString(sds config) {
     sds *lines;
     sds *argv = NULL;
     int argc;
+
+    config_load_depth++;
 
     reading_config_file = 1;
     lines = sdssplitlen(config, sdslen(config), "\n", 1, &totlines);
@@ -670,7 +678,7 @@ void loadServerConfigFromString(sds config) {
     }
 
     /* Sanity checks. */
-    if (server.cluster_enabled && !checkAvailabilityZone(server.availability_zone, &err)) {
+    if (config_load_depth == 1 && server.cluster_enabled && !checkAvailabilityZone(server.availability_zone, &err)) {
         goto loaderr;
     }
     if (server.cluster_enabled && server.primary_host) {
@@ -689,6 +697,7 @@ void loadServerConfigFromString(sds config) {
 
     sdsfreesplitres(lines, totlines);
     reading_config_file = 0;
+    config_load_depth--;
     return;
 
 loaderr:

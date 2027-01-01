@@ -167,6 +167,7 @@ struct ValkeyModule;
 #define AOF_ANNOTATION_LINE_MAX_LEN 1024
 #define AOF_CRC "#CRC:"       /* CRC64 of the preceding bytes of a RESP base file written with integrity. */
 #define AOF_HDR_V1 "#HDR:v1;" /* Start of a v1 AOF header. A header of another version is skipped. */
+#define AOF_HDR_BUF_SIZE 256  /* Stack buffer size for formatting a v1 AOF header. */
 #define CONFIG_RUN_ID_SIZE 40
 #define RDB_EOF_MARK_SIZE 40
 #define CONFIG_REPL_BACKLOG_MIN_SIZE (1024 * 16) /* 16k */
@@ -715,6 +716,13 @@ typedef enum {
     FORKLESS_POLICY_PREFER_FORKLESS /* Forkless, falling back to fork when it cannot be served. */
 } forklessPolicy;
 
+/* What replicas waiting for a full sync must share to be served by the same sync. */
+typedef struct {
+    int req;               // request flags from replconf
+    int rdbver;            // requested RDB version
+    compressionAlgo compr; // requested compression
+} replCohortKey;
+
 /* Replica failover policy for server.cluster_replica_no_failover. */
 typedef enum {
     CLUSTER_REPLICA_NO_FAILOVER_NO = 0,   /* Allow automatic failover (default). */
@@ -1220,8 +1228,8 @@ typedef enum {
 
 typedef struct ClientFlags {
     uint64_t primary : 1;                  /* This client is a primary */
-    uint64_t replica : 1;                  /* This client is a replica */
-    uint64_t monitor : 1;                  /* This client is a replica monitor, see MONITOR */
+    uint64_t replica_or_monitor : 1;       /* Replica *or* MONITOR, see getClientType() */
+    uint64_t monitor : 1;                  /* This client is in MONITOR mode, see MONITOR */
     uint64_t multi : 1;                    /* This client is in a MULTI context */
     uint64_t blocked : 1;                  /* The client is waiting in a blocking operation */
     uint64_t dirty_cas : 1;                /* Watched keys modified. EXEC will fail. */
@@ -1574,12 +1582,18 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
  * CLIENT_TYPE_REPLICA  -> replica
  * CLIENT_TYPE_PUBSUB -> Client subscribed to Pub/Sub channels
  * CLIENT_TYPE_PRIMARY -> The client representing our replication primary.
+ *
+ * This is the right way to ask "is this an actual replica". MONITOR clients reuse
+ * the replica plumbing (they set flag.replica_or_monitor, are exempt from the idle
+ * timeout and from client pause, and are torn down through
+ * freeClientReplicationData()), so reading flag.replica_or_monitor directly also
+ * matches monitors.
  */
 static inline int getClientType(client *c) {
     if (unlikely(c->flag.primary)) return CLIENT_TYPE_PRIMARY;
-    /* Even though MONITOR clients are marked as replicas, we
+    /* Even though MONITOR clients share the replica flag, we
      * want the expose them as normal clients. */
-    if (unlikely(c->flag.replica) && !c->flag.monitor) return CLIENT_TYPE_REPLICA;
+    if (unlikely(c->flag.replica_or_monitor) && !c->flag.monitor) return CLIENT_TYPE_REPLICA;
     if (c->flag.pubsub) return CLIENT_TYPE_PUBSUB;
     if (unlikely(c->slot_migration_job)) return isImportSlotMigrationJob(c->slot_migration_job) ? CLIENT_TYPE_SLOT_IMPORT : CLIENT_TYPE_SLOT_EXPORT;
     return CLIENT_TYPE_NORMAL;
@@ -1875,13 +1889,15 @@ typedef struct {
                                      disk, we need to persist it immediately. */
 } aofManifest;
 
-/* A parsed AOF header, see aofParseHeader(). */
+/* The fields of an AOF header, read by aofParseHeader() or written by
+ * aofFormatHeader(). */
 typedef struct {
-    long long len;     /* Length of the block that follows the header. */
-    uint64_t checksum; /* Running checksum at the end of the block. */
+    long long len;     /* Length of the block that follows the header. Parsing only. */
+    uint64_t checksum; /* Running checksum at the end of the block. For aofFormatHeader(), the
+                        * one at the end of the previous block, which it replaces. */
     int has_checksum;
-    size_t checksum_start; /* Offset of the checksum value in the header line. */
-    size_t checksum_end;   /* Offset right after the checksum value. */
+    size_t checksum_start; /* Offset of the checksum value in the header line. Parsing only. */
+    size_t checksum_end;   /* Offset right after the checksum value. Parsing only. */
     long long reploff;     /* Replication offset at the end of the block. */
     int has_reploff;
     char replid[CONFIG_RUN_ID_SIZE + 1]; /* Replication ID. */
@@ -2021,6 +2037,7 @@ struct valkeyServer {
     int enable_protected_configs;             /* Enable the modification of protected configs, see PROTECTED_ACTION_ALLOWED_* */
     int enable_debug_cmd;                     /* Enable DEBUG commands, see PROTECTED_ACTION_ALLOWED_* */
     int enable_module_cmd;                    /* Enable MODULE commands, see PROTECTED_ACTION_ALLOWED_* */
+    int enable_script_debug;                  /* Enable SCRIPT DEBUG, see PROTECTED_ACTION_ALLOWED_* */
     int enable_debug_assert;                  /* Enable debug asserts */
     int debug_client_enforce_reply_list;      /* Force client to always use the reply list */
     int debug_force_free_primary_async;       /* Force freeClient on primary to use async path */
@@ -2243,10 +2260,14 @@ struct valkeyServer {
     _Atomic(int) aof_bio_fsync_errno;          /* Errno of AOF fsync in bio job. */
     aofManifest *aof_manifest;                 /* Used to track AOFs. */
     int aof_disable_auto_gc;                   /* If disable automatically deleting HISTORY type AOFs?
-                                                  default no. (for testings). */
+                                                  default no. */
     _Atomic(int) aof_bio_flush_state;          /* AOF always-fsync BIO-thread flush state. */
     _Atomic(int) aof_bio_flush_errno;          /* Errno of AOF always-fsync BIO-thread flush. */
     _Atomic(off_t) aof_bio_flush_size;         /* Bytes written by the last BIO-thread flush. */
+    _Atomic(uint64_t) aof_bio_flush_checksum;  /* Running checksum after the last BIO-thread flush, if
+                                                * its header has a checksum. */
+    aofHeader aof_bio_flush_hdr;               /* Header fields the last BIO-thread flush was submitted
+                                                * with. Not used by the BIO thread, which has a copy. */
     int bio_aof_offload_enabled;               /* Enable/disable BIO AOF offload
                                                 * and dirty key tracking. */
     long long aof_offload_soft_timeout;        /* ms an offloaded AOF write may take before it is logged
@@ -3093,7 +3114,7 @@ typedef struct scanOptions {
     long count;      /* COUNT option. */
     sds pat;         /* MATCH pattern. */
     long long type;  /* TYPE filter. */
-    int patlen;      /* MATCH pattern length. */
+    size_t patlen;   /* MATCH pattern length. */
     int use_pattern; /* MATCH is active. */
     int only_keys;   /* NOVALUES/NOSCORES option. */
     int input_slot;  /* SLOT option, or -1. */
@@ -3588,7 +3609,7 @@ int sendCurrentOffsetToReplica(client *replica, int dbid);
 int replicaRdbVersion(client *replica);
 /* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
 compressionAlgo replSelectFullSyncCompression(int replica_capa);
-bool isReplicaInCohort(client *replica, int req, int rdbver, compressionAlgo compr);
+bool isReplicaInCohort(client *replica, const replCohortKey *cohort_key);
 void addRdbReplicaToPsyncWait(client *replica);
 void initClientReplicationData(client *c);
 void freeClientReplicationData(client *c);
@@ -3641,6 +3662,9 @@ void aofLoadManifestFromDisk(void);
 void aofOpenIfNeededOnServerStart(void);
 void aofManifestFree(aofManifest *am);
 int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char **err);
+int aofFormatHeader(char *buf, size_t buf_size, const char *payload, size_t payload_len, aofHeader *hdr);
+ssize_t aofWrite(int fd, const char *buf, size_t len);
+ssize_t aofWritev(int fd, struct iovec *iov, int iovcnt);
 int aofParseUint64(const char *s, size_t len, uint64_t *out);
 uint64_t aofChecksumHeader(uint64_t crc, const char *line, size_t linelen, const aofHeader *hdr);
 int aofChecksumBlock(FILE *fp, long long len, char *buf, uint64_t *crc);
@@ -3711,7 +3735,7 @@ int ACLAuthenticateUser(client *c, robj *username, robj *password, robj **err);
 void addAuthErrReply(client *c, robj *err);
 unsigned long ACLGetCommandID(sds cmdname);
 user *ACLGetUserByName(const char *name, size_t namelen);
-int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags, bool is_prefix);
+int ACLUserCheckKeyPerm(user *u, const char *key, size_t keylen, int flags, bool is_prefix);
 int ACLUserCheckChannelPerm(user *u, sds channel, int literal);
 int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int *idxptr);
 int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int flags);
@@ -4232,7 +4256,7 @@ int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResul
 int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
-unsigned short crc16(const char *buf, int len);
+unsigned short crc16(const char *buf, size_t len);
 
 /* Sentinel */
 void initSentinelConfig(void);

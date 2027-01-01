@@ -696,7 +696,7 @@ unsigned long zsetLength(const robj *zobj) {
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) {
         length = zzlLength(objectGetVal(zobj));
     } else if (zobj->encoding == OBJ_ENCODING_BTREE) {
-        length = orderedIndexLength(((const zset *)objectGetVal(zobj))->oi);
+        length = hashtableSize(((const zset *)objectGetVal(zobj))->ht);
     } else {
         serverPanic("Unknown sorted set encoding");
     }
@@ -823,7 +823,7 @@ void zsetConvertToListpackIfNeeded(robj *zobj, size_t maxelelen, size_t totelele
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) return;
     zset *zset = objectGetVal(zobj);
 
-    if (orderedIndexLength(zset->oi) <= server.zset_max_listpack_entries &&
+    if (hashtableSize(zset->ht) <= server.zset_max_listpack_entries &&
         maxelelen <= server.zset_max_listpack_value && lpSafeToAdd(NULL, totelelen)) {
         zsetConvert(zobj, OBJ_ENCODING_LISTPACK);
     }
@@ -1665,7 +1665,7 @@ static unsigned long zuiLength(zsetopsrc *op) {
             return zzlLength(objectGetVal(op->subject));
         } else if (op->encoding == OBJ_ENCODING_BTREE) {
             zset *zs = objectGetVal(op->subject);
-            return orderedIndexLength(zs->oi);
+            return hashtableSize(zs->ht);
         } else {
             serverPanic("Unknown sorted set encoding");
         }
@@ -2299,7 +2299,7 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
     }
 
     if (dstkey) {
-        if (orderedIndexLength(dstzset->oi)) {
+        if (hashtableSize(dstzset->ht)) {
             zsetConvertToListpackIfNeeded(dstobj, maxelelen, totelelen);
             setKey(c, c->db, dstkey, &dstobj, 0);
             notifyKeyspaceEvent(NOTIFY_ZSET, (op == SET_OP_UNION) ? "zunionstore" : (op == SET_OP_INTER ? "zinterstore" : "zdiffstore"),

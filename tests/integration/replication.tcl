@@ -527,10 +527,7 @@ foreach mdl {no yes} dualchannel {no yes} {
             $master config set repl-diskless-sync $mdl
             $master config set repl-diskless-sync-delay 5
             $master config set repl-diskless-sync-max-replicas 3
-            # Forkless cannot serve a dual-channel sync (its RDB channel
-            # has no inline-replication capability), so use forkless only
-            # when dual-channel is off.
-            $master config set forkless-policy [expr {$forkless eq "yes" ? ($dualchannel eq "yes" ? "require-fork" : "prefer-forkless") : "require-fork"}]
+            $master config set forkless-policy [expr {$forkless eq "yes" ? "prefer-forkless" : "require-fork"}]
             set master_host [srv 0 host]
             set master_port [srv 0 port]
             set slaves {}
@@ -550,6 +547,7 @@ foreach mdl {no yes} dualchannel {no yes} {
                             after 5000 ;# wait for some data to accumulate so that we have RDB part for the fork
 
                             $master config set dual-channel-replication-enabled $dualchannel
+                            set loglines [count_log_lines -3]
                             # Send SLAVEOF commands to slaves
                             [lindex $slaves 0] config set dual-channel-replication-enabled $dualchannel
                             [lindex $slaves 1] config set dual-channel-replication-enabled $dualchannel
@@ -613,8 +611,13 @@ foreach mdl {no yes} dualchannel {no yes} {
                             assert {$digest eq $digest0}
                             assert {$digest eq $digest1}
                             assert {$digest eq $digest2}
-                            if {$forkless eq "yes" && $dualchannel eq "no"} {
+                            # A swapdb replica lacks inband-repl, so a socket sync to it forks.
+                            if {$forkless eq "yes" && !($mdl eq "yes" && $sdl eq "swapdb")} {
                                 assert_equal 0 [s -3 total_forks]
+                            }
+                            # A full sync that can't be forkless still uses dual channel.
+                            if {$forkless eq "yes" && $dualchannel eq "yes" && $sdl eq "swapdb"} {
+                                verify_log_message -3 "*Full sync will continue with dedicated RDB channel*" $loglines
                             }
                         }
                    }
@@ -1743,18 +1746,21 @@ test {replica can handle EINTR if use diskless load} {
 } {} {external:skip}
 
 start_server {tags {"repl" "external:skip"}} {
+    # The replica link can be waiting for an RDB, rather than a command reply.
+    # Wait for the expected server log instead of doing an unbounded read.
+    set log_retries [expr {$::valgrind ? 1000 : 100}]
+
     test "replica do not write the reply to the replication link - SYNC (_addReplyToBufferOrList)" {
         set rd [valkey_deferring_client]
+        test_defer_fail [list catch [list $rd close]]
         set lines [count_log_lines 0]
 
         $rd sync
         $rd ping
-        catch {$rd read} e
-        if {$::verbose} { puts "SYNC _addReplyToBufferOrList: $e" }
-        assert_equal "PONG" [r ping]
 
         # Check we got the warning logs about the PING command.
-        verify_log_message 0 "*Replica generated a reply to command 'ping', disconnecting it: *" $lines
+        wait_for_log_messages 0 {"*Replica generated a reply to command 'ping', disconnecting it: *"} $lines $log_retries 100
+        assert_equal "PONG" [r ping]
 
         $rd close
         waitForBgsave r
@@ -1762,16 +1768,15 @@ start_server {tags {"repl" "external:skip"}} {
 
     test "replica do not write the reply to the replication link - SYNC (addReplyDeferredLen)" {
         set rd [valkey_deferring_client]
+        test_defer_fail [list catch [list $rd close]]
         set lines [count_log_lines 0]
 
         $rd sync
         $rd xinfo help
-        catch {$rd read} e
-        if {$::verbose} { puts "SYNC addReplyDeferredLen: $e" }
-        assert_equal "PONG" [r ping]
 
         # Check we got the warning logs about the XINFO HELP command.
-        verify_log_message 0 "*Replica generated a reply to command 'xinfo|help', disconnecting it: *" $lines
+        wait_for_log_messages 0 {"*Replica generated a reply to command 'xinfo|help', disconnecting it: *"} $lines $log_retries 100
+        assert_equal "PONG" [r ping]
 
         $rd close
         waitForBgsave r
@@ -1779,17 +1784,16 @@ start_server {tags {"repl" "external:skip"}} {
 
     test "replica do not write the reply to the replication link - PSYNC (_addReplyToBufferOrList)" {
         set rd [valkey_deferring_client]
+        test_defer_fail [list catch [list $rd close]]
         set lines [count_log_lines 0]
 
         $rd psync replicationid -1
         assert_match {FULLRESYNC * *} [$rd read]
         $rd get foo
-        catch {$rd read} e
-        if {$::verbose} { puts "PSYNC _addReplyToBufferOrList: $e" }
-        assert_equal "PONG" [r ping]
 
         # Check we got the warning logs about the GET command.
-        verify_log_message 0 "*Replica generated a reply to command 'get', disconnecting it: *" $lines
+        wait_for_log_messages 0 {"*Replica generated a reply to command 'get', disconnecting it: *"} $lines $log_retries 100
+        assert_equal "PONG" [r ping]
         verify_log_message 0 "*== CRITICAL == This primary is sending an error to its replica: *" $lines
         verify_log_message 0 "*Replica can't interact with the keyspace*" $lines
 
@@ -1799,17 +1803,16 @@ start_server {tags {"repl" "external:skip"}} {
 
     test "replica do not write the reply to the replication link - PSYNC (addReplyDeferredLen)" {
         set rd [valkey_deferring_client]
+        test_defer_fail [list catch [list $rd close]]
         set lines [count_log_lines 0]
 
         $rd psync replicationid -1
         assert_match {FULLRESYNC * *} [$rd read]
         $rd slowlog get
-        catch {$rd read} e
-        if {$::verbose} { puts "PSYNC addReplyDeferredLen: $e" }
-        assert_equal "PONG" [r ping]
 
         # Check we got the warning logs about the SLOWLOG GET command.
-        verify_log_message 0 "*Replica generated a reply to command 'slowlog|get', disconnecting it: *" $lines
+        wait_for_log_messages 0 {"*Replica generated a reply to command 'slowlog|get', disconnecting it: *"} $lines $log_retries 100
+        assert_equal "PONG" [r ping]
 
         $rd close
         waitForBgsave r
@@ -1819,19 +1822,21 @@ start_server {tags {"repl" "external:skip"}} {
         test "Error sent to replica is logged with hide-user-data-from-log $hide" {
             r config set hide-user-data-from-log $hide
             set rd [valkey_deferring_client]
+            test_defer_fail [list catch [list $rd close]]
             set lines [count_log_lines 0]
 
             $rd psync replicationid -1
             assert_match {FULLRESYNC * *} [$rd read]
             $rd notacommand secretvalue
-            catch {$rd read} e
-            assert_equal "PONG" [r ping]
-
             if {$hide} {
-                verify_log_message 0 "*== CRITICAL == This primary is sending an error to its replica: '\\*redacted\\*'*" $lines
-                verify_no_log_message 0 "*secretvalue*" $lines
+                set pattern "*== CRITICAL == This primary is sending an error to its replica: '\\*redacted\\*'*"
             } else {
-                verify_log_message 0 "*== CRITICAL == This primary is sending an error to its replica: *secretvalue*" $lines
+                set pattern "*== CRITICAL == This primary is sending an error to its replica: *secretvalue*"
+            }
+            wait_for_log_messages 0 [list $pattern] $lines $log_retries 100
+            assert_equal "PONG" [r ping]
+            if {$hide} {
+                verify_no_log_message 0 "*secretvalue*" $lines
             }
 
             $rd close
@@ -2248,7 +2253,7 @@ start_server {tags {"repl external:skip tls:skip"} overrides {save {} forkless-i
     test "Functions-only full sync falls back to fork" {
         set loglines [count_log_lines 0]
         set forks [s total_forks]
-        set replica [socket [srv 0 host] [srv 0 port]]
+        set replica [::valkey::valkey_connect [srv 0 host] [srv 0 port]]
         fconfigure $replica -translation binary
         foreach cmd {
             {REPLCONF capa eof capa psync2 capa inband-repl}
@@ -2285,7 +2290,7 @@ start_server {tags {"repl external:skip tls:skip"} overrides {save {} forkless-i
 
     test "Full sync without inline replication support counts its fork fallback reason" {
         set loglines [count_log_lines 0]
-        set replica [socket $primary_host $primary_port]
+        set replica [::valkey::valkey_connect $primary_host $primary_port]
         fconfigure $replica -translation binary
         puts -nonewline $replica "REPLCONF capa eof capa psync2\r\n"
         flush $replica
@@ -2345,7 +2350,7 @@ start_server {tags {"repl external:skip tls:skip"} overrides {forkless-infrastru
     test "Forkless disk-based full sync is used for a replica without inline-replication support" {
         set loglines [count_log_lines 0]
         set forks_before [s total_forks]
-        set s [socket [srv 0 host] [srv 0 port]]
+        set s [::valkey::valkey_connect [srv 0 host] [srv 0 port]]
         fconfigure $s -translation binary
         foreach cmd [list "REPLCONF capa eof capa psync2" "REPLCONF version [s valkey_version]"] {
             puts -nonewline $s "$cmd\r\n"

@@ -1562,10 +1562,12 @@ static void rewriteConfigAclOption(struct rewriteConfigState *state, const char 
         int count;
         sds *tokens = sdssplitlen(rules, sdslen(rules), " ", 1, &count);
         sds line = sdsnew(directive);
+        int in_selectors = 0;
         for (int i = 0; i < count; i++) {
             if (sdslen(tokens[i]) == 0) continue;
             line = sdscatlen(line, " ", 1);
-            if (strchr(tokens[i], '"') || strchr(tokens[i], '\''))
+            if (i > 0 && tokens[i][0] == '(') in_selectors = 1;
+            if (!in_selectors && (strchr(tokens[i], '"') || strchr(tokens[i], '\'')))
                 line = sdscatrepr(line, tokens[i], sdslen(tokens[i]));
             else
                 line = sdscatsds(line, tokens[i]);

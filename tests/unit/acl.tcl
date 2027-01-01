@@ -1891,3 +1891,25 @@ start_server {tags {"acl external:skip"}} {
         assert_equal $before [r ACL LIST]
     }
 }
+
+set server_path [tmpdir "server.acl-selector-load"]
+set fd [open [file join $server_path "user.acl"] w]
+puts $fd "user alice on nopass (~a'b +get)"
+close $fd
+start_server [list overrides [list "dir" $server_path "aclfile" "user.acl"] tags {"acl external:skip"}] {
+    test {ACL file with a selector that does not tokenize still loads} {
+        assert_equal OK [r ACL LOAD]
+        set selectors [dict get [r ACL GETUSER alice] selectors]
+        assert_equal 1 [llength $selectors]
+        assert_equal "" [dict get [lindex $selectors 0] keys]
+        assert_equal "-@all" [dict get [lindex $selectors 0] commands]
+    }
+}
+
+start_server {tags {"acl external:skip"}} {
+    test {CONFIG REWRITE leaves selector words as ACL LIST shows them} {
+        r ACL SETUSER selector-user {(~"a'b" +get)}
+        r CONFIG REWRITE
+        assert_equal 1 [count_message_lines [srv 0 config_file] {(~a'b }]
+    }
+}

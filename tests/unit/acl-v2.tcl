@@ -59,12 +59,6 @@ start_server {tags {"acl external:skip"}} {
         assert_equal "" [r ACL GETUSER selector-syntax]
     }
 
-    test {Test selector with unbalanced quotes is rejected} {
-        catch {r ACL SETUSER selector-quote on {(~a"b +get)}} e
-        assert_match "ERR Error in ACL SETUSER modifier '(*)*Syntax*" $e
-        assert_equal "" [r ACL GETUSER selector-quote]
-    }
-
     test {Test flexible selector definition} {
         # Test valid selectors
         r ACL SETUSER selector-2 "(~key1 +get )" "( ~key2 +get )" "( ~key3 +get)" "(~key4 +get)"

@@ -556,7 +556,7 @@ static void featureSearchSIMD_avx2(char features[FEATURE_SIZE][FEATURE_ROW_SIZE]
     uint64_t ge_mask = valid_mask;
     uint64_t le_mask = valid_mask;
 
-    for (int row = 0; row < FEATURE_SIZE && (ge_mask || le_mask); row++) {
+    for (int row = 0; row < FEATURE_SIZE && (ge_mask & le_mask); row++) {
         /* Bias target to match pre-biased features */
         __m256i target_biased = _mm256_set1_epi8((char)(target[row] ^ FEATURE_BIAS));
         uint64_t gt_this = 0, lt_this = 0;
@@ -590,7 +590,7 @@ static void featureSearchSIMD_sse2(char features[FEATURE_SIZE][FEATURE_ROW_SIZE]
     uint64_t ge_mask = valid_mask;
     uint64_t le_mask = valid_mask;
 
-    for (int row = 0; row < FEATURE_SIZE && (ge_mask || le_mask); row++) {
+    for (int row = 0; row < FEATURE_SIZE && (ge_mask & le_mask); row++) {
         /* Bias target to match pre-biased features */
         __m128i target_biased = _mm_set1_epi8((char)(target[row] ^ FEATURE_BIAS));
         uint64_t gt_this = 0, lt_this = 0;
@@ -865,7 +865,8 @@ static insertResult subtreeInsert(fbtreeIndex *fbt, node *n, sds string, Travers
             parent->child_sizes[child_idx]++;
             parent->child_num_items[child_idx] = parent->children[child_idx]->num_items;
             /* subtree root did not split, so no new child node to deal with */
-            bool parent_anchor_changed = (child_idx == parent->header.num_items - 1);
+            bool parent_anchor_changed =
+                (child_insert_result.updated_anchor != NULL) && (child_idx == parent->header.num_items - 1);
             insertResult result = {
                 .updated_anchor = parent_anchor_changed ? parent->anchors[child_idx] : NULL,
                 .inserted_item = child_insert_result.inserted_item,
@@ -1168,8 +1169,8 @@ static deleteResult subtreeDeleteItem(fbtreeIndex *fbt, node *n, const_sds item)
     inner->child_num_items[index] = inner->children[index]->num_items;
 
     sds updated_anchor = NULL;
-    if (child_result.updated_anchor || index >= inner->header.num_items) {
-        updated_anchor = inner->anchors[inner->header.num_items - 1];
+    if (child_result.updated_anchor && index == inner->header.num_items - 1) {
+        updated_anchor = child_result.updated_anchor;
     }
     maybeCompactLeaves(fbt, inner);
 
@@ -1250,8 +1251,8 @@ static deleteResult subtreePop(fbtreeIndex *fbt, node *n, TraversalHint hint, bo
     inner->child_num_items[index] = inner->children[index]->num_items;
 
     sds updated_anchor = NULL;
-    if (child_result.updated_anchor || index >= inner->header.num_items) {
-        updated_anchor = inner->anchors[inner->header.num_items - 1];
+    if (child_result.updated_anchor && index == inner->header.num_items - 1) {
+        updated_anchor = child_result.updated_anchor;
     }
     maybeCompactLeaves(fbt, inner);
 

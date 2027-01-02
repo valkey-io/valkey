@@ -1502,6 +1502,7 @@ void enterExecutionUnit(int update_cached_time, ustime_t us) {
 }
 
 void exitExecutionUnit(void) {
+    if (unlikely(server.forkless_infrastructure_enabled)) bgIteration_exitExecutionUnit();
     --server.execution_nesting;
 }
 

@@ -346,6 +346,10 @@ void bgIteration_updateDbEntryPtr(dbEntry *old_entry, dbEntry *new_entry);
 bool bgIteration_blockClientIfRequired(client *c);
 
 
+/* Stop recording a command's insertions when its execution unit exits. */
+void bgIteration_exitExecutionUnit(void);
+
+
 /* After execution of a write command, the Valkey main thread must provide the command to iterators
  * which are interested in the replication feed.  It is required that all commands have been passed
  * through bgIteration_blockClientIfRequired(), however, it is permitted that the command can be

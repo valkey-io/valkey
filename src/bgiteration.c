@@ -304,7 +304,7 @@ typedef struct bgNewKey {
 
 typedef struct {
     bgNewKey *previous_keys;
-    int execution_nesting;
+    int execution_nesting; // -1 once the command procedure's unit has exited
     bool replicate;
 } bgCallState;
 
@@ -1686,6 +1686,21 @@ static void saveCallState(bool fromParent) {
         state->replicate = replicate;
         state->previous_keys = it->new_keys;
         state->execution_nesting = server.execution_nesting + 1;
+    }
+}
+
+
+void bgIteration_exitExecutionUnit(void) {
+    if (!firstWriteDepth || server.in_call < firstWriteDepth) return;
+
+    /* A result listener can re-enter at the same nesting before call() propagates.
+     * Retire only the exiting procedure. Its caller may still add keys when it resumes. */
+    listIter li;
+    listNode *node;
+    listRewind(allIterators, &li);
+    while ((node = listNext(&li)) != NULL) {
+        bgCallState *state = currentCallState(listNodeValue(node));
+        if (state && state->execution_nesting == server.execution_nesting) state->execution_nesting = -1;
     }
 }
 

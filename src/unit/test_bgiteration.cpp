@@ -3211,20 +3211,32 @@ TEST_F(BgIterationTest, delayedDeletesRememberEachExpeditedKey) {
 TEST_F(BgIterationTest, builtinLeavesCallbackCreationsInSnapshot) {
     simpleDelItem(5);
     simpleDelItem(6);
+    simpleDelItem(7);
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
                                                   iteratorCleanupFn, PRIVDATA);
     expectReadKeySequence(it, 0, 1);
     c = getWriteClient(0, "after");
     simulateUnblockedWrite_inCall(c);
+    enterExecutionUnit(0, 0); // SET
+    robj *value = dupStringObject(c->argv[2]);
+    setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+    // Keyspace notification dispatch and its module listener each enter a unit.
+    enterExecutionUnit(0, 0);
+    enterExecutionUnit(0, 0);
     client *child = getModuleWriteClient(7);
     simulateUnblockedWrite_inCall(child);
+    enterExecutionUnit(0, 0);
     addKeyToDb(0, "H0", "nested");
-    server.in_call--;
-    // A direct OpenKey/StringSet in a keyspace notification has no child call().
-    enterExecutionUnit(0, 0);
-    enterExecutionUnit(0, 0);
-    addKeyToDb(0, "H1", "direct");
     exitExecutionUnit();
+    server.in_call--;
+    addKeyToDb(0, "H2", "direct"); // OpenKey/StringSet without a child call().
+    exitExecutionUnit();
+    exitExecutionUnit();
+    exitExecutionUnit(); // SET returns before its result listener runs.
+    enterExecutionUnit(0, 0);
+    addKeyToDb(0, "H1", "result");
+    client *effect = getWriteClient(6, "result");
+    alsoPropagateModule(0, effect->argv, effect->argc, PROPAGATE_REPL, -1);
     exitExecutionUnit();
     bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
     server.in_call--;
@@ -3232,8 +3244,55 @@ TEST_F(BgIterationTest, builtinLeavesCallbackCreationsInSnapshot) {
     expectReadReplication(it, c);
     expectReadKeySequence(it, 3, 4);
     expectReadKey(it, 5, "nested");
-    expectReadKey(it, 6, "direct");
+    expectReadKey(it, 6, "result");
+    expectReadKey(it, 7, "direct");
+    freeTestClient(effect);
     freeTestClient(child);
+    expectAnythingCleanup(it);
+}
+
+TEST_F(BgIterationTest, outerCommandResumesAfterNestedResultListener) {
+    simpleDelItem(5);
+    simpleDelItem(6);
+    simpleDelItem(7);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, 1);
+    c = getMultiClient("MSET H0 first H2 last");
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    enterExecutionUnit(0, 0); // MSET
+    addKeyToDb(0, "H0", "first");
+
+    // A notification on H0 issues a nested SET on the already-sent B0.
+    enterExecutionUnit(0, 0);
+    enterExecutionUnit(0, 0);
+    client *nested = getWriteClient(0, "after");
+    simulateUnblockedWrite_inCall(nested);
+    enterExecutionUnit(0, 0);
+    robj *value = dupStringObject(nested->argv[2]);
+    setKey(nested, nested->db, nested->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+    exitExecutionUnit();
+    enterExecutionUnit(0, 0); // Result listener reuses the nested SET's depth.
+    addKeyToDb(0, "H1", "result");
+    exitExecutionUnit();
+    bgIteration_handleCommandReplication(0, nested->cmd, nested->argc, nested->argv, 0);
+    server.in_call--;
+    exitExecutionUnit();
+    exitExecutionUnit();
+
+    addKeyToDb(0, "H2", "last");
+    exitExecutionUnit();
+    bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
+    server.in_call--;
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, nested);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 4);
+    expectReadKey(it, 6, "result"); // MSET supplies H0 and H2.
+    expectReadKey(it, 8);
+    freeTestClient(nested);
     expectAnythingCleanup(it);
 }
 

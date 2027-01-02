@@ -766,7 +766,11 @@ void debugCommand(client *c) {
 
         sds s = sdsempty();
         s = sdscatprintf(s, "Value at:%p refcount:%d encoding:%s", (void *)val, val->refcount, strenc);
-        if (!fast) s = sdscatprintf(s, " serializedlength:%zu", rdbSavedObjectLen(val, c->argv[2], c->db->id));
+        /* rdbSavedObjectLen() can't handle a module type without rdb_save. */
+        if (!fast &&
+            (objectGetType(val) != OBJ_MODULE || ((moduleValue *)objectGetVal(val))->type->rdb_save != NULL)) {
+            s = sdscatprintf(s, " serializedlength:%zu", rdbSavedObjectLen(val, c->argv[2], c->db->id));
+        }
         /* Either lru or lfu field could work correctly which depends on server.maxmemory_policy. */
         if (lrulfu_isUsingLFU()) {
             s = sdscatprintf(s, " lfu_freq:%u lfu_access_time_minutes:%u", objectGetLFUFrequency(val), val->lru >> 8);

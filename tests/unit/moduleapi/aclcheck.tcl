@@ -182,6 +182,39 @@ start_server {tags {"modules acl"}} {
         r acl setuser default on nopass ~* &* +@all alldbs
     }
 
+    test {module SelectDb inside MULTI updates the transaction DB} {
+        test_defer {r flushall}
+        r acl setuser testuser on nopass +@all ~* resetdbs db=1,9
+        test_defer {r acl deluser testuser}
+        set rd [valkey_client]
+        test_defer [list $rd close]
+        $rd auth testuser pass
+
+        $rd multi
+        $rd aclcheck.selectdb 1
+        $rd set dbkey val
+        assert_equal {1 OK} [$rd exec]
+        assert_equal val [$rd get dbkey]
+
+        # Switching to a DB the user cannot access denies later queued commands
+        r acl setuser testuser resetdbs db=1
+        $rd multi
+        $rd aclcheck.selectdb 9
+        $rd set dbkey val
+        catch {$rd exec} e
+        assert_match {*NOPERM*} $e
+        assert_equal 0 [r exists dbkey]
+
+        # A failed SelectDb leaves the transaction DB unchanged
+        r acl setuser testuser resetdbs db=9
+        $rd multi
+        $rd aclcheck.selectdb 100
+        $rd set dbkey val
+        catch {$rd exec} e
+        assert_match {*invalid dbid*} $e
+        assert_equal val [r get dbkey]
+    } {} {needs:select}
+
     test {test blocking of Commands outside of OnLoad} {
         assert_equal [r block.commands.outside.onload] OK
     }

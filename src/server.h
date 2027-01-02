@@ -549,6 +549,7 @@ enum {
 #define TLS_CLIENT_AUTH_NO 0
 #define TLS_CLIENT_AUTH_YES 1
 #define TLS_CLIENT_AUTH_OPTIONAL 2
+#define TLS_CLIENT_AUTH_CLUSTER_BUS 3 /* Like yes, accepted on the cluster bus. Not a config value. */
 
 /* TLS Client Certificate Authentication */
 #define TLS_CLIENT_FIELD_OFF 0

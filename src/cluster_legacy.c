@@ -2117,7 +2117,7 @@ void clusterAcceptHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
     int cport, cfd;
     int max = server.tls_cluster ? server.max_new_tls_conns_per_cycle : server.max_new_conns_per_cycle;
     char cip[NET_IP_STR_LEN];
-    int require_auth = TLS_CLIENT_AUTH_YES;
+    int require_auth = TLS_CLIENT_AUTH_CLUSTER_BUS;
     UNUSED(el);
     UNUSED(mask);
     UNUSED(privdata);

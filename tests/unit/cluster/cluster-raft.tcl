@@ -514,6 +514,42 @@ test "Raft: CLUSTER FORGET of a live node must not reappear via HELLO" {
     }
 }
 
+test "Raft: a node removed while it was down learns it when it comes back" {
+    start_multiple_servers 3 {overrides {cluster-enabled yes cluster-protocol raft cluster-require-full-coverage no}} {
+        raft_form_cluster 3 3
+        set id [R 2 CLUSTER MYID]
+        catch {R 2 SHUTDOWN NOSAVE}
+        wait_for_condition 100 50 {
+            ![process_is_alive [srv -2 pid]]
+        } else {
+            fail "Node 2 didn't stop"
+        }
+        assert_equal OK [R 0 CLUSTER FORGET $id]
+        restart_server -2 true false
+
+        # Same state as after applying its own NODE_FORGET.
+        wait_for_condition 100 50 {
+            [CI 2 cluster_raft_role] eq "learner" &&
+            [CI 2 cluster_known_nodes] == 1 &&
+            [CI 2 cluster_state] eq "ok"
+        } else {
+            fail "The node didn't learn that it was removed: [R 2 CLUSTER INFO]"
+        }
+
+        # MEET fails in both directions until the node is reset.
+        assert_error "*removed from its cluster*CLUSTER RESET*" {
+            R 2 CLUSTER MEET [srv 0 host] [srv 0 port]
+        }
+        assert_error "*removed from its cluster*CLUSTER RESET*" {
+            R 0 CLUSTER MEET [srv -2 host] [srv -2 port]
+        }
+        assert_equal OK [R 2 CLUSTER RESET]
+        assert_equal OK [R 0 CLUSTER MEET [srv -2 host] [srv -2 port]]
+        raft_wait_for_same_cluster_id {0 1 2}
+        wait_for_raft_cluster_size 3
+    }
+}
+
 test "Raft: replica reconnects after its primary restarts on new ports" {
     set overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1500}
     start_multiple_servers 4 [list overrides $overrides] {

@@ -51,6 +51,11 @@ JOINED <cluster-id>
     its cluster ID, since its peers got its old one in HELLO or HI
     (see Cluster ID).
 
+REMOVED <term>
+    Sent by the leader after HI: "You were removed from my cluster."
+    The receiver handles it like its own NODE_FORGET, if the term is at
+    least as high as its own (see Removed while disconnected).
+
 AE <leader-id> <term> <prev-log-idx> <prev-log-term> <commit> <round> <count>
     AppendEntries. Carries log entries from leader to followers.
     Followed by <count> entry lines: <term> <type> <data>.
@@ -453,6 +458,23 @@ A node that isn't in a fresh cluster may still be in another cluster's log,
 e.g. after MEETing two clusters, so it needs CLUSTER RESET before it can
 join another cluster, as in etcd and KRaft. A node removed with NODE_FORGET
 is in that state: it rejects MEET until CLUSTER RESET.
+
+#### Removed while disconnected
+
+A node that is removed while it's down or partitioned never gets its own
+NODE_FORGET. The leader tells it with REMOVED when it connects again. It
+doesn't hear from a leader that joined after it was removed, since it only
+connects to the peers it knows.
+
+Only the leader can tell such a node from one that has just joined: a node
+that has the leader's cluster ID but isn't in its log was removed. A new
+leader first applies the entries of earlier terms, since there may be a
+NODE_JOIN among them.
+
+With either REMOVED or NODE_FORGET, the node keeps its log and its vote. The
+leader may have counted its ack, and a member that hasn't applied the removal
+yet may still ask for its vote, or become the leader. The node still acks the
+entries it gets from it, but doesn't apply them.
 
 ### Two singletons meeting
 

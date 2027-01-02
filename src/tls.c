@@ -1881,11 +1881,20 @@ static int connTLSConnect(connection *conn_,
     return C_OK;
 }
 
+/* Fail I/O on a connection whose SSL object was already freed by close or shutdown. */
+static int connTLSClosedIOError(tls_connection *conn) {
+    conn->c.last_errno = EBADF;
+    if (conn->c.state == CONN_STATE_CONNECTED) conn->c.state = CONN_STATE_ERROR;
+    errno = EBADF;
+    return -1;
+}
+
 static int connTLSWrite(connection *conn_, const void *data, size_t data_len) {
     tls_connection *conn = (tls_connection *)conn_;
     int ret;
 
     if (conn->c.state != CONN_STATE_CONNECTED) return -1;
+    if (!conn->ssl) return connTLSClosedIOError(conn);
     if (server.debug_force_tls_write_error) {
         conn->last_failed_write_data_len = data_len;
         conn->flags &= ~(TLS_CONN_FLAG_WRITE_WANT_READ | TLS_CONN_FLAG_READ_WANT_WRITE);
@@ -1976,6 +1985,7 @@ static int connTLSRead(connection *conn_, void *buf, size_t buf_len) {
     int ret;
 
     if (conn->c.state != CONN_STATE_CONNECTED) return -1;
+    if (!conn->ssl) return connTLSClosedIOError(conn);
     ERR_clear_error();
     ret = SSL_read(conn->ssl, buf, buf_len);
     updateSSLPendingFlag(conn);
@@ -2048,6 +2058,7 @@ static int connTLSBlockingConnect(connection *conn_, const char *addr, int port,
 
 static ssize_t connTLSSyncWrite(connection *conn_, char *ptr, ssize_t size, long long timeout) {
     tls_connection *conn = (tls_connection *)conn_;
+    if (!conn->ssl) return connTLSClosedIOError(conn);
     int blocking = isBlocking(conn);
     setBlockingTimeout(conn, timeout);
     SSL_clear_mode(conn->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
@@ -2067,6 +2078,7 @@ static ssize_t connTLSSyncWrite(connection *conn_, char *ptr, ssize_t size, long
 
 static ssize_t connTLSSyncRead(connection *conn_, char *ptr, ssize_t size, long long timeout) {
     tls_connection *conn = (tls_connection *)conn_;
+    if (!conn->ssl) return connTLSClosedIOError(conn);
     int blocking = isBlocking(conn);
     setBlockingTimeout(conn, timeout);
     ERR_clear_error();
@@ -2085,6 +2097,7 @@ static ssize_t connTLSSyncRead(connection *conn_, char *ptr, ssize_t size, long 
 
 static ssize_t connTLSSyncReadLine(connection *conn_, char *ptr, ssize_t size, long long timeout) {
     tls_connection *conn = (tls_connection *)conn_;
+    if (!conn->ssl) return connTLSClosedIOError(conn);
     ssize_t nread = 0;
 
     int blocking = isBlocking(conn);

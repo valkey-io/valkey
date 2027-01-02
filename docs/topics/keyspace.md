@@ -24,7 +24,9 @@ A few other rules about keys:
 * Try to stick with a schema. For instance "object-type:id" is a good
   idea, as in "user:1000". Dots or dashes are often used for multi-word
   fields, as in "comment:4321:reply.to" or "comment:4321:reply-to".
-* The maximum allowed key size is 512 MB.
+* The maximum allowed key size is 512 MB by default.
+  The `proto-max-bulk-len` configuration directive controls this limit.
+  Setting `proto-max-bulk-len` above the default is untested, so do so at your own risk.
 
 ## Altering and querying the key space
 

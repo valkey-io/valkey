@@ -6,8 +6,10 @@ description: >
 
 Bitmaps are not an actual data type, but a set of bit-oriented operations
 defined on the String type which is treated like a bit vector.
-Since strings are binary safe blobs and their maximum length is 512 MB,
+Since strings are binary safe blobs and their maximum length is 512 MB by default,
 they are suitable to set up to 2^32 different bits.
+The `proto-max-bulk-len` configuration directive controls the maximum length.
+Setting `proto-max-bulk-len` above the default is untested, so do so at your own risk.
 
 You can perform bitwise operations on one or more strings.
 Some examples of bitmap use cases include:

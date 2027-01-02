@@ -489,3 +489,200 @@ TEST(SpaceSaving, FrozenDurationIsTheRealSpanIncludingRotationLag) {
 
     spaceSavingManagerRelease(m);
 }
+
+/* ---------------------------------------------------------------------------
+ * Eviction key buffer reuse: shrinking from oversized (> 256 B) keys to short
+ * keys, reusing equal-length short (SDS_TYPE_5) buffers, growing from short to
+ * long keys, and binary keys with embedded NUL bytes.
+ * --------------------------------------------------------------------------*/
+TEST(SpaceSaving, EvictionReusesAndCapsKeyBuffersIncludingBinaryKeys) {
+    spaceSavingManager *m = spaceSavingManagerCreate(2, WINDOW_US, 0);
+    ASSERT_NE(m, (spaceSavingManager *)NULL);
+
+    char long_buf_a[512];
+    char long_buf_b[512];
+    char long_buf_c[512];
+    memset(long_buf_a, 'A', sizeof(long_buf_a));
+    memset(long_buf_b, 'B', sizeof(long_buf_b));
+    memset(long_buf_c, 'C', sizeof(long_buf_c));
+
+    sds long_a = sdsnewlen(long_buf_a, sizeof(long_buf_a));
+    sds long_b = sdsnewlen(long_buf_b, sizeof(long_buf_b));
+    sds long_c = sdsnewlen(long_buf_c, sizeof(long_buf_c));
+
+    /* Fill both slots with > 256 B keys, then evict both with short keys. */
+    recordSpaceSavingManagerSample(m, long_a, 0);
+    recordSpaceSavingManagerSample(m, long_b, 0);
+    recordName(m, "short1", 0);
+    recordName(m, "short2", 0);
+
+    uint64_t now = freezeOnce(m, 0);
+    ASSERT_EQ(spaceSavingManagerCount(m), 2);
+    for (int i = 0; i < 2; i++) {
+        sds key = NULL;
+        spaceSavingManagerAt(m, i, &key, NULL, NULL, NULL);
+        ASSERT_NE(key, (sds)NULL);
+        EXPECT_EQ(sdslen(key), 6u);
+        EXPECT_TRUE(memcmp(key, "short1", 6) == 0 || memcmp(key, "short2", 6) == 0);
+    }
+
+    /* Next window: equal-length SDS_TYPE_5 reuse, growth to > 256 B, and binary
+     * key with embedded NULs. */
+    recordName(m, "short1", 0);
+    recordName(m, "short2", 0);
+    recordName(m, "aaaa11", 0);
+    recordName(m, "bbbb22", 0);
+
+    /* Keep long_c hot so it stays while the other slot takes the binary key. */
+    recordSpaceSavingManagerSample(m, long_c, 0);
+    recordSpaceSavingManagerSample(m, long_c, 0);
+    recordSpaceSavingManagerSample(m, long_c, 0);
+
+    const char bin_raw[11] = {'b', 'i', 'n', '\0', 'k', 'e', 'y', '\0', 'e', 'n', 'd'};
+    sds bin_key = sdsnewlen(bin_raw, sizeof(bin_raw));
+    recordSpaceSavingManagerSample(m, bin_key, 0);
+
+    now = freezeOnce(m, now);
+    ASSERT_EQ(spaceSavingManagerCount(m), 2);
+
+    int saw_long_c = 0;
+    int saw_bin = 0;
+    for (int i = 0; i < 2; i++) {
+        sds key = NULL;
+        spaceSavingManagerAt(m, i, &key, NULL, NULL, NULL);
+        ASSERT_NE(key, (sds)NULL);
+        if (sdslen(key) == sizeof(long_buf_c) && memcmp(key, long_buf_c, sizeof(long_buf_c)) == 0) {
+            saw_long_c = 1;
+        } else if (sdslen(key) == sizeof(bin_raw) && memcmp(key, bin_raw, sizeof(bin_raw)) == 0) {
+            saw_bin = 1;
+        }
+    }
+    EXPECT_EQ(saw_long_c, 1);
+    EXPECT_EQ(saw_bin, 1);
+
+    sdsfree(bin_key);
+    sdsfree(long_c);
+    sdsfree(long_b);
+    sdsfree(long_a);
+    spaceSavingManagerRelease(m);
+}
+
+/* ---------------------------------------------------------------------------
+ * Recording into the live window after RemoveIf rebuilt its buckets and hash
+ * table: exercises count=1 bucket prepend when head_bucket.count > 1, hits on
+ * retained keys, and evictions once capacity fills again.
+ * --------------------------------------------------------------------------*/
+static int dropBorD(sds key, int dbid, void *arg) {
+    (void)dbid;
+    (void)arg;
+    return strcmp(key, "b") == 0 || strcmp(key, "d") == 0;
+}
+
+TEST(SpaceSaving, RecordAfterRemoveIfOnLiveWindow) {
+    const int k = 4;
+    spaceSavingManager *m = spaceSavingManagerCreate(k, WINDOW_US, 0);
+    ASSERT_NE(m, (spaceSavingManager *)NULL);
+
+    /* Fill all 4 slots with counts >= 2 so the smallest bucket has count 2. */
+    for (int i = 0; i < 5; i++) recordName(m, "a", 0);
+    for (int i = 0; i < 4; i++) recordName(m, "b", 0);
+    for (int i = 0; i < 3; i++) recordName(m, "c", 0);
+    for (int i = 0; i < 2; i++) recordName(m, "d", 0);
+
+    /* Purge two keys; remaining keys ("a"=5, "c"=3) have head_bucket.count == 3. */
+    spaceSavingManagerRemoveIf(m, dropBorD, NULL);
+
+    /* Continue recording on the rebuilt live window: new count=1 inserts, hits
+     * on surviving keys, and evictions past capacity. */
+    const char *post_names[12] = {"a", "c", "e", "f", "g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7"};
+    int true_counts[12] = {5, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    recordName(m, "e", 0);
+    true_counts[2]++;
+    recordName(m, "f", 0);
+    true_counts[3]++;
+    for (int i = 0; i < 3; i++) {
+        recordName(m, "a", 0);
+        true_counts[0]++;
+    }
+    recordName(m, "c", 0);
+    true_counts[1]++;
+    for (int i = 4; i < 12; i++) {
+        recordName(m, post_names[i], 0);
+        true_counts[i]++;
+    }
+    recordName(m, "f", 0);
+    true_counts[3]++;
+
+    freezeOnce(m, 0);
+    int n = spaceSavingManagerCount(m);
+    ASSERT_EQ(n, k);
+
+    /* Verify no duplicate keys, purged keys are absent, and error bands hold. */
+    sds seen[4] = {NULL, NULL, NULL, NULL};
+    for (int i = 0; i < n; i++) {
+        sds key = NULL;
+        int db = 0;
+        uint64_t count = 0, error = 0;
+        spaceSavingManagerAt(m, i, &key, &db, &count, &error);
+        ASSERT_NE(key, (sds)NULL);
+        EXPECT_EQ(db, 0);
+        EXPECT_NE(strcmp(key, "b"), 0);
+        EXPECT_NE(strcmp(key, "d"), 0);
+        for (int p = 0; p < i; p++) {
+            EXPECT_NE(sdscmp(seen[p], key), 0) << "duplicate key " << key;
+        }
+        seen[i] = key;
+
+        int idx = -1;
+        for (int j = 0; j < 12; j++) {
+            if (strcmp(key, post_names[j]) == 0) idx = j;
+        }
+        ASSERT_NE(idx, -1) << "unexpected key " << key;
+        uint64_t truth = (uint64_t)true_counts[idx];
+        EXPECT_LE(error, count);
+        EXPECT_LE(count - error, truth);
+        EXPECT_GE(count, truth);
+    }
+
+    spaceSavingManagerRelease(m);
+}
+
+/* ---------------------------------------------------------------------------
+ * K == 1 boundary: the sole slot is evicted on every miss and its count always
+ * equals the total number of samples recorded in the window.
+ * --------------------------------------------------------------------------*/
+TEST(SpaceSaving, CapacityOneTracksTotalAcrossEvictions) {
+    EXPECT_EQ(spaceSavingManagerCreate(0, WINDOW_US, 0), (spaceSavingManager *)NULL);
+
+    spaceSavingManager *m = spaceSavingManagerCreate(1, WINDOW_US, 0);
+    ASSERT_NE(m, (spaceSavingManager *)NULL);
+
+    uint64_t total = 0;
+    for (int i = 0; i < 25; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "k:%d", i);
+        recordName(m, buf, 0);
+        total++;
+        if (i == 5 || i == 24) {
+            recordName(m, buf, 0);
+            total++;
+        }
+    }
+
+    freezeOnce(m, 0);
+    ASSERT_EQ(spaceSavingManagerCount(m), 1);
+    EXPECT_EQ(spaceSavingManagerFrozenTotal(m), total);
+
+    sds key = NULL;
+    uint64_t count = 0, error = 0;
+    spaceSavingManagerAt(m, 0, &key, NULL, &count, &error);
+    ASSERT_NE(key, (sds)NULL);
+    EXPECT_STREQ(key, "k:24");
+    EXPECT_EQ(count, total);
+    EXPECT_LE(error, count);
+    EXPECT_LE(count - error, 2u);
+    EXPECT_GE(count, 2u);
+
+    spaceSavingManagerRelease(m);
+}

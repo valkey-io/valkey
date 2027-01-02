@@ -75,7 +75,7 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  *  LOOKUP_NONOTIFY: Don't trigger keyspace event on key miss.
  *  LOOKUP_NOSTATS: Don't increment key hits/misses counters.
  *  LOOKUP_WRITE: Prepare the key for writing (delete expired keys even on
- *                replicas, use separate keyspace stats and events (TODO)).
+ *                replicas, use separate keyspace events (TODO)).
  *  LOOKUP_NOEXPIRE: Perform expiration check, but avoid deleting the key,
  *                   so that we don't have to propagate the deletion.
  *
@@ -121,12 +121,28 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
             val->lru = lrulfu_touch(val->lru);
         }
 
-        if (!(flags & (LOOKUP_NOSTATS | LOOKUP_WRITE))) server.stat_keyspace_hits++;
-        /* TODO: Use separate hits stats for WRITE */
+        if (!(flags & LOOKUP_NOSTATS)) {
+            if (flags & LOOKUP_WRITE) {
+                if(!server.loading)
+                    server.stat_keyspace_write_hits++;
+            }
+            else
+                server.stat_keyspace_hits++;
+        }
+
     } else {
         if (!(flags & (LOOKUP_NONOTIFY | LOOKUP_WRITE))) notifyKeyspaceEvent(NOTIFY_KEY_MISS, "keymiss", key, db->id);
-        if (!(flags & (LOOKUP_NOSTATS | LOOKUP_WRITE))) server.stat_keyspace_misses++;
-        /* TODO: Use separate misses stats and notify event for WRITE */
+
+        if (!(flags & LOOKUP_NOSTATS)) {
+            if (flags & LOOKUP_WRITE) {
+                if(!server.loading)
+                    server.stat_keyspace_write_misses++;
+            }
+            else
+                server.stat_keyspace_misses++;
+        }
+
+        /* TODO: Use separate notify event for WRITE */
     }
 
     /* Charge this lookup to hot-key detection. It sits after the hit/miss branch

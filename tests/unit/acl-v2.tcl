@@ -945,6 +945,18 @@ start_server {tags {"acl external:skip"}} {
         assert_equal "OK" [$r2 flushdb]
     }
 
+    test {MEMORY STATS requires access to all databases} {
+        r ACL SETUSER memory-stats-user on nopass +memory|stats +select db=0
+        $r2 auth memory-stats-user password
+        $r2 select 0
+        assert_error "*NOPERM*database*" {$r2 memory stats}
+
+        r ACL SETUSER memory-stats-user alldbs
+        assert {[dict exists [$r2 memory stats] keys.count]}
+        $r2 auth default ""
+        r ACL DELUSER memory-stats-user
+    }
+
     test {Test alldbs command with dbnum databases but wrong range} {
         set dbnum [lindex [r config get databases] 1]
         

@@ -493,6 +493,14 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
  * abnormal aggregate `save T C` functionality. Remove in the future. */
 static int reading_config_file;
 
+static int checkAvailabilityZone(char *val, const char **err);
+
+/* Depth of nested loadServerConfigFromString calls (a config file can pull
+ * in another one with "include"). Sanity checks that depend on the final
+ * value of a directive only run at the outermost level, once every file
+ * and override has been read. */
+static int config_load_depth = 0;
+
 void loadServerConfigFromString(sds config) {
     deprecatedConfig deprecated_configs[] = {
         {"list-max-ziplist-entries", 2, 2},
@@ -510,6 +518,8 @@ void loadServerConfigFromString(sds config) {
     sds *lines;
     sds *argv = NULL;
     int argc;
+
+    config_load_depth++;
 
     reading_config_file = 1;
     lines = sdssplitlen(config, sdslen(config), "\n", 1, &totlines);
@@ -668,6 +678,9 @@ void loadServerConfigFromString(sds config) {
     }
 
     /* Sanity checks. */
+    if (config_load_depth == 1 && server.cluster_enabled && !checkAvailabilityZone(server.availability_zone, &err)) {
+        goto loaderr;
+    }
     if (server.cluster_enabled && server.primary_host) {
         err = "replicaof directive not allowed in cluster mode";
         goto loaderr;
@@ -684,6 +697,7 @@ void loadServerConfigFromString(sds config) {
 
     sdsfreesplitres(lines, totlines);
     reading_config_file = 0;
+    config_load_depth--;
     return;
 
 loaderr:
@@ -2602,6 +2616,29 @@ static int isValidAnnouncedNodename(char *val, const char **err) {
     return 1;
 }
 
+static int checkAvailabilityZone(char *val, const char **err) {
+    if (sdslen(val) >= NET_HOST_STR_LEN) {
+        *err = "availability-zone is too long";
+        return 0;
+    }
+    if (!(isValidAuxString(val, sdslen(val)))) {
+        *err = "availability-zone contains invalid character";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAvailabilityZone(char *val, const char **err) {
+    /* The value is only written to nodes.conf in cluster mode, so the
+     * nodes.conf restrictions only apply there. cluster-enabled is
+     * immutable, so this is enough for CONFIG SET; the config-file case
+     * is re-checked in loadServerConfigFromString once every directive
+     * has been read, since cluster-enabled may come after
+     * availability-zone in the file. */
+    if (!server.cluster_enabled) return 1;
+    return checkAvailabilityZone(val, err);
+}
+
 /* Validates the character set of a hostname (alphanumeric, hyphens and dots),
  * without checking the length. Returns 1 if valid, 0 otherwise. */
 static int isValidHostname(const char *val) {
@@ -3619,7 +3656,7 @@ standardConfig static_configs[] = {
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
     createSDSConfig("requirepass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.requirepass, NULL, NULL, updateRequirePass),
-    createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", NULL, updateClusterAvailabilityZone),
+    createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", isValidAvailabilityZone, updateClusterAvailabilityZone),
     createSDSConfig("hash-seed", NULL, IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.hash_seed, NULL, isValidDbHashSeed, NULL),
 
     /* Enum Configs */

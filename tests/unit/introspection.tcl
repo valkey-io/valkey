@@ -1644,6 +1644,11 @@ start_server {tags {"introspection"}} {
         catch {exec $::VALKEY_SERVER_BIN --invalid} err
         assert_match {*Bad directive or wrong number of arguments*} $err
 
+        # The zone comes before cluster-enabled here, so the per-line
+        # validator does not catch it; the end-of-load sanity check must.
+        catch {exec $::VALKEY_SERVER_BIN --availability-zone "Zone A" --cluster-enabled yes} err
+        assert_match {*availability-zone contains invalid character*} $err
+
         catch {exec $::VALKEY_SERVER_BIN --port} err
         assert_match {*'port'*wrong number of arguments*} $err
 

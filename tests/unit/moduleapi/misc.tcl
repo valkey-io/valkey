@@ -624,6 +624,21 @@ start_server {overrides {save {900 1}} tags {"modules"}} {
             close_replication_stream $repl
         } {} {needs:repl}
     }
+
+    test "module GetRemainingMemory" {
+        test_config_set r maxmemory 0
+        assert_equal 9223372036854775807 [r test.getremainingmemory]
+
+        test_config_set r maxmemory [expr {[s used_memory] + 100000000}]
+        assert_range [r test.getremainingmemory] 90000000 110000000
+
+        test_config_set r maxmemory 1
+        assert_lessthan [r test.getremainingmemory] 0
+    } {} {needs:config-maxmemory}
+
+    test "Unload the module - misc" {
+        assert_equal {OK} [r module unload misc]
+    }
 }
 
 start_server {tags {"modules"}} {

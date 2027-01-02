@@ -19,6 +19,27 @@ proc get_my_primary_peer {srv_idx} {
     return $primary_peer
 }
 
+# Wait for the move of slot 0 from primary 3 to primary 0 to settle. Server 4
+# takes over only the slots it knows primary 0 to own, and servers 3 and 7
+# follow it only if that leaves primary 0 without slots. Server 4 must also
+# see server 3 as a replica, since a claim server 3 sent as a primary can
+# still take slot 0 back.
+proc wait_for_slot_ownership_to_settle {} {
+    set primary0_id [R 0 CLUSTER MYID]
+    set server3_id [R 3 CLUSTER MYID]
+    wait_for_condition 1000 50 {
+        [dict get [cluster_get_node_by_id 4 $server3_id] slaveof] eq $primary0_id &&
+        [R 3 cluster slots] eq [R 0 cluster slots] &&
+        [R 4 cluster slots] eq [R 0 cluster slots] &&
+        [R 7 cluster slots] eq [R 0 cluster slots]
+    } else {
+        foreach j {0 3 4 7} {
+            puts "R $j cluster nodes: [R $j cluster nodes]"
+        }
+        fail "The replicas of primary 0 do not agree with it on the slots"
+    }
+}
+
 proc test_migrated_replica {type} {
     test "Migrated replica reports zero repl offset and rank, and fails to win election - $type" {
         # Write a key to primary 0, slot 1, make a small repl_offset.
@@ -56,6 +77,9 @@ proc test_migrated_replica {type} {
         R 3 debug cluster-failover-delay 3000
         R 4 debug cluster-failover-delay 3000
         R 7 debug cluster-failover-delay 3000
+
+        # Make sure the move of slot 0 has settled before primary 0 goes down.
+        wait_for_slot_ownership_to_settle
 
         if {$type == "shutdown"} {
             # Shutdown primary 0.
@@ -287,6 +311,9 @@ proc test_sub_replica {type} {
 
         # Make sure server 7 got a sub-replica log.
         verify_log_message -7 "*I'm a sub-replica!*" 0
+
+        # Make sure the move of slot 0 has settled before primary 0 goes down.
+        wait_for_slot_ownership_to_settle
 
         if {$type == "shutdown"} {
             # Shutdown primary 0.

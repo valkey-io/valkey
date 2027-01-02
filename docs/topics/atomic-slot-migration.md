@@ -44,7 +44,9 @@ For more details on `CLUSTER GETSLOTMIGRATIONS` see the
 If you need to cancel a slot migration after the process was started, Valkey
 provides the `CLUSTER CANCELSLOTMIGRATIONS` command to cancel all active atomic
 slot migrations for which that node is the source node. This command can be sent
-to the whole cluster to cancel all slot migrations everywhere.
+to the whole cluster to cancel all slot migrations everywhere. A migration that
+has already granted failover to the target can no longer be cancelled and
+finishes on its own.
 
 For more details on `CLUSTER CANCELSLOTMIGRATIONS` see the
 [command documentation](../commands/cluster-cancelslotmigrations.md).

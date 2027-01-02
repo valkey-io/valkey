@@ -3372,4 +3372,54 @@ start_server {tags {"scripting"}} {
        assert_equal {} [r get foo]
        r config set maxmemory 0
     }
+
+    test {EVAL - Lua string comparison with locale collation and embedded NUL} {
+        if {[catch {test_config_set r locale-collate en_US.UTF-8}]} {
+            skip "en_US.UTF-8 locale is not available"
+        }
+
+        set result [r eval {
+            local a = '\208\184\204\134'
+            local b = '\208\185'
+            local l = string.rep(a, 1000) .. '\0'
+            local r = string.rep(b, 1000)
+
+            local a_less_b, b_less_a = a < b, b < a
+            assert(not (a_less_b and b_less_a))
+            local l_less_r, r_less_l = l < r, r < l
+            assert(not (l_less_r and r_less_l))
+            if a_less_b or b_less_a then
+                return 'skip'
+            end
+
+            assert(not l_less_r and r_less_l)
+            assert(r <= l and not (l <= r))
+
+            local l_plain = string.rep(a, 1000)
+            local r_zero = r .. '\0'
+            assert(l_plain < r_zero and not (r_zero < l_plain))
+            assert(l_plain <= r_zero and not (r_zero <= l_plain))
+
+            local left_a, left_b = a .. '\0' .. 'a', a .. '\0' .. 'b'
+            local right_a, right_b = b .. '\0' .. 'a', b .. '\0' .. 'b'
+            assert(left_a < right_b and not (right_b < left_a) and right_b > left_a)
+            assert(right_a < left_b and not (left_b < right_a) and left_b > right_a)
+            assert(left_a <= right_a and right_a <= left_a and not (left_a < right_a) and not (right_a < left_a))
+
+            local l_tail_a = l .. 'a'
+            local r_tail_b = r_zero .. 'b'
+            local t = {l, r_tail_b, r, l_tail_a, left_b, right_a, left_a, right_b}
+            table.sort(t)
+            for i = 2, #t do
+                assert(not (t[i] < t[i - 1]))
+            end
+            assert(t[5] == r and t[6] == l and t[7] == l_tail_a and t[8] == r_tail_b)
+            return 'ok'
+        } 0]
+
+        if {$result eq "skip"} {
+            skip "en_US.UTF-8 locale does not equate distinct-length byte sequences"
+        }
+        assert_equal $result "ok"
+    } {} {external:skip}
 }

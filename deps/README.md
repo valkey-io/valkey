@@ -105,6 +105,7 @@ and our version:
 6. Protection of tables reachable from globals, with a globals whitelist.
 7. Multiple CVE security patches (CVE-2022-24834, CVE-2024-31449, CVE-2024-31227, CVE-2024-31228) in cjson, cmsgpack, and the parser.
 8. In `lbaselib.c`, `coroutine.resume` and `coroutine.wrap` hand the debug hook and its remaining instruction count between the resumer and the coroutine, so script timeouts and SCRIPT KILL apply across coroutines.
+9. In `lvm.c`, `l_strcmp` computes the segment length up to the first `\0` separately for each string (`strlen(l)` and `strlen(r)`), backporting upstream Lua commit `f623b969` to avoid a heap out-of-bounds read when `strcoll` treats byte sequences of different lengths as equal.
 
 Hdr_Histogram
 ---

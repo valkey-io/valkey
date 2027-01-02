@@ -305,6 +305,52 @@ start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
     }
 }
 
+start_cluster 3 0 {tags {logreqres:skip external:skip cluster network}} {
+    test "XNACK FORCE during slot migration does not create PEL entry for ID source skipped" {
+        # On the primary, XNACK ... FORCE skips any messages that don't exist.
+        # Here, we check that this property is preserved during slot migration.
+        set source [R 0 CLUSTER MYID]
+        set target [R 1 CLUSTER MYID]
+        set s1 "{06S}:s1"
+        set s2 "{06S}:s2"
+
+        # Each stream gets one live pending ID and one deleted ID.
+        foreach s [list $s1 $s2] {
+            assert_equal {1-0} [R 0 XADD $s 1-0 f v]
+            assert_equal {2-0} [R 0 XADD $s 2-0 f v]
+            assert_equal OK [R 0 XGROUP CREATE $s grp 0]
+            assert_equal {1-0} [R 0 XCLAIM $s grp c1 0 1-0 FORCE JUSTID]
+            assert_equal 1 [R 0 XDEL $s 2-0]
+        }
+
+        set_debug_prevent_pause 1
+        assert_equal OK [R 0 CLUSTER MIGRATESLOTS SLOTSRANGE 0 0 NODE $target]
+        set job [get_job_name 0 0]
+        wait_for_migration_field 0 $job state waiting-to-pause
+
+        # Each command applies one ID and skips the deleted one on the source.
+        assert_equal 1 [R 0 XNACK $s1 grp FAIL IDS 2 1-0 2-0 FORCE]
+        assert_equal {1-0} [R 0 XCLAIM $s2 grp c2 0 1-0 2-0 FORCE JUSTID]
+        assert_equal 1 [llength [R 0 XPENDING $s1 grp - + 10]]
+        assert_equal 1 [llength [R 0 XPENDING $s2 grp - + 10]]
+
+        set_debug_prevent_pause 0
+        wait_for_migration 1 0
+        wait_for_migration_field 0 $job state success
+        wait_for_migration_field 1 $job state success
+
+        # The applied ID is in PEL on the target and the deleted ID
+        # that the source skipped does not appear in the target PEL.
+        set pend1 [R 1 XPENDING $s1 grp - + 10]
+        set pend2 [R 1 XPENDING $s2 grp - + 10]
+        assert_equal 1 [llength $pend1]
+        assert_equal 1-0 [lindex [lindex $pend1 0] 0]
+        assert_equal 1 [llength $pend2]
+        assert_equal 1-0 [lindex [lindex $pend2 0] 0]
+        assert_equal c2 [lindex [lindex $pend2 0] 1]
+    }
+}
+
 # Disable replica migration to prevent empty nodes from joining other shards.
 start_cluster 3 3 {tags {logreqres:skip external:skip cluster network} overrides {cluster-allow-replica-migration no cluster-node-timeout 15000 cluster-databases 16}} {
 

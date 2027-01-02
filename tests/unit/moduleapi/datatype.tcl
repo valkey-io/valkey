@@ -8,6 +8,12 @@ start_server {tags {"modules"}} {
         assert {[r datatype.get dtkey] eq {100 stringval}}
     }
 
+    test {ModuleTypeSetValue replaces a key created through another write handle} {
+        r del datatype-set-twice
+        assert_equal OK [r datatype.set.twice datatype-set-twice first second]
+        assert_equal {2 second} [r datatype.get datatype-set-twice]
+    }
+
     test {test blocking of datatype creation outside of OnLoad} {
         assert_equal [r block.create.datatype.outside.onload] OK
     }

@@ -1625,7 +1625,7 @@ start_server {tags {"hashexpire"}} {
 
     }
 
-     test "HRANDFIELD - CASE 3: The number of elements inside the hash is not greater than 3 times the number of requested elements" {
+     test "HRANDFIELD - CASE 3: The number of requested elements is a large share of the hash" {
         r FLUSHALL
         assert_equal {1} [r HSETEX myhash PX 1 fields 5 f1 v1 f2 v2 f3 v3 f4 v4 f5 v5]
         wait_for_condition 100 100 {
@@ -1649,7 +1649,7 @@ start_server {tags {"hashexpire"}} {
         }
     }
 
-    test "HRANDFIELD - CASE 4: The number of elements inside the hash is greater than 3 times the number of requested elements" {
+    test "HRANDFIELD - CASE 4: The number of requested elements is a small share of the hash" {
         r FLUSHALL
         assert_equal {1} [r HSETEX myhash PX 1 fields 8 f1 v1 f2 v2 f3 v3 f4 v4 f5 v5 f6 v6 f7 v7 f8 v8]
         wait_for_condition 100 100 {
@@ -1685,7 +1685,7 @@ start_server {tags {"hashexpire"}} {
         r DEBUG SET-ACTIVE-EXPIRE 0
 
         # 71 expired fields + 29 valid fields = 100 total
-        # count=30, count*3=90 < 100 -> CASE 4
+        # count=30 is less than the hash size, but more than the valid fields
         for {set i 1} {$i <= 71} {incr i} {
             r HSETEX myhash PX 1 FIELDS 1 f$i v$i
         }

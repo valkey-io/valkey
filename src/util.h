@@ -30,6 +30,7 @@
 #ifndef VALKEY_UTIL_H
 #define VALKEY_UTIL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "sds.h"
 
@@ -118,6 +119,7 @@ void getRandomSeedCString(char *buff, size_t len);
 void setRandomSeedCString(char *seed_str, size_t len);
 void getRandomHexChars(char *p, size_t len);
 void getRandomBytes(unsigned char *p, size_t len);
+bool selectRandomElement(unsigned long *needed, unsigned long *unvisited);
 int getSecureRandomHexChars(char *p, size_t len);
 int getSecureRandomBytes(unsigned char *p, size_t len);
 long long ustime(void);

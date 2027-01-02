@@ -54,6 +54,7 @@
 #include "serverassert.h"
 #include "valkey_strtod.h"
 #include "monotonic.h"
+#include "mt19937-64.h"
 
 #ifdef HAVE_OPENSSL_PROVIDERS
 #include <openssl/rand.h>
@@ -1203,6 +1204,20 @@ void getRandomBytes(unsigned char *p, size_t len) {
         len -= copylen;
         p += copylen;
     }
+}
+
+/* Selection sampling (Knuth, TAOCP vol. 2, 3.4.2, algorithm S).
+ *
+ * Picks 'needed' random elements out of 'unvisited' elements in one pass. Call
+ * it once for each element, in any order. It returns true if the element is
+ * part of the sample, and updates both counters for the next call. Every subset
+ * of the requested size is equally likely, and exactly 'needed' elements are
+ * selected, provided that needed <= unvisited and that all the elements are
+ * visited. The caller can stop as soon as 'needed' is zero. */
+bool selectRandomElement(unsigned long *needed, unsigned long *unvisited) {
+    if (genrand64_int64() % (*unvisited)-- >= *needed) return false;
+    (*needed)--;
+    return true;
 }
 
 /* Generate the server "Run ID", a SHA1-sized random number that identifies a

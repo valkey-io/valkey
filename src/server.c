@@ -1502,6 +1502,7 @@ void enterExecutionUnit(int update_cached_time, ustime_t us) {
 }
 
 void exitExecutionUnit(void) {
+    if (unlikely(server.forkless_infrastructure_enabled)) bgIteration_exitExecutionUnit();
     --server.execution_nesting;
 }
 
@@ -3960,58 +3961,6 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
 }
 
-/* BgIteration requires that replication is sent after each command, however the
- * alsoPropagate mechanism queues replication until the end of the transaction
- * (when propagatePendingCommands is invoked).  Also, the propagation mechanism
- * strips out multi/exec, adding them back during propagatePendingCommands (if
- * necessary).  This function ensures that replication, including multi/exec are
- * sequenced with the commands for bgIteration.
- *
- * Called from alsoPropagate with regular params.
- * Called from propagatePendingCommands with dbid = -1 (to close multi/exec). */
-static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) {
-    /* STATIC indicates that we have sent the MULTI, and need to match it with
-     *  an EXEC during propagatePendingCommands. */
-    static bool sentMultiToBgIterator = false;
-    /* STATIC indicates that last DBID that was sent, so that we can use the
-     *  same DBID when sending a generated EXEC. */
-    static int lastDbidSentToBgIterator;
-
-    if (dbid >= 0) {
-        // Called from alsoPropagate() to replicate a command
-        if (target & PROPAGATE_REPL && bgIteration_iterationActive()) {
-            if (!sentMultiToBgIterator && (scriptIsRunning() || server.in_exec)) {
-                /* For a script or multi/exec, we should be sending the MULTI at
-                 * the beginning of the execution unit.  There shouldn't be any
-                 * commands in the propagation queue yet. */
-                serverAssert(server.also_propagate.numops == 0);
-                /* If this is the first propagated command of a script or multi,
-                 * make it a transaction.  It may turn out that there is only 1
-                 * command in the MULTI block, but we can't know that now.
-                 * Unlike regular replication, we can't defer all of the
-                 * replication until we know for sure.  We must call bgIteration
-                 * after each command. */
-                static struct serverCommand *cmd_multi = NULL; // STATIC
-                if (cmd_multi == NULL) cmd_multi = lookupCommandOrOriginal(&shared.multi, 1);
-                bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
-                sentMultiToBgIterator = true;
-            }
-            struct serverCommand *cmd = lookupCommandOrOriginal(argv, argc);
-            bgIteration_handleCommandReplication(dbid, cmd, argc, argv);
-            lastDbidSentToBgIterator = dbid;
-        }
-    } else {
-        // Called from propagatePendingCommands() to finalize a transaction
-        if (sentMultiToBgIterator) {
-            // If a MULTI was sent to bgIterator via alsoPropagate(), then send the matching EXEC.
-            static struct serverCommand *cmd_exec = NULL; // STATIC
-            if (cmd_exec == NULL) cmd_exec = lookupCommandOrOriginal(&shared.exec, 1);
-            bgIteration_handleCommandReplication(lastDbidSentToBgIterator, cmd_exec, 1, &shared.exec);
-            sentMultiToBgIterator = false;
-        }
-    }
-}
-
 /* Used inside commands to schedule the propagation of additional commands
  * after the current command is propagated to AOF / Replication.
  *
@@ -4023,8 +3972,15 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
  * so it is up to the caller to release the passed argv (but it is usually
  * stack allocated).  The function automatically increments ref count of
  * passed objects, so the caller does not need to. */
-void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
-    propagateToBgIteration(dbid, argc, argv, target);
+static void alsoPropagateInternal(int dbid, robj **argv, int argc, int target, int slot, bool moduleEffect) {
+    /* Inline RDB updates need the key state at propagation time. The normal
+     * replication queue is drained only after the entire execution unit. */
+    if (dbid >= 0 && (target & PROPAGATE_REPL) && server.replication_allowed && !server.loading &&
+        server.forkless_infrastructure_enabled && bgIteration_iterationActive()) {
+        int flags = moduleEffect ? BGITER_MODULE_EFFECT : 0;
+        if (server.in_exec || scriptIsRunning()) flags |= BGITER_TRANSACTION;
+        bgIteration_handleCommandReplication(dbid, lookupCommandOrOriginal(argv, argc), argc, argv, flags);
+    }
 
     robj **argvcopy;
     int j;
@@ -4058,6 +4014,15 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
         incrRefCount(argv[j]);
     }
     serverOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc, target, slot);
+}
+
+void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+    alsoPropagateInternal(dbid, argv, argc, target, slot, false);
+}
+
+/* VM_Replicate supplies its own command, independently of call() and its key specs. */
+void alsoPropagateModule(int dbid, robj **argv, int argc, int target, int slot) {
+    alsoPropagateInternal(dbid, argv, argc, target, slot, true);
 }
 
 /* It is possible to call the function forceCommandPropagation() inside a
@@ -4102,11 +4067,9 @@ void updateCommandLatencyHistogram(struct hdr_histogram **latency_histogram, int
  * multiple separated commands. Note that alsoPropagate() is not affected
  * by CLIENT_PREVENT_PROP flag. */
 static void propagatePendingCommands(void) {
-    /* This is done before the check on server.also_propagate.numops.  Numops
-     * might be zero if there is no replica but we might be running bgIteration
-     * for something other than replication.  If we sent the multi (to
-     * bgIteration), we need to send the matching exec. */
-    propagateToBgIteration(-1, 0, NULL, 0);
+    /* call() finishes its iterator state after the outer command propagates.
+     * Timers and active expiry can finish an execution unit outside call(). */
+    if (!server.in_call) bgIteration_endExecutionUnit();
 
     if (server.also_propagate.numops == 0) return;
 
@@ -4159,7 +4122,7 @@ static void propagatePendingCommands(void) {
  * optimization, since that would silently skip real pending work. */
 static inline int hasPostExecutionUnitPendingWork(void) {
     return moduleHasPostExecUnitJobs() || server.also_propagate.numops || server.busy_module_yield_flags ||
-           bgIteration_iterationActive() ||
+           (server.forkless_infrastructure_enabled && bgIteration_iterationActive()) ||
            (server.bio_aof_offload_enabled && (hasPendingUncommittedData() || hasPendingDeferredTasks() ||
                                                server.reply_blocking.has_placeholder_responses));
 }
@@ -4562,6 +4525,8 @@ void call(client *c, int flags) {
 
     server.executing_client = prev_client;
     server.in_call--;
+    if (server.forkless_infrastructure_enabled && !server.in_call && !server.execution_nesting)
+        bgIteration_endExecutionUnit();
 }
 
 /* Used when a command that is ready for execution needs to be rejected, due to

@@ -12,6 +12,7 @@ using namespace ::testing;
 extern "C" {
 #include "bgiteration.h"
 #include "module.h"
+#include "script.h"
 #include "server.h"
 #include "stdlib.h"
 extern hashtableType commandSetType;
@@ -216,6 +217,8 @@ class BgIterationTest : public ::testing::Test {
 
         bzero(&server, sizeof(server));
         server.hz = 100;
+        server.replication_allowed = 1;
+        server.replicas = listCreate();
         server.logfile = const_cast<char *>(logfile);
         createSharedObjects();
 
@@ -230,6 +233,7 @@ class BgIterationTest : public ::testing::Test {
     static void TearDownTestSuite() {
         hashtableRelease(server.commands);
         hashtableRelease(server.orig_commands);
+        listRelease(server.replicas);
     }
 
 
@@ -642,6 +646,15 @@ class BgIterationTest : public ::testing::Test {
     }
 
 
+    client *getModuleWriteClient(int declaredKey) {
+        client *c = getWriteClient(declaredKey, "new");
+        dummy_cmd = *c->cmd;
+        dummy_cmd.flags |= CMD_MODULE;
+        c->cmd = &dummy_cmd;
+        return c;
+    }
+
+
     // Create a client with a write command that touches multiple keys
     client *getWriteMultiKeysClient(const char *cmdName,
                                     int dstItemNum,
@@ -698,7 +711,6 @@ class BgIterationTest : public ::testing::Test {
         commandStr = strtok_r(commandsCopy, ";", &commandStrSave);
         while (commandStr != NULL) {
             token = strtok_r(commandStr, " ", &tokenSave);
-            c->cmd = lookupCommandByCString(token);
 
             c->argv = static_cast<robj **>(zcalloc(sizeof(robj *) * 5)); // command + 4 args
 
@@ -708,6 +720,7 @@ class BgIterationTest : public ::testing::Test {
                 token = strtok_r(NULL, " ", &tokenSave);
             }
 
+            c->cmd = lookupCommand(c->argv, c->argc);
             queueMultiCommand(c, 0);
             freeClientArgv(c);
 
@@ -810,7 +823,7 @@ class BgIterationTest : public ::testing::Test {
     // During testing, we create some fake commands.  This checks if the command is real or fake.
     //  A fake command is dynamically allocated and can be freed.  Real commands are static.
     bool isRealValkeyCommand(struct serverCommand *cmd) {
-        return lookupCommandByCString(cmd->declared_name);
+        return lookupCommandBySds(cmd->fullname);
     }
 
 
@@ -876,7 +889,7 @@ class BgIterationTest : public ::testing::Test {
         EXPECT_EQ(md, objectGetMetadata(de)); // the md location shouldn't have changed
         EXPECT_EQ(md_after_setkey, *md);      // the md value should still be the same
 
-        bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
+        bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, 0);
         server.in_call--;
     }
 
@@ -919,7 +932,7 @@ class BgIterationTest : public ::testing::Test {
 
         // Replication happens after the deletion occurs
         ASSERT_EQ(server.in_call, 0); // test sanity check
-        bgIteration_handleCommandReplication(db, cmd, 2, argv);
+        bgIteration_handleCommandReplication(db, cmd, 2, argv, 0);
         decrRefCount(argv[0]);
         decrRefCount(argv[1]);
 
@@ -938,7 +951,7 @@ class BgIterationTest : public ::testing::Test {
         serverCommand *cmd = lookupCommandByCString("HDEL");
 
         ASSERT_EQ(server.in_call, 0); // test sanity check
-        bgIteration_handleCommandReplication(db, cmd, 3, argv);
+        bgIteration_handleCommandReplication(db, cmd, 3, argv, 0);
         for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
     }
 
@@ -1018,7 +1031,7 @@ class BgIterationTest : public ::testing::Test {
         server.db[dbid1] = aux;
         bgIteration_swapdb(dbid0, dbid1);
 
-        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv);
+        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
         server.in_call--;
 
         freeTestClient(c);
@@ -1051,6 +1064,8 @@ class BgIterationTest : public ::testing::Test {
 
         // The real FLUSH does more than this, but this is enough for unit tests
 
+        bgIteration_flushdb(db);
+
         // Now flush the items
         for (int d = 0; d < server.dbnum; d++) {
             if (db == -1 || db == d) {
@@ -1065,7 +1080,7 @@ class BgIterationTest : public ::testing::Test {
 
         // and replicate
 
-        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv);
+        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
         server.in_call--;
 
         freeTestClient(c);
@@ -1974,7 +1989,7 @@ TEST_F(BgIterationTest, expireKeys_eventual_FutureKeyCreatedThenExpiredDuringSet
     argv[0] = createStringObjectFromCString("DEL");
     argv[1] = c->argv[1];
     serverCommand *cmd = lookupCommandByCString("DEL");
-    bgIteration_handleCommandReplication(getDbFromItemNum(8), cmd, 2, argv);
+    bgIteration_handleCommandReplication(getDbFromItemNum(8), cmd, 2, argv, 0);
     decrRefCount(argv[0]);
 
     // Now the SET will run, re-creating the item (which is still a future item)
@@ -1983,7 +1998,7 @@ TEST_F(BgIterationTest, expireKeys_eventual_FutureKeyCreatedThenExpiredDuringSet
     setKey(c, c->db, c->argv[1], &(value), SETKEY_ADD_OR_UPDATE);
 
     // Finally, replication will be sent because this is creating a new key
-    bgIteration_handleCommandReplication(getDbFromItemNum(8), c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(getDbFromItemNum(8), c->cmd, c->argc, c->argv, 0);
     server.in_call--;
 
     // Test that everything comes as expected
@@ -2262,7 +2277,7 @@ TEST_F(BgIterationTest, writeWith2Keys_eventual_keyDeletedDuringSetReplace) {
     setKey(c, c->db, c->argv[1], &newValueRobj, SETKEY_ADD_OR_UPDATE);
 
     // Finally, we are letting bgIteration know that the write command was executed
-    bgIteration_handleCommandReplication(getDbFromItemNum(12), c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(getDbFromItemNum(12), c->cmd, c->argc, c->argv, 0);
     server.in_call--;
 
     // Since the write command was not replicated, we expect all the keys to be read in the normal
@@ -2571,15 +2586,12 @@ TEST_F(BgIterationTest, copyHandlesProperDb_eventual) {
 
     simulateUnblockedWrite_inCall(c); // We shouldn't be blocked this time
 
-    // Now, we'll simulate the actual activity of the COPY.  DB1:H0 will be deleted in order to
-    //  be overwritten.
-    sds sdskey = sdsnew("H0");
-    bgIteration_keyDelete(1, sdskey); // bgIteration would be signaled about the deletion
-    sdsfree(sdskey);
-    // At this point the key would actually be deleted and recreated by COPY (no need to actually do this)
+    // Exercise deletion and insertion in the destination DB.
+    c->flag.reply_off = 1;
+    copyCommand(c);
 
     // And finally the replication (this should queue replication)
-    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, 0);
     server.in_call--;
 
     expectReadKey(it, 3);
@@ -2943,6 +2955,834 @@ TEST_F(BgIterationTest, multiTwoKeysFirstFuture) {
     expectReadComplete(it);
 }
 
+// A queued script declares a future key but writes to a key already sent to the replica.
+TEST_F(BgIterationTest, multiScriptWritesPassedKey) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, 1); // B0 has been released.
+    bgIteration_unitTestEnableCloning(50, 100);
+    c = getMultiClient("EVAL server.call('SET','B0','new') 1 H1");
+    simulateUnblockedWrite_inCall(c);
+
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c); // EVAL
+    client *write = getWriteClient(0, "new");
+    write->flag.script = 1;
+    simulateUnblockedWriteWithModification(write);
+    server.in_call--;
+    server.in_exec = 0;
+    server.in_call--;
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_EQ(status.replication_queued, 1u); // The script's SET
+    freeTestClient(write);
+    expectAnythingCleanup(it);
+}
+
+TEST_F(BgIterationTest, multiNestedWriteReplication) {
+    // B0 is passed, H1 is missing, and H0 and H2 are future keys.
+    simpleDelItem(6);
+    bgIteration_unitTestEnableCloning(50, 100);
+    const struct {
+        const char *queued;
+        client *nested;
+        unsigned long replicated;
+    } cases[] = {
+        {"SET B0 B0", getWriteClient(5, "future"), 2}, // Preserve EXEC's decision.
+        {"SET B0 B0", getNoKeysWriteClient(), 2},
+        {"SET H0 after", getWriteClient(7, "future"), 0},
+        {"SET H0 after", getWriteClient(0, "passed"), 2},
+        {"SET H0 after", getWriteClient(6, "missing"), 2},
+        {"SET H0 after", getNoKeysWriteClient(), 2},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKeySequence(it, 0, 1); // Release B0.
+        client *multi = getMultiClient(cases[i].queued);
+        simulateUnblockedWrite_inCall(multi);
+
+        server.in_exec = 1;
+        // VM_Call uses a temporary client with neither MULTI nor SCRIPT set.
+        client *nested = cases[i].nested;
+        simulateUnblockedWrite_inCall(nested);
+        bgIteration_handleCommandReplication(nested->db->id, nested->cmd, nested->argc, nested->argv, 0);
+        server.in_call--;
+        advanceMultiClientToCommand(multi, 0);
+        simulateUnblockedWriteWithModification(multi);
+        server.in_exec = 0;
+        server.in_call--;
+
+        bgIteratorStatus status;
+        bgIteratorGetStatus(it, &status);
+        EXPECT_EQ(status.replication_queued, cases[i].replicated) << "case " << i;
+        bgIteratorClose(it);
+        bgIteration_feedIterators();
+        freeTestClient(nested);
+        freeTestClient(multi);
+    }
+}
+
+// A read between EXEC and a VM_Call must preserve the transaction's decision.
+TEST_F(BgIterationTest, multiNestedWriteThroughRead) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    bgIteration_unitTestEnableCloning(50, 100);
+    expectReadKeySequence(it, 0, 1);
+    c = getMultiClient("GET H0; SET B0 new");
+    simulateUnblockedWrite_inCall(c);
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    // Nested read callbacks can take call() past a machine word's worth of flags.
+    const int reads = 65;
+    for (int i = 0; i < reads; i++) simulateUnblockedWrite_inCall(c);
+    client *nested = getWriteClient(5, "new");
+    simulateUnblockedWriteWithModification(nested);
+    server.in_call -= reads;
+    advanceMultiClientToCommand(c, 1);
+    simulateUnblockedWriteWithModification(c);
+    server.in_exec = 0;
+    server.in_call--;
+
+    expectReadDbKeyValue(it, 0, "H0", "H0");
+    expectReadKey(it, 2);
+    expectReadReplication(it, nested);
+    expectReadReplication(it, c);
+    freeTestClient(nested);
+    expectAnythingCleanup(it);
+}
+
+// A top-level write and its callback can make opposite decisions in either order.
+TEST_F(BgIterationTest, nestedWriteBeforeTopLevelPropagation) {
+    simpleDelItem(5);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    client *create = getWriteClient(5, "new");
+    client *update = getWriteClient(6, "updated");
+    simulateUnblockedWrite_inCall(create);
+    addKeyToDb(0, "H0", "new");
+    simulateUnblockedWriteWithModification(update);
+    bgIteration_handleCommandReplication(0, create->cmd, create->argc, create->argv, 0);
+    server.in_call--;
+
+    expectReadReplication(it, create);
+    expectReadKeySequence(it, 0, 1);
+    client *passed = getWriteClient(0, "passed");
+    simulateUnblockedWrite_inCall(update);
+    simulateUnblockedWriteWithModification(passed);
+    bgIteration_handleCommandReplication(0, update->cmd, update->argc, update->argv, 0);
+    server.in_call--;
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, passed);
+    expectReadKeySequence(it, 3, 4);
+    expectReadKey(it, 6, "updated"); // H0 was created by replication.
+    freeTestClient(create);
+    freeTestClient(update);
+    freeTestClient(passed);
+    expectAnythingCleanup(it);
+}
+
+// A keyed module emits effects after VM_Call("SET", "!"). Only the nested
+// write sees H0 missing. The outer call declared the future key H1.
+TEST_F(BgIterationTest, moduleReplicatesEffectsAfterNestedWrite) {
+    simpleDelItem(5);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    c = getModuleWriteClient(6);
+    client *nested = getWriteClient(5, "1");
+    robj *future = createStringObjectFromCString("H2");
+    robj *effect[] = {createStringObjectFromCString("incr"), nested->argv[1]};
+    client emitted = {};
+    emitted.cmd = lookupCommandByCString("incr");
+    emitted.db = c->db;
+    emitted.argc = 2;
+    emitted.argv = effect;
+
+    // Only the first invocation performs the replicating nested write.
+    // Both update an undeclared future key whose snapshot carries the change.
+    for (int i = 0; i < 2; i++) {
+        simulateUnblockedWrite_inCall(c);
+        if (i == 0) simulateUnblockedWriteWithModification(nested);
+        if (i == 0) {
+            alsoPropagateModule(0, effect, 2, PROPAGATE_REPL, -1);
+            alsoPropagateModule(0, effect, 2, PROPAGATE_REPL, -1);
+        }
+        robj *value = createStringObjectFromCString(i == 0 ? "41" : "42");
+        setKey(c, c->db, future, &value, SETKEY_ADD_OR_UPDATE);
+        effect[1] = future;
+        alsoPropagateModule(0, effect, 2, PROPAGATE_REPL, -1);
+        server.in_call--;
+
+        bgIteratorStatus status;
+        bgIteratorGetStatus(it, &status);
+        EXPECT_EQ(status.replication_queued, 3u);
+    }
+
+    expectReadReplication(it, nested);
+    effect[1] = nested->argv[1];
+    expectReadReplication(it, &emitted);
+    expectReadReplication(it, &emitted);
+    decrRefCount(effect[0]);
+    decrRefCount(future);
+    freeTestClient(nested);
+    expectAnythingCleanup(it);
+}
+
+// A module's explicit effects may name different keys from its own command and its last VM_Call.
+TEST_F(BgIterationTest, moduleEffectsUseTheirOwnKeys) {
+    simpleDelItem(0);
+    addKeyToDb(0, "B0", "1");
+    simpleDelItem(5);
+    simpleDelItem(6);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKey(it, 0, "1");
+    expectReadKey(it, 1);
+    c = getModuleWriteClient(0); // B0 has already been sent.
+    simulateUnblockedWrite_inCall(c);
+    addKeyToDb(0, "H0", "first");
+    addKeyToDb(0, "H1", "second");
+    client *effects = getMultiClient("SET H0 first; INCR B0; PUBLISH chan msg");
+    advanceMultiClientToCommand(effects, 0);
+    alsoPropagateModule(0, effects->argv, effects->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+
+    client *future = getModuleWriteClient(7);
+    simulateUnblockedWrite_inCall(future); // Last preflight saw only H2.
+    for (int i = 1; i <= 2; i++) {
+        advanceMultiClientToCommand(effects, i);
+        if (i == 1) {
+            effects->flag.reply_off = 1;
+            incrCommand(effects);
+        }
+        alsoPropagateModule(0, effects->argv, effects->argc, PROPAGATE_REPL, -1);
+    }
+    server.in_call--;
+
+    expectReadKey(it, 2);
+    advanceMultiClientToCommand(effects, 1);
+    expectReadReplication(it, effects);
+    expectReadKeySequence(it, 3, 4);
+    expectReadKey(it, 5, "first");
+    expectReadKey(it, 6, "second");
+    freeTestClient(effects);
+    freeTestClient(future);
+    expectAnythingCleanup(it);
+}
+
+TEST_F(BgIterationTest, delayedDeletesRememberEachExpeditedKey) {
+    const char *commands[] = {"DEL H2 H0", "UNLINK H2 H0", "HDEL H0 field"};
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        simpleDelItem(5);
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        client *module = getModuleWriteClient(6);
+        simulateUnblockedWrite_inCall(module);
+        client *nested = getWriteClient(5, "new");
+        simulateUnblockedWriteWithModification(nested); // H0 is early, H2 is still ahead.
+        bgIteration_keyDelete(0, (sds)objectGetVal(nested->argv[1]));
+        simpleDelItem(5);
+        sds other = sdsnew("H2");
+        bgIteration_keyDelete(0, other);
+        simpleDelItem(7);
+        sdsfree(other);
+        client *effect = getMultiClient(commands[i]);
+        advanceMultiClientToCommand(effect, 0);
+        alsoPropagateModule(0, effect->argv, effect->argc, PROPAGATE_REPL, -1);
+        server.in_call--;
+        bgIteratorStatus status;
+        bgIteratorGetStatus(it, &status);
+        EXPECT_EQ(status.replication_queued, 2u) << commands[i];
+        freeTestClient(effect);
+        freeTestClient(nested);
+        freeTestClient(module);
+        bgIteratorClose(it);
+        bgIteration_feedIterators();
+        addKeyToDb(0, "H0", "old");
+        addKeyToDb(0, "H2", "old");
+    }
+}
+
+// The outer SET cannot recreate a key inserted by a module in its result callback.
+TEST_F(BgIterationTest, builtinLeavesCallbackCreationsInSnapshot) {
+    simpleDelItem(5);
+    simpleDelItem(6);
+    simpleDelItem(7);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, 1);
+    c = getWriteClient(0, "after");
+    simulateUnblockedWrite_inCall(c);
+    enterExecutionUnit(0, 0); // SET
+    robj *value = dupStringObject(c->argv[2]);
+    setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+    // Keyspace notification dispatch and its module listener each enter a unit.
+    enterExecutionUnit(0, 0);
+    enterExecutionUnit(0, 0);
+    client *child = getModuleWriteClient(7);
+    simulateUnblockedWrite_inCall(child);
+    enterExecutionUnit(0, 0);
+    addKeyToDb(0, "H0", "nested");
+    exitExecutionUnit();
+    server.in_call--;
+    addKeyToDb(0, "H2", "direct"); // OpenKey/StringSet without a child call().
+    exitExecutionUnit();
+    exitExecutionUnit();
+    exitExecutionUnit(); // SET returns before its result listener runs.
+    enterExecutionUnit(0, 0);
+    addKeyToDb(0, "H1", "result");
+    client *effect = getWriteClient(6, "result");
+    alsoPropagateModule(0, effect->argv, effect->argc, PROPAGATE_REPL, -1);
+    exitExecutionUnit();
+    bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
+    server.in_call--;
+    expectReadKey(it, 2);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 4);
+    expectReadKey(it, 5, "nested");
+    expectReadKey(it, 6, "result");
+    expectReadKey(it, 7, "direct");
+    freeTestClient(effect);
+    freeTestClient(child);
+    expectAnythingCleanup(it);
+}
+
+TEST_F(BgIterationTest, outerCommandResumesAfterNestedResultListener) {
+    simpleDelItem(5);
+    simpleDelItem(6);
+    simpleDelItem(7);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, 1);
+    c = getMultiClient("MSET H0 first H2 last");
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    enterExecutionUnit(0, 0); // MSET
+    addKeyToDb(0, "H0", "first");
+
+    // A notification on H0 issues a nested SET on the already-sent B0.
+    enterExecutionUnit(0, 0);
+    enterExecutionUnit(0, 0);
+    client *nested = getWriteClient(0, "after");
+    simulateUnblockedWrite_inCall(nested);
+    enterExecutionUnit(0, 0);
+    robj *value = dupStringObject(nested->argv[2]);
+    setKey(nested, nested->db, nested->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+    exitExecutionUnit();
+    enterExecutionUnit(0, 0); // Result listener reuses the nested SET's depth.
+    addKeyToDb(0, "H1", "result");
+    exitExecutionUnit();
+    bgIteration_handleCommandReplication(0, nested->cmd, nested->argc, nested->argv, 0);
+    server.in_call--;
+    exitExecutionUnit();
+    exitExecutionUnit();
+
+    addKeyToDb(0, "H2", "last");
+    exitExecutionUnit();
+    bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
+    server.in_call--;
+
+    expectReadKey(it, 2);
+    expectReadReplication(it, nested);
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 3, 4);
+    expectReadKey(it, 6, "result"); // MSET supplies H0 and H2.
+    expectReadKey(it, 8);
+    freeTestClient(nested);
+    expectAnythingCleanup(it);
+}
+
+TEST_F(BgIterationTest, newIteratorJoinsOpenTransaction) {
+    bgIterator *first = bgIteratorCreateFullScanIter("first", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                     iteratorCleanupFn, PRIVDATA);
+    c = getMultiClient("FUNCTION FLUSH");
+    simulateUnblockedWrite_inCall(c);
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    alsoPropagate(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+    bgIterator *second = bgIteratorCreateFullScanIter("second", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+    // An explicit keyless effect has no call state on the new iterator.
+    alsoPropagateModule(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.in_exec = 0;
+    server.in_call--;
+    postExecutionUnitOperations();
+    expectReadMultiReplication(second);
+    expectReadReplication(second, c);
+    expectReadExecReplication(second);
+    bgIteratorClose(second);
+    bgIteratorClose(first);
+}
+
+TEST_F(BgIterationTest, execRechecksKeysAfterSelectPermissionChanges) {
+    addKeyToDb(1, "B0", "other");
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, 1);
+    c = getMultiClient("ACL SETUSER default -select; SELECT 1; SET B0 changed");
+    simulateUnblockedWrite_inCall(c); // Preflight finds only the future B0 in DB 1.
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    // SELECT loses permission before execution. SET now targets the passed B0 in DB 0.
+    advanceMultiClientToCommand(c, 2);
+    simulateUnblockedWriteWithModification(c);
+    server.in_exec = 0;
+    server.in_call--;
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_EQ(status.replication_queued, 1u);
+    expectAnythingCleanup(it);
+}
+
+// VM_Replicate may precede the local StringSet. The receiver has the early
+// key already, so sending its replacement as a subsequent RDB entry is invalid.
+TEST_F(BgIterationTest, moduleReplicatesBeforeReplacingEarlyKey) {
+    simpleDelItem(5);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    c = getWriteClient(5, "old");
+    simulateUnblockedWriteWithModification(c);
+    client *effect = getWriteClient(5, "new");
+    alsoPropagateModule(0, effect->argv, effect->argc, PROPAGATE_REPL, -1);
+    bgIteration_keyDelete(0, (sds)objectGetVal(effect->argv[1]));
+    simpleDelItem(5);
+    addKeyToDb(0, "H0", "new");
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    freeTestClient(effect);
+    expectAnythingCleanup(it);
+}
+
+TEST_F(BgIterationTest, explicitKeylessEffectsDuringSync) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    c = getMultiClient("SWAPDB 0 0; SWAPDB -1 2; SCRIPT FLUSH; FLUSHDB; EVAL return 0");
+    for (int i = 0; i < 4; i++) {
+        advanceMultiClientToCommand(c, i);
+        alsoPropagateModule(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    }
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+    EXPECT_EQ(status.replication_queued, 1u); // Only FLUSHDB affects the snapshot.
+    advanceMultiClientToCommand(c, 4);
+    server.replication_allowed = 0; // An enclosing VM_Call without '!'.
+    alsoPropagateModule(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.replication_allowed = 1;
+    EXPECT_FALSE(bgIteratorIsTerminating(it));
+    alsoPropagateModule(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    EXPECT_TRUE(bgIteratorIsTerminating(it)); // The script can access undeclared keys.
+    expectAnythingCleanup(it);
+}
+
+TEST_F(BgIterationTest, limitedFlushDropsEarlyEntryPointers) {
+    simpleDelItem(5);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    c = getWriteClient(5, "new");
+    simulateUnblockedWriteWithModification(c);
+    // Keep the allocation alive to reproduce reuse of the same address deterministically.
+    robj *entry = getItem(5);
+    incrRefCount(entry);
+    simulateFlushDB(0);
+    server.db[0]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
+    ASSERT_TRUE(kvstoreHashtableAdd(server.db[0]->keys, 0, entry));
+    expectReadReplication(it, c);
+    expectReadFlushDB(it, 0, true);
+    expectReadKey(it, 5, "new");
+    expectAnythingCleanup(it);
+}
+
+// A single explicit effect updates both a key created by replication and
+// one still due in the snapshot. Dropping it would leave H0 stale, while
+// replaying it would create H2 before the iterator sends H2's RDB entry.
+TEST_F(BgIterationTest, moduleEffectAcrossSnapshotBoundary) {
+    simpleDelItem(5);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    c = getModuleWriteClient(6);
+    simulateUnblockedWrite_inCall(c);
+    client *nested = getWriteClient(5, "1");
+    simulateUnblockedWriteWithModification(nested);
+
+    client *effect = getMultiClient("MSET H0 two H2 three");
+    advanceMultiClientToCommand(effect, 0);
+    for (int i = 1; i < effect->argc; i += 2) {
+        robj *value = dupStringObject(effect->argv[i + 1]);
+        setKey(c, c->db, effect->argv[i], &value, SETKEY_ADD_OR_UPDATE);
+    }
+    alsoPropagateModule(0, effect->argv, effect->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+
+    EXPECT_TRUE(bgIteratorIsTerminating(it));
+    freeTestClient(nested);
+    freeTestClient(effect);
+    expectAnythingCleanup(it);
+}
+
+// The first VM_Call creates H0 without propagation. An unrelated sibling
+// propagates SET H1. Only the enclosing verbatim command replays H0.
+TEST_F(BgIterationTest, moduleVerbatimAfterPropagatingSibling) {
+    simpleDelItem(5);
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    c = getModuleWriteClient(5);
+    simulateUnblockedWrite_inCall(c);
+
+    client *create = getWriteClient(5, "new");
+    simulateUnblockedWrite_inCall(create);
+    addKeyToDb(0, "H0", "new");
+    server.in_call--;
+    client *sibling = getWriteClient(6, "updated");
+    simulateUnblockedWriteWithModification(sibling);
+    bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
+    server.in_call--;
+
+    expectReadReplication(it, c);
+    expectReadKeySequence(it, 0, 4);
+    expectReadKey(it, 6, "updated"); // H0 is supplied by verbatim replication.
+    freeTestClient(create);
+    freeTestClient(sibling);
+    expectAnythingCleanup(it);
+}
+
+// The sibling's SET B0 replicates only for the first iterator. Neither
+// replica will replay the enclosing call, so both still need H0 in the RDB.
+TEST_F(BgIterationTest, moduleSiblingCannotMarkAnotherCallsCreation) {
+    simpleDelItem(5);
+    bgIterator *first = bgIteratorCreateFullScanIter("first", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                     iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(first, 0, 1);
+    bgIterator *second = bgIteratorCreateFullScanIter("second", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+    c = getModuleWriteClient(6);
+    simulateUnblockedWrite_inCall(c);
+    client *create = getWriteClient(5, "new");
+    simulateUnblockedWrite_inCall(create);
+    addKeyToDb(0, "H0", "new");
+    server.in_call--;
+    client *sibling = getWriteClient(0, "updated");
+    simulateUnblockedWriteWithModification(sibling);
+    bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
+    server.in_call--;
+
+    expectReadKey(first, 2);
+    expectReadReplication(first, sibling);
+    expectReadKeySequence(first, 3, 4);
+    expectReadKey(first, 5, "new");
+    expectReadKey(second, 0, "updated");
+    expectReadKeySequence(second, 1, 4);
+    expectReadKey(second, 5, "new");
+    bgIteratorClose(first);
+    bgIteratorClose(second);
+    freeTestClient(create);
+    freeTestClient(sibling);
+}
+
+static unsigned int deletedKeyProbes;
+static uint64_t countDeletedKeyProbes(const void *key) {
+    if (((const char *)key)[0] == 'H') deletedKeyProbes++;
+    return kvstoreKeysHashtableType.hashFunction(key);
+}
+
+TEST_F(BgIterationTest, multiWritesDoNotProbeUnrelatedDeletions) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, 1); // B0 has passed, so the EXEC will replicate.
+    bgIteration_unitTestEnableCloning(50, 500);
+    c = getMultiClient("DEL H0; DEL H1; DEL H2; SET B0 a; SET B0 b; SET B0 c; SET H0 new");
+    simulateUnblockedWrite_inCall(c);
+    server.in_exec = 1;
+    for (int i = 0; i < 3; i++) {
+        advanceMultiClientToCommand(c, i);
+        simulateUnblockedWrite_inCall(c);
+        bgIteration_keyDelete(0, (sds)objectGetVal(c->argv[1]));
+        simpleDelItem(5 + i);
+        bgIteration_handleCommandReplication(0, c->cmd, c->argc, c->argv, 0);
+        server.in_call--;
+    }
+
+    hashtable *ht = kvstoreGetHashtable(c->db->keys, 0);
+    hashtableType counted = *hashtableGetType(ht);
+    counted.hashFunction = countDeletedKeyProbes;
+    hashtableType *original = hashtableSetType(ht, &counted);
+    deletedKeyProbes = 0;
+    for (int i = 3; i < 6; i++) {
+        advanceMultiClientToCommand(c, i);
+        simulateUnblockedWriteWithModification(c);
+    }
+    hashtableSetType(ht, original);
+    EXPECT_EQ(deletedKeyProbes, 0u);
+
+    advanceMultiClientToCommand(c, 6);
+    simulateUnblockedWriteWithModification(c); // Recreate H0 in a later command.
+    server.in_exec = 0;
+    server.in_call--;
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_EQ(status.replication_queued, 7u);
+    expectAnythingCleanup(it);
+}
+
+// A module declares R0 but recreates both deleted keys via separate VM_Calls
+// without propagation, then replicates itself verbatim in DB 1.
+TEST_F(BgIterationTest, multiModuleWriteAfterDelete) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    bgIteration_unitTestEnableCloning(50, 100);
+    c = getMultiClient("DEL H0; SELECT 1; DEL R0; INCR R0");
+    dummy_cmd = *lookupCommandByCString("incr");
+    dummy_cmd.flags |= CMD_MODULE;
+    c->mstate->commands[3].cmd = &dummy_cmd;
+    simulateUnblockedWrite_inCall(c);
+
+    server.in_exec = 1;
+    const int items[] = {5, 11}; // H0 in DB 0, R0 in DB 1.
+    for (int db = 0; db < 2; db++) {
+        c->db = server.db[db]; // SELECT 1 between the DELs.
+        advanceMultiClientToCommand(c, db * 2);
+        simulateUnblockedWrite_inCall(c);
+        bgIteration_keyDelete(db, (sds)objectGetVal(c->argv[1]));
+        simpleDelItem(items[db]);
+        alsoPropagate(db, c->argv, c->argc, PROPAGATE_REPL, -1);
+        server.in_call--;
+    }
+
+    advanceMultiClientToCommand(c, 3);
+    simulateUnblockedWrite_inCall(c);
+    for (int db = 0; db < 2; db++) {
+        client *nested = getWriteClient(items[db], "1");
+        simulateUnblockedWrite_inCall(nested);
+        addKeyToDb(db, keyStr(items[db]), "1");
+        server.in_call--;
+        freeTestClient(nested);
+    }
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, 0);
+    server.in_call--;
+    server.in_exec = 0;
+    server.in_call--;
+    postExecutionUnitOperations();
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_EQ(status.replication_queued, 5u);
+    expectReadDbKeyValue(it, 1, "R0", "R0");
+    expectReadDbKeyValue(it, 0, "H0", "H0");
+    expectReadMultiReplication(it);
+    expectReadReplicationDel(it, 5);
+    expectReadReplicationDel(it, 11);
+    expectReadReplication(it, c);
+    expectReadExecReplication(it);
+    expectReadKeySequence(it, 0, 4);
+    expectReadKeySequence(it, 6, 10);         // Skip H0.
+    expectReadKeySequence(it, 12, LAST_ITEM); // Skip R0.
+    expectReadComplete(it);
+}
+
+// call() fires the command-result event after INCR mutates H0, before it propagates.
+TEST_F(BgIterationTest, multiNestedWriteBeforeOuterPropagation) {
+    simpleDelItem(5);
+    addKeyToDb(0, "H0", "41");
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(it, 0, 1); // B0 is passed, H0 is still ahead.
+    c = getMultiClient("INCR H0");
+    simulateUnblockedWrite_inCall(c);
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    c->flag.reply_off = 1;
+    incrCommand(c);
+
+    client *nested = getWriteClient(0, "new");
+    simulateUnblockedWrite_inCall(nested);
+    robj *value = dupStringObject(nested->argv[2]);
+    setKey(nested, nested->db, nested->argv[1], &value, SETKEY_ADD_OR_UPDATE);
+    alsoPropagate(0, nested->argv, nested->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+    alsoPropagate(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+    server.in_exec = 0;
+    server.in_call--;
+    postExecutionUnitOperations();
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    ASSERT_EQ(status.replication_queued, 3u); // MULTI, SET B0, EXEC.
+    expectReadKey(it, 2);
+    expectReadMultiReplication(it);
+    expectReadReplication(it, nested);
+    expectReadExecReplication(it);
+    freeTestClient(nested);
+    expectReadKeySequence(it, 3, 4);
+    bgIteratorItem *item = bgIteratorRead(it);
+    ASSERT_EQ(item->type, BGITERATOR_ITEM_DBENTRY);
+    EXPECT_STREQ(objectGetKey(item->u.dbe.de), "H0");
+    long long result;
+    ASSERT_EQ(getLongLongFromObject(item->u.dbe.de, &result), C_OK);
+    EXPECT_EQ(result, 42);
+    expectAnythingCleanup(it);
+}
+
+// A nested callback can start replication after one iterator filtered out the first write.
+TEST_F(BgIterationTest, multiNestedWriteFramingPerIterator) {
+    bgIterator *first = bgIteratorCreateFullScanIter("first", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                     iteratorCleanupFn, PRIVDATA);
+    expectReadKeySequence(first, 0, 1); // Only the first iterator has passed B0.
+    bgIterator *second = bgIteratorCreateFullScanIter("second", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+    c = getMultiClient("SET B0 new");
+    simulateUnblockedWrite_inCall(c);
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    alsoPropagate(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+
+    client *nested = getNoKeysWriteClient();
+    simulateUnblockedWrite_inCall(nested);
+    bgIteration_handleCommandReplication(0, nested->cmd, nested->argc, nested->argv, 0);
+    server.in_call--;
+    server.in_exec = 0;
+    server.in_call--;
+    postExecutionUnitOperations();
+
+    expectReadKey(first, 2);
+    expectReadMultiReplication(first);
+    expectReadReplication(first, c);
+    expectReadReplication(first, nested);
+    expectReadExecReplication(first);
+    expectReadMultiReplication(second);
+    expectReadReplication(second, nested);
+    expectReadExecReplication(second);
+    bgIteratorClose(first);
+    bgIteratorClose(second);
+    freeTestClient(nested);
+}
+
+TEST_F(BgIterationTest, multiNoopSwapDoesNotEnableReplication) {
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    c = getMultiClient("SWAPDB 0 0");
+    simulateUnblockedWrite_inCall(c);
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, 0);
+    server.in_call--;
+    server.in_exec = 0;
+    server.in_call--;
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    EXPECT_EQ(status.replication_queued, 0u);
+    expectAnythingCleanup(it);
+}
+
+// EXEC must expedite the earlier SET as well as any declared script keys before execution.
+TEST_F(BgIterationTest, multiExpeditesFutureKeysBeforeScriptOrKeylessWrite) {
+    const struct {
+        const char *commands;
+        unsigned long expedited;
+    } cases[] = {
+        {"SET H0 xxx; EVAL return 2 H1 H2", 3},
+        {"SET H0 xxx; EVALSHA sha 1 H1", 2},
+        {"SET H0 xxx; FCALL f 1 H1", 2},
+        {"SET H0 xxx; EVAL return 0", 1},
+        {"SET H0 xxx; EVALSHA sha 0", 1},
+        {"SET H0 xxx; FCALL f 0", 1},
+        {"SET H0 xxx; FUNCTION FLUSH", 1},
+        {"SET H0 xxx; FLUSHDB", 1},
+        {"SET H0 xxx; FLUSHALL", 1},
+        {"SET H0 xxx; SWAPDB 0 1", 1},
+        {"SET H0 xxx; SWAPDB 0 0", 0},
+        {"SET H0 xxx; EVAL_RO return 0", 0},
+        {"SET H0 xxx; SET H1 yyy", 0},
+    };
+    bgIteration_unitTestEnableCloning(50, 500);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        client *multi = getMultiClient(cases[i].commands);
+        simulateUnblockedWrite_inCall(multi);
+        server.in_call--;
+
+        bgIteratorStatus status;
+        bgIteratorGetStatus(it, &status);
+        EXPECT_EQ(status.dbentries_queued, cases[i].expedited) << cases[i].commands;
+        EXPECT_FALSE(bgIteratorIsTerminating(it));
+        EXPECT_EQ(status.swapdb_queued, 0u);
+        EXPECT_EQ(status.flushdb_queued, 0u);
+        freeTestClient(multi);
+        bgIteratorClose(it);
+        bgIteration_feedIterators();
+    }
+}
+
+TEST_F(BgIterationTest, multiRestoresSwapPermissionDuringExec) {
+    addKeyToDb(1, "H0", "other");
+    bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                  iteratorCleanupFn, PRIVDATA);
+    bgIteration_unitTestEnableCloning(50, 100);
+    EXPECT_CALL(mock, ACLCheckAllUserCommandPerm(_, _, _, _, _, _))
+        .WillRepeatedly(Return(ACL_DENIED_CMD));
+    c = getMultiClient("DEL H0; ACL SETUSER default +swapdb; SWAPDB 0 1; SET H0 xxx");
+    simulateUnblockedWrite_inCall(c);
+
+    server.in_exec = 1;
+    advanceMultiClientToCommand(c, 0);
+    simulateUnblockedWrite_inCall(c);
+    bgIteration_keyDelete(0, (sds)objectGetVal(c->argv[1]));
+    simpleDelItem(5);
+    alsoPropagate(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+    advanceMultiClientToCommand(c, 1);
+    simulateUnblockedWrite_inCall(c);
+    server.in_call--;
+    // Simulate ACL SETUSER restoring permission before EXEC checks SWAPDB again.
+    EXPECT_CALL(mock, ACLCheckAllUserCommandPerm(_, _, _, _, _, _))
+        .WillRepeatedly(Return(ACL_OK));
+    advanceMultiClientToCommand(c, 2);
+    int idx;
+    EXPECT_EQ(ACLCheckAllPerm(c, &idx), ACL_OK);
+    simulateUnblockedWrite_inCall(c);
+    bgIteration_swapdb(0, 1);
+    kvstore *keys = server.db[0]->keys;
+    server.db[0]->keys = server.db[1]->keys;
+    server.db[1]->keys = keys;
+    alsoPropagate(0, c->argv, c->argc, PROPAGATE_REPL, -1);
+    server.in_call--;
+    advanceMultiClientToCommand(c, 3);
+    simulateUnblockedWriteWithModification(c);
+    server.in_exec = 0;
+    server.in_call--;
+    postExecutionUnitOperations();
+
+    bgIteratorStatus status;
+    bgIteratorGetStatus(it, &status);
+    ASSERT_EQ(status.replication_queued, 5u);
+    ASSERT_EQ(status.dbentries_queued, 2u);
+    // The denied swap leaves SET mapped to DB 0 during the EXEC scan.
+    expectReadDbKeyValue(it, 0, "H0", "H0");
+    expectReadMultiReplication(it);
+    expectReadReplicationDel(it, 5);
+    expectReadSwapDB(it, 0, 1);
+    advanceMultiClientToCommand(c, 2);
+    expectReadReplication(it, c);
+    // SWAPDB brought the other H0 here. SET still needs its pre-write value.
+    expectReadDbKeyValue(it, 0, "H0", "other");
+    advanceMultiClientToCommand(c, 3);
+    expectReadReplication(it, c);
+    expectReadExecReplication(it);
+    expectAnythingCleanup(it);
+}
+
 // Multi blocking on future items.  Consistent.
 TEST_F(BgIterationTest, multiBlocksOnFutureKey) {
     bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_START, NULL,
@@ -3004,7 +3844,7 @@ TEST_F(BgIterationTest, multiNotReplicatedButDelRecreateAccess) {
     sdsfree(delKey);
     simpleDelItem(6); // H1
 
-    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv); // shouldn't replicate
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, 0); // shouldn't replicate
 
     // Simulate SET H1 - the key doesn't exist, and would normally replicate and mark early iterate,
     //  but this is in a transaction, and we are not replicating this transaction.
@@ -3030,8 +3870,8 @@ TEST_F(BgIterationTest, multiNotReplicatedButDelRecreateAccess) {
 //  server.c produces for "MULTI; SET W0 xxx; EXEC" during an eventual (forkless full sync) iteration:
 //   - call(EXEC)   -> bgIteration_blockClientIfRequired(EXEC)
 //   - call(SET)    -> bgIteration_blockClientIfRequired(SET), then the SET executes
-//   - alsoPropagate(SET) -> propagateToBgIteration() sends MULTI, then SET
-//   - afterCommand -> propagatePendingCommands() -> propagateToBgIteration(-1) sends EXEC
+//   - alsoPropagate(SET) -> the iterator receives MULTI, then SET
+//   - afterCommand -> propagatePendingCommands() -> the iterator receives EXEC
 //  The new key must be added to early_iterate_entries exactly once.
 TEST_F(BgIterationTest, multiCreatesNewKey_eventual) {
     simpleDelItem(14); // W0 (DB1) doesn't exist before iteration
@@ -3052,17 +3892,14 @@ TEST_F(BgIterationTest, multiCreatesNewKey_eventual) {
     robj *value = dupStringObject(c->argv[2]);
     setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
 
-    // alsoPropagate() for the SET: propagateToBgIteration() sends MULTI first, then the SET
-    struct serverCommand *cmd_multi = lookupCommandByCString("multi");
-    bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
-    bgIteration_handleCommandReplication(dbid, c->cmd, c->argc, c->argv);
+    // Queue MULTI on the first emitted effect.
+    alsoPropagate(dbid, c->argv, c->argc, PROPAGATE_REPL, -1);
     server.in_call--;
     server.in_exec = 0;
 
     // propagatePendingCommands() closes the transaction with EXEC
-    struct serverCommand *cmd_exec = lookupCommandByCString("exec");
-    bgIteration_handleCommandReplication(dbid, cmd_exec, 1, &shared.exec);
     server.in_call--;
+    postExecutionUnitOperations();
 
     expectReadKeySequence(it, 1, 2); // already queued (same bucket as key 0)
     expectReadMultiReplication(it);
@@ -3098,9 +3935,7 @@ TEST_F(BgIterationTest, multiCreatesNewKeyThenReadExpiresKey_eventual) {
     server.in_call++;
     robj *value = dupStringObject(c->argv[2]);
     setKey(c, c->db, c->argv[1], &value, SETKEY_ADD_OR_UPDATE);
-    struct serverCommand *cmd_multi = lookupCommandByCString("multi");
-    bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
-    bgIteration_handleCommandReplication(dbid, c->cmd, c->argc, c->argv);
+    alsoPropagate(dbid, c->argv, c->argc, PROPAGATE_REPL, -1);
     server.in_call--;
 
     advanceMultiClientToCommand(c, 1); // GET B0 - B0 is found to be expired
@@ -3112,15 +3947,14 @@ TEST_F(BgIterationTest, multiCreatesNewKeyThenReadExpiresKey_eventual) {
     robj *argv[2];
     argv[0] = createStringObjectFromCString("DEL");
     argv[1] = c->argv[1];
-    bgIteration_handleCommandReplication(dbid, lookupCommandByCString("DEL"), 2, argv);
+    bgIteration_handleCommandReplication(dbid, lookupCommandByCString("DEL"), 2, argv, 0);
     decrRefCount(argv[0]);
     server.in_call--;
     server.in_exec = 0;
 
     // propagatePendingCommands() closes the transaction with EXEC
-    struct serverCommand *cmd_exec = lookupCommandByCString("exec");
-    bgIteration_handleCommandReplication(dbid, cmd_exec, 1, &shared.exec);
     server.in_call--;
+    postExecutionUnitOperations();
 
     expectReadKeySequence(it, 3, 4); // already queued
     expectReadMultiReplication(it);
@@ -3345,6 +4179,59 @@ TEST_F(BgIterationTest, multiHandlesSwapdbNoPermissionProperly) {
 }
 
 
+static void *readNextItem(void *arg) {
+    return bgIteratorRead((bgIterator *)arg);
+}
+
+TEST_F(BgIterationTest, nestedWriteWaitsInsideExecOrScript) {
+    for (int script = 0; script <= 1; script++) {
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_EVENTUAL, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKey(it, 0);
+        // Return B0 from the reader without letting the main thread process it yet.
+        pthread_t reader;
+        ASSERT_EQ(pthread_create(&reader, NULL, readNextItem, it), 0);
+        ASSERT_EQ(pthread_join(reader, NULL), 0);
+        ASSERT_TRUE(bgIteration_isEntryInuse(getItem(0)));
+
+        client *outer = getMultiClient(script ? "EVAL return 0" : "SET H0 new");
+        scriptRunCtx ctx;
+        if (script) advanceMultiClientToCommand(outer, 0);
+        simulateUnblockedWrite_inCall(outer);
+        if (script) {
+            ASSERT_EQ(scriptPrepareForRun(&ctx, NULL, outer, "f", SCRIPT_FLAG_EVAL_COMPAT_MODE, 0), C_OK);
+        } else {
+            server.in_exec = 1;
+        }
+
+        client *nested = getWriteClient(0, "new");
+        nested->flag.deny_blocking = !script; // Also cover VM_Call with ALLOW_BLOCK.
+        simulateUnblockedWrite_inCall(nested);
+        server.in_call--;
+        EXPECT_FALSE(bgIteration_isEntryInuse(getItem(0)));
+        freeTestClient(nested);
+
+        // Another temporary client writing a future key must preserve the decision.
+        bgIteration_unitTestEnableCloning(50, 100);
+        nested = getWriteClient(5, "new");
+        simulateUnblockedWriteWithModification(nested);
+        bgIteratorStatus status;
+        bgIteratorGetStatus(it, &status);
+        EXPECT_EQ(status.replication_queued, 1u);
+
+        if (script) {
+            scriptResetRun(&ctx);
+        } else {
+            server.in_exec = 0;
+        }
+        server.in_call--;
+        freeTestClient(nested);
+        freeTestClient(outer);
+        bgIteratorClose(it);
+        bgIteration_feedIterators();
+    }
+}
+
 static void *pthreadWait200msAndReadTwoKeys(void *arg) {
     bgIterator *it = static_cast<bgIterator *>(arg);
 
@@ -3508,7 +4395,7 @@ TEST_F(BgIterationTest, checkNoKeysWriteIsReplicated) {
 
     c = getNoKeysWriteClient();
     simulateUnblockedWrite_inCall(c);
-    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv);
+    bgIteration_handleCommandReplication(c->db->id, c->cmd, c->argc, c->argv, 0);
     server.in_call--;
 
     expectReadKeySequence(it, 1, 2); // These were already in queue

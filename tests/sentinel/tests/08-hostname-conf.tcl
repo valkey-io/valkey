@@ -58,6 +58,40 @@ test "Sentinel announces hostnames" {
     assert {[verify_hostname_announced "127.0.0.1"] || [verify_hostname_announced "::1"]}
 }
 
+test "Sentinel preserves unresolved replica hostnames across config rewrites" {
+    # Use overlong DNS labels so musl rejects the names without a lookup.
+    set pad [string repeat x 64]
+    set replica_hosts [list "${pad}replica-a" "${pad}replica-b"]
+    S 0 SENTINEL CONFIG SET announce-hostnames yes
+    kill_instance sentinel 0
+    set f [open "sentinel_0/sentinel.conf" a]
+    puts $f "sentinel monitor unresolved-primary ${pad}primary 6379 1"
+    foreach replica_host $replica_hosts {
+        puts $f "sentinel known-replica unresolved-primary $replica_host 6379"
+    }
+    close $f
+    restart_instance sentinel 0
+    test_defer {
+        S 0 SENTINEL REMOVE unresolved-primary
+        S 0 SENTINEL CONFIG SET announce-hostnames no
+    }
+
+    S 0 SENTINEL FLUSHCONFIG
+    set c [split [read_file "sentinel_0/sentinel.conf"] "\n"]
+    foreach replica_host $replica_hosts {
+        assert_equal 1 [llength [lsearch -all -exact $c \
+            "sentinel known-replica unresolved-primary $replica_host 6379"]]
+    }
+
+    kill_instance sentinel 0
+    restart_instance sentinel 0
+    set reported_hosts {}
+    foreach replica [S 0 SENTINEL REPLICAS unresolved-primary] {
+        lappend reported_hosts [dict get $replica ip]
+    }
+    assert_equal $replica_hosts [lsort $reported_hosts]
+}
+
 # Return the addresses Sentinel 0 reports for 'kind' (SENTINELS or REPLICAS).
 proc sentinel_0_known_addrs {kind} {
     set addrs {}
@@ -85,8 +119,6 @@ test "Sentinel config rewrite keeps hello addresses as one argument" {
     set_sentinel_config announce-hostnames yes
     set primary_port [get_instance_attrib valkey $master_id port]
     test_defer reset_all_sentinels
-    # Unresolved addresses compare equal by their empty ip, so each needs its
-    # own port.
     # The names are one DNS label longer than 63 characters, so musl rejects
     # them without a DNS query. Sentinel resolves them on the main thread.
     set pad [string repeat x 64]

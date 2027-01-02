@@ -2223,6 +2223,57 @@ start_server {tags {"scripting needs:debug external:skip"} overrides {enable-scr
     }
 }
 
+start_server {tags {"scripting needs:debug external:skip"} overrides {enable-script-debug yes busy-reply-threshold 100}} {
+    test {Test scripting debug kills a looping script once its client is gone} {
+        set loglines [count_log_lines 0]
+        set dbg [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        $dbg script debug sync
+        $dbg eval {while true do end} 0
+        $dbg close
+
+        # Wait on the log, since a command would hang if the server is stuck.
+        wait_for_log_messages 0 {"*debugging eval session ended*"} $loglines [expr {$::valgrind ? 500 : 50}] 100
+        assert_equal [r ping] {PONG}
+    }
+}
+
+start_server {tags {"scripting needs:debug external:skip"} overrides {enable-script-debug yes busy-reply-threshold 100}} {
+    test {Test scripting debug kills a looping script that catches the timeout with pcall} {
+        set loglines [count_log_lines 0]
+        set dbg [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        $dbg script debug sync
+        $dbg eval {local f = function() while true do end end; while true do pcall(f) end} 0
+        $dbg close
+
+        wait_for_log_messages 0 {"*debugging eval session ended*"} $loglines [expr {$::valgrind ? 500 : 50}] 100
+    }
+}
+
+start_server {tags {"scripting needs:debug external:skip"} overrides {enable-script-debug yes busy-reply-threshold 100}} {
+    test {Test scripting debug kills a looping script that runs in nested coroutines} {
+        set loglines [count_log_lines 0]
+        set dbg [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+        $dbg script debug sync
+        $dbg eval {
+            local spin = function() while true do end end
+            local nest = function() while true do coroutine.resume(coroutine.create(spin)) end end
+            while true do coroutine.resume(coroutine.create(nest)) end
+        } 0
+        $dbg close
+
+        wait_for_log_messages 0 {"*debugging eval session ended*"} $loglines [expr {$::valgrind ? 500 : 50}] 100
+    }
+}
+
+start_server {tags {"scripting external:skip"} overrides {rename-command {CONFIG ""} enable-script-debug yes}} {
+    test {Test scripting debug works with CONFIG disabled} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        reconnect
+        assert_equal [r ping] {PONG}
+    }
+}
+
 start_server {tags {"scripting external:skip"}} {
     test {Lua scripts eviction does not generate many scripts} {
         r script flush

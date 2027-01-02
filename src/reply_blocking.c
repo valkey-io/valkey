@@ -205,9 +205,14 @@ void replyBlockingBeforeWrittenOutputFreed(client *c, listNode *reply_block) {
     movePositionPastFreedOutput(&c->reply_blocking_state.monitor_hold, reply_block);
 }
 
-/* If the client is on clients_waiting_ack, remove it and clear waiting_ack_node. */
+/* If the client is on clients_waiting_ack, remove it and clear waiting_ack_node.
+ * It then holds nothing, so it leaves clients_with_placeholder too. */
 static int unblockClientWaitingAck(struct client *c) {
     if (c->reply_blocking_state.waiting_ack_node == NULL) return 0;
+    if (c->reply_blocking_state.placeholder_node != NULL) {
+        listDelNode(server.reply_blocking.clients_with_placeholder, c->reply_blocking_state.placeholder_node);
+        c->reply_blocking_state.placeholder_node = NULL;
+    }
     listDelNode(server.reply_blocking.clients_waiting_ack, c->reply_blocking_state.waiting_ack_node);
     c->reply_blocking_state.waiting_ack_node = NULL;
     return 1;
@@ -457,6 +462,10 @@ static void blockClientAtPosition(client *c, const preExecutionOffsetPosition *p
         c->reply_blocking_state.waiting_ack_node = listLast(server.reply_blocking.clients_waiting_ack);
         server.reply_blocking.clients_blocked++;
     }
+    if (blockingReplOffset == LLONG_MAX && c->reply_blocking_state.placeholder_node == NULL) {
+        listAddNodeTail(server.reply_blocking.clients_with_placeholder, c);
+        c->reply_blocking_state.placeholder_node = listLast(server.reply_blocking.clients_with_placeholder);
+    }
 }
 
 /* Hold c's output after its recorded pre-execution position, then clear it. */
@@ -515,16 +524,18 @@ void replyBlockingStampSlotImport(void) {
 
 /* Set the real offset on replies held at the LLONG_MAX placeholder. Called
  * once the execution unit has propagated. Placeholders are always the newest
- * held response of a client, so only the tail of each list is visited. */
+ * held response of a client, so only the tail of each list is visited. Clients
+ * that wait only for earlier writes are not visited at all. */
 void replyBlockingStampPlaceholderResponses(long long offset) {
     if (!server.reply_blocking.has_placeholder_responses) return;
     server.reply_blocking.has_placeholder_responses = false;
     if (offset <= server.reply_blocking.previous_acked_offset) placeholder_stamped_durable = true;
     listIter li;
     listNode *ln;
-    listRewind(server.reply_blocking.clients_waiting_ack, &li);
+    listRewind(server.reply_blocking.clients_with_placeholder, &li);
     while ((ln = listNext(&li))) {
         client *c = listNodeValue(ln);
+        c->reply_blocking_state.placeholder_node = NULL;
         listNode *rn = listLast(c->reply_blocking_state.blocked_responses);
         while (rn) {
             blockedResponse *br = listNodeValue(rn);
@@ -533,6 +544,7 @@ void replyBlockingStampPlaceholderResponses(long long offset) {
             rn = rn->prev;
         }
     }
+    listEmpty(server.reply_blocking.clients_with_placeholder);
 }
 
 /* The timeout reply of a command blocked on keys (BLPOP and friends) is added
@@ -1091,6 +1103,7 @@ void replyBlockingInit(void) {
     initTaskTypes();
     server.reply_blocking.previous_acked_offset = -1;
     server.reply_blocking.clients_waiting_ack = listCreate();
+    server.reply_blocking.clients_with_placeholder = listCreate();
     postCommitTaskInitLists();
     server.reply_blocking.clients_blocked = 0;
     server.reply_blocking.clients_unblocked = 0;
@@ -1119,6 +1132,10 @@ void replyBlockingCleanup(void) {
         listRelease(server.reply_blocking.clients_waiting_ack);
         server.reply_blocking.clients_waiting_ack = NULL;
     }
+    if (server.reply_blocking.clients_with_placeholder != NULL) {
+        listRelease(server.reply_blocking.clients_with_placeholder);
+        server.reply_blocking.clients_with_placeholder = NULL;
+    }
 
     uncommittedKeysCleanupPending();
 
@@ -1136,10 +1153,12 @@ static void freeClientsWaitingAck(reply_blocking_t *rb_state) {
     while ((ln = listNext(&li))) {
         client *c = listNodeValue(ln);
         c->reply_blocking_state.waiting_ack_node = NULL;
+        c->reply_blocking_state.placeholder_node = NULL;
         rb_state->clients_disconnected_before_unblocking++;
         freeClientAsync(c);
     }
     listEmpty(rb_state->clients_waiting_ack);
+    listEmpty(rb_state->clients_with_placeholder);
 }
 
 /* Make everything written so far durable before it is released. A forced
@@ -1199,6 +1218,7 @@ static void replyBlockingResetPrimaryState(bool is_free_clients_needed) {
         executeAllDeferredTasks(true);
     }
     serverAssert(listLength(server.reply_blocking.clients_waiting_ack) == 0);
+    serverAssert(listLength(server.reply_blocking.clients_with_placeholder) == 0);
 }
 
 /* Drop the tracking of not-yet-durable writes: uncommitted keys, dirty

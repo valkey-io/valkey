@@ -45,6 +45,10 @@ typedef struct reply_blocking_t {
     /* Clients waiting for the durably-committed offset to advance */
     struct list *clients_waiting_ack;
 
+    /* The subset of clients_waiting_ack whose newest held response waits on
+     * the LLONG_MAX placeholder, so that stamping visits only those. */
+    struct list *clients_with_placeholder;
+
     /* True when any held reply, push message or monitor output waits on the
      * LLONG_MAX placeholder until the current execution unit propagates. */
     bool has_placeholder_responses;
@@ -179,6 +183,10 @@ typedef struct clientReplyBlockingState {
      * be acknowledged before its response can be sent, else NULL. Kept so the
      * client leaves the list in O(1). */
     struct listNode *waiting_ack_node;
+
+    /* This client's node in clients_with_placeholder, else NULL. Only set while
+     * waiting_ack_node is. */
+    struct listNode *placeholder_node;
     uint64_t reply_blocking_flags;
 } clientReplyBlockingState;
 

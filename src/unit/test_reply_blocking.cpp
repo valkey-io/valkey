@@ -46,6 +46,7 @@ static void initReplyBlockingForTest(void) {
     initTaskTypes();
     server.reply_blocking.previous_acked_offset = -1;
     server.reply_blocking.clients_waiting_ack = listCreate();
+    server.reply_blocking.clients_with_placeholder = listCreate();
     postCommitTaskInitLists();
     server.reply_blocking.clients_blocked = 0;
     server.reply_blocking.clients_unblocked = 0;
@@ -67,6 +68,10 @@ static void cleanupReplyBlockingForTest(void) {
     if (server.reply_blocking.clients_waiting_ack) {
         listRelease(server.reply_blocking.clients_waiting_ack);
         server.reply_blocking.clients_waiting_ack = nullptr;
+    }
+    if (server.reply_blocking.clients_with_placeholder) {
+        listRelease(server.reply_blocking.clients_with_placeholder);
+        server.reply_blocking.clients_with_placeholder = nullptr;
     }
     uncommittedKeysCleanupPending();
     postCommitTaskCleanupLists();
@@ -1065,6 +1070,79 @@ TEST_F(SyncReplicationTest, ClientInitIdempotent) {
     server.aof_fsync = AOF_FSYNC_EVERYSEC;
     zfree(c);
     cleanupReplyBlockingForTest();
+}
+
+/* ===================== Placeholder stamping ===================== */
+
+/* Add a 16 byte push to c's output and hold it at offset. */
+static void addHeldPush(client *c, long long offset) {
+    preExecutionOffsetPosition pos;
+    memset(&pos, 0, sizeof(pos));
+    replyBlockingBeforePush(c, &pos);
+    c->bufpos += 16;
+    replyBlockingHoldPush(c, &pos, offset);
+}
+
+static long long heldOffset(client *c, long index) {
+    listNode *ln = listIndex(c->reply_blocking_state.blocked_responses, index);
+    return ((blockedResponse *)listNodeValue(ln))->primary_repl_offset;
+}
+
+/* Only clients held at the LLONG_MAX placeholder are queued for stamping, once
+ * each. Stamping sets their offset, leaves other held replies alone and empties
+ * the queue. A client that disconnects first leaves the queue. */
+TEST_F(FullReplyBlockingTest, OnlyPlaceholderClientsAreQueuedForStamping) {
+    monotonicInit();
+    client *clients[4];
+    for (int i = 0; i < 4; i++) {
+        clients[i] = (client *)zcalloc(sizeof(client));
+        replyBlockingClientInit(clients[i]);
+        clients[i]->reply = listCreate();
+    }
+    list *waiting = server.reply_blocking.clients_waiting_ack;
+    list *placeholder = server.reply_blocking.clients_with_placeholder;
+
+    /* Clients 0 to 2 wait for an earlier write, at a known offset. */
+    for (int i = 0; i < 3; i++) addHeldPush(clients[i], 100);
+    ASSERT_EQ(listLength(waiting), 3u);
+    ASSERT_EQ(listLength(placeholder), 0u);
+
+    /* The current unit holds output of clients 1 (twice), 2 and 3. */
+    addHeldPush(clients[1], LLONG_MAX);
+    addHeldPush(clients[1], LLONG_MAX);
+    addHeldPush(clients[2], LLONG_MAX);
+    addHeldPush(clients[3], LLONG_MAX);
+    ASSERT_EQ(listLength(waiting), 4u);
+    ASSERT_EQ(listLength(placeholder), 3u);
+
+    /* Client 2 disconnects before the unit ends. */
+    replyBlockingClientReset(clients[2]);
+    ASSERT_EQ(listLength(waiting), 3u);
+    ASSERT_EQ(listLength(placeholder), 2u);
+
+    server.primary_repl_offset = 200;
+    replyBlockingStampPlaceholderResponses(200);
+    ASSERT_EQ(listLength(placeholder), 0u);
+    ASSERT_EQ(listLength(waiting), 3u);
+    ASSERT_EQ(listLength(clients[0]->reply_blocking_state.blocked_responses), 1u);
+    ASSERT_EQ(heldOffset(clients[0], 0), 100);
+    ASSERT_EQ(listLength(clients[1]->reply_blocking_state.blocked_responses), 2u);
+    ASSERT_EQ(heldOffset(clients[1], 0), 100);
+    ASSERT_EQ(heldOffset(clients[1], 1), 200);
+    ASSERT_EQ(heldOffset(clients[3], 0), 200);
+
+    /* A stamped client can be queued again by the next unit. */
+    addHeldPush(clients[3], LLONG_MAX);
+    ASSERT_EQ(listLength(placeholder), 1u);
+    replyBlockingStampPlaceholderResponses(300);
+    ASSERT_EQ(heldOffset(clients[3], 1), 300);
+
+    for (int i = 0; i < 4; i++) {
+        replyBlockingClientReset(clients[i]);
+        listRelease(clients[i]->reply);
+        zfree(clients[i]);
+    }
+    ASSERT_EQ(listLength(waiting), 0u);
 }
 
 /* ========================= Replica Send Limit Tests ========================= */

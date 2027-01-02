@@ -84,6 +84,7 @@ class ReplyBlockingFlagOffTest : public ::testing::Test {
         server.reply_blocking.func_store_blocking_offset = -1;
         server.reply_blocking.has_placeholder_responses = false;
         server.reply_blocking.clients_waiting_ack = listCreate();
+        server.reply_blocking.clients_with_placeholder = listCreate();
         postCommitTaskInitLists();
 
         const char *tmpdir = getenv("TMPDIR");
@@ -107,6 +108,7 @@ class ReplyBlockingFlagOffTest : public ::testing::Test {
 
     void TearDown() override {
         if (server.reply_blocking.clients_waiting_ack) listRelease(server.reply_blocking.clients_waiting_ack);
+        if (server.reply_blocking.clients_with_placeholder) listRelease(server.reply_blocking.clients_with_placeholder);
         uncommittedKeysCleanupPending();
         postCommitTaskCleanupLists();
         hashtableRelease(server.db[0]->uncommitted_keys);

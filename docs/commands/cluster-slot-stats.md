@@ -6,7 +6,7 @@ The following statistics are supported:
 * `key-count` -- Number of keys residing in a given slot.
 * `cpu-usec` -- Amount of CPU time (in microseconds) spent on a given slot.
 * `network-bytes-in` -- Amount of network ingress (in bytes) received for given slot.
-* `network-bytes-out` -- Amount of network egress (in bytes) sent out for given slot.
+* `network-bytes-out` -- Amount of network egress (in bytes) sent out for given slot. This includes the replication stream, where the deletion of an evicted or expired key counts for the slot of that key.
 
 **Note:** By default, only `key-count` is returned. To enable `cpu-usec`, `network-bytes-in`, and `network-bytes-out` statistics, set `cluster-slot-stats-enabled yes` in the configuration.
 

@@ -233,32 +233,14 @@ void clusterSlotStatsAddNetworkBytesOutForUserClient(client *c) {
     clusterSlotStatsAddNetworkBytesOutForSlot(c->slot, c->net_output_bytes_curr_cmd);
 }
 
-/* Accumulates egress bytes upon sending replication stream. This only applies for primary nodes. */
-static void clusterSlotStatsUpdateNetworkBytesOutForReplication(long long len) {
-    client *c = server.current_client;
-    if (c == NULL || !clusterSlotStatsEnabled(c->slot)) return;
+/* Accumulates egress bytes upon sending replication stream. This only applies for primary nodes.
+ * 'slot' is the slot of the propagated command, which isn't always the slot of the current client,
+ * e.g. when a key is evicted. If it's -1, the slot of the current client is used. */
+void clusterSlotStatsAddNetworkBytesOutForReplication(int slot, long long len) {
+    if (slot == -1 && server.current_client) slot = server.current_client->slot;
 
     /* We multiply the bytes len by the number of replicas to account for us broadcasting to multiple replicas at once. */
-    len *= (long long)listLength(server.replicas);
-    serverAssert(c->slot >= 0 && c->slot < CLUSTER_SLOTS);
-    serverAssert(nodeIsPrimary(server.cluster->myself));
-    /* We sometimes want to adjust the counter downwards (for example when we want to undo accounting for
-     * SELECT commands that don't belong to any slot) so let's make sure we don't underflow the counter. */
-    serverAssert(len >= 0 || server.cluster->slot_stats[c->slot].network_bytes_out >= (uint64_t)-len);
-    server.cluster->slot_stats[c->slot].network_bytes_out += len;
-}
-
-/* Increment network bytes out for replication stream. This method will increment `len` value times the active replica
- * count. */
-void clusterSlotStatsIncrNetworkBytesOutForReplication(long long len) {
-    clusterSlotStatsUpdateNetworkBytesOutForReplication(len);
-}
-
-/* Decrement network bytes out for replication stream.
- * This is used to remove accounting of data which doesn't belong to any particular slots e.g. SELECT command.
- * This will decrement `len` value times the active replica count. */
-void clusterSlotStatsDecrNetworkBytesOutForReplication(long long len) {
-    clusterSlotStatsUpdateNetworkBytesOutForReplication(-len);
+    clusterSlotStatsAddNetworkBytesOutForSlot(slot, len * listLength(server.replicas));
 }
 
 /* Upon SPUBLISH, two egress events are triggered.

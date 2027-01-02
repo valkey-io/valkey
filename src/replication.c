@@ -404,7 +404,17 @@ void resizeReplicationBacklog(void) {
 }
 
 void freeReplicationBacklog(void) {
-    serverAssert(listLength(server.replicas) == 0);
+    /* Callers that may have replicas call disconnectReplicas() right before
+     * this, so only replicas whose free it deferred may be left. They stay
+     * attached until freed, and on a primary an attached replica needs a
+     * backlog, see VM_RdbLoad(). */
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li))) {
+        client *replica = ln->value;
+        serverAssert(replica->flag.close_asap && replica->repl_data->ref_repl_buf_node == NULL);
+    }
     if (server.repl_backlog == NULL) return;
 
     /* Decrease the start buffer node reference count. */

@@ -2733,6 +2733,27 @@ bool bgIteration_isEntryInuse(dbEntry *de) {
 
 
 // PUBLIC API
+void bgIteration_removeInuseEntries(kvstore *keys) {
+    serverAssert(hasMainThreadExclusivity());
+    if (!bgIteration_iterationActive()) return;
+
+    dictIterator *di = dictGetIterator(inUseEntries);
+    dictEntry *de_entry;
+    while ((de_entry = dictNext(di)) != NULL) {
+        dbEntry *de = dictGetKey(de_entry);
+        sds key = objectGetKey(de);
+        int didx = getKVStoreIndexForKey(key);
+        void *found;
+        // The same key can be in use from another DB, so compare the entry itself
+        if (!kvstoreHashtableFind(keys, didx, key, &found) || found != de) continue;
+        kvstoreHashtablePop(keys, didx, key, NULL);
+        decrRefCount(de); // The iterator still holds a reference, so this doesn't free it
+    }
+    dictReleaseIterator(di);
+}
+
+
+// PUBLIC API
 void bgIteration_dbEntryModified(dbEntry *de) {
     if (bgIteration_iterationActive()) {
         bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);

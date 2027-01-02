@@ -117,6 +117,13 @@ static slotMigrationJob *clusterLookupMigrationJob(sds name);
 static sds generateSyncSlotsEstablishCommand(slotMigrationJob *job);
 static void clusterCleanupSlotMigrationLog(size_t max_len);
 
+/* ClusterX */
+static void clusterxAddImportedSlots(list *slot_ranges);
+static void clusterxAddMigratedSlots(list *slot_ranges, clusterNode *dest);
+static void clusterxPropagateMigratedSlots(list *slot_ranges, clusterNode *dest);
+static void clusterxCommandSyncSlotsMigrated(client *c);
+static void clusterxCommandSyncSlotsImportSuccess(client *c);
+
 /* Create an empty list of slot ranges. */
 list *createSlotRangeList(void) {
     list *slot_ranges = listCreate();
@@ -362,7 +369,7 @@ void fireModuleSlotMigrationEvent(slotMigrationJob *job, int subevent) {
  * slot ranges are saved. */
 int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
     if (!server.cluster_enabled) return C_OK;
-    if (listLength(server.cluster->slot_migration_jobs) == 0) return C_OK;
+    //if (listLength(server.cluster->slot_migration_jobs) == 0) return C_OK;
     listNode *ln;
     listIter li;
     listNode *ln2;
@@ -386,6 +393,12 @@ int clusterRDBSaveSlotImports(rio *rdb, int rdbver) {
             if (rdbSaveLen(rdb, range->end_slot) < 0) return C_ERR;
         }
     }
+
+#ifdef ENABLE_CLUSTERX_FEATURE
+    if (clusterxRDBSaveImportedSlots(rdb) == C_ERR) return C_ERR;
+    if (clusterxRDBSaveMigratedSlots(rdb) == C_ERR) return C_ERR;
+#endif
+
     return C_OK;
 }
 
@@ -534,11 +547,11 @@ int validateSlotMigrationCanStartOrReply(client *c) {
 
 #ifdef ENABLE_CLUSTERX_FEATURE
     if (clusterIsAnySlotExporting()) {
-        addReplyError(c, "There is already a slot migration in progress on this noe.");
+        addReplyError(c, "There is already a slot migration in progress on this node.");
         return C_ERR;
     }
     if (clusterIsAnySlotImporting()) {
-        addReplyError(c, "There is already a slot import in progress on this noe.");
+        addReplyError(c, "There is already a slot import in progress on this node.");
         return C_ERR;
     }
 #endif
@@ -621,12 +634,19 @@ void clusterCommandSyncSlotsEstablish(client *c) {
             listRewind(slot_ranges, &li);
             while ((ln = listNext(&li)) != NULL) {
                 slotRange *range = ln->value;
-                for (int i = range->start_slot; i <= range->end_slot; i++) {
-                    if (clusterIsSlotImporting(i)) {
+                for (int j = range->start_slot; j <= range->end_slot; j++) {
+                    if (clusterIsSlotImporting(j)) {
                         addReplyError(c, "Slot is already being imported on "
                                          "the target by a different migration");
                         goto cleanup;
                     }
+#ifdef ENABLE_CLUSTERX_FEATURE
+                    clusterNode *imported_src = clusterxGetImportedSlotSource(j);
+                    if (imported_src) {
+                        addReplyErrorFormat(c, "Slot %d has been imported", j);
+                        goto cleanup;
+                    }
+#endif
                 }
             }
 
@@ -800,6 +820,12 @@ void clusterCommandSyncSlotsFinish(client *c) {
         addReplyErrorObject(c, shared.syntaxerr);
         return;
     }
+
+#ifdef ENABLE_CLUSTERX_FEATURE
+    if (target_state == SLOT_MIGRATION_JOB_SUCCESS) {
+        clusterxAddImportedSlots(job->slot_ranges);
+    }
+#endif
 
     addReply(c, shared.ok);
     forceCommandPropagation(c, PROPAGATE_REPL | PROPAGATE_AOF);
@@ -1065,6 +1091,10 @@ void clusterCleanSlotImportsBeforeLoad(void) {
     serverLog(LL_NOTICE, "Cleaning slot migration log in anticipation of a load operation.");
     /* Also cleanup all the slot migrations so that we have a clean state. */
     clusterCleanupSlotMigrationLog(0);
+#ifdef ENABLE_CLUSTERX_FEATURE
+    if (server.cluster->imported_slots) dictEmpty(server.cluster->imported_slots, NULL);
+    if (server.cluster->migrated_slots) dictEmpty(server.cluster->migrated_slots, NULL);
+#endif
 }
 
 /* Cleanup all active imports after reloading from disk, if I am a primary. */
@@ -2065,21 +2095,23 @@ void clusterxCheckTargetImportResponse(connection *conn) {
      * refreshes the topology through CLUSTERX SETNODES.
      * The recorded value is the target node, which is what getMigratedSlotDest() returns. */
     clusterNode *target_node = clusterLookupNode(job->target_node_name, CLUSTER_NAMELEN);
-    listIter li;
-    listNode *ln;
-    listRewind(job->slot_ranges, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        slotRange *range = ln->value;
-        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
-            dictEntry *de = dictFind(server.cluster->migrated_slots, (void *)(intptr_t)slot);
-            if (de) {
-                dictSetVal(server.cluster->migrated_slots, de, target_node);
-            } else {
-                dictAdd(server.cluster->migrated_slots, (void *)(intptr_t)slot, target_node);
-            }
-        }
+    if (target_node == NULL) {
+        serverLog(LL_WARNING,
+            "Slot migration %s destination node %.40s is not in the topology, "
+            "cannot record migrated_slots, failing the migration",
+        job->description, job->target_node_name);
+        connSetReadHandler(conn, readQueryFromClient);
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+            "Destination node not found in the topology");
+        clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+        return;
     }
-    serverLog(LL_NOTICE, "Set the migrated_slots as %s on source node", job->slot_ranges_str);
+    clusterxAddMigratedSlots(job->slot_ranges, target_node);
+    clusterxPropagateMigratedSlots(job->slot_ranges, target_node);
+    serverLog(LL_NOTICE,
+        "Slot migration %s set slots %s to migrated_slots on myself",
+        job->description, job->slot_ranges_str);
+
     connSetReadHandler(conn, readQueryFromClient);
     finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
@@ -2118,20 +2150,11 @@ static void clusterxCommandSyncSlotsImportSuccess(client *c) {
 
     /* Record the imported slots so a later CLUSTERX SETNODES ownership refresh
      * can reconcile the migration outcome. The slots are now owned by us.*/
-    listIter li;
-    listNode *ln;
-    listRewind(c->slot_migration_job->slot_ranges, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        slotRange *range = ln->value;
-        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
-            dictEntry *de = dictFind(server.cluster->imported_slots, (void *)(intptr_t)slot);
-            if (de) {
-                dictSetVal(server.cluster->imported_slots, de, server.cluster->myself);
-            } else {
-                dictAdd(server.cluster->imported_slots, (void *)(intptr_t)slot, server.cluster->myself);
-            }
-        }
-    }
+    clusterxAddImportedSlots(c->slot_migration_job->slot_ranges);
+    serverLog(LL_NOTICE,
+        "Slot migration %s set slots %s to imported_slots on myself",
+        c->slot_migration_job->description,
+        c->slot_migration_job->slot_ranges_str);
 
     /* Reply with a single-line +OK so the source's synchronous reader can progress
      * the export to success, then finish the import job. */
@@ -2823,6 +2846,11 @@ void clusterCommandSyncSlots(client *c) {
         clusterCommandSyncSlotsFinish(c);
         return;
     }
+    if (!strcasecmp(objectGetVal(c->argv[2]), "migrated")) {
+        /* CLUSTER SYNCSLOTS MIGRATED <dest-node-name> <start> <end> */
+        clusterxCommandSyncSlotsMigrated(c);
+        return;
+    }
 
     /* Commands only used by primary (ignored on replica) */
     if (c->flag.primary) return;
@@ -2902,4 +2930,225 @@ sds clusterxGenSlotMigrationInfoString(sds info) {
             job->name, job->slot_ranges_str, slotMigrationJobStateToString(job->state), job->source_node_name);
     }
     return info;
+}
+
+static void clusterxAddImportedSlots(list *slot_ranges) {
+    if (!server.cluster_enabled || server.cluster->imported_slots == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *range = ln->value;
+        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+            dictEntry *de = dictFind(server.cluster->imported_slots, (void *)(intptr_t)slot);
+            if (de) {
+                dictSetVal(server.cluster->imported_slots, de, server.cluster->myself);
+            } else {
+                dictAdd(server.cluster->imported_slots, (void *)(intptr_t)slot, server.cluster->myself);
+            }
+        }
+    }
+}
+
+static void clusterxAddMigratedSlots(list *slot_ranges, clusterNode *dest) {
+    if (!server.cluster_enabled || server.cluster->migrated_slots == NULL) return;
+    listIter li;
+    listNode *ln;
+    listRewind(slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *range = ln->value;
+        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+            dictEntry *de = dictFind(server.cluster->migrated_slots, (void *)(intptr_t)slot);
+            if (de) {
+                dictSetVal(server.cluster->migrated_slots, de, dest);
+            } else {
+                dictAdd(server.cluster->migrated_slots, (void *)(intptr_t)slot, dest);
+            }
+        }
+    }
+}
+
+/* Propagate the migration of the given slots to our replicas (and AOF),
+ * so that a failover to a replica keeps redirecting thest slots to the destination
+ */
+static void clusterxPropagateMigratedSlots(list *slot_ranges, clusterNode *dest) {
+    if (!server.cluster_enabled) return;
+    if (dest == NULL) {
+        serverLog(LL_WARNING, "Cannot propagate migrated_slots: destination node is unknown");
+        return;
+    }
+
+    int num_ranges = listLength(slot_ranges);
+    if (num_ranges == 0) return;
+    /* CLUSTER SYNCSLOTS MIGRATED <dest-node-name> <start> <end> */
+    int argc = 4 + num_ranges * 2;
+    robj **argv = zmalloc(sizeof(robj *) * argc);
+    robj *subcmd_obj = createStringObject("MIGRATED", 8);
+    robj *dest_obj = createStringObject(dest->name, CLUSTER_NAMELEN);
+    argv[0] = shared.cluster;
+    argv[1] = shared.syncslots;
+    argv[2] = subcmd_obj;
+    argv[3] = dest_obj;
+    int idx = 4;
+    listNode *ln;
+    listIter li;
+    listRewind(slot_ranges, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotRange *range = ln->value;
+        argv[idx++] = createStringObjectFromLongLong(range->start_slot);
+        argv[idx++] = createStringObjectFromLongLong(range->end_slot);
+    }
+
+    /* Perform the propagation. Notably, we may not already be in an execution
+     * unit (cron, beforeSleep). */
+    enterExecutionUnit(1, 0);
+    alsoPropagate(-1, argv, argc, PROPAGATE_REPL | PROPAGATE_AOF, -1);
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+
+    decrRefCount(subcmd_obj);
+    decrRefCount(dest_obj);
+    for (int i = 4; i < argc; i++) decrRefCount(argv[i]);
+    zfree(argv);
+}
+
+/* Delivered to replicas through the replication stream and to the AOF,
+ * replicas use it to set migrated_slots in local. */
+static void clusterxCommandSyncSlotsMigrated(client *c) {
+    if (c->argc < 6 || ((c->argc -4) %2) != 0) {
+        addReplyError(c, "Invalid CLUSTER SYNCSLOTS MIGRATED arguments");
+        return;
+    }
+    /* CLUSTER SYNCSLOTS MIGRATED <dest-node-name> <start> <end> */
+    clusterNode *dest = clusterLookupNode(objectGetVal(c->argv[3]), CLUSTER_NAMELEN);
+    if (dest == NULL) {
+        addReply(c, shared.ok);
+        return;
+    }
+
+    list *slot_ranges = createSlotRangeList();
+    for (int i = 4; i + 1 < c->argc; i += 2) {
+        long start = 0, end = 0;
+        if (getLongFromObjectOrReply(c, c->argv[i], &start, NULL) != C_OK ||
+            getLongFromObjectOrReply(c, c->argv[i + 1], &end, NULL) != C_OK) {
+            listRelease(slot_ranges);
+            return;
+        }
+        if (start < 0 || end >= CLUSTER_SLOTS || start > end) {
+            addReplyError(c, "Invalid slot range");
+            listRelease(slot_ranges);
+            return;
+        }
+        slotRange *range = zmalloc(sizeof(slotRange));
+        range->start_slot = (int)start;
+        range->end_slot = (int)end;
+        listAddNodeTail(slot_ranges, range);
+        serverLog(LL_NOTICE, "CLUSTER SYNCSLOTS MIGRATED %.40s %d %d",
+            dest->name, range->start_slot, range->end_slot);
+    }
+    clusterxAddMigratedSlots(slot_ranges, dest);
+    listRelease(slot_ranges);
+    addReply(c, shared.ok);
+}
+
+/* Save the ClusterX migrated_slots to the RDB. */
+int clusterxRDBSaveMigratedSlots(rio *rdb) {
+    if (!server.cluster_enabled || server.cluster->migrated_slots == NULL) return C_OK;
+    if (dictSize(server.cluster->migrated_slots) == 0) return C_OK;
+    if (rdbSaveType(rdb, RDB_OPCODE_SLOT_MIGRATED) < 0) return C_ERR;
+    if (rdbSaveLen(rdb, dictSize(server.cluster->migrated_slots)) < 0) return C_ERR;
+    dictIterator *di = dictGetIterator(server.cluster->migrated_slots);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        int slot = (int)(uintptr_t)dictGetKey(de);
+        clusterNode *dest = dictGetVal(de);
+        char namebuf[CLUSTER_NAMELEN];
+        if (dest != NULL) {
+            memcpy(namebuf, dest->name, CLUSTER_NAMELEN);
+        } else {
+            memset(namebuf, 0, CLUSTER_NAMELEN);
+        }
+        if (rdbSaveLen(rdb, slot) < 0 ||
+            rdbSaveRawString(rdb, (unsigned char *)namebuf, CLUSTER_NAMELEN) < 0) {
+            dictReleaseIterator(di);
+            return C_ERR;
+        }
+        serverLog(LL_NOTICE, "Save migrated_slot %d in rdb", slot);
+    }
+    dictReleaseIterator(di);
+    return C_OK;
+}
+
+/* Save the ClusterX imported_slots to the RDB. */
+int clusterxRDBSaveImportedSlots(rio *rdb) {
+    if (!server.cluster_enabled || server.cluster->imported_slots == NULL) return C_OK;
+    if (dictSize(server.cluster->imported_slots) == 0) return C_OK;
+    if (rdbSaveType(rdb, RDB_OPCODE_SLOT_IMPORTED) < 0) return C_ERR;
+    if (rdbSaveLen(rdb, dictSize(server.cluster->imported_slots)) < 0) return C_ERR;
+    dictIterator *di = dictGetIterator(server.cluster->imported_slots);
+    dictEntry *de;
+    while ((de = dictNext(di)) != NULL) {
+        int slot = (int)(uintptr_t)dictGetKey(de);
+        if (rdbSaveLen(rdb, slot) < 0) {
+            dictReleaseIterator(di);
+            return C_ERR;
+        }
+        serverLog(LL_NOTICE, "Save imported_slot %d in rdb", slot);
+    }
+    dictReleaseIterator(di);
+    return C_OK;
+}
+
+/* Load the ClusterX imported_slots from the RDB. */
+int clusterxRDBLoadImportedSlots(rio *rdb) {
+    uint64_t num_slots;
+    if ((num_slots = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return C_ERR;
+    for (uint64_t i = 0; i< num_slots; i++) {
+        uint64_t slot;
+        if ((slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return C_ERR;
+#ifdef ENABLE_CLUSTERX_FEATURE
+        if (server.cluster_enabled && server.cluster->imported_slots != NULL && slot < CLUSTER_SLOTS) {
+            dictEntry *de = dictFind(server.cluster->imported_slots, (void *)(intptr_t)slot);
+            if (de) {
+                dictSetVal(server.cluster->imported_slots, de, server.cluster->myself);
+            } else {
+                dictAdd(server.cluster->imported_slots, (void *)(intptr_t)slot, server.cluster->myself);
+            }
+            serverLog(LL_NOTICE, "Load slot %d from rdb to imported_slots", (int)slot);
+        }
+#endif
+    }
+    return C_OK;
+}
+
+/* Load the ClusterX migrated_slots from the RDB. */
+int clusterxRDBLoadMigratedSlots(rio *rdb) {
+    uint64_t num_slots;
+    if ((num_slots = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return C_ERR;
+    for (uint64_t i = 0; i< num_slots; i++) {
+        uint64_t slot;
+        robj *name_obj;
+        if ((slot = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return C_ERR;
+        if ((name_obj = rdbLoadStringObject(rdb)) == NULL) return C_ERR;
+#ifdef ENABLE_CLUSTERX_FEATURE
+        if (server.cluster_enabled &&
+            server.cluster->migrated_slots != NULL &&
+            slot < CLUSTER_SLOTS &&
+            sdslen(objectGetVal(name_obj)) == CLUSTER_NAMELEN &&
+            ((char *)name_obj->val_ptr)[0] != '\0') {
+            clusterNode *dest = clusterLookupNode(objectGetVal(name_obj), CLUSTER_NAMELEN);
+            if (dest != NULL ) {
+                dictEntry *de = dictFind(server.cluster->migrated_slots, (void *)(intptr_t)slot);
+                if (de) {
+                    dictSetVal(server.cluster->migrated_slots, de, dest);
+                } else {
+                    dictAdd(server.cluster->migrated_slots, (void *)(intptr_t)slot, dest);
+                }
+                serverLog(LL_NOTICE, "Load slot %d from rdb to migrated_slots", (int)slot);
+            }
+        }
+#endif
+        decrRefCount(name_obj);
+    }
+    return C_OK;
 }

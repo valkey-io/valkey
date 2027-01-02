@@ -7525,11 +7525,17 @@ int verifyClusterConfigWithData(void) {
      * entry in the cluster table. Otherwise, fix the table. */
     for (j = 0; j < CLUSTER_SLOTS; j++) {
         if (!countKeysInSlot(j)) continue; /* No keys in this slot. */
+        clusterNode *slot_owner = server.cluster->slots[j];
+#ifdef ENABLE_CLUSTERX_FEATURE
+        if (slot_owner == myself ||
+            getImportingSlotSource(j) != NULL ||
+            clusterxGetImportedSlotSource(j) != NULL) continue;
+#else
         /* Check if we are assigned to this slot or if we are importing it.
          * In both cases check the next slot as the configuration makes
          * sense. */
-        clusterNode *slot_owner = server.cluster->slots[j];
         if (slot_owner == myself || getImportingSlotSource(j) != NULL) continue;
+#endif
 
         /* If we are here data and cluster config don't agree, and we have
          * slot 'j' populated even if we are not importing it, nor we are
@@ -9524,7 +9530,10 @@ int setClusterNodes(client *c, sds nodes_str, long long version) {
         dictEntry *de;
         while ((de = dictNext(di)) != NULL) {
             int slot = (int)(uintptr_t)dictGetKey(de);
-            if (server.cluster->slots[slot] == server.cluster->myself) {
+            clusterNode *owner = server.cluster->slots[slot];
+            if (owner == server.cluster->myself ||
+                (clusterNodeIsReplica(server.cluster->myself) &&
+                    owner == clusterNodeGetPrimary(server.cluster->myself))) {
                 dictDelete(server.cluster->imported_slots, (void *)(intptr_t)slot);
                 continue;
             }

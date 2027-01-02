@@ -3476,6 +3476,12 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
             if (clusterRDBLoadSlotImport(rdb) == C_ERR) goto eoferr;
             continue; /* Read next opcode. */
+        } else if (type == RDB_OPCODE_SLOT_IMPORTED) {
+            if (clusterxRDBLoadImportedSlots(rdb) == C_ERR) goto eoferr;
+            continue; /* Read next opcode. */
+        } else if (type == RDB_OPCODE_SLOT_MIGRATED) {
+            if (clusterxRDBLoadMigratedSlots(rdb) == C_ERR) goto eoferr;
+            continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB
              * which is backward compatible. Implementations of RDB loading

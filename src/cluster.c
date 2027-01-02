@@ -1321,6 +1321,15 @@ after_checking_each_key:
         return myself;
     }
 
+#ifdef ENABLE_CLUSTERX_FEATURE
+    if (!c->flag.readonly && clusterNodeIsReplica(myself) &&
+        clusterxGetImportedSlotSource(c->slot) != NULL &&
+        n != clusterNodeGetPrimary(myself)) {
+        if (error_code) *error_code = CLUSTER_REDIR_UNSTABLE;
+        return NULL;
+    }
+#endif
+
     /* Base case: just return the right node. However, if this node is not
      * myself, set error_code to MOVED since we need to issue a redirection. */
     if (n != myself && error_code) *error_code = CLUSTER_REDIR_MOVED;
@@ -1888,12 +1897,12 @@ void clusterxCommand(client *c) {
 
         if (!force) {
             /* Low version wants to reset current version */
-            if (server.cluster->topologyVersion > version) {
+            if (server.cluster->topologyVersion > (uint64_t)version) {
                 addReplyError(c, "Invalid cluster version");
                 return;
             }
             /* The same version, it is not needed to update */
-            if (server.cluster->topologyVersion == version) {
+            if (server.cluster->topologyVersion == (uint64_t)version) {
                 addReply(c, shared.ok);
                 return;
             }

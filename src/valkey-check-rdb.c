@@ -754,6 +754,23 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
             }
             continue; /* Read type again. */
+        } else if (type == RDB_OPCODE_SLOT_IMPORTED) {
+            uint64_t num_slots;
+            if ((num_slots = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+            for (uint64_t i = 0; i < num_slots; i++) {
+                if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
+            }
+            continue; /* Read type again. */
+        } else if (type == RDB_OPCODE_SLOT_MIGRATED) {
+            uint64_t num_slots;
+            if ((num_slots = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+            for (uint64_t i = 0; i < num_slots; i++) {
+                robj *dest_name;
+                if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
+                if ((dest_name = rdbLoadStringObject(rdb)) == NULL) goto eoferr;
+                decrRefCount(dest_name);
+            }
+            continue; /* Read type again. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB
              * which is backward compatible. Implementations of RDB loading

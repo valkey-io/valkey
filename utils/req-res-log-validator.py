@@ -249,6 +249,14 @@ def fetch_schemas(cli, port, args, docs):
     redis_proc = subprocess.Popen(args, stdout=subprocess.PIPE)
 
     while True:
+        returncode = redis_proc.poll()
+        if returncode is not None:
+            stdout, _ = redis_proc.communicate()
+            raise RuntimeError(
+                f"Valkey exited before becoming ready (exit status {returncode}):\n"
+                f"{stdout.decode(errors='replace').strip()}"
+            )
+
         try:
             print('Connecting to Valkey...')
             r = redis.Redis(port=port)

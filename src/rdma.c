@@ -538,6 +538,7 @@ static int connRdmaSetFeature(RdmaContext *ctx, struct rdma_cm_id *cm_id, Valkey
 static int rdmaHandleEstablished(struct rdma_cm_event *ev) {
     struct rdma_cm_id *cm_id = ev->id;
     RdmaContext *ctx = cm_id->context;
+    if (!ctx) return C_ERR;
 
     return connRdmaRegisterRx(ctx, cm_id);
 }
@@ -854,7 +855,9 @@ static int rdmaHandleConnect(aeEventLoop *el, char *err, struct rdma_cm_event *e
     return C_OK;
 
 free_rdma:
-    rdma_reject(cm_id, NULL, 0);
+    if (rdma_reject(cm_id, NULL, 0)) {
+        serverLog(LL_WARNING, "RDMA: failed to reject connection request: %s", strerror(errno));
+    }
     if (ctx) {
         rdmaDelKeepalive(el, ctx);
         rdmaReleaseResource(cm_id);
@@ -918,7 +921,7 @@ rdmaAccept(aeEventLoop *el, connListener *listener, char *err, int fd, char *ip,
     case RDMA_CM_EVENT_ESTABLISHED:
         if (rdmaHandleEstablished(ev) == C_ERR) {
             RdmaContext *ctx = ev->id->context;
-            rdmaScheduleClose(ctx->conn, CONN_STATE_ERROR);
+            if (ctx && ctx->conn) rdmaScheduleClose(ctx->conn, CONN_STATE_ERROR);
         }
         ret = C_OK;
         break;
@@ -1366,6 +1369,7 @@ static void connRdmaClose(connection *conn) {
     rdmaDelKeepalive(server.el, ctx);
     rdma_disconnect(cm_id);
     rdmaReleaseResource(cm_id);
+    cm_id->context = NULL;
     if (rdma_destroy_id(cm_id)) {
         serverLog(LL_WARNING, "RDMA: failed to destroy connection CM ID: %s", strerror(errno));
     }

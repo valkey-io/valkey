@@ -65,7 +65,7 @@ static int isReturnSubstPattern(sds pattern) {
  *
  * The returned object will always have its refcount increased by 1
  * when it is non-NULL. */
-robj *lookupKeyByPattern(serverDb *db, robj *pattern, robj *subst) {
+robj *lookupKeyByPattern(serverDb *db, robj *pattern, robj *subst, bool *saw_volatile_hash_miss) {
     char *p, *f, *k;
     sds spat, ssub;
     robj *keyobj, *fieldobj = NULL, *o;
@@ -121,7 +121,11 @@ robj *lookupKeyByPattern(serverDb *db, robj *pattern, robj *subst) {
 
         /* Retrieve value from hash by the field name. The returned object
          * is a new object with refcount already incremented. */
-        o = hashTypeGetValueObject(o, objectGetVal(fieldobj));
+        robj *val = hashTypeGetValueObject(o, objectGetVal(fieldobj));
+        if (val == NULL && saw_volatile_hash_miss && hashTypeHasVolatileFields(o)) {
+            *saw_volatile_hash_miss = true;
+        }
+        o = val;
     } else {
         if (objectGetType(o) != OBJ_STRING) goto noobj;
 
@@ -137,6 +141,54 @@ noobj:
     decrRefCount(keyobj);
     if (fieldlen) decrRefCount(fieldobj);
     return NULL;
+}
+
+static int getSortStorePropagateFlags(client *c) {
+    int propagate_flags = PROPAGATE_AOF | PROPAGATE_REPL;
+    if (c->flag.prevent_repl_prop || c->flag.module_prevent_repl_prop) {
+        propagate_flags &= ~PROPAGATE_REPL;
+    }
+    if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop) {
+        propagate_flags &= ~PROPAGATE_AOF;
+    }
+    return propagate_flags;
+}
+
+static void propagateSortStoreDel(client *c, robj *storekey, int propagate_flags) {
+    if (propagate_flags == PROPAGATE_NONE) return;
+    robj *del_argv[2] = {shared.del, storekey};
+    alsoPropagate(c->db->id, del_argv, 2, propagate_flags, c->slot);
+}
+
+/* Propagate a materialized SORT ... STORE list as a single RPUSH command.
+ * Used when lookupKeyByPattern() missed a field in a hash that carries
+ * volatile fields: expired hash fields are hidden on the primary without
+ * propagating HDEL, whereas replicas and AOF reload ignore field expiry.
+ * All elements are emitted in one RPUSH so bgIteration_handleCommandReplication()
+ * only processes curCmdMissingKeys once for the newly stored destination key. */
+static void propagateSortStoreListElements(client *c, robj *storekey, robj *sobj, int propagate_flags) {
+    if (propagate_flags == PROPAGATE_NONE || sobj == NULL) return;
+    unsigned long len = listTypeLength(sobj);
+    if (len == 0) return;
+
+    robj *rpush_cmd = createStringObject("RPUSH", 5);
+    robj **argv = zmalloc(sizeof(robj *) * (2 + len));
+    argv[0] = rpush_cmd;
+    argv[1] = storekey;
+    size_t argc = 2;
+
+    listTypeIterator *li = listTypeInitIterator(sobj, 0, LIST_TAIL);
+    listTypeEntry entry;
+    while (listTypeNext(li, &entry)) {
+        argv[argc++] = listTypeGet(&entry);
+    }
+    listTypeReleaseIterator(li);
+
+    alsoPropagate(c->db->id, argv, (int)argc, propagate_flags, c->slot);
+    for (size_t i = 2; i < argc; i++) decrRefCount(argv[i]);
+
+    zfree(argv);
+    decrRefCount(rpush_cmd);
 }
 
 /* sortCompare() is used by qsort in sortCommand(). Given that qsort_r with
@@ -196,6 +248,7 @@ int sortCompare(const void *s1, const void *s2) {
 void sortCommandGeneric(client *c, int readonly) {
     list *operations;
     unsigned int outputlen = 0;
+    bool saw_volatile_hash_miss = false;
     int desc = 0, alpha = 0;
     long limit_start = 0, limit_count = -1, start, end;
     int j, dontsort = 0, vectorlen;
@@ -473,7 +526,7 @@ void sortCommandGeneric(client *c, int readonly) {
             robj *byval;
             if (sortby) {
                 /* lookup value to sort by */
-                byval = lookupKeyByPattern(c->db, sortby, vector[j].obj);
+                byval = lookupKeyByPattern(c->db, sortby, vector[j].obj, storekey ? &saw_volatile_hash_miss : NULL);
                 if (!byval) continue;
             } else {
                 /* use object itself to sort by */
@@ -537,7 +590,7 @@ void sortCommandGeneric(client *c, int readonly) {
             listRewind(operations, &li);
             while ((ln = listNext(&li))) {
                 serverSortOperation *sop = ln->value;
-                robj *val = lookupKeyByPattern(c->db, sop->pattern, vector[j].obj);
+                robj *val = lookupKeyByPattern(c->db, sop->pattern, vector[j].obj, NULL);
 
                 if (sop->type == SORT_OP_GET) {
                     if (!val) {
@@ -568,7 +621,7 @@ void sortCommandGeneric(client *c, int readonly) {
                 listRewind(operations, &li);
                 while ((ln = listNext(&li))) {
                     serverSortOperation *sop = ln->value;
-                    robj *val = lookupKeyByPattern(c->db, sop->pattern, vector[j].obj);
+                    robj *val = lookupKeyByPattern(c->db, sop->pattern, vector[j].obj, &saw_volatile_hash_miss);
 
                     if (sop->type == SORT_OP_GET) {
                         if (!val) val = createStringObject("", 0);
@@ -587,13 +640,31 @@ void sortCommandGeneric(client *c, int readonly) {
         }
         if (outputlen) {
             listTypeTryConversion(sobj, LIST_CONV_AUTO, NULL, NULL);
-            setKey(c, c->db, storekey, &sobj, 0);
+            if (saw_volatile_hash_miss) {
+                int propagate_flags = getSortStorePropagateFlags(c);
+                /* Delete any existing destination (expired or live) before
+                 * propagating the synthetic DEL so setKey() cannot queue a
+                 * trailing lazy-expire DEL and active background iterators
+                 * observe the key as already absent. */
+                dbDelete(c->db, storekey);
+                propagateSortStoreDel(c, storekey, propagate_flags);
+                setKey(c, c->db, storekey, &sobj, 0);
+                propagateSortStoreListElements(c, storekey, sobj, propagate_flags);
+                preventCommandPropagation(c);
+            } else {
+                setKey(c, c->db, storekey, &sobj, 0);
+            }
             /* Ownership of sobj transferred to the db. Set to NULL to prevent
              * freeing it below. */
             sobj = NULL;
             notifyKeyspaceEvent(NOTIFY_LIST, "sortstore", storekey, c->db->id);
             server.dirty += outputlen;
         } else if (dbDelete(c->db, storekey)) {
+            if (saw_volatile_hash_miss) {
+                int propagate_flags = getSortStorePropagateFlags(c);
+                propagateSortStoreDel(c, storekey, propagate_flags);
+                preventCommandPropagation(c);
+            }
             signalModifiedKey(c, c->db, storekey);
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", storekey, c->db->id);
             server.dirty++;

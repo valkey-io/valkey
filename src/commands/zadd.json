@@ -6,6 +6,7 @@
         "since": "1.2.0",
         "arity": -4,
         "function": "zaddCommand",
+        "get_keys_function": "zaddGetKeys",
         "history": [
             [
                 "2.4.0",
@@ -32,9 +33,12 @@
         ],
         "key_specs": [
             {
+                "notes": "RW and ACCESS due to the optional `INCR` argument",
                 "flags": [
                     "RW",
-                    "UPDATE"
+                    "ACCESS",
+                    "UPDATE",
+                    "VARIABLE_FLAGS"
                 ],
                 "begin_search": {
                     "index": {

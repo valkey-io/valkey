@@ -320,6 +320,77 @@ start_server {tags {"acl external:skip"}} {
         assert_equal {2} [$r2 bitfield readwrite_str get u4 0]
     }
 
+    test {Test XCLAIM and XAUTOCLAIM with separate write permission} {
+        r del writestream
+        test_defer {r del writestream}
+        r XADD writestream 1-0 field secret1
+        r XGROUP CREATE writestream mygroup 0
+        r XREADGROUP GROUP mygroup consumer1 STREAMS writestream >
+        r XADD writestream 2-0 field secret2
+        r ACL SETUSER stream-key-permission-W on nopass %W~write* +@all
+        $r2 auth stream-key-permission-W password
+        assert_equal PONG [$r2 PING]
+
+        # Both commands reply with the fields and values of the entries they
+        # claim, so we need the permission to READ key.
+        assert_error {*NOPERM*key*} {$r2 XCLAIM writestream mygroup consumer2 0 1-0}
+        assert_error {*NOPERM*key*} {$r2 XCLAIM writestream mygroup consumer2 0 2-0 FORCE}
+        assert_error {*NOPERM*key*} {$r2 XAUTOCLAIM writestream mygroup consumer2 0 0-0}
+
+        # Nothing was claimed: the only pending entry still belongs to consumer1.
+        set pending [r XPENDING writestream mygroup - + 10]
+        assert_equal 1 [llength $pending]
+        assert_equal {1-0 consumer1} [lrange [lindex $pending 0] 0 1]
+    }
+
+    test {Test ZADD INCR with separate write permission} {
+        r del writezset
+        test_defer {r del writezset}
+        r ZADD writezset 10 member
+        r ACL SETUSER zadd-key-permission-W on nopass %W~write* +@all
+        $r2 auth zadd-key-permission-W password
+        assert_equal PONG [$r2 PING]
+        assert_equal 1 [$r2 ZADD writezset 20 other]
+
+        # INCR replies with the score of the member, so we need the permission
+        # to READ key.
+        assert_error {*NOPERM*key*} {$r2 ZADD writezset INCR 1 member}
+        assert_error {*NOPERM*key*} {$r2 ZADD writezset XX INCR 0 member}
+        assert_equal 10 [r ZSCORE writezset member]
+    }
+
+    test {Test ZADD with a member named INCR and separate write permission} {
+        r del writezset
+        test_defer {r del writezset}
+        r ACL SETUSER zadd-key-permission-W on nopass %W~write* +@all
+        $r2 auth zadd-key-permission-W password
+        assert_equal PONG [$r2 PING]
+
+        # INCR is an option only before the first score. After it INCR is a
+        # member, and we don't need the permission to READ key.
+        assert_equal 1 [$r2 ZADD writezset 1 incr]
+        assert_equal 1 [$r2 ZADD writezset NX CH 2 INCR]
+        assert_equal 1 [r ZSCORE writezset incr]
+        assert_equal 2 [r ZSCORE writezset INCR]
+    }
+
+    test {Test ZADD permission check from a script with separate write permission} {
+        r ACL SETUSER zadd-key-permission-W on nopass %W~write* +@all
+        $r2 auth zadd-key-permission-W password
+        assert_equal PONG [$r2 PING]
+
+        # INCR replies with the score of the member, so we need the permission
+        # to READ key.
+        assert_equal 1 [$r2 EVAL {return redis.acl_check_cmd('zadd', 'writezset', 1, 'member')} 0]
+        assert_equal {} [$r2 EVAL {return redis.acl_check_cmd('zadd', 'writezset', 'incr', 1, 'member')} 0]
+        assert_equal {} [$r2 EVAL {return redis.acl_check_cmd('zadd', 'notwrite', 1, 'member')} 0]
+
+        # acl_check_cmd does not check the arity of the command. A ZADD that
+        # names no key has no key to deny, the same as ZINCRBY.
+        assert_equal 1 [$r2 EVAL {return redis.acl_check_cmd('zincrby')} 0]
+        assert_equal 1 [$r2 EVAL {return redis.acl_check_cmd('zadd')} 0]
+    }
+
     test {Test ACL log correctly identifies the relevant item when selectors are used} {
         r ACL SETUSER acl-log-test-selector on nopass
         r ACL SETUSER acl-log-test-selector +mget ~key (+mget ~key ~otherkey)

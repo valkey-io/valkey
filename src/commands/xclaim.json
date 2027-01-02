@@ -22,6 +22,7 @@
             {
                 "flags": [
                     "RW",
+                    "ACCESS",
                     "UPDATE"
                 ],
                 "begin_search": {

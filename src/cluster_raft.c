@@ -2909,7 +2909,7 @@ static bool clusterRaftRecordLeaderContact(clusterLink *link, const char *leader
  * with AE_ACK. This may be called repeatedly before clusterRaftBeforeSleep()
  * is called. It is the caller's responsibility to correctly provide the
  * verified index. Ordinarily, this should only progress forward, however we
- * may need to force the value e.g. during NODE_FORGET */
+ * may need to force the value e.g. when joining another cluster */
 static void raftSetVerifiedIndex(uint64_t msg_term, uint64_t verified_index, bool force) {
     clusterRaftState *rs = RAFT_STATE();
     if ((rs->ae_ack_term < msg_term) || force) {

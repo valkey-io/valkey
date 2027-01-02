@@ -2516,6 +2516,37 @@ bool hashtableRandomEntry(hashtable *ht, void **found) {
     return true;
 }
 
+/* Check whether table 't' (which must be non-empty) is eligible for O(1)
+ * exact-uniform slot-rejection sampling, and compute its sampling geometry. */
+static inline bool tableCanFastSample(hashtable *ht,
+                                      int t,
+                                      size_t *base_idx_out,
+                                      size_t *num_buckets_out,
+                                      size_t *slots_per_chain_out) {
+    if (ht->child_buckets[t] == 0) {
+        ht->max_chain_len[t] = 0;
+    }
+
+    uint8_t max_chain = ht->max_chain_len[t];
+    if (max_chain == UINT8_MAX) return false;
+
+    bool rehashing_t0 = (t == 0 && hashtableIsRehashing(ht));
+    size_t base_idx = rehashing_t0 ? (size_t)ht->rehash_idx : 0;
+    size_t num_buckets = numBuckets(ht->bucket_exp[t]) - base_idx;
+    size_t slots_per_chain = (size_t)max_chain * (ENTRIES_PER_BUCKET - 1) + ENTRIES_PER_BUCKET;
+
+    /* Fall back to scan-based sampling if the table is too sparse
+     * relative to virtual slot capacity (expected > 64 probes). */
+    size_t used_t = ht->used[t];
+    size_t max_buckets = (used_t <= SIZE_MAX / 64 ? used_t * 64 : SIZE_MAX) / slots_per_chain;
+    if (num_buckets > max_buckets) return false;
+
+    *base_idx_out = base_idx;
+    *num_buckets_out = num_buckets;
+    *slots_per_chain_out = slots_per_chain;
+    return true;
+}
+
 /* Points 'found' to a random entry in the hash table and returns true. Returns false
  * if the table is empty. This one is more fair than hashtableRandomEntry(). */
 bool hashtableFairRandomEntry(hashtable *ht, void **found) {
@@ -2525,66 +2556,68 @@ bool hashtableFairRandomEntry(hashtable *ht, void **found) {
     if (total == 0) return false;
 
     /* Fast exact-uniform O(1) slot-rejection sampling when entries require no
-     * validation callback (expired/masked entries can make all slots invalid). */
+     * validation callback (expired/masked entries can make all slots invalid).
+     * When entries sit in both tables during rehashing, check eligibility for
+     * both tables before picking 't' so we never mix fast-path sampling on one
+     * table with full-table scan fallback on the other. */
     if (ht->type->validateEntry == NULL) {
-        int t;
-        if (ht->used[1] == 0) {
-            t = 0;
-        } else if (ht->used[0] == 0) {
-            t = 1;
-        } else {
-            t = (genrand64_int64() % total < ht->used[0]) ? 0 : 1;
+        size_t base_idx[2] = {0, 0};
+        size_t num_buckets[2] = {0, 0};
+        size_t slots_per_chain[2] = {0, 0};
+        bool eligible = true;
+        if (ht->used[0] > 0) {
+            eligible = tableCanFastSample(ht, 0, &base_idx[0], &num_buckets[0], &slots_per_chain[0]);
+        }
+        if (eligible && ht->used[1] > 0) {
+            eligible = tableCanFastSample(ht, 1, &base_idx[1], &num_buckets[1], &slots_per_chain[1]);
         }
 
-        if (ht->child_buckets[t] == 0) {
-            ht->max_chain_len[t] = 0;
-        }
+        if (eligible) {
+            int t;
+            if (ht->used[1] == 0) {
+                t = 0;
+            } else if (ht->used[0] == 0) {
+                t = 1;
+            } else {
+                t = (genrand64_int64() % total < ht->used[0]) ? 0 : 1;
+            }
 
-        uint8_t max_chain = ht->max_chain_len[t];
-        if (max_chain < UINT8_MAX) {
             bool rehashing_t0 = (t == 0 && hashtableIsRehashing(ht));
-            size_t base_idx = rehashing_t0 ? (size_t)ht->rehash_idx : 0;
-            size_t num_buckets = numBuckets(ht->bucket_exp[t]) - base_idx;
-            size_t slots_per_chain = (size_t)max_chain * (ENTRIES_PER_BUCKET - 1) + ENTRIES_PER_BUCKET;
+            size_t t_base = base_idx[t];
+            size_t t_buckets = num_buckets[t];
+            size_t t_slots = slots_per_chain[t];
+            bucket *table = ht->tables[t];
+            size_t mask = t_buckets - 1;
+            for (;;) {
+                uint64_t r1 = genrand64_int64();
+                size_t bucket_idx = rehashing_t0 ? (t_base + (r1 % t_buckets))
+                                                 : (r1 & mask);
+                bucket *b = &table[bucket_idx];
+                if (b->presence == 0 && !b->chained) continue;
 
-            /* Fall back to scan-based sampling if the table is too sparse
-             * relative to virtual slot capacity (expected > 64 probes). */
-            size_t used_t = ht->used[t];
-            size_t max_buckets = (used_t <= SIZE_MAX / 64 ? used_t * 64 : SIZE_MAX) / slots_per_chain;
-            if (num_buckets <= max_buckets) {
-                bucket *table = ht->tables[t];
-                size_t mask = num_buckets - 1;
-                for (;;) {
-                    uint64_t r1 = genrand64_int64();
-                    size_t bucket_idx = rehashing_t0 ? (base_idx + (r1 % num_buckets))
-                                                     : (r1 & mask);
-                    bucket *b = &table[bucket_idx];
-                    if (b->presence == 0 && !b->chained) continue;
-
-                    size_t s = (size_t)(genrand64_int64() % slots_per_chain);
-                    int pos;
-                    if (s == slots_per_chain - 1) {
-                        /* Final virtual slot maps bijectively to the leaf
-                         * bucket's last slot (ENTRIES_PER_BUCKET - 1). */
-                        while (b->chained) {
-                            b = getChildBucket(b);
-                        }
-                        pos = ENTRIES_PER_BUCKET - 1;
-                    } else {
-                        size_t level = s / (ENTRIES_PER_BUCKET - 1);
-                        pos = (int)(s % (ENTRIES_PER_BUCKET - 1));
-                        while (level > 0) {
-                            if (!b->chained) break;
-                            b = getChildBucket(b);
-                            level--;
-                        }
-                        if (level > 0) continue;
+                size_t s = (size_t)(genrand64_int64() % t_slots);
+                int pos;
+                if (s == t_slots - 1) {
+                    /* Final virtual slot maps bijectively to the leaf
+                     * bucket's last slot (ENTRIES_PER_BUCKET - 1). */
+                    while (b->chained) {
+                        b = getChildBucket(b);
                     }
-
-                    if (isPositionFilled(b, pos)) {
-                        *found = b->entries[pos];
-                        return true;
+                    pos = ENTRIES_PER_BUCKET - 1;
+                } else {
+                    size_t level = s / (ENTRIES_PER_BUCKET - 1);
+                    pos = (int)(s % (ENTRIES_PER_BUCKET - 1));
+                    while (level > 0) {
+                        if (!b->chained) break;
+                        b = getChildBucket(b);
+                        level--;
                     }
+                    if (level > 0) continue;
+                }
+
+                if (isPositionFilled(b, pos)) {
+                    *found = b->entries[pos];
+                    return true;
                 }
             }
         }

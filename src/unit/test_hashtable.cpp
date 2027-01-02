@@ -925,6 +925,122 @@ TEST_F(HashtableTest, random_entry) {
     }
 }
 
+TEST_F(HashtableTest, random_entry_during_rehashing) {
+    randomSeed();
+
+    const size_t max_count = 1024;
+    hashtableType type = {};
+    hashtable *ht = hashtableCreate(&type);
+
+    unsigned *times_picked = (unsigned *)zcalloc(sizeof(unsigned) * max_count);
+    size_t count = 0;
+    size_t from_size = 0, to_size = 0;
+
+    /* Populate until an expansion from at least 64 buckets starts rehashing. */
+    while (count < max_count) {
+        EXPECT_TRUE(hashtableAdd(ht, times_picked + count));
+        count++;
+        if (hashtableIsRehashing(ht)) {
+            hashtableRehashingInfo(ht, &from_size, &to_size);
+            if (from_size >= 64) break;
+        }
+    }
+
+    EXPECT_TRUE(hashtableIsRehashing(ht));
+    EXPECT_GE(from_size, 64u);
+
+    /* Advance rehashing to half of table 0 so entries are split across both
+     * tables, then pause rehashing while sampling. */
+    void *found;
+    while (hashtableIsRehashing(ht) && (size_t)hashtableGetRehashingIndex(ht) < from_size / 2) {
+        hashtableFind(ht, times_picked, &found);
+    }
+
+    hashtablePauseRehashing(ht);
+    EXPECT_TRUE(hashtableIsRehashing(ht));
+    ssize_t rehash_idx = hashtableGetRehashingIndex(ht);
+    EXPECT_GE(rehash_idx, (ssize_t)(from_size / 2));
+    EXPECT_LT(rehash_idx, (ssize_t)from_size);
+
+    /* Add a few more entries directly into table 1 while paused. */
+    for (int k = 0; k < 16 && count < max_count; k++) {
+        EXPECT_TRUE(hashtableAdd(ht, times_picked + count));
+        count++;
+    }
+
+    long num_rounds = (long)(count * 100);
+    for (long i = 0; i < num_rounds; i++) {
+        void *entry;
+        EXPECT_TRUE(hashtableFairRandomEntry(ht, &entry));
+        unsigned *picked = (unsigned *)entry;
+        EXPECT_GE(picked, times_picked);
+        EXPECT_LT(picked, times_picked + count);
+        if (picked >= times_picked && picked < times_picked + count) {
+            (*picked)++;
+        }
+    }
+
+    hashtableResumeRehashing(ht);
+    hashtableRelease(ht);
+
+    double m = (double)count;
+    double n = (double)num_rounds;
+    double expected = n / m;
+    double std_dev = sqrt(n * (m - 1) / (m * m));
+    long p99 = 0, p10percent = 0;
+    for (size_t j = 0; j < count; j++) {
+        EXPECT_GT(times_picked[j], 0u);
+        double dev = expected - times_picked[j];
+        p99 += (dev >= -std_dev * 3 && dev <= std_dev * 3);
+        p10percent += (dev >= -0.1 * expected && dev <= 0.1 * expected);
+    }
+
+    zfree(times_picked);
+    ASSERT_TRUE(100 * p99 / m >= 80.0 || 100 * p10percent / m >= 80.0)
+        << "Too unfair randomness while rehashing is paused";
+}
+
+TEST_F(HashtableTest, random_entry_during_rehashing_mixed_eligibility) {
+    /* Regression test: when table 0 is eligible for fast rejection sampling
+     * (1 bucket, 1 entry) and table 1 is too sparse (128+ buckets, 1 entry),
+     * both tables must fall back together to scan sampling so neither table is
+     * over-sampled (75%/25% bias if eligibility is checked only after picking t). */
+    hashtableType type = {};
+    type.hashFunction = mock_hash_entry_get_hash;
+    type.entryDestructor = freekeyval;
+
+    hashtable *ht = hashtableCreate(&type);
+    EXPECT_TRUE(hashtableAdd(ht, mock_hash_entry_create(0, 0)));
+    EXPECT_FALSE(hashtableIsRehashing(ht));
+
+    /* Expand to >= 128 buckets while keeping the first entry in table 0. */
+    EXPECT_TRUE(hashtableExpand(ht, 1024));
+    EXPECT_TRUE(hashtableIsRehashing(ht));
+
+    hashtablePauseRehashing(ht);
+    EXPECT_TRUE(hashtableAdd(ht, mock_hash_entry_create(127, 127)));
+    EXPECT_EQ(hashtableSize(ht), 2u);
+    EXPECT_EQ(hashtableGetRehashingIndex(ht), 0);
+
+    const size_t num_samples = 10000;
+    size_t count_t0 = 0;
+    for (size_t i = 0; i < num_samples; i++) {
+        void *entry;
+        EXPECT_TRUE(hashtableFairRandomEntry(ht, &entry));
+        mock_hash_entry *mock_entry = (mock_hash_entry *)entry;
+        if (mock_entry->value == 0) {
+            count_t0++;
+        }
+    }
+
+    hashtableResumeRehashing(ht);
+    hashtableRelease(ht);
+
+    double measured = (double)count_t0 / num_samples;
+    ASSERT_LE(fabs(measured - 0.5), 0.05)
+        << "Biased sampling across mixed-eligibility rehashing tables: t0=" << measured;
+}
+
 TEST_F(HashtableTest, random_entry_with_long_chain) {
     /* We use an estimator of true probability.
      * We determine how many samples to take based on how precise of a

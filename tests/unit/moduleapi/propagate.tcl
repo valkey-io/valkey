@@ -770,9 +770,9 @@ tags "modules aof" {
     }
     }
 
-    foreach mode {rm_call replicate} {
-        test "Module NO_AOF flag suspends AOF replication offsets until rewrite ($mode)" {
-            set overrides [list appendonly yes aof-replication-offset yes appendfsync always repl-ping-replica-period 3600]
+    foreach mode {rm_call_no_aof replicate_no_aof rm_call_no_repl} {
+        test "Module single-target propagation flag suspends AOF replication alignment until rewrite ($mode)" {
+            set overrides [list appendonly yes aof-replication-alignment yes appendfsync always repl-ping-replica-period 3600]
             set primary_overrides [concat $overrides [list loadmodule "$miscmodule"]]
             start_server [list overrides $primary_overrides] {
                 set primary [srv 0 client]
@@ -786,18 +786,30 @@ tags "modules aof" {
                     waitForBgrewriteaof $primary
                     waitForBgrewriteaof $replica
 
+                    set is_aof_only [expr {$mode eq "rm_call_no_repl"}]
                     set loglines [count_log_lines -1]
-                    if {$mode eq "rm_call"} {
-                        assert_equal OK [$primary test.rm_call_flags !A set mod_no_aof_k 1]
+                    if {$mode eq "rm_call_no_aof"} {
+                        assert_equal OK [$primary test.rm_call_flags !A set mod_div_k 1]
+                    } elseif {$mode eq "replicate_no_aof"} {
+                        assert_equal OK [$primary test.replicate_no_aof mod_div_k 1]
                     } else {
-                        assert_equal OK [$primary test.replicate_no_aof mod_no_aof_k 1]
+                        assert_equal OK [$primary test.rm_call_flags !R set mod_div_k 1]
                     }
-                    wait_for_log_messages -1 {"*propagated to replicas without the AOF; suspending AOF replication offsets*"} $loglines 50 100
-                    wait_for_ofs_sync $primary $replica
-                    assert_equal 1 [$replica get mod_no_aof_k]
+                    if {$is_aof_only} {
+                        wait_for_log_messages -1 {"*propagated to the AOF without replicas; suspending AOF replication alignment*"} $loglines 50 100
+                        assert_equal suspended [status $primary aof_replication_alignment_state]
+                        assert_equal 1 [$primary get mod_div_k]
+                    } else {
+                        wait_for_log_messages -1 {"*propagated to replicas without the AOF; suspending AOF replication alignment*"} $loglines 50 100
+                        wait_for_ofs_sync $primary $replica
+                        assert_equal 1 [$replica get mod_div_k]
+                    }
 
                     $primary set mod_after_div 1
                     wait_for_ofs_sync $primary $replica
+                    if {$is_aof_only} {
+                        assert_equal {} [$replica get mod_div_k]
+                    }
 
                     # Restarting before a rewrite falls back to full sync so primary and replica agree.
                     restart_server -1 true false
@@ -805,25 +817,37 @@ tags "modules aof" {
                     wait_for_sync $replica
                     wait_for_ofs_sync $primary $replica
                     waitForBgrewriteaof $replica
+                    assert_equal suspended [status $primary aof_replication_alignment_state]
                     assert_equal 1 [status $primary sync_full]
                     assert_equal 0 [status $primary sync_partial_ok]
-                    assert_equal {} [$primary get mod_no_aof_k]
-                    assert_equal {} [$replica get mod_no_aof_k]
+                    set expected_div [expr {$is_aof_only ? 1 : {}}]
+                    assert_equal $expected_div [$primary get mod_div_k]
+                    assert_equal $expected_div [$replica get mod_div_k]
                     assert_equal 1 [$primary get mod_after_div]
                     assert_equal 1 [$replica get mod_after_div]
                     assert_equal [$primary debug digest] [$replica debug digest]
 
-                    # A rewrite captures the in-memory write and resumes offset recording.
-                    if {$mode eq "rm_call"} {
+                    # A rewrite captures the in-memory write and resumes alignment.
+                    if {$mode eq "rm_call_no_aof"} {
                         assert_equal OK [$primary test.rm_call_flags !A set mod_recovered_k 2]
-                    } else {
+                    } elseif {$mode eq "replicate_no_aof"} {
                         assert_equal OK [$primary test.replicate_no_aof mod_recovered_k 2]
+                    } else {
+                        assert_equal OK [$primary test.rm_call_flags !R set mod_recovered_k 2]
+                        assert_equal suspended [status $primary aof_replication_alignment_state]
                     }
-                    wait_for_ofs_sync $primary $replica
+                    if {!$is_aof_only} {
+                        wait_for_ofs_sync $primary $replica
+                    }
                     set loglines [count_log_lines -1]
                     $primary bgrewriteaof
                     waitForBgrewriteaof $primary
-                    wait_for_log_messages -1 {"*Resuming AOF replication offsets after AOF rewrite completed*"} $loglines 50 100
+                    wait_for_log_messages -1 {"*Resuming AOF replication alignment after AOF rewrite completed*"} $loglines 50 100
+                    wait_for_condition 50 100 {
+                        [status $primary aof_replication_alignment_state] eq "active"
+                    } else {
+                        fail "Primary did not resume alignment after rewrite"
+                    }
 
                     $primary set mod_post_rw 1
                     wait_for_ofs_sync $primary $replica
@@ -834,9 +858,11 @@ tags "modules aof" {
                     assert_equal 0 [status $primary sync_full]
                     assert_equal 1 [status $primary sync_partial_ok]
                     assert_equal 2 [$primary get mod_recovered_k]
-                    assert_equal 2 [$replica get mod_recovered_k]
                     assert_equal 1 [$primary get mod_post_rw]
-                    assert_equal [$primary debug digest] [$replica debug digest]
+                    if {!$is_aof_only} {
+                        assert_equal 2 [$replica get mod_recovered_k]
+                        assert_equal [$primary debug digest] [$replica debug digest]
+                    }
                 }
             }
         }

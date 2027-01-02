@@ -505,6 +505,11 @@ If AOF is activated, these additional fields will be added:
 *   `aof_pending_bio_fsync`: Number of fsync pending jobs in background I/O
      queue
 *   `aof_delayed_fsync`: Delayed fsync counter
+*   `aof_replication_alignment_state`: State of AOF replication alignment
+     (`no` when `aof-replication-alignment` is disabled, `active` when
+     replication alignment is active, or `suspended` when enabled but not
+     currently active). On a primary, suspended alignment resumes only after
+     a clean AOF rewrite, even if the original interruption has ended.
 
 If a load operation is on-going, these additional fields will be added:
 

@@ -77,6 +77,8 @@ int __wrap_freeClient(client *c);
 ssize_t __wrap_streamDecompressorFeed(streamDecompressor *decompressor, uint8_t *output, size_t output_capacity, const uint8_t *input, size_t input_len, size_t *input_consumed);
 void __wrap_zmadvise_dontneed(void *ptr, size_t size_hint);
 int __wrap_fsyncFile(int fd);
+int __wrap_fsyncFileDir(const char *filename);
+void __wrap_bioCreateCloseAofJob(int fd, long long offset, int need_reclaim_cache);
 int __wrap_processPendingCommandAndInputBuffer(client *c);
 int __wrap_processCommand(client *c);
 void __wrap_beforeNextClient(client *c);

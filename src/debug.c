@@ -652,7 +652,14 @@ void debugCommand(client *c) {
             return;
         }
 
-        if (server.aof_state != AOF_OFF) flushAppendOnlyFile(1);
+        if (server.aof_state != AOF_OFF) {
+            flushAppendOnlyFile(1);
+            if (server.aof_repl_alignment_leave_pending || sdslen(server.aof_buf) > 0 ||
+                sdslen(server.aof_retry_buf) > 0) {
+                addReplyError(c, "Can't load AOF while pending AOF data could not be flushed.");
+                return;
+            }
+        }
         emptyData(-1, EMPTYDB_NO_FLAGS, NULL);
         protectClient(c);
         if (server.aof_manifest) aofManifestFree(server.aof_manifest);
@@ -990,6 +997,7 @@ void debugCommand(client *c) {
         server.aof_flush_sleep = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "replicate") && c->argc >= 3) {
+        aofMarkReplOnlyWriteDiverged();
         replicationFeedReplicas(-1, c->argv + 2, c->argc - 2);
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "error") && c->argc == 3) {
@@ -1070,6 +1078,7 @@ void debugCommand(client *c) {
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "change-repl-id") && c->argc == 2) {
         serverLog(LL_NOTICE, "Changing replication IDs after receiving DEBUG change-repl-id");
+        aofLeaveReplAlignment();
         changeReplicationId();
         clearReplicationId2();
         addReply(c, shared.ok);

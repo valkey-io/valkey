@@ -237,3 +237,55 @@ proc aof_integrity_block {seed payload {len {}} {before {}} {after {}}} {
     set checksum [crc64 [crc64 [crc64 $seed $prefix] $suffix] [string range $payload 0 [expr {$len - 1}]]]
     return "$prefix$checksum$suffix$payload"
 }
+
+# Returns the active AOF manifest path for client `r`.
+proc aof_manifest_path {r} {
+    set dir [lindex [$r config get dir] 1]
+    set appenddirname [lindex [$r config get appenddirname] 1]
+    set appendfilename [lindex [$r config get appendfilename] 1]
+    return [file join $dir $appenddirname $appendfilename$::manifest_suffix]
+}
+
+# Waits until no AOF rewrite is in progress or scheduled.
+proc wait_for_no_rewrite {r} {
+    wait_for_condition [expr {$::valgrind ? 500 : 50}] 100 {
+        [set info [$r info persistence]] ne "" &&
+        [getInfoProperty $info aof_rewrite_in_progress] == 0 &&
+        [getInfoProperty $info aof_rewrite_scheduled] == 0
+    } else {
+        fail "AOF rewrite didn't finish"
+    }
+}
+
+# Force-kills the server at `level` (simulating a crash) and waits for it to exit.
+proc sigkill_server {level} {
+    mark_sigkilled_server $level
+    catch {exec kill -9 [srv $level pid]}
+    wait_for_condition 50 100 {
+        ![is_alive [srv $level pid]]
+    } else {
+        fail "Killed server did not exit"
+    }
+}
+
+# Waits for pending AOF writes to flush, SIGKILLs the server at `level`, and
+# restarts it so shutdown does not write anything extra.
+proc restart_killed_server {level} {
+    wait_for_condition 50 100 {
+        [s $level aof_buffer_length] == 0
+    } else {
+        fail "AOF buffer wasn't written"
+    }
+    sigkill_server $level
+    restart_server $level true false
+}
+
+# Starts BGREWRITEAOF with serverCron paused so the parent does not reap or
+# publish the child until the caller runs `debug pause-cron 0`. This does not
+# keep the child process alive; use rdb-key-save-delay when killing the child.
+proc hold_aof_rewrite {r} {
+    test_defer_fail [list catch [list $r debug pause-cron 0]]
+    $r debug pause-cron 1
+    $r bgrewriteaof
+    assert_equal 1 [status $r aof_rewrite_in_progress]
+}

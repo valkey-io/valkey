@@ -1443,8 +1443,8 @@ tags {"aof-integrity external:skip"} {
     test "AOF integrity: bio-aof-offload-enabled writes valid checksum chain across rewrites and restarts" {
         set sp [tmpdir server.aof-integrity-bio-offload]
         start_server [list overrides [list dir $sp appendonly yes appendfsync always \
-            bio-aof-offload-enabled yes aof-integrity-check yes aof-replication-offset yes \
-            repl-ping-replica-period 3600] keep_persistence true] {
+            bio-aof-offload-enabled yes aof-integrity-check yes aof-replication-alignment yes \
+            aof-timestamp-enabled yes repl-ping-replica-period 3600] keep_persistence true] {
             set primary [srv 0 client]
             set primary_host [srv 0 host]
             set primary_port [srv 0 port]
@@ -1497,11 +1497,18 @@ tags {"aof-integrity external:skip"} {
                 }
                 wait_for_ofs_sync $primary $replica
 
-                # Verify replid is recorded only once in the post-rewrite INCR file.
+                # Verify the post-rewrite INCR file has integrity headers (with ts:,
+                # no #TS: lines, and no replid:) and the manifest records alignment.
+                # Strictly increasing ts: across seconds is covered in
+                # aof-replication-offsets.tcl.
                 set incr_aof [read_binary_file [get_last_incr_aof_path $primary]]
-                assert_equal 1 [llength [regexp -all -inline {replid:} $incr_aof]]
+                assert_match {*#HDR:v1;*checksum:*} $incr_aof
+                assert_match {*#HDR:v1;*;ts:*;checksum:*} $incr_aof
+                assert_no_match {*#TS:*} $incr_aof
+                assert_no_match {*replid:*} $incr_aof
 
                 set manifest [file join $primary_dir appendonlydir appendonly.aof.manifest]
+                assert_match {*type i integrity 1 repl-aligned 1 repl-id * repl-offset *} [read_binary_file $manifest]
                 assert_match "*All AOF files and manifest are valid*" [exec $::VALKEY_CHECK_AOF_BIN $manifest]
 
                 # Restart primary with integrity enabled and verify full reload + PSYNC.

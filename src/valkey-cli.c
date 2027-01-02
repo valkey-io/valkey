@@ -8745,6 +8745,13 @@ void sendRdbOnly(void) {
     sendReplconf("rdb-only", "1");
 }
 
+/* Ask for the primary's latest RDB version. valkey-cli only copies the RDB, so
+ * its own version doesn't matter. Without a version, the primary assumes 7.2
+ * and refuses to dump newer data, such as hash fields with an expiration time. */
+void sendLatestVersion(void) {
+    sendReplconf("version", "255.255.255");
+}
+
 /* Read raw bytes through a valkeyContext. The read operation is not greedy
  * and may not fill the buffer entirely.
  */
@@ -10253,6 +10260,7 @@ int main(int argc, char **argv) {
         if (cliConnect(0) == VALKEY_ERR) exit(1);
         sendCapa();
         sendRdbOnly();
+        sendLatestVersion();
         if (config.get_functions_rdb_mode && !sendReplconf("rdb-filter-only", "functions")) {
             fprintf(stderr, "Failed requesting functions only RDB from server, aborting\n");
             exit(1);

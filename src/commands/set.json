@@ -139,6 +139,7 @@
                 "name": "expiration",
                 "type": "oneof",
                 "optional": true,
+                "summary": "Repeating the same expiration option uses its last value.",
                 "arguments": [
                     {
                         "name": "seconds",

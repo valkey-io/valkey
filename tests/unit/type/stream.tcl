@@ -556,6 +556,24 @@ start_server {
         $rd close
     }
 
+    test {XREAD and XREADGROUP count each stream once in keyspace stats} {
+        r del xstats{t} xstats-missing{t}
+        test_defer {r del xstats{t}}
+        r XADD xstats{t} 1-0 a 1
+        r XGROUP CREATE xstats{t} mygroup 0
+        r config resetstat
+        r XREAD STREAMS xstats{t} xstats-missing{t} 0 0
+        assert_equal {1} [s keyspace_hits]
+        assert_equal {1} [s keyspace_misses]
+        r config resetstat
+        r XREAD STREAMS xstats{t} $
+        assert_equal {1} [s keyspace_hits]
+        r config resetstat
+        r XREADGROUP GROUP mygroup consumer STREAMS xstats{t} >
+        assert_equal {1} [s keyspace_hits]
+        assert_equal {0} [s keyspace_misses]
+    } {} {needs:config-resetstat}
+
     test {XREAD + multiple XADD inside transaction} {
         r XADD s2 * old abcd1234
         set rd [valkey_deferring_client]

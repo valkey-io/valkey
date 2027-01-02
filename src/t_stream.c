@@ -3779,6 +3779,81 @@ typedef enum {
     XACKDEL_CMD, /* XACKDEL <key> <group> [KEEPREF|DELREF|ACKED] IDS <n> <ID1> ... <IDN> */
 } xdelVariant;
 
+/* A requested ID together with its position in the command's ID list. */
+typedef struct {
+    streamID id;
+    size_t pos;
+} streamIDPos;
+
+static int streamIDPosCompare(const void *a, const void *b) {
+    streamIDPos x = *(const streamIDPos *)a, y = *(const streamIDPos *)b;
+    return streamCompareID(&x.id, &y.id);
+}
+
+/* Sort the eligible IDs (resps[j] == 1) and remove duplicates. Returns the number
+ * of distinct IDs written to 'uniq'. If 'slot' is not NULL, slot[j] is set to the
+ * index in 'uniq' of each eligible ids[j]. */
+static size_t streamSortUniqueIDs(const streamID *ids, const int *resps, size_t count, streamID *uniq, size_t *slot) {
+    streamIDPos *tmp = zmalloc(sizeof(*tmp) * count);
+    size_t n = 0, ucount = 0;
+    for (size_t j = 0; j < count; j++) {
+        if (resps[j] != 1) continue;
+        tmp[n].id = ids[j];
+        tmp[n++].pos = j;
+    }
+    qsort(tmp, n, sizeof(*tmp), streamIDPosCompare);
+    for (size_t i = 0; i < n; i++) {
+        if (ucount == 0 || streamCompareID(&tmp[i].id, &uniq[ucount - 1]) != 0) uniq[ucount++] = tmp[i].id;
+        if (slot) slot[tmp[i].pos] = ucount - 1;
+    }
+    zfree(tmp);
+    return ucount;
+}
+
+/* Store in 'matches' the indexes of the IDs in the sorted array 'uniq' that are
+ * pending in 'pel', and return how many there are. Only the smaller of the two
+ * sets is walked, so a group with few (or no) pending entries costs little no
+ * matter how many IDs were requested. IDs flagged in 'skip' (may be NULL) are
+ * not looked up again. */
+static size_t streamPELIntersect(rax *pel, const streamID *uniq, size_t count, const unsigned char *skip, size_t *matches) {
+    size_t found = 0;
+    uint64_t pending = raxSize(pel);
+    unsigned char buf[sizeof(streamID)];
+
+    if (pending == 0) return 0;
+
+    if (count <= pending) {
+        for (size_t i = 0; i < count; i++) {
+            if (skip && skip[i]) continue;
+            streamID id = uniq[i];
+            streamEncodeID(buf, &id);
+            void *result;
+            if (raxFind(pel, buf, sizeof(buf), &result)) matches[found++] = i;
+        }
+        return found;
+    }
+
+    raxIterator ri;
+    raxStart(&ri, pel);
+    raxSeek(&ri, "^", NULL, 0);
+    size_t lo = 0; /* Both sides are sorted, so matches only move forward. */
+    while (lo < count && raxNext(&ri)) {
+        streamID id;
+        streamDecodeID(ri.key, &id);
+        size_t hi = count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (streamCompareID((streamID *)&uniq[mid], &id) < 0)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo < count && streamCompareID((streamID *)&uniq[lo], &id) == 0) matches[found++] = lo;
+    }
+    raxStop(&ri);
+    return found;
+}
+
 /* XDEL <key> [<ID1> <ID2> ... <IDN>]
  * XDELEX <key> [KEEPREF | DELREF | ACKED] IDS num [<ID1> <ID2> ... <IDN>]
  * XACKDEL <key> <group> [KEEPREF | DELREF | ACKED] IDS num [<ID1> <ID2> ... <IDN>]
@@ -3880,12 +3955,6 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
     unsigned char static_acked_flags[STREAMID_STATIC_VECTOR_LEN];
     unsigned char *acked_flags = has_group ? static_acked_flags : NULL;
 
-    unsigned char static_exists[STREAMID_STATIC_VECTOR_LEN];
-    unsigned char *exists = (mode == PELMODE_ACKED) ? static_exists : NULL;
-
-    unsigned char static_cleared[STREAMID_STATIC_VECTOR_LEN];
-    unsigned char *cleared = (mode == PELMODE_DELREF || mode == PELMODE_ACKED) ? static_cleared : NULL;
-
     streamID static_ack_ids[STREAMID_STATIC_VECTOR_LEN];
     streamID *ack_ids = (has_group || mode == PELMODE_DELREF || mode == PELMODE_ACKED) ? static_ack_ids : NULL;
 
@@ -3894,8 +3963,6 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
         del_ids = zmalloc(sizeof(streamID) * id_count);
         if (resps) resps = zmalloc(sizeof(int) * id_count);
         if (acked_flags) acked_flags = zmalloc(sizeof(unsigned char) * id_count);
-        if (exists) exists = zmalloc(sizeof(unsigned char) * id_count);
-        if (cleared) cleared = zmalloc(sizeof(unsigned char) * id_count);
         if (ack_ids) ack_ids = zmalloc(sizeof(streamID) * id_count);
     }
 
@@ -3962,74 +4029,87 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
     /* --- Phase 2: iterate consumer groups -------------------------------- *
      * XDELEX iterates all groups uniformly; XACKDEL skips the target group
      * (handled in Phase 1). The `if (cg == group) continue` naturally
-     * never fires when group is NULL (XDELEX). */
+     * never fires when group is NULL (XDELEX).
+     *
+     * A command may name many IDs while the stream has many groups, so this
+     * phase must not cost (number of groups) * (number of IDs). */
     if ((mode == PELMODE_DELREF || mode == PELMODE_ACKED) && s->cgroups != NULL) {
-        memset(cleared, 0, id_count);
-
-        /* Determine stream message existence upfront for ACKED mode. */
-        if (mode == PELMODE_ACKED) {
-            for (size_t j = 0; j < id_count; j++) {
-                exists[j] = streamEntryExists(s, &ids[j]);
-            }
-        }
+        streamID *uniq = zmalloc(sizeof(streamID) * id_count);
+        size_t *slot = (mode == PELMODE_ACKED) ? zmalloc(sizeof(size_t) * id_count) : NULL;
+        size_t *matches = zmalloc(sizeof(size_t) * id_count);
+        size_t ucount = streamSortUniqueIDs(ids, resps, id_count, uniq, slot);
+        unsigned char *referenced = NULL;
+        size_t unreferenced = ucount;
 
         raxIterator ri_cgroups;
         raxStart(&ri_cgroups, s->cgroups);
+
+        /* ACKED: an existing entry that some group has not been delivered yet
+         * is referenced. The lowest last_id among the groups decides that for
+         * every ID at once. */
+        if (mode == PELMODE_ACKED) {
+            referenced = zcalloc(ucount);
+            streamCG *lowest = NULL;
+            raxSeek(&ri_cgroups, "^", NULL, 0);
+            while (raxNext(&ri_cgroups)) {
+                streamCG *cg = ri_cgroups.data;
+                if (cg == group) continue;
+                if (!lowest || streamCompareID(&cg->last_id, &lowest->last_id) < 0) lowest = cg;
+            }
+            for (size_t i = 0; lowest && i < ucount; i++) {
+                if (streamCompareID(&uniq[i], &lowest->last_id) > 0 && streamEntryExists(s, &uniq[i])) {
+                    referenced[i] = 1;
+                    unreferenced--;
+                }
+            }
+        }
+
         raxSeek(&ri_cgroups, "^", NULL, 0);
         while (raxNext(&ri_cgroups)) {
+            if (mode == PELMODE_ACKED && unreferenced == 0) break;
             streamCG *cg = ri_cgroups.data;
             if (cg == group) continue; /* Target group handled in Phase 1. */
 
-            for (size_t j = 0; j < id_count; j++) {
-                if (resps[j] != 1) continue; /* Already finalized. */
-                if (mode == PELMODE_ACKED && resps[j] == 2) continue;
-
-                streamID *id = &ids[j];
-
-                if (mode == PELMODE_DELREF) {
-                    if (streamDeletePELEntry(cg->pel, id)) {
-                        acked++;
-                        cleared[j] = 1;
-                    }
-                } else {
-                    /* ACKED: check PEL before consulting cg->last_id. */
-                    unsigned char buf[sizeof(streamID)];
-                    streamEncodeID(buf, id);
-                    void *result;
-                    if (raxFind(cg->pel, buf, sizeof(buf), &result)) {
-                        resps[j] = 2;
-                    } else if (exists[j] &&
-                               streamCompareID(id, &cg->last_id) > 0) {
-                        resps[j] = 2;
+            size_t found = streamPELIntersect(cg->pel, uniq, ucount, referenced, matches);
+            if (mode == PELMODE_ACKED) {
+                for (size_t i = 0; i < found; i++) {
+                    if (!referenced[matches[i]]) {
+                        referenced[matches[i]] = 1;
+                        unreferenced--;
                     }
                 }
-            }
-
-            if (mode == PELMODE_DELREF) {
-                int ack_count = 0;
-                for (size_t j = 0; j < id_count; j++) {
-                    if (cleared[j]) {
-                        ack_ids[ack_count++] = ids[j];
-                        cleared[j] = 0;
-                    }
+            } else if (found) {
+                for (size_t i = 0; i < found; i++) {
+                    ack_ids[i] = uniq[matches[i]];
+                    streamDeletePELEntry(cg->pel, &ack_ids[i]);
                 }
-                if (ack_count) {
-                    robj *groupname = createStringObject((char *)ri_cgroups.key, ri_cgroups.key_len);
-                    streamPropagateAckIDs(c, c->argv[1], groupname, ack_ids, ack_count);
-                    decrRefCount(groupname);
-                }
+                acked += found;
+                robj *groupname = createStringObject((char *)ri_cgroups.key, ri_cgroups.key_len);
+                streamPropagateAckIDs(c, c->argv[1], groupname, ack_ids, found);
+                decrRefCount(groupname);
             }
         }
         raxStop(&ri_cgroups);
 
-        /* ACKED without a target group: entries that don't exist and that no
-         * group references return "not found".  When a target group exists
-         * Phase 1 already marked non-pending entries as -1. */
-        if (mode == PELMODE_ACKED && !group) {
+        if (mode == PELMODE_ACKED) {
             for (size_t j = 0; j < id_count; j++) {
-                if (resps[j] == 1 && !exists[j]) resps[j] = -1;
+                if (resps[j] != 1) continue;
+                if (referenced[slot[j]]) {
+                    resps[j] = 2;
+                } else if (!group && !streamEntryExists(s, &ids[j])) {
+                    /* Without a target group, an entry that doesn't exist and
+                     * that no group references is "not found". When a target
+                     * group exists Phase 1 already marked non-pending entries
+                     * as -1. */
+                    resps[j] = -1;
+                }
             }
         }
+
+        zfree(referenced);
+        zfree(matches);
+        zfree(slot);
+        zfree(uniq);
     }
 
     /* --- Deletion phase -------------------------------------------------- *
@@ -4098,8 +4178,6 @@ cleanup:
     if (ids != static_ids) zfree(ids);
     if (resps != static_resps) zfree(resps);
     if (acked_flags != static_acked_flags) zfree(acked_flags);
-    if (exists != static_exists) zfree(exists);
-    if (cleared != static_cleared) zfree(cleared);
     if (ack_ids != static_ack_ids) zfree(ack_ids);
     if (del_ids != static_del_ids) zfree(del_ids);
 }

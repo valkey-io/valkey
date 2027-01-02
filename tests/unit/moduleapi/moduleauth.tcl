@@ -404,3 +404,17 @@ start_server {tags {"modules"}} {
         assert_match {*calls=5,*,rejected_calls=0,failed_calls=3} [cmdstat auth]
     }
 }
+
+start_server {tags {"modules"}} {
+    r module load $testmodule
+
+    test {module auth callback calling plain BlockClient does not crash server} {
+        assert_equal {OK} [r testmoduleone.rm_register_plain_block_auth_cb]
+        r acl setuser foo >pwd on ~* &* +@all
+        assert_error {*can only be blocked on auth*} {r AUTH foo pwd}
+
+        # The rejected handle is released through the main event loop; the
+        # server stays responsive afterwards.
+        assert_equal {PONG} [r ping]
+    }
+}

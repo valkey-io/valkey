@@ -9171,6 +9171,10 @@ static int getDatabases(valkeyContext *ctx) {
         dbnum = config.cluster_mode ? 1 : 16;
         fprintf(stderr, "%s fails: %s, use default value %d instead\n",
                 config.cluster_mode ? cluster : standalone, reply->str, dbnum);
+    } else if (config.cluster_mode && reply->elements == 0) {
+        /* Servers older than 9.0 don't have cluster-databases and only support
+         * database 0 in cluster mode. */
+        dbnum = 1;
     } else {
         assert(reply->elements == 2);
         dbnum = atoi(reply->element[1]->str);

@@ -172,6 +172,37 @@ start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overr
     }
 }
 
+proc ignite_io_threads_by_load {} {
+    for {set i 0} {$i < 60} {incr i} {
+        r debug sleep 0.1
+        if {[getInfoProperty [r info server] io_threads_active] eq 1} return
+    }
+    fail "IO threads did not ignite under main-thread load"
+}
+
+proc assert_io_threads_stay_idle {ms} {
+    set end [expr {[clock milliseconds] + $ms}]
+    while {[clock milliseconds] < $end} {
+        assert_equal 0 [getInfoProperty [r info server] io_threads_active]
+        after 100
+    }
+}
+
+start_server {config "minimal.conf" tags {"external:skip" "valgrind:skip"} overrides {enable-debug-command {yes} io-threads 4 io-threads-always-active no}} {
+    test {IO threads stay idle after scaling back to one thread} {
+        ignite_io_threads_by_load
+        wait_for_io_threads_to_go_idle
+        assert_io_threads_stay_idle 2000
+        ignite_io_threads_by_load
+    }
+
+    test {IO threads stay idle after CONFIG SET io-threads while active} {
+        ignite_io_threads_by_load
+        assert_equal {OK} [r config set io-threads 3]
+        assert_io_threads_stay_idle 2000
+    }
+}
+
 start_server {config "minimal.conf" tags {"scripting" "external:skip" "valgrind:skip"} overrides {io-threads 5 io-threads-always-active yes busy-reply-threshold 1}} {
     # Use a long-running Lua script to reproduce the crash when disabling
     # prefetching. See PR 4803 for other affected scenarios.
@@ -221,5 +252,45 @@ start_server {config "minimal.conf" tags {"scripting" "external:skip" "valgrind:
             $rd close
         }
         assert_equal {PONG} [r ping]
+    }
+}
+
+start_server {config "minimal.conf" tags {"scripting" "external:skip" "valgrind:skip"} overrides {enable-debug-command {yes} io-threads 2 io-threads-always-active yes busy-reply-threshold 10}} {
+    test {Command batched behind a busy script is served while the script runs} {
+        set server_pid [s process_id]
+        set rd_sleep [valkey_deferring_client]
+        set rd_script [valkey_deferring_client]
+        set rd_ping [valkey_deferring_client]
+
+        # The single IO thread finishes both reads while DEBUG SLEEP holds the
+        # main thread, so the script and the PING land in one command batch.
+        pause_process $server_pid
+        $rd_sleep debug sleep 0.1
+        $rd_script eval {while true do end} 0
+        $rd_ping ping
+        resume_process $server_pid
+
+        # The test_defer helper doesn't exist on this branch, so catch a
+        # failure, kill the script and close the clients, then rethrow.
+        set errcode [catch {
+            assert_equal {OK} [$rd_sleep read]
+
+            wait_for_condition 50 100 {
+                [catch {r ping} e] == 1
+            } else {
+                fail "Script did not become busy."
+            }
+            r script kill
+            assert_error {ERR*killed by user*} {$rd_script read}
+            # A PONG means the PING waited for the script to end.
+            assert_error {BUSY*} {$rd_ping read}
+        } errmsg options]
+        catch {r script kill}
+        $rd_ping close
+        $rd_script close
+        $rd_sleep close
+        if {$errcode} {
+            return -options $options $errmsg
+        }
     }
 }

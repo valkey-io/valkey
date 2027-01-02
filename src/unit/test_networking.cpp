@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
 
 extern "C" {
 #include "server.h"
@@ -153,6 +154,15 @@ class NetworkingTest : public ::testing::Test {
         /* Initialize server fields that are accessed by networking functions */
         server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold = -1; /* Disable tracking */
         server.debug_client_enforce_reply_list = 0;
+        /* Freeing a replica client removes it from the psync-wait rax, which the
+         * server creates in initServer(). The fake clients here never go through
+         * that path, so create it here. */
+        server.replicas_waiting_psync = raxNew();
+    }
+
+    void TearDown() override {
+        raxFree(server.replicas_waiting_psync);
+        server.replicas_waiting_psync = NULL;
     }
 };
 
@@ -1199,4 +1209,104 @@ TEST_F(NetworkingTest, TestStaleBookmarkSurvivesReorderedCompletion) {
     ASSERT_EQ(c->io_last_written.data_len, 16u) << "resume offset lost";
 
     freeReplyOffloadClient(c);
+}
+
+/* Event loop (ae.c) time events, driven by a fake monotonic clock so that the
+ * clock can be moved backwards deterministically. */
+static monotime aeTestFakeNow;
+static monotime aeTestFakeMonotonicUs(void) {
+    return aeTestFakeNow;
+}
+
+static int aeTestTimerFired;
+static long long aeTestPeriodicTimerProc(struct aeEventLoop *eventLoop, long long id, void *clientData) {
+    (void)eventLoop;
+    (void)id;
+    (void)clientData;
+    aeTestTimerFired++;
+    return 1000;
+}
+
+/* Deliberately leaves the pipe unread, so the file event stays ready. */
+static void aeTestFileProc(struct aeEventLoop *eventLoop, int fd, void *clientData, int mask) {
+    (void)eventLoop;
+    (void)fd;
+    (void)clientData;
+    (void)mask;
+}
+
+class AeFakeClockTest : public ::testing::Test {
+  protected:
+    aeEventLoop *loop = nullptr;
+    int pipefds[2] = {-1, -1};
+    monotime (*realMonotonicUs)(void) = nullptr;
+
+    void SetUp() override {
+        /* The fake clock is installed before the event loop is created, so
+         * the loop only ever sees fake time. */
+        monotonicInit();
+        realMonotonicUs = getMonotonicUs;
+        getMonotonicUs = aeTestFakeMonotonicUs;
+        aeTestFakeNow = 1000000000000ULL;
+        aeTestTimerFired = 0;
+
+        loop = aeCreateEventLoop(1024);
+        ASSERT_NE(loop, nullptr);
+
+        /* An always readable file event, so that aeProcessEvents() without
+         * AE_DONT_WAIT returns from the poll right away instead of sleeping
+         * until the next timer is due. */
+        ASSERT_EQ(pipe(pipefds), 0);
+        ASSERT_EQ(write(pipefds[1], "x", 1), 1);
+        ASSERT_EQ(aeCreateFileEvent(loop, pipefds[0], AE_READABLE, aeTestFileProc, NULL), AE_OK);
+    }
+
+    void TearDown() override {
+        if (loop != nullptr) aeDeleteEventLoop(loop);
+        if (pipefds[0] != -1) close(pipefds[0]);
+        if (pipefds[1] != -1) close(pipefds[1]);
+        getMonotonicUs = realMonotonicUs;
+    }
+};
+
+TEST_F(AeFakeClockTest, TimersFireAfterClockJumpsBackwards) {
+    aeCreateTimeEvent(loop, 1000, aeTestPeriodicTimerProc, NULL, NULL);
+    aeProcessEvents(loop, AE_ALL_EVENTS); /* not due yet */
+    ASSERT_EQ(aeTestTimerFired, 0);
+
+    /* The processor clock goes backwards, e.g. after a checkpoint/restore
+     * onto a host with a shorter uptime. The timer must not wait for the
+     * old clock to be reached again. */
+    aeTestFakeNow -= 42ULL * 3600 * 1000000;
+    aeProcessEvents(loop, AE_ALL_EVENTS);
+    ASSERT_EQ(aeTestTimerFired, 1);
+
+    /* Rescheduled relative to the new clock. */
+    aeProcessEvents(loop, AE_ALL_EVENTS);
+    ASSERT_EQ(aeTestTimerFired, 1);
+    aeTestFakeNow += 1000 * 1000;
+    aeProcessEvents(loop, AE_ALL_EVENTS);
+    ASSERT_EQ(aeTestTimerFired, 2);
+}
+
+static void aeTestJumpBackBeforeSleep(struct aeEventLoop *eventLoop) {
+    (void)eventLoop;
+    aeTestFakeNow -= 1000 * 1000;
+}
+
+TEST_F(AeFakeClockTest, NoOversleepWhenClockJumpsBackwardsBeforePoll) {
+    /* No ready file event, so the poll sleeps for the computed timeout. */
+    aeDeleteFileEvent(loop, pipefds[0], AE_READABLE);
+    aeCreateTimeEvent(loop, 1000, aeTestPeriodicTimerProc, NULL, NULL);
+    aeProcessEvents(loop, AE_ALL_EVENTS | AE_DONT_WAIT); /* not due yet */
+    ASSERT_EQ(aeTestTimerFired, 0);
+
+    /* The clock goes backwards after processTimeEvents() but before the
+     * poll timeout is computed. The poll must not sleep until the old
+     * deadline is reached again (2s here, unbounded for larger jumps). */
+    aeSetBeforeSleepProc(loop, aeTestJumpBackBeforeSleep);
+    monotime start = realMonotonicUs();
+    aeProcessEvents(loop, AE_ALL_EVENTS | AE_CALL_BEFORE_SLEEP);
+    ASSERT_LT(realMonotonicUs() - start, 500 * 1000ULL);
+    ASSERT_EQ(aeTestTimerFired, 1);
 }

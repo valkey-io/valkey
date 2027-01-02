@@ -24,6 +24,17 @@ start_server {tags {"modules"}} {
         assert_equal {hello 100} [r zrange k 0 -1 withscores]
     }
 
+    test {Module zset add with XX} {
+        r del k
+        # Check that doing nothing does not create empty key
+        assert_equal {} [r zset.addxx k 100 hello]
+        assert_equal 0 [r exists k]
+
+        r zadd k 100 hello
+        assert_equal OK [r zset.addxx k 200 hello]
+        assert_equal {hello 200} [r zrange k 0 -1 withscores]
+    }
+
     test {Module zset incrby} {
         r del k
         # Check that failure does not create empty key
@@ -32,6 +43,17 @@ start_server {tags {"modules"}} {
 
         r zset.incrby k hello 100
         assert_equal {hello 100} [r zrange k 0 -1 withscores]
+    }
+
+    test {Module zset incrby with XX} {
+        r del k
+        # Check that doing nothing does not create empty key
+        assert_equal {} [r zset.incrbyxx k hello 100]
+        assert_equal 0 [r exists k]
+
+        r zadd k 100 hello
+        assert_equal 200 [r zset.incrbyxx k hello 100]
+        assert_equal {hello 200} [r zrange k 0 -1 withscores]
     }
 
     test {Module zset rangebylex} {

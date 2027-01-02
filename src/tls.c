@@ -694,7 +694,9 @@ typedef struct {
 /* Last known (active) TLS materials metadata */
 static tlsMaterialsMetadata active_metadata = {0};
 
-/* Compute certificate fingerprint from file. */
+/* Compute a fingerprint over every certificate in the file, so that a change to any
+ * of them is detected, not just the first: a root appended to a CA bundle, or a new
+ * intermediate in a chain. */
 static int getCertFingerprint(const char *cert_file, unsigned char *fingerprint, unsigned int *fingerprint_len) {
     if (!cert_file) return C_ERR;
 
@@ -704,21 +706,48 @@ static int getCertFingerprint(const char *cert_file, unsigned char *fingerprint,
         return C_ERR;
     }
 
-    X509 *cert = PEM_read_X509(fp, NULL, NULL, NULL);
-    fclose(fp);
-    if (!cert) {
-        serverLog(LL_WARNING, "Failed to parse X509 certificate from '%s'", cert_file);
-        return C_ERR;
-    }
-
     const EVP_MD *digest = EVP_sha256();
-    if (X509_digest(cert, digest, fingerprint, fingerprint_len) != 1) {
+    EVP_MD_CTX *md_ctx = EVP_MD_CTX_create();
+    if (!md_ctx || EVP_DigestInit_ex(md_ctx, digest, NULL) != 1) {
         serverLog(LL_WARNING, "Failed to compute certificate fingerprint for '%s'", cert_file);
-        X509_free(cert);
+        EVP_MD_CTX_destroy(md_ctx);
+        fclose(fp);
         return C_ERR;
     }
 
-    X509_free(cert);
+    int certs = 0;
+    X509 *cert;
+    while ((cert = PEM_read_X509(fp, NULL, NULL, NULL)) != NULL) {
+        unsigned char cert_digest[EVP_MAX_MD_SIZE];
+        unsigned int cert_digest_len;
+        int ok = X509_digest(cert, digest, cert_digest, &cert_digest_len) == 1 &&
+                 EVP_DigestUpdate(md_ctx, cert_digest, cert_digest_len) == 1;
+        X509_free(cert);
+        if (!ok) {
+            serverLog(LL_WARNING, "Failed to compute certificate fingerprint for '%s'", cert_file);
+            EVP_MD_CTX_destroy(md_ctx);
+            fclose(fp);
+            return C_ERR;
+        }
+        certs++;
+    }
+    fclose(fp);
+    /* The read that ends the loop leaves an error on the queue. */
+    ERR_clear_error();
+
+    if (certs == 0) {
+        serverLog(LL_WARNING, "Failed to parse X509 certificate from '%s'", cert_file);
+        EVP_MD_CTX_destroy(md_ctx);
+        return C_ERR;
+    }
+
+    if (EVP_DigestFinal_ex(md_ctx, fingerprint, fingerprint_len) != 1) {
+        serverLog(LL_WARNING, "Failed to compute certificate fingerprint for '%s'", cert_file);
+        EVP_MD_CTX_destroy(md_ctx);
+        return C_ERR;
+    }
+
+    EVP_MD_CTX_destroy(md_ctx);
     return C_OK;
 }
 
@@ -1180,6 +1209,21 @@ static void updateSSLState(connection *conn_) {
     updatePendingData(conn);
 }
 
+/* Return the length in bytes of the content of s, or 0 if it has none.
+ *
+ * ASN1_STRING_length() is deprecated in OpenSSL 4.1 in favor of
+ * ASN1_STRING_get_length(), which returns a size_t and reports a length
+ * that does not fit (a negative one) as 0. Older versions only have the
+ * int variant, so a negative length is mapped to 0 the same way. */
+static size_t asn1StringLength(const ASN1_STRING *s) {
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    return ASN1_STRING_get_length(s);
+#else
+    int len = ASN1_STRING_length(s);
+    return len > 0 ? (size_t)len : 0;
+#endif
+}
+
 /* Return the named field of cert's subject, or NULL if it is absent or empty.
  * Caller frees.
  *
@@ -1218,8 +1262,8 @@ static sds getCertSubjectFieldByName(X509 *cert, const char *field) {
     if (!data) return NULL;
 
     const unsigned char *str = ASN1_STRING_get0_data(data);
-    int str_len = ASN1_STRING_length(data);
-    if (!str || str_len <= 0) return NULL;
+    size_t str_len = asn1StringLength(data);
+    if (!str || str_len == 0) return NULL;
 
     return sdsnewlen(str, str_len);
 }
@@ -1242,9 +1286,9 @@ static user *getValidUserFromCertSanUri(X509 *cert, sds *cert_username) {
         if (name->type == GEN_URI) {
             ASN1_STRING *uri_asn1 = name->d.uniformResourceIdentifier;
             const unsigned char *uri_data = ASN1_STRING_get0_data(uri_asn1);
-            int uri_len = ASN1_STRING_length(uri_asn1);
+            size_t uri_len = asn1StringLength(uri_asn1);
 
-            if (!uri_data || uri_len <= 0 || memchr(uri_data, '\0', uri_len)) {
+            if (!uri_data || uri_len == 0 || memchr(uri_data, '\0', uri_len)) {
                 serverLog(LL_DEBUG, "TLS: Invalid or malformed SAN URI in certificate");
                 continue;
             }

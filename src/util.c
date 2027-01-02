@@ -77,7 +77,7 @@ static int stringmatchlen_impl(const char *pattern,
     while (patternLen && stringLen) {
         switch (pattern[0]) {
         case '*':
-            while (patternLen && pattern[1] == '*') {
+            while (patternLen > 1 && pattern[1] == '*') {
                 pattern++;
                 patternLen--;
             }

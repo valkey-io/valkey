@@ -15,6 +15,7 @@ extern "C" {
 #include "config.h"
 #include "fmacros.h"
 #include "util.h"
+#include "zmalloc.h"
 
 extern bool valgrind;
 }
@@ -487,4 +488,60 @@ TEST_F(UtilTest, TestSecureRandomBytesFillsEveryPosition) {
     for (size_t i = 0; i < kLen; i++) {
         ASSERT_TRUE(differed[i]) << "byte " << i << " was never written in " << kDraws << " draws";
     }
+}
+
+TEST_F(UtilTest, TestStringmatchlen) {
+    /* Basic wildcard patterns */
+    ASSERT_EQ(stringmatchlen("*", 1, "a", 1, 0), 1);
+    ASSERT_EQ(stringmatchlen("*", 1, "abc", 3, 0), 1);
+    ASSERT_EQ(stringmatchlen("**", 2, "abc", 3, 0), 1);
+    ASSERT_EQ(stringmatchlen("*a", 2, "a", 1, 0), 1);
+    ASSERT_EQ(stringmatchlen("*a", 2, "ba", 2, 0), 1);
+    ASSERT_EQ(stringmatchlen("*a", 2, "ab", 2, 0), 0);
+    ASSERT_EQ(stringmatchlen("a*", 2, "a", 1, 0), 1);
+    ASSERT_EQ(stringmatchlen("a*", 2, "ab", 2, 0), 1);
+    ASSERT_EQ(stringmatchlen("a*", 2, "ba", 2, 0), 0);
+    ASSERT_EQ(stringmatchlen("a**b", 4, "ab", 2, 0), 1);
+    ASSERT_EQ(stringmatchlen("a**b", 4, "axxb", 4, 0), 1);
+    ASSERT_EQ(stringmatchlen("a**b", 4, "ac", 2, 0), 0);
+
+    /* Empty pattern / string */
+    ASSERT_EQ(stringmatchlen("", 0, "", 0, 0), 1);
+    ASSERT_EQ(stringmatchlen("", 0, "a", 1, 0), 0);
+    ASSERT_EQ(stringmatchlen("a", 1, "", 0, 0), 0);
+
+    /* Case-insensitive matching */
+    ASSERT_EQ(stringmatchlen("*A", 2, "ba", 2, 1), 1);
+    ASSERT_EQ(stringmatchlen("A*", 2, "ab", 2, 1), 1);
+    ASSERT_EQ(stringmatchlen("*A", 2, "ba", 2, 0), 0);
+}
+
+TEST_F(UtilTest, TestStringmatchlenStarBoundary) {
+    /* Non-NUL-terminated 1-byte heap buffer containing '*': previously read
+     * pattern[1] past the end of the allocation. */
+    char *pat1 = (char *)zmalloc(1);
+    pat1[0] = '*';
+    EXPECT_EQ(stringmatchlen(pat1, 1, "abc", 3, 0), 1);
+    EXPECT_EQ(stringmatchlen(pat1, 1, "a", 1, 0), 1);
+    zfree(pat1);
+
+    /* 2-byte heap buffer containing "**" called with patternLen == 1:
+     * previously consumed the out-of-slice second '*', underflowed
+     * patternLen to SIZE_MAX on recursion, and read past the buffer. */
+    char *pat2 = (char *)zmalloc(2);
+    pat2[0] = '*';
+    pat2[1] = '*';
+    EXPECT_EQ(stringmatchlen(pat2, 1, "abc", 3, 0), 1);
+    EXPECT_EQ(stringmatchlen(pat2, 2, "abc", 3, 0), 1);
+    zfree(pat2);
+
+    /* Prefix followed by trailing '*' slice with an adjacent '*' byte. */
+    char *pat3 = (char *)zmalloc(3);
+    pat3[0] = 'a';
+    pat3[1] = '*';
+    pat3[2] = '*';
+    EXPECT_EQ(stringmatchlen(pat3, 2, "ab", 2, 0), 1);
+    EXPECT_EQ(stringmatchlen(pat3, 2, "a", 1, 0), 1);
+    EXPECT_EQ(stringmatchlen(pat3, 3, "ab", 2, 0), 1);
+    zfree(pat3);
 }

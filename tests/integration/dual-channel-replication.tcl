@@ -32,6 +32,15 @@ start_server {tags {"dual-channel-replication external:skip"}} {
         $primary config set dual-channel-replication-enabled yes
         $primary config set loglevel debug
 
+        test "Dual-channel loglevel defaults to inherit and rejects invalid levels" {
+            assert_equal inherit [lindex [$replica config get loglevel-dual-channel] 1]
+            test_config_set $replica loglevel-dual-channel nothing
+            assert_error {*must be one of*} {$replica config set loglevel-dual-channel invalid}
+            assert_equal nothing [lindex [$replica config get loglevel-dual-channel] 1]
+            assert_error {*must be one of*} {$replica config set loglevel inherit}
+            assert_equal OK [$replica config set loglevel-dual-channel inherit]
+        }
+
         # Start the replication process...
         $replica config set dual-channel-replication-enabled yes
         $replica replicaof $primary_host $primary_port
@@ -50,6 +59,8 @@ start_server {tags {"dual-channel-replication external:skip"}} {
             } else {
                 fail "Replica does not enter wait_bgsave state"
             }
+            # Restoring inherit picks up the replica's global debug level.
+            verify_log_message -1 "*Dual channel replication: Received first reply from primary*" 0
         }
 
         $primary config set repl-diskless-sync-delay 0
@@ -82,6 +93,26 @@ start_server {tags {"dual-channel-replication external:skip"}} {
 
 start_server {tags {"dual-channel-replication external:skip"}} {
     set replica [srv 0 client]
+    start_server {} {
+        set primary [srv 0 client]
+        test "Dual-channel loglevel inherits notice and suppresses debug during full sync" {
+            test_config_set $primary repl-diskless-sync yes
+            test_config_set $primary repl-diskless-sync-delay 0
+            test_config_set $primary dual-channel-replication-enabled yes
+            test_config_set $replica dual-channel-replication-enabled yes
+            test_config_set $replica loglevel notice
+            assert_equal inherit [lindex [$replica config get loglevel-dual-channel] 1]
+            set loglines [count_log_lines -1]
+            $replica replicaof [srv 0 host] [srv 0 port]
+            verify_replica_online $primary 0 700
+            verify_log_message -1 "*Dual channel replication: PSYNC is not possible*" $loglines
+            verify_no_log_message -1 "*Dual channel replication: Received first reply from primary*" $loglines
+        }
+    }
+}
+
+start_server {tags {"dual-channel-replication external:skip"}} {
+    set replica [srv 0 client]
     set replica_host [srv 0 host]
     set replica_port [srv 0 port]
     start_server {} {
@@ -100,11 +131,21 @@ start_server {tags {"dual-channel-replication external:skip"}} {
         for {set j 0} {$j < 100} {incr j} {
             $primary set key$j [string repeat x 100]
         }
-        $primary config resetstat
 
         test "dual-channel replication reports rdb transfer bytes" {
+            # Exercise both directions of the override during the same full sync.
+            test_config_set $replica loglevel warning
+            test_config_set $replica loglevel-dual-channel debug
+            test_config_set $primary loglevel debug
+            test_config_set $primary loglevel-dual-channel warning
+            $primary config resetstat
             $replica replicaof $primary_host $primary_port
             verify_replica_online $primary 0 700
+            verify_log_message -1 "*Dual channel replication: Received first reply from primary*" 0
+            verify_no_log_message 0 "*Dual channel replication: Sending to replica*" 0
+            verify_log_message 0 "*asks for synchronization*" 0
+            verify_no_log_message -1 "*PRIMARY <-> REPLICA sync: Loading DB in memory*" 0
+            assert_equal warning [lindex [$replica config get loglevel] 1]
             wait_for_condition 50 100 {
                 [getInfoProperty [$primary info stats] "total_net_repl_output_bytes"] > 1000
             } else {

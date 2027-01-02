@@ -371,6 +371,80 @@ start_server {tags {"hash"}} {
         r hmset bighash {*}$args
     } {OK}
 
+    # With at least 4 fields, a listpack is searched for all of them at once.
+    test {HMGET, SMISMEMBER and ZMSCORE reply the same for a listpack and a hashtable} {
+        set pairs {}
+        for {set j 0} {$j < 100} {incr j} {
+            # Integers, short strings, and strings longer than a machine word.
+            set name [lindex [list $j "f$j" "a-longer-field-name:$j" "-$j$j"] [expr {$j % 4}]]
+            lappend pairs $name $j
+        }
+        foreach key {h_lp h_ht s_lp s_ht z_lp z_ht} { r del $key }
+        foreach {f v} $pairs {
+            foreach enc {lp ht} {
+                r hset h_$enc $f $v
+                r sadd s_$enc $f
+                r zadd z_$enc $v $f
+            }
+        }
+        r hset h_ht big [string repeat x 100]
+        r sadd s_ht [string repeat x 200]
+        r zadd z_ht 1 [string repeat x 200]
+        foreach key {h s z} {
+            assert_encoding listpack ${key}_lp
+        }
+        assert_encoding hashtable h_ht
+        assert_encoding hashtable s_ht
+        assert_encoding btree z_ht
+
+        set names [dict keys $pairs]
+        for {set j 0} {$j < 100} {incr j} {
+            # A mix of existing, missing and repeated names.
+            set args {}
+            set n [expr {1 + int(rand() * 12)}]
+            for {set k 0} {$k < $n} {incr k} {
+                set name [lindex $names [expr {int(rand() * 100)}]]
+                if {rand() < 0.3} { append name x }
+                lappend args $name
+                if {rand() < 0.1} { lappend args $name }
+            }
+            assert_equal [r hmget h_ht {*}$args] [r hmget h_lp {*}$args] $args
+            assert_equal [r smismember s_ht {*}$args] [r smismember s_lp {*}$args] $args
+            assert_equal [r zmscore z_ht {*}$args] [r zmscore z_lp {*}$args] $args
+        }
+
+        # More names than are searched at once.
+        set args {}
+        for {set j 0} {$j < 600} {incr j} {
+            lappend args [lindex $names [expr {$j % 100}]] "missing$j"
+        }
+        assert_equal [r hmget h_ht {*}$args] [r hmget h_lp {*}$args]
+        assert_equal [r smismember s_ht {*}$args] [r smismember s_lp {*}$args]
+        assert_equal [r zmscore z_ht {*}$args] [r zmscore z_lp {*}$args]
+    }
+
+    test {HSET with many fields creates a listpack} {
+        r del myhash
+        set pairs {}
+        for {set j 0} {$j < 100} {incr j} {
+            lappend pairs "f$j" $j
+        }
+        assert_equal 100 [r hset myhash {*}$pairs]
+        assert_encoding listpack myhash
+        assert_equal $pairs [r hgetall myhash]
+        # Overwrite half of them and add some.
+        assert_equal 2 [r hset myhash f0 a new1 b f99 c new2 d f50 e]
+        assert_equal 102 [r hlen myhash]
+        assert_equal {a b c d e} [r hmget myhash f0 new1 f99 new2 f50]
+    }
+
+    test {HSET with a repeated field creates it once} {
+        r del myhash
+        assert_equal 4 [r hset myhash a 1 b 2 a 3 c 4 d 5 b 6]
+        assert_encoding listpack myhash
+        assert_equal {a 3 b 6 c 4 d 5} [r hgetall myhash]
+    }
+
     test {HMGET against nonexistent key and fields} {
         set rv {}
         lappend rv [r hmget nonexistent __123123123__ __456456456__]

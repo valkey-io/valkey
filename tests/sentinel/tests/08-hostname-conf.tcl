@@ -171,6 +171,36 @@ test "Sentinel config rewrite keeps primary addresses as one argument" {
     assert_equal [dict get [S 0 SENTINEL PRIMARY quoted-primary] name] quoted-primary
 }
 
+test "Sentinel config rewrite keeps primary names as one argument" {
+    S 0 SENTINEL MONITOR "second primary" 127.0.0.1 25198 2
+    test_defer {S 0 SENTINEL REMOVE "second primary"}
+    S 0 SENTINEL SET "second primary" down-after-milliseconds 15000
+    S 0 SENTINEL FLUSHCONFIG
+
+    assert_equal [sentinel_0_config_line "second primary"] \
+        {sentinel monitor "second primary" 127.0.0.1 25198 2}
+    assert_equal [sentinel_0_config_line "down-after-milliseconds \"second primary\""] \
+        {sentinel down-after-milliseconds "second primary" 15000}
+    kill_instance sentinel 0
+    restart_instance sentinel 0
+    assert_equal [dict get [S 0 SENTINEL PRIMARY "second primary"] name] "second primary"
+
+    # SENTINEL MONITOR rejects control characters, so load a name with a newline from the file.
+    kill_instance sentinel 0
+    set fp [open [file join "sentinel_0" "sentinel.conf"] a]
+    puts $fp {sentinel monitor "quoted\nprimary" 127.0.0.1 25197 2}
+    close $fp
+    restart_instance sentinel 0
+    test_defer {S 0 SENTINEL REMOVE "quoted\nprimary"}
+    S 0 SENTINEL FLUSHCONFIG
+
+    assert_equal [sentinel_0_config_line "25197"] \
+        {sentinel monitor "quoted\nprimary" 127.0.0.1 25197 2}
+    kill_instance sentinel 0
+    restart_instance sentinel 0
+    assert_equal [dict get [S 0 SENTINEL PRIMARY "quoted\nprimary"] name] "quoted\nprimary"
+}
+
 # We need to revert any special configuration because all tests currently
 # share the same instances.
 test "(post-cleanup) Configure instances and sentinel for IPs" {

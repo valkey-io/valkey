@@ -2030,12 +2030,15 @@ const char *sentinelHandleConfiguration(char **argv, int argc) {
  * remote instance can contain anything, and an unresolved instance announces an
  * empty ip. sdsneedsrepr() does not flag single quotes, which sdssplitargs()
  * also treats as quoting. */
-static sds sentinelCatAnnounceAddr(sds line, const sentinelAddr *a) {
-    const char *addr = announceSentinelAddr(a);
-    size_t len = strlen(addr);
+static sds sentinelCatConfigArg(sds line, const_sds arg) {
+    size_t len = sdslen(arg);
 
-    if (len == 0 || sdsneedsrepr(addr) || memchr(addr, '\'', len)) return sdscatrepr(line, addr, len);
-    return sdscatlen(line, addr, len);
+    if (len == 0 || sdsneedsrepr(arg) || memchr(arg, '\'', len)) return sdscatrepr(line, arg, len);
+    return sdscatlen(line, arg, len);
+}
+
+static sds sentinelCatAnnounceAddr(sds line, const sentinelAddr *a) {
+    return sentinelCatConfigArg(line, announceSentinelAddr(a));
 }
 
 /* Implements CONFIG REWRITE for "sentinel" option.
@@ -2079,7 +2082,8 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
         /* sentinel monitor */
         primary = dictGetVal(de);
         primary_addr = sentinelGetCurrentPrimaryAddress(primary);
-        line = sdscatprintf(sdsempty(), "sentinel monitor %s ", primary->name);
+        sds primary_name = sentinelCatConfigArg(sdsempty(), primary->name);
+        line = sdscatprintf(sdsempty(), "sentinel monitor %s ", primary_name);
         line = sentinelCatAnnounceAddr(line, primary_addr);
         line = sdscatprintf(line, " %d %d", primary_addr->port, primary->quorum);
         rewriteConfigRewriteLine(state, "sentinel monitor", line, 1);
@@ -2087,7 +2091,7 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
 
         /* sentinel down-after-milliseconds */
         if (primary->down_after_period != sentinel_default_down_after) {
-            line = sdscatprintf(sdsempty(), "sentinel down-after-milliseconds %s %ld", primary->name,
+            line = sdscatprintf(sdsempty(), "sentinel down-after-milliseconds %s %ld", primary_name,
                                 (long)primary->down_after_period);
             rewriteConfigRewriteLine(state, "sentinel down-after-milliseconds", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
@@ -2095,7 +2099,7 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
 
         /* sentinel failover-timeout */
         if (primary->failover_timeout != sentinel_default_failover_timeout) {
-            line = sdscatprintf(sdsempty(), "sentinel failover-timeout %s %ld", primary->name,
+            line = sdscatprintf(sdsempty(), "sentinel failover-timeout %s %ld", primary_name,
                                 (long)primary->failover_timeout);
             rewriteConfigRewriteLine(state, "sentinel failover-timeout", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
@@ -2103,14 +2107,14 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
 
         /* sentinel parallel-syncs */
         if (primary->parallel_syncs != SENTINEL_DEFAULT_PARALLEL_SYNCS) {
-            line = sdscatprintf(sdsempty(), "sentinel parallel-syncs %s %d", primary->name, primary->parallel_syncs);
+            line = sdscatprintf(sdsempty(), "sentinel parallel-syncs %s %d", primary_name, primary->parallel_syncs);
             rewriteConfigRewriteLine(state, "sentinel parallel-syncs", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
 
         /* sentinel notification-script */
         if (primary->notification_script) {
-            line = sdscatprintf(sdsempty(), "sentinel notification-script %s ", primary->name);
+            line = sdscatprintf(sdsempty(), "sentinel notification-script %s ", primary_name);
             line = sdscatrepr(line, primary->notification_script, sdslen(primary->notification_script));
             rewriteConfigRewriteLine(state, "sentinel notification-script", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
@@ -2118,7 +2122,7 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
 
         /* sentinel client-reconfig-script */
         if (primary->client_reconfig_script) {
-            line = sdscatprintf(sdsempty(), "sentinel client-reconfig-script %s ", primary->name);
+            line = sdscatprintf(sdsempty(), "sentinel client-reconfig-script %s ", primary_name);
             line = sdscatrepr(line, primary->client_reconfig_script, sdslen(primary->client_reconfig_script));
             rewriteConfigRewriteLine(state, "sentinel client-reconfig-script", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
@@ -2126,14 +2130,14 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
 
         /* sentinel auth-pass & auth-user */
         if (primary->auth_pass) {
-            line = sdscatprintf(sdsempty(), "sentinel auth-pass %s ", primary->name);
+            line = sdscatprintf(sdsempty(), "sentinel auth-pass %s ", primary_name);
             line = sdscatrepr(line, primary->auth_pass, sdslen(primary->auth_pass));
             rewriteConfigRewriteLine(state, "sentinel auth-pass", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
 
         if (primary->auth_user) {
-            line = sdscatprintf(sdsempty(), "sentinel auth-user %s ", primary->name);
+            line = sdscatprintf(sdsempty(), "sentinel auth-user %s ", primary_name);
             line = sdscatrepr(line, primary->auth_user, sdslen(primary->auth_user));
             rewriteConfigRewriteLine(state, "sentinel auth-user", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
@@ -2141,21 +2145,21 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
 
         /* sentinel primary-reboot-down-after-period */
         if (primary->primary_reboot_down_after_period != 0) {
-            line = sdscatprintf(sdsempty(), "sentinel primary-reboot-down-after-period %s %ld", primary->name,
+            line = sdscatprintf(sdsempty(), "sentinel primary-reboot-down-after-period %s %ld", primary_name,
                                 (long)primary->primary_reboot_down_after_period);
             rewriteConfigRewriteLine(state, "sentinel primary-reboot-down-after-period", line, 1);
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
 
         /* sentinel config-epoch */
-        line = sdscatprintf(sdsempty(), "sentinel config-epoch %s %llu", primary->name,
+        line = sdscatprintf(sdsempty(), "sentinel config-epoch %s %llu", primary_name,
                             (unsigned long long)primary->config_epoch);
         rewriteConfigRewriteLine(state, "sentinel config-epoch", line, 1);
         /* rewriteConfigMarkAsProcessed is handled after the loop */
 
 
         /* sentinel leader-epoch */
-        line = sdscatprintf(sdsempty(), "sentinel leader-epoch %s %llu", primary->name,
+        line = sdscatprintf(sdsempty(), "sentinel leader-epoch %s %llu", primary_name,
                             (unsigned long long)primary->leader_epoch);
         rewriteConfigRewriteLine(state, "sentinel leader-epoch", line, 1);
         /* rewriteConfigMarkAsProcessed is handled after the loop */
@@ -2174,7 +2178,7 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
              * already successfully promoted. So as the address of this replica
              * we use the old primary address instead. */
             if (sentinelAddrOrHostnameEqual(replica_addr, primary_addr)) replica_addr = primary->addr;
-            line = sdscatprintf(sdsempty(), "sentinel known-replica %s ", primary->name);
+            line = sdscatprintf(sdsempty(), "sentinel known-replica %s ", primary_name);
             line = sentinelCatAnnounceAddr(line, replica_addr);
             line = sdscatprintf(line, " %d", replica_addr->port);
             /* try to replace any known-replica option first if found */
@@ -2192,7 +2196,7 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
         while ((de = dictNext(di2)) != NULL) {
             ri = dictGetVal(de);
             if (ri->runid == NULL) continue;
-            line = sdscatprintf(sdsempty(), "sentinel known-sentinel %s ", primary->name);
+            line = sdscatprintf(sdsempty(), "sentinel known-sentinel %s ", primary_name);
             line = sentinelCatAnnounceAddr(line, ri->addr);
             line = sdscatprintf(line, " %d ", ri->addr->port);
             line = sdscatrepr(line, ri->runid, sdslen(ri->runid));
@@ -2206,7 +2210,7 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
         while ((de = dictNext(di2)) != NULL) {
             sds oldname = dictGetKey(de);
             sds newname = dictGetVal(de);
-            line = sdscatprintf(sdsempty(), "sentinel rename-command %s ", primary->name);
+            line = sdscatprintf(sdsempty(), "sentinel rename-command %s ", primary_name);
             line = sdscatrepr(line, oldname, sdslen(oldname));
             line = sdscatlen(line, " ", 1);
             line = sdscatrepr(line, newname, sdslen(newname));
@@ -2214,6 +2218,7 @@ void rewriteConfigSentinelOption(struct rewriteConfigState *state) {
             /* rewriteConfigMarkAsProcessed is handled after the loop */
         }
         dictReleaseIterator(di2);
+        sdsfree(primary_name);
     }
 
     /* sentinel current-epoch is a global state valid for all the primaries. */

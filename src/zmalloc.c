@@ -105,8 +105,9 @@ static thread_local int thread_index = -1;
  *
  * Each element is aligned to CACHE_LINE_SIZE, so every thread's counter occupies a cache
  * line of its own and a counter update by one thread does not invalidate the line holding
- * another thread's counter (false sharing). The cost is that zmalloc_used_memory(), which
- * the main thread calls after every command, reads one cache line per active thread. */
+ * another thread's counter (false sharing). The cost is that zmalloc_used_memory() reads
+ * one cache line per active thread. The per-command checks in the main thread avoid that with
+ * zmalloc_estimated_memory(). */
 #if defined(__i386__) || defined(__x86_64__) || defined(__amd64__) || defined(__POWERPC__) || defined(__arm__) || \
     defined(__arm64__)
 typedef struct {
@@ -125,6 +126,11 @@ static atomic_size_t used_memory_for_additional_threads = 0;
 /* Memory tracked by modules outside the allocator. Writers are serialized by moduleGIL,
  * but readers may sample it without the GIL. */
 static atomic_size_t used_memory_external = 0;
+/* Memory used by the other threads when this thread last called zmalloc_refresh_snapshot().
+ * It's thread-local since a module thread holding the GIL can execute commands too. Such a
+ * thread has no snapshot, so it always gets the exact sum. */
+static thread_local size_t snapshot_other_threads = 0;
+static thread_local int snapshot_valid = 0;
 
 /* Register the thread index in start_routine. */
 static inline void zmalloc_register_thread_index(void) {
@@ -527,18 +533,48 @@ char *zstrdup(const char *s) {
     return p;
 }
 
-size_t zmalloc_used_memory(void) {
+/* Sum of the counters that belong to a single thread. */
+static size_t zmalloc_thread_memory(void) {
     size_t um = 0;
     int threads_num = total_active_threads;
-    if (unlikely(total_active_threads > MAX_THREADS_NUM)) {
-        um += atomic_load_explicit(&used_memory_for_additional_threads, memory_order_relaxed);
-        threads_num = MAX_THREADS_NUM;
-    }
+    if (unlikely(threads_num > MAX_THREADS_NUM)) threads_num = MAX_THREADS_NUM;
     for (int i = 0; i < threads_num; i++) {
         um += used_memory_thread[i].value;
     }
-    um += atomic_load_explicit(&used_memory_external, memory_order_relaxed);
     return um;
+}
+
+/* Memory that isn't included in the per-thread counters. */
+static inline size_t zmalloc_shared_memory(void) {
+    return atomic_load_explicit(&used_memory_for_additional_threads, memory_order_relaxed) +
+           atomic_load_explicit(&used_memory_external, memory_order_relaxed);
+}
+
+size_t zmalloc_used_memory(void) {
+    return zmalloc_thread_memory() + zmalloc_shared_memory();
+}
+
+/* Remember how much memory the other threads use, for zmalloc_estimated_memory().
+ * Return the exact used memory, like zmalloc_used_memory(). */
+size_t zmalloc_refresh_snapshot(void) {
+    size_t um = zmalloc_thread_memory();
+    /* A thread without a counter of its own can't tell its allocations from those of others. */
+    snapshot_valid = thread_index >= 0 && thread_index < MAX_THREADS_NUM;
+    if (snapshot_valid) snapshot_other_threads = um - used_memory_thread[thread_index].value;
+    return um + zmalloc_shared_memory();
+}
+
+/* Like zmalloc_used_memory(), but without summing the counters of all threads if this thread has a
+ * snapshot. What this thread allocated or freed is always included, but changes of the counters of
+ * other threads are missed until the next zmalloc_refresh_snapshot(). */
+size_t zmalloc_estimated_memory(void) {
+    if (snapshot_valid) {
+        size_t um = snapshot_other_threads + used_memory_thread[thread_index].value + zmalloc_shared_memory();
+        /* The sum is negative if this thread has freed a lot of memory that another thread
+         * allocated after the snapshot. */
+        if ((ssize_t)um >= 0) return um;
+    }
+    return zmalloc_used_memory();
 }
 
 size_t zmalloc_used_external_memory(void) {

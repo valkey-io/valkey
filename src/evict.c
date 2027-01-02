@@ -461,7 +461,10 @@ int performEvictions(void) {
     int replicas = listLength(server.replicas);
     int result = EVICT_FAIL;
 
-    if (getMaxmemoryState(&mem_reported, NULL, &mem_tofree, NULL) == C_OK) {
+    /* This runs before every command, so try to avoid summing the memory of all threads. Memory
+     * allocated by other threads in this event loop iteration may be noticed in the next one. */
+    if (zmalloc_estimated_memory() <= server.maxmemory ||
+        getMaxmemoryState(&mem_reported, NULL, &mem_tofree, NULL) == C_OK) {
         result = EVICT_OK;
         goto update_metrics;
     }

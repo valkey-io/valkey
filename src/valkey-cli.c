@@ -9736,6 +9736,12 @@ void bytesToHuman(char *s, size_t size, long long n) {
     } else if (n < (1024LL * 1024 * 1024 * 1024)) {
         d = (double)n / (1024LL * 1024 * 1024);
         snprintf(s, size, "%.2fG", d);
+    } else if (n < (1024LL * 1024 * 1024 * 1024 * 1024)) {
+        d = (double)n / (1024LL * 1024 * 1024 * 1024);
+        snprintf(s, size, "%.2fT", d);
+    } else {
+        d = (double)n / (1024LL * 1024 * 1024 * 1024 * 1024);
+        snprintf(s, size, "%.2fP", d);
     }
 }
 

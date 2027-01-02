@@ -66,20 +66,62 @@ start_server {tags {"modules"}} {
     test {Blocking keyspace notif during multi} {
         wait_for_blocked_clients_count 0
         r b_keyspace.clear
-        r multi
-        r hset d e f
-        r hset e f g
-        assert_equal "1 1" [r exec]
-        # Nothing should be blocked inside the transaction
-        assert_equal [s 0 blocked_clients] 0
-        assert_equal [r b_keyspace.events] ""
-        # In the background, the work should still occur
+        set rd1 [valkey_deferring_client]
+        $rd1 multi
+        $rd1 hset d e f
+        $rd1 hset e f g
+        $rd1 exec
+        # Mutations inside EXEC still cannot block; the EXEC-end event can.
+        wait_for_blocked_clients_count 1
+        wait_for_blocked_clients_count 0 300 10
+        assert_equal {OK} [$rd1 read]
+        assert_equal {QUEUED} [$rd1 read]
+        assert_equal {QUEUED} [$rd1 read]
+        assert_equal {1 1} [$rd1 read]
         wait_for_condition 1000 50 {
-            [string match "{event hset key *} {event hset key *}" [set latest [r b_keyspace.events]]]
+            [llength [r b_keyspace.events]] >= 3
         } else {
-            fail "Keyspace event not propagated within 5 seconds"
+            fail "Did not see both hset events and the exec event: [r b_keyspace.events]"
         }
+        set expected {{event hset key d} {event hset key e} {event exec key {}}}
+        assert_equal [lsort $expected] [lsort [r b_keyspace.events]]
+        $rd1 close
     }
+    test {Blocking after a nested notification holds the EXEC reply and pipelined commands} {
+        wait_for_blocked_clients_count 0
+        r b_keyspace.clear
+        set rd1 [valkey_deferring_client]
+        pause_process [srv 0 pid]
+        $rd1 multi
+        $rd1 hset pipe_key f v
+        $rd1 exec
+        $rd1 ping
+        resume_process [srv 0 pid]
+        wait_for_blocked_clients_count 1
+        assert_equal {OK} [$rd1 read]
+        assert_equal {QUEUED} [$rd1 read]
+        assert_equal {1} [$rd1 read]
+        assert_equal 0 [s 0 blocked_clients]
+        assert_equal {PONG} [$rd1 read]
+        $rd1 close
+    }
+    test {Blocked EXEC replies before the self-publish push} {
+        set rd [valkey_client]
+        test_defer [list $rd close]
+        $rd hello 3
+        assert_equal {subscribe foo 1} [$rd subscribe foo]
+        $rd multi
+        $rd publish foo bar
+        # Leaving Pub/Sub mode lets the EXEC-end callback block this client.
+        $rd unsubscribe foo
+        $rd deferred 1
+        $rd exec
+        wait_for_blocked_clients_count 1
+        assert_equal {1 {unsubscribe foo 0}} [$rd read]
+        assert_equal 0 [s 0 blocked_clients]
+        assert_equal {message foo bar} [$rd read]
+    } {} {resp3}
+
     test {Event that fires twice} {
         wait_for_blocked_clients_count 0
         r b_keyspace.clear

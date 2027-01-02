@@ -24,6 +24,14 @@ start_server {overrides {save {900 1}} tags {"modules"}} {
         }
     }
 
+    test {RM_Call GETDEL returns the deleted value inside EXEC} {
+        r set k old
+        r multi
+        r test.call_generic getdel k
+        r exists k
+        assert_equal {old 0} [r exec]
+    }
+
     test {test valkey version} {
         assert_equal [s valkey_version] [r test.serverversion]
     }

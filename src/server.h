@@ -2282,6 +2282,14 @@ struct valkeyServer {
     int aof_bio_flush_timed_out;               /* The in-flight offloaded write passed the timeout. */
     long long stat_aof_offload_flush_timeouts; /* Offloaded writes that passed the timeout. */
     reply_blocking_t reply_blocking;           /* Reply-blocking state container. */
+    /* Monotonic generation of the current incremental AOF fd. */
+    uint64_t aof_fd_gen;
+    /* Incremental AOF fd generation that failed BIO fsync. */
+    _Atomic(uint64_t) aof_bio_fsync_error_gen;
+    /* aof_fd_gen after rotation; rewrite base covers gens < this. */
+    uint64_t aof_rewrite_base_fd_gen;
+    /* Highest committed rewrite base generation; covers retired gens < this when == aof_fd_gen. */
+    uint64_t aof_committed_base_fd_gen;
 
     /* RDB persistence */
     long long dirty;                      /* Changes to DB from the last save */
@@ -3644,6 +3652,9 @@ void killRDBChild(void);
 int bg_unlink(const char *filename);
 
 /* AOF persistence */
+int aofFsync(int fd);
+void aofClearCoveredFsyncError(void);
+void aofScheduleFsyncErrorRecovery(void);
 void flushAppendOnlyFile(int force);
 void feedAppendOnlyFile(int dictid, robj **argv, int argc);
 sds catAppendOnlyGenericCommand(sds dst, int argc, robj **argv);

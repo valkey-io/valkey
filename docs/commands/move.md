@@ -8,6 +8,10 @@ Without `REPLACE`, it is possible to use `MOVE` as a locking primitive.
 The caller must have access to the current and the destination databases. See
 [database permissions](../topics/acl.md#database-permissions).
 
+If the destination database does not exist yet, `MOVE` creates it. When
+`maxmemory` is set and that allocation would exceed the limit, `MOVE` fails
+with an OOM error.
+
 ## Reply
 
 One of the following:

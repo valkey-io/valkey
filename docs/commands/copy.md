@@ -13,6 +13,10 @@ When the `DB` option is used, the caller must have ACL permission to access
 the specified destination database. See
 [database permissions](../topics/acl.md#database-permissions).
 
+If the destination database does not exist yet, `COPY` creates it. When
+`maxmemory` is set and that allocation would exceed the limit, `COPY` fails
+with an OOM error.
+
 ## Reply
 
 One of the following:

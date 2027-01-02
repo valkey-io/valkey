@@ -17,6 +17,8 @@ While there is no dedicated command to query the currently selected database for
 
 Access to a database can be restricted with ACL [database permissions](../topics/acl.md#database-permissions). New connections always start in database 0 even when the authenticated user is not allowed to access database 0; in that case the client must issue `SELECT` to switch to an allowed database before running any command that accesses the keyspace. If the user does not have access to the target database, `SELECT` fails with a `NOPERM` error and the event is recorded in [`ACL LOG`](acl-log.md).
 
+Databases are created on first use. If `maxmemory` is set and creating the target database would exceed that limit, `SELECT` fails with an OOM error and the connection stays on the previously selected database. Selecting a database that already exists still succeeds when the server is over `maxmemory`.
+
 ## Reply
 
 `OK`.

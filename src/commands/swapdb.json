@@ -6,6 +6,12 @@
         "since": "4.0.0",
         "arity": 3,
         "function": "swapdbCommand",
+        "history": [
+            [
+                "9.2.0",
+                "Creating a database that does not exist yet is refused with an OOM error if the allocation would exceed `maxmemory`."
+            ]
+        ],
         "command_flags": [
             "WRITE",
             "FAST"

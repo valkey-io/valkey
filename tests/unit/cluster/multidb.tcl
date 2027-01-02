@@ -523,4 +523,100 @@ foreach persistence {rdb aof} {
         }
     }
 }
+
+start_cluster 1 1 {tags {external:skip cluster} overrides {cluster-databases 128}} {
+    config_set_all_nodes cluster-allow-replica-migration no
+    set primary_id 0
+    set replica_id 1
+
+    test "Cluster is up" {
+        wait_for_cluster_state ok
+    }
+
+    test "SELECT of unused databases in cluster mode does not push the server over maxmemory" {
+        R $primary_id config set maxmemory-policy noeviction
+        test_defer {
+            R $primary_id config set maxmemory 0
+            R $primary_id config set maxmemory-policy noeviction
+            R $primary_id select 0
+            R $primary_id flushall
+        }
+        set used [status [Rn $primary_id] used_memory]
+        set limit [expr {$used + 20*1024*1024}]
+        R $primary_id config set maxmemory $limit
+
+        set refused 0
+        for {set db 1} {$db <= 100} {incr db} {
+            if {[catch {R $primary_id select $db} err]} {
+                assert_match {*OOM*} $err
+                incr refused
+            }
+        }
+        assert {$refused > 0}
+        R $primary_id select 0
+        assert {[status [Rn $primary_id] used_memory] <= $limit}
+        assert_equal [R $primary_id set foo bar] {OK}
+    } {*} {needs:config-maxmemory}
+
+    test "SELECT of an existing database still works over maxmemory" {
+        R $primary_id config set maxmemory-policy noeviction
+        test_defer {
+            R $primary_id config set maxmemory 0
+            R $primary_id config set maxmemory-policy noeviction
+            R $primary_id select 0
+        }
+        R $primary_id select 1
+        R $primary_id select 0
+        R $primary_id config set maxmemory 1
+        assert_equal [R $primary_id select 1] {OK}
+        assert_equal [R $primary_id select 0] {OK}
+        assert_error {*OOM*} {R $primary_id select 110}
+        assert_equal [R $primary_id select 0] {OK}
+    } {*} {needs:config-maxmemory}
+
+    test "MOVE and COPY DB refuse to create a database that would exceed maxmemory" {
+        R $primary_id config set maxmemory-policy noeviction
+        test_defer {
+            R $primary_id config set maxmemory 0
+            R $primary_id config set maxmemory-policy noeviction
+            R $primary_id select 0
+            R $primary_id flushall
+        }
+        R $primary_id select 0
+        R $primary_id set "{maxmem}srckey" value
+        R $primary_id config set maxmemory 1
+        assert_error {*OOM*} {R $primary_id move "{maxmem}srckey" 120}
+        assert_equal [R $primary_id get "{maxmem}srckey"] {value}
+        assert_error {*OOM*} {R $primary_id copy "{maxmem}srckey" "{maxmem}dstkey" DB 121}
+        assert_equal [R $primary_id exists "{maxmem}dstkey"] 0
+        R $primary_id config set maxmemory 0
+        assert_equal [R $primary_id move "{maxmem}srckey" 120] 1
+        R $primary_id select 120
+        assert_equal [R $primary_id get "{maxmem}srckey"] {value}
+        R $primary_id select 0
+    } {*} {needs:config-maxmemory}
+
+    test "Replica still creates a database selected on the primary when over maxmemory" {
+        R $primary_id config set maxmemory 0
+        R $primary_id select 5
+        R $primary_id set replkey replval
+        R $primary_id select 0
+        wait_for_ofs_sync [Rn $primary_id] [Rn $replica_id]
+        R $replica_id config set maxmemory 1
+        test_defer {
+            R $replica_id config set maxmemory 0
+            R $primary_id config set maxmemory 0
+            R $primary_id select 0
+            R $primary_id flushall
+        }
+        R $primary_id select 122
+        R $primary_id set replkey2 replval2
+        R $primary_id select 0
+        wait_for_ofs_sync [Rn $primary_id] [Rn $replica_id]
+        R $replica_id readonly
+        R $replica_id select 122
+        assert_equal [R $replica_id get replkey2] {replval2}
+        R $replica_id select 0
+    } {*} {needs:config-maxmemory}
+}
 unset -nocomplain ::multidb_persistence

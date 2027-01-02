@@ -9,6 +9,9 @@ data inconsistencies.
 The caller must have ACL permission to access **both** of the databases being
 swapped. See [database permissions](../topics/acl.md#database-permissions).
 
+If either database does not exist yet, `SWAPDB` creates it. When `maxmemory` is
+set and that allocation would exceed the limit, `SWAPDB` fails with an OOM error.
+
 ## Reply
 
 `OK`.

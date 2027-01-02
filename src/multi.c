@@ -384,7 +384,7 @@ void execCommand(client *c) {
          * user like the AOF client. */
         if (c->user && authRequired(c) && !(c->cmd->flags & CMD_NO_AUTH)) {
             addReplyErrorObject(c, shared.noautherr);
-            moduleFireCommandACLRejectedEvent(c, VALKEYMODULE_ACL_LOG_AUTH, -1);
+            moduleFireCommandACLRejectedEvent(c, c, VALKEYMODULE_ACL_LOG_AUTH, -1);
         } else if (acl_retval != ACL_OK) {
             char *reason;
             switch (acl_retval) {
@@ -403,7 +403,7 @@ void execCommand(client *c) {
                                 "This command is no longer allowed for the "
                                 "following reason: %s",
                                 reason);
-            moduleFireCommandACLRejectedEvent(c, moduleGetCommandACLRejectedSubevent(acl_retval), acl_errpos);
+            moduleFireCommandACLRejectedEvent(c, c, moduleGetCommandACLRejectedSubevent(acl_retval), acl_errpos);
         } else {
             if (c->id == CLIENT_ID_AOF)
                 call(c, CMD_CALL_NONE);

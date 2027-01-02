@@ -6985,7 +6985,7 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
                 reply_error_msg = sdscatfmt(sdsempty(), "-NOPERM %S\r\n", acl_msg);
                 sdsfree(acl_msg);
             }
-            moduleFireCommandACLRejectedEvent(c, moduleGetCommandACLRejectedSubevent(acl_retval), acl_errpos);
+            moduleFireCommandACLRejectedEvent(c, ctx->client, moduleGetCommandACLRejectedSubevent(acl_retval), acl_errpos);
             errno = EACCES;
             goto cleanup;
         }
@@ -12229,8 +12229,12 @@ uint64_t moduleGetCommandACLRejectedSubevent(int acl_retval) {
  * command, or when authRequired() rejects an unauthenticated client.
  * subevent is a ValkeyModuleACLLogEntryReason value (VALKEYMODULE_ACL_LOG_*).
  * errpos is the index into c->argv of the denied key or channel for
- * VALKEYMODULE_ACL_LOG_KEY/CHANNEL; pass -1 for all other subevents. */
-void moduleFireCommandACLRejectedEvent(client *c, uint64_t subevent, int errpos) {
+ * VALKEYMODULE_ACL_LOG_KEY/CHANNEL; pass -1 for all other subevents.
+ * caller is the client the denial is attributed to in client_id and
+ * is_module_client, matching the client recorded in the ACL LOG entry; it may
+ * differ from c when the command runs through a temporary module client
+ * (RM_Call, Lua). Pass NULL to attribute the event to c. */
+void moduleFireCommandACLRejectedEvent(client *c, client *caller, uint64_t subevent, int errpos) {
     if (commandResultACLRejectedListeners == 0) return;
 
     char int_key_buf[LONG_STR_SIZE];
@@ -12246,13 +12250,14 @@ void moduleFireCommandACLRejectedEvent(client *c, uint64_t subevent, int errpos)
         }
     }
 
+    client *reported = caller ? caller : c;
     ValkeyModuleCommandResultInfoV1 info = {
         .version = VALKEYMODULE_COMMANDRESULTINFO_VERSION,
         .command_name = c->cmd ? c->cmd->fullname : NULL,
         .duration_us = 0,
         .dirty = 0,
-        .client_id = c->id,
-        .is_module_client = (c->flag.module ? 1 : 0),
+        .client_id = reported->id,
+        .is_module_client = (reported->flag.module ? 1 : 0),
         .argc = c->argc,
         .argv = (ValkeyModuleString **)c->argv,
         .rejection_context = rejection_context,
@@ -13310,6 +13315,12 @@ static uint64_t moduleEventVersions[] = {
  *       - VALKEYMODULE_ACL_LOG_DB      (4): NOPERM — database access denied
  *
  *     duration_us and dirty are always 0 for this event — the command never ran.
+ *
+ *     client_id and is_module_client identify the client the denial is
+ *     attributed to, matching the client recorded in the ACL LOG entry. When
+ *     the denied command runs through a temporary module client (RM_Call or
+ *     Lua server.call/pcall), this is the calling client rather than the
+ *     temporary client that executed the command.
  *
  *     The data pointer can be casted to a ValkeyModuleCommandResultInfo structure.
  *     The `rejection_context` field carries subevent-specific context:

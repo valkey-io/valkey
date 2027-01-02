@@ -4816,7 +4816,7 @@ int processCommand(client *c) {
              * non-authenticated state. */
             if (!c->cmd || !(c->cmd->flags & CMD_NO_AUTH)) {
                 rejectCommand(c, shared.noautherr, 0);
-                moduleFireCommandACLRejectedEvent(c, VALKEYMODULE_ACL_LOG_AUTH, -1);
+                moduleFireCommandACLRejectedEvent(c, c, VALKEYMODULE_ACL_LOG_AUTH, -1);
                 return C_OK;
             }
         }
@@ -4899,7 +4899,7 @@ int processCommand(client *c) {
         sds msg = getAclErrorMessage(acl_retval, c->user, c->cmd, objectGetVal(c->argv[acl_errpos]), 0);
         rejectCommandFormat(c, 0, "-NOPERM %s", msg);
         sdsfree(msg);
-        moduleFireCommandACLRejectedEvent(c, moduleGetCommandACLRejectedSubevent(acl_retval), acl_errpos);
+        moduleFireCommandACLRejectedEvent(c, c, moduleGetCommandACLRejectedSubevent(acl_retval), acl_errpos);
         return C_OK;
     }
 

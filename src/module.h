@@ -222,7 +222,7 @@ void moduleFireCommandResultEvent(client *c,
                                   long long dirty);
 void moduleFireCommandRejectedEvent(client *c, const char *reply_str);
 uint64_t moduleGetCommandACLRejectedSubevent(int acl_retval);
-void moduleFireCommandACLRejectedEvent(client *c, uint64_t subevent, int errpos);
+void moduleFireCommandACLRejectedEvent(client *c, client *caller, uint64_t subevent, int errpos);
 void modulePostExecutionUnitOperations(void);
 void ModuleForkDoneHandler(int exitcode, int bysignal);
 int TerminateModuleForkChild(int child_pid, int wait);

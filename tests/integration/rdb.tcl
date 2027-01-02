@@ -1836,13 +1836,6 @@ test {client freed during loading} {
 
         # make sure it's still loading
         assert_equal [s loading] 1
-
-        # no need to keep waiting for loading to complete
-        exec kill [srv 0 pid]
-
-        # Wait for the server to exit, so that kill_server does not signal it
-        # again while it runs its exit-time leak check.
-        wait_for_process_exit [srv 0 pid]
     }
 }
 

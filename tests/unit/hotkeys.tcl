@@ -441,4 +441,27 @@ start_server {tags {"hotkey external:skip"}} {
 
         r debug set-active-expire 1
     }
+
+    test "GETDEL on a missing key is counted once like GET" {
+        hk_enable
+        r del "get_miss_key" "getdel_miss_key"
+        r hotkeys reset
+
+        # A missing GETDEL is charged once for the lookup, not twice for the
+        # lookup plus a delete miss. Access both keys in the same window and
+        # compare their reported qps.
+        r multi
+        for {set i 0} {$i < 300} {incr i} {
+            r get "get_miss_key"
+            r getdel "getdel_miss_key"
+        }
+        r exec
+
+        set hotkeys [hk_wait_hotkeys]
+        set get_entry [hk_entry $hotkeys "get_miss_key"]
+        set getdel_entry [hk_entry $hotkeys "getdel_miss_key"]
+        assert {$get_entry ne ""}
+        assert {$getdel_entry ne ""}
+        assert_equal [dict get $get_entry qps] [dict get $getdel_entry qps]
+    }
 }

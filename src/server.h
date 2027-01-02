@@ -1204,8 +1204,8 @@ typedef enum {
 
 typedef struct ClientFlags {
     uint64_t primary : 1;                  /* This client is a primary */
-    uint64_t replica : 1;                  /* This client is a replica */
-    uint64_t monitor : 1;                  /* This client is a replica monitor, see MONITOR */
+    uint64_t replica_or_monitor : 1;       /* Replica *or* MONITOR, see getClientType() */
+    uint64_t monitor : 1;                  /* This client is in MONITOR mode, see MONITOR */
     uint64_t multi : 1;                    /* This client is in a MULTI context */
     uint64_t blocked : 1;                  /* The client is waiting in a blocking operation */
     uint64_t dirty_cas : 1;                /* Watched keys modified. EXEC will fail. */
@@ -1557,12 +1557,18 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
  * CLIENT_TYPE_REPLICA  -> replica
  * CLIENT_TYPE_PUBSUB -> Client subscribed to Pub/Sub channels
  * CLIENT_TYPE_PRIMARY -> The client representing our replication primary.
+ *
+ * This is the right way to ask "is this an actual replica". MONITOR clients reuse
+ * the replica plumbing (they set flag.replica_or_monitor, are exempt from the idle
+ * timeout and from client pause, and are torn down through
+ * freeClientReplicationData()), so reading flag.replica_or_monitor directly also
+ * matches monitors.
  */
 static inline int getClientType(client *c) {
     if (unlikely(c->flag.primary)) return CLIENT_TYPE_PRIMARY;
-    /* Even though MONITOR clients are marked as replicas, we
+    /* Even though MONITOR clients share the replica flag, we
      * want the expose them as normal clients. */
-    if (unlikely(c->flag.replica) && !c->flag.monitor) return CLIENT_TYPE_REPLICA;
+    if (unlikely(c->flag.replica_or_monitor) && !c->flag.monitor) return CLIENT_TYPE_REPLICA;
     if (c->flag.pubsub) return CLIENT_TYPE_PUBSUB;
     if (unlikely(c->slot_migration_job)) return isImportSlotMigrationJob(c->slot_migration_job) ? CLIENT_TYPE_SLOT_IMPORT : CLIENT_TYPE_SLOT_EXPORT;
     return CLIENT_TYPE_NORMAL;
@@ -3004,6 +3010,7 @@ typedef struct {
     robj *subject;
     int encoding;
     hashIteratorType iterator_type;
+    bool include_expired;
     unsigned char *fptr, *vptr;
 
     hashtableIterator iter;
@@ -3016,7 +3023,7 @@ typedef struct scanOptions {
     long count;      /* COUNT option. */
     sds pat;         /* MATCH pattern. */
     long long type;  /* TYPE filter. */
-    int patlen;      /* MATCH pattern length. */
+    size_t patlen;   /* MATCH pattern length. */
     int use_pattern; /* MATCH is active. */
     int only_keys;   /* NOVALUES/NOSCORES option. */
     int input_slot;  /* SLOT option, or -1. */
@@ -3500,7 +3507,7 @@ void updateFailoverStatus(void);
 void abortFailover(const char *err);
 const char *getFailoverStateString(void);
 sds getReplicaPortString(void);
-int sendCurrentOffsetToReplica(client *replica);
+int sendCurrentOffsetToReplica(client *replica, int dbid);
 int replicaRdbVersion(client *replica);
 /* Full-sync compression policy: select the codec and gate replica eligibility on capability. */
 compressionAlgo replSelectFullSyncCompression(int replica_capa);
@@ -3616,7 +3623,7 @@ int ACLAuthenticateUser(client *c, robj *username, robj *password, robj **err);
 void addAuthErrReply(client *c, robj *err);
 unsigned long ACLGetCommandID(sds cmdname);
 user *ACLGetUserByName(const char *name, size_t namelen);
-int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags, bool is_prefix);
+int ACLUserCheckKeyPerm(user *u, const char *key, size_t keylen, int flags, bool is_prefix);
 int ACLUserCheckChannelPerm(user *u, sds channel, int literal);
 int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int *idxptr);
 int ACLUserCheckCmdWithUnrestrictedKeyAccess(user *u, struct serverCommand *cmd, robj **argv, int argc, int dbid, int flags);
@@ -3855,7 +3862,7 @@ int hashTypeExists(robj *o, sds key);
 bool hashTypeDelete(robj *o, sds key);
 unsigned long hashTypeLength(const robj *o);
 void hashTypeInitIterator(robj *subject, hashTypeIterator *hi);
-void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi);
+void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi, bool include_expired);
 void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi);
 void hashTypeResetIterator(hashTypeIterator *hi);
 int hashTypeNext(hashTypeIterator *hi);
@@ -4135,7 +4142,7 @@ int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResul
 int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 
-unsigned short crc16(const char *buf, int len);
+unsigned short crc16(const char *buf, size_t len);
 
 /* Sentinel */
 void initSentinelConfig(void);

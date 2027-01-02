@@ -316,7 +316,7 @@ size_t valkey_strlcpy(char *dst, const char *src, size_t dsize);
 
 static void cliPushHandler(void *, void *);
 
-uint16_t crc16(const char *buf, int len);
+uint16_t crc16(const char *buf, size_t len);
 
 static void cliRefreshPrompt(void) {
     if (config.eval_ldb) return;
@@ -2486,7 +2486,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
                 config.in_multi = 1;
                 config.pre_multi_dbnum = config.dbnum;
                 cliRefreshPrompt();
-            } else if (!strcasecmp(command, "exec") && argc == 1 && config.in_multi) {
+            } else if (!strcasecmp(command, "exec") && config.in_multi) {
                 config.in_multi = 0;
                 if (config.last_cmd_type == VALKEY_REPLY_ERROR || config.last_cmd_type == VALKEY_REPLY_NIL) {
                     config.conn_info.input_dbnum = config.dbnum = config.pre_multi_dbnum;
@@ -4521,8 +4521,8 @@ static sds clusterManagerNodeGetJSON(clusterManagerNode *node, unsigned long err
  * However if the key contains the {...} pattern, only the part between
  * { and } is hashed. This may be useful in the future to force certain
  * keys to be in the same node (assuming no resharding is in progress). */
-static unsigned int clusterManagerKeyHashSlot(char *key, int keylen) {
-    int s, e; /* start-end indexes of { and } */
+static unsigned int clusterManagerKeyHashSlot(char *key, size_t keylen) {
+    size_t s, e; /* start-end indexes of { and } */
 
     for (s = 0; s < keylen; s++)
         if (key[s] == '{') break;
@@ -9229,6 +9229,10 @@ static int getDatabases(valkeyContext *ctx) {
         dbnum = config.cluster_mode ? 1 : 16;
         fprintf(stderr, "%s fails: %s, use default value %d instead\n",
                 config.cluster_mode ? cluster : standalone, reply->str, dbnum);
+    } else if (config.cluster_mode && reply->elements == 0) {
+        /* Servers older than 9.0 don't have cluster-databases and only support
+         * database 0 in cluster mode. */
+        dbnum = 1;
     } else {
         assert(reply->elements == 2);
         dbnum = atoi(reply->element[1]->str);

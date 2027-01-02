@@ -627,52 +627,40 @@ static unsigned char *zzlUpdateScore(unsigned char *zl, unsigned char *eptr, sds
 }
 
 static unsigned char *zzlDeleteRangeByScore(unsigned char *zl, zrangespec *range, unsigned long *deleted) {
-    unsigned char *eptr, *sptr;
+    unsigned char *first, *eptr, *sptr;
     double score;
     unsigned long num = 0;
 
-    if (deleted != NULL) *deleted = 0;
+    first = eptr = zzlFirstInRange(zl, range);
 
-    eptr = zzlFirstInRange(zl, range);
-    if (eptr == NULL) return zl;
-
-    /* When the tail of the listpack is deleted, eptr will be NULL. */
+    /* Count consecutive member-score pairs before deleting them. */
     while (eptr && (sptr = lpNext(zl, eptr)) != NULL) {
         score = zzlGetScore(sptr);
-        if (zsetScoreLteMax(score, range)) {
-            /* Delete both the element and the score. */
-            zl = lpDeleteRangeWithEntry(zl, &eptr, 2);
-            num++;
-        } else {
-            /* No longer in range. */
-            break;
-        }
+        if (!zsetScoreLteMax(score, range)) break;
+        num++;
+        eptr = lpNext(zl, sptr);
     }
+
+    if (num != 0) zl = lpDeleteRangeWithEntry(zl, &first, 2 * num);
 
     if (deleted != NULL) *deleted = num;
     return zl;
 }
 
 static unsigned char *zzlDeleteRangeByLex(unsigned char *zl, zlexrangespec *range, unsigned long *deleted) {
-    unsigned char *eptr, *sptr;
+    unsigned char *first, *eptr, *sptr;
     unsigned long num = 0;
 
-    if (deleted != NULL) *deleted = 0;
+    first = eptr = zzlFirstInLexRange(zl, range);
 
-    eptr = zzlFirstInLexRange(zl, range);
-    if (eptr == NULL) return zl;
-
-    /* When the tail of the listpack is deleted, eptr will be NULL. */
+    /* Count consecutive member-score pairs before deleting them. */
     while (eptr && (sptr = lpNext(zl, eptr)) != NULL) {
-        if (zzlLexValueLteMax(eptr, range)) {
-            /* Delete both the element and the score. */
-            zl = lpDeleteRangeWithEntry(zl, &eptr, 2);
-            num++;
-        } else {
-            /* No longer in range. */
-            break;
-        }
+        if (!zzlLexValueLteMax(eptr, range)) break;
+        num++;
+        eptr = lpNext(zl, sptr);
     }
+
+    if (num != 0) zl = lpDeleteRangeWithEntry(zl, &first, 2 * num);
 
     if (deleted != NULL) *deleted = num;
     return zl;

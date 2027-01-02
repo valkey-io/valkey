@@ -841,12 +841,11 @@ sds trackingBuildBroadcastReply(client *c, rax *keys) {
     return proto;
 }
 
-/* Build the shared RESP array reply for all keys in 'keys' while collecting
- * opaque non-NULL writer client pointers in the same single pass.
+/* Collect opaque non-NULL writer client pointers from 'keys'.
  *
  * IMPORTANT: ri.data holds the server.current_client pointer captured when the
  * key was modified, which may have disconnected before beforeSleep(). Never
- * dereference writer pointers — compare them strictly as opaque addresses.
+ * dereference writer pointers -- compare them strictly as opaque addresses.
  *
  * On return:
  *  - *writers_out is non-NULL iff >= 2 distinct non-NULL writers were seen.
@@ -854,22 +853,14 @@ sds trackingBuildBroadcastReply(client *c, rax *keys) {
  *    all keys were invalidated with NULL, e.g. eviction/expiration), and
  *    *all_by_single_out is 1 iff every key in 'keys' was modified by that sole
  *    writer (no NULL writers). */
-static sds trackingBuildBroadcastReplyAndWriters(rax *keys,
-                                                 client **single_writer_out,
-                                                 int *all_by_single_out,
-                                                 rax **writers_out) {
-    uint64_t count = raxSize(keys);
+static void trackingCollectBroadcastWriters(rax *keys,
+                                            client **single_writer_out,
+                                            int *all_by_single_out,
+                                            rax **writers_out) {
     client *single_writer = NULL;
+    client *prev_writer = NULL;
     int all_by_single = 1;
     rax *writers = NULL;
-
-    char buf[32];
-    size_t len = ll2string(buf, sizeof(buf), count);
-    sds proto = sdsempty();
-    proto = sdsMakeRoomFor(proto, count * 15);
-    proto = sdscatlen(proto, "*", 1);
-    proto = sdscatlen(proto, buf, len);
-    proto = sdscatlen(proto, "\r\n", 2);
 
     raxIterator ri;
     raxStart(&ri, keys);
@@ -879,7 +870,10 @@ static sds trackingBuildBroadcastReplyAndWriters(rax *keys,
         if (w == NULL) {
             all_by_single = 0;
         } else if (writers != NULL) {
-            raxInsert(writers, (unsigned char *)&w, sizeof(w), NULL, NULL);
+            if (w != prev_writer) {
+                raxInsert(writers, (unsigned char *)&w, sizeof(w), NULL, NULL);
+                prev_writer = w;
+            }
         } else if (single_writer == NULL) {
             single_writer = w;
         } else if (w != single_writer) {
@@ -887,14 +881,8 @@ static sds trackingBuildBroadcastReplyAndWriters(rax *keys,
             writers = raxNew();
             raxInsert(writers, (unsigned char *)&single_writer, sizeof(single_writer), NULL, NULL);
             raxInsert(writers, (unsigned char *)&w, sizeof(w), NULL, NULL);
+            prev_writer = w;
         }
-
-        len = ll2string(buf, sizeof(buf), ri.key_len);
-        proto = sdscatlen(proto, "$", 1);
-        proto = sdscatlen(proto, buf, len);
-        proto = sdscatlen(proto, "\r\n", 2);
-        proto = sdscatlen(proto, ri.key, ri.key_len);
-        proto = sdscatlen(proto, "\r\n", 2);
     }
     raxStop(&ri);
 
@@ -902,7 +890,6 @@ static sds trackingBuildBroadcastReplyAndWriters(rax *keys,
     *single_writer_out = single_writer;
     *all_by_single_out = all_by_single;
     *writers_out = writers;
-    return proto;
 }
 
 /* This function will run the prefixes of clients in BCAST mode and
@@ -930,13 +917,14 @@ void trackingBroadcastInvalidationMessages(void) {
         bcastState *bs = result;
 
         if (raxSize(bs->keys)) {
-            /* Generate the common protocol and collect opaque non-NULL writer
-             * pointers in a single pass so NOLOOP clients that did not write
-             * any key in bs->keys can reuse 'proto' in O(1). */
+            /* Generate the common protocol for all the clients that are
+             * not using the NOLOOP option, and for NOLOOP clients that did
+             * not write any key in bs->keys. */
+            sds proto = trackingBuildBroadcastReply(NULL, bs->keys);
+            int writers_collected = 0;
             client *single_writer = NULL;
             int all_by_single = 0;
             rax *writers = NULL;
-            sds proto = trackingBuildBroadcastReplyAndWriters(bs->keys, &single_writer, &all_by_single, &writers);
 
             /* Send this array of keys to every client in the list. */
             raxStart(&ri2, bs->clients);
@@ -945,6 +933,10 @@ void trackingBroadcastInvalidationMessages(void) {
                 client *c;
                 memcpy(&c, ri2.key, sizeof(c));
                 if (c->flag.tracking_noloop) {
+                    if (!writers_collected) {
+                        trackingCollectBroadcastWriters(bs->keys, &single_writer, &all_by_single, &writers);
+                        writers_collected = 1;
+                    }
                     int is_writer = writers != NULL
                                         ? raxFind(writers, (unsigned char *)&c, sizeof(c), NULL)
                                         : (single_writer != NULL && c == single_writer);

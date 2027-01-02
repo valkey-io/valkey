@@ -153,6 +153,60 @@ start_server {tags {"tracking network logreqres:skip"}} {
         assert {$keys eq {otherkey1 otherkey2}}
     }
 
+    test {Tracking NOLOOP mode in BCAST mode with multiple writers in one tick} {
+        r CLIENT TRACKING off
+        r DEL bcastmw:k{t} bcastmw:list{t}
+
+        set c1 [valkey_deferring_client]
+        set c2 [valkey_deferring_client]
+        set c3 [valkey_deferring_client]
+        test_defer [list $c1 close]
+        test_defer [list $c2 close]
+        test_defer [list $c3 close]
+
+        foreach c [list $c1 $c2 $c3] {
+            $c HELLO 3
+            assert_equal 3 [dict get [$c read] proto]
+            $c CLIENT TRACKING on BCAST NOLOOP PREFIX bcastmw:
+            assert_equal OK [$c read]
+        }
+
+        # Block c1 on bcastmw:list{t}; then c2 modifies bcastmw:k{t} and pushes
+        # to bcastmw:list{t} in a MULTI/EXEC. handleClientsBlockedOnKeys() runs
+        # immediately after EXEC in the same event-loop tick, popping for c1 so
+        # bcastmw:k{t} has writer c2 and bcastmw:list{t} has writer c1 when
+        # trackingBroadcastInvalidationMessages() flushes in beforeSleep().
+        $c1 BLPOP bcastmw:list{t} 0
+        wait_for_blocked_clients_count 1
+
+        $c2 MULTI
+        assert_equal OK [$c2 read]
+        $c2 SET bcastmw:k{t} v
+        assert_equal QUEUED [$c2 read]
+        $c2 RPUSH bcastmw:list{t} x
+        assert_equal QUEUED [$c2 read]
+        $c2 EXEC
+        assert_equal {OK 1} [$c2 read]
+
+        # c1 receives its BLPOP reply followed by only c2's key.
+        assert_equal {bcastmw:list{t} x} [$c1 read]
+        assert_equal {invalidate bcastmw:k{t}} [$c1 read]
+
+        # c2 receives only c1's key.
+        assert_equal {invalidate bcastmw:list{t}} [$c2 read]
+
+        # Non-writing subscriber c3 receives both keys in a single message.
+        set msg [$c3 read]
+        assert_equal invalidate [lindex $msg 0]
+        assert_equal {bcastmw:k{t} bcastmw:list{t}} [lsort [lindex $msg 1]]
+
+        # Confirm no extra invalidation messages were queued for any client.
+        foreach c [list $c1 $c2 $c3] {
+            $c PING
+            assert_equal PONG [$c read]
+        }
+    }
+
     test {Tracking gets notification of expired keys} {
         r CLIENT TRACKING off
         r CLIENT TRACKING on BCAST REDIRECT $redir_id NOLOOP

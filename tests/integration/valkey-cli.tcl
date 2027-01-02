@@ -146,6 +146,88 @@ start_server {tags {"cli logreqres:skip"}} {
         unset ::env(FAKETTY)
     }
 
+    # Helpers to test line editing, on a pseudo terminal created by script(1).
+    # Takes pairs of a pattern to wait for in the output and the input to send
+    # then. Returns the output matched by the last pattern.
+    proc run_cli_in_terminal {locale cols args} {
+        set cli {}
+        foreach arg [valkeycli [srv host] [srv port] "-n $::dbnum"] {
+            append cli " '[string map {' '\\''} $arg]'"
+        }
+        set cmd "stty cols $cols; exec env LC_ALL=$locale TERM=xterm VALKEYCLI_HISTFILE=/dev/null$cli"
+        if {$::tcl_platform(os) eq {Linux}} {
+            set fd [open [list | script -qec $cmd /dev/null] r+]
+        } else {
+            set fd [open [list | script -q /dev/null sh -c $cmd] r+]
+        }
+        fconfigure $fd -buffering none -blocking false -translation binary
+        set out {}
+        foreach {pattern input} $args {
+            set out {}
+            wait_for_condition 100 50 {
+                [regexp $pattern [append out [read $fd]]]
+            } else {
+                close $fd
+                fail "No match for '$pattern' in the output: $out"
+            }
+            puts -nonewline $fd $input
+        }
+        close $fd
+        return $out
+    }
+
+    if {[auto_execok script] ne {} && $::tcl_platform(os) in {Linux Darwin FreeBSD}} {
+        test "Interactive CLI: wrapping a line with multi-byte characters doesn't erase the previous line" {
+            test_defer {r del tmp:wrap}
+            # The words are all 4 columns wide. The cursor has to move up the same
+            # number of times as with the ASCII one, or it erases the lines above.
+            # Written as UTF-8 bytes, since Tcl 8 has no characters outside the BMP.
+            set words [list cafe "caf\xc3\xa9" "\xe6\x97\xa5\xe6\x9c\xac" "cafe\xcc\x81" "\xf0\x9f\x98\x80zz" \
+                "\xe0\xb8\x97\xe0\xb8\xb5\xe0\xb9\x88zzz" "\xe2\x9c\x85zz"]
+            foreach word $words {
+                set line "SET tmp:wrap \"$word [string repeat x 40]\""
+                set out [run_cli_in_terminal en_US.UTF-8 41 {> $} "$line\r" {OK\r\n} "\x04"]
+                assert_equal "$word [string repeat x 40]" [r get tmp:wrap]
+                lappend moves [regexp -all {\x1b\[1A} $out]
+            }
+            assert_morethan [lindex $moves 0] 0
+            assert_equal [lrepeat [llength $words] [lindex $moves 0]] $moves
+        }
+
+        test "Interactive CLI: move and delete by multi-byte characters" {
+            test_defer {r del tmp:edit}
+            set e "\xc3\xa9"
+            set left "\x1b\[D"
+            set right "\x1b\[C"
+            set del "\x1b\[3~"
+            # Type "1e2ee", delete the last e, the first one and the one after 2.
+            set keys "1${e}2$e$e\x7f$left$left\x7f$right$del"
+            run_cli_in_terminal en_US.UTF-8 80 {> $} "SET tmp:edit $keys\r" {OK\r\n} "\x04"
+            assert_equal 12 [r get tmp:edit]
+
+            # An invalid sequence is deleted byte by byte.
+            run_cli_in_terminal en_US.UTF-8 80 {> $} "SET tmp:edit 34\xe0\x80\x80\x7f\x7f\x7f\r" {OK\r\n} "\x04"
+            assert_equal 34 [r get tmp:edit]
+        }
+
+        test "Interactive CLI: move over a combining mark at the end of a full row" {
+            regexp {[^K\r]*> $} [run_cli_in_terminal en_US.UTF-8 80 {> $} "\x04"] prompt
+            set cols [string length "${prompt}ECHO cafe"]
+            # The cursor stays after the last column, so it goes to the next row.
+            set next_row "cafe\xcc\x81\n"
+            run_cli_in_terminal en_US.UTF-8 $cols {> $} "ECHO cafe\xcc\x81" \
+                $next_row "\x1b\[D" $next_row "\x1b\[C" $next_row "\r" {> $} "\x04"
+        }
+
+        test "Interactive CLI: every byte is a character if the locale isn't UTF-8" {
+            test_defer {r del tmp:8bit}
+            # The letters are shown as they are typed, and deleted one by one.
+            run_cli_in_terminal ru_RU.KOI8-R 80 {> $} "SET tmp:8bit \xd0\xd2" \
+                "\xd0\xd2" "\xc3\xa9\x7f\r" {OK\r\n} "\x04"
+            assert_equal "\xd0\xd2\xc3" [r get tmp:8bit]
+        }
+    }
+
     test_interactive_cli "INFO response should be printed raw" {
         set lines [split [run_command $fd info] "\n"]
         foreach line $lines {

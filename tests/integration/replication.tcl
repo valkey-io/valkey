@@ -2946,6 +2946,175 @@ start_server {tags {"repl external:skip needs:debug"} overrides {save "" forkles
     }
 }
 
+# A forkless RDB written to a replica's disk also carries inline RDB_OPCODE_UPDATE
+# commands. If that replica later loads dump.rdb as a primary, entries whose initial
+# TTL has expired must be kept until those inline commands run, then expired.
+start_server {tags {"repl external:skip needs:debug"} overrides {save {} forkless-infrastructure-enabled yes}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+
+    start_server {overrides {save {} repl-diskless-load disabled rdb-del-sync-files no repl-ping-replica-period 3600}} {
+        test "Primary reload of forkless disk RDB defers expiry until inline updates run" {
+            # forkless-infrastructure-enabled is immutable and set via overrides above.
+            test_config_set $primary forkless-policy prefer-forkless
+            test_config_set $primary repl-diskless-sync yes
+            test_config_set $primary repl-diskless-sync-delay 0
+            # Per-key delay keeps db 2 filling the scan window past the db 0 wait budget.
+            test_config_set $primary rdb-key-save-delay 5000
+
+            set replica [srv 0 client]
+            test_config_set $replica repl-diskless-load disabled
+
+            # Populate filler keys in db 2 first so setup time does not eat into
+            # the short initial TTLs set in db 0 below.
+            $primary select 2
+            $primary debug populate 3000
+            $primary select 0
+
+            $primary set refreshed oldvalue
+            $primary set counter 10
+            # Give initial_ttl clear headroom over the db 0 scan wait budget below
+            # (8 s normal / 30 s under valgrind) so a slow runner does not expire
+            # entries before the inline updates execute.
+            set initial_ttl [expr {$::valgrind ? 40000 : 10000}]
+            set initial_expire_at [expr {[clock milliseconds] + $initial_ttl}]
+            $primary pexpireat refreshed $initial_expire_at
+            $primary pexpireat counter $initial_expire_at
+
+            # Long value (> hash-max-listpack-value) forces hashtable encoding.
+            set longval [string repeat x 100]
+            foreach {suffix fval} [list listpack v1 hashtable $longval] {
+                $primary hset hrenew:$suffix f1 $fval f2 v2
+                $primary hpexpireat hrenew:$suffix $initial_expire_at FIELDS 2 f1 f2
+
+                $primary hset hall:$suffix a 10 b $fval
+                $primary hpexpireat hall:$suffix $initial_expire_at FIELDS 2 a b
+
+                $primary hset hmix:$suffix keep $fval
+                $primary hset hmix:$suffix gone 5 inc 10
+                $primary hpexpireat hmix:$suffix $initial_expire_at FIELDS 2 gone inc
+            }
+            set n_db0 [$primary dbsize]
+            assert_equal 8 $n_db0
+
+            $replica replicaof $primary_host $primary_port
+            # current_save_keys_processed is published once per second; once all
+            # db 0 keys are processed, later writes are inlined after them.
+            wait_for_condition [expr {$::valgrind ? 600 : 160}] 50 {
+                [s -1 rdb_bgsave_in_progress] == 1 &&
+                [s -1 current_save_keys_processed] >= $n_db0
+            } else {
+                fail "Forkless scan did not send db 0 while keeping the scan open"
+            }
+            if {[clock milliseconds] >= $initial_expire_at} {
+                fail "Initial TTL expired before inline updates could run"
+            }
+
+            # Future timestamps stay valid well past restart, even under valgrind.
+            set renewed_key_expire [expr {[clock milliseconds] + 120000}]
+            set renewed_field_expire [expr {[clock milliseconds] + 120000}]
+            assert_equal 1 [$primary pexpireat refreshed $renewed_key_expire]
+            assert_equal 11 [$primary incr counter]
+            foreach suffix {listpack hashtable} {
+                assert_equal {1 1} [$primary hpexpireat hrenew:$suffix $renewed_field_expire FIELDS 2 f1 f2]
+                assert_equal 11 [$primary hincrby hall:$suffix a 1]
+                assert_equal 15 [$primary hincrby hmix:$suffix inc 5]
+            }
+            # Ensure all updates above were inlined while the scan was still open.
+            assert_equal 1 [s -1 rdb_bgsave_in_progress]
+            assert_equal 0 [count_log_message -1 "forkless-save: replication done"]
+
+            # Release the scan delay and let the full sync finish.
+            $primary config set rdb-key-save-delay 0
+            wait_for_condition [expr {$::valgrind ? 1000 : 300}] 100 {
+                [status $replica master_link_status] eq "up" &&
+                [s -1 rdb_bgsave_in_progress] == 0
+            } else {
+                fail "Replica did not finish forkless full sync"
+            }
+            wait_for_ofs_sync $primary $replica
+            assert_equal 1 [status $primary sync_full]
+            assert_equal 1 [count_log_message -1 "forkless-save: replication done"]
+
+            # Framework clients default to db 9; select db 0 explicitly.
+            $replica select 0
+            assert_equal $renewed_key_expire [$replica pexpiretime refreshed]
+            assert_equal 11 [$replica get counter]
+            foreach suffix {listpack hashtable} {
+                assert_equal [list $renewed_field_expire $renewed_field_expire] \
+                    [$replica hpexpiretime hrenew:$suffix FIELDS 2 f1 f2]
+                assert_equal 11 [$replica hget hall:$suffix a]
+                assert_equal 15 [$replica hget hmix:$suffix inc]
+            }
+            $replica replicaof no one
+            assert_equal master [status $replica role]
+
+            # Wait for initial TTLs (still on disk in dump.rdb) to expire naturally.
+            wait_for_condition [expr {$::valgrind ? 2400 : 600}] 50 {
+                [clock milliseconds] > $initial_expire_at &&
+                [$replica exists counter] == 0
+            } else {
+                fail "Initial TTLs did not expire naturally"
+            }
+
+            # restart_server reconnects a fresh client on db 9; re-fetch and select db 0.
+            restart_server 0 true false
+            set replica [srv 0 client]
+            wait_done_loading $replica
+            $replica select 0
+
+            assert_equal oldvalue [$replica get refreshed]
+            assert_equal $renewed_key_expire [$replica pexpiretime refreshed]
+            assert_equal 0 [$replica exists counter]
+
+            foreach {suffix fval} [list listpack v1 hashtable $longval] {
+                assert_equal 1 [$replica exists hrenew:$suffix]
+                assert_equal [list $renewed_field_expire $renewed_field_expire] \
+                    [$replica hpexpiretime hrenew:$suffix FIELDS 2 f1 f2]
+                assert_equal $fval [$replica hget hrenew:$suffix f1]
+
+                assert_equal 0 [$replica exists hall:$suffix]
+
+                assert_equal 1 [$replica exists hmix:$suffix]
+                assert_equal 0 [$replica hexists hmix:$suffix gone]
+                assert_equal 0 [$replica hexists hmix:$suffix inc]
+                assert_equal $fval [$replica hget hmix:$suffix keep]
+            }
+            assert_equal 1 [status $replica rdb_last_load_keys_expired]
+            # Deferred expiry on primary startup must propagate DEL/UNLINK and
+            # HDEL commands (and nothing for refreshed keys/fields) to repl_backlog.
+            set histlen [status $replica repl_backlog_histlen]
+            assert {$histlen > 0}
+            set psync_sock [::valkey::valkey_connect [srv 0 host] [srv 0 port] $::tls]
+            fconfigure $psync_sock -translation binary
+            puts -nonewline $psync_sock "PSYNC [status $replica master_replid2] [status $replica second_repl_offset]\r\n"
+            flush $psync_sock
+            set psync_reply [gets $psync_sock]
+            set backlog ""
+            if {[string match "+CONTINUE*" $psync_reply]} {
+                while {[string length $backlog] < $histlen} {
+                    set chunk [read $psync_sock [expr {$histlen - [string length $backlog]}]]
+                    if {$chunk eq ""} break
+                    append backlog $chunk
+                }
+            }
+            close $psync_sock
+            assert_match "+CONTINUE*" $psync_reply
+            assert_equal $histlen [string length $backlog]
+            assert {[regexp -nocase {(del|unlink)\r\n\$7\r\ncounter\r\n} $backlog]}
+            foreach suffix {listpack hashtable} {
+                foreach {hkey field} [list hall:$suffix a hall:$suffix b hmix:$suffix gone hmix:$suffix inc] {
+                    assert {[regexp -nocase "hdel\\r\\n\\\$[string length $hkey]\\r\\n$hkey\\r\\n\\\$[string length $field]\\r\\n$field\\r\\n" $backlog]}
+                }
+            }
+            assert {![string match "*refreshed*" $backlog]}
+            assert {![string match "*hrenew:*" $backlog]}
+            assert {![string match "*keep*" $backlog]}
+        }
+    }
+}
+
 # REPLICAOF NO ONE may free the primary client late, e.g. while it has pending
 # I/O, which then caches it after the replication ID was shifted. The node then
 # keeps a cached primary from its previous history. REPLICAOF must not PSYNC

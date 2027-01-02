@@ -93,6 +93,26 @@ start_server {tags {"dual-channel-replication external:skip"}} {
 
 start_server {tags {"dual-channel-replication external:skip"}} {
     set replica [srv 0 client]
+    start_server {} {
+        set primary [srv 0 client]
+        test "Dual-channel loglevel inherits notice and suppresses debug during full sync" {
+            test_config_set $primary repl-diskless-sync yes
+            test_config_set $primary repl-diskless-sync-delay 0
+            test_config_set $primary dual-channel-replication-enabled yes
+            test_config_set $replica dual-channel-replication-enabled yes
+            test_config_set $replica loglevel notice
+            assert_equal inherit [lindex [$replica config get loglevel-dual-channel] 1]
+            set loglines [count_log_lines -1]
+            $replica replicaof [srv 0 host] [srv 0 port]
+            verify_replica_online $primary 0 700
+            verify_log_message -1 "*Dual channel replication: PSYNC is not possible*" $loglines
+            verify_no_log_message -1 "*Dual channel replication: Received first reply from primary*" $loglines
+        }
+    }
+}
+
+start_server {tags {"dual-channel-replication external:skip"}} {
+    set replica [srv 0 client]
     set replica_host [srv 0 host]
     set replica_port [srv 0 port]
     start_server {} {

@@ -458,6 +458,13 @@ void trackingHandlePendingKeyInvalidations(void) {
     listNode *ln;
     listIter li;
 
+    /* A push to another connection is outside the writer's reply boundary.
+     * The write has propagated, so its final offset is known. */
+    if (server.current_client && isPrimaryReplyBlockingEnabled()) {
+        uint64_t redirect = server.current_client->pubsub_data->client_tracking_redirection;
+        if (redirect && redirect != server.current_client->id) tracking_push_hold_offset = server.primary_repl_offset;
+    }
+
     listRewind(server.tracking_pending_keys, &li);
     while ((ln = listNext(&li)) != NULL) {
         robj *key = listNodeValue(ln);
@@ -473,6 +480,7 @@ void trackingHandlePendingKeyInvalidations(void) {
         }
         if (key != NULL) decrRefCount(key);
     }
+    tracking_push_hold_offset = -1;
     listEmpty(server.tracking_pending_keys);
 }
 

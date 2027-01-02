@@ -978,7 +978,7 @@ to a primary, as Sentinel will auto discover this list querying Valkey.
 
 * Every Sentinel publishes a message to every monitored primary and replica Pub/Sub channel `__sentinel__:hello`, every two seconds, announcing its presence with ip, port, runid.
 * Every Sentinel is subscribed to the Pub/Sub channel `__sentinel__:hello` of every primary and replica, looking for unknown sentinels. When new sentinels are detected, they are added as sentinels of this primary.
-* Hello messages also include the full current configuration of the primary. If the receiving Sentinel has a configuration for a given primary which is older than the one received, it updates to the new configuration immediately.
+* Hello messages also include the full current configuration of the primary. If the receiving Sentinel has a configuration for a given primary which is older than the one received, it updates to the new configuration immediately. If it cannot resolve the hostname of the new primary, it keeps the old configuration and retries on a later hello that another Sentinel sends directly to it, after a wait that grows with the time the lookups took. A failure that took 5 seconds is retried after more than 8 minutes.
 * Before adding a new sentinel to a primary a Sentinel always checks if there is already a sentinel with the same runid or the same address (ip and port pair). In that case all the matching sentinels are removed, and the new added.
 
 Sentinel reconfiguration of instances outside the failover procedure

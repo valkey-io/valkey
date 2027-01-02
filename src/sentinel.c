@@ -257,6 +257,9 @@ typedef struct sentinelValkeyInstance {
     mstime_t failover_delay_logged;                  /* For what failover_start_time value we
                                                       * logged the failover delay. */
     struct sentinelValkeyInstance *promoted_replica; /* Promoted replica instance. */
+    /* The last switch a hello asked for whose address did not resolve. */
+    unsigned long long hello_failed_epoch;
+    mstime_t hello_retry_time;
     /* Scripts executed to notify admin or reconfigure clients: when they
      * are set to NULL no script is executed. */
     sds notification_script;
@@ -1388,6 +1391,8 @@ sentinelValkeyInstance *createSentinelValkeyInstance(char *name,
     ri->failover_start_time = 0;
     ri->failover_timeout = sentinel_default_failover_timeout;
     ri->failover_delay_logged = 0;
+    ri->hello_failed_epoch = 0;
+    ri->hello_retry_time = 0;
     ri->promoted_replica = NULL;
     ri->notification_script = NULL;
     ri->client_reconfig_script = NULL;
@@ -1579,6 +1584,7 @@ void sentinelResetPrimary(sentinelValkeyInstance *ri, int flags) {
     ri->failover_state = SENTINEL_FAILOVER_STATE_NONE;
     ri->failover_state_change_time = 0;
     ri->failover_start_time = 0; /* We can failover again ASAP. */
+    ri->hello_retry_time = 0;
     ri->promoted_replica = NULL;
     sdsfree(ri->runid);
     sdsfree(ri->replica_primary_host);
@@ -1616,21 +1622,16 @@ int sentinelResetPrimariesByPattern(char *pattern, int flags) {
 }
 
 /* Reset the specified primary with sentinelResetPrimary(), and also change
- * the ip:port address, but take the name of the instance unmodified.
+ * the address to 'newaddr', taking ownership of it, but take the name of the
+ * instance unmodified.
  *
- * This is used to handle the +switch-primary event.
- *
- * The function returns C_ERR if the address can't be resolved for some
- * reason. Otherwise, C_OK is returned.  */
-int sentinelResetPrimaryAndChangeAddress(sentinelValkeyInstance *primary, char *hostname, int port) {
-    sentinelAddr *oldaddr, *newaddr;
+ * This is used to handle the +switch-primary event. */
+void sentinelResetPrimaryAndChangeAddress(sentinelValkeyInstance *primary, sentinelAddr *newaddr) {
+    sentinelAddr *oldaddr;
     sentinelAddr **replicas = NULL;
     int num_replicas = 0, j;
     dictIterator *di;
     dictEntry *de;
-
-    newaddr = createSentinelAddr(hostname, port, 0);
-    if (newaddr == NULL) return C_ERR;
 
     /* There can be only 0 or 1 replica that has the newaddr.
      * and It can add old primary 1 more replica.
@@ -1672,11 +1673,8 @@ int sentinelResetPrimaryAndChangeAddress(sentinelValkeyInstance *primary, char *
     }
     zfree(replicas);
 
-    /* Release the old address at the end so we are safe even if the function
-     * gets the primary->addr->ip and primary->addr->port as arguments. */
     releaseSentinelAddr(oldaddr);
     sentinelFlushConfig();
-    return C_OK;
 }
 
 /* Return non-zero if there was no SDOWN or ODOWN error associated to this
@@ -2921,19 +2919,32 @@ void sentinelProcessHelloMessage(char *hello, int hello_len, bool via_pubsub) {
             sentinelEvent(LL_WARNING, "+new-epoch", primary, "%llu", (unsigned long long)sentinel.current_epoch);
         }
 
-        /* Update primary info if received configuration is newer. The address in
-         * the hello is resolved only once, since another lookup of the same
-         * hostname may return a different address. */
+        /* Update primary info if received configuration is newer. */
         bool same_addr = false;
         sentinelValkeyInstance *new_primary = NULL;
+        /* Lookups below block, so all of them count towards the retry wait. */
+        mstime_t start = mstime();
         if (si && primary->config_epoch < primary_config_epoch &&
+            (primary_config_epoch > primary->hello_failed_epoch ||
+             (primary_config_epoch == primary->hello_failed_epoch && !via_pubsub &&
+              mstime() >= primary->hello_retry_time)) &&
             ((same_addr = primary_port == primary->addr->port && sentinelAddrEqualsHostname(primary->addr, token[5])) ||
              !via_pubsub || (new_primary = sentinelPubSubHelloNewPrimary(primary, token[5], primary_port)))) {
-            primary->config_epoch = primary_config_epoch;
+            sentinelAddr *new_addr = NULL;
             if (!same_addr) {
                 /* After a Pub/Sub hello switch to the replica's own address, since
                  * the hostname in the hello can resolve elsewhere later. */
                 char *hostname = new_primary ? new_primary->addr->hostname : token[5];
+                new_addr = createSentinelAddr(hostname, primary_port, 0);
+                if (new_addr == NULL) {
+                    primary->hello_failed_epoch = primary_config_epoch;
+                    /* 100 times, to keep retries to about 1% of the event loop. */
+                    mstime_t now = mstime();
+                    primary->hello_retry_time = now + max(sentinel_publish_period, 100 * (now - start));
+                }
+            }
+            if (same_addr || new_addr) primary->config_epoch = primary_config_epoch;
+            if (new_addr) {
                 sentinelAddr *old_addr;
 
                 sentinelEvent(LL_WARNING, "+config-update-from", si, "%@");
@@ -2942,7 +2953,7 @@ void sentinelProcessHelloMessage(char *hello, int hello_len, bool via_pubsub) {
                               new_primary ? announceSentinelAddr(new_primary->addr) : token[5], primary_port);
 
                 old_addr = dupSentinelAddr(primary->addr);
-                sentinelResetPrimaryAndChangeAddress(primary, hostname, primary_port);
+                sentinelResetPrimaryAndChangeAddress(primary, new_addr);
                 sentinelCallClientReconfScript(primary, SENTINEL_OBSERVER, "start", old_addr, primary->addr);
                 releaseSentinelAddr(old_addr);
             }
@@ -5409,7 +5420,8 @@ void sentinelFailoverSwitchToPromotedReplica(sentinelValkeyInstance *primary) {
                   announceSentinelAddr(primary->addr), primary->addr->port, announceSentinelAddr(ref->addr),
                   ref->addr->port);
 
-    sentinelResetPrimaryAndChangeAddress(primary, ref->addr->hostname, ref->addr->port);
+    sentinelAddr *newaddr = createSentinelAddr(ref->addr->hostname, ref->addr->port, 0);
+    if (newaddr) sentinelResetPrimaryAndChangeAddress(primary, newaddr);
 }
 
 void sentinelFailoverStateMachine(sentinelValkeyInstance *ri) {

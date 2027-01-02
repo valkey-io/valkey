@@ -3372,4 +3372,131 @@ start_server {tags {"scripting"}} {
        assert_equal {} [r get foo]
        r config set maxmemory 0
     }
+
+    test "Lua string comparison handles embedded NULs" {
+        assert_equal {1 0 1 0 1 0 0 1 0 1 1 0 1 0 1 0} [r eval {
+            local empty = ""
+            local nul1 = "\0"
+            local nul2 = "\0\0"
+            local a = "abc\0"
+            local b = "abc"
+            local c = "abc\0a"
+            local d = "abc\0b"
+            local m1 = "a\0b\0c"
+            local m2 = "a\0b\0d"
+            return {
+                empty < nul1 and 1 or 0,
+                nul1 < empty and 1 or 0,
+                nul1 < nul2 and 1 or 0,
+                nul2 < nul1 and 1 or 0,
+                empty <= nul1 and 1 or 0,
+                nul2 <= nul1 and 1 or 0,
+                a < b and 1 or 0,
+                b < a and 1 or 0,
+                a <= b and 1 or 0,
+                b <= a and 1 or 0,
+                c < d and 1 or 0,
+                d < c and 1 or 0,
+                a <= a and 1 or 0,
+                a < a and 1 or 0,
+                m1 < m2 and 1 or 0,
+                m2 < m1 and 1 or 0
+            }
+        } 0]
+    }
+
+    test "Lua string comparison handles unequal strcoll-equal segments" {
+        set locale_set 0
+        foreach loc {en_US.UTF-8 en_US.utf8} {
+            if {![catch {test_config_set r locale-collate $loc} err]} {
+                set locale_set 1
+                break
+            }
+            if {![string match "*Invalid argument*" $err] && ![string match "*locale*" $err]} {
+                error $err
+            }
+        }
+        if {!$locale_set} {
+            error "skipped:en_US.UTF-8 locale unavailable"
+        }
+
+        # Verify the active libc locale equates decomposed U+0438 U+0306 (4 bytes)
+        # and precomposed U+0439 (2 bytes) under strcoll().
+        set equal_segments [r eval {
+            local a = "\208\184\204\134"
+            local b = "\208\185"
+            return (a <= b and b <= a) and 1 or 0
+        } 0]
+        if {$equal_segments != 1} {
+            error "skipped:active libc strcoll does not equate U+0438+U+0306 and U+0439"
+        }
+
+        # Left segment is 4000 bytes + NUL, right is 2000 bytes (no NUL).
+        # Before fix, l_strcmp advanced r by 4001 bytes past its allocation.
+        assert_equal {0 1 0 1} [r eval {
+            local l = string.rep("\208\184\204\134", 1000) .. "\0"
+            local r = string.rep("\208\185", 1000)
+            return {
+                l < r and 1 or 0,
+                r < l and 1 or 0,
+                l <= r and 1 or 0,
+                r <= l and 1 or 0
+            }
+        } 0]
+
+        # Reverse: shorter-byte segment has trailing NUL, longer does not.
+        assert_equal {0 1 0 1} [r eval {
+            local l = string.rep("\208\185", 1000) .. "\0"
+            local r = string.rep("\208\184\204\134", 1000)
+            return {
+                l < r and 1 or 0,
+                r < l and 1 or 0,
+                l <= r and 1 or 0,
+                r <= l and 1 or 0
+            }
+        } 0]
+
+        # Both strings continue past their first NUL (unequal prefix lengths).
+        assert_equal {1 0 0 1 1 0 1 0} [r eval {
+            local p4 = string.rep("\208\184\204\134", 500)
+            local p2 = string.rep("\208\185", 500)
+            local la = p4 .. "\0a"
+            local rb = p2 .. "\0b"
+            local lb = p4 .. "\0b"
+            local ra = p2 .. "\0a"
+            local l0 = p4 .. "\0"
+            local r0 = p2 .. "\0"
+            return {
+                la < rb and 1 or 0,
+                rb < la and 1 or 0,
+                lb < ra and 1 or 0,
+                ra < lb and 1 or 0,
+                l0 <= r0 and 1 or 0,
+                l0 < r0 and 1 or 0,
+                r0 <= l0 and 1 or 0,
+                r0 < l0 and 1 or 0
+            }
+        } 0]
+
+        # table.sort without comparator invokes lua_lessthan -> l_strcmp.
+        assert_equal {1 2 3 4} [r eval {
+            local p4 = string.rep("\208\184\204\134", 200)
+            local p2 = string.rep("\208\185", 200)
+            local s1 = p2
+            local s2 = p4 .. "\0"
+            local s3 = p2 .. "\0a"
+            local s4 = p4 .. "\0b"
+            local t = {s4, s2, s3, s1}
+            table.sort(t)
+            local out = {}
+            for i, v in ipairs(t) do
+                if v == s1 then out[i] = 1
+                elseif v == s2 then out[i] = 2
+                elseif v == s3 then out[i] = 3
+                elseif v == s4 then out[i] = 4
+                else out[i] = 0 end
+            end
+            return out
+        } 0]
+    }
 }

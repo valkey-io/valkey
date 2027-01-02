@@ -211,14 +211,15 @@ static int l_strcmp (const TString *ls, const TString *rs) {
     int temp = strcoll(l, r);
     if (temp != 0) return temp;
     else {  /* strings are equal up to a `\0' */
-      size_t len = strlen(l);  /* index of first `\0' in both strings */
-      if (len == lr)  /* r is finished? */
-        return (len == ll) ? 0 : 1;
-      else if (len == ll)  /* l is finished? */
-        return -1;  /* l is smaller than r (because r is not finished) */
-      /* both strings longer than `len'; go on comparing (after the `\0') */
-      len++;
-      l += len; ll -= len; r += len; lr -= len;
+      size_t zl = strlen(l);  /* index of first `\0' in `l' */
+      size_t zr = strlen(r);  /* index of first `\0' in `r' */
+      if (zr == lr)  /* `r' is finished? */
+        return (zl == ll) ? 0 : 1;
+      else if (zl == ll)  /* `l' is finished? */
+        return -1;  /* `l' is smaller than `r' (`r' is not finished) */
+      /* both strings longer than their first `\0'; go on comparing */
+      zl++; zr++;
+      l += zl; ll -= zl; r += zr; lr -= zr;
     }
   }
 }

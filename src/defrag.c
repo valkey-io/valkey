@@ -246,7 +246,6 @@ static void defragZsetItemCallback(OrderedIndexItem *old_item, OrderedIndexItem 
     hashtable *ht = privdata;
     bool replaced = hashtableReplaceReallocatedEntry(ht, old_item, new_item);
     serverAssert(replaced);
-    server.stat_active_defrag_scanned++;
 }
 
 #define DEFRAG_SDS_DICT_NO_VAL 0
@@ -392,7 +391,11 @@ static long scanLaterList(robj *ob, unsigned long *cursor, monotime endtime) {
 static void scanLaterZset(robj *ob, unsigned long *cursor) {
     serverAssert(ob->type == OBJ_ZSET && ob->encoding == OBJ_ENCODING_BTREE);
     zset *zs = (zset *)objectGetVal(ob);
-    *cursor = orderedIndexScanDefrag(zs->oi, *cursor, defragZsetItemCallback, zs->ht, activeDefragAlloc);
+    unsigned long start = *cursor;
+    *cursor = orderedIndexScanDefrag(zs->oi, start, defragZsetItemCallback, zs->ht, activeDefragAlloc);
+    /* The cursor is a rank. Count every item the step passed, relocated or not. */
+    unsigned long end = *cursor ? *cursor : orderedIndexLength(zs->oi);
+    if (end > start) server.stat_active_defrag_scanned += end - start;
 }
 
 /* Used as hashtable scan callback when all we need is to defrag the hashtable

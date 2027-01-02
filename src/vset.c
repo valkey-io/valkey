@@ -1905,7 +1905,9 @@ static inline vsetBucket *vsetBucketUpdateEntry_HASHTABLE(vsetBucket *bucket, vs
         return bucket;
 
     hashtable *ht = vsetBucketHashtable(bucket);
-    hashtableDelete(ht, old_entry);
+    /* in case we did not locate the entry, just return NONE bucket */
+    if (!hashtableDelete(ht, old_entry))
+        return vsetBucketFromNone();
     assert(hashtableAdd(ht, new_entry));
     return bucket;
 }
@@ -1944,7 +1946,7 @@ static inline vsetBucket *vsetBucketUpdateEntry_RAX(vsetBucket *target, vsetGetE
         default:
             panic("Unknown bucket type to update entry");
         }
-        if (bucket)
+        if (bucket != VSET_NONE_BUCKET_PTR)
             raxSetData(node, bucket);
         else
             return vsetBucketFromNone();

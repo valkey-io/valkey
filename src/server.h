@@ -1317,6 +1317,7 @@ typedef struct ClientFlags {
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */
+    uint64_t pipeline_deferred : 1;        /* Deferred after exceeding the cumulative pipeline execution-time limit */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
  * If this fires, move a flag to a separate field or widen the limit. */
@@ -1536,6 +1537,7 @@ typedef struct client {
     size_t last_memory_usage;
     /* Fields after this point are less frequently used */
     listNode *client_list_node;        /* list node in client list */
+    listNode *deferred_pipeline_node;  /* Stores reference to the list node in the deferred pipeline queue for the current client */
     mstime_t buf_peak_last_reset_time; /* keeps the last time the buffer peak value was reset */
     size_t querybuf_peak;              /* Recent (100ms or more) peak of querybuf size. */
     dictEntry *cur_script;             /* Cached pointer to the dictEntry of the script being executed. */
@@ -3253,6 +3255,7 @@ void setDeferredSetLen(client *c, void *node, long length);
 void setDeferredAttributeLen(client *c, void *node, long length);
 void setDeferredPushLen(client *c, void *node, long length);
 int processInputBuffer(client *c);
+sds deferredPipeline_catDebugInfo(sds info);
 void acceptCommonHandler(connection *conn, struct ClientFlags flags, char *ip);
 int validatePrioritySubnets(const char *subnets_str, const char **err);
 int updatePrioritySubnets(const char *subnets_str);

@@ -370,3 +370,51 @@ start_server {tags {logreqres:skip}} {
         }
     }
 }
+
+start_server {tags {"network external:skip"}} {
+
+    # Sends n * 0.5ms sleep commands at once without reading the response
+    proc run_slow_pipeline {rd n} {
+        set buf ""
+        for {set i 0} {$i < $n} {incr i} {
+            append buf [format_command debug sleep 0.0005]
+        }
+        $rd write $buf
+        $rd flush
+    }
+
+    test {Slow pipelined commands do not starve other clients} {
+        # Set sample key
+        r set test.key1 1
+
+        # Send 400 * 0.5ms = 200ms (~0.2s) worth of long pipelined commands
+        set rd [valkey_deferring_client]
+        set n 400
+        run_slow_pipeline $rd $n
+
+        set max_latency 0
+
+        # Send GET commands via another client
+        for {set i 0} {$i < 40} {incr i} {
+            set start_time [clock milliseconds]
+            assert_equal {1} [r get test.key1]
+            set elapsed [expr {[clock milliseconds] - $start_time}]
+            if {$elapsed > $max_latency} {
+                set max_latency $elapsed
+            }
+        }
+
+        # With deferral, the GET is served within 50ms, which also covers slow CI and jitters.
+        # Note: each command is 38 bytes, so a 16KB buffer holds ~431 commands. We expect the
+        # server to read at least 100 commands, about 3.8KB, at once. That would block the GET
+        # client for at least 50ms if the pipelined client is not deferred. With a smaller read,
+        # the GET runs right after it and passes without verifying deferral.
+        assert_lessthan $max_latency 50
+
+        # Read every reply from the pipelined commands
+        for {set i 0} {$i < $n} {incr i} {
+            $rd read
+        }
+        $rd close
+    }
+}

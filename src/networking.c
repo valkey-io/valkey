@@ -164,6 +164,9 @@ static int parseMultibulk(client *c,
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 _Thread_local sds thread_shared_qb = NULL;
+static bool isDeferredPipelineProcRunning = false;
+static list *deferred_pipeline_clients = NULL;
+static long long total_deferred_pipeline_clients = 0;
 
 /* fork() only preserves the calling thread's TLS. Keep a process-wide reference
  * to each thread's shared query buffer so allocations owned by vanished worker
@@ -178,6 +181,9 @@ typedef enum {
 } parseResult;
 
 #define COMMAND_QUEUE_MIN_CAPACITY 16
+
+/* Cumulative execution-time limit for a client's pipelined commands per cycle (at least one command always runs). */
+#define PIPELINED_LIMIT_US 1000
 
 /* Return the amount of memory used by the sds string at object->ptr
  * for a string object. This includes internal fragmentation. */
@@ -2277,6 +2283,15 @@ void disconnectReplicas(void) {
     }
 }
 
+/* Removes a deferred client from the deferred pipeline clients queue, clearing its deferred state */
+static void removeDeferredPipelineClient(client *c) {
+    if (!c->flag.pipeline_deferred) return;
+
+    listDelNode(deferred_pipeline_clients, c->deferred_pipeline_node);
+    c->flag.pipeline_deferred = 0;
+    c->deferred_pipeline_node = NULL;
+}
+
 /* Remove the specified client from global lists where the client could
  * be referenced, not including the Pub/Sub channels.
  * This is used by freeClient() and replicationCachePrimary(). */
@@ -2371,6 +2386,9 @@ void unlinkClient(client *c) {
         listDelNode(server.unblocked_clients, ln);
         c->flag.unblocked = 0;
     }
+
+    /* Remove the client from the queue of deferred pipeline clients */
+    removeDeferredPipelineClient(c);
 
     /* Clear the tracking status. */
     if (c->flag.tracking) disableTracking(c);
@@ -4704,6 +4722,9 @@ int canParseCommand(client *c) {
     /* Don't parse a command if the client is in the middle of something. */
     if (c->flag.blocked || c->flag.unblocked) return 0;
 
+    /* A client deferred after exceeding the pipeline limit is resumed only by deferredPipelineTimeProc(). */
+    if (c->flag.pipeline_deferred) return 0;
+
     /* Don't process more buffers from clients that have already pending
      * commands to execute in c->argv. */
     if (c->flag.pending_command) return 0;
@@ -4763,6 +4784,71 @@ void discardCommandQueue(client *c) {
     zfree(queue->cmds);
     queue->cmds = NULL;
     queue->off = queue->len = queue->cap = 0;
+}
+
+/* Returns true if the client's pipeline can be deferred */
+static inline bool isPipelineDeferralAllowed(client *c) {
+    int type = getClientType(c);
+    if (type != CLIENT_TYPE_NORMAL && type != CLIENT_TYPE_PUBSUB) return false;
+    /* processEventsWhileBlocked() runs only file events, so a client deferred while
+     * ProcessingEventsWhileBlocked is set will not be resumed until the blocking event ends, and
+     * deferring it is also wasted work, since its commands will get error replies such as -BUSY
+     * anyway. */
+    return !ProcessingEventsWhileBlocked;
+}
+
+/* Deferred pipeline timer that resumes only one client per invocation, so multiple deferred pipelines don't hog the event loop at once. */
+static long long deferredPipelineTimeProc(struct aeEventLoop *eventLoop, long long id, void *clientData) {
+    UNUSED(eventLoop);
+    UNUSED(id);
+    UNUSED(clientData);
+
+    if (listLength(deferred_pipeline_clients) == 0) {
+        isDeferredPipelineProcRunning = false;
+        /* Stop the timer when there are no deferred clients left */
+        return AE_NOMORE;
+    }
+
+    /* Dequeue the client at the head of the deferral queue and queue it to be
+     * reprocessed in beforeSleep() where the read-handler will be re-installed */
+    client *c = listNodeValue(listFirst(deferred_pipeline_clients));
+    removeDeferredPipelineClient(c);
+    queueClientForReprocessing(c);
+
+    /* Keep the timer running to drain the rest of the queue. */
+    return 0;
+}
+
+/* Queues a client to be processed later via timer callback and pauses processing of its new read events
+ * until it's removed from the deferred pipeline */
+static void deferPipelineClient(client *c) {
+    serverAssert(!c->flag.pipeline_deferred);
+
+    if (deferred_pipeline_clients == NULL) deferred_pipeline_clients = listCreate();
+
+    /* Enqueue at the tail and cache the node for O(1) removal. */
+    listAddNodeTail(deferred_pipeline_clients, c);
+    c->flag.pipeline_deferred = 1;
+    c->deferred_pipeline_node = listLast(deferred_pipeline_clients);
+    total_deferred_pipeline_clients++;
+
+    /* Unregister fd from event loop's read events to avoid fetching next 16KB of query, while
+     * current query buffer is not fully processed */
+    connSetReadHandler(c->conn, NULL);
+
+    if (!isDeferredPipelineProcRunning) {
+        isDeferredPipelineProcRunning = true;
+        aeCreateTimeEvent(server.el, 0, deferredPipelineTimeProc, NULL, NULL);
+    }
+}
+
+/* Appends pipeline deferral debug metrics to the provided sds string. */
+sds deferredPipeline_catDebugInfo(sds info) {
+    return sdscatprintf(info,
+                        "deferred_pipeline_clients:%lu\r\n"
+                        "total_deferred_pipeline_clients:%lld\r\n",
+                        deferred_pipeline_clients ? listLength(deferred_pipeline_clients) : 0,
+                        total_deferred_pipeline_clients);
 }
 
 /* Returns the number of keys in the incr_states array after adding keys. */
@@ -4863,6 +4949,8 @@ static void prefetchCommandQueueKeys(client *c) {
 }
 
 int processInputBuffer(client *c) {
+    monotime startTime = getMonotonicUs();
+    bool cmd_processed = false;
     /* Parse the query buffer and/or execute already parsed commands. */
     while ((c->querybuf && c->qb_pos < sdslen(c->querybuf)) ||
            c->cmd_queue.off < c->cmd_queue.len) {
@@ -4872,6 +4960,11 @@ int processInputBuffer(client *c) {
 
         c->read_flags = isReplicatedClient(c) ? READ_FLAGS_REPLICATED : 0;
         c->read_flags |= authRequired(c) ? READ_FLAGS_AUTH_REQUIRED : 0;
+
+        if (cmd_processed && isPipelineDeferralAllowed(c) && elapsedUs(startTime) >= PIPELINED_LIMIT_US) {
+            deferPipelineClient(c);
+            break;
+        }
 
         bool popped_from_queue;
         /* If commands are queued up, pop from the queue first */
@@ -4916,6 +5009,7 @@ int processInputBuffer(client *c) {
              * ASAP in that case. */
             return C_ERR;
         }
+        cmd_processed = true;
     }
 
     return C_OK;
